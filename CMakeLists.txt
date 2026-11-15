@@ -29,3 +29,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME crossing_contract_v1 COMMAND gtrader_crossing_test)
 endif()
+
+# OMS reservation simulation: in-memory only; must not drive live exchange orders.
+if(BUILD_TESTING)
+  find_package(Threads REQUIRED)
+  add_executable(gtrader_oms_reservation_test tests/oms_reservation_test.cpp)
+  target_include_directories(gtrader_oms_reservation_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
+  target_link_libraries(gtrader_oms_reservation_test PRIVATE Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_oms_reservation_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME oms_reservation_v1 COMMAND gtrader_oms_reservation_test)
+endif()
