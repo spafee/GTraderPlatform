@@ -50,6 +50,8 @@ void test_append_read_replay_and_identity_conflict() {
   auto conflicting = first;
   conflicting.quantity_lots = 5;
   assert(ledger.append(conflicting) == AppendStatus::IdentityConflict);
+  conflicting.quantity_lots = 0;
+  assert(ledger.append(conflicting) == AppendStatus::IdentityConflict);
   assert(ledger.size() == 1);
 
   assert(ledger.append(report(2, 2, 501)) == AppendStatus::Added);

@@ -52,15 +52,14 @@ bool ExecutionFactLedger::identical(const TradeReportV1& left,
 
 AppendStatus ExecutionFactLedger::append(const TradeReportV1& report) {
   std::lock_guard lock(mutex_);
-  if (!valid(report)) {
-    return AppendStatus::Invalid;
-  }
-
   const auto key = event_key(report.envelope);
   const auto existing = facts_.find(key);
   if (existing != facts_.end()) {
     return identical(existing->second, report) ? AppendStatus::Replay
                                                 : AppendStatus::IdentityConflict;
+  }
+  if (!valid(report)) {
+    return AppendStatus::Invalid;
   }
 
   const auto stream = stream_key(report.envelope);
