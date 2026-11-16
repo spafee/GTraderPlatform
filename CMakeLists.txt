@@ -19,6 +19,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_crossing PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_execution_fact_ledger STATIC
+  applications/execution_facts/src/fact_ledger.cpp)
+target_include_directories(gtrader_execution_fact_ledger PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_facts/include")
+target_link_libraries(gtrader_execution_fact_ledger PUBLIC gtrader_contracts)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_execution_fact_ledger PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 if(BUILD_TESTING)
   add_executable(gtrader_crossing_test tests/crossing_test.cpp)
   target_link_libraries(gtrader_crossing_test PRIVATE gtrader_crossing)
@@ -42,4 +52,14 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME oms_reservation_v1 COMMAND gtrader_oms_reservation_test)
+
+  add_executable(gtrader_execution_fact_ledger_test
+    tests/execution_fact_ledger_test.cpp)
+  target_link_libraries(gtrader_execution_fact_ledger_test PRIVATE
+    gtrader_execution_fact_ledger Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_execution_fact_ledger_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME execution_fact_ledger_v1 COMMAND gtrader_execution_fact_ledger_test)
 endif()
