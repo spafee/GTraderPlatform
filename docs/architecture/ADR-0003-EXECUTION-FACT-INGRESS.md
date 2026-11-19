@@ -21,7 +21,8 @@ This increment uses one ordered in-memory fact map. It performs O(n) checks for 
 ## Consequences and limits
 
 - The API distinguishes event delivery identity from venue execution identity.
-- Sequence gaps are accepted; this ledger detects stale or reordered messages but does not guarantee loss detection. Durable ingress must own checkpointing, gap recovery, and quarantine.
+- A follow-up increment rejects sequence gaps after the first accepted sequence in a stream with `SequenceGap`, without storing the event. After the missing event is appended, the caller may retry the same report. The first observed sequence remains an in-memory baseline; this does not establish a durable checkpoint or detect missing earlier records.
+- `SequenceGap` is a fail-closed classification, not a complete recovery policy. Transport buffering, retry deadlines, durable quarantine, and source resynchronization still require a durable ingress contract.
 - Corrections, cancellations, partial fills, order state, positions, persistence, and live trading remain out of scope.
 - The simulator is not production-ready and must not be used to route orders or book production positions.
 
