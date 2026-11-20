@@ -1,10 +1,13 @@
 #include <gtrader/oms/reservation_ledger.hpp>
+#include <gtrader/contracts/execution_v1.hpp>
 #include <atomic>
 #include <cassert>
 #include <iostream>
 #include <thread>
+#include <type_traits>
 using namespace gtrader::oms;
 int main() {
+  static_assert(std::is_same_v<Side, gtrader::contracts::Side>);
   ReservationLedger ledger;
   assert(ledger.add({1,101,1,10,7,99,100,Side::Buy})==Status::Ok);
   assert(ledger.add({1,102,1,20,7,99,100,Side::Sell})==Status::Ok);
@@ -12,18 +15,28 @@ int main() {
   assert(ledger.reserve_pair(1,1,101,1,102,1,500,501,60)==Status::Replay);
   assert(ledger.reserve_pair(1,1,101,1,102,1,502,503,60)==Status::IdempotencyConflict);
   assert(ledger.reserve_external(2,1,101,1,600,41)==Status::NoCapacity);
+  assert(ledger.reserve_external(2,1,101,1,600,41)==Status::NoCapacity);
   assert(ledger.reserve_external(3,1,101,1,601,40)==Status::Ok);
   assert(ledger.cancel_available(4,1,101,1,1)==Status::NoCapacity);
   assert(ledger.reserve_external(5,1,101,2,602,1)==Status::StaleRevision);
   assert(ledger.snapshot(1,101)->available()==0);
   assert(ledger.release_pair(6,1,500,501)==Status::Ok);
   assert(ledger.release_pair(6,1,500,501)==Status::Replay);
+  assert(ledger.reserve_external(2,1,101,1,600,41)==Status::NoCapacity);
   assert(ledger.release_pair(7,1,500,501)==Status::ReservationNotFound);
   assert(ledger.cancel_available(8,1,101,1,60)==Status::Ok);
   assert(ledger.reserve_external(9,1,101,1,603,1)==Status::NoCapacity);
   assert(ledger.release_external(10,1,601)==Status::Ok);
   assert(ledger.reserve_external(11,1,101,1,601,1)==Status::ReservationExists);
   assert(ledger.snapshot(1,101)->available()==40);
+
+  // A rejected request keeps its first result when the business state changes.
+  ReservationLedger rejected;
+  assert(rejected.reserve_external(30,1,999,1,900,1)==Status::NotFound);
+  assert(rejected.add({1,999,1,10,7,99,10,Side::Buy})==Status::Ok);
+  assert(rejected.reserve_external(30,1,999,1,900,1)==Status::NotFound);
+  assert(rejected.reserve_external(30,1,999,1,900,2)==Status::IdempotencyConflict);
+  assert(rejected.snapshot(1,999)->available()==10);
 
   // Race external route and internal cross for the same 100-lot buy order.
   ReservationLedger concurrent;

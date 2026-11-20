@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/contracts/execution_v1.hpp>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -6,7 +7,7 @@
 #include <tuple>
 namespace gtrader::oms {
 // In-memory single-process OMS quantity authority simulator; not durable.
-enum class Side : std::uint8_t { Buy=1, Sell=2 };
+using Side = contracts::Side;
 enum class Route : std::uint8_t { External=1, Internal=2 };
 enum class Status : std::uint8_t {
   Ok, Replay, Invalid, NotFound, StaleRevision, NoCapacity,
@@ -28,11 +29,12 @@ class ReservationLedger {
   using Command=std::tuple<std::uint64_t,std::uint64_t,std::uint8_t,
       std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,
       std::uint64_t,std::uint64_t,std::uint64_t>;
+  struct CommandRecord { Command payload; Status first_result; };
   struct Hold { std::uint64_t order{},revision{},lots{},peer{}; Route route{}; };
   mutable std::mutex mutex_;
   std::map<Key,View> orders_;
   std::map<Key,Hold> holds_; // persistent tombstone after release
-  std::map<Key,Command> dedup_;
+  std::map<Key,CommandRecord> dedup_;
   View* find(std::uint64_t tenant,std::uint64_t id) {
     auto it=orders_.find({tenant,id});
     return it==orders_.end()?nullptr:&it->second;
@@ -40,11 +42,14 @@ class ReservationLedger {
   std::optional<Status> replay(const Command& cmd) const {
     auto it=dedup_.find({std::get<1>(cmd),std::get<0>(cmd)});
     if(it==dedup_.end()) return std::nullopt;
-    return it->second==cmd?Status::Replay:Status::IdempotencyConflict;
+    if(it->second.payload!=cmd) return Status::IdempotencyConflict;
+    return it->second.first_result==Status::Ok?Status::Replay:
+      it->second.first_result;
   }
   Status done(const Command& cmd,Status result) {
     if(std::get<0>(cmd)&&std::get<1>(cmd))
-      dedup_.emplace(Key{std::get<1>(cmd),std::get<0>(cmd)},cmd);
+      dedup_.emplace(Key{std::get<1>(cmd),std::get<0>(cmd)},
+          CommandRecord{cmd,result});
     return result;
   }
 public:
