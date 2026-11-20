@@ -21,6 +21,8 @@ TransportAccepted → DurableCommitted → BusinessApplied → VenueAcknowledged
 
 前者成功不证明后者发生。交易所发送状态未知时，不可未经外部核对就重发订单。
 
+Execution Ingress 的本地 Journal 在完整版本化 WAL 帧写入并 `fsync` 后才返回 `DurableCommitted`；随后将事实应用到进程内 Ledger 才达到 `BusinessApplied`。具体 V1 范围及恢复边界见 `EXECUTION_INGRESS_JOURNAL_V1.md`。单机 fsync 不代表跨节点复制或生产级 RPO。
+
 ## 兼容性
 
 - 修改字段名称、单位、枚举或事件含义需要记录 ADR 并明确读写兼容性。

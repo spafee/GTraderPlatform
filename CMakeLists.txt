@@ -31,6 +31,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_execution_ingress STATIC
+  applications/execution_ingress/src/ingress_journal.cpp)
+target_include_directories(gtrader_execution_ingress PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include")
+target_link_libraries(gtrader_execution_ingress PUBLIC
+  gtrader_execution_fact_ledger)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_execution_ingress PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 if(BUILD_TESTING)
   add_executable(gtrader_crossing_test tests/crossing_test.cpp)
   target_link_libraries(gtrader_crossing_test PRIVATE gtrader_crossing)
@@ -63,4 +74,15 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME execution_fact_ledger_v1 COMMAND gtrader_execution_fact_ledger_test)
+
+  add_executable(gtrader_execution_ingress_journal_test
+    tests/execution_ingress_journal_test.cpp)
+  target_link_libraries(gtrader_execution_ingress_journal_test PRIVATE
+    gtrader_execution_ingress)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_execution_ingress_journal_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME execution_ingress_journal_v1
+    COMMAND gtrader_execution_ingress_journal_test)
 endif()

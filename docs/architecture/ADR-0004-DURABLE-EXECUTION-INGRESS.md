@@ -1,0 +1,37 @@
+# ADR-0004: Durable single-stream execution ingress journal
+
+Status: **Proposed; simulation-only implementation on `feature/durable-execution-ingress-journal`.**
+
+## Context
+
+The process-local `ExecutionFactLedger` can deduplicate economic facts but cannot prove that an inbound report survived process restart. Issue #4's 2026-11-19 autonomous engineering decision defines `TransportAccepted`, `DurableCommitted`, and `BusinessApplied` as distinct stages and makes durable ingress the owner of raw stream order while the ledger remains the owner of economic facts.
+
+## Decision
+
+Implement a single configured `(tenant, producer, partition, epoch)` stream in `ExecutionIngressJournal`. V1 accepts normalized `TradeReportV1` records. The durable file is an explicit big-endian format, independent of C++ object layout:
+
+`magic[4] | frame_length:u32 | format_version:u16 | epoch:u64 | payload | CRC-32:u32 | commit_marker:u32`
+
+The payload contains the event envelope and all normalized trade-report fields. The whole frame is written, then `fsync` completes before `commit_durable()` returns `DurableCommitted`. Creating/opening the journal also syncs its parent directory. `apply_committed()` applies the durable record to the in-memory fact ledger and returns `BusinessApplied`; `append()` composes both steps for the normal simulator path.
+
+The first observed sequence is the configured stream's local starting baseline. Later records must be contiguous. Exact event retries are idempotent; changed payloads and sequence conflicts are rejected without another journal frame. A different stream or epoch cannot be appended to the same instance.
+
+On recovery, complete V1 frames are checksum- and marker-checked in order and replayed into a fresh ledger. An incomplete final frame is an uncommitted tail: truncate to the last complete committed frame and sync the truncation before accepting more input. A complete bad marker, bad checksum, unknown format version, stream/epoch mismatch, sequence violation, or business-ledger conflict fails closed. No later input is accepted by an unhealthy instance.
+
+## Consequences and limits
+
+- `DurableCommitted` proves a single local file `fsync`, not replicated durability, cross-node RPO=0, source replay availability, or production readiness.
+- This increment does not implement source resynchronization, durable quarantine for non-economic or rejected input, disk-full/fdatasync fault injection, venue-specific identity scope, multiple streams per file, or live Gateway integration.
+- A business conflict discovered after a durable commit leaves the record durable and the instance fail-closed; operators need a later quarantine and repair workflow before this can be used beyond the simulator.
+- A full successful `append()` returns after both durable commit and ledger application. The explicit `commit_durable()` API allows tests and future adapters to model a crash between those stages; restart replay applies the record once.
+
+## Alternatives considered
+
+1. Treat the in-memory ledger as the durable checkpoint. Rejected because restart loses both facts and sequence state.
+2. Persist native C++ structs. Rejected because compiler layout and padding are not a stable versioned storage schema.
+3. Skip an incomplete tail and keep appending behind it. Rejected because later valid records would be unreachable during ordered recovery; truncate and sync the tail first.
+4. Skip complete checksum or commit-marker failures. Rejected because a fully present but corrupted record cannot be distinguished safely from an uncommitted append.
+
+## Verification scope
+
+CTest covers append/restart replay, the durable-commit-before-apply crash window, exact duplicate replay, sequence-gap non-mutation, truncated-tail repair, complete checksum corruption, and unknown-version rejection. Debug and Release runs are required for the PR. These scenarios do not establish a real venue's sequence, identity, or recovery guarantees.
