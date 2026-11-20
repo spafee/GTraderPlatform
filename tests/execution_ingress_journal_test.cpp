@@ -127,7 +127,6 @@ void test_process_crash_after_durable_ack_replays_once() {
   assert(recovered.ledger().size() == 1);
   assert(recovered.append(report(1, 10, 500)).status ==
          IngressAppendStatus::Replay);
-  assert(recovered.ledger().size() == 1);
 }
 
 void test_non_economic_message_consumes_raw_sequence_and_replays() {
@@ -198,12 +197,23 @@ void test_v1_trade_frame_remains_readable() {
     output.write(reinterpret_cast<const char*>(frame.data()),
                  static_cast<std::streamsize>(frame.size()));
   }
-  ExecutionIngressJournal recovered(path, stream);
-  assert(recovered.healthy());
-  assert(recovered.last_durable_sequence() == 10);
-  assert(recovered.ledger().size() == 1);
-  assert(recovered.append(report(1, 10, 500)).status ==
-         IngressAppendStatus::Replay);
+  {
+    ExecutionIngressJournal recovered(path, stream);
+    assert(recovered.healthy());
+    assert(recovered.last_durable_sequence() == 10);
+    assert(recovered.ledger().size() == 1);
+    assert(recovered.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::Replay);
+    const auto informational = EventEnvelopeV1{2, 1, 7, 90, 11, 801, 701, 1};
+    assert(recovered.append_non_economic(informational).status ==
+           IngressAppendStatus::ClassifiedNonEconomic);
+    assert(recovered.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  ExecutionIngressJournal mixed(path, stream);
+  assert(mixed.healthy());
+  assert(mixed.last_durable_sequence() == 12);
+  assert(mixed.ledger().size() == 2);
 }
 
 void test_business_apply_is_a_separate_acknowledgment_stage() {
