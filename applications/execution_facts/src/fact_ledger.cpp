@@ -51,6 +51,11 @@ bool ExecutionFactLedger::identical(const TradeReportV1& left,
 }
 
 AppendStatus ExecutionFactLedger::append(const TradeReportV1& report) {
+  return append_internal(report, true);
+}
+
+AppendStatus ExecutionFactLedger::append_internal(const TradeReportV1& report,
+                                                  bool enforce_contiguity) {
   std::lock_guard lock(mutex_);
   const auto key = event_key(report.envelope);
   const auto existing = facts_.find(key);
@@ -76,7 +81,7 @@ AppendStatus ExecutionFactLedger::append(const TradeReportV1& report) {
   if (report.envelope.producer_sequence <= highest_sequence) {
     return AppendStatus::OutOfOrder;
   }
-  if (highest_sequence != 0 &&
+  if (enforce_contiguity && highest_sequence != 0 &&
       report.envelope.producer_sequence - highest_sequence > 1) {
     return AppendStatus::SequenceGap;
   }

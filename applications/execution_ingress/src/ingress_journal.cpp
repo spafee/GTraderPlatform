@@ -16,12 +16,15 @@ namespace gtrader::execution {
 namespace {
 
 constexpr std::array<std::uint8_t, 4> kMagic{'G', 'T', 'W', '1'};
-constexpr std::uint16_t kFormatVersion = 1;
+constexpr std::uint16_t kCurrentFormatVersion = 2;
+constexpr std::uint8_t kTradeKind = 1;
+constexpr std::uint8_t kNonEconomicKind = 2;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 constexpr std::size_t kHeaderSize = 18;
 constexpr std::size_t kPayloadSize = 133;
 constexpr std::size_t kTrailerSize = 8;
-constexpr std::size_t kFrameSize = kHeaderSize + kPayloadSize + kTrailerSize;
+constexpr std::size_t kV1FrameSize = kHeaderSize + kPayloadSize + kTrailerSize;
+constexpr std::size_t kV2FrameSize = kV1FrameSize + 1;
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -105,13 +108,14 @@ std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
 }
 
 std::vector<std::uint8_t> encode(const TradeReportV1& report,
-                                std::uint64_t epoch) {
+                                std::uint64_t epoch, bool economic) {
   std::vector<std::uint8_t> bytes;
-  bytes.reserve(kFrameSize);
+  bytes.reserve(kV2FrameSize);
   bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
-  put_u32(bytes, static_cast<std::uint32_t>(kFrameSize));
-  put_u16(bytes, kFormatVersion);
+  put_u32(bytes, static_cast<std::uint32_t>(kV2FrameSize));
+  put_u16(bytes, kCurrentFormatVersion);
   put_u64(bytes, epoch);
+  put_u8(bytes, economic ? kTradeKind : kNonEconomicKind);
 
   const auto& envelope = report.envelope;
   put_u64(bytes, envelope.event_id);
@@ -138,11 +142,16 @@ std::vector<std::uint8_t> encode(const TradeReportV1& report,
   return bytes;
 }
 
-bool decode(const std::vector<std::uint8_t>& bytes, std::uint64_t& epoch,
-            TradeReportV1& report) {
-  if (bytes.size() != kFrameSize) return false;
+bool decode(const std::vector<std::uint8_t>& bytes, std::uint16_t version,
+            std::uint64_t& epoch, TradeReportV1& report, bool& economic) {
+  if ((version == 1 && bytes.size() != kV1FrameSize) ||
+      (version == 2 && bytes.size() != kV2FrameSize)) return false;
   std::size_t cursor = 10;
   if (!get_u64(bytes, cursor, epoch)) return false;
+  std::uint8_t kind = kTradeKind;
+  if (version == 2 && !get_u8(bytes, cursor, kind)) return false;
+  if (kind != kTradeKind && kind != kNonEconomicKind) return false;
+  economic = kind == kTradeKind;
   auto& envelope = report.envelope;
   std::uint8_t side{};
   if (!get_u64(bytes, cursor, envelope.event_id) ||
@@ -163,9 +172,15 @@ bool decode(const std::vector<std::uint8_t>& bytes, std::uint64_t& epoch,
     return false;
   }
   report.side = static_cast<contracts::Side>(side);
-  return get_u64(bytes, cursor, report.quantity_lots) &&
-         get_i64(bytes, cursor, report.price_ticks) &&
-         cursor == kFrameSize - kTrailerSize;
+  if (!get_u64(bytes, cursor, report.quantity_lots) ||
+      !get_i64(bytes, cursor, report.price_ticks) ||
+      cursor != bytes.size() - kTrailerSize) return false;
+  return economic ||
+         (report.execution_id == 0 && report.order_id == 0 &&
+          report.order_revision == 0 && report.account_id == 0 &&
+          report.venue_session_id == 0 && report.venue_id == 0 &&
+          report.instrument_id == 0 && side == 0 &&
+          report.quantity_lots == 0 && report.price_ticks == 0);
 }
 
 bool read_exact(int descriptor, std::uint64_t offset, std::uint8_t* target,
@@ -287,7 +302,7 @@ void ExecutionIngressJournal::recover() {
     std::size_t prefix_cursor = 4;
     std::uint32_t frame_size{};
     if (!get_u32(std::vector<std::uint8_t>(prefix.begin(), prefix.end()),
-                 prefix_cursor, frame_size) || frame_size != kFrameSize) {
+                 prefix_cursor, frame_size)) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
@@ -308,33 +323,40 @@ void ExecutionIngressJournal::recover() {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
-    if (version != kFormatVersion) {
+    if (version != 1 && version != 2) {
       fail(JournalRecoveryStatus::UnsupportedVersion);
       return;
     }
-    if (remaining < kFrameSize) {
+    const auto expected_size = version == 1 ? kV1FrameSize : kV2FrameSize;
+    if (frame_size != expected_size) {
+      fail(JournalRecoveryStatus::CorruptJournal);
+      return;
+    }
+    if (remaining < frame_size) {
       truncated_tail = true;
       break;
     }
 
-    std::vector<std::uint8_t> frame(kFrameSize);
+    std::vector<std::uint8_t> frame(frame_size);
     if (!read_exact(descriptor_, cursor, frame.data(), frame.size())) {
       fail(JournalRecoveryStatus::IoError);
       return;
     }
-    std::size_t trailer_cursor = kFrameSize - kTrailerSize;
+    std::size_t trailer_cursor = frame_size - kTrailerSize;
     std::uint32_t stored_checksum{};
     std::uint32_t marker{};
     if (!get_u32(frame, trailer_cursor, stored_checksum) ||
         !get_u32(frame, trailer_cursor, marker) || marker != kCommitMarker ||
-        stored_checksum != checksum(frame.data(), kFrameSize - kTrailerSize)) {
+        stored_checksum != checksum(frame.data(), frame_size - kTrailerSize)) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
 
     std::uint64_t record_epoch{};
     TradeReportV1 report{};
-    if (!decode(frame, record_epoch, report) || record_epoch != stream_.epoch ||
+    bool economic{};
+    if (!decode(frame, version, record_epoch, report, economic) ||
+        record_epoch != stream_.epoch ||
         !matches_stream(report, stream_) || !report.envelope.valid()) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
@@ -345,13 +367,23 @@ void ExecutionIngressJournal::recover() {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
-    const auto applied = ledger_.append(report);
-    if (applied != AppendStatus::Added) {
-      fail(JournalRecoveryStatus::BusinessConflict);
+    if (event_sequences_.count(report.envelope.event_id) != 0) {
+      fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
+    if (economic) {
+      const auto applied = ledger_.append_internal(report, false);
+      if (applied != AppendStatus::Added) {
+        fail(JournalRecoveryStatus::BusinessConflict);
+        return;
+      }
+    } else {
+      non_economic_.emplace(report.envelope.producer_sequence, report.envelope);
+    }
     last_durable_sequence_ = report.envelope.producer_sequence;
-    cursor += kFrameSize;
+    last_classified_sequence_ = last_durable_sequence_;
+    event_sequences_.emplace(report.envelope.event_id, last_durable_sequence_);
+    cursor += frame_size;
   }
 
   if (truncated_tail) {
@@ -380,14 +412,31 @@ IngressAppendResult ExecutionIngressJournal::append(
   return applied;
 }
 
+IngressAppendResult ExecutionIngressJournal::append_non_economic(
+    const runtime::EventEnvelopeV1& envelope) {
+  TradeReportV1 report{};
+  report.envelope = envelope;
+  const auto committed = commit_record({report, false});
+  if (committed.status != IngressAppendStatus::DurableCommitted) {
+    return committed;
+  }
+  return apply_committed();
+}
+
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
+  return commit_record({report, true});
+}
+
+IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record) {
+  const auto& report = record.report;
   if (!healthy_ || descriptor_ < 0) {
     return {IngressAppendStatus::NotHealthy, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
   if (pending_) {
-    if (encode(*pending_, stream_.epoch) == encode(report, stream_.epoch)) {
+    if (encode(pending_->report, stream_.epoch, pending_->economic) ==
+        encode(report, stream_.epoch, record.economic)) {
       return {IngressAppendStatus::DurableCommitted, AckLevel::DurableCommitted,
               AppendStatus::Invalid};
     }
@@ -401,6 +450,25 @@ IngressAppendResult ExecutionIngressJournal::commit_durable(
 
   const auto sequence = report.envelope.producer_sequence;
   if (sequence <= last_durable_sequence_) {
+    const auto informational = non_economic_.find(sequence);
+    if (informational != non_economic_.end()) {
+      TradeReportV1 stored{};
+      stored.envelope = informational->second;
+      if (!record.economic &&
+          encode(stored, stream_.epoch, false) ==
+              encode(report, stream_.epoch, false)) {
+        return {IngressAppendStatus::Replay, AckLevel::BusinessApplied,
+                AppendStatus::Invalid};
+      }
+      const auto conflict = stored.envelope.event_id == report.envelope.event_id
+                                ? IngressAppendStatus::IdentityConflict
+                                : IngressAppendStatus::OutOfOrder;
+      return {conflict, AckLevel::TransportAccepted, AppendStatus::Invalid};
+    }
+    if (!record.economic) {
+      return {IngressAppendStatus::OutOfOrder, AckLevel::TransportAccepted,
+              AppendStatus::Invalid};
+    }
     const auto replay = ledger_.append(report);
     const auto ack = replay == AppendStatus::Replay
                          ? AckLevel::BusinessApplied
@@ -412,9 +480,13 @@ IngressAppendResult ExecutionIngressJournal::commit_durable(
     return {IngressAppendStatus::SequenceGap, AckLevel::TransportAccepted,
             AppendStatus::SequenceGap};
   }
+  if (event_sequences_.count(report.envelope.event_id) != 0) {
+    return {IngressAppendStatus::IdentityConflict, AckLevel::TransportAccepted,
+            AppendStatus::IdentityConflict};
+  }
 
-  const auto frame = encode(report, stream_.epoch);
-  if (frame.size() != kFrameSize) {
+  const auto frame = encode(report, stream_.epoch, record.economic);
+  if (frame.size() != kV2FrameSize) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
@@ -430,32 +502,47 @@ IngressAppendResult ExecutionIngressJournal::commit_durable(
             AppendStatus::Invalid};
   }
   last_durable_sequence_ = sequence;
-  pending_ = report;
+  event_sequences_.emplace(report.envelope.event_id, sequence);
+  pending_ = record;
   return {IngressAppendStatus::DurableCommitted, AckLevel::DurableCommitted,
           AppendStatus::Invalid};
 }
 
 IngressAppendResult ExecutionIngressJournal::apply_committed() {
   if (!healthy_ || descriptor_ < 0) {
-    return {IngressAppendStatus::NotHealthy, AckLevel::DurableCommitted,
+    return {IngressAppendStatus::NotHealthy,
+            pending_ ? AckLevel::DurableCommitted : AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
   if (!pending_) {
+    return {IngressAppendStatus::BusinessPending, AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  }
+  if (pending_->economic) {
+    const auto applied = ledger_.append_internal(pending_->report, false);
+    if (applied != AppendStatus::Added) {
+      fail(JournalRecoveryStatus::BusinessConflict);
+      return {status_for(applied), AckLevel::DurableCommitted, applied};
+    }
+    last_classified_sequence_ = pending_->report.envelope.producer_sequence;
+    pending_.reset();
     return {IngressAppendStatus::BusinessApplied, AckLevel::BusinessApplied,
-            AppendStatus::Added};
+            applied};
   }
-  const auto applied = ledger_.append(*pending_);
-  if (applied != AppendStatus::Added) {
-    fail(JournalRecoveryStatus::BusinessConflict);
-    return {status_for(applied), AckLevel::DurableCommitted, applied};
-  }
+  const auto& envelope = pending_->report.envelope;
+  non_economic_.emplace(envelope.producer_sequence, envelope);
+  last_classified_sequence_ = envelope.producer_sequence;
   pending_.reset();
-  return {IngressAppendStatus::BusinessApplied, AckLevel::BusinessApplied,
-          applied};
+  return {IngressAppendStatus::ClassifiedNonEconomic,
+          AckLevel::BusinessApplied, AppendStatus::Invalid};
 }
 
 std::uint64_t ExecutionIngressJournal::last_durable_sequence() const noexcept {
   return last_durable_sequence_;
+}
+
+std::uint64_t ExecutionIngressJournal::last_classified_sequence() const noexcept {
+  return last_classified_sequence_;
 }
 
 const ExecutionFactLedger& ExecutionIngressJournal::ledger() const noexcept {

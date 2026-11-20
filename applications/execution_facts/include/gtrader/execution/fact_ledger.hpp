@@ -12,6 +12,8 @@
 
 namespace gtrader::execution {
 
+class ExecutionIngressJournal;
+
 // A normalized venue trade report. This is an in-process C++ contract, not a
 // durable or network schema. Quantities are instrument-defined integer lots;
 // prices are instrument-defined integer ticks.
@@ -43,6 +45,7 @@ enum class AppendStatus : std::uint8_t {
 // O(n) checks intentionally keep the simulation's accepted append to one
 // state insertion rather than maintaining fallible secondary indexes.
 class ExecutionFactLedger {
+  friend class ExecutionIngressJournal;
   using EventKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t,
                               std::uint64_t>;
   using StreamKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
@@ -61,6 +64,8 @@ class ExecutionFactLedger {
   [[nodiscard]] static bool valid(const TradeReportV1& report) noexcept;
   [[nodiscard]] static bool identical(const TradeReportV1& left,
                                      const TradeReportV1& right) noexcept;
+  [[nodiscard]] AppendStatus append_internal(const TradeReportV1& report,
+                                             bool enforce_contiguity);
 
 public:
   [[nodiscard]] AppendStatus append(const TradeReportV1& report);

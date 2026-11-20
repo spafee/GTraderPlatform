@@ -1,10 +1,11 @@
 # Durable execution ingress journal V1
 
-Status: proposed local simulation contract; not a network schema or production storage guarantee.
+Status: historical V1 disk contract. New writes use the V2 format described in
+`EXECUTION_INGRESS_JOURNAL_V2.md`; the reader accepts both versions.
 
 ## Scope and ownership
 
-`ExecutionIngressJournal` owns one raw input stream identified by `(tenant_id, producer_id, partition_key, epoch)`. It persists normalized `TradeReportV1` input and its producer sequence. `ExecutionFactLedger` owns the deduplicated economic facts produced by applying those reports. This increment does not map raw transport messages or support non-economic classifications.
+`ExecutionIngressJournal` owns one raw input stream identified by `(tenant_id, producer_id, partition_key, epoch)`. The V1 format persists normalized `TradeReportV1` input and its producer sequence. `ExecutionFactLedger` owns the deduplicated economic facts produced by applying those reports. V1 cannot represent a non-economic classification.
 
 The first accepted report establishes the local sequence baseline. Each following report must be exactly the next sequence. A gap returns `SequenceGap`; a stale sequence is rejected; neither writes a frame. Exact durable retries return `Replay`. A changed payload with the same event identity returns `IdentityConflict`.
 
@@ -24,7 +25,7 @@ Each frame is fixed length and encoded big-endian:
 
 Length and format version are checked before decoding; checksum covers the header and payload. Unknown versions are rejected. Recovery replays only complete frames with a valid checksum and commit marker. Bytes left at the end that do not form a complete frame are treated as an uncommitted final write, removed with `ftruncate`, and synced before the journal becomes healthy. A complete malformed/corrupt frame, sequence discontinuity, stream mismatch, or business conflict fails closed without skipping the record.
 
-The file format is independent of C++ object layout. It is V1 only; no migration tool or backward compatibility beyond rejecting unknown versions is supplied here.
+The file format is independent of C++ object layout. V2 appends to files containing V1 frames without rewriting them; see the V2 contract.
 
 ## Explicit limitations
 

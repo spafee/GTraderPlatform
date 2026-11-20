@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 
 namespace gtrader::execution {
@@ -29,6 +30,7 @@ enum class IngressAppendStatus : std::uint8_t {
   SequenceGap,
   BusinessPending,
   BusinessApplied,
+  ClassifiedNonEconomic,
   IdentityConflict,
   ExecutionConflict,
   IoError,
@@ -53,19 +55,28 @@ struct IngressAppendResult {
 };
 
 // Single-writer durable ingress prototype. Calls must be externally serialized.
-// The V1 WAL format is explicit and independent of the C++ object layout.
+// The versioned WAL format is explicit and independent of the C++ object layout.
 class ExecutionIngressJournal {
+  struct Record {
+    TradeReportV1 report{};
+    bool economic{true};
+  };
+
   std::filesystem::path path_;
   IngressStreamV1 stream_;
   int descriptor_{-1};
   bool healthy_{};
   std::uint64_t last_durable_sequence_{};
+  std::uint64_t last_classified_sequence_{};
   JournalRecoveryStatus recovery_status_{JournalRecoveryStatus::IoError};
   ExecutionFactLedger ledger_;
-  std::optional<TradeReportV1> pending_;
+  std::optional<Record> pending_;
+  std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
+  std::map<std::uint64_t, std::uint64_t> event_sequences_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
+  [[nodiscard]] IngressAppendResult commit_record(const Record& record);
 
 public:
   ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream);
@@ -77,9 +88,12 @@ public:
   ExecutionIngressJournal& operator=(ExecutionIngressJournal&&) = delete;
 
   [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
+  [[nodiscard]] IngressAppendResult append_non_economic(
+      const runtime::EventEnvelopeV1& envelope);
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;
+  [[nodiscard]] std::uint64_t last_classified_sequence() const noexcept;
   [[nodiscard]] const ExecutionFactLedger& ledger() const noexcept;
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;

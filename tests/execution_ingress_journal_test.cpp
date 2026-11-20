@@ -1,11 +1,16 @@
 #include <gtrader/execution/ingress_journal.hpp>
 
 #include <cassert>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
+#include <vector>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using gtrader::contracts::Side;
@@ -97,9 +102,116 @@ void test_durable_ack_before_business_apply_is_replayed_after_restart() {
   assert(recovered.ledger().size() == 1);
 }
 
+void test_process_crash_after_durable_ack_replays_once() {
+  TempDirectory temp;
+  const auto path = temp.path / "crash.wal";
+  const auto child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    ExecutionIngressJournal journal(path, stream);
+    const auto result = journal.commit_durable(report(1, 10, 500));
+    if (result.status != IngressAppendStatus::DurableCommitted ||
+        result.ack != AckLevel::DurableCommitted) {
+      ::_exit(1);
+    }
+    ::raise(SIGKILL);
+    ::_exit(2);
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.last_durable_sequence() == 10);
+  assert(recovered.ledger().size() == 1);
+  assert(recovered.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::Replay);
+  assert(recovered.ledger().size() == 1);
+}
+
+void test_non_economic_message_consumes_raw_sequence_and_replays() {
+  TempDirectory temp;
+  const auto path = temp.path / "mixed.wal";
+  const auto informational = EventEnvelopeV1{2, 1, 7, 90, 11, 801, 701, 1};
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+    const auto classified = journal.append_non_economic(informational);
+    assert(classified.status == IngressAppendStatus::ClassifiedNonEconomic);
+    assert(classified.ack == AckLevel::BusinessApplied);
+    assert(journal.ledger().size() == 1);
+    auto reused_identity = report(2, 12, 502);
+    assert(journal.append(reused_identity).status ==
+           IngressAppendStatus::IdentityConflict);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.last_durable_sequence() == 12);
+    assert(journal.last_classified_sequence() == 12);
+    assert(journal.ledger().size() == 2);
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.last_durable_sequence() == 12);
+  assert(recovered.last_classified_sequence() == 12);
+  assert(recovered.ledger().size() == 2);
+  assert(recovered.append_non_economic(informational).status ==
+         IngressAppendStatus::Replay);
+  assert(recovered.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::Replay);
+  assert(recovered.ledger().size() == 2);
+}
+
+void test_v1_trade_frame_remains_readable() {
+  TempDirectory temp;
+  const auto path = temp.path / "legacy.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  std::ifstream input(path, std::ios::binary);
+  std::vector<std::uint8_t> frame((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+  assert(frame.size() == 160);
+  frame.erase(frame.begin() + 18); // V1 has no record-kind byte.
+  frame[7] = 159;
+  frame[9] = 1;
+  std::uint32_t crc = 0xffffffffU;
+  for (std::size_t i = 0; i < frame.size() - 8; ++i) {
+    crc ^= frame[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      const auto mask = 0U - (crc & 1U);
+      crc = (crc >> 1U) ^ (0xedb88320U & mask);
+    }
+  }
+  crc = ~crc;
+  for (int i = 0; i < 4; ++i) {
+    frame[frame.size() - 8 + i] =
+        static_cast<std::uint8_t>(crc >> (24 - i * 8));
+  }
+  {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(frame.data()),
+                 static_cast<std::streamsize>(frame.size()));
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.last_durable_sequence() == 10);
+  assert(recovered.ledger().size() == 1);
+  assert(recovered.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::Replay);
+}
+
 void test_business_apply_is_a_separate_acknowledgment_stage() {
   TempDirectory temp;
   ExecutionIngressJournal journal(temp.path / "ingress.wal", stream);
+  const auto empty = journal.apply_committed();
+  assert(empty.status == IngressAppendStatus::BusinessPending);
+  assert(empty.ack == AckLevel::TransportAccepted);
   const auto committed = journal.commit_durable(report(1, 10, 500));
   assert(committed.ack == AckLevel::DurableCommitted);
   assert(journal.ledger().size() == 0);
@@ -222,7 +334,7 @@ void test_unknown_record_version_fails_closed() {
   {
     std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
     wal.seekp(8, std::ios::beg);
-    const char version[] = {0, 2};
+    const char version[] = {0, 3};
     wal.write(version, sizeof(version));
   }
 
@@ -233,14 +345,61 @@ void test_unknown_record_version_fails_closed() {
   assert(recovered.ledger().size() == 0);
 }
 
+void test_different_epoch_cannot_reuse_journal() {
+  TempDirectory temp;
+  const auto path = temp.path / "epoch.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  auto reconnect = stream;
+  ++reconnect.epoch;
+  ExecutionIngressJournal recovered(path, reconnect);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+  assert(recovered.append(report(2, 11, 501)).status ==
+         IngressAppendStatus::NotHealthy);
+}
+
 void test_open_failure_never_reports_durable_ack() {
   TempDirectory temp;
   ExecutionIngressJournal journal(temp.path, stream);
   assert(!journal.healthy());
+  assert(journal.apply_committed().ack == AckLevel::TransportAccepted);
   const auto result = journal.append(report(1, 10, 500));
   assert(result.status == IngressAppendStatus::NotHealthy);
   assert(result.ack == AckLevel::TransportAccepted);
   assert(journal.last_durable_sequence() == 0);
+}
+
+void test_file_size_limit_never_acknowledges_partial_frame() {
+  TempDirectory temp;
+  const auto path = temp.path / "limited.wal";
+  const auto child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    ::signal(SIGXFSZ, SIG_IGN);
+    const rlimit limit{32, 32};
+    if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) ::_exit(1);
+    ExecutionIngressJournal journal(path, stream);
+    const auto result = journal.append(report(1, 10, 500));
+    if (result.status != IngressAppendStatus::IoError ||
+        result.ack != AckLevel::TransportAccepted || journal.healthy()) {
+      ::_exit(2);
+    }
+    ::_exit(0);
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.recovery_status() ==
+         JournalRecoveryStatus::RecoveredTornTail);
+  assert(recovered.last_durable_sequence() == 0);
+  assert(recovered.ledger().size() == 0);
 }
 
 } // namespace
@@ -248,12 +407,17 @@ void test_open_failure_never_reports_durable_ack() {
 int main() {
   test_durable_append_replays_once_after_restart();
   test_durable_ack_before_business_apply_is_replayed_after_restart();
+  test_process_crash_after_durable_ack_replays_once();
+  test_non_economic_message_consumes_raw_sequence_and_replays();
+  test_v1_trade_frame_remains_readable();
   test_business_apply_is_a_separate_acknowledgment_stage();
   test_gap_does_not_change_durable_journal();
   test_torn_final_frame_is_truncated_to_last_commit();
   test_committed_checksum_corruption_fails_closed();
   test_committed_marker_corruption_fails_closed();
   test_unknown_record_version_fails_closed();
+  test_different_epoch_cannot_reuse_journal();
   test_open_failure_never_reports_durable_ack();
+  test_file_size_limit_never_acknowledges_partial_frame();
   std::cout << "execution ingress journal contract tests passed\n";
 }

@@ -14,14 +14,16 @@ Implement a single configured `(tenant, producer, partition, epoch)` stream in `
 
 The payload contains the event envelope and all normalized trade-report fields. The whole frame is written, then `fsync` completes before `commit_durable()` returns `DurableCommitted`. Creating/opening the journal also syncs its parent directory. `apply_committed()` applies the durable record to the in-memory fact ledger and returns `BusinessApplied`; `append()` composes both steps for the normal simulator path.
 
+The 2026-11-20 follow-up introduces disk V2: a one-byte kind after the epoch distinguishes a trade from an envelope-only non-economic classification. V1 frames remain readable as trades, and new frames append as V2 without rewriting the file. The Journal owns raw producer sequence and the reconstructed classified watermark. A non-economic message consumes sequence and is not added to the economic ledger. The ledger retains its direct-append gap guard for callers without a Journal; the Journal's ordered replay uses a private ledger path that does not infer raw continuity from economic facts. The caller is responsible for safely identifying an informational source message before using `append_non_economic`.
+
 The first observed sequence is the configured stream's local starting baseline. Later records must be contiguous. Exact event retries are idempotent; changed payloads and sequence conflicts are rejected without another journal frame. A different stream or epoch cannot be appended to the same instance.
 
-On recovery, complete V1 frames are checksum- and marker-checked in order and replayed into a fresh ledger. An incomplete final frame is an uncommitted tail: truncate to the last complete committed frame and sync the truncation before accepting more input. A complete bad marker, bad checksum, unknown format version, stream/epoch mismatch, sequence violation, or business-ledger conflict fails closed. No later input is accepted by an unhealthy instance.
+On recovery, complete V1/V2 frames are checksum- and marker-checked in order and replayed into a fresh ledger or non-economic classification map. An incomplete final frame is an uncommitted tail: truncate to the last complete committed frame and sync the truncation before accepting more input. A complete bad marker, bad checksum, unknown format version or kind, stream/epoch mismatch, sequence violation, or business-ledger conflict fails closed. No later input is accepted by an unhealthy instance.
 
 ## Consequences and limits
 
 - `DurableCommitted` proves a single local file `fsync`, not replicated durability, cross-node RPO=0, source replay availability, or production readiness.
-- This increment does not implement source resynchronization, durable quarantine for non-economic or rejected input, disk-full/fdatasync fault injection, venue-specific identity scope, multiple streams per file, or live Gateway integration.
+- This increment does not implement source resynchronization, durable gap/quarantine state for rejected input, `fsync` fault injection, venue-specific identity scope, multiple streams per file, or live Gateway integration. A file-size limit test approximates a short write caused by exhausted capacity; it does not prove actual disk-full handling on a real device.
 - A business conflict discovered after a durable commit leaves the record durable and the instance fail-closed; operators need a later quarantine and repair workflow before this can be used beyond the simulator.
 - A full successful `append()` returns after both durable commit and ledger application. The explicit `commit_durable()` API allows tests and future adapters to model a crash between those stages; restart replay applies the record once.
 
@@ -34,4 +36,4 @@ On recovery, complete V1 frames are checksum- and marker-checked in order and re
 
 ## Verification scope
 
-CTest covers append/restart replay, the durable-commit-before-apply crash window, exact duplicate replay, sequence-gap non-mutation, truncated-tail repair, complete checksum corruption, and unknown-version rejection. Debug and Release runs are required for the PR. These scenarios do not establish a real venue's sequence, identity, or recovery guarantees.
+CTest covers append/restart replay, a real child-process kill after durable ACK, exact duplicate replay, mixed trade/non-economic raw sequence, V1 read compatibility, sequence-gap non-mutation, truncated-tail repair, complete checksum corruption, unknown-version rejection, and file-size-limited short write. Debug and Release runs are required for the PR. These scenarios do not establish a real venue's sequence, identity, or recovery guarantees.
