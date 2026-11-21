@@ -259,6 +259,71 @@ void test_gap_does_not_change_durable_journal() {
   assert(std::filesystem::file_size(path) == committed_size_after_gap_fill);
 }
 
+void test_gap_backfill_budget_survives_restart() {
+  TempDirectory temp;
+  const auto path = temp.path / "gap.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+    assert(journal.gap_state().has_value());
+    assert(journal.gap_state()->expected_sequence == 11);
+    assert(journal.gap_state()->observed_sequence == 12);
+    assert(journal.next_backfill_request(100) ==
+           gtrader::execution::BackfillStatus::Request);
+    assert(journal.gap_state()->attempts == 1);
+  }
+  {
+    ExecutionIngressJournal recovered(path, stream);
+    assert(recovered.healthy());
+    assert(recovered.gap_state()->attempts == 1);
+    assert(recovered.next_backfill_request(101) ==
+           gtrader::execution::BackfillStatus::Wait);
+    assert(recovered.next_backfill_request(105) ==
+           gtrader::execution::BackfillStatus::Request);
+    assert(recovered.next_backfill_request(110) ==
+           gtrader::execution::BackfillStatus::Request);
+    assert(recovered.next_backfill_request(115) ==
+           gtrader::execution::BackfillStatus::Exhausted);
+    assert(recovered.next_backfill_request(161) ==
+           gtrader::execution::BackfillStatus::TimedOut);
+    assert(recovered.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+    assert(recovered.append(report(2, 11, 501)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(!recovered.gap_state().has_value());
+    assert(recovered.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  ExecutionIngressJournal complete(path, stream);
+  assert(complete.healthy());
+  assert(!complete.gap_state().has_value());
+  assert(complete.ledger().size() == 3);
+}
+
+void test_corrupt_gap_state_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "corrupt-gap.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+  }
+  {
+    std::fstream state(path.string() + ".gap",
+                       std::ios::binary | std::ios::in | std::ios::out);
+    state.seekp(-1, std::ios::end);
+    state.put('x');
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+}
+
 void test_torn_final_frame_is_truncated_to_last_commit() {
   TempDirectory temp;
   const auto path = temp.path / "ingress.wal";
@@ -525,6 +590,8 @@ int main() {
   test_v1_trade_frame_remains_readable();
   test_business_apply_is_a_separate_acknowledgment_stage();
   test_gap_does_not_change_durable_journal();
+  test_gap_backfill_budget_survives_restart();
+  test_corrupt_gap_state_fails_closed();
   test_torn_final_frame_is_truncated_to_last_commit();
   test_committed_checksum_corruption_fails_closed();
   test_committed_marker_corruption_fails_closed();

@@ -12,6 +12,8 @@ One journal instance owns a configured `(tenant_id, producer_id, partition_key, 
 
 ## Durable frame and acknowledgments
 
+`gap_state()` exposes a persisted `GTG1` sidecar scoped to tenant/producer/partition/epoch. Its 76 bytes contain those keys, expected and first observed raw sequence, first/last request timestamps, attempt count and CRC. `next_backfill_request(now_seconds)` returns `Request` only after persisting an attempt; it waits at least five seconds between requests, caps requests at three, and returns `TimedOut` after 60 seconds. The caller must send the request and alert on exhaustion; no venue transport is implied. Restart restores the attempt budget. A filled gap clears the sidecar only after the missing frame is durable; recovery reconciles a crash between those operations.
+
 New frames are fixed 160-byte big-endian V2 records:
 
 `GTW1 | frame_length:u32 | format_version:u16=2 | epoch:u64 | kind:u8 | EventEnvelopeV1 fields | TradeReportV1 fields | CRC-32:u32 | commit_marker:u32`
