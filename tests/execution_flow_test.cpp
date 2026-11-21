@@ -1,0 +1,98 @@
+#include <gtrader/crossing/crossing.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/execution_flow/confirmed_pair.hpp>
+#include <gtrader/oms/reservation_ledger.hpp>
+
+#include <cassert>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+using namespace gtrader;
+
+int main() {
+  const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+      contracts::Side::Buy,110,80,3101};
+  const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+      contracts::Side::Sell,90,60,3102};
+  const crossing::PolicySnapshotV1 policy{5,{{1,10,20,7,99}}};
+  const crossing::ReferencePriceV1 price{7,99,100,11,5};
+  const runtime::EventEnvelopeV1 audit{90,1,99,45,1,5,6,1};
+  const auto proposal = crossing::propose(buy,sell,policy,price,audit);
+  assert(proposal.decision == crossing::Decision::Candidate);
+  assert(proposal.proposal && proposal.proposal->quantity_lots == 60);
+
+  oms::ReservationLedger orders;
+  assert(orders.add({1,1001,1,10,7,99,80,contracts::Side::Buy}) == oms::Status::Ok);
+  assert(orders.add({1,1002,1,20,7,99,60,contracts::Side::Sell}) == oms::Status::Ok);
+  assert(orders.reserve_pair(1,1,1001,1,1002,1,5001,5002,60) == oms::Status::Ok);
+  assert(orders.reserve_external(2,1,1001,1,6001,21) == oms::Status::NoCapacity);
+
+  const auto path = std::filesystem::temp_directory_path() /
+      ("gtrader-flow-" + std::to_string(::getpid()) + ".wal");
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  const execution_flow::AdmittedPairV1 admitted{
+      *proposal.proposal,1001,1,1002,1,5001,5002};
+  {
+    execution::ExecutionIngressJournal ingress(path,stream);
+    auto make_report = [](std::uint64_t event, std::uint64_t seq,
+                          std::uint64_t execution_id, std::uint64_t order,
+                          std::uint64_t account, contracts::Side side,
+                          std::uint64_t lots) {
+      return execution::TradeReportV1{
+          {event,1,7,90,seq,800,700,1},execution_id,order,1,account,
+          4001,7,99,side,lots,100};
+    };
+    const auto b1 = make_report(1,10,501,1001,10,contracts::Side::Buy,30);
+    const auto s1 = make_report(2,11,502,1002,20,contracts::Side::Sell,30);
+    const auto buy_event = runtime::identity_of(b1.envelope);
+    const auto sell_event = runtime::identity_of(s1.envelope);
+    assert(execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+        buy_event,sell_event,3) == execution_flow::FlowStatus::NotCommitted);
+    assert(ingress.append(b1).ack == execution::AckLevel::BusinessApplied);
+    assert(execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+        buy_event,sell_event,3) == execution_flow::FlowStatus::NotCommitted);
+    assert(ingress.append(s1).ack == execution::AckLevel::BusinessApplied);
+    assert(execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+        sell_event,buy_event,6) == execution_flow::FlowStatus::Mismatch);
+    execution_flow::FlowStatus applied{};
+    oms::Status external{};
+    std::thread internal_route([&] {
+      applied = execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+          buy_event,sell_event,3);
+    });
+    std::thread external_route([&] {
+      external = orders.reserve_external(8,1,1001,1,6001,20);
+    });
+    internal_route.join();
+    external_route.join();
+    assert(applied == execution_flow::FlowStatus::Applied);
+    assert(external == oms::Status::Ok);
+    assert(orders.snapshot(1,1001)->internal == 30);
+    assert(orders.snapshot(1,1001)->executed == 30);
+    assert(orders.snapshot(1,1001)->external == 20);
+    assert(orders.snapshot(1,1001)->available() == 0);
+    assert(orders.snapshot(1,1002)->executed == 30);
+    assert(ingress.append(b1).status == execution::IngressAppendStatus::Replay);
+    assert(execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+        buy_event,sell_event,4) == execution_flow::FlowStatus::Replay);
+    assert(orders.apply_pair_fill(5,1,5001,5002,501,502,31) ==
+           oms::Status::IdempotencyConflict);
+    const auto b2 = make_report(3,12,503,1001,10,contracts::Side::Buy,30);
+    const auto s2 = make_report(4,13,504,1002,20,contracts::Side::Sell,30);
+    assert(ingress.append(b2).ack == execution::AckLevel::BusinessApplied);
+    assert(ingress.append(s2).ack == execution::AckLevel::BusinessApplied);
+    assert(execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+        runtime::identity_of(b2.envelope),runtime::identity_of(s2.envelope),7) ==
+        execution_flow::FlowStatus::Applied);
+    assert(orders.snapshot(1,1001)->internal == 0);
+    assert(orders.snapshot(1,1001)->executed == 60);
+    assert(orders.snapshot(1,1001)->available() == 0);
+    assert(orders.snapshot(1,1002)->executed == 60);
+    assert(orders.snapshot(1,1002)->available() == 0);
+  }
+  execution::ExecutionIngressJournal recovered(path,stream);
+  assert(recovered.healthy() && recovered.ledger().size() == 4);
+  std::filesystem::remove(path);
+}

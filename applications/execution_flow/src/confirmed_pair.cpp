@@ -1,0 +1,71 @@
+#include <gtrader/execution_flow/confirmed_pair.hpp>
+
+namespace gtrader::execution_flow {
+
+FlowStatus apply_confirmed_pair(
+    oms::ReservationLedger& orders,
+    const execution::ExecutionIngressJournal& ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id) {
+  if (!ingress.healthy()) return FlowStatus::NotCommitted;
+  const auto buy = ingress.ledger().find(buy_event);
+  const auto sell = ingress.ledger().find(sell_event);
+  if (!buy || !sell) return FlowStatus::NotCommitted;
+
+  const auto& proposal = admitted.proposal;
+  const auto tenant = proposal.tenant_id;
+  const auto buy_order = orders.snapshot(tenant, admitted.buy_order_id);
+  const auto sell_order = orders.snapshot(tenant, admitted.sell_order_id);
+  const auto buy_hold = orders.snapshot_hold(tenant, admitted.buy_reservation_id);
+  const auto sell_hold = orders.snapshot_hold(tenant, admitted.sell_reservation_id);
+  if (!buy_order || !sell_order || !buy_hold || !sell_hold ||
+      proposal.buy_intent_id == 0 || proposal.sell_intent_id == 0 ||
+      buy_order->order.revision != admitted.buy_revision ||
+      sell_order->order.revision != admitted.sell_revision ||
+      buy_order->order.account != proposal.buy_account_id ||
+      sell_order->order.account != proposal.sell_account_id ||
+      buy_order->order.venue != proposal.venue_id ||
+      sell_order->order.venue != proposal.venue_id ||
+      buy_order->order.instrument != proposal.instrument_id ||
+      sell_order->order.instrument != proposal.instrument_id ||
+      buy_order->order.side != contracts::Side::Buy ||
+      sell_order->order.side != contracts::Side::Sell ||
+      buy_hold->route != oms::Route::Internal ||
+      sell_hold->route != oms::Route::Internal ||
+      buy_hold->order != admitted.buy_order_id ||
+      sell_hold->order != admitted.sell_order_id ||
+      buy_hold->revision != admitted.buy_revision ||
+      sell_hold->revision != admitted.sell_revision ||
+      buy_hold->peer != admitted.sell_reservation_id ||
+      sell_hold->peer != admitted.buy_reservation_id ||
+      buy->envelope.tenant_id != tenant || sell->envelope.tenant_id != tenant ||
+      buy->order_id != admitted.buy_order_id ||
+      sell->order_id != admitted.sell_order_id ||
+      buy->order_revision != admitted.buy_revision ||
+      sell->order_revision != admitted.sell_revision ||
+      buy->account_id != proposal.buy_account_id ||
+      sell->account_id != proposal.sell_account_id ||
+      buy->venue_id != proposal.venue_id || sell->venue_id != proposal.venue_id ||
+      buy->instrument_id != proposal.instrument_id ||
+      sell->instrument_id != proposal.instrument_id ||
+      buy->side != contracts::Side::Buy || sell->side != contracts::Side::Sell ||
+      buy->quantity_lots == 0 || buy->quantity_lots != sell->quantity_lots ||
+      buy->quantity_lots > proposal.quantity_lots ||
+      buy->price_ticks != proposal.reference_price_ticks ||
+      sell->price_ticks != proposal.reference_price_ticks ||
+      buy->execution_id == sell->execution_id) {
+    return FlowStatus::Mismatch;
+  }
+
+  const auto result = orders.apply_pair_fill(
+      command_id, tenant, admitted.buy_reservation_id,
+      admitted.sell_reservation_id, buy->execution_id, sell->execution_id,
+      buy->quantity_lots);
+  if (result == oms::Status::Ok) return FlowStatus::Applied;
+  if (result == oms::Status::Replay) return FlowStatus::Replay;
+  return FlowStatus::OmsRejected;
+}
+
+} // namespace gtrader::execution_flow

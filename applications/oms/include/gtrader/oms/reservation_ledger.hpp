@@ -19,10 +19,14 @@ struct Order {
 };
 struct View {
   Order order;
-  std::uint64_t external{}, internal{}, cancelled{};
+  std::uint64_t external{}, internal{}, executed{}, cancelled{};
   [[nodiscard]] std::uint64_t available() const noexcept {
-    return order.lots - external - internal - cancelled;
+    return order.lots - external - internal - executed - cancelled;
   }
+};
+struct ReservationView {
+  std::uint64_t order{},revision{},lots{},peer{};
+  Route route{};
 };
 class ReservationLedger {
   using Key=std::pair<std::uint64_t,std::uint64_t>;
@@ -31,9 +35,14 @@ class ReservationLedger {
       std::uint64_t,std::uint64_t,std::uint64_t>;
   struct CommandRecord { Command payload; Status first_result; };
   struct Hold { std::uint64_t order{},revision{},lots{},peer{}; Route route{}; };
+  struct Fill {
+    std::uint64_t buy_res{},sell_res{},buy_exec{},sell_exec{},lots{};
+    bool operator==(const Fill&) const = default;
+  };
   mutable std::mutex mutex_;
   std::map<Key,View> orders_;
   std::map<Key,Hold> holds_; // persistent tombstone after release
+  std::map<Key,Fill> fills_;
   std::map<Key,CommandRecord> dedup_;
   View* find(std::uint64_t tenant,std::uint64_t id) {
     auto it=orders_.find({tenant,id});
@@ -136,6 +145,41 @@ public:
     b->second.lots=0; s->second.lots=0;
     return done(cmd,Status::Ok);
   }
+  // Applies a confirmed two-leg economic fact pair to an existing hold.
+  // Call only after both reports reached BusinessApplied in ingress.
+  Status apply_pair_fill(std::uint64_t command_id,std::uint64_t tenant,
+      std::uint64_t buy_res,std::uint64_t sell_res,
+      std::uint64_t buy_exec,std::uint64_t sell_exec,std::uint64_t lots) {
+    std::lock_guard lock(mutex_);
+    const Command cmd{command_id,tenant,6,buy_res,sell_res,buy_exec,sell_exec,0,0,lots};
+    if(auto old=replay(cmd)) return *old;
+    if(!command_id||!tenant||!buy_res||!sell_res||buy_res==sell_res||
+       !buy_exec||!sell_exec||buy_exec==sell_exec||!lots)
+      return done(cmd,Status::Invalid);
+    const Fill fill{buy_res,sell_res,buy_exec,sell_exec,lots};
+    const auto prior_buy=fills_.find({tenant,buy_exec});
+    const auto prior_sell=fills_.find({tenant,sell_exec});
+    if(prior_buy!=fills_.end()||prior_sell!=fills_.end()) {
+      const auto duplicate=prior_buy!=fills_.end()&&prior_sell!=fills_.end()&&
+          prior_buy->second==fill&&prior_sell->second==fill;
+      return done(cmd,duplicate?Status::Replay:Status::IdempotencyConflict);
+    }
+    auto buy=holds_.find({tenant,buy_res});
+    auto sell=holds_.find({tenant,sell_res});
+    if(buy==holds_.end()||sell==holds_.end()||
+       buy->second.route!=Route::Internal||sell->second.route!=Route::Internal||
+       buy->second.peer!=sell_res||sell->second.peer!=buy_res||
+       buy->second.lots<lots||sell->second.lots<lots)
+      return done(cmd,Status::ReservationNotFound);
+    auto& buy_view=orders_.at({tenant,buy->second.order});
+    auto& sell_view=orders_.at({tenant,sell->second.order});
+    buy->second.lots-=lots; sell->second.lots-=lots;
+    buy_view.internal-=lots; sell_view.internal-=lots;
+    buy_view.executed+=lots; sell_view.executed+=lots;
+    fills_.emplace(Key{tenant,buy_exec},fill);
+    fills_.emplace(Key{tenant,sell_exec},fill);
+    return done(cmd,Status::Ok);
+  }
   // Only unreserved quantity may be cancelled in this prototype.
   Status cancel_available(std::uint64_t command_id,std::uint64_t tenant,
       std::uint64_t order,std::uint64_t revision,std::uint64_t lots) {
@@ -156,6 +200,14 @@ public:
     auto it=orders_.find({tenant,order});
     if(it==orders_.end()) return std::nullopt;
     return it->second;
+  }
+  [[nodiscard]] std::optional<ReservationView> snapshot_hold(
+      std::uint64_t tenant,std::uint64_t reservation) const {
+    std::lock_guard lock(mutex_);
+    auto it=holds_.find({tenant,reservation});
+    if(it==holds_.end()) return std::nullopt;
+    const auto& hold=it->second;
+    return ReservationView{hold.order,hold.revision,hold.lots,hold.peer,hold.route};
   }
 };
 } // namespace gtrader::oms
