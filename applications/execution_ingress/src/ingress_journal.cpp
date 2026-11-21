@@ -796,6 +796,23 @@ BackfillStatus ExecutionIngressJournal::next_backfill_request(
   return BackfillStatus::Request;
 }
 
+BackfillStatus ExecutionIngressJournal::service_gap(
+    BackfillTransport& transport, std::uint64_t now_seconds) {
+  const auto status = next_backfill_request(now_seconds);
+  if (status == BackfillStatus::Request) {
+    const auto from = gap_state_->expected_sequence;
+    const auto through = gap_state_->observed_sequence - 1;
+    if (!transport.request_range(stream_, from, through)) {
+      transport.alert(stream_, BackfillStatus::TransportFailed);
+      return BackfillStatus::TransportFailed;
+    }
+  } else if (status == BackfillStatus::Exhausted ||
+             status == BackfillStatus::TimedOut) {
+    transport.alert(stream_, status);
+  }
+  return status;
+}
+
 RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
     const TradeReportV1& correction,
     const std::filesystem::path& candidate_path) const {

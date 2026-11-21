@@ -65,7 +65,17 @@ struct GapBackfillState {
 };
 
 enum class BackfillStatus : std::uint8_t {
-  NoGap, Request, Wait, Exhausted, TimedOut, IoError
+  NoGap, Request, Wait, Exhausted, TimedOut, TransportFailed, IoError
+};
+
+class BackfillTransport {
+public:
+  virtual ~BackfillTransport() = default;
+  virtual bool request_range(const IngressStreamV1& stream,
+                             std::uint64_t from,
+                             std::uint64_t through) = 0;
+  virtual void alert(const IngressStreamV1& stream,
+                     BackfillStatus status) = 0;
 };
 
 enum class RepairStatus : std::uint8_t {
@@ -131,6 +141,8 @@ public:
   [[nodiscard]] std::optional<AppendStatus> quarantine_reason() const noexcept;
   [[nodiscard]] const std::optional<GapBackfillState>& gap_state() const noexcept;
   [[nodiscard]] BackfillStatus next_backfill_request(std::uint64_t now_seconds);
+  [[nodiscard]] BackfillStatus service_gap(BackfillTransport& transport,
+                                           std::uint64_t now_seconds);
   [[nodiscard]] RepairStatus prepare_repair_candidate(
       const TradeReportV1& correction,
       const std::filesystem::path& candidate_path) const;

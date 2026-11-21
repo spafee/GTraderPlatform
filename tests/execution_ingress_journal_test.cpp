@@ -326,6 +326,68 @@ void test_corrupt_gap_state_fails_closed() {
   assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
 }
 
+void test_simulated_backfill_adapter_fills_missing_range() {
+  TempDirectory temp;
+  ExecutionIngressJournal journal(temp.path / "adapter.wal", stream);
+  assert(journal.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::SequenceGap);
+  struct Adapter : gtrader::execution::BackfillTransport {
+    ExecutionIngressJournal& journal;
+    explicit Adapter(ExecutionIngressJournal& value) : journal(value) {}
+    bool request_range(const IngressStreamV1& key, std::uint64_t from,
+                       std::uint64_t through) override {
+      assert(key.epoch == stream.epoch);
+      assert(from == 11 && through == 11);
+      return journal.append(report(2, 11, 501)).status ==
+             IngressAppendStatus::DurableCommitted;
+    }
+    void alert(const IngressStreamV1&, gtrader::execution::BackfillStatus) override {
+      assert(false);
+    }
+  } adapter(journal);
+  assert(journal.service_gap(adapter, 100) ==
+         gtrader::execution::BackfillStatus::Request);
+  assert(!journal.gap_state().has_value());
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::DurableCommitted);
+}
+
+void test_backfill_transport_failure_and_exhaustion_alert() {
+  TempDirectory temp;
+  ExecutionIngressJournal journal(temp.path / "failed-adapter.wal", stream);
+  assert(journal.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::SequenceGap);
+  struct FailingAdapter : gtrader::execution::BackfillTransport {
+    int requests{};
+    int alerts{};
+    bool request_range(const IngressStreamV1&, std::uint64_t,
+                       std::uint64_t) override {
+      ++requests;
+      return false;
+    }
+    void alert(const IngressStreamV1&,
+               gtrader::execution::BackfillStatus status) override {
+      assert(status == gtrader::execution::BackfillStatus::TransportFailed ||
+             status == gtrader::execution::BackfillStatus::Exhausted);
+      ++alerts;
+    }
+  } adapter;
+  for (auto time : {100U, 105U, 110U}) {
+    assert(journal.service_gap(adapter, time) ==
+           gtrader::execution::BackfillStatus::TransportFailed);
+  }
+  assert(journal.service_gap(adapter, 115) ==
+         gtrader::execution::BackfillStatus::Exhausted);
+  assert(adapter.requests == 3);
+  assert(adapter.alerts == 4);
+  assert(journal.last_durable_sequence() == 10);
+  assert(journal.ledger().size() == 1);
+}
+
 void test_torn_final_frame_is_truncated_to_last_commit() {
   TempDirectory temp;
   const auto path = temp.path / "ingress.wal";
@@ -653,6 +715,8 @@ int main() {
   test_gap_does_not_change_durable_journal();
   test_gap_backfill_budget_survives_restart();
   test_corrupt_gap_state_fails_closed();
+  test_simulated_backfill_adapter_fills_missing_range();
+  test_backfill_transport_failure_and_exhaustion_alert();
   test_torn_final_frame_is_truncated_to_last_commit();
   test_committed_checksum_corruption_fails_closed();
   test_committed_marker_corruption_fails_closed();
