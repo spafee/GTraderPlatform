@@ -57,5 +57,22 @@ int main() {
   assert(concurrent.snapshot(1,202)->internal<=100);
   assert(concurrent.reserve_pair(22,1,201,1,202,1,703,704,1)==Status::NoCapacity);
   assert(concurrent.snapshot(1,201)->available()==0);
+
+  ReservationLedger pending_cancel;
+  assert(pending_cancel.add({1,301,1,10,7,99,80,Side::Buy})==Status::Ok);
+  assert(pending_cancel.add({1,302,1,20,7,99,60,Side::Sell})==Status::Ok);
+  assert(pending_cancel.reserve_pair(40,1,301,1,302,1,801,802,60)==Status::Ok);
+  assert(pending_cancel.request_cancel_pair(41,1,801,802)==Status::Ok);
+  assert(pending_cancel.snapshot(1,301)->internal==60);
+  assert(pending_cancel.reserve_external(42,1,301,1,803,21)==Status::NoCapacity);
+  assert(pending_cancel.apply_pair_fill(43,1,801,802,901,902,10)==Status::Ok);
+  assert(pending_cancel.snapshot(1,301)->internal==50);
+  assert(pending_cancel.snapshot(1,301)->executed==10);
+  assert(pending_cancel.confirm_cancel_pair(44,1,801,802)==Status::Ok);
+  assert(pending_cancel.snapshot(1,301)->internal==0);
+  assert(pending_cancel.snapshot(1,301)->cancelled==50);
+  assert(pending_cancel.snapshot(1,301)->available()==20);
+  assert(pending_cancel.apply_pair_fill(45,1,801,802,903,904,1)==
+         Status::ReservationNotFound);
   std::cout<<"OMS reservation simulator tests passed\n";
 }

@@ -34,16 +34,16 @@ int main() {
   const execution::IngressStreamV1 stream{1,90,7,42};
   const execution_flow::AdmittedPairV1 admitted{
       *proposal.proposal,1001,1,1002,1,5001,5002};
+  auto make_report = [](std::uint64_t event, std::uint64_t seq,
+                        std::uint64_t execution_id, std::uint64_t order,
+                        std::uint64_t account, contracts::Side side,
+                        std::uint64_t lots) {
+    return execution::TradeReportV1{
+        {event,1,7,90,seq,800,700,1},execution_id,order,1,account,
+        4001,7,99,side,lots,100};
+  };
   {
     execution::ExecutionIngressJournal ingress(path,stream);
-    auto make_report = [](std::uint64_t event, std::uint64_t seq,
-                          std::uint64_t execution_id, std::uint64_t order,
-                          std::uint64_t account, contracts::Side side,
-                          std::uint64_t lots) {
-      return execution::TradeReportV1{
-          {event,1,7,90,seq,800,700,1},execution_id,order,1,account,
-          4001,7,99,side,lots,100};
-    };
     const auto b1 = make_report(1,10,501,1001,10,contracts::Side::Buy,30);
     const auto s1 = make_report(2,11,502,1002,20,contracts::Side::Sell,30);
     const auto buy_event = runtime::identity_of(b1.envelope);
@@ -94,5 +94,27 @@ int main() {
   }
   execution::ExecutionIngressJournal recovered(path,stream);
   assert(recovered.healthy() && recovered.ledger().size() == 4);
+  assert(orders.add({1,1003,1,10,7,99,80,contracts::Side::Buy}) == oms::Status::Ok);
+  assert(orders.add({1,1004,1,20,7,99,60,contracts::Side::Sell}) == oms::Status::Ok);
+  assert(orders.reserve_pair(9,1,1003,1,1004,1,5003,5004,60) == oms::Status::Ok);
+  assert(orders.request_cancel_pair(10,1,5003,5004) == oms::Status::Ok);
+  assert(orders.snapshot(1,1003)->internal == 60);
+  assert(orders.reserve_external(11,1,1003,1,6003,21) == oms::Status::NoCapacity);
+  const auto late_buy = make_report(5,14,505,1003,10,contracts::Side::Buy,10);
+  const auto late_sell = make_report(6,15,506,1004,20,contracts::Side::Sell,10);
+  assert(recovered.append(late_buy).ack == execution::AckLevel::BusinessApplied);
+  assert(recovered.append(late_sell).ack == execution::AckLevel::BusinessApplied);
+  const execution_flow::AdmittedPairV1 late_admitted{
+      *proposal.proposal,1003,1,1004,1,5003,5004};
+  assert(execution_flow::apply_confirmed_pair(orders,recovered,late_admitted,
+      runtime::identity_of(late_buy.envelope),
+      runtime::identity_of(late_sell.envelope),12) ==
+      execution_flow::FlowStatus::Applied);
+  assert(orders.snapshot(1,1003)->internal == 50);
+  assert(orders.snapshot(1,1003)->executed == 10);
+  assert(orders.confirm_cancel_pair(13,1,5003,5004) == oms::Status::Ok);
+  assert(orders.snapshot(1,1003)->internal == 0);
+  assert(orders.snapshot(1,1003)->cancelled == 50);
+  assert(orders.snapshot(1,1003)->available() == 20);
   std::filesystem::remove(path);
 }
