@@ -403,7 +403,12 @@ bool ExecutionIngressJournal::recover_gap() {
       partition != stream_.partition_key || epoch != stream_.epoch ||
       state.expected_sequence == 0 ||
       state.observed_sequence <= state.expected_sequence ||
-      state.attempts > 3) return false;
+      state.attempts > 3 ||
+      (state.attempts == 0 &&
+       (state.first_attempt_at != 0 || state.last_attempt_at != 0)) ||
+      (state.attempts != 0 &&
+       (state.first_attempt_at == 0 ||
+        state.last_attempt_at < state.first_attempt_at))) return false;
   gap_state_ = state;
   if (last_durable_sequence_ >= state.expected_sequence) {
     return clear_gap();
@@ -753,6 +758,7 @@ BackfillStatus ExecutionIngressJournal::next_backfill_request(
     std::uint64_t now_seconds) {
   if (!healthy_) return BackfillStatus::IoError;
   if (!gap_state_) return BackfillStatus::NoGap;
+  if (now_seconds == 0) return BackfillStatus::Wait;
   auto& gap = *gap_state_;
   if (gap.first_attempt_at != 0 &&
       now_seconds >= gap.first_attempt_at &&

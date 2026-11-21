@@ -271,6 +271,8 @@ void test_gap_backfill_budget_survives_restart() {
     assert(journal.gap_state().has_value());
     assert(journal.gap_state()->expected_sequence == 11);
     assert(journal.gap_state()->observed_sequence == 12);
+    assert(journal.next_backfill_request(0) ==
+           gtrader::execution::BackfillStatus::Wait);
     assert(journal.next_backfill_request(100) ==
            gtrader::execution::BackfillStatus::Request);
     assert(journal.gap_state()->attempts == 1);
