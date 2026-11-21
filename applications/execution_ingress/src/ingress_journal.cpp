@@ -227,6 +227,16 @@ bool matches_stream(const TradeReportV1& report,
          report.envelope.partition_key == stream.partition_key;
 }
 
+bool same_envelope(const runtime::EventEnvelopeV1& a,
+                   const runtime::EventEnvelopeV1& b) noexcept {
+  return a.event_id == b.event_id && a.tenant_id == b.tenant_id &&
+         a.partition_key == b.partition_key && a.producer_id == b.producer_id &&
+         a.producer_sequence == b.producer_sequence &&
+         a.correlation_id == b.correlation_id &&
+         a.causation_id == b.causation_id &&
+         a.schema_version == b.schema_version;
+}
+
 IngressAppendStatus status_for(AppendStatus status) noexcept {
   switch (status) {
   case AppendStatus::Replay: return IngressAppendStatus::Replay;
@@ -520,6 +530,8 @@ void ExecutionIngressJournal::recover() {
       if (applied != AppendStatus::Added) {
         quarantined_report_ = report;
         quarantine_reason_ = applied;
+        quarantined_offset_ = cursor;
+        quarantine_offset_known_ = true;
         fail(persist_quarantine(report, applied)
                  ? JournalRecoveryStatus::BusinessConflict
                  : JournalRecoveryStatus::IoError);
@@ -701,6 +713,13 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
     if (applied != AppendStatus::Added) {
       quarantined_report_ = pending_->report;
       quarantine_reason_ = applied;
+      struct stat info {};
+      if (::fstat(descriptor_, &info) == 0 &&
+          info.st_size >= static_cast<off_t>(kV2FrameSize)) {
+        quarantined_offset_ = static_cast<std::uint64_t>(info.st_size) -
+                              kV2FrameSize;
+        quarantine_offset_known_ = true;
+      }
       const bool persisted = persist_quarantine(pending_->report, applied);
       fail(persisted ? JournalRecoveryStatus::BusinessConflict
                      : JournalRecoveryStatus::IoError);
@@ -775,6 +794,130 @@ BackfillStatus ExecutionIngressJournal::next_backfill_request(
     return BackfillStatus::IoError;
   }
   return BackfillStatus::Request;
+}
+
+BackfillStatus ExecutionIngressJournal::service_gap(
+    BackfillTransport& transport, std::uint64_t now_seconds) {
+  const auto status = next_backfill_request(now_seconds);
+  if (status == BackfillStatus::Request) {
+    const auto from = gap_state_->expected_sequence;
+    const auto through = gap_state_->observed_sequence - 1;
+    if (!transport.request_range(stream_, from, through)) {
+      transport.alert(stream_, BackfillStatus::TransportFailed);
+      return BackfillStatus::TransportFailed;
+    }
+  } else if (status == BackfillStatus::Exhausted ||
+             status == BackfillStatus::TimedOut) {
+    transport.alert(stream_, status);
+  }
+  return status;
+}
+
+RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
+    const TradeReportV1& correction,
+    const std::filesystem::path& candidate_path) const {
+  if (recovery_status_ != JournalRecoveryStatus::BusinessConflict ||
+      !quarantined_report_ || !quarantine_offset_known_) {
+    return RepairStatus::NotQuarantined;
+  }
+  if (!same_envelope(correction.envelope, quarantined_report_->envelope) ||
+      !ExecutionFactLedger::valid(correction)) {
+    return RepairStatus::InvalidCorrection;
+  }
+  auto quarantine_path = candidate_path;
+  quarantine_path += ".quarantine";
+  auto gap_path = candidate_path;
+  gap_path += ".gap";
+  struct stat info {};
+  if (::lstat(quarantine_path.c_str(), &info) == 0 ||
+      ::lstat(gap_path.c_str(), &info) == 0) return RepairStatus::IoError;
+
+  const int source = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (source < 0) return RepairStatus::IoError;
+  if (::flock(source, LOCK_SH | LOCK_NB) != 0) {
+    ::close(source);
+    return RepairStatus::IoError;
+  }
+  std::vector<std::uint8_t> prefix(10);
+  std::size_t prefix_cursor = 4;
+  std::uint32_t frame_size{};
+  std::uint16_t version{};
+  const bool valid_prefix =
+      read_exact(source, quarantined_offset_, prefix.data(), prefix.size()) &&
+      std::equal(kMagic.begin(), kMagic.end(), prefix.begin()) &&
+      get_u32(prefix, prefix_cursor, frame_size) &&
+      get_u16(prefix, prefix_cursor, version) &&
+      ((version == 1 && frame_size == kV1FrameSize) ||
+       (version == 2 && frame_size == kV2FrameSize));
+  struct stat source_info {};
+  if (!valid_prefix || ::fstat(source, &source_info) != 0 ||
+      source_info.st_size < 0 ||
+      static_cast<std::uint64_t>(source_info.st_size) !=
+          quarantined_offset_ + frame_size) {
+    ::close(source);
+    return RepairStatus::IoError;
+  }
+  std::vector<std::uint8_t> original(frame_size);
+  std::size_t trailer_cursor = frame_size - kTrailerSize;
+  std::uint32_t stored_crc{}, marker{};
+  std::uint64_t original_epoch{};
+  TradeReportV1 original_report{};
+  bool economic{};
+  if (!read_exact(source, quarantined_offset_, original.data(), original.size()) ||
+      !get_u32(original, trailer_cursor, stored_crc) ||
+      !get_u32(original, trailer_cursor, marker) ||
+      marker != kCommitMarker ||
+      stored_crc != checksum(original.data(), frame_size - kTrailerSize) ||
+      !decode(original, version, original_epoch, original_report, economic) ||
+      original_epoch != stream_.epoch || !economic ||
+      !ExecutionFactLedger::identical(original_report, *quarantined_report_)) {
+    ::close(source);
+    return RepairStatus::IoError;
+  }
+  const int output = ::open(candidate_path.c_str(), O_WRONLY | O_CREAT | O_EXCL |
+                                                   O_CLOEXEC | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR);
+  if (output < 0) {
+    ::close(source);
+    return RepairStatus::IoError;
+  }
+  bool copied = true;
+  std::uint64_t offset = 0;
+  std::array<std::uint8_t, 4096> buffer{};
+  while (offset < quarantined_offset_) {
+    const auto size = static_cast<std::size_t>(
+        std::min<std::uint64_t>(buffer.size(), quarantined_offset_ - offset));
+    if (!read_exact(source, offset, buffer.data(), size) ||
+        !write_all(output, buffer.data(), size)) {
+      copied = false;
+      break;
+    }
+    offset += size;
+  }
+  copied = copied && ::fsync(output) == 0;
+  ::close(source);
+  ::close(output);
+  if (!copied || !sync_parent_directory(candidate_path)) {
+    ::unlink(candidate_path.c_str());
+    return RepairStatus::IoError;
+  }
+
+  bool valid_candidate = false;
+  {
+    ExecutionIngressJournal candidate(candidate_path, stream_);
+    if (candidate.healthy()) {
+      const auto result = candidate.append(correction);
+      valid_candidate = result.status == IngressAppendStatus::DurableCommitted &&
+                        result.ack == AckLevel::BusinessApplied;
+    }
+  }
+  if (!valid_candidate) {
+    ::unlink(candidate_path.c_str());
+    ::unlink(quarantine_path.c_str());
+    ::unlink(gap_path.c_str());
+    return RepairStatus::InvalidCorrection;
+  }
+  return RepairStatus::Prepared;
 }
 
 } // namespace gtrader::execution
