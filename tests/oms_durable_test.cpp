@@ -1,0 +1,246 @@
+#include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/execution_flow/confirmed_pair.hpp>
+
+#include <cassert>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <vector>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace gtrader::oms;
+
+int main() {
+  const auto path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-durable-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(path);
+    assert(oms.healthy());
+    DurableReservationLedger competing(path);
+    assert(!competing.healthy());
+    assert(competing.recovery_status()==OmsRecoveryStatus::WriterBusy);
+    assert(oms.add({1,101,1,10,7,99,100,Side::Buy})==Status::Ok);
+    assert(oms.add({1,102,1,20,7,99,100,Side::Sell})==Status::Ok);
+    assert(oms.reserve_pair(1,1,101,1,102,1,500,501,60)==Status::Ok);
+    assert(oms.reserve_external(2,1,101,1,600,41)==Status::NoCapacity);
+    assert(oms.apply_pair_fill(3,1,500,501,700,701,20)==Status::Ok);
+    assert(oms.snapshot(1,101)->internal==40);
+    assert(oms.snapshot(1,101)->executed==20);
+  }
+  {
+    DurableReservationLedger oms(path);
+    assert(oms.healthy());
+    assert(oms.snapshot(1,101)->internal==40);
+    assert(oms.snapshot(1,101)->executed==20);
+    assert(oms.reserve_pair(1,1,101,1,102,1,500,501,60)==Status::Replay);
+    assert(oms.reserve_external(2,1,101,1,600,41)==Status::NoCapacity);
+    assert(oms.reserve_external(2,1,101,1,600,40)==Status::IdempotencyConflict);
+    assert(oms.apply_pair_fill(4,1,500,501,700,701,20)==Status::Replay);
+    assert(oms.snapshot(1,101)->executed==20);
+  }
+  std::filesystem::remove(path);
+
+  const auto concurrent_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-concurrent-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(concurrent_path);
+    assert(oms.add({1,201,1,10,7,99,100,Side::Buy})==Status::Ok);
+    Status first{}, second{};
+    std::thread a([&] { first=oms.reserve_external(20,1,201,1,801,60); });
+    std::thread b([&] { second=oms.reserve_external(21,1,201,1,802,60); });
+    a.join(); b.join();
+    assert((first==Status::Ok && second==Status::NoCapacity) ||
+           (first==Status::NoCapacity && second==Status::Ok));
+  }
+  {
+    DurableReservationLedger recovered(concurrent_path);
+    assert(recovered.healthy());
+    assert(recovered.snapshot(1,201)->external==60);
+  }
+  std::filesystem::remove(concurrent_path);
+
+  const auto crash_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-crash-" + std::to_string(::getpid()) + ".wal");
+  const auto child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    DurableReservationLedger oms(crash_path);
+    if (oms.add({1,301,1,10,7,99,50,Side::Buy})!=Status::Ok ||
+        oms.reserve_external(30,1,301,1,901,20)!=Status::Ok) ::_exit(1);
+    ::raise(SIGKILL);
+    ::_exit(2);
+  }
+  int child_status{};
+  assert(::waitpid(child,&child_status,0)==child);
+  assert(WIFSIGNALED(child_status) && WTERMSIG(child_status)==SIGKILL);
+  {
+    DurableReservationLedger recovered(crash_path);
+    assert(recovered.healthy());
+    assert(recovered.snapshot(1,301)->external==20);
+    assert(recovered.reserve_external(30,1,301,1,901,20)==Status::Replay);
+  }
+  std::filesystem::remove(crash_path);
+
+  const auto torn_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-torn-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(torn_path);
+    assert(oms.add({1,401,1,10,7,99,50,Side::Buy})==Status::Ok);
+  }
+  const auto committed_size = std::filesystem::file_size(torn_path);
+  {
+    std::ofstream tail(torn_path,std::ios::binary|std::ios::app);
+    tail.write("OMJ",3);
+  }
+  {
+    DurableReservationLedger recovered(torn_path);
+    assert(recovered.healthy());
+    assert(recovered.recovery_status()==OmsRecoveryStatus::RecoveredTornTail);
+    assert(recovered.snapshot(1,401)->available()==50);
+    assert(std::filesystem::file_size(torn_path)==committed_size);
+  }
+  std::filesystem::remove(torn_path);
+
+  const auto limited_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-limited-" + std::to_string(::getpid()) + ".wal");
+  const auto limited_child = ::fork();
+  assert(limited_child >= 0);
+  if (limited_child == 0) {
+    ::signal(SIGXFSZ,SIG_IGN);
+    const rlimit limit{32,32};
+    if (::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(1);
+    DurableReservationLedger oms(limited_path);
+    if (oms.add({1,501,1,10,7,99,50,Side::Buy})!=Status::IoError ||
+        oms.healthy() || oms.snapshot(1,501).has_value()) ::_exit(2);
+    ::_exit(0);
+  }
+  int limit_status{};
+  assert(::waitpid(limited_child,&limit_status,0)==limited_child);
+  assert(WIFEXITED(limit_status) && WEXITSTATUS(limit_status)==0);
+  {
+    DurableReservationLedger recovered(limited_path);
+    assert(recovered.healthy());
+    assert(!recovered.snapshot(1,501));
+  }
+  std::filesystem::remove(limited_path);
+
+  const auto flow_oms_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-flow-" + std::to_string(::getpid()) + ".wal");
+  const auto flow_ingress_path = std::filesystem::temp_directory_path() /
+      ("gtrader-ingress-flow-" + std::to_string(::getpid()) + ".wal");
+  const gtrader::execution::IngressStreamV1 stream{1,90,7,42};
+  const gtrader::crossing::ProposalV1 proposal{
+      {90,1,99,45,1,5,6,1},1,10,20,7,99,101,102,30,100,11,5};
+  const gtrader::execution_flow::AdmittedPairV1 admitted{
+      proposal,601,1,602,1,701,702};
+  const gtrader::execution::TradeReportV1 buy_report{
+      {1,1,7,90,10,800,700,1},801,601,1,10,4001,7,99,Side::Buy,30,100};
+  const gtrader::execution::TradeReportV1 sell_report{
+      {2,1,7,90,11,800,700,1},802,602,1,20,4001,7,99,Side::Sell,30,100};
+  {
+    DurableReservationLedger oms(flow_oms_path);
+    gtrader::execution::ExecutionIngressJournal ingress(flow_ingress_path,stream);
+    assert(oms.add({1,601,1,10,7,99,30,Side::Buy})==Status::Ok);
+    assert(oms.add({1,602,1,20,7,99,30,Side::Sell})==Status::Ok);
+    assert(oms.reserve_pair(60,1,601,1,602,1,701,702,30)==Status::Ok);
+    assert(oms.reserve_external(61,1,601,1,703,1)==Status::NoCapacity);
+    assert(ingress.append(buy_report).ack==gtrader::execution::AckLevel::BusinessApplied);
+    assert(ingress.append(sell_report).ack==gtrader::execution::AckLevel::BusinessApplied);
+    assert(gtrader::execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        gtrader::runtime::identity_of(buy_report.envelope),
+        gtrader::runtime::identity_of(sell_report.envelope),62)==
+        gtrader::execution_flow::FlowStatus::Applied);
+  }
+  {
+    DurableReservationLedger oms(flow_oms_path);
+    gtrader::execution::ExecutionIngressJournal ingress(flow_ingress_path,stream);
+    assert(oms.healthy() && ingress.healthy());
+    assert(ingress.ledger().size()==2);
+    assert(oms.snapshot(1,601)->executed==30);
+    assert(oms.snapshot(1,601)->internal==0);
+    assert(oms.reserve_external(61,1,601,1,703,1)==Status::NoCapacity);
+    assert(gtrader::execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        gtrader::runtime::identity_of(buy_report.envelope),
+        gtrader::runtime::identity_of(sell_report.envelope),62)==
+        gtrader::execution_flow::FlowStatus::Replay);
+    assert(oms.snapshot(1,601)->executed==30);
+  }
+  std::filesystem::remove(flow_oms_path);
+  std::filesystem::remove(flow_ingress_path);
+
+  const auto version_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-version-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(version_path);
+    assert(oms.add({1,701,1,10,7,99,50,Side::Buy})==Status::Ok);
+  }
+  std::ifstream input(version_path,std::ios::binary);
+  std::vector<std::uint8_t> first((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+  assert(first.size()==100 && first[9]==2);
+  first[9]=1;
+  std::uint32_t crc=0xffffffffU;
+  for (std::size_t i=0;i<92;++i) {
+    crc^=first[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(crc&1U);
+      crc=(crc>>1U)^(0xedb88320U&mask);
+    }
+  }
+  crc=~crc;
+  for (int i=0;i<4;++i) first[92+i]=static_cast<std::uint8_t>(crc>>(24-i*8));
+  {
+    std::ofstream output(version_path,std::ios::binary|std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(first.data()),100);
+  }
+  {
+    DurableReservationLedger oms(version_path);
+    assert(oms.healthy());
+    assert(oms.reserve_external(70,1,701,1,801,20)==Status::Ok);
+  }
+  {
+    DurableReservationLedger oms(version_path);
+    assert(oms.healthy());
+    assert(oms.snapshot(1,701)->external==20);
+  }
+  std::ifstream mixed(version_path,std::ios::binary);
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mixed)),
+                                  std::istreambuf_iterator<char>());
+  assert(bytes.size()==200 && bytes[9]==1 && bytes[109]==2);
+  std::filesystem::remove(version_path);
+
+  const auto unknown_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
+  bytes.resize(100);
+  bytes[9]=3;
+  {
+    std::ofstream output(unknown_path,std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bytes.data()),100);
+  }
+  {
+    DurableReservationLedger rejected(unknown_path);
+    assert(!rejected.healthy());
+    assert(rejected.recovery_status()==OmsRecoveryStatus::UnsupportedVersion);
+  }
+  std::filesystem::remove(unknown_path);
+
+  const auto corrupt_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-corrupt-" + std::to_string(::getpid()) + ".wal");
+  bytes[9]=1;
+  bytes[96]^=1;
+  {
+    std::ofstream output(corrupt_path,std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bytes.data()),100);
+  }
+  {
+    DurableReservationLedger rejected(corrupt_path);
+    assert(!rejected.healthy());
+    assert(rejected.recovery_status()==OmsRecoveryStatus::CorruptJournal);
+  }
+  std::filesystem::remove(corrupt_path);
+}

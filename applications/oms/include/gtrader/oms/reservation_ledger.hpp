@@ -11,7 +11,8 @@ using Side = contracts::Side;
 enum class Route : std::uint8_t { External=1, Internal=2 };
 enum class Status : std::uint8_t {
   Ok, Replay, Invalid, NotFound, StaleRevision, NoCapacity,
-  ReservationExists, ReservationNotFound, PairMismatch, IdempotencyConflict
+  ReservationExists, ReservationNotFound, PairMismatch, IdempotencyConflict,
+  IoError
 };
 struct Order {
   std::uint64_t tenant{}, id{}, revision{}, account{}, venue{}, instrument{}, lots{};

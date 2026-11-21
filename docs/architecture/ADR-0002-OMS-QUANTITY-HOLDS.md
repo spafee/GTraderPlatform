@@ -37,3 +37,9 @@ Idempotency is scoped to \`(tenant,command_id)\`. An exact retry of a successful
 
 ## Follow-up
 Add authoritative order revisions with partial-fill/correct/cancel fact reducer; durable deterministic command journal/snapshot/replay with corrupt log handling; distributed fencing and recovery; separate, trusted risk-limit reserve and compliance proofs; typed network-neutral schemas with schema evolution tests.
+
+## 2026-11-21 offline recovery increment
+
+The original process-local statement above describes the first slice. `DurableReservationLedger` now wraps every simulator mutation with a single-writer, mutex-ordered command/result journal. It returns a business result only after the fixed-size frame and commit marker are written and the local file is fsynced. Recovery replays commands in recorded order and checks each recomputed result against the stored result. A corrupt committed frame, unknown version, result mismatch or writer contention fails closed. A truncated final frame is removed and fsynced before acceptance. The wrapper never exposes mutable access to its underlying ledger. This preserves successful and rejected command outcomes, holds, executed quantity and cancel-pending state across simulator restart. The process-local `ReservationLedger` remains available for focused unit tests; callers needing restart semantics must use the durable wrapper.
+
+The current writer emits V2 frames and recovery reads V1/V2 of the same explicitly encoded layout; this is a compatibility exercise, not evidence of arbitrary future schema migration. This local WAL is not a replicated OMS, real venue adapter or production authorization. It still needs stronger real-storage fault evidence, cross-host fencing, venue identity rules and operational compaction/retention policy.

@@ -2,8 +2,9 @@
 
 namespace gtrader::execution_flow {
 
-FlowStatus apply_confirmed_pair(
-    oms::ReservationLedger& orders,
+template <class OmsLedger>
+FlowStatus apply_pair_impl(
+    OmsLedger& orders,
     const execution::ExecutionIngressJournal& ingress,
     const AdmittedPairV1& admitted,
     const runtime::EventIdentityV1& buy_event,
@@ -66,6 +67,29 @@ FlowStatus apply_confirmed_pair(
   if (result == oms::Status::Ok) return FlowStatus::Applied;
   if (result == oms::Status::Replay) return FlowStatus::Replay;
   return FlowStatus::OmsRejected;
+}
+
+FlowStatus apply_confirmed_pair(
+    oms::ReservationLedger& orders,
+    const execution::ExecutionIngressJournal& ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id) {
+  return apply_pair_impl(orders, ingress, admitted, buy_event, sell_event,
+                         command_id);
+}
+
+FlowStatus apply_confirmed_pair(
+    oms::DurableReservationLedger& orders,
+    const execution::ExecutionIngressJournal& ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id) {
+  if (!orders.healthy()) return FlowStatus::OmsRejected;
+  return apply_pair_impl(orders, ingress, admitted, buy_event, sell_event,
+                         command_id);
 }
 
 } // namespace gtrader::execution_flow

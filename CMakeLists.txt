@@ -54,6 +54,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_oms_durable STATIC
+  applications/oms/src/durable_reservation_ledger.cpp)
+target_include_directories(gtrader_oms_durable PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
+target_link_libraries(gtrader_oms_durable PUBLIC gtrader_contracts)
+target_link_libraries(gtrader_execution_flow PUBLIC gtrader_oms_durable)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_oms_durable PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 if(BUILD_TESTING)
   add_executable(gtrader_crossing_test tests/crossing_test.cpp)
   target_link_libraries(gtrader_crossing_test PRIVATE gtrader_crossing)
@@ -109,4 +120,12 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME simulated_execution_flow_v1 COMMAND gtrader_execution_flow_test)
+
+  add_executable(gtrader_oms_durable_test tests/oms_durable_test.cpp)
+  target_link_libraries(gtrader_oms_durable_test PRIVATE gtrader_execution_flow)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_oms_durable_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME oms_durable_commands_v1 COMMAND gtrader_oms_durable_test)
 endif()

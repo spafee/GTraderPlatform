@@ -3,6 +3,7 @@
 #include <gtrader/crossing/crossing.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/reservation_ledger.hpp>
+#include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <cstdint>
 
@@ -26,6 +27,14 @@ enum class FlowStatus : std::uint8_t {
 
 [[nodiscard]] FlowStatus apply_confirmed_pair(
     oms::ReservationLedger& orders,
+    const execution::ExecutionIngressJournal& ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id);
+
+[[nodiscard]] FlowStatus apply_confirmed_pair(
+    oms::DurableReservationLedger& orders,
     const execution::ExecutionIngressJournal& ingress,
     const AdmittedPairV1& admitted,
     const runtime::EventIdentityV1& buy_event,
