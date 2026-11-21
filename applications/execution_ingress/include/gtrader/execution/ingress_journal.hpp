@@ -81,6 +81,8 @@ class ExecutionIngressJournal {
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
+  [[nodiscard]] bool persist_quarantine(const TradeReportV1& report,
+                                        AppendStatus reason);
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
 
 public:

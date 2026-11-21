@@ -451,6 +451,7 @@ void test_injected_sync_failure_never_acknowledges_durable_commit() {
 void test_durable_business_conflict_is_inspectable_after_restart() {
   TempDirectory temp;
   const auto path = temp.path / "conflict.wal";
+  const auto quarantine_path = std::filesystem::path(path.string() + ".quarantine");
   {
     ExecutionIngressJournal journal(path, stream);
     assert(journal.append(report(1, 10, 500)).status ==
@@ -462,7 +463,9 @@ void test_durable_business_conflict_is_inspectable_after_restart() {
     assert(journal.quarantined_report().has_value());
     assert(journal.quarantined_report()->envelope.event_id == 2);
     assert(journal.quarantine_reason() == gtrader::execution::AppendStatus::ExecutionConflict);
+    assert(std::filesystem::file_size(quarantine_path) == 36);
   }
+  const auto marker_size = std::filesystem::file_size(quarantine_path);
   for (int attempt = 0; attempt < 3; ++attempt) {
     ExecutionIngressJournal recovered(path, stream);
     assert(!recovered.healthy());
@@ -472,7 +475,44 @@ void test_durable_business_conflict_is_inspectable_after_restart() {
     assert(recovered.quarantine_reason() == gtrader::execution::AppendStatus::ExecutionConflict);
     assert(recovered.ledger().size() == 1);
     assert(recovered.append(report(3, 12, 502)).status == IngressAppendStatus::NotHealthy);
+    assert(std::filesystem::file_size(quarantine_path) == marker_size);
   }
+}
+
+void test_stale_quarantine_marker_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "stale.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  std::ofstream marker(path.string() + ".quarantine", std::ios::binary);
+  marker << "stale";
+  marker.close();
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+}
+
+void test_restart_creates_quarantine_after_committed_conflict() {
+  TempDirectory temp;
+  const auto path = temp.path / "pending-conflict.wal";
+  const auto quarantine_path = path.string() + ".quarantine";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.commit_durable(report(2, 11, 500)).ack ==
+           AckLevel::DurableCommitted);
+    assert(!std::filesystem::exists(quarantine_path));
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::BusinessConflict);
+  assert(recovered.quarantine_reason() ==
+         gtrader::execution::AppendStatus::ExecutionConflict);
+  assert(std::filesystem::file_size(quarantine_path) == 36);
 }
 
 } // namespace
@@ -495,5 +535,7 @@ int main() {
   test_file_size_limit_never_acknowledges_partial_frame();
   test_injected_sync_failure_never_acknowledges_durable_commit();
   test_durable_business_conflict_is_inspectable_after_restart();
+  test_stale_quarantine_marker_fails_closed();
+  test_restart_creates_quarantine_after_committed_conflict();
   std::cout << "execution ingress journal contract tests passed\n";
 }

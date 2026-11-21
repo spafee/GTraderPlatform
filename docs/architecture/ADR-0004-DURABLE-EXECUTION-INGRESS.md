@@ -22,7 +22,9 @@ On recovery, complete V1/V2 frames are checksum- and marker-checked in order and
 
 ## Consequences and limits
 
-If a committed trade conflicts with the ledger during business application, the instance retains the report and rejection reason for inspection and fails closed. Recovery deterministically replays the committed WAL prefix and exposes the same offending report/reason on every restart; it never skips that economic input or acknowledges a later one. The original report is durable in the WAL, but an independent quarantine decision record and operator resolution protocol are still required. Other partitions must use separate journal instances/files to remain available.
+If a committed trade conflicts with the ledger during business application, the instance retains the report and rejection reason for inspection and fails closed. Recovery deterministically replays the committed WAL prefix and exposes the same offending report/reason on every restart; it never skips that economic input or acknowledges a later one. The original report is durable in the WAL. Other partitions must use separate journal instances/files to remain available.
+
+The quarantine decision is now an adjacent, fsynced `GTQ1` marker containing stream epoch, offending event ID, raw sequence, rejection status and checksum. It is written through a temporary file, renamed, and directory-synced. If a crash occurs after the trade WAL commit but before classification, recovery derives the same conflict and creates the marker. A mismatched or orphan marker fails closed. This is an audit and stop state; a controlled operator correction/replay command is still missing, so the stream remains unavailable until that workflow exists.
 
 For deterministic fault tests, the optional `before_sync` callback can inject a failure before the frame `fsync`; a successful callback never substitutes for the real `fsync`. This proves the no-ACK branch on a simulated sync error, not actual storage hardware failure.
 

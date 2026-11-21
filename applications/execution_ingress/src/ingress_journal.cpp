@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <string>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/types.h>
@@ -284,6 +285,50 @@ void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
   }
 }
 
+bool ExecutionIngressJournal::persist_quarantine(const TradeReportV1& report,
+                                                 AppendStatus reason) {
+  std::vector<std::uint8_t> marker{'G', 'T', 'Q', '1'};
+  put_u64(marker, stream_.epoch);
+  put_u64(marker, report.envelope.event_id);
+  put_u64(marker, report.envelope.producer_sequence);
+  put_u32(marker, static_cast<std::uint32_t>(reason));
+  put_u32(marker, checksum(marker.data(), marker.size()));
+
+  auto quarantine_path = path_;
+  quarantine_path += ".quarantine";
+  const int existing = ::open(quarantine_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (existing >= 0) {
+    struct stat info {};
+    std::vector<std::uint8_t> stored(marker.size());
+    const bool matches = ::fstat(existing, &info) == 0 &&
+                         info.st_size == static_cast<off_t>(marker.size()) &&
+                         read_exact(existing, 0, stored.data(), stored.size()) &&
+                         stored == marker;
+    ::close(existing);
+    return matches && sync_parent_directory(quarantine_path);
+  }
+  if (errno != ENOENT) return false;
+
+  auto temporary = quarantine_path;
+  temporary += ".tmp." + std::to_string(::getpid());
+  const int output = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL |
+                                                O_CLOEXEC | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR);
+  if (output < 0) return false;
+  const bool written = write_all(output, marker.data(), marker.size()) &&
+                       ::fsync(output) == 0;
+  ::close(output);
+  if (!written) {
+    ::unlink(temporary.c_str());
+    return false;
+  }
+  if (::rename(temporary.c_str(), quarantine_path.c_str()) != 0) {
+    ::unlink(temporary.c_str());
+    return false;
+  }
+  return sync_parent_directory(quarantine_path);
+}
+
 void ExecutionIngressJournal::recover() {
   struct stat info {};
   if (::fstat(descriptor_, &info) != 0 || info.st_size < 0) {
@@ -387,7 +432,9 @@ void ExecutionIngressJournal::recover() {
       if (applied != AppendStatus::Added) {
         quarantined_report_ = report;
         quarantine_reason_ = applied;
-        fail(JournalRecoveryStatus::BusinessConflict);
+        fail(persist_quarantine(report, applied)
+                 ? JournalRecoveryStatus::BusinessConflict
+                 : JournalRecoveryStatus::IoError);
         return;
       }
     } else {
@@ -397,6 +444,18 @@ void ExecutionIngressJournal::recover() {
     last_classified_sequence_ = last_durable_sequence_;
     event_sequences_.emplace(report.envelope.event_id, last_durable_sequence_);
     cursor += frame_size;
+  }
+
+  auto quarantine_path = path_;
+  quarantine_path += ".quarantine";
+  struct stat quarantine_info {};
+  if (::lstat(quarantine_path.c_str(), &quarantine_info) == 0) {
+    fail(JournalRecoveryStatus::CorruptJournal);
+    return;
+  }
+  if (errno != ENOENT) {
+    fail(JournalRecoveryStatus::IoError);
+    return;
   }
 
   if (truncated_tail) {
@@ -537,7 +596,12 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
     if (applied != AppendStatus::Added) {
       quarantined_report_ = pending_->report;
       quarantine_reason_ = applied;
-      fail(JournalRecoveryStatus::BusinessConflict);
+      const bool persisted = persist_quarantine(pending_->report, applied);
+      fail(persisted ? JournalRecoveryStatus::BusinessConflict
+                     : JournalRecoveryStatus::IoError);
+      if (!persisted) {
+        return {IngressAppendStatus::IoError, AckLevel::DurableCommitted, applied};
+      }
       return {status_for(applied), AckLevel::DurableCommitted, applied};
     }
     last_classified_sequence_ = pending_->report.envelope.producer_sequence;
