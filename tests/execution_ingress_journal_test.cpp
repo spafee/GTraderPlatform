@@ -431,6 +431,50 @@ void test_file_size_limit_never_acknowledges_partial_frame() {
   assert(recovered.ledger().size() == 0);
 }
 
+void test_injected_sync_failure_never_acknowledges_durable_commit() {
+  TempDirectory temp;
+  const auto path = temp.path / "sync-failure.wal";
+  int sync_calls = 0;
+  ExecutionIngressJournal journal(path, stream, [&](int) {
+    ++sync_calls;
+    return -1;
+  });
+  assert(journal.healthy());
+  const auto result = journal.commit_durable(report(1, 10, 500));
+  assert(sync_calls == 1);
+  assert(result.status == IngressAppendStatus::IoError);
+  assert(result.ack == AckLevel::TransportAccepted);
+  assert(!journal.healthy());
+  assert(journal.ledger().size() == 0);
+}
+
+void test_durable_business_conflict_is_inspectable_after_restart() {
+  TempDirectory temp;
+  const auto path = temp.path / "conflict.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    const auto committed = journal.commit_durable(report(2, 11, 500));
+    assert(committed.ack == AckLevel::DurableCommitted);
+    const auto failed = journal.apply_committed();
+    assert(failed.status == IngressAppendStatus::ExecutionConflict);
+    assert(journal.quarantined_report().has_value());
+    assert(journal.quarantined_report()->envelope.event_id == 2);
+    assert(journal.quarantine_reason() == gtrader::execution::AppendStatus::ExecutionConflict);
+  }
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    ExecutionIngressJournal recovered(path, stream);
+    assert(!recovered.healthy());
+    assert(recovered.recovery_status() == JournalRecoveryStatus::BusinessConflict);
+    assert(recovered.quarantined_report().has_value());
+    assert(recovered.quarantined_report()->envelope.event_id == 2);
+    assert(recovered.quarantine_reason() == gtrader::execution::AppendStatus::ExecutionConflict);
+    assert(recovered.ledger().size() == 1);
+    assert(recovered.append(report(3, 12, 502)).status == IngressAppendStatus::NotHealthy);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -449,5 +493,7 @@ int main() {
   test_open_failure_never_reports_durable_ack();
   test_second_writer_is_rejected_until_first_closes();
   test_file_size_limit_never_acknowledges_partial_frame();
+  test_injected_sync_failure_never_acknowledges_durable_commit();
+  test_durable_business_conflict_is_inspectable_after_restart();
   std::cout << "execution ingress journal contract tests passed\n";
 }

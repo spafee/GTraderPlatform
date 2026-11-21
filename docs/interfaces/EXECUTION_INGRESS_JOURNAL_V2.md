@@ -24,4 +24,6 @@ An I/O failure fails the instance closed and never reports a new durable ACK. If
 
 ## Tests and limits
 
+A committed trade that fails ledger application remains in the WAL. `quarantined_report()` and `quarantine_reason()` expose the offending input and deterministic reason in the failed instance and after restart; the journal refuses later input. This is fail-closed inspection, not a complete durable quarantine or repair protocol. The optional `before_sync` fault hook only injects failure; success still executes the real file `fsync`.
+
 CTest covers the mixed sequence, V1 read compatibility, process kill after durable ACK, duplicate restart replay, corrupted committed frames, torn tails, and a file size limit that causes a short write. The file size limit simulates an exhausted write allowance; it is not a real disk-full or `fsync` fault. Single externally serialized caller and one local stream only. The current interface lacks automatic bounded backfill, persistent gap/quarantine state, safe classification of invalid trade payloads, cross-process fencing, venue identity normalization, and multi-partition recovery. A complete business-invalid trade can be durable and then fail recovery closed; an operator repair path is still required. A local `fsync` does not prove replicated durability or live trading readiness.

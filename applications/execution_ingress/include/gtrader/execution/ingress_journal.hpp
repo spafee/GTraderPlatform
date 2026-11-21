@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -64,6 +65,7 @@ class ExecutionIngressJournal {
   };
 
   std::filesystem::path path_;
+  std::function<int(int)> before_sync_;
   IngressStreamV1 stream_;
   int descriptor_{-1};
   bool healthy_{};
@@ -72,6 +74,8 @@ class ExecutionIngressJournal {
   JournalRecoveryStatus recovery_status_{JournalRecoveryStatus::IoError};
   ExecutionFactLedger ledger_;
   std::optional<Record> pending_;
+  std::optional<TradeReportV1> quarantined_report_;
+  std::optional<AppendStatus> quarantine_reason_;
   std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
   std::map<std::uint64_t, std::uint64_t> event_sequences_;
 
@@ -80,7 +84,8 @@ class ExecutionIngressJournal {
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
 
 public:
-  ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream);
+  ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
+                          std::function<int(int)> before_sync = {});
   ~ExecutionIngressJournal();
 
   ExecutionIngressJournal(const ExecutionIngressJournal&) = delete;
@@ -98,6 +103,8 @@ public:
   [[nodiscard]] const ExecutionFactLedger& ledger() const noexcept;
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;
+  [[nodiscard]] const std::optional<TradeReportV1>& quarantined_report() const noexcept;
+  [[nodiscard]] std::optional<AppendStatus> quarantine_reason() const noexcept;
 };
 
 } // namespace gtrader::execution
