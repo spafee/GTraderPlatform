@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <utility>
@@ -243,8 +244,9 @@ IngressAppendStatus status_for(AppendStatus status) noexcept {
 } // namespace
 
 ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
-                                                 IngressStreamV1 stream)
-    : path_(std::move(path)), stream_(stream) {
+                                                 IngressStreamV1 stream,
+                                                 std::function<int(int)> before_sync)
+    : path_(std::move(path)), before_sync_(std::move(before_sync)), stream_(stream) {
   if (stream_.tenant_id == 0 || stream_.producer_id == 0 ||
       stream_.partition_key == 0 || stream_.epoch == 0) {
     fail(JournalRecoveryStatus::CorruptJournal);
@@ -253,7 +255,16 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
   descriptor_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC |
                                           O_NOFOLLOW,
                        S_IRUSR | S_IWUSR);
-  if (descriptor_ < 0 || !sync_parent_directory(path_)) {
+  if (descriptor_ < 0) {
+    fail(JournalRecoveryStatus::IoError);
+    return;
+  }
+  if (::flock(descriptor_, LOCK_EX | LOCK_NB) != 0) {
+    fail(errno == EWOULDBLOCK ? JournalRecoveryStatus::WriterBusy
+                              : JournalRecoveryStatus::IoError);
+    return;
+  }
+  if (!sync_parent_directory(path_)) {
     fail(JournalRecoveryStatus::IoError);
     return;
   }
@@ -374,6 +385,8 @@ void ExecutionIngressJournal::recover() {
     if (economic) {
       const auto applied = ledger_.append_internal(report, false);
       if (applied != AppendStatus::Added) {
+        quarantined_report_ = report;
+        quarantine_reason_ = applied;
         fail(JournalRecoveryStatus::BusinessConflict);
         return;
       }
@@ -496,7 +509,8 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
-  if (::fsync(descriptor_) != 0) {
+  if ((before_sync_ && before_sync_(descriptor_) != 0) ||
+      ::fsync(descriptor_) != 0) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
@@ -521,6 +535,8 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
   if (pending_->economic) {
     const auto applied = ledger_.append_internal(pending_->report, false);
     if (applied != AppendStatus::Added) {
+      quarantined_report_ = pending_->report;
+      quarantine_reason_ = applied;
       fail(JournalRecoveryStatus::BusinessConflict);
       return {status_for(applied), AckLevel::DurableCommitted, applied};
     }
@@ -553,6 +569,15 @@ bool ExecutionIngressJournal::healthy() const noexcept { return healthy_; }
 
 JournalRecoveryStatus ExecutionIngressJournal::recovery_status() const noexcept {
   return recovery_status_;
+}
+
+const std::optional<TradeReportV1>&
+ExecutionIngressJournal::quarantined_report() const noexcept {
+  return quarantined_report_;
+}
+
+std::optional<AppendStatus> ExecutionIngressJournal::quarantine_reason() const noexcept {
+  return quarantine_reason_;
 }
 
 } // namespace gtrader::execution

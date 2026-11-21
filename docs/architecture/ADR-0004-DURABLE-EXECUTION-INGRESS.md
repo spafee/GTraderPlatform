@@ -22,6 +22,10 @@ On recovery, complete V1/V2 frames are checksum- and marker-checked in order and
 
 ## Consequences and limits
 
+If a committed trade conflicts with the ledger during business application, the instance retains the report and rejection reason for inspection and fails closed. Recovery deterministically replays the committed WAL prefix and exposes the same offending report/reason on every restart; it never skips that economic input or acknowledges a later one. The original report is durable in the WAL, but an independent quarantine decision record and operator resolution protocol are still required. Other partitions must use separate journal instances/files to remain available.
+
+For deterministic fault tests, the optional `before_sync` callback can inject a failure before the frame `fsync`; a successful callback never substitutes for the real `fsync`. This proves the no-ACK branch on a simulated sync error, not actual storage hardware failure.
+
 - `DurableCommitted` proves a single local file `fsync`, not replicated durability, cross-node RPO=0, source replay availability, or production readiness.
 - This increment does not implement source resynchronization, durable gap/quarantine state for rejected input, `fsync` fault injection, venue-specific identity scope, multiple streams per file, or live Gateway integration. A file-size limit test approximates a short write caused by exhausted capacity; it does not prove actual disk-full handling on a real device.
 - A business conflict discovered after a durable commit leaves the record durable and the instance fail-closed; operators need a later quarantine and repair workflow before this can be used beyond the simulator.
