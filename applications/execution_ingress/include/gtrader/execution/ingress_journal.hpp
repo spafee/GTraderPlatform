@@ -68,6 +68,10 @@ enum class BackfillStatus : std::uint8_t {
   NoGap, Request, Wait, Exhausted, TimedOut, IoError
 };
 
+enum class RepairStatus : std::uint8_t {
+  Prepared, NotQuarantined, InvalidCorrection, IoError
+};
+
 // Single-writer durable ingress prototype. Calls must be externally serialized.
 // The versioned WAL format is explicit and independent of the C++ object layout.
 class ExecutionIngressJournal {
@@ -88,6 +92,8 @@ class ExecutionIngressJournal {
   std::optional<Record> pending_;
   std::optional<TradeReportV1> quarantined_report_;
   std::optional<AppendStatus> quarantine_reason_;
+  std::uint64_t quarantined_offset_{};
+  bool quarantine_offset_known_{};
   std::optional<GapBackfillState> gap_state_;
   std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
   std::map<std::uint64_t, std::uint64_t> event_sequences_;
@@ -125,6 +131,9 @@ public:
   [[nodiscard]] std::optional<AppendStatus> quarantine_reason() const noexcept;
   [[nodiscard]] const std::optional<GapBackfillState>& gap_state() const noexcept;
   [[nodiscard]] BackfillStatus next_backfill_request(std::uint64_t now_seconds);
+  [[nodiscard]] RepairStatus prepare_repair_candidate(
+      const TradeReportV1& correction,
+      const std::filesystem::path& candidate_path) const;
 };
 
 } // namespace gtrader::execution

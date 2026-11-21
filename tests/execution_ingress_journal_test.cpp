@@ -582,6 +582,65 @@ void test_restart_creates_quarantine_after_committed_conflict() {
   assert(std::filesystem::file_size(quarantine_path) == 36);
 }
 
+void test_operator_prepares_corrected_replay_without_changing_source() {
+  TempDirectory temp;
+  const auto path = temp.path / "source.wal";
+  const auto candidate = temp.path / "candidate.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.commit_durable(report(2, 11, 500)).ack ==
+           AckLevel::DurableCommitted);
+    assert(journal.apply_committed().status ==
+           IngressAppendStatus::ExecutionConflict);
+  }
+  const auto source_size = std::filesystem::file_size(path);
+  ExecutionIngressJournal quarantined(path, stream);
+  assert(!quarantined.healthy());
+  assert(quarantined.prepare_repair_candidate(report(99, 11, 501), candidate) ==
+         gtrader::execution::RepairStatus::InvalidCorrection);
+  assert(!std::filesystem::exists(candidate));
+  auto correction = report(2, 11, 501);
+  assert(quarantined.prepare_repair_candidate(correction, candidate) ==
+         gtrader::execution::RepairStatus::Prepared);
+  assert(std::filesystem::file_size(path) == source_size);
+  assert(std::filesystem::exists(path.string() + ".quarantine"));
+  ExecutionIngressJournal repaired(candidate, stream);
+  assert(repaired.healthy());
+  assert(repaired.ledger().size() == 2);
+  assert(repaired.last_durable_sequence() == 11);
+  assert(repaired.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(quarantined.prepare_repair_candidate(correction, candidate) ==
+         gtrader::execution::RepairStatus::IoError);
+}
+
+void test_repair_rejects_changed_quarantined_source() {
+  TempDirectory temp;
+  const auto path = temp.path / "changed-source.wal";
+  const auto candidate = temp.path / "candidate.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.commit_durable(report(2, 11, 500)).ack ==
+           AckLevel::DurableCommitted);
+    assert(journal.apply_committed().status ==
+           IngressAppendStatus::ExecutionConflict);
+  }
+  ExecutionIngressJournal quarantined(path, stream);
+  assert(!quarantined.healthy());
+  {
+    std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
+    wal.seekp(-9, std::ios::end);
+    wal.put('x');
+  }
+  assert(quarantined.prepare_repair_candidate(report(2, 11, 501), candidate) ==
+         gtrader::execution::RepairStatus::IoError);
+  assert(!std::filesystem::exists(candidate));
+}
+
 } // namespace
 
 int main() {
@@ -606,5 +665,7 @@ int main() {
   test_durable_business_conflict_is_inspectable_after_restart();
   test_stale_quarantine_marker_fails_closed();
   test_restart_creates_quarantine_after_committed_conflict();
+  test_operator_prepares_corrected_replay_without_changing_source();
+  test_repair_rejects_changed_quarantined_source();
   std::cout << "execution ingress journal contract tests passed\n";
 }
