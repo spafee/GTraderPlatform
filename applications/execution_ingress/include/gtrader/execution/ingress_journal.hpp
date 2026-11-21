@@ -42,6 +42,7 @@ enum class IngressAppendStatus : std::uint8_t {
 enum class JournalRecoveryStatus : std::uint8_t {
   Ready,
   RecoveredTornTail,
+  WriterBusy,
   IoError,
   CorruptJournal,
   UnsupportedVersion,

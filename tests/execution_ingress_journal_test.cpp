@@ -383,6 +383,25 @@ void test_open_failure_never_reports_durable_ack() {
   assert(journal.last_durable_sequence() == 0);
 }
 
+void test_second_writer_is_rejected_until_first_closes() {
+  TempDirectory temp;
+  const auto path = temp.path / "single-writer.wal";
+  {
+    ExecutionIngressJournal first(path, stream);
+    assert(first.healthy());
+    ExecutionIngressJournal second(path, stream);
+    assert(!second.healthy());
+    assert(second.recovery_status() == JournalRecoveryStatus::WriterBusy);
+    assert(second.append(report(1, 10, 500)).ack ==
+           AckLevel::TransportAccepted);
+    assert(first.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.ledger().size() == 1);
+}
+
 void test_file_size_limit_never_acknowledges_partial_frame() {
   TempDirectory temp;
   const auto path = temp.path / "limited.wal";
@@ -428,6 +447,7 @@ int main() {
   test_unknown_record_version_fails_closed();
   test_different_epoch_cannot_reuse_journal();
   test_open_failure_never_reports_durable_ack();
+  test_second_writer_is_rejected_until_first_closes();
   test_file_size_limit_never_acknowledges_partial_frame();
   std::cout << "execution ingress journal contract tests passed\n";
 }

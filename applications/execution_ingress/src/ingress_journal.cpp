@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <utility>
@@ -253,7 +254,16 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
   descriptor_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC |
                                           O_NOFOLLOW,
                        S_IRUSR | S_IWUSR);
-  if (descriptor_ < 0 || !sync_parent_directory(path_)) {
+  if (descriptor_ < 0) {
+    fail(JournalRecoveryStatus::IoError);
+    return;
+  }
+  if (::flock(descriptor_, LOCK_EX | LOCK_NB) != 0) {
+    fail(errno == EWOULDBLOCK ? JournalRecoveryStatus::WriterBusy
+                              : JournalRecoveryStatus::IoError);
+    return;
+  }
+  if (!sync_parent_directory(path_)) {
     fail(JournalRecoveryStatus::IoError);
     return;
   }
