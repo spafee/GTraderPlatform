@@ -56,6 +56,18 @@ struct IngressAppendResult {
   AppendStatus business_status{AppendStatus::Invalid};
 };
 
+struct GapBackfillState {
+  std::uint64_t expected_sequence{};
+  std::uint64_t observed_sequence{};
+  std::uint64_t first_attempt_at{};
+  std::uint64_t last_attempt_at{};
+  std::uint32_t attempts{};
+};
+
+enum class BackfillStatus : std::uint8_t {
+  NoGap, Request, Wait, Exhausted, TimedOut, IoError
+};
+
 // Single-writer durable ingress prototype. Calls must be externally serialized.
 // The versioned WAL format is explicit and independent of the C++ object layout.
 class ExecutionIngressJournal {
@@ -76,11 +88,17 @@ class ExecutionIngressJournal {
   std::optional<Record> pending_;
   std::optional<TradeReportV1> quarantined_report_;
   std::optional<AppendStatus> quarantine_reason_;
+  std::optional<GapBackfillState> gap_state_;
   std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
   std::map<std::uint64_t, std::uint64_t> event_sequences_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
+  [[nodiscard]] bool persist_quarantine(const TradeReportV1& report,
+                                        AppendStatus reason);
+  [[nodiscard]] bool persist_gap();
+  [[nodiscard]] bool recover_gap();
+  [[nodiscard]] bool clear_gap();
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
 
 public:
@@ -105,6 +123,8 @@ public:
   [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;
   [[nodiscard]] const std::optional<TradeReportV1>& quarantined_report() const noexcept;
   [[nodiscard]] std::optional<AppendStatus> quarantine_reason() const noexcept;
+  [[nodiscard]] const std::optional<GapBackfillState>& gap_state() const noexcept;
+  [[nodiscard]] BackfillStatus next_backfill_request(std::uint64_t now_seconds);
 };
 
 } // namespace gtrader::execution

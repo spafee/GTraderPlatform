@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <string>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/types.h>
@@ -284,6 +285,138 @@ void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
   }
 }
 
+bool ExecutionIngressJournal::persist_quarantine(const TradeReportV1& report,
+                                                 AppendStatus reason) {
+  std::vector<std::uint8_t> marker{'G', 'T', 'Q', '1'};
+  put_u64(marker, stream_.epoch);
+  put_u64(marker, report.envelope.event_id);
+  put_u64(marker, report.envelope.producer_sequence);
+  put_u32(marker, static_cast<std::uint32_t>(reason));
+  put_u32(marker, checksum(marker.data(), marker.size()));
+
+  auto quarantine_path = path_;
+  quarantine_path += ".quarantine";
+  const int existing = ::open(quarantine_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (existing >= 0) {
+    struct stat info {};
+    std::vector<std::uint8_t> stored(marker.size());
+    const bool matches = ::fstat(existing, &info) == 0 &&
+                         info.st_size == static_cast<off_t>(marker.size()) &&
+                         read_exact(existing, 0, stored.data(), stored.size()) &&
+                         stored == marker;
+    ::close(existing);
+    return matches && sync_parent_directory(quarantine_path);
+  }
+  if (errno != ENOENT) return false;
+
+  auto temporary = quarantine_path;
+  temporary += ".tmp." + std::to_string(::getpid());
+  const int output = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL |
+                                                O_CLOEXEC | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR);
+  if (output < 0) return false;
+  const bool written = write_all(output, marker.data(), marker.size()) &&
+                       ::fsync(output) == 0;
+  ::close(output);
+  if (!written) {
+    ::unlink(temporary.c_str());
+    return false;
+  }
+  if (::rename(temporary.c_str(), quarantine_path.c_str()) != 0) {
+    ::unlink(temporary.c_str());
+    return false;
+  }
+  return sync_parent_directory(quarantine_path);
+}
+
+bool ExecutionIngressJournal::persist_gap() {
+  if (!gap_state_) return true;
+  std::vector<std::uint8_t> bytes{'G', 'T', 'G', '1'};
+  put_u64(bytes, stream_.tenant_id);
+  put_u64(bytes, stream_.producer_id);
+  put_u64(bytes, stream_.partition_key);
+  put_u64(bytes, stream_.epoch);
+  put_u64(bytes, gap_state_->expected_sequence);
+  put_u64(bytes, gap_state_->observed_sequence);
+  put_u64(bytes, gap_state_->first_attempt_at);
+  put_u64(bytes, gap_state_->last_attempt_at);
+  put_u32(bytes, gap_state_->attempts);
+  put_u32(bytes, checksum(bytes.data(), bytes.size()));
+  auto gap_path = path_;
+  gap_path += ".gap";
+  auto temporary = gap_path;
+  temporary += ".tmp." + std::to_string(::getpid());
+  const int output = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL |
+                                                O_CLOEXEC | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR);
+  if (output < 0) return false;
+  const bool written = write_all(output, bytes.data(), bytes.size()) &&
+                       ::fsync(output) == 0;
+  ::close(output);
+  if (!written) {
+    ::unlink(temporary.c_str());
+    return false;
+  }
+  if (::rename(temporary.c_str(), gap_path.c_str()) != 0) {
+    ::unlink(temporary.c_str());
+    return false;
+  }
+  return sync_parent_directory(gap_path);
+}
+
+bool ExecutionIngressJournal::clear_gap() {
+  auto gap_path = path_;
+  gap_path += ".gap";
+  if (::unlink(gap_path.c_str()) != 0 && errno != ENOENT) return false;
+  if (!sync_parent_directory(gap_path)) return false;
+  gap_state_.reset();
+  return true;
+}
+
+bool ExecutionIngressJournal::recover_gap() {
+  auto gap_path = path_;
+  gap_path += ".gap";
+  const int input = ::open(gap_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (input < 0) return errno == ENOENT;
+  struct stat info {};
+  std::vector<std::uint8_t> bytes(76);
+  const bool readable = ::fstat(input, &info) == 0 &&
+                        info.st_size == static_cast<off_t>(bytes.size()) &&
+                        read_exact(input, 0, bytes.data(), bytes.size());
+  ::close(input);
+  if (!readable || bytes[0] != 'G' || bytes[1] != 'T' ||
+      bytes[2] != 'G' || bytes[3] != '1') return false;
+  std::size_t cursor = 4;
+  std::uint64_t tenant{}, producer{}, partition{}, epoch{};
+  GapBackfillState state{};
+  std::uint32_t stored_crc{};
+  if (!get_u64(bytes, cursor, tenant) || !get_u64(bytes, cursor, producer) ||
+      !get_u64(bytes, cursor, partition) || !get_u64(bytes, cursor, epoch) ||
+      !get_u64(bytes, cursor, state.expected_sequence) ||
+      !get_u64(bytes, cursor, state.observed_sequence) ||
+      !get_u64(bytes, cursor, state.first_attempt_at) ||
+      !get_u64(bytes, cursor, state.last_attempt_at) ||
+      !get_u32(bytes, cursor, state.attempts) ||
+      !get_u32(bytes, cursor, stored_crc) ||
+      stored_crc != checksum(bytes.data(), bytes.size() - 4) ||
+      tenant != stream_.tenant_id || producer != stream_.producer_id ||
+      partition != stream_.partition_key || epoch != stream_.epoch ||
+      state.expected_sequence == 0 ||
+      state.observed_sequence <= state.expected_sequence ||
+      state.attempts > 3 ||
+      (state.attempts == 0 &&
+       (state.first_attempt_at != 0 || state.last_attempt_at != 0)) ||
+      (state.attempts != 0 &&
+       (state.first_attempt_at == 0 ||
+        state.last_attempt_at < state.first_attempt_at))) return false;
+  gap_state_ = state;
+  if (last_durable_sequence_ >= state.expected_sequence) {
+    return clear_gap();
+  }
+  return last_durable_sequence_ != 0 &&
+         state.expected_sequence == last_durable_sequence_ + 1;
+}
+
 void ExecutionIngressJournal::recover() {
   struct stat info {};
   if (::fstat(descriptor_, &info) != 0 || info.st_size < 0) {
@@ -387,7 +520,9 @@ void ExecutionIngressJournal::recover() {
       if (applied != AppendStatus::Added) {
         quarantined_report_ = report;
         quarantine_reason_ = applied;
-        fail(JournalRecoveryStatus::BusinessConflict);
+        fail(persist_quarantine(report, applied)
+                 ? JournalRecoveryStatus::BusinessConflict
+                 : JournalRecoveryStatus::IoError);
         return;
       }
     } else {
@@ -399,6 +534,18 @@ void ExecutionIngressJournal::recover() {
     cursor += frame_size;
   }
 
+  auto quarantine_path = path_;
+  quarantine_path += ".quarantine";
+  struct stat quarantine_info {};
+  if (::lstat(quarantine_path.c_str(), &quarantine_info) == 0) {
+    fail(JournalRecoveryStatus::CorruptJournal);
+    return;
+  }
+  if (errno != ENOENT) {
+    fail(JournalRecoveryStatus::IoError);
+    return;
+  }
+
   if (truncated_tail) {
     if (::ftruncate(descriptor_, static_cast<off_t>(cursor)) != 0 ||
         ::fsync(descriptor_) != 0) {
@@ -408,6 +555,10 @@ void ExecutionIngressJournal::recover() {
     recovery_status_ = JournalRecoveryStatus::RecoveredTornTail;
   } else {
     recovery_status_ = JournalRecoveryStatus::Ready;
+  }
+  if (!recover_gap()) {
+    fail(JournalRecoveryStatus::CorruptJournal);
+    return;
   }
   healthy_ = true;
 }
@@ -490,6 +641,14 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
   }
   if (last_durable_sequence_ != 0 &&
       sequence - last_durable_sequence_ > 1) {
+    if (!gap_state_) {
+      gap_state_ = GapBackfillState{last_durable_sequence_ + 1, sequence, 0, 0, 0};
+      if (!persist_gap()) {
+        fail(JournalRecoveryStatus::IoError);
+        return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
+                AppendStatus::Invalid};
+      }
+    }
     return {IngressAppendStatus::SequenceGap, AckLevel::TransportAccepted,
             AppendStatus::SequenceGap};
   }
@@ -517,6 +676,11 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
   }
   last_durable_sequence_ = sequence;
   event_sequences_.emplace(report.envelope.event_id, sequence);
+  if (gap_state_ && gap_state_->expected_sequence == sequence && !clear_gap()) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError, AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
   pending_ = record;
   return {IngressAppendStatus::DurableCommitted, AckLevel::DurableCommitted,
           AppendStatus::Invalid};
@@ -537,7 +701,12 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
     if (applied != AppendStatus::Added) {
       quarantined_report_ = pending_->report;
       quarantine_reason_ = applied;
-      fail(JournalRecoveryStatus::BusinessConflict);
+      const bool persisted = persist_quarantine(pending_->report, applied);
+      fail(persisted ? JournalRecoveryStatus::BusinessConflict
+                     : JournalRecoveryStatus::IoError);
+      if (!persisted) {
+        return {IngressAppendStatus::IoError, AckLevel::DurableCommitted, applied};
+      }
       return {status_for(applied), AckLevel::DurableCommitted, applied};
     }
     last_classified_sequence_ = pending_->report.envelope.producer_sequence;
@@ -578,6 +747,34 @@ ExecutionIngressJournal::quarantined_report() const noexcept {
 
 std::optional<AppendStatus> ExecutionIngressJournal::quarantine_reason() const noexcept {
   return quarantine_reason_;
+}
+
+const std::optional<GapBackfillState>&
+ExecutionIngressJournal::gap_state() const noexcept {
+  return gap_state_;
+}
+
+BackfillStatus ExecutionIngressJournal::next_backfill_request(
+    std::uint64_t now_seconds) {
+  if (!healthy_) return BackfillStatus::IoError;
+  if (!gap_state_) return BackfillStatus::NoGap;
+  if (now_seconds == 0) return BackfillStatus::Wait;
+  auto& gap = *gap_state_;
+  if (gap.first_attempt_at != 0 &&
+      now_seconds >= gap.first_attempt_at &&
+      now_seconds - gap.first_attempt_at >= 60) return BackfillStatus::TimedOut;
+  if (gap.attempts >= 3) return BackfillStatus::Exhausted;
+  if (gap.attempts != 0 &&
+      (now_seconds < gap.last_attempt_at ||
+       now_seconds - gap.last_attempt_at < 5)) return BackfillStatus::Wait;
+  if (gap.attempts == 0) gap.first_attempt_at = now_seconds;
+  gap.last_attempt_at = now_seconds;
+  ++gap.attempts;
+  if (!persist_gap()) {
+    fail(JournalRecoveryStatus::IoError);
+    return BackfillStatus::IoError;
+  }
+  return BackfillStatus::Request;
 }
 
 } // namespace gtrader::execution

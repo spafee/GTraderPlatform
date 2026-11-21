@@ -12,6 +12,8 @@ One journal instance owns a configured `(tenant_id, producer_id, partition_key, 
 
 ## Durable frame and acknowledgments
 
+`gap_state()` exposes a persisted `GTG1` sidecar scoped to tenant/producer/partition/epoch. Its 76 bytes contain those keys, expected and first observed raw sequence, first/last request timestamps, attempt count and CRC. `next_backfill_request(now_seconds)` returns `Request` only after persisting an attempt; it waits at least five seconds between requests, caps requests at three, and returns `TimedOut` after 60 seconds. The caller must send the request and alert on exhaustion; no venue transport is implied. Restart restores the attempt budget. A filled gap clears the sidecar only after the missing frame is durable; recovery reconciles a crash between those operations.
+
 New frames are fixed 160-byte big-endian V2 records:
 
 `GTW1 | frame_length:u32 | format_version:u16=2 | epoch:u64 | kind:u8 | EventEnvelopeV1 fields | TradeReportV1 fields | CRC-32:u32 | commit_marker:u32`
@@ -24,6 +26,8 @@ An I/O failure fails the instance closed and never reports a new durable ACK. If
 
 ## Tests and limits
 
-A committed trade that fails ledger application remains in the WAL. `quarantined_report()` and `quarantine_reason()` expose the offending input and deterministic reason in the failed instance and after restart; the journal refuses later input. This is fail-closed inspection, not a complete durable quarantine or repair protocol. The optional `before_sync` fault hook only injects failure; success still executes the real file `fsync`.
+A committed trade that fails ledger application remains in the WAL. `quarantined_report()` and `quarantine_reason()` expose the offending input and deterministic reason in the failed instance and after restart; the journal refuses later input. The optional `before_sync` fault hook only injects failure; success still executes the real file `fsync`.
+
+The matching `GTQ1` quarantine marker is a 36-byte big-endian sidecar: magic, epoch, event ID, producer sequence, rejection status, CRC-32. It is file-synced and renamed before directory sync. Recovery recreates it after a crash between WAL commit and business application, or compares it byte-for-byte with the derived conflict. An unrelated marker prevents reopening. Operator correction/replay remains out of scope; deleting the marker or truncating the WAL is not a supported repair.
 
 CTest covers the mixed sequence, V1 read compatibility, process kill after durable ACK, duplicate restart replay, corrupted committed frames, torn tails, and a file size limit that causes a short write. The file size limit simulates an exhausted write allowance; it is not a real disk-full or `fsync` fault. Single externally serialized caller and one local stream only. The current interface lacks automatic bounded backfill, persistent gap/quarantine state, safe classification of invalid trade payloads, cross-process fencing, venue identity normalization, and multi-partition recovery. A complete business-invalid trade can be durable and then fail recovery closed; an operator repair path is still required. A local `fsync` does not prove replicated durability or live trading readiness.
