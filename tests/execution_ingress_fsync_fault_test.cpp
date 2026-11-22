@@ -1,0 +1,66 @@
+#include <gtrader/execution/ingress_journal.hpp>
+
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+std::atomic<bool> inject_failure{false};
+std::atomic<int> injected_calls{0};
+dev_t target_device{};
+ino_t target_inode{};
+}
+
+// Test executable interposition: production code still calls ::fsync(fd).
+extern "C" int fsync(int descriptor) {
+  struct stat info {};
+  if (inject_failure.load() && ::fstat(descriptor, &info) == 0 &&
+      info.st_dev == target_device && info.st_ino == target_inode) {
+    ++injected_calls;
+    errno = EIO;
+    return -1;
+  }
+  using Sync = int (*)(int);
+  static const Sync real_sync = [] {
+    const void* symbol = ::dlsym(RTLD_NEXT, "fsync");
+    Sync result{};
+    static_assert(sizeof(result) == sizeof(symbol));
+    std::memcpy(&result, &symbol, sizeof(result));
+    return result;
+  }();
+  return real_sync ? real_sync(descriptor) : -1;
+}
+
+int main() {
+  std::string pattern = "/tmp/gtrader-fsync-fault-XXXXXX";
+  const char* directory = ::mkdtemp(pattern.data());
+  assert(directory != nullptr);
+  const auto path = std::filesystem::path(directory) / "fault.wal";
+  {
+    gtrader::execution::ExecutionIngressJournal journal(path, {1, 90, 7, 42});
+    assert(journal.healthy());
+    struct stat wal_info {};
+    assert(::stat(path.c_str(), &wal_info) == 0);
+    target_device = wal_info.st_dev;
+    target_inode = wal_info.st_ino;
+    inject_failure = true;
+    const gtrader::execution::TradeReportV1 report{
+        {1, 1, 7, 90, 10, 800, 700, 1}, 500, 101, 3, 10, 4001,
+        7, 99, gtrader::contracts::Side::Buy, 4, 12345};
+    const auto result = journal.append(report);
+    inject_failure = false;
+    assert(injected_calls == 1);
+    assert(result.status == gtrader::execution::IngressAppendStatus::IoError);
+    assert(result.ack == gtrader::execution::AckLevel::TransportAccepted);
+    assert(!journal.healthy());
+    assert(journal.last_durable_sequence() == 0);
+    assert(journal.ledger().size() == 0);
+  }
+  std::filesystem::remove_all(directory);
+}

@@ -32,4 +32,6 @@ Observed on both builds:
 filler_bytes=32731136 filler_errno=28 append_status=10 ack=0 healthy=0 facts=0
 ```
 
-`28` is `ENOSPC`, `append_status=10` is `IoError`, and `ack=0` is `TransportAccepted` in the current enums. Debug and Release CTest each passed 4/4. Both temporary disk images and mount directories were removed after detaching. A complete frame that reaches the OS but fails a later `fsync` can have uncertain durability; that independent fault remains unverified.
+`28` is `ENOSPC`, `append_status=10` is `IoError`, and `ack=0` is `TransportAccepted` in the current enums. Debug and Release CTest each passed 4/4 at the time of this probe. Both temporary disk images and mount directories were removed after detaching. A complete frame that reaches the OS but fails a later `fsync` can have uncertain durability.
+
+The later `execution_ingress_fsync_fault` CTest injects `EIO` at the production WAL `::fsync` symbol using test-executable interposition. It asserts exactly one injected sync attempt, `IoError`, only `TransportAccepted`, an unhealthy writer, zero durable sequence and zero Ledger facts. It forwards all other syncs to the system implementation. This covers the failing syscall return path on both CI platforms; it does not supply evidence of physical storage-device failure or identify whether a fully written frame would survive a real crash after an uncertain sync.
