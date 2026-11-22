@@ -1,5 +1,6 @@
 #include <gtrader/execution/ingress_journal.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -13,8 +14,43 @@
 namespace {
 std::atomic<bool> inject_failure{false};
 std::atomic<int> injected_calls{0};
+std::atomic<bool> inject_short_write{false};
+std::atomic<int> injected_writes{0};
 dev_t target_device{};
 ino_t target_inode{};
+}
+
+extern "C" ssize_t write(int descriptor, const void* buffer, size_t count) {
+  struct stat info {};
+  if (inject_short_write.load() && ::fstat(descriptor, &info) == 0 &&
+      info.st_dev == target_device && info.st_ino == target_inode) {
+    const int call = ++injected_writes;
+    if (call == 1) {
+      using Write = ssize_t (*)(int, const void*, size_t);
+      static const Write real_write = [] {
+        const void* symbol = ::dlsym(RTLD_NEXT, "write");
+        Write result{};
+        static_assert(sizeof(result) == sizeof(symbol));
+        std::memcpy(&result, &symbol, sizeof(result));
+        return result;
+      }();
+      return real_write ? real_write(descriptor, buffer,
+                                     std::min<size_t>(count, 9)) : -1;
+    }
+    if (call == 2) {
+      errno = ENOSPC;
+      return -1;
+    }
+  }
+  using Write = ssize_t (*)(int, const void*, size_t);
+  static const Write real_write = [] {
+    const void* symbol = ::dlsym(RTLD_NEXT, "write");
+    Write result{};
+    static_assert(sizeof(result) == sizeof(symbol));
+    std::memcpy(&result, &symbol, sizeof(result));
+    return result;
+  }();
+  return real_write ? real_write(descriptor, buffer, count) : -1;
 }
 
 // Test executable interposition: production code still calls ::fsync(fd).
@@ -117,6 +153,39 @@ int main() {
     const auto retry = journal.append(report);
     assert(retry.ack == gtrader::execution::AckLevel::BusinessApplied);
     assert(journal.ledger().size() == 1);
+  }
+
+  const auto short_path = std::filesystem::path(directory) / "short.wal";
+  auto short_report = other_report;
+  short_report.envelope.partition_key = 9;
+  {
+    gtrader::execution::ExecutionIngressJournal journal(short_path,
+                                                         {1, 90, 9, 42});
+    assert(journal.healthy());
+    struct stat wal_info {};
+    assert(::stat(short_path.c_str(), &wal_info) == 0);
+    target_device = wal_info.st_dev;
+    target_inode = wal_info.st_ino;
+    injected_writes = 0;
+    inject_short_write = true;
+    const auto result = journal.append(short_report);
+    inject_short_write = false;
+    assert(injected_writes == 2);
+    assert(result.status ==
+           gtrader::execution::IngressAppendStatus::IoError);
+    assert(result.ack ==
+           gtrader::execution::AckLevel::TransportAccepted);
+    assert(!journal.healthy() && journal.ledger().size() == 0);
+  }
+  {
+    gtrader::execution::ExecutionIngressJournal recovered(short_path,
+                                                            {1, 90, 9, 42});
+    assert(recovered.healthy());
+    assert(recovered.last_durable_sequence() == 0);
+    assert(recovered.ledger().size() == 0);
+    const auto retry = recovered.append(short_report);
+    assert(retry.ack == gtrader::execution::AckLevel::BusinessApplied);
+    assert(recovered.ledger().size() == 1);
   }
   std::filesystem::remove_all(directory);
 }

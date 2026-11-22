@@ -36,6 +36,7 @@ Before writing a frame and again after its `fsync`, the single writer compares t
 
 - `DurableCommitted` proves a single local file `fsync`, not replicated durability, cross-node RPO=0, source replay availability, or production readiness.
 - This increment does not implement actual source resynchronization transport, operator quarantine repair, venue-specific identity scope, multiple streams per file, or live Gateway integration. A file-size limit test approximates a short write caused by exhausted capacity; it does not prove actual disk-full handling on a real device. The pre-fsync hook tests a simulated sync error, not an actual failing device.
+- `execution_ingress_fsync_fault_test` additionally injects a 9-byte short write followed by `ENOSPC` on the WAL descriptor. It verifies no durable acknowledgement, fail-closed behavior, torn-tail truncation on restart, and successful retry. This is deterministic write-path fault injection; it remains distinct from the manual mounted-filesystem probe of actual device-level `ENOSPC`.
 - A business conflict discovered after a durable commit leaves the record durable and the instance fail-closed; operators need a later quarantine and repair workflow before this can be used beyond the simulator.
 - A full successful `append()` returns after both durable commit and ledger application. The explicit `commit_durable()` API allows tests and future adapters to model a crash between those stages; restart replay applies the record once.
 
