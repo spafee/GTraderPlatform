@@ -252,6 +252,19 @@ public:
     fills_.emplace(Key{tenant,sell_exec},fill);
     return done(cmd,Status::Ok);
   }
+  [[nodiscard]] bool pair_fill_recorded(std::uint64_t command_id,
+      std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res,
+      std::uint64_t buy_exec,std::uint64_t sell_exec,
+      std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const Command cmd{command_id,tenant,6,buy_res,sell_res,buy_exec,
+                      sell_exec,0,0,lots};
+    const Fill fill{buy_res,sell_res,buy_exec,sell_exec,lots};
+    const auto buy=fills_.find({tenant,buy_exec});
+    const auto sell=fills_.find({tenant,sell_exec});
+    return replay(cmd)==Status::Replay && buy!=fills_.end() &&
+           sell!=fills_.end() && buy->second==fill && sell->second==fill;
+  }
   Status request_cancel_pair(std::uint64_t command_id,std::uint64_t tenant,
       std::uint64_t buy_res,std::uint64_t sell_res) {
     std::lock_guard lock(mutex_);
