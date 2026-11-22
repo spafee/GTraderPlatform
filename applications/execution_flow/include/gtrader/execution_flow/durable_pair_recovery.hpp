@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -14,6 +15,11 @@ struct PairBindingV1 {
   runtime::EventIdentityV1 buy_event{};
   runtime::EventIdentityV1 sell_event{};
   std::uint64_t command_id{};
+};
+struct PairBindingV2 {
+  PairBindingV1 pair{};
+  std::uint64_t buy_epoch{};
+  std::uint64_t sell_epoch{};
 };
 
 enum class PairRecoveryStatus : std::uint8_t {
@@ -29,15 +35,24 @@ class DurablePairRecovery {
   bool checkpointed_{};
   PairRecoveryStatus status_{PairRecoveryStatus::IoError};
   PairBindingV1 binding_{};
+  std::optional<PairBindingV2> scoped_binding_;
+  std::uint16_t version_{1};
 
   void fail(PairRecoveryStatus status) noexcept;
-  void recover(const std::optional<PairBindingV1>& requested);
+  void initialize(const std::optional<PairBindingV1>& requested,
+                  const std::optional<PairBindingV2>& scoped,
+                  PairOpenMode mode);
+  void recover(const std::optional<PairBindingV1>& requested,
+               const std::optional<PairBindingV2>& scoped);
+  [[nodiscard]] FlowStatus finish_reconcile(FlowStatus result);
 
 public:
   explicit DurablePairRecovery(
       std::filesystem::path path,
       std::optional<PairBindingV1> requested = std::nullopt,
       PairOpenMode mode = PairOpenMode::CreateIfMissing);
+  DurablePairRecovery(std::filesystem::path path, PairBindingV2 requested,
+                      PairOpenMode mode = PairOpenMode::CreateIfMissing);
   ~DurablePairRecovery();
   DurablePairRecovery(const DurablePairRecovery&) = delete;
   DurablePairRecovery& operator=(const DurablePairRecovery&) = delete;
@@ -48,9 +63,16 @@ public:
     return status_;
   }
   [[nodiscard]] const PairBindingV1& binding() const noexcept { return binding_; }
+  [[nodiscard]] const std::optional<PairBindingV2>& scoped_binding() const noexcept {
+    return scoped_binding_;
+  }
   [[nodiscard]] FlowStatus reconcile(
       oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] FlowStatus reconcile(
+      oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& buy_ingress,
+      const execution::ExecutionIngressJournal& sell_ingress);
 };
 
 [[nodiscard]] std::filesystem::path pair_binding_path(
@@ -76,5 +98,10 @@ struct PairDirectoryScan {
     const std::filesystem::path& directory,
     oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress);
+[[nodiscard]] PairDirectoryScan reconcile_pair_directory(
+    const std::filesystem::path& directory,
+    oms::DurableReservationLedger& oms,
+    const std::vector<std::reference_wrapper<
+        const execution::ExecutionIngressJournal>>& sources);
 
 } // namespace gtrader::execution_flow

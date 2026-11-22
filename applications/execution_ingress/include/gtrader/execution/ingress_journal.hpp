@@ -134,6 +134,7 @@ public:
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;
   [[nodiscard]] std::uint64_t last_classified_sequence() const noexcept;
+  [[nodiscard]] IngressStreamV1 stream() const noexcept { return stream_; }
   [[nodiscard]] const ExecutionFactLedger& ledger() const noexcept;
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;

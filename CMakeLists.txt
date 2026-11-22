@@ -140,6 +140,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME cross_journal_recovery_v1
     COMMAND gtrader_cross_journal_recovery_test)
+  add_executable(gtrader_cross_partition_recovery_test
+    tests/cross_partition_recovery_test.cpp)
+  target_link_libraries(gtrader_cross_partition_recovery_test PRIVATE
+    gtrader_execution_flow)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_cross_partition_recovery_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME cross_partition_recovery_v2
+    COMMAND gtrader_cross_partition_recovery_test)
   add_executable(gtrader_ingress_fsync_fault_test
     tests/execution_ingress_fsync_fault_test.cpp)
   target_link_libraries(gtrader_ingress_fsync_fault_test PRIVATE

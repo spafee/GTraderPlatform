@@ -15,10 +15,13 @@
 namespace gtrader::execution_flow {
 namespace {
 
-constexpr std::size_t kFields = 34;
-constexpr std::size_t kFrameSize = 12 + kFields * 8 + 8;
+constexpr std::size_t kFieldsV1 = 34;
+constexpr std::size_t kFieldsV2 = 36;
 constexpr std::uint32_t kMarker = 0x434f4d54;
-using Fields = std::array<std::uint64_t, kFields>;
+using Fields = std::array<std::uint64_t, kFieldsV2>;
+constexpr std::size_t frame_size(std::uint16_t version) {
+  return 12 + (version == 1 ? kFieldsV1 : kFieldsV2) * 8 + 8;
+}
 
 void put_u16(std::vector<std::uint8_t>& out, std::uint16_t value) {
   out.push_back(static_cast<std::uint8_t>(value >> 8));
@@ -114,6 +117,12 @@ Fields fields_of(const PairBindingV1& value) {
       b.tenant_id,b.producer_id,b.partition_key,b.event_id,
       s.tenant_id,s.producer_id,s.partition_key,s.event_id,value.command_id};
 }
+Fields fields_of(const PairBindingV2& value) {
+  auto fields=fields_of(value.pair);
+  fields[34]=value.buy_epoch;
+  fields[35]=value.sell_epoch;
+  return fields;
+}
 PairBindingV1 binding_from(const Fields& values) {
   PairBindingV1 result;
   auto& a = result.admitted;
@@ -154,25 +163,31 @@ bool valid(const PairBindingV1& b) {
          b.sell_event.partition_key && b.sell_event.event_id &&
          !(b.buy_event == b.sell_event);
 }
-std::vector<std::uint8_t> encode(std::uint16_t kind, const Fields& fields) {
+std::vector<std::uint8_t> encode(std::uint16_t version,
+                                 std::uint16_t kind, const Fields& fields) {
   std::vector<std::uint8_t> out{'G','T','B','1'};
-  put_u32(out, static_cast<std::uint32_t>(kFrameSize));
-  put_u16(out, 1);
+  put_u32(out, static_cast<std::uint32_t>(frame_size(version)));
+  put_u16(out, version);
   put_u16(out, kind);
-  for (auto value : fields) put_u64(out, value);
+  const auto count=version==1 ? kFieldsV1 : kFieldsV2;
+  for (std::size_t i=0;i<count;++i) put_u64(out, fields[i]);
   put_u32(out, checksum(out.data(), out.size()));
   put_u32(out, kMarker);
   return out;
 }
 bool decode(const std::vector<std::uint8_t>& frame,
-            std::uint16_t& kind, Fields& fields) {
-  if (frame.size() != kFrameSize || frame[0]!='G' || frame[1]!='T' ||
+            std::uint16_t& version, std::uint16_t& kind, Fields& fields) {
+  if (frame.size() < 20 || frame[0]!='G' || frame[1]!='T' ||
       frame[2]!='B' || frame[3]!='1' ||
-      u32_at(frame,4)!=kFrameSize || u16_at(frame,8)!=1 ||
-      u32_at(frame,kFrameSize-8)!=checksum(frame.data(),kFrameSize-8) ||
-      u32_at(frame,kFrameSize-4)!=kMarker) return false;
+      (u16_at(frame,8)!=1 && u16_at(frame,8)!=2) ||
+      frame.size()!=frame_size(u16_at(frame,8)) ||
+      u32_at(frame,4)!=frame.size() ||
+      u32_at(frame,frame.size()-8)!=checksum(frame.data(),frame.size()-8) ||
+      u32_at(frame,frame.size()-4)!=kMarker) return false;
+  version=u16_at(frame,8);
   kind=u16_at(frame,10);
-  for (std::size_t i=0;i<kFields;++i) fields[i]=u64_at(frame,12+i*8);
+  const auto count=version==1 ? kFieldsV1 : kFieldsV2;
+  for (std::size_t i=0;i<count;++i) fields[i]=u64_at(frame,12+i*8);
   return kind==1 || kind==2;
 }
 
@@ -182,6 +197,16 @@ DurablePairRecovery::DurablePairRecovery(
     std::filesystem::path path, std::optional<PairBindingV1> requested,
     PairOpenMode mode)
     : path_(std::move(path)) {
+  initialize(requested,std::nullopt,mode);
+}
+DurablePairRecovery::DurablePairRecovery(
+    std::filesystem::path path, PairBindingV2 requested, PairOpenMode mode)
+    : path_(std::move(path)) {
+  initialize(std::nullopt,requested,mode);
+}
+void DurablePairRecovery::initialize(
+    const std::optional<PairBindingV1>& requested,
+    const std::optional<PairBindingV2>& scoped, PairOpenMode mode) {
   const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
       (mode==PairOpenMode::CreateIfMissing ? O_CREAT : 0);
   descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
@@ -192,7 +217,7 @@ DurablePairRecovery::DurablePairRecovery(
     return;
   }
   if (!sync_parent(path_)) { fail(PairRecoveryStatus::IoError); return; }
-  recover(requested);
+  recover(requested,scoped);
 }
 DurablePairRecovery::~DurablePairRecovery() {
   if (descriptor_>=0) ::close(descriptor_);
@@ -202,49 +227,88 @@ void DurablePairRecovery::fail(PairRecoveryStatus status) noexcept {
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
 }
 void DurablePairRecovery::recover(
-    const std::optional<PairBindingV1>& requested) {
+    const std::optional<PairBindingV1>& requested,
+    const std::optional<PairBindingV2>& scoped) {
   struct stat info {};
   if (::fstat(descriptor_,&info)!=0 || info.st_size<0) {
     fail(PairRecoveryStatus::IoError); return;
   }
   const auto size=static_cast<std::size_t>(info.st_size);
   if (size==0) {
-    if (!requested) { fail(PairRecoveryStatus::MissingBinding); return; }
-    if (!valid(*requested)) { fail(PairRecoveryStatus::BindingMismatch); return; }
-    const auto frame=encode(1,fields_of(*requested));
+    if (!requested && !scoped) {
+      fail(PairRecoveryStatus::MissingBinding); return;
+    }
+    if (scoped) {
+      if (!valid(scoped->pair) || !scoped->buy_epoch ||
+          !scoped->sell_epoch) {
+        fail(PairRecoveryStatus::BindingMismatch); return;
+      }
+      binding_=scoped->pair;
+      scoped_binding_=*scoped;
+      version_=2;
+    } else {
+      if (!valid(*requested)) {
+        fail(PairRecoveryStatus::BindingMismatch); return;
+      }
+      binding_=*requested;
+    }
+    const auto frame=encode(version_,1,
+        scoped_binding_ ? fields_of(*scoped_binding_) : fields_of(binding_));
     if (!same_file(descriptor_,path_) || !write_all(descriptor_,frame) ||
         ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_) ||
         !sync_parent(path_)) {
       fail(PairRecoveryStatus::IoError); return;
     }
-    binding_=*requested;
   } else {
-    if (size<kFrameSize || size>2*kFrameSize) {
+    if (size<frame_size(1) || size>2*frame_size(2)) {
       fail(PairRecoveryStatus::CorruptJournal); return;
     }
-    std::vector<std::uint8_t> frame(kFrameSize);
-    Fields fields{}; std::uint16_t kind{};
-    if (!read_exact(descriptor_,0,frame) || !decode(frame,kind,fields) || kind!=1) {
+    std::vector<std::uint8_t> header(12);
+    if (!read_exact(descriptor_,0,header)) {
+      fail(PairRecoveryStatus::IoError); return;
+    }
+    const auto version=u16_at(header,8);
+    if ((version!=1 && version!=2) ||
+        u32_at(header,4)!=frame_size(version) ||
+        size<frame_size(version) || size>2*frame_size(version)) {
       fail(PairRecoveryStatus::CorruptJournal); return;
     }
+    const auto record_size=frame_size(version);
+    std::vector<std::uint8_t> frame(record_size);
+    Fields fields{}; std::uint16_t kind{}, decoded_version{};
+    if (!read_exact(descriptor_,0,frame) ||
+        !decode(frame,decoded_version,kind,fields) || kind!=1 ||
+        decoded_version!=version) {
+      fail(PairRecoveryStatus::CorruptJournal); return;
+    }
+    version_=version;
     binding_=binding_from(fields);
-    if (!valid(binding_) || fields_of(binding_)!=fields) {
+    if (version_==2)
+      scoped_binding_=PairBindingV2{binding_,fields[34],fields[35]};
+    if (!valid(binding_) ||
+        (scoped_binding_ && (!scoped_binding_->buy_epoch ||
+                             !scoped_binding_->sell_epoch)) ||
+        (scoped_binding_ ? fields_of(*scoped_binding_) : fields_of(binding_))
+            != fields) {
       fail(PairRecoveryStatus::CorruptJournal); return;
     }
-    if (requested && fields_of(*requested)!=fields) {
+    if ((requested && (version_!=1 || fields_of(*requested)!=fields)) ||
+        (scoped && (version_!=2 || fields_of(*scoped)!=fields))) {
       fail(PairRecoveryStatus::BindingMismatch); return;
     }
-    if (size==2*kFrameSize) {
-      if (!read_exact(descriptor_,kFrameSize,frame) ||
-          !decode(frame,kind,fields) || kind!=2 ||
+    if (size==2*record_size) {
+      fields={};
+      if (!read_exact(descriptor_,record_size,frame) ||
+          !decode(frame,decoded_version,kind,fields) || kind!=2 ||
+          decoded_version!=version_ ||
           fields[0]!=binding_.command_id) {
         fail(PairRecoveryStatus::CorruptJournal); return;
       }
       for (std::size_t i=1;i<fields.size();++i)
         if (fields[i]!=0) { fail(PairRecoveryStatus::CorruptJournal); return; }
       checkpointed_=true;
-    } else if (size>kFrameSize) {
-      if (::ftruncate(descriptor_,static_cast<off_t>(kFrameSize))!=0 ||
+    } else if (size>record_size) {
+      if (::ftruncate(descriptor_,static_cast<off_t>(record_size))!=0 ||
           ::fsync(descriptor_)!=0) {
         fail(PairRecoveryStatus::IoError); return;
       }
@@ -256,12 +320,39 @@ FlowStatus DurablePairRecovery::reconcile(
     oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
   if (!healthy_) return FlowStatus::CheckpointIoError;
+  if (scoped_binding_) return reconcile(oms,ingress,ingress);
   const auto result=apply_confirmed_pair(oms,ingress,binding_.admitted,
       binding_.buy_event,binding_.sell_event,binding_.command_id);
+  return finish_reconcile(result);
+}
+FlowStatus DurablePairRecovery::reconcile(
+    oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& buy_ingress,
+    const execution::ExecutionIngressJournal& sell_ingress) {
+  if (!healthy_) return FlowStatus::CheckpointIoError;
+  if (!scoped_binding_) return FlowStatus::Mismatch;
+  const auto& buy_stream=buy_ingress.stream();
+  const auto& sell_stream=sell_ingress.stream();
+  const auto& b=binding_.buy_event;
+  const auto& s=binding_.sell_event;
+  if (buy_stream.tenant_id!=b.tenant_id ||
+      buy_stream.producer_id!=b.producer_id ||
+      buy_stream.partition_key!=b.partition_key ||
+      buy_stream.epoch!=scoped_binding_->buy_epoch ||
+      sell_stream.tenant_id!=s.tenant_id ||
+      sell_stream.producer_id!=s.producer_id ||
+      sell_stream.partition_key!=s.partition_key ||
+      sell_stream.epoch!=scoped_binding_->sell_epoch)
+    return FlowStatus::Mismatch;
+  const auto result=apply_confirmed_pair(oms,buy_ingress,sell_ingress,
+      binding_.admitted,b,s,binding_.command_id);
+  return finish_reconcile(result);
+}
+FlowStatus DurablePairRecovery::finish_reconcile(FlowStatus result) {
   if (result!=FlowStatus::Applied && result!=FlowStatus::Replay) return result;
   if (!checkpointed_) {
     Fields fields{}; fields[0]=binding_.command_id;
-    const auto frame=encode(2,fields);
+    const auto frame=encode(version_,2,fields);
     if (!same_file(descriptor_,path_) || !write_all(descriptor_,frame) ||
         ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
       fail(PairRecoveryStatus::IoError);
@@ -288,6 +379,16 @@ PairDirectoryScan reconcile_pair_directory(
     const std::filesystem::path& directory,
     oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
+  return reconcile_pair_directory(directory,oms,
+      std::vector<std::reference_wrapper<
+          const execution::ExecutionIngressJournal>>{ingress});
+}
+
+PairDirectoryScan reconcile_pair_directory(
+    const std::filesystem::path& directory,
+    oms::DurableReservationLedger& oms,
+    const std::vector<std::reference_wrapper<
+        const execution::ExecutionIngressJournal>>& sources) {
   PairDirectoryScan scan;
   std::vector<std::filesystem::path> paths;
   std::error_code error;
@@ -312,7 +413,36 @@ PairDirectoryScan reconcile_pair_directory(
           pair_binding_path(directory,recovery.binding()).filename()) {
         entry.recovery_status=PairRecoveryStatus::BindingMismatch;
       } else if (!recovery.checkpointed()) {
-        entry.flow_status=recovery.reconcile(oms,ingress);
+        if (const auto& scoped=recovery.scoped_binding()) {
+          const auto find_source=[&](const runtime::EventIdentityV1& event,
+                                      std::uint64_t epoch)
+              -> const execution::ExecutionIngressJournal* {
+            const execution::ExecutionIngressJournal* match=nullptr;
+            for (const auto& source : sources) {
+              const auto& candidate=source.get();
+              const auto stream=candidate.stream();
+              if (stream.tenant_id==event.tenant_id &&
+                  stream.producer_id==event.producer_id &&
+                  stream.partition_key==event.partition_key &&
+                  stream.epoch==epoch) {
+                if (match) return nullptr; // ambiguous source registry
+                match=&candidate;
+              }
+            }
+            return match;
+          };
+          const auto* buy=find_source(scoped->pair.buy_event,
+                                      scoped->buy_epoch);
+          const auto* sell=find_source(scoped->pair.sell_event,
+                                       scoped->sell_epoch);
+          entry.flow_status=buy && sell
+              ? recovery.reconcile(oms,*buy,*sell)
+              : FlowStatus::SourceUnavailable;
+        } else if (sources.size()==1) {
+          entry.flow_status=recovery.reconcile(oms,sources[0].get());
+        } else {
+          entry.flow_status=FlowStatus::Mismatch;
+        }
         entry.recovery_status=recovery.recovery_status();
         entry.checkpointed=recovery.checkpointed();
       }
