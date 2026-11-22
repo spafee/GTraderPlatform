@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 namespace gtrader::execution {
 
@@ -74,6 +75,7 @@ public:
       const runtime::EventIdentityV1& identity) const;
 
   [[nodiscard]] std::size_t size() const;
+  [[nodiscard]] std::vector<TradeReportV1> snapshot() const;
 };
 
 } // namespace gtrader::execution

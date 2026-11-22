@@ -1,5 +1,6 @@
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/positions/position_delta_projection.hpp>
 
 #include <cassert>
 #include <atomic>
@@ -204,6 +205,11 @@ int main() {
     const auto sell_state = oms.snapshot(1,1002);
     assert(buy_state->executed == 30 && buy_state->internal == 30);
     assert(sell_state->executed == 30 && sell_state->internal == 30);
+    const auto positions = positions::PositionDeltaProjectionV1::rebuild(ingress);
+    assert(positions.has_value());
+    assert(positions->source_fact_count() == 2);
+    assert(positions->delta_lots(1,10,99) == 30);
+    assert(positions->delta_lots(1,20,99) == -30);
   }
   const auto pairs_directory = directory / "pairs";
   std::filesystem::create_directory(pairs_directory);
