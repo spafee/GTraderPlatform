@@ -1,0 +1,95 @@
+#include <gtrader/execution_flow/confirmed_pair.hpp>
+
+#include <cassert>
+#include <filesystem>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+void wait_success(pid_t child) {
+  int status{};
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+}
+
+int main() {
+  using namespace gtrader;
+  std::string pattern = "/tmp/gtrader-cross-journal-XXXXXX";
+  const char* created = ::mkdtemp(pattern.data());
+  assert(created != nullptr);
+  const auto directory = std::filesystem::path(created);
+  const auto oms_path = directory / "oms.wal";
+  const auto ingress_path = directory / "ingress.wal";
+  const execution::IngressStreamV1 stream{1, 90, 7, 42};
+
+  const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+      contracts::Side::Buy,110,80,3101};
+  const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+      contracts::Side::Sell,90,60,3102};
+  const crossing::PolicySnapshotV1 policy{5,{{1,10,20,7,99}}};
+  const crossing::ReferencePriceV1 price{7,99,100,11,5};
+  const runtime::EventEnvelopeV1 audit{90,1,99,45,1,5,6,1};
+  const auto proposal = crossing::propose(buy,sell,policy,price,audit);
+  assert(proposal.proposal.has_value());
+  const execution_flow::AdmittedPairV1 admitted{
+      *proposal.proposal,1001,1,1002,1,5001,5002};
+  const execution::TradeReportV1 buy_report{
+      {1,1,7,90,10,800,700,1},501,1001,1,10,4001,7,99,
+      contracts::Side::Buy,30,100};
+  const execution::TradeReportV1 sell_report{
+      {2,1,7,90,11,800,700,1},502,1002,1,20,4001,7,99,
+      contracts::Side::Sell,30,100};
+  const auto buy_event = runtime::identity_of(buy_report.envelope);
+  const auto sell_event = runtime::identity_of(sell_report.envelope);
+
+  {
+    oms::DurableReservationLedger oms(oms_path);
+    assert(oms.healthy());
+    assert(oms.add({1,1001,1,10,7,99,80,contracts::Side::Buy}) == oms::Status::Ok);
+    assert(oms.add({1,1002,1,20,7,99,60,contracts::Side::Sell}) == oms::Status::Ok);
+    assert(oms.reserve_pair(1,1,1001,1,1002,1,5001,5002,60) == oms::Status::Ok);
+  }
+
+  const auto ingress_child = ::fork();
+  assert(ingress_child >= 0);
+  if (ingress_child == 0) {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    assert(ingress.healthy());
+    assert(ingress.append(buy_report).ack == execution::AckLevel::BusinessApplied);
+    assert(ingress.append(sell_report).ack == execution::AckLevel::BusinessApplied);
+    ::_exit(0); // both facts committed; OMS has not consumed either
+  }
+  wait_success(ingress_child);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(ingress.healthy() && ingress.ledger().size() == 2);
+    assert(oms.healthy() && oms.snapshot(1,1001)->internal == 60);
+    assert(oms.snapshot(1,1001)->executed == 0);
+  }
+
+  const auto oms_child = ::fork();
+  assert(oms_child >= 0);
+  if (oms_child == 0) {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        buy_event,sell_event,2) == execution_flow::FlowStatus::Applied);
+    ::_exit(0); // OMS command fsynced; caller never sees its result
+  }
+  wait_success(oms_child);
+  for (int restart = 0; restart < 3; ++restart) {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(ingress.healthy() && oms.healthy());
+    assert(execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        buy_event,sell_event,3 + restart) == execution_flow::FlowStatus::Replay);
+    const auto buy_state = oms.snapshot(1,1001);
+    const auto sell_state = oms.snapshot(1,1002);
+    assert(buy_state->executed == 30 && buy_state->internal == 30);
+    assert(sell_state->executed == 30 && sell_state->internal == 30);
+  }
+  std::filesystem::remove_all(directory);
+}
