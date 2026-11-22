@@ -23,7 +23,7 @@ Idempotency is scoped to \`(tenant,command_id)\`. An exact retry of a successful
 ## Consequences / limitations
 - Not connected to risk tokens, compliance authorization, matching engine, real gateway, ledger or settlement.
 - No durable event journal, WAL, crash recovery, fencing across failover, trusted execution facts, partial fill, cancel-replace across revisions or floating risk reservations.
-- In the prototype external holds remain until explicit release. Do not imply market cancel acknowledgment or fill.
+- In the simulator, external holds remain until explicit release, confirmed fill, or cancel confirmation. Do not infer a market acknowledgment from an OMS request.
 - It is forbidden to route live orders using this ledger.
 - Do not merge PR as production-ready functionality.
 
@@ -41,5 +41,7 @@ Add authoritative order revisions with partial-fill/correct/cancel fact reducer;
 ## 2026-11-21 offline recovery increment
 
 The original process-local statement above describes the first slice. `DurableReservationLedger` now wraps every simulator mutation with a single-writer, mutex-ordered command/result journal. It returns a business result only after the fixed-size frame and commit marker are written and the local file is fsynced. Recovery replays commands in recorded order and checks each recomputed result against the stored result. A corrupt committed frame, unknown version, result mismatch or writer contention fails closed. A truncated final frame is removed and fsynced before acceptance. The wrapper never exposes mutable access to its underlying ledger. This preserves successful and rejected command outcomes, holds, executed quantity and cancel-pending state across simulator restart. The process-local `ReservationLedger` remains available for focused unit tests; callers needing restart semantics must use the durable wrapper.
+
+The next simulator slice adds an external cancel-pending lifecycle. `request_cancel_external` retains the full hold; a confirmed late fill moves only its quantity from external hold to executed; `confirm_cancel_external` moves the residual hold to cancelled. `release_external` rejects a pending cancellation. External execution IDs are deduplicated against both external and internal fills. `apply_confirmed_external` checks a BusinessApplied ingress fact against the OMS order and external reservation before calling the OMS fill operation. The `OMJ1` command journal writes format version 3 for these new command types and still reads versions 1 and 2. This does not establish venue cancel acknowledgments or authorize live routing; the application must supply an authenticated venue adapter and map its confirmation semantics before use outside the simulator.
 
 The current writer emits V2 frames and recovery reads V1/V2 of the same explicitly encoded layout; this is a compatibility exercise, not evidence of arbitrary future schema migration. This local WAL is not a replicated OMS, real venue adapter or production authorization. It still needs stronger real-storage fault evidence, cross-host fencing, venue identity rules and operational compaction/retention policy.

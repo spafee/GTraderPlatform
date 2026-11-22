@@ -16,7 +16,7 @@ namespace {
 
 constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
 constexpr std::uint32_t kFrameSize = 100;
-constexpr std::uint16_t kVersion = 2;
+constexpr std::uint16_t kVersion = 3;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 
 void put_u16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
@@ -168,13 +168,14 @@ void DurableReservationLedger::recover() {
       fail(OmsRecoveryStatus::CorruptJournal);
       return;
     }
-    if (u16_at(frame, 8) != 1 && u16_at(frame, 8) != kVersion) {
+    if (u16_at(frame, 8) != 1 && u16_at(frame, 8) != 2 &&
+        u16_at(frame, 8) != kVersion) {
       fail(OmsRecoveryStatus::UnsupportedVersion);
       return;
     }
     if (u32_at(frame, 92) != checksum(frame.data(), 92) ||
         u32_at(frame, 96) != kCommitMarker || frame[10] < 1 ||
-        frame[10] > 9 ||
+        frame[10] > (u16_at(frame, 8) == 3 ? 12 : 9) ||
         frame[11] >= static_cast<std::uint8_t>(Status::IoError)) {
       fail(OmsRecoveryStatus::CorruptJournal);
       return;
@@ -215,6 +216,9 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
   case 7: return ledger_.apply_pair_fill(a[0],a[1],a[2],a[3],a[4],a[5],a[6]);
   case 8: return ledger_.request_cancel_pair(a[0],a[1],a[2],a[3]);
   case 9: return ledger_.confirm_cancel_pair(a[0],a[1],a[2],a[3]);
+  case 10: return ledger_.request_cancel_external(a[0],a[1],a[2]);
+  case 11: return ledger_.apply_external_fill(a[0],a[1],a[2],a[3],a[4]);
+  case 12: return ledger_.confirm_cancel_external(a[0],a[1],a[2]);
   default: return Status::IoError;
   }
 }
@@ -275,6 +279,19 @@ Status DurableReservationLedger::request_cancel_pair(std::uint64_t command_id,
 Status DurableReservationLedger::confirm_cancel_pair(std::uint64_t command_id,
     std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res) {
   return execute_and_log(9,{command_id,tenant,buy_res,sell_res});
+}
+Status DurableReservationLedger::request_cancel_external(
+    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t reservation) {
+  return execute_and_log(10,{command_id,tenant,reservation});
+}
+Status DurableReservationLedger::apply_external_fill(
+    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t reservation,
+    std::uint64_t execution_id,std::uint64_t lots) {
+  return execute_and_log(11,{command_id,tenant,reservation,execution_id,lots});
+}
+Status DurableReservationLedger::confirm_cancel_external(
+    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t reservation) {
+  return execute_and_log(12,{command_id,tenant,reservation});
 }
 
 } // namespace gtrader::oms

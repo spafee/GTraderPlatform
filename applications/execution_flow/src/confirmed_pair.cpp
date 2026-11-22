@@ -92,4 +92,40 @@ FlowStatus apply_confirmed_pair(
                          command_id);
 }
 
+FlowStatus apply_confirmed_external(
+    oms::DurableReservationLedger& orders,
+    const execution::ExecutionIngressJournal& ingress,
+    const AdmittedExternalV1& admitted,
+    const runtime::EventIdentityV1& event,
+    std::uint64_t command_id) {
+  if (!ingress.healthy()) return FlowStatus::NotCommitted;
+  if (!orders.healthy()) return FlowStatus::OmsRejected;
+  const auto fact = ingress.ledger().find(event);
+  if (!fact) return FlowStatus::NotCommitted;
+  const auto order = orders.snapshot(admitted.tenant_id, admitted.order_id);
+  const auto hold = orders.snapshot_hold(admitted.tenant_id,
+                                         admitted.reservation_id);
+  if (!order || !hold || !admitted.tenant_id || !admitted.order_id ||
+      !admitted.revision || !admitted.reservation_id ||
+      hold->route != oms::Route::External ||
+      hold->order != admitted.order_id ||
+      hold->revision != admitted.revision ||
+      order->order.revision != admitted.revision ||
+      fact->envelope.tenant_id != admitted.tenant_id ||
+      fact->order_id != admitted.order_id ||
+      fact->order_revision != admitted.revision ||
+      fact->account_id != order->order.account ||
+      fact->venue_id != order->order.venue ||
+      fact->instrument_id != order->order.instrument ||
+      fact->side != order->order.side ||
+      !fact->quantity_lots || !fact->price_ticks)
+    return FlowStatus::Mismatch;
+  const auto result = orders.apply_external_fill(command_id,
+      admitted.tenant_id, admitted.reservation_id, fact->execution_id,
+      fact->quantity_lots);
+  if (result == oms::Status::Ok) return FlowStatus::Applied;
+  if (result == oms::Status::Replay) return FlowStatus::Replay;
+  return FlowStatus::OmsRejected;
+}
+
 } // namespace gtrader::execution_flow

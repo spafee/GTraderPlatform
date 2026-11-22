@@ -83,6 +83,17 @@ public:
                              std::uint64_t buy_res, std::uint64_t sell_res);
   Status confirm_cancel_pair(std::uint64_t command_id, std::uint64_t tenant,
                              std::uint64_t buy_res, std::uint64_t sell_res);
+  Status request_cancel_external(std::uint64_t command_id,
+                                 std::uint64_t tenant,
+                                 std::uint64_t reservation);
+  Status apply_external_fill(std::uint64_t command_id,
+                             std::uint64_t tenant,
+                             std::uint64_t reservation,
+                             std::uint64_t execution_id,
+                             std::uint64_t lots);
+  Status confirm_cancel_external(std::uint64_t command_id,
+                                 std::uint64_t tenant,
+                                 std::uint64_t reservation);
 };
 
 } // namespace gtrader::oms

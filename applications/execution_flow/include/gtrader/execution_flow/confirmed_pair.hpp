@@ -21,6 +21,13 @@ struct AdmittedPairV1 {
   std::uint64_t sell_reservation_id{};
 };
 
+struct AdmittedExternalV1 {
+  std::uint64_t tenant_id{};
+  std::uint64_t order_id{};
+  std::uint64_t revision{};
+  std::uint64_t reservation_id{};
+};
+
 enum class FlowStatus : std::uint8_t {
   Applied, Replay, NotCommitted, Mismatch, OmsRejected
 };
@@ -39,6 +46,13 @@ enum class FlowStatus : std::uint8_t {
     const AdmittedPairV1& admitted,
     const runtime::EventIdentityV1& buy_event,
     const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id);
+
+[[nodiscard]] FlowStatus apply_confirmed_external(
+    oms::DurableReservationLedger& orders,
+    const execution::ExecutionIngressJournal& ingress,
+    const AdmittedExternalV1& admitted,
+    const runtime::EventIdentityV1& event,
     std::uint64_t command_id);
 
 } // namespace gtrader::execution_flow

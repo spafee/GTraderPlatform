@@ -117,4 +117,43 @@ int main() {
   assert(orders.snapshot(1,1003)->cancelled == 50);
   assert(orders.snapshot(1,1003)->available() == 20);
   std::filesystem::remove(path);
+
+  const auto external_oms_path = std::filesystem::temp_directory_path() /
+      ("gtrader-flow-external-oms-" + std::to_string(::getpid()) + ".wal");
+  const auto external_ingress_path = std::filesystem::temp_directory_path() /
+      ("gtrader-flow-external-ingress-" + std::to_string(::getpid()) + ".wal");
+  const auto external_report = make_report(20,20,900,2001,10,
+      contracts::Side::Buy,10);
+  {
+    oms::DurableReservationLedger external_oms(external_oms_path);
+    execution::ExecutionIngressJournal external_ingress(external_ingress_path,stream);
+    assert(external_oms.add({1,2001,1,10,7,99,80,contracts::Side::Buy}) ==
+           oms::Status::Ok);
+    assert(external_oms.reserve_external(70,1,2001,1,7001,60) == oms::Status::Ok);
+    assert(external_oms.request_cancel_external(71,1,7001) == oms::Status::Ok);
+    const execution_flow::AdmittedExternalV1 route{1,2001,1,7001};
+    const auto event = runtime::identity_of(external_report.envelope);
+    assert(execution_flow::apply_confirmed_external(external_oms,external_ingress,
+        route,event,72) == execution_flow::FlowStatus::NotCommitted);
+    assert(external_ingress.append(external_report).ack ==
+           execution::AckLevel::BusinessApplied);
+    assert(execution_flow::apply_confirmed_external(external_oms,external_ingress,
+        {1,2001,1,9999},event,75) == execution_flow::FlowStatus::Mismatch);
+    assert(execution_flow::apply_confirmed_external(external_oms,external_ingress,
+        route,event,72) == execution_flow::FlowStatus::Applied);
+    assert(external_oms.snapshot(1,2001)->external == 50);
+  }
+  {
+    oms::DurableReservationLedger external_oms(external_oms_path);
+    execution::ExecutionIngressJournal external_ingress(external_ingress_path,stream);
+    const execution_flow::AdmittedExternalV1 route{1,2001,1,7001};
+    assert(execution_flow::apply_confirmed_external(external_oms,external_ingress,
+        route,runtime::identity_of(external_report.envelope),73) ==
+        execution_flow::FlowStatus::Replay);
+    assert(external_oms.confirm_cancel_external(74,1,7001) == oms::Status::Ok);
+    assert(external_oms.snapshot(1,2001)->executed == 10);
+    assert(external_oms.snapshot(1,2001)->cancelled == 50);
+  }
+  std::filesystem::remove(external_oms_path);
+  std::filesystem::remove(external_ingress_path);
 }
