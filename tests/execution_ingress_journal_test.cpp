@@ -577,6 +577,37 @@ void test_injected_sync_failure_never_acknowledges_durable_commit() {
   assert(journal.ledger().size() == 0);
 }
 
+void test_replaced_wal_path_never_acknowledges_durable_commit() {
+  TempDirectory temp;
+  const auto path = temp.path / "replaced.wal";
+  ExecutionIngressJournal journal(path, stream);
+  assert(journal.healthy());
+  std::filesystem::rename(path, temp.path / "old.wal");
+  const auto result = journal.commit_durable(report(1, 10, 500));
+  assert(result.status == IngressAppendStatus::IoError);
+  assert(result.ack == AckLevel::TransportAccepted);
+  assert(!journal.healthy());
+  assert(journal.ledger().size() == 0);
+  assert(std::filesystem::file_size(temp.path / "old.wal") == 0);
+}
+
+void test_path_replacement_during_sync_never_acknowledges_commit() {
+  TempDirectory temp;
+  const auto path = temp.path / "during-sync.wal";
+  int sync_calls = 0;
+  ExecutionIngressJournal journal(path, stream, [&](int) {
+    ++sync_calls;
+    std::filesystem::rename(path, temp.path / "old.wal");
+    return 0;
+  });
+  const auto result = journal.commit_durable(report(1, 10, 500));
+  assert(sync_calls == 1);
+  assert(result.status == IngressAppendStatus::IoError);
+  assert(result.ack == AckLevel::TransportAccepted);
+  assert(!journal.healthy());
+  assert(journal.ledger().size() == 0);
+}
+
 void test_durable_business_conflict_is_inspectable_after_restart() {
   TempDirectory temp;
   const auto path = temp.path / "conflict.wal";
@@ -726,6 +757,8 @@ int main() {
   test_second_writer_is_rejected_until_first_closes();
   test_file_size_limit_never_acknowledges_partial_frame();
   test_injected_sync_failure_never_acknowledges_durable_commit();
+  test_replaced_wal_path_never_acknowledges_durable_commit();
+  test_path_replacement_during_sync_never_acknowledges_commit();
   test_durable_business_conflict_is_inspectable_after_restart();
   test_stale_quarantine_marker_fails_closed();
   test_restart_creates_quarantine_after_committed_conflict();
