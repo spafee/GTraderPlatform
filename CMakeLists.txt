@@ -85,4 +85,14 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME execution_ingress_journal_v1
     COMMAND gtrader_execution_ingress_journal_test)
+
+  # Run manually against a disposable, mounted filesystem with <=64 MiB capacity.
+  add_executable(gtrader_ingress_diskfull_probe
+    tests/manual_ingress_diskfull_probe.cpp)
+  target_link_libraries(gtrader_ingress_diskfull_probe PRIVATE
+    gtrader_execution_ingress)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_ingress_diskfull_probe PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
 endif()
