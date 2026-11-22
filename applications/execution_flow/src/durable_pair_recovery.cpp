@@ -321,8 +321,11 @@ FlowStatus DurablePairRecovery::reconcile(
     const execution::ExecutionIngressJournal& ingress) {
   if (!healthy_) return FlowStatus::CheckpointIoError;
   if (scoped_binding_) return reconcile(oms,ingress,ingress);
-  const auto result=apply_confirmed_pair(oms,ingress,binding_.admitted,
-      binding_.buy_event,binding_.sell_event,binding_.command_id);
+  const auto result=checkpointed_
+      ? verify_confirmed_pair(oms,ingress,ingress,binding_.admitted,
+          binding_.buy_event,binding_.sell_event,binding_.command_id)
+      : apply_confirmed_pair(oms,ingress,binding_.admitted,
+          binding_.buy_event,binding_.sell_event,binding_.command_id);
   return finish_reconcile(result);
 }
 FlowStatus DurablePairRecovery::reconcile(
@@ -344,8 +347,11 @@ FlowStatus DurablePairRecovery::reconcile(
       sell_stream.partition_key!=s.partition_key ||
       sell_stream.epoch!=scoped_binding_->sell_epoch)
     return FlowStatus::Mismatch;
-  const auto result=apply_confirmed_pair(oms,buy_ingress,sell_ingress,
-      binding_.admitted,b,s,binding_.command_id);
+  const auto result=checkpointed_
+      ? verify_confirmed_pair(oms,buy_ingress,sell_ingress,
+          binding_.admitted,b,s,binding_.command_id)
+      : apply_confirmed_pair(oms,buy_ingress,sell_ingress,
+          binding_.admitted,b,s,binding_.command_id);
   return finish_reconcile(result);
 }
 FlowStatus DurablePairRecovery::finish_reconcile(FlowStatus result) {
@@ -412,7 +418,7 @@ PairDirectoryScan reconcile_pair_directory(
       if (path.filename() !=
           pair_binding_path(directory,recovery.binding()).filename()) {
         entry.recovery_status=PairRecoveryStatus::BindingMismatch;
-      } else if (!recovery.checkpointed()) {
+      } else {
         if (const auto& scoped=recovery.scoped_binding()) {
           const auto find_source=[&](const runtime::EventIdentityV1& event,
                                       std::uint64_t epoch)

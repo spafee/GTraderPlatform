@@ -129,6 +129,39 @@ int main() {
     assert(oms.snapshot(1,1001)->executed==30);
     assert(oms.snapshot(1,1002)->executed==30);
   }
+  {
+    execution::ExecutionIngressJournal buy_ingress(buy_path,buy_stream);
+    execution::ExecutionIngressJournal sell_ingress(sell_path,sell_stream);
+    std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
+        sources{buy_ingress,sell_ingress};
+    oms::DurableReservationLedger oms(oms_path);
+    const auto consistent=execution_flow::reconcile_pair_directory(
+        pairs_dir,oms,sources);
+    assert(consistent.scanned && consistent.entries.size()==1);
+    assert(consistent.entries[0].checkpointed);
+    assert(consistent.entries[0].flow_status==execution_flow::FlowStatus::Replay);
+    oms::DurableReservationLedger missing_oms(dir/"missing-oms.wal");
+    const auto inconsistent=execution_flow::reconcile_pair_directory(
+        pairs_dir,missing_oms,sources);
+    assert(inconsistent.scanned && inconsistent.entries.size()==1);
+    assert(inconsistent.entries[0].checkpointed);
+    assert(inconsistent.entries[0].flow_status==
+           execution_flow::FlowStatus::Mismatch);
+    oms::DurableReservationLedger stale_oms(dir/"stale-oms.wal");
+    assert(stale_oms.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(stale_oms.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==
+           oms::Status::Ok);
+    assert(stale_oms.reserve_pair(1,1,1001,1,1002,1,5001,5002,60)==
+           oms::Status::Ok);
+    const auto stale=execution_flow::reconcile_pair_directory(
+        pairs_dir,stale_oms,sources);
+    assert(stale.scanned && stale.entries.size()==1);
+    assert(stale.entries[0].checkpointed);
+    assert(stale.entries[0].flow_status==execution_flow::FlowStatus::Mismatch);
+    assert(stale_oms.snapshot(1,1001)->executed==0);
+    assert(stale_oms.snapshot(1,1002)->executed==0);
+  }
   auto changed=binding;
   changed.sell_epoch=44;
   execution_flow::DurablePairRecovery mismatch(binding_path,changed);
