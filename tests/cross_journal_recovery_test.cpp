@@ -2,18 +2,49 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 
 #include <cassert>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
+std::atomic<bool> fail_checkpoint_sync{false};
+std::atomic<int> failed_syncs{0};
+std::atomic<int> fail_sync_call{1};
+dev_t checkpoint_device{};
+ino_t checkpoint_inode{};
+
 void wait_success(pid_t child) {
   int status{};
   assert(::waitpid(child, &status, 0) == child);
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+}
+
+extern "C" int fsync(int descriptor) {
+  struct stat info {};
+  if (fail_checkpoint_sync.load() && ::fstat(descriptor, &info) == 0 &&
+      info.st_dev == checkpoint_device && info.st_ino == checkpoint_inode) {
+    if (++failed_syncs == fail_sync_call.load()) {
+      errno = EIO;
+      return -1;
+    }
+  }
+  using Sync = int (*)(int);
+  static const Sync real_sync = [] {
+    const void* symbol = ::dlsym(RTLD_NEXT, "fsync");
+    Sync result{};
+    static_assert(sizeof(result) == sizeof(symbol));
+    std::memcpy(&result, &symbol, sizeof(result));
+    return result;
+  }();
+  return real_sync ? real_sync(descriptor) : -1;
 }
 
 int main() {
@@ -48,6 +79,29 @@ int main() {
   const auto sell_event = runtime::identity_of(sell_report.envelope);
   const execution_flow::PairBindingV1 binding{
       admitted,buy_event,sell_event,2};
+
+  {
+    const auto absent_path = directory / "absent.gtb";
+    execution_flow::DurablePairRecovery absent(
+        absent_path,std::nullopt,
+        execution_flow::PairOpenMode::RecoverExisting);
+    assert(!absent.healthy() && !std::filesystem::exists(absent_path));
+  }
+
+  {
+    struct stat info {};
+    assert(::stat(directory.c_str(), &info) == 0);
+    checkpoint_device = info.st_dev;
+    checkpoint_inode = info.st_ino;
+    failed_syncs = 0;
+    fail_sync_call = 2;
+    fail_checkpoint_sync = true;
+    execution_flow::DurablePairRecovery uncertain(
+        directory / "unconfirmed-binding.wal",binding);
+    fail_checkpoint_sync = false;
+    assert(!uncertain.healthy() && failed_syncs == 2);
+    fail_sync_call = 1;
+  }
 
   {
     oms::DurableReservationLedger oms(oms_path);
@@ -91,6 +145,36 @@ int main() {
   }
   wait_success(oms_child);
   const auto binding_size = std::filesystem::file_size(binding_path);
+  const auto failed_checkpoint_child = ::fork();
+  assert(failed_checkpoint_child >= 0);
+  if (failed_checkpoint_child == 0) {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    execution_flow::DurablePairRecovery recovery(binding_path);
+    assert(recovery.healthy() && !recovery.checkpointed());
+    struct stat info {};
+    assert(::stat(binding_path.c_str(), &info) == 0);
+    checkpoint_device = info.st_dev;
+    checkpoint_inode = info.st_ino;
+    failed_syncs = 0;
+    fail_checkpoint_sync = true;
+    assert(recovery.reconcile(oms,ingress) ==
+           execution_flow::FlowStatus::CheckpointIoError);
+    fail_checkpoint_sync = false;
+    assert(failed_syncs == 1 && !recovery.healthy());
+    ::_exit(0); // OMS was durable; checkpoint ACK was uncertain
+  }
+  wait_success(failed_checkpoint_child);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    execution_flow::DurablePairRecovery survived(binding_path);
+    assert(survived.healthy() && survived.checkpointed());
+    assert(survived.reconcile(oms,ingress) ==
+           execution_flow::FlowStatus::Replay);
+    assert(oms.snapshot(1,1001)->executed == 30);
+  }
+  std::filesystem::resize_file(binding_path,binding_size);
   {
     std::ofstream torn(binding_path, std::ios::binary | std::ios::app);
     torn.write("GTC", 3);
@@ -120,6 +204,49 @@ int main() {
     const auto sell_state = oms.snapshot(1,1002);
     assert(buy_state->executed == 30 && buy_state->internal == 30);
     assert(sell_state->executed == 30 && sell_state->internal == 30);
+  }
+  const auto pairs_directory = directory / "pairs";
+  std::filesystem::create_directory(pairs_directory);
+  auto later = binding;
+  later.command_id = 3;
+  later.buy_event.event_id = 99;
+  later.sell_event.event_id = 100;
+  {
+    execution_flow::DurablePairRecovery first(
+        execution_flow::pair_binding_path(pairs_directory,binding),binding);
+    execution_flow::DurablePairRecovery second(
+        execution_flow::pair_binding_path(pairs_directory,later),later);
+    assert(first.healthy() && second.healthy());
+  }
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    const auto scan = execution_flow::reconcile_pair_directory(
+        pairs_directory,oms,ingress);
+    assert(scan.scanned && scan.entries.size() == 2);
+    assert(scan.entries[0].flow_status == execution_flow::FlowStatus::Replay);
+    assert(scan.entries[0].checkpointed);
+    assert(scan.entries[1].flow_status ==
+           execution_flow::FlowStatus::NotCommitted);
+    assert(!scan.entries[1].checkpointed);
+  }
+  {
+    std::ofstream corrupt(execution_flow::pair_binding_path(
+        pairs_directory,1,4),std::ios::binary);
+    corrupt.write("bad",3);
+  }
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    const auto scan = execution_flow::reconcile_pair_directory(
+        pairs_directory,oms,ingress);
+    assert(scan.scanned && scan.entries.size() == 3);
+    assert(scan.entries[0].checkpointed);
+    assert(scan.entries[1].flow_status ==
+           execution_flow::FlowStatus::NotCommitted);
+    assert(scan.entries[2].recovery_status ==
+           execution_flow::PairRecoveryStatus::CorruptJournal);
+    assert(!scan.entries[2].flow_status.has_value());
   }
   auto changed = binding;
   changed.admitted.buy_reservation_id = 9999;

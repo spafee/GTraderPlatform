@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <vector>
 
 namespace gtrader::execution_flow {
 
@@ -18,6 +19,7 @@ struct PairBindingV1 {
 enum class PairRecoveryStatus : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
 };
+enum class PairOpenMode : std::uint8_t { CreateIfMissing, RecoverExisting };
 
 // Single-pair offline recovery prototype. Register before exposing the route.
 class DurablePairRecovery {
@@ -34,7 +36,8 @@ class DurablePairRecovery {
 public:
   explicit DurablePairRecovery(
       std::filesystem::path path,
-      std::optional<PairBindingV1> requested = std::nullopt);
+      std::optional<PairBindingV1> requested = std::nullopt,
+      PairOpenMode mode = PairOpenMode::CreateIfMissing);
   ~DurablePairRecovery();
   DurablePairRecovery(const DurablePairRecovery&) = delete;
   DurablePairRecovery& operator=(const DurablePairRecovery&) = delete;
@@ -49,5 +52,29 @@ public:
       oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& ingress);
 };
+
+[[nodiscard]] std::filesystem::path pair_binding_path(
+    const std::filesystem::path& directory,
+    std::uint64_t tenant_id, std::uint64_t command_id);
+[[nodiscard]] std::filesystem::path pair_binding_path(
+    const std::filesystem::path& directory, const PairBindingV1& binding);
+
+struct PairDirectoryEntry {
+  std::filesystem::path path;
+  PairRecoveryStatus recovery_status{PairRecoveryStatus::IoError};
+  std::optional<FlowStatus> flow_status;
+  bool checkpointed{};
+};
+struct PairDirectoryScan {
+  bool scanned{};
+  std::vector<PairDirectoryEntry> entries;
+};
+
+// Enumerate one local directory before applying any pair. A failed scan
+// applies none; individual corrupt bindings remain visible in the report.
+[[nodiscard]] PairDirectoryScan reconcile_pair_directory(
+    const std::filesystem::path& directory,
+    oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& ingress);
 
 } // namespace gtrader::execution_flow

@@ -1,5 +1,6 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -178,10 +179,12 @@ bool decode(const std::vector<std::uint8_t>& frame,
 } // namespace
 
 DurablePairRecovery::DurablePairRecovery(
-    std::filesystem::path path, std::optional<PairBindingV1> requested)
+    std::filesystem::path path, std::optional<PairBindingV1> requested,
+    PairOpenMode mode)
     : path_(std::move(path)) {
-  descriptor_=::open(path_.c_str(),O_CREAT|O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW,
-                     S_IRUSR|S_IWUSR);
+  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+      (mode==PairOpenMode::CreateIfMissing ? O_CREAT : 0);
+  descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
   if (descriptor_<0) { fail(PairRecoveryStatus::IoError); return; }
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
     fail(errno==EWOULDBLOCK ? PairRecoveryStatus::WriterBusy
@@ -210,7 +213,8 @@ void DurablePairRecovery::recover(
     if (!valid(*requested)) { fail(PairRecoveryStatus::BindingMismatch); return; }
     const auto frame=encode(1,fields_of(*requested));
     if (!same_file(descriptor_,path_) || !write_all(descriptor_,frame) ||
-        ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
+        ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_) ||
+        !sync_parent(path_)) {
       fail(PairRecoveryStatus::IoError); return;
     }
     binding_=*requested;
@@ -266,6 +270,56 @@ FlowStatus DurablePairRecovery::reconcile(
     checkpointed_=true;
   }
   return result;
+}
+
+std::filesystem::path pair_binding_path(
+    const std::filesystem::path& directory,
+    std::uint64_t tenant_id, std::uint64_t command_id) {
+  return directory / ("pair-" + std::to_string(tenant_id) + "-" +
+                      std::to_string(command_id) + ".gtb");
+}
+std::filesystem::path pair_binding_path(
+    const std::filesystem::path& directory, const PairBindingV1& binding) {
+  return pair_binding_path(directory,binding.admitted.proposal.tenant_id,
+                           binding.command_id);
+}
+
+PairDirectoryScan reconcile_pair_directory(
+    const std::filesystem::path& directory,
+    oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& ingress) {
+  PairDirectoryScan scan;
+  std::vector<std::filesystem::path> paths;
+  std::error_code error;
+  std::filesystem::directory_iterator iterator(directory,error);
+  if (error) return scan;
+  const std::filesystem::directory_iterator end;
+  for (; iterator != end; iterator.increment(error)) {
+    if (error) return scan;
+    const auto name=iterator->path().filename().string();
+    if (name.starts_with("pair-") && name.ends_with(".gtb"))
+      paths.push_back(iterator->path());
+  }
+  if (error) return scan;
+  std::sort(paths.begin(),paths.end());
+  scan.scanned=true;
+  for (const auto& path : paths) {
+    DurablePairRecovery recovery(path,std::nullopt,PairOpenMode::RecoverExisting);
+    PairDirectoryEntry entry{path,recovery.recovery_status(),std::nullopt,
+                             recovery.checkpointed()};
+    if (recovery.healthy()) {
+      if (path.filename() !=
+          pair_binding_path(directory,recovery.binding()).filename()) {
+        entry.recovery_status=PairRecoveryStatus::BindingMismatch;
+      } else if (!recovery.checkpointed()) {
+        entry.flow_status=recovery.reconcile(oms,ingress);
+        entry.recovery_status=recovery.recovery_status();
+        entry.checkpointed=recovery.checkpointed();
+      }
+    }
+    scan.entries.push_back(std::move(entry));
+  }
+  return scan;
 }
 
 } // namespace gtrader::execution_flow
