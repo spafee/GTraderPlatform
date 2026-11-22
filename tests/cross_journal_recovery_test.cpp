@@ -119,10 +119,28 @@ int main() {
     execution::ExecutionIngressJournal ingress(ingress_path,stream);
     assert(ingress.healthy());
     assert(ingress.append(buy_report).ack == execution::AckLevel::BusinessApplied);
+    ::_exit(0); // first fact committed; pair still incomplete
+  }
+  wait_success(ingress_child);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
+    execution_flow::DurablePairRecovery recovery(binding_path);
+    assert(ingress.healthy() && ingress.ledger().size() == 1);
+    assert(recovery.healthy() && !recovery.checkpointed());
+    assert(recovery.reconcile(oms,ingress) ==
+           execution_flow::FlowStatus::NotCommitted);
+    assert(oms.snapshot(1,1001)->executed == 0);
+  }
+  const auto second_ingress_child = ::fork();
+  assert(second_ingress_child >= 0);
+  if (second_ingress_child == 0) {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    assert(ingress.healthy() && ingress.ledger().size() == 1);
     assert(ingress.append(sell_report).ack == execution::AckLevel::BusinessApplied);
     ::_exit(0); // both facts committed; OMS has not consumed either
   }
-  wait_success(ingress_child);
+  wait_success(second_ingress_child);
   {
     execution::ExecutionIngressJournal ingress(ingress_path,stream);
     oms::DurableReservationLedger oms(oms_path);
