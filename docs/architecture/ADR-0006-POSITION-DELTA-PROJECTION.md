@@ -12,7 +12,7 @@ The V1 source identity is the immutable event key `(tenant_id, producer_id, part
 
 The projection groups by `(tenant_id, account_id, instrument_id)` and sums integer lots: Buy adds, Sell subtracts. It fails closed if a quantity or intermediate sum exceeds signed 64-bit range. `delta_lots` returns unavailable for a key with no observed facts; a recorded zero means observed buys and sells netted to zero. The result is **net executed-lot change** from the supplied Ingress stream, not the account's settled opening balance, close/open classification, cleared position, cash, margin or PnL.
 
-The cross-journal test rebuilds after OMS confirmation and across three process restarts. The confirmed simulated pair consistently yields +30 lots for the buy account and -30 for the sell account; OMS execution remains 30 per leg and repeated delivery does not add another position delta. A separate boundary test keeps the delta unavailable at `DurableCommitted`, makes it visible after `BusinessApplied`, and verifies replay after restart.
+The cross-journal test also observes a real recovery lag window: two Ledger facts already yield +30/-30 deltas while OMS executed lots remain zero. This is a pending OMS reconciliation state, not proof that the pair has completed. It then rebuilds after OMS confirmation and across three process restarts. The confirmed simulated pair consistently yields +30 lots for the buy account and -30 for the sell account; OMS execution remains 30 per leg and repeated delivery does not add another position delta. A separate boundary test keeps the delta unavailable at `DurableCommitted`, makes it visible after `BusinessApplied`, and verifies replay after restart.
 
 ## Correction and next contract
 

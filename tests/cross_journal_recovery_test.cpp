@@ -148,6 +148,11 @@ int main() {
     assert(ingress.healthy() && ingress.ledger().size() == 2);
     assert(oms.healthy() && oms.snapshot(1,1001)->internal == 60);
     assert(oms.snapshot(1,1001)->executed == 0);
+    const auto pending_positions =
+        positions::PositionDeltaProjectionV1::rebuild(ingress);
+    assert(pending_positions && pending_positions->source_fact_count() == 2);
+    assert(pending_positions->delta_lots(1,10,99) == 30);
+    assert(pending_positions->delta_lots(1,20,99) == -30);
     execution_flow::DurablePairRecovery registration(binding_path);
     assert(registration.healthy() && !registration.checkpointed());
     assert(registration.binding().admitted.buy_reservation_id == 5001);
