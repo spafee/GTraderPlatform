@@ -88,6 +88,31 @@ int main() {
   assert(external_cancel.confirm_cancel_external(55,1,901)==Status::Ok);
   assert(external_cancel.snapshot(1,401)->external==0);
   assert(external_cancel.snapshot(1,401)->cancelled==50);
-  assert(external_cancel.apply_external_fill(56,1,901,1002,1)==Status::ReservationNotFound);
+  assert(external_cancel.apply_external_fill(56,1,901,1002,1)==Status::Ok);
+  assert(external_cancel.snapshot(1,401)->cancelled==49);
+  assert(external_cancel.snapshot(1,401)->executed==11);
+  assert(external_cancel.apply_external_fill(57,1,901,1003,50)==
+         Status::ReservationNotFound);
+  assert(external_cancel.apply_external_fill(58,1,901,1002,2)==
+         Status::IdempotencyConflict);
+
+  for (std::uint64_t iteration=1;iteration<=32;++iteration) {
+    ReservationLedger race;
+    assert(race.add({1,500,1,10,7,99,80,Side::Buy})==Status::Ok);
+    assert(race.reserve_external(1,1,500,1,600,60)==Status::Ok);
+    assert(race.request_cancel_external(2,1,600)==Status::Ok);
+    Status cancel_result{}, fill_result{};
+    std::thread cancel([&] {
+      cancel_result=race.confirm_cancel_external(3,1,600);
+    });
+    std::thread fill([&] {
+      fill_result=race.apply_external_fill(4,1,600,700+iteration,10);
+    });
+    cancel.join(); fill.join();
+    assert(cancel_result==Status::Ok && fill_result==Status::Ok);
+    const auto view=race.snapshot(1,500);
+    assert(view->external==0 && view->executed==10 &&
+           view->cancelled==50 && view->available()==20);
+  }
   std::cout<<"OMS reservation simulator tests passed\n";
 }

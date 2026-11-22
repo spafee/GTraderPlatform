@@ -1,5 +1,6 @@
 #pragma once
 #include <gtrader/contracts/execution_v1.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -39,6 +40,7 @@ class ReservationLedger {
     std::uint64_t order{},revision{},lots{},peer{};
     Route route{};
     bool cancel_pending{};
+    std::uint64_t cancelled_lots{};
   };
   struct Fill {
     std::uint64_t buy_res{},sell_res{},buy_exec{},sell_exec{},lots{};
@@ -180,11 +182,17 @@ public:
     if(fills_.contains({tenant,execution_id}))
       return done(cmd,Status::IdempotencyConflict);
     auto it=holds_.find({tenant,reservation});
-    if(it==holds_.end()||it->second.route!=Route::External||it->second.lots<lots)
+    if(it==holds_.end()||it->second.route!=Route::External||
+       (lots>it->second.lots &&
+        lots-it->second.lots>it->second.cancelled_lots))
       return done(cmd,Status::ReservationNotFound);
     auto& view=orders_.at({tenant,it->second.order});
-    it->second.lots-=lots;
-    view.external-=lots;
+    const auto from_active=std::min(lots,it->second.lots);
+    const auto from_cancelled=lots-from_active;
+    it->second.lots-=from_active;
+    it->second.cancelled_lots-=from_cancelled;
+    view.external-=from_active;
+    view.cancelled-=from_cancelled;
     view.executed+=lots;
     external_fills_.emplace(Key{tenant,execution_id},std::pair{reservation,lots});
     return done(cmd,Status::Ok);
@@ -201,6 +209,7 @@ public:
     auto& view=orders_.at({tenant,it->second.order});
     view.external-=it->second.lots;
     view.cancelled+=it->second.lots;
+    it->second.cancelled_lots=it->second.lots;
     it->second.lots=0;
     it->second.cancel_pending=false;
     return done(cmd,Status::Ok);

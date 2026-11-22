@@ -153,6 +153,21 @@ int main() {
     assert(external_oms.confirm_cancel_external(74,1,7001) == oms::Status::Ok);
     assert(external_oms.snapshot(1,2001)->executed == 10);
     assert(external_oms.snapshot(1,2001)->cancelled == 50);
+    const auto delayed = make_report(21,21,901,2001,10,
+        contracts::Side::Buy,5);
+    assert(external_ingress.append(delayed).ack ==
+           execution::AckLevel::BusinessApplied);
+    assert(execution_flow::apply_confirmed_external(external_oms,external_ingress,
+        route,runtime::identity_of(delayed.envelope),76) ==
+        execution_flow::FlowStatus::Applied);
+    assert(external_oms.snapshot(1,2001)->executed == 15);
+    assert(external_oms.snapshot(1,2001)->cancelled == 45);
+  }
+  {
+    oms::DurableReservationLedger recovered(external_oms_path);
+    assert(recovered.healthy());
+    assert(recovered.snapshot(1,2001)->executed == 15);
+    assert(recovered.snapshot(1,2001)->cancelled == 45);
   }
   std::filesystem::remove(external_oms_path);
   std::filesystem::remove(external_ingress_path);
