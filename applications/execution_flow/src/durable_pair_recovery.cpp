@@ -355,6 +355,8 @@ FlowStatus DurablePairRecovery::reconcile(
   return finish_reconcile(result);
 }
 FlowStatus DurablePairRecovery::finish_reconcile(FlowStatus result) {
+  if (checkpointed_ && result==FlowStatus::NotCommitted)
+    return FlowStatus::Mismatch;
   if (result!=FlowStatus::Applied && result!=FlowStatus::Replay) return result;
   if (!checkpointed_) {
     Fields fields{}; fields[0]=binding_.command_id;

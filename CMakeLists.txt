@@ -44,7 +44,8 @@ endif()
 
 add_library(gtrader_execution_flow STATIC
   applications/execution_flow/src/confirmed_pair.cpp
-  applications/execution_flow/src/durable_pair_recovery.cpp)
+  applications/execution_flow/src/durable_pair_recovery.cpp
+  applications/execution_flow/src/source_registry.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")

@@ -734,6 +734,19 @@ void test_repair_rejects_changed_quarantined_source() {
   assert(!std::filesystem::exists(candidate));
 }
 
+void test_recovery_mode_never_creates_missing_wal() {
+  TempDirectory temp;
+  const auto path=temp.path/"missing.wal";
+  ExecutionIngressJournal missing(path,stream,{},
+      gtrader::execution::IngressOpenMode::RecoverExisting);
+  assert(!missing.healthy());
+  assert(!std::filesystem::exists(path));
+  { std::ofstream existing(path,std::ios::binary); }
+  ExecutionIngressJournal recovered(path,stream,{},
+      gtrader::execution::IngressOpenMode::RecoverExisting);
+  assert(recovered.healthy());
+}
+
 } // namespace
 
 int main() {
@@ -764,5 +777,6 @@ int main() {
   test_restart_creates_quarantine_after_committed_conflict();
   test_operator_prepares_corrected_replay_without_changing_source();
   test_repair_rejects_changed_quarantined_source();
+  test_recovery_mode_never_creates_missing_wal();
   std::cout << "execution ingress journal contract tests passed\n";
 }
