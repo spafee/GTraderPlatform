@@ -14,15 +14,15 @@ OMS owns order version and allocation of **executable** order quantity. Risk own
 - cancel unreserved quantity
 - snapshot remaining quantities
 
-The invariant for this prototype, which does not yet process confirmed fills, is:
-\`external_hold + internal_hold + cancelled + available = original_lots\`.
+The simulator's quantity invariant is:
+\`external_hold + internal_hold + executed + cancelled + available = original_lots\`.
 All values are unsigned integer lots with instrument-specific units; do not use for multi-asset conversion without Instrument Master metadata.
 
-Idempotency is scoped to \`(tenant,command_id)\`. An exact retry of a successful command returns \`Replay\`; an exact retry of a rejected command returns its first rejection, even if order state has since changed. Different arguments with the same ID return \`IdempotencyConflict\`. Rejected commands with valid IDs are recorded, including \`NoCapacity\` and \`NotFound\` (client must use a *new* ID for a different admission attempt). This result cache is process-local and is not restart-durable. OMS \`Side\` is the same strong type as \`contracts::Side\` used by Crossing and execution facts. Reservation IDs are tenant-scoped and tombstoned after release. Order revision mismatches are rejected. Internal pair allocation uses one local mutex; this is NOT a cross-node atomic commit. Distinct account/venue/instrument and buy/sell validation are minimal checks, NOT authorization.
+Idempotency is scoped to \`(tenant,command_id)\`. An exact retry of a successful command returns \`Replay\`; an exact retry of a rejected command returns its first rejection, even if order state has since changed. Different arguments with the same ID return \`IdempotencyConflict\`. Rejected commands with valid IDs are recorded, including \`NoCapacity\` and \`NotFound\` (client must use a *new* ID for a different admission attempt). In direct ReservationLedger use, this result cache is process-local; the durable wrapper journals results and rebuilds it after restart. OMS \`Side\` is the same strong type as \`contracts::Side\` used by Crossing and execution facts. Reservation IDs are tenant-scoped and tombstoned after release. Order revision mismatches are rejected. Internal pair allocation uses one local mutex; this is NOT a cross-node atomic commit. Distinct account/venue/instrument and buy/sell validation are minimal checks, NOT authorization.
 
 ## Consequences / limitations
-- Not connected to risk tokens, compliance authorization, matching engine, real gateway, ledger or settlement.
-- No durable event journal, WAL, crash recovery, fencing across failover, trusted execution facts, partial fill, cancel-replace across revisions or floating risk reservations.
+- Not connected to risk tokens, compliance authorization, a real gateway or settlement. The offline flow validates normalized Ledger facts; it does not authenticate a venue feed.
+- The local OMS journal supports restart replay, but not fencing across failover, live cancel-replace across revisions or floating risk reservations.
 - In the simulator, external holds remain until explicit release, confirmed fill, or cancel confirmation. Do not infer a market acknowledgment from an OMS request.
 - It is forbidden to route live orders using this ledger.
 - Do not merge PR as production-ready functionality.
