@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <vector>
 
 namespace gtrader::execution_flow {
@@ -50,6 +52,13 @@ public:
   [[nodiscard]] bool register_source(
       const execution::ExecutionIngressJournal& ingress);
 };
+
+using OpenedIngressSourcesV1=
+    std::vector<std::unique_ptr<execution::ExecutionIngressJournal>>;
+
+// Own all recovered journal locks through the caller's snapshot or scan.
+[[nodiscard]] std::optional<OpenedIngressSourcesV1> open_registered_sources(
+    const DurableIngressSourceRegistry& registry);
 
 // Preflight every registered WAL before applying any pair. A missing,
 // replaced, corrupt or locked source fails the whole scan closed.

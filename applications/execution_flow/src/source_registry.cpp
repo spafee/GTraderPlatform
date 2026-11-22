@@ -257,12 +257,10 @@ bool DurableIngressSourceRegistry::register_source(
   return true;
 }
 
-PairDirectoryScan reconcile_registered_pair_directory(
-    const std::filesystem::path& pairs_directory,
-    oms::DurableReservationLedger& oms,
+std::optional<OpenedIngressSourcesV1> open_registered_sources(
     const DurableIngressSourceRegistry& registry) {
-  if (!registry.healthy() || registry.sources().empty()) return {};
-  std::vector<std::unique_ptr<execution::ExecutionIngressJournal>> opened;
+  if (!registry.healthy() || registry.sources().empty()) return std::nullopt;
+  OpenedIngressSourcesV1 opened;
   opened.reserve(registry.sources().size());
   for (const auto& source : registry.sources()) {
     struct stat before{},after{};
@@ -270,7 +268,7 @@ PairDirectoryScan reconcile_registered_pair_directory(
         !S_ISREG(before.st_mode) ||
         static_cast<std::uint64_t>(before.st_dev)!=source.device ||
         static_cast<std::uint64_t>(before.st_ino)!=source.inode)
-      return {};
+      return std::nullopt;
     auto journal=std::make_unique<execution::ExecutionIngressJournal>(
         source.path,source.stream,std::function<int(int)>{},
         execution::IngressOpenMode::RecoverExisting);
@@ -278,13 +276,22 @@ PairDirectoryScan reconcile_registered_pair_directory(
         !S_ISREG(after.st_mode) ||
         static_cast<std::uint64_t>(after.st_dev)!=source.device ||
         static_cast<std::uint64_t>(after.st_ino)!=source.inode)
-      return {};
+      return std::nullopt;
     opened.push_back(std::move(journal));
   }
+  return opened;
+}
+
+PairDirectoryScan reconcile_registered_pair_directory(
+    const std::filesystem::path& pairs_directory,
+    oms::DurableReservationLedger& oms,
+    const DurableIngressSourceRegistry& registry) {
+  auto opened=open_registered_sources(registry);
+  if (!opened) return {};
   std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
       references;
-  references.reserve(opened.size());
-  for (const auto& journal : opened) references.push_back(*journal);
+  references.reserve(opened->size());
+  for (const auto& journal : *opened) references.push_back(*journal);
   return reconcile_pair_directory(pairs_directory,oms,references);
 }
 
