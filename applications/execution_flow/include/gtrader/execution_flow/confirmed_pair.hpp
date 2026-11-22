@@ -29,7 +29,7 @@ struct AdmittedExternalV1 {
 };
 
 enum class FlowStatus : std::uint8_t {
-  Applied, Replay, NotCommitted, Mismatch, OmsRejected
+  Applied, Replay, NotCommitted, Mismatch, OmsRejected, CheckpointIoError
 };
 
 [[nodiscard]] FlowStatus apply_confirmed_pair(
