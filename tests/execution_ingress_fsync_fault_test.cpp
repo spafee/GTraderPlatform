@@ -42,17 +42,27 @@ int main() {
   const char* directory = ::mkdtemp(pattern.data());
   assert(directory != nullptr);
   const auto path = std::filesystem::path(directory) / "fault.wal";
+  const auto other_path = std::filesystem::path(directory) / "healthy.wal";
+  const gtrader::execution::TradeReportV1 report{
+      {1, 1, 7, 90, 10, 800, 700, 1}, 500, 101, 3, 10, 4001,
+      7, 99, gtrader::contracts::Side::Buy, 4, 12345};
+  auto other_report = report;
+  other_report.envelope.partition_key = 8;
+  other_report.envelope.event_id = 2;
+  other_report.execution_id = 501;
   {
     gtrader::execution::ExecutionIngressJournal journal(path, {1, 90, 7, 42});
+    gtrader::execution::ExecutionIngressJournal other(other_path, {1, 90, 8, 42});
     assert(journal.healthy());
+    assert(other.healthy());
     struct stat wal_info {};
     assert(::stat(path.c_str(), &wal_info) == 0);
     target_device = wal_info.st_dev;
     target_inode = wal_info.st_ino;
     inject_failure = true;
-    const gtrader::execution::TradeReportV1 report{
-        {1, 1, 7, 90, 10, 800, 700, 1}, 500, 101, 3, 10, 4001,
-        7, 99, gtrader::contracts::Side::Buy, 4, 12345};
+    const auto other_result = other.append(other_report);
+    assert(other_result.ack == gtrader::execution::AckLevel::BusinessApplied);
+    assert(other.ledger().size() == 1);
     const auto result = journal.append(report);
     inject_failure = false;
     assert(injected_calls == 1);
@@ -61,6 +71,22 @@ int main() {
     assert(!journal.healthy());
     assert(journal.last_durable_sequence() == 0);
     assert(journal.ledger().size() == 0);
+  }
+  {
+    gtrader::execution::ExecutionIngressJournal other(other_path, {1, 90, 8, 42});
+    assert(other.healthy());
+    assert(other.last_durable_sequence() == 10);
+    assert(other.ledger().size() == 1);
+  }
+  for (int recovery = 0; recovery < 3; ++recovery) {
+    gtrader::execution::ExecutionIngressJournal journal(path, {1, 90, 7, 42});
+    assert(journal.healthy());
+    assert(journal.last_durable_sequence() == 10);
+    assert(journal.ledger().size() == 1);
+    const auto replay = journal.append(report);
+    assert(replay.status == gtrader::execution::IngressAppendStatus::Replay);
+    assert(replay.ack == gtrader::execution::AckLevel::BusinessApplied);
+    assert(journal.ledger().size() == 1);
   }
   std::filesystem::remove_all(directory);
 }
