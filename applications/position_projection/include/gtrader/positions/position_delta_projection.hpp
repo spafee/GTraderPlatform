@@ -10,6 +10,10 @@
 #include <tuple>
 #include <vector>
 
+namespace gtrader::execution_flow {
+class DurableIngressSourceRegistry;
+}
+
 namespace gtrader::positions {
 
 struct PositionSourceCursorV1 {
@@ -33,6 +37,8 @@ public:
   [[nodiscard]] static std::optional<PositionDeltaProjectionV1> rebuild(
       const std::vector<std::reference_wrapper<
           const execution::ExecutionIngressJournal>>& sources);
+  [[nodiscard]] static std::optional<PositionDeltaProjectionV1> rebuild(
+      const execution_flow::DurableIngressSourceRegistry& registry);
   [[nodiscard]] std::optional<std::int64_t> delta_lots(
       std::uint64_t tenant_id, std::uint64_t account_id,
       std::uint64_t instrument_id) const;

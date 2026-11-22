@@ -142,11 +142,7 @@ int main() {
         pairs_dir,oms,registry);
     assert(scan.scanned && scan.entries.size()==1);
     assert(scan.entries[0].checkpointed);
-    execution::ExecutionIngressJournal buy_ingress(buy_path,buy_stream);
-    execution::ExecutionIngressJournal sell_ingress(sell_path,sell_stream);
-    std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
-        sources{buy_ingress,sell_ingress};
-    const auto projection=positions::PositionDeltaProjectionV1::rebuild(sources);
+    const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
     assert(projection && projection->source_fact_count()==2);
     assert(projection->source_cursors().size()==2);
     assert(projection->source_cursors()[0].stream.partition_key==7);
@@ -212,6 +208,7 @@ int main() {
     const auto rejected=execution_flow::reconcile_registered_pair_directory(
         pairs_dir,oms,registry);
     assert(!rejected.scanned);
+    assert(!positions::PositionDeltaProjectionV1::rebuild(registry));
     assert(oms.snapshot(1,1001)->executed==30);
     std::filesystem::remove(sell_path);
     std::filesystem::rename(backup,sell_path);

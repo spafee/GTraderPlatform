@@ -1,10 +1,22 @@
 #include <gtrader/positions/position_delta_projection.hpp>
+#include <gtrader/execution_flow/source_registry.hpp>
 
 #include <algorithm>
 #include <limits>
 #include <set>
 
 namespace gtrader::positions {
+
+std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
+    const execution_flow::DurableIngressSourceRegistry& registry) {
+  auto opened=execution_flow::open_registered_sources(registry);
+  if (!opened) return std::nullopt;
+  std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
+      sources;
+  sources.reserve(opened->size());
+  for (const auto& journal : *opened) sources.push_back(*journal);
+  return rebuild(sources);
+}
 
 std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
     const execution::ExecutionIngressJournal& ingress) {
