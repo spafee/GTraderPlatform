@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/positions/position_delta_projection.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -124,6 +125,18 @@ int main() {
         pairs_dir,oms,sources);
     assert(scan.scanned && scan.entries.size()==1);
     assert(scan.entries[0].checkpointed);
+    const auto projection=positions::PositionDeltaProjectionV1::rebuild(sources);
+    assert(projection && projection->source_fact_count()==2);
+    assert(projection->source_cursors().size()==2);
+    assert(projection->source_cursors()[0].stream.partition_key==7);
+    assert(projection->source_cursors()[0].last_classified_sequence==10);
+    assert(projection->source_cursors()[0].fact_count==1);
+    assert(projection->source_cursors()[1].stream.partition_key==8);
+    assert(projection->source_cursors()[1].last_classified_sequence==20);
+    assert(projection->source_cursors()[1].fact_count==1);
+    assert(!projection->source_sequence().has_value());
+    assert(projection->delta_lots(1,10,99)==30);
+    assert(projection->delta_lots(1,20,99)==-30);
     if (restart==0)
       assert(scan.entries[0].flow_status==execution_flow::FlowStatus::Applied);
     assert(oms.snapshot(1,1001)->executed==30);

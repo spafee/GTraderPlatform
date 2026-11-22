@@ -2,8 +2,10 @@
 
 #include <cassert>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 int main() {
   using namespace gtrader;
@@ -47,6 +49,20 @@ int main() {
     assert(replay && replay->source_fact_count()==2);
     assert(replay->source_sequence()==11);
     assert(replay->delta_lots(1,10,99)==2);
+  }
+  {
+    execution::ExecutionIngressJournal first(path,stream);
+    execution::ExecutionIngressJournal second(directory/"other.wal",
+                                              {1,91,8,43});
+    auto duplicate=buy;
+    duplicate.envelope={3,1,8,91,20,800,700,1};
+    assert(second.append(duplicate).ack==
+           execution::AckLevel::BusinessApplied);
+    std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
+        sources{first,second};
+    assert(!positions::PositionDeltaProjectionV1::rebuild(sources));
+    sources={first,first};
+    assert(!positions::PositionDeltaProjectionV1::rebuild(sources));
   }
   std::filesystem::remove_all(directory);
 }

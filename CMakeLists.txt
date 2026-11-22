@@ -165,7 +165,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_cross_partition_recovery_test
     tests/cross_partition_recovery_test.cpp)
   target_link_libraries(gtrader_cross_partition_recovery_test PRIVATE
-    gtrader_execution_flow)
+    gtrader_execution_flow gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_cross_partition_recovery_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
