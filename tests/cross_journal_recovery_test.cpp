@@ -135,6 +135,45 @@ int main() {
     assert(registration.binding().admitted.buy_reservation_id == 5001);
   }
 
+  const auto uncertain_oms_path=directory/"oms-uncertain.wal";
+  std::filesystem::copy_file(oms_path,uncertain_oms_path);
+  const auto pre_fill_size=std::filesystem::file_size(uncertain_oms_path);
+  const auto failed_oms_child=::fork();
+  assert(failed_oms_child>=0);
+  if (failed_oms_child==0) {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(uncertain_oms_path);
+    assert(ingress.healthy() && oms.healthy());
+    struct stat info {};
+    assert(::stat(uncertain_oms_path.c_str(),&info)==0);
+    checkpoint_device=info.st_dev;
+    checkpoint_inode=info.st_ino;
+    failed_syncs=0;
+    fail_checkpoint_sync=true;
+    assert(execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        buy_event,sell_event,2)==execution_flow::FlowStatus::OmsRejected);
+    fail_checkpoint_sync=false;
+    assert(failed_syncs==1 && !oms.healthy());
+    ::_exit(0); // OMS frame written, fsync failed, ACK uncertain
+  }
+  wait_success(failed_oms_child);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(uncertain_oms_path);
+    assert(oms.healthy() && oms.snapshot(1,1001)->executed==30);
+    assert(execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        buy_event,sell_event,2)==execution_flow::FlowStatus::Replay);
+  }
+  std::filesystem::resize_file(uncertain_oms_path,pre_fill_size);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(uncertain_oms_path);
+    assert(oms.healthy() && oms.snapshot(1,1001)->executed==0);
+    assert(execution_flow::apply_confirmed_pair(oms,ingress,admitted,
+        buy_event,sell_event,2)==execution_flow::FlowStatus::Applied);
+    assert(oms.snapshot(1,1001)->executed==30);
+  }
+
   const auto oms_child = ::fork();
   assert(oms_child >= 0);
   if (oms_child == 0) {
