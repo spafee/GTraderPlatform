@@ -88,5 +88,35 @@ int main() {
     assert(replay.ack == gtrader::execution::AckLevel::BusinessApplied);
     assert(journal.ledger().size() == 1);
   }
+  const auto lost_path = std::filesystem::path(directory) / "lost.wal";
+  {
+    gtrader::execution::ExecutionIngressJournal journal(lost_path,
+                                                         {1, 90, 7, 42});
+    assert(journal.healthy());
+    struct stat wal_info {};
+    assert(::stat(lost_path.c_str(), &wal_info) == 0);
+    target_device = wal_info.st_dev;
+    target_inode = wal_info.st_ino;
+    injected_calls = 0;
+    inject_failure = true;
+    const auto result = journal.append(report);
+    inject_failure = false;
+    assert(injected_calls == 1);
+    assert(result.status == gtrader::execution::IngressAppendStatus::IoError);
+    assert(result.ack == gtrader::execution::AckLevel::TransportAccepted);
+    assert(journal.ledger().size() == 0);
+  }
+  // Model a crash that lost the unacknowledged frame after fsync failed.
+  std::filesystem::resize_file(lost_path, 0);
+  {
+    gtrader::execution::ExecutionIngressJournal journal(lost_path,
+                                                         {1, 90, 7, 42});
+    assert(journal.healthy());
+    assert(journal.last_durable_sequence() == 0);
+    assert(journal.ledger().size() == 0);
+    const auto retry = journal.append(report);
+    assert(retry.ack == gtrader::execution::AckLevel::BusinessApplied);
+    assert(journal.ledger().size() == 1);
+  }
   std::filesystem::remove_all(directory);
 }
