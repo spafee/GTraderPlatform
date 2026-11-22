@@ -1,7 +1,9 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution_flow/source_registry.hpp>
 
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <sys/wait.h>
@@ -27,6 +29,7 @@ int main() {
   const auto oms_path=dir/"oms.wal";
   const auto buy_path=dir/"buy.wal";
   const auto sell_path=dir/"sell.wal";
+  const auto registry_path=dir/"sources.gts";
   const execution::IngressStreamV1 buy_stream{1,90,7,42};
   const execution::IngressStreamV1 sell_stream{1,91,8,43};
   const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
@@ -51,6 +54,21 @@ int main() {
       runtime::identity_of(sell_report.envelope),2};
   const execution_flow::PairBindingV2 binding{original,42,43};
   const auto binding_path=execution_flow::pair_binding_path(pairs_dir,original);
+  {
+    execution::ExecutionIngressJournal buy_ingress(buy_path,buy_stream);
+    execution::ExecutionIngressJournal sell_ingress(sell_path,sell_stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(registry.healthy());
+    assert(registry.register_source(buy_ingress));
+    assert(registry.register_source(buy_ingress));
+    assert(registry.register_source(sell_ingress));
+    assert(registry.sources().size()==2);
+    execution_flow::DurableIngressSourceRegistry concurrent(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(!concurrent.healthy());
+    assert(concurrent.status()==
+           execution_flow::SourceRegistryStatus::WriterBusy);
+  }
   {
     oms::DurableReservationLedger oms(oms_path);
     assert(oms.healthy());
@@ -115,13 +133,12 @@ int main() {
     assert(oms.snapshot(1,1001)->executed==0);
   }
   for (int restart=0;restart<3;++restart) {
-    execution::ExecutionIngressJournal buy_ingress(buy_path,buy_stream);
-    execution::ExecutionIngressJournal sell_ingress(sell_path,sell_stream);
     oms::DurableReservationLedger oms(oms_path);
-    std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
-        sources{buy_ingress,sell_ingress};
-    const auto scan=execution_flow::reconcile_pair_directory(
-        pairs_dir,oms,sources);
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(registry.healthy());
+    const auto scan=execution_flow::reconcile_registered_pair_directory(
+        pairs_dir,oms,registry);
     assert(scan.scanned && scan.entries.size()==1);
     assert(scan.entries[0].checkpointed);
     if (restart==0)
@@ -168,5 +185,76 @@ int main() {
   assert(!mismatch.healthy());
   assert(mismatch.recovery_status()==
          execution_flow::PairRecoveryStatus::BindingMismatch);
+  {
+    const auto backup=dir/"sell-backup.wal";
+    std::filesystem::rename(sell_path,backup);
+    { std::ofstream replacement(sell_path,std::ios::binary); }
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    const auto rejected=execution_flow::reconcile_registered_pair_directory(
+        pairs_dir,oms,registry);
+    assert(!rejected.scanned);
+    assert(oms.snapshot(1,1001)->executed==30);
+    std::filesystem::remove(sell_path);
+    std::filesystem::rename(backup,sell_path);
+  }
+  {
+    const auto torn_path=dir/"torn-sources.gts";
+    std::filesystem::copy_file(registry_path,torn_path);
+    { std::ofstream torn(torn_path,std::ios::binary|std::ios::app);
+      torn.write("GTS1",4); }
+    execution_flow::DurableIngressSourceRegistry registry(
+        torn_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(registry.healthy() && registry.sources().size()==2);
+    assert(std::filesystem::file_size(torn_path)==
+           std::filesystem::file_size(registry_path));
+  }
+  {
+    const auto empty_path=dir/"empty-sources.gts";
+    { std::ofstream empty(empty_path,std::ios::binary);
+      empty.write("GTS1",4); }
+    execution_flow::DurableIngressSourceRegistry registry(
+        empty_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(!registry.healthy());
+    assert(registry.status()==
+           execution_flow::SourceRegistryStatus::MissingRegistry);
+  }
+  {
+    const auto corrupt_path=dir/"corrupt-sources.gts";
+    std::filesystem::copy_file(registry_path,corrupt_path);
+    { std::fstream corrupt(corrupt_path,std::ios::in|std::ios::out|
+                                       std::ios::binary);
+      corrupt.seekp(20); corrupt.put('x'); }
+    execution_flow::DurableIngressSourceRegistry registry(
+        corrupt_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(!registry.healthy());
+    assert(registry.status()==
+           execution_flow::SourceRegistryStatus::CorruptJournal);
+  }
+  {
+    const auto swapped_path=dir/"swapped.wal";
+    const auto backup=dir/"swapped-backup.wal";
+    execution::ExecutionIngressJournal ingress(swapped_path,{1,92,9,45});
+    assert(ingress.healthy());
+    std::filesystem::rename(swapped_path,backup);
+    { std::ofstream replacement(swapped_path,std::ios::binary); }
+    execution_flow::DurableIngressSourceRegistry registry(dir/"swapped.gts");
+    assert(!registry.register_source(ingress));
+    assert(registry.status()==
+           execution_flow::SourceRegistryStatus::SourceMismatch);
+  }
+  {
+    { std::ofstream truncated(buy_path,std::ios::binary|std::ios::trunc); }
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    const auto lost_fact=execution_flow::reconcile_registered_pair_directory(
+        pairs_dir,oms,registry);
+    assert(lost_fact.scanned && lost_fact.entries.size()==1);
+    assert(lost_fact.entries[0].checkpointed);
+    assert(lost_fact.entries[0].flow_status==execution_flow::FlowStatus::Mismatch);
+    assert(oms.snapshot(1,1001)->executed==30);
+  }
   std::filesystem::remove_all(dir);
 }

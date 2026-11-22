@@ -50,6 +50,10 @@ enum class JournalRecoveryStatus : std::uint8_t {
   BusinessConflict
 };
 
+enum class IngressOpenMode : std::uint8_t {
+  CreateIfMissing, RecoverExisting
+};
+
 struct IngressAppendResult {
   IngressAppendStatus status{IngressAppendStatus::NotHealthy};
   AckLevel ack{AckLevel::TransportAccepted};
@@ -119,7 +123,8 @@ class ExecutionIngressJournal {
 
 public:
   ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
-                          std::function<int(int)> before_sync = {});
+                          std::function<int(int)> before_sync = {},
+                          IngressOpenMode mode=IngressOpenMode::CreateIfMissing);
   ~ExecutionIngressJournal();
 
   ExecutionIngressJournal(const ExecutionIngressJournal&) = delete;
@@ -135,6 +140,10 @@ public:
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;
   [[nodiscard]] std::uint64_t last_classified_sequence() const noexcept;
   [[nodiscard]] IngressStreamV1 stream() const noexcept { return stream_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] const ExecutionFactLedger& ledger() const noexcept;
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;

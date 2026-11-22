@@ -265,15 +265,16 @@ IngressAppendStatus status_for(AppendStatus status) noexcept {
 
 ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
                                                  IngressStreamV1 stream,
-                                                 std::function<int(int)> before_sync)
+                                                 std::function<int(int)> before_sync,
+                                                 IngressOpenMode mode)
     : path_(std::move(path)), before_sync_(std::move(before_sync)), stream_(stream) {
   if (stream_.tenant_id == 0 || stream_.producer_id == 0 ||
       stream_.partition_key == 0 || stream_.epoch == 0) {
     fail(JournalRecoveryStatus::CorruptJournal);
     return;
   }
-  descriptor_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC |
-                                          O_NOFOLLOW,
+  descriptor_ = ::open(path_.c_str(), O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW |
+      (mode==IngressOpenMode::CreateIfMissing ? O_CREAT : 0),
                        S_IRUSR | S_IWUSR);
   if (descriptor_ < 0) {
     fail(JournalRecoveryStatus::IoError);
@@ -773,6 +774,9 @@ const ExecutionFactLedger& ExecutionIngressJournal::ledger() const noexcept {
 }
 
 bool ExecutionIngressJournal::healthy() const noexcept { return healthy_; }
+bool ExecutionIngressJournal::path_identity_matches() const noexcept {
+  return healthy_ && descriptor_>=0 && same_file_at_path(descriptor_,path_);
+}
 
 JournalRecoveryStatus ExecutionIngressJournal::recovery_status() const noexcept {
   return recovery_status_;
