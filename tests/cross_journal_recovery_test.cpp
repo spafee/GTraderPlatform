@@ -1,6 +1,7 @@
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
+#include <gtrader/execution_flow/source_registry.hpp>
 
 #include <cassert>
 #include <atomic>
@@ -274,7 +275,14 @@ int main() {
     assert(positions->delta_lots(1,20,99) == -30);
   }
   const auto pairs_directory = directory / "pairs";
+  const auto registry_path = directory / "sources.gts";
   std::filesystem::create_directory(pairs_directory);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(ingress.healthy() && registry.healthy());
+    assert(registry.register_source(ingress));
+  }
   auto later = binding;
   later.command_id = 3;
   later.buy_event.event_id = 99;
@@ -287,10 +295,11 @@ int main() {
     assert(first.healthy() && second.healthy());
   }
   {
-    execution::ExecutionIngressJournal ingress(ingress_path,stream);
     oms::DurableReservationLedger oms(oms_path);
-    const auto scan = execution_flow::reconcile_pair_directory(
-        pairs_directory,oms,ingress);
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto scan = execution_flow::reconcile_registered_pair_directory(
+        pairs_directory,oms,registry);
     assert(scan.scanned && scan.entries.size() == 2);
     assert(scan.entries[0].flow_status == execution_flow::FlowStatus::Replay);
     assert(scan.entries[0].checkpointed);
@@ -299,22 +308,63 @@ int main() {
     assert(!scan.entries[1].checkpointed);
   }
   {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    auto second_buy=buy_report;
+    second_buy.envelope.event_id=99;
+    second_buy.envelope.producer_sequence=12;
+    second_buy.execution_id=503;
+    second_buy.quantity_lots=10;
+    auto second_sell=sell_report;
+    second_sell.envelope.event_id=100;
+    second_sell.envelope.producer_sequence=13;
+    second_sell.execution_id=504;
+    second_sell.quantity_lots=10;
+    assert(ingress.append(second_buy).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(ingress.append(second_sell).ack==
+           execution::AckLevel::BusinessApplied);
+  }
+  {
     std::ofstream corrupt(execution_flow::pair_binding_path(
         pairs_directory,1,4),std::ios::binary);
     corrupt.write("bad",3);
   }
   {
-    execution::ExecutionIngressJournal ingress(ingress_path,stream);
     oms::DurableReservationLedger oms(oms_path);
-    const auto scan = execution_flow::reconcile_pair_directory(
-        pairs_directory,oms,ingress);
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto scan = execution_flow::reconcile_registered_pair_directory(
+        pairs_directory,oms,registry);
     assert(scan.scanned && scan.entries.size() == 3);
     assert(scan.entries[0].checkpointed);
     assert(scan.entries[1].flow_status ==
-           execution_flow::FlowStatus::NotCommitted);
+           execution_flow::FlowStatus::Applied);
+    assert(scan.entries[1].checkpointed);
+    assert(oms.snapshot(1,1001)->executed==40);
+    assert(oms.snapshot(1,1002)->executed==40);
+    const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
+    assert(projection && projection->source_fact_count()==4);
+    assert(projection->delta_lots(1,10,99)==40);
+    assert(projection->delta_lots(1,20,99)==-40);
     assert(scan.entries[2].recovery_status ==
            execution_flow::PairRecoveryStatus::CorruptJournal);
     assert(!scan.entries[2].flow_status.has_value());
+  }
+  {
+    oms::DurableReservationLedger oms(oms_path);
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto scan=execution_flow::reconcile_registered_pair_directory(
+        pairs_directory,oms,registry);
+    assert(scan.scanned && scan.entries.size()==3);
+    assert(scan.entries[0].flow_status==execution_flow::FlowStatus::Replay);
+    assert(scan.entries[1].flow_status==execution_flow::FlowStatus::Replay);
+    assert(oms.snapshot(1,1001)->executed==40);
+    assert(oms.snapshot(1,1002)->executed==40);
+    const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
+    assert(projection && projection->source_fact_count()==4);
+    assert(projection->delta_lots(1,10,99)==40);
+    assert(projection->delta_lots(1,20,99)==-40);
   }
   auto changed = binding;
   changed.admitted.buy_reservation_id = 9999;
