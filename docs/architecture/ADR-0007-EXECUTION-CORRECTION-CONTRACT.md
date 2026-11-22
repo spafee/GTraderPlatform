@@ -1,0 +1,34 @@
+# ADR-0007: Versioned execution correction contract
+
+Status: Proposed contract; no V2 ingestion or correction application is implemented. Simulation and offline review only.
+
+## Authority and trigger
+
+A venue may cancel or correct an execution after the original `TradeReportV1` became `BusinessApplied`. That later message must be an immutable **new event**, never an edit to the GTW1 input or the existing Fact Ledger entry. Ingress owns the raw stream sequence and durable receipt; the Fact Ledger validates the economic chain; OMS owns the order fill and reservation adjustment; Position Projection derives the effective lots from validated facts. A Crossing candidate or a locally inferred price change is not a correction trigger. Actual venue protocol identity and correction semantics must be supplied by an adapter before this contract can be enabled outside simulation.
+
+## Proposed V2 logical event
+
+The wire schema is not specified by a C++ struct. A future versioned ingress format must carry these logical fields explicitly and retain the raw venue message for audit:
+
+| Field | Required meaning |
+| --- | --- |
+| `schema_version`, `event_kind` | New correction schema version; `Reverse` or `Replace`, never a V1 ordinary trade kind. |
+| `source_event_key` | Immutable `(tenant_id, producer_id, partition_key, epoch, event_id)` plus raw producer sequence. It identifies this correction delivery, not the original execution. |
+| `correction_id` | Stable idempotency key scoped by `(tenant_id, venue_id, venue_session_id)`; identical redelivery must replay the first result. |
+| `target_execution_key` | `(tenant_id, venue_id, venue_session_id, execution_id)` of the original economic execution. |
+| `target_source_event_key` | Original immutable event key plus the GTW source epoch, so reused venue identifiers cannot silently retarget a chain. V2 Ledger storage must retain that epoch; the current V1 Ledger snapshot does not. |
+| `revision`, `predecessor_revision` | Monotonic chain position. The original trade is revision 0; each correction names exactly the accepted previous revision. |
+| `replacement` | For `Replace`, a complete corrected account, instrument, side, order/revision, integer lot quantity and tick price. For `Reverse`, absent. Partial patches are forbidden. |
+| `reason`, `venue_evidence` | Versioned reason and raw protocol reference; unavailable evidence blocks production mapping rather than being fabricated. |
+
+The original execution key remains stable across revisions. `correction_id` is not a replacement `execution_id`, and a corrected lot quantity is the new **total effective quantity**, not a delta to append. Changing tenant or target execution identity is invalid. Account, instrument, side or order changes require an adapter-supported venue correction and OMS validation; the projector must not accept such changes by itself.
+
+## Acceptance and replay rules
+
+The Ledger admits a correction as `BusinessApplied` only after finding its target original and exact predecessor revision. An identical `(source_event_key, correction_id, payload)` is a replay. Reuse of either key with different content, a fork at one revision, a revision gap, or a target mismatch is a conflict. Arrival before the original or a predecessor remains pending/quarantined with an explicit backfill request; it must not affect OMS or Position Projection. Reconnect epochs remain part of source identity and cannot reset the correction chain. A recovered WAL must reconstruct the same accepted chain and conflict state before any consumer ACK advances.
+
+The effective contribution of a validated chain is the latest accepted revision: original V1 trade until corrected, zero after `Reverse`, or the full `replacement` after `Replace`. Rebuild subtracts the prior effective contribution and adds the new one using checked signed arithmetic. It must not append a second independent trade. If a subscribed chain is incomplete or conflicting, the affected projected position is unavailable; zero must not stand in for missing evidence. A corrected fill needs a separate durable OMS correction command and cross-journal checkpoint, idempotent on `correction_id`, before it can be reported reconciled. Reusing `apply_pair_fill` or `apply_external_fill` would double count.
+
+## Required verification before enabling V2
+
+Tests must cover identical redelivery, changed-payload reuse, correction before original, predecessor gap, two competing revisions, reverse and replacement arithmetic, changed account/side rejection or explicit OMS handling, crash after Ingress durability, crash after Ledger application, crash after OMS correction fsync but before ACK, checkpoint fsync uncertainty, and repeated restart. Run the combined Linux/macOS Debug/Release matrix on the exact PR head. The current V1 ingestion and projection remain unchanged until the V2 wire format, venue adapter mapping, Ledger chain validator and OMS correction operation exist and pass those tests.

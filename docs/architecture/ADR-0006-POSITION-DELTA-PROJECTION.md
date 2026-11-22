@@ -19,3 +19,5 @@ The cross-journal test also observes a real recovery lag window: two Ledger fact
 ## Correction and next contract
 
 V1 `TradeReportV1` has no correction link, reversal kind or venue protocol evidence. A correction must therefore not be encoded as an ordinary V1 trade. A later version needs an immutable correction event naming the original economic identity, its own source identity and schema version, and explicit reversal/replacement arithmetic. The Fact Ledger must validate that chain before the projection consumes it. Until then, this module is simulation only. Complete multi-partition coverage still requires a governed subscription manifest and a consistent cross-stream snapshot; no global position or exactly-once claim follows from either the caller-supplied or locally registered source set.
+
+[ADR-0007](ADR-0007-EXECUTION-CORRECTION-CONTRACT.md) records the proposed V2 correction identity, predecessor and replay contract. It is a design gate: no V2 correction is currently accepted by Ingress, Ledger, OMS or this projector.
