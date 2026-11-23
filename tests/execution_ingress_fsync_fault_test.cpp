@@ -158,34 +158,46 @@ int main() {
   const auto short_path = std::filesystem::path(directory) / "short.wal";
   auto short_report = other_report;
   short_report.envelope.partition_key = 9;
+  auto next_report = short_report;
+  next_report.envelope.event_id = 3;
+  next_report.envelope.producer_sequence = 11;
+  next_report.execution_id = 502;
   {
     gtrader::execution::ExecutionIngressJournal journal(short_path,
                                                          {1, 90, 9, 42});
     assert(journal.healthy());
+    assert(journal.append(short_report).ack ==
+           gtrader::execution::AckLevel::BusinessApplied);
+    assert(journal.last_durable_sequence() == 10);
+    assert(journal.ledger().size() == 1);
     struct stat wal_info {};
     assert(::stat(short_path.c_str(), &wal_info) == 0);
     target_device = wal_info.st_dev;
     target_inode = wal_info.st_ino;
     injected_writes = 0;
     inject_short_write = true;
-    const auto result = journal.append(short_report);
+    const auto result = journal.append(next_report);
     inject_short_write = false;
     assert(injected_writes == 2);
     assert(result.status ==
            gtrader::execution::IngressAppendStatus::IoError);
     assert(result.ack ==
            gtrader::execution::AckLevel::TransportAccepted);
-    assert(!journal.healthy() && journal.ledger().size() == 0);
+    assert(!journal.healthy() && journal.ledger().size() == 1);
   }
   {
     gtrader::execution::ExecutionIngressJournal recovered(short_path,
                                                             {1, 90, 9, 42});
     assert(recovered.healthy());
-    assert(recovered.last_durable_sequence() == 0);
-    assert(recovered.ledger().size() == 0);
-    const auto retry = recovered.append(short_report);
-    assert(retry.ack == gtrader::execution::AckLevel::BusinessApplied);
+    assert(recovered.last_durable_sequence() == 10);
     assert(recovered.ledger().size() == 1);
+    const auto replay = recovered.append(short_report);
+    assert(replay.status == gtrader::execution::IngressAppendStatus::Replay);
+    assert(recovered.ledger().size() == 1);
+    const auto retry = recovered.append(next_report);
+    assert(retry.ack == gtrader::execution::AckLevel::BusinessApplied);
+    assert(recovered.last_durable_sequence() == 11);
+    assert(recovered.ledger().size() == 2);
   }
   std::filesystem::remove_all(directory);
 }
