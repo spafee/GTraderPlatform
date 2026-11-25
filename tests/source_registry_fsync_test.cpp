@@ -6,6 +6,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
+#include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -14,8 +15,12 @@
 namespace {
 std::atomic<bool> inject_failure{false};
 std::atomic<int> failed_syncs{0};
+std::atomic<bool> replace_wal_during_sync{false};
+std::atomic<int> replaced_wals{0};
 dev_t target_device{};
 ino_t target_inode{};
+std::string wal_to_replace;
+std::string wal_backup;
 }
 
 extern "C" int fsync(int descriptor) {
@@ -25,6 +30,16 @@ extern "C" int fsync(int descriptor) {
     ++failed_syncs;
     errno=EIO;
     return -1;
+  }
+  if (replace_wal_during_sync.load() && ::fstat(descriptor,&info)==0 &&
+      info.st_dev==target_device && info.st_ino==target_inode) {
+    replace_wal_during_sync=false;
+    assert(::rename(wal_to_replace.c_str(),wal_backup.c_str())==0);
+    const int replacement=::open(wal_to_replace.c_str(),
+                                 O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(replacement>=0);
+    assert(::close(replacement)==0);
+    ++replaced_wals;
   }
   using Sync=int (*)(int);
   static const Sync real_sync=[] {
@@ -80,6 +95,31 @@ int main() {
     assert(!lost.healthy());
     assert(lost.status()==
            execution_flow::SourceRegistryStatus::MissingRegistry);
+  }
+  {
+    const auto race_wal=directory/"race.wal";
+    const auto race_registry=directory/"race.gts";
+    execution::ExecutionIngressJournal ingress(race_wal,{1,91,8,43});
+    execution_flow::DurableIngressSourceRegistry registry(race_registry);
+    assert(ingress.healthy() && registry.healthy());
+    struct stat info{};
+    assert(::stat(race_registry.c_str(),&info)==0);
+    target_device=info.st_dev; target_inode=info.st_ino;
+    wal_to_replace=race_wal.string();
+    wal_backup=(directory/"race-backup.wal").string();
+    replace_wal_during_sync=true;
+    assert(!registry.register_source(ingress));
+    assert(replaced_wals==1);
+    assert(!registry.healthy());
+    assert(registry.status()==
+           execution_flow::SourceRegistryStatus::SourceMismatch);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry recovered(
+        directory/"race.gts",
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(recovered.healthy() && recovered.sources().size()==1);
+    assert(!execution_flow::open_registered_sources(recovered));
   }
   fs::remove_all(directory);
 }

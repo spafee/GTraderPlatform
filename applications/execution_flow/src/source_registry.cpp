@@ -241,6 +241,9 @@ bool DurableIngressSourceRegistry::register_source(
   const RegisteredIngressSourceV1 source{
       ingress.stream(),ingress.path(),static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino)};
+  if (!ingress.path_identity_matches()) {
+    fail(SourceRegistryStatus::SourceMismatch); return false;
+  }
   for (const auto& existing : sources_) {
     if (same_registration(existing,source)) return true;
     if (same_stream(existing.stream,source.stream) ||
@@ -252,6 +255,14 @@ bool DurableIngressSourceRegistry::register_source(
   if (!same_file(descriptor_,path_) || !write_all(descriptor_,frame) ||
       ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
     fail(SourceRegistryStatus::IoError); return false;
+  }
+  struct stat current{};
+  if (!ingress.path_identity_matches() ||
+      ::lstat(ingress.path().c_str(),&current)!=0 ||
+      !S_ISREG(current.st_mode) ||
+      static_cast<std::uint64_t>(current.st_dev)!=source.device ||
+      static_cast<std::uint64_t>(current.st_ino)!=source.inode) {
+    fail(SourceRegistryStatus::SourceMismatch); return false;
   }
   sources_.push_back(source);
   return true;
