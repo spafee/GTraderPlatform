@@ -172,6 +172,9 @@ DurableIngressSourceRegistry::DurableIngressSourceRegistry(
 DurableIngressSourceRegistry::~DurableIngressSourceRegistry() {
   if (descriptor_>=0) ::close(descriptor_);
 }
+bool DurableIngressSourceRegistry::path_identity_matches() const noexcept {
+  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+}
 void DurableIngressSourceRegistry::fail(SourceRegistryStatus status) noexcept {
   healthy_=false; status_=status;
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
@@ -270,7 +273,8 @@ bool DurableIngressSourceRegistry::register_source(
 
 std::optional<OpenedIngressSourcesV1> open_registered_sources(
     const DurableIngressSourceRegistry& registry) {
-  if (!registry.healthy() || registry.sources().empty()) return std::nullopt;
+  if (!registry.path_identity_matches() || registry.sources().empty())
+    return std::nullopt;
   OpenedIngressSourcesV1 opened;
   opened.reserve(registry.sources().size());
   for (const auto& source : registry.sources()) {
@@ -290,6 +294,7 @@ std::optional<OpenedIngressSourcesV1> open_registered_sources(
       return std::nullopt;
     opened.push_back(std::move(journal));
   }
+  if (!registry.path_identity_matches()) return std::nullopt;
   return opened;
 }
 
