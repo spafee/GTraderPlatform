@@ -32,6 +32,8 @@ public:
   [[nodiscard]] std::uint64_t generation() const noexcept {
     return generation_;
   }
+  [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> file_identity()
+      const noexcept { return {device_,inode_}; }
   [[nodiscard]] const std::vector<execution::IngressStreamV1>& required()
       const noexcept { return required_; }
   [[nodiscard]] bool matches(const DurableIngressSourceRegistry& registry)

@@ -167,7 +167,15 @@ int main() {
     assert(scan.scanned && scan.entries.size()==1);
     assert(scan.entries[0].checkpointed);
     const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
-    assert(positions::PositionDeltaProjectionV1::rebuild(*manifest,registry));
+    const auto fixed=positions::PositionDeltaProjectionV1::rebuild(
+        *manifest,registry);
+    assert(fixed && fixed->snapshot_token());
+    assert(fixed->snapshot_token()->manifest_generation==1);
+    assert(fixed->snapshot_token()->sources.size()==2);
+    assert(fixed->snapshot_token()->sources[0].durable_sequence==10);
+    assert(fixed->snapshot_token()->sources[0].cursor.fact_count==1);
+    assert(fixed->snapshot_token()->sources[0].device==registry.sources()[0].device);
+    assert(fixed->snapshot_token()->sources[1].durable_sequence==20);
     assert(projection && projection->source_fact_count()==2);
     assert(projection->source_cursors().size()==2);
     assert(projection->source_cursors()[0].stream.partition_key==7);

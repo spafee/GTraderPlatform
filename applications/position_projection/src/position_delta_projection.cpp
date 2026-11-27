@@ -12,8 +12,47 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry) {
   if (!manifest.matches(registry)) return std::nullopt;
-  auto projection=rebuild_for_required_sources(registry,manifest.required());
+  auto opened=execution_flow::open_registered_sources(registry);
+  if (!opened || opened->size()!=manifest.required().size())
+    return std::nullopt;
+  std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
+      sources;
+  std::vector<const execution::ExecutionIngressJournal*> journals;
+  for (const auto& journal : *opened) {
+    if (journal->last_durable_sequence()!=journal->last_classified_sequence())
+      return std::nullopt;
+    sources.push_back(*journal);
+    journals.push_back(journal.get());
+  }
+  auto projection=rebuild(sources);
+  if (!projection || !manifest.matches(registry)) return std::nullopt;
+  const auto key=[](const execution::IngressStreamV1& stream) {
+    return std::tuple{stream.tenant_id,stream.producer_id,
+                      stream.partition_key,stream.epoch};
+  };
+  auto registered=registry.sources();
+  std::sort(registered.begin(),registered.end(),[&](const auto& a,const auto& b) {
+    return key(a.stream)<key(b.stream);
+  });
+  std::sort(journals.begin(),journals.end(),[&](const auto* a,const auto* b) {
+    return key(a->stream())<key(b->stream());
+  });
+  const auto [device,inode]=manifest.file_identity();
+  PositionSnapshotTokenV1 token{manifest.generation(),device,inode,{}};
+  for (std::size_t i=0;i<registered.size();++i) {
+    const auto& journal=*journals[i];
+    const auto& cursor=projection->source_cursors_[i];
+    if (key(registered[i].stream)!=key(cursor.stream) ||
+        key(journal.stream())!=key(cursor.stream) ||
+        !journal.path_identity_matches() ||
+        journal.last_durable_sequence()!=journal.last_classified_sequence() ||
+        journal.last_classified_sequence()!=cursor.last_classified_sequence)
+      return std::nullopt;
+    token.sources.push_back({cursor,journal.last_durable_sequence(),
+                             registered[i].device,registered[i].inode});
+  }
   if (!manifest.matches(registry)) return std::nullopt;
+  projection->snapshot_token_=std::move(token);
   return projection;
 }
 
