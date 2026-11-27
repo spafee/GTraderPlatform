@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.20)
+project(GTraderPlatform VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+include(CTest)
+
+add_library(gtrader_contracts INTERFACE)
+target_include_directories(gtrader_contracts INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+
+add_library(gtrader_crossing STATIC applications/crossing/src/crossing.cpp)
+target_include_directories(gtrader_crossing PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing/include")
+target_link_libraries(gtrader_crossing PUBLIC gtrader_contracts)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_crossing PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(gtrader_crossing_test tests/crossing_test.cpp)
+  target_link_libraries(gtrader_crossing_test PRIVATE gtrader_crossing)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_crossing_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    # Use asserts in Release too: the tests rely on runtime assertions.
+    target_compile_options(gtrader_crossing_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME crossing_contract_v1 COMMAND gtrader_crossing_test)
+endif()
