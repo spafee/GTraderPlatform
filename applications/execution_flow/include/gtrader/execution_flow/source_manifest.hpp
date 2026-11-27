@@ -61,6 +61,9 @@ public:
       const DurableSourceManifestV1& predecessor,
       const DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] std::uint64_t generation() const noexcept {
     return generation_;
   }

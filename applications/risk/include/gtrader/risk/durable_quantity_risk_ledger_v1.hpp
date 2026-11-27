@@ -44,6 +44,18 @@ struct RiskCorrectionEvidenceV1 {
   const execution_flow::DurableCorrectionRecoveryV2* recovery{};
   const oms::DurableReservationLedger* oms{};
 };
+struct RiskAppliedCorrectionCheckpointV1 {
+  execution::ExecutionTargetKeyV2 target{};
+  execution::SourceEventKeyV2 original_source{};
+  execution::SourceEventKeyV2 correction_source{};
+  std::uint64_t correction_id{};
+  std::uint64_t predecessor_revision{};
+  std::uint64_t applied_revision{};
+  std::array<std::uint64_t,3> correction_journal{};
+  std::array<std::uint64_t,3> recovery_journal{};
+  std::filesystem::path correction_path;
+  std::filesystem::path recovery_path;
+};
 
 // Local single-writer GRK1 command/result journal. A recovered fill is
 // rechecked against the registered Ingress fact before capacity is exposed.
@@ -81,6 +93,8 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   [[nodiscard]] bool persist_correction(const CorrectionFields& fields);
   [[nodiscard]] bool correction_evidence_matches() const;
   [[nodiscard]] bool raw_corrections_caught_up() const;
+  [[nodiscard]] bool source_classified_or_corrected(
+      const execution::ExecutionIngressJournal& source) const;
 
 public:
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
@@ -94,8 +108,14 @@ public:
       const DurableQuantityRiskLedgerV1&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] RiskJournalStatusV1 status() const noexcept { return status_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  [[nodiscard]] bool matches_source_generation(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) const;
   // Observed file cut only; it does not prove consumer reconciliation.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
@@ -147,12 +167,25 @@ public:
   discover_unreconciled(
       const oms::DurableReservationLedger& oms,
       const execution_flow::OpenedIngressSourcesV1& sources) const;
+  [[nodiscard]] std::optional<std::vector<PendingExternalFillV1>>
+  discover_unreconciled(
+      const oms::DurableReservationLedger& oms,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources)
+      const;
   [[nodiscard]] std::optional<std::vector<PendingExternalCancelV1>>
   discover_unreconciled_cancels(
       const oms::DurableReservationLedger& oms,
       const execution_flow::OpenedIngressSourcesV1& sources) const;
+  [[nodiscard]] std::optional<std::vector<PendingExternalCancelV1>>
+  discover_unreconciled_cancels(
+      const oms::DurableReservationLedger& oms,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources)
+      const;
   [[nodiscard]] bool oms_consistent(
       const oms::DurableReservationLedger& oms) const override;
+  // The complete durable GRK2 correction set at this local Risk cut.
+  [[nodiscard]] std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
+  applied_corrections_snapshot() const;
   [[nodiscard]] ConsumeStatusV1 consume_fill(
       std::uint64_t token,const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& ingress);

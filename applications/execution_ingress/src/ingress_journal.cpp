@@ -1287,6 +1287,39 @@ std::uint64_t ExecutionIngressJournal::last_durable_sequence() const noexcept {
 std::uint64_t ExecutionIngressJournal::last_classified_sequence() const noexcept {
   return last_classified_sequence_;
 }
+std::optional<std::vector<std::pair<std::uint64_t,bool>>>
+ExecutionIngressJournal::observed_classification_tail() const {
+  if (!path_identity_matches() ||
+      last_classified_sequence_>last_durable_sequence_)
+    return std::nullopt;
+  std::map<std::uint64_t,bool> ordered;
+  const auto insert=[&](std::uint64_t sequence,bool raw) {
+    return sequence<=last_classified_sequence_ ||
+        ordered.emplace(sequence,raw).second;
+  };
+  for (const auto& event:raw_corrections_)
+    if (!insert(event.producer_sequence,true)) return std::nullopt;
+  for (const auto& report:ledger_.snapshot())
+    if (!insert(report.envelope.producer_sequence,false))
+      return std::nullopt;
+  for (const auto& fact:ledger_.cancel_snapshot())
+    if (!insert(fact.envelope.producer_sequence,false))
+      return std::nullopt;
+  for (const auto& [sequence,envelope]:non_economic_) {
+    (void)envelope;
+    if (!insert(sequence,false)) return std::nullopt;
+  }
+  std::vector<std::pair<std::uint64_t,bool>> result;
+  std::uint64_t expected=last_classified_sequence_;
+  for (const auto& [sequence,raw]:ordered) {
+    if (expected==UINT64_MAX || sequence!=expected+1)
+      return std::nullopt;
+    result.emplace_back(sequence,raw);
+    expected=sequence;
+  }
+  if (expected!=last_durable_sequence_) return std::nullopt;
+  return result;
+}
 
 const ExecutionFactLedger& ExecutionIngressJournal::ledger() const noexcept {
   return ledger_;

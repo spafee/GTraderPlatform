@@ -823,6 +823,53 @@ bool DurableQuantityRiskLedgerV1::correction_evidence_matches() const {
   }
   return true;
 }
+bool DurableQuantityRiskLedgerV1::matches_source_generation(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry) const {
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !manifest.matches(registry) ||
+      manifest_.path()!=manifest.path() ||
+      manifest_.generation()!=manifest.generation() ||
+      manifest_.file_identity()!=manifest.file_identity() ||
+      registry_.path()!=registry.path() ||
+      registry_.file_identity()!=registry.file_identity() ||
+      registry_.sources().size()!=registry.sources().size()) return false;
+  for (std::size_t i=0;i<registry.sources().size();++i) {
+    const auto& a=registry_.sources()[i];
+    const auto& b=registry.sources()[i];
+    if (a.stream.tenant_id!=b.stream.tenant_id ||
+        a.stream.producer_id!=b.stream.producer_id ||
+        a.stream.partition_key!=b.stream.partition_key ||
+        a.stream.epoch!=b.stream.epoch || a.path!=b.path ||
+        a.device!=b.device || a.inode!=b.inode) return false;
+  }
+  return true;
+}
+std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
+DurableQuantityRiskLedgerV1::applied_corrections_snapshot() const {
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !correction_evidence_matches() || !pending_corrections_.empty() ||
+      !raw_corrections_caught_up()) return std::nullopt;
+  std::vector<RiskAppliedCorrectionCheckpointV1> result;
+  result.reserve(correction_bindings_.size());
+  for (const auto& [key,f]:correction_bindings_) {
+    const auto paths=correction_paths_.find(key);
+    if (paths==correction_paths_.end()) return std::nullopt;
+    RiskAppliedCorrectionCheckpointV1 item;
+    item.target={f[8],f[9],f[10],f[11]};
+    item.original_source={f[17],f[18],f[19],f[20],f[21]};
+    item.correction_source={f[12],f[13],f[14],f[15],f[16]};
+    item.correction_id=f[2];
+    item.predecessor_revision=f[3];
+    item.applied_revision=f[4];
+    item.correction_journal={f[30],f[31],f[32]};
+    item.recovery_journal={f[33],f[34],f[35]};
+    item.correction_path=paths->second[1];
+    item.recovery_path=paths->second[2];
+    result.push_back(std::move(item));
+  }
+  return result;
+}
 bool DurableQuantityRiskLedgerV1::correction_eligible(
     std::uint64_t token,const execution::TradeReportV1& original,
     const execution::ExecutionCorrectionV2& correction,
@@ -900,6 +947,23 @@ bool DurableQuantityRiskLedgerV1::raw_corrections_caught_up() const {
               std::bit_cast<std::uint64_t>(correction.replacement->price_ticks) : 0))
         return false;
     }
+  }
+  return true;
+}
+bool DurableQuantityRiskLedgerV1::source_classified_or_corrected(
+    const execution::ExecutionIngressJournal& source) const {
+  if (!raw_corrections_caught_up()) return false;
+  const auto tail=source.observed_classification_tail();
+  if (!tail) return false;
+  for (const auto& [sequence,raw]:*tail) {
+    if (!raw) continue;
+    const auto correction=std::find_if(source.raw_corrections().begin(),
+        source.raw_corrections().end(),[&](const auto& event) {
+          return event.producer_sequence==sequence;
+        });
+    if (correction==source.raw_corrections().end() ||
+        !correction_bindings_.contains(correction_key(*correction)))
+      return false;
   }
   return true;
 }
@@ -1294,6 +1358,16 @@ std::optional<std::vector<PendingExternalFillV1>>
 DurableQuantityRiskLedgerV1::discover_unreconciled(
     const oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) const {
+  std::vector<const execution::ExecutionIngressJournal*> observed;
+  observed.reserve(sources.size());
+  for (const auto& source:sources) observed.push_back(source.get());
+  return discover_unreconciled(oms,observed);
+}
+std::optional<std::vector<PendingExternalFillV1>>
+DurableQuantityRiskLedgerV1::discover_unreconciled(
+    const oms::DurableReservationLedger& oms,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    const {
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
@@ -1306,7 +1380,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
   cuts.reserve(sources.size());
   for (const auto& source : sources) {
     if (!source || !source->healthy() || !source->path_identity_matches() ||
-        source->last_durable_sequence()!=source->last_classified_sequence())
+        !source_classified_or_corrected(*source))
       return std::nullopt;
     const auto stream=source->stream();
     if (!seen.emplace(stream.tenant_id,stream.producer_id,
@@ -1324,7 +1398,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
     if (registered==registry_.sources().end() || !identity ||
         identity->device!=registered->device ||
         identity->inode!=registered->inode) return std::nullopt;
-    cuts.push_back(source->last_classified_sequence());
+    cuts.push_back(source->last_durable_sequence());
   }
   const auto bindings=ledger_.bound_admissions();
   std::vector<PendingExternalFillV1> pending;
@@ -1395,7 +1469,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
   for (std::size_t i=0;i<sources.size();++i)
     if (!sources[i]->healthy() || !sources[i]->path_identity_matches() ||
         sources[i]->last_durable_sequence()!=cuts[i] ||
-        sources[i]->last_classified_sequence()!=cuts[i])
+        !source_classified_or_corrected(*sources[i]))
       return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       oms.journal_position()!=oms_cut) return std::nullopt;
@@ -1405,6 +1479,16 @@ std::optional<std::vector<PendingExternalCancelV1>>
 DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     const oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) const {
+  std::vector<const execution::ExecutionIngressJournal*> observed;
+  observed.reserve(sources.size());
+  for (const auto& source:sources) observed.push_back(source.get());
+  return discover_unreconciled_cancels(oms,observed);
+}
+std::optional<std::vector<PendingExternalCancelV1>>
+DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
+    const oms::DurableReservationLedger& oms,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    const {
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
@@ -1417,7 +1501,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
   cuts.reserve(sources.size());
   for (const auto& source : sources) {
     if (!source || !source->healthy() || !source->path_identity_matches() ||
-        source->last_durable_sequence()!=source->last_classified_sequence())
+        !source_classified_or_corrected(*source))
       return std::nullopt;
     const auto stream=source->stream();
     if (!seen_streams.emplace(stream.tenant_id,stream.producer_id,
@@ -1435,7 +1519,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     if (registered==registry_.sources().end() || !identity ||
         identity->device!=registered->device ||
         identity->inode!=registered->inode) return std::nullopt;
-    cuts.push_back(source->last_classified_sequence());
+    cuts.push_back(source->last_durable_sequence());
   }
   std::set<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>> seen_acks;
@@ -1485,7 +1569,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
   for (std::size_t i=0;i<sources.size();++i)
     if (!sources[i]->healthy() || !sources[i]->path_identity_matches() ||
         sources[i]->last_durable_sequence()!=cuts[i] ||
-        sources[i]->last_classified_sequence()!=cuts[i])
+        !source_classified_or_corrected(*sources[i]))
       return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       oms.journal_position()!=oms_cut) return std::nullopt;

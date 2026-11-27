@@ -175,6 +175,14 @@ DurableIngressSourceRegistry::~DurableIngressSourceRegistry() {
 bool DurableIngressSourceRegistry::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
 }
+std::optional<std::pair<std::uint64_t,std::uint64_t>>
+DurableIngressSourceRegistry::file_identity() const noexcept {
+  struct stat info{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0)
+    return std::nullopt;
+  return std::pair{static_cast<std::uint64_t>(info.st_dev),
+                   static_cast<std::uint64_t>(info.st_ino)};
+}
 void DurableIngressSourceRegistry::fail(SourceRegistryStatus status) noexcept {
   healthy_=false; status_=status;
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
