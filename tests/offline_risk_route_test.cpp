@@ -245,9 +245,14 @@ int main() {
       assert(unchanged && unchanged->lots==2);
       assert((*gap_sources)[0]->append(*gap_fill).ack==
              execution::AckLevel::BusinessApplied);
+      assert(!gap_risk.discover_unreconciled(gap_oms,*gap_sources));
       assert(gap_oms.apply_external_fill_v2(22,1,7,4003,804,500,2)==
              oms::Status::Ok);
       assert(!gap_risk.oms_consistent(gap_oms));
+      const auto pending=gap_risk.discover_unreconciled(gap_oms,*gap_sources);
+      assert(pending && pending->size()==1 &&
+             pending->front().side==risk::PendingFillSideV1::OmsOnly &&
+             pending->front().token==gap_admission->token);
     }
     {
       risk::DurableQuantityRiskLedgerV1 gap_risk(
@@ -262,6 +267,10 @@ int main() {
       assert(gap_ingress.healthy());
       assert(gap_risk.reserved_lots({1,10,99})==2);
       assert(!gap_risk.oms_consistent(gap_oms));
+      const auto recovered_pending=gap_risk.discover_unreconciled(
+          gap_oms,*gap_sources);
+      assert(recovered_pending && recovered_pending->size()==1 &&
+             recovered_pending->front().side==risk::PendingFillSideV1::OmsOnly);
       const auto another=gap_risk.admit(23,{201,1,10,300,7,99,
           contracts::Side::Buy,100,1,0});
       assert(another.admission);
@@ -279,6 +288,9 @@ int main() {
           gap_risk,gap_oms,gap_ingress,gap_admission->token,804,22,*gap_fill)==
           risk::FillReconcileStatusV1::Replay);
       assert(gap_risk.oms_consistent(gap_oms));
+      const auto after_repair=gap_risk.discover_unreconciled(
+          gap_oms,*gap_sources);
+      assert(after_repair && after_repair->empty());
       const auto resumed_plan=ems::RoutePlannerV1::plan(74,routed,*another.admission,
           gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805);
       assert(resumed_plan);
@@ -290,6 +302,10 @@ int main() {
       assert(gap_risk.consume_fill(another.admission->token,
           *reverse_gap_fill,gap_ingress)==risk::ConsumeStatusV1::Applied);
       assert(!gap_risk.oms_consistent(gap_oms));
+      const auto risk_ahead=gap_risk.discover_unreconciled(
+          gap_oms,*gap_sources);
+      assert(risk_ahead && risk_ahead->size()==1 &&
+             risk_ahead->front().side==risk::PendingFillSideV1::RiskOnly);
     }
     {
       risk::DurableQuantityRiskLedgerV1 gap_risk(
@@ -301,6 +317,10 @@ int main() {
       auto gap_sources=execution_flow::open_registered_sources(gap_registry);
       assert(gap_sources && gap_sources->size()==1);
       auto& gap_ingress=*(*gap_sources)[0];
+      const auto recovered_risk_ahead=gap_risk.discover_unreconciled(
+          gap_oms,*gap_sources);
+      assert(recovered_risk_ahead && recovered_risk_ahead->size()==1 &&
+             recovered_risk_ahead->front().side==risk::PendingFillSideV1::RiskOnly);
       assert(risk::ExternalFillReconcilerV1::apply(
           gap_risk,gap_oms,gap_ingress,2,804,25,*reverse_gap_fill)==
           risk::FillReconcileStatusV1::Invalid);
@@ -308,6 +328,8 @@ int main() {
           gap_risk,gap_oms,gap_ingress,2,805,25,*reverse_gap_fill)==
           risk::FillReconcileStatusV1::Applied);
       assert(gap_risk.oms_consistent(gap_oms));
+      const auto complete=gap_risk.discover_unreconciled(gap_oms,*gap_sources);
+      assert(complete && complete->empty());
     }
   }
   std::filesystem::remove_all(dir);

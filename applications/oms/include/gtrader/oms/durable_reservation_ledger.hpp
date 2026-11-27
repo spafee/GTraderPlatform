@@ -71,6 +71,15 @@ public:
            ledger_.external_fill_recorded(tenant,venue,session,
                execution_id,reservation,lots);
   }
+  [[nodiscard]] std::optional<bool> external_fill_match(
+      std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t reservation,std::uint64_t lots) const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.external_fill_match(tenant,venue,session,
+        execution_id,reservation,lots);
+  }
   [[nodiscard]] bool pair_fill_recorded(std::uint64_t command_id,
       std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res,
       std::uint64_t buy_exec,std::uint64_t sell_exec,

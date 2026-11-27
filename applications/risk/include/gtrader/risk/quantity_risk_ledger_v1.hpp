@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 namespace gtrader::execution {
 struct TradeReportV1;
@@ -24,6 +25,10 @@ struct AdmissionV1 {
   std::uint64_t token{};
   std::uint64_t command_id{};
   contracts::ExecutionIntentV1 intent{};
+};
+struct BoundRiskAdmissionV1 {
+  AdmissionV1 admission{};
+  std::uint64_t order_id{},order_revision{},reservation_id{};
 };
 
 enum class AdmissionStatusV1 : std::uint8_t {
@@ -89,6 +94,12 @@ public:
   [[nodiscard]] bool route_matches(std::uint64_t token,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id) const;
+  [[nodiscard]] std::vector<BoundRiskAdmissionV1> bound_admissions() const;
+  // nullopt means the scoped identity exists with a different token/lots.
+  [[nodiscard]] std::optional<bool> fill_match(
+      std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t lots) const;
   [[nodiscard]] bool oms_consistent(
       const oms::DurableReservationLedger& oms) const override;
   [[nodiscard]] ConsumeStatusV1 consume_fill(

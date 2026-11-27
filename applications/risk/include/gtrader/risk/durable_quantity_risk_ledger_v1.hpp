@@ -2,10 +2,12 @@
 
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/execution/fact_ledger.hpp>
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 namespace gtrader::risk {
 
@@ -14,6 +16,15 @@ enum class RiskJournalOpenModeV1 : std::uint8_t {
 };
 enum class RiskJournalStatusV1 : std::uint8_t {
   Ready, WriterBusy, Missing, Corrupt, SourceUnavailable, IoError
+};
+enum class PendingFillSideV1 : std::uint8_t {
+  RiskOnly, OmsOnly
+};
+struct PendingExternalFillV1 {
+  execution::TradeReportV1 report{};
+  std::uint64_t token{},reservation_id{};
+  std::size_t source_index{};
+  PendingFillSideV1 side{PendingFillSideV1::RiskOnly};
 };
 
 // Local single-writer GRK1 command/result journal. A recovered fill is
@@ -59,6 +70,11 @@ public:
   [[nodiscard]] bool route_matches(std::uint64_t token,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id) const;
+  // Read-only observed cut of all opened, registered Ingress sources.
+  [[nodiscard]] std::optional<std::vector<PendingExternalFillV1>>
+  discover_unreconciled(
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::OpenedIngressSourcesV1& sources) const;
   [[nodiscard]] bool oms_consistent(
       const oms::DurableReservationLedger& oms) const override;
   [[nodiscard]] ConsumeStatusV1 consume_fill(

@@ -575,5 +575,17 @@ public:
     return found!=external_fills_.end() &&
            found->second==std::pair{reservation,lots};
   }
+  // nullopt means the scoped identity exists with a different payload.
+  [[nodiscard]] std::optional<bool> external_fill_match(
+      std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t reservation,std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const auto found=external_fills_.find(
+        {tenant,venue,session,execution_id});
+    if (found==external_fills_.end()) return false;
+    if (found->second!=std::pair{reservation,lots}) return std::nullopt;
+    return true;
+  }
 };
 } // namespace gtrader::oms

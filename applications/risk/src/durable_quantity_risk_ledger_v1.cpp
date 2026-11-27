@@ -1,11 +1,13 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <fcntl.h>
+#include <set>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -336,6 +338,93 @@ bool DurableQuantityRiskLedgerV1::route_matches(
     std::uint64_t order_revision,std::uint64_t reservation_id) const {
   return path_identity_matches() && manifest_.matches(registry_) &&
          ledger_.route_matches(token,order_id,order_revision,reservation_id);
+}
+std::optional<std::vector<PendingExternalFillV1>>
+DurableQuantityRiskLedgerV1::discover_unreconciled(
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::OpenedIngressSourcesV1& sources) const {
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !oms.path_identity_matches() ||
+      sources.size()!=manifest_.required().size()) return std::nullopt;
+  const auto oms_cut=oms.journal_position();
+  if (!oms_cut) return std::nullopt;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> seen;
+  std::vector<std::uint64_t> cuts;
+  cuts.reserve(sources.size());
+  for (const auto& source : sources) {
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->last_durable_sequence()!=source->last_classified_sequence())
+      return std::nullopt;
+    const auto stream=source->stream();
+    if (!seen.emplace(stream.tenant_id,stream.producer_id,
+                      stream.partition_key,stream.epoch).second)
+      return std::nullopt;
+    const auto registered=std::find_if(registry_.sources().begin(),
+        registry_.sources().end(),[&](const auto& candidate) {
+          return candidate.stream.tenant_id==stream.tenant_id &&
+                 candidate.stream.producer_id==stream.producer_id &&
+                 candidate.stream.partition_key==stream.partition_key &&
+                 candidate.stream.epoch==stream.epoch &&
+                 candidate.path==source->path();
+        });
+    const auto identity=source->file_identity();
+    if (registered==registry_.sources().end() || !identity ||
+        identity->device!=registered->device ||
+        identity->inode!=registered->inode) return std::nullopt;
+    cuts.push_back(source->last_classified_sequence());
+  }
+  const auto bindings=ledger_.bound_admissions();
+  std::vector<PendingExternalFillV1> pending;
+  for (std::size_t i=0;i<sources.size();++i) {
+    for (const auto& report : sources[i]->ledger().snapshot()) {
+      const BoundRiskAdmissionV1* matched=nullptr;
+      for (const auto& binding : bindings) {
+        const auto& intent=binding.admission.intent;
+        if (report.envelope.tenant_id!=intent.tenant_id ||
+            report.order_id!=binding.order_id ||
+            report.order_revision!=binding.order_revision ||
+            report.account_id!=intent.account_id ||
+            report.venue_id!=intent.venue_id ||
+            report.instrument_id!=intent.instrument_id ||
+            report.side!=intent.side) continue;
+        if (matched) return std::nullopt;
+        matched=&binding;
+      }
+      if (!matched) continue;
+      const auto& intent=matched->admission.intent;
+      if (!report.quantity_lots || report.price_ticks<=0 ||
+          (intent.side==contracts::Side::Buy &&
+           report.price_ticks>intent.limit_price_ticks) ||
+          (intent.side==contracts::Side::Sell &&
+           report.price_ticks<intent.limit_price_ticks))
+        return std::nullopt;
+      const auto in_risk=ledger_.fill_match(matched->admission.token,
+          report.envelope.tenant_id,report.venue_id,
+          report.venue_session_id,report.execution_id,
+          report.quantity_lots);
+      const auto in_oms=oms.external_fill_match(
+          report.envelope.tenant_id,report.venue_id,
+          report.venue_session_id,report.execution_id,
+          matched->reservation_id,report.quantity_lots);
+      if (!in_risk || !in_oms) return std::nullopt;
+      if (*in_risk && *in_oms) continue;
+      // The report carries no ReservationId. Without one journal's scoped
+      // binding, an order match alone cannot assign this fact to a hold.
+      if (!*in_risk && !*in_oms) return std::nullopt;
+      pending.push_back({report,matched->admission.token,
+          matched->reservation_id,i,*in_risk ? PendingFillSideV1::RiskOnly :
+                                      PendingFillSideV1::OmsOnly});
+    }
+  }
+  for (std::size_t i=0;i<sources.size();++i)
+    if (!sources[i]->healthy() || !sources[i]->path_identity_matches() ||
+        sources[i]->last_durable_sequence()!=cuts[i] ||
+        sources[i]->last_classified_sequence()!=cuts[i])
+      return std::nullopt;
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      oms.journal_position()!=oms_cut) return std::nullopt;
+  return pending;
 }
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,

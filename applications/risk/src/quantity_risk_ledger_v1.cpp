@@ -111,6 +111,28 @@ bool QuantityRiskLedgerV1::route_matches(
          found->second.reservation_id==reservation_id;
 }
 
+std::vector<BoundRiskAdmissionV1>
+QuantityRiskLedgerV1::bound_admissions() const {
+  std::vector<BoundRiskAdmissionV1> result;
+  for (const auto& [token,active] : active_) {
+    (void)token;
+    if (active.order_id)
+      result.push_back({active.admission,active.order_id,
+                        active.order_revision,active.reservation_id});
+  }
+  return result;
+}
+
+std::optional<bool> QuantityRiskLedgerV1::fill_match(
+    std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+    std::uint64_t session,std::uint64_t execution_id,
+    std::uint64_t lots) const {
+  const auto found=fills_.find({tenant,venue,session,execution_id});
+  if (found==fills_.end()) return false;
+  if (found->second!=std::pair{token,lots}) return std::nullopt;
+  return true;
+}
+
 bool QuantityRiskLedgerV1::oms_consistent(
     const oms::DurableReservationLedger& oms) const {
   if (!oms.path_identity_matches()) return false;
