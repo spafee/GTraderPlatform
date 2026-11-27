@@ -64,6 +64,27 @@ extern "C" int fsync(int descriptor) {
 
 int main() {
   using namespace gtrader::execution;
+  {
+    const auto absent=std::filesystem::temp_directory_path()/
+        ("gtrader-missing-gtc2-"+std::to_string(::getpid()));
+    std::filesystem::remove(absent);
+    DurableCorrectionJournalV2 recovering(
+        absent,CorrectionJournalOpenModeV2::RecoverExisting);
+    assert(!recovering.healthy());
+    assert(!std::filesystem::exists(absent));
+    { std::ofstream empty(absent,std::ios::binary); }
+    DurableCorrectionJournalV2 empty_recovery(
+        absent,CorrectionJournalOpenModeV2::RecoverExisting);
+    assert(!empty_recovery.healthy());
+    std::filesystem::remove(absent);
+    { std::ofstream torn(absent,std::ios::binary);
+      torn.write("GTC2",4); }
+    DurableCorrectionJournalV2 torn_recovery(
+        absent,CorrectionJournalOpenModeV2::RecoverExisting);
+    assert(!torn_recovery.healthy());
+    assert(std::filesystem::file_size(absent)==4);
+    std::filesystem::remove(absent);
+  }
   ExecutionCorrectionLedgerV2 ledger;
   const ExecutionTargetKeyV2 target{1,7,4001,500};
   const SourceEventKeyV2 original_source{1,90,7,42,700};

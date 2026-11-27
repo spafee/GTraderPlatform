@@ -143,15 +143,18 @@ bool write_all(int fd,const std::vector<std::uint8_t>& bytes) {
 } // namespace
 
 DurableCorrectionJournalV2::DurableCorrectionJournalV2(
-    std::filesystem::path path):path_(std::move(path)) {
-  descriptor_=::open(path_.c_str(),O_RDWR|O_APPEND|O_CREAT|O_CLOEXEC|O_NOFOLLOW,
-                     S_IRUSR|S_IWUSR);
+    std::filesystem::path path,CorrectionJournalOpenModeV2 mode)
+    :path_(std::move(path)) {
+  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+      (mode==CorrectionJournalOpenModeV2::CreateIfMissing ? O_CREAT : 0);
+  descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0 ||
       !same_file(descriptor_,path_) || !sync_parent(path_)) return;
   struct stat info{};
   if (::fstat(descriptor_,&info)!=0 || info.st_size<0) return;
   const auto size=static_cast<std::size_t>(info.st_size);
+  if (size==0 && mode==CorrectionJournalOpenModeV2::RecoverExisting) return;
   std::size_t offset{};
   while (size-offset>=10) {
     std::vector<std::uint8_t> header(10);
@@ -179,8 +182,11 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
     records_.push_back(event);
     offset+=length;
   }
+  if (mode==CorrectionJournalOpenModeV2::RecoverExisting && offset==0)
+    return;
   if (offset<size &&
-      (::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||
+      (!same_file(descriptor_,path_) ||
+       ::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||
        ::fsync(descriptor_)!=0)) return;
   healthy_=same_file(descriptor_,path_);
 }

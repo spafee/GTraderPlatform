@@ -7,6 +7,10 @@
 
 namespace gtrader::execution {
 
+enum class CorrectionJournalOpenModeV2 : std::uint8_t {
+  CreateIfMissing, RecoverExisting
+};
+
 // Local append-only GTC2 correction journal. A successful commit means its
 // frame was fsynced; business application is a separate acknowledgment.
 class DurableCorrectionJournalV2 {
@@ -16,7 +20,10 @@ class DurableCorrectionJournalV2 {
   std::vector<ExecutionCorrectionV2> records_;
 
 public:
-  explicit DurableCorrectionJournalV2(std::filesystem::path path);
+  explicit DurableCorrectionJournalV2(
+      std::filesystem::path path,
+      CorrectionJournalOpenModeV2 mode=
+          CorrectionJournalOpenModeV2::CreateIfMissing);
   ~DurableCorrectionJournalV2();
   DurableCorrectionJournalV2(const DurableCorrectionJournalV2&)=delete;
   DurableCorrectionJournalV2& operator=(const DurableCorrectionJournalV2&)=delete;
