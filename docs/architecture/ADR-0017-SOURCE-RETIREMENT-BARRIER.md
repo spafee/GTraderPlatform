@@ -152,6 +152,18 @@ A successor manifest that binds the full frame cut and validates current
 active completeness must pass the acceptance tests above before that state is
 exposed.
 
+GTM4's first offline reader classifies sources only while the original GTM3
+membership and both consumer checkpoints verify. It does not change the
+Risk/Position subscription or omit the retained WAL from origin rebuild.
+Additional registration requires a later manifest generation; the first GTM4
+is unavailable for that changed membership. The full active-set consumer
+contract and combined quantity recovery acceptance remain open.
+The draft prepared-then-sealed GTM4 writer uses a per-user lock file shared by
+cooperating local simulator mutators. Its authority depends on every writer
+honoring that advisory lock and on the private lock path remaining intact.
+GTM4 classification remains inspection-only until the combined Risk/Position
+active-plus-history consumer contract and recovery acceptance are completed.
+
 First add a durable Risk consumer checkpoint and a trusted simulated terminal
 adapter contract. Then implement the retirement frame and lineage recovery.
 Only then allow a successor manifest to distinguish active and retired

@@ -1,4 +1,5 @@
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <array>
@@ -260,6 +261,7 @@ bool DurableCorrectionJournalV2::matches_file_identity(
 }
 CorrectionStatusV2 DurableCorrectionJournalV2::commit(
     const ExecutionCorrectionV2& event) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || !same_file(descriptor_,path_,expected_file_))
     return CorrectionStatusV2::IoError;
   for (const auto& prior:records_) {
@@ -287,6 +289,7 @@ CorrectionStatusV2 DurableCorrectionJournalV2::commit(
 }
 CorrectionStatusV2 DurableCorrectionJournalV2::replay_into(
     ExecutionCorrectionLedgerV2& ledger) const {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || !same_file(descriptor_,path_,expected_file_))
     return CorrectionStatusV2::Invalid;
   for (const auto& event:records_) {

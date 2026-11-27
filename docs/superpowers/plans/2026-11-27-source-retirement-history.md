@@ -17,6 +17,47 @@
 2. Publish only after bound historical verification and a stable current GTS1/source cut. Recheck all memberships and watermarks immediately before and after file and directory fsync. An uncertain publication is recovered from the exact surviving file; no overwrite or blind republish.
 3. A reader validates the complete lineage and returns `Active`, `RetirementPending`, `RetiredHistory` or `Unavailable` with an offending source and reason. Origin Position/Risk rebuilds still open retired WAL history; any optimization to skip it needs a separate durable materialized baseline.
 
+The first GTM4 slice is an offline, read-only classification over the existing
+GTM3 source set. It binds the complete predecessor, transition and registry
+file cuts and every registered WAL identity. `Active` and `RetiredHistory`
+require a current double-checked Risk and Position checkpoint; a valid append
+ahead of either consumer reports `RetirementPending`. File or lineage damage
+reports `Unavailable` with a reason and artifact path. A new registry member
+invalidates this GTM4 until a later additive generation is published. Current
+Risk/Position subscriptions still include the retained WAL; consumer APIs for
+the active plus retained-history set and cross-restart quantity acceptance are
+separate remaining work.
+
+The first combined read API, `GTM4::rebuild_position`, holds the local
+publication fence, verifies every manifest entry against the current Risk and
+Position checkpoints, and rebuilds Position from all registered sources,
+including retained history. It refuses a missing old source or an active
+append before both checkpoints advance. A two-source simulation now verifies
+that an old 4-lot fill reversed before retirement and a new-source 1-lot fill
+still rebuild to 1 lot after GTM4 recovery. A correction arriving after
+retirement is also simulated: the old 4-lot fill remains in retained history,
+the successor-epoch reversal makes the prior current cut unavailable, both
+consumer checkpoints advance, and restart rebuilds 1 lot. This remains a
+local simulation;
+this read API is not a materialized baseline or permission to omit old WALs.
+
+`read_combined` returns one local read result containing Position lots, Risk
+reserved lots for an explicit scope, the GTM4 cut, Risk journal/checkpoint
+cuts, Position checkpoint cut and Position source snapshot token. The same
+publication fence spans validation and both reads. It returns unavailable for
+an unresolved correction or lagging checkpoint. This token is diagnostic
+evidence for the local read, not a durable checkpoint, venue ACK, or permission
+to skip retained WAL history.
+
+The writer first syncs an unsealed frame, checks the exact captured readiness,
+then appends the commit marker and syncs it. A changed cut before sealing
+leaves an unreadable prepared file. The draft fence serializes cooperating
+GTS1, WAL, OMS, Risk, checkpoint and correction writers across local processes.
+It assumes that the private lock path is not replaced and that no raw writer
+bypasses advisory locks. GTM4 classification remains inspection-only until
+the combined active-plus-history consumer acceptance is implemented and
+reviewed.
+
 ## Acceptance
 
 - Two sources and both consumers: close the old simulated epoch, publish GTRT1, restart, publish GTM4, append an active event, advance both checkpoints, restart and recover the same quantities.

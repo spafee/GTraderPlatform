@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 
@@ -23,7 +24,7 @@ using RiskCorrectionCheckpointInputsV1=std::vector<std::pair<
     const execution_flow::DurableCorrectionRecoveryV2*>>;
 
 // A local consumer cut. It is neither a producer close nor retirement proof.
-class DurableRiskConsumerCheckpointV1 {
+class DurableRiskConsumerCheckpointV1 : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   std::uint64_t consumer_id_{};
   int descriptor_{-1};

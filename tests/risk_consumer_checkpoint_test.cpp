@@ -4,6 +4,7 @@
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 #include <gtrader/source_retirement/retirement_readiness_v1.hpp>
 #include <gtrader/source_retirement/retirement_history_v1.hpp>
+#include <gtrader/source_retirement/successor_manifest_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -40,21 +41,28 @@ int main() {
   const auto checkpoint_path=dir/"risk.grcp";
   const auto pending_risk_path=dir/"pending-risk.grk";
   execution::CorrectionFileIdentityV2 identity{};
+  std::array<std::uint64_t,4> transition_cut{};
+  std::array<std::uint64_t,4> early_transition_cut{};
   {
     execution::ExecutionIngressJournal original(original_path,original_stream);
     execution::ExecutionIngressJournal successor(successor_path,successor_stream);
     execution_flow::DurableIngressSourceRegistry registry(registry_path);
     assert(original.healthy() && successor.healthy());
     assert(registry.register_source(original));
-    assert(registry.register_source(successor));
-    assert(execution_flow::DurableSourceManifestV1::publish(
-        manifest_path,1,registry,{original_stream,successor_stream}));
+    const auto first=execution_flow::DurableSourceManifestV1::publish(
+        dir/"first.gtm",1,registry,{original_stream});
+    assert(first && registry.register_source(successor));
+    assert(execution_flow::DurableSourceManifestV1::publish_next(
+        manifest_path,2,registry,{original_stream,successor_stream},*first));
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
-    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
-        manifest_path);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover_next(
+        manifest_path,*first,registry);
     assert(manifest);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
     execution::ExecutionIngressJournal original(
@@ -77,6 +85,43 @@ int main() {
            oms::Status::Ok);
     assert(risk.consume_fill(1,fill,original)==
            risk::ConsumeStatusV1::Applied);
+    gateway_sim::SimulatedProducerEpochV1 producer(
+        dir/"old.gtp",original,registry);
+    const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::publish(
+        dir/"old.gtt",original,registry,original.last_durable_sequence());
+    assert(terminal && producer.close(*terminal));
+    risk::DurableRiskConsumerCheckpointV1 early_risk(
+        dir/"early.grcp",76);
+    positions::DurablePositionCheckpointV2 early_position(
+        dir/"early.gpc2",75);
+    assert(early_risk.capture(*manifest,registry,risk,oms,
+        {&original,&successor},{}));
+    assert(early_position.capture(1,*manifest,registry,oms,{},
+        {&original,&successor}));
+    source_retirement::RetirementReadinessInputsV1 early_current{
+        *manifest,registry,original,*terminal,producer,oms,risk,
+        early_risk,early_position,{&original,&successor},{},{}};
+    const auto early_readiness=source_retirement::RetirementReadinessV1::
+        capture(early_current);
+    assert(early_readiness);
+    const auto early_transition=
+        source_retirement::DurableRetirementTransitionV1::publish(
+            dir/"early.gtrt",*early_readiness,early_current);
+    assert(early_transition);
+    early_transition_cut=early_transition->bound_cut();
+    const source_retirement::RetirementHistoryInputsV1 early_history{
+        *manifest,registry,original,*terminal,producer,{&original,&successor}};
+    const auto early_successor=
+        source_retirement::DurableSuccessorManifestV1::publish(
+            dir/"early.gtm4",*early_transition,early_history,early_current);
+    assert(early_successor);
+    const auto before_correction=early_successor->rebuild_position(
+        early_history,early_current);
+    assert(before_correction && before_correction->delta_lots(1,10,99)==4);
+    const auto before_combined=early_successor->read_combined(
+        early_history,early_current,{1,10,99});
+    assert(before_combined && before_combined->position.delta_lots(1,10,99)==4 &&
+           before_combined->risk_reserved_lots==0);
     {
       execution::DurableCorrectionJournalV2 initial(correction_path);
       const execution_flow::CorrectionBindingV2 pending_binding{
@@ -88,6 +133,12 @@ int main() {
           risk::CorrectionReconcileStatusV1::Pending);
       assert(successor.commit_raw_correction(reverse).ack==
              execution::AckLevel::DurableCommitted);
+      assert(early_successor->state(original_stream,early_history,
+          early_current)==
+          source_retirement::RetirementSourceStateV1::RetirementPending);
+      assert(!early_successor->rebuild_position(early_history,early_current));
+      assert(!early_successor->read_combined(
+          early_history,early_current,{1,10,99}));
       const contracts::ExecutionIntentV1 blocked{
           101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
       assert(risk.admit(100,blocked).status==
@@ -216,11 +267,32 @@ int main() {
         opened_correction));
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         opened,{{&corrections,&recovery}}));
-    gateway_sim::SimulatedProducerEpochV1 producer(
-        dir/"old.gtp",original,registry);
-    const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::publish(
-        dir/"old.gtt",original,registry,original.last_durable_sequence());
-    assert(terminal && producer.close(*terminal));
+    early_current.risk_corrections={{&corrections,&recovery}};
+    early_current.position_corrections={location};
+    assert(early_successor->state(original_stream,early_history,
+        early_current)!=source_retirement::RetirementSourceStateV1::
+            RetiredHistory);
+    assert(early_risk.capture(*manifest,registry,risk,oms,opened,
+        {{&corrections,&recovery}}));
+    assert(early_position.capture(1,*manifest,registry,oms,{location},opened,
+        opened_correction));
+    assert(early_successor->state(original_stream,early_history,
+        early_current)==source_retirement::RetirementSourceStateV1::
+            RetiredHistory);
+    const auto late_rebuilt=early_successor->rebuild_position(
+        early_history,early_current,opened_correction);
+    assert(late_rebuilt && late_rebuilt->delta_lots(1,10,99)==1);
+    const auto late_combined=early_successor->read_combined(
+        early_history,early_current,{1,10,99},opened_correction);
+    assert(late_combined);
+    assert(late_combined->position.delta_lots(1,10,99)==1);
+    assert(late_combined->risk_reserved_lots==3);
+    assert(late_combined->position.snapshot_token() &&
+           late_combined->risk_journal_cut==*risk.journal_position() &&
+           late_combined->risk_checkpoint_cut==
+               *early_risk.validated_checkpoint_file_cut() &&
+           late_combined->position_checkpoint_cut==
+               *early_position.validated_checkpoint_file_cut());
     const source_retirement::RetirementReadinessInputsV1 readiness_inputs{
         *manifest,registry,original,*terminal,producer,oms,risk,
         checkpoint,position,opened,{{&corrections,&recovery}},{location}};
@@ -234,6 +306,14 @@ int main() {
         *manifest,registry,original,*terminal,producer,opened};
     assert(source_retirement::validates_retirement_history_v1(
         *transition,history_inputs));
+    transition_cut=transition->bound_cut();
+    const auto successor_manifest=
+        source_retirement::DurableSuccessorManifestV1::publish(
+            dir/"successor.gtm4",*transition,history_inputs,readiness_inputs);
+    assert(successor_manifest);
+    const auto rebuilt=successor_manifest->rebuild_position(
+        history_inputs,readiness_inputs,opened_correction);
+    assert(rebuilt && rebuilt->delta_lots(1,10,99)==1);
     auto missing_correction=readiness_inputs;
     missing_correction.position_corrections.clear();
     assert(!source_retirement::RetirementReadinessV1::capture(
@@ -271,8 +351,11 @@ int main() {
   {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
-    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
-        manifest_path);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover_next(
+        manifest_path,*first,registry);
     assert(manifest);
     risk::DurableQuantityRiskLedgerV1 pending(pending_risk_path,*manifest,
         registry,risk::RiskJournalOpenModeV1::RecoverExisting);
@@ -285,8 +368,11 @@ int main() {
   {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
-    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
-        manifest_path);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover_next(
+        manifest_path,*first,registry);
     assert(manifest);
     oms::DurableReservationLedger oms(oms_path);
     execution::DurableCorrectionJournalV2 corrections(
@@ -310,6 +396,55 @@ int main() {
     assert(checkpoint.healthy());
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    positions::DurablePositionCheckpointV2 position(
+        dir/"position.gpc2",79,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    gateway_sim::SimulatedProducerEpochV1 producer(
+        dir/"old.gtp",original,registry,
+        gateway_sim::SimulatedProducerOpenModeV1::RecoverExisting);
+    const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::recover(
+        dir/"old.gtt");
+    assert(position.healthy() && terminal &&
+           producer.closed_and_matches(*terminal));
+    const positions::CorrectionSourceLocationV2 location{
+        successor_stream,correction_path,recovery_path};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
+        {successor_stream,&corrections,&recovery}};
+    const source_retirement::RetirementReadinessInputsV1 current{
+        *manifest,registry,original,*terminal,producer,oms,risk,
+        checkpoint,position,{&original,&successor},
+        {{&corrections,&recovery}},{location}};
+    const source_retirement::RetirementHistoryInputsV1 history{
+        *manifest,registry,original,*terminal,producer,{&original,&successor}};
+    const auto transition=source_retirement::DurableRetirementTransitionV1::
+        recover_bound(dir/"corrected.gtrt",transition_cut);
+    assert(transition);
+    const auto successor_manifest=
+        source_retirement::DurableSuccessorManifestV1::recover(
+            dir/"successor.gtm4",*transition,history);
+    assert(successor_manifest);
+    const auto rebuilt=successor_manifest->rebuild_position(
+        history,current,opened_correction);
+    assert(rebuilt && rebuilt->delta_lots(1,10,99)==1);
+    const auto early_transition=source_retirement::
+        DurableRetirementTransitionV1::recover_bound(
+            dir/"early.gtrt",early_transition_cut);
+    assert(early_transition);
+    const auto early_successor=source_retirement::
+        DurableSuccessorManifestV1::recover(
+            dir/"early.gtm4",*early_transition,history);
+    assert(early_successor);
+    const auto late_rebuilt=early_successor->rebuild_position(
+        history,current,opened_correction);
+    assert(late_rebuilt && late_rebuilt->delta_lots(1,10,99)==1);
+    const auto late_combined=early_successor->read_combined(
+        history,current,{1,10,99},opened_correction);
+    assert(late_combined && late_combined->position.delta_lots(1,10,99)==1 &&
+           late_combined->risk_reserved_lots==3);
+    assert(late_combined->position.snapshot_token() &&
+           late_combined->risk_journal_cut==*risk.journal_position() &&
+           late_combined->risk_checkpoint_cut==
+               *checkpoint.validated_checkpoint_file_cut());
     risk::DurableRiskConsumerCheckpointV1 uncertain_recovered(
         dir/"uncertain.grcp",78,
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
@@ -405,8 +540,11 @@ int main() {
   {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
-    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
-        manifest_path);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover_next(
+        manifest_path,*first,registry);
     assert(manifest);
     oms::DurableReservationLedger oms(oms_path);
     execution::DurableCorrectionJournalV2 corrections(

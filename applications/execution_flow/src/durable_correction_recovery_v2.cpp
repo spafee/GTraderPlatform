@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <array>
@@ -284,6 +285,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
     const execution::ExecutionIngressJournal& correction_ingress,
     const execution::DurableCorrectionJournalV2& corrections,
     oms::DurableReservationLedger& oms) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || !same_file(descriptor_,path_)) {
     fail(CorrectionRecoveryStatusV2::IoError);
     return CorrectionFlowStatusV2::CheckpointIoError;

@@ -1,6 +1,7 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -973,6 +974,7 @@ bool DurableQuantityRiskLedgerV1::register_pending_correction(
     const execution::ExecutionCorrectionV2& correction,
     const execution::DurableCorrectionJournalV2& corrections,
     const execution_flow::DurableCorrectionRecoveryV2& recovery) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !recovery.healthy() ||
       !corrections.healthy() ||
       !correction_eligible(token,original,correction,
@@ -1032,6 +1034,7 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
     const execution::DurableCorrectionJournalV2& corrections,
     const execution_flow::DurableCorrectionRecoveryV2& recovery,
     const oms::DurableReservationLedger& oms) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   using Status=RiskCorrectionStatusV1;
   if (!ready_to_write()) return Status::DurabilityError;
   const auto fill=fill_bindings_.find(report_key(original));
@@ -1101,6 +1104,7 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
 }
 bool DurableQuantityRiskLedgerV1::set_limit(
     QuantityRiskScopeV1 scope,std::uint64_t maximum) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write()) return false;
   if (!ledger_.set_limit(scope,maximum)) return false;
   Fields fields{};
@@ -1110,6 +1114,7 @@ bool DurableQuantityRiskLedgerV1::set_limit(
 }
 AdmissionResultV1 DurableQuantityRiskLedgerV1::admit(
     std::uint64_t command_id,const contracts::ExecutionIntentV1& intent) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write())
     return {AdmissionStatusV1::DurabilityError,{}};
   if (!pending_corrections_.empty() || !raw_corrections_caught_up()) {
@@ -1148,6 +1153,7 @@ bool DurableQuantityRiskLedgerV1::verifies(
 bool DurableQuantityRiskLedgerV1::bind_route(
     std::uint64_t token,std::uint64_t order_id,
     std::uint64_t order_revision,std::uint64_t reservation_id) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up() ||
       !ledger_.bind_route(token,order_id,order_revision,reservation_id))
@@ -1197,6 +1203,7 @@ bool DurableQuantityRiskLedgerV1::register_fill(
     const execution::TradeReportV1& report,
     const oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !oms_command_id) return false;
   const auto identity=ingress.file_identity();
   const auto stream=ingress.stream();
@@ -1269,6 +1276,7 @@ bool DurableQuantityRiskLedgerV1::register_cancel(
     const contracts::ExternalCancelConfirmedV1& fact,
     const oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !oms_command_id || !fact.valid() ||
       !confirmed_cancel(ingress,fact) || !oms.path_identity_matches())
     return false;
@@ -1328,6 +1336,7 @@ CancelStatusV1 DurableQuantityRiskLedgerV1::transfer_cancel(
     std::uint64_t token,
     const contracts::ExternalCancelConfirmedV1& fact,
     const execution::ExecutionIngressJournal& ingress) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write()) return CancelStatusV1::DurabilityError;
   if (!fact.valid() || !confirmed_cancel(ingress,fact))
     return CancelStatusV1::UnconfirmedFact;
@@ -1578,6 +1587,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,
     const execution::ExecutionIngressJournal& ingress) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write())
     return ConsumeStatusV1::DurabilityError;
   const auto identity=ingress.file_identity();

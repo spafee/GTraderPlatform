@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/source_registry.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -297,6 +298,7 @@ void DurableIngressSourceRegistry::recover(SourceRegistryOpenMode mode) {
 }
 bool DurableIngressSourceRegistry::register_source(
     const execution::ExecutionIngressJournal& ingress) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   std::lock_guard lock(cut_mutex_);
   if (!healthy_ || !same_file(descriptor_,path_) ||
       !ingress.path_identity_matches() ||

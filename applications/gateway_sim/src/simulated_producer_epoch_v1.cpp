@@ -1,4 +1,5 @@
 #include <gtrader/gateway_sim/simulated_producer_epoch_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -197,26 +198,31 @@ bool SimulatedProducerEpochV1::can_send() {
 
 execution::IngressAppendResult SimulatedProducerEpochV1::send_trade(
     const execution::TradeReportV1& report) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   return can_send() ? source_.append(report) : execution::IngressAppendResult{};
 }
 execution::IngressAppendResult SimulatedProducerEpochV1::send_non_economic(
     const runtime::EventEnvelopeV1& envelope) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   return can_send() ? source_.append_non_economic(envelope)
                     : execution::IngressAppendResult{};
 }
 execution::IngressAppendResult SimulatedProducerEpochV1::send_cancel_confirmed(
     const contracts::ExternalCancelConfirmedV1& fact) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   return can_send() ? source_.append_cancel_confirmed(fact)
                     : execution::IngressAppendResult{};
 }
 execution::IngressAppendResult SimulatedProducerEpochV1::send_raw_correction(
     const execution::ExecutionCorrectionV2& correction) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   return can_send() ? source_.commit_raw_correction(correction)
                     : execution::IngressAppendResult{};
 }
 
 bool SimulatedProducerEpochV1::close(
     const SimulatedTerminalCandidateV1& candidate,std::function<int(int)> sync) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!can_send() || !candidate.matches(source_,registry_)) return false;
   const auto identity=source_.file_identity();
   if (!identity || candidate.wal_identity()!=
@@ -235,7 +241,7 @@ bool SimulatedProducerEpochV1::close(
   put(bytes,crc(bytes.data(),bytes.size()),4); put(bytes,kMarker,4);
   if (bytes.size()!=kFrame || !file_matches() ||
       ::lseek(descriptor_,0,SEEK_SET)!=0 || !write_all(descriptor_,bytes) ||
-      (sync ? sync(descriptor_) : ::fsync(descriptor_))!=0 ||
+      (sync && sync(descriptor_)!=0) || ::fsync(descriptor_)!=0 ||
       !file_matches() || !sync_parent(path_)) {
     status_=SimulatedProducerStatusV1::IoError;
     return false;

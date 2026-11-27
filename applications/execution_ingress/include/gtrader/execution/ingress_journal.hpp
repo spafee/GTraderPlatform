@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution/fact_ledger.hpp>
 #include <gtrader/execution/correction_v2.hpp>
@@ -105,7 +106,7 @@ enum class RepairStatus : std::uint8_t {
 
 // Single-writer durable ingress prototype. Calls must be externally serialized.
 // The versioned WAL format is explicit and independent of the C++ object layout.
-class ExecutionIngressJournal {
+class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   struct Record {
     TradeReportV1 report{};
     bool economic{true};

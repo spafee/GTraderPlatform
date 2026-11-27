@@ -1,4 +1,5 @@
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 
 #include <algorithm>
@@ -1041,6 +1042,7 @@ void ExecutionIngressJournal::recover() {
 
 IngressAppendResult ExecutionIngressJournal::append(
     const TradeReportV1& report) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   const auto committed = commit_durable(report);
   if (committed.status != IngressAppendStatus::DurableCommitted) {
     return committed;
@@ -1054,6 +1056,7 @@ IngressAppendResult ExecutionIngressJournal::append(
 
 IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
     const contracts::ExternalCancelConfirmedV1& fact) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_<0)
     return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
             AppendStatus::Invalid};
@@ -1144,6 +1147,7 @@ IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
 
 IngressAppendResult ExecutionIngressJournal::append_non_economic(
     const runtime::EventEnvelopeV1& envelope) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   TradeReportV1 report{};
   report.envelope = envelope;
   const auto committed = commit_record({report, false});
@@ -1155,6 +1159,7 @@ IngressAppendResult ExecutionIngressJournal::append_non_economic(
 
 IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
     const ExecutionCorrectionV2& correction) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_<0)
     return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
             AppendStatus::Invalid};
@@ -1261,6 +1266,7 @@ RawCorrectionClassificationStatusV1
 ExecutionIngressJournal::classify_raw_correction(
     const ExecutionCorrectionV2& event,
     const DurableCorrectionJournalV2& logical) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   using Status=RawCorrectionClassificationStatusV1;
   if (!healthy_ || descriptor_<0 || !path_identity_matches())
     return Status::NotHealthy;
@@ -1370,6 +1376,7 @@ ExecutionIngressJournal::validated_wal_cut() const {
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   return commit_record({report, true});
 }
 
@@ -1497,6 +1504,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
 }
 
 IngressAppendResult ExecutionIngressJournal::apply_committed() {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || descriptor_ < 0) {
     return {IngressAppendStatus::NotHealthy,
             pending_ ? AckLevel::DurableCommitted : AckLevel::TransportAccepted,
@@ -1629,6 +1637,7 @@ ExecutionIngressJournal::gap_state() const noexcept {
 
 BackfillStatus ExecutionIngressJournal::next_backfill_request(
     std::uint64_t now_seconds) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_) return BackfillStatus::IoError;
   if (!gap_state_) return BackfillStatus::NoGap;
   if (now_seconds == 0) return BackfillStatus::Wait;
@@ -1670,6 +1679,7 @@ BackfillStatus ExecutionIngressJournal::service_gap(
 RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
     const TradeReportV1& correction,
     const std::filesystem::path& candidate_path) const {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (recovery_status_ != JournalRecoveryStatus::BusinessConflict ||
       !quarantined_report_ || !quarantine_offset_known_) {
     return RepairStatus::NotQuarantined;

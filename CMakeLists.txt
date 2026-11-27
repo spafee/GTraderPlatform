@@ -12,6 +12,13 @@ target_include_directories(gtrader_contracts INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 
+add_library(gtrader_runtime_fence STATIC
+  runtime/src/retirement_publication_fence.cpp)
+target_include_directories(gtrader_runtime_fence PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
+target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
+
 add_library(gtrader_crossing STATIC applications/crossing/src/crossing.cpp)
 target_include_directories(gtrader_crossing PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing/include")
@@ -129,7 +136,8 @@ endif()
 add_library(gtrader_source_retirement_sim STATIC
   applications/source_retirement/src/retirement_readiness_v1.cpp
   applications/source_retirement/src/retirement_transition_v1.cpp
-  applications/source_retirement/src/retirement_history_v1.cpp)
+  applications/source_retirement/src/retirement_history_v1.cpp
+  applications/source_retirement/src/successor_manifest_v1.cpp)
 target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC
