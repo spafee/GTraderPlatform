@@ -511,6 +511,18 @@ int main() {
           batch_oms,*batch_manifest,batch_registry,*batch_sources,
           1003,1,1103));
     }
+    {
+      risk::DurableQuantityRiskLedgerV1 recovered_risk(
+          batch_risk_path,*batch_manifest,batch_registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting);
+      oms::DurableReservationLedger recovered_oms(batch_oms_path);
+      auto recovered_sources=execution_flow::open_registered_sources(
+          batch_registry);
+      assert(recovered_risk.healthy() && recovered_oms.healthy() &&
+             recovered_sources && recovered_sources->size()==2);
+      assert(!recovered_risk.discover_unreconciled(
+          recovered_oms,*recovered_sources));
+    }
   }
   std::filesystem::remove_all(dir);
 }
