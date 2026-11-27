@@ -1,0 +1,99 @@
+#pragma once
+
+#include <gtrader/oms/reservation_ledger.hpp>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <mutex>
+#include <optional>
+
+namespace gtrader::oms {
+
+enum class OmsRecoveryStatus : std::uint8_t {
+  Ready, RecoveredTornTail, WriterBusy, IoError, CorruptJournal,
+  UnsupportedVersion, ReplayConflict
+};
+
+// Offline single-writer command/result journal. All mutations must use this
+// wrapper; the underlying process-local ledger is never exposed mutably.
+class DurableReservationLedger {
+  using Arguments = std::array<std::uint64_t, 10>;
+  std::filesystem::path path_;
+  int descriptor_{-1};
+  bool healthy_{};
+  OmsRecoveryStatus recovery_status_{OmsRecoveryStatus::IoError};
+  ReservationLedger ledger_;
+  mutable std::mutex operation_mutex_;
+
+  void fail(OmsRecoveryStatus status) noexcept;
+  void recover();
+  [[nodiscard]] Status dispatch(std::uint8_t type, const Arguments& args);
+  [[nodiscard]] Status execute_and_log(std::uint8_t type,
+                                       const Arguments& args);
+
+public:
+  explicit DurableReservationLedger(std::filesystem::path path);
+  ~DurableReservationLedger();
+  DurableReservationLedger(const DurableReservationLedger&) = delete;
+  DurableReservationLedger& operator=(const DurableReservationLedger&) = delete;
+
+  [[nodiscard]] bool healthy() const noexcept {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_;
+  }
+  [[nodiscard]] OmsRecoveryStatus recovery_status() const noexcept {
+    std::lock_guard lock(operation_mutex_);
+    return recovery_status_;
+  }
+  [[nodiscard]] std::optional<View> snapshot(std::uint64_t tenant,
+                                              std::uint64_t order) const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.snapshot(tenant, order);
+  }
+  [[nodiscard]] std::optional<ReservationView> snapshot_hold(
+      std::uint64_t tenant, std::uint64_t reservation) const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.snapshot_hold(tenant, reservation);
+  }
+
+  Status add(const Order& order);
+  Status reserve_external(std::uint64_t command_id, std::uint64_t tenant,
+                          std::uint64_t order, std::uint64_t revision,
+                          std::uint64_t reservation, std::uint64_t lots);
+  Status reserve_pair(std::uint64_t command_id, std::uint64_t tenant,
+                      std::uint64_t buy, std::uint64_t buy_revision,
+                      std::uint64_t sell, std::uint64_t sell_revision,
+                      std::uint64_t buy_res, std::uint64_t sell_res,
+                      std::uint64_t lots);
+  Status release_external(std::uint64_t command_id, std::uint64_t tenant,
+                          std::uint64_t reservation);
+  Status release_pair(std::uint64_t command_id, std::uint64_t tenant,
+                      std::uint64_t buy_res, std::uint64_t sell_res);
+  Status cancel_available(std::uint64_t command_id, std::uint64_t tenant,
+                          std::uint64_t order, std::uint64_t revision,
+                          std::uint64_t lots);
+  Status apply_pair_fill(std::uint64_t command_id, std::uint64_t tenant,
+                         std::uint64_t buy_res, std::uint64_t sell_res,
+                         std::uint64_t buy_exec, std::uint64_t sell_exec,
+                         std::uint64_t lots);
+  Status request_cancel_pair(std::uint64_t command_id, std::uint64_t tenant,
+                             std::uint64_t buy_res, std::uint64_t sell_res);
+  Status confirm_cancel_pair(std::uint64_t command_id, std::uint64_t tenant,
+                             std::uint64_t buy_res, std::uint64_t sell_res);
+  Status request_cancel_external(std::uint64_t command_id,
+                                 std::uint64_t tenant,
+                                 std::uint64_t reservation);
+  Status apply_external_fill(std::uint64_t command_id,
+                             std::uint64_t tenant,
+                             std::uint64_t reservation,
+                             std::uint64_t execution_id,
+                             std::uint64_t lots);
+  Status confirm_cancel_external(std::uint64_t command_id,
+                                 std::uint64_t tenant,
+                                 std::uint64_t reservation);
+};
+
+} // namespace gtrader::oms
