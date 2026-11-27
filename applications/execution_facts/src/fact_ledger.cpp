@@ -1,0 +1,109 @@
+#include <gtrader/execution/fact_ledger.hpp>
+
+namespace gtrader::execution {
+
+ExecutionFactLedger::EventKey ExecutionFactLedger::event_key(
+    const runtime::EventEnvelopeV1& envelope) noexcept {
+  return {envelope.tenant_id, envelope.producer_id, envelope.partition_key,
+          envelope.event_id};
+}
+
+ExecutionFactLedger::StreamKey ExecutionFactLedger::stream_key(
+    const runtime::EventEnvelopeV1& envelope) noexcept {
+  return {envelope.tenant_id, envelope.producer_id, envelope.partition_key};
+}
+
+ExecutionFactLedger::ExecutionKey ExecutionFactLedger::execution_key(
+    const TradeReportV1& report) noexcept {
+  return {report.envelope.tenant_id, report.venue_id, report.venue_session_id,
+          report.execution_id};
+}
+
+bool ExecutionFactLedger::valid(const TradeReportV1& report) noexcept {
+  return report.envelope.valid() && report.execution_id != 0 &&
+         report.order_id != 0 && report.order_revision != 0 &&
+         report.account_id != 0 && report.venue_session_id != 0 &&
+         report.venue_id != 0 && report.instrument_id != 0 &&
+         (report.side == contracts::Side::Buy ||
+          report.side == contracts::Side::Sell) &&
+         report.quantity_lots != 0 && report.price_ticks > 0;
+}
+
+bool ExecutionFactLedger::identical(const TradeReportV1& left,
+                                    const TradeReportV1& right) noexcept {
+  const auto& a = left.envelope;
+  const auto& b = right.envelope;
+  return a.event_id == b.event_id && a.tenant_id == b.tenant_id &&
+         a.partition_key == b.partition_key && a.producer_id == b.producer_id &&
+         a.producer_sequence == b.producer_sequence &&
+         a.correlation_id == b.correlation_id &&
+         a.causation_id == b.causation_id &&
+         a.schema_version == b.schema_version &&
+         left.execution_id == right.execution_id &&
+         left.order_id == right.order_id &&
+         left.order_revision == right.order_revision &&
+         left.account_id == right.account_id &&
+         left.venue_session_id == right.venue_session_id &&
+         left.venue_id == right.venue_id &&
+         left.instrument_id == right.instrument_id && left.side == right.side &&
+         left.quantity_lots == right.quantity_lots &&
+         left.price_ticks == right.price_ticks;
+}
+
+AppendStatus ExecutionFactLedger::append(const TradeReportV1& report) {
+  std::lock_guard lock(mutex_);
+  const auto key = event_key(report.envelope);
+  const auto existing = facts_.find(key);
+  if (existing != facts_.end()) {
+    return identical(existing->second, report) ? AppendStatus::Replay
+                                                : AppendStatus::IdentityConflict;
+  }
+  if (!valid(report)) {
+    return AppendStatus::Invalid;
+  }
+
+  const auto stream = stream_key(report.envelope);
+  std::uint64_t highest_sequence = 0;
+  for (const auto& [stored_key, stored_report] : facts_) {
+    (void)stored_key;
+    if (stream_key(stored_report.envelope) == stream) {
+      highest_sequence =
+          highest_sequence < stored_report.envelope.producer_sequence
+              ? stored_report.envelope.producer_sequence
+              : highest_sequence;
+    }
+  }
+  if (report.envelope.producer_sequence <= highest_sequence) {
+    return AppendStatus::OutOfOrder;
+  }
+
+  const auto execution = execution_key(report);
+  for (const auto& [stored_key, stored_report] : facts_) {
+    (void)stored_key;
+    if (execution_key(stored_report) == execution) {
+      return AppendStatus::ExecutionConflict;
+    }
+  }
+
+  facts_.emplace(key, report);
+  return AppendStatus::Added;
+}
+
+std::optional<TradeReportV1> ExecutionFactLedger::find(
+    const runtime::EventIdentityV1& identity) const {
+  std::lock_guard lock(mutex_);
+  const auto found = facts_.find(
+      {identity.tenant_id, identity.producer_id, identity.partition_key,
+       identity.event_id});
+  if (found == facts_.end()) {
+    return std::nullopt;
+  }
+  return found->second;
+}
+
+std::size_t ExecutionFactLedger::size() const {
+  std::lock_guard lock(mutex_);
+  return facts_.size();
+}
+
+} // namespace gtrader::execution
