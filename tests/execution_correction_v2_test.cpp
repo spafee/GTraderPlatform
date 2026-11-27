@@ -271,6 +271,28 @@ int main() {
   }
   const auto committed_size=std::filesystem::file_size(path);
   {
+    const auto guarded=std::filesystem::path(pattern)/"guarded-corrections.gtc";
+    const auto old=std::filesystem::path(pattern)/"guarded-old.gtc";
+    std::filesystem::copy_file(path,guarded);
+    struct stat expected{};
+    assert(::stat(guarded.c_str(),&expected)==0);
+    const CorrectionFileIdentityV2 identity{
+        static_cast<std::uint64_t>(expected.st_dev),
+        static_cast<std::uint64_t>(expected.st_ino)};
+    { DurableCorrectionJournalV2 original(
+          guarded,CorrectionJournalOpenModeV2::RecoverExisting,identity);
+      assert(original.healthy()); }
+    std::filesystem::rename(guarded,old);
+    std::filesystem::copy_file(old,guarded);
+    { std::ofstream tail(guarded,std::ios::binary|std::ios::app);
+      tail.write("GTC2",4); }
+    const auto before=std::filesystem::file_size(guarded);
+    DurableCorrectionJournalV2 swapped(
+        guarded,CorrectionJournalOpenModeV2::RecoverExisting,identity);
+    assert(!swapped.healthy());
+    assert(std::filesystem::file_size(guarded)==before);
+  }
+  {
     std::ofstream tail(path,std::ios::binary|std::ios::app);
     tail.write("GTC2",4);
   }

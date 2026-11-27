@@ -104,11 +104,15 @@ bool decode(const std::vector<std::uint8_t>& in,ExecutionCorrectionV2& e) {
     return false;
   return ExecutionCorrectionLedgerV2::valid_event(e);
 }
-bool same_file(int fd,const std::filesystem::path& path) {
+bool same_file(int fd,const std::filesystem::path& path,
+               std::optional<CorrectionFileIdentityV2> expected={}) {
   struct stat opened{},named{};
   return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
          S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
-         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+         (!expected ||
+          (static_cast<std::uint64_t>(opened.st_dev)==expected->device &&
+           static_cast<std::uint64_t>(opened.st_ino)==expected->inode));
 }
 bool sync_parent(const std::filesystem::path& path) {
   const auto parent=path.has_parent_path() ? path.parent_path()
@@ -143,14 +147,19 @@ bool write_all(int fd,const std::vector<std::uint8_t>& bytes) {
 } // namespace
 
 DurableCorrectionJournalV2::DurableCorrectionJournalV2(
-    std::filesystem::path path,CorrectionJournalOpenModeV2 mode)
-    :path_(std::move(path)) {
+    std::filesystem::path path,CorrectionJournalOpenModeV2 mode,
+    std::optional<CorrectionFileIdentityV2> expected_file)
+    :path_(std::move(path)),expected_file_(expected_file) {
+  if (expected_file_ &&
+      (mode!=CorrectionJournalOpenModeV2::RecoverExisting ||
+       !expected_file_->device || !expected_file_->inode)) return;
   const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
       (mode==CorrectionJournalOpenModeV2::CreateIfMissing ? O_CREAT : 0);
   descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0 ||
-      !same_file(descriptor_,path_) || !sync_parent(path_)) return;
+      !same_file(descriptor_,path_,expected_file_) || !sync_parent(path_))
+    return;
   struct stat info{};
   if (::fstat(descriptor_,&info)!=0 || info.st_size<0) return;
   const auto size=static_cast<std::size_t>(info.st_size);
@@ -185,20 +194,21 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
   if (mode==CorrectionJournalOpenModeV2::RecoverExisting && offset==0)
     return;
   if (offset<size &&
-      (!same_file(descriptor_,path_) ||
+      (!same_file(descriptor_,path_,expected_file_) ||
        ::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||
        ::fsync(descriptor_)!=0)) return;
-  healthy_=same_file(descriptor_,path_);
+  healthy_=same_file(descriptor_,path_,expected_file_);
 }
 DurableCorrectionJournalV2::~DurableCorrectionJournalV2() {
   if (descriptor_>=0) ::close(descriptor_);
 }
 bool DurableCorrectionJournalV2::path_identity_matches() const noexcept {
-  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+  return healthy_ && descriptor_>=0 &&
+         same_file(descriptor_,path_,expected_file_);
 }
 CorrectionStatusV2 DurableCorrectionJournalV2::commit(
     const ExecutionCorrectionV2& event) {
-  if (!healthy_ || !same_file(descriptor_,path_))
+  if (!healthy_ || !same_file(descriptor_,path_,expected_file_))
     return CorrectionStatusV2::IoError;
   for (const auto& prior:records_) {
     if (prior.tenant_id==event.tenant_id &&
@@ -216,7 +226,7 @@ CorrectionStatusV2 DurableCorrectionJournalV2::commit(
     return CorrectionStatusV2::Invalid;
   const auto frame=encode(event);
   if (!write_all(descriptor_,frame) || ::fsync(descriptor_)!=0 ||
-      !same_file(descriptor_,path_)) {
+      !same_file(descriptor_,path_,expected_file_)) {
     healthy_=false;
     return CorrectionStatusV2::IoError;
   }
@@ -225,7 +235,7 @@ CorrectionStatusV2 DurableCorrectionJournalV2::commit(
 }
 CorrectionStatusV2 DurableCorrectionJournalV2::replay_into(
     ExecutionCorrectionLedgerV2& ledger) const {
-  if (!healthy_ || !same_file(descriptor_,path_))
+  if (!healthy_ || !same_file(descriptor_,path_,expected_file_))
     return CorrectionStatusV2::Invalid;
   for (const auto& event:records_) {
     const auto result=ledger.apply(event);
