@@ -346,6 +346,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME source_registry_fsync_fault
     COMMAND gtrader_source_registry_fsync_test)
+  add_executable(gtrader_source_manifest_fsync_test
+    tests/source_manifest_fsync_test.cpp)
+  target_link_libraries(gtrader_source_manifest_fsync_test PRIVATE
+    gtrader_execution_flow ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_source_manifest_fsync_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME source_manifest_fsync_fault
+    COMMAND gtrader_source_manifest_fsync_test)
   add_executable(gtrader_ingress_fsync_fault_test
     tests/execution_ingress_fsync_fault_test.cpp)
   target_link_libraries(gtrader_ingress_fsync_fault_test PRIVATE
