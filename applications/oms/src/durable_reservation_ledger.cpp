@@ -156,6 +156,18 @@ bool DurableReservationLedger::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
 }
 
+std::optional<std::array<std::uint64_t,3>>
+DurableReservationLedger::journal_position() const noexcept {
+  std::lock_guard lock(operation_mutex_);
+  struct stat info{};
+  if (!healthy_ || descriptor_<0 || !same_file(descriptor_,path_) ||
+      ::fstat(descriptor_,&info)!=0 || info.st_size<0) return std::nullopt;
+  return std::array<std::uint64_t,3>{
+      static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),
+      static_cast<std::uint64_t>(info.st_size)};
+}
+
 void DurableReservationLedger::fail(OmsRecoveryStatus status) noexcept {
   healthy_ = false;
   recovery_status_ = status;

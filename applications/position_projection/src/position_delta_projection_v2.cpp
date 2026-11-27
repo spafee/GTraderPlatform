@@ -16,6 +16,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const std::vector<CorrectionSourceLocationV2>& correction_locations) {
   if (!manifest.matches(registry) || !oms.healthy() ||
       !oms.path_identity_matches()) return std::nullopt;
+  const auto oms_position=oms.journal_position();
+  if (!oms_position) return std::nullopt;
   const auto key=[](const execution::IngressStreamV1& stream) {
     return std::tuple{stream.tenant_id,stream.producer_id,
                       stream.partition_key,stream.epoch};
@@ -39,6 +41,15 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
                       std::uint64_t,std::uint64_t>> correction_ids;
   std::vector<std::pair<std::uint64_t,std::uint64_t>> watermarks;
   PositionDeltaProjectionV2 result;
+  const auto [manifest_device,manifest_inode]=manifest.file_identity();
+  PositionSnapshotTokenV2 token{manifest.generation(),manifest_device,
+      manifest_inode,(*oms_position)[0],(*oms_position)[1],
+      (*oms_position)[2],{}};
+  std::map<StreamKey,std::pair<std::uint64_t,std::uint64_t>> identities;
+  for (const auto& source : registry.sources())
+    if (!identities.emplace(key(source.stream),
+            std::pair{source.device,source.inode}).second)
+      return std::nullopt;
   const auto add=[&](const Key& position,std::int64_t change) {
     auto& current=result.deltas_[position];
     if ((change>0 && current>std::numeric_limits<std::int64_t>::max()-change) ||
@@ -60,6 +71,11 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     }
     watermarks.emplace_back(journal->last_durable_sequence(),
                             journal->last_classified_sequence());
+    const auto identity=identities.find(key(stream));
+    if (identity==identities.end()) return std::nullopt;
+    PositionSnapshotSourceV2 source{stream,identity->second.first,
+        identity->second.second,journal->last_durable_sequence(),
+        journal->last_classified_sequence(),facts.size(),0,0,0,false};
     const auto found=contexts.find(key(stream));
     if (found==contexts.end()) {
       if (!journal->raw_corrections().empty() ||
@@ -74,6 +90,7 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
                  fact.side==contracts::Side::Buy ? lots : -lots))
           return std::nullopt;
       }
+      token.sources.push_back(source);
       continue;
     }
     const auto& location=*found->second;
@@ -87,6 +104,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
         execution::CorrectionJournalOpenModeV2::RecoverExisting,
         checkpoint->binding().correction_file);
     if (!corrections->healthy()) return std::nullopt;
+    const auto correction_file=corrections->file_identity();
+    if (!correction_file) return std::nullopt;
     for (const auto& correction : corrections->records())
       if (!correction_ids.emplace(correction.tenant_id,correction.venue_id,
               correction.target.venue_session_id,
@@ -95,12 +114,17 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     if (!contribution) return std::nullopt;
     for (const auto& [position,change] : contribution->deltas_)
       if (!add(position,change)) return std::nullopt;
+    source.correction_id=checkpoint->binding().correction_id;
+    source.correction_device=correction_file->device;
+    source.correction_inode=correction_file->inode;
+    source.reconciled=true;
+    token.sources.push_back(source);
     correction_locks.push_back(
         {std::move(checkpoint),std::move(corrections)});
     contexts.erase(found);
   }
   if (!contexts.empty() || !manifest.matches(registry) ||
-      !oms.path_identity_matches()) return std::nullopt;
+      oms.journal_position()!=oms_position) return std::nullopt;
   for (std::size_t i=0;i<opened->size();++i) {
     const auto& journal=*(*opened)[i];
     if (!journal.path_identity_matches() ||
@@ -111,6 +135,9 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   for (const auto& lock : correction_locks)
     if (!lock.checkpoint->path_identity_matches() ||
         !lock.journal->path_identity_matches()) return std::nullopt;
+  std::sort(token.sources.begin(),token.sources.end(),[&](const auto& a,
+      const auto& b) { return key(a.stream)<key(b.stream); });
+  result.snapshot_token_=std::move(token);
   return result;
 }
 

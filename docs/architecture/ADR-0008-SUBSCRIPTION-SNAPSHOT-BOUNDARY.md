@@ -6,7 +6,7 @@ An initial immutable local `DurableSourceManifestV1` now persists one registry g
 
 The V1 projector also returns `PositionSnapshotTokenV1` from a manifest-backed read. It holds every registered WAL lock through projection and revalidation, then captures each source's file identity, durable/classified raw sequence and observed fact count. This token describes one local as-of cut of V1 economic facts. It has no OMS position or V2 correction checkpoint and is neither the proposed full `SnapshotTokenV1` nor a consumer ACK.
 
-The V2 projector can now aggregate one corrected stream with other ordinary streams under a recovered GTM2 Manifest while holding source, GTR2/GTC2 and OMS locks. It rejects absent correction locations and duplicate original economic Execution IDs. A durable V2 consumer checkpoint and full token containing correction and OMS positions remain open.
+The V2 projector can now aggregate one corrected stream with other ordinary streams under a recovered GTM2 Manifest while holding source and GTR2/GTC2 locks. It rejects absent correction locations and duplicate original economic Execution IDs. Its `PositionSnapshotTokenV2` records the manifest generation/identity, each registered WAL identity and durable/classified sequence, fact count, correction ID and GTC2 identity, plus the observed OMJ device/inode/byte position. It rechecks the OMJ position before return so an intervening append makes the read unavailable. This is local read evidence only: the GTR2 consumed marker is represented by the reconciled flag, but the token is not serialized, durably checkpointed, or an upstream ACK. A full versioned token and durable V2 consumer checkpoint remain open.
 
 ## Problem and authority
 

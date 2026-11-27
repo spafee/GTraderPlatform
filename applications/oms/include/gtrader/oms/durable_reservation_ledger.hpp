@@ -43,6 +43,9 @@ public:
     return healthy_;
   }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  // Local observed journal cut; not a consumer checkpoint or upstream ACK.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
+      const noexcept;
   [[nodiscard]] OmsRecoveryStatus recovery_status() const noexcept {
     std::lock_guard lock(operation_mutex_);
     return recovery_status_;

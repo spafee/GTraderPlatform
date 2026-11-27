@@ -79,6 +79,30 @@ int main() {
         *manifest,registry,oms,{location});
     assert(projection && projection->delta_lots(1,10,99)==0);
     assert(projection->delta_lots(1,20,99)==-2);
+    const auto& token=projection->snapshot_token();
+    assert(token && token->manifest_generation==1);
+    assert(token->sources.size()==2);
+    assert(token->sources[0].stream.producer_id==90);
+    assert(token->sources[0].durable_sequence==11);
+    assert(token->sources[0].classified_sequence==10);
+    assert(token->sources[0].correction_id==900);
+    assert(token->sources[0].reconciled);
+    assert(token->sources[1].stream.producer_id==91);
+    assert(token->sources[1].durable_sequence==20);
+    assert(token->sources[1].classified_sequence==20);
+    assert(!token->sources[1].reconciled);
+    assert(token->oms_inode && token->oms_size);
+    const auto unchanged=positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location});
+    assert(unchanged && unchanged->snapshot_token());
+    assert(unchanged->snapshot_token()->oms_size==token->oms_size);
+    assert(oms.add({1,904,1,30,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    const auto advanced=positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location});
+    assert(advanced && advanced->snapshot_token());
+    assert(advanced->snapshot_token()->oms_size>token->oms_size);
+    assert(advanced->delta_lots(1,20,99)==-2);
     assert(!positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{}));
     assert(!positions::PositionDeltaProjectionV2::rebuild(
