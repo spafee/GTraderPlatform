@@ -7,6 +7,41 @@
 
 namespace gtrader::positions {
 
+std::optional<PositionDeltaProjectionV1>
+PositionDeltaProjectionV1::rebuild_for_required_sources(
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const std::vector<execution::IngressStreamV1>& required) {
+  if (required.empty() || required.size()!=registry.sources().size())
+    return std::nullopt;
+  const auto key=[](const execution::IngressStreamV1& stream) {
+    return std::tuple{stream.tenant_id,stream.producer_id,
+                      stream.partition_key,stream.epoch};
+  };
+  std::set<decltype(key(required.front()))> expected;
+  for (const auto& stream : required)
+    if (!expected.insert(key(stream)).second) return std::nullopt;
+  for (const auto& source : registry.sources())
+    if (expected.erase(key(source.stream))!=1) return std::nullopt;
+  if (!expected.empty()) return std::nullopt;
+  auto opened=execution_flow::open_registered_sources(registry);
+  if (!opened || opened->size()!=required.size()) return std::nullopt;
+  std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
+      sources;
+  sources.reserve(opened->size());
+  for (const auto& journal : *opened) {
+    if (journal->last_durable_sequence()!=journal->last_classified_sequence())
+      return std::nullopt;
+    sources.push_back(*journal);
+  }
+  auto projection=rebuild(sources);
+  if (!registry.path_identity_matches()) return std::nullopt;
+  for (const auto& journal : *opened)
+    if (!journal->path_identity_matches() ||
+        journal->last_durable_sequence()!=journal->last_classified_sequence())
+      return std::nullopt;
+  return projection;
+}
+
 std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
     const execution_flow::DurableIngressSourceRegistry& registry) {
   auto opened=execution_flow::open_registered_sources(registry);

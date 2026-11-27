@@ -39,6 +39,12 @@ public:
           const execution::ExecutionIngressJournal>>& sources);
   [[nodiscard]] static std::optional<PositionDeltaProjectionV1> rebuild(
       const execution_flow::DurableIngressSourceRegistry& registry);
+  // Caller-supplied required streams constrain this local scan. This is not
+  // a durable manifest or an atomic cross-stream SnapshotToken.
+  [[nodiscard]] static std::optional<PositionDeltaProjectionV1>
+  rebuild_for_required_sources(
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const std::vector<execution::IngressStreamV1>& required);
   [[nodiscard]] std::optional<std::int64_t> delta_lots(
       std::uint64_t tenant_id, std::uint64_t account_id,
       std::uint64_t instrument_id) const;

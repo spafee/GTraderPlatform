@@ -154,6 +154,12 @@ int main() {
     assert(!projection->source_sequence().has_value());
     assert(projection->delta_lots(1,10,99)==30);
     assert(projection->delta_lots(1,20,99)==-30);
+    assert(positions::PositionDeltaProjectionV1::rebuild_for_required_sources(
+        registry,{buy_stream,sell_stream}));
+    assert(!positions::PositionDeltaProjectionV1::rebuild_for_required_sources(
+        registry,{buy_stream,{1,92,9,42}}));
+    assert(!positions::PositionDeltaProjectionV1::rebuild_for_required_sources(
+        registry,{buy_stream,buy_stream}));
     if (restart==0)
       assert(scan.entries[0].flow_status==execution_flow::FlowStatus::Applied);
     assert(oms.snapshot(1,1001)->executed==30);
