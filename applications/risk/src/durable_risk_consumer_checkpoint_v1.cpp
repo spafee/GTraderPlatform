@@ -419,4 +419,12 @@ bool DurableRiskConsumerCheckpointV1::verify(
   return current && *current==*current_payload_;
 }
 
+std::optional<std::array<std::uint64_t,4>>
+DurableRiskConsumerCheckpointV1::validated_checkpoint_file_cut() const {
+  if (!healthy_ || !current_payload_ || !current_file_cut_ ||
+      !same_file(descriptor_,path_) || file_cut(path_)!=current_file_cut_)
+    return std::nullopt;
+  return current_file_cut_;
+}
+
 } // namespace gtrader::risk

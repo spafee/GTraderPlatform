@@ -52,6 +52,13 @@ public:
   [[nodiscard]] RiskConsumerCheckpointStatusV1 status() const noexcept {
     return status_;
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
+  // Validates the entire checkpoint file against the recovered/appended cut.
+  // This does not verify its bound business evidence; call verify() for that.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+  validated_checkpoint_file_cut() const;
   [[nodiscard]] bool capture(
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,

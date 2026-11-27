@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cerrno>
 #include <filesystem>
+#include <fcntl.h>
 #include <string>
 #include <unistd.h>
 
@@ -37,6 +38,19 @@ int main() {
     assert(candidate && candidate->matches(source,registry));
     assert(producer.close(*candidate));
     assert(producer.status()==gateway_sim::SimulatedProducerStatusV1::Closed);
+    assert(producer.closed_and_matches(*candidate));
+    // An in-place change after close must invalidate the live producer object.
+    const int producer_fd=::open(producer_path.c_str(),O_RDWR);
+    assert(producer_fd>=0);
+    std::uint8_t terminal_byte{};
+    assert(::pread(producer_fd,&terminal_byte,1,65)==1);
+    const std::uint8_t changed_byte=terminal_byte^0x7fU;
+    assert(::pwrite(producer_fd,&changed_byte,1,65)==1 &&
+           ::fsync(producer_fd)==0);
+    assert(!producer.closed_and_matches(*candidate));
+    assert(::pwrite(producer_fd,&terminal_byte,1,65)==1 &&
+           ::fsync(producer_fd)==0);
+    assert(::close(producer_fd)==0);
     assert(producer.closed_and_matches(*candidate));
     const runtime::EventEnvelopeV1 late{2,1,7,90,2,1,1,1};
     assert(producer.send_non_economic(late).status==
@@ -123,6 +137,25 @@ int main() {
     assert(!producer.closed_and_matches(*candidate));
     assert(producer.send_non_economic(late).status==
            execution::IngressAppendStatus::NotHealthy);
+  }
+  {
+    const execution::IngressStreamV1 tampered{1,93,10,45};
+    execution::ExecutionIngressJournal source(dir/"tampered.gtw",tampered);
+    execution_flow::DurableIngressSourceRegistry registry(dir/"tampered.gts");
+    assert(source.healthy() && registry.register_source(source));
+    gateway_sim::SimulatedProducerEpochV1 producer(
+        dir/"tampered.gtp",source,registry);
+    assert(producer.send_non_economic({1,1,10,93,1,1,1,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    const auto candidate=gateway_sim::SimulatedTerminalCandidateV1::publish(
+        dir/"tampered.gtt",source,registry,1);
+    assert(candidate);
+    assert(!producer.close(*candidate,[](int fd) {
+      const std::uint8_t changed=0x7f;
+      return ::pwrite(fd,&changed,1,65)==1 ? ::fsync(fd) : -1;
+    }));
+    assert(producer.status()==gateway_sim::SimulatedProducerStatusV1::Closed);
+    assert(!producer.closed_and_matches(*candidate));
   }
   fs::remove_all(dir);
 }

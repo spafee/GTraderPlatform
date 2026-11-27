@@ -195,6 +195,9 @@ int main() {
         {&original,&successor},{{&corrections,&recovery}}));
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    const auto checkpoint_cut=checkpoint.validated_checkpoint_file_cut();
+    assert(checkpoint_cut && (*checkpoint_cut)[2]==
+        std::filesystem::file_size(checkpoint_path));
     const auto unrelated=execution_flow::DurableSourceManifestV1::publish(
         dir/"unrelated.gtm",1,registry,{original_stream,successor_stream});
     assert(unrelated);
@@ -202,6 +205,7 @@ int main() {
         {&original,&successor},{{&corrections,&recovery}}));
     const auto checkpoint_size=std::filesystem::file_size(checkpoint_path);
     std::filesystem::resize_file(checkpoint_path,checkpoint_size-1);
+    assert(!checkpoint.validated_checkpoint_file_cut());
     assert(!checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
     const int checkpoint_fd=::open(checkpoint_path.c_str(),O_WRONLY);
@@ -213,6 +217,7 @@ int main() {
     ::close(checkpoint_fd);
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    assert(checkpoint.validated_checkpoint_file_cut()==checkpoint_cut);
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(
