@@ -1,6 +1,7 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/execution_flow/source_registry.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -31,6 +32,7 @@ int main() {
   const auto buy_path=dir/"buy.wal";
   const auto sell_path=dir/"sell.wal";
   const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
   const execution::IngressStreamV1 buy_stream{1,90,7,42};
   const execution::IngressStreamV1 sell_stream{1,91,8,43};
   const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
@@ -64,6 +66,12 @@ int main() {
     assert(registry.register_source(buy_ingress));
     assert(registry.register_source(sell_ingress));
     assert(registry.sources().size()==2);
+    const auto manifest=execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry);
+    assert(manifest && manifest->healthy() && manifest->generation()==1);
+    assert(manifest->required().size()==2 && manifest->matches(registry));
+    assert(!execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,2,registry));
     execution_flow::DurableIngressSourceRegistry concurrent(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
     assert(!concurrent.healthy());
@@ -138,11 +146,15 @@ int main() {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
     assert(registry.healthy());
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest && manifest->matches(registry));
     const auto scan=execution_flow::reconcile_registered_pair_directory(
         pairs_dir,oms,registry);
     assert(scan.scanned && scan.entries.size()==1);
     assert(scan.entries[0].checkpointed);
     const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
+    assert(positions::PositionDeltaProjectionV1::rebuild(*manifest,registry));
     assert(projection && projection->source_fact_count()==2);
     assert(projection->source_cursors().size()==2);
     assert(projection->source_cursors()[0].stream.partition_key==7);
@@ -251,6 +263,28 @@ int main() {
     assert(!registry.healthy());
     assert(registry.status()==
            execution_flow::SourceRegistryStatus::CorruptJournal);
+  }
+  {
+    const auto torn_path=dir/"torn-sources.gtm";
+    std::filesystem::copy_file(manifest_path,torn_path);
+    std::filesystem::resize_file(torn_path,
+        std::filesystem::file_size(torn_path)-1);
+    assert(!execution_flow::DurableSourceManifestV1::recover(torn_path));
+    const auto corrupt_path=dir/"corrupt-sources.gtm";
+    std::filesystem::copy_file(manifest_path,corrupt_path);
+    { std::fstream corrupt(corrupt_path,std::ios::in|std::ios::out|
+                                        std::ios::binary);
+      corrupt.seekp(24); corrupt.put('x'); }
+    assert(!execution_flow::DurableSourceManifestV1::recover(corrupt_path));
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto original=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(original && original->matches(registry));
+    std::filesystem::rename(manifest_path,dir/"old-sources.gtm");
+    std::filesystem::copy_file(dir/"old-sources.gtm",manifest_path);
+    assert(!original->matches(registry));
+    assert(!positions::PositionDeltaProjectionV1::rebuild(*original,registry));
   }
   {
     const auto swapped_path=dir/"swapped.wal";

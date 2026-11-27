@@ -2,6 +2,8 @@
 
 Status: Proposed; offline simulation only. No implementation or global consumer ACK is claimed by this ADR.
 
+An initial immutable local `DurableSourceManifestV1` now persists one registry generation as a GTM1 length/version/CRC/commit-marker frame, fsyncs the file and parent directory before reporting publication, and requires exact registered stream membership on recovery. The V1 position projector can require this recovered manifest and refuses a missing/replaced/corrupt manifest or unmatched registry. This is only a source-set gate: the publisher currently snapshots whatever the local registry contains and has no independently authenticated venue partition inventory. Generation transitions, atomic cross-stream `SnapshotTokenV1`, durable consumer checkpoints and upstream ACK remain unimplemented.
+
 ## Problem and authority
 
 The source registry currently records a set of stream-to-WAL path identities. A healthy registry and individually healthy journals do not prove that the set covers every required producer partition, nor that their independently read watermarks form one atomic snapshot. The V1 position projection exposes observed per-source cursors; the V2 correction projection handles one stream and one correction. Neither cursor is a durable subscription ACK. Presenting their output as a complete cross-stream position would hide a missing source or a correction awaiting OMS reconciliation.
