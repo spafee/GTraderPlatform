@@ -45,6 +45,21 @@ int main() {
   }
   std::filesystem::remove(path);
 
+  const auto replaced_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-replaced-" + std::to_string(::getpid()) + ".wal");
+  const auto detached_path = replaced_path.string() + ".detached";
+  {
+    DurableReservationLedger oms(replaced_path);
+    assert(oms.healthy());
+    std::filesystem::rename(replaced_path,detached_path);
+    std::ofstream replacement(replaced_path);
+    replacement.close();
+    assert(oms.add({1,103,1,10,7,99,10,Side::Buy})==Status::IoError);
+    assert(!oms.healthy());
+  }
+  std::filesystem::remove(replaced_path);
+  std::filesystem::remove(detached_path);
+
   const auto external_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-external-" + std::to_string(::getpid()) + ".wal");
   {
@@ -73,6 +88,33 @@ int main() {
            after_late->executed==11 && after_late->available()==20);
   }
   std::filesystem::remove(external_path);
+
+  const auto scoped_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-scoped-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(scoped_path);
+    assert(oms.add({1,603,1,10,7,99,4,Side::Buy})==Status::Ok);
+    assert(oms.add({1,604,1,20,7,99,4,Side::Sell})==Status::Ok);
+    assert(oms.reserve_external(201,1,603,1,613,4)==Status::Ok);
+    assert(oms.reserve_external(202,1,604,1,614,4)==Status::Ok);
+    assert(oms.apply_external_fill_v2(208,1,8,4001,613,700,4)==
+           Status::IdempotencyConflict);
+    assert(oms.apply_external_fill_v2(203,1,7,4001,613,700,4)==Status::Ok);
+    assert(oms.apply_external_fill_v2(204,1,7,4002,614,700,4)==Status::Ok);
+    assert(oms.reverse_external_fill_v2(205,1,7,4001,700,800,4)==Status::Ok);
+    assert(oms.reverse_external_fill_v2(206,1,7,4002,700,800,4)==Status::Ok);
+    assert(oms.snapshot(1,603)->executed==0);
+    assert(oms.snapshot(1,604)->executed==0);
+  }
+  {
+    DurableReservationLedger recovered(scoped_path);
+    assert(recovered.healthy());
+    assert(recovered.reverse_external_fill_v2(207,1,7,4002,700,800,4)==
+           Status::Replay);
+    assert(recovered.snapshot(1,603)->executed==0);
+    assert(recovered.snapshot(1,604)->executed==0);
+  }
+  std::filesystem::remove(scoped_path);
 
   const auto concurrent_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-concurrent-" + std::to_string(::getpid()) + ".wal");
@@ -211,7 +253,7 @@ int main() {
   std::ifstream input(version_path,std::ios::binary);
   std::vector<std::uint8_t> first((std::istreambuf_iterator<char>(input)),
                                   std::istreambuf_iterator<char>());
-  assert(first.size()==100 && first[9]==3);
+  assert(first.size()==100 && first[9]==5);
   first[9]=1;
   std::uint32_t crc=0xffffffffU;
   for (std::size_t i=0;i<92;++i) {
@@ -240,13 +282,39 @@ int main() {
   std::ifstream mixed(version_path,std::ios::binary);
   std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mixed)),
                                   std::istreambuf_iterator<char>());
-  assert(bytes.size()==200 && bytes[9]==1 && bytes[109]==3);
+  assert(bytes.size()==200 && bytes[9]==1 && bytes[109]==5);
   std::filesystem::remove(version_path);
+
+  const auto legacy4_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-legacy4-" + std::to_string(::getpid()) + ".wal");
+  auto legacy4=first;
+  legacy4[9]=4;
+  crc=0xffffffffU;
+  for (std::size_t i=0;i<92;++i) {
+    crc^=legacy4[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(crc&1U);
+      crc=(crc>>1U)^(0xedb88320U&mask);
+    }
+  }
+  crc=~crc;
+  for (int i=0;i<4;++i)
+    legacy4[92+i]=static_cast<std::uint8_t>(crc>>(24-i*8));
+  {
+    std::ofstream output(legacy4_path,std::ios::binary);
+    output.write(reinterpret_cast<const char*>(legacy4.data()),100);
+  }
+  {
+    DurableReservationLedger recovered(legacy4_path);
+    assert(recovered.healthy());
+    assert(recovered.snapshot(1,701)->order.id==701);
+  }
+  std::filesystem::remove(legacy4_path);
 
   const auto unknown_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
   bytes.resize(100);
-  bytes[9]=4;
+  bytes[9]=6;
   {
     std::ofstream output(unknown_path,std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()),100);
@@ -272,4 +340,53 @@ int main() {
     assert(rejected.recovery_status()==OmsRecoveryStatus::CorruptJournal);
   }
   std::filesystem::remove(corrupt_path);
+
+  const auto reverse_path=std::filesystem::temp_directory_path() /
+      ("gtrader-oms-reverse-"+std::to_string(::getpid())+".wal");
+  {
+    DurableReservationLedger oms(reverse_path);
+    assert(oms.add({1,901,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(91,1,901,1,801,10)==Status::Ok);
+    assert(oms.apply_external_fill(92,1,801,500,4)==Status::Ok);
+    assert(oms.reverse_external_fill(93,1,500,900,4)==Status::Ok);
+    assert(oms.snapshot(1,901)->executed==0);
+    assert(oms.snapshot(1,901)->external==10);
+    assert(oms.reverse_external_fill(93,1,500,900,4)==Status::Replay);
+    assert(oms.reverse_external_fill(94,1,500,900,4)==Status::Replay);
+    assert(oms.reverse_external_fill(96,1,500,901,4)==
+           Status::IdempotencyConflict);
+    assert(oms.reverse_external_fill(97,1,501,900,4)==
+           Status::IdempotencyConflict);
+  }
+  {
+    DurableReservationLedger oms(reverse_path);
+    assert(oms.healthy());
+    assert(oms.snapshot(1,901)->executed==0);
+    assert(oms.snapshot(1,901)->external==10);
+    assert(oms.reverse_external_fill(93,1,500,900,4)==Status::Replay);
+    assert(oms.reverse_external_fill(95,1,500,900,4)==Status::Replay);
+  }
+  std::filesystem::remove(reverse_path);
+  const auto cancelled_reverse_path=std::filesystem::temp_directory_path() /
+      ("gtrader-oms-cancel-reverse-"+std::to_string(::getpid())+".wal");
+  {
+    DurableReservationLedger oms(cancelled_reverse_path);
+    assert(oms.add({1,902,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(101,1,902,1,802,10)==Status::Ok);
+    assert(oms.apply_external_fill(102,1,802,501,4)==Status::Ok);
+    assert(oms.request_cancel_external(103,1,802)==Status::Ok);
+    assert(oms.confirm_cancel_external(104,1,802)==Status::Ok);
+    assert(oms.reverse_external_fill(105,1,501,901,4)==Status::Ok);
+    const auto view=oms.snapshot(1,902);
+    assert(view && view->executed==0 && view->cancelled==10 &&
+           view->external==0 && view->available()==0);
+  }
+  {
+    DurableReservationLedger oms(cancelled_reverse_path);
+    const auto view=oms.snapshot(1,902);
+    assert(view && view->executed==0 && view->cancelled==10 &&
+           view->external==0 && view->available()==0);
+    assert(oms.reverse_external_fill(106,1,501,901,4)==Status::Replay);
+  }
+  std::filesystem::remove(cancelled_reverse_path);
 }

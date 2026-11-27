@@ -99,6 +99,33 @@ public:
                              std::uint64_t reservation,
                              std::uint64_t execution_id,
                              std::uint64_t lots);
+  Status apply_external_fill_v2(std::uint64_t command_id,
+                               std::uint64_t tenant,std::uint64_t venue,
+                               std::uint64_t session,std::uint64_t reservation,
+                               std::uint64_t execution_id,std::uint64_t lots);
+  Status reverse_external_fill(std::uint64_t command_id,
+                               std::uint64_t tenant,
+                               std::uint64_t execution_id,
+                               std::uint64_t correction_id,
+                               std::uint64_t lots);
+  Status reverse_external_fill_v2(std::uint64_t command_id,
+                                 std::uint64_t tenant,std::uint64_t venue,
+                                 std::uint64_t session,
+                                 std::uint64_t execution_id,
+                                 std::uint64_t correction_id,
+                                 std::uint64_t lots);
+  [[nodiscard]] bool external_reverse_recorded(
+      std::uint64_t tenant,std::uint64_t execution_id,
+      std::uint64_t correction_id,std::uint64_t lots,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t account,std::uint64_t venue,
+      std::uint64_t instrument,Side side,
+      std::uint64_t session=0) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ && ledger_.external_reverse_recorded(
+        tenant,execution_id,correction_id,lots,order_id,order_revision,
+        account,venue,instrument,side,session);
+  }
   Status confirm_cancel_external(std::uint64_t command_id,
                                  std::uint64_t tenant,
                                  std::uint64_t reservation);

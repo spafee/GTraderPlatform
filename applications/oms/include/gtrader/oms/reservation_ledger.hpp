@@ -32,6 +32,8 @@ struct ReservationView {
 };
 class ReservationLedger {
   using Key=std::pair<std::uint64_t,std::uint64_t>;
+  using ScopedKey=std::tuple<std::uint64_t,std::uint64_t,
+                             std::uint64_t,std::uint64_t>;
   using Command=std::tuple<std::uint64_t,std::uint64_t,std::uint8_t,
       std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,
       std::uint64_t,std::uint64_t,std::uint64_t>;
@@ -50,7 +52,9 @@ class ReservationLedger {
   std::map<Key,View> orders_;
   std::map<Key,Hold> holds_; // persistent tombstone after release
   std::map<Key,Fill> fills_;
-  std::map<Key,std::pair<std::uint64_t,std::uint64_t>> external_fills_;
+  std::map<ScopedKey,std::pair<std::uint64_t,std::uint64_t>> external_fills_;
+  std::map<ScopedKey,std::uint64_t> reversed_external_executions_;
+  std::map<ScopedKey,std::uint64_t> external_corrections_;
   std::map<Key,CommandRecord> dedup_;
   View* find(std::uint64_t tenant,std::uint64_t id) {
     auto it=orders_.find({tenant,id});
@@ -169,13 +173,15 @@ public:
     return done(cmd,Status::Ok);
   }
   Status apply_external_fill(std::uint64_t command_id,std::uint64_t tenant,
-      std::uint64_t reservation,std::uint64_t execution_id,std::uint64_t lots) {
+      std::uint64_t reservation,std::uint64_t execution_id,std::uint64_t lots,
+      std::uint64_t venue=0,std::uint64_t session=0) {
     std::lock_guard lock(mutex_);
-    const Command cmd{command_id,tenant,10,0,0,execution_id,0,reservation,0,lots};
+    const Command cmd{command_id,tenant,10,venue,session,execution_id,0,reservation,0,lots};
     if(auto old=replay(cmd)) return *old;
-    if(!command_id||!tenant||!reservation||!execution_id||!lots)
+    if(!command_id||!tenant||!reservation||!execution_id||!lots||
+       (venue==0)!=(session==0))
       return done(cmd,Status::Invalid);
-    auto prior=external_fills_.find({tenant,execution_id});
+    auto prior=external_fills_.find({tenant,venue,session,execution_id});
     if(prior!=external_fills_.end())
       return done(cmd,prior->second==std::pair{reservation,lots}?
           Status::Replay:Status::IdempotencyConflict);
@@ -187,6 +193,8 @@ public:
         lots-it->second.lots>it->second.cancelled_lots))
       return done(cmd,Status::ReservationNotFound);
     auto& view=orders_.at({tenant,it->second.order});
+    if (venue && view.order.venue!=venue)
+      return done(cmd,Status::IdempotencyConflict);
     const auto from_active=std::min(lots,it->second.lots);
     const auto from_cancelled=lots-from_active;
     it->second.lots-=from_active;
@@ -194,8 +202,80 @@ public:
     view.external-=from_active;
     view.cancelled-=from_cancelled;
     view.executed+=lots;
-    external_fills_.emplace(Key{tenant,execution_id},std::pair{reservation,lots});
+    external_fills_.emplace(ScopedKey{tenant,venue,session,execution_id},
+                            std::pair{reservation,lots});
     return done(cmd,Status::Ok);
+  }
+  Status reverse_external_fill(std::uint64_t command_id,std::uint64_t tenant,
+      std::uint64_t execution_id,std::uint64_t correction_id,std::uint64_t lots,
+      std::uint64_t venue=0,std::uint64_t session=0) {
+    std::lock_guard lock(mutex_);
+    const Command cmd{command_id,tenant,12,venue,session,execution_id,correction_id,0,0,lots};
+    if (auto old=replay(cmd)) return *old;
+    if (!command_id||!tenant||!execution_id||!correction_id||!lots||
+        (venue==0)!=(session==0))
+      return done(cmd,Status::Invalid);
+    if (const auto prior=external_corrections_.find(
+            {tenant,venue,session,correction_id});
+        prior!=external_corrections_.end()) {
+      const auto fill=external_fills_.find({tenant,venue,session,execution_id});
+      return done(cmd,prior->second==execution_id &&
+                 fill!=external_fills_.end() && fill->second.second==lots
+                 ? Status::Replay : Status::IdempotencyConflict);
+    }
+    if (reversed_external_executions_.contains({tenant,venue,session,execution_id}))
+      return done(cmd,Status::IdempotencyConflict);
+    const auto fill=external_fills_.find({tenant,venue,session,execution_id});
+    if (fill==external_fills_.end() || fill->second.second!=lots)
+      return done(cmd,Status::NotFound);
+    auto hold=holds_.find({tenant,fill->second.first});
+    if (hold==holds_.end() || hold->second.route!=Route::External)
+      return done(cmd,Status::ReservationNotFound);
+    auto& view=orders_.at({tenant,hold->second.order});
+    if (view.executed<lots) return done(cmd,Status::IdempotencyConflict);
+    view.executed-=lots;
+    if (hold->second.cancelled_lots) {
+      hold->second.cancelled_lots+=lots;
+      view.cancelled+=lots;
+    } else {
+      hold->second.lots+=lots;
+      view.external+=lots;
+    }
+    reversed_external_executions_.emplace(
+        ScopedKey{tenant,venue,session,execution_id},correction_id);
+    external_corrections_.emplace(
+        ScopedKey{tenant,venue,session,correction_id},execution_id);
+    return done(cmd,Status::Ok);
+  }
+  [[nodiscard]] bool external_reverse_recorded(
+      std::uint64_t tenant,std::uint64_t execution_id,
+      std::uint64_t correction_id,std::uint64_t lots,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t account,std::uint64_t venue,
+      std::uint64_t instrument,Side side,
+      std::uint64_t session=0) const {
+    std::lock_guard lock(mutex_);
+    const auto scope_venue=session ? venue : 0;
+    const auto reversed=reversed_external_executions_.find(
+        {tenant,scope_venue,session,execution_id});
+    const auto correction=external_corrections_.find(
+        {tenant,scope_venue,session,correction_id});
+    const auto fill=external_fills_.find(
+        {tenant,scope_venue,session,execution_id});
+    if (fill==external_fills_.end()) return false;
+    const auto hold=holds_.find({tenant,fill->second.first});
+    const auto order=orders_.find({tenant,order_id});
+    return hold!=holds_.end() && order!=orders_.end() &&
+           hold->second.order==order_id &&
+           hold->second.revision==order_revision &&
+           order->second.order.account==account &&
+           order->second.order.venue==venue &&
+           order->second.order.instrument==instrument &&
+           order->second.order.side==side &&
+           reversed!=reversed_external_executions_.end() &&
+           correction!=external_corrections_.end() &&
+           reversed->second==correction_id &&
+           correction->second==execution_id && fill->second.second==lots;
   }
   Status confirm_cancel_external(std::uint64_t command_id,std::uint64_t tenant,
       std::uint64_t reservation) {
@@ -226,8 +306,8 @@ public:
        !buy_exec||!sell_exec||buy_exec==sell_exec||!lots)
       return done(cmd,Status::Invalid);
     const Fill fill{buy_res,sell_res,buy_exec,sell_exec,lots};
-    if(external_fills_.contains({tenant,buy_exec}) ||
-       external_fills_.contains({tenant,sell_exec}))
+    if(external_fills_.contains({tenant,0,0,buy_exec}) ||
+       external_fills_.contains({tenant,0,0,sell_exec}))
       return done(cmd,Status::IdempotencyConflict);
     const auto prior_buy=fills_.find({tenant,buy_exec});
     const auto prior_sell=fills_.find({tenant,sell_exec});

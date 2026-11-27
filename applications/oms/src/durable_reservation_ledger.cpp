@@ -16,7 +16,7 @@ namespace {
 
 constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
 constexpr std::uint32_t kFrameSize = 100;
-constexpr std::uint16_t kVersion = 3;
+constexpr std::uint16_t kVersion = 5;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 
 void put_u16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
@@ -97,6 +97,14 @@ bool sync_parent(const std::filesystem::path& path) noexcept {
   return synced;
 }
 
+bool same_file(int descriptor,const std::filesystem::path& path) noexcept {
+  struct stat opened{},named{};
+  return ::fstat(descriptor,&opened)==0 &&
+         ::lstat(path.c_str(),&named)==0 &&
+         S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+
 std::vector<std::uint8_t> encode(std::uint8_t type,
                                  const std::array<std::uint64_t, 10>& args,
                                  Status result) {
@@ -129,7 +137,7 @@ DurableReservationLedger::DurableReservationLedger(std::filesystem::path path)
                               : OmsRecoveryStatus::IoError);
     return;
   }
-  if (!sync_parent(path_)) {
+  if (!same_file(descriptor_,path_) || !sync_parent(path_)) {
     fail(OmsRecoveryStatus::IoError);
     return;
   }
@@ -169,13 +177,16 @@ void DurableReservationLedger::recover() {
       return;
     }
     if (u16_at(frame, 8) != 1 && u16_at(frame, 8) != 2 &&
+        u16_at(frame, 8) != 3 && u16_at(frame, 8) != 4 &&
         u16_at(frame, 8) != kVersion) {
       fail(OmsRecoveryStatus::UnsupportedVersion);
       return;
     }
     if (u32_at(frame, 92) != checksum(frame.data(), 92) ||
         u32_at(frame, 96) != kCommitMarker || frame[10] < 1 ||
-        frame[10] > (u16_at(frame, 8) == 3 ? 12 : 9) ||
+        frame[10] > (u16_at(frame, 8) == 5 ? 15 :
+                     u16_at(frame, 8) == 4 ? 13 :
+                     u16_at(frame, 8) == 3 ? 12 : 9) ||
         frame[11] >= static_cast<std::uint8_t>(Status::IoError)) {
       fail(OmsRecoveryStatus::CorruptJournal);
       return;
@@ -200,6 +211,10 @@ void DurableReservationLedger::recover() {
   } else {
     recovery_status_ = OmsRecoveryStatus::Ready;
   }
+  if (!same_file(descriptor_,path_)) {
+    fail(OmsRecoveryStatus::IoError);
+    return;
+  }
   healthy_ = true;
 }
 
@@ -219,6 +234,13 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
   case 10: return ledger_.request_cancel_external(a[0],a[1],a[2]);
   case 11: return ledger_.apply_external_fill(a[0],a[1],a[2],a[3],a[4]);
   case 12: return ledger_.confirm_cancel_external(a[0],a[1],a[2]);
+  case 13: return ledger_.reverse_external_fill(a[0],a[1],a[2],a[3],a[4]);
+  case 14: return a[2] && a[3] ?
+      ledger_.apply_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
+      Status::Invalid;
+  case 15: return a[2] && a[3] ?
+      ledger_.reverse_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
+      Status::Invalid;
   default: return Status::IoError;
   }
 }
@@ -227,10 +249,14 @@ Status DurableReservationLedger::execute_and_log(std::uint8_t type,
                                                   const Arguments& args) {
   std::lock_guard lock(operation_mutex_);
   if (!healthy_) return Status::IoError;
+  if (!same_file(descriptor_,path_)) {
+    fail(OmsRecoveryStatus::IoError);
+    return Status::IoError;
+  }
   const auto result = dispatch(type, args);
   const auto frame = encode(type, args, result);
   if (!write_all(descriptor_, frame.data(), frame.size()) ||
-      ::fsync(descriptor_) != 0) {
+      ::fsync(descriptor_) != 0 || !same_file(descriptor_,path_)) {
     fail(OmsRecoveryStatus::IoError);
     return Status::IoError;
   }
@@ -288,6 +314,26 @@ Status DurableReservationLedger::apply_external_fill(
     std::uint64_t command_id,std::uint64_t tenant,std::uint64_t reservation,
     std::uint64_t execution_id,std::uint64_t lots) {
   return execute_and_log(11,{command_id,tenant,reservation,execution_id,lots});
+}
+Status DurableReservationLedger::reverse_external_fill(
+    std::uint64_t command_id,std::uint64_t tenant,
+    std::uint64_t execution_id,std::uint64_t correction_id,
+    std::uint64_t lots) {
+  return execute_and_log(13,{command_id,tenant,execution_id,correction_id,lots});
+}
+Status DurableReservationLedger::apply_external_fill_v2(
+    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t venue,
+    std::uint64_t session,std::uint64_t reservation,
+    std::uint64_t execution_id,std::uint64_t lots) {
+  return execute_and_log(14,{command_id,tenant,venue,session,reservation,
+                             execution_id,lots});
+}
+Status DurableReservationLedger::reverse_external_fill_v2(
+    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t venue,
+    std::uint64_t session,std::uint64_t execution_id,
+    std::uint64_t correction_id,std::uint64_t lots) {
+  return execute_and_log(15,{command_id,tenant,venue,session,execution_id,
+                             correction_id,lots});
 }
 Status DurableReservationLedger::confirm_cancel_external(
     std::uint64_t command_id,std::uint64_t tenant,std::uint64_t reservation) {

@@ -1,6 +1,6 @@
 # ADR-0007: Versioned execution correction contract
 
-Status: Proposed contract; no V2 ingestion or correction application is implemented. Simulation and offline review only.
+Status: Proposed contract. A local, offline Reverse prototype has a GTC2 correction journal, logical chain validation, scoped OMS fill/reverse commands, and a single-stream position rebuild. It is not a complete V2 ingress or production correction path. Replace, raw producer-sequence authority, cross-journal checkpoint, venue adapter mapping, and the required validation matrix remain open.
 
 ## Authority and trigger
 
@@ -32,3 +32,9 @@ The effective contribution of a validated chain is the latest accepted revision:
 ## Required verification before enabling V2
 
 Tests must cover identical redelivery, changed-payload reuse, correction before original, predecessor gap, two competing revisions, reverse and replacement arithmetic, changed account/side rejection or explicit OMS handling, crash after Ingress durability, crash after Ledger application, crash after OMS correction fsync but before ACK, checkpoint fsync uncertainty, and repeated restart. Run the combined Linux/macOS Debug/Release matrix on the exact PR head. The current V1 ingestion and projection remain unchanged until the V2 wire format, venue adapter mapping, Ledger chain validator and OMS correction operation exist and pass those tests.
+
+## Offline prototype boundary
+
+The GTC2 journal accepts durable Reverse records, and a separate in-memory validator applies them after its original facts have been loaded. This journal does not own the GTW raw producer stream or its sequence watermark. `DurableCommitted` therefore is not a consumer ACK or proof that OMS and Position Projection applied the correction. The single-stream V2 projector returns unavailable if its original, correction, or OMS reverse evidence is missing or inconsistent.
+
+The offline V2 OMS commands identify external fills and corrections by `(tenant_id, venue_id, venue_session_id, execution_id or correction_id)`. The legacy V1 command path retains its older tenant/execution scope for existing journals. Do not enable the V2 path for a venue until a durable checkpoint, raw protocol evidence, and the full verification requirements above are satisfied.

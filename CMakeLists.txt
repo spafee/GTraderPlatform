@@ -68,7 +68,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_position_projection STATIC
-  applications/position_projection/src/position_delta_projection.cpp)
+  applications/position_projection/src/position_delta_projection.cpp
+  applications/position_projection/src/position_delta_projection_v2.cpp)
 target_include_directories(gtrader_position_projection PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/position_projection/include")
 target_link_libraries(gtrader_position_projection PUBLIC
@@ -162,6 +163,18 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME position_delta_projection_v1
     COMMAND gtrader_position_delta_projection_test)
+
+  add_executable(gtrader_execution_correction_v2_test
+    tests/execution_correction_v2_test.cpp
+    applications/execution_ingress/src/durable_correction_journal_v2.cpp)
+  target_link_libraries(gtrader_execution_correction_v2_test PRIVATE
+    gtrader_position_projection ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_execution_correction_v2_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME execution_correction_v2
+    COMMAND gtrader_execution_correction_v2_test)
 
 
   add_executable(gtrader_cross_partition_recovery_test
