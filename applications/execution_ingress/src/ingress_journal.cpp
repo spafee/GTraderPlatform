@@ -611,6 +611,87 @@ bool ExecutionIngressJournal::recover_gap() {
          state.expected_sequence == last_durable_sequence_ + 1;
 }
 
+std::optional<std::vector<ExecutionCorrectionV2>>
+ExecutionIngressJournal::observed_raw_corrections(
+    const std::filesystem::path& path,IngressStreamV1 stream,
+    IngressFileIdentityV1 identity) {
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if (fd<0) return std::nullopt;
+  const auto close_fd=[&] { ::close(fd); };
+  struct stat before{};
+  if (::fstat(fd,&before)!=0 || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_dev)!=identity.device ||
+      static_cast<std::uint64_t>(before.st_ino)!=identity.inode ||
+      !same_file_at_path(fd,path)) {
+    close_fd(); return std::nullopt;
+  }
+  const auto size=static_cast<std::uint64_t>(before.st_size);
+  std::vector<ExecutionCorrectionV2> corrections;
+  std::uint64_t cursor=0;
+  while (cursor<size) {
+    if (size-cursor<kHeaderSize) { close_fd(); return std::nullopt; }
+    std::array<std::uint8_t,kHeaderSize> header{};
+    if (!read_exact(fd,cursor,header.data(),header.size()) ||
+        !std::equal(kMagic.begin(),kMagic.end(),header.begin())) {
+      close_fd(); return std::nullopt;
+    }
+    const std::vector<std::uint8_t> h(header.begin(),header.end());
+    std::size_t at=4;
+    std::uint32_t frame_size{};
+    std::uint16_t version{};
+    if (!get_u32(h,at,frame_size) || !get_u16(h,at,version)) {
+      close_fd(); return std::nullopt;
+    }
+    const auto expected=version==1?kV1FrameSize:
+        version==2?kV2FrameSize:version==3?kV3FrameSize:
+        version==4?kV4FrameSize:version==5?kV5FrameSize:0;
+    if (!expected || frame_size!=expected || frame_size>size-cursor) {
+      close_fd(); return std::nullopt;
+    }
+    std::vector<std::uint8_t> frame(frame_size);
+    if (!read_exact(fd,cursor,frame.data(),frame.size())) {
+      close_fd(); return std::nullopt;
+    }
+    at=frame_size-kTrailerSize;
+    std::uint32_t stored{},marker{};
+    if (!get_u32(frame,at,stored) || !get_u32(frame,at,marker) ||
+        marker!=kCommitMarker ||
+        stored!=checksum(frame.data(),frame_size-kTrailerSize)) {
+      close_fd(); return std::nullopt;
+    }
+    if (version==3 || version==4) {
+      ExecutionCorrectionV2 correction;
+      std::uint64_t epoch{};
+      if (!decode_correction(frame,epoch,correction) || epoch!=stream.epoch ||
+          correction.tenant_id!=stream.tenant_id ||
+          correction.producer_id!=stream.producer_id ||
+          correction.source_key.partition_key!=stream.partition_key) {
+        close_fd(); return std::nullopt;
+      }
+      corrections.push_back(correction);
+    }
+    cursor+=frame_size;
+  }
+  struct stat after{};
+  const bool observed_after=::fstat(fd,&after)==0;
+#ifdef __APPLE__
+  const bool timestamps_stable=before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+      before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
+      before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
+      before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec;
+#else
+  const bool timestamps_stable=before.st_mtim.tv_sec==after.st_mtim.tv_sec &&
+      before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+      before.st_ctim.tv_sec==after.st_ctim.tv_sec &&
+      before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+#endif
+  const bool stable=observed_after &&
+      before.st_size==after.st_size &&
+      timestamps_stable && same_file_at_path(fd,path);
+  close_fd();
+  return stable ? std::optional{std::move(corrections)} : std::nullopt;
+}
+
 void ExecutionIngressJournal::recover() {
   struct stat info {};
   if (::fstat(descriptor_, &info) != 0 || info.st_size < 0) {

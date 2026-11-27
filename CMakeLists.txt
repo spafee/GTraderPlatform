@@ -88,7 +88,8 @@ add_library(gtrader_risk_sim STATIC
   applications/risk/src/quantity_risk_ledger_v1.cpp
   applications/risk/src/durable_quantity_risk_ledger_v1.cpp
   applications/risk/src/external_fill_reconciler_v1.cpp
-  applications/risk/src/external_cancel_reconciler_v1.cpp)
+  applications/risk/src/external_cancel_reconciler_v1.cpp
+  applications/risk/src/external_correction_reconciler_v1.cpp)
 target_include_directories(gtrader_risk_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/risk/include")
 target_link_libraries(gtrader_risk_sim PUBLIC
@@ -221,6 +222,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME durable_risk_correction_v1
     COMMAND gtrader_durable_risk_correction_test)
+
+  add_executable(gtrader_external_correction_reconciler_test
+    tests/external_correction_reconciler_test.cpp)
+  target_link_libraries(gtrader_external_correction_reconciler_test PRIVATE
+    gtrader_risk_sim gtrader_execution_flow)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_external_correction_reconciler_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME external_correction_reconciler_v1
+    COMMAND gtrader_external_correction_reconciler_test)
 
   add_executable(gtrader_durable_risk_fsync_fault_test
     tests/durable_risk_fsync_fault_test.cpp)

@@ -159,6 +159,11 @@ public:
       const ExecutionCorrectionV2& correction);
   [[nodiscard]] const std::vector<ExecutionCorrectionV2>& raw_corrections()
       const noexcept { return raw_corrections_; }
+  // Read a registered WAL without acquiring its writer lock. A torn or
+  // concurrently changing snapshot is unavailable to admission callers.
+  [[nodiscard]] static std::optional<std::vector<ExecutionCorrectionV2>>
+  observed_raw_corrections(const std::filesystem::path& path,
+      IngressStreamV1 stream,IngressFileIdentityV1 identity);
   // The exact WAL prefix observed immediately after a raw correction commit
   // or after recovery. Returns unavailable if that prefix changed in place.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>

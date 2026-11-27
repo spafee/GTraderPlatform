@@ -32,7 +32,7 @@ struct BoundRiskAdmissionV1 {
 
 enum class AdmissionStatusV1 : std::uint8_t {
   Accepted, Replay, Invalid, MissingLimit, LimitExceeded,
-  IdempotencyConflict, DurabilityError
+  IdempotencyConflict, DurabilityError, CorrectionPending
 };
 struct AdmissionResultV1 {
   AdmissionStatusV1 status{AdmissionStatusV1::Invalid};
