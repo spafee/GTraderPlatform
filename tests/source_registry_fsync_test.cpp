@@ -147,6 +147,11 @@ int main() {
         execution_flow::SourceRegistryOpenMode::RecoverExisting);
     assert(recovered.healthy() && recovered.sources().size()==1);
     assert(!execution_flow::open_registered_sources(recovered));
+    const auto observed=execution_flow::open_registered_sources_observed(
+        recovered);
+    assert(!observed.sources && observed.source_index==0 &&
+           observed.status==
+               execution_flow::RegisteredSourceOpenStatusV1::IdentityMismatch);
   }
   {
     const auto guarded_wal=directory/"guarded.wal";
@@ -164,6 +169,11 @@ int main() {
     assert(registry.healthy());
     assert(!registry.path_identity_matches());
     assert(!execution_flow::open_registered_sources(registry));
+    const auto observed=execution_flow::open_registered_sources_observed(
+        registry);
+    assert(!observed.sources && !observed.source_index &&
+           observed.status==
+               execution_flow::RegisteredSourceOpenStatusV1::RegistryUnavailable);
   }
   {
     const auto expected_path=directory/"expected.wal";
@@ -214,9 +224,67 @@ int main() {
     replace_after_lstat=true;
     assert(!execution_flow::open_registered_sources(registry));
     assert(replaced_after_lstat==1);
+    const auto observed=execution_flow::open_registered_sources_observed(
+        registry);
+    assert(!observed.sources && observed.source_index==0 &&
+           observed.status==
+               execution_flow::RegisteredSourceOpenStatusV1::IdentityMismatch);
     assert(fs::file_size(prechecked_path)==1);
     assert(!fs::exists(prechecked_path.string()+".gap"));
     assert(!fs::exists(prechecked_path.string()+".quarantine"));
+  }
+  {
+    const auto normal_wal=directory/"normal.wal";
+    const auto normal_registry=directory/"normal.gts";
+    execution_flow::DurableIngressSourceRegistry registry(normal_registry);
+    {
+      execution::ExecutionIngressJournal ingress(normal_wal,{1,95,12,47});
+      assert(ingress.healthy() && registry.register_source(ingress));
+    }
+    {
+      auto observed=execution_flow::open_registered_sources_observed(registry);
+      assert(observed.status==
+             execution_flow::RegisteredSourceOpenStatusV1::OpenedAllRegistered);
+      assert(observed.sources && observed.sources->size()==1 &&
+             !observed.source_index);
+      const auto busy=execution_flow::open_registered_sources_observed(registry);
+      assert(!busy.sources && busy.source_index==0 &&
+             busy.status==
+                 execution_flow::RegisteredSourceOpenStatusV1::WriterBusy);
+    }
+    assert(fs::remove(normal_wal));
+    const auto missing=execution_flow::open_registered_sources_observed(registry);
+    assert(!missing.sources && missing.source_index==0 &&
+           missing.status==
+               execution_flow::RegisteredSourceOpenStatusV1::MissingSource);
+    assert(!execution_flow::open_registered_sources(registry));
+  }
+  {
+    const auto corrupt_wal=directory/"corrupt.wal";
+    const auto corrupt_registry=directory/"corrupt.gts";
+    execution_flow::DurableIngressSourceRegistry registry(corrupt_registry);
+    {
+      execution::ExecutionIngressJournal ingress(corrupt_wal,{1,96,13,48});
+      assert(ingress.healthy() && registry.register_source(ingress));
+      const execution::TradeReportV1 fill{
+          {700,1,13,96,1,100,70,1},500,901,1,10,4001,7,99,
+          contracts::Side::Buy,1,100};
+      assert(ingress.append(fill).ack==execution::AckLevel::BusinessApplied);
+    }
+    const int descriptor=::open(corrupt_wal.c_str(),O_RDWR);
+    assert(descriptor>=0);
+    char changed{};
+    assert(::pread(descriptor,&changed,1,20)==1);
+    changed^=1;
+    assert(::pwrite(descriptor,&changed,1,20)==1);
+    assert(::fsync(descriptor)==0);
+    assert(::close(descriptor)==0);
+    const auto observed=execution_flow::open_registered_sources_observed(
+        registry);
+    assert(!observed.sources && observed.source_index==0 &&
+           observed.status==
+               execution_flow::RegisteredSourceOpenStatusV1::CorruptJournal);
+    assert(!execution_flow::open_registered_sources(registry));
   }
   fs::remove_all(directory);
 }

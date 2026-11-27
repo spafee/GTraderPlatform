@@ -3,6 +3,7 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -56,6 +57,24 @@ public:
 
 using OpenedIngressSourcesV1=
     std::vector<std::unique_ptr<execution::ExecutionIngressJournal>>;
+
+enum class RegisteredSourceOpenStatusV1 : std::uint8_t {
+  OpenedAllRegistered, RegistryUnavailable, MissingSource,
+  IdentityMismatch, WriterBusy, CorruptJournal, UnsupportedJournal,
+  BusinessConflict, IoError
+};
+struct RegisteredSourceOpenResultV1 {
+  RegisteredSourceOpenStatusV1 status{
+      RegisteredSourceOpenStatusV1::RegistryUnavailable};
+  std::optional<std::size_t> source_index;
+  std::optional<OpenedIngressSourcesV1> sources;
+};
+
+// Reports why the local GTS1 set could not all be opened; never returns a
+// partial collection. This is not external venue-partition completeness.
+[[nodiscard]] RegisteredSourceOpenResultV1
+open_registered_sources_observed(
+    const DurableIngressSourceRegistry& registry);
 
 // Own all recovered journal locks through the caller's snapshot or scan.
 [[nodiscard]] std::optional<OpenedIngressSourcesV1> open_registered_sources(
