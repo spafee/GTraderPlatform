@@ -129,7 +129,8 @@ endif()
 add_library(gtrader_source_retirement_sim STATIC
   applications/source_retirement/src/retirement_readiness_v1.cpp
   applications/source_retirement/src/retirement_transition_v1.cpp
-  applications/source_retirement/src/retirement_history_v1.cpp)
+  applications/source_retirement/src/retirement_history_v1.cpp
+  applications/source_retirement/src/successor_manifest_v1.cpp)
 target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC

@@ -1,0 +1,77 @@
+#pragma once
+
+#include <gtrader/source_retirement/retirement_history_v1.hpp>
+
+#include <filesystem>
+#include <array>
+#include <functional>
+#include <optional>
+#include <vector>
+
+namespace gtrader::source_retirement {
+
+enum class RetirementSourceStateV1 {
+  Active,
+  RetirementPending,
+  RetiredHistory,
+  Unavailable,
+};
+
+enum class RetirementSourceReasonV1 {
+  None,
+  HistoricalEvidenceInvalid,
+  SourceNotRegistered,
+  CurrentInputsInvalid,
+  CurrentJournalInvalid,
+  RiskCheckpointInvalid,
+  PositionCheckpointInvalid,
+  SourceJournalInvalid,
+  ConsumerBehind,
+};
+
+struct RetirementSourceObservationV1 {
+  RetirementSourceStateV1 state{};
+  execution::IngressStreamV1 source{};
+  RetirementSourceReasonV1 reason{};
+  std::filesystem::path artifact;
+};
+
+// GTM4 describes one retained historical source and all registered sources.
+// Its state is inspection-only until a shared publication fence covers every
+// writer. It does not authorize consumers to skip the retained WAL.
+class DurableSuccessorManifestV1 {
+  using Cut=std::array<std::uint64_t,4>;
+  struct Entry {
+    execution::IngressStreamV1 stream;
+    std::filesystem::path path;
+    std::uint64_t device{},inode{},terminal{},last_sequence{};
+    bool retired{};
+  };
+  std::filesystem::path path_;
+  Cut self_{},predecessor_{},transition_{},registry_{},oms_{},risk_{};
+  std::filesystem::path predecessor_path_,transition_path_,registry_path_;
+  std::filesystem::path oms_path_,risk_path_;
+  std::vector<Entry> entries_;
+  std::uint64_t generation_{};
+public:
+  [[nodiscard]] static std::optional<DurableSuccessorManifestV1> publish(
+      const std::filesystem::path& path,
+      const DurableRetirementTransitionV1& transition,
+      const RetirementHistoryInputsV1& history,
+      const RetirementReadinessInputsV1& current,
+      std::function<int(int)> before_sync={});
+  [[nodiscard]] static std::optional<DurableSuccessorManifestV1> recover(
+      const std::filesystem::path& path,
+      const DurableRetirementTransitionV1& transition,
+      const RetirementHistoryInputsV1& history);
+  [[nodiscard]] RetirementSourceStateV1 state(
+      const execution::IngressStreamV1& stream,
+      const RetirementHistoryInputsV1& history,
+      const RetirementReadinessInputsV1& current) const;
+  [[nodiscard]] RetirementSourceObservationV1 inspect(
+      const execution::IngressStreamV1& stream,
+      const RetirementHistoryInputsV1& history,
+      const RetirementReadinessInputsV1& current) const;
+};
+
+} // namespace gtrader::source_retirement

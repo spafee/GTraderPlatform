@@ -17,6 +17,25 @@
 2. Publish only after bound historical verification and a stable current GTS1/source cut. Recheck all memberships and watermarks immediately before and after file and directory fsync. An uncertain publication is recovered from the exact surviving file; no overwrite or blind republish.
 3. A reader validates the complete lineage and returns `Active`, `RetirementPending`, `RetiredHistory` or `Unavailable` with an offending source and reason. Origin Position/Risk rebuilds still open retired WAL history; any optimization to skip it needs a separate durable materialized baseline.
 
+The first GTM4 slice is an offline, read-only classification over the existing
+GTM3 source set. It binds the complete predecessor, transition and registry
+file cuts and every registered WAL identity. `Active` and `RetiredHistory`
+require a current double-checked Risk and Position checkpoint; a valid append
+ahead of either consumer reports `RetirementPending`. File or lineage damage
+reports `Unavailable` with a reason and artifact path. A new registry member
+invalidates this GTM4 until a later additive generation is published. Current
+Risk/Position subscriptions still include the retained WAL; consumer APIs for
+the active plus retained-history set and cross-restart quantity acceptance are
+separate remaining work.
+
+The writer first syncs an unsealed frame, checks the exact captured readiness,
+then appends the commit marker and syncs it. A changed cut before sealing
+leaves an unreadable prepared file. This slice has no common fence across all
+GTS1, WAL, OMS, Risk, checkpoint and correction writers. A concurrent write
+between the exact check and durable seal remains an unresolved publication
+ordering risk. GTM4 classification is inspection-only until that fence and
+the combined consumer acceptance are implemented and reviewed.
+
 ## Acceptance
 
 - Two sources and both consumers: close the old simulated epoch, publish GTRT1, restart, publish GTM4, append an active event, advance both checkpoints, restart and recover the same quantities.
