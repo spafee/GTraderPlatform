@@ -2,6 +2,8 @@
 
 #include <gtrader/contracts/execution_v1.hpp>
 #include <gtrader/contracts/external_cancel_v1.hpp>
+#include <gtrader/execution/correction_v2.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
 
 #include <cstdint>
 #include <map>
@@ -9,10 +11,6 @@
 #include <tuple>
 #include <vector>
 
-namespace gtrader::execution {
-struct TradeReportV1;
-class ExecutionIngressJournal;
-}
 namespace gtrader::oms { class DurableReservationLedger; }
 
 namespace gtrader::risk {
@@ -47,6 +45,10 @@ enum class ConsumeStatusV1 : std::uint8_t {
 enum class CancelStatusV1 : std::uint8_t {
   Applied, Replay, Invalid, MissingAdmission, ScopeMismatch,
   StaleResidual, IdempotencyConflict, UnconfirmedFact, DurabilityError
+};
+enum class RiskCorrectionStatusV1 : std::uint8_t {
+  Applied, Replay, Invalid, MissingFill, ScopeMismatch,
+  IdempotencyConflict, Overfill
 };
 
 class RiskAdmissionAuthorityV1 {
@@ -85,6 +87,21 @@ class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,
            std::pair<std::uint64_t,std::uint64_t>> fills_;
+  using ScopedIdentity=std::tuple<std::uint64_t,std::uint64_t,
+                                  std::uint64_t,std::uint64_t>;
+  struct FillEvidence {
+    execution::TradeReportV1 report{};
+    execution::IngressStreamV1 stream{};
+  };
+  std::map<ScopedIdentity,FillEvidence> fill_evidence_;
+  struct CorrectionState {
+    execution::ExecutionCorrectionV2 event{};
+    std::uint64_t oms_command_id{};
+    execution::TradeReportV1 original{};
+    execution::IngressStreamV1 original_stream{};
+  };
+  std::map<ScopedIdentity,CorrectionState> corrections_;
+  std::map<ScopedIdentity,ScopedIdentity> corrected_executions_;
   std::uint64_t next_token_{1};
 
 public:
@@ -112,6 +129,12 @@ public:
   [[nodiscard]] ConsumeStatusV1 consume_fill(
       std::uint64_t token,const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& ingress);
+  // Process-local liability transition. Durable binding is owned by GRK.
+  [[nodiscard]] RiskCorrectionStatusV1 apply_correction(
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::IngressStreamV1& original_stream,
+      const execution::ExecutionCorrectionV2& correction,
+      std::uint64_t oms_command_id);
   [[nodiscard]] CancelStatusV1 transfer_cancel(
       std::uint64_t token,
       const contracts::ExternalCancelConfirmedV1& fact);

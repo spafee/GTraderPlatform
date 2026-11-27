@@ -123,6 +123,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_executable(gtrader_risk_correction_liability_test
+    tests/risk_correction_liability_test.cpp)
+  target_link_libraries(gtrader_risk_correction_liability_test PRIVATE
+    gtrader_risk_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_risk_correction_liability_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME risk_correction_liability_v1
+    COMMAND gtrader_risk_correction_liability_test)
+
   add_executable(gtrader_simulated_producer_close_test
     tests/simulated_producer_close_test.cpp)
   target_link_libraries(gtrader_simulated_producer_close_test PRIVATE
