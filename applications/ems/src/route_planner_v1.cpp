@@ -1,4 +1,9 @@
 #include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
+
+#include <algorithm>
+#include <set>
+#include <tuple>
 
 namespace gtrader::ems {
 
@@ -7,11 +12,40 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
     const risk::AdmissionV1& admission,
     risk::QuantityRiskLedgerV1& risk,
     const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
     std::uint64_t order_id,std::uint64_t order_revision,
     std::uint64_t reservation_id) {
   if (!plan_id || !order_id || !order_revision || !reservation_id ||
       !risk.verifies(admission,intent) || !oms.path_identity_matches())
     return std::nullopt;
+  if (sources.size()!=manifest.required().size() ||
+      !manifest.matches(registry)) return std::nullopt;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> seen;
+  for (const auto& source : sources) {
+    if (!source || !source->healthy() ||
+        !source->path_identity_matches() ||
+        source->last_durable_sequence()!=source->last_classified_sequence())
+      return std::nullopt;
+    const auto current=source->stream();
+    if (!seen.emplace(current.tenant_id,current.producer_id,
+                      current.partition_key,current.epoch).second)
+      return std::nullopt;
+    const auto found=std::find_if(registry.sources().begin(),
+        registry.sources().end(),[&](const auto& registered) {
+          return registered.stream.tenant_id==current.tenant_id &&
+                 registered.stream.producer_id==current.producer_id &&
+                 registered.stream.partition_key==current.partition_key &&
+                 registered.stream.epoch==current.epoch &&
+                 registered.path==source->path();
+        });
+    const auto identity=source->file_identity();
+    if (found==registry.sources().end() || !identity ||
+        identity->device!=found->device ||
+        identity->inode!=found->inode) return std::nullopt;
+  }
   const auto order=oms.snapshot(intent.tenant_id,order_id);
   const auto hold=oms.snapshot_hold(intent.tenant_id,reservation_id);
   if (!order || !hold || hold->route!=oms::Route::External ||
@@ -23,6 +57,7 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
       order->order.instrument!=intent.instrument_id ||
       order->order.side!=intent.side ||
       order->external<intent.open_quantity_lots ||
+      !manifest.matches(registry) ||
       !risk.bind_route(admission.token,order_id,order_revision,reservation_id))
     return std::nullopt;
   return RoutePlanV1{plan_id,intent.intent_id,intent.tenant_id,

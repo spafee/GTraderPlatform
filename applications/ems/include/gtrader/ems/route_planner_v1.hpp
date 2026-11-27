@@ -2,9 +2,14 @@
 
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+#include <gtrader/execution_flow/source_registry.hpp>
 
 #include <cstdint>
 #include <optional>
+
+namespace gtrader::execution_flow {
+class DurableSourceManifestV1;
+}
 
 namespace gtrader::ems {
 
@@ -25,6 +30,9 @@ public:
       const risk::AdmissionV1& admission,
       risk::QuantityRiskLedgerV1& risk,
       const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id);
 };

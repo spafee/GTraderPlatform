@@ -1,4 +1,5 @@
 #include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
@@ -7,6 +8,8 @@
 
 #include <cassert>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string>
 #include <unistd.h>
 
@@ -17,7 +20,23 @@ int main() {
   const std::filesystem::path dir(pattern);
   const auto oms_path=dir/"orders.omj";
   const auto ingress_path=dir/"fills.gtw";
+  const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
   const execution::IngressStreamV1 stream{1,90,7,42};
+  {
+    execution::ExecutionIngressJournal source(ingress_path,stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(source.healthy() && registry.register_source(source));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
+  }
+  execution_flow::DurableIngressSourceRegistry registry(
+      registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+      manifest_path);
+  assert(registry.healthy() && manifest);
+  auto sources=execution_flow::open_registered_sources(registry);
+  assert(sources && sources->size()==1);
   const contracts::ExecutionIntentV1 intent{
       100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
   risk::QuantityRiskLedgerV1 risk;
@@ -44,29 +63,48 @@ int main() {
     assert(oms.reserve_external(11,1,901,1,801,4)==oms::Status::Ok);
     auto routed=intent;
     routed.risk_admission_token=admitted.admission->token;
+    assert(!ems::RoutePlannerV1::plan(
+        70,routed,*admitted.admission,risk,oms,*manifest,registry,{},901,1,801));
+    sources.reset();
+    const auto old_source=dir/"old-fills.gtw";
+    std::filesystem::rename(ingress_path,old_source);
+    std::filesystem::copy_file(old_source,ingress_path);
+    execution_flow::OpenedIngressSourcesV1 replaced;
+    replaced.push_back(std::make_unique<execution::ExecutionIngressJournal>(
+        ingress_path,stream,std::function<int(int)>{},
+        execution::IngressOpenMode::RecoverExisting));
+    assert(replaced[0]->healthy());
+    assert(!ems::RoutePlannerV1::plan(
+        70,routed,*admitted.admission,risk,oms,*manifest,registry,
+        replaced,901,1,801));
+    replaced.clear();
+    std::filesystem::remove(ingress_path);
+    std::filesystem::rename(old_source,ingress_path);
+    sources=execution_flow::open_registered_sources(registry);
+    assert(sources && sources->size()==1);
+    auto& ingress=*(*sources)[0];
     const auto plan=ems::RoutePlannerV1::plan(
-        70,routed,*admitted.admission,risk,oms,901,1,801);
+        70,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,801);
     assert(plan && plan->tenant_id==1 && plan->venue_id==7);
     assert(plan->lots==4 && plan->reservation_id==801);
     assert(ems::RoutePlannerV1::plan(
-        70,routed,*admitted.admission,risk,oms,901,1,801)==plan);
+        70,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,801)==plan);
     auto wrong=routed;
     wrong.account_id=11;
     assert(!ems::RoutePlannerV1::plan(
-        70,wrong,*admitted.admission,risk,oms,901,1,801));
+        70,wrong,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,801));
     wrong=routed;
     wrong.risk_admission_token=admitted.admission->token+1;
     assert(!ems::RoutePlannerV1::plan(
-        70,wrong,*admitted.admission,risk,oms,901,1,801));
+        70,wrong,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,801));
     assert(!ems::RoutePlannerV1::plan(
-        70,routed,*admitted.admission,risk,oms,901,1,802));
+        70,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,802));
     assert(oms.add({1,902,1,10,7,99,4,contracts::Side::Buy})==
            oms::Status::Ok);
     assert(oms.reserve_external(13,1,902,1,802,4)==oms::Status::Ok);
     assert(!ems::RoutePlannerV1::plan(
-        71,routed,*admitted.admission,risk,oms,902,1,802));
+        71,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,902,1,802));
     assert(oms.release_external(14,1,802)==oms::Status::Ok);
-    execution::ExecutionIngressJournal ingress(ingress_path,stream);
     assert(ingress.healthy());
     const auto fill=gateway_sim::SimulatedGatewayV1::fill(
         *plan,stream,10,700,500,4001,4,100);
@@ -110,7 +148,7 @@ int main() {
     auto routed_second=excessive;
     routed_second.risk_admission_token=second.admission->token;
     const auto second_plan=ems::RoutePlannerV1::plan(
-        72,routed_second,*second.admission,risk,oms,903,1,803);
+        72,routed_second,*second.admission,risk,oms,*manifest,registry,*sources,903,1,803);
     assert(second_plan);
     const auto second_fill=gateway_sim::SimulatedGatewayV1::fill(
         *second_plan,stream,11,701,500,4002,1,100);
@@ -126,9 +164,11 @@ int main() {
     const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);
     assert(positions && positions->delta_lots(1,10,99)==5);
   }
+  sources.reset();
   {
     oms::DurableReservationLedger oms(oms_path);
-    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(oms.healthy() && ingress.healthy());
     const auto view=oms.snapshot(1,901);
     assert(view && view->executed==4 && view->external==0);

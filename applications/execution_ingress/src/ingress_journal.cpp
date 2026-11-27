@@ -986,6 +986,16 @@ bool ExecutionIngressJournal::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 && same_file_at_path(descriptor_,path_);
 }
 
+std::optional<IngressFileIdentityV1>
+ExecutionIngressJournal::file_identity() const noexcept {
+  struct stat info{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0)
+    return std::nullopt;
+  return IngressFileIdentityV1{
+      static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino)};
+}
+
 JournalRecoveryStatus ExecutionIngressJournal::recovery_status() const noexcept {
   return recovery_status_;
 }
