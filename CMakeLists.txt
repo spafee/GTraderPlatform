@@ -127,7 +127,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_source_retirement_sim STATIC
-  applications/source_retirement/src/retirement_readiness_v1.cpp)
+  applications/source_retirement/src/retirement_readiness_v1.cpp
+  applications/source_retirement/src/retirement_transition_v1.cpp)
 target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC
@@ -138,6 +139,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_executable(gtrader_source_retirement_transition_test
+    tests/source_retirement_transition_test.cpp)
+  target_link_libraries(gtrader_source_retirement_transition_test PRIVATE
+    gtrader_source_retirement_sim)
+  add_test(NAME source_retirement_transition_v1
+    COMMAND gtrader_source_retirement_transition_test)
   add_executable(gtrader_source_retirement_readiness_test
     tests/source_retirement_readiness_test.cpp)
   target_link_libraries(gtrader_source_retirement_readiness_test PRIVATE
