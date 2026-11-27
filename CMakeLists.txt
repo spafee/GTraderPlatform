@@ -417,6 +417,12 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME source_registry_fsync_fault
     COMMAND gtrader_source_registry_fsync_test)
+  add_executable(gtrader_source_registry_cut_test
+    tests/source_registry_cut_test.cpp)
+  target_link_libraries(gtrader_source_registry_cut_test PRIVATE
+    gtrader_execution_flow)
+  add_test(NAME source_registry_cut_v1
+    COMMAND gtrader_source_registry_cut_test)
   add_executable(gtrader_source_manifest_fsync_test
     tests/source_manifest_fsync_test.cpp)
   target_link_libraries(gtrader_source_manifest_fsync_test PRIVATE
