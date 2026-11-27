@@ -35,7 +35,10 @@ including retained history. It refuses a missing old source or an active
 append before both checkpoints advance. A two-source simulation now verifies
 that an old 4-lot fill reversed before retirement and a new-source 1-lot fill
 still rebuild to 1 lot after GTM4 recovery. A correction arriving after
-retirement still requires end-to-end acceptance;
+retirement is also simulated: the old 4-lot fill remains in retained history,
+the successor-epoch reversal makes the prior current cut unavailable, both
+consumer checkpoints advance, and restart rebuilds 1 lot. This remains a
+local simulation;
 this read API is not a materialized baseline or permission to omit old WALs.
 
 The writer first syncs an unsealed frame, checks the exact captured readiness,
