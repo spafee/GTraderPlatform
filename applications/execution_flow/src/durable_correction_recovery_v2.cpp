@@ -366,7 +366,11 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         binding_.target.venue_id,binding_.target.venue_session_id,
         binding_.target.execution_id,binding_.correction_id,
         original->quantity_lots,original->price_ticks,*found->replacement);
-    return oms.external_reverse_recorded(
+    return oms.external_reverse_command_recorded(
+        binding_.oms_command_id,binding_.target.tenant_id,
+        binding_.target.venue_id,binding_.target.venue_session_id,
+        binding_.target.execution_id,binding_.correction_id,
+        original->quantity_lots) && oms.external_reverse_recorded(
         binding_.target.tenant_id,binding_.target.execution_id,
         binding_.correction_id,original->quantity_lots,
         original->order_id,original->order_revision,original->account_id,

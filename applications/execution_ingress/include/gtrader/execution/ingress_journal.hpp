@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution {
@@ -120,6 +121,11 @@ class ExecutionIngressJournal {
   std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
   std::map<std::uint64_t, std::uint64_t> event_sequences_;
   std::vector<ExecutionCorrectionV2> raw_corrections_;
+  struct RawCorrectionDiskCut {
+    std::uint64_t size{};
+    std::uint32_t checksum{};
+  };
+  std::map<SourceEventKeyV2,RawCorrectionDiskCut> raw_correction_cuts_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
@@ -153,6 +159,10 @@ public:
       const ExecutionCorrectionV2& correction);
   [[nodiscard]] const std::vector<ExecutionCorrectionV2>& raw_corrections()
       const noexcept { return raw_corrections_; }
+  // The exact WAL prefix observed immediately after a raw correction commit
+  // or after recovery. Returns unavailable if that prefix changed in place.
+  [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
+  validated_raw_correction_cut(const ExecutionCorrectionV2& event) const;
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;

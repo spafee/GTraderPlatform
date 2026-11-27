@@ -38,6 +38,9 @@ public:
   DurableCorrectionJournalV2& operator=(const DurableCorrectionJournalV2&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] bool path_identity_matches() const noexcept;
   // Device, inode, and observed byte position; not business application.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()

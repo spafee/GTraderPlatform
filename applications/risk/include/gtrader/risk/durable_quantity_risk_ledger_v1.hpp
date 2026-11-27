@@ -3,6 +3,7 @@
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/execution/fact_ledger.hpp>
+#include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 
 #include <array>
 #include <cstdint>
@@ -37,11 +38,18 @@ struct PendingExternalCancelV1 {
   std::size_t source_index{};
   PendingCancelSideV1 side{PendingCancelSideV1::MissingBoth};
 };
+struct RiskCorrectionEvidenceV1 {
+  const execution::ExecutionIngressJournal* correction_ingress{};
+  const execution::DurableCorrectionJournalV2* corrections{};
+  const execution_flow::DurableCorrectionRecoveryV2* recovery{};
+  const oms::DurableReservationLedger* oms{};
+};
 
 // Local single-writer GRK1 command/result journal. A recovered fill is
 // rechecked against the registered Ingress fact before capacity is exposed.
 class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   using Fields=std::array<std::uint64_t,24>;
+  using CorrectionFields=std::array<std::uint64_t,52>;
   std::filesystem::path path_;
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
@@ -53,17 +61,29 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
                       std::uint64_t,std::uint64_t>,Fields> fill_bindings_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,Fields> cancel_bindings_;
+  std::vector<RiskCorrectionEvidenceV1> correction_evidence_;
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,CorrectionFields>
+      correction_bindings_;
+  // Owned paths are used after constructor/call return; evidence pointers
+  // above are only borrowed during recovery and never dereferenced later.
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,
+           std::array<std::filesystem::path,4>> correction_paths_;
 
   void fail(RiskJournalStatusV1 status) noexcept;
   void recover(bool created);
   [[nodiscard]] bool ready_to_write();
   [[nodiscard]] bool persist(std::uint16_t type,const Fields& fields);
+  [[nodiscard]] bool persist_correction(const CorrectionFields& fields);
+  [[nodiscard]] bool correction_evidence_matches() const;
 
 public:
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
-      RiskJournalOpenModeV1 mode=RiskJournalOpenModeV1::CreateIfMissing);
+      RiskJournalOpenModeV1 mode=RiskJournalOpenModeV1::CreateIfMissing,
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence={});
   ~DurableQuantityRiskLedgerV1();
   DurableQuantityRiskLedgerV1(const DurableQuantityRiskLedgerV1&)=delete;
   DurableQuantityRiskLedgerV1& operator=(
@@ -121,6 +141,13 @@ public:
   [[nodiscard]] ConsumeStatusV1 consume_fill(
       std::uint64_t token,const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] RiskCorrectionStatusV1 apply_correction(
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionIngressJournal& correction_ingress,
+      const execution::ExecutionCorrectionV2& correction,
+      const execution::DurableCorrectionJournalV2& corrections,
+      const execution_flow::DurableCorrectionRecoveryV2& recovery,
+      const oms::DurableReservationLedger& oms);
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots(
       QuantityRiskScopeV1 scope) const;
 };
