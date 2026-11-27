@@ -1,0 +1,111 @@
+#pragma once
+
+#include <gtrader/contracts/execution_v1.hpp>
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <tuple>
+#include <vector>
+
+namespace gtrader::execution {
+struct TradeReportV1;
+class ExecutionIngressJournal;
+}
+namespace gtrader::oms { class DurableReservationLedger; }
+
+namespace gtrader::risk {
+
+struct QuantityRiskScopeV1 {
+  std::uint64_t tenant_id{},account_id{},instrument_id{};
+  auto operator<=>(const QuantityRiskScopeV1&) const = default;
+};
+
+struct AdmissionV1 {
+  std::uint64_t token{};
+  std::uint64_t command_id{};
+  contracts::ExecutionIntentV1 intent{};
+};
+struct BoundRiskAdmissionV1 {
+  AdmissionV1 admission{};
+  std::uint64_t order_id{},order_revision{},reservation_id{};
+};
+
+enum class AdmissionStatusV1 : std::uint8_t {
+  Accepted, Replay, Invalid, MissingLimit, LimitExceeded,
+  IdempotencyConflict, DurabilityError
+};
+struct AdmissionResultV1 {
+  AdmissionStatusV1 status{AdmissionStatusV1::Invalid};
+  std::optional<AdmissionV1> admission;
+};
+enum class ConsumeStatusV1 : std::uint8_t {
+  Applied, Replay, Invalid, MissingAdmission, Overfill,
+  IdempotencyConflict, UnconfirmedFact, ScopeMismatch, DurabilityError
+};
+
+class RiskAdmissionAuthorityV1 {
+public:
+  virtual ~RiskAdmissionAuthorityV1()=default;
+  [[nodiscard]] virtual bool verifies(const AdmissionV1& admission,
+      const contracts::ExecutionIntentV1& intent) const=0;
+  [[nodiscard]] virtual bool bind_route(std::uint64_t token,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id)=0;
+  [[nodiscard]] virtual bool oms_consistent(
+      const oms::DurableReservationLedger& oms) const=0;
+};
+
+// Single-thread process-local lot capacity only. No currency, notional,
+// margin or durable recovery. A token is valid only while this ledger
+// confirms its scope.
+class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
+  struct Limit { std::uint64_t maximum{},reserved{}; };
+  struct Attempt {
+    contracts::ExecutionIntentV1 intent{};
+    AdmissionResultV1 result{};
+  };
+  struct Active {
+    AdmissionV1 admission{};
+    std::uint64_t remaining{};
+    std::uint64_t order_id{},order_revision{},reservation_id{};
+  };
+  std::map<QuantityRiskScopeV1,Limit> limits_;
+  std::map<std::pair<std::uint64_t,std::uint64_t>,Attempt> attempts_;
+  std::map<std::pair<std::uint64_t,std::uint64_t>,
+           std::uint64_t> intent_commands_;
+  std::map<std::uint64_t,Active> active_;
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,
+           std::pair<std::uint64_t,std::uint64_t>> fills_;
+  std::uint64_t next_token_{1};
+
+public:
+  [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
+                               std::uint64_t maximum);
+  [[nodiscard]] AdmissionResultV1 admit(
+      std::uint64_t command_id,
+      const contracts::ExecutionIntentV1& intent);
+  [[nodiscard]] bool verifies(const AdmissionV1& admission,
+      const contracts::ExecutionIntentV1& intent) const override;
+  [[nodiscard]] bool bind_route(std::uint64_t token,std::uint64_t order_id,
+      std::uint64_t order_revision,
+      std::uint64_t reservation_id) override;
+  [[nodiscard]] bool route_matches(std::uint64_t token,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id) const;
+  [[nodiscard]] std::vector<BoundRiskAdmissionV1> bound_admissions() const;
+  // nullopt means the scoped identity exists with a different token/lots.
+  [[nodiscard]] std::optional<bool> fill_match(
+      std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t lots) const;
+  [[nodiscard]] bool oms_consistent(
+      const oms::DurableReservationLedger& oms) const override;
+  [[nodiscard]] ConsumeStatusV1 consume_fill(
+      std::uint64_t token,const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] std::uint64_t reserved_lots(QuantityRiskScopeV1 scope) const;
+};
+
+} // namespace gtrader::risk

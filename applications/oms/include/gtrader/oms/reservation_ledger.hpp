@@ -565,5 +565,46 @@ public:
     const auto& hold=it->second;
     return ReservationView{hold.order,hold.revision,hold.lots,hold.peer,hold.route};
   }
+  [[nodiscard]] bool external_fill_recorded(
+      std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t reservation,std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const auto found=external_fills_.find(
+        {tenant,venue,session,execution_id});
+    return found!=external_fills_.end() &&
+           found->second==std::pair{reservation,lots};
+  }
+  // nullopt means the scoped identity exists with a different payload.
+  [[nodiscard]] std::optional<bool> external_fill_match(
+      std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t reservation,std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const auto found=external_fills_.find(
+        {tenant,venue,session,execution_id});
+    if (found==external_fills_.end()) return false;
+    if (found->second!=std::pair{reservation,lots}) return std::nullopt;
+    return true;
+  }
+  [[nodiscard]] bool command_id_used(std::uint64_t tenant,
+      std::uint64_t command_id) const {
+    std::lock_guard lock(mutex_);
+    return dedup_.contains({tenant,command_id}) ||
+           replace_dedup_.contains({tenant,command_id});
+  }
+  [[nodiscard]] bool command_matches_external_fill(
+      std::uint64_t tenant,std::uint64_t command_id,
+      std::uint64_t venue,std::uint64_t session,
+      std::uint64_t reservation,std::uint64_t execution_id,
+      std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const auto found=dedup_.find({tenant,command_id});
+    return found!=dedup_.end() &&
+           found->second.payload==Command{command_id,tenant,10,venue,
+               session,execution_id,0,reservation,0,lots} &&
+           (found->second.first_result==Status::Ok ||
+            found->second.first_result==Status::Replay);
+  }
 };
 } // namespace gtrader::oms

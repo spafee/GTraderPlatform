@@ -158,6 +158,8 @@ public:
     return path_;
   }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  [[nodiscard]] std::optional<IngressFileIdentityV1> file_identity()
+      const noexcept;
   [[nodiscard]] const ExecutionFactLedger& ledger() const noexcept;
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;
