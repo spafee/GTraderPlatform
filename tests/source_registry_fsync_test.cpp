@@ -21,6 +21,33 @@ dev_t target_device{};
 ino_t target_inode{};
 std::string wal_to_replace;
 std::string wal_backup;
+std::atomic<bool> replace_after_lstat{false};
+std::atomic<int> replaced_after_lstat{0};
+std::string prechecked_wal;
+std::string prechecked_backup;
+}
+
+extern "C" int lstat(const char* path,struct stat* info) {
+  using Stat=int (*)(const char*,struct stat*);
+  static const Stat real_stat=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"lstat");
+    Stat result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  const int result=real_stat ? real_stat(path,info) : -1;
+  if (result==0 && replace_after_lstat.load() &&
+      prechecked_wal==path) {
+    replace_after_lstat=false;
+    assert(::rename(path,prechecked_backup.c_str())==0);
+    const int replacement=::open(path,O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(replacement>=0);
+    assert(::write(replacement,"G",1)==1);
+    assert(::close(replacement)==0);
+    ++replaced_after_lstat;
+  }
+  return result;
 }
 
 extern "C" int fsync(int descriptor) {
@@ -137,6 +164,59 @@ int main() {
     assert(registry.healthy());
     assert(!registry.path_identity_matches());
     assert(!execution_flow::open_registered_sources(registry));
+  }
+  {
+    const auto expected_path=directory/"expected.wal";
+    const auto old_path=directory/"expected-old.wal";
+    {
+      execution::ExecutionIngressJournal original(expected_path,{1,93,10,45});
+      assert(original.healthy());
+    }
+    struct stat expected{};
+    assert(::stat(expected_path.c_str(),&expected)==0);
+    const execution::IngressFileIdentityV1 identity{
+        static_cast<std::uint64_t>(expected.st_dev),
+        static_cast<std::uint64_t>(expected.st_ino)};
+    {
+      execution::ExecutionIngressJournal matching(
+          expected_path,{1,93,10,45},{},
+          execution::IngressOpenMode::RecoverExisting,identity);
+      assert(matching.healthy());
+    }
+    assert(::rename(expected_path.c_str(),old_path.c_str())==0);
+    { const int replacement=::open(expected_path.c_str(),
+                                   O_CREAT|O_EXCL|O_RDWR,0600);
+      assert(replacement>=0);
+      assert(::write(replacement,"G",1)==1);
+      assert(::close(replacement)==0); }
+    execution::ExecutionIngressJournal rejected(
+        expected_path,{1,93,10,45},{},
+        execution::IngressOpenMode::RecoverExisting,
+        identity);
+    assert(!rejected.healthy());
+    assert(rejected.recovery_status()==
+           execution::JournalRecoveryStatus::SourceMismatch);
+    assert(fs::file_size(expected_path)==1);
+    assert(!fs::exists(expected_path.string()+".gap"));
+    assert(!fs::exists(expected_path.string()+".quarantine"));
+  }
+  {
+    const auto prechecked_path=directory/"prechecked.wal";
+    const auto prechecked_registry=directory/"prechecked.gts";
+    execution_flow::DurableIngressSourceRegistry registry(prechecked_registry);
+    assert(registry.healthy());
+    {
+      execution::ExecutionIngressJournal ingress(prechecked_path,{1,94,11,46});
+      assert(ingress.healthy() && registry.register_source(ingress));
+    }
+    prechecked_wal=prechecked_path.string();
+    prechecked_backup=(directory/"prechecked-old.wal").string();
+    replace_after_lstat=true;
+    assert(!execution_flow::open_registered_sources(registry));
+    assert(replaced_after_lstat==1);
+    assert(fs::file_size(prechecked_path)==1);
+    assert(!fs::exists(prechecked_path.string()+".gap"));
+    assert(!fs::exists(prechecked_path.string()+".quarantine"));
   }
   fs::remove_all(directory);
 }
