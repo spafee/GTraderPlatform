@@ -40,6 +40,8 @@ public:
   }
   [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> wal_identity()
       const noexcept { return {wal_device_,wal_inode_}; }
+  [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> file_identity()
+      const noexcept { return {file_device_,file_inode_}; }
 };
 
 } // namespace gtrader::gateway_sim
