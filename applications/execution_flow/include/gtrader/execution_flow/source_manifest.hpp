@@ -13,13 +13,33 @@ namespace gtrader::execution_flow {
 // Immutable offline generation. Later add/retire transitions need a new
 // protocol; this generation cannot be silently extended.
 class DurableSourceManifestV1 {
+  struct LineageFile {
+    std::filesystem::path path;
+    std::uint64_t device{};
+    std::uint64_t inode{};
+    std::uint64_t generation{};
+    std::uint32_t checksum{};
+  };
   std::filesystem::path path_;
   std::uint64_t device_{};
   std::uint64_t inode_{};
   std::uint64_t generation_{};
+  std::uint32_t checksum_{};
   std::vector<execution::IngressStreamV1> required_;
   std::vector<std::pair<std::uint64_t,std::uint64_t>> file_identities_;
+  std::vector<LineageFile> lineage_;
   bool healthy_{};
+
+  [[nodiscard]] static std::optional<DurableSourceManifestV1>
+  publish_generation(const std::filesystem::path& path,
+                     std::uint64_t generation,
+                     const DurableIngressSourceRegistry& registry,
+                     const std::vector<execution::IngressStreamV1>& required);
+  [[nodiscard]] bool matches_registered_subset(
+      const DurableIngressSourceRegistry& registry) const;
+  [[nodiscard]] bool permits_addition(
+      std::uint64_t next_generation,
+      const DurableIngressSourceRegistry& registry) const;
 
 public:
   [[nodiscard]] static std::optional<DurableSourceManifestV1> publish(
@@ -28,6 +48,15 @@ public:
       const std::vector<execution::IngressStreamV1>& required);
   [[nodiscard]] static std::optional<DurableSourceManifestV1> recover(
       const std::filesystem::path& path);
+  [[nodiscard]] static std::optional<DurableSourceManifestV1> publish_next(
+      const std::filesystem::path& path, std::uint64_t generation,
+      const DurableIngressSourceRegistry& registry,
+      const std::vector<execution::IngressStreamV1>& required,
+      const DurableSourceManifestV1& predecessor);
+  [[nodiscard]] static std::optional<DurableSourceManifestV1> recover_next(
+      const std::filesystem::path& path,
+      const DurableSourceManifestV1& predecessor,
+      const DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] std::uint64_t generation() const noexcept {
     return generation_;
