@@ -1,0 +1,210 @@
+#include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+
+#include <cassert>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+std::atomic<bool> fail_checkpoint_sync{false};
+dev_t checkpoint_device{};
+ino_t checkpoint_inode{};
+}
+extern "C" int fsync(int descriptor) {
+  struct stat info{};
+  if (fail_checkpoint_sync.load() && ::fstat(descriptor,&info)==0 &&
+      info.st_dev==checkpoint_device && info.st_ino==checkpoint_inode) {
+    fail_checkpoint_sync=false;
+    errno=EIO;
+    return -1;
+  }
+  using Sync=int (*)(int);
+  static const Sync real_sync=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"fsync");
+    Sync result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  return real_sync ? real_sync(descriptor) : -1;
+}
+
+int main() {
+  using namespace gtrader;
+  using namespace execution;
+  using namespace execution_flow;
+  const auto directory=std::filesystem::temp_directory_path()/
+      ("gtrader-correction-recovery-"+std::to_string(::getpid()));
+  std::filesystem::create_directories(directory);
+  const auto ingress_path=directory/"original.gtw";
+  const auto correction_path=directory/"correction.gtc";
+  const auto oms_path=directory/"orders.omj";
+  const auto binding_path=directory/"reverse.gtr";
+  const ExecutionTargetKeyV2 target{1,7,4001,500};
+  const SourceEventKeyV2 original_source{1,90,7,42,700};
+  const SourceEventKeyV2 correction_source{1,90,7,42,701};
+  const CorrectionBindingV2 binding{
+      target,original_source,correction_source,900,93};
+  ExecutionCorrectionV2 reverse{
+      701,1,7,90,42,12,900,700,target,0,1,CorrectionKindV2::Reverse};
+  reverse.source_key=correction_source;
+  reverse.target_source_key=original_source;
+
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path,binding);
+    assert(recovery.healthy() && !recovery.checkpointed());
+    const TradeReportV1 original{
+        {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
+        contracts::Side::Buy,4,100};
+    assert(ingress.append(original).ack==AckLevel::BusinessApplied);
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+    assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
+           oms::Status::Ok);
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Pending);
+    assert(oms.snapshot(1,901)->executed==4);
+    assert(corrections.commit(reverse)==CorrectionStatusV2::DurableCommitted);
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Applied);
+    assert(recovery.checkpointed());
+    assert(oms.snapshot(1,901)->executed==0);
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.healthy() && recovery.checkpointed());
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Replay);
+    assert(oms.snapshot(1,901)->executed==0);
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger empty_oms(directory/"empty.omj");
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.reconcile(ingress,corrections,empty_oms)==
+           CorrectionFlowStatusV2::Mismatch);
+    assert(recovery.checkpointed());
+  }
+  {
+    ExecutionIngressJournal missing(directory/"missing.gtw",{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.reconcile(missing,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+    assert(recovery.checkpointed());
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 missing_target(directory/"missing-target.gtc");
+    auto unrelated=reverse;
+    unrelated.target.execution_id=999;
+    unrelated.correction_id=901;
+    unrelated.source_event_id=702;
+    unrelated.source_key.event_id=702;
+    assert(missing_target.commit(unrelated)==
+           CorrectionStatusV2::DurableCommitted);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.reconcile(ingress,missing_target,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+    assert(recovery.checkpointed());
+  }
+  std::filesystem::resize_file(binding_path,
+                               std::filesystem::file_size(binding_path)-4);
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.healthy() && !recovery.checkpointed());
+    struct stat info{};
+    assert(::stat(binding_path.c_str(),&info)==0);
+    checkpoint_device=info.st_dev;
+    checkpoint_inode=info.st_ino;
+    fail_checkpoint_sync=true;
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::CheckpointIoError);
+    assert(!recovery.healthy());
+    assert(!fail_checkpoint_sync.load());
+    assert(oms.snapshot(1,901)->executed==0);
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.healthy() && recovery.checkpointed());
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Replay);
+    assert(oms.snapshot(1,901)->executed==0);
+  }
+  std::filesystem::resize_file(binding_path,
+                               std::filesystem::file_size(binding_path)-4);
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.healthy() && !recovery.checkpointed());
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Replay);
+    assert(recovery.checkpointed());
+    assert(oms.snapshot(1,901)->executed==0);
+  }
+  const auto corrupt_path=directory/"corrupt.gtr";
+  std::filesystem::copy_file(binding_path,corrupt_path);
+  {
+    std::fstream corrupt(corrupt_path,std::ios::in|std::ios::out|
+                                    std::ios::binary);
+    corrupt.seekp(30);
+    corrupt.put('x');
+  }
+  {
+    DurableCorrectionRecoveryV2 corrupt(corrupt_path);
+    assert(!corrupt.healthy());
+    assert(corrupt.recovery_status()==
+           CorrectionRecoveryStatusV2::CorruptJournal);
+  }
+  {
+    auto wrong_binding=binding;
+    wrong_binding.correction_id=901;
+    wrong_binding.oms_command_id=94;
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(directory/"wrong.gtr",wrong_binding);
+    assert(recovery.healthy());
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+    assert(!recovery.checkpointed());
+  }
+  {
+    auto wrong_binding=binding;
+    wrong_binding.original_source.event_id=702;
+    wrong_binding.oms_command_id=95;
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(directory/"wrong-original.gtr",
+                                         wrong_binding);
+    assert(recovery.healthy());
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+    assert(!recovery.checkpointed());
+  }
+  std::filesystem::remove_all(directory);
+}

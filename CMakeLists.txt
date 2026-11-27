@@ -45,6 +45,7 @@ endif()
 
 add_library(gtrader_execution_flow STATIC
   applications/execution_flow/src/confirmed_pair.cpp
+  applications/execution_flow/src/durable_correction_recovery_v2.cpp
   applications/execution_flow/src/durable_pair_recovery.cpp
   applications/execution_flow/src/source_registry.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
@@ -175,6 +176,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME execution_correction_v2
     COMMAND gtrader_execution_correction_v2_test)
+
+  add_executable(gtrader_correction_recovery_v2_test
+    tests/correction_recovery_v2_test.cpp)
+  target_link_libraries(gtrader_correction_recovery_v2_test PRIVATE
+    gtrader_execution_flow ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_correction_recovery_v2_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME correction_recovery_v2
+    COMMAND gtrader_correction_recovery_v2_test)
 
 
   add_executable(gtrader_cross_partition_recovery_test

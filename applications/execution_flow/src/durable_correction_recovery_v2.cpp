@@ -1,0 +1,299 @@
+#include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace gtrader::execution_flow {
+namespace {
+constexpr std::size_t kFields=16;
+constexpr std::size_t kFrame=4+4+2+1+1+kFields*8+4+4;
+constexpr std::uint32_t kMarker=0x434f4d54;
+using Fields=std::array<std::uint64_t,kFields>;
+
+void put(std::vector<std::uint8_t>& out,std::uint64_t value,int width) {
+  for (int shift=(width-1)*8;shift>=0;shift-=8)
+    out.push_back(static_cast<std::uint8_t>(value>>shift));
+}
+std::uint64_t get(const std::vector<std::uint8_t>& in,std::size_t& at,int width) {
+  std::uint64_t value{};
+  for (int i=0;i<width;++i) value=(value<<8)|in[at++];
+  return value;
+}
+std::uint32_t crc32(const std::vector<std::uint8_t>& in,std::size_t size) {
+  std::uint32_t crc=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    crc^=in[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(crc&1U);
+      crc=(crc>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~crc;
+}
+Fields fields_of(const CorrectionBindingV2& b) {
+  const auto& t=b.target;
+  const auto& o=b.original_source;
+  const auto& c=b.correction_source;
+  return {t.tenant_id,t.venue_id,t.venue_session_id,t.execution_id,
+          o.tenant_id,o.producer_id,o.partition_key,o.epoch,o.event_id,
+          c.tenant_id,c.producer_id,c.partition_key,c.epoch,c.event_id,
+          b.correction_id,b.oms_command_id};
+}
+CorrectionBindingV2 from_fields(const Fields& f) {
+  return {{f[0],f[1],f[2],f[3]},
+          {f[4],f[5],f[6],f[7],f[8]},
+          {f[9],f[10],f[11],f[12],f[13]},f[14],f[15]};
+}
+bool valid(const CorrectionBindingV2& b) {
+  const auto f=fields_of(b);
+  return std::all_of(f.begin(),f.end(),[](auto value) { return value!=0; }) &&
+         b.target.tenant_id==b.original_source.tenant_id &&
+         b.target.tenant_id==b.correction_source.tenant_id &&
+         b.original_source.tie()!=b.correction_source.tie();
+}
+std::vector<std::uint8_t> encode(std::uint8_t kind,
+                                 const CorrectionBindingV2& b) {
+  std::vector<std::uint8_t> out{'G','T','R','2'};
+  put(out,kFrame,4); put(out,2,2); put(out,kind,1); put(out,0,1);
+  for (const auto value:fields_of(b)) put(out,value,8);
+  put(out,crc32(out,out.size()),4); put(out,kMarker,4);
+  return out;
+}
+bool decode(const std::vector<std::uint8_t>& frame,std::uint8_t kind,
+            CorrectionBindingV2& b) {
+  if (frame.size()!=kFrame || frame[0]!='G' || frame[1]!='T' ||
+      frame[2]!='R' || frame[3]!='2') return false;
+  std::size_t at=4;
+  if (get(frame,at,4)!=kFrame || get(frame,at,2)!=2 ||
+      get(frame,at,1)!=kind || get(frame,at,1)!=0) return false;
+  Fields f{};
+  for (auto& value:f) value=get(frame,at,8);
+  if (get(frame,at,4)!=crc32(frame,kFrame-8) ||
+      get(frame,at,4)!=kMarker) return false;
+  b=from_fields(f);
+  return valid(b);
+}
+bool same_file(int fd,const std::filesystem::path& path) {
+  struct stat opened{},named{};
+  return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+         S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+bool sync_parent(const std::filesystem::path& path) {
+  const auto parent=path.has_parent_path() ? path.parent_path()
+                                           : std::filesystem::path(".");
+  const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (fd<0) return false;
+  const bool okay=::fsync(fd)==0;
+  ::close(fd);
+  return okay;
+}
+bool read_frame(int fd,std::size_t offset,std::vector<std::uint8_t>& frame) {
+  std::size_t done{};
+  while (done<frame.size()) {
+    const auto count=::pread(fd,frame.data()+done,frame.size()-done,
+                             static_cast<off_t>(offset+done));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    done+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+bool write_frame(int fd,const std::vector<std::uint8_t>& frame) {
+  std::size_t done{};
+  while (done<frame.size()) {
+    const auto count=::write(fd,frame.data()+done,frame.size()-done);
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    done+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+} // namespace
+
+DurableCorrectionRecoveryV2::DurableCorrectionRecoveryV2(
+    std::filesystem::path path,std::optional<CorrectionBindingV2> requested)
+    :path_(std::move(path)) {
+  if (requested && !valid(*requested)) {
+    status_=CorrectionRecoveryStatusV2::BindingMismatch;
+    return;
+  }
+  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+                  (requested ? O_CREAT : 0);
+  descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
+  if (descriptor_<0) return;
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    fail(errno==EWOULDBLOCK ? CorrectionRecoveryStatusV2::WriterBusy
+                            : CorrectionRecoveryStatusV2::IoError);
+    return;
+  }
+  if (!same_file(descriptor_,path_) || !sync_parent(path_)) {
+    fail(CorrectionRecoveryStatusV2::IoError);
+    return;
+  }
+  recover(requested);
+}
+DurableCorrectionRecoveryV2::~DurableCorrectionRecoveryV2() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+void DurableCorrectionRecoveryV2::fail(
+    CorrectionRecoveryStatusV2 status) noexcept {
+  healthy_=false; status_=status;
+  if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
+}
+void DurableCorrectionRecoveryV2::recover(
+    std::optional<CorrectionBindingV2> requested) {
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || info.st_size<0) {
+    fail(CorrectionRecoveryStatusV2::IoError); return;
+  }
+  const auto size=static_cast<std::size_t>(info.st_size);
+  if (size==0) {
+    if (!requested) {
+      fail(CorrectionRecoveryStatusV2::MissingBinding); return;
+    }
+    binding_=*requested;
+    const auto frame=encode(1,binding_);
+    if (!write_frame(descriptor_,frame) || ::fsync(descriptor_)!=0 ||
+        !same_file(descriptor_,path_)) {
+      fail(CorrectionRecoveryStatusV2::IoError); return;
+    }
+  } else {
+    if (size<kFrame || size>2*kFrame) {
+      fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
+    }
+    std::vector<std::uint8_t> frame(kFrame);
+    if (!read_frame(descriptor_,0,frame) || !decode(frame,1,binding_)) {
+      fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
+    }
+    if (requested && *requested!=binding_) {
+      fail(CorrectionRecoveryStatusV2::BindingMismatch); return;
+    }
+    if (size==2*kFrame) {
+      CorrectionBindingV2 marker;
+      if (!read_frame(descriptor_,kFrame,frame) ||
+          !decode(frame,2,marker) || marker!=binding_) {
+        fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
+      }
+      checkpointed_=true;
+    } else if (size>kFrame &&
+               (::ftruncate(descriptor_,static_cast<off_t>(kFrame))!=0 ||
+                ::fsync(descriptor_)!=0)) {
+      fail(CorrectionRecoveryStatusV2::IoError); return;
+    }
+  }
+  if (!same_file(descriptor_,path_)) {
+    fail(CorrectionRecoveryStatusV2::IoError); return;
+  }
+  healthy_=true; status_=CorrectionRecoveryStatusV2::Ready;
+}
+
+CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
+    const execution::ExecutionIngressJournal& ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    oms::DurableReservationLedger& oms) {
+  if (!healthy_ || !same_file(descriptor_,path_)) {
+    fail(CorrectionRecoveryStatusV2::IoError);
+    return CorrectionFlowStatusV2::CheckpointIoError;
+  }
+  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy())
+    return CorrectionFlowStatusV2::Mismatch;
+  const auto stream=ingress.stream();
+  const auto& source=binding_.original_source;
+  if (stream.tenant_id!=source.tenant_id ||
+      stream.producer_id!=source.producer_id ||
+      stream.partition_key!=source.partition_key ||
+      stream.epoch!=source.epoch) return CorrectionFlowStatusV2::Mismatch;
+  const auto facts=ingress.ledger().snapshot();
+  execution::ExecutionCorrectionLedgerV2 chains;
+  const execution::TradeReportV1* original=nullptr;
+  for (const auto& fact:facts) {
+    const auto target=execution::ExecutionTargetKeyV2{
+        fact.envelope.tenant_id,fact.venue_id,
+        fact.venue_session_id,fact.execution_id};
+    if (chains.append_original(target,fact.quantity_lots,
+        {fact.envelope.tenant_id,fact.envelope.producer_id,
+         fact.envelope.partition_key,stream.epoch,
+         fact.envelope.event_id})!=execution::CorrectionStatusV2::Applied)
+      return CorrectionFlowStatusV2::Mismatch;
+    if ((target.tie()==binding_.target.tie()) !=
+        (fact.envelope.event_id==source.event_id))
+      return CorrectionFlowStatusV2::Mismatch;
+    if (target.tie()==binding_.target.tie() &&
+        fact.envelope.event_id==source.event_id) original=&fact;
+  }
+  if (!original) return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
+                                       : CorrectionFlowStatusV2::Pending;
+  const auto replay=corrections.replay_into(chains);
+  if (replay!=execution::CorrectionStatusV2::Applied)
+    return !checkpointed_ &&
+           (replay==execution::CorrectionStatusV2::MissingTarget ||
+            replay==execution::CorrectionStatusV2::MissingPredecessor)
+        ? CorrectionFlowStatusV2::Pending : CorrectionFlowStatusV2::Mismatch;
+  const auto& records=corrections.records();
+  for (const auto& event:records) {
+    const auto same_source=
+        event.source_key.tie()==binding_.correction_source.tie();
+    const auto same_correction_scope=
+        event.tenant_id==binding_.target.tenant_id &&
+        event.venue_id==binding_.target.venue_id &&
+        event.target.venue_session_id==binding_.target.venue_session_id &&
+        event.correction_id==binding_.correction_id;
+    if ((same_source || same_correction_scope) &&
+        (event.source_key.tie()!=binding_.correction_source.tie() ||
+         event.correction_id!=binding_.correction_id ||
+         event.target.tie()!=binding_.target.tie()))
+      return CorrectionFlowStatusV2::Mismatch;
+  }
+  const auto found=std::find_if(records.begin(),records.end(),[this](const auto& e) {
+    return e.correction_id==binding_.correction_id &&
+           e.target.tie()==binding_.target.tie();
+  });
+  if (found==records.end()) return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
+                                                  : CorrectionFlowStatusV2::Pending;
+  if (found->source_key.tie()!=binding_.correction_source.tie() ||
+      found->target_source_key.tie()!=source.tie() ||
+      chains.effective_lots(binding_.target)!=0)
+    return CorrectionFlowStatusV2::Mismatch;
+  const bool recorded=oms.external_reverse_recorded(
+      binding_.target.tenant_id,binding_.target.execution_id,
+      binding_.correction_id,original->quantity_lots,
+      original->order_id,original->order_revision,original->account_id,
+      original->venue_id,original->instrument_id,original->side,
+      original->venue_session_id);
+  if (checkpointed_)
+    return recorded ? CorrectionFlowStatusV2::Replay
+                    : CorrectionFlowStatusV2::Mismatch;
+  const auto result=oms.reverse_external_fill_v2(
+      binding_.oms_command_id,binding_.target.tenant_id,
+      binding_.target.venue_id,binding_.target.venue_session_id,
+      binding_.target.execution_id,binding_.correction_id,
+      original->quantity_lots);
+  if (result!=oms::Status::Ok && result!=oms::Status::Replay)
+    return CorrectionFlowStatusV2::OmsRejected;
+  if (!oms.external_reverse_recorded(
+      binding_.target.tenant_id,binding_.target.execution_id,
+      binding_.correction_id,original->quantity_lots,
+      original->order_id,original->order_revision,original->account_id,
+      original->venue_id,original->instrument_id,original->side,
+      original->venue_session_id)) return CorrectionFlowStatusV2::Mismatch;
+  const auto marker=encode(2,binding_);
+  if (!same_file(descriptor_,path_) || !write_frame(descriptor_,marker) ||
+      ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
+    fail(CorrectionRecoveryStatusV2::IoError);
+    return CorrectionFlowStatusV2::CheckpointIoError;
+  }
+  checkpointed_=true;
+  return result==oms::Status::Ok ? CorrectionFlowStatusV2::Applied
+                                 : CorrectionFlowStatusV2::Replay;
+}
+
+} // namespace gtrader::execution_flow
