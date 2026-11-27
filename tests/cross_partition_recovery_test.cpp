@@ -320,6 +320,27 @@ int main() {
            execution_flow::SourceRegistryStatus::SourceMismatch);
   }
   {
+    const auto stale_path=dir/"publish-stale.wal";
+    const auto stale_manifest=dir/"publish-stale.gtm";
+    const execution::IngressStreamV1 stale_stream{1,93,10,46};
+    execution_flow::DurableIngressSourceRegistry registry(
+        dir/"publish-stale.gts");
+    {
+      execution::ExecutionIngressJournal ingress(stale_path,stale_stream);
+      assert(ingress.healthy() && registry.register_source(ingress));
+    }
+    const auto detached=dir/"publish-stale-detached.wal";
+    std::filesystem::rename(stale_path,detached);
+    std::filesystem::copy_file(detached,stale_path);
+    assert(!execution_flow::DurableSourceManifestV1::publish(
+        stale_manifest,1,registry,{stale_stream}));
+    assert(!std::filesystem::exists(stale_manifest));
+    std::filesystem::remove(stale_path);
+    assert(!execution_flow::DurableSourceManifestV1::publish(
+        stale_manifest,1,registry,{stale_stream}));
+    assert(!std::filesystem::exists(stale_manifest));
+  }
+  {
     { std::ofstream truncated(buy_path,std::ios::binary|std::ios::trunc); }
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
