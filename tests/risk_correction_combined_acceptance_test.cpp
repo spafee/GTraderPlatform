@@ -1,0 +1,164 @@
+#include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
+#include <gtrader/risk/external_correction_reconciler_v1.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <filesystem>
+#include <string>
+#include <unistd.h>
+
+int main() {
+  using namespace gtrader;
+  std::string pattern="/tmp/gtrader-risk-combined-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const execution::IngressStreamV1 original_stream{1,90,7,42};
+  const execution::IngressStreamV1 successor_stream{1,90,7,43};
+  const contracts::ExecutionIntentV1 first{
+      100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+  const execution::TradeReportV1 partial{
+      {700,1,7,90,1,800,70,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,2,90};
+  const contracts::ExternalCancelConfirmedV1 cancel{
+      {702,1,7,90,2,801,700,1},7,4001,8001,95,
+      10,901,1,801,99,contracts::Side::Buy,2};
+  execution::ExecutionCorrectionV2 reverse{
+      701,1,7,90,43,1,900,700,{1,7,4001,500},0,1,
+      execution::CorrectionKindV2::Reverse};
+  reverse.source_key={1,90,7,43,701};
+  reverse.target_source_key={1,90,7,42,700};
+  const auto original_path=dir/"original.gtw";
+  const auto successor_path=dir/"successor.gtw";
+  const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
+  const auto risk_path=dir/"risk.grk";
+  const auto oms_path=dir/"orders.omj";
+  const auto correction_path=dir/"correction.gtc";
+  const auto recovery_path=dir/"correction.gtr";
+  const auto checkpoint_path=dir/"risk.grcp";
+  execution::CorrectionFileIdentityV2 correction_file{};
+  {
+    execution::ExecutionIngressJournal original(original_path,original_stream);
+    execution::ExecutionIngressJournal successor(successor_path,successor_stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(original.healthy() && successor.healthy());
+    assert(registry.register_source(original));
+    assert(registry.register_source(successor));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{original_stream,successor_stream}));
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest);
+    oms::DurableReservationLedger oms(oms_path);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
+    execution::ExecutionIngressJournal original(original_path,original_stream,
+        {},execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal successor(successor_path,successor_stream,
+        {},execution::IngressOpenMode::RecoverExisting);
+    assert(risk.healthy());
+    assert(oms.healthy());
+    assert(risk.set_limit({1,10,99},5));
+    assert(risk.admit(1,first).admission);
+    assert(risk.bind_route(1,901,1,801));
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+    assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
+    assert(original.append(partial).ack==execution::AckLevel::BusinessApplied);
+    assert(risk.register_fill(1,92,partial,oms,original));
+    assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,2)==oms::Status::Ok);
+    assert(risk.consume_fill(1,partial,original)==risk::ConsumeStatusV1::Applied);
+    assert(oms.request_cancel_external(95,1,801)==oms::Status::Ok);
+    assert(original.append_cancel_confirmed(cancel).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(risk.register_cancel(1,96,cancel,oms,original));
+    assert(oms.confirm_cancel_external_v2(96,cancel)==oms::Status::Ok);
+    assert(risk.transfer_cancel(1,cancel,original)==risk::CancelStatusV1::Applied);
+    auto second=first;
+    second.intent_id=101;
+    second.open_quantity_lots=3;
+    assert(risk.admit(2,second).status==risk::AdmissionStatusV1::Accepted);
+    assert(risk.reserved_lots({1,10,99})==5);
+    assert(successor.commit_raw_correction(reverse).ack==
+           execution::AckLevel::DurableCommitted);
+    {
+      execution::DurableCorrectionJournalV2 created(correction_path);
+      assert(created.commit(reverse)==
+             execution::CorrectionStatusV2::DurableCommitted);
+      assert(created.file_identity());
+      correction_file=*created.file_identity();
+    }
+    execution::DurableCorrectionJournalV2 corrections(correction_path,
+        execution::CorrectionJournalOpenModeV2::RecoverExisting,correction_file);
+    const execution_flow::CorrectionBindingV2 logical{
+        reverse.target,reverse.target_source_key,reverse.source_key,900,98};
+    const auto binding=execution_flow::bind_correction_file(logical,corrections);
+    assert(binding);
+    execution_flow::DurableCorrectionRecoveryV2 recovery(recovery_path,*binding);
+    auto next=first;
+    next.intent_id=102;
+    next.open_quantity_lots=1;
+    assert(risk.admit(3,next).status==risk::AdmissionStatusV1::CorrectionPending);
+    assert(risk::ExternalCorrectionReconcilerV1::reconcile(
+        risk,oms,original,successor,corrections,recovery,1,partial,reverse)==
+        risk::CorrectionReconcileStatusV1::Applied);
+    assert(risk.reserved_lots({1,10,99})==7);
+    assert(risk.admit(3,next).status==risk::AdmissionStatusV1::LimitExceeded);
+    assert(risk.oms_consistent(oms));
+    const auto cancelled=oms.snapshot_hold(1,801);
+    assert(cancelled && cancelled->lots==0 &&
+           cancelled->cancelled_lots==4 && cancelled->cancel_confirmed);
+    risk::DurableRiskConsumerCheckpointV1 checkpoint(checkpoint_path,77);
+    assert(checkpoint.healthy());
+    assert(checkpoint.capture(*manifest,registry,risk,oms,
+        {&original,&successor},{{&corrections,&recovery}}));
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest);
+    oms::DurableReservationLedger oms(oms_path);
+    execution::DurableCorrectionJournalV2 corrections(correction_path,
+        execution::CorrectionJournalOpenModeV2::RecoverExisting,correction_file);
+    execution_flow::DurableCorrectionRecoveryV2 recovery(recovery_path);
+    const risk::RiskCorrectionEvidenceV1 evidence{
+        nullptr,&corrections,&recovery,&oms};
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting,{evidence});
+    execution::ExecutionIngressJournal original(original_path,original_stream,
+        {},execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal successor(successor_path,successor_stream,
+        {},execution::IngressOpenMode::RecoverExisting);
+    risk::DurableRiskConsumerCheckpointV1 checkpoint(checkpoint_path,77,
+        risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
+    assert(risk.healthy() && checkpoint.healthy());
+    assert(risk.reserved_lots({1,10,99})==7);
+    assert(checkpoint.verify(*manifest,registry,risk,oms,
+        {&original,&successor},{{&corrections,&recovery}}));
+    const auto cancelled=oms.snapshot_hold(1,801);
+    assert(cancelled && cancelled->lots==0 &&
+           cancelled->cancelled_lots==4 && cancelled->cancel_confirmed);
+    const auto moved=std::filesystem::path(successor_path.string()+".moved");
+    std::filesystem::rename(successor_path,moved);
+    std::filesystem::copy_file(moved,successor_path);
+    assert(!checkpoint.verify(*manifest,registry,risk,oms,
+        {&original,&successor},{{&corrections,&recovery}}));
+    std::filesystem::remove(successor_path);
+    std::filesystem::rename(moved,successor_path);
+    assert(checkpoint.verify(*manifest,registry,risk,oms,
+        {&original,&successor},{{&corrections,&recovery}}));
+    auto next=first;
+    next.intent_id=103;
+    next.open_quantity_lots=1;
+    assert(risk.admit(4,next).status==risk::AdmissionStatusV1::LimitExceeded);
+    assert(!checkpoint.verify(*manifest,registry,risk,oms,
+        {&original,&successor},{{&corrections,&recovery}}));
+  }
+  std::filesystem::remove_all(dir);
+}

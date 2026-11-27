@@ -240,6 +240,12 @@ if(BUILD_TESTING)
     gtrader_risk_sim)
   add_test(NAME risk_consumer_checkpoint_v1
     COMMAND gtrader_risk_consumer_checkpoint_test)
+  add_executable(gtrader_risk_correction_combined_acceptance_test
+    tests/risk_correction_combined_acceptance_test.cpp)
+  target_link_libraries(gtrader_risk_correction_combined_acceptance_test PRIVATE
+    gtrader_risk_sim)
+  add_test(NAME risk_correction_combined_acceptance_v1
+    COMMAND gtrader_risk_correction_combined_acceptance_test)
 
   add_executable(gtrader_durable_risk_fsync_fault_test
     tests/durable_risk_fsync_fault_test.cpp)
