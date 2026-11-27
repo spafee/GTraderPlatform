@@ -42,8 +42,10 @@ authorized events may advance active watermarks; later source registrations
 must appear in a validated additive successor generation and in every current
 active-set completeness check. A historical frame stays valid as evidence of
 its cut, but cannot by itself certify a later current source set.
-Current GTS1 does not expose this complete versioned cut; it must be extended
-before retirement publication is enabled.
+GTS1 now exposes a stable registry cut, and the simulated retirement preflight
+captures every opened WAL identity, byte cut and watermark with both consumer
+checkpoints. This remains a local exact cut; historical-prefix recovery and
+the active/retired manifest transition are separate requirements.
 
 For every economic fact or correction sourced at or before the terminal
 sequence, the durable Fact Ledger and OMS recovery markers must agree.
@@ -136,6 +138,16 @@ adapters until a real protocol is independently verified.
    advance a venue ACK or delete a WAL as a consequence of this transition.
 
 ## Sequencing
+
+The initial GTRT1 file is an immutable, exact-cut local transition record.
+It writes and reopens a committed frame with file and directory fsync, and its
+bound cut includes device, inode, length and CRC. Recovery without a prior
+bound cut is only inspection after an uncertain first publication. Recovery
+with a bound cut rejects replacement, but later valid appends to any bound
+source or consumer file currently make the exact record unavailable. GTRT1
+alone does not authorize a retired source set. Historical-prefix validation
+and a successor manifest that binds the frame must pass the acceptance tests
+above before that state is exposed.
 
 First add a durable Risk consumer checkpoint and a trusted simulated terminal
 adapter contract. Then implement the retirement frame and lineage recovery.
