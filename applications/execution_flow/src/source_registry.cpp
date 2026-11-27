@@ -172,6 +172,9 @@ DurableIngressSourceRegistry::DurableIngressSourceRegistry(
 DurableIngressSourceRegistry::~DurableIngressSourceRegistry() {
   if (descriptor_>=0) ::close(descriptor_);
 }
+bool DurableIngressSourceRegistry::path_identity_matches() const noexcept {
+  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+}
 void DurableIngressSourceRegistry::fail(SourceRegistryStatus status) noexcept {
   healthy_=false; status_=status;
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
@@ -241,6 +244,9 @@ bool DurableIngressSourceRegistry::register_source(
   const RegisteredIngressSourceV1 source{
       ingress.stream(),ingress.path(),static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino)};
+  if (!ingress.path_identity_matches()) {
+    fail(SourceRegistryStatus::SourceMismatch); return false;
+  }
   for (const auto& existing : sources_) {
     if (same_registration(existing,source)) return true;
     if (same_stream(existing.stream,source.stream) ||
@@ -253,13 +259,22 @@ bool DurableIngressSourceRegistry::register_source(
       ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
     fail(SourceRegistryStatus::IoError); return false;
   }
+  struct stat current{};
+  if (!ingress.path_identity_matches() ||
+      ::lstat(ingress.path().c_str(),&current)!=0 ||
+      !S_ISREG(current.st_mode) ||
+      static_cast<std::uint64_t>(current.st_dev)!=source.device ||
+      static_cast<std::uint64_t>(current.st_ino)!=source.inode) {
+    fail(SourceRegistryStatus::SourceMismatch); return false;
+  }
   sources_.push_back(source);
   return true;
 }
 
 std::optional<OpenedIngressSourcesV1> open_registered_sources(
     const DurableIngressSourceRegistry& registry) {
-  if (!registry.healthy() || registry.sources().empty()) return std::nullopt;
+  if (!registry.path_identity_matches() || registry.sources().empty())
+    return std::nullopt;
   OpenedIngressSourcesV1 opened;
   opened.reserve(registry.sources().size());
   for (const auto& source : registry.sources()) {
@@ -271,7 +286,8 @@ std::optional<OpenedIngressSourcesV1> open_registered_sources(
       return std::nullopt;
     auto journal=std::make_unique<execution::ExecutionIngressJournal>(
         source.path,source.stream,std::function<int(int)>{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,
+        execution::IngressFileIdentityV1{source.device,source.inode});
     if (!journal->healthy() || ::lstat(source.path.c_str(),&after)!=0 ||
         !S_ISREG(after.st_mode) ||
         static_cast<std::uint64_t>(after.st_dev)!=source.device ||
@@ -279,6 +295,7 @@ std::optional<OpenedIngressSourcesV1> open_registered_sources(
       return std::nullopt;
     opened.push_back(std::move(journal));
   }
+  if (!registry.path_identity_matches()) return std::nullopt;
   return opened;
 }
 

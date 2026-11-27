@@ -46,6 +46,7 @@ public:
   DurableIngressSourceRegistry& operator=(const DurableIngressSourceRegistry&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] SourceRegistryStatus status() const noexcept { return status_; }
   [[nodiscard]] const std::vector<RegisteredIngressSourceV1>& sources()
       const noexcept { return sources_; }
