@@ -215,6 +215,23 @@ int main() {
     assert(projected && projected->delta_lots(1,10,99)==0);
   }
   {
+    const auto pending_path=std::filesystem::path(pattern)/"pending-original.gtw";
+    std::filesystem::copy_file(ingress_path,pending_path);
+    ExecutionIngressJournal ingress(pending_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(path);
+    gtrader::oms::DurableReservationLedger oms(oms_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
+    assert(gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint));
+    TradeReportV1 pending{
+        {701,1,7,90,12,800,700,1},501,901,1,10,4001,7,99,
+        gtrader::contracts::Side::Buy,4,100};
+    assert(ingress.commit_durable(pending).ack==AckLevel::DurableCommitted);
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint));
+  }
+  {
     ExecutionIngressJournal missing(
         std::filesystem::path(pattern)/"missing-original.gtw",{1,90,7,42});
     DurableCorrectionJournalV2 corrections(path);

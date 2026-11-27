@@ -48,6 +48,17 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
     return std::nullopt;
   if (ingress.raw_corrections().size()!=corrections.records().size())
     return std::nullopt;
+  const auto classified=ingress.last_classified_sequence();
+  const auto durable=ingress.last_durable_sequence();
+  if (corrections.records().empty()) {
+    if (classified!=durable) return std::nullopt;
+  } else {
+    const auto correction_sequence=corrections.records().front().producer_sequence;
+    if (correction_sequence==0 ||
+        classified==std::numeric_limits<std::uint64_t>::max() ||
+        classified+1!=correction_sequence || durable!=correction_sequence)
+      return std::nullopt;
+  }
   if (!corrections.records().empty() &&
       (!checkpoint || !checkpoint->checkpointed() ||
        !checkpoint->path_identity_matches() ||
@@ -97,6 +108,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
   if (!ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches() ||
+      ingress.last_classified_sequence()!=classified ||
+      ingress.last_durable_sequence()!=durable ||
       (checkpoint && !checkpoint->path_identity_matches()))
     return std::nullopt;
   return result;
