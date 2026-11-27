@@ -14,6 +14,8 @@ namespace gtrader::execution {
 namespace {
 constexpr std::size_t kFields=24;
 constexpr std::size_t kFrame=4+4+2+1+kFields*8+4+4;
+constexpr std::size_t kReplaceFields=7;
+constexpr std::size_t kReplaceFrame=kFrame+kReplaceFields*8;
 constexpr std::uint32_t kMarker=0x434f4d54;
 void put(std::vector<std::uint8_t>& out,std::uint64_t value,int width) {
   for (int shift=(width-1)*8;shift>=0;shift-=8)
@@ -49,24 +51,40 @@ std::array<std::uint64_t,kFields> fields(const ExecutionCorrectionV2& e) {
 }
 std::vector<std::uint8_t> encode(const ExecutionCorrectionV2& e) {
   std::vector<std::uint8_t> out{'G','T','C','2'};
-  put(out,kFrame,4); put(out,2,2);
+  const bool replacing=e.kind==CorrectionKindV2::Replace;
+  put(out,replacing ? kReplaceFrame : kFrame,4);
+  put(out,replacing ? 3 : 2,2);
   put(out,static_cast<std::uint8_t>(e.kind),1);
   for (const auto field:fields(e)) put(out,field,8);
+  if (replacing) {
+    const auto& replacement=*e.replacement;
+    for (const auto field:{replacement.account_id,replacement.instrument_id,
+                           static_cast<std::uint64_t>(replacement.side),
+                           replacement.order_id,replacement.order_revision,
+                           replacement.quantity_lots,
+                           static_cast<std::uint64_t>(replacement.price_ticks)})
+      put(out,field,8);
+  }
   put(out,crc32(out,out.size()),4); put(out,kMarker,4);
   return out;
 }
 bool decode(const std::vector<std::uint8_t>& in,ExecutionCorrectionV2& e) {
-  if (in.size()!=kFrame || in[0]!='G' || in[1]!='T' ||
+  if ((in.size()!=kFrame && in.size()!=kReplaceFrame) ||
+      in[0]!='G' || in[1]!='T' ||
       in[2]!='C' || in[3]!='2') return false;
   std::size_t at=4;
-  if (get(in,at,4)!=kFrame || get(in,at,2)!=2 ||
-      get(in,at,1)!=static_cast<std::uint8_t>(CorrectionKindV2::Reverse))
+  const auto length=get(in,at,4);
+  const auto version=get(in,at,2);
+  const auto kind=get(in,at,1);
+  if (length!=in.size() ||
+      !((version==2 && length==kFrame &&
+         kind==static_cast<std::uint8_t>(CorrectionKindV2::Reverse)) ||
+        (version==3 && length==kReplaceFrame &&
+         kind==static_cast<std::uint8_t>(CorrectionKindV2::Replace))))
     return false;
-  e.kind=CorrectionKindV2::Reverse;
+  e.kind=static_cast<CorrectionKindV2>(kind);
   std::array<std::uint64_t,kFields> f{};
   for (auto& value:f) value=get(in,at,8);
-  if (get(in,at,4)!=crc32(in,kFrame-8) || get(in,at,4)!=kMarker)
-    return false;
   e.source_event_id=f[0]; e.tenant_id=f[1]; e.venue_id=f[2];
   e.producer_id=f[3]; e.source_epoch=f[4]; e.producer_sequence=f[5];
   e.correction_id=f[6]; e.target_source_event_id=f[7];
@@ -74,6 +92,16 @@ bool decode(const std::vector<std::uint8_t>& in,ExecutionCorrectionV2& e) {
   e.predecessor_revision=f[12]; e.revision=f[13];
   e.source_key={f[14],f[15],f[16],f[17],f[18]};
   e.target_source_key={f[19],f[20],f[21],f[22],f[23]};
+  if (version==3) {
+    e.replacement=contracts::ReplacementTradeV2{
+        get(in,at,8),get(in,at,8),
+        static_cast<contracts::Side>(get(in,at,8)),get(in,at,8),
+        get(in,at,8),get(in,at,8),
+        static_cast<std::int64_t>(get(in,at,8))};
+  }
+  if (at!=in.size()-8) return false;
+  if (get(in,at,4)!=crc32(in,in.size()-8) || get(in,at,4)!=kMarker)
+    return false;
   return ExecutionCorrectionLedgerV2::valid_event(e);
 }
 bool same_file(int fd,const std::filesystem::path& path) {
@@ -125,8 +153,18 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
   if (::fstat(descriptor_,&info)!=0 || info.st_size<0) return;
   const auto size=static_cast<std::size_t>(info.st_size);
   std::size_t offset{};
-  while (size-offset>=kFrame) {
-    std::vector<std::uint8_t> frame(kFrame);
+  while (size-offset>=10) {
+    std::vector<std::uint8_t> header(10);
+    if (!read_all(descriptor_,offset,header)) return;
+    if (header[0]!='G' || header[1]!='T' || header[2]!='C' ||
+        header[3]!='2') return;
+    std::size_t at=4;
+    const auto length=get(header,at,4);
+    const auto version=get(header,at,2);
+    if (!((version==2 && length==kFrame) ||
+          (version==3 && length==kReplaceFrame))) return;
+    if (size-offset<length) break;
+    std::vector<std::uint8_t> frame(length);
     ExecutionCorrectionV2 event;
     if (!read_all(descriptor_,offset,frame) || !decode(frame,event)) return;
     for (const auto& prior:records_) {
@@ -139,7 +177,7 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
            prior.revision==event.revision)) return;
     }
     records_.push_back(event);
-    offset+=kFrame;
+    offset+=length;
   }
   if (offset<size &&
       (::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||

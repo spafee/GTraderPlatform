@@ -128,9 +128,111 @@ int main() {
   scoped.source_epoch=43;
   assert(ledger.apply(scoped)==CorrectionStatusV2::Applied);
   assert(ledger.effective_lots(another_session)==0);
+  ExecutionCorrectionLedgerV2 replacements;
+  assert(replacements.append_original(target,4,original_source)==
+         CorrectionStatusV2::Applied);
+  auto replace=reverse;
+  replace.source_event_id=3;
+  replace.source_key.event_id=3;
+  replace.correction_id=903;
+  replace.kind=CorrectionKindV2::Replace;
+  replace.replacement=gtrader::contracts::ReplacementTradeV2{
+      10,99,gtrader::contracts::Side::Buy,901,1,3,101};
+  assert(replacements.apply(replace)==CorrectionStatusV2::Applied);
+  assert(replacements.effective_lots(target)==3);
+  assert(replacements.apply(replace)==CorrectionStatusV2::Replay);
+  auto changed_price=replace;
+  changed_price.replacement->price_ticks=102;
+  assert(replacements.apply(changed_price)==
+         CorrectionStatusV2::IdentityConflict);
+  auto invalid_replace=replace;
+  invalid_replace.replacement->quantity_lots=0;
+  assert(!ExecutionCorrectionLedgerV2::valid_event(invalid_replace));
+  invalid_replace=replace;
+  invalid_replace.replacement->price_ticks=0;
+  assert(!ExecutionCorrectionLedgerV2::valid_event(invalid_replace));
   std::string pattern="/tmp/gtrader-correction-v2-XXXXXX";
   assert(::mkdtemp(pattern.data()));
   const auto path=std::filesystem::path(pattern)/"corrections.gtc";
+  const auto replace_journal_path=std::filesystem::path(pattern)/"replace.gtc";
+  const auto replace_ingress_path=std::filesystem::path(pattern)/"replace.gtw";
+  {
+    DurableCorrectionJournalV2 journal(replace_journal_path);
+    assert(journal.commit(replace)==CorrectionStatusV2::DurableCommitted);
+    assert(journal.commit(changed_price)==
+           CorrectionStatusV2::IdentityConflict);
+    ExecutionIngressJournal raw(replace_ingress_path,{1,90,7,42});
+    assert(raw.commit_raw_correction(replace).ack==AckLevel::DurableCommitted);
+    assert(raw.commit_raw_correction(changed_price).status==
+           IngressAppendStatus::IdentityConflict);
+  }
+  {
+    DurableCorrectionJournalV2 journal(replace_journal_path);
+    assert(journal.healthy() && journal.records().size()==1);
+    assert(journal.records().front().tie()==replace.tie());
+    assert(journal.commit(replace)==CorrectionStatusV2::Replay);
+    ExecutionIngressJournal raw(replace_ingress_path,{1,90,7,42});
+    assert(raw.healthy() && raw.raw_corrections().size()==1);
+    assert(raw.raw_corrections().front().tie()==replace.tie());
+    assert(raw.commit_raw_correction(replace).status==IngressAppendStatus::Replay);
+  }
+  {
+    const auto torn_path=std::filesystem::path(pattern)/"torn-replace.gtc";
+    std::filesystem::copy_file(replace_journal_path,torn_path);
+    std::filesystem::resize_file(torn_path,
+                                 std::filesystem::file_size(torn_path)-4);
+    DurableCorrectionJournalV2 torn(torn_path);
+    assert(torn.healthy() && torn.records().empty());
+    assert(std::filesystem::file_size(torn_path)==0);
+  }
+  {
+    const auto corrupt_path=std::filesystem::path(pattern)/"corrupt-replace.gtc";
+    std::filesystem::copy_file(replace_journal_path,corrupt_path);
+    std::fstream corrupt(corrupt_path,std::ios::in|std::ios::out|
+                                     std::ios::binary);
+    corrupt.seekp(30);
+    corrupt.put('x');
+    corrupt.close();
+    DurableCorrectionJournalV2 reopened(corrupt_path);
+    assert(!reopened.healthy());
+  }
+  {
+    const auto torn_path=std::filesystem::path(pattern)/"torn-replace.gtw";
+    std::filesystem::copy_file(replace_ingress_path,torn_path);
+    std::filesystem::resize_file(torn_path,
+                                 std::filesystem::file_size(torn_path)-4);
+    ExecutionIngressJournal torn(torn_path,{1,90,7,42});
+    assert(torn.healthy() && torn.raw_corrections().empty());
+    assert(std::filesystem::file_size(torn_path)==0);
+  }
+  {
+    const auto corrupt_path=std::filesystem::path(pattern)/"corrupt-replace.gtw";
+    std::filesystem::copy_file(replace_ingress_path,corrupt_path);
+    std::fstream corrupt(corrupt_path,std::ios::in|std::ios::out|
+                                     std::ios::binary);
+    corrupt.seekp(30);
+    corrupt.put('x');
+    corrupt.close();
+    ExecutionIngressJournal reopened(corrupt_path,{1,90,7,42});
+    assert(!reopened.healthy());
+  }
+  {
+    const auto mixed_path=std::filesystem::path(pattern)/"mixed-corrections.gtc";
+    auto scoped_replace=scoped;
+    scoped_replace.kind=CorrectionKindV2::Replace;
+    scoped_replace.replacement=gtrader::contracts::ReplacementTradeV2{
+        20,99,gtrader::contracts::Side::Sell,902,1,2,102};
+    {
+      DurableCorrectionJournalV2 mixed(mixed_path);
+      assert(mixed.commit(reverse)==CorrectionStatusV2::DurableCommitted);
+      assert(mixed.commit(scoped_replace)==
+             CorrectionStatusV2::DurableCommitted);
+    }
+    DurableCorrectionJournalV2 restored(mixed_path);
+    assert(restored.healthy() && restored.records().size()==2);
+    assert(restored.records()[0].tie()==reverse.tie());
+    assert(restored.records()[1].tie()==scoped_replace.tie());
+  }
   {
     DurableCorrectionJournalV2 journal(path);
     assert(journal.healthy());
@@ -321,6 +423,231 @@ int main() {
         checkpoint_path);
     assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
         ingress,corrections,wrong,checkpoint));
+  }
+  const auto replace_flow_ingress=std::filesystem::path(pattern)/"replace-flow.gtw";
+  const auto replace_flow_corrections=std::filesystem::path(pattern)/"replace-flow.gtc";
+  const auto replace_flow_oms=std::filesystem::path(pattern)/"replace-flow.omj";
+  const auto replace_flow_checkpoint=std::filesystem::path(pattern)/"replace-flow.gtr";
+  {
+    ExecutionIngressJournal ingress(replace_flow_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(replace_flow_corrections);
+    gtrader::oms::DurableReservationLedger oms(replace_flow_oms);
+    const TradeReportV1 original{
+        {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
+        gtrader::contracts::Side::Buy,4,100};
+    assert(ingress.append(original).ack==AckLevel::BusinessApplied);
+    assert(oms.add({1,901,1,10,7,99,10,gtrader::contracts::Side::Buy})==
+           gtrader::oms::Status::Ok);
+    assert(oms.reserve_external(301,1,901,1,801,10)==gtrader::oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(302,1,7,4001,801,500,4)==
+           gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        replace_flow_checkpoint,
+        gtrader::execution_flow::CorrectionBindingV2{
+            target,original_source,replace.source_key,replace.correction_id,303});
+    assert(ingress.commit_raw_correction(replace).ack==AckLevel::DurableCommitted);
+    assert(corrections.commit(replace)==CorrectionStatusV2::DurableCommitted);
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint));
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Applied);
+    assert(oms.snapshot(1,901)->executed==3);
+    const auto projected=gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint);
+    assert(projected && projected->delta_lots(1,10,99)==3);
+  }
+  const auto rejected_ingress=std::filesystem::path(pattern)/"replace-rejected.gtw";
+  const auto rejected_corrections=std::filesystem::path(pattern)/"replace-rejected.gtc";
+  const auto rejected_oms=std::filesystem::path(pattern)/"replace-rejected.omj";
+  const auto rejected_checkpoint=std::filesystem::path(pattern)/"replace-rejected.gtr";
+  {
+    ExecutionIngressJournal ingress(rejected_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(rejected_corrections);
+    gtrader::oms::DurableReservationLedger oms(rejected_oms);
+    const TradeReportV1 original{
+        {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
+        gtrader::contracts::Side::Buy,4,100};
+    assert(ingress.append(original).ack==AckLevel::BusinessApplied);
+    auto impossible=replace;
+    impossible.replacement->quantity_lots=5;
+    assert(ingress.commit_raw_correction(impossible).ack==
+           AckLevel::DurableCommitted);
+    assert(corrections.commit(impossible)==CorrectionStatusV2::DurableCommitted);
+    assert(oms.add({1,901,1,10,7,99,4,gtrader::contracts::Side::Buy})==
+           gtrader::oms::Status::Ok);
+    assert(oms.reserve_external(401,1,901,1,801,4)==gtrader::oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(402,1,7,4001,801,500,4)==
+           gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        rejected_checkpoint,
+        gtrader::execution_flow::CorrectionBindingV2{
+            target,original_source,replace.source_key,replace.correction_id,403});
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::OmsRejected);
+    assert(!checkpoint.checkpointed());
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint));
+  }
+  {
+    ExecutionIngressJournal ingress(rejected_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(rejected_corrections);
+    gtrader::oms::DurableReservationLedger oms(rejected_oms);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        rejected_checkpoint);
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::OmsRejected);
+    assert(oms.snapshot(1,901)->executed==4);
+  }
+  const auto uncertain_replace_ingress=
+      std::filesystem::path(pattern)/"replace-uncertain.gtw";
+  const auto uncertain_replace_corrections=
+      std::filesystem::path(pattern)/"replace-uncertain.gtc";
+  const auto uncertain_replace_oms=
+      std::filesystem::path(pattern)/"replace-uncertain.omj";
+  const auto uncertain_replace_checkpoint=
+      std::filesystem::path(pattern)/"replace-uncertain.gtr";
+  std::filesystem::copy_file(replace_flow_ingress,uncertain_replace_ingress);
+  std::filesystem::copy_file(replace_flow_corrections,
+                             uncertain_replace_corrections);
+  {
+    ExecutionIngressJournal ingress(uncertain_replace_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(uncertain_replace_corrections);
+    gtrader::oms::DurableReservationLedger oms(uncertain_replace_oms);
+    assert(oms.add({1,901,1,10,7,99,10,gtrader::contracts::Side::Buy})==
+           gtrader::oms::Status::Ok);
+    assert(oms.reserve_external(501,1,901,1,801,10)==gtrader::oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(502,1,7,4001,801,500,4)==
+           gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        uncertain_replace_checkpoint,
+        gtrader::execution_flow::CorrectionBindingV2{
+            target,original_source,replace.source_key,replace.correction_id,503});
+    struct stat info{};
+    assert(::stat(uncertain_replace_checkpoint.c_str(),&info)==0);
+    sync_device=info.st_dev;
+    sync_inode=info.st_ino;
+    fail_sync=true;
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::CheckpointIoError);
+    assert(!checkpoint.healthy() && !fail_sync.load());
+    assert(oms.snapshot(1,901)->executed==3);
+  }
+  std::filesystem::resize_file(uncertain_replace_checkpoint,
+      std::filesystem::file_size(uncertain_replace_checkpoint)-4);
+  {
+    ExecutionIngressJournal ingress(uncertain_replace_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(uncertain_replace_corrections);
+    gtrader::oms::DurableReservationLedger oms(uncertain_replace_oms);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        uncertain_replace_checkpoint);
+    assert(checkpoint.healthy() && !checkpoint.checkpointed());
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Replay);
+    assert(checkpoint.checkpointed());
+    assert(oms.snapshot(1,901)->executed==3);
+    const auto projected=gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint);
+    assert(projected && projected->delta_lots(1,10,99)==3);
+  }
+  const auto uncertain_oms_ingress=
+      std::filesystem::path(pattern)/"replace-oms-uncertain.gtw";
+  const auto uncertain_oms_corrections=
+      std::filesystem::path(pattern)/"replace-oms-uncertain.gtc";
+  const auto uncertain_oms_path=
+      std::filesystem::path(pattern)/"replace-oms-uncertain.omj";
+  const auto uncertain_oms_checkpoint=
+      std::filesystem::path(pattern)/"replace-oms-uncertain.gtr";
+  std::filesystem::copy_file(replace_flow_ingress,uncertain_oms_ingress);
+  std::filesystem::copy_file(replace_flow_corrections,uncertain_oms_corrections);
+  {
+    ExecutionIngressJournal ingress(uncertain_oms_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(uncertain_oms_corrections);
+    gtrader::oms::DurableReservationLedger oms(uncertain_oms_path);
+    assert(oms.add({1,901,1,10,7,99,10,gtrader::contracts::Side::Buy})==
+           gtrader::oms::Status::Ok);
+    assert(oms.reserve_external(601,1,901,1,801,10)==gtrader::oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(602,1,7,4001,801,500,4)==
+           gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        uncertain_oms_checkpoint,
+        gtrader::execution_flow::CorrectionBindingV2{
+            target,original_source,replace.source_key,replace.correction_id,603});
+    struct stat info{};
+    assert(::stat(uncertain_oms_path.c_str(),&info)==0);
+    sync_device=info.st_dev;
+    sync_inode=info.st_ino;
+    fail_sync=true;
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::OmsRecoveryRequired);
+    assert(!oms.healthy() && !checkpoint.checkpointed());
+    assert(!fail_sync.load());
+  }
+  {
+    ExecutionIngressJournal ingress(uncertain_oms_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(uncertain_oms_corrections);
+    gtrader::oms::DurableReservationLedger oms(uncertain_oms_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        uncertain_oms_checkpoint);
+    assert(oms.healthy() && oms.snapshot(1,901)->executed==3);
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Replay);
+    assert(checkpoint.checkpointed());
+    assert(oms.snapshot(1,901)->executed==3);
+  }
+  {
+    const auto sell_ingress=std::filesystem::path(pattern)/"replace-sell.gtw";
+    const auto sell_corrections=std::filesystem::path(pattern)/"replace-sell.gtc";
+    const auto sell_oms=std::filesystem::path(pattern)/"replace-sell.omj";
+    const auto sell_checkpoint=std::filesystem::path(pattern)/"replace-sell.gtr";
+    ExecutionIngressJournal ingress(sell_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(sell_corrections);
+    gtrader::oms::DurableReservationLedger oms(sell_oms);
+    const ExecutionTargetKeyV2 sell_target{1,7,4001,501};
+    const SourceEventKeyV2 sell_original_source{1,90,7,42,710};
+    const TradeReportV1 original{
+        {710,1,7,90,20,800,700,1},501,902,1,20,4001,7,99,
+        gtrader::contracts::Side::Sell,4,100};
+    auto sell_replace=replace;
+    sell_replace.source_event_id=711;
+    sell_replace.source_key.event_id=711;
+    sell_replace.producer_sequence=21;
+    sell_replace.correction_id=904;
+    sell_replace.target_source_event_id=710;
+    sell_replace.target_source_key=sell_original_source;
+    sell_replace.target=sell_target;
+    sell_replace.replacement=gtrader::contracts::ReplacementTradeV2{
+        20,99,gtrader::contracts::Side::Sell,902,1,5,101};
+    assert(ingress.append(original).ack==AckLevel::BusinessApplied);
+    assert(ingress.commit_raw_correction(sell_replace).ack==
+           AckLevel::DurableCommitted);
+    assert(corrections.commit(sell_replace)==CorrectionStatusV2::DurableCommitted);
+    assert(oms.add({1,902,1,20,7,99,10,gtrader::contracts::Side::Sell})==
+           gtrader::oms::Status::Ok);
+    assert(oms.reserve_external(701,1,902,1,802,10)==gtrader::oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(702,1,7,4001,802,501,4)==
+           gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        sell_checkpoint,gtrader::execution_flow::CorrectionBindingV2{
+            sell_target,sell_original_source,sell_replace.source_key,904,703});
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Applied);
+    assert(oms.snapshot(1,902)->executed==5);
+    const auto projected=gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint);
+    assert(projected && projected->delta_lots(1,20,99)==-5);
+  }
+  {
+    ExecutionIngressJournal ingress(replace_flow_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(replace_flow_corrections);
+    gtrader::oms::DurableReservationLedger oms(replace_flow_oms);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        replace_flow_checkpoint);
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Replay);
+    assert(oms.snapshot(1,901)->executed==3);
+    const auto projected=gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint);
+    assert(projected && projected->delta_lots(1,10,99)==3);
   }
   const auto uncertain_path=std::filesystem::path(pattern)/"uncertain.gtc";
   {

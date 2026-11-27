@@ -29,7 +29,8 @@ enum class CorrectionRecoveryStatusV2 : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
 };
 enum class CorrectionFlowStatusV2 : std::uint8_t {
-  Applied, Replay, Pending, Mismatch, OmsRejected, CheckpointIoError
+  Applied, Replay, Pending, Mismatch, OmsRejected, OmsRecoveryRequired,
+  CheckpointIoError
 };
 
 // Offline single-correction binding. Register before the correction is

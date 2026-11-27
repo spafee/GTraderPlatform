@@ -289,36 +289,58 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   });
   if (found==records.end()) return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
                                                   : CorrectionFlowStatusV2::Pending;
+  const bool replacing=found->kind==execution::CorrectionKindV2::Replace;
+  const auto expected_lots=replacing ? found->replacement->quantity_lots : 0;
+  const auto effective=chains.effective_lots(binding_.target);
   if (found->source_key.tie()!=binding_.correction_source.tie() ||
       found->target_source_key.tie()!=source.tie() ||
       found->tie()!=raw_found->tie() ||
-      chains.effective_lots(binding_.target)!=0)
+      !effective || *effective!=expected_lots)
     return CorrectionFlowStatusV2::Mismatch;
-  const bool recorded=oms.external_reverse_recorded(
-      binding_.target.tenant_id,binding_.target.execution_id,
-      binding_.correction_id,original->quantity_lots,
-      original->order_id,original->order_revision,original->account_id,
-      original->venue_id,original->instrument_id,original->side,
-      original->venue_session_id);
+  if (replacing) {
+    const auto& replacement=*found->replacement;
+    if (replacement.account_id!=original->account_id ||
+        replacement.instrument_id!=original->instrument_id ||
+        replacement.side!=original->side ||
+        replacement.order_id!=original->order_id ||
+        replacement.order_revision!=original->order_revision)
+      return CorrectionFlowStatusV2::Mismatch;
+  }
+  const auto recorded=[&] {
+    if (replacing) return oms.external_replacement_recorded(
+        binding_.oms_command_id,binding_.target.tenant_id,
+        binding_.target.venue_id,binding_.target.venue_session_id,
+        binding_.target.execution_id,binding_.correction_id,
+        original->quantity_lots,original->price_ticks,*found->replacement);
+    return oms.external_reverse_recorded(
+        binding_.target.tenant_id,binding_.target.execution_id,
+        binding_.correction_id,original->quantity_lots,
+        original->order_id,original->order_revision,original->account_id,
+        original->venue_id,original->instrument_id,original->side,
+        original->venue_session_id);
+  };
   if (checkpointed_) {
-    if (!recorded || !ingress.path_identity_matches() ||
+    if (!recorded() || !ingress.path_identity_matches() ||
         !corrections.path_identity_matches() ||
         !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
     return CorrectionFlowStatusV2::Replay;
   }
-  const auto result=oms.reverse_external_fill_v2(
-      binding_.oms_command_id,binding_.target.tenant_id,
-      binding_.target.venue_id,binding_.target.venue_session_id,
-      binding_.target.execution_id,binding_.correction_id,
-      original->quantity_lots);
+  const auto result=replacing
+      ? oms.replace_external_fill_v2(
+          binding_.oms_command_id,binding_.target.tenant_id,
+          binding_.target.venue_id,binding_.target.venue_session_id,
+          binding_.target.execution_id,binding_.correction_id,
+          original->quantity_lots,original->price_ticks,*found->replacement)
+      : oms.reverse_external_fill_v2(
+          binding_.oms_command_id,binding_.target.tenant_id,
+          binding_.target.venue_id,binding_.target.venue_session_id,
+          binding_.target.execution_id,binding_.correction_id,
+          original->quantity_lots);
+  if (result==oms::Status::IoError)
+    return CorrectionFlowStatusV2::OmsRecoveryRequired;
   if (result!=oms::Status::Ok && result!=oms::Status::Replay)
     return CorrectionFlowStatusV2::OmsRejected;
-  if (!oms.external_reverse_recorded(
-      binding_.target.tenant_id,binding_.target.execution_id,
-      binding_.correction_id,original->quantity_lots,
-      original->order_id,original->order_revision,original->account_id,
-      original->venue_id,original->instrument_id,original->side,
-      original->venue_session_id)) return CorrectionFlowStatusV2::Mismatch;
+  if (!recorded()) return CorrectionFlowStatusV2::Mismatch;
   if (!ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;

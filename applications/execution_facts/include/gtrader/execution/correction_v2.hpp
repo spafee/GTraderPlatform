@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/contracts/execution_correction_v2.hpp>
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -34,7 +36,7 @@ struct SourceEventKeyV2 {
   }
 };
 
-enum class CorrectionKindV2 : std::uint8_t { Reverse };
+enum class CorrectionKindV2 : std::uint8_t { Reverse, Replace };
 enum class CorrectionStatusV2 : std::uint8_t {
   Applied, DurableCommitted, Replay, Invalid, IoError, IdentityConflict, MissingTarget,
   MissingPredecessor, Fork
@@ -55,6 +57,7 @@ struct ExecutionCorrectionV2 {
   CorrectionKindV2 kind{CorrectionKindV2::Reverse};
   SourceEventKeyV2 source_key{};
   SourceEventKeyV2 target_source_key{};
+  std::optional<contracts::ReplacementTradeV2> replacement{};
   auto tie() const noexcept {
     return std::tie(source_event_id,tenant_id,venue_id,producer_id,
                     source_epoch,producer_sequence,correction_id,
@@ -66,7 +69,7 @@ struct ExecutionCorrectionV2 {
                     source_key.event_id,target_source_key.tenant_id,
                     target_source_key.producer_id,
                     target_source_key.partition_key,target_source_key.epoch,
-                    target_source_key.event_id);
+                    target_source_key.event_id,replacement);
   }
 };
 
@@ -98,7 +101,17 @@ public:
         event.source_key.partition_key &&
         event.target_source_key.tenant_id==event.tenant_id &&
         event.target_source_key.event_id==event.target_source_event_id &&
-        event.kind==CorrectionKindV2::Reverse &&
+        ((event.kind==CorrectionKindV2::Reverse && !event.replacement) ||
+         (event.kind==CorrectionKindV2::Replace && event.replacement &&
+          event.predecessor_revision==0 && event.revision==1 &&
+          event.replacement->account_id &&
+          event.replacement->instrument_id &&
+          (event.replacement->side==contracts::Side::Buy ||
+           event.replacement->side==contracts::Side::Sell) &&
+          event.replacement->order_id &&
+          event.replacement->order_revision &&
+          event.replacement->quantity_lots &&
+          event.replacement->price_ticks>0)) &&
         event.predecessor_revision!=UINT64_MAX &&
         event.revision==event.predecessor_revision+1;
   }
@@ -137,7 +150,8 @@ public:
       return chain->second.revision>event.predecessor_revision
           ? CorrectionStatusV2::Fork : CorrectionStatusV2::MissingPredecessor;
     chain->second.revision=event.revision;
-    chain->second.effective_lots=0;
+    chain->second.effective_lots=event.kind==CorrectionKindV2::Reverse
+        ? 0 : event.replacement->quantity_lots;
     corrections_.emplace(key,event);
     source_events_.emplace(event.source_key,key);
     return CorrectionStatusV2::Applied;

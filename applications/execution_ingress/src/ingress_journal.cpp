@@ -31,6 +31,7 @@ constexpr std::size_t kV2FrameSize = kV1FrameSize + 1;
 constexpr std::size_t kCorrectionFields = 24;
 constexpr std::size_t kV3FrameSize = kHeaderSize + 1 +
                                       kCorrectionFields*8 + 1 + kTrailerSize;
+constexpr std::size_t kV4FrameSize=kV3FrameSize+7*8;
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -164,14 +165,25 @@ std::array<std::uint64_t,kCorrectionFields> correction_fields(
 
 std::vector<std::uint8_t> encode_correction(const ExecutionCorrectionV2& e) {
   std::vector<std::uint8_t> bytes;
-  bytes.reserve(kV3FrameSize);
+  const bool replacing=e.kind==CorrectionKindV2::Replace;
+  bytes.reserve(replacing ? kV4FrameSize : kV3FrameSize);
   bytes.insert(bytes.end(),kMagic.begin(),kMagic.end());
-  put_u32(bytes,static_cast<std::uint32_t>(kV3FrameSize));
-  put_u16(bytes,3);
+  put_u32(bytes,static_cast<std::uint32_t>(replacing ? kV4FrameSize :
+                                           kV3FrameSize));
+  put_u16(bytes,replacing ? 4 : 3);
   put_u64(bytes,e.source_epoch);
   put_u8(bytes,kCorrectionKind);
   for (const auto value:correction_fields(e)) put_u64(bytes,value);
   put_u8(bytes,static_cast<std::uint8_t>(e.kind));
+  if (replacing) {
+    const auto& replacement=*e.replacement;
+    for (const auto field:{replacement.account_id,replacement.instrument_id,
+                           static_cast<std::uint64_t>(replacement.side),
+                           replacement.order_id,replacement.order_revision,
+                           replacement.quantity_lots,
+                           static_cast<std::uint64_t>(replacement.price_ticks)})
+      put_u64(bytes,field);
+  }
   put_u32(bytes,checksum(bytes.data(),bytes.size()));
   put_u32(bytes,kCommitMarker);
   return bytes;
@@ -179,7 +191,7 @@ std::vector<std::uint8_t> encode_correction(const ExecutionCorrectionV2& e) {
 
 bool decode_correction(const std::vector<std::uint8_t>& bytes,
                        std::uint64_t& epoch,ExecutionCorrectionV2& e) {
-  if (bytes.size()!=kV3FrameSize) return false;
+  if (bytes.size()!=kV3FrameSize && bytes.size()!=kV4FrameSize) return false;
   std::size_t cursor=10;
   std::uint8_t kind{};
   if (!get_u64(bytes,cursor,epoch) ||
@@ -188,8 +200,7 @@ bool decode_correction(const std::vector<std::uint8_t>& bytes,
   for (auto& value:f)
     if (!get_u64(bytes,cursor,value)) return false;
   std::uint8_t correction_kind{};
-  if (!get_u8(bytes,cursor,correction_kind) ||
-      cursor!=bytes.size()-kTrailerSize) return false;
+  if (!get_u8(bytes,cursor,correction_kind)) return false;
   e.source_event_id=f[0]; e.tenant_id=f[1]; e.venue_id=f[2];
   e.producer_id=f[3]; e.source_epoch=f[4]; e.producer_sequence=f[5];
   e.correction_id=f[6]; e.target_source_event_id=f[7];
@@ -198,6 +209,23 @@ bool decode_correction(const std::vector<std::uint8_t>& bytes,
   e.source_key={f[14],f[15],f[16],f[17],f[18]};
   e.target_source_key={f[19],f[20],f[21],f[22],f[23]};
   e.kind=static_cast<CorrectionKindV2>(correction_kind);
+  if ((bytes.size()==kV3FrameSize && e.kind!=CorrectionKindV2::Reverse) ||
+      (bytes.size()==kV4FrameSize && e.kind!=CorrectionKindV2::Replace))
+    return false;
+  if (bytes.size()==kV4FrameSize) {
+    std::uint64_t account{},instrument{},side{},order{},revision{},lots{},price{};
+    if (!get_u64(bytes,cursor,account) ||
+        !get_u64(bytes,cursor,instrument) ||
+        !get_u64(bytes,cursor,side) ||
+        !get_u64(bytes,cursor,order) ||
+        !get_u64(bytes,cursor,revision) ||
+        !get_u64(bytes,cursor,lots) ||
+        !get_u64(bytes,cursor,price)) return false;
+    e.replacement=contracts::ReplacementTradeV2{
+        account,instrument,static_cast<contracts::Side>(side),order,revision,
+        lots,static_cast<std::int64_t>(price)};
+  }
+  if (cursor!=bytes.size()-kTrailerSize) return false;
   return ExecutionCorrectionLedgerV2::valid_event(e);
 }
 
@@ -555,12 +583,13 @@ void ExecutionIngressJournal::recover() {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
-    if (version != 1 && version != 2 && version != 3) {
+    if (version != 1 && version != 2 && version != 3 && version != 4) {
       fail(JournalRecoveryStatus::UnsupportedVersion);
       return;
     }
     const auto expected_size = version == 1 ? kV1FrameSize :
-                               version == 2 ? kV2FrameSize : kV3FrameSize;
+                               version == 2 ? kV2FrameSize :
+                               version == 3 ? kV3FrameSize : kV4FrameSize;
     if (frame_size != expected_size) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
@@ -585,7 +614,7 @@ void ExecutionIngressJournal::recover() {
       return;
     }
 
-    if (version==3) {
+    if (version==3 || version==4) {
       std::uint64_t record_epoch{};
       ExecutionCorrectionV2 correction;
       if (!decode_correction(frame,record_epoch,correction) ||
@@ -752,7 +781,7 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
     return {IngressAppendStatus::IdentityConflict,AckLevel::TransportAccepted,
             AppendStatus::IdentityConflict};
   const auto frame=encode_correction(correction);
-  if (frame.size()!=kV3FrameSize ||
+  if ((frame.size()!=kV3FrameSize && frame.size()!=kV4FrameSize) ||
       !same_file_at_path(descriptor_,path_) ||
       !write_all(descriptor_,frame.data(),frame.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||

@@ -80,13 +80,26 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
              value.venue_session_id==correction.target.venue_session_id &&
              value.execution_id==correction.target.execution_id;
     });
-    if (fact==facts.end() || !oms.external_reverse_recorded(
-            correction.tenant_id,correction.target.execution_id,
-            correction.correction_id,fact->quantity_lots,
-            fact->order_id,fact->order_revision,fact->account_id,
-            fact->venue_id,fact->instrument_id,fact->side,
-            fact->venue_session_id))
-      return std::nullopt;
+    if (fact==facts.end()) return std::nullopt;
+    if (correction.kind==execution::CorrectionKindV2::Replace) {
+      if (!correction.replacement ||
+          correction.replacement->account_id!=fact->account_id ||
+          correction.replacement->instrument_id!=fact->instrument_id ||
+          correction.replacement->side!=fact->side ||
+          correction.replacement->order_id!=fact->order_id ||
+          correction.replacement->order_revision!=fact->order_revision ||
+          !oms.external_replacement_recorded(
+              binding.oms_command_id,correction.tenant_id,
+              correction.venue_id,correction.target.venue_session_id,
+              correction.target.execution_id,correction.correction_id,
+              fact->quantity_lots,fact->price_ticks,*correction.replacement))
+        return std::nullopt;
+    } else if (!oms.external_reverse_recorded(
+                   correction.tenant_id,correction.target.execution_id,
+                   correction.correction_id,fact->quantity_lots,
+                   fact->order_id,fact->order_revision,fact->account_id,
+                   fact->venue_id,fact->instrument_id,fact->side,
+                   fact->venue_session_id)) return std::nullopt;
   }
   PositionDeltaProjectionV2 result;
   for (const auto& fact:facts) {

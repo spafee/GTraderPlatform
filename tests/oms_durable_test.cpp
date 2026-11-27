@@ -314,7 +314,7 @@ int main() {
   const auto unknown_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
   bytes.resize(100);
-  bytes[9]=6;
+  bytes[9]=7;
   {
     std::ofstream output(unknown_path,std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()),100);
@@ -367,6 +367,159 @@ int main() {
     assert(oms.reverse_external_fill(95,1,500,900,4)==Status::Replay);
   }
   std::filesystem::remove(reverse_path);
+  const auto replace_path=std::filesystem::temp_directory_path() /
+      ("gtrader-oms-replace-"+std::to_string(::getpid())+".wal");
+  const gtrader::contracts::ReplacementTradeV2 smaller{
+      10,99,Side::Buy,904,1,3,101};
+  {
+    DurableReservationLedger oms(replace_path);
+    assert(oms.add({1,904,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(201,1,904,1,804,10)==Status::Ok);
+    assert(oms.apply_external_fill_v2(202,1,7,4001,804,504,4)==Status::Ok);
+    assert(oms.replace_external_fill_v2(203,1,7,4001,504,904,4,100,
+                                        smaller)==Status::Ok);
+    const auto view=oms.snapshot(1,904);
+    assert(view && view->executed==3 && view->external==7 &&
+           view->available()==0);
+    assert(oms.replace_external_fill_v2(203,1,7,4001,504,904,4,100,
+                                        smaller)==Status::Replay);
+    assert(oms.external_replacement_recorded(203,1,7,4001,504,904,4,100,
+                                             smaller));
+    auto changed=smaller;
+    changed.price_ticks=102;
+    assert(oms.replace_external_fill_v2(206,1,7,4001,504,904,4,100,
+                                        changed)==Status::IdempotencyConflict);
+    assert(oms.add({1,905,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(207,1,905,1,805,10)==Status::Ok);
+    assert(oms.apply_external_fill_v2(208,1,7,4001,805,505,4)==Status::Ok);
+    const gtrader::contracts::ReplacementTradeV2 larger{
+        10,99,Side::Buy,905,1,5,101};
+    assert(oms.replace_external_fill_v2(209,1,7,4001,505,905,4,100,
+                                        larger)==Status::Ok);
+    const auto increased=oms.snapshot(1,905);
+    assert(increased && increased->executed==5 && increased->external==5 &&
+           increased->available()==0);
+    assert(oms.add({1,906,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(210,1,906,1,806,10)==Status::Ok);
+    assert(oms.apply_external_fill_v2(211,1,7,4001,806,506,4)==Status::Ok);
+    assert(oms.request_cancel_external(212,1,806)==Status::Ok);
+    assert(oms.confirm_cancel_external(213,1,806)==Status::Ok);
+    const gtrader::contracts::ReplacementTradeV2 after_cancel{
+        10,99,Side::Buy,906,1,3,101};
+    assert(oms.replace_external_fill_v2(214,1,7,4001,506,906,4,100,
+                                        after_cancel)==Status::Ok);
+    const auto cancelled=oms.snapshot(1,906);
+    assert(cancelled && cancelled->executed==3 && cancelled->cancelled==7 &&
+           cancelled->external==0 && cancelled->available()==0);
+    assert(oms.add({1,907,1,10,7,99,4,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(215,1,907,1,807,4)==Status::Ok);
+    assert(oms.apply_external_fill_v2(216,1,7,4001,807,507,4)==Status::Ok);
+    const gtrader::contracts::ReplacementTradeV2 over_capacity{
+        10,99,Side::Buy,907,1,5,101};
+    assert(oms.replace_external_fill_v2(217,1,7,4001,507,907,4,100,
+                                        over_capacity)==Status::NoCapacity);
+    assert(oms.replace_external_fill_v2(217,1,7,4001,507,907,4,100,
+                                        over_capacity)==Status::NoCapacity);
+    auto changed_rejected=over_capacity;
+    changed_rejected.quantity_lots=4;
+    assert(oms.replace_external_fill_v2(228,1,7,4001,507,907,4,100,
+                                        changed_rejected)==
+           Status::IdempotencyConflict);
+    assert(oms.snapshot(1,907)->executed==4);
+    assert(oms.add({1,908,1,10,7,99,4,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(218,1,908,1,808,4)==Status::Ok);
+    assert(oms.apply_external_fill_v2(219,1,7,4001,808,508,4)==Status::Ok);
+    const gtrader::contracts::ReplacementTradeV2 price_only{
+        10,99,Side::Buy,908,1,4,101};
+    assert(oms.replace_external_fill_v2(220,1,7,4001,508,908,4,100,
+                                        price_only)==Status::Ok);
+    assert(oms.snapshot(1,908)->executed==4);
+    assert(oms.external_replacement_recorded(220,1,7,4001,508,908,4,100,
+                                             price_only));
+    assert(oms.add({1,909,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(221,1,909,1,809,10)==Status::Ok);
+    assert(oms.apply_external_fill_v2(222,1,7,4001,809,509,4)==Status::Ok);
+    assert(oms.request_cancel_external(223,1,809)==Status::Ok);
+    const gtrader::contracts::ReplacementTradeV2 pending_cancel{
+        10,99,Side::Buy,909,1,3,101};
+    assert(oms.replace_external_fill_v2(224,1,7,4001,509,909,4,100,
+                                        pending_cancel)==Status::Ok);
+    const auto pending=oms.snapshot(1,909);
+    assert(pending && pending->executed==3 && pending->external==7 &&
+           pending->cancelled==0 && pending->available()==0);
+    assert(oms.add({1,910,1,10,7,99,4,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(225,1,910,1,810,4)==Status::Ok);
+    assert(oms.apply_external_fill_v2(226,1,7,4001,810,510,4)==Status::Ok);
+    auto wrong_account=price_only;
+    wrong_account.order_id=910;
+    wrong_account.account_id=20;
+    assert(oms.replace_external_fill_v2(227,1,7,4001,510,910,4,100,
+                                        wrong_account)==
+           Status::IdempotencyConflict);
+    assert(oms.snapshot(1,910)->executed==4);
+    assert(oms.add({1,911,1,10,7,99,4,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(231,1,911,1,811,4)==Status::Ok);
+    assert(oms.apply_external_fill_v2(232,1,7,4001,811,511,4)==Status::Ok);
+    const gtrader::contracts::ReplacementTradeV2 after_invalid_command{
+        10,99,Side::Buy,911,1,3,101};
+    assert(oms.replace_external_fill_v2(0,1,7,4001,511,911,4,100,
+                                        after_invalid_command)==Status::Invalid);
+    assert(oms.replace_external_fill_v2(233,1,7,4001,511,911,4,100,
+                                        after_invalid_command)==Status::Ok);
+    assert(oms.snapshot(1,911)->executed==3);
+  }
+  {
+    DurableReservationLedger recovered(replace_path);
+    assert(recovered.healthy());
+    const auto view=recovered.snapshot(1,904);
+    assert(view && view->executed==3 && view->external==7);
+    assert(recovered.replace_external_fill_v2(205,1,7,4001,504,904,4,100,
+                                              smaller)==Status::Replay);
+    assert(recovered.snapshot(1,905)->executed==5);
+    assert(recovered.snapshot(1,906)->cancelled==7);
+    assert(recovered.snapshot(1,907)->executed==4);
+    const gtrader::contracts::ReplacementTradeV2 changed_rejected{
+        10,99,Side::Buy,907,1,4,101};
+    const auto rejected_again=gtrader::contracts::ReplacementTradeV2{
+        10,99,Side::Buy,907,1,5,101};
+    assert(recovered.replace_external_fill_v2(230,1,7,4001,507,907,4,100,
+                                              rejected_again)==
+           Status::NoCapacity);
+    assert(recovered.replace_external_fill_v2(229,1,7,4001,507,907,4,100,
+                                              changed_rejected)==
+           Status::IdempotencyConflict);
+    assert(recovered.snapshot(1,908)->executed==4);
+    assert(recovered.snapshot(1,909)->external==7);
+    assert(recovered.snapshot(1,910)->executed==4);
+    assert(recovered.snapshot(1,911)->executed==3);
+  }
+  const auto torn_replace_path=replace_path.string()+".torn";
+  std::filesystem::copy_file(replace_path,torn_replace_path);
+  const auto replace_bytes=std::filesystem::file_size(torn_replace_path);
+  std::filesystem::resize_file(torn_replace_path,replace_bytes-4);
+  {
+    DurableReservationLedger recovered(torn_replace_path);
+    assert(recovered.healthy());
+    assert(recovered.recovery_status()==OmsRecoveryStatus::RecoveredTornTail);
+    assert(std::filesystem::file_size(torn_replace_path)==replace_bytes-140);
+    assert(recovered.snapshot(1,904)->executed==3);
+  }
+  std::filesystem::remove(torn_replace_path);
+  const auto corrupt_replace_path=replace_path.string()+".corrupt";
+  std::filesystem::copy_file(replace_path,corrupt_replace_path);
+  {
+    std::fstream corrupt(corrupt_replace_path,std::ios::in|std::ios::out|
+                                            std::ios::binary);
+    corrupt.seekp(-1,std::ios::end);
+    corrupt.put('x');
+  }
+  {
+    DurableReservationLedger recovered(corrupt_replace_path);
+    assert(!recovered.healthy());
+    assert(recovered.recovery_status()==OmsRecoveryStatus::CorruptJournal);
+  }
+  std::filesystem::remove(corrupt_replace_path);
+  std::filesystem::remove(replace_path);
   const auto cancelled_reverse_path=std::filesystem::temp_directory_path() /
       ("gtrader-oms-cancel-reverse-"+std::to_string(::getpid())+".wal");
   {
