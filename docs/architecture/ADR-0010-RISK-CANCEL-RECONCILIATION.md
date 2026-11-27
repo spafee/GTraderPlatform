@@ -2,6 +2,8 @@
 
 Status: Proposed offline contract. This ADR does not authorize venue orders, cancel requests, Risk capacity release, or production use.
 
+The first implementation slice adds a simulated `ExternalCancelConfirmedV1` to the Fact Ledger and a GTW version-5 cancel frame to Ingress. The complete frame has an explicit length, kind, stream epoch, fixed fields, CRC and commit marker. A healthy registered source can expose the immutable cancel fact after fsync; recovery accepts prior GTW versions, discards a torn tail and rejects a corrupt complete frame. A repeated fact replays, while a changed event or reused venue cancel acknowledgment identity conflicts. The offline EMS route planner rejects any source set containing a cancel fact until the OMS/Risk reconciliation tasks below exist. This is deliberately a coarse closed gate, not a claim that cancellation has been applied or that capacity can be reused.
+
 ## Problem and authority
 
 OMS already has `request_cancel_external` and `confirm_cancel_external`. Confirmation moves the residual external hold to cancelled quantity, while a later confirmed fill can consume that cancelled quantity. Risk currently reserves admitted lots and reduces the reservation only for an Ingress-confirmed fill. It has no cancel release command. Calling OMS confirmation alone is not evidence that a venue cancelled the residual; releasing Risk capacity from that command can admit too much exposure when a late fill arrives.

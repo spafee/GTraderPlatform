@@ -143,6 +143,10 @@ public:
   ExecutionIngressJournal& operator=(ExecutionIngressJournal&&) = delete;
 
   [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
+  [[nodiscard]] IngressAppendResult append_cancel_confirmed(
+      const contracts::ExternalCancelConfirmedV1& fact);
+  [[nodiscard]] std::vector<contracts::ExternalCancelConfirmedV1>
+  cancel_facts_snapshot() const { return ledger_.cancel_snapshot(); }
   [[nodiscard]] IngressAppendResult append_non_economic(
       const runtime::EventEnvelopeV1& envelope);
   [[nodiscard]] IngressAppendResult commit_raw_correction(

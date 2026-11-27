@@ -58,6 +58,7 @@ AppendStatus ExecutionFactLedger::append_internal(const TradeReportV1& report,
                                                   bool enforce_contiguity) {
   std::lock_guard lock(mutex_);
   const auto key = event_key(report.envelope);
+  if (cancel_facts_.contains(key)) return AppendStatus::IdentityConflict;
   const auto existing = facts_.find(key);
   if (existing != facts_.end()) {
     return identical(existing->second, report) ? AppendStatus::Replay
@@ -122,6 +123,40 @@ std::vector<TradeReportV1> ExecutionFactLedger::snapshot() const {
   for (const auto& [identity, report] : facts_) {
     (void)identity;
     result.push_back(report);
+  }
+  return result;
+}
+
+AppendStatus ExecutionFactLedger::append_cancel_internal(
+    const contracts::ExternalCancelConfirmedV1& fact) {
+  std::lock_guard lock(mutex_);
+  const auto key=event_key(fact.envelope);
+  const auto prior=cancel_facts_.find(key);
+  if (prior!=cancel_facts_.end())
+    return prior->second==fact ? AppendStatus::Replay :
+                                AppendStatus::IdentityConflict;
+  if (facts_.contains(key)) return AppendStatus::IdentityConflict;
+  if (!fact.valid()) return AppendStatus::Invalid;
+  for (const auto& [identity,stored]:cancel_facts_) {
+    (void)identity;
+    if (stored.envelope.tenant_id==fact.envelope.tenant_id &&
+        stored.venue_id==fact.venue_id &&
+        stored.venue_session_id==fact.venue_session_id &&
+        stored.cancel_ack_id==fact.cancel_ack_id)
+      return AppendStatus::ExecutionConflict;
+  }
+  cancel_facts_.emplace(key,fact);
+  return AppendStatus::Added;
+}
+
+std::vector<contracts::ExternalCancelConfirmedV1>
+ExecutionFactLedger::cancel_snapshot() const {
+  std::lock_guard lock(mutex_);
+  std::vector<contracts::ExternalCancelConfirmedV1> result;
+  result.reserve(cancel_facts_.size());
+  for (const auto& [identity,fact]:cancel_facts_) {
+    (void)identity;
+    result.push_back(fact);
   }
   return result;
 }

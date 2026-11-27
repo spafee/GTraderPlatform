@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/contracts/execution_v1.hpp>
+#include <gtrader/contracts/external_cancel_v1.hpp>
 #include <gtrader/runtime/event_envelope.hpp>
 
 #include <cstddef>
@@ -55,6 +56,7 @@ class ExecutionFactLedger {
 
   mutable std::mutex mutex_;
   std::map<EventKey, TradeReportV1> facts_;
+  std::map<EventKey, contracts::ExternalCancelConfirmedV1> cancel_facts_;
 
   [[nodiscard]] static EventKey event_key(
       const runtime::EventEnvelopeV1& envelope) noexcept;
@@ -67,6 +69,8 @@ class ExecutionFactLedger {
                                      const TradeReportV1& right) noexcept;
   [[nodiscard]] AppendStatus append_internal(const TradeReportV1& report,
                                              bool enforce_contiguity);
+  [[nodiscard]] AppendStatus append_cancel_internal(
+      const contracts::ExternalCancelConfirmedV1& fact);
 
 public:
   [[nodiscard]] AppendStatus append(const TradeReportV1& report);
@@ -76,6 +80,8 @@ public:
 
   [[nodiscard]] std::size_t size() const;
   [[nodiscard]] std::vector<TradeReportV1> snapshot() const;
+  [[nodiscard]] std::vector<contracts::ExternalCancelConfirmedV1>
+  cancel_snapshot() const;
 };
 
 } // namespace gtrader::execution

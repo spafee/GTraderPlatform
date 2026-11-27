@@ -524,5 +524,49 @@ int main() {
           recovered_oms,*recovered_sources));
     }
   }
+  {
+    const auto cancel_source_path=dir/"cancel-gate.gtw";
+    const auto cancel_registry_path=dir/"cancel-gate.gts";
+    const auto cancel_manifest_path=dir/"cancel-gate.gtm";
+    const execution::IngressStreamV1 cancel_stream{1,95,12,47};
+    {
+      execution::ExecutionIngressJournal source(cancel_source_path,cancel_stream);
+      execution_flow::DurableIngressSourceRegistry registered(
+          cancel_registry_path);
+      assert(source.healthy() && registered.register_source(source));
+      assert(execution_flow::DurableSourceManifestV1::publish(
+          cancel_manifest_path,1,registered,{cancel_stream}));
+    }
+    execution_flow::DurableIngressSourceRegistry registered(
+        cancel_registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto required=execution_flow::DurableSourceManifestV1::recover(
+        cancel_manifest_path);
+    assert(required && registered.healthy());
+    risk::DurableQuantityRiskLedgerV1 cancel_risk(
+        dir/"cancel-gate.grk",*required,registered);
+    oms::DurableReservationLedger cancel_oms(dir/"cancel-gate.omj");
+    auto cancel_sources=execution_flow::open_registered_sources(registered);
+    assert(cancel_risk.healthy() && cancel_oms.healthy() && cancel_sources);
+    const contracts::ExecutionIntentV1 cancel_intent{
+        304,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+    assert(cancel_risk.set_limit({1,10,99},2));
+    const auto admission=cancel_risk.admit(50,cancel_intent).admission;
+    assert(admission);
+    assert(cancel_oms.add({1,1004,1,10,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(cancel_oms.reserve_external(51,1,1004,1,1104,1)==oms::Status::Ok);
+    auto routed=cancel_intent;
+    routed.risk_admission_token=admission->token;
+    assert(ems::RoutePlannerV1::plan(84,routed,*admission,cancel_risk,
+        cancel_oms,*required,registered,*cancel_sources,1004,1,1104));
+    const contracts::ExternalCancelConfirmedV1 cancel_fact{
+        {904,1,12,95,1,304,1004,1},7,5004,8004,51,
+        10,1004,1,1104,99,contracts::Side::Buy,1};
+    assert((*cancel_sources)[0]->append_cancel_confirmed(cancel_fact).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(!ems::RoutePlannerV1::plan(84,routed,*admission,cancel_risk,
+        cancel_oms,*required,registered,*cancel_sources,1004,1,1104));
+  }
   std::filesystem::remove_all(dir);
 }
