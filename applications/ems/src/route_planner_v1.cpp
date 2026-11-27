@@ -47,6 +47,10 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
         identity->device!=found->device ||
         identity->inode!=found->inode) return std::nullopt;
   }
+  // Cancel facts have no Risk/OMS reconciler yet. Keep the offline route
+  // gate closed until the durable cancellation transition is implemented.
+  for (const auto& source : sources)
+    if (!source->cancel_facts_snapshot().empty()) return std::nullopt;
   const auto pending=risk.discover_unreconciled(oms,sources);
   if (!pending || !pending->empty()) return std::nullopt;
   const auto order=oms.snapshot(intent.tenant_id,order_id);
@@ -64,6 +68,8 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
       !risk.bind_route(admission.token,order_id,order_revision,reservation_id))
     return std::nullopt;
   const auto post_bind_pending=risk.discover_unreconciled(oms,sources);
+  for (const auto& source : sources)
+    if (!source->cancel_facts_snapshot().empty()) return std::nullopt;
   if (!risk.oms_consistent(oms) || !post_bind_pending ||
       !post_bind_pending->empty()) return std::nullopt;
   return RoutePlanV1{plan_id,intent.intent_id,intent.tenant_id,

@@ -120,6 +120,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_executable(gtrader_execution_cancel_ingress_test
+    tests/execution_cancel_ingress_test.cpp)
+  target_link_libraries(gtrader_execution_cancel_ingress_test PRIVATE
+    gtrader_execution_ingress)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_execution_cancel_ingress_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME execution_cancel_ingress_v1
+    COMMAND gtrader_execution_cancel_ingress_test)
+
   add_executable(gtrader_offline_risk_route_test
     tests/offline_risk_route_test.cpp)
   target_link_libraries(gtrader_offline_risk_route_test PRIVATE
