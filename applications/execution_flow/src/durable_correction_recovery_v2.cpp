@@ -185,6 +185,29 @@ DurableCorrectionRecoveryV2::journal_position() const noexcept {
       static_cast<std::uint64_t>(info.st_ino),
       static_cast<std::uint64_t>(info.st_size)};
 }
+std::optional<std::array<std::uint64_t,3>>
+DurableCorrectionRecoveryV2::validated_checkpoint_cut() const {
+  struct stat before{},after{};
+  if (!checkpointed_ || !path_identity_matches() ||
+      ::fsync(descriptor_)!=0 || ::fstat(descriptor_,&before)!=0 ||
+      before.st_size<0) return std::nullopt;
+  const auto binding_frame=encode(1,binding_);
+  const auto marker_frame=encode(2,binding_);
+  if (before.st_size!=static_cast<off_t>(binding_frame.size()+
+                                       marker_frame.size()))
+    return std::nullopt;
+  std::vector<std::uint8_t> observed(binding_frame.size());
+  if (!read_frame(descriptor_,0,observed) || observed!=binding_frame ||
+      !read_frame(descriptor_,binding_frame.size(),observed) ||
+      observed!=marker_frame || !path_identity_matches() ||
+      ::fstat(descriptor_,&after)!=0 ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size) return std::nullopt;
+  return std::array<std::uint64_t,3>{
+      static_cast<std::uint64_t>(after.st_dev),
+      static_cast<std::uint64_t>(after.st_ino),
+      static_cast<std::uint64_t>(after.st_size)};
+}
 void DurableCorrectionRecoveryV2::fail(
     CorrectionRecoveryStatusV2 status) noexcept {
   healthy_=false; status_=status;

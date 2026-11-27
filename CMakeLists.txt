@@ -429,6 +429,13 @@ if(BUILD_TESTING)
     gtrader_execution_ingress ${CMAKE_DL_LIBS})
   add_test(NAME ingress_correction_classification_v1
     COMMAND gtrader_ingress_correction_classification_test)
+
+  add_executable(gtrader_position_cross_source_correction_test
+    tests/position_cross_source_correction_test.cpp)
+  target_link_libraries(gtrader_position_cross_source_correction_test PRIVATE
+    gtrader_position_projection gtrader_execution_flow)
+  add_test(NAME position_cross_source_correction_v2
+    COMMAND gtrader_position_cross_source_correction_test)
   add_executable(gtrader_source_manifest_fsync_test
     tests/source_manifest_fsync_test.cpp)
   target_link_libraries(gtrader_source_manifest_fsync_test PRIVATE

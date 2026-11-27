@@ -73,6 +73,9 @@ public:
   // Device, inode, and observed byte position; checkpointed() is separate.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
+  // Confirm the recovered binding and checkpoint frames still match disk.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
+  validated_checkpoint_cut() const;
   [[nodiscard]] CorrectionRecoveryStatusV2 recovery_status() const noexcept {
     return status_;
   }

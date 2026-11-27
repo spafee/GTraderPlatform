@@ -1353,6 +1353,20 @@ ExecutionIngressJournal::validated_raw_correction_cut(
       !path_identity_matches()) return std::nullopt;
   return std::pair{found->second.size,found->second.checksum};
 }
+std::optional<std::array<std::uint64_t,3>>
+ExecutionIngressJournal::validated_classification_cut(
+    const ExecutionCorrectionV2& event) const {
+  const auto found=classified_correction_cuts_.find(event.producer_sequence);
+  if (found==classified_correction_cuts_.end() ||
+      !wal_cut_matches() || !validated_raw_correction_cut(event))
+    return std::nullopt;
+  return found->second;
+}
+std::optional<std::pair<std::uint64_t,std::uint32_t>>
+ExecutionIngressJournal::validated_wal_cut() const {
+  if (!wal_cut_matches()) return std::nullopt;
+  return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
+}
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
