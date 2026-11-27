@@ -72,4 +72,16 @@ public:
       const;
 };
 
+// A complete, locked local source set for one manifest generation. The caller
+// retains the journals until its business snapshot or recovery scan finishes.
+struct ManifestSourceSubscriptionV1 {
+  std::uint64_t generation{};
+  std::pair<std::uint64_t,std::uint64_t> manifest_file{};
+  OpenedIngressSourcesV1 sources;
+};
+
+[[nodiscard]] std::optional<ManifestSourceSubscriptionV1>
+open_manifest_sources(const DurableSourceManifestV1& manifest,
+                      const DurableIngressSourceRegistry& registry);
+
 } // namespace gtrader::execution_flow

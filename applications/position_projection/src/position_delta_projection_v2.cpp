@@ -27,9 +27,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   for (const auto& location : correction_locations)
     if (!contexts.emplace(key(location.stream),&location).second)
       return std::nullopt;
-  auto opened=execution_flow::open_registered_sources(registry);
-  if (!opened || opened->size()!=manifest.required().size())
-    return std::nullopt;
+  auto subscription=execution_flow::open_manifest_sources(manifest,registry);
+  if (!subscription) return std::nullopt;
   struct OpenedCorrection {
     std::unique_ptr<execution_flow::DurableCorrectionRecoveryV2> checkpoint;
     std::unique_ptr<execution::DurableCorrectionJournalV2> journal;
@@ -58,7 +57,7 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     current+=change;
     return true;
   };
-  for (const auto& journal : *opened) {
+  for (const auto& journal : subscription->sources) {
     const auto stream=journal->stream();
     const auto facts=journal->ledger().snapshot();
     for (const auto& fact : facts) {
@@ -125,8 +124,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   }
   if (!contexts.empty() || !manifest.matches(registry) ||
       oms.journal_position()!=oms_position) return std::nullopt;
-  for (std::size_t i=0;i<opened->size();++i) {
-    const auto& journal=*(*opened)[i];
+  for (std::size_t i=0;i<subscription->sources.size();++i) {
+    const auto& journal=*subscription->sources[i];
     if (!journal.path_identity_matches() ||
         journal.last_durable_sequence()!=watermarks[i].first ||
         journal.last_classified_sequence()!=watermarks[i].second)
