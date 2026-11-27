@@ -142,3 +142,9 @@ adapter contract. Then implement the retirement frame and lineage recovery.
 Only then allow a successor manifest to distinguish active and retired
 sources. Until those prerequisites pass, additive manifests continue to
 require every registered source and fail closed on a missing old WAL.
+
+A GTT1 local caught-up candidate may record that one registered WAL reached a
+classified raw sequence, but it is invalidated by a later append and does not
+prove the producer has closed. It cannot satisfy the terminal adapter
+prerequisite. A simulated producer close must itself be durable and prevent
+later sends for that epoch before retirement is enabled.
