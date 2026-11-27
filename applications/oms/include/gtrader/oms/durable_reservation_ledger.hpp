@@ -18,7 +18,7 @@ enum class OmsRecoveryStatus : std::uint8_t {
 // Offline single-writer command/result journal. All mutations must use this
 // wrapper; the underlying process-local ledger is never exposed mutably.
 class DurableReservationLedger {
-  using Arguments = std::array<std::uint64_t, 10>;
+  using Arguments = std::array<std::uint64_t, 15>;
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};
@@ -42,6 +42,10 @@ public:
     std::lock_guard lock(operation_mutex_);
     return healthy_;
   }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
+  // Local observed journal cut; not a consumer checkpoint or upstream ACK.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
+      const noexcept;
   [[nodiscard]] OmsRecoveryStatus recovery_status() const noexcept {
     std::lock_guard lock(operation_mutex_);
     return recovery_status_;
@@ -99,6 +103,50 @@ public:
                              std::uint64_t reservation,
                              std::uint64_t execution_id,
                              std::uint64_t lots);
+  Status apply_external_fill_v2(std::uint64_t command_id,
+                               std::uint64_t tenant,std::uint64_t venue,
+                               std::uint64_t session,std::uint64_t reservation,
+                               std::uint64_t execution_id,std::uint64_t lots);
+  Status reverse_external_fill(std::uint64_t command_id,
+                               std::uint64_t tenant,
+                               std::uint64_t execution_id,
+                               std::uint64_t correction_id,
+                               std::uint64_t lots);
+  Status reverse_external_fill_v2(std::uint64_t command_id,
+                                 std::uint64_t tenant,std::uint64_t venue,
+                                 std::uint64_t session,
+                                 std::uint64_t execution_id,
+                                 std::uint64_t correction_id,
+                                 std::uint64_t lots);
+  Status replace_external_fill_v2(
+      std::uint64_t command_id,std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t correction_id,std::uint64_t original_lots,
+      std::int64_t original_price_ticks,
+      const contracts::ReplacementTradeV2& replacement);
+  [[nodiscard]] bool external_replacement_recorded(
+      std::uint64_t command_id,std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t correction_id,std::uint64_t original_lots,
+      std::int64_t original_price_ticks,
+      const contracts::ReplacementTradeV2& replacement) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ && ledger_.external_replacement_recorded(
+        command_id,tenant,venue,session,execution_id,correction_id,
+        original_lots,original_price_ticks,replacement);
+  }
+  [[nodiscard]] bool external_reverse_recorded(
+      std::uint64_t tenant,std::uint64_t execution_id,
+      std::uint64_t correction_id,std::uint64_t lots,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t account,std::uint64_t venue,
+      std::uint64_t instrument,Side side,
+      std::uint64_t session=0) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ && ledger_.external_reverse_recorded(
+        tenant,execution_id,correction_id,lots,order_id,order_revision,
+        account,venue,instrument,side,session);
+  }
   Status confirm_cancel_external(std::uint64_t command_id,
                                  std::uint64_t tenant,
                                  std::uint64_t reservation);

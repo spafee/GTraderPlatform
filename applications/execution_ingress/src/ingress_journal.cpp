@@ -21,12 +21,17 @@ constexpr std::array<std::uint8_t, 4> kMagic{'G', 'T', 'W', '1'};
 constexpr std::uint16_t kCurrentFormatVersion = 2;
 constexpr std::uint8_t kTradeKind = 1;
 constexpr std::uint8_t kNonEconomicKind = 2;
+constexpr std::uint8_t kCorrectionKind = 3;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 constexpr std::size_t kHeaderSize = 18;
 constexpr std::size_t kPayloadSize = 133;
 constexpr std::size_t kTrailerSize = 8;
 constexpr std::size_t kV1FrameSize = kHeaderSize + kPayloadSize + kTrailerSize;
 constexpr std::size_t kV2FrameSize = kV1FrameSize + 1;
+constexpr std::size_t kCorrectionFields = 24;
+constexpr std::size_t kV3FrameSize = kHeaderSize + 1 +
+                                      kCorrectionFields*8 + 1 + kTrailerSize;
+constexpr std::size_t kV4FrameSize=kV3FrameSize+7*8;
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -142,6 +147,86 @@ std::vector<std::uint8_t> encode(const TradeReportV1& report,
   put_u32(bytes, checksum(bytes.data(), bytes.size()));
   put_u32(bytes, kCommitMarker);
   return bytes;
+}
+
+std::array<std::uint64_t,kCorrectionFields> correction_fields(
+    const ExecutionCorrectionV2& e) {
+  return {e.source_event_id,e.tenant_id,e.venue_id,e.producer_id,
+          e.source_epoch,e.producer_sequence,e.correction_id,
+          e.target_source_event_id,e.target.tenant_id,e.target.venue_id,
+          e.target.venue_session_id,e.target.execution_id,
+          e.predecessor_revision,e.revision,e.source_key.tenant_id,
+          e.source_key.producer_id,e.source_key.partition_key,
+          e.source_key.epoch,e.source_key.event_id,
+          e.target_source_key.tenant_id,e.target_source_key.producer_id,
+          e.target_source_key.partition_key,e.target_source_key.epoch,
+          e.target_source_key.event_id};
+}
+
+std::vector<std::uint8_t> encode_correction(const ExecutionCorrectionV2& e) {
+  std::vector<std::uint8_t> bytes;
+  const bool replacing=e.kind==CorrectionKindV2::Replace;
+  bytes.reserve(replacing ? kV4FrameSize : kV3FrameSize);
+  bytes.insert(bytes.end(),kMagic.begin(),kMagic.end());
+  put_u32(bytes,static_cast<std::uint32_t>(replacing ? kV4FrameSize :
+                                           kV3FrameSize));
+  put_u16(bytes,replacing ? 4 : 3);
+  put_u64(bytes,e.source_epoch);
+  put_u8(bytes,kCorrectionKind);
+  for (const auto value:correction_fields(e)) put_u64(bytes,value);
+  put_u8(bytes,static_cast<std::uint8_t>(e.kind));
+  if (replacing) {
+    const auto& replacement=*e.replacement;
+    for (const auto field:{replacement.account_id,replacement.instrument_id,
+                           static_cast<std::uint64_t>(replacement.side),
+                           replacement.order_id,replacement.order_revision,
+                           replacement.quantity_lots,
+                           static_cast<std::uint64_t>(replacement.price_ticks)})
+      put_u64(bytes,field);
+  }
+  put_u32(bytes,checksum(bytes.data(),bytes.size()));
+  put_u32(bytes,kCommitMarker);
+  return bytes;
+}
+
+bool decode_correction(const std::vector<std::uint8_t>& bytes,
+                       std::uint64_t& epoch,ExecutionCorrectionV2& e) {
+  if (bytes.size()!=kV3FrameSize && bytes.size()!=kV4FrameSize) return false;
+  std::size_t cursor=10;
+  std::uint8_t kind{};
+  if (!get_u64(bytes,cursor,epoch) ||
+      !get_u8(bytes,cursor,kind) || kind!=kCorrectionKind) return false;
+  std::array<std::uint64_t,kCorrectionFields> f{};
+  for (auto& value:f)
+    if (!get_u64(bytes,cursor,value)) return false;
+  std::uint8_t correction_kind{};
+  if (!get_u8(bytes,cursor,correction_kind)) return false;
+  e.source_event_id=f[0]; e.tenant_id=f[1]; e.venue_id=f[2];
+  e.producer_id=f[3]; e.source_epoch=f[4]; e.producer_sequence=f[5];
+  e.correction_id=f[6]; e.target_source_event_id=f[7];
+  e.target={f[8],f[9],f[10],f[11]};
+  e.predecessor_revision=f[12]; e.revision=f[13];
+  e.source_key={f[14],f[15],f[16],f[17],f[18]};
+  e.target_source_key={f[19],f[20],f[21],f[22],f[23]};
+  e.kind=static_cast<CorrectionKindV2>(correction_kind);
+  if ((bytes.size()==kV3FrameSize && e.kind!=CorrectionKindV2::Reverse) ||
+      (bytes.size()==kV4FrameSize && e.kind!=CorrectionKindV2::Replace))
+    return false;
+  if (bytes.size()==kV4FrameSize) {
+    std::uint64_t account{},instrument{},side{},order{},revision{},lots{},price{};
+    if (!get_u64(bytes,cursor,account) ||
+        !get_u64(bytes,cursor,instrument) ||
+        !get_u64(bytes,cursor,side) ||
+        !get_u64(bytes,cursor,order) ||
+        !get_u64(bytes,cursor,revision) ||
+        !get_u64(bytes,cursor,lots) ||
+        !get_u64(bytes,cursor,price)) return false;
+    e.replacement=contracts::ReplacementTradeV2{
+        account,instrument,static_cast<contracts::Side>(side),order,revision,
+        lots,static_cast<std::int64_t>(price)};
+  }
+  if (cursor!=bytes.size()-kTrailerSize) return false;
+  return ExecutionCorrectionLedgerV2::valid_event(e);
 }
 
 bool decode(const std::vector<std::uint8_t>& bytes, std::uint16_t version,
@@ -498,11 +583,13 @@ void ExecutionIngressJournal::recover() {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
-    if (version != 1 && version != 2) {
+    if (version != 1 && version != 2 && version != 3 && version != 4) {
       fail(JournalRecoveryStatus::UnsupportedVersion);
       return;
     }
-    const auto expected_size = version == 1 ? kV1FrameSize : kV2FrameSize;
+    const auto expected_size = version == 1 ? kV1FrameSize :
+                               version == 2 ? kV2FrameSize :
+                               version == 3 ? kV3FrameSize : kV4FrameSize;
     if (frame_size != expected_size) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
@@ -525,6 +612,30 @@ void ExecutionIngressJournal::recover() {
         stored_checksum != checksum(frame.data(), frame_size - kTrailerSize)) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
+    }
+
+    if (version==3 || version==4) {
+      std::uint64_t record_epoch{};
+      ExecutionCorrectionV2 correction;
+      if (!decode_correction(frame,record_epoch,correction) ||
+          record_epoch!=stream_.epoch ||
+          correction.source_epoch!=stream_.epoch ||
+          correction.tenant_id!=stream_.tenant_id ||
+          correction.producer_id!=stream_.producer_id ||
+          correction.source_key.partition_key!=stream_.partition_key ||
+          (last_durable_sequence_!=0 &&
+           (correction.producer_sequence<=last_durable_sequence_ ||
+            correction.producer_sequence-last_durable_sequence_!=1)) ||
+          event_sequences_.count(correction.source_event_id)!=0) {
+        fail(JournalRecoveryStatus::CorruptJournal);
+        return;
+      }
+      last_durable_sequence_=correction.producer_sequence;
+      event_sequences_.emplace(correction.source_event_id,
+                               correction.producer_sequence);
+      raw_corrections_.push_back(correction);
+      cursor+=frame_size;
+      continue;
     }
 
     std::uint64_t record_epoch{};
@@ -562,7 +673,9 @@ void ExecutionIngressJournal::recover() {
       non_economic_.emplace(report.envelope.producer_sequence, report.envelope);
     }
     last_durable_sequence_ = report.envelope.producer_sequence;
-    last_classified_sequence_ = last_durable_sequence_;
+    if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
+        last_durable_sequence_==last_classified_sequence_+1)
+      last_classified_sequence_ = last_durable_sequence_;
     event_sequences_.emplace(report.envelope.event_id, last_durable_sequence_);
     cursor += frame_size;
   }
@@ -620,6 +733,76 @@ IngressAppendResult ExecutionIngressJournal::append_non_economic(
   return apply_committed();
 }
 
+IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
+    const ExecutionCorrectionV2& correction) {
+  if (!healthy_ || descriptor_<0)
+    return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  if (pending_)
+    return {IngressAppendStatus::BusinessPending,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  if (!ExecutionCorrectionLedgerV2::valid_event(correction) ||
+      correction.tenant_id!=stream_.tenant_id ||
+      correction.producer_id!=stream_.producer_id ||
+      correction.source_key.partition_key!=stream_.partition_key ||
+      correction.source_epoch!=stream_.epoch)
+    return {IngressAppendStatus::Invalid,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  const auto sequence=correction.producer_sequence;
+  if (sequence<=last_durable_sequence_) {
+    const auto prior=std::find_if(raw_corrections_.begin(),
+        raw_corrections_.end(),[sequence](const auto& e) {
+          return e.producer_sequence==sequence;
+        });
+    if (prior!=raw_corrections_.end())
+      return {prior->tie()==correction.tie() ? IngressAppendStatus::Replay :
+              IngressAppendStatus::IdentityConflict,
+              prior->tie()==correction.tie() ? AckLevel::DurableCommitted :
+              AckLevel::TransportAccepted,AppendStatus::Invalid};
+    return {event_sequences_.count(correction.source_event_id) ?
+                IngressAppendStatus::IdentityConflict :
+                IngressAppendStatus::OutOfOrder,
+            AckLevel::TransportAccepted,AppendStatus::Invalid};
+  }
+  if (last_durable_sequence_!=0 &&
+      sequence-last_durable_sequence_>1) {
+    if (!gap_state_) {
+      gap_state_=GapBackfillState{last_durable_sequence_+1,sequence,0,0,0};
+      if (!persist_gap()) {
+        fail(JournalRecoveryStatus::IoError);
+        return {IngressAppendStatus::IoError,AckLevel::TransportAccepted,
+                AppendStatus::Invalid};
+      }
+    }
+    return {IngressAppendStatus::SequenceGap,AckLevel::TransportAccepted,
+            AppendStatus::SequenceGap};
+  }
+  if (event_sequences_.count(correction.source_event_id))
+    return {IngressAppendStatus::IdentityConflict,AckLevel::TransportAccepted,
+            AppendStatus::IdentityConflict};
+  const auto frame=encode_correction(correction);
+  if ((frame.size()!=kV3FrameSize && frame.size()!=kV4FrameSize) ||
+      !same_file_at_path(descriptor_,path_) ||
+      !write_all(descriptor_,frame.data(),frame.size()) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 ||
+      !same_file_at_path(descriptor_,path_)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  }
+  last_durable_sequence_=sequence;
+  event_sequences_.emplace(correction.source_event_id,sequence);
+  raw_corrections_.push_back(correction);
+  if (gap_state_ && gap_state_->expected_sequence==sequence && !clear_gap()) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
+  return {IngressAppendStatus::DurableCommitted,AckLevel::DurableCommitted,
+          AppendStatus::Invalid};
+}
+
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
   return commit_record({report, true});
@@ -647,6 +830,15 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
 
   const auto sequence = report.envelope.producer_sequence;
   if (sequence <= last_durable_sequence_) {
+    const auto raw=std::find_if(raw_corrections_.begin(),
+        raw_corrections_.end(),[sequence](const auto& correction) {
+          return correction.producer_sequence==sequence;
+        });
+    if (raw!=raw_corrections_.end())
+      return {raw->source_event_id==report.envelope.event_id ?
+                  IngressAppendStatus::IdentityConflict :
+                  IngressAppendStatus::OutOfOrder,
+              AckLevel::TransportAccepted,AppendStatus::Invalid};
     const auto informational = non_economic_.find(sequence);
     if (informational != non_economic_.end()) {
       TradeReportV1 stored{};
@@ -759,14 +951,19 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
       }
       return {status_for(applied), AckLevel::DurableCommitted, applied};
     }
-    last_classified_sequence_ = pending_->report.envelope.producer_sequence;
+    const auto sequence=pending_->report.envelope.producer_sequence;
+    if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
+        sequence==last_classified_sequence_+1)
+      last_classified_sequence_=sequence;
     pending_.reset();
     return {IngressAppendStatus::BusinessApplied, AckLevel::BusinessApplied,
             applied};
   }
   const auto& envelope = pending_->report.envelope;
   non_economic_.emplace(envelope.producer_sequence, envelope);
-  last_classified_sequence_ = envelope.producer_sequence;
+  if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
+      envelope.producer_sequence==last_classified_sequence_+1)
+    last_classified_sequence_=envelope.producer_sequence;
   pending_.reset();
   return {IngressAppendStatus::ClassifiedNonEconomic,
           AckLevel::BusinessApplied, AppendStatus::Invalid};

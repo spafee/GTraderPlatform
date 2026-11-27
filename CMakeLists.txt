@@ -32,7 +32,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_execution_ingress STATIC
-  applications/execution_ingress/src/ingress_journal.cpp)
+  applications/execution_ingress/src/ingress_journal.cpp
+  applications/execution_ingress/src/durable_correction_journal_v2.cpp)
 target_include_directories(gtrader_execution_ingress PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include")
 target_link_libraries(gtrader_execution_ingress PUBLIC
@@ -44,8 +45,11 @@ endif()
 
 add_library(gtrader_execution_flow STATIC
   applications/execution_flow/src/confirmed_pair.cpp
+  applications/execution_flow/src/durable_correction_recovery_v2.cpp
   applications/execution_flow/src/durable_pair_recovery.cpp
   applications/execution_flow/src/source_registry.cpp)
+target_sources(gtrader_execution_flow PRIVATE
+  applications/execution_flow/src/source_manifest.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
@@ -68,7 +72,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_position_projection STATIC
-  applications/position_projection/src/position_delta_projection.cpp)
+  applications/position_projection/src/position_delta_projection.cpp
+  applications/position_projection/src/position_delta_projection_v2.cpp
+  applications/position_projection/src/durable_position_checkpoint_v1.cpp)
 target_include_directories(gtrader_position_projection PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/position_projection/include")
 target_link_libraries(gtrader_position_projection PUBLIC
@@ -163,6 +169,60 @@ if(BUILD_TESTING)
   add_test(NAME position_delta_projection_v1
     COMMAND gtrader_position_delta_projection_test)
 
+  add_executable(gtrader_execution_correction_v2_test
+    tests/execution_correction_v2_test.cpp)
+  target_link_libraries(gtrader_execution_correction_v2_test PRIVATE
+    gtrader_position_projection ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_execution_correction_v2_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME execution_correction_v2
+    COMMAND gtrader_execution_correction_v2_test)
+
+  add_executable(gtrader_correction_recovery_v2_test
+    tests/correction_recovery_v2_test.cpp)
+  target_link_libraries(gtrader_correction_recovery_v2_test PRIVATE
+    gtrader_position_projection ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_correction_recovery_v2_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME correction_recovery_v2
+    COMMAND gtrader_correction_recovery_v2_test)
+
+  add_executable(gtrader_multi_source_correction_projection_test
+    tests/multi_source_correction_projection_test.cpp)
+  target_link_libraries(gtrader_multi_source_correction_projection_test PRIVATE
+    gtrader_position_projection)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_multi_source_correction_projection_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME multi_source_correction_projection_v2
+    COMMAND gtrader_multi_source_correction_projection_test)
+
+  add_executable(gtrader_position_checkpoint_v1_test
+    tests/position_checkpoint_v1_test.cpp)
+  target_link_libraries(gtrader_position_checkpoint_v1_test PRIVATE
+    gtrader_position_projection)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_position_checkpoint_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME position_checkpoint_v1
+    COMMAND gtrader_position_checkpoint_v1_test)
+
+  add_executable(gtrader_position_checkpoint_fsync_fault_test
+    tests/position_checkpoint_fsync_fault_test.cpp)
+  target_link_libraries(gtrader_position_checkpoint_fsync_fault_test PRIVATE
+    gtrader_position_projection ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_position_checkpoint_fsync_fault_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME position_checkpoint_fsync_fault
+    COMMAND gtrader_position_checkpoint_fsync_fault_test)
 
   add_executable(gtrader_cross_partition_recovery_test
     tests/cross_partition_recovery_test.cpp)

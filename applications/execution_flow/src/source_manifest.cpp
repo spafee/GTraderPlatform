@@ -1,0 +1,216 @@
+#include <gtrader/execution_flow/source_manifest.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <tuple>
+#include <unistd.h>
+
+namespace gtrader::execution_flow {
+namespace {
+constexpr std::size_t kHeader=22, kEntry=48, kTrailer=8, kMax=1024;
+constexpr std::uint32_t kMarker=0x434f4d54;
+auto key(const execution::IngressStreamV1& s) {
+  return std::tuple{s.tenant_id,s.producer_id,s.partition_key,s.epoch};
+}
+void put(std::vector<std::uint8_t>& b,std::uint64_t v,int bytes) {
+  for (int i=bytes-1;i>=0;--i) b.push_back(static_cast<std::uint8_t>(v>>(i*8)));
+}
+std::uint64_t get(const std::vector<std::uint8_t>& b,std::size_t at,int bytes) {
+  std::uint64_t v{};
+  for (int i=0;i<bytes;++i) v=(v<<8)|b[at+static_cast<std::size_t>(i)];
+  return v;
+}
+std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t result=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    result^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(result&1U);
+      result=(result>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~result;
+}
+bool ordered(const std::vector<execution::IngressStreamV1>& streams) {
+  if (streams.empty() || streams.size()>kMax) return false;
+  for (std::size_t i=0;i<streams.size();++i) {
+    const auto& s=streams[i];
+    if (!s.tenant_id || !s.producer_id || !s.partition_key || !s.epoch ||
+        (i && !(key(streams[i-1])<key(s)))) return false;
+  }
+  return true;
+}
+bool same_file(int fd,const std::filesystem::path& path,struct stat& info) {
+  struct stat named{};
+  return ::fstat(fd,&info)==0 && ::lstat(path.c_str(),&named)==0 &&
+         S_ISREG(info.st_mode) && S_ISREG(named.st_mode) &&
+         info.st_dev==named.st_dev && info.st_ino==named.st_ino;
+}
+bool sync_parent(const std::filesystem::path& path) {
+  const auto parent=path.has_parent_path() ? path.parent_path()
+                                            : std::filesystem::path(".");
+  const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (fd<0) return false;
+  const bool ok=::fsync(fd)==0;
+  ::close(fd);
+  return ok;
+}
+bool write_all(int fd,const std::vector<std::uint8_t>& b) {
+  std::size_t at{};
+  while (at<b.size()) {
+    const auto n=::write(fd,b.data()+at,b.size()-at);
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) return false;
+    at+=static_cast<std::size_t>(n);
+  }
+  return true;
+}
+bool read_all(int fd,std::vector<std::uint8_t>& b) {
+  std::size_t at{};
+  while (at<b.size()) {
+    const auto n=::read(fd,b.data()+at,b.size()-at);
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) return false;
+    at+=static_cast<std::size_t>(n);
+  }
+  return true;
+}
+std::vector<std::uint8_t> encode(
+    std::uint64_t generation,
+    const std::vector<execution::IngressStreamV1>& streams,
+    const std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities) {
+  std::vector<std::uint8_t> b{'G','T','M','2'};
+  put(b,kHeader+kEntry*streams.size()+kTrailer,4);
+  put(b,2,2); put(b,generation,8); put(b,streams.size(),4);
+  for (std::size_t i=0;i<streams.size();++i) {
+    const auto& s=streams[i];
+    put(b,s.tenant_id,8); put(b,s.producer_id,8);
+    put(b,s.partition_key,8); put(b,s.epoch,8);
+    put(b,identities[i].first,8); put(b,identities[i].second,8);
+  }
+  put(b,crc(b.data(),b.size()),4); put(b,kMarker,4);
+  return b;
+}
+bool decode(const std::vector<std::uint8_t>& b,std::uint64_t& generation,
+            std::vector<execution::IngressStreamV1>& streams,
+            std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities) {
+  if (b.size()<kHeader+kTrailer || b[0]!='G' || b[1]!='T' ||
+      b[2]!='M' || b[3]!='2' || get(b,4,4)!=b.size() ||
+      get(b,8,2)!=2 || get(b,b.size()-4,4)!=kMarker ||
+      get(b,b.size()-8,4)!=crc(b.data(),b.size()-8)) return false;
+  generation=get(b,10,8);
+  const auto count=get(b,18,4);
+  if (!generation || !count || count>kMax ||
+      b.size()!=kHeader+kEntry*count+kTrailer) return false;
+  for (std::size_t i=0;i<count;++i) {
+    const auto at=kHeader+i*kEntry;
+    streams.push_back({get(b,at,8),get(b,at+8,8),
+                       get(b,at+16,8),get(b,at+24,8)});
+    identities.emplace_back(get(b,at+32,8),get(b,at+40,8));
+  }
+  if (!ordered(streams)) return false;
+  return std::all_of(identities.begin(),identities.end(),[](const auto& id) {
+    return id.first && id.second;
+  });
+}
+} // namespace
+
+std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
+    const std::filesystem::path& path,std::uint64_t generation,
+    const DurableIngressSourceRegistry& registry,
+    const std::vector<execution::IngressStreamV1>& required) {
+  if (!generation || !registry.path_identity_matches() ||
+      !path.is_absolute() || path.lexically_normal()!=path) return std::nullopt;
+  auto registered=registry.sources();
+  std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
+    return key(a.stream)<key(b.stream);
+  });
+  std::vector<execution::IngressStreamV1> streams;
+  std::vector<std::pair<std::uint64_t,std::uint64_t>> identities;
+  for (const auto& source : registered) {
+    streams.push_back(source.stream);
+    identities.emplace_back(source.device,source.inode);
+  }
+  auto expected=required;
+  std::sort(expected.begin(),expected.end(),[](const auto& a,const auto& b) {
+    return key(a)<key(b);
+  });
+  if (!ordered(streams) || !ordered(expected) ||
+      streams.size()!=expected.size()) return std::nullopt;
+  for (std::size_t i=0;i<streams.size();++i)
+    if (key(streams[i])!=key(expected[i])) return std::nullopt;
+  const auto bytes=encode(generation,streams,identities);
+  const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|
+                     O_CLOEXEC,S_IRUSR|S_IWUSR);
+  if (fd<0) return std::nullopt;
+  struct stat info{};
+  const bool ok=write_all(fd,bytes) && ::fsync(fd)==0 &&
+                same_file(fd,path,info) && sync_parent(path) &&
+                registry.path_identity_matches();
+  ::close(fd);
+  if (!ok) return std::nullopt;
+  DurableSourceManifestV1 result;
+  result.path_=path;
+  result.device_=static_cast<std::uint64_t>(info.st_dev);
+  result.inode_=static_cast<std::uint64_t>(info.st_ino);
+  result.generation_=generation;
+  result.required_=std::move(streams);
+  result.file_identities_=std::move(identities);
+  result.healthy_=true;
+  return result;
+}
+
+std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
+    const std::filesystem::path& path) {
+  if (!path.is_absolute() || path.lexically_normal()!=path) return std::nullopt;
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return std::nullopt;
+  struct stat info{};
+  if (!same_file(fd,path,info) || info.st_size<0 ||
+      info.st_size>static_cast<off_t>(kHeader+kEntry*kMax+kTrailer)) {
+    ::close(fd); return std::nullopt;
+  }
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(info.st_size));
+  const bool ok=read_all(fd,bytes) && same_file(fd,path,info) &&
+                static_cast<std::size_t>(info.st_size)==bytes.size();
+  ::close(fd);
+  DurableSourceManifestV1 result;
+  if (!ok || !decode(bytes,result.generation_,result.required_,
+                     result.file_identities_))
+    return std::nullopt;
+  result.path_=path;
+  result.device_=static_cast<std::uint64_t>(info.st_dev);
+  result.inode_=static_cast<std::uint64_t>(info.st_ino);
+  result.healthy_=true;
+  return result;
+}
+
+bool DurableSourceManifestV1::matches(
+    const DurableIngressSourceRegistry& registry) const {
+  if (!healthy_ || !registry.path_identity_matches() ||
+      required_.size()!=registry.sources().size()) return false;
+  struct stat info{};
+  if (::lstat(path_.c_str(),&info)!=0 || !S_ISREG(info.st_mode) ||
+      static_cast<std::uint64_t>(info.st_dev)!=device_ ||
+      static_cast<std::uint64_t>(info.st_ino)!=inode_) return false;
+  const auto current=recover(path_);
+  if (!current || current->device_!=device_ || current->inode_!=inode_ ||
+      current->generation_!=generation_ ||
+      current->required_.size()!=required_.size()) return false;
+  for (std::size_t i=0;i<required_.size();++i)
+    if (key(current->required_[i])!=key(required_[i]) ||
+        current->file_identities_[i]!=file_identities_[i]) return false;
+  auto registered=registry.sources();
+  std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
+    return key(a.stream)<key(b.stream);
+  });
+  for (std::size_t i=0;i<registered.size();++i)
+    if (key(registered[i].stream)!=key(required_[i]) ||
+        std::pair{registered[i].device,registered[i].inode}!=
+            file_identities_[i]) return false;
+  return true;
+}
+
+} // namespace gtrader::execution_flow

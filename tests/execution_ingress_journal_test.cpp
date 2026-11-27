@@ -473,7 +473,7 @@ void test_unknown_record_version_fails_closed() {
   {
     std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
     wal.seekp(8, std::ios::beg);
-    const char version[] = {0, 3};
+    const char version[] = {0, 5};
     wal.write(version, sizeof(version));
   }
 
@@ -747,6 +747,113 @@ void test_recovery_mode_never_creates_missing_wal() {
   assert(recovered.healthy());
 }
 
+void test_raw_correction_shares_trade_sequence_watermark() {
+  using namespace gtrader::execution;
+  TempDirectory temp;
+  const auto path=temp.path/"mixed.wal";
+  ExecutionCorrectionV2 reverse{
+      2,1,7,90,42,11,900,1,{1,7,4001,500},0,1,
+      CorrectionKindV2::Reverse};
+  reverse.source_key={1,90,7,42,2};
+  reverse.target_source_key={1,90,7,42,1};
+  {
+    ExecutionIngressJournal journal(path,stream);
+    assert(journal.append(report(1,10,500)).ack==AckLevel::BusinessApplied);
+    auto gap=reverse;
+    gap.producer_sequence=12;
+    assert(journal.commit_raw_correction(gap).status==
+           IngressAppendStatus::SequenceGap);
+    assert(journal.last_durable_sequence()==10);
+    const auto committed=journal.commit_raw_correction(reverse);
+    assert(committed.status==IngressAppendStatus::DurableCommitted);
+    assert(committed.ack==AckLevel::DurableCommitted);
+    assert(journal.last_durable_sequence()==11);
+    assert(journal.last_classified_sequence()==10);
+    assert(journal.raw_corrections().size()==1);
+    assert(journal.append(report(4,11,503)).status==
+           IngressAppendStatus::OutOfOrder);
+    assert(journal.commit_raw_correction(reverse).status==
+           IngressAppendStatus::Replay);
+    auto conflict=reverse;
+    conflict.correction_id=901;
+    assert(journal.commit_raw_correction(conflict).status==
+           IngressAppendStatus::IdentityConflict);
+    assert(journal.append(report(3,12,501)).ack==AckLevel::BusinessApplied);
+    assert(journal.last_classified_sequence()==10);
+  }
+  {
+    ExecutionIngressJournal recovered(path,stream);
+    assert(recovered.healthy());
+    assert(recovered.last_durable_sequence()==12);
+    assert(recovered.last_classified_sequence()==10);
+    assert(recovered.ledger().size()==2);
+    assert(recovered.raw_corrections().size()==1);
+    assert(recovered.raw_corrections()[0].tie()==reverse.tie());
+    assert(recovered.commit_raw_correction(reverse).status==
+           IngressAppendStatus::Replay);
+  }
+  const auto corrupt_path=temp.path/"corrupt-v3.wal";
+  std::filesystem::copy_file(path,corrupt_path);
+  {
+    std::fstream corrupt(corrupt_path,std::ios::in|std::ios::out|
+                                     std::ios::binary);
+    corrupt.seekp(160+35);
+    corrupt.put('x');
+  }
+  {
+    ExecutionIngressJournal corrupt(corrupt_path,stream);
+    assert(!corrupt.healthy());
+    assert(corrupt.recovery_status()==JournalRecoveryStatus::CorruptJournal);
+  }
+  const auto torn_path=temp.path/"torn-after-v3.wal";
+  std::filesystem::copy_file(path,torn_path);
+  std::filesystem::resize_file(torn_path,
+                               std::filesystem::file_size(torn_path)-4);
+  {
+    ExecutionIngressJournal torn(torn_path,stream);
+    assert(torn.healthy());
+    assert(torn.recovery_status()==JournalRecoveryStatus::RecoveredTornTail);
+    assert(torn.last_durable_sequence()==11);
+    assert(torn.raw_corrections().size()==1);
+  }
+  const auto early_path=temp.path/"correction-first.wal";
+  {
+    ExecutionIngressJournal journal(early_path,stream);
+    auto early=reverse;
+    early.producer_sequence=10;
+    assert(journal.commit_raw_correction(early).ack==
+           AckLevel::DurableCommitted);
+    assert(journal.append(report(1,11,500)).ack==AckLevel::BusinessApplied);
+    assert(journal.last_classified_sequence()==0);
+  }
+  {
+    ExecutionIngressJournal recovered(early_path,stream);
+    assert(recovered.healthy());
+    assert(recovered.last_classified_sequence()==0);
+  }
+  const auto uncertain_path=temp.path/"uncertain-v3.wal";
+  {
+    bool fail=false;
+    ExecutionIngressJournal journal(uncertain_path,stream,[&](int) {
+      if (fail) { fail=false; return -1; }
+      return 0;
+    });
+    assert(journal.append(report(1,10,500)).ack==AckLevel::BusinessApplied);
+    fail=true;
+    const auto uncertain=journal.commit_raw_correction(reverse);
+    assert(uncertain.status==IngressAppendStatus::IoError);
+    assert(uncertain.ack==AckLevel::TransportAccepted);
+    assert(!journal.healthy());
+  }
+  {
+    ExecutionIngressJournal recovered(uncertain_path,stream);
+    assert(recovered.healthy());
+    assert(recovered.raw_corrections().size()==1);
+    assert(recovered.commit_raw_correction(reverse).status==
+           IngressAppendStatus::Replay);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -778,5 +885,6 @@ int main() {
   test_operator_prepares_corrected_replay_without_changing_source();
   test_repair_rejects_changed_quarantined_source();
   test_recovery_mode_never_creates_missing_wal();
+  test_raw_correction_shares_trade_sequence_watermark();
   std::cout << "execution ingress journal contract tests passed\n";
 }
