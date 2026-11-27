@@ -128,4 +128,24 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME oms_durable_commands_v1 COMMAND gtrader_oms_durable_test)
+  add_executable(gtrader_ingress_fsync_fault_test
+    tests/execution_ingress_fsync_fault_test.cpp)
+  target_link_libraries(gtrader_ingress_fsync_fault_test PRIVATE
+    gtrader_execution_ingress ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_ingress_fsync_fault_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME execution_ingress_fsync_fault
+    COMMAND gtrader_ingress_fsync_fault_test)
+
+  # Run manually against a disposable, mounted filesystem with <=64 MiB capacity.
+  add_executable(gtrader_ingress_diskfull_probe
+    tests/manual_ingress_diskfull_probe.cpp)
+  target_link_libraries(gtrader_ingress_diskfull_probe PRIVATE
+    gtrader_execution_ingress)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_ingress_diskfull_probe PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
 endif()

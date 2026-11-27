@@ -220,6 +220,15 @@ bool sync_parent_directory(const std::filesystem::path& path) noexcept {
   return synced;
 }
 
+bool same_file_at_path(int descriptor,
+                       const std::filesystem::path& path) noexcept {
+  struct stat opened {}, named {};
+  return ::fstat(descriptor, &opened) == 0 &&
+         ::lstat(path.c_str(), &named) == 0 &&
+         S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+         opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
 bool matches_stream(const TradeReportV1& report,
                     const IngressStreamV1& stream) noexcept {
   return report.envelope.tenant_id == stream.tenant_id &&
@@ -670,6 +679,11 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
   }
 
   const auto frame = encode(report, stream_.epoch, record.economic);
+  if (!same_file_at_path(descriptor_, path_)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  }
   if (frame.size() != kV2FrameSize) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
@@ -682,6 +696,11 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
   }
   if ((before_sync_ && before_sync_(descriptor_) != 0) ||
       ::fsync(descriptor_) != 0) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  }
+  if (!same_file_at_path(descriptor_, path_)) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
