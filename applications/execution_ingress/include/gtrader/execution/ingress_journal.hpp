@@ -1,0 +1,151 @@
+#pragma once
+
+#include <gtrader/execution/fact_ledger.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
+
+namespace gtrader::execution {
+
+struct IngressStreamV1 {
+  std::uint64_t tenant_id{};
+  std::uint64_t producer_id{};
+  std::uint64_t partition_key{};
+  std::uint64_t epoch{};
+};
+
+enum class AckLevel : std::uint8_t {
+  TransportAccepted,
+  DurableCommitted,
+  BusinessApplied
+};
+
+enum class IngressAppendStatus : std::uint8_t {
+  DurableCommitted,
+  Replay,
+  Invalid,
+  OutOfOrder,
+  SequenceGap,
+  BusinessPending,
+  BusinessApplied,
+  ClassifiedNonEconomic,
+  IdentityConflict,
+  ExecutionConflict,
+  IoError,
+  CorruptJournal,
+  UnsupportedVersion,
+  NotHealthy
+};
+
+enum class JournalRecoveryStatus : std::uint8_t {
+  Ready,
+  RecoveredTornTail,
+  WriterBusy,
+  IoError,
+  CorruptJournal,
+  UnsupportedVersion,
+  BusinessConflict
+};
+
+struct IngressAppendResult {
+  IngressAppendStatus status{IngressAppendStatus::NotHealthy};
+  AckLevel ack{AckLevel::TransportAccepted};
+  AppendStatus business_status{AppendStatus::Invalid};
+};
+
+struct GapBackfillState {
+  std::uint64_t expected_sequence{};
+  std::uint64_t observed_sequence{};
+  std::uint64_t first_attempt_at{};
+  std::uint64_t last_attempt_at{};
+  std::uint32_t attempts{};
+};
+
+enum class BackfillStatus : std::uint8_t {
+  NoGap, Request, Wait, Exhausted, TimedOut, TransportFailed, IoError
+};
+
+class BackfillTransport {
+public:
+  virtual ~BackfillTransport() = default;
+  virtual bool request_range(const IngressStreamV1& stream,
+                             std::uint64_t from,
+                             std::uint64_t through) = 0;
+  virtual void alert(const IngressStreamV1& stream,
+                     BackfillStatus status) = 0;
+};
+
+enum class RepairStatus : std::uint8_t {
+  Prepared, NotQuarantined, InvalidCorrection, IoError
+};
+
+// Single-writer durable ingress prototype. Calls must be externally serialized.
+// The versioned WAL format is explicit and independent of the C++ object layout.
+class ExecutionIngressJournal {
+  struct Record {
+    TradeReportV1 report{};
+    bool economic{true};
+  };
+
+  std::filesystem::path path_;
+  std::function<int(int)> before_sync_;
+  IngressStreamV1 stream_;
+  int descriptor_{-1};
+  bool healthy_{};
+  std::uint64_t last_durable_sequence_{};
+  std::uint64_t last_classified_sequence_{};
+  JournalRecoveryStatus recovery_status_{JournalRecoveryStatus::IoError};
+  ExecutionFactLedger ledger_;
+  std::optional<Record> pending_;
+  std::optional<TradeReportV1> quarantined_report_;
+  std::optional<AppendStatus> quarantine_reason_;
+  std::uint64_t quarantined_offset_{};
+  bool quarantine_offset_known_{};
+  std::optional<GapBackfillState> gap_state_;
+  std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
+  std::map<std::uint64_t, std::uint64_t> event_sequences_;
+
+  void recover();
+  void fail(JournalRecoveryStatus status) noexcept;
+  [[nodiscard]] bool persist_quarantine(const TradeReportV1& report,
+                                        AppendStatus reason);
+  [[nodiscard]] bool persist_gap();
+  [[nodiscard]] bool recover_gap();
+  [[nodiscard]] bool clear_gap();
+  [[nodiscard]] IngressAppendResult commit_record(const Record& record);
+
+public:
+  ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
+                          std::function<int(int)> before_sync = {});
+  ~ExecutionIngressJournal();
+
+  ExecutionIngressJournal(const ExecutionIngressJournal&) = delete;
+  ExecutionIngressJournal& operator=(const ExecutionIngressJournal&) = delete;
+  ExecutionIngressJournal(ExecutionIngressJournal&&) = delete;
+  ExecutionIngressJournal& operator=(ExecutionIngressJournal&&) = delete;
+
+  [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
+  [[nodiscard]] IngressAppendResult append_non_economic(
+      const runtime::EventEnvelopeV1& envelope);
+  [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);
+  [[nodiscard]] IngressAppendResult apply_committed();
+  [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;
+  [[nodiscard]] std::uint64_t last_classified_sequence() const noexcept;
+  [[nodiscard]] const ExecutionFactLedger& ledger() const noexcept;
+  [[nodiscard]] bool healthy() const noexcept;
+  [[nodiscard]] JournalRecoveryStatus recovery_status() const noexcept;
+  [[nodiscard]] const std::optional<TradeReportV1>& quarantined_report() const noexcept;
+  [[nodiscard]] std::optional<AppendStatus> quarantine_reason() const noexcept;
+  [[nodiscard]] const std::optional<GapBackfillState>& gap_state() const noexcept;
+  [[nodiscard]] BackfillStatus next_backfill_request(std::uint64_t now_seconds);
+  [[nodiscard]] BackfillStatus service_gap(BackfillTransport& transport,
+                                           std::uint64_t now_seconds);
+  [[nodiscard]] RepairStatus prepare_repair_candidate(
+      const TradeReportV1& correction,
+      const std::filesystem::path& candidate_path) const;
+};
+
+} // namespace gtrader::execution

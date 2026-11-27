@@ -1,0 +1,735 @@
+#include <gtrader/execution/ingress_journal.hpp>
+
+#include <cassert>
+#include <csignal>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <vector>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using gtrader::contracts::Side;
+using gtrader::execution::AckLevel;
+using gtrader::execution::ExecutionIngressJournal;
+using gtrader::execution::IngressAppendStatus;
+using gtrader::execution::IngressStreamV1;
+using gtrader::execution::JournalRecoveryStatus;
+using gtrader::execution::TradeReportV1;
+using gtrader::runtime::EventEnvelopeV1;
+
+namespace {
+
+struct TempDirectory {
+  std::filesystem::path path;
+
+  TempDirectory() {
+    std::string pattern = "/tmp/gtrader-ingress-test-XXXXXX";
+    char* created = ::mkdtemp(pattern.data());
+    assert(created != nullptr);
+    path = created;
+  }
+
+  ~TempDirectory() { std::filesystem::remove_all(path); }
+};
+
+constexpr IngressStreamV1 stream{1, 90, 7, 42};
+
+TradeReportV1 report(std::uint64_t event_id, std::uint64_t sequence,
+                     std::uint64_t execution_id) {
+  return TradeReportV1{
+      EventEnvelopeV1{event_id, 1, 7, 90, sequence, 800, 700, 1},
+      execution_id,
+      101,
+      3,
+      10,
+      4001,
+      7,
+      99,
+      Side::Buy,
+      4,
+      12345};
+}
+
+void test_durable_append_replays_once_after_restart() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    const auto result = journal.append(report(1, 10, 500));
+    assert(result.status == IngressAppendStatus::DurableCommitted);
+    assert(result.ack == AckLevel::BusinessApplied);
+    assert(journal.last_durable_sequence() == 10);
+    assert(journal.ledger().size() == 1);
+    const auto conflict = journal.append(report(1, 10, 999));
+    assert(conflict.status == IngressAppendStatus::IdentityConflict);
+    assert(conflict.ack == AckLevel::TransportAccepted);
+    assert(journal.ledger().size() == 1);
+  }
+
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.healthy());
+    assert(journal.recovery_status() == JournalRecoveryStatus::Ready);
+    assert(journal.last_durable_sequence() == 10);
+    assert(journal.ledger().size() == 1);
+    const auto replay = journal.append(report(1, 10, 500));
+    assert(replay.status == IngressAppendStatus::Replay);
+    assert(replay.ack == AckLevel::BusinessApplied);
+    assert(journal.ledger().size() == 1);
+  }
+}
+
+void test_durable_ack_before_business_apply_is_replayed_after_restart() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    const auto committed = journal.commit_durable(report(1, 10, 500));
+    assert(committed.status == IngressAppendStatus::DurableCommitted);
+    assert(committed.ack == AckLevel::DurableCommitted);
+    assert(journal.ledger().size() == 0);
+    assert(journal.last_durable_sequence() == 10);
+  }
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.last_durable_sequence() == 10);
+  assert(recovered.ledger().size() == 1);
+}
+
+void test_process_crash_after_durable_ack_replays_once() {
+  TempDirectory temp;
+  const auto path = temp.path / "crash.wal";
+  const auto child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    ExecutionIngressJournal journal(path, stream);
+    const auto result = journal.commit_durable(report(1, 10, 500));
+    if (result.status != IngressAppendStatus::DurableCommitted ||
+        result.ack != AckLevel::DurableCommitted) {
+      ::_exit(1);
+    }
+    ::raise(SIGKILL);
+    ::_exit(2);
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.last_durable_sequence() == 10);
+  assert(recovered.ledger().size() == 1);
+  assert(recovered.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::Replay);
+}
+
+void test_non_economic_message_consumes_raw_sequence_and_replays() {
+  TempDirectory temp;
+  const auto path = temp.path / "mixed.wal";
+  const auto informational = EventEnvelopeV1{2, 1, 7, 90, 11, 801, 701, 1};
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+    const auto classified = journal.append_non_economic(informational);
+    assert(classified.status == IngressAppendStatus::ClassifiedNonEconomic);
+    assert(classified.ack == AckLevel::BusinessApplied);
+    assert(journal.ledger().size() == 1);
+    auto reused_identity = report(2, 12, 502);
+    assert(journal.append(reused_identity).status ==
+           IngressAppendStatus::IdentityConflict);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.last_durable_sequence() == 12);
+    assert(journal.last_classified_sequence() == 12);
+    assert(journal.ledger().size() == 2);
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.last_durable_sequence() == 12);
+  assert(recovered.last_classified_sequence() == 12);
+  assert(recovered.ledger().size() == 2);
+  assert(recovered.append_non_economic(informational).status ==
+         IngressAppendStatus::Replay);
+  assert(recovered.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::Replay);
+  assert(recovered.ledger().size() == 2);
+}
+
+void test_v1_trade_frame_remains_readable() {
+  TempDirectory temp;
+  const auto path = temp.path / "legacy.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  std::ifstream input(path, std::ios::binary);
+  std::vector<std::uint8_t> frame((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+  assert(frame.size() == 160);
+  frame.erase(frame.begin() + 18); // V1 has no record-kind byte.
+  frame[7] = 159;
+  frame[9] = 1;
+  std::uint32_t crc = 0xffffffffU;
+  for (std::size_t i = 0; i < frame.size() - 8; ++i) {
+    crc ^= frame[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      const auto mask = 0U - (crc & 1U);
+      crc = (crc >> 1U) ^ (0xedb88320U & mask);
+    }
+  }
+  crc = ~crc;
+  for (int i = 0; i < 4; ++i) {
+    frame[frame.size() - 8 + i] =
+        static_cast<std::uint8_t>(crc >> (24 - i * 8));
+  }
+  {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(frame.data()),
+                 static_cast<std::streamsize>(frame.size()));
+  }
+  {
+    ExecutionIngressJournal recovered(path, stream);
+    assert(recovered.healthy());
+    assert(recovered.last_durable_sequence() == 10);
+    assert(recovered.ledger().size() == 1);
+    assert(recovered.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::Replay);
+    const auto informational = EventEnvelopeV1{2, 1, 7, 90, 11, 801, 701, 1};
+    assert(recovered.append_non_economic(informational).status ==
+           IngressAppendStatus::ClassifiedNonEconomic);
+    assert(recovered.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  ExecutionIngressJournal mixed(path, stream);
+  assert(mixed.healthy());
+  assert(mixed.last_durable_sequence() == 12);
+  assert(mixed.ledger().size() == 2);
+}
+
+void test_business_apply_is_a_separate_acknowledgment_stage() {
+  TempDirectory temp;
+  ExecutionIngressJournal journal(temp.path / "ingress.wal", stream);
+  const auto empty = journal.apply_committed();
+  assert(empty.status == IngressAppendStatus::BusinessPending);
+  assert(empty.ack == AckLevel::TransportAccepted);
+  const auto committed = journal.commit_durable(report(1, 10, 500));
+  assert(committed.ack == AckLevel::DurableCommitted);
+  assert(journal.ledger().size() == 0);
+  const auto blocked = journal.commit_durable(report(2, 11, 501));
+  assert(blocked.status == IngressAppendStatus::BusinessPending);
+  assert(blocked.ack == AckLevel::TransportAccepted);
+
+  const auto applied = journal.apply_committed();
+  assert(applied.status == IngressAppendStatus::BusinessApplied);
+  assert(applied.ack == AckLevel::BusinessApplied);
+  assert(journal.ledger().size() == 1);
+}
+
+void test_gap_does_not_change_durable_journal() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  ExecutionIngressJournal journal(path, stream);
+  assert(journal.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::DurableCommitted);
+  const auto committed_size = std::filesystem::file_size(path);
+
+  const auto gap = journal.append(report(3, 12, 502));
+  assert(gap.status == IngressAppendStatus::SequenceGap);
+  assert(gap.ack == AckLevel::TransportAccepted);
+  assert(journal.last_durable_sequence() == 10);
+  assert(std::filesystem::file_size(path) == committed_size);
+  assert(journal.append(report(2, 11, 501)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::DurableCommitted);
+  const auto committed_size_after_gap_fill = std::filesystem::file_size(path);
+  const auto stale = journal.append(report(4, 11, 503));
+  assert(stale.status == IngressAppendStatus::OutOfOrder);
+  assert(stale.ack == AckLevel::TransportAccepted);
+  assert(std::filesystem::file_size(path) == committed_size_after_gap_fill);
+}
+
+void test_gap_backfill_budget_survives_restart() {
+  TempDirectory temp;
+  const auto path = temp.path / "gap.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+    assert(journal.gap_state().has_value());
+    assert(journal.gap_state()->expected_sequence == 11);
+    assert(journal.gap_state()->observed_sequence == 12);
+    assert(journal.next_backfill_request(0) ==
+           gtrader::execution::BackfillStatus::Wait);
+    assert(journal.next_backfill_request(100) ==
+           gtrader::execution::BackfillStatus::Request);
+    assert(journal.gap_state()->attempts == 1);
+  }
+  {
+    ExecutionIngressJournal recovered(path, stream);
+    assert(recovered.healthy());
+    assert(recovered.gap_state()->attempts == 1);
+    assert(recovered.next_backfill_request(101) ==
+           gtrader::execution::BackfillStatus::Wait);
+    assert(recovered.next_backfill_request(105) ==
+           gtrader::execution::BackfillStatus::Request);
+    assert(recovered.next_backfill_request(110) ==
+           gtrader::execution::BackfillStatus::Request);
+    assert(recovered.next_backfill_request(115) ==
+           gtrader::execution::BackfillStatus::Exhausted);
+    assert(recovered.next_backfill_request(161) ==
+           gtrader::execution::BackfillStatus::TimedOut);
+    assert(recovered.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+    assert(recovered.append(report(2, 11, 501)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(!recovered.gap_state().has_value());
+    assert(recovered.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  ExecutionIngressJournal complete(path, stream);
+  assert(complete.healthy());
+  assert(!complete.gap_state().has_value());
+  assert(complete.ledger().size() == 3);
+}
+
+void test_corrupt_gap_state_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "corrupt-gap.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.append(report(3, 12, 502)).status ==
+           IngressAppendStatus::SequenceGap);
+  }
+  {
+    std::fstream state(path.string() + ".gap",
+                       std::ios::binary | std::ios::in | std::ios::out);
+    state.seekp(-1, std::ios::end);
+    state.put('x');
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+}
+
+void test_simulated_backfill_adapter_fills_missing_range() {
+  TempDirectory temp;
+  ExecutionIngressJournal journal(temp.path / "adapter.wal", stream);
+  assert(journal.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::SequenceGap);
+  struct Adapter : gtrader::execution::BackfillTransport {
+    ExecutionIngressJournal& journal;
+    explicit Adapter(ExecutionIngressJournal& value) : journal(value) {}
+    bool request_range(const IngressStreamV1& key, std::uint64_t from,
+                       std::uint64_t through) override {
+      assert(key.epoch == stream.epoch);
+      assert(from == 11 && through == 11);
+      return journal.append(report(2, 11, 501)).status ==
+             IngressAppendStatus::DurableCommitted;
+    }
+    void alert(const IngressStreamV1&, gtrader::execution::BackfillStatus) override {
+      assert(false);
+    }
+  } adapter(journal);
+  assert(journal.service_gap(adapter, 100) ==
+         gtrader::execution::BackfillStatus::Request);
+  assert(!journal.gap_state().has_value());
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::DurableCommitted);
+}
+
+void test_backfill_transport_failure_and_exhaustion_alert() {
+  TempDirectory temp;
+  ExecutionIngressJournal journal(temp.path / "failed-adapter.wal", stream);
+  assert(journal.append(report(1, 10, 500)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(journal.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::SequenceGap);
+  struct FailingAdapter : gtrader::execution::BackfillTransport {
+    int requests{};
+    int alerts{};
+    bool request_range(const IngressStreamV1&, std::uint64_t,
+                       std::uint64_t) override {
+      ++requests;
+      return false;
+    }
+    void alert(const IngressStreamV1&,
+               gtrader::execution::BackfillStatus status) override {
+      assert(status == gtrader::execution::BackfillStatus::TransportFailed ||
+             status == gtrader::execution::BackfillStatus::Exhausted);
+      ++alerts;
+    }
+  } adapter;
+  for (auto time : {100U, 105U, 110U}) {
+    assert(journal.service_gap(adapter, time) ==
+           gtrader::execution::BackfillStatus::TransportFailed);
+  }
+  assert(journal.service_gap(adapter, 115) ==
+         gtrader::execution::BackfillStatus::Exhausted);
+  assert(adapter.requests == 3);
+  assert(adapter.alerts == 4);
+  assert(journal.last_durable_sequence() == 10);
+  assert(journal.ledger().size() == 1);
+}
+
+void test_torn_final_frame_is_truncated_to_last_commit() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  std::uintmax_t committed_size = 0;
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    committed_size = std::filesystem::file_size(path);
+  }
+  {
+    std::ofstream tail(path, std::ios::binary | std::ios::app);
+    tail.write("GTW", 3);
+  }
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.recovery_status() ==
+         JournalRecoveryStatus::RecoveredTornTail);
+  assert(recovered.last_durable_sequence() == 10);
+  assert(recovered.ledger().size() == 1);
+  assert(std::filesystem::file_size(path) == committed_size);
+}
+
+void test_committed_checksum_corruption_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  {
+    std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
+    wal.seekg(-8, std::ios::end);
+    char value{};
+    wal.read(&value, 1);
+    value ^= 0x01;
+    wal.seekp(-8, std::ios::end);
+    wal.write(&value, 1);
+  }
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+  assert(recovered.ledger().size() == 0);
+  assert(recovered.append(report(2, 11, 501)).status ==
+         IngressAppendStatus::NotHealthy);
+}
+
+void test_committed_marker_corruption_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  {
+    std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
+    wal.seekg(-1, std::ios::end);
+    char value{};
+    wal.read(&value, 1);
+    value ^= 0x01;
+    wal.seekp(-1, std::ios::end);
+    wal.write(&value, 1);
+  }
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+  assert(recovered.ledger().size() == 0);
+}
+
+void test_unknown_record_version_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "ingress.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  {
+    std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
+    wal.seekp(8, std::ios::beg);
+    const char version[] = {0, 3};
+    wal.write(version, sizeof(version));
+  }
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() ==
+         JournalRecoveryStatus::UnsupportedVersion);
+  assert(recovered.ledger().size() == 0);
+}
+
+void test_different_epoch_cannot_reuse_journal() {
+  TempDirectory temp;
+  const auto path = temp.path / "epoch.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  auto reconnect = stream;
+  ++reconnect.epoch;
+  ExecutionIngressJournal recovered(path, reconnect);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+  assert(recovered.append(report(2, 11, 501)).status ==
+         IngressAppendStatus::NotHealthy);
+}
+
+void test_open_failure_never_reports_durable_ack() {
+  TempDirectory temp;
+  ExecutionIngressJournal journal(temp.path, stream);
+  assert(!journal.healthy());
+  assert(journal.apply_committed().ack == AckLevel::TransportAccepted);
+  const auto result = journal.append(report(1, 10, 500));
+  assert(result.status == IngressAppendStatus::NotHealthy);
+  assert(result.ack == AckLevel::TransportAccepted);
+  assert(journal.last_durable_sequence() == 0);
+}
+
+void test_second_writer_is_rejected_until_first_closes() {
+  TempDirectory temp;
+  const auto path = temp.path / "single-writer.wal";
+  {
+    ExecutionIngressJournal first(path, stream);
+    assert(first.healthy());
+    ExecutionIngressJournal second(path, stream);
+    assert(!second.healthy());
+    assert(second.recovery_status() == JournalRecoveryStatus::WriterBusy);
+    assert(second.append(report(1, 10, 500)).ack ==
+           AckLevel::TransportAccepted);
+    assert(first.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.ledger().size() == 1);
+}
+
+void test_file_size_limit_never_acknowledges_partial_frame() {
+  TempDirectory temp;
+  const auto path = temp.path / "limited.wal";
+  const auto child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    ::signal(SIGXFSZ, SIG_IGN);
+    const rlimit limit{32, 32};
+    if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) ::_exit(1);
+    ExecutionIngressJournal journal(path, stream);
+    const auto result = journal.append(report(1, 10, 500));
+    if (result.status != IngressAppendStatus::IoError ||
+        result.ack != AckLevel::TransportAccepted || journal.healthy()) {
+      ::_exit(2);
+    }
+    ::_exit(0);
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  ExecutionIngressJournal recovered(path, stream);
+  assert(recovered.healthy());
+  assert(recovered.recovery_status() ==
+         JournalRecoveryStatus::RecoveredTornTail);
+  assert(recovered.last_durable_sequence() == 0);
+  assert(recovered.ledger().size() == 0);
+}
+
+void test_injected_sync_failure_never_acknowledges_durable_commit() {
+  TempDirectory temp;
+  const auto path = temp.path / "sync-failure.wal";
+  int sync_calls = 0;
+  ExecutionIngressJournal journal(path, stream, [&](int) {
+    ++sync_calls;
+    return -1;
+  });
+  assert(journal.healthy());
+  const auto result = journal.commit_durable(report(1, 10, 500));
+  assert(sync_calls == 1);
+  assert(result.status == IngressAppendStatus::IoError);
+  assert(result.ack == AckLevel::TransportAccepted);
+  assert(!journal.healthy());
+  assert(journal.ledger().size() == 0);
+}
+
+void test_durable_business_conflict_is_inspectable_after_restart() {
+  TempDirectory temp;
+  const auto path = temp.path / "conflict.wal";
+  const auto quarantine_path = std::filesystem::path(path.string() + ".quarantine");
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    const auto committed = journal.commit_durable(report(2, 11, 500));
+    assert(committed.ack == AckLevel::DurableCommitted);
+    const auto failed = journal.apply_committed();
+    assert(failed.status == IngressAppendStatus::ExecutionConflict);
+    assert(journal.quarantined_report().has_value());
+    assert(journal.quarantined_report()->envelope.event_id == 2);
+    assert(journal.quarantine_reason() == gtrader::execution::AppendStatus::ExecutionConflict);
+    assert(std::filesystem::file_size(quarantine_path) == 36);
+  }
+  const auto marker_size = std::filesystem::file_size(quarantine_path);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    ExecutionIngressJournal recovered(path, stream);
+    assert(!recovered.healthy());
+    assert(recovered.recovery_status() == JournalRecoveryStatus::BusinessConflict);
+    assert(recovered.quarantined_report().has_value());
+    assert(recovered.quarantined_report()->envelope.event_id == 2);
+    assert(recovered.quarantine_reason() == gtrader::execution::AppendStatus::ExecutionConflict);
+    assert(recovered.ledger().size() == 1);
+    assert(recovered.append(report(3, 12, 502)).status == IngressAppendStatus::NotHealthy);
+    assert(std::filesystem::file_size(quarantine_path) == marker_size);
+  }
+}
+
+void test_stale_quarantine_marker_fails_closed() {
+  TempDirectory temp;
+  const auto path = temp.path / "stale.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+  }
+  std::ofstream marker(path.string() + ".quarantine", std::ios::binary);
+  marker << "stale";
+  marker.close();
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::CorruptJournal);
+}
+
+void test_restart_creates_quarantine_after_committed_conflict() {
+  TempDirectory temp;
+  const auto path = temp.path / "pending-conflict.wal";
+  const auto quarantine_path = path.string() + ".quarantine";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.commit_durable(report(2, 11, 500)).ack ==
+           AckLevel::DurableCommitted);
+    assert(!std::filesystem::exists(quarantine_path));
+  }
+  ExecutionIngressJournal recovered(path, stream);
+  assert(!recovered.healthy());
+  assert(recovered.recovery_status() == JournalRecoveryStatus::BusinessConflict);
+  assert(recovered.quarantine_reason() ==
+         gtrader::execution::AppendStatus::ExecutionConflict);
+  assert(std::filesystem::file_size(quarantine_path) == 36);
+}
+
+void test_operator_prepares_corrected_replay_without_changing_source() {
+  TempDirectory temp;
+  const auto path = temp.path / "source.wal";
+  const auto candidate = temp.path / "candidate.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.commit_durable(report(2, 11, 500)).ack ==
+           AckLevel::DurableCommitted);
+    assert(journal.apply_committed().status ==
+           IngressAppendStatus::ExecutionConflict);
+  }
+  const auto source_size = std::filesystem::file_size(path);
+  ExecutionIngressJournal quarantined(path, stream);
+  assert(!quarantined.healthy());
+  assert(quarantined.prepare_repair_candidate(report(99, 11, 501), candidate) ==
+         gtrader::execution::RepairStatus::InvalidCorrection);
+  assert(!std::filesystem::exists(candidate));
+  auto correction = report(2, 11, 501);
+  assert(quarantined.prepare_repair_candidate(correction, candidate) ==
+         gtrader::execution::RepairStatus::Prepared);
+  assert(std::filesystem::file_size(path) == source_size);
+  assert(std::filesystem::exists(path.string() + ".quarantine"));
+  ExecutionIngressJournal repaired(candidate, stream);
+  assert(repaired.healthy());
+  assert(repaired.ledger().size() == 2);
+  assert(repaired.last_durable_sequence() == 11);
+  assert(repaired.append(report(3, 12, 502)).status ==
+         IngressAppendStatus::DurableCommitted);
+  assert(quarantined.prepare_repair_candidate(correction, candidate) ==
+         gtrader::execution::RepairStatus::IoError);
+}
+
+void test_repair_rejects_changed_quarantined_source() {
+  TempDirectory temp;
+  const auto path = temp.path / "changed-source.wal";
+  const auto candidate = temp.path / "candidate.wal";
+  {
+    ExecutionIngressJournal journal(path, stream);
+    assert(journal.append(report(1, 10, 500)).status ==
+           IngressAppendStatus::DurableCommitted);
+    assert(journal.commit_durable(report(2, 11, 500)).ack ==
+           AckLevel::DurableCommitted);
+    assert(journal.apply_committed().status ==
+           IngressAppendStatus::ExecutionConflict);
+  }
+  ExecutionIngressJournal quarantined(path, stream);
+  assert(!quarantined.healthy());
+  {
+    std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
+    wal.seekp(-9, std::ios::end);
+    wal.put('x');
+  }
+  assert(quarantined.prepare_repair_candidate(report(2, 11, 501), candidate) ==
+         gtrader::execution::RepairStatus::IoError);
+  assert(!std::filesystem::exists(candidate));
+}
+
+} // namespace
+
+int main() {
+  test_durable_append_replays_once_after_restart();
+  test_durable_ack_before_business_apply_is_replayed_after_restart();
+  test_process_crash_after_durable_ack_replays_once();
+  test_non_economic_message_consumes_raw_sequence_and_replays();
+  test_v1_trade_frame_remains_readable();
+  test_business_apply_is_a_separate_acknowledgment_stage();
+  test_gap_does_not_change_durable_journal();
+  test_gap_backfill_budget_survives_restart();
+  test_corrupt_gap_state_fails_closed();
+  test_simulated_backfill_adapter_fills_missing_range();
+  test_backfill_transport_failure_and_exhaustion_alert();
+  test_torn_final_frame_is_truncated_to_last_commit();
+  test_committed_checksum_corruption_fails_closed();
+  test_committed_marker_corruption_fails_closed();
+  test_unknown_record_version_fails_closed();
+  test_different_epoch_cannot_reuse_journal();
+  test_open_failure_never_reports_durable_ack();
+  test_second_writer_is_rejected_until_first_closes();
+  test_file_size_limit_never_acknowledges_partial_frame();
+  test_injected_sync_failure_never_acknowledges_durable_commit();
+  test_durable_business_conflict_is_inspectable_after_restart();
+  test_stale_quarantine_marker_fails_closed();
+  test_restart_creates_quarantine_after_committed_conflict();
+  test_operator_prepares_corrected_replay_without_changing_source();
+  test_repair_rejects_changed_quarantined_source();
+  std::cout << "execution ingress journal contract tests passed\n";
+}
