@@ -1,0 +1,280 @@
+#include <gtrader/oms/durable_reservation_ledger.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace gtrader::oms {
+namespace {
+
+constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
+constexpr std::uint32_t kFrameSize = 100;
+constexpr std::uint16_t kVersion = 2;
+constexpr std::uint32_t kCommitMarker = 0x434f4d54;
+
+void put_u16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
+  bytes.push_back(static_cast<std::uint8_t>(value >> 8U));
+  bytes.push_back(static_cast<std::uint8_t>(value));
+}
+
+void put_u32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+  for (int shift = 24; shift >= 0; shift -= 8)
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+void put_u64(std::vector<std::uint8_t>& bytes, std::uint64_t value) {
+  for (int shift = 56; shift >= 0; shift -= 8)
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+std::uint16_t u16_at(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  return static_cast<std::uint16_t>((bytes[at] << 8U) | bytes[at + 1]);
+}
+
+std::uint32_t u32_at(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  std::uint32_t value = 0;
+  for (std::size_t i = 0; i < 4; ++i) value = (value << 8U) | bytes[at + i];
+  return value;
+}
+
+std::uint64_t u64_at(const std::vector<std::uint8_t>& bytes, std::size_t at) {
+  std::uint64_t value = 0;
+  for (std::size_t i = 0; i < 8; ++i) value = (value << 8U) | bytes[at + i];
+  return value;
+}
+
+std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
+  std::uint32_t crc = 0xffffffffU;
+  for (std::size_t i = 0; i < size; ++i) {
+    crc ^= bytes[i];
+    for (int bit = 0; bit < 8; ++bit) {
+      const std::uint32_t mask = 0U - (crc & 1U);
+      crc = (crc >> 1U) ^ (0xedb88320U & mask);
+    }
+  }
+  return ~crc;
+}
+
+bool read_exact(int descriptor, std::uint64_t offset, std::uint8_t* target,
+                std::size_t size) noexcept {
+  std::size_t total = 0;
+  while (total < size) {
+    const auto count = ::pread(descriptor, target + total, size - total,
+                               static_cast<off_t>(offset + total));
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) return false;
+    total += static_cast<std::size_t>(count);
+  }
+  return true;
+}
+
+bool write_all(int descriptor, const std::uint8_t* source,
+               std::size_t size) noexcept {
+  std::size_t total = 0;
+  while (total < size) {
+    const auto count = ::write(descriptor, source + total, size - total);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) return false;
+    total += static_cast<std::size_t>(count);
+  }
+  return true;
+}
+
+bool sync_parent(const std::filesystem::path& path) noexcept {
+  const auto parent = path.has_parent_path() ? path.parent_path()
+                                             : std::filesystem::path(".");
+  const int descriptor = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (descriptor < 0) return false;
+  const bool synced = ::fsync(descriptor) == 0;
+  ::close(descriptor);
+  return synced;
+}
+
+std::vector<std::uint8_t> encode(std::uint8_t type,
+                                 const std::array<std::uint64_t, 10>& args,
+                                 Status result) {
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(kFrameSize);
+  bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
+  put_u32(bytes, kFrameSize);
+  put_u16(bytes, kVersion);
+  bytes.push_back(type);
+  bytes.push_back(static_cast<std::uint8_t>(result));
+  for (const auto value : args) put_u64(bytes, value);
+  put_u32(bytes, checksum(bytes.data(), bytes.size()));
+  put_u32(bytes, kCommitMarker);
+  return bytes;
+}
+
+} // namespace
+
+DurableReservationLedger::DurableReservationLedger(std::filesystem::path path)
+    : path_(std::move(path)) {
+  descriptor_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC |
+                                          O_NOFOLLOW,
+                       S_IRUSR | S_IWUSR);
+  if (descriptor_ < 0) {
+    fail(OmsRecoveryStatus::IoError);
+    return;
+  }
+  if (::flock(descriptor_, LOCK_EX | LOCK_NB) != 0) {
+    fail(errno == EWOULDBLOCK ? OmsRecoveryStatus::WriterBusy
+                              : OmsRecoveryStatus::IoError);
+    return;
+  }
+  if (!sync_parent(path_)) {
+    fail(OmsRecoveryStatus::IoError);
+    return;
+  }
+  recover();
+}
+
+DurableReservationLedger::~DurableReservationLedger() {
+  if (descriptor_ >= 0) ::close(descriptor_);
+}
+
+void DurableReservationLedger::fail(OmsRecoveryStatus status) noexcept {
+  healthy_ = false;
+  recovery_status_ = status;
+  if (descriptor_ >= 0) {
+    ::close(descriptor_);
+    descriptor_ = -1;
+  }
+}
+
+void DurableReservationLedger::recover() {
+  struct stat info {};
+  if (::fstat(descriptor_, &info) != 0 || info.st_size < 0) {
+    fail(OmsRecoveryStatus::IoError);
+    return;
+  }
+  const auto file_size = static_cast<std::uint64_t>(info.st_size);
+  std::uint64_t offset = 0;
+  while (file_size - offset >= kFrameSize) {
+    std::vector<std::uint8_t> frame(kFrameSize);
+    if (!read_exact(descriptor_, offset, frame.data(), frame.size())) {
+      fail(OmsRecoveryStatus::IoError);
+      return;
+    }
+    if (!std::equal(kMagic.begin(), kMagic.end(), frame.begin()) ||
+        u32_at(frame, 4) != kFrameSize) {
+      fail(OmsRecoveryStatus::CorruptJournal);
+      return;
+    }
+    if (u16_at(frame, 8) != 1 && u16_at(frame, 8) != kVersion) {
+      fail(OmsRecoveryStatus::UnsupportedVersion);
+      return;
+    }
+    if (u32_at(frame, 92) != checksum(frame.data(), 92) ||
+        u32_at(frame, 96) != kCommitMarker || frame[10] < 1 ||
+        frame[10] > 9 ||
+        frame[11] >= static_cast<std::uint8_t>(Status::IoError)) {
+      fail(OmsRecoveryStatus::CorruptJournal);
+      return;
+    }
+    Arguments args{};
+    for (std::size_t i = 0; i < args.size(); ++i)
+      args[i] = u64_at(frame, 12 + i * 8);
+    const auto result = dispatch(frame[10], args);
+    if (result != static_cast<Status>(frame[11])) {
+      fail(OmsRecoveryStatus::ReplayConflict);
+      return;
+    }
+    offset += kFrameSize;
+  }
+  if (offset < file_size) {
+    if (::ftruncate(descriptor_, static_cast<off_t>(offset)) != 0 ||
+        ::fsync(descriptor_) != 0) {
+      fail(OmsRecoveryStatus::IoError);
+      return;
+    }
+    recovery_status_ = OmsRecoveryStatus::RecoveredTornTail;
+  } else {
+    recovery_status_ = OmsRecoveryStatus::Ready;
+  }
+  healthy_ = true;
+}
+
+Status DurableReservationLedger::dispatch(std::uint8_t type,
+                                          const Arguments& a) {
+  switch (type) {
+  case 1: return ledger_.add({a[0], a[1], a[2], a[3], a[4], a[5], a[6],
+                              static_cast<Side>(a[7])});
+  case 2: return ledger_.reserve_external(a[0],a[1],a[2],a[3],a[4],a[5]);
+  case 3: return ledger_.reserve_pair(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8]);
+  case 4: return ledger_.release_external(a[0],a[1],a[2]);
+  case 5: return ledger_.release_pair(a[0],a[1],a[2],a[3]);
+  case 6: return ledger_.cancel_available(a[0],a[1],a[2],a[3],a[4]);
+  case 7: return ledger_.apply_pair_fill(a[0],a[1],a[2],a[3],a[4],a[5],a[6]);
+  case 8: return ledger_.request_cancel_pair(a[0],a[1],a[2],a[3]);
+  case 9: return ledger_.confirm_cancel_pair(a[0],a[1],a[2],a[3]);
+  default: return Status::IoError;
+  }
+}
+
+Status DurableReservationLedger::execute_and_log(std::uint8_t type,
+                                                  const Arguments& args) {
+  std::lock_guard lock(operation_mutex_);
+  if (!healthy_) return Status::IoError;
+  const auto result = dispatch(type, args);
+  const auto frame = encode(type, args, result);
+  if (!write_all(descriptor_, frame.data(), frame.size()) ||
+      ::fsync(descriptor_) != 0) {
+    fail(OmsRecoveryStatus::IoError);
+    return Status::IoError;
+  }
+  return result;
+}
+
+Status DurableReservationLedger::add(const Order& o) {
+  return execute_and_log(1,{o.tenant,o.id,o.revision,o.account,o.venue,
+                            o.instrument,o.lots,static_cast<std::uint64_t>(o.side)});
+}
+Status DurableReservationLedger::reserve_external(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
+    std::uint64_t reservation,std::uint64_t lots) {
+  return execute_and_log(2,{command_id,tenant,order,revision,reservation,lots});
+}
+Status DurableReservationLedger::reserve_pair(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t buy,std::uint64_t buy_revision,
+    std::uint64_t sell,std::uint64_t sell_revision,std::uint64_t buy_res,
+    std::uint64_t sell_res,std::uint64_t lots) {
+  return execute_and_log(3,{command_id,tenant,buy,buy_revision,sell,
+                            sell_revision,buy_res,sell_res,lots});
+}
+Status DurableReservationLedger::release_external(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t reservation) {
+  return execute_and_log(4,{command_id,tenant,reservation});
+}
+Status DurableReservationLedger::release_pair(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res) {
+  return execute_and_log(5,{command_id,tenant,buy_res,sell_res});
+}
+Status DurableReservationLedger::cancel_available(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
+    std::uint64_t lots) {
+  return execute_and_log(6,{command_id,tenant,order,revision,lots});
+}
+Status DurableReservationLedger::apply_pair_fill(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res,
+    std::uint64_t buy_exec,std::uint64_t sell_exec,std::uint64_t lots) {
+  return execute_and_log(7,{command_id,tenant,buy_res,sell_res,buy_exec,
+                            sell_exec,lots});
+}
+Status DurableReservationLedger::request_cancel_pair(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res) {
+  return execute_and_log(8,{command_id,tenant,buy_res,sell_res});
+}
+Status DurableReservationLedger::confirm_cancel_pair(std::uint64_t command_id,
+    std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res) {
+  return execute_and_log(9,{command_id,tenant,buy_res,sell_res});
+}
+
+} // namespace gtrader::oms

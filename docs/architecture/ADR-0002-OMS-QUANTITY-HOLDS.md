@@ -18,7 +18,7 @@ The invariant for this prototype, which does not yet process confirmed fills, is
 \`external_hold + internal_hold + cancelled + available = original_lots\`.
 All values are unsigned integer lots with instrument-specific units; do not use for multi-asset conversion without Instrument Master metadata.
 
-Idempotency is scoped to \`(tenant,command_id)\`. An exact retry returns \`Replay\`; different arguments with the same ID return \`IdempotencyConflict\`. Rejected commands with valid IDs are also recorded for deterministic retry behavior, including \`NoCapacity\` (client must use a *new* ID for a different admission attempt). Reservation IDs are tenant-scoped and tombstoned after release. Order revision mismatches are rejected. Internal pair allocation uses one local mutex; this is NOT a cross-node atomic commit. Distinct account/venue/instrument and buy/sell validation are minimal checks, NOT authorization.
+Idempotency is scoped to \`(tenant,command_id)\`. An exact retry of a successful command returns \`Replay\`; an exact retry of a rejected command returns its first rejection, even if order state has since changed. Different arguments with the same ID return \`IdempotencyConflict\`. Rejected commands with valid IDs are recorded, including \`NoCapacity\` and \`NotFound\` (client must use a *new* ID for a different admission attempt). This result cache is process-local and is not restart-durable. OMS \`Side\` is the same strong type as \`contracts::Side\` used by Crossing and execution facts. Reservation IDs are tenant-scoped and tombstoned after release. Order revision mismatches are rejected. Internal pair allocation uses one local mutex; this is NOT a cross-node atomic commit. Distinct account/venue/instrument and buy/sell validation are minimal checks, NOT authorization.
 
 ## Consequences / limitations
 - Not connected to risk tokens, compliance authorization, matching engine, real gateway, ledger or settlement.
@@ -37,3 +37,9 @@ Idempotency is scoped to \`(tenant,command_id)\`. An exact retry returns \`Repla
 
 ## Follow-up
 Add authoritative order revisions with partial-fill/correct/cancel fact reducer; durable deterministic command journal/snapshot/replay with corrupt log handling; distributed fencing and recovery; separate, trusted risk-limit reserve and compliance proofs; typed network-neutral schemas with schema evolution tests.
+
+## 2026-11-21 offline recovery increment
+
+The original process-local statement above describes the first slice. `DurableReservationLedger` now wraps every simulator mutation with a single-writer, mutex-ordered command/result journal. It returns a business result only after the fixed-size frame and commit marker are written and the local file is fsynced. Recovery replays commands in recorded order and checks each recomputed result against the stored result. A corrupt committed frame, unknown version, result mismatch or writer contention fails closed. A truncated final frame is removed and fsynced before acceptance. The wrapper never exposes mutable access to its underlying ledger. This preserves successful and rejected command outcomes, holds, executed quantity and cancel-pending state across simulator restart. The process-local `ReservationLedger` remains available for focused unit tests; callers needing restart semantics must use the durable wrapper.
+
+The current writer emits V2 frames and recovery reads V1/V2 of the same explicitly encoded layout; this is a compatibility exercise, not evidence of arbitrary future schema migration. This local WAL is not a replicated OMS, real venue adapter or production authorization. It still needs stronger real-storage fault evidence, cross-host fencing, venue identity rules and operational compaction/retention policy.
