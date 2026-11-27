@@ -47,7 +47,13 @@ enum class JournalRecoveryStatus : std::uint8_t {
   IoError,
   CorruptJournal,
   UnsupportedVersion,
-  BusinessConflict
+  BusinessConflict,
+  SourceMismatch
+};
+
+struct IngressFileIdentityV1 {
+  std::uint64_t device{};
+  std::uint64_t inode{};
 };
 
 enum class IngressOpenMode : std::uint8_t {
@@ -124,7 +130,8 @@ class ExecutionIngressJournal {
 public:
   ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
                           std::function<int(int)> before_sync = {},
-                          IngressOpenMode mode=IngressOpenMode::CreateIfMissing);
+                          IngressOpenMode mode=IngressOpenMode::CreateIfMissing,
+                          std::optional<IngressFileIdentityV1> expected_file={});
   ~ExecutionIngressJournal();
 
   ExecutionIngressJournal(const ExecutionIngressJournal&) = delete;

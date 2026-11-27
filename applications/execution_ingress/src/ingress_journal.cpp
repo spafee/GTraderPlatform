@@ -266,7 +266,8 @@ IngressAppendStatus status_for(AppendStatus status) noexcept {
 ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
                                                  IngressStreamV1 stream,
                                                  std::function<int(int)> before_sync,
-                                                 IngressOpenMode mode)
+                                                 IngressOpenMode mode,
+                                                 std::optional<IngressFileIdentityV1> expected_file)
     : path_(std::move(path)), before_sync_(std::move(before_sync)), stream_(stream) {
   if (stream_.tenant_id == 0 || stream_.producer_id == 0 ||
       stream_.partition_key == 0 || stream_.epoch == 0) {
@@ -284,6 +285,16 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
     fail(errno == EWOULDBLOCK ? JournalRecoveryStatus::WriterBusy
                               : JournalRecoveryStatus::IoError);
     return;
+  }
+  if (expected_file) {
+    struct stat opened{};
+    if (::fstat(descriptor_,&opened)!=0 || !S_ISREG(opened.st_mode) ||
+        static_cast<std::uint64_t>(opened.st_dev)!=expected_file->device ||
+        static_cast<std::uint64_t>(opened.st_ino)!=expected_file->inode ||
+        !same_file_at_path(descriptor_,path_)) {
+      fail(JournalRecoveryStatus::SourceMismatch);
+      return;
+    }
   }
   if (!sync_parent_directory(path_)) {
     fail(JournalRecoveryStatus::IoError);

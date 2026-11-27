@@ -286,7 +286,8 @@ std::optional<OpenedIngressSourcesV1> open_registered_sources(
       return std::nullopt;
     auto journal=std::make_unique<execution::ExecutionIngressJournal>(
         source.path,source.stream,std::function<int(int)>{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,
+        execution::IngressFileIdentityV1{source.device,source.inode});
     if (!journal->healthy() || ::lstat(source.path.c_str(),&after)!=0 ||
         !S_ISREG(after.st_mode) ||
         static_cast<std::uint64_t>(after.st_dev)!=source.device ||
