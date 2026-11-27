@@ -34,12 +34,21 @@ public:
       const RetirementReadinessInputsV1& inputs,
       std::optional<std::array<std::uint64_t,4>> expected={},
       std::function<int(int)> before_sync={});
+  // Reopen the exact immutable frame after later source/consumer appends.
+  // This only validates the frame; callers must validate its historical
+  // evidence and a current complete consumer cut separately.
+  [[nodiscard]] static std::optional<DurableRetirementTransitionV1>
+  recover_bound(const std::filesystem::path& path,
+                const std::array<std::uint64_t,4>& expected);
   [[nodiscard]] bool matches_exact(
       const RetirementReadinessInputsV1& inputs) const;
   [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> file_identity()
       const noexcept { return {device_,inode_}; }
   [[nodiscard]] std::array<std::uint64_t,4> bound_cut() const noexcept {
     return {device_,inode_,size_,checksum_};
+  }
+  [[nodiscard]] const std::vector<std::uint8_t>& evidence() const noexcept {
+    return evidence_;
   }
   [[nodiscard]] const std::filesystem::path& path() const noexcept {
     return path_;

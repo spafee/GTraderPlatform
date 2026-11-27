@@ -73,6 +73,12 @@ public:
       const noexcept { return required_; }
   [[nodiscard]] bool matches(const DurableIngressSourceRegistry& registry)
       const;
+  // Historical generation check: all of this manifest's registered sources
+  // remain present with the same identities, while later additions may exist.
+  [[nodiscard]] bool validates_registered_prefix(
+      const DurableIngressSourceRegistry& registry) const {
+    return matches_registered_subset(registry);
+  }
 };
 
 // A complete, locked local source set for one manifest generation. The caller

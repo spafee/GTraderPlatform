@@ -194,4 +194,41 @@ bool DurableRetirementTransitionV1::matches_exact(
       current->evidence_==evidence_;
 }
 
+std::optional<DurableRetirementTransitionV1>
+DurableRetirementTransitionV1::recover_bound(
+    const std::filesystem::path& path,
+    const std::array<std::uint64_t,4>& expected) {
+  if (!path.is_absolute() || path.lexically_normal()!=path)
+    return std::nullopt;
+  const int fd=::open(path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return std::nullopt;
+  struct stat before{},after{};
+  if (!same_file(fd,path,before) || before.st_size<0 ||
+      before.st_size>static_cast<off_t>(kMax)) {
+    ::close(fd); return std::nullopt;
+  }
+  Bytes bytes(static_cast<std::size_t>(before.st_size));
+  const bool initial=read_at(fd,bytes) && same_file(fd,path,after) &&
+      stable_stat(before,after) && valid(bytes);
+  const std::array<std::uint64_t,4> cut{
+      static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino),bytes.size(),
+      initial ? get(bytes,bytes.size()-kTrailer,4) : 0};
+  if (!initial || cut!=expected) { ::close(fd); return std::nullopt; }
+  Bytes checked(bytes.size());
+  struct stat synced{},final_info{};
+  const bool durable=::fsync(fd)==0 && same_file(fd,path,synced) &&
+      sync_parent(path) && read_at(fd,checked) && checked==bytes &&
+      same_file(fd,path,final_info) && stable_stat(synced,final_info);
+  ::close(fd);
+  if (!durable) return std::nullopt;
+  DurableRetirementTransitionV1 result;
+  result.path_=path;
+  result.device_=cut[0]; result.inode_=cut[1]; result.size_=cut[2];
+  result.checksum_=static_cast<std::uint32_t>(cut[3]);
+  result.evidence_=Bytes(bytes.begin()+static_cast<std::ptrdiff_t>(kHeader),
+                         bytes.end()-static_cast<std::ptrdiff_t>(kTrailer));
+  return result;
+}
+
 } // namespace gtrader::source_retirement
