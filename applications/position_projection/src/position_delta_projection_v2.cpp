@@ -1,9 +1,118 @@
 #include <gtrader/positions/position_delta_projection_v2.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/execution_flow/source_registry.hpp>
 
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <set>
 
 namespace gtrader::positions {
+
+std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const std::vector<CorrectionSourceLocationV2>& correction_locations) {
+  if (!manifest.matches(registry) || !oms.healthy() ||
+      !oms.path_identity_matches()) return std::nullopt;
+  const auto key=[](const execution::IngressStreamV1& stream) {
+    return std::tuple{stream.tenant_id,stream.producer_id,
+                      stream.partition_key,stream.epoch};
+  };
+  using StreamKey=decltype(key(manifest.required().front()));
+  std::map<StreamKey,const CorrectionSourceLocationV2*> contexts;
+  for (const auto& location : correction_locations)
+    if (!contexts.emplace(key(location.stream),&location).second)
+      return std::nullopt;
+  auto opened=execution_flow::open_registered_sources(registry);
+  if (!opened || opened->size()!=manifest.required().size())
+    return std::nullopt;
+  struct OpenedCorrection {
+    std::unique_ptr<execution_flow::DurableCorrectionRecoveryV2> checkpoint;
+    std::unique_ptr<execution::DurableCorrectionJournalV2> journal;
+  };
+  std::vector<OpenedCorrection> correction_locks;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> executions;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> correction_ids;
+  std::vector<std::pair<std::uint64_t,std::uint64_t>> watermarks;
+  PositionDeltaProjectionV2 result;
+  const auto add=[&](const Key& position,std::int64_t change) {
+    auto& current=result.deltas_[position];
+    if ((change>0 && current>std::numeric_limits<std::int64_t>::max()-change) ||
+        (change<0 && current<std::numeric_limits<std::int64_t>::min()-change))
+      return false;
+    current+=change;
+    return true;
+  };
+  for (const auto& journal : *opened) {
+    const auto stream=journal->stream();
+    const auto facts=journal->ledger().snapshot();
+    for (const auto& fact : facts) {
+      if (fact.envelope.tenant_id!=stream.tenant_id ||
+          fact.envelope.producer_id!=stream.producer_id ||
+          fact.envelope.partition_key!=stream.partition_key ||
+          !executions.emplace(fact.envelope.tenant_id,fact.venue_id,
+              fact.venue_session_id,fact.execution_id).second)
+        return std::nullopt;
+    }
+    watermarks.emplace_back(journal->last_durable_sequence(),
+                            journal->last_classified_sequence());
+    const auto found=contexts.find(key(stream));
+    if (found==contexts.end()) {
+      if (!journal->raw_corrections().empty() ||
+          journal->last_durable_sequence()!=
+              journal->last_classified_sequence()) return std::nullopt;
+      for (const auto& fact : facts) {
+        if (fact.quantity_lots>
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+          return std::nullopt;
+        const auto lots=static_cast<std::int64_t>(fact.quantity_lots);
+        if (!add({fact.envelope.tenant_id,fact.account_id,fact.instrument_id},
+                 fact.side==contracts::Side::Buy ? lots : -lots))
+          return std::nullopt;
+      }
+      continue;
+    }
+    const auto& location=*found->second;
+    auto checkpoint=std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
+        location.checkpoint_path);
+    if (!checkpoint->healthy() || !checkpoint->checkpointed() ||
+        !checkpoint->binding().correction_file.device)
+      return std::nullopt;
+    auto corrections=std::make_unique<execution::DurableCorrectionJournalV2>(
+        location.correction_path,
+        execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint->binding().correction_file);
+    if (!corrections->healthy()) return std::nullopt;
+    for (const auto& correction : corrections->records())
+      if (!correction_ids.emplace(correction.tenant_id,correction.venue_id,
+              correction.target.venue_session_id,
+              correction.correction_id).second) return std::nullopt;
+    auto contribution=rebuild(*journal,*corrections,oms,*checkpoint);
+    if (!contribution) return std::nullopt;
+    for (const auto& [position,change] : contribution->deltas_)
+      if (!add(position,change)) return std::nullopt;
+    correction_locks.push_back(
+        {std::move(checkpoint),std::move(corrections)});
+    contexts.erase(found);
+  }
+  if (!contexts.empty() || !manifest.matches(registry) ||
+      !oms.path_identity_matches()) return std::nullopt;
+  for (std::size_t i=0;i<opened->size();++i) {
+    const auto& journal=*(*opened)[i];
+    if (!journal.path_identity_matches() ||
+        journal.last_durable_sequence()!=watermarks[i].first ||
+        journal.last_classified_sequence()!=watermarks[i].second)
+      return std::nullopt;
+  }
+  for (const auto& lock : correction_locks)
+    if (!lock.checkpoint->path_identity_matches() ||
+        !lock.journal->path_identity_matches()) return std::nullopt;
+  return result;
+}
 
 std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution::ExecutionIngressJournal& ingress,

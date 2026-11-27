@@ -6,6 +6,8 @@ An initial immutable local `DurableSourceManifestV1` now persists one registry g
 
 The V1 projector also returns `PositionSnapshotTokenV1` from a manifest-backed read. It holds every registered WAL lock through projection and revalidation, then captures each source's file identity, durable/classified raw sequence and observed fact count. This token describes one local as-of cut of V1 economic facts. It has no OMS position or V2 correction checkpoint and is neither the proposed full `SnapshotTokenV1` nor a consumer ACK.
 
+The V2 projector can now aggregate one corrected stream with other ordinary streams under a recovered GTM2 Manifest while holding source, GTR2/GTC2 and OMS locks. It rejects absent correction locations and duplicate original economic Execution IDs. A durable V2 consumer checkpoint and full token containing correction and OMS positions remain open.
+
 ## Problem and authority
 
 The source registry currently records a set of stream-to-WAL path identities. A healthy registry and individually healthy journals do not prove that the set covers every required producer partition, nor that their independently read watermarks form one atomic snapshot. The V1 position projection exposes observed per-source cursors; the V2 correction projection handles one stream and one correction. Neither cursor is a durable subscription ACK. Presenting their output as a complete cross-stream position would hide a missing source or a correction awaiting OMS reconciliation.

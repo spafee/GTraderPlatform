@@ -190,6 +190,17 @@ if(BUILD_TESTING)
   add_test(NAME correction_recovery_v2
     COMMAND gtrader_correction_recovery_v2_test)
 
+  add_executable(gtrader_multi_source_correction_projection_test
+    tests/multi_source_correction_projection_test.cpp)
+  target_link_libraries(gtrader_multi_source_correction_projection_test PRIVATE
+    gtrader_position_projection)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_multi_source_correction_projection_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME multi_source_correction_projection_v2
+    COMMAND gtrader_multi_source_correction_projection_test)
+
 
   add_executable(gtrader_cross_partition_recovery_test
     tests/cross_partition_recovery_test.cpp)
