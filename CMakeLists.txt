@@ -32,7 +32,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_execution_ingress STATIC
-  applications/execution_ingress/src/ingress_journal.cpp)
+  applications/execution_ingress/src/ingress_journal.cpp
+  applications/execution_ingress/src/durable_correction_journal_v2.cpp)
 target_include_directories(gtrader_execution_ingress PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include")
 target_link_libraries(gtrader_execution_ingress PUBLIC
@@ -165,8 +166,7 @@ if(BUILD_TESTING)
     COMMAND gtrader_position_delta_projection_test)
 
   add_executable(gtrader_execution_correction_v2_test
-    tests/execution_correction_v2_test.cpp
-    applications/execution_ingress/src/durable_correction_journal_v2.cpp)
+    tests/execution_correction_v2_test.cpp)
   target_link_libraries(gtrader_execution_correction_v2_test PRIVATE
     gtrader_position_projection ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
