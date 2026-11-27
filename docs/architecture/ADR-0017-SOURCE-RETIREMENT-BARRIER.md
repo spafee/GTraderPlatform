@@ -143,11 +143,14 @@ The initial GTRT1 file is an immutable, exact-cut local transition record.
 It writes and reopens a committed frame with file and directory fsync, and its
 bound cut includes device, inode, length and CRC. Recovery without a prior
 bound cut is only inspection after an uncertain first publication. Recovery
-with a bound cut rejects replacement, but later valid appends to any bound
-source or consumer file currently make the exact record unavailable. GTRT1
-alone does not authorize a retired source set. Historical-prefix validation
-and a successor manifest that binds the frame must pass the acceptance tests
-above before that state is exposed.
+with a bound cut rejects replacement. Later valid appends make its exact
+readiness check unavailable; a separate historical verifier can confirm the
+saved registry, file and checkpoint prefixes while keeping the old terminal
+WAL exact. That historical result does not certify the current business cut or
+all new active sources. GTRT1 alone does not authorize a retired source set.
+A successor manifest that binds the full frame cut and validates current
+active completeness must pass the acceptance tests above before that state is
+exposed.
 
 First add a durable Risk consumer checkpoint and a trusted simulated terminal
 adapter contract. Then implement the retirement frame and lineage recovery.

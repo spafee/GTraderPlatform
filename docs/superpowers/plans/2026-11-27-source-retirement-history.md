@@ -1,0 +1,25 @@
+# Retired source history and successor manifest plan
+
+**Goal:** Keep a previously published GTRT1 retirement cut verifiable after valid active-source, OMS and consumer-checkpoint appends, then publish an explicit active/retired-history successor manifest. The old WAL remains available to origin rebuild and late corrections.
+
+**Current base:** GTRT1 is an immutable local exact-cut frame. Its bound identity is device, inode, byte size and frame CRC. `recover` currently requires the original complete readiness snapshot, so later legitimate appends make that exact recovery unavailable. GTM2/GTM3 still require every registered source.
+
+## Historical verification
+
+1. Decode the versioned GTRE1 evidence with strict lengths and unique source keys in original GTS1 registration order. Reopen GTRT1 with the full expected cut from a successor manifest. Fsync the file and parent, read it again, and reject a changed complete frame, path or identity.
+2. Verify the predecessor manifest and its complete lineage as immutable files. Verify the saved GTS1 membership as a prefix of the current registry; enumerate every currently registered source separately so a later registration cannot be hidden.
+3. Verify each saved file identity and byte/CRC prefix. The retired WAL, GTT1 and GTP1 must still match the terminal sequence exactly; active WALs and OMS/Risk/consumer journals may have valid appended suffixes. Reopen current WALs to check raw/classified watermarks never regress. A prefix match alone does not certify new business state.
+4. Preserve the old GRC1 and GPC2 committed frames as evidence of the historical cut. Validate their saved byte prefixes and the files each checkpoint bound. A current complete cut after any append or late correction still requires new OMS, Risk and Position checkpoints; the old ones cannot certify the new state.
+
+## Successor manifest
+
+1. Add a separate GTM4 format that binds predecessor GTM3 identity, GTRT1 full cut, sorted `Active` and `RetiredHistory` entries, and every registered WAL identity. The retired entry includes terminal raw sequence and the retained WAL path. No physical deletion is performed.
+2. Publish only after bound historical verification and a stable current GTS1/source cut. Recheck all memberships and watermarks immediately before and after file and directory fsync. An uncertain publication is recovered from the exact surviving file; no overwrite or blind republish.
+3. A reader validates the complete lineage and returns `Active`, `RetirementPending`, `RetiredHistory` or `Unavailable` with an offending source and reason. Origin Position/Risk rebuilds still open retired WAL history; any optimization to skip it needs a separate durable materialized baseline.
+
+## Acceptance
+
+- Two sources and both consumers: close the old simulated epoch, publish GTRT1, restart, publish GTM4, append an active event, advance both checkpoints, restart and recover the same quantities.
+- New successor-epoch correction of an old execution invalidates the prior current cut until OMS and both consumers durably reconcile; old history is reopened and retained.
+- Refuse missing/replaced/modified predecessor, GTRT1, WAL, OMS, GTC2/GTR2 or consumer checkpoint; unresolved gap, changed membership during publication, late old-epoch event and unbound transition recovery.
+- Review exact HEAD, macOS local Debug/Release, Ubuntu/macOS CI Debug/Release, then post-merge main CI. All effects remain offline simulation.
