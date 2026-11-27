@@ -7,6 +7,8 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <tuple>
 #include <vector>
 
 namespace gtrader::risk {
@@ -18,13 +20,13 @@ enum class RiskJournalStatusV1 : std::uint8_t {
   Ready, WriterBusy, Missing, Corrupt, SourceUnavailable, IoError
 };
 enum class PendingFillSideV1 : std::uint8_t {
-  RiskOnly, OmsOnly
+  MissingBoth, RiskOnly, OmsOnly
 };
 struct PendingExternalFillV1 {
   execution::TradeReportV1 report{};
-  std::uint64_t token{},reservation_id{};
+  std::uint64_t token{},reservation_id{},oms_command_id{};
   std::size_t source_index{};
-  PendingFillSideV1 side{PendingFillSideV1::RiskOnly};
+  PendingFillSideV1 side{PendingFillSideV1::MissingBoth};
 };
 
 // Local single-writer GRK1 command/result journal. A recovered fill is
@@ -38,6 +40,8 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   bool healthy_{};
   RiskJournalStatusV1 status_{RiskJournalStatusV1::IoError};
   QuantityRiskLedgerV1 ledger_;
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,Fields> fill_bindings_;
 
   void fail(RiskJournalStatusV1 status) noexcept;
   void recover(bool created);
@@ -70,6 +74,12 @@ public:
   [[nodiscard]] bool route_matches(std::uint64_t token,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id) const;
+  // Persist the OMS command binding before either economic journal update.
+  [[nodiscard]] bool register_fill(std::uint64_t token,
+      std::uint64_t oms_command_id,
+      const execution::TradeReportV1& report,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& ingress);
   // Read-only observed cut of all opened, registered Ingress sources.
   [[nodiscard]] std::optional<std::vector<PendingExternalFillV1>>
   discover_unreconciled(

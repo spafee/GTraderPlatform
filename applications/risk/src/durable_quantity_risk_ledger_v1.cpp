@@ -54,7 +54,7 @@ bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
       get(bytes,8,2)!=1 || get(bytes,kFrame-4,4)!=kMarker ||
       get(bytes,kFrame-8,4)!=crc(bytes.data(),kFrame-8)) return false;
   type=static_cast<std::uint16_t>(get(bytes,10,2));
-  if (type<1 || type>4) return false;
+  if (type<1 || type>5) return false;
   for (std::size_t i=0;i<fields.size();++i)
     fields[i]=get(bytes,12+i*8,8);
   return true;
@@ -101,6 +101,10 @@ bool same_stream(const execution::IngressStreamV1& stream,
          stream.producer_id==report.envelope.producer_id &&
          stream.partition_key==report.envelope.partition_key &&
          stream.epoch==epoch;
+}
+auto report_key(const execution::TradeReportV1& report) {
+  return std::tuple{report.envelope.tenant_id,report.venue_id,
+                    report.venue_session_id,report.execution_id};
 }
 void encode_report(Fields& fields,std::uint64_t token,
                    const execution::TradeReportV1& report,
@@ -232,7 +236,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
     } else if (type==3) {
       valid=fields[22]==1 && ledger_.bind_route(
           fields[0],fields[1],fields[2],fields[3]);
-    } else if (type==4) {
+    } else if (type==4 || type==5) {
       if (fields[8]!=1 || fields[16]<1 || fields[16]>2) {
         fail(RiskJournalStatusV1::Corrupt); return;
       }
@@ -247,9 +251,24 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
       if (found==sources->end()) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
       }
-      valid=ledger_.consume_fill(fields[0],report,**found)==
-            ConsumeStatusV1::Applied &&
-            fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied);
+      if (type==4) {
+        valid=ledger_.consume_fill(fields[0],report,**found)==
+              ConsumeStatusV1::Applied &&
+              fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied);
+      } else {
+        auto preview=ledger_;
+        const auto status=preview.consume_fill(fields[0],report,**found);
+        const bool reused_command=std::any_of(fill_bindings_.begin(),
+            fill_bindings_.end(),[&](const auto& entry) {
+              return entry.second[2]==fields[2] &&
+                     entry.second[23]==fields[23];
+            });
+        valid=fields[23] &&
+              fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied) &&
+              (status==ConsumeStatusV1::Applied ||
+               status==ConsumeStatusV1::Replay) && !reused_command &&
+              fill_bindings_.emplace(report_key(report),fields).second;
+      }
     }
     if (!valid) { fail(RiskJournalStatusV1::Corrupt); return; }
     at+=kFrame;
@@ -339,6 +358,62 @@ bool DurableQuantityRiskLedgerV1::route_matches(
   return path_identity_matches() && manifest_.matches(registry_) &&
          ledger_.route_matches(token,order_id,order_revision,reservation_id);
 }
+bool DurableQuantityRiskLedgerV1::register_fill(
+    std::uint64_t token,std::uint64_t oms_command_id,
+    const execution::TradeReportV1& report,
+    const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& ingress) {
+  if (!ready_to_write() || !oms_command_id) return false;
+  const auto identity=ingress.file_identity();
+  const auto stream=ingress.stream();
+  const auto registered=std::find_if(registry_.sources().begin(),
+      registry_.sources().end(),[&](const auto& source) {
+        return source.stream.tenant_id==stream.tenant_id &&
+               source.stream.producer_id==stream.producer_id &&
+               source.stream.partition_key==stream.partition_key &&
+               source.stream.epoch==stream.epoch &&
+               source.path==ingress.path();
+      });
+  if (!identity || registered==registry_.sources().end() ||
+      identity->device!=registered->device ||
+      identity->inode!=registered->inode ||
+      !same_stream(stream,report,stream.epoch)) return false;
+  auto preview=ledger_;
+  const auto status=preview.consume_fill(token,report,ingress);
+  if (status!=ConsumeStatusV1::Applied &&
+      status!=ConsumeStatusV1::Replay) return false;
+  Fields fields{};
+  encode_report(fields,token,report,stream.epoch,
+                identity->device,identity->inode);
+  fields[23]=oms_command_id;
+  const auto old=fill_bindings_.find(report_key(report));
+  if (old!=fill_bindings_.end()) return old->second==fields;
+  if (std::any_of(fill_bindings_.begin(),fill_bindings_.end(),
+          [&](const auto& entry) {
+            return entry.second[2]==fields[2] &&
+                   entry.second[23]==oms_command_id;
+          })) return false;
+  const auto bindings=ledger_.bound_admissions();
+  const auto binding=std::find_if(bindings.begin(),bindings.end(),
+      [&](const auto& item) { return item.admission.token==token; });
+  if (binding==bindings.end()) return false;
+  const auto already_in_oms=oms.external_fill_match(
+      report.envelope.tenant_id,report.venue_id,
+      report.venue_session_id,report.execution_id,
+      binding->reservation_id,report.quantity_lots);
+  const auto used=oms.command_id_used(
+      report.envelope.tenant_id,oms_command_id);
+  if (!already_in_oms || !used || (!*already_in_oms && *used) ||
+      !oms.path_identity_matches()) return false;
+  if (!persist(5,fields)) return false;
+  const auto final_identity=ingress.file_identity();
+  if (!final_identity || final_identity->device!=identity->device ||
+      final_identity->inode!=identity->inode) {
+    fail(RiskJournalStatusV1::SourceUnavailable); return false;
+  }
+  fill_bindings_.emplace(report_key(report),fields);
+  return true;
+}
 std::optional<std::vector<PendingExternalFillV1>>
 DurableQuantityRiskLedgerV1::discover_unreconciled(
     const oms::DurableReservationLedger& oms,
@@ -378,6 +453,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
   std::vector<PendingExternalFillV1> pending;
   for (std::size_t i=0;i<sources.size();++i) {
     for (const auto& report : sources[i]->ledger().snapshot()) {
+      const auto registered_fill=fill_bindings_.find(report_key(report));
       const BoundRiskAdmissionV1* matched=nullptr;
       for (const auto& binding : bindings) {
         const auto& intent=binding.admission.intent;
@@ -388,10 +464,24 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
             report.venue_id!=intent.venue_id ||
             report.instrument_id!=intent.instrument_id ||
             report.side!=intent.side) continue;
+        if (registered_fill!=fill_bindings_.end() &&
+            registered_fill->second[0]!=binding.admission.token) continue;
         if (matched) return std::nullopt;
         matched=&binding;
       }
-      if (!matched) continue;
+      if (!matched) {
+        if (registered_fill!=fill_bindings_.end()) return std::nullopt;
+        continue;
+      }
+      if (registered_fill!=fill_bindings_.end()) {
+        const auto identity=sources[i]->file_identity();
+        if (!identity) return std::nullopt;
+        Fields expected{};
+        encode_report(expected,matched->admission.token,report,
+            sources[i]->stream().epoch,identity->device,identity->inode);
+        expected[23]=registered_fill->second[23];
+        if (expected!=registered_fill->second) return std::nullopt;
+      }
       const auto& intent=matched->admission.intent;
       if (!report.quantity_lots || report.price_ticks<=0 ||
           (intent.side==contracts::Side::Buy &&
@@ -409,12 +499,17 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
           matched->reservation_id,report.quantity_lots);
       if (!in_risk || !in_oms) return std::nullopt;
       if (*in_risk && *in_oms) continue;
-      // The report carries no ReservationId. Without one journal's scoped
-      // binding, an order match alone cannot assign this fact to a hold.
-      if (!*in_risk && !*in_oms) return std::nullopt;
+      // The report carries no ReservationId. Both missing requires the
+      // fsynced type-5 token/command binding; order fields are insufficient.
+      if (!*in_risk && !*in_oms &&
+          registered_fill==fill_bindings_.end()) return std::nullopt;
       pending.push_back({report,matched->admission.token,
-          matched->reservation_id,i,*in_risk ? PendingFillSideV1::RiskOnly :
-                                      PendingFillSideV1::OmsOnly});
+          matched->reservation_id,
+          registered_fill==fill_bindings_.end() ? 0 :
+              registered_fill->second[23],i,
+          *in_risk ? PendingFillSideV1::RiskOnly :
+          (*in_oms ? PendingFillSideV1::OmsOnly :
+                     PendingFillSideV1::MissingBoth)});
     }
   }
   for (std::size_t i=0;i<sources.size();++i)

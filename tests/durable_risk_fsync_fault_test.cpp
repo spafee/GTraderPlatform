@@ -1,4 +1,5 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
+#include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -102,6 +103,63 @@ int main() {
     const auto first=recovered.admit(1,intent);
     assert(first.status==risk::AdmissionStatusV1::Accepted);
     assert(first.admission && first.admission->token==1);
+  }
+  const auto oms_path=dir/"orders.omj";
+  const execution::TradeReportV1 fill{
+      {700,1,7,90,10,100,70,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,4,100};
+  std::uintmax_t before_binding{};
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest && registry.healthy());
+    risk::DurableQuantityRiskLedgerV1 risk(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(risk.healthy() && oms.healthy() && sources);
+    assert(risk.bind_route(1,901,1,801));
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(11,1,901,1,801,4)==oms::Status::Ok);
+    assert((*sources)[0]->append(fill).ack==execution::AckLevel::BusinessApplied);
+    before_binding=std::filesystem::file_size(risk_path);
+    calls=0; inject=true;
+    const bool acknowledged=risk.register_fill(1,12,fill,oms,*(*sources)[0]);
+    inject=false;
+    assert(!acknowledged && calls==1 && !risk.healthy());
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest);
+    risk::DurableQuantityRiskLedgerV1 recovered(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(recovered.healthy() && oms.healthy() && sources);
+    const auto pending=recovered.discover_unreconciled(oms,*sources);
+    assert(pending && pending->size()==1 &&
+           pending->front().side==risk::PendingFillSideV1::MissingBoth &&
+           pending->front().oms_command_id==12);
+  }
+  std::filesystem::resize_file(risk_path,before_binding);
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest);
+    risk::DurableQuantityRiskLedgerV1 recovered(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(recovered.healthy() && oms.healthy() && sources);
+    assert(!recovered.discover_unreconciled(oms,*sources));
   }
   std::filesystem::remove_all(dir);
 }

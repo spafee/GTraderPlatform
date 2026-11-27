@@ -246,6 +246,32 @@ int main() {
       assert((*gap_sources)[0]->append(*gap_fill).ack==
              execution::AckLevel::BusinessApplied);
       assert(!gap_risk.discover_unreconciled(gap_oms,*gap_sources));
+      assert(!gap_risk.register_fill(gap_admission->token,21,
+          *gap_fill,gap_oms,*(*gap_sources)[0]));
+      assert(gap_risk.register_fill(gap_admission->token,22,
+          *gap_fill,gap_oms,*(*gap_sources)[0]));
+      assert(gap_risk.register_fill(gap_admission->token,22,
+          *gap_fill,gap_oms,*(*gap_sources)[0]));
+      assert(!gap_risk.register_fill(gap_admission->token,26,
+          *gap_fill,gap_oms,*(*gap_sources)[0]));
+      const auto both_missing=gap_risk.discover_unreconciled(
+          gap_oms,*gap_sources);
+      assert(both_missing && both_missing->size()==1 &&
+             both_missing->front().side==risk::PendingFillSideV1::MissingBoth &&
+             both_missing->front().oms_command_id==22);
+    }
+    {
+      risk::DurableQuantityRiskLedgerV1 gap_risk(
+          gap_risk_path,*gap_manifest,gap_registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting);
+      oms::DurableReservationLedger gap_oms(gap_oms_path);
+      auto gap_sources=execution_flow::open_registered_sources(gap_registry);
+      assert(gap_risk.healthy() && gap_oms.healthy() && gap_sources);
+      const auto recovered_both=gap_risk.discover_unreconciled(
+          gap_oms,*gap_sources);
+      assert(recovered_both && recovered_both->size()==1 &&
+             recovered_both->front().side==risk::PendingFillSideV1::MissingBoth &&
+             recovered_both->front().oms_command_id==22);
       assert(gap_oms.apply_external_fill_v2(22,1,7,4003,804,500,2)==
              oms::Status::Ok);
       assert(!gap_risk.oms_consistent(gap_oms));
@@ -270,7 +296,8 @@ int main() {
       const auto recovered_pending=gap_risk.discover_unreconciled(
           gap_oms,*gap_sources);
       assert(recovered_pending && recovered_pending->size()==1 &&
-             recovered_pending->front().side==risk::PendingFillSideV1::OmsOnly);
+             recovered_pending->front().side==risk::PendingFillSideV1::OmsOnly &&
+             recovered_pending->front().oms_command_id==22);
       const auto another=gap_risk.admit(23,{201,1,10,300,7,99,
           contracts::Side::Buy,100,1,0});
       assert(another.admission);
@@ -299,13 +326,18 @@ int main() {
       assert(reverse_gap_fill);
       assert(gap_ingress.append(*reverse_gap_fill).ack==
              execution::AckLevel::BusinessApplied);
+      assert(!gap_risk.register_fill(another.admission->token,22,
+          *reverse_gap_fill,gap_oms,gap_ingress));
+      assert(gap_risk.register_fill(another.admission->token,25,
+          *reverse_gap_fill,gap_oms,gap_ingress));
       assert(gap_risk.consume_fill(another.admission->token,
           *reverse_gap_fill,gap_ingress)==risk::ConsumeStatusV1::Applied);
       assert(!gap_risk.oms_consistent(gap_oms));
       const auto risk_ahead=gap_risk.discover_unreconciled(
           gap_oms,*gap_sources);
       assert(risk_ahead && risk_ahead->size()==1 &&
-             risk_ahead->front().side==risk::PendingFillSideV1::RiskOnly);
+             risk_ahead->front().side==risk::PendingFillSideV1::RiskOnly &&
+             risk_ahead->front().oms_command_id==25);
     }
     {
       risk::DurableQuantityRiskLedgerV1 gap_risk(
@@ -320,12 +352,13 @@ int main() {
       const auto recovered_risk_ahead=gap_risk.discover_unreconciled(
           gap_oms,*gap_sources);
       assert(recovered_risk_ahead && recovered_risk_ahead->size()==1 &&
-             recovered_risk_ahead->front().side==risk::PendingFillSideV1::RiskOnly);
+             recovered_risk_ahead->front().side==risk::PendingFillSideV1::RiskOnly &&
+             recovered_risk_ahead->front().oms_command_id==25);
       assert(risk::ExternalFillReconcilerV1::apply(
           gap_risk,gap_oms,gap_ingress,2,804,25,*reverse_gap_fill)==
           risk::FillReconcileStatusV1::Invalid);
-      assert(risk::ExternalFillReconcilerV1::apply(
-          gap_risk,gap_oms,gap_ingress,2,805,25,*reverse_gap_fill)==
+      assert(risk::ExternalFillReconcilerV1::apply_discovered(
+          gap_risk,gap_oms,*gap_sources,recovered_risk_ahead->front())==
           risk::FillReconcileStatusV1::Applied);
       assert(gap_risk.oms_consistent(gap_oms));
       const auto complete=gap_risk.discover_unreconciled(gap_oms,*gap_sources);

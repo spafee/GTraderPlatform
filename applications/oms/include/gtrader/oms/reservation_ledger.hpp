@@ -587,5 +587,11 @@ public:
     if (found->second!=std::pair{reservation,lots}) return std::nullopt;
     return true;
   }
+  [[nodiscard]] bool command_id_used(std::uint64_t tenant,
+      std::uint64_t command_id) const {
+    std::lock_guard lock(mutex_);
+    return dedup_.contains({tenant,command_id}) ||
+           replace_dedup_.contains({tenant,command_id});
+  }
 };
 } // namespace gtrader::oms
