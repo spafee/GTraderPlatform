@@ -1,4 +1,5 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/contracts/external_cancel_v1.hpp>
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 
 #include <cassert>
@@ -88,6 +89,88 @@ int main() {
            after_late->executed==11 && after_late->available()==20);
   }
   std::filesystem::remove(external_path);
+
+  const auto checked_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-checked-cancel-" + std::to_string(::getpid()) + ".wal");
+  const gtrader::contracts::ExternalCancelConfirmedV1 stale_cancel{
+      {901,1,11,94,1,301,1001,1},7,5001,8001,72,
+      10,701,1,711,99,Side::Buy,5};
+  {
+    DurableReservationLedger oms(checked_path);
+    assert(oms.add({1,701,1,10,7,99,10,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(71,1,701,1,711,5)==Status::Ok);
+    assert(oms.request_cancel_external(72,1,711)==Status::Ok);
+    assert(oms.snapshot_hold(1,711)->lots==5);
+    assert(oms.apply_external_fill_v2(73,1,7,5001,711,9001,1)==Status::Ok);
+    assert(oms.confirm_cancel_external_v2(74,stale_cancel)==
+           Status::StaleRevision);
+    assert(oms.confirm_cancel_external_v2(74,stale_cancel)==
+           Status::StaleRevision);
+    assert(oms.snapshot(1,701)->external==4);
+    assert(oms.snapshot(1,701)->cancelled==0);
+    auto confirmed=stale_cancel;
+    confirmed.cancelled_lots=4;
+    confirmed.cancel_ack_id=8002;
+    confirmed.envelope.event_id=902;
+    confirmed.envelope.producer_sequence=2;
+    assert(oms.confirm_cancel_external_v2(75,confirmed)==Status::Ok);
+    assert(oms.confirm_cancel_external_v2(75,confirmed)==Status::Replay);
+    assert(oms.command_matches_external_cancel(75,confirmed));
+    assert(oms.command_id_used(1,75));
+    auto conflicting=confirmed;
+    conflicting.cancelled_lots=3;
+    assert(oms.confirm_cancel_external_v2(75,conflicting)==
+           Status::IdempotencyConflict);
+    assert(oms.snapshot(1,701)->cancelled==4);
+    assert(oms.add({1,702,1,10,7,99,2,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(77,1,702,1,712,2)==Status::Ok);
+    assert(oms.request_cancel_external(78,1,712)==Status::Ok);
+    auto reused_ack=confirmed;
+    reused_ack.envelope.event_id=903;
+    reused_ack.envelope.producer_sequence=3;
+    reused_ack.cancel_request_id=78;
+    reused_ack.order_id=702;
+    reused_ack.reservation_id=712;
+    reused_ack.cancelled_lots=2;
+    assert(oms.confirm_cancel_external_v2(79,reused_ack)==
+           Status::IdempotencyConflict);
+    assert(oms.snapshot(1,702)->external==2 &&
+           oms.snapshot(1,702)->cancelled==0);
+  }
+  {
+    DurableReservationLedger recovered(checked_path);
+    assert(recovered.healthy());
+    assert(recovered.confirm_cancel_external_v2(74,stale_cancel)==
+           Status::StaleRevision);
+    auto confirmed=stale_cancel;
+    confirmed.cancelled_lots=4;
+    confirmed.cancel_ack_id=8002;
+    confirmed.envelope.event_id=902;
+    confirmed.envelope.producer_sequence=2;
+    assert(recovered.confirm_cancel_external_v2(75,confirmed)==Status::Replay);
+    assert(recovered.command_matches_external_cancel(75,confirmed));
+    assert(recovered.command_id_used(1,75));
+    assert(recovered.snapshot(1,701)->cancelled==4);
+    assert(recovered.confirm_cancel_external_v2(80,confirmed)==Status::Replay);
+    auto reused_ack=confirmed;
+    reused_ack.envelope.event_id=903;
+    reused_ack.envelope.producer_sequence=3;
+    reused_ack.cancel_request_id=78;
+    reused_ack.order_id=702;
+    reused_ack.reservation_id=712;
+    reused_ack.cancelled_lots=2;
+    assert(recovered.confirm_cancel_external_v2(79,reused_ack)==
+           Status::IdempotencyConflict);
+    reused_ack.cancel_ack_id=8003;
+    reused_ack.envelope.event_id=902;
+    assert(recovered.confirm_cancel_external_v2(81,reused_ack)==
+           Status::IdempotencyConflict);
+    assert(recovered.snapshot(1,702)->external==2);
+    assert(recovered.apply_external_fill_v2(76,1,7,5001,711,9002,1)==
+           Status::Ok);
+    assert(recovered.snapshot(1,701)->cancelled==3);
+  }
+  std::filesystem::remove(checked_path);
 
   const auto scoped_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-scoped-" + std::to_string(::getpid()) + ".wal");
@@ -314,7 +397,7 @@ int main() {
   const auto unknown_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
   bytes.resize(100);
-  bytes[9]=7;
+  bytes[9]=8;
   {
     std::ofstream output(unknown_path,std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()),100);

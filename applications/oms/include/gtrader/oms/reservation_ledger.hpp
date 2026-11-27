@@ -1,6 +1,7 @@
 #pragma once
 #include <gtrader/contracts/execution_v1.hpp>
 #include <gtrader/contracts/execution_correction_v2.hpp>
+#include <gtrader/contracts/external_cancel_v1.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -31,23 +32,30 @@ struct View {
 struct ReservationView {
   std::uint64_t order{},revision{},lots{},peer{};
   Route route{};
+  bool cancel_pending{},cancel_confirmed{};
+  std::uint64_t cancelled_lots{},cancel_request_id{};
 };
 class ReservationLedger {
   using Key=std::pair<std::uint64_t,std::uint64_t>;
   using ScopedKey=std::tuple<std::uint64_t,std::uint64_t,
                              std::uint64_t,std::uint64_t>;
+  using CancelEventKey=std::tuple<std::uint64_t,std::uint64_t,
+                                  std::uint64_t,std::uint64_t>;
   using Command=std::tuple<std::uint64_t,std::uint64_t,std::uint8_t,
       std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,
       std::uint64_t,std::uint64_t,std::uint64_t>;
   struct CommandRecord { Command payload; Status first_result; };
   using ReplaceCommand=std::array<std::uint64_t,15>;
   struct ReplaceCommandRecord { ReplaceCommand payload; Status first_result; };
+  using CancelCommand=std::array<std::uint64_t,20>;
+  struct CancelCommandRecord { CancelCommand payload; Status first_result; };
   struct Hold {
     std::uint64_t order{},revision{},lots{},peer{};
     Route route{};
     bool cancel_pending{};
     bool cancel_confirmed{};
     std::uint64_t cancelled_lots{};
+    std::uint64_t cancel_request_id{};
   };
   struct Fill {
     std::uint64_t buy_res{},sell_res{},buy_exec{},sell_exec{},lots{};
@@ -65,12 +73,16 @@ class ReservationLedger {
   std::map<ScopedKey,std::uint64_t> replaced_external_executions_;
   std::map<Key,CommandRecord> dedup_;
   std::map<Key,ReplaceCommandRecord> replace_dedup_;
+  std::map<Key,CancelCommandRecord> cancel_dedup_;
+  std::map<ScopedKey,CancelCommand> cancel_acks_;
+  std::map<CancelEventKey,CancelCommand> cancel_events_;
   View* find(std::uint64_t tenant,std::uint64_t id) {
     auto it=orders_.find({tenant,id});
     return it==orders_.end()?nullptr:&it->second;
   }
   std::optional<Status> replay(const Command& cmd) const {
-    if (replace_dedup_.contains({std::get<1>(cmd),std::get<0>(cmd)}))
+    if (replace_dedup_.contains({std::get<1>(cmd),std::get<0>(cmd)}) ||
+        cancel_dedup_.contains({std::get<1>(cmd),std::get<0>(cmd)}))
       return Status::IdempotencyConflict;
     auto it=dedup_.find({std::get<1>(cmd),std::get<0>(cmd)});
     if(it==dedup_.end()) return std::nullopt;
@@ -92,6 +104,23 @@ class ReservationLedger {
       replacement_attempts_.emplace(
           ScopedKey{cmd[1],cmd[2],cmd[3],cmd[5]},
           ReplaceCommandRecord{cmd,result});
+    return result;
+  }
+  static CancelCommand cancel_command(std::uint64_t command_id,
+      const contracts::ExternalCancelConfirmedV1& fact) {
+    const auto& e=fact.envelope;
+    return {command_id,e.event_id,e.tenant_id,e.partition_key,
+        e.producer_id,e.producer_sequence,e.correlation_id,e.causation_id,
+        e.schema_version,fact.venue_id,fact.venue_session_id,
+        fact.cancel_ack_id,fact.cancel_request_id,fact.account_id,
+        fact.order_id,fact.order_revision,fact.reservation_id,
+        fact.instrument_id,static_cast<std::uint64_t>(fact.side),
+        fact.cancelled_lots};
+  }
+  Status done_cancel(const CancelCommand& cmd,Status result) {
+    if (cmd[0] && cmd[2])
+      cancel_dedup_.emplace(Key{cmd[2],cmd[0]},
+                            CancelCommandRecord{cmd,result});
     return result;
   }
 public:
@@ -191,6 +220,7 @@ public:
       return done(cmd,Status::ReservationNotFound);
     if(it->second.cancel_pending) return done(cmd,Status::Replay);
     it->second.cancel_pending=true;
+    it->second.cancel_request_id=command_id;
     return done(cmd,Status::Ok);
   }
   Status apply_external_fill(std::uint64_t command_id,std::uint64_t tenant,
@@ -293,7 +323,8 @@ public:
       return old->second.payload==cmd
           ? (old->second.first_result==Status::Ok ? Status::Replay :
              old->second.first_result) : Status::IdempotencyConflict;
-    if (dedup_.contains({tenant,command_id}))
+    if (dedup_.contains({tenant,command_id}) ||
+        cancel_dedup_.contains({tenant,command_id}))
       return Status::IdempotencyConflict;
     if (const auto prior=replacement_attempts_.find(
             {tenant,venue,session,correction_id});
@@ -441,6 +472,59 @@ public:
     it->second.cancel_confirmed=true;
     return done(cmd,Status::Ok);
   }
+  Status confirm_cancel_external_v2(std::uint64_t command_id,
+      const contracts::ExternalCancelConfirmedV1& fact) {
+    std::lock_guard lock(mutex_);
+    const auto cmd=cancel_command(command_id,fact);
+    const Key key{fact.envelope.tenant_id,command_id};
+    if (const auto old=cancel_dedup_.find(key);old!=cancel_dedup_.end())
+      return old->second.payload==cmd
+          ? (old->second.first_result==Status::Ok ? Status::Replay :
+             old->second.first_result) : Status::IdempotencyConflict;
+    if (dedup_.contains(key) || replace_dedup_.contains(key))
+      return Status::IdempotencyConflict;
+    if (!command_id || !fact.valid()) return done_cancel(cmd,Status::Invalid);
+    const ScopedKey ack_key{fact.envelope.tenant_id,fact.venue_id,
+                            fact.venue_session_id,fact.cancel_ack_id};
+    const CancelEventKey event_key{fact.envelope.tenant_id,
+        fact.envelope.producer_id,fact.envelope.partition_key,
+        fact.envelope.event_id};
+    const auto same_fact=[&cmd](const CancelCommand& old) {
+      return std::equal(old.begin()+1,old.end(),cmd.begin()+1);
+    };
+    if (const auto old=cancel_acks_.find(ack_key);old!=cancel_acks_.end())
+      return done_cancel(cmd,same_fact(old->second) ? Status::Replay :
+                                                      Status::IdempotencyConflict);
+    if (const auto old=cancel_events_.find(event_key);
+        old!=cancel_events_.end())
+      return done_cancel(cmd,same_fact(old->second) ? Status::Replay :
+                                                      Status::IdempotencyConflict);
+    auto it=holds_.find({fact.envelope.tenant_id,fact.reservation_id});
+    if (it==holds_.end() || it->second.route!=Route::External ||
+        !it->second.cancel_pending)
+      return done_cancel(cmd,Status::ReservationNotFound);
+    const auto order=orders_.find({fact.envelope.tenant_id,it->second.order});
+    if (order==orders_.end() || it->second.order!=fact.order_id ||
+        it->second.revision!=fact.order_revision ||
+        it->second.cancel_request_id!=fact.cancel_request_id ||
+        order->second.order.account!=fact.account_id ||
+        order->second.order.venue!=fact.venue_id ||
+        order->second.order.instrument!=fact.instrument_id ||
+        order->second.order.side!=fact.side)
+      return done_cancel(cmd,Status::IdempotencyConflict);
+    if (it->second.lots!=fact.cancelled_lots)
+      return done_cancel(cmd,Status::StaleRevision);
+    auto& view=order->second;
+    view.external-=it->second.lots;
+    view.cancelled+=it->second.lots;
+    it->second.cancelled_lots=it->second.lots;
+    it->second.lots=0;
+    it->second.cancel_pending=false;
+    it->second.cancel_confirmed=true;
+    cancel_acks_.emplace(ack_key,cmd);
+    cancel_events_.emplace(event_key,cmd);
+    return done_cancel(cmd,Status::Ok);
+  }
   // Applies a confirmed two-leg economic fact pair to an existing hold.
   // Call only after both reports reached BusinessApplied in ingress.
   Status apply_pair_fill(std::uint64_t command_id,std::uint64_t tenant,
@@ -563,7 +647,9 @@ public:
     auto it=holds_.find({tenant,reservation});
     if(it==holds_.end()) return std::nullopt;
     const auto& hold=it->second;
-    return ReservationView{hold.order,hold.revision,hold.lots,hold.peer,hold.route};
+    return ReservationView{hold.order,hold.revision,hold.lots,hold.peer,
+        hold.route,hold.cancel_pending,hold.cancel_confirmed,
+        hold.cancelled_lots,hold.cancel_request_id};
   }
   [[nodiscard]] bool external_fill_recorded(
       std::uint64_t tenant,std::uint64_t venue,
@@ -591,7 +677,17 @@ public:
       std::uint64_t command_id) const {
     std::lock_guard lock(mutex_);
     return dedup_.contains({tenant,command_id}) ||
-           replace_dedup_.contains({tenant,command_id});
+           replace_dedup_.contains({tenant,command_id}) ||
+           cancel_dedup_.contains({tenant,command_id});
+  }
+  [[nodiscard]] bool command_matches_external_cancel(
+      std::uint64_t command_id,
+      const contracts::ExternalCancelConfirmedV1& fact) const {
+    std::lock_guard lock(mutex_);
+    const auto old=cancel_dedup_.find({fact.envelope.tenant_id,command_id});
+    return old!=cancel_dedup_.end() &&
+           old->second.payload==cancel_command(command_id,fact) &&
+           old->second.first_result==Status::Ok;
   }
   [[nodiscard]] bool command_matches_external_fill(
       std::uint64_t tenant,std::uint64_t command_id,
