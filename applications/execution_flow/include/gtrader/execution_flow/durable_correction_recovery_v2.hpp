@@ -28,6 +28,11 @@ struct CorrectionBindingV2 {
   }
 };
 
+// Bind a logical correction to the currently open named GTC2 descriptor.
+[[nodiscard]] std::optional<CorrectionBindingV2> bind_correction_file(
+    CorrectionBindingV2 logical,
+    const execution::DurableCorrectionJournalV2& corrections);
+
 enum class CorrectionRecoveryStatusV2 : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
 };

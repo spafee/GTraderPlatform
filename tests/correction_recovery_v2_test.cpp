@@ -273,11 +273,13 @@ int main() {
     assert(!recovery.checkpointed());
   }
   {
-    struct stat info{};
-    assert(::stat(correction_path.c_str(),&info)==0);
     auto bound=binding;
-    bound.correction_file={static_cast<std::uint64_t>(info.st_dev),
-                           static_cast<std::uint64_t>(info.st_ino)};
+    {
+      DurableCorrectionJournalV2 corrections(correction_path);
+      const auto created=bind_correction_file(binding,corrections);
+      assert(created);
+      bound=*created;
+    }
     const auto bound_path=directory/"bound.gtr";
     {
       DurableCorrectionRecoveryV2 recovery(bound_path,bound);
@@ -317,6 +319,10 @@ int main() {
       assert(unbound.healthy());
       assert(!positions::PositionDeltaProjectionV2::rebuild(
           ingress,unbound,oms,recovery));
+      const auto detached=directory/"detached-unbound.gtc";
+      std::filesystem::rename(correction_path,detached);
+      assert(!bind_correction_file(binding,unbound));
+      std::filesystem::rename(detached,correction_path);
     }
     { std::ofstream tail(correction_path,std::ios::binary|std::ios::app);
       tail.write("GTC2",4); }

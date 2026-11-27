@@ -135,6 +135,18 @@ bool write_frame(int fd,const std::vector<std::uint8_t>& frame) {
 }
 } // namespace
 
+std::optional<CorrectionBindingV2> bind_correction_file(
+    CorrectionBindingV2 logical,
+    const execution::DurableCorrectionJournalV2& corrections) {
+  if (logical.correction_file.device || logical.correction_file.inode)
+    return std::nullopt;
+  const auto identity=corrections.file_identity();
+  if (!identity) return std::nullopt;
+  logical.correction_file=*identity;
+  if (!corrections.path_identity_matches()) return std::nullopt;
+  return logical;
+}
+
 DurableCorrectionRecoveryV2::DurableCorrectionRecoveryV2(
     std::filesystem::path path,std::optional<CorrectionBindingV2> requested)
     :path_(std::move(path)) {

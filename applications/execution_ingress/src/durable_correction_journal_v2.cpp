@@ -206,6 +206,16 @@ bool DurableCorrectionJournalV2::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 &&
          same_file(descriptor_,path_,expected_file_);
 }
+std::optional<CorrectionFileIdentityV2>
+DurableCorrectionJournalV2::file_identity() const noexcept {
+  if (!path_identity_matches()) return std::nullopt;
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || !S_ISREG(info.st_mode) ||
+      !path_identity_matches()) return std::nullopt;
+  return CorrectionFileIdentityV2{
+      static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino)};
+}
 bool DurableCorrectionJournalV2::matches_file_identity(
     CorrectionFileIdentityV2 expected) const noexcept {
   return expected.device && expected.inode && expected_file_ &&
