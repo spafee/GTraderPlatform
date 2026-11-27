@@ -36,7 +36,13 @@ int main() {
         manifest_path);
     assert(manifest && registry.healthy());
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
+    const auto empty_cut=risk.journal_position();
+    assert(empty_cut && (*empty_cut)[2]==0);
     assert(risk.healthy() && risk.set_limit({1,10,99},5));
+    const auto limit_cut=risk.journal_position();
+    assert(limit_cut && (*limit_cut)[0]==(*empty_cut)[0] &&
+           (*limit_cut)[1]==(*empty_cut)[1] &&
+           (*limit_cut)[2]>(*empty_cut)[2]);
     auto invalid=intent;
     invalid.limit_price_ticks=-1;
     assert(risk.admit(99,invalid).status==
@@ -60,6 +66,14 @@ int main() {
     assert(risk.consume_fill(admitted.admission->token,fill,ingress)==
            risk::ConsumeStatusV1::Applied);
     assert(risk.reserved_lots({1,10,99})==0);
+    const auto final_cut=risk.journal_position();
+    assert(final_cut && (*final_cut)[2]>(*limit_cut)[2]);
+    const auto moved=dir/"moved-risk.grk";
+    std::filesystem::rename(risk_path,moved);
+    std::filesystem::copy_file(moved,risk_path);
+    assert(!risk.journal_position());
+    std::filesystem::remove(risk_path);
+    std::filesystem::rename(moved,risk_path);
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(

@@ -72,6 +72,9 @@ public:
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] RiskJournalStatusV1 status() const noexcept { return status_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  // Observed file cut only; it does not prove consumer reconciliation.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
+      const noexcept;
   [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
                                std::uint64_t maximum);
   [[nodiscard]] AdmissionResultV1 admit(

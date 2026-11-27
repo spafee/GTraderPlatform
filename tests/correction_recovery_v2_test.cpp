@@ -63,6 +63,10 @@ int main() {
     oms::DurableReservationLedger oms(oms_path);
     DurableCorrectionRecoveryV2 recovery(binding_path,binding);
     assert(recovery.healthy() && !recovery.checkpointed());
+    const auto correction_empty=corrections.journal_position();
+    const auto recovery_initial=recovery.journal_position();
+    assert(correction_empty && (*correction_empty)[2]==0);
+    assert(recovery_initial && (*recovery_initial)[2]>0);
     const TradeReportV1 original{
         {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
         contracts::Side::Buy,4,100};
@@ -80,6 +84,24 @@ int main() {
     assert(recovery.reconcile(ingress,corrections,oms)==
            CorrectionFlowStatusV2::Applied);
     assert(recovery.checkpointed());
+    const auto correction_cut=corrections.journal_position();
+    const auto recovery_cut=recovery.journal_position();
+    assert(correction_cut && (*correction_cut)[2]>(*correction_empty)[2]);
+    assert(recovery_cut && (*recovery_cut)[0]==(*recovery_initial)[0] &&
+           (*recovery_cut)[1]==(*recovery_initial)[1] &&
+           (*recovery_cut)[2]>(*recovery_initial)[2]);
+    const auto moved_correction=directory/"moved-correction.gtc";
+    std::filesystem::rename(correction_path,moved_correction);
+    std::filesystem::copy_file(moved_correction,correction_path);
+    assert(!corrections.journal_position());
+    std::filesystem::remove(correction_path);
+    std::filesystem::rename(moved_correction,correction_path);
+    const auto moved_recovery=directory/"moved-reverse.gtr";
+    std::filesystem::rename(binding_path,moved_recovery);
+    std::filesystem::copy_file(moved_recovery,binding_path);
+    assert(!recovery.journal_position());
+    std::filesystem::remove(binding_path);
+    std::filesystem::rename(moved_recovery,binding_path);
     assert(oms.snapshot(1,901)->executed==0);
   }
   const auto competing_raw_path=directory/"competing-raw.gtw";

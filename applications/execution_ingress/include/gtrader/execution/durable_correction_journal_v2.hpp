@@ -2,6 +2,7 @@
 
 #include <gtrader/execution/correction_v2.hpp>
 
+#include <array>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -38,6 +39,9 @@ public:
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  // Device, inode, and observed byte position; not business application.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
+      const noexcept;
   [[nodiscard]] std::optional<CorrectionFileIdentityV2> file_identity()
       const noexcept;
   [[nodiscard]] bool matches_file_identity(
