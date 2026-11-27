@@ -16,6 +16,7 @@ namespace {
 
 constexpr std::size_t kFixedSize=68;
 constexpr std::size_t kMaxPathSize=4096;
+constexpr std::size_t kMaxCutSources=1024;
 constexpr std::uint32_t kMarker=0x434f4d54;
 
 void put_u16(std::vector<std::uint8_t>& out,std::uint16_t value) {
@@ -110,6 +111,24 @@ bool same_registration(const RegisteredIngressSourceV1& a,
   return same_stream(a.stream,b.stream) && a.path==b.path &&
          a.device==b.device && a.inode==b.inode;
 }
+bool same_registrations(
+    const std::vector<RegisteredIngressSourceV1>& a,
+    const std::vector<RegisteredIngressSourceV1>& b) {
+  return a.size()==b.size() &&
+         std::equal(a.begin(),a.end(),b.begin(),same_registration);
+}
+bool registered_paths_match(
+    const std::vector<RegisteredIngressSourceV1>& sources) {
+  for (const auto& source:sources) {
+    struct stat info{};
+    if (::lstat(source.path.c_str(),&info)!=0 ||
+        !S_ISREG(info.st_mode) ||
+        static_cast<std::uint64_t>(info.st_dev)!=source.device ||
+        static_cast<std::uint64_t>(info.st_ino)!=source.inode)
+      return false;
+  }
+  return true;
+}
 std::vector<std::uint8_t> encode(const RegisteredIngressSourceV1& source) {
   const auto path=source.path.string();
   std::vector<std::uint8_t> frame{'G','T','S','1'};
@@ -144,6 +163,45 @@ bool decode(const std::vector<std::uint8_t>& frame,
   return source.stream.tenant_id && source.stream.producer_id &&
          source.stream.partition_key && source.stream.epoch &&
          source.device && source.inode && valid_path(source.path);
+}
+
+struct DecodedRegistryCut {
+  std::uint32_t checksum{};
+  std::vector<RegisteredIngressSourceV1> sources;
+};
+std::optional<DecodedRegistryCut> read_registry_prefix(
+    int descriptor,std::size_t size) {
+  if (!size || size>kMaxCutSources*(kFixedSize+kMaxPathSize))
+    return std::nullopt;
+  std::vector<std::uint8_t> bytes(size);
+  if (!read_exact(descriptor,0,bytes)) return std::nullopt;
+  DecodedRegistryCut result;
+  result.checksum=checksum(bytes.data(),bytes.size());
+  std::size_t offset{};
+  while (offset<size) {
+    if (size-offset<8 || result.sources.size()==kMaxCutSources ||
+        bytes[offset]!='G' || bytes[offset+1]!='T' ||
+        bytes[offset+2]!='S' || bytes[offset+3]!='1')
+      return std::nullopt;
+    std::vector<std::uint8_t> header(bytes.begin()+static_cast<std::ptrdiff_t>(offset),
+                                      bytes.begin()+static_cast<std::ptrdiff_t>(offset+8));
+    const auto length=read_u32(header,4);
+    if (length<kFixedSize || length>kFixedSize+kMaxPathSize ||
+        length>size-offset) return std::nullopt;
+    std::vector<std::uint8_t> frame(
+        bytes.begin()+static_cast<std::ptrdiff_t>(offset),
+        bytes.begin()+static_cast<std::ptrdiff_t>(offset+length));
+    RegisteredIngressSourceV1 source;
+    if (!decode(frame,source) ||
+        std::any_of(result.sources.begin(),result.sources.end(),
+            [&](const auto& prior) {
+              return same_stream(prior.stream,source.stream) ||
+                     prior.path==source.path;
+            })) return std::nullopt;
+    result.sources.push_back(std::move(source));
+    offset+=length;
+  }
+  return result;
 }
 
 } // namespace
@@ -239,6 +297,7 @@ void DurableIngressSourceRegistry::recover(SourceRegistryOpenMode mode) {
 }
 bool DurableIngressSourceRegistry::register_source(
     const execution::ExecutionIngressJournal& ingress) {
+  std::lock_guard lock(cut_mutex_);
   if (!healthy_ || !same_file(descriptor_,path_) ||
       !ingress.path_identity_matches() ||
       !valid_path(ingress.path())) {
@@ -277,6 +336,68 @@ bool DurableIngressSourceRegistry::register_source(
   }
   sources_.push_back(source);
   return true;
+}
+
+std::optional<SourceRegistryCutV1>
+DurableIngressSourceRegistry::capture_cut() const {
+  std::lock_guard lock(cut_mutex_);
+  struct stat before{},after{};
+  if (!healthy_ || descriptor_<0 || !same_file(descriptor_,path_) ||
+      ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_) ||
+      ::fstat(descriptor_,&before)!=0 || before.st_size<=0 ||
+      static_cast<std::uint64_t>(before.st_size)>
+          kMaxCutSources*(kFixedSize+kMaxPathSize)) return std::nullopt;
+  const auto parsed=read_registry_prefix(
+      descriptor_,static_cast<std::size_t>(before.st_size));
+  if (!parsed || !same_registrations(parsed->sources,sources_) ||
+      !registered_paths_match(parsed->sources) ||
+      !same_file(descriptor_,path_) || ::fstat(descriptor_,&after)!=0 ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size) return std::nullopt;
+  SourceRegistryCutV1 result;
+  result.device=static_cast<std::uint64_t>(before.st_dev);
+  result.inode=static_cast<std::uint64_t>(before.st_ino);
+  result.byte_size=static_cast<std::uint64_t>(before.st_size);
+  result.prefix_crc32=parsed->checksum;
+  result.sources=parsed->sources;
+  return result;
+}
+
+bool DurableIngressSourceRegistry::verify_cut(
+    const SourceRegistryCutV1& cut,SourceCutMatchMode mode) const {
+  std::lock_guard lock(cut_mutex_);
+  struct stat before{},after{};
+  if (!healthy_ || descriptor_<0 || cut.version!=1 ||
+      (mode!=SourceCutMatchMode::Exact &&
+       mode!=SourceCutMatchMode::Prefix) || !cut.device ||
+      !cut.inode || !cut.byte_size || cut.sources.empty() ||
+      cut.sources.size()>kMaxCutSources || !same_file(descriptor_,path_) ||
+      ::fstat(descriptor_,&before)!=0 || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_dev)!=cut.device ||
+      static_cast<std::uint64_t>(before.st_ino)!=cut.inode ||
+      static_cast<std::uint64_t>(before.st_size)<cut.byte_size ||
+      static_cast<std::uint64_t>(before.st_size)>
+          kMaxCutSources*(kFixedSize+kMaxPathSize) ||
+      (mode==SourceCutMatchMode::Exact &&
+       static_cast<std::uint64_t>(before.st_size)!=cut.byte_size))
+    return false;
+  const auto current=read_registry_prefix(
+      descriptor_,static_cast<std::size_t>(before.st_size));
+  const auto recorded=read_registry_prefix(
+      descriptor_,static_cast<std::size_t>(cut.byte_size));
+  if (!current || !recorded ||
+      !same_registrations(current->sources,sources_) ||
+      !same_registrations(recorded->sources,cut.sources) ||
+      current->sources.size()<recorded->sources.size() ||
+      !std::equal(recorded->sources.begin(),recorded->sources.end(),
+                  current->sources.begin(),same_registration) ||
+      recorded->checksum!=cut.prefix_crc32 ||
+      !registered_paths_match(current->sources) ||
+      !same_file(descriptor_,path_) || ::fstat(descriptor_,&after)!=0 ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size) return false;
+  return mode==SourceCutMatchMode::Prefix ||
+         current->sources.size()==cut.sources.size();
 }
 
 RegisteredSourceOpenResultV1 open_registered_sources_observed(

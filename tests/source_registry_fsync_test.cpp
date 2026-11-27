@@ -114,6 +114,17 @@ int main() {
     assert(survived.healthy() && survived.sources().size()==1);
     assert(survived.sources()[0].stream.epoch==42);
     assert(survived.sources()[0].path==wal_path);
+    struct stat info{};
+    assert(::stat(registry_path.c_str(),&info)==0);
+    target_device=info.st_dev; target_inode=info.st_ino;
+    inject_failure=true;
+    assert(!survived.capture_cut());
+    inject_failure=false;
+    assert(failed_syncs==1);
+    const auto confirmed=survived.capture_cut();
+    assert(confirmed && confirmed->sources.size()==1);
+    assert(survived.verify_cut(*confirmed,
+        execution_flow::SourceCutMatchMode::Exact));
   }
   fs::resize_file(registry_path,0); // model loss of the unacknowledged frame
   {

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -26,6 +27,17 @@ struct RegisteredIngressSourceV1 {
   std::uint64_t inode{};
 };
 
+enum class SourceCutMatchMode : std::uint8_t { Exact, Prefix };
+
+// GTS1's immutable observed prefix. Prefix verification only preserves
+// historical evidence; it does not certify the current active source set.
+struct SourceRegistryCutV1 {
+  std::uint16_t version{1};
+  std::uint64_t device{},inode{},byte_size{};
+  std::uint32_t prefix_crc32{};
+  std::vector<RegisteredIngressSourceV1> sources;
+};
+
 // Local append-only stream-to-WAL registry. Register an open healthy journal
 // before exposing a route that may reference it.
 class DurableIngressSourceRegistry {
@@ -34,6 +46,7 @@ class DurableIngressSourceRegistry {
   bool healthy_{};
   SourceRegistryStatus status_{SourceRegistryStatus::IoError};
   std::vector<RegisteredIngressSourceV1> sources_;
+  mutable std::mutex cut_mutex_;
 
   void fail(SourceRegistryStatus status) noexcept;
   void recover(SourceRegistryOpenMode mode);
@@ -58,6 +71,9 @@ public:
       const noexcept { return sources_; }
   [[nodiscard]] bool register_source(
       const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] std::optional<SourceRegistryCutV1> capture_cut() const;
+  [[nodiscard]] bool verify_cut(const SourceRegistryCutV1& cut,
+                                SourceCutMatchMode mode) const;
 };
 
 using OpenedIngressSourcesV1=
