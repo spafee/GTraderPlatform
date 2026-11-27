@@ -71,6 +71,17 @@ bool read_all(int fd,Bytes& bytes) {
   }
   return true;
 }
+bool read_at(int fd,Bytes& bytes) {
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
+                         static_cast<off_t>(at));
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) return false;
+    at+=static_cast<std::size_t>(n);
+  }
+  return true;
+}
 auto key(const execution::IngressStreamV1& stream) {
   return std::tuple{stream.tenant_id,stream.producer_id,
                     stream.partition_key,stream.epoch};
@@ -237,21 +248,53 @@ bool SimulatedProducerEpochV1::close(
   status_=SimulatedProducerStatusV1::Closed;
   // A direct Ingress bypass can advance the WAL while the close frame syncs.
   // The frame still closes this adapter; its terminal claim then fails closed.
-  return candidate.matches(source_,registry_);
+  return closed_and_matches(candidate);
 }
 
 bool SimulatedProducerEpochV1::closed_and_matches(
     const SimulatedTerminalCandidateV1& candidate) const {
   const auto identity=source_.file_identity();
-  return status_==SimulatedProducerStatusV1::Closed && file_matches() &&
-         identity && identity->device==wal_device_ &&
-         identity->inode==wal_inode_ &&
-         candidate.terminal_sequence()==terminal_sequence_ &&
-         candidate.file_identity()==
-             std::pair{candidate_device_,candidate_inode_} &&
-         candidate.wal_identity()==std::pair{wal_device_,wal_inode_} &&
-         key(candidate.stream())==key(source_.stream()) &&
-         candidate.matches(source_,registry_);
+  if (status_!=SimulatedProducerStatusV1::Closed || !file_matches() ||
+      !identity || identity->device!=wal_device_ ||
+      identity->inode!=wal_inode_ ||
+      candidate.terminal_sequence()!=terminal_sequence_ ||
+      candidate.file_identity()!=
+          std::pair{candidate_device_,candidate_inode_} ||
+      candidate.wal_identity()!=std::pair{wal_device_,wal_inode_} ||
+      key(candidate.stream())!=key(source_.stream())) return false;
+  const auto record_matches=[&]() {
+    struct stat before{},after{};
+    if (::fstat(descriptor_,&before)!=0 ||
+        before.st_size!=static_cast<off_t>(kFrame) ||
+        !file_matches()) return false;
+    Bytes bytes(kFrame);
+    if (!read_at(descriptor_,bytes) || ::fstat(descriptor_,&after)!=0 ||
+        before.st_size!=after.st_size ||
+#ifdef __APPLE__
+        before.st_mtimespec.tv_sec!=after.st_mtimespec.tv_sec ||
+        before.st_mtimespec.tv_nsec!=after.st_mtimespec.tv_nsec ||
+        before.st_ctimespec.tv_sec!=after.st_ctimespec.tv_sec ||
+        before.st_ctimespec.tv_nsec!=after.st_ctimespec.tv_nsec ||
+#else
+        before.st_mtim.tv_sec!=after.st_mtim.tv_sec ||
+        before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec ||
+        before.st_ctim.tv_sec!=after.st_ctim.tv_sec ||
+        before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec ||
+#endif
+        !file_matches() || bytes[0]!='G' || bytes[1]!='T' ||
+        bytes[2]!='P' || bytes[3]!='1' || get(bytes,4,4)!=kFrame ||
+        get(bytes,8,2)!=1 || get(bytes,kFrame-4,4)!=kMarker ||
+        get(bytes,kFrame-8,4)!=crc(bytes.data(),kFrame-8)) return false;
+    const execution::IngressStreamV1 stream{
+        get(bytes,10,8),get(bytes,18,8),get(bytes,26,8),get(bytes,34,8)};
+    return key(stream)==key(source_.stream()) &&
+        get(bytes,42,8)==wal_device_ && get(bytes,50,8)==wal_inode_ &&
+        get(bytes,58,8)==terminal_sequence_ &&
+        get(bytes,66,8)==candidate_device_ &&
+        get(bytes,74,8)==candidate_inode_;
+  };
+  return record_matches() && candidate.matches(source_,registry_) &&
+      record_matches();
 }
 
 } // namespace gtrader::gateway_sim

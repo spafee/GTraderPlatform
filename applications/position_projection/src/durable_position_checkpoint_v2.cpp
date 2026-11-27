@@ -587,4 +587,12 @@ bool DurablePositionCheckpointV2::verify(
       file_cut(path_)==current_file_cut_ && history_valid(history_);
 }
 
+std::optional<std::array<std::uint64_t,4>>
+DurablePositionCheckpointV2::validated_checkpoint_file_cut() const {
+  if (!healthy_ || !current_payload_ || !current_file_cut_ ||
+      !same_file(descriptor_,path_) || file_cut(path_)!=current_file_cut_ ||
+      !history_valid(history_)) return std::nullopt;
+  return current_file_cut_;
+}
+
 } // namespace gtrader::positions

@@ -47,6 +47,9 @@ public:
   [[nodiscard]] SimulatedProducerStatusV1 status() const noexcept {
     return status_;
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] execution::IngressAppendResult send_trade(
       const execution::TradeReportV1& report);
   [[nodiscard]] execution::IngressAppendResult send_non_economic(

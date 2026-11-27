@@ -122,6 +122,8 @@ int main() {
     assert(consumer.healthy());
     assert(consumer.capture(1,*manifest,registry,oms,{location}));
     assert(consumer.verify(*manifest,registry,oms,{location}));
+    const auto consumer_cut=consumer.validated_checkpoint_file_cut();
+    assert(consumer_cut && (*consumer_cut)[2]==fs::file_size(consumer_path));
     first_checkpoint_size=fs::file_size(consumer_path);
     assert(!positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{}));
@@ -409,6 +411,7 @@ int main() {
           positions::PositionCheckpointOpenModeV2::RecoverExisting);
       assert(!damaged.healthy() &&
              damaged.status()==positions::PositionCheckpointStatusV2::Corrupt);
+      assert(!damaged.validated_checkpoint_file_cut());
       assert(fs::file_size(consumer_path)==total+torn_suffix.size());
     }
     assert(::ftruncate(fd,static_cast<off_t>(total))==0 && ::fsync(fd)==0);

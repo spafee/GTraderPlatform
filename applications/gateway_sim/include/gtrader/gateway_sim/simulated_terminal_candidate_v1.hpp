@@ -38,6 +38,9 @@ public:
   [[nodiscard]] const execution::IngressStreamV1& stream() const noexcept {
     return stream_;
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> wal_identity()
       const noexcept { return {wal_device_,wal_inode_}; }
   [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> file_identity()
