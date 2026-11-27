@@ -57,9 +57,9 @@ Files: `applications/risk/include/gtrader/risk/quantity_risk_ledger_v1.hpp`, `ap
 
 Files: add a focused cancel reconciler under `applications/risk/include/gtrader/risk/` and `applications/risk/src/`; update `applications/ems/src/route_planner_v1.cpp`, `tests/offline_risk_route_test.cpp`, CMake and ADR-0010.
 
-- [ ] Write a failing integration test for Ingress-only, OMS-only, Risk-only and neither-side crash windows on two registered streams. Assert no new route until complete recovery.
-- [ ] Preflight every registered source and exact fact binding, then idempotently apply OMS confirmation and Risk transfer. A missing binding or stale OMS expected residual must change neither economic journal in a new attempt.
-- [ ] Reopen all journals and verify deterministic gap discovery/retry, duplicate replay, source replacement rejection and late-fill liability reconciliation.
+- [x] Write a failing integration test for Ingress-only, OMS-only, Risk-only and neither-side crash windows on two registered streams. Assert no new route until complete recovery.
+- [x] Preflight every registered source and exact fact binding, then idempotently apply OMS confirmation and Risk transfer. A missing binding or stale OMS expected residual must change neither economic journal in a new attempt.
+- [x] Reopen all journals and verify deterministic gap discovery/retry, duplicate replay, source replacement rejection and late-fill liability reconciliation.
 - [ ] Run full local Debug/Release build and CTest, request independent code review, push an isolated Draft PR stacked on the design PR, and record exact-head CI results without bypassing protection.
 
 ## Final acceptance

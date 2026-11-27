@@ -28,6 +28,15 @@ struct PendingExternalFillV1 {
   std::size_t source_index{};
   PendingFillSideV1 side{PendingFillSideV1::MissingBoth};
 };
+enum class PendingCancelSideV1 : std::uint8_t {
+  MissingBoth, RiskOnly, OmsOnly
+};
+struct PendingExternalCancelV1 {
+  contracts::ExternalCancelConfirmedV1 fact{};
+  std::uint64_t token{},oms_command_id{};
+  std::size_t source_index{};
+  PendingCancelSideV1 side{PendingCancelSideV1::MissingBoth};
+};
 
 // Local single-writer GRK1 command/result journal. A recovered fill is
 // rechecked against the registered Ingress fact before capacity is exposed.
@@ -98,6 +107,10 @@ public:
   // Read-only observed cut of all opened, registered Ingress sources.
   [[nodiscard]] std::optional<std::vector<PendingExternalFillV1>>
   discover_unreconciled(
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::OpenedIngressSourcesV1& sources) const;
+  [[nodiscard]] std::optional<std::vector<PendingExternalCancelV1>>
+  discover_unreconciled_cancels(
       const oms::DurableReservationLedger& oms,
       const execution_flow::OpenedIngressSourcesV1& sources) const;
   [[nodiscard]] bool oms_consistent(

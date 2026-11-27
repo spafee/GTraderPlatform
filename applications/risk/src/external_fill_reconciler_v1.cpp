@@ -31,7 +31,8 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
       order->order.venue!=report.venue_id ||
       order->order.instrument!=report.instrument_id ||
       order->order.side!=report.side ||
-      (!already_in_oms && hold->lots<report.quantity_lots))
+      (!already_in_oms && report.quantity_lots>hold->lots &&
+       report.quantity_lots-hold->lots>hold->cancelled_lots))
     return FillReconcileStatusV1::Invalid;
   const auto command_used=oms.command_id_used(
       report.envelope.tenant_id,oms_command_id);

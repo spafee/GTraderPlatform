@@ -721,6 +721,95 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
       oms.journal_position()!=oms_cut) return std::nullopt;
   return pending;
 }
+std::optional<std::vector<PendingExternalCancelV1>>
+DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::OpenedIngressSourcesV1& sources) const {
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !oms.path_identity_matches() ||
+      sources.size()!=manifest_.required().size()) return std::nullopt;
+  const auto oms_cut=oms.journal_position();
+  if (!oms_cut) return std::nullopt;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> seen_streams;
+  std::vector<std::uint64_t> cuts;
+  cuts.reserve(sources.size());
+  for (const auto& source : sources) {
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->last_durable_sequence()!=source->last_classified_sequence())
+      return std::nullopt;
+    const auto stream=source->stream();
+    if (!seen_streams.emplace(stream.tenant_id,stream.producer_id,
+                              stream.partition_key,stream.epoch).second)
+      return std::nullopt;
+    const auto registered=std::find_if(registry_.sources().begin(),
+        registry_.sources().end(),[&](const auto& candidate) {
+          return candidate.stream.tenant_id==stream.tenant_id &&
+                 candidate.stream.producer_id==stream.producer_id &&
+                 candidate.stream.partition_key==stream.partition_key &&
+                 candidate.stream.epoch==stream.epoch &&
+                 candidate.path==source->path();
+        });
+    const auto identity=source->file_identity();
+    if (registered==registry_.sources().end() || !identity ||
+        identity->device!=registered->device ||
+        identity->inode!=registered->inode) return std::nullopt;
+    cuts.push_back(source->last_classified_sequence());
+  }
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> seen_acks;
+  std::vector<PendingExternalCancelV1> pending;
+  for (std::size_t i=0;i<sources.size();++i) {
+    const auto identity=sources[i]->file_identity();
+    if (!identity) return std::nullopt;
+    for (const auto& fact : sources[i]->cancel_facts_snapshot()) {
+      if (!fact.valid() ||
+          !same_stream(sources[i]->stream(),fact,sources[i]->stream().epoch))
+        return std::nullopt;
+      const auto key=cancel_key(fact);
+      if (!seen_acks.insert(key).second) return std::nullopt;
+      const auto binding=cancel_bindings_.find(key);
+      if (binding==cancel_bindings_.end()) return std::nullopt;
+      const auto& fields=binding->second;
+      Fields expected{};
+      encode_cancel(expected,fields[0],fact,sources[i]->stream().epoch,
+                    identity->device,identity->inode,fields[23]);
+      if (expected!=fields) return std::nullopt;
+      auto preview=ledger_;
+      const auto risk_status=preview.transfer_cancel(fields[0],fact);
+      if (risk_status!=CancelStatusV1::Applied &&
+          risk_status!=CancelStatusV1::Replay) return std::nullopt;
+      const auto used=oms.command_id_used(fact.envelope.tenant_id,fields[23]);
+      if (!used) return std::nullopt;
+      const bool in_oms=oms.command_matches_external_cancel(fields[23],fact);
+      if (*used && !in_oms) return std::nullopt;
+      if (!in_oms) {
+        const auto hold=oms.snapshot_hold(fact.envelope.tenant_id,
+                                          fact.reservation_id);
+        if (!hold || !hold->cancel_pending ||
+            hold->order!=fact.order_id ||
+            hold->revision!=fact.order_revision ||
+            hold->cancel_request_id!=fact.cancel_request_id ||
+            hold->lots!=fact.cancelled_lots) return std::nullopt;
+      }
+      const bool in_risk=risk_status==CancelStatusV1::Replay;
+      if (in_oms && in_risk) continue;
+      pending.push_back({fact,fields[0],fields[23],i,
+          in_risk ? PendingCancelSideV1::RiskOnly :
+          (in_oms ? PendingCancelSideV1::OmsOnly :
+                    PendingCancelSideV1::MissingBoth)});
+    }
+  }
+  if (seen_acks.size()!=cancel_bindings_.size()) return std::nullopt;
+  for (std::size_t i=0;i<sources.size();++i)
+    if (!sources[i]->healthy() || !sources[i]->path_identity_matches() ||
+        sources[i]->last_durable_sequence()!=cuts[i] ||
+        sources[i]->last_classified_sequence()!=cuts[i])
+      return std::nullopt;
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      oms.journal_position()!=oms_cut) return std::nullopt;
+  return pending;
+}
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,
     const execution::ExecutionIngressJournal& ingress) {
