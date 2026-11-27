@@ -89,6 +89,8 @@ add_library(gtrader_risk_sim STATIC
   applications/risk/src/durable_quantity_risk_ledger_v1.cpp
   applications/risk/src/external_fill_reconciler_v1.cpp
   applications/risk/src/external_cancel_reconciler_v1.cpp)
+target_sources(gtrader_risk_sim PRIVATE
+  applications/risk/src/external_correction_reconciler_v1.cpp)
 target_include_directories(gtrader_risk_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/risk/include")
 target_link_libraries(gtrader_risk_sim PUBLIC
