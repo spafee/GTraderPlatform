@@ -394,24 +394,36 @@ bool DurableQuantityRiskLedgerV1::register_fill(
   encode_report(fields,token,report,stream.epoch,
                 identity->device,identity->inode);
   fields[23]=oms_command_id;
+  const auto bindings=ledger_.bound_admissions();
+  const auto binding=std::find_if(bindings.begin(),bindings.end(),
+      [&](const auto& item) { return item.admission.token==token; });
+  if (binding==bindings.end()) return false;
   const auto old=fill_bindings_.find(report_key(report));
-  if (old!=fill_bindings_.end()) return old->second==fields;
+  if (old!=fill_bindings_.end()) {
+    if (old->second!=fields || !oms.path_identity_matches()) return false;
+    const auto used=oms.command_id_used(
+        report.envelope.tenant_id,oms_command_id);
+    if (!used) return false;
+    if (!*used) return true;
+    const auto matches=oms.command_matches_external_fill(
+        report.envelope.tenant_id,oms_command_id,
+        report.venue_id,report.venue_session_id,
+        binding->reservation_id,
+        report.execution_id,report.quantity_lots);
+    return matches && *matches;
+  }
   if (std::any_of(fill_bindings_.begin(),fill_bindings_.end(),
           [&](const auto& entry) {
             return entry.second[2]==fields[2] &&
                    entry.second[23]==oms_command_id;
           })) return false;
-  const auto bindings=ledger_.bound_admissions();
-  const auto binding=std::find_if(bindings.begin(),bindings.end(),
-      [&](const auto& item) { return item.admission.token==token; });
-  if (binding==bindings.end()) return false;
   const auto already_in_oms=oms.external_fill_match(
       report.envelope.tenant_id,report.venue_id,
       report.venue_session_id,report.execution_id,
       binding->reservation_id,report.quantity_lots);
   const auto used=oms.command_id_used(
       report.envelope.tenant_id,oms_command_id);
-  if (!already_in_oms || !used || (!*already_in_oms && *used) ||
+  if (!already_in_oms || !used || *used ||
       !oms.path_identity_matches()) return false;
   if (!persist(5,fields)) return false;
   const auto final_identity=ingress.file_identity();

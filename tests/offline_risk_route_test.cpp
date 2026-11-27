@@ -423,7 +423,6 @@ int main() {
       auto& ingress=*(*batch_sources)[0];
       assert(ingress.append(*first_fill).ack==execution::AckLevel::BusinessApplied);
       assert(ingress.append(*second_fill).ack==execution::AckLevel::BusinessApplied);
-      assert(batch_risk.register_fill(first->token,35,*first_fill,batch_oms,ingress));
       assert(batch_oms.apply_external_fill_v2(35,1,7,5001,1101,500,2)==
              oms::Status::Ok);
       assert(batch_risk.consume_fill(second->token,*second_fill,ingress)==
@@ -446,6 +445,14 @@ int main() {
           batch_risk,batch_oms,*batch_sources);
       assert(blocked.status==risk::FillBatchStatusV1::MissingBinding &&
              blocked.completed==0);
+      const auto& first_pending=pending->at(0);
+      auto& ingress=*(*batch_sources)[first_pending.source_index];
+      assert(!batch_risk.register_fill(first_pending.token,33,
+          first_pending.report,batch_oms,ingress));
+      assert(!batch_risk.register_fill(first_pending.token,35,
+          first_pending.report,batch_oms,ingress));
+      assert(batch_risk.register_fill(first_pending.token,37,
+          first_pending.report,batch_oms,ingress));
       const auto& second_pending=pending->at(1);
       assert(batch_risk.register_fill(second_pending.token,36,
           second_pending.report,batch_oms,

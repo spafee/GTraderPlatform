@@ -593,5 +593,18 @@ public:
     return dedup_.contains({tenant,command_id}) ||
            replace_dedup_.contains({tenant,command_id});
   }
+  [[nodiscard]] bool command_matches_external_fill(
+      std::uint64_t tenant,std::uint64_t command_id,
+      std::uint64_t venue,std::uint64_t session,
+      std::uint64_t reservation,std::uint64_t execution_id,
+      std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const auto found=dedup_.find({tenant,command_id});
+    return found!=dedup_.end() &&
+           found->second.payload==Command{command_id,tenant,10,venue,
+               session,execution_id,0,reservation,0,lots} &&
+           (found->second.first_result==Status::Ok ||
+            found->second.first_result==Status::Replay);
+  }
 };
 } // namespace gtrader::oms

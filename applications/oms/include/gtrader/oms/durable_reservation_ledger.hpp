@@ -86,6 +86,16 @@ public:
     if (!healthy_) return std::nullopt;
     return ledger_.command_id_used(tenant,command_id);
   }
+  [[nodiscard]] std::optional<bool> command_matches_external_fill(
+      std::uint64_t tenant,std::uint64_t command_id,
+      std::uint64_t venue,std::uint64_t session,
+      std::uint64_t reservation,std::uint64_t execution_id,
+      std::uint64_t lots) const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.command_matches_external_fill(tenant,command_id,
+        venue,session,reservation,execution_id,lots);
+  }
   [[nodiscard]] bool pair_fill_recorded(std::uint64_t command_id,
       std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res,
       std::uint64_t buy_exec,std::uint64_t sell_exec,

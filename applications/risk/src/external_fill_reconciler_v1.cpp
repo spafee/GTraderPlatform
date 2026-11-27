@@ -35,8 +35,15 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
     return FillReconcileStatusV1::Invalid;
   const auto command_used=oms.command_id_used(
       report.envelope.tenant_id,oms_command_id);
-  if (!command_used || (!already_in_oms && *command_used))
-    return FillReconcileStatusV1::Invalid;
+  if (!command_used) return FillReconcileStatusV1::Invalid;
+  if (*command_used) {
+    const auto matches=oms.command_matches_external_fill(
+        report.envelope.tenant_id,oms_command_id,report.venue_id,
+        report.venue_session_id,reservation_id,report.execution_id,
+        report.quantity_lots);
+    if (!already_in_oms || !matches || !*matches)
+      return FillReconcileStatusV1::Invalid;
+  }
   if (!risk.register_fill(token,oms_command_id,report,oms,ingress))
     return FillReconcileStatusV1::RiskRejected;
   const auto risk_result=risk.consume_fill(token,report,ingress);
