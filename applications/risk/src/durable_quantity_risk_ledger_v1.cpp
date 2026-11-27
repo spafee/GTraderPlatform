@@ -653,8 +653,13 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
   }
   const auto bindings=ledger_.bound_admissions();
   std::vector<PendingExternalFillV1> pending;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> seen_executions;
   for (std::size_t i=0;i<sources.size();++i) {
     for (const auto& report : sources[i]->ledger().snapshot()) {
+      if (!seen_executions.emplace(report.envelope.tenant_id,
+              report.venue_id,report.venue_session_id,
+              report.execution_id).second) return std::nullopt;
       const auto registered_fill=fill_bindings_.find(report_key(report));
       const BoundRiskAdmissionV1* matched=nullptr;
       for (const auto& binding : bindings) {

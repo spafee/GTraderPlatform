@@ -568,5 +568,80 @@ int main() {
     assert(!ems::RoutePlannerV1::plan(84,routed,*admission,cancel_risk,
         cancel_oms,*required,registered,*cancel_sources,1004,1,1104));
   }
+  {
+    const execution::IngressStreamV1 a{1,96,13,48}, b{1,97,14,49};
+    const auto registry_path=dir/"duplicate.gts";
+    const auto manifest_path=dir/"duplicate.gtm";
+    {
+      execution::ExecutionIngressJournal first(dir/"duplicate-a.gtw",a);
+      execution::ExecutionIngressJournal second(dir/"duplicate-b.gtw",b);
+      execution_flow::DurableIngressSourceRegistry registry(registry_path);
+      assert(first.healthy() && second.healthy());
+      assert(registry.register_source(first) && registry.register_source(second));
+      assert(execution_flow::DurableSourceManifestV1::publish(
+          manifest_path,1,registry,{a,b}));
+    }
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(registry.healthy() && manifest);
+    {
+      risk::DurableQuantityRiskLedgerV1 risk(
+          dir/"duplicate.grk",*manifest,registry);
+      oms::DurableReservationLedger oms(dir/"duplicate.omj");
+      auto sources=execution_flow::open_registered_sources(registry);
+      assert(risk.healthy() && oms.healthy() && sources && sources->size()==2);
+      assert(risk.set_limit({1,10,99},2));
+      const contracts::ExecutionIntentV1 intent{
+          401,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+      const auto admission=risk.admit(60,intent).admission;
+      assert(admission);
+      assert(oms.add({1,1201,1,10,7,99,1,contracts::Side::Buy})==
+             oms::Status::Ok);
+      assert(oms.reserve_external(61,1,1201,1,1301,1)==oms::Status::Ok);
+      auto routed=intent;
+      routed.risk_admission_token=admission->token;
+      const auto plan=ems::RoutePlannerV1::plan(91,routed,*admission,risk,oms,
+          *manifest,registry,*sources,1201,1,1301);
+      assert(plan);
+      const auto original=gateway_sim::SimulatedGatewayV1::fill(
+          *plan,a,1,901,6001,600,1,100);
+      const auto duplicate=gateway_sim::SimulatedGatewayV1::fill(
+          *plan,b,1,902,6001,600,1,100);
+      assert(original && duplicate);
+      assert((*sources)[0]->append(*original).ack==
+             execution::AckLevel::BusinessApplied);
+      assert(risk.consume_fill(admission->token,*original,*(*sources)[0])==
+             risk::ConsumeStatusV1::Applied);
+      assert(oms.apply_external_fill_v2(62,1,7,600,1301,6001,1)==
+             oms::Status::Ok);
+      const auto before=risk.discover_unreconciled(oms,*sources);
+      assert(before && before->empty());
+      assert((*sources)[1]->append(*duplicate).ack==
+             execution::AckLevel::BusinessApplied);
+      assert(!risk.discover_unreconciled(oms,*sources));
+      const contracts::ExecutionIntentV1 next_intent{
+          402,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+      const auto next=risk.admit(63,next_intent).admission;
+      assert(next);
+      assert(oms.add({1,1202,1,10,7,99,1,contracts::Side::Buy})==
+             oms::Status::Ok);
+      assert(oms.reserve_external(64,1,1202,1,1302,1)==oms::Status::Ok);
+      auto next_routed=next_intent;
+      next_routed.risk_admission_token=next->token;
+      assert(!ems::RoutePlannerV1::plan(92,next_routed,*next,risk,oms,
+          *manifest,registry,*sources,1202,1,1302));
+    }
+    risk::DurableQuantityRiskLedgerV1 recovered_risk(
+        dir/"duplicate.grk",*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger recovered_oms(dir/"duplicate.omj");
+    auto recovered_sources=execution_flow::open_registered_sources(registry);
+    assert(recovered_risk.healthy() && recovered_oms.healthy() &&
+           recovered_sources && recovered_sources->size()==2);
+    assert(!recovered_risk.discover_unreconciled(
+        recovered_oms,*recovered_sources));
+  }
   std::filesystem::remove_all(dir);
 }
