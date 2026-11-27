@@ -213,6 +213,17 @@ if(BUILD_TESTING)
   add_test(NAME position_checkpoint_v1
     COMMAND gtrader_position_checkpoint_v1_test)
 
+  add_executable(gtrader_position_checkpoint_fsync_fault_test
+    tests/position_checkpoint_fsync_fault_test.cpp)
+  target_link_libraries(gtrader_position_checkpoint_fsync_fault_test PRIVATE
+    gtrader_position_projection ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_position_checkpoint_fsync_fault_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME position_checkpoint_fsync_fault
+    COMMAND gtrader_position_checkpoint_fsync_fault_test)
+
   add_executable(gtrader_cross_partition_recovery_test
     tests/cross_partition_recovery_test.cpp)
   target_link_libraries(gtrader_cross_partition_recovery_test PRIVATE
