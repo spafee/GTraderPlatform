@@ -66,12 +66,25 @@ int main() {
     assert(registry.register_source(buy_ingress));
     assert(registry.register_source(sell_ingress));
     assert(registry.sources().size()==2);
+    assert(!execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{buy_stream,sell_stream,{1,92,9,44}}));
+    assert(!std::filesystem::exists(manifest_path));
+    assert(!execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{buy_stream,buy_stream}));
+    assert(!std::filesystem::exists(manifest_path));
     const auto manifest=execution_flow::DurableSourceManifestV1::publish(
-        manifest_path,1,registry);
+        manifest_path,1,registry,{sell_stream,buy_stream});
     assert(manifest && manifest->healthy() && manifest->generation()==1);
     assert(manifest->required().size()==2 && manifest->matches(registry));
     assert(!execution_flow::DurableSourceManifestV1::publish(
-        manifest_path,2,registry));
+        manifest_path,2,registry,{buy_stream,sell_stream}));
+    execution::ExecutionIngressJournal other_buy(dir/"other-buy.wal",buy_stream);
+    execution::ExecutionIngressJournal other_sell(dir/"other-sell.wal",sell_stream);
+    execution_flow::DurableIngressSourceRegistry other_registry(
+        dir/"other-sources.gts");
+    assert(other_registry.register_source(other_buy));
+    assert(other_registry.register_source(other_sell));
+    assert(!manifest->matches(other_registry));
     execution_flow::DurableIngressSourceRegistry concurrent(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
     assert(!concurrent.healthy());

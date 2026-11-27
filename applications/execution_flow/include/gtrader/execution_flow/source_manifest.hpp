@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_flow {
@@ -17,12 +18,14 @@ class DurableSourceManifestV1 {
   std::uint64_t inode_{};
   std::uint64_t generation_{};
   std::vector<execution::IngressStreamV1> required_;
+  std::vector<std::pair<std::uint64_t,std::uint64_t>> file_identities_;
   bool healthy_{};
 
 public:
   [[nodiscard]] static std::optional<DurableSourceManifestV1> publish(
       const std::filesystem::path& path, std::uint64_t generation,
-      const DurableIngressSourceRegistry& registry);
+      const DurableIngressSourceRegistry& registry,
+      const std::vector<execution::IngressStreamV1>& required);
   [[nodiscard]] static std::optional<DurableSourceManifestV1> recover(
       const std::filesystem::path& path);
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }

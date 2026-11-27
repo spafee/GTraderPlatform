@@ -12,7 +12,7 @@ When given a healthy recovered `DurableIngressSourceRegistry`, the projector ope
 
 `rebuild_for_required_sources` additionally requires an exact, duplicate-free match between a caller-supplied stream list and the registered source set. It rejects a missing or extra stream, an unclassified durable tail, or a source/path identity change observed during the scan. The required list is process input, not a durable manifest; concurrent cross-stream writes and an untrusted/incomplete caller list still prevent a global completeness claim. Ordinary economic WAL records are replayed into the Ledger during journal recovery, so a transient pre-restart `DurableCommitted` state cannot be inferred from a recovered journal alone.
 
-The overload taking `DurableSourceManifestV1` binds the local scan to a recovered, immutable GTM1 stream-set frame and revalidates the manifest before returning. Its generation is a persisted local source-set identity, not an atomic cross-stream cut or proof of external venue coverage. A missing or damaged manifest makes this overload unavailable.
+The overload taking `DurableSourceManifestV1` binds the local scan to a recovered, immutable GTM2 stream-set and registered WAL identity frame and revalidates the manifest before returning. Its generation is a persisted local source-set identity, not an atomic cross-stream cut or proof of external venue coverage. A missing or damaged manifest makes this overload unavailable.
 
 ## Arithmetic and query
 

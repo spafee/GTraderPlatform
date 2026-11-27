@@ -9,7 +9,7 @@
 
 namespace gtrader::execution_flow {
 namespace {
-constexpr std::size_t kHeader=22, kEntry=32, kTrailer=8, kMax=1024;
+constexpr std::size_t kHeader=22, kEntry=48, kTrailer=8, kMax=1024;
 constexpr std::uint32_t kMarker=0x434f4d54;
 auto key(const execution::IngressStreamV1& s) {
   return std::tuple{s.tenant_id,s.producer_id,s.partition_key,s.epoch};
@@ -79,22 +79,26 @@ bool read_all(int fd,std::vector<std::uint8_t>& b) {
 }
 std::vector<std::uint8_t> encode(
     std::uint64_t generation,
-    const std::vector<execution::IngressStreamV1>& streams) {
-  std::vector<std::uint8_t> b{'G','T','M','1'};
+    const std::vector<execution::IngressStreamV1>& streams,
+    const std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities) {
+  std::vector<std::uint8_t> b{'G','T','M','2'};
   put(b,kHeader+kEntry*streams.size()+kTrailer,4);
-  put(b,1,2); put(b,generation,8); put(b,streams.size(),4);
-  for (const auto& s : streams) {
+  put(b,2,2); put(b,generation,8); put(b,streams.size(),4);
+  for (std::size_t i=0;i<streams.size();++i) {
+    const auto& s=streams[i];
     put(b,s.tenant_id,8); put(b,s.producer_id,8);
     put(b,s.partition_key,8); put(b,s.epoch,8);
+    put(b,identities[i].first,8); put(b,identities[i].second,8);
   }
   put(b,crc(b.data(),b.size()),4); put(b,kMarker,4);
   return b;
 }
 bool decode(const std::vector<std::uint8_t>& b,std::uint64_t& generation,
-            std::vector<execution::IngressStreamV1>& streams) {
+            std::vector<execution::IngressStreamV1>& streams,
+            std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities) {
   if (b.size()<kHeader+kTrailer || b[0]!='G' || b[1]!='T' ||
-      b[2]!='M' || b[3]!='1' || get(b,4,4)!=b.size() ||
-      get(b,8,2)!=1 || get(b,b.size()-4,4)!=kMarker ||
+      b[2]!='M' || b[3]!='2' || get(b,4,4)!=b.size() ||
+      get(b,8,2)!=2 || get(b,b.size()-4,4)!=kMarker ||
       get(b,b.size()-8,4)!=crc(b.data(),b.size()-8)) return false;
   generation=get(b,10,8);
   const auto count=get(b,18,4);
@@ -104,23 +108,40 @@ bool decode(const std::vector<std::uint8_t>& b,std::uint64_t& generation,
     const auto at=kHeader+i*kEntry;
     streams.push_back({get(b,at,8),get(b,at+8,8),
                        get(b,at+16,8),get(b,at+24,8)});
+    identities.emplace_back(get(b,at+32,8),get(b,at+40,8));
   }
-  return ordered(streams);
+  if (!ordered(streams)) return false;
+  return std::all_of(identities.begin(),identities.end(),[](const auto& id) {
+    return id.first && id.second;
+  });
 }
 } // namespace
 
 std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
     const std::filesystem::path& path,std::uint64_t generation,
-    const DurableIngressSourceRegistry& registry) {
+    const DurableIngressSourceRegistry& registry,
+    const std::vector<execution::IngressStreamV1>& required) {
   if (!generation || !registry.path_identity_matches() ||
       !path.is_absolute() || path.lexically_normal()!=path) return std::nullopt;
+  auto registered=registry.sources();
+  std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
+    return key(a.stream)<key(b.stream);
+  });
   std::vector<execution::IngressStreamV1> streams;
-  for (const auto& s : registry.sources()) streams.push_back(s.stream);
-  std::sort(streams.begin(),streams.end(),[](const auto& a,const auto& b) {
+  std::vector<std::pair<std::uint64_t,std::uint64_t>> identities;
+  for (const auto& source : registered) {
+    streams.push_back(source.stream);
+    identities.emplace_back(source.device,source.inode);
+  }
+  auto expected=required;
+  std::sort(expected.begin(),expected.end(),[](const auto& a,const auto& b) {
     return key(a)<key(b);
   });
-  if (!ordered(streams)) return std::nullopt;
-  const auto bytes=encode(generation,streams);
+  if (!ordered(streams) || !ordered(expected) ||
+      streams.size()!=expected.size()) return std::nullopt;
+  for (std::size_t i=0;i<streams.size();++i)
+    if (key(streams[i])!=key(expected[i])) return std::nullopt;
+  const auto bytes=encode(generation,streams,identities);
   const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|
                      O_CLOEXEC,S_IRUSR|S_IWUSR);
   if (fd<0) return std::nullopt;
@@ -136,6 +157,7 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
   result.inode_=static_cast<std::uint64_t>(info.st_ino);
   result.generation_=generation;
   result.required_=std::move(streams);
+  result.file_identities_=std::move(identities);
   result.healthy_=true;
   return result;
 }
@@ -155,7 +177,8 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
                 static_cast<std::size_t>(info.st_size)==bytes.size();
   ::close(fd);
   DurableSourceManifestV1 result;
-  if (!ok || !decode(bytes,result.generation_,result.required_))
+  if (!ok || !decode(bytes,result.generation_,result.required_,
+                     result.file_identities_))
     return std::nullopt;
   result.path_=path;
   result.device_=static_cast<std::uint64_t>(info.st_dev);
@@ -177,14 +200,16 @@ bool DurableSourceManifestV1::matches(
       current->generation_!=generation_ ||
       current->required_.size()!=required_.size()) return false;
   for (std::size_t i=0;i<required_.size();++i)
-    if (key(current->required_[i])!=key(required_[i])) return false;
-  std::vector<execution::IngressStreamV1> streams;
-  for (const auto& s : registry.sources()) streams.push_back(s.stream);
-  std::sort(streams.begin(),streams.end(),[](const auto& a,const auto& b) {
-    return key(a)<key(b);
+    if (key(current->required_[i])!=key(required_[i]) ||
+        current->file_identities_[i]!=file_identities_[i]) return false;
+  auto registered=registry.sources();
+  std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
+    return key(a.stream)<key(b.stream);
   });
-  for (std::size_t i=0;i<streams.size();++i)
-    if (key(streams[i])!=key(required_[i])) return false;
+  for (std::size_t i=0;i<registered.size();++i)
+    if (key(registered[i].stream)!=key(required_[i]) ||
+        std::pair{registered[i].device,registered[i].inode}!=
+            file_identities_[i]) return false;
   return true;
 }
 
