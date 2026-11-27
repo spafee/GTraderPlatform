@@ -49,6 +49,13 @@ int main() {
     assert(replay && replay->source_fact_count()==2);
     assert(replay->source_sequence()==11);
     assert(replay->delta_lots(1,10,99)==2);
+    const auto detached=directory/"detached.wal";
+    std::filesystem::rename(path,detached);
+    std::filesystem::copy_file(detached,path);
+    assert(!ingress.path_identity_matches());
+    assert(!positions::PositionDeltaProjectionV1::rebuild(ingress));
+    std::filesystem::remove(path);
+    std::filesystem::rename(detached,path);
   }
   {
     execution::ExecutionIngressJournal first(path,stream);
