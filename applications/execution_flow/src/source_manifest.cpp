@@ -48,6 +48,18 @@ bool same_file(int fd,const std::filesystem::path& path,struct stat& info) {
          S_ISREG(info.st_mode) && S_ISREG(named.st_mode) &&
          info.st_dev==named.st_dev && info.st_ino==named.st_ino;
 }
+bool registered_paths_match(
+    const std::vector<RegisteredIngressSourceV1>& sources) {
+  for (const auto& source : sources) {
+    struct stat info{};
+    if (::lstat(source.path.c_str(),&info)!=0 ||
+        !S_ISREG(info.st_mode) ||
+        static_cast<std::uint64_t>(info.st_dev)!=source.device ||
+        static_cast<std::uint64_t>(info.st_ino)!=source.inode)
+      return false;
+  }
+  return true;
+}
 bool sync_parent(const std::filesystem::path& path) {
   const auto parent=path.has_parent_path() ? path.parent_path()
                                             : std::filesystem::path(".");
@@ -141,6 +153,8 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
       streams.size()!=expected.size()) return std::nullopt;
   for (std::size_t i=0;i<streams.size();++i)
     if (key(streams[i])!=key(expected[i])) return std::nullopt;
+  if (!registered_paths_match(registered) ||
+      !registry.path_identity_matches()) return std::nullopt;
   const auto bytes=encode(generation,streams,identities);
   const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|
                      O_CLOEXEC,S_IRUSR|S_IWUSR);
@@ -148,7 +162,8 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
   struct stat info{};
   const bool ok=write_all(fd,bytes) && ::fsync(fd)==0 &&
                 same_file(fd,path,info) && sync_parent(path) &&
-                registry.path_identity_matches();
+                registry.path_identity_matches() &&
+                registered_paths_match(registered);
   ::close(fd);
   if (!ok) return std::nullopt;
   DurableSourceManifestV1 result;
