@@ -1,0 +1,144 @@
+# ADR-0017: Source retirement requires durable terminal and consumer barriers
+
+Status: Proposed contract. No source retirement is implemented or authorized by this ADR.
+
+## Context
+
+GTS1 retains registered WALs, while GTM2/GTM3 manifests describe immutable
+required sets. Additive generations preserve earlier streams. Removing an old
+stream from a later required set would let a missing fill, cancellation or
+correction disappear from a new projection unless every consumer has crossed a
+verified terminal boundary. A local maximum sequence is not proof that the
+upstream producer has ended that stream.
+
+## Decision
+
+A retirement proposal names the exact tenant, producer, partition and epoch,
+the registered WAL device/inode, and a terminal **raw** producer sequence. A
+versioned upstream adapter must durably attest that this is the final sequence
+for that epoch and that replay through it is available. Until an adapter with
+this contract exists, the proposal is unavailable. A timeout, a gap retry
+exhaustion, a new epoch, or an empty local queue is not terminal evidence.
+
+The source must remain registered and readable while a barrier is prepared.
+Ingress must have durably classified every raw sequence through the terminal
+sequence, with no unresolved gap, unclassified message, corrupt tail or
+uncertain registration. Its durable and classified watermarks must both equal
+the terminal sequence. Later records for the retired epoch are conflicts,
+not silently redirected to a successor epoch.
+
+The barrier must use a stable observed source cut. Hold a cross-process
+registry membership lock, or use a versioned retry protocol that proves the
+same result, from the precheck through transition publication. Record the
+GTS1 file identity, durable append position or new registry generation, the
+full active stream membership and each active WAL identity and raw/classified
+watermarks. Recheck all of them before and after transition-frame fsync and
+require exact equality during publication. A concurrent registration, changed
+active watermark or replaced registry makes publication unconfirmed until a
+new barrier is validated. On recovery, validate the recorded membership and
+watermarks as an immutable prefix of the current append-only registry/WAL
+lineage, with the same file identities and no sequence regression. Later
+authorized events may advance active watermarks; later source registrations
+must appear in a validated additive successor generation and in every current
+active-set completeness check. A historical frame stays valid as evidence of
+its cut, but cannot by itself certify a later current source set.
+Current GTS1 does not expose this complete versioned cut; it must be extended
+before retirement publication is enabled.
+
+For every economic fact or correction sourced at or before the terminal
+sequence, the durable Fact Ledger and OMS recovery markers must agree.
+Position and Risk each require a durable consumer checkpoint that binds the
+same manifest lineage, source file identity, terminal raw sequence, exact OMS
+journal device/inode and byte position, and exact correction journal and
+reconciliation-checkpoint identities, positions and versions, along with
+their own applied economic identities/version. The transition frame binds
+these same evidence identities and positions. If an existing token cannot
+express one of these fields, a new versioned token is required; the current
+GPC1 token is insufficient. These positions describe the checkpoint cut;
+future valid appends may advance them while recovery verifies the bound
+prefix, lineage and monotone progress. The checkpoint is written only after
+that consumer's business state is durable. Reopening both checkpoints and the
+bound OMS/correction files after a simulated crash must establish the barrier
+again; an in-memory observed scan is insufficient. A missing or older
+consumer checkpoint blocks retirement.
+
+Publish a separate immutable retirement transition frame, with length,
+version, CRC and commit marker, binding the predecessor GTM3 identity and the
+terminal and consumer evidence, including the recorded GTS1 identity,
+membership/version and active-source cuts. Fsync the frame and its parent
+directory before reporting publication. An uncertain fsync is recovered by
+inspecting that exact frame, the stable registry/source cut and all bound
+evidence; blind republish at the same path is forbidden. The next manifest
+may omit the source from its **active** set only after this transition is
+recovered and validated. It still records the source
+as retired history, including its WAL identity and terminal sequence. GTS1
+never deletes the old registration as part of this transition. Physical WAL
+deletion is a separate retention decision and is outside this ADR.
+Consumers rebuilding from origin must still read retired history. A consumer
+may skip that WAL only after it has recovered a durable materialized baseline
+whose checkpoint binds the retired evidence and proves the same economic
+state. Marking a stream retired alone never subtracts its prior fills.
+Terminal raw sequence closes only the old ingress epoch. It does not prove
+that an old execution will never be corrected. A correction arriving through
+a new active epoch may target retained old history: the correction consumer
+must reopen that history, validate the target and predecessor revision, apply
+the correction in OMS, and advance both Risk and Position checkpoints before
+exposing a new complete cut. Any new correction pending that reconciliation
+makes the cut unavailable. The old baseline cannot be reused unchanged after
+such a correction. If the adapter cannot provide replay and coverage for the
+new epoch, retirement remains unavailable; no claim of correction finality is
+inferred from the old terminal sequence.
+
+Readers must distinguish `Active`, `RetirementPending`, `RetiredHistory` and
+`Unavailable`. Position and Risk may expose a complete local cut from the new
+active set only when they validate the full predecessor lineage and retirement
+frame, plus their own checkpoint. A failed validation returns unavailable with
+the offending source and reason. A direct read of a successor manifest without
+the transition chain remains inspection-only. No current API may infer this
+state from `manifest.matches(registry)` or the absence of the old stream.
+
+## Authority and limits
+
+Ingress owns raw order and durable classification; GTS1 owns local WAL
+identity; the manifest owns declared local membership; OMS owns order and
+reservation results; Risk and Position own separate durable consumer state.
+No one of these components may assert a second component's progress.
+Local file locks and CRC do not provide cross-host fencing, a cryptographic
+attestation or external venue completeness. This contract is for simulated
+adapters until a real protocol is independently verified.
+
+## Acceptance tests before implementation can claim retirement
+
+1. With two streams and two consumers, publish an additive generation, attest
+   a terminal raw sequence, persist both consumer checkpoints, publish the
+   retirement transition, restart, and rebuild the same economic quantities
+   from the successor active set plus retained history.
+2. Refuse a missing, untrusted, regressing or conflicting terminal claim;
+   unresolved raw gaps; raw durable/classified mismatch; pending correction;
+   and OMS, Risk or Position evidence behind the terminal sequence. Inject a
+   later correction from a new epoch that targets a retired execution; the
+   old checkpoint must become unavailable until OMS and both consumers
+   durably advance using retained history. Register a new source or append an
+   active WAL record during publication; no stale barrier may become usable.
+3. Crash after each durable step, including uncertain transition-file fsync.
+   Recovery either accepts the exact surviving frame and checkpoints or keeps
+   the old source required. It never guesses completion from a partial frame.
+   Then append a valid event on an active source, publish a later additive
+   generation and restart: the historical retirement cut remains valid while
+   current completeness includes the later event and every added source.
+4. Reject replacement of the old WAL, any predecessor manifest, transition
+   frame, OMS journal, correction journal/reconciliation checkpoint or
+   consumer checkpoint, even when stream IDs and contents look equal.
+   Reject a late event on the retired epoch and an attempt to reuse its
+   terminal evidence for a different epoch.
+5. Run the complete combined tree on Ubuntu and macOS in Debug and Release,
+   review exact HEAD, and keep all effects in offline simulation. Do not
+   advance a venue ACK or delete a WAL as a consequence of this transition.
+
+## Sequencing
+
+First add a durable Risk consumer checkpoint and a trusted simulated terminal
+adapter contract. Then implement the retirement frame and lineage recovery.
+Only then allow a successor manifest to distinguish active and retired
+sources. Until those prerequisites pass, additive manifests continue to
+require every registered source and fail closed on a missing old WAL.
