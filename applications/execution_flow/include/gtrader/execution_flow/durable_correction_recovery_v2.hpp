@@ -16,12 +16,15 @@ struct CorrectionBindingV2 {
   execution::SourceEventKeyV2 correction_source{};
   std::uint64_t correction_id{};
   std::uint64_t oms_command_id{};
+  execution::CorrectionFileIdentityV2 correction_file{};
   bool operator==(const CorrectionBindingV2& other) const {
     return target.tie()==other.target.tie() &&
            original_source.tie()==other.original_source.tie() &&
            correction_source.tie()==other.correction_source.tie() &&
            correction_id==other.correction_id &&
-           oms_command_id==other.oms_command_id;
+           oms_command_id==other.oms_command_id &&
+           correction_file.device==other.correction_file.device &&
+           correction_file.inode==other.correction_file.inode;
   }
 };
 

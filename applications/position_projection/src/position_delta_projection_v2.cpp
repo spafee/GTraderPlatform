@@ -65,6 +65,9 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
        corrections.records().size()!=1)) return std::nullopt;
   for (const auto& correction:corrections.records()) {
     const auto& binding=checkpoint->binding();
+    if (binding.correction_file.device &&
+        !corrections.matches_file_identity(binding.correction_file))
+      return std::nullopt;
     if (binding.target.tie()!=correction.target.tie() ||
         binding.correction_id!=correction.correction_id ||
         binding.correction_source.tie()!=correction.source_key.tie() ||

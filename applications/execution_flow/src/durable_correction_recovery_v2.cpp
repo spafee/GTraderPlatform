@@ -13,8 +13,10 @@
 
 namespace gtrader::execution_flow {
 namespace {
-constexpr std::size_t kFields=16;
-constexpr std::size_t kFrame=4+4+2+1+1+kFields*8+4+4;
+constexpr std::size_t kLegacyFields=16;
+constexpr std::size_t kFields=18;
+constexpr std::size_t kFrame2=4+4+2+1+1+kLegacyFields*8+4+4;
+constexpr std::size_t kFrame3=4+4+2+1+1+kFields*8+4+4;
 constexpr std::uint32_t kMarker=0x434f4d54;
 using Fields=std::array<std::uint64_t,kFields>;
 
@@ -45,38 +47,52 @@ Fields fields_of(const CorrectionBindingV2& b) {
   return {t.tenant_id,t.venue_id,t.venue_session_id,t.execution_id,
           o.tenant_id,o.producer_id,o.partition_key,o.epoch,o.event_id,
           c.tenant_id,c.producer_id,c.partition_key,c.epoch,c.event_id,
-          b.correction_id,b.oms_command_id};
+          b.correction_id,b.oms_command_id,
+          b.correction_file.device,b.correction_file.inode};
 }
 CorrectionBindingV2 from_fields(const Fields& f) {
   return {{f[0],f[1],f[2],f[3]},
           {f[4],f[5],f[6],f[7],f[8]},
-          {f[9],f[10],f[11],f[12],f[13]},f[14],f[15]};
+          {f[9],f[10],f[11],f[12],f[13]},f[14],f[15],
+          {f[16],f[17]}};
 }
 bool valid(const CorrectionBindingV2& b) {
   const auto f=fields_of(b);
-  return std::all_of(f.begin(),f.end(),[](auto value) { return value!=0; }) &&
+  return std::all_of(f.begin(),f.begin()+kLegacyFields,
+                     [](auto value) { return value!=0; }) &&
+         ((f[16]==0 && f[17]==0) || (f[16]!=0 && f[17]!=0)) &&
          b.target.tenant_id==b.original_source.tenant_id &&
          b.target.tenant_id==b.correction_source.tenant_id &&
          b.original_source.tie()!=b.correction_source.tie();
 }
 std::vector<std::uint8_t> encode(std::uint8_t kind,
                                  const CorrectionBindingV2& b) {
+  const bool bound=b.correction_file.device!=0;
   std::vector<std::uint8_t> out{'G','T','R','2'};
-  put(out,kFrame,4); put(out,2,2); put(out,kind,1); put(out,0,1);
-  for (const auto value:fields_of(b)) put(out,value,8);
+  put(out,bound ? kFrame3 : kFrame2,4);
+  put(out,bound ? 3 : 2,2); put(out,kind,1); put(out,0,1);
+  const auto fields=fields_of(b);
+  for (std::size_t i=0;i<(bound ? kFields : kLegacyFields);++i)
+    put(out,fields[i],8);
   put(out,crc32(out,out.size()),4); put(out,kMarker,4);
   return out;
 }
 bool decode(const std::vector<std::uint8_t>& frame,std::uint8_t kind,
             CorrectionBindingV2& b) {
-  if (frame.size()!=kFrame || frame[0]!='G' || frame[1]!='T' ||
+  if ((frame.size()!=kFrame2 && frame.size()!=kFrame3) ||
+      frame[0]!='G' || frame[1]!='T' ||
       frame[2]!='R' || frame[3]!='2') return false;
   std::size_t at=4;
-  if (get(frame,at,4)!=kFrame || get(frame,at,2)!=2 ||
+  const auto length=get(frame,at,4);
+  const auto version=get(frame,at,2);
+  if (length!=frame.size() ||
+      !((version==2 && length==kFrame2) ||
+        (version==3 && length==kFrame3)) ||
       get(frame,at,1)!=kind || get(frame,at,1)!=0) return false;
   Fields f{};
-  for (auto& value:f) value=get(frame,at,8);
-  if (get(frame,at,4)!=crc32(frame,kFrame-8) ||
+  for (std::size_t i=0;i<(version==2 ? kLegacyFields : kFields);++i)
+    f[i]=get(frame,at,8);
+  if (get(frame,at,4)!=crc32(frame,frame.size()-8) ||
       get(frame,at,4)!=kMarker) return false;
   b=from_fields(f);
   return valid(b);
@@ -170,25 +186,38 @@ void DurableCorrectionRecoveryV2::recover(
       fail(CorrectionRecoveryStatusV2::IoError); return;
     }
   } else {
-    if (size<kFrame || size>2*kFrame) {
+    if (size<kFrame2 || size>2*kFrame3) {
       fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
     }
-    std::vector<std::uint8_t> frame(kFrame);
+    std::vector<std::uint8_t> header(10);
+    if (!read_frame(descriptor_,0,header) || header[0]!='G' ||
+        header[1]!='T' || header[2]!='R' || header[3]!='2') {
+      fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
+    }
+    std::size_t at=4;
+    const auto frame_size=get(header,at,4);
+    const auto version=get(header,at,2);
+    if (!((version==2 && frame_size==kFrame2) ||
+          (version==3 && frame_size==kFrame3)) ||
+        size<frame_size || size>2*frame_size) {
+      fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
+    }
+    std::vector<std::uint8_t> frame(frame_size);
     if (!read_frame(descriptor_,0,frame) || !decode(frame,1,binding_)) {
       fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
     }
     if (requested && *requested!=binding_) {
       fail(CorrectionRecoveryStatusV2::BindingMismatch); return;
     }
-    if (size==2*kFrame) {
+    if (size==2*frame_size) {
       CorrectionBindingV2 marker;
-      if (!read_frame(descriptor_,kFrame,frame) ||
+      if (!read_frame(descriptor_,frame_size,frame) ||
           !decode(frame,2,marker) || marker!=binding_) {
         fail(CorrectionRecoveryStatusV2::CorruptJournal); return;
       }
       checkpointed_=true;
-    } else if (size>kFrame &&
-               (::ftruncate(descriptor_,static_cast<off_t>(kFrame))!=0 ||
+    } else if (size>frame_size &&
+               (::ftruncate(descriptor_,static_cast<off_t>(frame_size))!=0 ||
                 ::fsync(descriptor_)!=0)) {
       fail(CorrectionRecoveryStatusV2::IoError); return;
     }
@@ -211,6 +240,9 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
       !ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches())
+    return CorrectionFlowStatusV2::Mismatch;
+  if (binding_.correction_file.device &&
+      !corrections.matches_file_identity(binding_.correction_file))
     return CorrectionFlowStatusV2::Mismatch;
   const auto stream=ingress.stream();
   const auto& source=binding_.original_source;

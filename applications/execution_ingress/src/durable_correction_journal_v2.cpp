@@ -206,6 +206,13 @@ bool DurableCorrectionJournalV2::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 &&
          same_file(descriptor_,path_,expected_file_);
 }
+bool DurableCorrectionJournalV2::matches_file_identity(
+    CorrectionFileIdentityV2 expected) const noexcept {
+  return expected.device && expected.inode && expected_file_ &&
+         expected_file_->device==expected.device &&
+         expected_file_->inode==expected.inode && healthy_ && descriptor_>=0 &&
+         same_file(descriptor_,path_,expected);
+}
 CorrectionStatusV2 DurableCorrectionJournalV2::commit(
     const ExecutionCorrectionV2& event) {
   if (!healthy_ || !same_file(descriptor_,path_,expected_file_))

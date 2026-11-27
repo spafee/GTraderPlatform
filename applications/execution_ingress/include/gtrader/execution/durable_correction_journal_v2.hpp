@@ -38,6 +38,8 @@ public:
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  [[nodiscard]] bool matches_file_identity(
+      CorrectionFileIdentityV2 expected) const noexcept;
   [[nodiscard]] const std::vector<ExecutionCorrectionV2>& records()
       const noexcept { return records_; }
   [[nodiscard]] CorrectionStatusV2 commit(const ExecutionCorrectionV2& event);

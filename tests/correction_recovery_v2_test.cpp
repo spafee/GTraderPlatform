@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+#include <gtrader/positions/position_delta_projection_v2.hpp>
 
 #include <cassert>
 #include <atomic>
@@ -270,6 +271,68 @@ int main() {
     assert(recovery.reconcile(ingress,corrections,oms)==
            CorrectionFlowStatusV2::Mismatch);
     assert(!recovery.checkpointed());
+  }
+  {
+    struct stat info{};
+    assert(::stat(correction_path.c_str(),&info)==0);
+    auto bound=binding;
+    bound.correction_file={static_cast<std::uint64_t>(info.st_dev),
+                           static_cast<std::uint64_t>(info.st_ino)};
+    const auto bound_path=directory/"bound.gtr";
+    {
+      DurableCorrectionRecoveryV2 recovery(bound_path,bound);
+      ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+      DurableCorrectionJournalV2 corrections(
+          correction_path,CorrectionJournalOpenModeV2::RecoverExisting,
+          recovery.binding().correction_file);
+      oms::DurableReservationLedger oms(oms_path);
+      assert(recovery.healthy());
+      assert(recovery.reconcile(ingress,corrections,oms)==
+             CorrectionFlowStatusV2::Replay);
+      assert(recovery.checkpointed());
+    }
+    std::filesystem::resize_file(bound_path,
+        std::filesystem::file_size(bound_path)-4);
+    {
+      DurableCorrectionRecoveryV2 recovery(bound_path);
+      ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+      DurableCorrectionJournalV2 corrections(
+          correction_path,CorrectionJournalOpenModeV2::RecoverExisting,
+          recovery.binding().correction_file);
+      oms::DurableReservationLedger oms(oms_path);
+      assert(recovery.healthy() && !recovery.checkpointed());
+      assert(recovery.reconcile(ingress,corrections,oms)==
+             CorrectionFlowStatusV2::Replay);
+      assert(recovery.checkpointed());
+    }
+    const auto old=directory/"old-correction.gtc";
+    std::filesystem::rename(correction_path,old);
+    std::filesystem::copy_file(old,correction_path);
+    {
+      DurableCorrectionRecoveryV2 recovery(bound_path);
+      ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+      DurableCorrectionJournalV2 unbound(
+          correction_path,CorrectionJournalOpenModeV2::RecoverExisting);
+      oms::DurableReservationLedger oms(oms_path);
+      assert(unbound.healthy());
+      assert(!positions::PositionDeltaProjectionV2::rebuild(
+          ingress,unbound,oms,recovery));
+    }
+    { std::ofstream tail(correction_path,std::ios::binary|std::ios::app);
+      tail.write("GTC2",4); }
+    const auto replacement_size=std::filesystem::file_size(correction_path);
+    DurableCorrectionRecoveryV2 recovery(bound_path);
+    assert(recovery.healthy() && recovery.checkpointed());
+    assert(recovery.binding().correction_file.inode==bound.correction_file.inode);
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(
+        correction_path,CorrectionJournalOpenModeV2::RecoverExisting,
+        recovery.binding().correction_file);
+    assert(!corrections.healthy());
+    assert(std::filesystem::file_size(correction_path)==replacement_size);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
   }
   std::filesystem::remove_all(directory);
 }
