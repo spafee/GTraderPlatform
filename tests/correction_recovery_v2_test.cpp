@@ -108,6 +108,42 @@ int main() {
     assert(oms.snapshot(1,901)->executed==0);
   }
   {
+    const auto stale_path=directory/"stale-reconcile.gtw";
+    std::filesystem::copy_file(ingress_path,stale_path);
+    ExecutionIngressJournal ingress(stale_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    std::filesystem::rename(stale_path,directory/"detached-reconcile.gtw");
+    { std::ofstream replacement(stale_path); }
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+  }
+  {
+    const auto stale_path=directory/"stale-reconcile.gtc";
+    std::filesystem::copy_file(correction_path,stale_path);
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(stale_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    std::filesystem::rename(stale_path,directory/"detached-reconcile.gtc");
+    { std::ofstream replacement(stale_path); }
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+  }
+  {
+    const auto stale_path=directory/"stale-reconcile.omj";
+    std::filesystem::copy_file(oms_path,stale_path);
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(stale_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    std::filesystem::rename(stale_path,directory/"detached-reconcile.omj");
+    { std::ofstream replacement(stale_path); }
+    assert(recovery.reconcile(ingress,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
+  }
+  {
     ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
     DurableCorrectionJournalV2 corrections(correction_path);
     oms::DurableReservationLedger empty_oms(directory/"empty.omj");

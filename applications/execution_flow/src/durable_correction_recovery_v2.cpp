@@ -207,7 +207,10 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
     fail(CorrectionRecoveryStatusV2::IoError);
     return CorrectionFlowStatusV2::CheckpointIoError;
   }
-  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy())
+  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy() ||
+      !ingress.path_identity_matches() ||
+      !corrections.path_identity_matches() ||
+      !oms.path_identity_matches())
     return CorrectionFlowStatusV2::Mismatch;
   const auto stream=ingress.stream();
   const auto& source=binding_.original_source;
@@ -297,9 +300,12 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
       original->order_id,original->order_revision,original->account_id,
       original->venue_id,original->instrument_id,original->side,
       original->venue_session_id);
-  if (checkpointed_)
-    return recorded ? CorrectionFlowStatusV2::Replay
-                    : CorrectionFlowStatusV2::Mismatch;
+  if (checkpointed_) {
+    if (!recorded || !ingress.path_identity_matches() ||
+        !corrections.path_identity_matches() ||
+        !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
+    return CorrectionFlowStatusV2::Replay;
+  }
   const auto result=oms.reverse_external_fill_v2(
       binding_.oms_command_id,binding_.target.tenant_id,
       binding_.target.venue_id,binding_.target.venue_session_id,
@@ -313,6 +319,9 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
       original->order_id,original->order_revision,original->account_id,
       original->venue_id,original->instrument_id,original->side,
       original->venue_session_id)) return CorrectionFlowStatusV2::Mismatch;
+  if (!ingress.path_identity_matches() ||
+      !corrections.path_identity_matches() ||
+      !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
   const auto marker=encode(2,binding_);
   if (!same_file(descriptor_,path_) || !write_frame(descriptor_,marker) ||
       ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
