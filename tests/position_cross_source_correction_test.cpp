@@ -159,6 +159,27 @@ int main() {
     assert(registry.healthy() && manifest && oms.healthy() &&
            recovered.healthy());
     assert(recovered.verify(*manifest,registry,oms,{location}));
+    execution::ExecutionIngressJournal old_source(
+        old_path,old_stream,{},execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal next_source(
+        next_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path);
+    execution::DurableCorrectionJournalV2 observed(
+        gtc_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint.binding().correction_file);
+    const std::vector<const execution::ExecutionIngressJournal*> sources{
+        &old_source,&next_source};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened{
+        {next_stream,&observed,&checkpoint}};
+    assert(old_source.healthy() && next_source.healthy() &&
+           checkpoint.checkpointed() && observed.healthy());
+    assert(recovered.verify(*manifest,registry,oms,{location},sources,opened));
+    const auto projection=positions::PositionDeltaProjectionV2::rebuild_opened(
+        *manifest,registry,oms,{location},sources,opened);
+    assert(projection && projection->delta_lots(1,10,99)==0 &&
+           projection->delta_lots(1,20,99)==-2);
+    assert(!recovered.verify(*manifest,registry,oms,{location},sources,
+        {{old_stream,&observed,&checkpoint}}));
   }
   {
     execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path);

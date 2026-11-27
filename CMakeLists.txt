@@ -126,6 +126,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_source_retirement_sim STATIC
+  applications/source_retirement/src/retirement_readiness_v1.cpp)
+target_include_directories(gtrader_source_retirement_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
+target_link_libraries(gtrader_source_retirement_sim PUBLIC
+  gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_source_retirement_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(gtrader_source_retirement_readiness_test
+    tests/source_retirement_readiness_test.cpp)
+  target_link_libraries(gtrader_source_retirement_readiness_test PRIVATE
+    gtrader_source_retirement_sim)
+  add_test(NAME source_retirement_readiness_v1
+    COMMAND gtrader_source_retirement_readiness_test)
+endif()
+
 if(BUILD_TESTING)
   add_executable(gtrader_risk_correction_liability_test
     tests/risk_correction_liability_test.cpp)
@@ -239,7 +259,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_risk_consumer_checkpoint_test
     tests/risk_consumer_checkpoint_test.cpp)
   target_link_libraries(gtrader_risk_consumer_checkpoint_test PRIVATE
-    gtrader_risk_sim)
+    gtrader_source_retirement_sim)
   add_test(NAME risk_consumer_checkpoint_v1
     COMMAND gtrader_risk_consumer_checkpoint_test)
   add_executable(gtrader_risk_correction_combined_acceptance_test

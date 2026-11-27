@@ -15,6 +15,11 @@
 ## Implementation order
 
 1. Add read-only durable cut accessors for GRC1, GPC2, GTT1 and GTP1 as needed; prove they fail closed for replacement or changed complete frames.
+   Risk and Position must attest the same opened WAL set. Position's default
+   rebuild acquires WAL locks itself, so add a caller-owned-source overload and
+   validate every supplied stream against GTS1 before using it. Applied
+   corrections also require a shared opened GTC2/GTR2 view before the full
+   retirement frame can certify a corrected stream.
 2. Implement the transition frame and recovery validation with two-source offline fixtures. Inject registration, WAL append, file replacement, checkpoint lag, pending correction and fsync uncertainty.
 3. Implement active/retired manifest lineage and its source-opening API. Keep legacy GTM2/GTM3 additive APIs unchanged.
 4. Test crash and restart after each durable step, successor active append/additive generation, and a late cross-source correction. Run full local Debug/Release CTest, read-only review, exact-head Ubuntu/macOS Debug/Release CI and post-merge main CI.
