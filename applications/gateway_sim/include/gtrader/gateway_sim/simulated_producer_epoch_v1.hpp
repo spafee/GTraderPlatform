@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/gateway_sim/simulated_terminal_candidate_v1.hpp>
 
@@ -18,7 +19,7 @@ enum class SimulatedProducerStatusV1 : std::uint8_t {
 // Single-writer simulated producer endpoint. Its durable GTP1 close record
 // stops this adapter from sending the epoch after restart. Direct Ingress
 // writes remain outside the adapter and invalidate closed_and_matches().
-class SimulatedProducerEpochV1 {
+class SimulatedProducerEpochV1 : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   execution::ExecutionIngressJournal& source_;
   const execution_flow::DurableIngressSourceRegistry& registry_;

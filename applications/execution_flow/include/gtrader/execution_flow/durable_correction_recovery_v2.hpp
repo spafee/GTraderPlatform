@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
@@ -45,7 +46,7 @@ enum class CorrectionFlowStatusV2 : std::uint8_t {
 // Offline single-correction binding. Register before the correction is
 // accepted; never acknowledge consumption before the OMS command and marker
 // are both durable. Raw source sequence authority remains with Ingress.
-class DurableCorrectionRecoveryV2 {
+class DurableCorrectionRecoveryV2 : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};

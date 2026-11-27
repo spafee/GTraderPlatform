@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 
@@ -40,7 +41,7 @@ struct SourceRegistryCutV1 {
 
 // Local append-only stream-to-WAL registry. Register an open healthy journal
 // before exposing a route that may reference it.
-class DurableIngressSourceRegistry {
+class DurableIngressSourceRegistry : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};

@@ -12,6 +12,13 @@ target_include_directories(gtrader_contracts INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 
+add_library(gtrader_runtime_fence STATIC
+  runtime/src/retirement_publication_fence.cpp)
+target_include_directories(gtrader_runtime_fence PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
+target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
+
 add_library(gtrader_crossing STATIC applications/crossing/src/crossing.cpp)
 target_include_directories(gtrader_crossing PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing/include")

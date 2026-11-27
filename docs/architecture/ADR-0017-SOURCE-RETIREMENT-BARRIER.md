@@ -158,9 +158,11 @@ Risk/Position subscription or omit the retained WAL from origin rebuild.
 Additional registration requires a later manifest generation; the first GTM4
 is unavailable for that changed membership. The full active-set consumer
 contract and combined quantity recovery acceptance remain open.
-The initial prepared-then-sealed GTM4 writer still lacks a shared fence across
-all mutators; inspection-only classifications cannot authorize source omission
-or a current complete business cut under concurrent publication.
+The draft prepared-then-sealed GTM4 writer uses a per-user lock file shared by
+cooperating local simulator mutators. Its authority depends on every writer
+honoring that advisory lock and on the private lock path remaining intact.
+GTM4 classification remains inspection-only until the combined Risk/Position
+active-plus-history consumer contract and recovery acceptance are completed.
 
 First add a durable Risk consumer checkpoint and a trusted simulated terminal
 adapter contract. Then implement the retirement frame and lineage recovery.

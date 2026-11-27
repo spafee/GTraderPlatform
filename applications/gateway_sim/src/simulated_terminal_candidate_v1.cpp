@@ -1,4 +1,5 @@
 #include <gtrader/gateway_sim/simulated_terminal_candidate_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -108,6 +109,7 @@ SimulatedTerminalCandidateV1::publish(
     const execution::ExecutionIngressJournal& source,
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::uint64_t terminal_sequence,std::function<int(int)> sync) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
   if (!path.is_absolute() || path.lexically_normal()!=path ||
       source.last_durable_sequence()!=terminal_sequence ||
       source.last_classified_sequence()!=terminal_sequence ||
@@ -122,7 +124,7 @@ SimulatedTerminalCandidateV1::publish(
   if (fd<0) return std::nullopt;
   struct stat info{};
   const bool ok=write_all(fd,bytes) &&
-                (sync ? sync(fd) : ::fsync(fd))==0 &&
+                (!sync || sync(fd)==0) && ::fsync(fd)==0 &&
                 same_file(fd,path,info) && sync_parent(path) &&
                 registered(source,registry,identity->device,
                            identity->inode) &&

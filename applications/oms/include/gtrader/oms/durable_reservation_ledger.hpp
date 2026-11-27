@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/oms/reservation_ledger.hpp>
 
@@ -17,7 +18,7 @@ enum class OmsRecoveryStatus : std::uint8_t {
 
 // Offline single-writer command/result journal. All mutations must use this
 // wrapper; the underlying process-local ledger is never exposed mutably.
-class DurableReservationLedger {
+class DurableReservationLedger : private runtime::ForkBoundOwnerV1 {
   using Arguments = std::array<std::uint64_t, 20>;
   std::filesystem::path path_;
   int descriptor_{-1};

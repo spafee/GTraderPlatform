@@ -1,4 +1,5 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <array>
@@ -295,6 +296,7 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
 
 Status DurableReservationLedger::execute_and_log(std::uint8_t type,
                                                   const Arguments& args) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   std::lock_guard lock(operation_mutex_);
   if (!healthy_) return Status::IoError;
   if (!same_file(descriptor_,path_)) {

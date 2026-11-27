@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution/correction_v2.hpp>
 
@@ -20,7 +21,7 @@ struct CorrectionFileIdentityV2 {
 
 // Local append-only GTC2 correction journal. A successful commit means its
 // frame was fsynced; business application is a separate acknowledgment.
-class DurableCorrectionJournalV2 {
+class DurableCorrectionJournalV2 : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};

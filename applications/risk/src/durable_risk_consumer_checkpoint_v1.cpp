@@ -1,4 +1,5 @@
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <array>
@@ -370,6 +371,7 @@ bool DurableRiskConsumerCheckpointV1::capture(
     const oms::DurableReservationLedger& oms,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
     const RiskCorrectionCheckpointInputsV1& corrections) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!healthy_ || !same_file(descriptor_,path_) ||
       !current_file_cut_ || file_cut(path_)!=current_file_cut_) return false;
   const auto before=snapshot(consumer_id_,manifest,registry,risk,oms,

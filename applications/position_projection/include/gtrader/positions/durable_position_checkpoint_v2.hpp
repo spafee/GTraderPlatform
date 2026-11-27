@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/positions/position_delta_projection_v2.hpp>
 
@@ -20,7 +21,7 @@ enum class PositionCheckpointStatusV2 : std::uint8_t {
 
 // Offline durable lot projection and exact evidence cut. It is neither an
 // upstream ACK nor a source-retirement authorization.
-class DurablePositionCheckpointV2 {
+class DurablePositionCheckpointV2 : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   std::uint64_t consumer_id_{};
   int descriptor_{-1};

@@ -30,11 +30,12 @@ separate remaining work.
 
 The writer first syncs an unsealed frame, checks the exact captured readiness,
 then appends the commit marker and syncs it. A changed cut before sealing
-leaves an unreadable prepared file. This slice has no common fence across all
-GTS1, WAL, OMS, Risk, checkpoint and correction writers. A concurrent write
-between the exact check and durable seal remains an unresolved publication
-ordering risk. GTM4 classification is inspection-only until that fence and
-the combined consumer acceptance are implemented and reviewed.
+leaves an unreadable prepared file. The draft fence serializes cooperating
+GTS1, WAL, OMS, Risk, checkpoint and correction writers across local processes.
+It assumes that the private lock path is not replaced and that no raw writer
+bypasses advisory locks. GTM4 classification remains inspection-only until
+the combined active-plus-history consumer acceptance is implemented and
+reviewed.
 
 ## Acceptance
 

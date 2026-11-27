@@ -1,4 +1,5 @@
 #include <gtrader/source_retirement/successor_manifest_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -185,6 +186,7 @@ DurableSuccessorManifestV1::publish(
     const RetirementHistoryInputsV1& history,
     const RetirementReadinessInputsV1& current,
     std::function<int(int)> before_sync) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
   if (!valid_path(path) ||
       history.predecessor.generation()==UINT64_MAX ||
       !validates_retirement_history_v1(transition,history) ||

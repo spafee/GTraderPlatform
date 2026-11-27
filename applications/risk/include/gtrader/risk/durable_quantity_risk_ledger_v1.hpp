@@ -1,4 +1,5 @@
 #pragma once
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
@@ -59,7 +60,8 @@ struct RiskAppliedCorrectionCheckpointV1 {
 
 // Local single-writer GRK1 command/result journal. A recovered fill is
 // rechecked against the registered Ingress fact before capacity is exposed.
-class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
+class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
+                                    private runtime::ForkBoundOwnerV1 {
   using Fields=std::array<std::uint64_t,24>;
   using CorrectionFields=std::array<std::uint64_t,52>;
   std::filesystem::path path_;

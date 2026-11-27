@@ -1,14 +1,21 @@
 #include <gtrader/source_retirement/retirement_readiness_v1.hpp>
 #include <gtrader/source_retirement/retirement_history_v1.hpp>
 #include <gtrader/source_retirement/successor_manifest_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdexcept>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
 #include <utility>
 #include <unistd.h>
 
@@ -118,6 +125,85 @@ int main() {
     assert(!moving);
     assert(!source_retirement::DurableSuccessorManifestV1::recover(
         dir/"moving.gtm4",*transition,history_inputs));
+    std::atomic<bool> attempting{false},finished{false};
+    std::thread writer;
+    const auto guarded=source_retirement::DurableSuccessorManifestV1::publish(
+        dir/"guarded.gtm4",*transition,history_inputs,inputs,[&](int) {
+          writer=std::thread([&] {
+            attempting.store(true);
+            const auto result=next_source.append_non_economic(
+                {3,1,7,90,2,1,1,1});
+            assert(result.ack==execution::AckLevel::BusinessApplied);
+            finished.store(true);
+          });
+          while (!attempting.load()) std::this_thread::yield();
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          return 0;
+        });
+    writer.join();
+    assert(guarded && finished.load());
+    {
+      runtime::RetirementPublicationFenceV1 held;
+      const auto forked=::fork();
+      assert(forked>=0);
+      if (forked==0) {
+        runtime::RetirementPublicationFenceV1 other_process_guard;
+        ::_exit(0);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      int fork_status{};
+      assert(::waitpid(forked,&fork_status,WNOHANG)==0);
+      assert(::kill(forked,SIGKILL)==0);
+      assert(::waitpid(forked,&fork_status,0)==forked &&
+             WIFSIGNALED(fork_status) && WTERMSIG(fork_status)==SIGKILL);
+    }
+    std::atomic<bool> holder_ready{false},release_holder{false};
+    std::thread holder([&] {
+      runtime::RetirementPublicationFenceV1 held;
+      holder_ready.store(true);
+      while (!release_holder.load()) std::this_thread::yield();
+    });
+    while (!holder_ready.load()) std::this_thread::yield();
+    const auto other_thread_fork=::fork();
+    assert(other_thread_fork>=0);
+    if (other_thread_fork==0) {
+      for (;;) ::pause();
+    }
+    release_holder.store(true);
+    holder.join();
+    std::atomic<bool> later_acquired{false};
+    std::thread later_writer([&] {
+      runtime::RetirementPublicationFenceV1 held;
+      later_acquired.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool acquired_while_child_alive=later_acquired.load();
+    assert(::kill(other_thread_fork,SIGKILL)==0);
+    int other_fork_status{};
+    assert(::waitpid(other_thread_fork,&other_fork_status,0)==
+           other_thread_fork && WIFSIGNALED(other_fork_status) &&
+           WTERMSIG(other_fork_status)==SIGKILL);
+    later_writer.join();
+    assert(acquired_while_child_alive);
+    const auto inherited_writer=::fork();
+    assert(inherited_writer>=0);
+    if (inherited_writer==0) {
+      bool refused=false;
+      try {
+        (void)next_source.append_non_economic({5,1,7,90,3,1,1,1});
+      } catch (const std::runtime_error&) {
+        refused=true;
+      }
+      ::_exit(refused ? 0 : 1);
+    }
+    int inherited_status{};
+    assert(::waitpid(inherited_writer,&inherited_status,0)==
+           inherited_writer && WIFEXITED(inherited_status) &&
+           WEXITSTATUS(inherited_status)==0);
+    assert(risk_checkpoint.capture(*manifest,registry,risk,oms,
+        {&old_source,&next_source},{}));
+    assert(position_checkpoint.capture(1,*manifest,registry,oms,{},
+        {&old_source,&next_source}));
     fs::rename(dir/"successor.gtm4",dir/"successor.saved");
     fs::copy_file(dir/"successor.saved",dir/"successor.gtm4");
     assert(recovered_successor->state(old_stream,history_inputs,inputs)==
@@ -132,7 +218,7 @@ int main() {
     auto reordered=inputs;
     std::swap(reordered.sources[0],reordered.sources[1]);
     assert(!source_retirement::RetirementReadinessV1::capture(reordered));
-    assert(next_source.append_non_economic({2,1,7,90,2,1,1,1}).ack==
+    assert(next_source.append_non_economic({4,1,7,90,3,1,1,1}).ack==
            execution::AckLevel::BusinessApplied);
     assert(recovered_successor->state(old_stream,history_inputs,inputs)==
            source_retirement::RetirementSourceStateV1::RetirementPending);
