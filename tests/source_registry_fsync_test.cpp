@@ -121,5 +121,22 @@ int main() {
     assert(recovered.healthy() && recovered.sources().size()==1);
     assert(!execution_flow::open_registered_sources(recovered));
   }
+  {
+    const auto guarded_wal=directory/"guarded.wal";
+    const auto guarded_registry=directory/"guarded.gts";
+    execution::ExecutionIngressJournal ingress(guarded_wal,{1,92,9,44});
+    execution_flow::DurableIngressSourceRegistry registry(guarded_registry);
+    assert(ingress.healthy() && registry.healthy());
+    assert(registry.register_source(ingress));
+    assert(registry.path_identity_matches());
+    assert(::rename(guarded_registry.c_str(),
+                    (directory/"guarded-old.gts").c_str())==0);
+    const int replacement=::open(guarded_registry.c_str(),
+                                 O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(replacement>=0 && ::close(replacement)==0);
+    assert(registry.healthy());
+    assert(!registry.path_identity_matches());
+    assert(!execution_flow::open_registered_sources(registry));
+  }
   fs::remove_all(directory);
 }
