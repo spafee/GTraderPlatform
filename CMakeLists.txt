@@ -142,6 +142,15 @@ target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC
   gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
+add_library(gtrader_strategy_sim STATIC
+  applications/strategy_sim/src/quote_intent_v1.cpp)
+target_include_directories(gtrader_strategy_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+target_link_libraries(gtrader_strategy_sim PUBLIC gtrader_contracts)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_strategy_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_source_retirement_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -232,7 +241,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_offline_risk_route_test
     tests/offline_risk_route_test.cpp)
   target_link_libraries(gtrader_offline_risk_route_test PRIVATE
-    gtrader_gateway_sim gtrader_position_projection)
+    gtrader_gateway_sim gtrader_position_projection gtrader_strategy_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_offline_risk_route_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -282,8 +291,15 @@ if(BUILD_TESTING)
     tests/risk_correction_combined_acceptance_test.cpp)
   target_link_libraries(gtrader_risk_correction_combined_acceptance_test PRIVATE
     gtrader_risk_sim gtrader_position_projection)
+
   add_test(NAME risk_correction_combined_acceptance_v1
     COMMAND gtrader_risk_correction_combined_acceptance_test)
+  add_executable(gtrader_strategy_intent_v1_test
+    tests/strategy_intent_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_intent_v1_test PRIVATE
+    gtrader_strategy_sim)
+  add_test(NAME strategy_intent_v1
+    COMMAND gtrader_strategy_intent_v1_test)
 
   add_executable(gtrader_durable_risk_fsync_fault_test
     tests/durable_risk_fsync_fault_test.cpp)

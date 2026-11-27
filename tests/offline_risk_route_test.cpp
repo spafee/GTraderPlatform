@@ -7,6 +7,7 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+#include <gtrader/strategy_sim/quote_intent_v1.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -43,13 +44,25 @@ int main() {
   assert(risk.healthy());
   auto sources=execution_flow::open_registered_sources(registry);
   assert(sources && sources->size()==1);
-  const contracts::ExecutionIntentV1 intent{
-      100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+  const strategy_sim::QuoteSourceV1 quote_source{1,20,3,7};
+  strategy_sim::QuoteIntentEvaluatorV1 strategy({
+      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10});
+  const strategy_sim::NormalizedTopOfBookV1 quote{
+      quote_source,1,7,99,100,101,98,99,2,4};
+  const auto candidate=strategy.evaluate(quote,105);
+  assert(candidate.status==strategy_sim::QuoteDecisionStatusV1::Candidate &&
+         candidate.intent && candidate.intent->risk_admission_token==0);
+  const auto intent=*candidate.intent;
+  assert(intent.intent_id==100 && intent.limit_price_ticks==100);
   assert(risk.set_limit({1,10,99},5));
   const auto admitted=risk.admit(1,intent);
   assert(admitted.status==risk::AdmissionStatusV1::Accepted);
   assert(admitted.admission && admitted.admission->token);
-  const auto retry=risk.admit(1,intent);
+  const auto replayed_quote=strategy.evaluate(quote,105);
+  assert(replayed_quote.status==
+         strategy_sim::QuoteDecisionStatusV1::ReplayCandidate &&
+         replayed_quote.intent);
+  const auto retry=risk.admit(1,*replayed_quote.intent);
   assert(retry.status==risk::AdmissionStatusV1::Replay);
   assert(retry.admission && retry.admission->token==admitted.admission->token);
   assert(risk.admit(4,intent).status==
