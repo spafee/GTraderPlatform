@@ -48,6 +48,11 @@ public:
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
+  [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint64_t>>
+  file_identity() const noexcept;
   [[nodiscard]] SourceRegistryStatus status() const noexcept { return status_; }
   [[nodiscard]] const std::vector<RegisteredIngressSourceV1>& sources()
       const noexcept { return sources_; }

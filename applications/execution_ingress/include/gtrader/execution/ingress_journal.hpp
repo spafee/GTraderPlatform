@@ -172,6 +172,10 @@ public:
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;
   [[nodiscard]] std::uint64_t last_classified_sequence() const noexcept;
+  // Ordered suffix after the physical classified watermark. true means a
+  // raw correction; false means an Ingress business-applied event.
+  [[nodiscard]] std::optional<std::vector<std::pair<std::uint64_t,bool>>>
+  observed_classification_tail() const;
   [[nodiscard]] IngressStreamV1 stream() const noexcept { return stream_; }
   [[nodiscard]] const std::filesystem::path& path() const noexcept {
     return path_;
