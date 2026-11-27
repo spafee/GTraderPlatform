@@ -1,10 +1,13 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/positions/position_delta_projection_v2.hpp>
+#include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <array>
+#include <cerrno>
 #include <filesystem>
 #include <fcntl.h>
 #include <memory>
@@ -22,6 +25,7 @@ int main() {
   const auto gtc_path=dir/"next.gtc", gtr_path=dir/"next.gtr";
   const auto oms_path=dir/"oms.omj", registry_path=dir/"registry.gts";
   const auto manifest_path=dir/"manifest.gtm";
+  const auto consumer_path=dir/"position.gpc2";
   const execution::IngressStreamV1 old_stream{1,90,7,42};
   const execution::IngressStreamV1 next_stream{1,90,7,43};
   const execution::ExecutionTargetKeyV2 target{1,7,4001,500};
@@ -76,6 +80,7 @@ int main() {
   }
   const positions::CorrectionSourceLocationV2 location{
       next_stream,gtc_path,gtr_path};
+  std::uintmax_t first_checkpoint_size{};
   {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
@@ -113,6 +118,11 @@ int main() {
     assert(projected->snapshot_token()->sources.size()==2);
     assert(projected->snapshot_token()->sources[1].correction_id==900);
     assert(projected->snapshot_token()->sources[1].reconciled);
+    positions::DurablePositionCheckpointV2 consumer(consumer_path,77);
+    assert(consumer.healthy());
+    assert(consumer.capture(1,*manifest,registry,oms,{location}));
+    assert(consumer.verify(*manifest,registry,oms,{location}));
+    first_checkpoint_size=fs::file_size(consumer_path);
     assert(!positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{}));
     assert(!positions::PositionDeltaProjectionV2::rebuild(
@@ -120,6 +130,7 @@ int main() {
     for (const auto& path:{old_path,gtc_path,gtr_path}) {
       const auto saved=path.string()+".saved";
       fs::rename(path,saved);
+      assert(!consumer.verify(*manifest,registry,oms,{location}));
       assert(!positions::PositionDeltaProjectionV2::rebuild(
           *manifest,registry,oms,{location}));
       fs::rename(saved,path);
@@ -127,10 +138,25 @@ int main() {
     const auto saved=gtc_path.string()+".saved";
     fs::rename(gtc_path,saved);
     fs::copy_file(saved,gtc_path);
+    assert(!consumer.verify(*manifest,registry,oms,{location}));
     assert(!positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{location}));
     fs::remove(gtc_path);
     fs::rename(saved,gtc_path);
+    assert(consumer.verify(*manifest,registry,oms,{location}));
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    oms::DurableReservationLedger oms(oms_path);
+    positions::DurablePositionCheckpointV2 recovered(
+        consumer_path,77,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(registry.healthy() && manifest && oms.healthy() &&
+           recovered.healthy());
+    assert(recovered.verify(*manifest,registry,oms,{location}));
   }
   {
     execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path);
@@ -225,10 +251,12 @@ int main() {
     assert(checkpoint.validated_checkpoint_cut()==original_cut);
     assert(::close(other)==0 && ::close(fd)==0);
   }
+  std::uintmax_t before_late_size{};
   {
     execution::ExecutionIngressJournal next(
         next_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(next.healthy());
+    before_late_size=fs::file_size(next_path);
     assert(next.append_non_economic({802,1,7,90,3,800,700,1}).ack==
            execution::AckLevel::BusinessApplied);
   }
@@ -245,6 +273,149 @@ int main() {
            projected->delta_lots(1,20,99)==-2);
     assert(projected->snapshot_token()->sources[1].durable_sequence==3);
     assert(projected->snapshot_token()->sources[1].classified_sequence==3);
+    {
+      positions::DurablePositionCheckpointV2 uncertain(
+          consumer_path,77,
+          positions::PositionCheckpointOpenModeV2::RecoverExisting,
+          [](int) { errno=EIO; return -1; });
+      assert(uncertain.healthy());
+      assert(!uncertain.verify(*manifest,registry,oms,{location}));
+      assert(!uncertain.capture(1,*manifest,registry,oms,{location}));
+      assert(!uncertain.healthy());
+    }
+    positions::DurablePositionCheckpointV2 consumer(
+        consumer_path,77,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(consumer.healthy());
+    assert(!consumer.verify(*manifest,registry,oms,{location}));
+    assert(consumer.capture(1,*manifest,registry,oms,{location}));
+    assert(consumer.verify(*manifest,registry,oms,{location}));
+  }
+  {
+    const auto alternate_path=dir/"alternate-late.gtw";
+    fs::copy_file(next_path,alternate_path);
+    const int alternate_fd=::open(alternate_path.c_str(),O_RDWR);
+    assert(alternate_fd>=0);
+    assert(::ftruncate(alternate_fd,static_cast<off_t>(before_late_size))==0 &&
+           ::fsync(alternate_fd)==0 && ::close(alternate_fd)==0);
+    {
+      execution::ExecutionIngressJournal alternate(
+          alternate_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
+      assert(alternate.healthy());
+      assert(alternate.append_non_economic({803,1,7,90,3,800,700,1}).ack==
+             execution::AckLevel::BusinessApplied);
+    }
+    const auto tail_size=fs::file_size(next_path)-before_late_size;
+    assert(tail_size==fs::file_size(alternate_path)-before_late_size);
+    std::vector<std::uint8_t> saved(tail_size),replacement(tail_size);
+    const int fd=::open(next_path.c_str(),O_RDWR);
+    const int other=::open(alternate_path.c_str(),O_RDONLY);
+    assert(fd>=0 && other>=0);
+    assert(::pread(fd,saved.data(),tail_size,before_late_size)==
+           static_cast<ssize_t>(tail_size));
+    assert(::pread(other,replacement.data(),tail_size,before_late_size)==
+           static_cast<ssize_t>(tail_size));
+    assert(::pwrite(fd,replacement.data(),tail_size,before_late_size)==
+           static_cast<ssize_t>(tail_size) && ::fsync(fd)==0);
+    {
+      execution_flow::DurableIngressSourceRegistry registry(
+          registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+      const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+          manifest_path);
+      oms::DurableReservationLedger oms(oms_path);
+      positions::DurablePositionCheckpointV2 consumer(
+          consumer_path,77,
+          positions::PositionCheckpointOpenModeV2::RecoverExisting);
+      assert(registry.healthy() && manifest && oms.healthy() && consumer.healthy());
+      assert(positions::PositionDeltaProjectionV2::rebuild(
+          *manifest,registry,oms,{location}));
+      assert(!consumer.verify(*manifest,registry,oms,{location}));
+      assert(!consumer.capture(1,*manifest,registry,oms,{location}));
+    }
+    assert(::pwrite(fd,saved.data(),tail_size,before_late_size)==
+           static_cast<ssize_t>(tail_size) && ::fsync(fd)==0);
+    assert(::close(other)==0 && ::close(fd)==0);
+  }
+  {
+    execution::ExecutionIngressJournal next(
+        next_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(next.healthy());
+    assert(next.append_non_economic({804,1,7,90,4,800,700,1}).ack==
+           execution::AckLevel::BusinessApplied);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(registry.healthy() && manifest && oms.healthy());
+    int syncs{};
+    {
+      positions::DurablePositionCheckpointV2 uncertain(
+          consumer_path,77,
+          positions::PositionCheckpointOpenModeV2::RecoverExisting,
+          [&](int) { if (++syncs==2) { errno=EIO; return -1; } return 0; });
+      assert(uncertain.healthy());
+      assert(!uncertain.capture(1,*manifest,registry,oms,{location}));
+      assert(syncs==2 && !uncertain.healthy());
+    }
+    positions::DurablePositionCheckpointV2 recovered(
+        consumer_path,77,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(recovered.healthy());
+    assert(recovered.verify(*manifest,registry,oms,{location}));
+  }
+  {
+    const int fd=::open(next_path.c_str(),O_RDWR);
+    assert(fd>=0 && before_late_size>0);
+    assert(::ftruncate(fd,static_cast<off_t>(before_late_size))==0 &&
+           ::fsync(fd)==0);
+    assert(::close(fd)==0);
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    oms::DurableReservationLedger oms(oms_path);
+    positions::DurablePositionCheckpointV2 consumer(
+        consumer_path,77,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(registry.healthy() && manifest && oms.healthy() && consumer.healthy());
+    assert(!consumer.capture(1,*manifest,registry,oms,{location}));
+  }
+  {
+    const auto total=fs::file_size(consumer_path);
+    assert(first_checkpoint_size>0 && total>first_checkpoint_size);
+    const int fd=::open(consumer_path.c_str(),O_RDWR);
+    assert(fd>=0);
+    std::array<std::uint8_t,4> saved{};
+    assert(::pread(fd,saved.data(),saved.size(),
+                   static_cast<off_t>(first_checkpoint_size+4))==4);
+    const auto second_size=total-first_checkpoint_size;
+    std::array<std::uint8_t,4> corrupt{
+        static_cast<std::uint8_t>((second_size+1)>>24),
+        static_cast<std::uint8_t>((second_size+1)>>16),
+        static_cast<std::uint8_t>((second_size+1)>>8),
+        static_cast<std::uint8_t>(second_size+1)};
+    assert(::pwrite(fd,corrupt.data(),corrupt.size(),
+                    static_cast<off_t>(first_checkpoint_size+4))==4 &&
+           ::fsync(fd)==0);
+    const std::array<std::uint8_t,3> torn_suffix{'x','y','z'};
+    assert(::pwrite(fd,torn_suffix.data(),torn_suffix.size(),
+                    static_cast<off_t>(total))==3 && ::fsync(fd)==0);
+    {
+      positions::DurablePositionCheckpointV2 damaged(
+          consumer_path,77,
+          positions::PositionCheckpointOpenModeV2::RecoverExisting);
+      assert(!damaged.healthy() &&
+             damaged.status()==positions::PositionCheckpointStatusV2::Corrupt);
+      assert(fs::file_size(consumer_path)==total+torn_suffix.size());
+    }
+    assert(::ftruncate(fd,static_cast<off_t>(total))==0 && ::fsync(fd)==0);
+    assert(::pwrite(fd,saved.data(),saved.size(),
+                    static_cast<off_t>(first_checkpoint_size+4))==4 &&
+           ::fsync(fd)==0);
+    assert(::close(fd)==0);
   }
   fs::remove_all(dir);
 }

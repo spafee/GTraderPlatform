@@ -75,6 +75,8 @@ add_library(gtrader_position_projection STATIC
   applications/position_projection/src/position_delta_projection.cpp
   applications/position_projection/src/position_delta_projection_v2.cpp
   applications/position_projection/src/durable_position_checkpoint_v1.cpp)
+target_sources(gtrader_position_projection PRIVATE
+  applications/position_projection/src/durable_position_checkpoint_v2.cpp)
 target_include_directories(gtrader_position_projection PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/position_projection/include")
 target_link_libraries(gtrader_position_projection PUBLIC
