@@ -507,4 +507,22 @@ RetirementSourceObservationV1 DurableSuccessorManifestV1::inspect(
           RetirementSourceReasonV1::CurrentInputsInvalid,path_,stream);
 }
 
+std::optional<positions::PositionDeltaProjectionV2>
+DurableSuccessorManifestV1::rebuild_position(
+    const RetirementHistoryInputsV1& history,
+    const RetirementReadinessInputsV1& current) const {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  if (current.sources.size()!=entries_.size()) return std::nullopt;
+  for (const auto& entry:entries_) {
+    const auto observation=inspect(entry.stream,history,current);
+    if (observation.state!=(entry.retired
+            ? RetirementSourceStateV1::RetiredHistory
+            : RetirementSourceStateV1::Active))
+      return std::nullopt;
+  }
+  return positions::PositionDeltaProjectionV2::rebuild_opened(
+      current.manifest,current.registry,current.oms,
+      current.position_corrections,current.sources);
+}
+
 } // namespace gtrader::source_retirement

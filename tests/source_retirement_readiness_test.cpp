@@ -106,6 +106,10 @@ int main() {
            source_retirement::RetirementSourceStateV1::RetiredHistory);
     assert(successor->state(next_stream,history_inputs,inputs)==
            source_retirement::RetirementSourceStateV1::Active);
+    assert(successor->rebuild_position(history_inputs,inputs));
+    auto missing_retained=inputs;
+    missing_retained.sources.erase(missing_retained.sources.begin());
+    assert(!successor->rebuild_position(history_inputs,missing_retained));
     const auto recovered_successor=
         source_retirement::DurableSuccessorManifestV1::recover(
             dir/"successor.gtm4",*transition,history_inputs);
@@ -222,6 +226,7 @@ int main() {
            execution::AckLevel::BusinessApplied);
     assert(recovered_successor->state(old_stream,history_inputs,inputs)==
            source_retirement::RetirementSourceStateV1::RetirementPending);
+    assert(!recovered_successor->rebuild_position(history_inputs,inputs));
     const std::uint8_t bad_journal_byte{0x7f};
     const auto risk_size=fs::file_size(risk.path());
     const int mutated_risk=::open(risk.path().c_str(),O_RDWR);
@@ -283,6 +288,7 @@ int main() {
            source_retirement::RetirementSourceStateV1::RetiredHistory);
     assert(recovered_successor->state(next_stream,history_inputs,inputs)==
            source_retirement::RetirementSourceStateV1::Active);
+    assert(recovered_successor->rebuild_position(history_inputs,inputs));
     const auto complete_reopen=
         source_retirement::DurableSuccessorManifestV1::recover(
             dir/"successor.gtm4",*transition,history_inputs);

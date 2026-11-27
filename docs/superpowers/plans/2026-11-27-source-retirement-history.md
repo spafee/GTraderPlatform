@@ -28,6 +28,14 @@ Risk/Position subscriptions still include the retained WAL; consumer APIs for
 the active plus retained-history set and cross-restart quantity acceptance are
 separate remaining work.
 
+The first combined read API, `GTM4::rebuild_position`, holds the local
+publication fence, verifies every manifest entry against the current Risk and
+Position checkpoints, and rebuilds Position from all registered sources,
+including retained history. It refuses a missing old source or an active
+append before both checkpoints advance. Economic quantity parity after
+restart and correction of old executions still require end-to-end acceptance;
+this read API is not a materialized baseline or permission to omit old WALs.
+
 The writer first syncs an unsealed frame, checks the exact captured readiness,
 then appends the commit marker and syncs it. A changed cut before sealing
 leaves an unreadable prepared file. The draft fence serializes cooperating

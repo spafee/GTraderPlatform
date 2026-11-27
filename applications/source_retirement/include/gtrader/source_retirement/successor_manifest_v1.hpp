@@ -37,8 +37,8 @@ struct RetirementSourceObservationV1 {
 };
 
 // GTM4 describes one retained historical source and all registered sources.
-// Its state is inspection-only until a shared publication fence covers every
-// writer. It does not authorize consumers to skip the retained WAL.
+// Its state remains local/offline evidence. Consumers cannot skip the
+// retained WAL when rebuilding from origin.
 class DurableSuccessorManifestV1 {
   using Cut=std::array<std::uint64_t,4>;
   struct Entry {
@@ -72,6 +72,11 @@ public:
       const execution::IngressStreamV1& stream,
       const RetirementHistoryInputsV1& history,
       const RetirementReadinessInputsV1& current) const;
+  // Rebuild from the complete active plus retained-history set only after
+  // both durable consumer checkpoints and the historical lineage verify.
+  [[nodiscard]] std::optional<positions::PositionDeltaProjectionV2>
+  rebuild_position(const RetirementHistoryInputsV1& history,
+                   const RetirementReadinessInputsV1& current) const;
 };
 
 } // namespace gtrader::source_retirement
