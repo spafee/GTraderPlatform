@@ -45,6 +45,26 @@ int main() {
   }
   std::filesystem::remove(path);
 
+  const auto external_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-external-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(external_path);
+    assert(oms.add({1,601,1,10,7,99,80,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(61,1,601,1,611,60)==Status::Ok);
+    assert(oms.request_cancel_external(62,1,611)==Status::Ok);
+    assert(oms.apply_external_fill(63,1,611,621,10)==Status::Ok);
+  }
+  {
+    DurableReservationLedger recovered(external_path);
+    assert(recovered.healthy());
+    assert(recovered.snapshot(1,601)->external==50);
+    assert(recovered.snapshot(1,601)->executed==10);
+    assert(recovered.apply_external_fill(64,1,611,621,10)==Status::Replay);
+    assert(recovered.confirm_cancel_external(65,1,611)==Status::Ok);
+    assert(recovered.snapshot(1,601)->cancelled==50);
+  }
+  std::filesystem::remove(external_path);
+
   const auto concurrent_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-concurrent-" + std::to_string(::getpid()) + ".wal");
   {
@@ -182,7 +202,7 @@ int main() {
   std::ifstream input(version_path,std::ios::binary);
   std::vector<std::uint8_t> first((std::istreambuf_iterator<char>(input)),
                                   std::istreambuf_iterator<char>());
-  assert(first.size()==100 && first[9]==2);
+  assert(first.size()==100 && first[9]==3);
   first[9]=1;
   std::uint32_t crc=0xffffffffU;
   for (std::size_t i=0;i<92;++i) {
@@ -211,13 +231,13 @@ int main() {
   std::ifstream mixed(version_path,std::ios::binary);
   std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(mixed)),
                                   std::istreambuf_iterator<char>());
-  assert(bytes.size()==200 && bytes[9]==1 && bytes[109]==2);
+  assert(bytes.size()==200 && bytes[9]==1 && bytes[109]==3);
   std::filesystem::remove(version_path);
 
   const auto unknown_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
   bytes.resize(100);
-  bytes[9]=3;
+  bytes[9]=4;
   {
     std::ofstream output(unknown_path,std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()),100);
