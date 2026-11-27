@@ -115,4 +115,15 @@ std::size_t ExecutionFactLedger::size() const {
   return facts_.size();
 }
 
+std::vector<TradeReportV1> ExecutionFactLedger::snapshot() const {
+  std::lock_guard lock(mutex_);
+  std::vector<TradeReportV1> result;
+  result.reserve(facts_.size());
+  for (const auto& [identity, report] : facts_) {
+    (void)identity;
+    result.push_back(report);
+  }
+  return result;
+}
+
 } // namespace gtrader::execution

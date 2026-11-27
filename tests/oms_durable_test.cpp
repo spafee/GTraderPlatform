@@ -53,15 +53,24 @@ int main() {
     assert(oms.reserve_external(61,1,601,1,611,60)==Status::Ok);
     assert(oms.request_cancel_external(62,1,611)==Status::Ok);
     assert(oms.apply_external_fill(63,1,611,621,10)==Status::Ok);
+    assert(oms.request_cancel_external(64,1,611)==Status::Replay);
   }
   {
     DurableReservationLedger recovered(external_path);
     assert(recovered.healthy());
     assert(recovered.snapshot(1,601)->external==50);
     assert(recovered.snapshot(1,601)->executed==10);
-    assert(recovered.apply_external_fill(64,1,611,621,10)==Status::Replay);
-    assert(recovered.confirm_cancel_external(65,1,611)==Status::Ok);
+    assert(recovered.apply_external_fill(65,1,611,621,10)==Status::Replay);
+    assert(recovered.confirm_cancel_external(66,1,611)==Status::Ok);
     assert(recovered.snapshot(1,601)->cancelled==50);
+    assert(recovered.confirm_cancel_external(66,1,611)==Status::Replay);
+    const auto final=recovered.snapshot(1,601);
+    assert(final->external==0 && final->cancelled==50 &&
+           final->executed==10 && final->available()==20);
+    assert(recovered.apply_external_fill(67,1,611,622,1)==Status::Ok);
+    const auto after_late=recovered.snapshot(1,601);
+    assert(after_late->external==0 && after_late->cancelled==49 &&
+           after_late->executed==11 && after_late->available()==20);
   }
   std::filesystem::remove(external_path);
 

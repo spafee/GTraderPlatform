@@ -67,6 +67,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_position_projection STATIC
+  applications/position_projection/src/position_delta_projection.cpp)
+target_include_directories(gtrader_position_projection PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/position_projection/include")
+target_link_libraries(gtrader_position_projection PUBLIC
+  gtrader_execution_ingress gtrader_execution_flow)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_position_projection PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 if(BUILD_TESTING)
   add_executable(gtrader_crossing_test tests/crossing_test.cpp)
   target_link_libraries(gtrader_crossing_test PRIVATE gtrader_crossing)
@@ -134,17 +145,29 @@ if(BUILD_TESTING)
   add_executable(gtrader_cross_journal_recovery_test
     tests/cross_journal_recovery_test.cpp)
   target_link_libraries(gtrader_cross_journal_recovery_test PRIVATE
-    gtrader_execution_flow ${CMAKE_DL_LIBS})
+    gtrader_position_projection ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_cross_journal_recovery_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME cross_journal_recovery_v1
     COMMAND gtrader_cross_journal_recovery_test)
+  add_executable(gtrader_position_delta_projection_test
+    tests/position_delta_projection_test.cpp)
+  target_link_libraries(gtrader_position_delta_projection_test PRIVATE
+    gtrader_position_projection)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_position_delta_projection_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME position_delta_projection_v1
+    COMMAND gtrader_position_delta_projection_test)
+
+
   add_executable(gtrader_cross_partition_recovery_test
     tests/cross_partition_recovery_test.cpp)
   target_link_libraries(gtrader_cross_partition_recovery_test PRIVATE
-    gtrader_execution_flow)
+    gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_cross_partition_recovery_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

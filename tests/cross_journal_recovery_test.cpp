@@ -1,5 +1,6 @@
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/execution_flow/source_registry.hpp>
 
 #include <cassert>
@@ -148,6 +149,11 @@ int main() {
     assert(ingress.healthy() && ingress.ledger().size() == 2);
     assert(oms.healthy() && oms.snapshot(1,1001)->internal == 60);
     assert(oms.snapshot(1,1001)->executed == 0);
+    const auto pending_positions =
+        positions::PositionDeltaProjectionV1::rebuild(ingress);
+    assert(pending_positions && pending_positions->source_fact_count() == 2);
+    assert(pending_positions->delta_lots(1,10,99) == 30);
+    assert(pending_positions->delta_lots(1,20,99) == -30);
     execution_flow::DurablePairRecovery registration(binding_path);
     assert(registration.healthy() && !registration.checkpointed());
     assert(registration.binding().admitted.buy_reservation_id == 5001);
@@ -262,6 +268,11 @@ int main() {
     const auto sell_state = oms.snapshot(1,1002);
     assert(buy_state->executed == 30 && buy_state->internal == 30);
     assert(sell_state->executed == 30 && sell_state->internal == 30);
+    const auto positions = positions::PositionDeltaProjectionV1::rebuild(ingress);
+    assert(positions.has_value());
+    assert(positions->source_fact_count() == 2);
+    assert(positions->delta_lots(1,10,99) == 30);
+    assert(positions->delta_lots(1,20,99) == -30);
   }
   const auto pairs_directory = directory / "pairs";
   const auto registry_path = directory / "sources.gts";
@@ -331,6 +342,10 @@ int main() {
     assert(scan.entries[1].checkpointed);
     assert(oms.snapshot(1,1001)->executed==40);
     assert(oms.snapshot(1,1002)->executed==40);
+    const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
+    assert(projection && projection->source_fact_count()==4);
+    assert(projection->delta_lots(1,10,99)==40);
+    assert(projection->delta_lots(1,20,99)==-40);
     assert(scan.entries[2].recovery_status ==
            execution_flow::PairRecoveryStatus::CorruptJournal);
     assert(!scan.entries[2].flow_status.has_value());
@@ -346,6 +361,10 @@ int main() {
     assert(scan.entries[1].flow_status==execution_flow::FlowStatus::Replay);
     assert(oms.snapshot(1,1001)->executed==40);
     assert(oms.snapshot(1,1002)->executed==40);
+    const auto projection=positions::PositionDeltaProjectionV1::rebuild(registry);
+    assert(projection && projection->source_fact_count()==4);
+    assert(projection->delta_lots(1,10,99)==40);
+    assert(projection->delta_lots(1,20,99)==-40);
   }
   auto changed = binding;
   changed.admitted.buy_reservation_id = 9999;
