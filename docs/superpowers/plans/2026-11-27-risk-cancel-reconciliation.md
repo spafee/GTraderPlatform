@@ -47,11 +47,11 @@ Files: `applications/oms/include/gtrader/oms/reservation_ledger.hpp`, `applicati
 
 Files: `applications/risk/include/gtrader/risk/quantity_risk_ledger_v1.hpp`, `applications/risk/src/quantity_risk_ledger_v1.cpp`, `applications/risk/include/gtrader/risk/durable_quantity_risk_ledger_v1.hpp`, `applications/risk/src/durable_quantity_risk_ledger_v1.cpp`, and focused Risk tests.
 
-- [ ] Write failing tests for binding one Ingress-confirmed cancel fact to one token/reservation, retry and conflicting identity, including `fsync` uncertainty and restart.
-- [ ] Persist the fact, source identity, expected lots and OMS command ID in a versioned GRK record before OMS or Risk quantity change. On recovery, revalidate the same Ingress fact and source.
-- [ ] Move exactly the confirmed active residual to `cancelled_pending_late_fill`; include both active reserved and liability in limit accounting. Preserve admission and command replay results across restart.
-- [ ] Add an Ingress-confirmed late-fill transition that consumes active remaining then liability for the same admission and scoped execution identity. Test overfill, duplicate and post-restart replay.
-- [ ] Run focused Debug/Release tests and `fsync` fault injection. Do not claim capacity reuse or finality.
+- [x] Write failing tests for binding one Ingress-confirmed cancel fact to one token/reservation, retry and conflicting identity, including `fsync` uncertainty and restart.
+- [x] Persist the fact, source identity, expected lots and OMS command ID in a versioned GRK record before OMS or Risk quantity change. On recovery, revalidate the same Ingress fact and source.
+- [x] Move exactly the confirmed active residual to `cancelled_pending_late_fill`; include both active reserved and liability in limit accounting. Preserve admission and command replay results across restart.
+- [x] Add an Ingress-confirmed late-fill transition that consumes active remaining then liability for the same admission and scoped execution identity. Test overfill, duplicate and post-restart replay.
+- [x] Run focused Debug/Release tests and `fsync` fault injection. Do not claim capacity reuse or finality.
 
 ## Task 4: Explicit cross-journal reconciliation and route gate
 
