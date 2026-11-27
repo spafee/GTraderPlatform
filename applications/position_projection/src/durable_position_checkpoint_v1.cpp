@@ -53,6 +53,7 @@ bool valid(const PositionSnapshotTokenV2& token) {
         !source.device || !source.inode ||
         source.classified_sequence>source.durable_sequence ||
         (source.reconciled &&
+         source.classified_sequence!=source.durable_sequence &&
          (source.classified_sequence==
               std::numeric_limits<std::uint64_t>::max() ||
           source.classified_sequence+1!=source.durable_sequence)) ||

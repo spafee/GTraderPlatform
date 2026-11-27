@@ -473,7 +473,7 @@ void test_unknown_record_version_fails_closed() {
   {
     std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
     wal.seekp(8, std::ios::beg);
-    const char version[] = {0, 6};
+    const char version[] = {0, 7};
     wal.write(version, sizeof(version));
   }
 

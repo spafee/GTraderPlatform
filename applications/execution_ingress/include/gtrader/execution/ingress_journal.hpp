@@ -6,12 +6,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <array>
 #include <map>
 #include <optional>
 #include <utility>
 #include <vector>
 
 namespace gtrader::execution {
+
+class DurableCorrectionJournalV2;
 
 struct IngressStreamV1 {
   std::uint64_t tenant_id{};
@@ -67,6 +70,11 @@ struct IngressAppendResult {
   IngressAppendStatus status{IngressAppendStatus::NotHealthy};
   AckLevel ack{AckLevel::TransportAccepted};
   AppendStatus business_status{AppendStatus::Invalid};
+};
+
+enum class RawCorrectionClassificationStatusV1 : std::uint8_t {
+  Classified, Replay, MissingRaw, EvidenceUnavailable,
+  IdentityConflict, IoError, NotHealthy
 };
 
 struct GapBackfillState {
@@ -126,6 +134,9 @@ class ExecutionIngressJournal {
     std::uint32_t checksum{};
   };
   std::map<SourceEventKeyV2,RawCorrectionDiskCut> raw_correction_cuts_;
+  std::optional<RawCorrectionDiskCut> observed_wal_cut_;
+  std::map<std::uint64_t,std::array<std::uint64_t,3>>
+      classified_correction_cuts_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
@@ -135,6 +146,11 @@ class ExecutionIngressJournal {
   [[nodiscard]] bool recover_gap();
   [[nodiscard]] bool clear_gap();
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
+  [[nodiscard]] bool refresh_wal_cut();
+  [[nodiscard]] bool wal_cut_matches() const;
+  [[nodiscard]] bool advance_wal_cut(
+      const std::vector<std::uint8_t>& expected_frame);
+  void recompute_classified_sequence();
 
 public:
   ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
@@ -157,6 +173,9 @@ public:
       const runtime::EventEnvelopeV1& envelope);
   [[nodiscard]] IngressAppendResult commit_raw_correction(
       const ExecutionCorrectionV2& correction);
+  [[nodiscard]] RawCorrectionClassificationStatusV1 classify_raw_correction(
+      const ExecutionCorrectionV2& correction,
+      const DurableCorrectionJournalV2& logical);
   [[nodiscard]] const std::vector<ExecutionCorrectionV2>& raw_corrections()
       const noexcept { return raw_corrections_; }
   // Read a registered WAL without acquiring its writer lock. A torn or

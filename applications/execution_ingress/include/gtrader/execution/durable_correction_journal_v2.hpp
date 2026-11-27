@@ -45,6 +45,10 @@ public:
   // Device, inode, and observed byte position; not business application.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
+  // Promotes a surviving complete frame only after fsync and exact disk
+  // comparison with the recovered in-memory record set.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
+  validated_durable_cut(const ExecutionCorrectionV2& event) const;
   [[nodiscard]] std::optional<CorrectionFileIdentityV2> file_identity()
       const noexcept;
   [[nodiscard]] bool matches_file_identity(
