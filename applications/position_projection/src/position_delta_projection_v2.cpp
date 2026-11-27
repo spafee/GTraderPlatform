@@ -14,8 +14,40 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution_flow::DurableIngressSourceRegistry& registry,
     const oms::DurableReservationLedger& oms,
     const std::vector<CorrectionSourceLocationV2>& correction_locations) {
+  auto subscription=execution_flow::open_manifest_sources(manifest,registry);
+  if (!subscription) return std::nullopt;
+  std::vector<const execution::ExecutionIngressJournal*> sources;
+  sources.reserve(subscription->sources.size());
+  for (const auto& source:subscription->sources)
+    sources.push_back(source.get());
+  return rebuild_opened(manifest,registry,oms,correction_locations,sources);
+}
+
+std::optional<PositionDeltaProjectionV2>
+PositionDeltaProjectionV2::rebuild_opened(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const std::vector<CorrectionSourceLocationV2>& correction_locations,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const std::vector<OpenedCorrectionSourceV2>& opened_corrections) {
   if (!manifest.matches(registry) || !oms.healthy() ||
-      !oms.path_identity_matches()) return std::nullopt;
+      !oms.path_identity_matches() || sources.size()!=registry.sources().size())
+    return std::nullopt;
+  for (std::size_t i=0;i<sources.size();++i) {
+    const auto* source=sources[i];
+    const auto& registered=registry.sources()[i];
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->path()!=registered.path ||
+        std::tuple{source->stream().tenant_id,source->stream().producer_id,
+                   source->stream().partition_key,source->stream().epoch}!=
+        std::tuple{registered.stream.tenant_id,registered.stream.producer_id,
+                   registered.stream.partition_key,registered.stream.epoch})
+      return std::nullopt;
+    const auto identity=source->file_identity();
+    if (!identity || identity->device!=registered.device ||
+        identity->inode!=registered.inode) return std::nullopt;
+  }
   const auto oms_position=oms.journal_position();
   if (!oms_position) return std::nullopt;
   const auto key=[](const execution::IngressStreamV1& stream) {
@@ -27,11 +59,17 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   for (const auto& location : correction_locations)
     if (!contexts.emplace(key(location.stream),&location).second)
       return std::nullopt;
-  auto subscription=execution_flow::open_manifest_sources(manifest,registry);
-  if (!subscription) return std::nullopt;
+  std::map<StreamKey,const OpenedCorrectionSourceV2*> supplied;
+  for (const auto& item:opened_corrections)
+    if (!supplied.emplace(key(item.stream),&item).second ||
+        !contexts.count(key(item.stream))) return std::nullopt;
+  if (!supplied.empty() && supplied.size()!=contexts.size())
+    return std::nullopt;
   struct OpenedCorrection {
-    std::unique_ptr<execution_flow::DurableCorrectionRecoveryV2> checkpoint;
-    std::unique_ptr<execution::DurableCorrectionJournalV2> journal;
+    std::unique_ptr<execution_flow::DurableCorrectionRecoveryV2> owned_checkpoint;
+    std::unique_ptr<execution::DurableCorrectionJournalV2> owned_journal;
+    const execution_flow::DurableCorrectionRecoveryV2* checkpoint{};
+    const execution::DurableCorrectionJournalV2* journal{};
     StreamKey original_key;
     std::array<std::uint64_t,3> checkpoint_cut;
     std::array<std::uint64_t,3> logical_cut;
@@ -39,10 +77,10 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   std::map<StreamKey,OpenedCorrection> correction_locks;
   std::map<StreamKey,const execution::ExecutionIngressJournal*> source_by_key;
   std::map<StreamKey,std::pair<std::uint64_t,std::uint32_t>> wal_cuts;
-  for (const auto& source:subscription->sources) {
+  for (const auto* source:sources) {
     const auto cut=source->validated_wal_cut();
     if (!cut ||
-        !source_by_key.emplace(key(source->stream()),source.get()).second ||
+        !source_by_key.emplace(key(source->stream()),source).second ||
         !wal_cuts.emplace(key(source->stream()),*cut).second)
       return std::nullopt;
   }
@@ -64,8 +102,24 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
       return std::nullopt;
   for (const auto& [source_key,location]:contexts) {
     if (!source_by_key.count(source_key)) return std::nullopt;
-    auto checkpoint=std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
-        location->checkpoint_path);
+    std::unique_ptr<execution_flow::DurableCorrectionRecoveryV2>
+        owned_checkpoint;
+    const execution_flow::DurableCorrectionRecoveryV2* checkpoint{};
+    const auto borrowed=supplied.find(source_key);
+    if (borrowed==supplied.end()) {
+      owned_checkpoint=
+          std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
+              location->checkpoint_path);
+      checkpoint=owned_checkpoint.get();
+    } else {
+      checkpoint=borrowed->second->checkpoint;
+    }
+    if (!checkpoint || checkpoint->path()!=location->checkpoint_path ||
+        std::tuple{checkpoint->binding().correction_source.tenant_id,
+                   checkpoint->binding().correction_source.producer_id,
+                   checkpoint->binding().correction_source.partition_key,
+                   checkpoint->binding().correction_source.epoch}!=source_key)
+      return std::nullopt;
     if (!checkpoint->healthy() || !checkpoint->checkpointed() ||
         !checkpoint->binding().correction_file.device)
       return std::nullopt;
@@ -77,12 +131,25 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     if (!source_by_key.count(original_key) ||
         !correction_targets.emplace(original_key,source_key).second)
       return std::nullopt;
-    auto corrections=std::make_unique<execution::DurableCorrectionJournalV2>(
-        location->correction_path,
-        execution::CorrectionJournalOpenModeV2::RecoverExisting,
-        checkpoint->binding().correction_file);
+    std::unique_ptr<execution::DurableCorrectionJournalV2> owned_journal;
+    const execution::DurableCorrectionJournalV2* corrections{};
+    if (borrowed==supplied.end()) {
+      owned_journal=std::make_unique<execution::DurableCorrectionJournalV2>(
+          location->correction_path,
+          execution::CorrectionJournalOpenModeV2::RecoverExisting,
+          checkpoint->binding().correction_file);
+      corrections=owned_journal.get();
+    } else {
+      corrections=borrowed->second->journal;
+    }
+    if (!corrections || corrections->path()!=location->correction_path)
+      return std::nullopt;
     if (!corrections->healthy() || !corrections->file_identity() ||
         corrections->records().size()!=1)
+      return std::nullopt;
+    const auto correction_id=corrections->file_identity();
+    if (correction_id->device!=checkpoint->binding().correction_file.device ||
+        correction_id->inode!=checkpoint->binding().correction_file.inode)
       return std::nullopt;
     const auto logical_cut=corrections->validated_durable_cut(
         corrections->records().front());
@@ -92,7 +159,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
               correction.target.venue_session_id,
               correction.correction_id).second) return std::nullopt;
     correction_locks.emplace(source_key,OpenedCorrection{
-        std::move(checkpoint),std::move(corrections),original_key,
+        std::move(owned_checkpoint),std::move(owned_journal),checkpoint,
+        corrections,original_key,
         *checkpoint_cut,*logical_cut});
   }
   for (const auto& [original_key,source_key]:correction_targets)
@@ -106,7 +174,7 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     current+=change;
     return true;
   };
-  for (const auto& journal : subscription->sources) {
+  for (const auto* journal : sources) {
     const auto stream=journal->stream();
     const auto facts=journal->ledger().snapshot();
     for (const auto& fact : facts) {
@@ -171,8 +239,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   }
   if (!manifest.matches(registry) ||
       oms.journal_position()!=oms_position) return std::nullopt;
-  for (std::size_t i=0;i<subscription->sources.size();++i) {
-    const auto& journal=*subscription->sources[i];
+  for (std::size_t i=0;i<sources.size();++i) {
+    const auto& journal=*sources[i];
     if (!journal.path_identity_matches() ||
         journal.validated_wal_cut()!=wal_cuts.at(key(journal.stream())) ||
         journal.last_durable_sequence()!=watermarks[i].first ||

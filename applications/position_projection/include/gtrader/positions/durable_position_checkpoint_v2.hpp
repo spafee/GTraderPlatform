@@ -60,12 +60,16 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const oms::DurableReservationLedger& oms,
-      const std::vector<CorrectionSourceLocationV2>& corrections);
+      const std::vector<CorrectionSourceLocationV2>& corrections,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources={},
+      const std::vector<OpenedCorrectionSourceV2>& opened_corrections={});
   [[nodiscard]] bool verify(
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const oms::DurableReservationLedger& oms,
-      const std::vector<CorrectionSourceLocationV2>& corrections) const;
+      const std::vector<CorrectionSourceLocationV2>& corrections,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources={},
+      const std::vector<OpenedCorrectionSourceV2>& opened_corrections={}) const;
 };
 
 } // namespace gtrader::positions

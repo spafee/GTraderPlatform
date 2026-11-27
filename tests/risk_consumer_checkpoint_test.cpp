@@ -1,6 +1,8 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
+#include <gtrader/positions/durable_position_checkpoint_v2.hpp>
+#include <gtrader/source_retirement/retirement_readiness_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -163,6 +165,10 @@ int main() {
     assert(risk.transfer_cancel(1,cancel,successor)==
            risk::CancelStatusV1::Applied);
     assert(risk.oms_consistent(oms));
+    const auto classified=successor.classify_raw_correction(
+        reverse,corrections);
+    assert(classified==execution::RawCorrectionClassificationStatusV1::Classified ||
+           classified==execution::RawCorrectionClassificationStatusV1::Replay);
     const std::vector<const execution::ExecutionIngressJournal*> opened{
         &original,&successor};
     const auto pending_fills=risk.discover_unreconciled(oms,opened);
@@ -195,6 +201,35 @@ int main() {
         {&original,&successor},{{&corrections,&recovery}}));
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    positions::DurablePositionCheckpointV2 position(
+        dir/"position.gpc2",79);
+    const positions::CorrectionSourceLocationV2 location{
+        successor_stream,correction_path,recovery_path};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
+        {successor_stream,&corrections,&recovery}};
+    assert(position.capture(1,*manifest,registry,oms,{location},opened,
+        opened_correction));
+    assert(position.verify(*manifest,registry,oms,{location},opened,
+        opened_correction));
+    assert(!position.verify(*manifest,registry,oms,{location},{},
+        opened_correction));
+    assert(checkpoint.verify(*manifest,registry,risk,oms,
+        opened,{{&corrections,&recovery}}));
+    gateway_sim::SimulatedProducerEpochV1 producer(
+        dir/"old.gtp",original,registry);
+    const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::publish(
+        dir/"old.gtt",original,registry,original.last_durable_sequence());
+    assert(terminal && producer.close(*terminal));
+    const source_retirement::RetirementReadinessInputsV1 readiness_inputs{
+        *manifest,registry,original,*terminal,producer,oms,risk,
+        checkpoint,position,opened,{{&corrections,&recovery}},{location}};
+    const auto readiness=source_retirement::RetirementReadinessV1::capture(
+        readiness_inputs);
+    assert(readiness && readiness->matches_exact(readiness_inputs));
+    auto missing_correction=readiness_inputs;
+    missing_correction.position_corrections.clear();
+    assert(!source_retirement::RetirementReadinessV1::capture(
+        missing_correction));
     const auto checkpoint_cut=checkpoint.validated_checkpoint_file_cut();
     assert(checkpoint_cut && (*checkpoint_cut)[2]==
         std::filesystem::file_size(checkpoint_path));
@@ -206,6 +241,7 @@ int main() {
     const auto checkpoint_size=std::filesystem::file_size(checkpoint_path);
     std::filesystem::resize_file(checkpoint_path,checkpoint_size-1);
     assert(!checkpoint.validated_checkpoint_file_cut());
+    assert(!readiness->matches_exact(readiness_inputs));
     assert(!checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
     const int checkpoint_fd=::open(checkpoint_path.c_str(),O_WRONLY);
@@ -218,6 +254,7 @@ int main() {
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
     assert(checkpoint.validated_checkpoint_file_cut()==checkpoint_cut);
+    assert(readiness->matches_exact(readiness_inputs));
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(

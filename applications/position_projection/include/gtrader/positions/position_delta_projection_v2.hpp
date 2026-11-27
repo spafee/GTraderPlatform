@@ -25,6 +25,13 @@ struct CorrectionSourceLocationV2 {
   std::filesystem::path checkpoint_path;
 };
 
+// Borrowed, already locked correction evidence for a caller-owned source cut.
+struct OpenedCorrectionSourceV2 {
+  execution::IngressStreamV1 stream{};
+  const execution::DurableCorrectionJournalV2* journal{};
+  const execution_flow::DurableCorrectionRecoveryV2* checkpoint{};
+};
+
 struct PositionSnapshotSourceV2 {
   execution::IngressStreamV1 stream{};
   std::uint64_t device{};
@@ -79,6 +86,13 @@ public:
       const execution_flow::DurableIngressSourceRegistry& registry,
       const oms::DurableReservationLedger& oms,
       const std::vector<CorrectionSourceLocationV2>& corrections);
+  [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild_opened(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const std::vector<CorrectionSourceLocationV2>& corrections,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      const std::vector<OpenedCorrectionSourceV2>& opened_corrections={});
   [[nodiscard]] std::optional<std::int64_t> delta_lots(
       std::uint64_t tenant,std::uint64_t account,
       std::uint64_t instrument) const;
