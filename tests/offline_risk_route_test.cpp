@@ -192,5 +192,85 @@ int main() {
     const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);
     assert(positions && positions->delta_lots(1,10,99)==5);
   }
+  {
+    const auto gap_oms_path=dir/"gap-orders.omj";
+    const auto gap_risk_path=dir/"gap-risk.grk";
+    const auto gap_ingress_path=dir/"gap-fills.gtw";
+    const auto gap_registry_path=dir/"gap-sources.gts";
+    const auto gap_manifest_path=dir/"gap-sources.gtm";
+    const execution::IngressStreamV1 gap_stream{1,91,8,43};
+    {
+      execution::ExecutionIngressJournal source(gap_ingress_path,gap_stream);
+      execution_flow::DurableIngressSourceRegistry sources(gap_registry_path);
+      assert(source.healthy() && sources.register_source(source));
+      assert(execution_flow::DurableSourceManifestV1::publish(
+          gap_manifest_path,1,sources,{gap_stream}));
+    }
+    execution_flow::DurableIngressSourceRegistry gap_registry(
+        gap_registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto gap_manifest=execution_flow::DurableSourceManifestV1::recover(
+        gap_manifest_path);
+    assert(gap_registry.healthy() && gap_manifest);
+    const contracts::ExecutionIntentV1 gap_intent{
+        200,1,10,300,7,99,contracts::Side::Buy,100,2,0};
+    std::optional<risk::AdmissionV1> gap_admission;
+    std::optional<execution::TradeReportV1> gap_fill;
+    {
+      risk::DurableQuantityRiskLedgerV1 gap_risk(
+          gap_risk_path,*gap_manifest,gap_registry);
+      oms::DurableReservationLedger gap_oms(gap_oms_path);
+      auto gap_sources=execution_flow::open_registered_sources(gap_registry);
+      assert(gap_risk.healthy() && gap_oms.healthy() && gap_sources);
+      assert(gap_risk.set_limit({1,10,99},3));
+      gap_admission=gap_risk.admit(20,gap_intent).admission;
+      assert(gap_admission);
+      assert(gap_oms.add({1,904,1,10,7,99,2,contracts::Side::Buy})==
+             oms::Status::Ok);
+      assert(gap_oms.reserve_external(21,1,904,1,804,2)==oms::Status::Ok);
+      auto routed=gap_intent;
+      routed.risk_admission_token=gap_admission->token;
+      const auto gap_plan=ems::RoutePlannerV1::plan(
+          73,routed,*gap_admission,gap_risk,gap_oms,*gap_manifest,
+          gap_registry,*gap_sources,904,1,804);
+      assert(gap_plan);
+      gap_fill=gateway_sim::SimulatedGatewayV1::fill(
+          *gap_plan,gap_stream,1,702,500,4003,2,100);
+      assert(gap_fill);
+      assert((*gap_sources)[0]->append(*gap_fill).ack==
+             execution::AckLevel::BusinessApplied);
+      assert(gap_oms.apply_external_fill_v2(22,1,7,4003,804,500,2)==
+             oms::Status::Ok);
+      assert(!gap_risk.oms_consistent(gap_oms));
+    }
+    {
+      risk::DurableQuantityRiskLedgerV1 gap_risk(
+          gap_risk_path,*gap_manifest,gap_registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting);
+      oms::DurableReservationLedger gap_oms(gap_oms_path);
+      auto gap_sources=execution_flow::open_registered_sources(gap_registry);
+      assert(gap_risk.healthy());
+      assert(gap_oms.healthy());
+      assert(gap_sources);
+      auto& gap_ingress=*(*gap_sources)[0];
+      assert(gap_ingress.healthy());
+      assert(gap_risk.reserved_lots({1,10,99})==2);
+      assert(!gap_risk.oms_consistent(gap_oms));
+      const auto another=gap_risk.admit(23,{201,1,10,300,7,99,
+          contracts::Side::Buy,100,1,0});
+      assert(another.admission);
+      assert(gap_oms.add({1,905,1,10,7,99,1,contracts::Side::Buy})==
+             oms::Status::Ok);
+      assert(gap_oms.reserve_external(24,1,905,1,805,1)==oms::Status::Ok);
+      auto routed=another.admission->intent;
+      routed.risk_admission_token=another.admission->token;
+      assert(!ems::RoutePlannerV1::plan(74,routed,*another.admission,
+          gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805));
+      assert(gap_risk.consume_fill(gap_admission->token,*gap_fill,gap_ingress)==
+             risk::ConsumeStatusV1::Applied);
+      assert(gap_risk.oms_consistent(gap_oms));
+      assert(ems::RoutePlannerV1::plan(74,routed,*another.admission,
+          gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805));
+    }
+  }
   std::filesystem::remove_all(dir);
 }
