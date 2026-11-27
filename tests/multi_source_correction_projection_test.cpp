@@ -67,6 +67,10 @@ int main() {
     assert(corrections->healthy());
     assert(checkpoint.reconcile(first,*corrections,oms)==
            execution_flow::CorrectionFlowStatusV2::Applied);
+    assert(first.classify_raw_correction(reverse,*corrections)==
+           execution::RawCorrectionClassificationStatusV1::Classified);
+    assert(first.append_non_economic({702,1,7,90,12,800,700,1}).ack==
+           execution::AckLevel::BusinessApplied);
   }
   const positions::CorrectionSourceLocationV2 location{
       a,c_path,checkpoint_path};
@@ -85,8 +89,8 @@ int main() {
     assert(token && token->manifest_generation==1);
     assert(token->sources.size()==2);
     assert(token->sources[0].stream.producer_id==90);
-    assert(token->sources[0].durable_sequence==11);
-    assert(token->sources[0].classified_sequence==10);
+    assert(token->sources[0].durable_sequence==12);
+    assert(token->sources[0].classified_sequence==12);
     assert(token->sources[0].correction_id==900);
     assert(token->sources[0].reconciled);
     assert(token->sources[1].stream.producer_id==91);

@@ -189,9 +189,15 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
     if (classified!=durable) return std::nullopt;
   } else {
     const auto correction_sequence=corrections.records().front().producer_sequence;
+    const bool legacy_tail=
+        classified!=std::numeric_limits<std::uint64_t>::max() &&
+        classified+1==correction_sequence && durable==correction_sequence;
+    const auto classification_tail=ingress.observed_classification_tail();
+    const bool durably_classified=classified==durable &&
+        correction_sequence<=durable &&
+        classification_tail && classification_tail->empty();
     if (correction_sequence==0 ||
-        classified==std::numeric_limits<std::uint64_t>::max() ||
-        classified+1!=correction_sequence || durable!=correction_sequence)
+        (!legacy_tail && !durably_classified))
       return std::nullopt;
   }
   if (!corrections.records().empty() &&

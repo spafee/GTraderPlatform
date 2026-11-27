@@ -423,6 +423,12 @@ if(BUILD_TESTING)
     gtrader_execution_flow)
   add_test(NAME source_registry_cut_v1
     COMMAND gtrader_source_registry_cut_test)
+  add_executable(gtrader_ingress_correction_classification_test
+    tests/ingress_correction_classification_test.cpp)
+  target_link_libraries(gtrader_ingress_correction_classification_test PRIVATE
+    gtrader_execution_ingress ${CMAKE_DL_LIBS})
+  add_test(NAME ingress_correction_classification_v1
+    COMMAND gtrader_ingress_correction_classification_test)
   add_executable(gtrader_source_manifest_fsync_test
     tests/source_manifest_fsync_test.cpp)
   target_link_libraries(gtrader_source_manifest_fsync_test PRIVATE
