@@ -14,4 +14,4 @@ This is local file lineage, not a cryptographic signature or venue source author
 
 ## Verification
 
-Publish two distinct generation-1 manifests over the same source set. A generation-2 manifest bound to one must reject `recover_next()` with the other after restart; the intended predecessor and a generation-3 chain still recover. Run the full macOS Debug/Release CTest suite and exact-head Ubuntu/macOS CI.
+Publish two distinct generation-1 manifests over the same source set. A generation-2 manifest bound to one must reject `recover_next()` with the other after restart; the intended predecessor and a generation-3 chain still recover. Inject EIO at the successor file `fsync`: publication returns no acknowledgment, a surviving complete GTM3 remains inspection-only through direct `recover()`, and `recover_next()` with the exact predecessor restores usability after process restart. The same pathname cannot be blindly republished. This models the surviving-frame branch of an uncertain sync; a real power loss may instead lose the frame. Run the full macOS Debug/Release CTest suite and exact-head Ubuntu/macOS CI.
