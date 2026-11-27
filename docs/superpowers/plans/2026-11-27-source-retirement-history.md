@@ -41,6 +41,14 @@ consumer checkpoints advance, and restart rebuilds 1 lot. This remains a
 local simulation;
 this read API is not a materialized baseline or permission to omit old WALs.
 
+`read_combined` returns one local read result containing Position lots, Risk
+reserved lots for an explicit scope, the GTM4 cut, Risk journal/checkpoint
+cuts, Position checkpoint cut and Position source snapshot token. The same
+publication fence spans validation and both reads. It returns unavailable for
+an unresolved correction or lagging checkpoint. This token is diagnostic
+evidence for the local read, not a durable checkpoint, venue ACK, or permission
+to skip retained WAL history.
+
 The writer first syncs an unsealed frame, checks the exact captured readiness,
 then appends the commit marker and syncs it. A changed cut before sealing
 leaves an unreadable prepared file. The draft fence serializes cooperating

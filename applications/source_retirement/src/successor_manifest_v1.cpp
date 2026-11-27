@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <tuple>
+#include <utility>
 #include <unistd.h>
 
 namespace gtrader::source_retirement {
@@ -525,6 +526,28 @@ DurableSuccessorManifestV1::rebuild_position(
   return positions::PositionDeltaProjectionV2::rebuild_opened(
       current.manifest,current.registry,current.oms,
       current.position_corrections,current.sources,opened_corrections);
+}
+
+std::optional<RetirementCombinedReadV1>
+DurableSuccessorManifestV1::read_combined(
+    const RetirementHistoryInputsV1& history,
+    const RetirementReadinessInputsV1& current,
+    risk::QuantityRiskScopeV1 scope,
+    const std::vector<positions::OpenedCorrectionSourceV2>&
+        opened_corrections) const {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  auto position=rebuild_position(history,current,opened_corrections);
+  const auto reserved=current.risk.reserved_lots(scope);
+  const auto risk_cut=current.risk.journal_position();
+  const auto risk_checkpoint_cut=
+      current.risk_checkpoint.validated_checkpoint_file_cut();
+  const auto position_checkpoint_cut=
+      current.position_checkpoint.validated_checkpoint_file_cut();
+  if (!position || !position->snapshot_token() || !reserved || !risk_cut ||
+      !risk_checkpoint_cut || !position_checkpoint_cut)
+    return std::nullopt;
+  return RetirementCombinedReadV1{std::move(*position),scope,*reserved,self_,
+      *risk_cut,*risk_checkpoint_cut,*position_checkpoint_cut};
 }
 
 } // namespace gtrader::source_retirement

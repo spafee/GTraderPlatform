@@ -36,6 +36,17 @@ struct RetirementSourceObservationV1 {
   std::filesystem::path artifact;
 };
 
+// One local read cut, not a durable checkpoint or a cross-host token.
+struct RetirementCombinedReadV1 {
+  positions::PositionDeltaProjectionV2 position;
+  risk::QuantityRiskScopeV1 risk_scope{};
+  std::uint64_t risk_reserved_lots{};
+  std::array<std::uint64_t,4> successor_cut{};
+  std::array<std::uint64_t,3> risk_journal_cut{};
+  std::array<std::uint64_t,4> risk_checkpoint_cut{};
+  std::array<std::uint64_t,4> position_checkpoint_cut{};
+};
+
 // GTM4 describes one retained historical source and all registered sources.
 // Its state remains local/offline evidence. Consumers cannot skip the
 // retained WAL when rebuilding from origin.
@@ -79,6 +90,12 @@ public:
                    const RetirementReadinessInputsV1& current,
                    const std::vector<positions::OpenedCorrectionSourceV2>&
                        opened_corrections={}) const;
+  [[nodiscard]] std::optional<RetirementCombinedReadV1> read_combined(
+      const RetirementHistoryInputsV1& history,
+      const RetirementReadinessInputsV1& current,
+      risk::QuantityRiskScopeV1 scope,
+      const std::vector<positions::OpenedCorrectionSourceV2>&
+          opened_corrections={}) const;
 };
 
 } // namespace gtrader::source_retirement

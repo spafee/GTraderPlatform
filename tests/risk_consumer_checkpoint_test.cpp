@@ -118,6 +118,10 @@ int main() {
     const auto before_correction=early_successor->rebuild_position(
         early_history,early_current);
     assert(before_correction && before_correction->delta_lots(1,10,99)==4);
+    const auto before_combined=early_successor->read_combined(
+        early_history,early_current,{1,10,99});
+    assert(before_combined && before_combined->position.delta_lots(1,10,99)==4 &&
+           before_combined->risk_reserved_lots==0);
     {
       execution::DurableCorrectionJournalV2 initial(correction_path);
       const execution_flow::CorrectionBindingV2 pending_binding{
@@ -133,6 +137,8 @@ int main() {
           early_current)==
           source_retirement::RetirementSourceStateV1::RetirementPending);
       assert(!early_successor->rebuild_position(early_history,early_current));
+      assert(!early_successor->read_combined(
+          early_history,early_current,{1,10,99}));
       const contracts::ExecutionIntentV1 blocked{
           101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
       assert(risk.admit(100,blocked).status==
@@ -276,6 +282,17 @@ int main() {
     const auto late_rebuilt=early_successor->rebuild_position(
         early_history,early_current,opened_correction);
     assert(late_rebuilt && late_rebuilt->delta_lots(1,10,99)==1);
+    const auto late_combined=early_successor->read_combined(
+        early_history,early_current,{1,10,99},opened_correction);
+    assert(late_combined);
+    assert(late_combined->position.delta_lots(1,10,99)==1);
+    assert(late_combined->risk_reserved_lots==3);
+    assert(late_combined->position.snapshot_token() &&
+           late_combined->risk_journal_cut==*risk.journal_position() &&
+           late_combined->risk_checkpoint_cut==
+               *early_risk.validated_checkpoint_file_cut() &&
+           late_combined->position_checkpoint_cut==
+               *early_position.validated_checkpoint_file_cut());
     const source_retirement::RetirementReadinessInputsV1 readiness_inputs{
         *manifest,registry,original,*terminal,producer,oms,risk,
         checkpoint,position,opened,{{&corrections,&recovery}},{location}};
@@ -420,6 +437,14 @@ int main() {
     const auto late_rebuilt=early_successor->rebuild_position(
         history,current,opened_correction);
     assert(late_rebuilt && late_rebuilt->delta_lots(1,10,99)==1);
+    const auto late_combined=early_successor->read_combined(
+        history,current,{1,10,99},opened_correction);
+    assert(late_combined && late_combined->position.delta_lots(1,10,99)==1 &&
+           late_combined->risk_reserved_lots==3);
+    assert(late_combined->position.snapshot_token() &&
+           late_combined->risk_journal_cut==*risk.journal_position() &&
+           late_combined->risk_checkpoint_cut==
+               *checkpoint.validated_checkpoint_file_cut());
     risk::DurableRiskConsumerCheckpointV1 uncertain_recovered(
         dir/"uncertain.grcp",78,
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
