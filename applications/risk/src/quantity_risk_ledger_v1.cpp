@@ -101,6 +101,16 @@ bool QuantityRiskLedgerV1::bind_route(
   return true;
 }
 
+bool QuantityRiskLedgerV1::route_matches(
+    std::uint64_t token,std::uint64_t order_id,
+    std::uint64_t order_revision,std::uint64_t reservation_id) const {
+  const auto found=active_.find(token);
+  return found!=active_.end() && order_id && order_revision &&
+         reservation_id && found->second.order_id==order_id &&
+         found->second.order_revision==order_revision &&
+         found->second.reservation_id==reservation_id;
+}
+
 bool QuantityRiskLedgerV1::oms_consistent(
     const oms::DurableReservationLedger& oms) const {
   if (!oms.path_identity_matches()) return false;

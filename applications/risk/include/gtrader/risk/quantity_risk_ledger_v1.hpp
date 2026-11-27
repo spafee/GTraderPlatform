@@ -86,6 +86,9 @@ public:
   [[nodiscard]] bool bind_route(std::uint64_t token,std::uint64_t order_id,
       std::uint64_t order_revision,
       std::uint64_t reservation_id) override;
+  [[nodiscard]] bool route_matches(std::uint64_t token,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id) const;
   [[nodiscard]] bool oms_consistent(
       const oms::DurableReservationLedger& oms) const override;
   [[nodiscard]] ConsumeStatusV1 consume_fill(

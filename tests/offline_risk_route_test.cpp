@@ -5,6 +5,7 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
+#include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 
 #include <cassert>
@@ -237,6 +238,11 @@ int main() {
       gap_fill=gateway_sim::SimulatedGatewayV1::fill(
           *gap_plan,gap_stream,1,702,500,4003,2,100);
       assert(gap_fill);
+      assert(risk::ExternalFillReconcilerV1::apply(
+          gap_risk,gap_oms,*(*gap_sources)[0],gap_admission->token,
+          804,22,*gap_fill)==risk::FillReconcileStatusV1::RiskRejected);
+      const auto unchanged=gap_oms.snapshot_hold(1,804);
+      assert(unchanged && unchanged->lots==2);
       assert((*gap_sources)[0]->append(*gap_fill).ack==
              execution::AckLevel::BusinessApplied);
       assert(gap_oms.apply_external_fill_v2(22,1,7,4003,804,500,2)==
@@ -266,8 +272,12 @@ int main() {
       routed.risk_admission_token=another.admission->token;
       assert(!ems::RoutePlannerV1::plan(74,routed,*another.admission,
           gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805));
-      assert(gap_risk.consume_fill(gap_admission->token,*gap_fill,gap_ingress)==
-             risk::ConsumeStatusV1::Applied);
+      assert(risk::ExternalFillReconcilerV1::apply(
+          gap_risk,gap_oms,gap_ingress,gap_admission->token,804,22,*gap_fill)==
+          risk::FillReconcileStatusV1::Applied);
+      assert(risk::ExternalFillReconcilerV1::apply(
+          gap_risk,gap_oms,gap_ingress,gap_admission->token,804,22,*gap_fill)==
+          risk::FillReconcileStatusV1::Replay);
       assert(gap_risk.oms_consistent(gap_oms));
       const auto resumed_plan=ems::RoutePlannerV1::plan(74,routed,*another.admission,
           gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805);
@@ -288,8 +298,15 @@ int main() {
       oms::DurableReservationLedger gap_oms(gap_oms_path);
       assert(gap_risk.healthy() && gap_oms.healthy());
       assert(!gap_risk.oms_consistent(gap_oms));
-      assert(gap_oms.apply_external_fill_v2(25,1,7,4004,805,500,1)==
-             oms::Status::Ok);
+      auto gap_sources=execution_flow::open_registered_sources(gap_registry);
+      assert(gap_sources && gap_sources->size()==1);
+      auto& gap_ingress=*(*gap_sources)[0];
+      assert(risk::ExternalFillReconcilerV1::apply(
+          gap_risk,gap_oms,gap_ingress,2,804,25,*reverse_gap_fill)==
+          risk::FillReconcileStatusV1::Invalid);
+      assert(risk::ExternalFillReconcilerV1::apply(
+          gap_risk,gap_oms,gap_ingress,2,805,25,*reverse_gap_fill)==
+          risk::FillReconcileStatusV1::Applied);
       assert(gap_risk.oms_consistent(gap_oms));
     }
   }
