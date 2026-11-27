@@ -254,25 +254,41 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
     const execution::ExecutionIngressJournal& ingress,
     const execution::DurableCorrectionJournalV2& corrections,
     oms::DurableReservationLedger& oms) {
+  return reconcile(ingress,ingress,corrections,oms);
+}
+CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
+    const execution::ExecutionIngressJournal& original_ingress,
+    const execution::ExecutionIngressJournal& correction_ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    oms::DurableReservationLedger& oms) {
   if (!healthy_ || !same_file(descriptor_,path_)) {
     fail(CorrectionRecoveryStatusV2::IoError);
     return CorrectionFlowStatusV2::CheckpointIoError;
   }
-  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy() ||
-      !ingress.path_identity_matches() ||
+  if (!original_ingress.healthy() || !correction_ingress.healthy() ||
+      !corrections.healthy() || !oms.healthy() ||
+      !original_ingress.path_identity_matches() ||
+      !correction_ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches())
     return CorrectionFlowStatusV2::Mismatch;
   if (binding_.correction_file.device &&
       !corrections.matches_file_identity(binding_.correction_file))
     return CorrectionFlowStatusV2::Mismatch;
-  const auto stream=ingress.stream();
+  const auto stream=original_ingress.stream();
   const auto& source=binding_.original_source;
   if (stream.tenant_id!=source.tenant_id ||
       stream.producer_id!=source.producer_id ||
       stream.partition_key!=source.partition_key ||
       stream.epoch!=source.epoch) return CorrectionFlowStatusV2::Mismatch;
-  const auto facts=ingress.ledger().snapshot();
+  const auto correction_stream=correction_ingress.stream();
+  const auto& correction_source=binding_.correction_source;
+  if (correction_stream.tenant_id!=correction_source.tenant_id ||
+      correction_stream.producer_id!=correction_source.producer_id ||
+      correction_stream.partition_key!=correction_source.partition_key ||
+      correction_stream.epoch!=correction_source.epoch)
+    return CorrectionFlowStatusV2::Mismatch;
+  const auto facts=original_ingress.ledger().snapshot();
   execution::ExecutionCorrectionLedgerV2 chains;
   const execution::TradeReportV1* original=nullptr;
   for (const auto& fact:facts) {
@@ -292,7 +308,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   }
   if (!original) return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
                                        : CorrectionFlowStatusV2::Pending;
-  const auto& raw=ingress.raw_corrections();
+  const auto& raw=correction_ingress.raw_corrections();
   const execution::ExecutionCorrectionV2* raw_found=nullptr;
   for (const auto& event:raw) {
     const auto same_source=
@@ -315,6 +331,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   if (!raw_found)
     return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
                          : CorrectionFlowStatusV2::Pending;
+  if (!correction_ingress.validated_raw_correction_cut(*raw_found))
+    return CorrectionFlowStatusV2::Mismatch;
   const auto replay=corrections.replay_into(chains);
   if (replay!=execution::CorrectionStatusV2::Applied)
     return !checkpointed_ &&
@@ -378,7 +396,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         original->venue_session_id);
   };
   if (checkpointed_) {
-    if (!recorded() || !ingress.path_identity_matches() ||
+    if (!recorded() || !original_ingress.path_identity_matches() ||
+        !correction_ingress.path_identity_matches() ||
         !corrections.path_identity_matches() ||
         !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
     return CorrectionFlowStatusV2::Replay;
@@ -399,7 +418,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   if (result!=oms::Status::Ok && result!=oms::Status::Replay)
     return CorrectionFlowStatusV2::OmsRejected;
   if (!recorded()) return CorrectionFlowStatusV2::Mismatch;
-  if (!ingress.path_identity_matches() ||
+  if (!original_ingress.path_identity_matches() ||
+      !correction_ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
   const auto marker=encode(2,binding_);

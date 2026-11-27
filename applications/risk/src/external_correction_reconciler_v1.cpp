@@ -1,0 +1,72 @@
+#include <gtrader/risk/external_correction_reconciler_v1.hpp>
+
+#include <algorithm>
+
+namespace gtrader::risk {
+
+CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile(
+    DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& original_ingress,
+    const execution::ExecutionIngressJournal& correction_ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    execution_flow::DurableCorrectionRecoveryV2& recovery,
+    std::uint64_t token,const execution::TradeReportV1& original,
+    const execution::ExecutionCorrectionV2& event) {
+  using Flow=execution_flow::CorrectionFlowStatusV2;
+  using Result=CorrectionReconcileStatusV1;
+  if (!token || !risk.healthy() || !oms.healthy())
+    return Result::RiskUnavailable;
+  const auto& binding=recovery.binding();
+  if (binding.target.tie()!=event.target.tie() ||
+      binding.original_source.tie()!=event.target_source_key.tie() ||
+      binding.correction_source.tie()!=event.source_key.tie() ||
+      binding.correction_id!=event.correction_id ||
+      !risk.correction_eligible(token,original,event,
+                                binding.oms_command_id))
+    return Result::Conflict;
+  const auto& raw=correction_ingress.raw_corrections();
+  const auto raw_found=std::find_if(raw.begin(),raw.end(),
+      [&](const auto& candidate) {
+        return candidate.source_key.tie()==event.source_key.tie() ||
+            (candidate.target.tie()==event.target.tie() &&
+             candidate.correction_id==event.correction_id);
+      });
+  if (raw_found==raw.end()) return Result::Pending;
+  if (raw_found->tie()!=event.tie() ||
+      !correction_ingress.validated_raw_correction_cut(event))
+    return Result::Conflict;
+  const auto& records=corrections.records();
+  const auto recorded=std::find_if(records.begin(),records.end(),
+      [&](const auto& candidate) {
+        return candidate.source_key.tie()==event.source_key.tie() ||
+            (candidate.target.tie()==event.target.tie() &&
+             candidate.correction_id==event.correction_id);
+      });
+  if (!risk.register_pending_correction(token,original,
+      correction_ingress,event,corrections,recovery))
+    return Result::RiskUnavailable;
+  if (recorded==records.end()) return Result::Pending;
+  if (recorded->tie()!=event.tie()) return Result::Conflict;
+  const auto flow=recovery.reconcile(original_ingress,correction_ingress,
+                                     corrections,oms);
+  if (flow==Flow::Pending) return Result::Pending;
+  if (flow==Flow::OmsRecoveryRequired || flow==Flow::CheckpointIoError)
+    return Result::DurabilityError;
+  if (flow!=Flow::Applied && flow!=Flow::Replay)
+    return Result::Conflict;
+  const auto result=risk.apply_correction(token,original,correction_ingress,
+      event,corrections,recovery,oms);
+  if (result==RiskCorrectionStatusV1::DurabilityError)
+    return Result::DurabilityError;
+  if (result==RiskCorrectionStatusV1::EvidenceUnavailable ||
+      result==RiskCorrectionStatusV1::MissingFill)
+    return Result::RiskUnavailable;
+  if (result!=RiskCorrectionStatusV1::Applied &&
+      result!=RiskCorrectionStatusV1::Replay)
+    return Result::Conflict;
+  if (!risk.oms_consistent(oms)) return Result::RiskUnavailable;
+  return result==RiskCorrectionStatusV1::Applied
+      ? Result::Applied : Result::Replay;
+}
+
+} // namespace gtrader::risk

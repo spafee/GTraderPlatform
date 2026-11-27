@@ -61,6 +61,9 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
                       std::uint64_t,std::uint64_t>,Fields> fill_bindings_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,Fields> cancel_bindings_;
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,Fields>
+      pending_corrections_;
   std::vector<RiskCorrectionEvidenceV1> correction_evidence_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,CorrectionFields>
@@ -77,6 +80,7 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   [[nodiscard]] bool persist(std::uint16_t type,const Fields& fields);
   [[nodiscard]] bool persist_correction(const CorrectionFields& fields);
   [[nodiscard]] bool correction_evidence_matches() const;
+  [[nodiscard]] bool raw_corrections_caught_up() const;
 
 public:
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
@@ -97,6 +101,17 @@ public:
       const noexcept;
   [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
                                std::uint64_t maximum);
+  [[nodiscard]] bool correction_eligible(
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& correction,
+      std::uint64_t oms_command_id) const;
+  // Fsync a conservative admission barrier before OMS/GTR2 may advance.
+  [[nodiscard]] bool register_pending_correction(
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionIngressJournal& correction_ingress,
+      const execution::ExecutionCorrectionV2& correction,
+      const execution::DurableCorrectionJournalV2& corrections,
+      const execution_flow::DurableCorrectionRecoveryV2& recovery);
   [[nodiscard]] AdmissionResultV1 admit(
       std::uint64_t command_id,
       const contracts::ExecutionIntentV1& intent);

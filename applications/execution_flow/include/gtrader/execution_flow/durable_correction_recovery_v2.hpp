@@ -83,6 +83,11 @@ public:
       const execution::ExecutionIngressJournal& ingress,
       const execution::DurableCorrectionJournalV2& corrections,
       oms::DurableReservationLedger& oms);
+  [[nodiscard]] CorrectionFlowStatusV2 reconcile(
+      const execution::ExecutionIngressJournal& original_ingress,
+      const execution::ExecutionIngressJournal& correction_ingress,
+      const execution::DurableCorrectionJournalV2& corrections,
+      oms::DurableReservationLedger& oms);
 };
 
 } // namespace gtrader::execution_flow
