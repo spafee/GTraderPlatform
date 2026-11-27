@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
@@ -13,6 +14,8 @@
 namespace {
 std::atomic<bool> replace_during_manifest_sync{false};
 std::atomic<int> replacements{0};
+std::atomic<bool> fail_during_manifest_sync{false};
+std::atomic<int> failed_syncs{0};
 std::string manifest_name;
 std::string wal_name;
 std::string detached_name;
@@ -30,6 +33,15 @@ extern "C" int fsync(int descriptor) {
                                  O_CREAT|O_EXCL|O_RDWR,0600);
     assert(replacement>=0 && ::close(replacement)==0);
     ++replacements;
+  }
+  if (fail_during_manifest_sync.load() &&
+      ::fstat(descriptor,&held)==0 && S_ISREG(held.st_mode) &&
+      ::lstat(manifest_name.c_str(),&named)==0 &&
+      held.st_dev==named.st_dev && held.st_ino==named.st_ino) {
+    fail_during_manifest_sync=false;
+    ++failed_syncs;
+    errno=EIO;
+    return -1;
   }
   using Sync=int (*)(int);
   static const Sync real_sync=[] {
@@ -73,5 +85,47 @@ int main() {
   fs::rename(detached,wal);
   assert(recovered->matches(registry));
   assert(execution_flow::open_registered_sources(registry));
+  {
+    const auto successor_dir=dir/"successor";
+    fs::create_directory(successor_dir);
+    const auto first_path=successor_dir/"generation-1.gtm";
+    const auto second_path=successor_dir/"generation-2.gtm";
+    const auto registry_path=successor_dir/"sources.gts";
+    const execution::IngressStreamV1 old_stream{1,95,12,48};
+    const execution::IngressStreamV1 new_stream{1,95,12,49};
+    {
+      execution_flow::DurableIngressSourceRegistry sources(registry_path);
+      {
+        execution::ExecutionIngressJournal old_wal(
+            successor_dir/"old.wal",old_stream);
+        assert(old_wal.healthy() && sources.register_source(old_wal));
+      }
+      const auto first=execution_flow::DurableSourceManifestV1::publish(
+          first_path,1,sources,{old_stream});
+      assert(first && first->matches(sources));
+      {
+        execution::ExecutionIngressJournal new_wal(
+            successor_dir/"new.wal",new_stream);
+        assert(new_wal.healthy() && sources.register_source(new_wal));
+      }
+      manifest_name=second_path.string();
+      fail_during_manifest_sync=true;
+      assert(!execution_flow::DurableSourceManifestV1::publish_next(
+          second_path,2,sources,{old_stream,new_stream},*first));
+      assert(failed_syncs==1 && fs::exists(second_path));
+    }
+    execution_flow::DurableIngressSourceRegistry sources(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        first_path);
+    const auto direct=execution_flow::DurableSourceManifestV1::recover(
+        second_path);
+    assert(first && direct && !direct->matches(sources));
+    const auto reconciled=execution_flow::DurableSourceManifestV1::
+        recover_next(second_path,*first,sources);
+    assert(reconciled && reconciled->matches(sources));
+    assert(!execution_flow::DurableSourceManifestV1::publish_next(
+        second_path,2,sources,{old_stream,new_stream},*first));
+  }
   fs::remove_all(dir);
 }

@@ -3,6 +3,7 @@
 #include <gtrader/execution_flow/source_registry.hpp>
 
 #include <cstdint>
+#include <array>
 #include <filesystem>
 #include <optional>
 #include <utility>
@@ -10,8 +11,8 @@
 
 namespace gtrader::execution_flow {
 
-// Immutable offline generation. Later add/retire transitions need a new
-// protocol; this generation cannot be silently extended.
+// Immutable offline generation. GTM3 successors bind a predecessor; source
+// retirement still requires a separate barrier protocol.
 class DurableSourceManifestV1 {
   struct LineageFile {
     std::filesystem::path path;
@@ -25,6 +26,7 @@ class DurableSourceManifestV1 {
   std::uint64_t inode_{};
   std::uint64_t generation_{};
   std::uint32_t checksum_{};
+  std::optional<std::array<std::uint64_t,4>> predecessor_frame_;
   std::vector<execution::IngressStreamV1> required_;
   std::vector<std::pair<std::uint64_t,std::uint64_t>> file_identities_;
   std::vector<LineageFile> lineage_;
@@ -34,7 +36,8 @@ class DurableSourceManifestV1 {
   publish_generation(const std::filesystem::path& path,
                      std::uint64_t generation,
                      const DurableIngressSourceRegistry& registry,
-                     const std::vector<execution::IngressStreamV1>& required);
+                     const std::vector<execution::IngressStreamV1>& required,
+                     std::optional<std::array<std::uint64_t,4>> predecessor);
   [[nodiscard]] bool matches_registered_subset(
       const DurableIngressSourceRegistry& registry) const;
   [[nodiscard]] bool permits_addition(
