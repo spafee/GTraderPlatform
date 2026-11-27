@@ -1,0 +1,64 @@
+#pragma once
+
+#include <gtrader/positions/position_delta_projection_v2.hpp>
+
+#include <cstdint>
+#include <array>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <vector>
+
+namespace gtrader::positions {
+
+enum class PositionCheckpointOpenModeV2 : std::uint8_t {
+  CreateIfMissing, RecoverExisting
+};
+enum class PositionCheckpointStatusV2 : std::uint8_t {
+  Ready, WriterBusy, Missing, Corrupt, IoError
+};
+
+// Offline durable lot projection and exact evidence cut. It is neither an
+// upstream ACK nor a source-retirement authorization.
+class DurablePositionCheckpointV2 {
+  std::filesystem::path path_;
+  std::uint64_t consumer_id_{};
+  int descriptor_{-1};
+  bool healthy_{};
+  PositionCheckpointStatusV2 status_{PositionCheckpointStatusV2::IoError};
+  std::optional<std::vector<std::uint8_t>> current_payload_;
+  std::vector<std::vector<std::uint8_t>> history_;
+  std::optional<std::array<std::uint64_t,4>> current_file_cut_;
+  std::function<int(int)> before_sync_;
+
+  void fail(PositionCheckpointStatusV2 status) noexcept;
+  void recover(bool created);
+
+public:
+  DurablePositionCheckpointV2(std::filesystem::path path,
+      std::uint64_t consumer_id,
+      PositionCheckpointOpenModeV2 mode=
+          PositionCheckpointOpenModeV2::CreateIfMissing,
+      std::function<int(int)> before_sync={});
+  ~DurablePositionCheckpointV2();
+  DurablePositionCheckpointV2(const DurablePositionCheckpointV2&)=delete;
+  DurablePositionCheckpointV2& operator=(
+      const DurablePositionCheckpointV2&)=delete;
+
+  [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] PositionCheckpointStatusV2 status() const noexcept {
+    return status_;
+  }
+  [[nodiscard]] bool capture(std::uint64_t projection_version,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const std::vector<CorrectionSourceLocationV2>& corrections);
+  [[nodiscard]] bool verify(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const std::vector<CorrectionSourceLocationV2>& corrections) const;
+};
+
+} // namespace gtrader::positions

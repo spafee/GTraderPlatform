@@ -82,6 +82,8 @@ public:
   [[nodiscard]] std::optional<std::int64_t> delta_lots(
       std::uint64_t tenant,std::uint64_t account,
       std::uint64_t instrument) const;
+  [[nodiscard]] std::vector<std::pair<Key,std::int64_t>> lots_snapshot()
+      const { return {deltas_.begin(),deltas_.end()}; }
   [[nodiscard]] const std::optional<PositionSnapshotTokenV2>& snapshot_token()
       const noexcept { return snapshot_token_; }
 };
