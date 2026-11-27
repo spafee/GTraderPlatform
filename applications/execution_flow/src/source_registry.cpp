@@ -271,32 +271,67 @@ bool DurableIngressSourceRegistry::register_source(
   return true;
 }
 
-std::optional<OpenedIngressSourcesV1> open_registered_sources(
+RegisteredSourceOpenResultV1 open_registered_sources_observed(
     const DurableIngressSourceRegistry& registry) {
   if (!registry.path_identity_matches() || registry.sources().empty())
-    return std::nullopt;
+    return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
   OpenedIngressSourcesV1 opened;
   opened.reserve(registry.sources().size());
-  for (const auto& source : registry.sources()) {
+  for (std::size_t i=0;i<registry.sources().size();++i) {
+    const auto& source=registry.sources()[i];
     struct stat before{},after{};
-    if (::lstat(source.path.c_str(),&before)!=0 ||
-        !S_ISREG(before.st_mode) ||
+    if (::lstat(source.path.c_str(),&before)!=0)
+      return {errno==ENOENT ? RegisteredSourceOpenStatusV1::MissingSource :
+                              RegisteredSourceOpenStatusV1::IoError,i,{}};
+    if (!S_ISREG(before.st_mode) ||
         static_cast<std::uint64_t>(before.st_dev)!=source.device ||
         static_cast<std::uint64_t>(before.st_ino)!=source.inode)
-      return std::nullopt;
+      return {RegisteredSourceOpenStatusV1::IdentityMismatch,i,{}};
     auto journal=std::make_unique<execution::ExecutionIngressJournal>(
         source.path,source.stream,std::function<int(int)>{},
         execution::IngressOpenMode::RecoverExisting,
         execution::IngressFileIdentityV1{source.device,source.inode});
-    if (!journal->healthy() || ::lstat(source.path.c_str(),&after)!=0 ||
-        !S_ISREG(after.st_mode) ||
+    if (!journal->healthy()) {
+      RegisteredSourceOpenStatusV1 status=
+          RegisteredSourceOpenStatusV1::IoError;
+      switch (journal->recovery_status()) {
+      case execution::JournalRecoveryStatus::WriterBusy:
+        status=RegisteredSourceOpenStatusV1::WriterBusy; break;
+      case execution::JournalRecoveryStatus::SourceMismatch:
+        status=RegisteredSourceOpenStatusV1::IdentityMismatch; break;
+      case execution::JournalRecoveryStatus::CorruptJournal:
+        status=RegisteredSourceOpenStatusV1::CorruptJournal; break;
+      case execution::JournalRecoveryStatus::UnsupportedVersion:
+        status=RegisteredSourceOpenStatusV1::UnsupportedJournal; break;
+      case execution::JournalRecoveryStatus::BusinessConflict:
+        status=RegisteredSourceOpenStatusV1::BusinessConflict; break;
+      default: break;
+      }
+      return {status,i,{}};
+    }
+    if (::lstat(source.path.c_str(),&after)!=0)
+      return {errno==ENOENT ? RegisteredSourceOpenStatusV1::MissingSource :
+                              RegisteredSourceOpenStatusV1::IoError,i,{}};
+    if (!journal->path_identity_matches() || !S_ISREG(after.st_mode) ||
         static_cast<std::uint64_t>(after.st_dev)!=source.device ||
         static_cast<std::uint64_t>(after.st_ino)!=source.inode)
-      return std::nullopt;
+      return {RegisteredSourceOpenStatusV1::IdentityMismatch,i,{}};
     opened.push_back(std::move(journal));
   }
-  if (!registry.path_identity_matches()) return std::nullopt;
-  return opened;
+  if (!registry.path_identity_matches())
+    return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
+  for (std::size_t i=0;i<opened.size();++i) {
+    if (!opened[i]->path_identity_matches())
+      return {RegisteredSourceOpenStatusV1::IdentityMismatch,i,{}};
+  }
+  return {RegisteredSourceOpenStatusV1::OpenedAllRegistered,{},
+          std::move(opened)};
+}
+
+std::optional<OpenedIngressSourcesV1> open_registered_sources(
+    const DurableIngressSourceRegistry& registry) {
+  auto result=open_registered_sources_observed(registry);
+  return std::move(result.sources);
 }
 
 PairDirectoryScan reconcile_registered_pair_directory(
