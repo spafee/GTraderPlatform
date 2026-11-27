@@ -389,4 +389,27 @@ int main() {
     assert(oms.reverse_external_fill(106,1,501,901,4)==Status::Replay);
   }
   std::filesystem::remove(cancelled_reverse_path);
+
+  const auto exhausted_cancel_path=std::filesystem::temp_directory_path() /
+      ("gtrader-oms-exhausted-cancel-"+std::to_string(::getpid())+".wal");
+  {
+    DurableReservationLedger oms(exhausted_cancel_path);
+    assert(oms.add({1,903,1,10,7,99,5,Side::Buy})==Status::Ok);
+    assert(oms.reserve_external(111,1,903,1,803,5)==Status::Ok);
+    assert(oms.request_cancel_external(112,1,803)==Status::Ok);
+    assert(oms.confirm_cancel_external(113,1,803)==Status::Ok);
+    assert(oms.apply_external_fill_v2(114,1,7,4003,803,502,5)==Status::Ok);
+    assert(oms.reverse_external_fill_v2(115,1,7,4003,502,902,5)==Status::Ok);
+    const auto view=oms.snapshot(1,903);
+    assert(view && view->external==0 && view->cancelled==5 &&
+           view->executed==0 && view->available()==0);
+  }
+  {
+    DurableReservationLedger recovered(exhausted_cancel_path);
+    assert(recovered.healthy());
+    const auto view=recovered.snapshot(1,903);
+    assert(view && view->external==0 && view->cancelled==5 &&
+           view->executed==0 && view->available()==0);
+  }
+  std::filesystem::remove(exhausted_cancel_path);
 }

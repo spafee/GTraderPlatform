@@ -42,6 +42,7 @@ class ReservationLedger {
     std::uint64_t order{},revision{},lots{},peer{};
     Route route{};
     bool cancel_pending{};
+    bool cancel_confirmed{};
     std::uint64_t cancelled_lots{};
   };
   struct Fill {
@@ -234,7 +235,7 @@ public:
     auto& view=orders_.at({tenant,hold->second.order});
     if (view.executed<lots) return done(cmd,Status::IdempotencyConflict);
     view.executed-=lots;
-    if (hold->second.cancelled_lots) {
+    if (hold->second.cancel_confirmed) {
       hold->second.cancelled_lots+=lots;
       view.cancelled+=lots;
     } else {
@@ -292,6 +293,7 @@ public:
     it->second.cancelled_lots=it->second.lots;
     it->second.lots=0;
     it->second.cancel_pending=false;
+    it->second.cancel_confirmed=true;
     return done(cmd,Status::Ok);
   }
   // Applies a confirmed two-leg economic fact pair to an existing hold.
