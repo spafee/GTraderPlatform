@@ -281,7 +281,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_risk_correction_combined_acceptance_test
     tests/risk_correction_combined_acceptance_test.cpp)
   target_link_libraries(gtrader_risk_correction_combined_acceptance_test PRIVATE
-    gtrader_risk_sim)
+    gtrader_risk_sim gtrader_position_projection)
   add_test(NAME risk_correction_combined_acceptance_v1
     COMMAND gtrader_risk_correction_combined_acceptance_test)
 

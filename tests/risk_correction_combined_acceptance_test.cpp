@@ -1,5 +1,7 @@
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/risk/external_fill_reconciler_v1.hpp>
+#include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -24,8 +26,11 @@ int main() {
   const contracts::ExternalCancelConfirmedV1 cancel{
       {702,1,7,90,2,801,700,1},7,4001,8001,95,
       10,901,1,801,99,contracts::Side::Buy,2};
+  const execution::TradeReportV1 late_fill{
+      {703,1,7,90,1,802,702,1},501,901,1,10,4001,7,99,
+      contracts::Side::Buy,1,90};
   execution::ExecutionCorrectionV2 reverse{
-      701,1,7,90,43,1,900,700,{1,7,4001,500},0,1,
+      701,1,7,90,43,2,900,700,{1,7,4001,500},0,1,
       execution::CorrectionKindV2::Reverse};
   reverse.source_key={1,90,7,43,701};
   reverse.target_source_key={1,90,7,42,700};
@@ -38,6 +43,7 @@ int main() {
   const auto correction_path=dir/"correction.gtc";
   const auto recovery_path=dir/"correction.gtr";
   const auto checkpoint_path=dir/"risk.grcp";
+  const auto position_path=dir/"position.gpc2";
   execution::CorrectionFileIdentityV2 correction_file{};
   {
     execution::ExecutionIngressJournal original(original_path,original_stream);
@@ -78,11 +84,16 @@ int main() {
     assert(risk.register_cancel(1,96,cancel,oms,original));
     assert(oms.confirm_cancel_external_v2(96,cancel)==oms::Status::Ok);
     assert(risk.transfer_cancel(1,cancel,original)==risk::CancelStatusV1::Applied);
+    assert(successor.append(late_fill).ack==execution::AckLevel::BusinessApplied);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,successor,1,801,97,late_fill)==
+        risk::FillReconcileStatusV1::Applied);
     auto second=first;
     second.intent_id=101;
     second.open_quantity_lots=3;
+    assert(risk.reserved_lots({1,10,99})==1);
     assert(risk.admit(2,second).status==risk::AdmissionStatusV1::Accepted);
-    assert(risk.reserved_lots({1,10,99})==5);
+    assert(risk.reserved_lots({1,10,99})==4);
     assert(successor.commit_raw_correction(reverse).ack==
            execution::AckLevel::DurableCommitted);
     {
@@ -106,16 +117,34 @@ int main() {
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
         risk,oms,original,successor,corrections,recovery,1,partial,reverse)==
         risk::CorrectionReconcileStatusV1::Applied);
-    assert(risk.reserved_lots({1,10,99})==7);
+    const positions::CorrectionSourceLocationV2 correction_location{
+        successor_stream,correction_path,recovery_path};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
+        {successor_stream,&corrections,&recovery}};
+    positions::DurablePositionCheckpointV2 pending_position(
+        dir/"pending.gpc2",79);
+    assert(!pending_position.capture(1,*manifest,registry,oms,
+        {correction_location},{&original,&successor},opened_correction));
+    assert(successor.classify_raw_correction(reverse,corrections)==
+           execution::RawCorrectionClassificationStatusV1::Classified);
+    assert(risk.reserved_lots({1,10,99})==6);
     assert(risk.admit(3,next).status==risk::AdmissionStatusV1::LimitExceeded);
     assert(risk.oms_consistent(oms));
+    assert(oms.snapshot(1,901)->executed==1 &&
+           original.last_durable_sequence()==2 &&
+           successor.last_classified_sequence()==2);
+    assert(risk.reserved_lots({1,10,99}).value()-3+
+           oms.snapshot(1,901)->executed==4);
     const auto cancelled=oms.snapshot_hold(1,801);
     assert(cancelled && cancelled->lots==0 &&
-           cancelled->cancelled_lots==4 && cancelled->cancel_confirmed);
+           cancelled->cancelled_lots==3 && cancelled->cancel_confirmed);
     risk::DurableRiskConsumerCheckpointV1 checkpoint(checkpoint_path,77);
     assert(checkpoint.healthy());
     assert(checkpoint.capture(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    positions::DurablePositionCheckpointV2 position(position_path,78);
+    assert(position.capture(1,*manifest,registry,oms,{correction_location},
+        {&original,&successor},opened_correction));
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(
@@ -138,12 +167,40 @@ int main() {
     risk::DurableRiskConsumerCheckpointV1 checkpoint(checkpoint_path,77,
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
     assert(risk.healthy() && checkpoint.healthy());
-    assert(risk.reserved_lots({1,10,99})==7);
+    assert(risk.reserved_lots({1,10,99})==6);
+    assert(oms.snapshot(1,901)->executed==1 &&
+           original.last_durable_sequence()==2 &&
+           successor.last_classified_sequence()==2);
+    assert(risk.reserved_lots({1,10,99}).value()-3+
+           oms.snapshot(1,901)->executed==4);
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    positions::DurablePositionCheckpointV2 position(position_path,78,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    const positions::CorrectionSourceLocationV2 correction_location{
+        successor_stream,correction_path,recovery_path};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
+        {successor_stream,&corrections,&recovery}};
+    assert(position.verify(*manifest,registry,oms,{correction_location},
+        {&original,&successor},opened_correction));
+    const auto projected=positions::PositionDeltaProjectionV2::rebuild_opened(
+        *manifest,registry,oms,{correction_location},{&original,&successor},
+        opened_correction);
+    assert(projected && projected->delta_lots(1,10,99)==1);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,successor,1,801,97,late_fill)==
+        risk::FillReconcileStatusV1::Replay);
+    assert(risk::ExternalCorrectionReconcilerV1::reconcile(
+        risk,oms,original,successor,corrections,recovery,1,partial,reverse)==
+        risk::CorrectionReconcileStatusV1::Replay);
+    assert(risk.reserved_lots({1,10,99})==6);
+    assert(checkpoint.verify(*manifest,registry,risk,oms,
+        {&original,&successor},{{&corrections,&recovery}}));
+    assert(position.verify(*manifest,registry,oms,{correction_location},
+        {&original,&successor},opened_correction));
     const auto cancelled=oms.snapshot_hold(1,801);
     assert(cancelled && cancelled->lots==0 &&
-           cancelled->cancelled_lots==4 && cancelled->cancel_confirmed);
+           cancelled->cancelled_lots==3 && cancelled->cancel_confirmed);
     const auto moved=std::filesystem::path(successor_path.string()+".moved");
     std::filesystem::rename(successor_path,moved);
     std::filesystem::copy_file(moved,successor_path);
