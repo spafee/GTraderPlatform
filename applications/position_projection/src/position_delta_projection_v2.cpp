@@ -9,7 +9,24 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution::ExecutionIngressJournal& ingress,
     const execution::DurableCorrectionJournalV2& corrections,
     const oms::DurableReservationLedger& oms) {
-  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy())
+  return rebuild_checked(ingress,corrections,oms,nullptr);
+}
+std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
+    const execution::ExecutionIngressJournal& ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableCorrectionRecoveryV2& checkpoint) {
+  return rebuild_checked(ingress,corrections,oms,&checkpoint);
+}
+std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_checked(
+    const execution::ExecutionIngressJournal& ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableCorrectionRecoveryV2* checkpoint) {
+  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy() ||
+      !ingress.path_identity_matches() ||
+      !corrections.path_identity_matches() ||
+      !oms.path_identity_matches())
     return std::nullopt;
   const auto stream=ingress.stream();
   execution::ExecutionCorrectionLedgerV2 chains;
@@ -31,7 +48,17 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     return std::nullopt;
   if (ingress.raw_corrections().size()!=corrections.records().size())
     return std::nullopt;
+  if (!corrections.records().empty() &&
+      (!checkpoint || !checkpoint->checkpointed() ||
+       !checkpoint->path_identity_matches() ||
+       corrections.records().size()!=1)) return std::nullopt;
   for (const auto& correction:corrections.records()) {
+    const auto& binding=checkpoint->binding();
+    if (binding.target.tie()!=correction.target.tie() ||
+        binding.correction_id!=correction.correction_id ||
+        binding.correction_source.tie()!=correction.source_key.tie() ||
+        binding.original_source.tie()!=correction.target_source_key.tie())
+      return std::nullopt;
     const auto& raw=ingress.raw_corrections();
     if (std::none_of(raw.begin(),raw.end(),[&](const auto& event) {
           return event.tie()==correction.tie();
@@ -67,6 +94,11 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
       return std::nullopt;
     current+=change;
   }
+  if (!ingress.path_identity_matches() ||
+      !corrections.path_identity_matches() ||
+      !oms.path_identity_matches() ||
+      (checkpoint && !checkpoint->path_identity_matches()))
+    return std::nullopt;
   return result;
 }
 std::optional<std::int64_t> PositionDeltaProjectionV2::delta_lots(

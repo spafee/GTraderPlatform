@@ -42,6 +42,7 @@ public:
     std::lock_guard lock(operation_mutex_);
     return healthy_;
   }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] OmsRecoveryStatus recovery_status() const noexcept {
     std::lock_guard lock(operation_mutex_);
     return recovery_status_;

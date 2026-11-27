@@ -1,6 +1,7 @@
 #include <gtrader/execution/correction_v2.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 #include <gtrader/positions/position_delta_projection_v2.hpp>
+#include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <cassert>
@@ -182,6 +183,7 @@ int main() {
   }
   const auto ingress_path=std::filesystem::path(pattern)/"original.gtw";
   const auto oms_path=std::filesystem::path(pattern)/"orders.omj";
+  const auto checkpoint_path=std::filesystem::path(pattern)/"reverse.gtr";
   {
     ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
     DurableCorrectionJournalV2 corrections(path);
@@ -201,8 +203,15 @@ int main() {
         ingress,corrections,oms));
     assert(oms.reverse_external_fill_v2(93,1,7,4001,500,900,4)==
            gtrader::oms::Status::Ok);
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms));
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path,gtrader::execution_flow::CorrectionBindingV2{
+            target,original_source,reverse.source_key,900,93});
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Replay);
     const auto projected=gtrader::positions::PositionDeltaProjectionV2::rebuild(
-        ingress,corrections,oms);
+        ingress,corrections,oms,checkpoint);
     assert(projected && projected->delta_lots(1,10,99)==0);
   }
   {
@@ -210,8 +219,10 @@ int main() {
         std::filesystem::path(pattern)/"missing-original.gtw",{1,90,7,42});
     DurableCorrectionJournalV2 corrections(path);
     gtrader::oms::DurableReservationLedger oms(oms_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
     assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
-        missing,corrections,oms));
+        missing,corrections,oms,checkpoint));
   }
   {
     ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
@@ -225,12 +236,56 @@ int main() {
     ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
     DurableCorrectionJournalV2 corrections(path);
     gtrader::oms::DurableReservationLedger oms(oms_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
     const auto rebuilt=gtrader::positions::PositionDeltaProjectionV2::rebuild(
-        ingress,corrections,oms);
+        ingress,corrections,oms,checkpoint);
     assert(rebuilt && rebuilt->delta_lots(1,10,99)==0);
     assert(oms.snapshot(1,901)->executed==0);
     assert(oms.reverse_external_fill_v2(94,1,7,4001,500,900,4)==
            gtrader::oms::Status::Replay);
+  }
+  {
+    const auto stale_path=std::filesystem::path(pattern)/"stale-original.gtw";
+    const auto detached_path=std::filesystem::path(pattern)/"detached-original.gtw";
+    std::filesystem::copy_file(ingress_path,stale_path);
+    ExecutionIngressJournal stale(stale_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(path);
+    gtrader::oms::DurableReservationLedger oms(oms_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
+    std::filesystem::rename(stale_path,detached_path);
+    { std::ofstream replacement(stale_path); }
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        stale,corrections,oms,checkpoint));
+  }
+  {
+    const auto stale_path=std::filesystem::path(pattern)/"stale-correction.gtc";
+    const auto detached_path=std::filesystem::path(pattern)/"detached-correction.gtc";
+    std::filesystem::copy_file(path,stale_path);
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 stale(stale_path);
+    gtrader::oms::DurableReservationLedger oms(oms_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
+    std::filesystem::rename(stale_path,detached_path);
+    { std::ofstream replacement(stale_path); }
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,stale,oms,checkpoint));
+  }
+  {
+    const auto stale_path=std::filesystem::path(pattern)/"stale-orders.omj";
+    const auto detached_path=std::filesystem::path(pattern)/"detached-orders.omj";
+    std::filesystem::copy_file(oms_path,stale_path);
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(path);
+    gtrader::oms::DurableReservationLedger stale(stale_path);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
+    std::filesystem::rename(stale_path,detached_path);
+    { std::ofstream replacement(stale_path); }
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,stale,checkpoint));
   }
   {
     const auto wrong_oms_path=std::filesystem::path(pattern)/"wrong-order.omj";
@@ -245,8 +300,10 @@ int main() {
            gtrader::oms::Status::Ok);
     assert(wrong.reverse_external_fill_v2(103,1,7,4001,500,900,4)==
            gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        checkpoint_path);
     assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
-        ingress,corrections,wrong));
+        ingress,corrections,wrong,checkpoint));
   }
   const auto uncertain_path=std::filesystem::path(pattern)/"uncertain.gtc";
   {

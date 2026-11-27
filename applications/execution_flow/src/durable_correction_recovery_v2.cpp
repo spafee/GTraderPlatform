@@ -144,6 +144,9 @@ DurableCorrectionRecoveryV2::DurableCorrectionRecoveryV2(
 DurableCorrectionRecoveryV2::~DurableCorrectionRecoveryV2() {
   if (descriptor_>=0) ::close(descriptor_);
 }
+bool DurableCorrectionRecoveryV2::path_identity_matches() const noexcept {
+  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+}
 void DurableCorrectionRecoveryV2::fail(
     CorrectionRecoveryStatusV2 status) noexcept {
   healthy_=false; status_=status;

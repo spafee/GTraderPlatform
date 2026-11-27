@@ -22,6 +22,7 @@ public:
   DurableCorrectionJournalV2& operator=(const DurableCorrectionJournalV2&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] const std::vector<ExecutionCorrectionV2>& records()
       const noexcept { return records_; }
   [[nodiscard]] CorrectionStatusV2 commit(const ExecutionCorrectionV2& event);

@@ -56,6 +56,7 @@ public:
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] bool checkpointed() const noexcept { return checkpointed_; }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] CorrectionRecoveryStatusV2 recovery_status() const noexcept {
     return status_;
   }

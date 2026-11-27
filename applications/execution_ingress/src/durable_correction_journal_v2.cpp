@@ -149,6 +149,9 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
 DurableCorrectionJournalV2::~DurableCorrectionJournalV2() {
   if (descriptor_>=0) ::close(descriptor_);
 }
+bool DurableCorrectionJournalV2::path_identity_matches() const noexcept {
+  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+}
 CorrectionStatusV2 DurableCorrectionJournalV2::commit(
     const ExecutionCorrectionV2& event) {
   if (!healthy_ || !same_file(descriptor_,path_))

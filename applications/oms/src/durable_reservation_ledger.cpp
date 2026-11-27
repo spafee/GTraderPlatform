@@ -148,6 +148,11 @@ DurableReservationLedger::~DurableReservationLedger() {
   if (descriptor_ >= 0) ::close(descriptor_);
 }
 
+bool DurableReservationLedger::path_identity_matches() const noexcept {
+  std::lock_guard lock(operation_mutex_);
+  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+}
+
 void DurableReservationLedger::fail(OmsRecoveryStatus status) noexcept {
   healthy_ = false;
   recovery_status_ = status;
