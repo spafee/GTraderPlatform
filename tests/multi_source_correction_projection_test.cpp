@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/positions/durable_position_checkpoint_v1.hpp>
 #include <gtrader/positions/position_delta_projection_v2.hpp>
 
 #include <cassert>
@@ -16,6 +17,7 @@ int main() {
   const auto c_path=dir/"a.gtc", checkpoint_path=dir/"a.gtr";
   const auto oms_path=dir/"oms.omj", registry_path=dir/"sources.gts";
   const auto manifest_path=dir/"sources.gtm";
+  const auto consumer_path=dir/"position.gpc";
   const execution::IngressStreamV1 a{1,90,7,42}, b{1,91,8,43};
   const execution::ExecutionTargetKeyV2 target{1,7,4001,500};
   const execution::SourceEventKeyV2 original_source{1,90,7,42,700};
@@ -103,6 +105,10 @@ int main() {
     assert(advanced && advanced->snapshot_token());
     assert(advanced->snapshot_token()->oms_size>token->oms_size);
     assert(advanced->delta_lots(1,20,99)==-2);
+    positions::DurablePositionCheckpointV1 consumer(consumer_path,77);
+    assert(consumer.healthy());
+    assert(consumer.record_after_projection_persisted(
+        1,*advanced->snapshot_token()));
     assert(!positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{}));
     assert(!positions::PositionDeltaProjectionV2::rebuild(
@@ -112,6 +118,14 @@ int main() {
     assert(!positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{missing}));
     assert(!std::filesystem::exists(missing.correction_path));
+  }
+  {
+    positions::DurablePositionCheckpointV1 consumer(
+        consumer_path,77,
+        positions::PositionCheckpointOpenModeV1::RecoverExisting);
+    assert(consumer.healthy() && consumer.current());
+    assert(consumer.current()->token.sources.size()==2);
+    assert(consumer.current()->token.sources[0].correction_id==900);
   }
   {
     const auto old=dir/"old-correction.gtc";
