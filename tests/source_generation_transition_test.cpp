@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 
@@ -24,6 +25,11 @@ int main() {
   const auto first=execution_flow::DurableSourceManifestV1::publish(
       first_path,1,registry,{old_stream});
   assert(first && first->matches(registry));
+  const auto alternate_first_path=dir/"alternate-generation-1.gtm";
+  const auto alternate_first=execution_flow::DurableSourceManifestV1::publish(
+      alternate_first_path,1,registry,{old_stream});
+  assert(alternate_first && alternate_first->matches(registry) &&
+         alternate_first->file_identity()!=first->file_identity());
   assert(!execution_flow::DurableSourceManifestV1::publish_next(
       second_path,2,registry,{old_stream},*first));
   assert(!fs::exists(second_path));
@@ -43,6 +49,26 @@ int main() {
   const auto second=execution_flow::DurableSourceManifestV1::publish_next(
       second_path,2,registry,{new_stream,old_stream},*first);
   assert(second && second->matches(registry));
+  {
+    std::ifstream first_file(first_path,std::ios::binary);
+    std::ifstream second_file(second_path,std::ios::binary);
+    char first_magic[4]{},second_magic[4]{};
+    first_file.read(first_magic,4);
+    second_file.read(second_magic,4);
+    assert(std::string(first_magic,4)=="GTM2");
+    assert(std::string(second_magic,4)=="GTM3");
+  }
+  {
+    const auto torn=dir/"torn-generation-2.gtm";
+    fs::copy_file(second_path,torn);
+    fs::resize_file(torn,fs::file_size(torn)-1);
+    assert(!execution_flow::DurableSourceManifestV1::recover(torn));
+    const auto corrupt=dir/"corrupt-generation-2.gtm";
+    fs::copy_file(second_path,corrupt);
+    std::fstream file(corrupt,std::ios::in|std::ios::out|std::ios::binary);
+    file.seekp(30); file.put('x'); file.close();
+    assert(!execution_flow::DurableSourceManifestV1::recover(corrupt));
+  }
   assert(!first->matches(registry));
   const auto direct=execution_flow::DurableSourceManifestV1::recover(
       second_path);
@@ -54,6 +80,8 @@ int main() {
       execution_flow::DurableSourceManifestV1::recover_next(
           second_path,*recovered_first,registry);
   assert(recovered_second && recovered_second->matches(registry));
+  assert(!execution_flow::DurableSourceManifestV1::recover_next(
+      second_path,*alternate_first,registry));
   const auto projection=positions::PositionDeltaProjectionV1::rebuild(
       *recovered_second,registry);
   assert(projection && projection->source_fact_count()==0 &&

@@ -10,8 +10,10 @@
 
 namespace gtrader::execution_flow {
 namespace {
-constexpr std::size_t kHeader=22, kEntry=48, kTrailer=8, kMax=1024;
+constexpr std::size_t kHeader2=22, kHeader3=50, kEntry=48,
+                      kTrailer=8, kMax=1024;
 constexpr std::uint32_t kMarker=0x434f4d54;
+using Predecessor=std::array<std::uint64_t,4>;
 auto key(const execution::IngressStreamV1& s) {
   return std::tuple{s.tenant_id,s.producer_id,s.partition_key,s.epoch};
 }
@@ -93,10 +95,18 @@ bool read_all(int fd,std::vector<std::uint8_t>& b) {
 std::vector<std::uint8_t> encode(
     std::uint64_t generation,
     const std::vector<execution::IngressStreamV1>& streams,
-    const std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities) {
-  std::vector<std::uint8_t> b{'G','T','M','2'};
-  put(b,kHeader+kEntry*streams.size()+kTrailer,4);
-  put(b,2,2); put(b,generation,8); put(b,streams.size(),4);
+    const std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities,
+    const std::optional<Predecessor>& predecessor) {
+  std::vector<std::uint8_t> b{'G','T','M',
+      static_cast<std::uint8_t>(predecessor ? '3' : '2')};
+  put(b,(predecessor ? kHeader3 : kHeader2)+
+        kEntry*streams.size()+kTrailer,4);
+  put(b,predecessor ? 3 : 2,2);
+  put(b,generation,8); put(b,streams.size(),4);
+  if (predecessor) {
+    put(b,(*predecessor)[0],8); put(b,(*predecessor)[1],8);
+    put(b,(*predecessor)[2],8); put(b,(*predecessor)[3],4);
+  }
   for (std::size_t i=0;i<streams.size();++i) {
     const auto& s=streams[i];
     put(b,s.tenant_id,8); put(b,s.producer_id,8);
@@ -108,17 +118,28 @@ std::vector<std::uint8_t> encode(
 }
 bool decode(const std::vector<std::uint8_t>& b,std::uint64_t& generation,
             std::vector<execution::IngressStreamV1>& streams,
-            std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities) {
-  if (b.size()<kHeader+kTrailer || b[0]!='G' || b[1]!='T' ||
-      b[2]!='M' || b[3]!='2' || get(b,4,4)!=b.size() ||
-      get(b,8,2)!=2 || get(b,b.size()-4,4)!=kMarker ||
+            std::vector<std::pair<std::uint64_t,std::uint64_t>>& identities,
+            std::optional<Predecessor>& predecessor) {
+  if (b.size()<kHeader2+kTrailer || b[0]!='G' || b[1]!='T' ||
+      b[2]!='M' || (b[3]!='2' && b[3]!='3') ||
+      get(b,4,4)!=b.size() ||
+      get(b,8,2)!=(b[3]=='3' ? 3U : 2U) ||
+      get(b,b.size()-4,4)!=kMarker ||
       get(b,b.size()-8,4)!=crc(b.data(),b.size()-8)) return false;
+  const bool linked=b[3]=='3';
+  const auto header=linked ? kHeader3 : kHeader2;
   generation=get(b,10,8);
   const auto count=get(b,18,4);
   if (!generation || !count || count>kMax ||
-      b.size()!=kHeader+kEntry*count+kTrailer) return false;
+      b.size()!=header+kEntry*count+kTrailer) return false;
+  if (linked) {
+    predecessor=Predecessor{get(b,22,8),get(b,30,8),
+                            get(b,38,8),get(b,46,4)};
+    if (generation<2 || (*predecessor)[0]!=generation-1 ||
+        !(*predecessor)[1] || !(*predecessor)[2]) return false;
+  }
   for (std::size_t i=0;i<count;++i) {
-    const auto at=kHeader+i*kEntry;
+    const auto at=header+i*kEntry;
     streams.push_back({get(b,at,8),get(b,at+8,8),
                        get(b,at+16,8),get(b,at+24,8)});
     identities.emplace_back(get(b,at+32,8),get(b,at+40,8));
@@ -134,7 +155,8 @@ std::optional<DurableSourceManifestV1>
 DurableSourceManifestV1::publish_generation(
     const std::filesystem::path& path,std::uint64_t generation,
     const DurableIngressSourceRegistry& registry,
-    const std::vector<execution::IngressStreamV1>& required) {
+    const std::vector<execution::IngressStreamV1>& required,
+    std::optional<std::array<std::uint64_t,4>> predecessor) {
   if (!generation || !registry.path_identity_matches() ||
       !path.is_absolute() || path.lexically_normal()!=path) return std::nullopt;
   auto registered=registry.sources();
@@ -157,7 +179,7 @@ DurableSourceManifestV1::publish_generation(
     if (key(streams[i])!=key(expected[i])) return std::nullopt;
   if (!registered_paths_match(registered) ||
       !registry.path_identity_matches()) return std::nullopt;
-  const auto bytes=encode(generation,streams,identities);
+  const auto bytes=encode(generation,streams,identities,predecessor);
   const int fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|
                      O_CLOEXEC,S_IRUSR|S_IWUSR);
   if (fd<0) return std::nullopt;
@@ -175,6 +197,7 @@ DurableSourceManifestV1::publish_generation(
   result.generation_=generation;
   result.checksum_=static_cast<std::uint32_t>(
       get(bytes,bytes.size()-8,4));
+  result.predecessor_frame_=std::move(predecessor);
   result.required_=std::move(streams);
   result.file_identities_=std::move(identities);
   result.healthy_=true;
@@ -186,7 +209,7 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
     const DurableIngressSourceRegistry& registry,
     const std::vector<execution::IngressStreamV1>& required) {
   if (generation!=1) return std::nullopt;
-  return publish_generation(path,generation,registry,required);
+  return publish_generation(path,generation,registry,required,std::nullopt);
 }
 
 std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
@@ -196,7 +219,7 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
   if (fd<0) return std::nullopt;
   struct stat info{};
   if (!same_file(fd,path,info) || info.st_size<0 ||
-      info.st_size>static_cast<off_t>(kHeader+kEntry*kMax+kTrailer)) {
+      info.st_size>static_cast<off_t>(kHeader3+kEntry*kMax+kTrailer)) {
     ::close(fd); return std::nullopt;
   }
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(info.st_size));
@@ -205,7 +228,7 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
   ::close(fd);
   DurableSourceManifestV1 result;
   if (!ok || !decode(bytes,result.generation_,result.required_,
-                     result.file_identities_))
+                     result.file_identities_,result.predecessor_frame_))
     return std::nullopt;
   result.path_=path;
   result.device_=static_cast<std::uint64_t>(info.st_dev);
@@ -219,7 +242,14 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
 bool DurableSourceManifestV1::matches_registered_subset(
     const DurableIngressSourceRegistry& registry) const {
   if (!healthy_ || !registry.path_identity_matches() ||
-      (generation_>1 && lineage_.empty())) return false;
+      (generation_>1 && (!predecessor_frame_ || lineage_.empty())) ||
+      (generation_==1 && predecessor_frame_)) return false;
+  if (generation_>1) {
+    const auto& prior=lineage_.back();
+    if (*predecessor_frame_!=Predecessor{prior.generation,prior.device,
+                                        prior.inode,prior.checksum})
+      return false;
+  }
   for (const auto& prior : lineage_) {
     const auto file=recover(prior.path);
     if (!file || file->device_!=prior.device ||
@@ -231,6 +261,7 @@ bool DurableSourceManifestV1::matches_registered_subset(
   if (!current || current->device_!=device_ ||
       current->inode_!=inode_ || current->generation_!=generation_ ||
       current->checksum_!=checksum_ ||
+      current->predecessor_frame_!=predecessor_frame_ ||
       current->required_.size()!=required_.size() ||
       current->file_identities_!=file_identities_) return false;
   for (std::size_t i=0;i<required_.size();++i)
@@ -280,7 +311,9 @@ DurableSourceManifestV1::publish_next(
     const DurableSourceManifestV1& predecessor) {
   if (!predecessor.permits_addition(generation,registry) ||
       path==predecessor.path_) return std::nullopt;
-  auto next=publish_generation(path,generation,registry,required);
+  const Predecessor bound{predecessor.generation_,predecessor.device_,
+                          predecessor.inode_,predecessor.checksum_};
+  auto next=publish_generation(path,generation,registry,required,bound);
   if (!next) return std::nullopt;
   next->lineage_=predecessor.lineage_;
   next->lineage_.push_back({predecessor.path_,predecessor.device_,
@@ -298,6 +331,9 @@ DurableSourceManifestV1::recover_next(
   auto next=recover(path);
   if (!next || !predecessor.permits_addition(next->generation_,registry) ||
       path==predecessor.path_) return std::nullopt;
+  const Predecessor bound{predecessor.generation_,predecessor.device_,
+                          predecessor.inode_,predecessor.checksum_};
+  if (next->predecessor_frame_!=bound) return std::nullopt;
   next->lineage_=predecessor.lineage_;
   next->lineage_.push_back({predecessor.path_,predecessor.device_,
                             predecessor.inode_,predecessor.generation_,
