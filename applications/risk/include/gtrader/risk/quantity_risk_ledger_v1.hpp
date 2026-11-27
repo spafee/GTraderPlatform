@@ -1,0 +1,76 @@
+#pragma once
+
+#include <gtrader/contracts/execution_v1.hpp>
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <tuple>
+
+namespace gtrader::risk {
+
+struct QuantityRiskScopeV1 {
+  std::uint64_t tenant_id{},account_id{},instrument_id{};
+  auto operator<=>(const QuantityRiskScopeV1&) const = default;
+};
+
+struct AdmissionV1 {
+  std::uint64_t token{};
+  std::uint64_t command_id{};
+  contracts::ExecutionIntentV1 intent{};
+};
+
+enum class AdmissionStatusV1 : std::uint8_t {
+  Accepted, Replay, Invalid, MissingLimit, LimitExceeded,
+  IdempotencyConflict
+};
+struct AdmissionResultV1 {
+  AdmissionStatusV1 status{AdmissionStatusV1::Invalid};
+  std::optional<AdmissionV1> admission;
+};
+enum class ConsumeStatusV1 : std::uint8_t {
+  Applied, Replay, Invalid, MissingAdmission, Overfill, IdempotencyConflict
+};
+
+// Single-thread process-local lot capacity only. No currency, notional,
+// margin or durable recovery. A token is valid only while this ledger
+// confirms its scope.
+class QuantityRiskLedgerV1 {
+  struct Limit { std::uint64_t maximum{},reserved{}; };
+  struct Attempt {
+    contracts::ExecutionIntentV1 intent{};
+    AdmissionResultV1 result{};
+  };
+  struct Active {
+    AdmissionV1 admission{};
+    std::uint64_t remaining{};
+    std::uint64_t order_id{},order_revision{},reservation_id{};
+  };
+  std::map<QuantityRiskScopeV1,Limit> limits_;
+  std::map<std::pair<std::uint64_t,std::uint64_t>,Attempt> attempts_;
+  std::map<std::pair<std::uint64_t,std::uint64_t>,
+           std::uint64_t> intent_commands_;
+  std::map<std::uint64_t,Active> active_;
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,
+           std::pair<std::uint64_t,std::uint64_t>> fills_;
+  std::uint64_t next_token_{1};
+
+public:
+  [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
+                               std::uint64_t maximum);
+  [[nodiscard]] AdmissionResultV1 admit(
+      std::uint64_t command_id,
+      const contracts::ExecutionIntentV1& intent);
+  [[nodiscard]] bool verifies(const AdmissionV1& admission,
+      const contracts::ExecutionIntentV1& intent) const;
+  [[nodiscard]] bool bind_route(std::uint64_t token,std::uint64_t order_id,
+      std::uint64_t order_revision,std::uint64_t reservation_id);
+  [[nodiscard]] ConsumeStatusV1 consume_fill(
+      std::uint64_t token,std::uint64_t venue_id,
+      std::uint64_t venue_session_id,std::uint64_t execution_id,
+      std::uint64_t lots);
+  [[nodiscard]] std::uint64_t reserved_lots(QuantityRiskScopeV1 scope) const;
+};
+
+} // namespace gtrader::risk

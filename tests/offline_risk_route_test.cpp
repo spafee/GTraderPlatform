@@ -1,0 +1,117 @@
+#include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/positions/position_delta_projection.hpp>
+#include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+
+#include <cassert>
+#include <filesystem>
+#include <string>
+#include <unistd.h>
+
+int main() {
+  using namespace gtrader;
+  std::string pattern="/tmp/gtrader-risk-route-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const auto oms_path=dir/"orders.omj";
+  const auto ingress_path=dir/"fills.gtw";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  const contracts::ExecutionIntentV1 intent{
+      100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+  risk::QuantityRiskLedgerV1 risk;
+  assert(risk.set_limit({1,10,99},5));
+  const auto admitted=risk.admit(1,intent);
+  assert(admitted.status==risk::AdmissionStatusV1::Accepted);
+  assert(admitted.admission && admitted.admission->token);
+  const auto retry=risk.admit(1,intent);
+  assert(retry.status==risk::AdmissionStatusV1::Replay);
+  assert(retry.admission && retry.admission->token==admitted.admission->token);
+  assert(risk.admit(4,intent).status==
+         risk::AdmissionStatusV1::IdempotencyConflict);
+  auto excessive=intent;
+  excessive.intent_id=101;
+  excessive.open_quantity_lots=2;
+  assert(risk.admit(2,excessive).status==
+         risk::AdmissionStatusV1::LimitExceeded);
+  assert(risk.reserved_lots({1,10,99})==4);
+  {
+    oms::DurableReservationLedger oms(oms_path);
+    assert(oms.healthy());
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(11,1,901,1,801,4)==oms::Status::Ok);
+    auto routed=intent;
+    routed.risk_admission_token=admitted.admission->token;
+    const auto plan=ems::RoutePlannerV1::plan(
+        70,routed,*admitted.admission,risk,oms,901,1,801);
+    assert(plan && plan->tenant_id==1 && plan->venue_id==7);
+    assert(plan->lots==4 && plan->reservation_id==801);
+    assert(ems::RoutePlannerV1::plan(
+        70,routed,*admitted.admission,risk,oms,901,1,801)==plan);
+    auto wrong=routed;
+    wrong.account_id=11;
+    assert(!ems::RoutePlannerV1::plan(
+        70,wrong,*admitted.admission,risk,oms,901,1,801));
+    wrong=routed;
+    wrong.risk_admission_token=admitted.admission->token+1;
+    assert(!ems::RoutePlannerV1::plan(
+        70,wrong,*admitted.admission,risk,oms,901,1,801));
+    assert(!ems::RoutePlannerV1::plan(
+        70,routed,*admitted.admission,risk,oms,901,1,802));
+    assert(oms.add({1,902,1,10,7,99,4,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(13,1,902,1,802,4)==oms::Status::Ok);
+    assert(!ems::RoutePlannerV1::plan(
+        71,routed,*admitted.admission,risk,oms,902,1,802));
+    assert(oms.release_external(14,1,802)==oms::Status::Ok);
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    assert(ingress.healthy());
+    const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+        *plan,stream,10,700,500,4001,4,100);
+    assert(fill && fill->envelope.causation_id==70);
+    assert(!gateway_sim::SimulatedGatewayV1::fill(
+        *plan,stream,10,700,500,4001,4,101));
+    assert(ingress.append(*fill).ack==execution::AckLevel::BusinessApplied);
+    assert(ingress.append(*fill).status==
+           execution::IngressAppendStatus::Replay);
+    assert(oms.apply_external_fill_v2(12,1,7,4001,801,500,4)==
+           oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(12,1,7,4001,801,500,4)==
+           oms::Status::Replay);
+    assert(risk.consume_fill(admitted.admission->token,7,4001,500,4)==
+           risk::ConsumeStatusV1::Applied);
+    assert(risk.consume_fill(admitted.admission->token,7,4001,500,4)==
+           risk::ConsumeStatusV1::Replay);
+    assert(risk.consume_fill(admitted.admission->token,8,4001,500,4)==
+           risk::ConsumeStatusV1::IdempotencyConflict);
+    assert(risk.reserved_lots({1,10,99})==0);
+    assert(risk.admit(2,excessive).status==
+           risk::AdmissionStatusV1::LimitExceeded);
+    assert(risk.admit(5,excessive).status==
+           risk::AdmissionStatusV1::IdempotencyConflict);
+    excessive.intent_id=102;
+    excessive.open_quantity_lots=1;
+    const auto second=risk.admit(3,excessive);
+    assert(second.admission);
+    assert(risk.consume_fill(second.admission->token,7,4001,500,1)==
+           risk::ConsumeStatusV1::IdempotencyConflict);
+    assert(risk.consume_fill(second.admission->token,7,4002,500,1)==
+           risk::ConsumeStatusV1::Applied);
+    const auto view=oms.snapshot(1,901);
+    assert(view && view->external==0 && view->executed==4);
+    const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);
+    assert(positions && positions->delta_lots(1,10,99)==4);
+  }
+  {
+    oms::DurableReservationLedger oms(oms_path);
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    assert(oms.healthy() && ingress.healthy());
+    const auto view=oms.snapshot(1,901);
+    assert(view && view->executed==4 && view->external==0);
+    const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);
+    assert(positions && positions->delta_lots(1,10,99)==4);
+  }
+  std::filesystem::remove_all(dir);
+}
