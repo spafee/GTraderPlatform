@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <map>
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
@@ -129,7 +130,8 @@ bool decode(const std::vector<std::uint8_t>& b,std::uint64_t& generation,
 }
 } // namespace
 
-std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
+std::optional<DurableSourceManifestV1>
+DurableSourceManifestV1::publish_generation(
     const std::filesystem::path& path,std::uint64_t generation,
     const DurableIngressSourceRegistry& registry,
     const std::vector<execution::IngressStreamV1>& required) {
@@ -171,10 +173,20 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
   result.device_=static_cast<std::uint64_t>(info.st_dev);
   result.inode_=static_cast<std::uint64_t>(info.st_ino);
   result.generation_=generation;
+  result.checksum_=static_cast<std::uint32_t>(
+      get(bytes,bytes.size()-8,4));
   result.required_=std::move(streams);
   result.file_identities_=std::move(identities);
   result.healthy_=true;
   return result;
+}
+
+std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
+    const std::filesystem::path& path,std::uint64_t generation,
+    const DurableIngressSourceRegistry& registry,
+    const std::vector<execution::IngressStreamV1>& required) {
+  if (generation!=1) return std::nullopt;
+  return publish_generation(path,generation,registry,required);
 }
 
 std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
@@ -198,35 +210,106 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
   result.path_=path;
   result.device_=static_cast<std::uint64_t>(info.st_dev);
   result.inode_=static_cast<std::uint64_t>(info.st_ino);
+  result.checksum_=static_cast<std::uint32_t>(
+      get(bytes,bytes.size()-8,4));
   result.healthy_=true;
   return result;
 }
 
-bool DurableSourceManifestV1::matches(
+bool DurableSourceManifestV1::matches_registered_subset(
     const DurableIngressSourceRegistry& registry) const {
   if (!healthy_ || !registry.path_identity_matches() ||
-      required_.size()!=registry.sources().size()) return false;
-  struct stat info{};
-  if (::lstat(path_.c_str(),&info)!=0 || !S_ISREG(info.st_mode) ||
-      static_cast<std::uint64_t>(info.st_dev)!=device_ ||
-      static_cast<std::uint64_t>(info.st_ino)!=inode_) return false;
+      (generation_>1 && lineage_.empty())) return false;
+  for (const auto& prior : lineage_) {
+    const auto file=recover(prior.path);
+    if (!file || file->device_!=prior.device ||
+        file->inode_!=prior.inode ||
+        file->generation_!=prior.generation ||
+        file->checksum_!=prior.checksum) return false;
+  }
   const auto current=recover(path_);
-  if (!current || current->device_!=device_ || current->inode_!=inode_ ||
-      current->generation_!=generation_ ||
-      current->required_.size()!=required_.size()) return false;
+  if (!current || current->device_!=device_ ||
+      current->inode_!=inode_ || current->generation_!=generation_ ||
+      current->checksum_!=checksum_ ||
+      current->required_.size()!=required_.size() ||
+      current->file_identities_!=file_identities_) return false;
   for (std::size_t i=0;i<required_.size();++i)
-    if (key(current->required_[i])!=key(required_[i]) ||
-        current->file_identities_[i]!=file_identities_[i]) return false;
-  auto registered=registry.sources();
-  std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
-    return key(a.stream)<key(b.stream);
-  });
-  for (std::size_t i=0;i<registered.size();++i)
-    if (key(registered[i].stream)!=key(required_[i]) ||
-        std::pair{registered[i].device,registered[i].inode}!=
-            file_identities_[i]) return false;
-  return registry.path_identity_matches() &&
-         registered_paths_match(registered);
+    if (key(current->required_[i])!=key(required_[i])) return false;
+  if (!registered_paths_match(registry.sources())) return false;
+  for (std::size_t i=0;i<required_.size();++i) {
+    const auto found=std::find_if(registry.sources().begin(),
+        registry.sources().end(),[&](const auto& source) {
+          return key(source.stream)==key(required_[i]);
+        });
+    if (found==registry.sources().end() ||
+        std::pair{found->device,found->inode}!=file_identities_[i])
+      return false;
+  }
+  return registry.path_identity_matches();
+}
+
+bool DurableSourceManifestV1::permits_addition(
+    std::uint64_t next_generation,
+    const DurableIngressSourceRegistry& registry) const {
+  if (generation_==UINT64_MAX || next_generation!=generation_+1 ||
+      registry.sources().size()<=required_.size() ||
+      !matches_registered_subset(registry)) return false;
+  using Scope=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>;
+  std::map<Scope,std::uint64_t> latest_epoch;
+  const auto scope=[](const auto& stream) {
+    return Scope{stream.tenant_id,stream.producer_id,stream.partition_key};
+  };
+  for (const auto& old : required_)
+    latest_epoch[scope(old)]=std::max(latest_epoch[scope(old)],old.epoch);
+  for (const auto& source : registry.sources()) {
+    const auto prior=std::find_if(required_.begin(),required_.end(),
+        [&](const auto& stream) { return key(stream)==key(source.stream); });
+    if (prior!=required_.end()) continue;
+    auto& latest=latest_epoch[scope(source.stream)];
+    if (source.stream.epoch<=latest) return false;
+    latest=source.stream.epoch;
+  }
+  return true;
+}
+
+std::optional<DurableSourceManifestV1>
+DurableSourceManifestV1::publish_next(
+    const std::filesystem::path& path,std::uint64_t generation,
+    const DurableIngressSourceRegistry& registry,
+    const std::vector<execution::IngressStreamV1>& required,
+    const DurableSourceManifestV1& predecessor) {
+  if (!predecessor.permits_addition(generation,registry) ||
+      path==predecessor.path_) return std::nullopt;
+  auto next=publish_generation(path,generation,registry,required);
+  if (!next) return std::nullopt;
+  next->lineage_=predecessor.lineage_;
+  next->lineage_.push_back({predecessor.path_,predecessor.device_,
+                            predecessor.inode_,predecessor.generation_,
+                            predecessor.checksum_});
+  if (!next->matches(registry)) return std::nullopt;
+  return next;
+}
+
+std::optional<DurableSourceManifestV1>
+DurableSourceManifestV1::recover_next(
+    const std::filesystem::path& path,
+    const DurableSourceManifestV1& predecessor,
+    const DurableIngressSourceRegistry& registry) {
+  auto next=recover(path);
+  if (!next || !predecessor.permits_addition(next->generation_,registry) ||
+      path==predecessor.path_) return std::nullopt;
+  next->lineage_=predecessor.lineage_;
+  next->lineage_.push_back({predecessor.path_,predecessor.device_,
+                            predecessor.inode_,predecessor.generation_,
+                            predecessor.checksum_});
+  if (!next->matches(registry)) return std::nullopt;
+  return next;
+}
+
+bool DurableSourceManifestV1::matches(
+    const DurableIngressSourceRegistry& registry) const {
+  return required_.size()==registry.sources().size() &&
+         matches_registered_subset(registry);
 }
 
 } // namespace gtrader::execution_flow
