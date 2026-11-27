@@ -99,7 +99,11 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
       sources;
   sources.reserve(opened->size());
   for (const auto& journal : *opened) sources.push_back(*journal);
-  return rebuild(sources);
+  auto projection=rebuild(sources);
+  if (!projection || !registry.path_identity_matches()) return std::nullopt;
+  for (const auto& journal : *opened)
+    if (!journal->path_identity_matches()) return std::nullopt;
+  return projection;
 }
 
 std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
@@ -128,7 +132,8 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
   std::set<ExecutionKey> executions;
   for (std::size_t i=0;i<ordered.size();++i) {
     const auto& ingress=*ordered[i];
-    if (!ingress.healthy()) return std::nullopt;
+    if (!ingress.healthy() || !ingress.path_identity_matches())
+      return std::nullopt;
     const auto stream=ingress.stream();
     if (i && stream_key(ordered[i-1]->stream())==stream_key(stream))
       return std::nullopt;
@@ -161,6 +166,8 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
   if (ordered.size()==1)
     projection.source_sequence_=projection.source_cursors_[0]
                                     .last_classified_sequence;
+  for (const auto* ingress : ordered)
+    if (!ingress->path_identity_matches()) return std::nullopt;
   return projection;
 }
 
