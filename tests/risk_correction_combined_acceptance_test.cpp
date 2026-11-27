@@ -91,6 +91,7 @@ int main() {
     auto second=first;
     second.intent_id=101;
     second.open_quantity_lots=3;
+    assert(risk.reserved_lots({1,10,99})==1);
     assert(risk.admit(2,second).status==risk::AdmissionStatusV1::Accepted);
     assert(risk.reserved_lots({1,10,99})==4);
     assert(successor.commit_raw_correction(reverse).ack==
@@ -132,6 +133,8 @@ int main() {
     assert(oms.snapshot(1,901)->executed==1 &&
            original.last_durable_sequence()==2 &&
            successor.last_classified_sequence()==2);
+    assert(risk.reserved_lots({1,10,99}).value()-3+
+           oms.snapshot(1,901)->executed==4);
     const auto cancelled=oms.snapshot_hold(1,801);
     assert(cancelled && cancelled->lots==0 &&
            cancelled->cancelled_lots==3 && cancelled->cancel_confirmed);
@@ -168,6 +171,8 @@ int main() {
     assert(oms.snapshot(1,901)->executed==1 &&
            original.last_durable_sequence()==2 &&
            successor.last_classified_sequence()==2);
+    assert(risk.reserved_lots({1,10,99}).value()-3+
+           oms.snapshot(1,901)->executed==4);
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
     positions::DurablePositionCheckpointV2 position(position_path,78,

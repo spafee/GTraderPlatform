@@ -15,9 +15,14 @@ deterministic simulated trace on two registered sources:
    quantities or invalidates the checkpoints.
 
 At the final cut, OMS executed quantity and Position effective delta are both
-1 lot; Risk reserved quantity for `(tenant=1, account=10, instrument=99)` is
-6 lots, including the separate accepted 3-lot admission. These are distinct
-business measures. The test also checks both raw sources are classified
+1 lot. Risk reserved quantity for `(tenant=1, account=10, instrument=99)` is
+6 lots, including a separate accepted 3-lot admission without an OMS order.
+The test checks Risk reserved quantity is 1 lot before that admission, 4 lots
+immediately after it, and 6 lots after the reversal. Thus, for this controlled
+trace, the original 4-lot reservation has 3 lots of Risk liability plus 1 lot
+executed by OMS after subtracting the unrelated 3-lot admission. This is a
+test-specific reconciliation, not a per-reservation Risk query or a general
+Risk/OMS balance law. The test also checks both raw sources are classified
 through sequence 2. Before correction classification, Position checkpoint
 capture must fail; Risk's pending-correction admission gate remains active.
 
