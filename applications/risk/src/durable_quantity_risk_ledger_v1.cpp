@@ -228,11 +228,11 @@ bool DurableQuantityRiskLedgerV1::ready_to_write() {
   return false;
 }
 void DurableQuantityRiskLedgerV1::recover(bool created) {
-  auto sources=execution_flow::open_registered_sources(registry_);
-  if (!sources || sources->size()!=manifest_.required().size() ||
-      !manifest_.matches(registry_)) {
+  auto subscription=execution_flow::open_manifest_sources(manifest_,registry_);
+  if (!subscription) {
     fail(RiskJournalStatusV1::SourceUnavailable); return;
   }
+  const auto* sources=&subscription->sources;
   struct stat info{};
   if (::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
       info.st_size>static_cast<off_t>(kFrame*1000000)) {

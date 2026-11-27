@@ -80,6 +80,18 @@ int main() {
       execution_flow::DurableSourceManifestV1::recover_next(
           second_path,*recovered_first,registry);
   assert(recovered_second && recovered_second->matches(registry));
+  {
+    auto subscription=execution_flow::open_manifest_sources(
+        *recovered_second,registry);
+    assert(subscription && subscription->generation==2 &&
+           subscription->manifest_file==recovered_second->file_identity() &&
+           subscription->sources.size()==2);
+  }
+  assert(!execution_flow::open_manifest_sources(*first,registry));
+  const auto absent_wal=dir/"old-wal-hidden";
+  fs::rename(dir/"old.wal",absent_wal);
+  assert(!execution_flow::open_manifest_sources(*recovered_second,registry));
+  fs::rename(absent_wal,dir/"old.wal");
   assert(!execution_flow::DurableSourceManifestV1::recover_next(
       second_path,*alternate_first,registry));
   const auto projection=positions::PositionDeltaProjectionV1::rebuild(
@@ -92,6 +104,7 @@ int main() {
   fs::rename(first_path,detached);
   fs::copy_file(detached,first_path);
   assert(!recovered_second->matches(registry));
+  assert(!execution_flow::open_manifest_sources(*recovered_second,registry));
   assert(!execution_flow::DurableSourceManifestV1::recover_next(
       second_path,*recovered_first,registry));
   fs::remove(first_path);

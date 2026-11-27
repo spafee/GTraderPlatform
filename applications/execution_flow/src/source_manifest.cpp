@@ -348,4 +348,15 @@ bool DurableSourceManifestV1::matches(
          matches_registered_subset(registry);
 }
 
+std::optional<ManifestSourceSubscriptionV1> open_manifest_sources(
+    const DurableSourceManifestV1& manifest,
+    const DurableIngressSourceRegistry& registry) {
+  if (!manifest.matches(registry)) return std::nullopt;
+  auto sources=open_registered_sources(registry);
+  if (!sources || sources->size()!=manifest.required().size() ||
+      !manifest.matches(registry)) return std::nullopt;
+  return ManifestSourceSubscriptionV1{manifest.generation(),
+      manifest.file_identity(),std::move(*sources)};
+}
+
 } // namespace gtrader::execution_flow
