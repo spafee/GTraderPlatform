@@ -369,15 +369,21 @@ int main() {
     const auto batch_oms_path=dir/"batch-orders.omj";
     const auto batch_risk_path=dir/"batch-risk.grk";
     const auto batch_ingress_path=dir/"batch-fills.gtw";
+    const auto batch_second_ingress_path=dir/"batch-second-fills.gtw";
     const auto batch_registry_path=dir/"batch-sources.gts";
     const auto batch_manifest_path=dir/"batch-sources.gtm";
     const execution::IngressStreamV1 batch_stream{1,92,9,44};
+    const execution::IngressStreamV1 batch_second_stream{1,93,10,45};
     {
       execution::ExecutionIngressJournal source(batch_ingress_path,batch_stream);
+      execution::ExecutionIngressJournal second_source(
+          batch_second_ingress_path,batch_second_stream);
       execution_flow::DurableIngressSourceRegistry sources(batch_registry_path);
-      assert(source.healthy() && sources.register_source(source));
+      assert(source.healthy() && second_source.healthy());
+      assert(sources.register_source(source) &&
+             sources.register_source(second_source));
       assert(execution_flow::DurableSourceManifestV1::publish(
-          batch_manifest_path,1,sources,{batch_stream}));
+          batch_manifest_path,1,sources,{batch_stream,batch_second_stream}));
     }
     execution_flow::DurableIngressSourceRegistry batch_registry(
         batch_registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
@@ -418,14 +424,17 @@ int main() {
       const auto first_fill=gateway_sim::SimulatedGatewayV1::fill(
           *first_plan,batch_stream,1,801,500,5001,2,100);
       const auto second_fill=gateway_sim::SimulatedGatewayV1::fill(
-          *second_plan,batch_stream,2,802,500,5002,1,100);
+          *second_plan,batch_second_stream,1,802,500,5002,1,100);
       assert(first_fill && second_fill);
+      assert(batch_sources->size()==2);
       auto& ingress=*(*batch_sources)[0];
+      auto& second_ingress=*(*batch_sources)[1];
       assert(ingress.append(*first_fill).ack==execution::AckLevel::BusinessApplied);
-      assert(ingress.append(*second_fill).ack==execution::AckLevel::BusinessApplied);
+      assert(second_ingress.append(*second_fill).ack==
+             execution::AckLevel::BusinessApplied);
       assert(batch_oms.apply_external_fill_v2(35,1,7,5001,1101,500,2)==
              oms::Status::Ok);
-      assert(batch_risk.consume_fill(second->token,*second_fill,ingress)==
+      assert(batch_risk.consume_fill(second->token,*second_fill,second_ingress)==
              risk::ConsumeStatusV1::Applied);
       assert(!batch_risk.oms_consistent(batch_oms));
     }
@@ -436,10 +445,16 @@ int main() {
       oms::DurableReservationLedger batch_oms(batch_oms_path);
       auto batch_sources=execution_flow::open_registered_sources(batch_registry);
       assert(batch_risk.healthy() && batch_oms.healthy() && batch_sources);
+      auto omitted=std::move(batch_sources->back());
+      batch_sources->pop_back();
+      assert(!batch_risk.discover_unreconciled(batch_oms,*batch_sources));
+      batch_sources->push_back(std::move(omitted));
       const auto pending=batch_risk.discover_unreconciled(batch_oms,*batch_sources);
       assert(pending && pending->size()==2 &&
              pending->at(0).side==risk::PendingFillSideV1::OmsOnly &&
              pending->at(1).side==risk::PendingFillSideV1::RiskOnly &&
+             pending->at(0).source_index==0 &&
+             pending->at(1).source_index==1 &&
              pending->at(1).oms_command_id==0);
       const auto blocked=risk::ExternalFillReconcilerV1::apply_all_discovered(
           batch_risk,batch_oms,*batch_sources);
