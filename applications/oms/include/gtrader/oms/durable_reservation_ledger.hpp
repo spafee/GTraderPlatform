@@ -18,7 +18,7 @@ enum class OmsRecoveryStatus : std::uint8_t {
 // Offline single-writer command/result journal. All mutations must use this
 // wrapper; the underlying process-local ledger is never exposed mutably.
 class DurableReservationLedger {
-  using Arguments = std::array<std::uint64_t, 15>;
+  using Arguments = std::array<std::uint64_t, 20>;
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};
@@ -184,6 +184,15 @@ public:
   Status confirm_cancel_external(std::uint64_t command_id,
                                  std::uint64_t tenant,
                                  std::uint64_t reservation);
+  Status confirm_cancel_external_v2(std::uint64_t command_id,
+      const contracts::ExternalCancelConfirmedV1& fact);
+  [[nodiscard]] bool command_matches_external_cancel(
+      std::uint64_t command_id,
+      const contracts::ExternalCancelConfirmedV1& fact) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ &&
+        ledger_.command_matches_external_cancel(command_id,fact);
+  }
 };
 
 } // namespace gtrader::oms

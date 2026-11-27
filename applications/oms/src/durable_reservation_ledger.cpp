@@ -18,6 +18,7 @@ constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
 constexpr std::uint32_t kFrameSize = 100;
 constexpr std::uint16_t kVersion = 5;
 constexpr std::uint32_t kReplaceFrameSize=140;
+constexpr std::uint32_t kCancelFrameSize=180;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 
 void put_u16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
@@ -107,17 +108,21 @@ bool same_file(int descriptor,const std::filesystem::path& path) noexcept {
 }
 
 std::vector<std::uint8_t> encode(std::uint8_t type,
-                                 const std::array<std::uint64_t, 15>& args,
+                                 const std::array<std::uint64_t, 20>& args,
                                  Status result) {
   std::vector<std::uint8_t> bytes;
   const bool replacing=type==16;
-  bytes.reserve(replacing ? kReplaceFrameSize : kFrameSize);
+  const bool cancelling=type==17;
+  bytes.reserve(cancelling ? kCancelFrameSize :
+                (replacing ? kReplaceFrameSize : kFrameSize));
   bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
-  put_u32(bytes, replacing ? kReplaceFrameSize : kFrameSize);
-  put_u16(bytes, replacing ? 6 : kVersion);
+  put_u32(bytes,cancelling ? kCancelFrameSize :
+                (replacing ? kReplaceFrameSize : kFrameSize));
+  put_u16(bytes,cancelling ? 7 : (replacing ? 6 : kVersion));
   bytes.push_back(type);
   bytes.push_back(static_cast<std::uint8_t>(result));
-  for (std::size_t i=0;i<(replacing ? 15U : 10U);++i)
+  for (std::size_t i=0;i<(cancelling ? 20U :
+                          (replacing ? 15U : 10U));++i)
     put_u64(bytes,args[i]);
   put_u32(bytes, checksum(bytes.data(), bytes.size()));
   put_u32(bytes, kCommitMarker);
@@ -196,11 +201,12 @@ void DurableReservationLedger::recover() {
       return;
     }
     const auto version=u16_at(header,8);
-    if (version<1 || version>6) {
+    if (version<1 || version>7) {
       fail(OmsRecoveryStatus::UnsupportedVersion);
       return;
     }
-    const auto frame_size=version==6 ? kReplaceFrameSize : kFrameSize;
+    const auto frame_size=version==7 ? kCancelFrameSize :
+                          (version==6 ? kReplaceFrameSize : kFrameSize);
     if (u32_at(header,4)!=frame_size) {
       fail(OmsRecoveryStatus::CorruptJournal);
       return;
@@ -214,7 +220,8 @@ void DurableReservationLedger::recover() {
     if (u32_at(frame,frame_size-8) !=
             checksum(frame.data(),frame_size-8) ||
         u32_at(frame,frame_size-4) != kCommitMarker || frame[10] < 1 ||
-        (version==6 ? frame[10]!=16 :
+        (version==7 ? frame[10]!=17 :
+         version==6 ? frame[10]!=16 :
          frame[10] > (version==5 ? 15 : version==4 ? 13 :
                       version==3 ? 12 : 9)) ||
         frame[11] >= static_cast<std::uint8_t>(Status::IoError)) {
@@ -222,7 +229,8 @@ void DurableReservationLedger::recover() {
       return;
     }
     Arguments args{};
-    for (std::size_t i=0;i<(version==6 ? 15U : 10U);++i)
+    for (std::size_t i=0;i<(version==7 ? 20U :
+                            (version==6 ? 15U : 10U));++i)
       args[i] = u64_at(frame, 12 + i * 8);
     const auto result = dispatch(frame[10], args);
     if (result != static_cast<Status>(frame[11])) {
@@ -276,6 +284,11 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
       static_cast<std::int64_t>(a[13]),
       {a[8],a[9],static_cast<Side>(a[12]),a[10],a[11],a[7],
        static_cast<std::int64_t>(a[14])});
+  case 17: return ledger_.confirm_cancel_external_v2(a[0],
+      {{a[1],a[2],a[3],a[4],a[5],a[6],a[7],
+        static_cast<std::uint32_t>(a[8])},
+       a[9],a[10],a[11],a[12],a[13],a[14],a[15],a[16],a[17],
+       static_cast<Side>(a[18]),a[19]});
   default: return Status::IoError;
   }
 }
@@ -386,6 +399,18 @@ Status DurableReservationLedger::replace_external_fill_v2(
 Status DurableReservationLedger::confirm_cancel_external(
     std::uint64_t command_id,std::uint64_t tenant,std::uint64_t reservation) {
   return execute_and_log(12,{command_id,tenant,reservation});
+}
+Status DurableReservationLedger::confirm_cancel_external_v2(
+    std::uint64_t command_id,
+    const contracts::ExternalCancelConfirmedV1& fact) {
+  const auto& e=fact.envelope;
+  return execute_and_log(17,{command_id,e.event_id,e.tenant_id,
+      e.partition_key,e.producer_id,e.producer_sequence,e.correlation_id,
+      e.causation_id,e.schema_version,fact.venue_id,fact.venue_session_id,
+      fact.cancel_ack_id,fact.cancel_request_id,fact.account_id,
+      fact.order_id,fact.order_revision,fact.reservation_id,
+      fact.instrument_id,static_cast<std::uint64_t>(fact.side),
+      fact.cancelled_lots});
 }
 
 } // namespace gtrader::oms
