@@ -27,7 +27,7 @@ struct AdmissionV1 {
 
 enum class AdmissionStatusV1 : std::uint8_t {
   Accepted, Replay, Invalid, MissingLimit, LimitExceeded,
-  IdempotencyConflict
+  IdempotencyConflict, DurabilityError
 };
 struct AdmissionResultV1 {
   AdmissionStatusV1 status{AdmissionStatusV1::Invalid};
@@ -35,13 +35,23 @@ struct AdmissionResultV1 {
 };
 enum class ConsumeStatusV1 : std::uint8_t {
   Applied, Replay, Invalid, MissingAdmission, Overfill,
-  IdempotencyConflict, UnconfirmedFact, ScopeMismatch
+  IdempotencyConflict, UnconfirmedFact, ScopeMismatch, DurabilityError
+};
+
+class RiskAdmissionAuthorityV1 {
+public:
+  virtual ~RiskAdmissionAuthorityV1()=default;
+  [[nodiscard]] virtual bool verifies(const AdmissionV1& admission,
+      const contracts::ExecutionIntentV1& intent) const=0;
+  [[nodiscard]] virtual bool bind_route(std::uint64_t token,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id)=0;
 };
 
 // Single-thread process-local lot capacity only. No currency, notional,
 // margin or durable recovery. A token is valid only while this ledger
 // confirms its scope.
-class QuantityRiskLedgerV1 {
+class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   struct Limit { std::uint64_t maximum{},reserved{}; };
   struct Attempt {
     contracts::ExecutionIntentV1 intent{};
@@ -69,9 +79,10 @@ public:
       std::uint64_t command_id,
       const contracts::ExecutionIntentV1& intent);
   [[nodiscard]] bool verifies(const AdmissionV1& admission,
-      const contracts::ExecutionIntentV1& intent) const;
+      const contracts::ExecutionIntentV1& intent) const override;
   [[nodiscard]] bool bind_route(std::uint64_t token,std::uint64_t order_id,
-      std::uint64_t order_revision,std::uint64_t reservation_id);
+      std::uint64_t order_revision,
+      std::uint64_t reservation_id) override;
   [[nodiscard]] ConsumeStatusV1 consume_fill(
       std::uint64_t token,const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& ingress);

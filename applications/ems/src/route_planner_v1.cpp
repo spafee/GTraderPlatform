@@ -10,7 +10,7 @@ namespace gtrader::ems {
 std::optional<RoutePlanV1> RoutePlannerV1::plan(
     std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
     const risk::AdmissionV1& admission,
-    risk::QuantityRiskLedgerV1& risk,
+    risk::RiskAdmissionAuthorityV1& risk,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,

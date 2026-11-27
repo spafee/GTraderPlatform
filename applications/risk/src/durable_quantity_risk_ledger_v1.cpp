@@ -1,0 +1,376 @@
+#include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <cerrno>
+#include <cstddef>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace gtrader::risk {
+namespace {
+constexpr std::size_t kFrame=212;
+constexpr std::uint32_t kMarker=0x434f4d54;
+using Bytes=std::vector<std::uint8_t>;
+using Fields=std::array<std::uint64_t,24>;
+
+void put(Bytes& bytes,std::uint64_t value,int width) {
+  for (int i=width-1;i>=0;--i)
+    bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+}
+std::uint64_t get(const Bytes& bytes,std::size_t at,int width) {
+  std::uint64_t value{};
+  for (int i=0;i<width;++i)
+    value=(value<<8)|bytes[at+static_cast<std::size_t>(i)];
+  return value;
+}
+std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t result=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    result^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(result&1U);
+      result=(result>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~result;
+}
+Bytes encode(std::uint16_t type,const Fields& fields) {
+  Bytes bytes{'G','R','K','1'};
+  put(bytes,kFrame,4); put(bytes,1,2); put(bytes,type,2);
+  for (const auto field:fields) put(bytes,field,8);
+  put(bytes,crc(bytes.data(),bytes.size()),4); put(bytes,kMarker,4);
+  return bytes;
+}
+bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
+  if (bytes.size()!=kFrame || bytes[0]!='G' || bytes[1]!='R' ||
+      bytes[2]!='K' || bytes[3]!='1' || get(bytes,4,4)!=kFrame ||
+      get(bytes,8,2)!=1 || get(bytes,kFrame-4,4)!=kMarker ||
+      get(bytes,kFrame-8,4)!=crc(bytes.data(),kFrame-8)) return false;
+  type=static_cast<std::uint16_t>(get(bytes,10,2));
+  if (type<1 || type>4) return false;
+  for (std::size_t i=0;i<fields.size();++i)
+    fields[i]=get(bytes,12+i*8,8);
+  return true;
+}
+bool same_file(int fd,const std::filesystem::path& path) {
+  struct stat opened{},named{};
+  return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+         S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+bool sync_parent(const std::filesystem::path& path) {
+  const auto parent=path.has_parent_path() ? path.parent_path()
+                                            : std::filesystem::path(".");
+  const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (fd<0) return false;
+  const bool ok=::fsync(fd)==0;
+  ::close(fd);
+  return ok;
+}
+bool write_all(int fd,const Bytes& bytes) {
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto n=::write(fd,bytes.data()+at,bytes.size()-at);
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) return false;
+    at+=static_cast<std::size_t>(n);
+  }
+  return true;
+}
+bool read_all(int fd,Bytes& bytes) {
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto n=::read(fd,bytes.data()+at,bytes.size()-at);
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) return false;
+    at+=static_cast<std::size_t>(n);
+  }
+  return true;
+}
+bool same_stream(const execution::IngressStreamV1& stream,
+                 const execution::TradeReportV1& report,
+                 std::uint64_t epoch) {
+  return stream.tenant_id==report.envelope.tenant_id &&
+         stream.producer_id==report.envelope.producer_id &&
+         stream.partition_key==report.envelope.partition_key &&
+         stream.epoch==epoch;
+}
+void encode_report(Fields& fields,std::uint64_t token,
+                   const execution::TradeReportV1& report,
+                   std::uint64_t epoch,std::uint64_t device,
+                   std::uint64_t inode) {
+  fields[0]=token;
+  fields[1]=report.envelope.event_id;
+  fields[2]=report.envelope.tenant_id;
+  fields[3]=report.envelope.partition_key;
+  fields[4]=report.envelope.producer_id;
+  fields[5]=report.envelope.producer_sequence;
+  fields[6]=report.envelope.correlation_id;
+  fields[7]=report.envelope.causation_id;
+  fields[8]=report.envelope.schema_version;
+  fields[9]=report.execution_id;
+  fields[10]=report.order_id;
+  fields[11]=report.order_revision;
+  fields[12]=report.account_id;
+  fields[13]=report.venue_session_id;
+  fields[14]=report.venue_id;
+  fields[15]=report.instrument_id;
+  fields[16]=static_cast<std::uint64_t>(report.side);
+  fields[17]=report.quantity_lots;
+  fields[18]=std::bit_cast<std::uint64_t>(report.price_ticks);
+  fields[19]=epoch; fields[20]=device; fields[21]=inode;
+  fields[22]=static_cast<std::uint64_t>(ConsumeStatusV1::Applied);
+}
+execution::TradeReportV1 decode_report(const Fields& fields) {
+  return {{fields[1],fields[2],fields[3],fields[4],fields[5],fields[6],
+           fields[7],static_cast<std::uint32_t>(fields[8])},
+          fields[9],fields[10],fields[11],fields[12],fields[13],
+          fields[14],fields[15],static_cast<contracts::Side>(fields[16]),
+          fields[17],std::bit_cast<std::int64_t>(fields[18])};
+}
+} // namespace
+
+DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
+    std::filesystem::path path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    RiskJournalOpenModeV1 mode)
+    : path_(std::move(path)),manifest_(manifest),registry_(registry) {
+  if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
+      !manifest_.matches(registry_)) {
+    status_=RiskJournalStatusV1::SourceUnavailable; return;
+  }
+  bool created=false;
+  if (mode==RiskJournalOpenModeV1::CreateIfMissing) {
+    descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|
+        O_CLOEXEC,S_IRUSR|S_IWUSR);
+    created=descriptor_>=0;
+    if (descriptor_<0 && errno!=EEXIST) return;
+  }
+  if (descriptor_<0)
+    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (descriptor_<0) {
+    status_=errno==ENOENT ? RiskJournalStatusV1::Missing
+                          : RiskJournalStatusV1::IoError;
+    return;
+  }
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    fail(errno==EWOULDBLOCK ? RiskJournalStatusV1::WriterBusy
+                           : RiskJournalStatusV1::IoError); return;
+  }
+  if (!same_file(descriptor_,path_) || (created && !sync_parent(path_))) {
+    fail(RiskJournalStatusV1::IoError); return;
+  }
+  recover(created);
+}
+DurableQuantityRiskLedgerV1::~DurableQuantityRiskLedgerV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
+  healthy_=false; status_=status;
+  if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
+}
+bool DurableQuantityRiskLedgerV1::path_identity_matches() const noexcept {
+  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+}
+bool DurableQuantityRiskLedgerV1::ready_to_write() {
+  if (path_identity_matches() && manifest_.matches(registry_)) return true;
+  if (healthy_) fail(RiskJournalStatusV1::SourceUnavailable);
+  return false;
+}
+void DurableQuantityRiskLedgerV1::recover(bool created) {
+  auto sources=execution_flow::open_registered_sources(registry_);
+  if (!sources || sources->size()!=manifest_.required().size() ||
+      !manifest_.matches(registry_)) {
+    fail(RiskJournalStatusV1::SourceUnavailable); return;
+  }
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
+      info.st_size>static_cast<off_t>(kFrame*1000000)) {
+    fail(RiskJournalStatusV1::IoError); return;
+  }
+  if (info.st_size==0 && !created) {
+    fail(RiskJournalStatusV1::Corrupt); return;
+  }
+  Bytes all(static_cast<std::size_t>(info.st_size));
+  if (::lseek(descriptor_,0,SEEK_SET)<0 || !read_all(descriptor_,all) ||
+      !same_file(descriptor_,path_)) {
+    fail(RiskJournalStatusV1::IoError); return;
+  }
+  std::size_t at{};
+  while (all.size()-at>=kFrame) {
+    Bytes bytes(all.begin()+static_cast<std::ptrdiff_t>(at),
+                all.begin()+static_cast<std::ptrdiff_t>(at+kFrame));
+    std::uint16_t type{};
+    Fields fields{};
+    if (!decode(bytes,type,fields)) {
+      fail(RiskJournalStatusV1::Corrupt); return;
+    }
+    bool valid=false;
+    if (type==1) {
+      valid=fields[22]==1 && ledger_.set_limit(
+          {fields[0],fields[1],fields[2]},fields[3]);
+    } else if (type==2) {
+      if (fields[7]>2 || fields[10] || fields[22]>
+          static_cast<std::uint64_t>(AdmissionStatusV1::IdempotencyConflict)) {
+        fail(RiskJournalStatusV1::Corrupt); return;
+      }
+      const contracts::ExecutionIntentV1 intent{
+          fields[1],fields[2],fields[3],fields[4],fields[5],fields[6],
+          static_cast<contracts::Side>(fields[7]),
+          std::bit_cast<std::int64_t>(fields[8]),fields[9],fields[10]};
+      const auto result=ledger_.admit(fields[0],intent);
+      valid=static_cast<std::uint64_t>(result.status)==fields[22] &&
+            (result.admission ? result.admission->token : 0)==fields[23];
+    } else if (type==3) {
+      valid=fields[22]==1 && ledger_.bind_route(
+          fields[0],fields[1],fields[2],fields[3]);
+    } else if (type==4) {
+      if (fields[8]!=1 || fields[16]<1 || fields[16]>2) {
+        fail(RiskJournalStatusV1::Corrupt); return;
+      }
+      const auto report=decode_report(fields);
+      const auto found=std::find_if(sources->begin(),sources->end(),
+          [&](const auto& source) {
+            if (!source || !same_stream(source->stream(),report,fields[19]))
+              return false;
+            const auto id=source->file_identity();
+            return id && id->device==fields[20] && id->inode==fields[21];
+          });
+      if (found==sources->end()) {
+        fail(RiskJournalStatusV1::SourceUnavailable); return;
+      }
+      valid=ledger_.consume_fill(fields[0],report,**found)==
+            ConsumeStatusV1::Applied &&
+            fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied);
+    }
+    if (!valid) { fail(RiskJournalStatusV1::Corrupt); return; }
+    at+=kFrame;
+  }
+  if (at<all.size()) {
+    if (!at || ::ftruncate(descriptor_,static_cast<off_t>(at))!=0 ||
+        ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
+      fail(RiskJournalStatusV1::Corrupt); return;
+    }
+  }
+  if (!manifest_.matches(registry_) ||
+      ::lseek(descriptor_,0,SEEK_END)<0 ||
+      !same_file(descriptor_,path_)) {
+    fail(RiskJournalStatusV1::SourceUnavailable); return;
+  }
+  healthy_=true; status_=RiskJournalStatusV1::Ready;
+}
+bool DurableQuantityRiskLedgerV1::persist(
+    std::uint16_t type,const Fields& fields) {
+  if (!ready_to_write()) return false;
+  const auto bytes=encode(type,fields);
+  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+      ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_) ||
+      !manifest_.matches(registry_)) {
+    fail(RiskJournalStatusV1::IoError); return false;
+  }
+  return true;
+}
+bool DurableQuantityRiskLedgerV1::set_limit(
+    QuantityRiskScopeV1 scope,std::uint64_t maximum) {
+  if (!ready_to_write()) return false;
+  if (!ledger_.set_limit(scope,maximum)) return false;
+  Fields fields{};
+  fields[0]=scope.tenant_id; fields[1]=scope.account_id;
+  fields[2]=scope.instrument_id; fields[3]=maximum; fields[22]=1;
+  return persist(1,fields);
+}
+AdmissionResultV1 DurableQuantityRiskLedgerV1::admit(
+    std::uint64_t command_id,const contracts::ExecutionIntentV1& intent) {
+  if (!ready_to_write())
+    return {AdmissionStatusV1::DurabilityError,{}};
+  const auto result=ledger_.admit(command_id,intent);
+  if (result.status==AdmissionStatusV1::Invalid ||
+      result.status==AdmissionStatusV1::Replay ||
+      result.status==AdmissionStatusV1::IdempotencyConflict)
+    return result;
+  Fields fields{};
+  fields[0]=command_id; fields[1]=intent.intent_id;
+  fields[2]=intent.tenant_id; fields[3]=intent.account_id;
+  fields[4]=intent.book_id; fields[5]=intent.venue_id;
+  fields[6]=intent.instrument_id;
+  fields[7]=static_cast<std::uint64_t>(intent.side);
+  fields[8]=std::bit_cast<std::uint64_t>(intent.limit_price_ticks);
+  fields[9]=intent.open_quantity_lots;
+  fields[10]=intent.risk_admission_token;
+  fields[22]=static_cast<std::uint64_t>(result.status);
+  fields[23]=result.admission ? result.admission->token : 0;
+  if (!persist(2,fields))
+    return {AdmissionStatusV1::DurabilityError,{}};
+  return result;
+}
+bool DurableQuantityRiskLedgerV1::verifies(
+    const AdmissionV1& admission,
+    const contracts::ExecutionIntentV1& intent) const {
+  return path_identity_matches() && manifest_.matches(registry_) &&
+         ledger_.verifies(admission,intent);
+}
+bool DurableQuantityRiskLedgerV1::bind_route(
+    std::uint64_t token,std::uint64_t order_id,
+    std::uint64_t order_revision,std::uint64_t reservation_id) {
+  if (!ready_to_write() ||
+      !ledger_.bind_route(token,order_id,order_revision,reservation_id))
+    return false;
+  Fields fields{};
+  fields[0]=token; fields[1]=order_id; fields[2]=order_revision;
+  fields[3]=reservation_id; fields[22]=1;
+  return persist(3,fields);
+}
+ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
+    std::uint64_t token,const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& ingress) {
+  if (!ready_to_write())
+    return ConsumeStatusV1::DurabilityError;
+  const auto identity=ingress.file_identity();
+  const auto stream=ingress.stream();
+  const auto registered=std::find_if(registry_.sources().begin(),
+      registry_.sources().end(),[&](const auto& source) {
+        return source.stream.tenant_id==stream.tenant_id &&
+               source.stream.producer_id==stream.producer_id &&
+               source.stream.partition_key==stream.partition_key &&
+               source.stream.epoch==stream.epoch &&
+               source.path==ingress.path();
+      });
+  if (!identity || registered==registry_.sources().end() ||
+      identity->device!=registered->device ||
+      identity->inode!=registered->inode ||
+      !same_stream(stream,report,stream.epoch))
+    return ConsumeStatusV1::UnconfirmedFact;
+  const auto result=ledger_.consume_fill(token,report,ingress);
+  if (result!=ConsumeStatusV1::Applied) return result;
+  const auto still_open=ingress.file_identity();
+  if (!still_open || still_open->device!=identity->device ||
+      still_open->inode!=identity->inode) {
+    fail(RiskJournalStatusV1::SourceUnavailable);
+    return ConsumeStatusV1::DurabilityError;
+  }
+  Fields fields{};
+  encode_report(fields,token,report,stream.epoch,
+                identity->device,identity->inode);
+  if (!persist(4,fields)) return ConsumeStatusV1::DurabilityError;
+  const auto final_identity=ingress.file_identity();
+  if (!final_identity || final_identity->device!=identity->device ||
+      final_identity->inode!=identity->inode) {
+    fail(RiskJournalStatusV1::SourceUnavailable);
+    return ConsumeStatusV1::DurabilityError;
+  }
+  return result;
+}
+std::optional<std::uint64_t> DurableQuantityRiskLedgerV1::reserved_lots(
+    QuantityRiskScopeV1 scope) const {
+  if (!path_identity_matches() || !manifest_.matches(registry_))
+    return std::nullopt;
+  return ledger_.reserved_lots(scope);
+}
+
+} // namespace gtrader::risk

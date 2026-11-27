@@ -4,6 +4,7 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
+#include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 
 #include <cassert>
@@ -22,6 +23,7 @@ int main() {
   const auto ingress_path=dir/"fills.gtw";
   const auto registry_path=dir/"sources.gts";
   const auto manifest_path=dir/"sources.gtm";
+  const auto risk_path=dir/"risk.grk";
   const execution::IngressStreamV1 stream{1,90,7,42};
   {
     execution::ExecutionIngressJournal source(ingress_path,stream);
@@ -35,11 +37,13 @@ int main() {
   const auto manifest=execution_flow::DurableSourceManifestV1::recover(
       manifest_path);
   assert(registry.healthy() && manifest);
+  {
+  risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
+  assert(risk.healthy());
   auto sources=execution_flow::open_registered_sources(registry);
   assert(sources && sources->size()==1);
   const contracts::ExecutionIntentV1 intent{
       100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
-  risk::QuantityRiskLedgerV1 risk;
   assert(risk.set_limit({1,10,99},5));
   const auto admitted=risk.admit(1,intent);
   assert(admitted.status==risk::AdmissionStatusV1::Accepted);
@@ -165,11 +169,15 @@ int main() {
     assert(positions && positions->delta_lots(1,10,99)==5);
   }
   sources.reset();
+  }
   {
+    risk::DurableQuantityRiskLedgerV1 risk(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting);
     oms::DurableReservationLedger oms(oms_path);
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting);
-    assert(oms.healthy() && ingress.healthy());
+    assert(risk.healthy() && oms.healthy() && ingress.healthy());
+    assert(risk.reserved_lots({1,10,99})==0);
     const auto view=oms.snapshot(1,901);
     assert(view && view->executed==4 && view->external==0);
     const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);

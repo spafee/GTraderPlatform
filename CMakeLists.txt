@@ -85,11 +85,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_risk_sim STATIC
-  applications/risk/src/quantity_risk_ledger_v1.cpp)
+  applications/risk/src/quantity_risk_ledger_v1.cpp
+  applications/risk/src/durable_quantity_risk_ledger_v1.cpp)
 target_include_directories(gtrader_risk_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/risk/include")
 target_link_libraries(gtrader_risk_sim PUBLIC
-  gtrader_contracts gtrader_execution_ingress)
+  gtrader_contracts gtrader_execution_flow)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_risk_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -128,6 +129,28 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME offline_risk_route_v1
     COMMAND gtrader_offline_risk_route_test)
+
+  add_executable(gtrader_durable_risk_journal_v1_test
+    tests/durable_risk_journal_v1_test.cpp)
+  target_link_libraries(gtrader_durable_risk_journal_v1_test PRIVATE
+    gtrader_risk_sim gtrader_execution_flow)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_risk_journal_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME durable_risk_journal_v1
+    COMMAND gtrader_durable_risk_journal_v1_test)
+
+  add_executable(gtrader_durable_risk_fsync_fault_test
+    tests/durable_risk_fsync_fault_test.cpp)
+  target_link_libraries(gtrader_durable_risk_fsync_fault_test PRIVATE
+    gtrader_risk_sim gtrader_execution_flow ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_risk_fsync_fault_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME durable_risk_fsync_fault
+    COMMAND gtrader_durable_risk_fsync_fault_test)
 
   add_executable(gtrader_crossing_test tests/crossing_test.cpp)
   target_link_libraries(gtrader_crossing_test PRIVATE gtrader_crossing)

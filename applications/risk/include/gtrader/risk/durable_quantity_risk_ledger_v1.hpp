@@ -1,0 +1,66 @@
+#pragma once
+
+#include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+
+namespace gtrader::risk {
+
+enum class RiskJournalOpenModeV1 : std::uint8_t {
+  CreateIfMissing, RecoverExisting
+};
+enum class RiskJournalStatusV1 : std::uint8_t {
+  Ready, WriterBusy, Missing, Corrupt, SourceUnavailable, IoError
+};
+
+// Local single-writer GRK1 command/result journal. A recovered fill is
+// rechecked against the registered Ingress fact before capacity is exposed.
+class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
+  using Fields=std::array<std::uint64_t,24>;
+  std::filesystem::path path_;
+  const execution_flow::DurableSourceManifestV1& manifest_;
+  const execution_flow::DurableIngressSourceRegistry& registry_;
+  int descriptor_{-1};
+  bool healthy_{};
+  RiskJournalStatusV1 status_{RiskJournalStatusV1::IoError};
+  QuantityRiskLedgerV1 ledger_;
+
+  void fail(RiskJournalStatusV1 status) noexcept;
+  void recover(bool created);
+  [[nodiscard]] bool ready_to_write();
+  [[nodiscard]] bool persist(std::uint16_t type,const Fields& fields);
+
+public:
+  DurableQuantityRiskLedgerV1(std::filesystem::path path,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      RiskJournalOpenModeV1 mode=RiskJournalOpenModeV1::CreateIfMissing);
+  ~DurableQuantityRiskLedgerV1();
+  DurableQuantityRiskLedgerV1(const DurableQuantityRiskLedgerV1&)=delete;
+  DurableQuantityRiskLedgerV1& operator=(
+      const DurableQuantityRiskLedgerV1&)=delete;
+
+  [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] RiskJournalStatusV1 status() const noexcept { return status_; }
+  [[nodiscard]] bool path_identity_matches() const noexcept;
+  [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
+                               std::uint64_t maximum);
+  [[nodiscard]] AdmissionResultV1 admit(
+      std::uint64_t command_id,
+      const contracts::ExecutionIntentV1& intent);
+  [[nodiscard]] bool verifies(const AdmissionV1& admission,
+      const contracts::ExecutionIntentV1& intent) const override;
+  [[nodiscard]] bool bind_route(std::uint64_t token,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id) override;
+  [[nodiscard]] ConsumeStatusV1 consume_fill(
+      std::uint64_t token,const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] std::optional<std::uint64_t> reserved_lots(
+      QuantityRiskScopeV1 scope) const;
+};
+
+} // namespace gtrader::risk
