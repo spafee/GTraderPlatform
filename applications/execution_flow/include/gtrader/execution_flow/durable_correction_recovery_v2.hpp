@@ -5,6 +5,7 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <cstdint>
+#include <array>
 #include <filesystem>
 #include <optional>
 
@@ -66,6 +67,9 @@ public:
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] bool checkpointed() const noexcept { return checkpointed_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
+  // Device, inode, and observed byte position; checkpointed() is separate.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
+      const noexcept;
   [[nodiscard]] CorrectionRecoveryStatusV2 recovery_status() const noexcept {
     return status_;
   }

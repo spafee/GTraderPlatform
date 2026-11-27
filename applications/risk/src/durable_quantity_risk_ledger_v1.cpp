@@ -222,6 +222,17 @@ void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
 bool DurableQuantityRiskLedgerV1::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
 }
+std::optional<std::array<std::uint64_t,3>>
+DurableQuantityRiskLedgerV1::journal_position() const noexcept {
+  struct stat info{};
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      ::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
+      !path_identity_matches()) return std::nullopt;
+  return std::array<std::uint64_t,3>{
+      static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),
+      static_cast<std::uint64_t>(info.st_size)};
+}
 bool DurableQuantityRiskLedgerV1::ready_to_write() {
   if (path_identity_matches() && manifest_.matches(registry_)) return true;
   if (healthy_) fail(RiskJournalStatusV1::SourceUnavailable);
