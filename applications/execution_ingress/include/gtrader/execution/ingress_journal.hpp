@@ -1,12 +1,14 @@
 #pragma once
 
 #include <gtrader/execution/fact_ledger.hpp>
+#include <gtrader/execution/correction_v2.hpp>
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
+#include <vector>
 
 namespace gtrader::execution {
 
@@ -117,6 +119,7 @@ class ExecutionIngressJournal {
   std::optional<GapBackfillState> gap_state_;
   std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
   std::map<std::uint64_t, std::uint64_t> event_sequences_;
+  std::vector<ExecutionCorrectionV2> raw_corrections_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
@@ -142,6 +145,10 @@ public:
   [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult append_non_economic(
       const runtime::EventEnvelopeV1& envelope);
+  [[nodiscard]] IngressAppendResult commit_raw_correction(
+      const ExecutionCorrectionV2& correction);
+  [[nodiscard]] const std::vector<ExecutionCorrectionV2>& raw_corrections()
+      const noexcept { return raw_corrections_; }
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;

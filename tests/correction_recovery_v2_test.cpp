@@ -52,7 +52,7 @@ int main() {
   const CorrectionBindingV2 binding{
       target,original_source,correction_source,900,93};
   ExecutionCorrectionV2 reverse{
-      701,1,7,90,42,12,900,700,target,0,1,CorrectionKindV2::Reverse};
+      701,1,7,90,42,11,900,700,target,0,1,CorrectionKindV2::Reverse};
   reverse.source_key=correction_source;
   reverse.target_source_key=original_source;
 
@@ -73,11 +73,29 @@ int main() {
     assert(recovery.reconcile(ingress,corrections,oms)==
            CorrectionFlowStatusV2::Pending);
     assert(oms.snapshot(1,901)->executed==4);
+    assert(ingress.commit_raw_correction(reverse).ack==
+           AckLevel::DurableCommitted);
     assert(corrections.commit(reverse)==CorrectionStatusV2::DurableCommitted);
     assert(recovery.reconcile(ingress,corrections,oms)==
            CorrectionFlowStatusV2::Applied);
     assert(recovery.checkpointed());
     assert(oms.snapshot(1,901)->executed==0);
+  }
+  const auto competing_raw_path=directory/"competing-raw.gtw";
+  std::filesystem::copy_file(ingress_path,competing_raw_path);
+  {
+    ExecutionIngressJournal competing(competing_raw_path,{1,90,7,42});
+    auto fork=reverse;
+    fork.source_event_id=702;
+    fork.source_key.event_id=702;
+    fork.producer_sequence=12;
+    assert(competing.commit_raw_correction(fork).ack==
+           AckLevel::DurableCommitted);
+    DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.reconcile(competing,corrections,oms)==
+           CorrectionFlowStatusV2::Mismatch);
   }
   {
     ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
@@ -122,6 +140,17 @@ int main() {
     assert(recovery.reconcile(ingress,missing_target,oms)==
            CorrectionFlowStatusV2::Mismatch);
     assert(recovery.checkpointed());
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 altered(directory/"altered.gtc");
+    auto changed=reverse;
+    changed.producer_sequence=12;
+    assert(altered.commit(changed)==CorrectionStatusV2::DurableCommitted);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableCorrectionRecoveryV2 recovery(binding_path);
+    assert(recovery.reconcile(ingress,altered,oms)==
+           CorrectionFlowStatusV2::Mismatch);
   }
   std::filesystem::resize_file(binding_path,
                                std::filesystem::file_size(binding_path)-4);

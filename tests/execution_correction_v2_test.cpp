@@ -190,6 +190,8 @@ int main() {
         {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
         gtrader::contracts::Side::Buy,4,100};
     assert(ingress.append(original).ack==AckLevel::BusinessApplied);
+    assert(ingress.commit_raw_correction(reverse).ack==
+           AckLevel::DurableCommitted);
     assert(oms.add({1,901,1,10,7,99,4,gtrader::contracts::Side::Buy})==
            gtrader::oms::Status::Ok);
     assert(oms.reserve_external(91,1,901,1,801,4)==gtrader::oms::Status::Ok);
@@ -210,6 +212,14 @@ int main() {
     gtrader::oms::DurableReservationLedger oms(oms_path);
     assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
         missing,corrections,oms));
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});
+    DurableCorrectionJournalV2 absent(
+        std::filesystem::path(pattern)/"absent-correction.gtc");
+    gtrader::oms::DurableReservationLedger oms(oms_path);
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,absent,oms));
   }
   {
     ExecutionIngressJournal ingress(ingress_path,{1,90,7,42});

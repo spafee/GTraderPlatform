@@ -29,7 +29,13 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   }
   if (corrections.replay_into(chains)!=execution::CorrectionStatusV2::Applied)
     return std::nullopt;
+  if (ingress.raw_corrections().size()!=corrections.records().size())
+    return std::nullopt;
   for (const auto& correction:corrections.records()) {
+    const auto& raw=ingress.raw_corrections();
+    if (std::none_of(raw.begin(),raw.end(),[&](const auto& event) {
+          return event.tie()==correction.tie();
+        })) return std::nullopt;
     const auto fact=std::find_if(facts.begin(),facts.end(),[&](const auto& value) {
       return value.envelope.tenant_id==correction.tenant_id &&
              value.venue_id==correction.venue_id &&

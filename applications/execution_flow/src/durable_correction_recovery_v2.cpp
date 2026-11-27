@@ -232,6 +232,29 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   }
   if (!original) return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
                                        : CorrectionFlowStatusV2::Pending;
+  const auto& raw=ingress.raw_corrections();
+  const execution::ExecutionCorrectionV2* raw_found=nullptr;
+  for (const auto& event:raw) {
+    const auto same_source=
+        event.source_key.tie()==binding_.correction_source.tie();
+    const auto same_scope_id=
+        event.tenant_id==binding_.target.tenant_id &&
+        event.venue_id==binding_.target.venue_id &&
+        event.target.venue_session_id==binding_.target.venue_session_id &&
+        event.correction_id==binding_.correction_id;
+    const auto same_target=event.target.tie()==binding_.target.tie();
+    if (!same_source && !same_scope_id && !same_target) continue;
+    if (raw_found ||
+        event.source_key.tie()!=binding_.correction_source.tie() ||
+        event.correction_id!=binding_.correction_id ||
+        event.target.tie()!=binding_.target.tie() ||
+        event.target_source_key.tie()!=source.tie())
+      return CorrectionFlowStatusV2::Mismatch;
+    raw_found=&event;
+  }
+  if (!raw_found)
+    return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
+                         : CorrectionFlowStatusV2::Pending;
   const auto replay=corrections.replay_into(chains);
   if (replay!=execution::CorrectionStatusV2::Applied)
     return !checkpointed_ &&
@@ -247,7 +270,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         event.venue_id==binding_.target.venue_id &&
         event.target.venue_session_id==binding_.target.venue_session_id &&
         event.correction_id==binding_.correction_id;
-    if ((same_source || same_correction_scope) &&
+    const auto same_target=event.target.tie()==binding_.target.tie();
+    if ((same_source || same_correction_scope || same_target) &&
         (event.source_key.tie()!=binding_.correction_source.tie() ||
          event.correction_id!=binding_.correction_id ||
          event.target.tie()!=binding_.target.tie()))
@@ -261,6 +285,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
                                                   : CorrectionFlowStatusV2::Pending;
   if (found->source_key.tie()!=binding_.correction_source.tie() ||
       found->target_source_key.tie()!=source.tie() ||
+      found->tie()!=raw_found->tie() ||
       chains.effective_lots(binding_.target)!=0)
     return CorrectionFlowStatusV2::Mismatch;
   const bool recorded=oms.external_reverse_recorded(
