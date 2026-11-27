@@ -2,6 +2,7 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 
+#include <algorithm>
 #include <limits>
 
 namespace gtrader::risk {
@@ -62,7 +63,7 @@ AdmissionResultV1 QuantityRiskLedgerV1::admit(
     const AdmissionV1 admission{next_token_++,command_id,intent};
     limit->second.reserved+=intent.open_quantity_lots;
     active_.emplace(admission.token,
-                    Active{admission,intent.open_quantity_lots,0,0,0});
+                    Active{admission,intent.open_quantity_lots,0,{},0,0,0});
     result={AdmissionStatusV1::Accepted,admission};
   }
   attempts_.emplace(key,Attempt{intent,result});
@@ -146,6 +147,7 @@ bool QuantityRiskLedgerV1::oms_consistent(
         hold->order!=active.order_id ||
         hold->revision!=active.order_revision ||
         hold->lots!=active.remaining ||
+        hold->cancelled_lots!=active.cancelled_pending_late_fill ||
         order->order.revision!=active.order_revision ||
         order->order.account!=intent.account_id ||
         order->order.venue!=intent.venue_id ||
@@ -216,13 +218,51 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
   if (const auto old=fills_.find(key);old!=fills_.end())
     return old->second==std::pair{token,report.quantity_lots} ? ConsumeStatusV1::Replay
                                               : ConsumeStatusV1::IdempotencyConflict;
-  if (report.quantity_lots>active->second.remaining)
+  if (report.quantity_lots>active->second.remaining+
+                           active->second.cancelled_pending_late_fill)
     return ConsumeStatusV1::Overfill;
   auto& limit=limits_.at(scope_of(active->second.admission.intent));
-  active->second.remaining-=report.quantity_lots;
+  const auto from_active=std::min(report.quantity_lots,active->second.remaining);
+  active->second.remaining-=from_active;
+  active->second.cancelled_pending_late_fill-=
+      report.quantity_lots-from_active;
   limit.reserved-=report.quantity_lots;
   fills_.emplace(key,std::pair{token,report.quantity_lots});
   return ConsumeStatusV1::Applied;
+}
+
+CancelStatusV1 QuantityRiskLedgerV1::transfer_cancel(
+    std::uint64_t token,
+    const contracts::ExternalCancelConfirmedV1& fact) {
+  if (!token || !fact.valid()) return CancelStatusV1::Invalid;
+  const auto found=active_.find(token);
+  if (found==active_.end()) return CancelStatusV1::MissingAdmission;
+  auto& active=found->second;
+  if (active.cancel_fact)
+    return *active.cancel_fact==fact ? CancelStatusV1::Replay :
+                                      CancelStatusV1::IdempotencyConflict;
+  const auto& intent=active.admission.intent;
+  if (!active.order_id ||
+      fact.envelope.tenant_id!=intent.tenant_id ||
+      fact.account_id!=intent.account_id ||
+      fact.venue_id!=intent.venue_id ||
+      fact.instrument_id!=intent.instrument_id ||
+      fact.side!=intent.side ||
+      fact.order_id!=active.order_id ||
+      fact.order_revision!=active.order_revision ||
+      fact.reservation_id!=active.reservation_id)
+    return CancelStatusV1::ScopeMismatch;
+  if (active.remaining!=fact.cancelled_lots)
+    return CancelStatusV1::StaleResidual;
+  active.cancelled_pending_late_fill=active.remaining;
+  active.remaining=0;
+  active.cancel_fact=fact;
+  return CancelStatusV1::Applied;
+}
+
+bool QuantityRiskLedgerV1::cancel_transferred(std::uint64_t token) const {
+  const auto found=active_.find(token);
+  return found!=active_.end() && found->second.cancel_fact.has_value();
 }
 
 std::uint64_t QuantityRiskLedgerV1::reserved_lots(

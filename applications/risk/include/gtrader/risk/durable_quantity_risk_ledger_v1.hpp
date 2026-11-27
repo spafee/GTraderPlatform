@@ -42,6 +42,8 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   QuantityRiskLedgerV1 ledger_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,Fields> fill_bindings_;
+  std::map<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>,Fields> cancel_bindings_;
 
   void fail(RiskJournalStatusV1 status) noexcept;
   void recover(bool created);
@@ -83,6 +85,15 @@ public:
       std::uint64_t oms_command_id,
       const execution::TradeReportV1& report,
       const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& ingress);
+  // Fsync an exact confirmed-fact binding before changing OMS or Risk.
+  [[nodiscard]] bool register_cancel(std::uint64_t token,
+      std::uint64_t oms_command_id,
+      const contracts::ExternalCancelConfirmedV1& fact,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] CancelStatusV1 transfer_cancel(std::uint64_t token,
+      const contracts::ExternalCancelConfirmedV1& fact,
       const execution::ExecutionIngressJournal& ingress);
   // Read-only observed cut of all opened, registered Ingress sources.
   [[nodiscard]] std::optional<std::vector<PendingExternalFillV1>>

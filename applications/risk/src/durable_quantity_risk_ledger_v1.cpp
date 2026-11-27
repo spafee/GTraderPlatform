@@ -54,7 +54,7 @@ bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
       get(bytes,8,2)!=1 || get(bytes,kFrame-4,4)!=kMarker ||
       get(bytes,kFrame-8,4)!=crc(bytes.data(),kFrame-8)) return false;
   type=static_cast<std::uint16_t>(get(bytes,10,2));
-  if (type<1 || type>5) return false;
+  if (type<1 || type>8) return false;
   for (std::size_t i=0;i<fields.size();++i)
     fields[i]=get(bytes,12+i*8,8);
   return true;
@@ -101,6 +101,44 @@ bool same_stream(const execution::IngressStreamV1& stream,
          stream.producer_id==report.envelope.producer_id &&
          stream.partition_key==report.envelope.partition_key &&
          stream.epoch==epoch;
+}
+bool same_stream(const execution::IngressStreamV1& stream,
+                 const contracts::ExternalCancelConfirmedV1& fact,
+                 std::uint64_t epoch) {
+  return stream.tenant_id==fact.envelope.tenant_id &&
+         stream.producer_id==fact.envelope.producer_id &&
+         stream.partition_key==fact.envelope.partition_key &&
+         stream.epoch==epoch;
+}
+auto cancel_key(const contracts::ExternalCancelConfirmedV1& fact) {
+  return std::tuple{fact.envelope.tenant_id,fact.venue_id,
+                    fact.venue_session_id,fact.cancel_ack_id};
+}
+void encode_cancel(Fields& fields,std::uint64_t token,
+                   const contracts::ExternalCancelConfirmedV1& fact,
+                   std::uint64_t epoch,std::uint64_t device,
+                   std::uint64_t inode,std::uint64_t oms_command_id) {
+  const auto& e=fact.envelope;
+  fields={token,e.event_id,e.tenant_id,e.partition_key,e.producer_id,
+      e.producer_sequence,e.correlation_id,e.causation_id,e.schema_version,
+      fact.venue_id,fact.venue_session_id,fact.cancel_ack_id,
+      fact.cancel_request_id,fact.account_id,fact.order_id,
+      fact.order_revision,fact.reservation_id,fact.instrument_id,
+      static_cast<std::uint64_t>(fact.side),fact.cancelled_lots,
+      epoch,device,inode,oms_command_id};
+}
+contracts::ExternalCancelConfirmedV1 decode_cancel(const Fields& fields) {
+  return {{fields[1],fields[2],fields[3],fields[4],fields[5],fields[6],
+           fields[7],static_cast<std::uint32_t>(fields[8])},
+      fields[9],fields[10],fields[11],fields[12],fields[13],
+      fields[14],fields[15],fields[16],fields[17],
+      static_cast<contracts::Side>(fields[18]),fields[19]};
+}
+bool confirmed_cancel(const execution::ExecutionIngressJournal& ingress,
+                      const contracts::ExternalCancelConfirmedV1& fact) {
+  if (!ingress.healthy() || !ingress.path_identity_matches()) return false;
+  const auto facts=ingress.cancel_facts_snapshot();
+  return std::find(facts.begin(),facts.end(),fact)!=facts.end();
 }
 auto report_key(const execution::TradeReportV1& report) {
   return std::tuple{report.envelope.tenant_id,report.venue_id,
@@ -236,7 +274,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
     } else if (type==3) {
       valid=fields[22]==1 && ledger_.bind_route(
           fields[0],fields[1],fields[2],fields[3]);
-    } else if (type==4 || type==5) {
+    } else if (type==4 || type==5 || type==8) {
       if (fields[8]!=1 || fields[16]<1 || fields[16]>2) {
         fail(RiskJournalStatusV1::Corrupt); return;
       }
@@ -251,8 +289,9 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
       if (found==sources->end()) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
       }
-      if (type==4) {
-        valid=ledger_.consume_fill(fields[0],report,**found)==
+      if (type==4 || type==8) {
+        valid=(ledger_.cancel_transferred(fields[0])==(type==8)) &&
+              ledger_.consume_fill(fields[0],report,**found)==
               ConsumeStatusV1::Applied &&
               fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied);
       } else {
@@ -262,12 +301,53 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
             fill_bindings_.end(),[&](const auto& entry) {
               return entry.second[2]==fields[2] &&
                      entry.second[23]==fields[23];
+            }) || std::any_of(cancel_bindings_.begin(),
+            cancel_bindings_.end(),[&](const auto& entry) {
+              return entry.second[2]==fields[2] &&
+                     entry.second[23]==fields[23];
             });
         valid=fields[23] &&
               fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied) &&
               (status==ConsumeStatusV1::Applied ||
                status==ConsumeStatusV1::Replay) && !reused_command &&
               fill_bindings_.emplace(report_key(report),fields).second;
+      }
+    } else if (type==6 || type==7) {
+      const auto fact=decode_cancel(fields);
+      if (fields[8]!=1 || !fields[0] || !fields[23] || !fact.valid()) {
+        fail(RiskJournalStatusV1::Corrupt); return;
+      }
+      const auto found=std::find_if(sources->begin(),sources->end(),
+          [&](const auto& source) {
+            if (!source || !same_stream(source->stream(),fact,fields[20]))
+              return false;
+            const auto id=source->file_identity();
+            return id && id->device==fields[21] &&
+                   id->inode==fields[22];
+          });
+      if (found==sources->end() || !confirmed_cancel(**found,fact)) {
+        fail(RiskJournalStatusV1::SourceUnavailable); return;
+      }
+      if (type==6) {
+        auto preview=ledger_;
+        const bool reused_command=std::any_of(cancel_bindings_.begin(),
+            cancel_bindings_.end(),[&](const auto& entry) {
+              return entry.second[2]==fields[2] &&
+                     entry.second[23]==fields[23];
+            }) || std::any_of(fill_bindings_.begin(),
+            fill_bindings_.end(),[&](const auto& entry) {
+              return entry.second[2]==fields[2] &&
+                     entry.second[23]==fields[23];
+            });
+        valid=preview.transfer_cancel(fields[0],fact)==
+                  CancelStatusV1::Applied && !reused_command &&
+              cancel_bindings_.emplace(cancel_key(fact),fields).second;
+      } else {
+        const auto binding=cancel_bindings_.find(cancel_key(fact));
+        valid=binding!=cancel_bindings_.end() &&
+              binding->second==fields &&
+              ledger_.transfer_cancel(fields[0],fact)==
+                  CancelStatusV1::Applied;
       }
     }
     if (!valid) { fail(RiskJournalStatusV1::Corrupt); return; }
@@ -349,8 +429,16 @@ bool DurableQuantityRiskLedgerV1::bind_route(
 }
 bool DurableQuantityRiskLedgerV1::oms_consistent(
     const oms::DurableReservationLedger& oms) const {
-  return path_identity_matches() && manifest_.matches(registry_) &&
-         ledger_.oms_consistent(oms);
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !ledger_.oms_consistent(oms)) return false;
+  for (const auto& [key,fields] : cancel_bindings_) {
+    (void)key;
+    const auto fact=decode_cancel(fields);
+    auto preview=ledger_;
+    if (preview.transfer_cancel(fields[0],fact)!=CancelStatusV1::Replay ||
+        !oms.command_matches_external_cancel(fields[23],fact)) return false;
+  }
+  return true;
 }
 bool DurableQuantityRiskLedgerV1::route_matches(
     std::uint64_t token,std::uint64_t order_id,
@@ -416,6 +504,10 @@ bool DurableQuantityRiskLedgerV1::register_fill(
           [&](const auto& entry) {
             return entry.second[2]==fields[2] &&
                    entry.second[23]==oms_command_id;
+          }) || std::any_of(cancel_bindings_.begin(),
+          cancel_bindings_.end(),[&](const auto& entry) {
+            return entry.second[2]==fields[2] &&
+                   entry.second[23]==oms_command_id;
           })) return false;
   const auto already_in_oms=oms.external_fill_match(
       report.envelope.tenant_id,report.venue_id,
@@ -433,6 +525,96 @@ bool DurableQuantityRiskLedgerV1::register_fill(
   }
   fill_bindings_.emplace(report_key(report),fields);
   return true;
+}
+bool DurableQuantityRiskLedgerV1::register_cancel(
+    std::uint64_t token,std::uint64_t oms_command_id,
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& ingress) {
+  if (!ready_to_write() || !oms_command_id || !fact.valid() ||
+      !confirmed_cancel(ingress,fact) || !oms.path_identity_matches())
+    return false;
+  const auto identity=ingress.file_identity();
+  const auto stream=ingress.stream();
+  const auto registered=std::find_if(registry_.sources().begin(),
+      registry_.sources().end(),[&](const auto& source) {
+        return source.stream.tenant_id==stream.tenant_id &&
+               source.stream.producer_id==stream.producer_id &&
+               source.stream.partition_key==stream.partition_key &&
+               source.stream.epoch==stream.epoch &&
+               source.path==ingress.path();
+      });
+  if (!identity || registered==registry_.sources().end() ||
+      identity->device!=registered->device ||
+      identity->inode!=registered->inode ||
+      !same_stream(stream,fact,stream.epoch)) return false;
+  Fields fields{};
+  encode_cancel(fields,token,fact,stream.epoch,identity->device,
+                identity->inode,oms_command_id);
+  const auto old=cancel_bindings_.find(cancel_key(fact));
+  if (old!=cancel_bindings_.end()) {
+    if (old->second!=fields) return false;
+    const auto used=oms.command_id_used(fact.envelope.tenant_id,oms_command_id);
+    return used && (!*used ||
+        oms.command_matches_external_cancel(oms_command_id,fact));
+  }
+  auto preview=ledger_;
+  if (preview.transfer_cancel(token,fact)!=CancelStatusV1::Applied)
+    return false;
+  const auto hold=oms.snapshot_hold(fact.envelope.tenant_id,
+                                    fact.reservation_id);
+  if (!hold || !hold->cancel_pending || hold->lots!=fact.cancelled_lots ||
+      hold->order!=fact.order_id || hold->revision!=fact.order_revision ||
+      hold->cancel_request_id!=fact.cancel_request_id) return false;
+  const auto used=oms.command_id_used(fact.envelope.tenant_id,oms_command_id);
+  if (!used || *used ||
+      std::any_of(cancel_bindings_.begin(),cancel_bindings_.end(),
+          [&](const auto& entry) {
+            return entry.second[2]==fields[2] &&
+                   entry.second[23]==oms_command_id;
+          }) || std::any_of(fill_bindings_.begin(),
+          fill_bindings_.end(),[&](const auto& entry) {
+            return entry.second[2]==fields[2] &&
+                   entry.second[23]==oms_command_id;
+          })) return false;
+  if (!persist(6,fields)) return false;
+  const auto after=ingress.file_identity();
+  if (!after || after->device!=identity->device ||
+      after->inode!=identity->inode) {
+    fail(RiskJournalStatusV1::SourceUnavailable); return false;
+  }
+  cancel_bindings_.emplace(cancel_key(fact),fields);
+  return true;
+}
+CancelStatusV1 DurableQuantityRiskLedgerV1::transfer_cancel(
+    std::uint64_t token,
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const execution::ExecutionIngressJournal& ingress) {
+  if (!ready_to_write()) return CancelStatusV1::DurabilityError;
+  if (!fact.valid() || !confirmed_cancel(ingress,fact))
+    return CancelStatusV1::UnconfirmedFact;
+  const auto identity=ingress.file_identity();
+  const auto stream=ingress.stream();
+  const auto binding=cancel_bindings_.find(cancel_key(fact));
+  if (!identity || binding==cancel_bindings_.end() ||
+      !same_stream(stream,fact,stream.epoch))
+    return CancelStatusV1::UnconfirmedFact;
+  Fields expected{};
+  encode_cancel(expected,token,fact,stream.epoch,identity->device,
+                identity->inode,binding->second[23]);
+  if (expected!=binding->second) return CancelStatusV1::IdempotencyConflict;
+  auto preview=ledger_;
+  const auto status=preview.transfer_cancel(token,fact);
+  if (status!=CancelStatusV1::Applied) return status;
+  if (!persist(7,expected)) return CancelStatusV1::DurabilityError;
+  const auto result=ledger_.transfer_cancel(token,fact);
+  const auto after=ingress.file_identity();
+  if (!after || after->device!=identity->device ||
+      after->inode!=identity->inode) {
+    fail(RiskJournalStatusV1::SourceUnavailable);
+    return CancelStatusV1::DurabilityError;
+  }
+  return result;
 }
 std::optional<std::vector<PendingExternalFillV1>>
 DurableQuantityRiskLedgerV1::discover_unreconciled(
@@ -570,7 +752,8 @@ ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
   Fields fields{};
   encode_report(fields,token,report,stream.epoch,
                 identity->device,identity->inode);
-  if (!persist(4,fields)) return ConsumeStatusV1::DurabilityError;
+  if (!persist(ledger_.cancel_transferred(token) ? 8 : 4,fields))
+    return ConsumeStatusV1::DurabilityError;
   const auto final_identity=ingress.file_identity();
   if (!final_identity || final_identity->device!=identity->device ||
       final_identity->inode!=identity->inode) {

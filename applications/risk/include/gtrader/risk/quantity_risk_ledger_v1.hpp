@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/contracts/execution_v1.hpp>
+#include <gtrader/contracts/external_cancel_v1.hpp>
 
 #include <cstdint>
 #include <map>
@@ -43,6 +44,10 @@ enum class ConsumeStatusV1 : std::uint8_t {
   Applied, Replay, Invalid, MissingAdmission, Overfill,
   IdempotencyConflict, UnconfirmedFact, ScopeMismatch, DurabilityError
 };
+enum class CancelStatusV1 : std::uint8_t {
+  Applied, Replay, Invalid, MissingAdmission, ScopeMismatch,
+  StaleResidual, IdempotencyConflict, UnconfirmedFact, DurabilityError
+};
 
 class RiskAdmissionAuthorityV1 {
 public:
@@ -68,6 +73,8 @@ class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   struct Active {
     AdmissionV1 admission{};
     std::uint64_t remaining{};
+    std::uint64_t cancelled_pending_late_fill{};
+    std::optional<contracts::ExternalCancelConfirmedV1> cancel_fact;
     std::uint64_t order_id{},order_revision{},reservation_id{};
   };
   std::map<QuantityRiskScopeV1,Limit> limits_;
@@ -105,6 +112,10 @@ public:
   [[nodiscard]] ConsumeStatusV1 consume_fill(
       std::uint64_t token,const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& ingress);
+  [[nodiscard]] CancelStatusV1 transfer_cancel(
+      std::uint64_t token,
+      const contracts::ExternalCancelConfirmedV1& fact);
+  [[nodiscard]] bool cancel_transferred(std::uint64_t token) const;
   [[nodiscard]] std::uint64_t reserved_lots(QuantityRiskScopeV1 scope) const;
 };
 
