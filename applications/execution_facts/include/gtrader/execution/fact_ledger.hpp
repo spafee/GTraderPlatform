@@ -34,6 +34,7 @@ enum class AppendStatus : std::uint8_t {
   Replay,
   Invalid,
   OutOfOrder,
+  SequenceGap,
   IdentityConflict,
   ExecutionConflict
 };

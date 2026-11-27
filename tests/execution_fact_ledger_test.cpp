@@ -66,23 +66,26 @@ void test_execution_identity_and_sequence_scope() {
   assert(ledger.append(report(2, 11, 500)) == AppendStatus::ExecutionConflict);
   assert(ledger.size() == 1);
 
-  // A rejected execution conflict does not consume sequence 11. Gaps are allowed.
+  // A rejected execution conflict does not consume sequence 11.
   assert(ledger.append(report(3, 11, 501)) == AppendStatus::Added);
+  assert(ledger.append(report(4, 13, 502)) == AppendStatus::SequenceGap);
+  assert(ledger.size() == 2);
+  assert(ledger.append(report(5, 12, 503)) == AppendStatus::Added);
   assert(ledger.append(report(4, 13, 502)) == AppendStatus::Added);
-  assert(ledger.append(report(5, 12, 503)) == AppendStatus::OutOfOrder);
-  assert(ledger.append(report(6, 13, 504)) == AppendStatus::OutOfOrder);
-  assert(ledger.size() == 3);
+  assert(ledger.append(report(6, 12, 504)) == AppendStatus::OutOfOrder);
+  assert(ledger.append(report(7, 13, 505)) == AppendStatus::OutOfOrder);
+  assert(ledger.size() == 4);
 
   // Execution IDs are scoped by tenant, venue, and venue session.
-  auto other_session = report(7, 14, 500);
+  auto other_session = report(8, 14, 500);
   other_session.venue_session_id = 4002;
   assert(ledger.append(other_session) == AppendStatus::Added);
-  assert(ledger.size() == 4);
+  assert(ledger.size() == 5);
 
   auto other_tenant = report(1, 10, 500);
   other_tenant.envelope.tenant_id = 2;
   assert(ledger.append(other_tenant) == AppendStatus::Added);
-  assert(ledger.size() == 5);
+  assert(ledger.size() == 6);
 }
 
 void test_invalid_reports_do_not_mutate_ledger() {

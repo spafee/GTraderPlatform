@@ -76,6 +76,10 @@ AppendStatus ExecutionFactLedger::append(const TradeReportV1& report) {
   if (report.envelope.producer_sequence <= highest_sequence) {
     return AppendStatus::OutOfOrder;
   }
+  if (highest_sequence != 0 &&
+      report.envelope.producer_sequence - highest_sequence > 1) {
+    return AppendStatus::SequenceGap;
+  }
 
   const auto execution = execution_key(report);
   for (const auto& [stored_key, stored_report] : facts_) {
