@@ -215,6 +215,7 @@ int main() {
         200,1,10,300,7,99,contracts::Side::Buy,100,2,0};
     std::optional<risk::AdmissionV1> gap_admission;
     std::optional<execution::TradeReportV1> gap_fill;
+    std::optional<execution::TradeReportV1> reverse_gap_fill;
     {
       risk::DurableQuantityRiskLedgerV1 gap_risk(
           gap_risk_path,*gap_manifest,gap_registry);
@@ -268,8 +269,28 @@ int main() {
       assert(gap_risk.consume_fill(gap_admission->token,*gap_fill,gap_ingress)==
              risk::ConsumeStatusV1::Applied);
       assert(gap_risk.oms_consistent(gap_oms));
-      assert(ems::RoutePlannerV1::plan(74,routed,*another.admission,
-          gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805));
+      const auto resumed_plan=ems::RoutePlannerV1::plan(74,routed,*another.admission,
+          gap_risk,gap_oms,*gap_manifest,gap_registry,*gap_sources,905,1,805);
+      assert(resumed_plan);
+      reverse_gap_fill=gateway_sim::SimulatedGatewayV1::fill(
+          *resumed_plan,gap_stream,2,703,500,4004,1,100);
+      assert(reverse_gap_fill);
+      assert(gap_ingress.append(*reverse_gap_fill).ack==
+             execution::AckLevel::BusinessApplied);
+      assert(gap_risk.consume_fill(another.admission->token,
+          *reverse_gap_fill,gap_ingress)==risk::ConsumeStatusV1::Applied);
+      assert(!gap_risk.oms_consistent(gap_oms));
+    }
+    {
+      risk::DurableQuantityRiskLedgerV1 gap_risk(
+          gap_risk_path,*gap_manifest,gap_registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting);
+      oms::DurableReservationLedger gap_oms(gap_oms_path);
+      assert(gap_risk.healthy() && gap_oms.healthy());
+      assert(!gap_risk.oms_consistent(gap_oms));
+      assert(gap_oms.apply_external_fill_v2(25,1,7,4004,805,500,1)==
+             oms::Status::Ok);
+      assert(gap_risk.oms_consistent(gap_oms));
     }
   }
   std::filesystem::remove_all(dir);
