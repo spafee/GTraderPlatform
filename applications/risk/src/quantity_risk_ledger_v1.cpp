@@ -1,5 +1,6 @@
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <limits>
 
@@ -98,6 +99,37 @@ bool QuantityRiskLedgerV1::bind_route(
   active.order_revision=order_revision;
   active.reservation_id=reservation_id;
   return true;
+}
+
+bool QuantityRiskLedgerV1::oms_consistent(
+    const oms::DurableReservationLedger& oms) const {
+  if (!oms.path_identity_matches()) return false;
+  for (const auto& [token,active] : active_) {
+    (void)token;
+    if (!active.order_id) continue;
+    const auto& intent=active.admission.intent;
+    const auto hold=oms.snapshot_hold(intent.tenant_id,active.reservation_id);
+    const auto order=oms.snapshot(intent.tenant_id,active.order_id);
+    if (!hold || !order || hold->route!=oms::Route::External ||
+        hold->order!=active.order_id ||
+        hold->revision!=active.order_revision ||
+        hold->lots!=active.remaining ||
+        order->order.revision!=active.order_revision ||
+        order->order.account!=intent.account_id ||
+        order->order.venue!=intent.venue_id ||
+        order->order.instrument!=intent.instrument_id ||
+        order->order.side!=intent.side) return false;
+  }
+  for (const auto& [identity,fill] : fills_) {
+    const auto active=active_.find(fill.first);
+    if (active==active_.end() || !active->second.reservation_id ||
+        !oms.external_fill_recorded(
+            std::get<0>(identity),std::get<1>(identity),
+            std::get<2>(identity),std::get<3>(identity),
+            active->second.reservation_id,fill.second))
+      return false;
+  }
+  return oms.path_identity_matches();
 }
 
 ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(

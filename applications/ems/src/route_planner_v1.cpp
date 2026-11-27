@@ -18,7 +18,8 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
     std::uint64_t order_id,std::uint64_t order_revision,
     std::uint64_t reservation_id) {
   if (!plan_id || !order_id || !order_revision || !reservation_id ||
-      !risk.verifies(admission,intent) || !oms.path_identity_matches())
+      !risk.verifies(admission,intent) || !oms.path_identity_matches() ||
+      !risk.oms_consistent(oms))
     return std::nullopt;
   if (sources.size()!=manifest.required().size() ||
       !manifest.matches(registry)) return std::nullopt;
@@ -60,6 +61,7 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
       !manifest.matches(registry) ||
       !risk.bind_route(admission.token,order_id,order_revision,reservation_id))
     return std::nullopt;
+  if (!risk.oms_consistent(oms)) return std::nullopt;
   return RoutePlanV1{plan_id,intent.intent_id,intent.tenant_id,
       intent.account_id,order_id,order_revision,reservation_id,
       intent.venue_id,intent.instrument_id,intent.open_quantity_lots,

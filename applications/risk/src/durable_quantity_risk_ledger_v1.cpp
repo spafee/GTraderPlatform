@@ -326,6 +326,11 @@ bool DurableQuantityRiskLedgerV1::bind_route(
   fields[3]=reservation_id; fields[22]=1;
   return persist(3,fields);
 }
+bool DurableQuantityRiskLedgerV1::oms_consistent(
+    const oms::DurableReservationLedger& oms) const {
+  return path_identity_matches() && manifest_.matches(registry_) &&
+         ledger_.oms_consistent(oms);
+}
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,
     const execution::ExecutionIngressJournal& ingress) {

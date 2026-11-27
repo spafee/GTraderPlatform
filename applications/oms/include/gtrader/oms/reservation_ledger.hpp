@@ -565,5 +565,15 @@ public:
     const auto& hold=it->second;
     return ReservationView{hold.order,hold.revision,hold.lots,hold.peer,hold.route};
   }
+  [[nodiscard]] bool external_fill_recorded(
+      std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t reservation,std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const auto found=external_fills_.find(
+        {tenant,venue,session,execution_id});
+    return found!=external_fills_.end() &&
+           found->second==std::pair{reservation,lots};
+  }
 };
 } // namespace gtrader::oms

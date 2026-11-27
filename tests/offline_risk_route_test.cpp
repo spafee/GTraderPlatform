@@ -109,6 +109,16 @@ int main() {
     assert(!ems::RoutePlannerV1::plan(
         71,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,902,1,802));
     assert(oms.release_external(14,1,802)==oms::Status::Ok);
+    const auto rejected_intent=excessive;
+    excessive.intent_id=102;
+    excessive.open_quantity_lots=1;
+    const auto second=risk.admit(3,excessive);
+    assert(second.admission);
+    assert(oms.add({1,903,1,10,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(15,1,903,1,803,1)==oms::Status::Ok);
+    auto routed_second=excessive;
+    routed_second.risk_admission_token=second.admission->token;
     assert(ingress.healthy());
     const auto fill=gateway_sim::SimulatedGatewayV1::fill(
         *plan,stream,10,700,500,4001,4,100);
@@ -129,28 +139,24 @@ int main() {
            oms::Status::Ok);
     assert(oms.apply_external_fill_v2(12,1,7,4001,801,500,4)==
            oms::Status::Replay);
+    assert(!risk.oms_consistent(oms));
+    assert(!ems::RoutePlannerV1::plan(
+        72,routed_second,*second.admission,risk,oms,*manifest,registry,
+        *sources,903,1,803));
     assert(risk.consume_fill(admitted.admission->token,*fill,ingress)==
            risk::ConsumeStatusV1::Applied);
+    assert(risk.oms_consistent(oms));
     assert(risk.consume_fill(admitted.admission->token,*fill,ingress)==
            risk::ConsumeStatusV1::Replay);
     auto wrong_fill=*fill;
     wrong_fill.venue_id=8;
     assert(risk.consume_fill(admitted.admission->token,wrong_fill,ingress)==
            risk::ConsumeStatusV1::ScopeMismatch);
-    assert(risk.reserved_lots({1,10,99})==0);
-    assert(risk.admit(2,excessive).status==
+    assert(risk.reserved_lots({1,10,99})==1);
+    assert(risk.admit(2,rejected_intent).status==
            risk::AdmissionStatusV1::LimitExceeded);
-    assert(risk.admit(5,excessive).status==
+    assert(risk.admit(5,rejected_intent).status==
            risk::AdmissionStatusV1::IdempotencyConflict);
-    excessive.intent_id=102;
-    excessive.open_quantity_lots=1;
-    const auto second=risk.admit(3,excessive);
-    assert(second.admission);
-    assert(oms.add({1,903,1,10,7,99,1,contracts::Side::Buy})==
-           oms::Status::Ok);
-    assert(oms.reserve_external(15,1,903,1,803,1)==oms::Status::Ok);
-    auto routed_second=excessive;
-    routed_second.risk_admission_token=second.admission->token;
     const auto second_plan=ems::RoutePlannerV1::plan(
         72,routed_second,*second.admission,risk,oms,*manifest,registry,*sources,903,1,803);
     assert(second_plan);
@@ -159,10 +165,12 @@ int main() {
     assert(second_fill);
     assert(ingress.append(*second_fill).ack==
            execution::AckLevel::BusinessApplied);
-    assert(oms.apply_external_fill_v2(16,1,7,4002,803,500,1)==
-           oms::Status::Ok);
     assert(risk.consume_fill(second.admission->token,*second_fill,ingress)==
            risk::ConsumeStatusV1::Applied);
+    assert(!risk.oms_consistent(oms));
+    assert(oms.apply_external_fill_v2(16,1,7,4002,803,500,1)==
+           oms::Status::Ok);
+    assert(risk.oms_consistent(oms));
     const auto view=oms.snapshot(1,901);
     assert(view && view->external==0 && view->executed==4);
     const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);
@@ -178,6 +186,7 @@ int main() {
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(risk.healthy() && oms.healthy() && ingress.healthy());
     assert(risk.reserved_lots({1,10,99})==0);
+    assert(risk.oms_consistent(oms));
     const auto view=oms.snapshot(1,901);
     assert(view && view->executed==4 && view->external==0);
     const auto positions=positions::PositionDeltaProjectionV1::rebuild(ingress);

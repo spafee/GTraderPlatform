@@ -11,6 +11,7 @@ namespace gtrader::execution {
 struct TradeReportV1;
 class ExecutionIngressJournal;
 }
+namespace gtrader::oms { class DurableReservationLedger; }
 
 namespace gtrader::risk {
 
@@ -46,6 +47,8 @@ public:
   [[nodiscard]] virtual bool bind_route(std::uint64_t token,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id)=0;
+  [[nodiscard]] virtual bool oms_consistent(
+      const oms::DurableReservationLedger& oms) const=0;
 };
 
 // Single-thread process-local lot capacity only. No currency, notional,
@@ -83,6 +86,8 @@ public:
   [[nodiscard]] bool bind_route(std::uint64_t token,std::uint64_t order_id,
       std::uint64_t order_revision,
       std::uint64_t reservation_id) override;
+  [[nodiscard]] bool oms_consistent(
+      const oms::DurableReservationLedger& oms) const override;
   [[nodiscard]] ConsumeStatusV1 consume_fill(
       std::uint64_t token,const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& ingress);
