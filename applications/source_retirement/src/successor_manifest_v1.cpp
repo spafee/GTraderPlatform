@@ -510,7 +510,9 @@ RetirementSourceObservationV1 DurableSuccessorManifestV1::inspect(
 std::optional<positions::PositionDeltaProjectionV2>
 DurableSuccessorManifestV1::rebuild_position(
     const RetirementHistoryInputsV1& history,
-    const RetirementReadinessInputsV1& current) const {
+    const RetirementReadinessInputsV1& current,
+    const std::vector<positions::OpenedCorrectionSourceV2>&
+        opened_corrections) const {
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (current.sources.size()!=entries_.size()) return std::nullopt;
   for (const auto& entry:entries_) {
@@ -522,7 +524,7 @@ DurableSuccessorManifestV1::rebuild_position(
   }
   return positions::PositionDeltaProjectionV2::rebuild_opened(
       current.manifest,current.registry,current.oms,
-      current.position_corrections,current.sources);
+      current.position_corrections,current.sources,opened_corrections);
 }
 
 } // namespace gtrader::source_retirement

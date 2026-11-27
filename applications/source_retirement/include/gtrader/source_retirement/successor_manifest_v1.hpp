@@ -76,7 +76,9 @@ public:
   // both durable consumer checkpoints and the historical lineage verify.
   [[nodiscard]] std::optional<positions::PositionDeltaProjectionV2>
   rebuild_position(const RetirementHistoryInputsV1& history,
-                   const RetirementReadinessInputsV1& current) const;
+                   const RetirementReadinessInputsV1& current,
+                   const std::vector<positions::OpenedCorrectionSourceV2>&
+                       opened_corrections={}) const;
 };
 
 } // namespace gtrader::source_retirement

@@ -32,8 +32,10 @@ The first combined read API, `GTM4::rebuild_position`, holds the local
 publication fence, verifies every manifest entry against the current Risk and
 Position checkpoints, and rebuilds Position from all registered sources,
 including retained history. It refuses a missing old source or an active
-append before both checkpoints advance. Economic quantity parity after
-restart and correction of old executions still require end-to-end acceptance;
+append before both checkpoints advance. A two-source simulation now verifies
+that an old 4-lot fill reversed before retirement and a new-source 1-lot fill
+still rebuild to 1 lot after GTM4 recovery. A correction arriving after
+retirement still requires end-to-end acceptance;
 this read API is not a materialized baseline or permission to omit old WALs.
 
 The writer first syncs an unsealed frame, checks the exact captured readiness,
