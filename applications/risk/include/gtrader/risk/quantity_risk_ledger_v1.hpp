@@ -7,6 +7,11 @@
 #include <optional>
 #include <tuple>
 
+namespace gtrader::execution {
+struct TradeReportV1;
+class ExecutionIngressJournal;
+}
+
 namespace gtrader::risk {
 
 struct QuantityRiskScopeV1 {
@@ -29,7 +34,8 @@ struct AdmissionResultV1 {
   std::optional<AdmissionV1> admission;
 };
 enum class ConsumeStatusV1 : std::uint8_t {
-  Applied, Replay, Invalid, MissingAdmission, Overfill, IdempotencyConflict
+  Applied, Replay, Invalid, MissingAdmission, Overfill,
+  IdempotencyConflict, UnconfirmedFact, ScopeMismatch
 };
 
 // Single-thread process-local lot capacity only. No currency, notional,
@@ -67,9 +73,8 @@ public:
   [[nodiscard]] bool bind_route(std::uint64_t token,std::uint64_t order_id,
       std::uint64_t order_revision,std::uint64_t reservation_id);
   [[nodiscard]] ConsumeStatusV1 consume_fill(
-      std::uint64_t token,std::uint64_t venue_id,
-      std::uint64_t venue_session_id,std::uint64_t execution_id,
-      std::uint64_t lots);
+      std::uint64_t token,const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& ingress);
   [[nodiscard]] std::uint64_t reserved_lots(QuantityRiskScopeV1 scope) const;
 };
 

@@ -1,4 +1,5 @@
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
 
 #include <limits>
 
@@ -100,25 +101,63 @@ bool QuantityRiskLedgerV1::bind_route(
 }
 
 ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
-    std::uint64_t token,std::uint64_t venue_id,
-    std::uint64_t venue_session_id,std::uint64_t execution_id,
-    std::uint64_t lots) {
-  if (!token || !venue_id || !venue_session_id || !execution_id || !lots)
+    std::uint64_t token,const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& ingress) {
+  if (!token || !report.venue_id || !report.venue_session_id ||
+      !report.execution_id || !report.quantity_lots)
     return ConsumeStatusV1::Invalid;
   auto active=active_.find(token);
   if (active==active_.end()) return ConsumeStatusV1::MissingAdmission;
-  if (active->second.admission.intent.venue_id!=venue_id)
-    return ConsumeStatusV1::IdempotencyConflict;
-  const auto key=std::tuple{active->second.admission.intent.tenant_id,
-                            venue_id,venue_session_id,execution_id};
+  const auto& intent=active->second.admission.intent;
+  if (!active->second.order_id ||
+      report.envelope.tenant_id!=intent.tenant_id ||
+      report.account_id!=intent.account_id ||
+      report.venue_id!=intent.venue_id ||
+      report.instrument_id!=intent.instrument_id ||
+      report.side!=intent.side ||
+      report.order_id!=active->second.order_id ||
+      report.order_revision!=active->second.order_revision ||
+      report.price_ticks<=0 ||
+      (intent.side==contracts::Side::Buy &&
+       report.price_ticks>intent.limit_price_ticks) ||
+      (intent.side==contracts::Side::Sell &&
+       report.price_ticks<intent.limit_price_ticks))
+    return ConsumeStatusV1::ScopeMismatch;
+  if (!ingress.healthy() || !ingress.path_identity_matches())
+    return ConsumeStatusV1::UnconfirmedFact;
+  const auto fact=ingress.ledger().find(runtime::identity_of(report.envelope));
+  if (!fact ||
+      fact->envelope.event_id!=report.envelope.event_id ||
+      fact->envelope.tenant_id!=report.envelope.tenant_id ||
+      fact->envelope.producer_id!=report.envelope.producer_id ||
+      fact->envelope.partition_key!=report.envelope.partition_key ||
+      fact->envelope.producer_sequence!=
+          report.envelope.producer_sequence ||
+      fact->envelope.correlation_id!=report.envelope.correlation_id ||
+      fact->envelope.causation_id!=report.envelope.causation_id ||
+      fact->envelope.schema_version!=report.envelope.schema_version ||
+      fact->execution_id!=report.execution_id ||
+      fact->venue_session_id!=report.venue_session_id ||
+      fact->order_id!=report.order_id ||
+      fact->order_revision!=report.order_revision ||
+      fact->account_id!=report.account_id ||
+      fact->venue_id!=report.venue_id ||
+      fact->instrument_id!=report.instrument_id ||
+      fact->side!=report.side ||
+      fact->quantity_lots!=report.quantity_lots ||
+      fact->price_ticks!=report.price_ticks)
+    return ConsumeStatusV1::UnconfirmedFact;
+  const auto key=std::tuple{intent.tenant_id,report.venue_id,
+                            report.venue_session_id,report.execution_id};
   if (const auto old=fills_.find(key);old!=fills_.end())
-    return old->second==std::pair{token,lots} ? ConsumeStatusV1::Replay
+    return old->second==std::pair{token,report.quantity_lots} ? ConsumeStatusV1::Replay
                                               : ConsumeStatusV1::IdempotencyConflict;
-  if (lots>active->second.remaining) return ConsumeStatusV1::Overfill;
+  if (report.quantity_lots>active->second.remaining)
+    return ConsumeStatusV1::Overfill;
   auto& limit=limits_.at(scope_of(active->second.admission.intent));
-  active->second.remaining-=lots;
-  limit.reserved-=lots;
-  fills_.emplace(key,std::pair{token,lots});
+  active->second.remaining-=report.quantity_lots;
+  limit.reserved-=report.quantity_lots;
+  fills_.emplace(key,std::pair{token,report.quantity_lots});
   return ConsumeStatusV1::Applied;
 }
 

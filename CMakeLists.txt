@@ -88,7 +88,8 @@ add_library(gtrader_risk_sim STATIC
   applications/risk/src/quantity_risk_ledger_v1.cpp)
 target_include_directories(gtrader_risk_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/risk/include")
-target_link_libraries(gtrader_risk_sim PUBLIC gtrader_contracts)
+target_link_libraries(gtrader_risk_sim PUBLIC
+  gtrader_contracts gtrader_execution_ingress)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_risk_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
