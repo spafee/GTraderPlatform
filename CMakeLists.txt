@@ -110,7 +110,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_gateway_sim STATIC
-  applications/gateway_sim/src/simulated_gateway_v1.cpp)
+  applications/gateway_sim/src/simulated_gateway_v1.cpp
+  applications/gateway_sim/src/simulated_terminal_candidate_v1.cpp)
 target_include_directories(gtrader_gateway_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/gateway_sim/include")
 target_link_libraries(gtrader_gateway_sim PUBLIC
@@ -121,6 +122,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_executable(gtrader_simulated_terminal_candidate_test
+    tests/simulated_terminal_candidate_test.cpp)
+  target_link_libraries(gtrader_simulated_terminal_candidate_test PRIVATE
+    gtrader_gateway_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_simulated_terminal_candidate_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME simulated_terminal_candidate_v1
+    COMMAND gtrader_simulated_terminal_candidate_test)
+
   add_executable(gtrader_cancel_reconciler_v1_test
     tests/cancel_reconciler_v1_test.cpp)
   target_link_libraries(gtrader_cancel_reconciler_v1_test PRIVATE
