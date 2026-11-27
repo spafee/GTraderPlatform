@@ -488,6 +488,28 @@ int main() {
       const auto second_view=batch_oms.snapshot(1,1002);
       assert(first_view && first_view->executed==2 &&
              second_view && second_view->executed==1);
+      auto unbound_fill=second_pending.report;
+      const contracts::ExecutionIntentV1 next_intent{
+          303,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+      const auto next=batch_risk.admit(38,next_intent).admission;
+      assert(next);
+      assert(batch_oms.add({1,1003,1,10,7,99,1,contracts::Side::Buy})==
+             oms::Status::Ok);
+      assert(batch_oms.reserve_external(39,1,1003,1,1103,1)==oms::Status::Ok);
+      auto next_routed=next_intent;
+      next_routed.risk_admission_token=next->token;
+      assert(ems::RoutePlannerV1::plan(83,next_routed,*next,batch_risk,batch_oms,
+          *batch_manifest,batch_registry,*batch_sources,1003,1,1103));
+      unbound_fill.envelope.event_id=803;
+      unbound_fill.envelope.producer_sequence=2;
+      unbound_fill.execution_id=5003;
+      unbound_fill.order_id=9999;
+      assert((*batch_sources)[1]->append(unbound_fill).ack==
+             execution::AckLevel::BusinessApplied);
+      assert(!batch_risk.discover_unreconciled(batch_oms,*batch_sources));
+      assert(!ems::RoutePlannerV1::plan(83,next_routed,*next,batch_risk,
+          batch_oms,*batch_manifest,batch_registry,*batch_sources,
+          1003,1,1103));
     }
   }
   std::filesystem::remove_all(dir);

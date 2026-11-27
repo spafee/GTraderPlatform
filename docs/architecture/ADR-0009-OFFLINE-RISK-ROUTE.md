@@ -2,7 +2,7 @@
 
 Status: Proposed simulation slice. No live order, venue access, financial risk approval or production gateway is provided.
 
-Before and after binding an OMS hold, route planning scans the complete registered Ingress source set for unreconciled confirmed fills. A pending fill or an unassignable fill without a durable Risk binding closes the route gate, even when Risk and OMS currently agree because neither has applied that fill. The scan is an observed cut and cannot guarantee that no new fact arrives after the plan returns.
+Before and after binding an OMS hold, route planning scans the complete registered Ingress source set for unreconciled confirmed fills. A pending fill or an unassignable fill without a durable Risk route binding closes the route gate, even when Risk and OMS currently agree because neither has applied that fill. This also rejects a confirmed report for an unknown order in the registered set. The scan is an observed cut and cannot guarantee that no new fact arrives after the plan returns.
 
 The first business vertical connects a versioned `ExecutionIntentV1` to a Risk quantity reservation, an OMS external quantity hold, a deterministic EMS route plan, a simulated trade report, durable Execution Ingress and a Position delta. The intent references the same tenant, account, instrument, venue and lots throughout. Risk owns the admission token and reserved quantity; OMS owns order and hold quantities; EMS owns only the routing plan; Ingress owns producer order and durable receipt; the Fact Ledger owns immutable economic facts; Position owns a derived signed-lot view.
 

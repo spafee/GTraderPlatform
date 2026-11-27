@@ -489,10 +489,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
         if (matched) return std::nullopt;
         matched=&binding;
       }
-      if (!matched) {
-        if (registered_fill!=fill_bindings_.end()) return std::nullopt;
-        continue;
-      }
+      // A confirmed fact without a Risk route cannot be classified as safe.
+      if (!matched) return std::nullopt;
       if (registered_fill!=fill_bindings_.end()) {
         const auto identity=sources[i]->file_identity();
         if (!identity) return std::nullopt;
