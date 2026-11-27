@@ -358,6 +358,14 @@ bool DurableQuantityRiskLedgerV1::route_matches(
   return path_identity_matches() && manifest_.matches(registry_) &&
          ledger_.route_matches(token,order_id,order_revision,reservation_id);
 }
+std::optional<bool> DurableQuantityRiskLedgerV1::fill_match(
+    std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+    std::uint64_t session,std::uint64_t execution_id,
+    std::uint64_t lots) const {
+  if (!path_identity_matches() || !manifest_.matches(registry_))
+    return std::nullopt;
+  return ledger_.fill_match(token,tenant,venue,session,execution_id,lots);
+}
 bool DurableQuantityRiskLedgerV1::register_fill(
     std::uint64_t token,std::uint64_t oms_command_id,
     const execution::TradeReportV1& report,

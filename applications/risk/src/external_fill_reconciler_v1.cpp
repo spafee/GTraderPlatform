@@ -3,6 +3,8 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 
+#include <algorithm>
+
 namespace gtrader::risk {
 
 FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
@@ -62,5 +64,38 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply_discovered(
       !sources[pending.source_index]) return FillReconcileStatusV1::Invalid;
   return apply(risk,oms,*sources[pending.source_index],pending.token,
       pending.reservation_id,pending.oms_command_id,pending.report);
+}
+FillBatchResultV1 ExternalFillReconcilerV1::apply_all_discovered(
+    DurableQuantityRiskLedgerV1& risk,
+    oms::DurableReservationLedger& oms,
+    const execution_flow::OpenedIngressSourcesV1& sources) {
+  const auto pending=risk.discover_unreconciled(oms,sources);
+  if (!pending) return {FillBatchStatusV1::ScanUnavailable,0};
+  if (std::any_of(pending->begin(),pending->end(),
+          [](const auto& item) { return !item.oms_command_id; }))
+    return {FillBatchStatusV1::MissingBinding,0};
+  std::size_t completed{};
+  for (const auto& item : *pending) {
+    const auto result=apply_discovered(risk,oms,sources,item);
+    if (result!=FillReconcileStatusV1::Applied &&
+        result!=FillReconcileStatusV1::Replay &&
+        result!=FillReconcileStatusV1::Divergent)
+      return {FillBatchStatusV1::FillFailed,completed};
+    const auto& report=item.report;
+    const auto risk_match=risk.fill_match(item.token,
+        report.envelope.tenant_id,report.venue_id,
+        report.venue_session_id,report.execution_id,report.quantity_lots);
+    const auto oms_match=oms.external_fill_match(
+        report.envelope.tenant_id,report.venue_id,
+        report.venue_session_id,report.execution_id,
+        item.reservation_id,report.quantity_lots);
+    if (!risk_match || !oms_match || !*risk_match || !*oms_match)
+      return {FillBatchStatusV1::FillFailed,completed};
+    ++completed;
+  }
+  const auto remaining=risk.discover_unreconciled(oms,sources);
+  if (!remaining || !remaining->empty() || !risk.oms_consistent(oms))
+    return {FillBatchStatusV1::StillDivergent,completed};
+  return {FillBatchStatusV1::Converged,completed};
 }
 } // namespace gtrader::risk

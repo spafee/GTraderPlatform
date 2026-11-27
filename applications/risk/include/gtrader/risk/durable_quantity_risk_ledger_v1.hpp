@@ -74,6 +74,10 @@ public:
   [[nodiscard]] bool route_matches(std::uint64_t token,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id) const;
+  [[nodiscard]] std::optional<bool> fill_match(
+      std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t lots) const;
   // Persist the OMS command binding before either economic journal update.
   [[nodiscard]] bool register_fill(std::uint64_t token,
       std::uint64_t oms_command_id,
