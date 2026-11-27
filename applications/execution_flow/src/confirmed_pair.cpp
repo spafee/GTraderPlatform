@@ -2,17 +2,19 @@
 
 namespace gtrader::execution_flow {
 
-template <class OmsLedger>
+template <bool VerifyOnly, class OmsLedger>
 FlowStatus apply_pair_impl(
     OmsLedger& orders,
-    const execution::ExecutionIngressJournal& ingress,
+    const execution::ExecutionIngressJournal& buy_ingress,
+    const execution::ExecutionIngressJournal& sell_ingress,
     const AdmittedPairV1& admitted,
     const runtime::EventIdentityV1& buy_event,
     const runtime::EventIdentityV1& sell_event,
     std::uint64_t command_id) {
-  if (!ingress.healthy()) return FlowStatus::NotCommitted;
-  const auto buy = ingress.ledger().find(buy_event);
-  const auto sell = ingress.ledger().find(sell_event);
+  if (!buy_ingress.healthy() || !sell_ingress.healthy())
+    return FlowStatus::NotCommitted;
+  const auto buy = buy_ingress.ledger().find(buy_event);
+  const auto sell = sell_ingress.ledger().find(sell_event);
   if (!buy || !sell) return FlowStatus::NotCommitted;
 
   const auto& proposal = admitted.proposal;
@@ -60,13 +62,20 @@ FlowStatus apply_pair_impl(
     return FlowStatus::Mismatch;
   }
 
-  const auto result = orders.apply_pair_fill(
-      command_id, tenant, admitted.buy_reservation_id,
-      admitted.sell_reservation_id, buy->execution_id, sell->execution_id,
-      buy->quantity_lots);
-  if (result == oms::Status::Ok) return FlowStatus::Applied;
-  if (result == oms::Status::Replay) return FlowStatus::Replay;
-  return FlowStatus::OmsRejected;
+  if constexpr (VerifyOnly) {
+    return orders.pair_fill_recorded(command_id,tenant,
+        admitted.buy_reservation_id,admitted.sell_reservation_id,
+        buy->execution_id,sell->execution_id,buy->quantity_lots)
+        ? FlowStatus::Replay : FlowStatus::Mismatch;
+  } else {
+    const auto result = orders.apply_pair_fill(
+        command_id, tenant, admitted.buy_reservation_id,
+        admitted.sell_reservation_id, buy->execution_id, sell->execution_id,
+        buy->quantity_lots);
+    if (result == oms::Status::Ok) return FlowStatus::Applied;
+    if (result == oms::Status::Replay) return FlowStatus::Replay;
+    return FlowStatus::OmsRejected;
+  }
 }
 
 FlowStatus apply_confirmed_pair(
@@ -76,7 +85,7 @@ FlowStatus apply_confirmed_pair(
     const runtime::EventIdentityV1& buy_event,
     const runtime::EventIdentityV1& sell_event,
     std::uint64_t command_id) {
-  return apply_pair_impl(orders, ingress, admitted, buy_event, sell_event,
+  return apply_pair_impl<false>(orders, ingress, ingress, admitted, buy_event, sell_event,
                          command_id);
 }
 
@@ -88,8 +97,34 @@ FlowStatus apply_confirmed_pair(
     const runtime::EventIdentityV1& sell_event,
     std::uint64_t command_id) {
   if (!orders.healthy()) return FlowStatus::OmsRejected;
-  return apply_pair_impl(orders, ingress, admitted, buy_event, sell_event,
+  return apply_pair_impl<false>(orders, ingress, ingress, admitted, buy_event, sell_event,
                          command_id);
+}
+
+FlowStatus apply_confirmed_pair(
+    oms::DurableReservationLedger& orders,
+    const execution::ExecutionIngressJournal& buy_ingress,
+    const execution::ExecutionIngressJournal& sell_ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id) {
+  if (!orders.healthy()) return FlowStatus::OmsRejected;
+  return apply_pair_impl<false>(orders,buy_ingress,sell_ingress,admitted,buy_event,
+                         sell_event,command_id);
+}
+
+FlowStatus verify_confirmed_pair(
+    const oms::DurableReservationLedger& orders,
+    const execution::ExecutionIngressJournal& buy_ingress,
+    const execution::ExecutionIngressJournal& sell_ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id) {
+  if (!orders.healthy()) return FlowStatus::OmsRejected;
+  return apply_pair_impl<true>(orders,buy_ingress,sell_ingress,admitted,
+                               buy_event,sell_event,command_id);
 }
 
 FlowStatus apply_confirmed_external(

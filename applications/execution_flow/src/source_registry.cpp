@@ -1,0 +1,298 @@
+#include <gtrader/execution_flow/source_registry.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace gtrader::execution_flow {
+namespace {
+
+constexpr std::size_t kFixedSize=68;
+constexpr std::size_t kMaxPathSize=4096;
+constexpr std::uint32_t kMarker=0x434f4d54;
+
+void put_u16(std::vector<std::uint8_t>& out,std::uint16_t value) {
+  out.push_back(static_cast<std::uint8_t>(value>>8));
+  out.push_back(static_cast<std::uint8_t>(value));
+}
+void put_u32(std::vector<std::uint8_t>& out,std::uint32_t value) {
+  for (int shift=24;shift>=0;shift-=8)
+    out.push_back(static_cast<std::uint8_t>(value>>shift));
+}
+void put_u64(std::vector<std::uint8_t>& out,std::uint64_t value) {
+  for (int shift=56;shift>=0;shift-=8)
+    out.push_back(static_cast<std::uint8_t>(value>>shift));
+}
+std::uint16_t read_u16(const std::vector<std::uint8_t>& in,std::size_t at) {
+  return static_cast<std::uint16_t>((in[at]<<8)|in[at+1]);
+}
+std::uint32_t read_u32(const std::vector<std::uint8_t>& in,std::size_t at) {
+  std::uint32_t value{};
+  for (std::size_t i=0;i<4;++i) value=(value<<8)|in[at+i];
+  return value;
+}
+std::uint64_t read_u64(const std::vector<std::uint8_t>& in,std::size_t at) {
+  std::uint64_t value{};
+  for (std::size_t i=0;i<8;++i) value=(value<<8)|in[at+i];
+  return value;
+}
+std::uint32_t checksum(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t crc=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    crc^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(crc&1U);
+      crc=(crc>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~crc;
+}
+bool write_all(int descriptor,const std::vector<std::uint8_t>& bytes) {
+  std::size_t written{};
+  while (written<bytes.size()) {
+    const auto count=::write(descriptor,bytes.data()+written,
+                             bytes.size()-written);
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    written+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+bool read_exact(int descriptor,std::size_t offset,
+                std::vector<std::uint8_t>& bytes) {
+  std::size_t consumed{};
+  while (consumed<bytes.size()) {
+    const auto count=::pread(descriptor,bytes.data()+consumed,
+                             bytes.size()-consumed,
+                             static_cast<off_t>(offset+consumed));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    consumed+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+bool same_file(int descriptor,const std::filesystem::path& path) {
+  struct stat opened{},named{};
+  return ::fstat(descriptor,&opened)==0 &&
+         ::lstat(path.c_str(),&named)==0 &&
+         S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+bool sync_parent(const std::filesystem::path& path) {
+  const auto parent=path.has_parent_path() ? path.parent_path()
+                                            : std::filesystem::path(".");
+  const int descriptor=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (descriptor<0) return false;
+  const bool okay=::fsync(descriptor)==0;
+  ::close(descriptor);
+  return okay;
+}
+bool valid_path(const std::filesystem::path& path) {
+  const auto bytes=path.string();
+  return path.is_absolute() && path.lexically_normal()==path &&
+         !bytes.empty() && bytes.size()<=kMaxPathSize &&
+         bytes.find('\0')==std::string::npos;
+}
+bool same_stream(const execution::IngressStreamV1& a,
+                 const execution::IngressStreamV1& b) {
+  return a.tenant_id==b.tenant_id && a.producer_id==b.producer_id &&
+         a.partition_key==b.partition_key && a.epoch==b.epoch;
+}
+bool same_registration(const RegisteredIngressSourceV1& a,
+                       const RegisteredIngressSourceV1& b) {
+  return same_stream(a.stream,b.stream) && a.path==b.path &&
+         a.device==b.device && a.inode==b.inode;
+}
+std::vector<std::uint8_t> encode(const RegisteredIngressSourceV1& source) {
+  const auto path=source.path.string();
+  std::vector<std::uint8_t> frame{'G','T','S','1'};
+  put_u32(frame,static_cast<std::uint32_t>(kFixedSize+path.size()));
+  put_u16(frame,1);
+  put_u64(frame,source.stream.tenant_id);
+  put_u64(frame,source.stream.producer_id);
+  put_u64(frame,source.stream.partition_key);
+  put_u64(frame,source.stream.epoch);
+  put_u64(frame,source.device);
+  put_u64(frame,source.inode);
+  put_u16(frame,static_cast<std::uint16_t>(path.size()));
+  frame.insert(frame.end(),path.begin(),path.end());
+  put_u32(frame,checksum(frame.data(),frame.size()));
+  put_u32(frame,kMarker);
+  return frame;
+}
+bool decode(const std::vector<std::uint8_t>& frame,
+            RegisteredIngressSourceV1& source) {
+  if (frame.size()<kFixedSize || frame.size()>kFixedSize+kMaxPathSize ||
+      frame[0]!='G' || frame[1]!='T' || frame[2]!='S' || frame[3]!='1' ||
+      read_u32(frame,4)!=frame.size() || read_u16(frame,8)!=1 ||
+      read_u16(frame,58)!=frame.size()-kFixedSize ||
+      read_u32(frame,frame.size()-8)!=
+          checksum(frame.data(),frame.size()-8) ||
+      read_u32(frame,frame.size()-4)!=kMarker) return false;
+  source.stream={read_u64(frame,10),read_u64(frame,18),
+                 read_u64(frame,26),read_u64(frame,34)};
+  source.device=read_u64(frame,42);
+  source.inode=read_u64(frame,50);
+  source.path=std::string(frame.begin()+60,frame.end()-8);
+  return source.stream.tenant_id && source.stream.producer_id &&
+         source.stream.partition_key && source.stream.epoch &&
+         source.device && source.inode && valid_path(source.path);
+}
+
+} // namespace
+
+DurableIngressSourceRegistry::DurableIngressSourceRegistry(
+    std::filesystem::path path,SourceRegistryOpenMode mode)
+    : path_(std::move(path)) {
+  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+      (mode==SourceRegistryOpenMode::CreateIfMissing ? O_CREAT : 0);
+  descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
+  if (descriptor_<0) {
+    fail(errno==ENOENT ? SourceRegistryStatus::MissingRegistry
+                      : SourceRegistryStatus::IoError);
+    return;
+  }
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    fail(errno==EWOULDBLOCK ? SourceRegistryStatus::WriterBusy
+                           : SourceRegistryStatus::IoError);
+    return;
+  }
+  if (!same_file(descriptor_,path_) || !sync_parent(path_)) {
+    fail(SourceRegistryStatus::IoError); return;
+  }
+  recover(mode);
+}
+DurableIngressSourceRegistry::~DurableIngressSourceRegistry() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+void DurableIngressSourceRegistry::fail(SourceRegistryStatus status) noexcept {
+  healthy_=false; status_=status;
+  if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
+}
+void DurableIngressSourceRegistry::recover(SourceRegistryOpenMode mode) {
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || info.st_size<0) {
+    fail(SourceRegistryStatus::IoError); return;
+  }
+  const auto size=static_cast<std::size_t>(info.st_size);
+  if (size==0 && mode==SourceRegistryOpenMode::RecoverExisting) {
+    fail(SourceRegistryStatus::MissingRegistry); return;
+  }
+  std::size_t offset{};
+  while (offset<size) {
+    if (size-offset<8) break;
+    std::vector<std::uint8_t> header(8);
+    if (!read_exact(descriptor_,offset,header)) {
+      fail(SourceRegistryStatus::IoError); return;
+    }
+    if (header[0]!='G' || header[1]!='T' || header[2]!='S' ||
+        header[3]!='1') {
+      fail(SourceRegistryStatus::CorruptJournal); return;
+    }
+    const auto length=read_u32(header,4);
+    if (length<kFixedSize || length>kFixedSize+kMaxPathSize) {
+      fail(SourceRegistryStatus::CorruptJournal); return;
+    }
+    if (size-offset<length) break;
+    std::vector<std::uint8_t> frame(length);
+    if (!read_exact(descriptor_,offset,frame)) {
+      fail(SourceRegistryStatus::IoError); return;
+    }
+    RegisteredIngressSourceV1 source;
+    if (!decode(frame,source) ||
+        std::any_of(sources_.begin(),sources_.end(),[&](const auto& prior) {
+          return same_stream(prior.stream,source.stream) ||
+                 prior.path==source.path;
+        })) {
+      fail(SourceRegistryStatus::CorruptJournal); return;
+    }
+    sources_.push_back(std::move(source));
+    offset+=length;
+  }
+  if (offset<size &&
+      (::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||
+       ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_))) {
+    fail(SourceRegistryStatus::IoError); return;
+  }
+  if (sources_.empty() && mode==SourceRegistryOpenMode::RecoverExisting) {
+    fail(SourceRegistryStatus::MissingRegistry); return;
+  }
+  healthy_=true; status_=SourceRegistryStatus::Ready;
+}
+bool DurableIngressSourceRegistry::register_source(
+    const execution::ExecutionIngressJournal& ingress) {
+  if (!healthy_ || !same_file(descriptor_,path_) ||
+      !ingress.path_identity_matches() ||
+      !valid_path(ingress.path())) {
+    fail(SourceRegistryStatus::SourceMismatch); return false;
+  }
+  struct stat info{};
+  if (::lstat(ingress.path().c_str(),&info)!=0 ||
+      !S_ISREG(info.st_mode)) {
+    fail(SourceRegistryStatus::SourceMismatch); return false;
+  }
+  const RegisteredIngressSourceV1 source{
+      ingress.stream(),ingress.path(),static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino)};
+  for (const auto& existing : sources_) {
+    if (same_registration(existing,source)) return true;
+    if (same_stream(existing.stream,source.stream) ||
+        existing.path==source.path) {
+      fail(SourceRegistryStatus::SourceMismatch); return false;
+    }
+  }
+  const auto frame=encode(source);
+  if (!same_file(descriptor_,path_) || !write_all(descriptor_,frame) ||
+      ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
+    fail(SourceRegistryStatus::IoError); return false;
+  }
+  sources_.push_back(source);
+  return true;
+}
+
+std::optional<OpenedIngressSourcesV1> open_registered_sources(
+    const DurableIngressSourceRegistry& registry) {
+  if (!registry.healthy() || registry.sources().empty()) return std::nullopt;
+  OpenedIngressSourcesV1 opened;
+  opened.reserve(registry.sources().size());
+  for (const auto& source : registry.sources()) {
+    struct stat before{},after{};
+    if (::lstat(source.path.c_str(),&before)!=0 ||
+        !S_ISREG(before.st_mode) ||
+        static_cast<std::uint64_t>(before.st_dev)!=source.device ||
+        static_cast<std::uint64_t>(before.st_ino)!=source.inode)
+      return std::nullopt;
+    auto journal=std::make_unique<execution::ExecutionIngressJournal>(
+        source.path,source.stream,std::function<int(int)>{},
+        execution::IngressOpenMode::RecoverExisting);
+    if (!journal->healthy() || ::lstat(source.path.c_str(),&after)!=0 ||
+        !S_ISREG(after.st_mode) ||
+        static_cast<std::uint64_t>(after.st_dev)!=source.device ||
+        static_cast<std::uint64_t>(after.st_ino)!=source.inode)
+      return std::nullopt;
+    opened.push_back(std::move(journal));
+  }
+  return opened;
+}
+
+PairDirectoryScan reconcile_registered_pair_directory(
+    const std::filesystem::path& pairs_directory,
+    oms::DurableReservationLedger& oms,
+    const DurableIngressSourceRegistry& registry) {
+  auto opened=open_registered_sources(registry);
+  if (!opened) return {};
+  std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
+      references;
+  references.reserve(opened->size());
+  for (const auto& journal : *opened) references.push_back(*journal);
+  return reconcile_pair_directory(pairs_directory,oms,references);
+}
+
+} // namespace gtrader::execution_flow

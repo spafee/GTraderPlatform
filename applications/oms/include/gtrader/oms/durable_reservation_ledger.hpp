@@ -58,6 +58,14 @@ public:
     if (!healthy_) return std::nullopt;
     return ledger_.snapshot_hold(tenant, reservation);
   }
+  [[nodiscard]] bool pair_fill_recorded(std::uint64_t command_id,
+      std::uint64_t tenant,std::uint64_t buy_res,std::uint64_t sell_res,
+      std::uint64_t buy_exec,std::uint64_t sell_exec,
+      std::uint64_t lots) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ && ledger_.pair_fill_recorded(command_id,tenant,
+        buy_res,sell_res,buy_exec,sell_exec,lots);
+  }
 
   Status add(const Order& order);
   Status reserve_external(std::uint64_t command_id, std::uint64_t tenant,

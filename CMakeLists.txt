@@ -43,7 +43,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_execution_flow STATIC
-  applications/execution_flow/src/confirmed_pair.cpp)
+  applications/execution_flow/src/confirmed_pair.cpp
+  applications/execution_flow/src/durable_pair_recovery.cpp
+  applications/execution_flow/src/source_registry.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
@@ -128,6 +130,37 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME oms_durable_commands_v1 COMMAND gtrader_oms_durable_test)
+
+  add_executable(gtrader_cross_journal_recovery_test
+    tests/cross_journal_recovery_test.cpp)
+  target_link_libraries(gtrader_cross_journal_recovery_test PRIVATE
+    gtrader_execution_flow ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_cross_journal_recovery_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME cross_journal_recovery_v1
+    COMMAND gtrader_cross_journal_recovery_test)
+  add_executable(gtrader_cross_partition_recovery_test
+    tests/cross_partition_recovery_test.cpp)
+  target_link_libraries(gtrader_cross_partition_recovery_test PRIVATE
+    gtrader_execution_flow)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_cross_partition_recovery_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME cross_partition_recovery_v2
+    COMMAND gtrader_cross_partition_recovery_test)
+  add_executable(gtrader_source_registry_fsync_test
+    tests/source_registry_fsync_test.cpp)
+  target_link_libraries(gtrader_source_registry_fsync_test PRIVATE
+    gtrader_execution_flow ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_source_registry_fsync_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME source_registry_fsync_fault
+    COMMAND gtrader_source_registry_fsync_test)
   add_executable(gtrader_ingress_fsync_fault_test
     tests/execution_ingress_fsync_fault_test.cpp)
   target_link_libraries(gtrader_ingress_fsync_fault_test PRIVATE
