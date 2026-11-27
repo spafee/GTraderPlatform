@@ -1,0 +1,48 @@
+#include <gtrader/oms/reservation_ledger.hpp>
+#include <atomic>
+#include <cassert>
+#include <iostream>
+#include <thread>
+using namespace gtrader::oms;
+int main() {
+  ReservationLedger ledger;
+  assert(ledger.add({1,101,1,10,7,99,100,Side::Buy})==Status::Ok);
+  assert(ledger.add({1,102,1,20,7,99,100,Side::Sell})==Status::Ok);
+  assert(ledger.reserve_pair(1,1,101,1,102,1,500,501,60)==Status::Ok);
+  assert(ledger.reserve_pair(1,1,101,1,102,1,500,501,60)==Status::Replay);
+  assert(ledger.reserve_pair(1,1,101,1,102,1,502,503,60)==Status::IdempotencyConflict);
+  assert(ledger.reserve_external(2,1,101,1,600,41)==Status::NoCapacity);
+  assert(ledger.reserve_external(3,1,101,1,601,40)==Status::Ok);
+  assert(ledger.cancel_available(4,1,101,1,1)==Status::NoCapacity);
+  assert(ledger.reserve_external(5,1,101,2,602,1)==Status::StaleRevision);
+  assert(ledger.snapshot(1,101)->available()==0);
+  assert(ledger.release_pair(6,1,500,501)==Status::Ok);
+  assert(ledger.release_pair(6,1,500,501)==Status::Replay);
+  assert(ledger.release_pair(7,1,500,501)==Status::ReservationNotFound);
+  assert(ledger.cancel_available(8,1,101,1,60)==Status::Ok);
+  assert(ledger.reserve_external(9,1,101,1,603,1)==Status::NoCapacity);
+  assert(ledger.release_external(10,1,601)==Status::Ok);
+  assert(ledger.reserve_external(11,1,101,1,601,1)==Status::ReservationExists);
+  assert(ledger.snapshot(1,101)->available()==40);
+
+  // Race external route and internal cross for the same 100-lot buy order.
+  ReservationLedger concurrent;
+  assert(concurrent.add({1,201,1,10,7,99,100,Side::Buy})==Status::Ok);
+  assert(concurrent.add({1,202,1,20,7,99,100,Side::Sell})==Status::Ok);
+  std::atomic<int> wins{0};
+  std::thread external([&] {
+    if(concurrent.reserve_external(20,1,201,1,700,100)==Status::Ok) ++wins;
+  });
+  std::thread crossing([&] {
+    if(concurrent.reserve_pair(21,1,201,1,202,1,701,702,100)==Status::Ok) ++wins;
+  });
+  external.join(); crossing.join();
+  assert(wins==1);
+  auto buy=concurrent.snapshot(1,201).value();
+  assert(buy.available()==0);
+  assert(buy.external+buy.internal==100);
+  assert(concurrent.snapshot(1,202)->internal<=100);
+  assert(concurrent.reserve_pair(22,1,201,1,202,1,703,704,1)==Status::NoCapacity);
+  assert(concurrent.snapshot(1,201)->available()==0);
+  std::cout<<"OMS reservation simulator tests passed\n";
+}
