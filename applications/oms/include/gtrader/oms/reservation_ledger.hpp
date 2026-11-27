@@ -454,6 +454,18 @@ public:
            reversed->second==correction_id &&
            correction->second==execution_id && fill->second.second==lots;
   }
+  [[nodiscard]] bool external_reverse_command_recorded(
+      std::uint64_t command_id,std::uint64_t tenant,
+      std::uint64_t venue,std::uint64_t session,
+      std::uint64_t execution_id,std::uint64_t correction_id,
+      std::uint64_t lots) const {
+    std::lock_guard lock(mutex_);
+    const Command expected{command_id,tenant,12,venue,session,
+        execution_id,correction_id,0,0,lots};
+    const auto found=dedup_.find({tenant,command_id});
+    return found!=dedup_.end() && found->second.payload==expected &&
+           found->second.first_result==Status::Ok;
+  }
   Status confirm_cancel_external(std::uint64_t command_id,std::uint64_t tenant,
       std::uint64_t reservation) {
     std::lock_guard lock(mutex_);

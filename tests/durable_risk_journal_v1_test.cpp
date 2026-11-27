@@ -1,5 +1,8 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -94,19 +97,24 @@ int main() {
     assert(risk.admit(2,rejected_intent).status==
            risk::AdmissionStatusV1::LimitExceeded);
   }
-  {
-    std::ofstream tail(risk_path,std::ios::binary|std::ios::app);
-    tail.write("GR",2);
-  }
-  {
-    execution_flow::DurableIngressSourceRegistry registry(
-        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
-    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
-        manifest_path);
-    assert(manifest);
-    risk::DurableQuantityRiskLedgerV1 recovered(
-        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting);
-    assert(recovered.healthy() && recovered.reserved_lots({1,10,99})==0);
+  for (int size=1;size<=3;++size) {
+    {
+      std::ofstream tail(risk_path,std::ios::binary|std::ios::app);
+      tail.write("GRK",size);
+    }
+    {
+      execution_flow::DurableIngressSourceRegistry registry(
+          registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+      const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+          manifest_path);
+      assert(manifest);
+      risk::DurableQuantityRiskLedgerV1 recovered(risk_path,*manifest,registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting);
+      assert(!recovered.healthy() &&
+             recovered.status()==risk::RiskJournalStatusV1::Corrupt);
+    }
+    std::filesystem::resize_file(risk_path,
+        std::filesystem::file_size(risk_path)-size);
   }
   {
     const auto old=dir/"old-fills.gtw";

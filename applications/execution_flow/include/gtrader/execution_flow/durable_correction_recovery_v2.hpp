@@ -65,6 +65,9 @@ public:
   DurableCorrectionRecoveryV2& operator=(const DurableCorrectionRecoveryV2&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] bool checkpointed() const noexcept { return checkpointed_; }
   [[nodiscard]] bool path_identity_matches() const noexcept;
   // Device, inode, and observed byte position; checkpointed() is separate.

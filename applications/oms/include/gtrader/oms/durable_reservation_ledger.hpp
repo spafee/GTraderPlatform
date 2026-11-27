@@ -42,6 +42,9 @@ public:
     std::lock_guard lock(operation_mutex_);
     return healthy_;
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] bool path_identity_matches() const noexcept;
   // Local observed journal cut; not a consumer checkpoint or upstream ACK.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
@@ -180,6 +183,15 @@ public:
     return healthy_ && ledger_.external_reverse_recorded(
         tenant,execution_id,correction_id,lots,order_id,order_revision,
         account,venue,instrument,side,session);
+  }
+  [[nodiscard]] bool external_reverse_command_recorded(
+      std::uint64_t command_id,std::uint64_t tenant,
+      std::uint64_t venue,std::uint64_t session,
+      std::uint64_t execution_id,std::uint64_t correction_id,
+      std::uint64_t lots) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ && ledger_.external_reverse_command_recorded(
+        command_id,tenant,venue,session,execution_id,correction_id,lots);
   }
   Status confirm_cancel_external(std::uint64_t command_id,
                                  std::uint64_t tenant,

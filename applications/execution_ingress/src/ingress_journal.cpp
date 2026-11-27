@@ -116,6 +116,34 @@ std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
   }
   return ~crc;
 }
+std::optional<std::uint32_t> checksum_prefix(int descriptor,
+                                             std::uint64_t size) {
+  struct stat info{};
+  if (::fstat(descriptor,&info)!=0 || info.st_size<0 ||
+      static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
+  std::uint32_t crc=0xffffffffU;
+  std::array<std::uint8_t,4096> bytes{};
+  std::uint64_t at{};
+  while (at<size) {
+    const auto wanted=static_cast<std::size_t>(
+        std::min<std::uint64_t>(bytes.size(),size-at));
+    const auto count=::pread(descriptor,bytes.data(),wanted,
+                            static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return std::nullopt;
+    for (ssize_t i=0;i<count;++i) {
+      crc^=bytes[static_cast<std::size_t>(i)];
+      for (int bit=0;bit<8;++bit) {
+        const auto mask=0U-(crc&1U);
+        crc=(crc>>1U)^(0xedb88320U&mask);
+      }
+    }
+    at+=static_cast<std::uint64_t>(count);
+  }
+  if (::fstat(descriptor,&info)!=0 || info.st_size<0 ||
+      static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
+  return ~crc;
+}
 
 std::vector<std::uint8_t> encode(const TradeReportV1& report,
                                 std::uint64_t epoch, bool economic) {
@@ -783,6 +811,21 @@ void ExecutionIngressJournal::recover() {
     fail(JournalRecoveryStatus::CorruptJournal);
     return;
   }
+  if (!raw_corrections_.empty()) {
+    struct stat info{};
+    if (::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
+        !same_file_at_path(descriptor_,path_)) {
+      fail(JournalRecoveryStatus::IoError); return;
+    }
+    const auto size=static_cast<std::uint64_t>(info.st_size);
+    const auto crc=checksum_prefix(descriptor_,size);
+    if (!crc || !same_file_at_path(descriptor_,path_)) {
+      fail(JournalRecoveryStatus::IoError); return;
+    }
+    for (const auto& event:raw_corrections_)
+      raw_correction_cuts_.emplace(event.source_key,
+                                   RawCorrectionDiskCut{size,*crc});
+  }
   healthy_ = true;
 }
 
@@ -956,8 +999,38 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
     return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
             AppendStatus::Invalid};
   }
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
+      !same_file_at_path(descriptor_,path_)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  }
+  const auto size=static_cast<std::uint64_t>(info.st_size);
+  const auto crc=checksum_prefix(descriptor_,size);
+  if (!crc || !same_file_at_path(descriptor_,path_)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  }
+  raw_correction_cuts_[correction.source_key]={size,*crc};
   return {IngressAppendStatus::DurableCommitted,AckLevel::DurableCommitted,
           AppendStatus::Invalid};
+}
+std::optional<std::pair<std::uint64_t,std::uint32_t>>
+ExecutionIngressJournal::validated_raw_correction_cut(
+    const ExecutionCorrectionV2& event) const {
+  if (!path_identity_matches()) return std::nullopt;
+  const auto found=raw_correction_cuts_.find(event.source_key);
+  if (found==raw_correction_cuts_.end() ||
+      std::none_of(raw_corrections_.begin(),raw_corrections_.end(),
+          [&](const auto& candidate) {
+            return candidate.tie()==event.tie();
+          })) return std::nullopt;
+  const auto current=checksum_prefix(descriptor_,found->second.size);
+  if (!current || *current!=found->second.checksum ||
+      !path_identity_matches()) return std::nullopt;
+  return std::pair{found->second.size,found->second.checksum};
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(

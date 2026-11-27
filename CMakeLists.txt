@@ -211,6 +211,17 @@ if(BUILD_TESTING)
   add_test(NAME durable_risk_journal_v1
     COMMAND gtrader_durable_risk_journal_v1_test)
 
+  add_executable(gtrader_durable_risk_correction_test
+    tests/durable_risk_correction_test.cpp)
+  target_link_libraries(gtrader_durable_risk_correction_test PRIVATE
+    gtrader_risk_sim gtrader_execution_flow ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_risk_correction_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME durable_risk_correction_v1
+    COMMAND gtrader_durable_risk_correction_test)
+
   add_executable(gtrader_durable_risk_fsync_fault_test
     tests/durable_risk_fsync_fault_test.cpp)
   target_link_libraries(gtrader_durable_risk_fsync_fault_test PRIVATE

@@ -48,7 +48,7 @@ enum class CancelStatusV1 : std::uint8_t {
 };
 enum class RiskCorrectionStatusV1 : std::uint8_t {
   Applied, Replay, Invalid, MissingFill, ScopeMismatch,
-  IdempotencyConflict, Overfill
+  IdempotencyConflict, Overfill, DurabilityError, EvidenceUnavailable
 };
 
 class RiskAdmissionAuthorityV1 {
