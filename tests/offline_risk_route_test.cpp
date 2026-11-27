@@ -131,6 +131,9 @@ int main() {
     assert(ingress.append(*fill).ack==execution::AckLevel::BusinessApplied);
     assert(ingress.append(*fill).status==
            execution::IngressAppendStatus::Replay);
+    assert(!ems::RoutePlannerV1::plan(
+        72,routed_second,*second.admission,risk,oms,*manifest,registry,
+        *sources,903,1,803));
     auto wrong_sequence=*fill;
     wrong_sequence.envelope.producer_sequence=11;
     assert(risk.consume_fill(admitted.admission->token,

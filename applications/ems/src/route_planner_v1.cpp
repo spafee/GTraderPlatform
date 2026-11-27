@@ -10,7 +10,7 @@ namespace gtrader::ems {
 std::optional<RoutePlanV1> RoutePlannerV1::plan(
     std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
     const risk::AdmissionV1& admission,
-    risk::RiskAdmissionAuthorityV1& risk,
+    risk::DurableQuantityRiskLedgerV1& risk,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
@@ -47,6 +47,8 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
         identity->device!=found->device ||
         identity->inode!=found->inode) return std::nullopt;
   }
+  const auto pending=risk.discover_unreconciled(oms,sources);
+  if (!pending || !pending->empty()) return std::nullopt;
   const auto order=oms.snapshot(intent.tenant_id,order_id);
   const auto hold=oms.snapshot_hold(intent.tenant_id,reservation_id);
   if (!order || !hold || hold->route!=oms::Route::External ||
@@ -61,7 +63,9 @@ std::optional<RoutePlanV1> RoutePlannerV1::plan(
       !manifest.matches(registry) ||
       !risk.bind_route(admission.token,order_id,order_revision,reservation_id))
     return std::nullopt;
-  if (!risk.oms_consistent(oms)) return std::nullopt;
+  const auto post_bind_pending=risk.discover_unreconciled(oms,sources);
+  if (!risk.oms_consistent(oms) || !post_bind_pending ||
+      !post_bind_pending->empty()) return std::nullopt;
   return RoutePlanV1{plan_id,intent.intent_id,intent.tenant_id,
       intent.account_id,order_id,order_revision,reservation_id,
       intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
