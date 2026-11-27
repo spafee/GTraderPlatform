@@ -225,7 +225,8 @@ bool DurableSourceManifestV1::matches(
     if (key(registered[i].stream)!=key(required_[i]) ||
         std::pair{registered[i].device,registered[i].inode}!=
             file_identities_[i]) return false;
-  return true;
+  return registry.path_identity_matches() &&
+         registered_paths_match(registered);
 }
 
 } // namespace gtrader::execution_flow
