@@ -58,7 +58,8 @@ class PositionDeltaProjectionV2 {
   std::optional<PositionSnapshotTokenV2> snapshot_token_;
 
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild_checked(
-      const execution::ExecutionIngressJournal& ingress,
+      const execution::ExecutionIngressJournal& original_ingress,
+      const execution::ExecutionIngressJournal& correction_ingress,
       const execution::DurableCorrectionJournalV2& corrections,
       const oms::DurableReservationLedger& oms,
       const execution_flow::DurableCorrectionRecoveryV2* checkpoint);

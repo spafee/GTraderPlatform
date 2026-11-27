@@ -32,8 +32,21 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   struct OpenedCorrection {
     std::unique_ptr<execution_flow::DurableCorrectionRecoveryV2> checkpoint;
     std::unique_ptr<execution::DurableCorrectionJournalV2> journal;
+    StreamKey original_key;
+    std::array<std::uint64_t,3> checkpoint_cut;
+    std::array<std::uint64_t,3> logical_cut;
   };
-  std::vector<OpenedCorrection> correction_locks;
+  std::map<StreamKey,OpenedCorrection> correction_locks;
+  std::map<StreamKey,const execution::ExecutionIngressJournal*> source_by_key;
+  std::map<StreamKey,std::pair<std::uint64_t,std::uint32_t>> wal_cuts;
+  for (const auto& source:subscription->sources) {
+    const auto cut=source->validated_wal_cut();
+    if (!cut ||
+        !source_by_key.emplace(key(source->stream()),source.get()).second ||
+        !wal_cuts.emplace(key(source->stream()),*cut).second)
+      return std::nullopt;
+  }
+  std::map<StreamKey,StreamKey> correction_targets;
   std::set<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>> executions;
   std::set<std::tuple<std::uint64_t,std::uint64_t,
@@ -48,6 +61,42 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
   for (const auto& source : registry.sources())
     if (!identities.emplace(key(source.stream),
             std::pair{source.device,source.inode}).second)
+      return std::nullopt;
+  for (const auto& [source_key,location]:contexts) {
+    if (!source_by_key.count(source_key)) return std::nullopt;
+    auto checkpoint=std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
+        location->checkpoint_path);
+    if (!checkpoint->healthy() || !checkpoint->checkpointed() ||
+        !checkpoint->binding().correction_file.device)
+      return std::nullopt;
+    const auto checkpoint_cut=checkpoint->validated_checkpoint_cut();
+    if (!checkpoint_cut) return std::nullopt;
+    const auto& target=checkpoint->binding().original_source;
+    const StreamKey original_key{target.tenant_id,target.producer_id,
+                                 target.partition_key,target.epoch};
+    if (!source_by_key.count(original_key) ||
+        !correction_targets.emplace(original_key,source_key).second)
+      return std::nullopt;
+    auto corrections=std::make_unique<execution::DurableCorrectionJournalV2>(
+        location->correction_path,
+        execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint->binding().correction_file);
+    if (!corrections->healthy() || !corrections->file_identity() ||
+        corrections->records().size()!=1)
+      return std::nullopt;
+    const auto logical_cut=corrections->validated_durable_cut(
+        corrections->records().front());
+    if (!logical_cut) return std::nullopt;
+    for (const auto& correction:corrections->records())
+      if (!correction_ids.emplace(correction.tenant_id,correction.venue_id,
+              correction.target.venue_session_id,
+              correction.correction_id).second) return std::nullopt;
+    correction_locks.emplace(source_key,OpenedCorrection{
+        std::move(checkpoint),std::move(corrections),original_key,
+        *checkpoint_cut,*logical_cut});
+  }
+  for (const auto& [original_key,source_key]:correction_targets)
+    if (original_key!=source_key && contexts.count(original_key))
       return std::nullopt;
   const auto add=[&](const Key& position,std::int64_t change) {
     auto& current=result.deltas_[position];
@@ -75,12 +124,30 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     PositionSnapshotSourceV2 source{stream,identity->second.first,
         identity->second.second,journal->last_durable_sequence(),
         journal->last_classified_sequence(),facts.size(),0,0,0,false};
-    const auto found=contexts.find(key(stream));
-    if (found==contexts.end()) {
+    const auto found=correction_locks.find(key(stream));
+    if (found==correction_locks.end()) {
       if (!journal->raw_corrections().empty() ||
           journal->last_durable_sequence()!=
               journal->last_classified_sequence()) return std::nullopt;
-      for (const auto& fact : facts) {
+      if (!correction_targets.count(key(stream)))
+        for (const auto& fact : facts) {
+          if (fact.quantity_lots>
+              static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::nullopt;
+          const auto lots=static_cast<std::int64_t>(fact.quantity_lots);
+          if (!add({fact.envelope.tenant_id,fact.account_id,fact.instrument_id},
+                   fact.side==contracts::Side::Buy ? lots : -lots))
+            return std::nullopt;
+        }
+      token.sources.push_back(source);
+      continue;
+    }
+    auto& correction=*found->second.journal;
+    auto& checkpoint=*found->second.checkpoint;
+    const auto original=source_by_key.find(found->second.original_key);
+    if (original==source_by_key.end()) return std::nullopt;
+    if (found->second.original_key!=key(stream))
+      for (const auto& fact:facts) {
         if (fact.quantity_lots>
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
           return std::nullopt;
@@ -89,51 +156,34 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
                  fact.side==contracts::Side::Buy ? lots : -lots))
           return std::nullopt;
       }
-      token.sources.push_back(source);
-      continue;
-    }
-    const auto& location=*found->second;
-    auto checkpoint=std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
-        location.checkpoint_path);
-    if (!checkpoint->healthy() || !checkpoint->checkpointed() ||
-        !checkpoint->binding().correction_file.device)
-      return std::nullopt;
-    auto corrections=std::make_unique<execution::DurableCorrectionJournalV2>(
-        location.correction_path,
-        execution::CorrectionJournalOpenModeV2::RecoverExisting,
-        checkpoint->binding().correction_file);
-    if (!corrections->healthy()) return std::nullopt;
-    const auto correction_file=corrections->file_identity();
-    if (!correction_file) return std::nullopt;
-    for (const auto& correction : corrections->records())
-      if (!correction_ids.emplace(correction.tenant_id,correction.venue_id,
-              correction.target.venue_session_id,
-              correction.correction_id).second) return std::nullopt;
-    auto contribution=rebuild(*journal,*corrections,oms,*checkpoint);
+    auto contribution=rebuild_checked(*original->second,*journal,
+                                      correction,oms,&checkpoint);
     if (!contribution) return std::nullopt;
     for (const auto& [position,change] : contribution->deltas_)
       if (!add(position,change)) return std::nullopt;
-    source.correction_id=checkpoint->binding().correction_id;
+    const auto correction_file=correction.file_identity();
+    if (!correction_file) return std::nullopt;
+    source.correction_id=checkpoint.binding().correction_id;
     source.correction_device=correction_file->device;
     source.correction_inode=correction_file->inode;
     source.reconciled=true;
     token.sources.push_back(source);
-    correction_locks.push_back(
-        {std::move(checkpoint),std::move(corrections)});
-    contexts.erase(found);
   }
-  if (!contexts.empty() || !manifest.matches(registry) ||
+  if (!manifest.matches(registry) ||
       oms.journal_position()!=oms_position) return std::nullopt;
   for (std::size_t i=0;i<subscription->sources.size();++i) {
     const auto& journal=*subscription->sources[i];
     if (!journal.path_identity_matches() ||
+        journal.validated_wal_cut()!=wal_cuts.at(key(journal.stream())) ||
         journal.last_durable_sequence()!=watermarks[i].first ||
         journal.last_classified_sequence()!=watermarks[i].second)
       return std::nullopt;
   }
-  for (const auto& lock : correction_locks)
-    if (!lock.checkpoint->path_identity_matches() ||
-        !lock.journal->path_identity_matches()) return std::nullopt;
+  for (const auto& [source_key,lock] : correction_locks)
+    if (lock.checkpoint->validated_checkpoint_cut()!=lock.checkpoint_cut ||
+        lock.journal->validated_durable_cut(
+            lock.journal->records().front())!=lock.logical_cut)
+      return std::nullopt;
   std::sort(token.sources.begin(),token.sources.end(),[&](const auto& a,
       const auto& b) { return key(a.stream)<key(b.stream); });
   result.snapshot_token_=std::move(token);
@@ -144,28 +194,32 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution::ExecutionIngressJournal& ingress,
     const execution::DurableCorrectionJournalV2& corrections,
     const oms::DurableReservationLedger& oms) {
-  return rebuild_checked(ingress,corrections,oms,nullptr);
+  return rebuild_checked(ingress,ingress,corrections,oms,nullptr);
 }
 std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution::ExecutionIngressJournal& ingress,
     const execution::DurableCorrectionJournalV2& corrections,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableCorrectionRecoveryV2& checkpoint) {
-  return rebuild_checked(ingress,corrections,oms,&checkpoint);
+  return rebuild_checked(ingress,ingress,corrections,oms,&checkpoint);
 }
 std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_checked(
-    const execution::ExecutionIngressJournal& ingress,
+    const execution::ExecutionIngressJournal& original_ingress,
+    const execution::ExecutionIngressJournal& correction_ingress,
     const execution::DurableCorrectionJournalV2& corrections,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableCorrectionRecoveryV2* checkpoint) {
-  if (!ingress.healthy() || !corrections.healthy() || !oms.healthy() ||
-      !ingress.path_identity_matches() ||
+  if (!original_ingress.healthy() || !correction_ingress.healthy() ||
+      !corrections.healthy() || !oms.healthy() ||
+      !original_ingress.path_identity_matches() ||
+      !correction_ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches())
     return std::nullopt;
-  const auto stream=ingress.stream();
+  const auto stream=original_ingress.stream();
+  const auto correction_stream=correction_ingress.stream();
   execution::ExecutionCorrectionLedgerV2 chains;
-  const auto facts=ingress.ledger().snapshot();
+  const auto facts=original_ingress.ledger().snapshot();
   for (const auto& fact:facts) {
     if (fact.envelope.tenant_id!=stream.tenant_id ||
         fact.envelope.producer_id!=stream.producer_id ||
@@ -181,19 +235,21 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
   }
   if (corrections.replay_into(chains)!=execution::CorrectionStatusV2::Applied)
     return std::nullopt;
-  if (ingress.raw_corrections().size()!=corrections.records().size())
+  if (correction_ingress.raw_corrections().size()!=corrections.records().size())
     return std::nullopt;
-  const auto classified=ingress.last_classified_sequence();
-  const auto durable=ingress.last_durable_sequence();
+  const auto classified=correction_ingress.last_classified_sequence();
+  const auto durable=correction_ingress.last_durable_sequence();
+  bool durably_classified=false;
   if (corrections.records().empty()) {
     if (classified!=durable) return std::nullopt;
   } else {
     const auto correction_sequence=corrections.records().front().producer_sequence;
-    const bool legacy_tail=
+    const bool legacy_tail=&original_ingress==&correction_ingress &&
         classified!=std::numeric_limits<std::uint64_t>::max() &&
         classified+1==correction_sequence && durable==correction_sequence;
-    const auto classification_tail=ingress.observed_classification_tail();
-    const bool durably_classified=classified==durable &&
+    const auto classification_tail=
+        correction_ingress.observed_classification_tail();
+    durably_classified=classified==durable &&
         correction_sequence<=durable &&
         classification_tail && classification_tail->empty();
     if (correction_sequence==0 ||
@@ -204,7 +260,14 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
       (!checkpoint || !checkpoint->checkpointed() ||
        !checkpoint->path_identity_matches() ||
        corrections.records().size()!=1)) return std::nullopt;
+  std::optional<std::array<std::uint64_t,3>> logical_cut;
   for (const auto& correction:corrections.records()) {
+    logical_cut=corrections.validated_durable_cut(correction);
+    if (!logical_cut || !correction_ingress.validated_raw_correction_cut(
+            correction)) return std::nullopt;
+    if (durably_classified &&
+        correction_ingress.validated_classification_cut(correction)!=logical_cut)
+      return std::nullopt;
     const auto& binding=checkpoint->binding();
     if (binding.correction_file.device &&
         !corrections.matches_file_identity(binding.correction_file))
@@ -212,9 +275,23 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
     if (binding.target.tie()!=correction.target.tie() ||
         binding.correction_id!=correction.correction_id ||
         binding.correction_source.tie()!=correction.source_key.tie() ||
-        binding.original_source.tie()!=correction.target_source_key.tie())
+        binding.original_source.tie()!=correction.target_source_key.tie() ||
+        std::tuple{correction.source_key.tenant_id,
+                   correction.source_key.producer_id,
+                   correction.source_key.partition_key,
+                   correction.source_key.epoch}!=
+            std::tuple{correction_stream.tenant_id,
+                       correction_stream.producer_id,
+                       correction_stream.partition_key,
+                       correction_stream.epoch} ||
+        std::tuple{correction.target_source_key.tenant_id,
+                   correction.target_source_key.producer_id,
+                   correction.target_source_key.partition_key,
+                   correction.target_source_key.epoch}!=
+            std::tuple{stream.tenant_id,stream.producer_id,
+                       stream.partition_key,stream.epoch})
       return std::nullopt;
-    const auto& raw=ingress.raw_corrections();
+    const auto& raw=correction_ingress.raw_corrections();
     if (std::none_of(raw.begin(),raw.end(),[&](const auto& event) {
           return event.tie()==correction.tie();
         })) return std::nullopt;
@@ -224,7 +301,9 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
              value.venue_session_id==correction.target.venue_session_id &&
              value.execution_id==correction.target.execution_id;
     });
-    if (fact==facts.end()) return std::nullopt;
+    if (fact==facts.end() ||
+        fact->envelope.event_id!=correction.target_source_key.event_id)
+      return std::nullopt;
     if (correction.kind==execution::CorrectionKindV2::Replace) {
       if (!correction.replacement ||
           correction.replacement->account_id!=fact->account_id ||
@@ -262,13 +341,22 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
       return std::nullopt;
     current+=change;
   }
-  if (!ingress.path_identity_matches() ||
+  if (!original_ingress.path_identity_matches() ||
+      !correction_ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches() ||
-      ingress.last_classified_sequence()!=classified ||
-      ingress.last_durable_sequence()!=durable ||
+      correction_ingress.last_classified_sequence()!=classified ||
+      correction_ingress.last_durable_sequence()!=durable ||
       (checkpoint && !checkpoint->path_identity_matches()))
     return std::nullopt;
+  if (!corrections.records().empty()) {
+    const auto& correction=corrections.records().front();
+    if (corrections.validated_durable_cut(correction)!=logical_cut ||
+        !correction_ingress.validated_raw_correction_cut(correction) ||
+        (durably_classified &&
+         correction_ingress.validated_classification_cut(correction)!=logical_cut))
+      return std::nullopt;
+  }
   return result;
 }
 std::optional<std::int64_t> PositionDeltaProjectionV2::delta_lots(

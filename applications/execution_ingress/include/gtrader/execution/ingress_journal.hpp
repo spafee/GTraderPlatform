@@ -187,6 +187,13 @@ public:
   // or after recovery. Returns unavailable if that prefix changed in place.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
   validated_raw_correction_cut(const ExecutionCorrectionV2& event) const;
+  // Confirm the observed GTW6 marker and return its bound GTC2 cut.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
+  validated_classification_cut(const ExecutionCorrectionV2& event) const;
+  // Confirm that the complete recovered or appended WAL still matches its
+  // observed byte cut, including ordinary facts before a correction.
+  [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
+  validated_wal_cut() const;
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;

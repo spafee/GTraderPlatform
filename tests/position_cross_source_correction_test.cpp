@@ -1,0 +1,250 @@
+#include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/positions/position_delta_projection_v2.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <filesystem>
+#include <fcntl.h>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+int main() {
+  using namespace gtrader;
+  namespace fs=std::filesystem;
+  std::string pattern="/tmp/gtrader-position-cross-source-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const fs::path dir(pattern);
+  const auto old_path=dir/"old.gtw", next_path=dir/"next.gtw";
+  const auto gtc_path=dir/"next.gtc", gtr_path=dir/"next.gtr";
+  const auto oms_path=dir/"oms.omj", registry_path=dir/"registry.gts";
+  const auto manifest_path=dir/"manifest.gtm";
+  const execution::IngressStreamV1 old_stream{1,90,7,42};
+  const execution::IngressStreamV1 next_stream{1,90,7,43};
+  const execution::ExecutionTargetKeyV2 target{1,7,4001,500};
+  const execution::SourceEventKeyV2 original_key{1,90,7,42,700};
+  const execution::SourceEventKeyV2 correction_key{1,90,7,43,801};
+  execution::ExecutionCorrectionV2 reverse{
+      801,1,7,90,43,2,900,700,target,0,1,
+      execution::CorrectionKindV2::Reverse};
+  reverse.source_key=correction_key;
+  reverse.target_source_key=original_key;
+  {
+    execution::ExecutionIngressJournal original(old_path,old_stream);
+    execution::ExecutionIngressJournal next(next_path,next_stream);
+    auto corrections=std::make_unique<execution::DurableCorrectionJournalV2>(
+        gtc_path);
+    oms::DurableReservationLedger oms(oms_path);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(original.healthy() && next.healthy() && corrections->healthy());
+    assert(registry.register_source(original) && registry.register_source(next));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{old_stream,next_stream}));
+    const execution_flow::CorrectionBindingV2 binding{
+        target,original_key,correction_key,900,93};
+    const auto bound=execution_flow::bind_correction_file(binding,*corrections);
+    assert(bound);
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path,*bound);
+    const execution::TradeReportV1 original_fill{
+        {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
+        contracts::Side::Buy,4,100};
+    const execution::TradeReportV1 next_fill{
+        {800,1,7,90,1,800,700,1},501,902,1,20,4002,7,99,
+        contracts::Side::Sell,2,100};
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
+           oms::Status::Ok);
+    assert(original.append(original_fill).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(next.append(next_fill).ack==execution::AckLevel::BusinessApplied);
+    assert(next.commit_raw_correction(reverse).ack==
+           execution::AckLevel::DurableCommitted);
+    assert(corrections->commit(reverse)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    corrections.reset();
+    corrections=std::make_unique<execution::DurableCorrectionJournalV2>(
+        gtc_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint.binding().correction_file);
+    assert(corrections->healthy());
+    assert(checkpoint.reconcile(original,next,*corrections,oms)==
+           execution_flow::CorrectionFlowStatusV2::Applied);
+  }
+  const positions::CorrectionSourceLocationV2 location{
+      next_stream,gtc_path,gtr_path};
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(registry.healthy() && manifest && oms.healthy());
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location}));
+  }
+  {
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path);
+    execution::DurableCorrectionJournalV2 corrections(
+        gtc_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint.binding().correction_file);
+    execution::ExecutionIngressJournal next(
+        next_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(checkpoint.checkpointed() && corrections.healthy() && next.healthy());
+    assert(next.classify_raw_correction(reverse,corrections)==
+           execution::RawCorrectionClassificationStatusV1::Classified);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(registry.healthy() && manifest && oms.healthy());
+    const auto projected=positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location});
+    assert(projected);
+    assert(projected->delta_lots(1,10,99)==0);
+    assert(projected->delta_lots(1,20,99)==-2);
+    assert(projected->snapshot_token());
+    assert(projected->snapshot_token()->sources.size()==2);
+    assert(projected->snapshot_token()->sources[1].correction_id==900);
+    assert(projected->snapshot_token()->sources[1].reconciled);
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{}));
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location,location}));
+    for (const auto& path:{old_path,gtc_path,gtr_path}) {
+      const auto saved=path.string()+".saved";
+      fs::rename(path,saved);
+      assert(!positions::PositionDeltaProjectionV2::rebuild(
+          *manifest,registry,oms,{location}));
+      fs::rename(saved,path);
+    }
+    const auto saved=gtc_path.string()+".saved";
+    fs::rename(gtc_path,saved);
+    fs::copy_file(saved,gtc_path);
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location}));
+    fs::remove(gtc_path);
+    fs::rename(saved,gtc_path);
+  }
+  {
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path);
+    execution::DurableCorrectionJournalV2 observed(
+        gtc_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint.binding().correction_file);
+    execution::ExecutionIngressJournal next(
+        next_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(checkpoint.checkpointed() && observed.healthy() && next.healthy());
+    const auto classified=next.validated_classification_cut(reverse);
+    assert(classified && classified==observed.validated_durable_cut(reverse));
+    const auto alternate_path=dir/"alternate.gtc";
+    execution::DurableCorrectionJournalV2 alternate(alternate_path);
+    auto changed=reverse;
+    changed.correction_id=901;
+    assert(alternate.commit(changed)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    const auto count=fs::file_size(gtc_path);
+    assert(count==fs::file_size(alternate_path));
+    std::vector<std::uint8_t> saved(count),replacement(count);
+    const int fd=::open(gtc_path.c_str(),O_RDWR);
+    const int other=::open(alternate_path.c_str(),O_RDONLY);
+    assert(fd>=0 && other>=0);
+    assert(::pread(fd,saved.data(),count,0)==static_cast<ssize_t>(count));
+    assert(::pread(other,replacement.data(),count,0)==
+           static_cast<ssize_t>(count));
+    assert(::pwrite(fd,replacement.data(),count,0)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(!observed.validated_durable_cut(reverse));
+    assert(::pwrite(fd,saved.data(),count,0)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(observed.validated_durable_cut(reverse)==classified);
+    assert(::pwrite(fd,replacement.data(),count,count)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(!observed.validated_durable_cut(reverse));
+    assert(::ftruncate(fd,static_cast<off_t>(count))==0 && ::fsync(fd)==0);
+    assert(observed.validated_durable_cut(reverse)==classified);
+    assert(::close(other)==0 && ::close(fd)==0);
+  }
+  {
+    execution::ExecutionIngressJournal original(
+        old_path,old_stream,{},execution::IngressOpenMode::RecoverExisting);
+    const auto original_cut=original.validated_wal_cut();
+    assert(original.healthy() && original_cut);
+    const auto alternate_path=dir/"alternate-old.gtw";
+    execution::ExecutionIngressJournal alternate(alternate_path,old_stream);
+    const execution::TradeReportV1 changed{
+        {700,1,7,90,10,800,700,1},777,901,1,10,4001,7,99,
+        contracts::Side::Buy,4,100};
+    assert(alternate.append(changed).ack==execution::AckLevel::BusinessApplied);
+    const auto count=fs::file_size(old_path);
+    assert(count==fs::file_size(alternate_path));
+    std::vector<std::uint8_t> saved(count),replacement(count);
+    const int fd=::open(old_path.c_str(),O_RDWR);
+    const int other=::open(alternate_path.c_str(),O_RDONLY);
+    assert(fd>=0 && other>=0);
+    assert(::pread(fd,saved.data(),count,0)==static_cast<ssize_t>(count));
+    assert(::pread(other,replacement.data(),count,0)==
+           static_cast<ssize_t>(count));
+    assert(::pwrite(fd,replacement.data(),count,0)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(!original.validated_wal_cut());
+    assert(::pwrite(fd,saved.data(),count,0)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(original.validated_wal_cut()==original_cut);
+    assert(::close(other)==0 && ::close(fd)==0);
+  }
+  {
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path);
+    const auto original_cut=checkpoint.validated_checkpoint_cut();
+    assert(checkpoint.healthy() && original_cut);
+    auto changed=checkpoint.binding();
+    changed.oms_command_id=94;
+    const auto alternate_path=dir/"alternate.gtr";
+    execution_flow::DurableCorrectionRecoveryV2 alternate(
+        alternate_path,changed);
+    assert(alternate.healthy());
+    const auto count=fs::file_size(alternate_path);
+    assert(fs::file_size(gtr_path)==2*count);
+    std::vector<std::uint8_t> saved(count),replacement(count);
+    const int fd=::open(gtr_path.c_str(),O_RDWR);
+    const int other=::open(alternate_path.c_str(),O_RDONLY);
+    assert(fd>=0 && other>=0);
+    assert(::pread(fd,saved.data(),count,0)==static_cast<ssize_t>(count));
+    assert(::pread(other,replacement.data(),count,0)==
+           static_cast<ssize_t>(count));
+    assert(::pwrite(fd,replacement.data(),count,0)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(!checkpoint.validated_checkpoint_cut());
+    assert(::pwrite(fd,saved.data(),count,0)==
+           static_cast<ssize_t>(count) && ::fsync(fd)==0);
+    assert(checkpoint.validated_checkpoint_cut()==original_cut);
+    assert(::close(other)==0 && ::close(fd)==0);
+  }
+  {
+    execution::ExecutionIngressJournal next(
+        next_path,next_stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(next.healthy());
+    assert(next.append_non_economic({802,1,7,90,3,800,700,1}).ack==
+           execution::AckLevel::BusinessApplied);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(registry.healthy() && manifest && oms.healthy());
+    const auto projected=positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{location});
+    assert(projected && projected->delta_lots(1,10,99)==0 &&
+           projected->delta_lots(1,20,99)==-2);
+    assert(projected->snapshot_token()->sources[1].durable_sequence==3);
+    assert(projected->snapshot_token()->sources[1].classified_sequence==3);
+  }
+  fs::remove_all(dir);
+}
