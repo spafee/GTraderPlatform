@@ -9,6 +9,7 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
 
 #include <filesystem>
+#include <atomic>
 
 namespace gtrader::ems {
 enum class Gro2ClaimStatusV1 : std::uint8_t {
@@ -19,13 +20,20 @@ enum class Gro2ClaimStatusV1 : std::uint8_t {
 class DurableGrc1RouteOutboxV1 {
   std::filesystem::path grc1_path_;
   Gro2WalV1 wal_;
+  std::atomic<bool>* pause_before_gateway_publish_{};
+  std::atomic<bool>* entered_before_gateway_publish_{};
+  void pause_before_publish() const noexcept;
 public:
   DurableGrc1RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc1_path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
-      std::function<int(int)> sync={})
+      std::function<int(int)> sync={},
+      std::atomic<bool>* pause_before_gateway_publish=nullptr,
+      std::atomic<bool>* entered_before_gateway_publish=nullptr)
       :grc1_path_(std::move(grc1_path)),
-       wal_(std::move(gro2_path),mode,std::move(sync)) {}
+       wal_(std::move(gro2_path),mode,std::move(sync)),
+       pause_before_gateway_publish_(pause_before_gateway_publish),
+       entered_before_gateway_publish_(entered_before_gateway_publish) {}
   [[nodiscard]] bool healthy() const noexcept { return wal_.healthy(); }
   [[nodiscard]] Gro2ReadyStatusV1 enqueue_ready(
       std::uint64_t plan_id,

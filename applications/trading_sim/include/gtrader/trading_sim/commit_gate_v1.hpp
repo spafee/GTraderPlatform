@@ -95,6 +95,24 @@ public:
   }
 };
 
+// Held by the background Outbox through Gateway queue publication. Dropping
+// it releases the lease on every claim outcome, including exceptions.
+class RouteClaimLeaseV1 {
+  friend class CommitGateV1;
+  std::atomic<std::uint32_t>* state_{};
+  explicit RouteClaimLeaseV1(std::atomic<std::uint32_t>* state) noexcept
+      :state_(state) {}
+public:
+  RouteClaimLeaseV1(const RouteClaimLeaseV1&)=delete;
+  RouteClaimLeaseV1& operator=(const RouteClaimLeaseV1&)=delete;
+  RouteClaimLeaseV1(RouteClaimLeaseV1&& other) noexcept
+      :state_(other.state_) { other.state_=nullptr; }
+  RouteClaimLeaseV1& operator=(RouteClaimLeaseV1&&)=delete;
+  ~RouteClaimLeaseV1() {
+    if (state_) state_->fetch_sub(1U,std::memory_order_release);
+  }
+};
+
 enum class CommitGatePollStatusV1 : std::uint8_t {
   Idle,Pending,BusinessApplied,Faulted,WrongThread
 };
@@ -131,6 +149,8 @@ class CommitGateV1 {
   RiskOmsStatusV1 last_prepared_status_{RiskOmsStatusV1::Invalid};
   bool initialized_{};
   std::atomic<bool> faulted_{};
+  [[nodiscard]] std::optional<RouteClaimLeaseV1>
+  acquire_route_claim() const noexcept;
   void fail() noexcept {
     faulted_.store(true,std::memory_order_release);
     pending_.reset();
@@ -166,8 +186,17 @@ public:
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
   }
+  // Call on the owner before the first execution fill. No GRC1 request may
+  // remain prepared or awaiting its durable ACK at that transition.
+  [[nodiscard]] bool quiescent() const noexcept {
+    return initialized_ && !faulted() &&
+        owner_==std::this_thread::get_id() && !pending_ &&
+        !state_.grc1_pending_ &&
+        port_.operational && port_.operational(port_.context);
+  }
   [[nodiscard]] bool operational() const noexcept {
-    return instance_id_ && initialized_ && !faulted() && port_.operational &&
+    return instance_id_ && initialized_ && !faulted() &&
+        state_.grc1_compatible() && port_.operational &&
         port_.operational(port_.context);
   }
   [[nodiscard]] bool operational_for(
@@ -180,6 +209,10 @@ public:
     return operational() && receipt.issuer_==this &&
         receipt.issuer_id_==instance_id_;
   }
+  [[nodiscard]] std::optional<RouteClaimLeaseV1> try_route_claim(
+      const VerifiedRiskOmsCutV1& cut) const noexcept;
+  [[nodiscard]] std::optional<RouteClaimLeaseV1> try_route_claim(
+      const ReplayedRiskOmsReceiptV1& receipt) const noexcept;
 };
 
 } // namespace gtrader::trading_sim

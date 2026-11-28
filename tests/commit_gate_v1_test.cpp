@@ -201,6 +201,92 @@ int main() {
   assert(!wrong_gate.replayed_receipt(1));
   replay_worker.stop();
   std::filesystem::remove(path);
+  {
+    PreallocatedRiskOmsV1 fill_state(1,1,2,2,4,1,2,1);
+    assert(fill_state.preload_limit({1,10,99},10));
+    assert(fill_state.preload_order(
+        {1,901,1,10,7,99,8,contracts::Side::Buy}));
+    assert(fill_state.seal());
+    const auto fill_fingerprint=fill_state.preload_fingerprint(7,11);
+    assert(fill_fingerprint && *fill_fingerprint!=*fingerprint);
+    const auto fill_path=std::filesystem::path(directory)/"fill.grc1";
+    std::atomic<bool> fill_paused{true};
+    Grc1WorkerHooksV1 fill_hooks;
+    fill_hooks.pause_before_pop=&fill_paused;
+    AsyncRiskOmsJournalWorkerV1 fill_worker(
+        fill_path,{7,11,*fill_fingerprint},2,2,4,fill_hooks);
+    assert(fill_worker.start()==Grc1WorkerStartStatusV1::Ready);
+    assert(fill_worker.bind_owner());
+    CommitGateV1 fill_gate(
+        fill_state,make_grc1_worker_port(fill_worker),7,11);
+    assert(fill_gate.initialize()==CommitGateInitStatusV1::Ready);
+    assert(fill_gate.quiescent());
+    BoundTradeV1 fill_trade{};
+    fill_trade.report.envelope={41,1,7,70,1,500,0,1};
+    fill_trade.report.execution_id=101;
+    fill_trade.report.order_id=901;
+    fill_trade.report.order_revision=1;
+    fill_trade.report.account_id=10;
+    fill_trade.report.venue_session_id=31;
+    fill_trade.report.venue_id=7;
+    fill_trade.report.instrument_id=99;
+    fill_trade.report.side=contracts::Side::Buy;
+    fill_trade.report.quantity_lots=2;
+    fill_trade.report.price_ticks=100;
+    fill_trade.route_plan_id=500;
+    fill_trade.expected_venue_session_id=31;
+    fill_trade.risk_token=1;
+    fill_trade.reservation_id=801;
+    assert(fill_gate.submit(command).status==
+           CommitGateSubmitStatusV1::TransportAccepted);
+    assert(!fill_gate.quiescent());
+    assert(fill_state.prepare_trade(fill_trade).status()==
+           TradeApplyStatusV1::Grc1Pending);
+    fill_paused.store(false,std::memory_order_release);
+    CommitGatePollResultV1 fill_result;
+    const auto fill_deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    do {
+      fill_result=fill_gate.poll();
+      if (fill_result.status!=CommitGatePollStatusV1::Pending) break;
+      std::this_thread::yield();
+    } while (std::chrono::steady_clock::now()<fill_deadline);
+    assert(fill_result.status==CommitGatePollStatusV1::BusinessApplied);
+    assert(fill_result.cut && fill_gate.quiescent() &&
+           fill_gate.operational_for(*fill_result.cut));
+    auto later=command;
+    later.risk_command_id=2;
+    later.oms_command_id=12;
+    later.intent.intent_id=101;
+    later.reservation_id=802;
+    const auto prepared_fill=fill_state.prepare_trade(fill_trade);
+    assert(prepared_fill.status()==TradeApplyStatusV1::Ready);
+    assert(fill_gate.prepare_submission(later)==
+           CommitGatePrepareStatusV1::Ready);
+    assert(!fill_gate.quiescent());
+    assert(fill_state.apply_trade(prepared_fill)==
+           TradeApplyStatusV1::Grc1Pending);
+    assert(fill_state.reserved_lots({1,10,99})==4);
+    fill_gate.publish_prepared();
+    const auto second_deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    do {
+      fill_result=fill_gate.poll();
+      if (fill_result.status!=CommitGatePollStatusV1::Pending) break;
+      std::this_thread::yield();
+    } while (std::chrono::steady_clock::now()<second_deadline);
+    assert(fill_result.status==CommitGatePollStatusV1::BusinessApplied);
+    assert(fill_gate.quiescent());
+    assert(fill_state.apply_trade(fill_state.prepare_trade(fill_trade))==
+           TradeApplyStatusV1::Applied);
+    assert(!fill_gate.operational_for(*fill_result.cut));
+    const auto denied=fill_gate.submit(later);
+    assert(denied.status==CommitGateSubmitStatusV1::Unrecordable &&
+           denied.prepared_status==RiskOmsStatusV1::CausalCutRequired &&
+           fill_worker.pending_requests()==0);
+    fill_worker.stop();
+    std::filesystem::remove(fill_path);
+  }
   for (int variant=0;variant<2;++variant) {
     const auto bad_path=std::filesystem::path(directory)/
         (variant ? "bad-token.grc1" : "bad-status.grc1");

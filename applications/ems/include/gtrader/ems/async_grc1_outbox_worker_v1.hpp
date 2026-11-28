@@ -32,6 +32,8 @@ struct AsyncOutboxWorkerHooksV1 {
   std::atomic<bool>* pause_before_pop{};
   std::atomic<bool>* pause_before_publish{};
   std::atomic<bool>* entered_before_publish{};
+  std::atomic<bool>* pause_before_gateway_publish{};
+  std::atomic<bool>* entered_before_gateway_publish{};
   std::function<int(int)> sync;
 };
 // The journals have one owner after construction. No mutable alias is

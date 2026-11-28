@@ -33,7 +33,9 @@ void AsyncGrc1OutboxWorkerV1::run() noexcept {
       return;
     }
     DurableGrc1RouteOutboxV1 outbox(gro2_path_,grc1_path_,
-        Gro2WalOpenModeV1::CreateIfMissing,hooks_.sync);
+        Gro2WalOpenModeV1::CreateIfMissing,hooks_.sync,
+        hooks_.pause_before_gateway_publish,
+        hooks_.entered_before_gateway_publish);
     const bool healthy=outbox.healthy();
     ready_.store(healthy,std::memory_order_release);
     startup_done_.store(true,std::memory_order_release);

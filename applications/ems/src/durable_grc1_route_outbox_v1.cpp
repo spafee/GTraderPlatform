@@ -3,9 +3,17 @@
 #include <algorithm>
 #include <bit>
 #include <set>
+#include <thread>
 #include <tuple>
 
 namespace gtrader::ems {
+void DurableGrc1RouteOutboxV1::pause_before_publish() const noexcept {
+  if (entered_before_gateway_publish_)
+    entered_before_gateway_publish_->store(true,std::memory_order_release);
+  while (pause_before_gateway_publish_ &&
+         pause_before_gateway_publish_->load(std::memory_order_acquire))
+    std::this_thread::yield();
+}
 namespace {
 std::uint64_t path_hash(const std::filesystem::path& path) {
   std::uint64_t hash=14695981039346656037ULL;
@@ -197,6 +205,8 @@ Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_fresh(
   const auto state=wal_.unknown(plan_id);
   if (!state) return Gro2ClaimStatusV1::Missing;
   if (*state) return Gro2ClaimStatusV1::AlreadyUnknown;
+  auto lease=gate.try_route_claim(cut);
+  if (!lease) return Gro2ClaimStatusV1::Unavailable;
   if (!gate.operational_for(cut) ||
       enqueue_ready(plan_id,cut,reference,decisions,candidate,manifest,
                     registry,sources)!=Gro2ReadyStatusV1::Replay)
@@ -234,6 +244,7 @@ Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_fresh(
       wal_.unknown(plan_id)!=true) {
     return Gro2ClaimStatusV1::Unavailable;
   }
+  pause_before_publish();
   gateway_queue.publish_reserved();
   return Gro2ClaimStatusV1::Claimed;
 }
@@ -253,6 +264,8 @@ Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_recovered(
   const auto state=wal_.unknown(plan_id);
   if (!state) return Gro2ClaimStatusV1::Missing;
   if (*state) return Gro2ClaimStatusV1::AlreadyUnknown;
+  auto lease=gate.try_route_claim(receipt);
+  if (!lease) return Gro2ClaimStatusV1::Unavailable;
   const auto matches_ready=[&] {
     const auto expected=validated_record(grc1_path_,plan_id,receipt,
         reference,decisions,candidate,manifest,registry,sources);
@@ -291,6 +304,7 @@ Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_recovered(
       wal_.unknown(plan_id)!=true) {
     return Gro2ClaimStatusV1::Unavailable;
   }
+  pause_before_publish();
   gateway_queue.publish_reserved();
   return Gro2ClaimStatusV1::Claimed;
 }

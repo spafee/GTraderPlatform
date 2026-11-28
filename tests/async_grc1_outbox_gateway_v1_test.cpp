@@ -83,7 +83,7 @@ int main() {
          second_candidate->intent.intent_id!=candidate->intent.intent_id);
 
   auto state=std::make_shared<trading_sim::PreallocatedRiskOmsV1>(
-      1,2,2,2,4);
+      1,2,2,2,4,1,2,1);
   assert(state->preload_limit({1,10,99},10));
   assert(state->preload_order({1,901,1,10,7,99,8,contracts::Side::Buy}));
   assert(state->preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
@@ -343,6 +343,68 @@ int main() {
   assert(race_submit.load(std::memory_order_acquire)==
          ems::AsyncOutboxSubmitStatusV1::Accepted &&
          unresolved.size()==1 && unresolved[0]==74);
+  assert(gate->quiescent());
+  std::atomic<bool> pause_gateway_publish{true},gateway_publish_entered{};
+  ems::AsyncOutboxWorkerHooksV1 lease_hooks;
+  lease_hooks.pause_before_gateway_publish=&pause_gateway_publish;
+  lease_hooks.entered_before_gateway_publish=&gateway_publish_entered;
+  ems::GatewayClaimQueueV1 lease_claims(1);
+  gateway_sim::AsyncSimulatedGatewayV1 lease_gateway(lease_claims,1);
+  assert(lease_gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(lease_gateway.bind_response_owner());
+  ems::AsyncGrc1OutboxWorkerV1 lease_outbox(
+      root/"lease.gro2",grc_path,lease_claims,1,1,{evidence},lease_hooks);
+  assert(lease_outbox.start()==ems::AsyncOutboxStartStatusV1::Ready);
+  assert(lease_outbox.bind_owner());
+  assert(lease_outbox.submit_fresh(90,*applied.cut)==
+         ems::AsyncOutboxSubmitStatusV1::Accepted);
+  const auto lease_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!gateway_publish_entered.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now()<lease_deadline)
+    std::this_thread::yield();
+  assert(gateway_publish_entered.load(std::memory_order_acquire));
+  trading_sim::BoundTradeV1 lease_trade{};
+  lease_trade.report.envelope={41,1,7,70,1,90,0,1};
+  lease_trade.report.execution_id=101;
+  lease_trade.report.order_id=901;
+  lease_trade.report.order_revision=1;
+  lease_trade.report.account_id=10;
+  lease_trade.report.venue_session_id=31;
+  lease_trade.report.venue_id=7;
+  lease_trade.report.instrument_id=99;
+  lease_trade.report.side=contracts::Side::Buy;
+  lease_trade.report.quantity_lots=2;
+  lease_trade.report.price_ticks=100;
+  lease_trade.route_plan_id=90;
+  lease_trade.expected_venue_session_id=31;
+  lease_trade.risk_token=applied.cut->admission().token;
+  lease_trade.reservation_id=801;
+  const auto lease_prepared=state->prepare_trade(lease_trade);
+  assert(lease_prepared.status()==trading_sim::TradeApplyStatusV1::Ready);
+  assert(state->apply_trade(lease_prepared)==
+         trading_sim::TradeApplyStatusV1::ClaimInFlight);
+  assert(state->reserved_lots({1,10,99})==8);
+  pause_gateway_publish.store(false,std::memory_order_release);
+  const auto lease_completion=wait_for<ems::AsyncOutboxCompletionV1>(
+      [&] { return lease_outbox.try_poll(); });
+  assert(lease_completion &&
+         lease_completion->claim==ems::Gro2ClaimStatusV1::Claimed);
+  const auto lease_response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+      [&] { return lease_gateway.try_poll(); });
+  assert(lease_response && lease_response->plan.plan_id==90);
+  assert(state->apply_trade(lease_prepared)==
+         trading_sim::TradeApplyStatusV1::Applied);
+  assert(!gate->operational_for(*applied.cut));
+  assert(lease_outbox.submit_fresh(91,*applied.cut)==
+         ems::AsyncOutboxSubmitStatusV1::Accepted);
+  const auto frozen_completion=wait_for<ems::AsyncOutboxCompletionV1>(
+      [&] { return lease_outbox.try_poll(); });
+  assert(frozen_completion &&
+         frozen_completion->claim==ems::Gro2ClaimStatusV1::Unavailable &&
+         !lease_gateway.try_poll());
+  lease_outbox.stop();
+  lease_gateway.stop();
   journal->stop();
 
   auto replay_journal=std::make_shared<
@@ -352,7 +414,7 @@ int main() {
          trading_sim::Grc1WorkerStartStatusV1::Ready);
   assert(replay_journal->bind_owner());
   auto replay_state=std::make_shared<trading_sim::PreallocatedRiskOmsV1>(
-      1,2,2,2,4);
+      1,2,2,2,4,1,2,1);
   assert(replay_state->preload_limit({1,10,99},10));
   assert(replay_state->preload_order(
       {1,901,1,10,7,99,8,contracts::Side::Buy}));
