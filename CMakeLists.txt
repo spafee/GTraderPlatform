@@ -166,19 +166,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_ems_sim STATIC
+  applications/ems/src/async_grc1_outbox_worker_v1.cpp
   applications/ems/src/route_planner_v1.cpp
-  applications/ems/src/durable_route_outbox_v1.cpp)
+  applications/ems/src/durable_route_outbox_v1.cpp
+  applications/ems/src/gro2_frame_v1.cpp
+  applications/ems/src/gro2_wal_v1.cpp
+  applications/ems/src/durable_grc1_route_outbox_v1.cpp
+  applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
-  gtrader_market_reference gtrader_strategy_sim)
+  gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_ems_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
 add_library(gtrader_gateway_sim STATIC
+  applications/gateway_sim/src/async_simulated_gateway_v1.cpp
   applications/gateway_sim/src/simulated_gateway_v1.cpp
   applications/gateway_sim/src/simulated_terminal_candidate_v1.cpp
   applications/gateway_sim/src/simulated_producer_epoch_v1.cpp)
@@ -342,6 +348,50 @@ if(BUILD_TESTING)
 
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
+  add_executable(gtrader_gro2_frame_v1_test
+    tests/gro2_frame_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_frame_v1_test PRIVATE gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_frame_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_frame_v1 COMMAND gtrader_gro2_frame_v1_test)
+  add_executable(gtrader_gro2_wal_v1_test tests/gro2_wal_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_wal_v1_test PRIVATE gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_wal_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
+  add_executable(gtrader_durable_grc1_route_outbox_v1_test
+    tests/durable_grc1_route_outbox_v1_test.cpp)
+  target_link_libraries(gtrader_durable_grc1_route_outbox_v1_test PRIVATE
+    gtrader_gateway_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_grc1_route_outbox_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME durable_grc1_route_outbox_v1
+    COMMAND gtrader_durable_grc1_route_outbox_v1_test)
+  add_executable(gtrader_gateway_claim_queue_v1_test
+    tests/gateway_claim_queue_v1_test.cpp)
+  target_link_libraries(gtrader_gateway_claim_queue_v1_test PRIVATE
+    gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gateway_claim_queue_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gateway_claim_queue_v1 COMMAND gtrader_gateway_claim_queue_v1_test)
+  add_executable(gtrader_async_grc1_outbox_gateway_v1_test
+    tests/async_grc1_outbox_gateway_v1_test.cpp)
+  target_link_libraries(gtrader_async_grc1_outbox_gateway_v1_test PRIVATE
+    gtrader_gateway_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_async_grc1_outbox_gateway_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME async_grc1_outbox_gateway_v1
+    COMMAND gtrader_async_grc1_outbox_gateway_v1_test)
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

@@ -3,6 +3,8 @@
 #include <gtrader/trading_sim/async_risk_oms_journal_v1.hpp>
 
 #include <cstdint>
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <span>
 #include <thread>
@@ -18,6 +20,7 @@ struct Grc1WorkerPortV1 {
   void (*publish_reserved)(void*) noexcept{};
   std::optional<Grc1AckV1> (*poll_ack)(void*) noexcept{};
   std::optional<Grc1WorkerErrorV1> (*poll_error)(void*) noexcept{};
+  bool (*operational)(void*) noexcept{};
 };
 [[nodiscard]] Grc1WorkerPortV1 make_grc1_worker_port(
     AsyncRiskOmsJournalWorkerV1& worker) noexcept;
@@ -39,15 +42,44 @@ struct CommitGateSubmitResultV1 {
 };
 
 class CommitGateV1;
-class VerifiedRiskOmsCutV1 {
+class ReplayedRiskOmsReceiptV1 {
   friend class CommitGateV1;
+  const CommitGateV1* issuer_{};
+  std::uint64_t issuer_id_{};
   Grc1AckV1 ack_{};
   RiskOmsCommandV1 command_{};
   risk::AdmissionV1 admission_{};
   oms::ReservationView hold_{};
-  VerifiedRiskOmsCutV1(Grc1AckV1 ack,RiskOmsCommandV1 command,
+  ReplayedRiskOmsReceiptV1(const CommitGateV1* issuer,
+      std::uint64_t issuer_id,Grc1AckV1 ack,RiskOmsCommandV1 command,
       risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
-      :ack_(ack),command_(command),admission_(admission),hold_(hold) {}
+      :issuer_(issuer),issuer_id_(issuer_id),ack_(ack),command_(command),
+       admission_(admission),hold_(hold) {}
+public:
+  [[nodiscard]] const Grc1AckV1& ack() const noexcept { return ack_; }
+  [[nodiscard]] const RiskOmsCommandV1& command() const noexcept {
+    return command_;
+  }
+  [[nodiscard]] const risk::AdmissionV1& admission() const noexcept {
+    return admission_;
+  }
+  [[nodiscard]] const oms::ReservationView& hold() const noexcept {
+    return hold_;
+  }
+};
+class VerifiedRiskOmsCutV1 {
+  friend class CommitGateV1;
+  const CommitGateV1* issuer_{};
+  std::uint64_t issuer_id_{};
+  Grc1AckV1 ack_{};
+  RiskOmsCommandV1 command_{};
+  risk::AdmissionV1 admission_{};
+  oms::ReservationView hold_{};
+  VerifiedRiskOmsCutV1(const CommitGateV1* issuer,std::uint64_t issuer_id,
+      Grc1AckV1 ack,RiskOmsCommandV1 command,
+      risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
+      :issuer_(issuer),issuer_id_(issuer_id),ack_(ack),command_(command),
+       admission_(admission),hold_(hold) {}
 public:
   VerifiedRiskOmsCutV1(const VerifiedRiskOmsCutV1&)=default;
   VerifiedRiskOmsCutV1& operator=(const VerifiedRiskOmsCutV1&)=default;
@@ -75,26 +107,50 @@ struct CommitGatePollResultV1 {
 // One owner, one pending economic command. A replayed GRC1 record never
 // yields a fresh VerifiedRiskOmsCutV1.
 class CommitGateV1 {
+  [[nodiscard]] static std::uint64_t next_instance_id() noexcept;
+  [[nodiscard]] static PreallocatedRiskOmsV1& require_state(
+      const std::shared_ptr<PreallocatedRiskOmsV1>& state);
+  [[nodiscard]] static Grc1WorkerPortV1 require_worker(
+      const std::shared_ptr<AsyncRiskOmsJournalWorkerV1>& worker);
   struct Pending {
     Grc1RecordV1 record{};
     PreparedRiskOmsV1 prepared{};
     std::uint32_t frame_crc{};
     bool published{};
   };
+  std::shared_ptr<PreallocatedRiskOmsV1> state_owner_;
+  std::shared_ptr<AsyncRiskOmsJournalWorkerV1> worker_owner_;
   PreallocatedRiskOmsV1& state_;
   Grc1WorkerPortV1 port_{};
+  const std::uint64_t instance_id_{next_instance_id()};
   std::uint64_t partition_{},epoch_{},next_sequence_{1},last_cut_{},
       file_device_{},file_inode_{};
   std::uint32_t crc_running_{0xffffffffU};
   std::thread::id owner_{};
   std::optional<Pending> pending_;
   RiskOmsStatusV1 last_prepared_status_{RiskOmsStatusV1::Invalid};
-  bool initialized_{},faulted_{};
-  void fail() noexcept { faulted_=true; pending_.reset(); }
+  bool initialized_{};
+  std::atomic<bool> faulted_{};
+  void fail() noexcept {
+    faulted_.store(true,std::memory_order_release);
+    pending_.reset();
+  }
 public:
   CommitGateV1(PreallocatedRiskOmsV1& state,Grc1WorkerPortV1 port,
       std::uint64_t partition,std::uint64_t epoch) noexcept
       :state_(state),port_(port),partition_(partition),epoch_(epoch) {}
+  // Async consumers use this owner-bearing constructor so a borrowed
+  // worker port and state cannot expire before the Gate itself.
+  CommitGateV1(std::shared_ptr<PreallocatedRiskOmsV1> state,
+      std::shared_ptr<AsyncRiskOmsJournalWorkerV1> worker,
+      std::uint64_t partition,std::uint64_t epoch)
+      :state_owner_(std::move(state)),worker_owner_(std::move(worker)),
+       state_(require_state(state_owner_)),
+       port_(require_worker(worker_owner_)),
+       partition_(partition),epoch_(epoch) {}
+  [[nodiscard]] bool owns_dependencies() const noexcept {
+    return state_owner_ && worker_owner_;
+  }
   [[nodiscard]] CommitGateInitStatusV1 initialize() noexcept;
   [[nodiscard]] CommitGateSubmitResultV1 submit(
       const RiskOmsCommandV1& command) noexcept;
@@ -103,7 +159,27 @@ public:
   // Valid after Ready on this owner; publishes the reserved request once.
   void publish_prepared() noexcept;
   [[nodiscard]] CommitGatePollResultV1 poll() noexcept;
-  [[nodiscard]] bool faulted() const noexcept { return faulted_; }
+  // Recovery evidence only; never authorizes a fresh send without a
+  // separately recovered durable Outbox Ready and external reconciliation.
+  [[nodiscard]] std::optional<ReplayedRiskOmsReceiptV1> replayed_receipt(
+      std::uint64_t sequence) const noexcept;
+  [[nodiscard]] bool faulted() const noexcept {
+    return faulted_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool operational() const noexcept {
+    return instance_id_ && initialized_ && !faulted() && port_.operational &&
+        port_.operational(port_.context);
+  }
+  [[nodiscard]] bool operational_for(
+      const VerifiedRiskOmsCutV1& cut) const noexcept {
+    return operational() && cut.issuer_==this &&
+        cut.issuer_id_==instance_id_;
+  }
+  [[nodiscard]] bool operational_for(
+      const ReplayedRiskOmsReceiptV1& receipt) const noexcept {
+    return operational() && receipt.issuer_==this &&
+        receipt.issuer_id_==instance_id_;
+  }
 };
 
 } // namespace gtrader::trading_sim

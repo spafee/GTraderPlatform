@@ -1,0 +1,298 @@
+#include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <set>
+#include <tuple>
+
+namespace gtrader::ems {
+namespace {
+std::uint64_t path_hash(const std::filesystem::path& path) {
+  std::uint64_t hash=14695981039346656037ULL;
+  for (const unsigned char byte:path.string()) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  return hash;
+}
+bool same_intent(const contracts::ExecutionIntentV1& a,
+                 const contracts::ExecutionIntentV1& b) noexcept {
+  return std::tie(a.intent_id,a.tenant_id,a.account_id,a.book_id,
+                  a.venue_id,a.instrument_id,a.side,a.limit_price_ticks,
+                  a.open_quantity_lots,a.risk_admission_token)==
+         std::tie(b.intent_id,b.tenant_id,b.account_id,b.book_id,
+                  b.venue_id,b.instrument_id,b.side,b.limit_price_ticks,
+                  b.open_quantity_lots,b.risk_admission_token);
+}
+bool same_stream(const execution::IngressStreamV1& a,
+                 const execution::IngressStreamV1& b) noexcept {
+  return std::tie(a.tenant_id,a.producer_id,a.partition_key,a.epoch)==
+         std::tie(b.tenant_id,b.producer_id,b.partition_key,b.epoch);
+}
+bool sources_ready(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (!manifest.healthy() || !registry.healthy() ||
+      !registry.path_identity_matches() || !manifest.matches(registry) ||
+      sources.size()!=manifest.required().size()) return false;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,
+                      std::uint64_t,std::uint64_t>> seen;
+  for (const auto& source:sources) {
+    if (!source || !source->healthy() ||
+        !source->path_identity_matches() ||
+        source->last_durable_sequence()!=0 ||
+        source->last_classified_sequence()!=0) return false;
+    const auto wal_cut=source->validated_wal_cut();
+    if (!wal_cut || wal_cut->first!=0) return false;
+    const auto stream=source->stream();
+    if (!seen.emplace(stream.tenant_id,stream.producer_id,
+                      stream.partition_key,stream.epoch).second)
+      return false;
+    const auto found=std::find_if(registry.sources().begin(),
+        registry.sources().end(),[&](const auto& registered) {
+          return same_stream(registered.stream,stream) &&
+                 registered.path==source->path();
+        });
+    const auto identity=source->file_identity();
+    if (found==registry.sources().end() || !identity ||
+        identity->device!=found->device ||
+        identity->inode!=found->inode) return false;
+  }
+  return true;
+}
+bool reference_matches(
+    const market_reference::MarketReferenceCutV1& reference,
+    const strategy_sim::DurableCandidateReceiptV1& candidate,
+    const contracts::ExecutionIntentV1& intent) {
+  const auto& received=candidate.reference_cut;
+  const auto& value=reference.reference;
+  return received.path==reference.path &&
+      received.device==reference.device &&
+      received.inode==reference.inode &&
+      received.byte_length==reference.byte_length &&
+      received.prefix_crc==reference.prefix_crc &&
+      received.publication_sequence==reference.publication_sequence &&
+      value.valid() && value.book.tenant_id==intent.tenant_id &&
+      value.book.account_id==intent.account_id &&
+      value.book.book_id==intent.book_id &&
+      value.instrument.venue_id==intent.venue_id &&
+      value.instrument.instrument_id==intent.instrument_id;
+}
+template<class Receipt>
+bool cut_matches_route(const Receipt& cut) noexcept {
+  const auto& command=cut.command();
+  const auto& intent=command.intent;
+  const auto& admission=cut.admission();
+  const auto& hold=cut.hold();
+  return cut.ack().prepared_status==trading_sim::RiskOmsStatusV1::Ready &&
+      cut.ack().prospective_token==admission.token &&
+      admission.command_id==command.risk_command_id &&
+      same_intent(admission.intent,intent) &&
+      hold.route==oms::Route::External &&
+      hold.order==command.order_id &&
+      hold.revision==command.order_revision &&
+      hold.lots==intent.open_quantity_lots &&
+      !hold.cancel_pending && !hold.cancel_confirmed &&
+      intent.risk_admission_token==0;
+}
+template<class F>
+struct ScopeExit {
+  F action;
+  ~ScopeExit() { action(); }
+};
+template<class Receipt>
+std::optional<Gro2RecordV1> validated_record(
+    const std::filesystem::path& grc1_path,std::uint64_t plan_id,
+    const Receipt& cut,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const strategy_sim::DurableCandidateReceiptV1& candidate,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources) {
+  const auto& command=cut.command();
+  const auto& intent=command.intent;
+  const auto& ack=cut.ack();
+  const auto& ref=reference.evidence();
+  if (!plan_id || !cut_matches_route(cut) ||
+      !same_intent(candidate.intent,intent) ||
+      !reference_matches(ref,candidate,intent) ||
+      !trading_sim::verify_grc1_durable_cut(grc1_path,ack,command) ||
+      !decisions.verifies_candidate(candidate) ||
+      !market_reference::DurableMarketReferenceV1::verify_current(reference) ||
+      !sources_ready(manifest,registry,sources))
+    return std::nullopt;
+  const auto registry_cut=registry.capture_cut();
+  if (!registry_cut ||
+      !registry.verify_cut(*registry_cut,
+          execution_flow::SourceCutMatchMode::Exact))
+    return std::nullopt;
+  const auto manifest_file=manifest.file_identity();
+  Gro2RecordV1 record;
+  auto& f=record.fields;
+  f[0]=plan_id; f[1]=intent.intent_id; f[2]=intent.tenant_id;
+  f[3]=intent.account_id; f[4]=command.order_id;
+  f[5]=command.order_revision; f[6]=command.reservation_id;
+  f[7]=intent.venue_id; f[8]=intent.instrument_id;
+  f[9]=intent.open_quantity_lots; f[10]=cut.admission().token;
+  f[11]=static_cast<std::uint8_t>(intent.side);
+  f[12]=std::bit_cast<std::uint64_t>(intent.limit_price_ticks);
+  f[13]=ack.identity.partition; f[14]=ack.identity.epoch;
+  f[15]=ack.identity.preload_fingerprint; f[16]=ack.sequence;
+  f[17]=ack.byte_cut; f[18]=ack.device; f[19]=ack.inode;
+  f[20]=ack.frame_crc; f[21]=ack.prefix_crc;
+  f[22]=command.risk_command_id; f[23]=command.oms_command_id;
+  f[24]=candidate.device; f[25]=candidate.inode;
+  f[26]=candidate.record_index; f[27]=candidate.frame_crc;
+  f[28]=strategy_sim::candidate_receipt_fingerprint(candidate);
+  f[29]=ref.publication_sequence; f[30]=ref.device;
+  f[31]=ref.inode; f[32]=ref.byte_length; f[33]=ref.prefix_crc;
+  f[34]=manifest.generation(); f[35]=manifest_file.first;
+  f[36]=manifest_file.second; f[37]=registry_cut->device;
+  f[38]=registry_cut->inode; f[39]=registry_cut->byte_size;
+  f[40]=registry_cut->prefix_crc32;
+  f[41]=path_hash(grc1_path); f[42]=path_hash(candidate.path);
+  f[43]=path_hash(ref.path); f[44]=path_hash(manifest.path());
+  f[45]=path_hash(registry.path());
+  if (!trading_sim::verify_grc1_durable_cut(grc1_path,ack,command) ||
+      !decisions.verifies_candidate(candidate) ||
+      !market_reference::DurableMarketReferenceV1::verify_current(reference) ||
+      !registry.verify_cut(*registry_cut,
+          execution_flow::SourceCutMatchMode::Exact) ||
+      !sources_ready(manifest,registry,sources))
+    return std::nullopt;
+  return record;
+}
+} // namespace
+
+Gro2ReadyStatusV1 DurableGrc1RouteOutboxV1::enqueue_ready(
+    std::uint64_t plan_id,
+    const trading_sim::VerifiedRiskOmsCutV1& cut,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const strategy_sim::DurableCandidateReceiptV1& candidate,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (!wal_.healthy()) return Gro2ReadyStatusV1::Unavailable;
+  const auto record=validated_record(grc1_path_,plan_id,cut,reference,
+      decisions,candidate,manifest,registry,sources);
+  return record ? wal_.append_ready(*record) :
+                  Gro2ReadyStatusV1::Unavailable;
+}
+
+Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_fresh(
+    std::uint64_t plan_id,
+    const trading_sim::VerifiedRiskOmsCutV1& cut,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const strategy_sim::DurableCandidateReceiptV1& candidate,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    const trading_sim::CommitGateV1& gate,
+    GatewayClaimQueueV1& gateway_queue) {
+  if (!wal_.healthy()) return Gro2ClaimStatusV1::IoError;
+  const auto state=wal_.unknown(plan_id);
+  if (!state) return Gro2ClaimStatusV1::Missing;
+  if (*state) return Gro2ClaimStatusV1::AlreadyUnknown;
+  if (!gate.operational_for(cut) ||
+      enqueue_ready(plan_id,cut,reference,decisions,candidate,manifest,
+                    registry,sources)!=Gro2ReadyStatusV1::Replay)
+    return Gro2ClaimStatusV1::Unavailable;
+  const auto& command=cut.command();
+  const auto& intent=command.intent;
+  const RoutePlanV1 plan{plan_id,intent.intent_id,intent.tenant_id,
+      intent.account_id,command.order_id,command.order_revision,
+      command.reservation_id,intent.venue_id,intent.instrument_id,
+      intent.open_quantity_lots,cut.admission().token,intent.side,
+      intent.limit_price_ticks};
+  const auto reserved=gateway_queue.try_reserve(plan);
+  if (reserved==GatewayReserveStatusV1::Backpressure)
+    return Gro2ClaimStatusV1::Backpressure;
+  if (reserved==GatewayReserveStatusV1::ConsumerUnavailable)
+    return Gro2ClaimStatusV1::Unavailable;
+  if (reserved!=GatewayReserveStatusV1::Reserved)
+    return Gro2ClaimStatusV1::Unavailable;
+  ScopeExit cancel{[&] { gateway_queue.cancel_reserved(); }};
+  if (!gate.operational_for(cut) ||
+      enqueue_ready(plan_id,cut,reference,decisions,candidate,manifest,
+                    registry,sources)!=Gro2ReadyStatusV1::Replay) {
+    return Gro2ClaimStatusV1::Unavailable;
+  }
+  const auto written=wal_.append_unknown(plan_id);
+  if (written!=Gro2UnknownStatusV1::Appended) {
+    return written==Gro2UnknownStatusV1::IoError ?
+        Gro2ClaimStatusV1::IoError : Gro2ClaimStatusV1::Unavailable;
+  }
+  const auto expected=validated_record(grc1_path_,plan_id,cut,reference,
+      decisions,candidate,manifest,registry,sources);
+  const auto persisted=wal_.ready(plan_id);
+  if (!gate.operational_for(cut) || !expected || !persisted ||
+      expected->fields!=persisted->fields ||
+      wal_.unknown(plan_id)!=true) {
+    return Gro2ClaimStatusV1::Unavailable;
+  }
+  gateway_queue.publish_reserved();
+  return Gro2ClaimStatusV1::Claimed;
+}
+
+Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_recovered(
+    std::uint64_t plan_id,
+    const trading_sim::ReplayedRiskOmsReceiptV1& receipt,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const strategy_sim::DurableCandidateReceiptV1& candidate,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    const trading_sim::CommitGateV1& gate,
+    GatewayClaimQueueV1& gateway_queue) {
+  if (!wal_.healthy()) return Gro2ClaimStatusV1::IoError;
+  const auto state=wal_.unknown(plan_id);
+  if (!state) return Gro2ClaimStatusV1::Missing;
+  if (*state) return Gro2ClaimStatusV1::AlreadyUnknown;
+  const auto matches_ready=[&] {
+    const auto expected=validated_record(grc1_path_,plan_id,receipt,
+        reference,decisions,candidate,manifest,registry,sources);
+    const auto persisted=wal_.ready(plan_id);
+    return gate.operational_for(receipt) && expected && persisted &&
+        expected->fields==persisted->fields &&
+        wal_.unknown(plan_id)==false;
+  };
+  if (!matches_ready()) return Gro2ClaimStatusV1::Unavailable;
+  const auto& command=receipt.command();
+  const auto& intent=command.intent;
+  const RoutePlanV1 plan{plan_id,intent.intent_id,intent.tenant_id,
+      intent.account_id,command.order_id,command.order_revision,
+      command.reservation_id,intent.venue_id,intent.instrument_id,
+      intent.open_quantity_lots,receipt.admission().token,intent.side,
+      intent.limit_price_ticks};
+  const auto reserved=gateway_queue.try_reserve(plan);
+  if (reserved==GatewayReserveStatusV1::Backpressure)
+    return Gro2ClaimStatusV1::Backpressure;
+  if (reserved!=GatewayReserveStatusV1::Reserved)
+    return Gro2ClaimStatusV1::Unavailable;
+  ScopeExit cancel{[&] { gateway_queue.cancel_reserved(); }};
+  if (!matches_ready()) {
+    return Gro2ClaimStatusV1::Unavailable;
+  }
+  const auto written=wal_.append_unknown(plan_id);
+  if (written!=Gro2UnknownStatusV1::Appended) {
+    return written==Gro2UnknownStatusV1::IoError ?
+        Gro2ClaimStatusV1::IoError : Gro2ClaimStatusV1::Unavailable;
+  }
+  const auto expected=validated_record(grc1_path_,plan_id,receipt,
+      reference,decisions,candidate,manifest,registry,sources);
+  const auto persisted=wal_.ready(plan_id);
+  if (!gate.operational_for(receipt) || !expected || !persisted ||
+      expected->fields!=persisted->fields ||
+      wal_.unknown(plan_id)!=true) {
+    return Gro2ClaimStatusV1::Unavailable;
+  }
+  gateway_queue.publish_reserved();
+  return Gro2ClaimStatusV1::Claimed;
+}
+
+} // namespace gtrader::ems

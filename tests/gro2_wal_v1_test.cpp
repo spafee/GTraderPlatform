@@ -1,0 +1,205 @@
+#include <gtrader/ems/gro2_wal_v1.hpp>
+
+#include <array>
+#include <cassert>
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+using namespace gtrader::ems;
+
+int main() {
+  char directory[]="/tmp/gtrader-gro2-wal-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory)/"routes.gro2";
+  Gro2RecordV1 ready;
+  ready.kind=Gro2KindV1::Ready;
+  for (std::size_t i=0;i<46;++i) ready.fields[i]=i+1;
+  ready.fields[11]=1;
+  ready.fields[26]=0;
+  {
+    Gro2WalV1 wal(path);
+    assert(wal.healthy());
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
+    assert(wal.unknown(ready.fields[0])==false);
+    {
+      std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+      assert(file);
+      file.seekg(80);
+      char original{};
+      file.get(original);
+      assert(file);
+      file.seekp(80);
+      file.put(static_cast<char>(original^1));
+      file.flush();
+      assert(file && !wal.healthy() && !wal.ready(ready.fields[0]));
+      assert(wal.append_unknown(ready.fields[0])==
+             Gro2UnknownStatusV1::Unavailable);
+      file.seekp(80);
+      file.put(original);
+      file.flush();
+      assert(file && wal.healthy());
+    }
+    Gro2WalV1 busy(path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(busy.status()==Gro2WalStatusV1::WriterBusy);
+    auto conflicting=ready;
+    conflicting.fields[12]++;
+    assert(wal.append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
+    conflicting=ready;
+    conflicting.fields[0]++;
+    assert(wal.append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
+    assert(wal.append_unknown(ready.fields[0])==
+           Gro2UnknownStatusV1::Appended);
+    assert(wal.append_unknown(ready.fields[0])==
+           Gro2UnknownStatusV1::AlreadyUnknown);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::AlreadyUnknown);
+    assert(wal.unknown(ready.fields[0])==true);
+  }
+  {
+    Gro2WalV1 recovered(path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() && recovered.unknown(ready.fields[0])==true);
+    assert(recovered.ready(ready.fields[0])->fields==ready.fields);
+    assert(recovered.append_unknown(ready.fields[0])==
+           Gro2UnknownStatusV1::AlreadyUnknown);
+    assert(recovered.append_ready(ready)==Gro2ReadyStatusV1::AlreadyUnknown);
+  }
+  const auto corrupt_path=std::filesystem::path(directory)/"corrupt.gro2";
+  std::filesystem::copy_file(path,corrupt_path);
+  {
+    std::fstream file(corrupt_path,std::ios::binary|std::ios::in|
+                                     std::ios::out);
+    assert(file);
+    file.seekg(80);
+    char byte{};
+    file.get(byte);
+    assert(file);
+    file.seekp(80);
+    file.put(static_cast<char>(byte^1));
+    file.flush();
+    assert(file);
+  }
+  {
+    Gro2WalV1 corrupt(corrupt_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(corrupt.status()==Gro2WalStatusV1::Corrupt);
+  }
+  const auto duplicate_path=std::filesystem::path(directory)/"duplicate.gro2";
+  {
+    auto duplicate=ready;
+    duplicate.fields[0]++;
+    const auto first=encode_gro2(ready);
+    const auto second=encode_gro2(duplicate);
+    assert(first && second);
+    std::ofstream file(duplicate_path,std::ios::binary);
+    file.write(reinterpret_cast<const char*>(first->data()),first->size());
+    file.write(reinterpret_cast<const char*>(second->data()),second->size());
+    assert(file);
+  }
+  {
+    Gro2WalV1 duplicate(duplicate_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(duplicate.status()==Gro2WalStatusV1::Corrupt);
+  }
+  const auto orphan_path=std::filesystem::path(directory)/"orphan.gro2";
+  {
+    Gro2RecordV1 unknown;
+    unknown.kind=Gro2KindV1::Unknown;
+    unknown.fields[0]=ready.fields[0];
+    const auto frame=encode_gro2(unknown);
+    assert(frame);
+    std::ofstream file(orphan_path,std::ios::binary);
+    file.write(reinterpret_cast<const char*>(frame->data()),frame->size());
+    assert(file);
+  }
+  {
+    Gro2WalV1 orphan(orphan_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(orphan.status()==Gro2WalStatusV1::Corrupt);
+  }
+  const auto replacement_path=std::filesystem::path(directory)/"replace.gro2";
+  {
+    Gro2WalV1 wal(replacement_path);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto old_path=std::filesystem::path(directory)/"old.gro2";
+    std::filesystem::rename(replacement_path,old_path);
+    std::filesystem::copy_file(old_path,replacement_path);
+    assert(!wal.path_identity_matches());
+    assert(wal.append_unknown(ready.fields[0])==
+           Gro2UnknownStatusV1::Unavailable);
+  }
+  {
+    std::ofstream tail(path,std::ios::binary|std::ios::app);
+    tail.write("GRO",3);
+  }
+  const auto uncertain_size=std::filesystem::file_size(path);
+  {
+    Gro2WalV1 uncertain(path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(uncertain.status()==Gro2WalStatusV1::UncertainTail);
+    assert(!uncertain.unknown(ready.fields[0]));
+  }
+  assert(std::filesystem::file_size(path)==uncertain_size);
+  const auto short_path=std::filesystem::path(directory)/"short.gro2";
+  bool fail_write=false;
+  bool first_partial=true;
+  {
+    Gro2WalV1 wal(short_path,Gro2WalOpenModeV1::CreateIfMissing,{},
+        [&](int fd,const void* data,std::size_t size)->ssize_t {
+          if (!fail_write) return ::write(fd,data,size);
+          if (first_partial) {
+            first_partial=false;
+            return ::write(fd,data,3);
+          }
+          errno=ENOSPC;
+          return -1;
+        });
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    fail_write=true;
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::IoError);
+    assert(!wal.healthy() && !wal.unknown(ready.fields[0]));
+  }
+  const auto short_size=std::filesystem::file_size(short_path);
+  assert(short_size==Gro2FrameV1{}.size()+3);
+  {
+    Gro2WalV1 recovered(short_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.status()==Gro2WalStatusV1::UncertainTail);
+  }
+  assert(std::filesystem::file_size(short_path)==short_size);
+  const auto sync_path=std::filesystem::path(directory)/"sync.gro2";
+  bool fail_sync=false;
+  {
+    Gro2WalV1 wal(sync_path,Gro2WalOpenModeV1::CreateIfMissing,
+        [&](int fd) {
+          if (fail_sync) { errno=EIO; return -1; }
+          return ::fsync(fd);
+        });
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    fail_sync=true;
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::IoError);
+    assert(!wal.healthy());
+  }
+  {
+    Gro2WalV1 recovered(sync_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() && recovered.unknown(ready.fields[0])==true);
+    assert(recovered.append_unknown(ready.fields[0])==
+           Gro2UnknownStatusV1::AlreadyUnknown);
+  }
+  const auto changed_path=std::filesystem::path(directory)/"changed.gro2";
+  {
+    Gro2WalV1 wal(changed_path,Gro2WalOpenModeV1::CreateIfMissing,{},
+        [](int fd,const void* data,std::size_t size)->ssize_t {
+          assert(size==Gro2FrameV1{}.size());
+          std::array<std::uint8_t,404> changed{};
+          const auto* bytes=static_cast<const std::uint8_t*>(data);
+          for (std::size_t i=0;i<size;++i) changed[i]=bytes[i];
+          changed[80]^=1;
+          return ::write(fd,changed.data(),size);
+        });
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::IoError);
+    assert(!wal.healthy() && !wal.ready(ready.fields[0]));
+  }
+  {
+    Gro2WalV1 recovered(changed_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.status()==Gro2WalStatusV1::Corrupt);
+  }
+  std::filesystem::remove_all(directory);
+}

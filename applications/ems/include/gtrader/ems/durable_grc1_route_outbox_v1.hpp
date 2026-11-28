@@ -1,0 +1,68 @@
+#pragma once
+
+#include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/ems/gateway_claim_queue_v1.hpp>
+#include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/trading_sim/commit_gate_v1.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
+
+#include <filesystem>
+
+namespace gtrader::ems {
+enum class Gro2ClaimStatusV1 : std::uint8_t {
+  Claimed,Backpressure,Missing,AlreadyUnknown,Unavailable,IoError
+};
+
+// Background-only adapter. A durable Ready is still not a Gateway claim.
+class DurableGrc1RouteOutboxV1 {
+  std::filesystem::path grc1_path_;
+  Gro2WalV1 wal_;
+public:
+  DurableGrc1RouteOutboxV1(std::filesystem::path gro2_path,
+      std::filesystem::path grc1_path,
+      Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
+      std::function<int(int)> sync={})
+      :grc1_path_(std::move(grc1_path)),
+       wal_(std::move(gro2_path),mode,std::move(sync)) {}
+  [[nodiscard]] bool healthy() const noexcept { return wal_.healthy(); }
+  [[nodiscard]] Gro2ReadyStatusV1 enqueue_ready(
+      std::uint64_t plan_id,
+      const trading_sim::VerifiedRiskOmsCutV1& cut,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const strategy_sim::DurableCandidateReceiptV1& candidate,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources);
+  [[nodiscard]] Gro2ClaimStatusV1 claim_fresh(
+      std::uint64_t plan_id,
+      const trading_sim::VerifiedRiskOmsCutV1& cut,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const strategy_sim::DurableCandidateReceiptV1& candidate,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      const trading_sim::CommitGateV1& gate,
+      GatewayClaimQueueV1& gateway_queue);
+  // A replay receipt can claim only an existing exact Ready. It cannot
+  // append a new Ready or retry an Unknown state.
+  [[nodiscard]] Gro2ClaimStatusV1 claim_recovered(
+      std::uint64_t plan_id,
+      const trading_sim::ReplayedRiskOmsReceiptV1& receipt,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const strategy_sim::DurableCandidateReceiptV1& candidate,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      const trading_sim::CommitGateV1& gate,
+      GatewayClaimQueueV1& gateway_queue);
+  [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const {
+    return wal_.unknown(plan_id);
+  }
+};
+
+} // namespace gtrader::ems

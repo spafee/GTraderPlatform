@@ -2,9 +2,11 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <limits>
+#include <stdexcept>
 
 namespace gtrader::trading_sim {
 namespace {
+std::atomic<std::uint64_t> next_gate_instance{1};
 std::uint32_t crc_update(std::uint32_t running,
                          const Grc1FrameV1& frame) noexcept {
   for (const auto byte:frame) {
@@ -16,6 +18,7 @@ std::uint32_t crc_update(std::uint32_t running,
   }
   return running;
 }
+
 std::uint32_t frame_crc(const Grc1FrameV1& frame) noexcept {
   std::uint32_t value{};
   for (std::size_t at=180;at<184;++at) value=(value<<8)|frame[at];
@@ -35,6 +38,25 @@ bool result_matches(const Grc1RecordV1& record,
   return result.status==record.prepared_status && !result.admission &&
          !result.hold;
 }
+}
+
+std::uint64_t CommitGateV1::next_instance_id() noexcept {
+  auto current=next_gate_instance.load(std::memory_order_relaxed);
+  while (current!=std::numeric_limits<std::uint64_t>::max()) {
+    if (next_gate_instance.compare_exchange_weak(current,current+1,
+            std::memory_order_relaxed)) return current;
+  }
+  return 0;
+}
+PreallocatedRiskOmsV1& CommitGateV1::require_state(
+    const std::shared_ptr<PreallocatedRiskOmsV1>& state) {
+  if (!state) throw std::invalid_argument("CommitGate state is null");
+  return *state;
+}
+Grc1WorkerPortV1 CommitGateV1::require_worker(
+    const std::shared_ptr<AsyncRiskOmsJournalWorkerV1>& worker) {
+  if (!worker) throw std::invalid_argument("CommitGate worker is null");
+  return make_grc1_worker_port(*worker);
 }
 
 Grc1WorkerPortV1 make_grc1_worker_port(
@@ -65,14 +87,22 @@ Grc1WorkerPortV1 make_grc1_worker_port(
       [](void* context) noexcept {
         return static_cast<AsyncRiskOmsJournalWorkerV1*>(context)->
             try_poll_error();
+      },
+      [](void* context) noexcept {
+        return static_cast<AsyncRiskOmsJournalWorkerV1*>(context)->
+            operational();
       }};
 }
 
 CommitGateInitStatusV1 CommitGateV1::initialize() noexcept {
   if (initialized_) return CommitGateInitStatusV1::AlreadyInitialized;
+  if (!instance_id_) {
+    fail();
+    return CommitGateInitStatusV1::InvalidPort;
+  }
   if (!port_.identity || !port_.file_identity || !port_.recovered ||
       !port_.reserve || !port_.publish_reserved ||
-      !port_.poll_ack || !port_.poll_error) {
+      !port_.poll_ack || !port_.poll_error || !port_.operational) {
     fail();
     return CommitGateInitStatusV1::InvalidPort;
   }
@@ -255,7 +285,8 @@ CommitGatePollResultV1 CommitGateV1::poll() noexcept {
   result.business=applied;
   if (record.prepared_status==RiskOmsStatusV1::Ready)
     result.cut=VerifiedRiskOmsCutV1(
-        *ack,record.command,*applied.admission,*applied.hold);
+        this,instance_id_,*ack,record.command,*applied.admission,
+        *applied.hold);
   crc_running_=crc_update(crc_running_,*frame);
   last_cut_=ack->byte_cut;
   file_device_=ack->device;
@@ -267,6 +298,36 @@ CommitGatePollResultV1 CommitGateV1::poll() noexcept {
   ++next_sequence_;
   pending_.reset();
   return result;
+}
+
+std::optional<ReplayedRiskOmsReceiptV1> CommitGateV1::replayed_receipt(
+    std::uint64_t sequence) const noexcept {
+  if (!initialized_ || faulted_ || owner_!=std::this_thread::get_id() ||
+      !sequence) return std::nullopt;
+  for (const auto& entry:port_.recovered(port_.context)) {
+    const auto& record=entry.record;
+    if (record.sequence!=sequence) continue;
+    if (record.prepared_status!=RiskOmsStatusV1::Ready ||
+        entry.device!=file_device_ || entry.inode!=file_inode_ ||
+        entry.byte_cut>last_cut_) return std::nullopt;
+    const auto& command=record.command;
+    const auto hold=state_.hold_view(command.intent.tenant_id,
+                                      command.reservation_id);
+    if (!hold || hold->route!=oms::Route::External ||
+        hold->order!=command.order_id ||
+        hold->revision!=command.order_revision ||
+        hold->lots!=command.intent.open_quantity_lots ||
+        hold->cancel_pending || hold->cancel_confirmed)
+      return std::nullopt;
+    const Grc1AckV1 ack{record.identity,record.sequence,
+        record.prospective_token,entry.byte_cut,entry.device,entry.inode,
+        record.prepared_status,entry.frame_crc,entry.prefix_crc};
+    const risk::AdmissionV1 admission{
+        record.prospective_token,command.risk_command_id,command.intent};
+    return ReplayedRiskOmsReceiptV1(
+        this,instance_id_,ack,command,admission,*hold);
+  }
+  return std::nullopt;
 }
 
 } // namespace gtrader::trading_sim
