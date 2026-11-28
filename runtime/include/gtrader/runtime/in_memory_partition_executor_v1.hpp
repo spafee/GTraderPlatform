@@ -17,12 +17,23 @@ enum class PartitionSubmitStatusV1 : std::uint8_t {
 };
 enum class PartitionDrainStatusV1 : std::uint8_t {
   Drained,Empty,InvalidConfig,WrongThread,Faulted,InvalidCallback,
-  PrepareFailed
+  PrepareFailed,Backpressure
+};
+enum class PartitionPrepareStatusV2 : std::uint8_t {
+  Ready,RetryLater,Fatal
 };
 
 struct PartitionTransitionV1 {
   void* context{};
   bool (*prepare)(void*,const EventEnvelopeV1&) noexcept{};
+  void (*commit)(void*,const EventEnvelopeV1&) noexcept{};
+};
+struct PartitionTransitionV2 {
+  void* context{};
+  // RetryLater must leave no published request or business mutation. Ready
+  // reserves all fallible capacity before the infallible commit callback.
+  PartitionPrepareStatusV2 (*prepare)(
+      void*,const EventEnvelopeV1&) noexcept{};
   void (*commit)(void*,const EventEnvelopeV1&) noexcept{};
 };
 
@@ -57,6 +68,8 @@ public:
       const EventEnvelopeV1& event) noexcept;
   [[nodiscard]] PartitionDrainStatusV1 drain_one(
       PartitionTransitionV1 transition) noexcept;
+  [[nodiscard]] PartitionDrainStatusV1 drain_one_v2(
+      PartitionTransitionV2 transition) noexcept;
 };
 
 } // namespace gtrader::runtime
