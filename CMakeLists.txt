@@ -19,6 +19,17 @@ target_include_directories(gtrader_runtime_fence PUBLIC
 target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
+add_library(gtrader_partition_runtime STATIC
+  runtime/src/in_memory_partition_executor_v1.cpp
+  runtime/src/hot_path_io_guard_v1.cpp)
+target_include_directories(gtrader_partition_runtime PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_partition_runtime PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_market_reference STATIC
   applications/market_reference/src/durable_market_reference_v1.cpp)
 target_include_directories(gtrader_market_reference PUBLIC
@@ -394,6 +405,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME durable_quote_decision_v1
     COMMAND gtrader_durable_quote_decision_v1_test)
+  add_executable(gtrader_in_memory_partition_executor_v1_test
+    tests/in_memory_partition_executor_v1_test.cpp)
+  target_link_libraries(gtrader_in_memory_partition_executor_v1_test PRIVATE
+    gtrader_partition_runtime gtrader_contracts)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_in_memory_partition_executor_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME in_memory_partition_executor_v1
+    COMMAND gtrader_in_memory_partition_executor_v1_test)
   add_library(gtrader_strategy_small_capacity STATIC
     applications/strategy_sim/src/quote_intent_v1.cpp
     applications/strategy_sim/src/durable_quote_decision_v1.cpp)
