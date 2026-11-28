@@ -235,8 +235,12 @@ int main() {
     {
       std::fstream file(tamper_path,
                         std::ios::in|std::ios::out|std::ios::binary);
+      char original{};
+      file.seekg(400);
+      file.get(original);
+      assert(file);
       file.seekp(400);
-      file.put('X');
+      file.put(static_cast<char>(original^1));
     }
     assert(!journal.record(0));
     assert(!journal.candidate_receipt(0));

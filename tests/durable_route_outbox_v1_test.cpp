@@ -200,8 +200,12 @@ int main() {
     {
       std::fstream file(corrupt_type4,
           std::ios::in|std::ios::out|std::ios::binary);
+      char original{};
+      file.seekg(260);
+      file.get(original);
+      assert(file);
       file.seekp(260);
-      file.put('X');
+      file.put(static_cast<char>(original^1));
     }
     {
       ems::DurableRouteOutboxV1 corrupt(corrupt_type4,
