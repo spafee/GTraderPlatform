@@ -176,10 +176,44 @@ quantity, Risk token, OMS hold and provenance against GRC1 plus the
 owner's business-applied receipt. This is an explicit new Outbox
 binding, not a second Order/Execution/Position schema.
 
+The new binding has its own `GRO2` file so existing `GRO1` recovery
+and all four old kinds stay byte-for-byte compatible. `GRO2` uses
+fixed 404-byte frames: magic `GRO2` (4), length (4), version (2),
+kind Ready=1 or Unknown=2 (2), forty-eight big-endian 64-bit fields,
+CRC-32 over the preceding 396 bytes (4), and `COMT` marker (4).
+Ready fields 0–12 are the canonical `RoutePlanV1` values in declaration
+order; 13–23 bind GRC1 partition, epoch, preload fingerprint, sequence,
+byte cut, device, inode, frame CRC, prefix CRC, Risk command ID and OMS
+command ID. Fields 24–28 bind GQD1 device, inode, record index, frame
+CRC and candidate receipt fingerprint. Fields 29–33 bind GRF1
+publication sequence, device, inode, byte length and prefix CRC.
+Fields 34–36 bind manifest generation, device and inode. Fields 37–40
+bind the captured source registry cut device, inode, byte length and
+prefix CRC. Fields 41–45 are stable FNV-1a hashes of the exact GRC1,
+GQD1, GRF1, manifest and registry path strings, respectively; 46–47
+must be zero. Hashes are mismatch detectors, not authentication.
+An Unknown frame has only field 0 (plan ID) nonzero. Recovery requires
+one Ready per plan and token, at most one following Unknown, ordered
+CRC-valid frames and matching file identity. A complete corrupt frame
+fails closed; only a verified incomplete final frame may be truncated
+and synced. Neither frame contains a native C++ object layout.
+
 On restart the Outbox worker revalidates the exact GRC1 cut, preload
 configuration, GQD1/GRF1/source evidence and a fresh owner replay
 receipt before allowing a recovered Ready entry to be claimed. Replay
-alone never grants send eligibility. The Outbox worker first reserves
+alone never grants send eligibility. In particular, a replay receipt
+cannot create a new Ready record: only a fresh `VerifiedRiskOmsCutV1`
+from a newly matched ACK and BusinessApplied transition may do that.
+The replay receipt only identifies a previously committed GRC1 command
+and may validate an already recovered, exactly matching GRO2 Ready.
+Before claiming it, the owner and both workers must still be healthy;
+a later journal fault fails closed. The first single-partition simulated
+chain does not reconcile incoming execution facts into the new volatile
+Risk/OMS state. Its source validation therefore rejects any nonempty
+ingress source until P0-4 adds the Execution/Position consumer and
+reconciliation contract; it still verifies the complete registered
+source set, identities and durable/classified watermarks. The Outbox
+worker first reserves
 an unpublished Gateway queue slot; if full, Ready remains unchanged
 and it reports backpressure. With that slot held, it durably changes
 Ready to HandoffUnknown, then publishes the reserved claim infallibly.

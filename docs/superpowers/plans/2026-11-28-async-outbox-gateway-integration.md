@@ -23,6 +23,7 @@
 
 - A stale GRC1 ACK with the same token but changed command or file: no Ready record.
 - A recovered GRO2 Ready record without fresh owner replay evidence or with a faulted GRC1 worker/gate: no claim.
+- A registered source with a durable report not yet consumed by the new Risk/OMS projection: no Ready or claim.
 - A Gateway queue full after Ready: no Unknown append and no handoff.
 - A short/failed Unknown append or fsync: no queue publication, Outbox unavailable.
 - A delayed Gateway completion after restart: no synthetic venue ACK or automatic resend.
@@ -45,9 +46,9 @@
 
 **Files:** Create `applications/ems/include/gtrader/ems/durable_grc1_route_outbox_v1.hpp`, `applications/ems/src/durable_grc1_route_outbox_v1.cpp`, `tests/durable_grc1_route_outbox_v1_test.cpp`; modify `CMakeLists.txt`.
 
-**Interfaces:** A new Outbox instance owns a separate GRO2 WAL and exposes background-thread `enqueue_ready(...)`, `claim_with_reserved_gateway_slot(...)`, `state(plan_id)` and recovery. `enqueue_ready` requires a fresh `VerifiedRiskOmsCutV1`; a replay receipt cannot create Ready. A `ReplayedRiskOmsReceiptV1` may only validate and claim an already recovered, exactly matching GRO2 Ready after external reconciliation and a current nonblocking gate/worker health check. Ready binds the canonical `RoutePlanV1`, exact GRC1 identity/sequence/cut/device/inode/frame/prefix CRC, GQD1 receipt fingerprint, GRF1 cut fields and source manifest identity. Unknown references one existing Ready plan ID. Recovery rejects duplicate token or plan ID, invalid ordering, full corruption and identity mismatch; a torn final frame is repaired only under the existing WAL policy.
+**Interfaces:** A new Outbox instance owns a separate GRO2 WAL and exposes background-thread `enqueue_ready(...)`, `claim_with_reserved_gateway_slot(...)`, `state(plan_id)` and recovery. `enqueue_ready` requires a fresh `VerifiedRiskOmsCutV1`; a replay receipt cannot create Ready. A `ReplayedRiskOmsReceiptV1` may only validate and claim an already recovered, exactly matching GRO2 Ready after a current nonblocking gate/worker health check. Ready binds the canonical `RoutePlanV1`, exact GRC1 identity/sequence/cut/device/inode/frame/prefix CRC, GQD1 receipt fingerprint, GRF1 cut fields and source manifest identity. Until P0-4 reconciles execution into the new Risk/OMS projection, both Ready and claim reject any source with a nonzero durable report sequence; they also verify the complete manifest source set, file identities and durable/classified equality. Unknown references one existing Ready plan ID. Recovery rejects duplicate token or plan ID, invalid ordering, full corruption and identity mismatch; a torn final frame is repaired only under the existing WAL policy.
 
-- [ ] Add failing tests for durable Ready/replay, Unknown once-only, duplicate token, truncated tail, full corruption, wrong GRC1/GQD1/GRF1 binding, failed fsync and path replacement. Explicitly prove GRC1 replay alone cannot create a new Ready.
+- [ ] Add failing tests for durable Ready/replay, Unknown once-only, duplicate token, truncated tail, full corruption, wrong GRC1/GQD1/GRF1 binding, failed fsync and path replacement. Explicitly prove GRC1 replay alone cannot create a new Ready and a nonempty unreconciled source cannot create or claim Ready.
 - [ ] Run `durable_grc1_route_outbox_v1` and observe the expected failure.
 - [ ] Implement explicit big-endian GRO2 frames with CRC and commit marker; no native-struct serialization. Reuse `verify_grc1_durable_cut` during Ready and claim, and require the typed owner cut or replay receipt plus exact business/route fields. Do not call the old `RoutePlannerV1::plan` or GRO1 decision-bound methods.
 - [ ] Run the new target and existing `durable_route_outbox_v1` target in Debug and Release.
@@ -57,7 +58,7 @@
 
 **Files:** Create `applications/ems/include/gtrader/ems/async_grc1_outbox_worker_v1.hpp`, `applications/ems/src/async_grc1_outbox_worker_v1.cpp`, `applications/gateway_sim/include/gtrader/gateway_sim/async_simulated_gateway_v1.hpp`, `applications/gateway_sim/src/async_simulated_gateway_v1.cpp`, `tests/async_grc1_outbox_gateway_v1_test.cpp`; modify `CMakeLists.txt`.
 
-**Interfaces:** The owner publishes a fixed request with the typed cut or replay receipt, canonical route fields and evidence handles into an unpublished reserved SPSC slot. The Outbox thread alone opens files, verifies source completeness and GQD1/GRF1, calls Task 2 Ready/claim, reserves a Gateway slot before Unknown, and publishes the claim only after successful Unknown fsync. The Gateway thread alone handles a simulated handoff and emits a distinct response event; Outbox ACK never means VenueAcknowledged.
+**Interfaces:** The owner publishes a fixed request with the typed cut or replay receipt, canonical route fields and evidence handles into an unpublished reserved SPSC slot. The Outbox thread alone opens files, verifies source completeness and GQD1/GRF1, calls Task 2 Ready/claim, reserves a Gateway slot before Unknown, and publishes the claim only after successful Unknown fsync. At claim it checks current GRC1 worker fault state, owner gate health and Outbox health; a replay receipt carried in a request is not a current health proof. The Gateway thread alone handles a simulated handoff and emits a distinct response event; Outbox ACK never means VenueAcknowledged.
 
 - [ ] Add failing tests: delayed/missing durable ACK cannot queue a request; owner I/O guard sees zero storage calls; queue saturation retains Ready; Unknown fsync failure never publishes; restart of Unknown never resends; fake Gateway response cannot be inferred from Outbox completion.
 - [ ] Run the new target and observe the expected failure.
