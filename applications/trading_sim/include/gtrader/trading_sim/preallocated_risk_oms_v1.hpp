@@ -1,0 +1,109 @@
+#pragma once
+
+#include <gtrader/oms/reservation_ledger.hpp>
+#include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <thread>
+#include <vector>
+
+namespace gtrader::trading_sim {
+
+enum class RiskOmsStatusV1 : std::uint8_t {
+  Ready,Applied,Replay,Invalid,MissingLimit,MissingOrder,StaleRevision,
+  ScopeMismatch,LimitExceeded,NoCapacity,ReservationExists,
+  IdempotencyConflict,Backpressure,TokenExhausted,WrongThread,Unsealed,
+  StalePrepared
+};
+
+struct RiskOmsCommandV1 {
+  std::uint64_t risk_command_id{},oms_command_id{};
+  contracts::ExecutionIntentV1 intent{};
+  std::uint64_t order_id{},order_revision{},reservation_id{};
+};
+
+struct RiskOmsResultV1 {
+  RiskOmsStatusV1 status{RiskOmsStatusV1::Invalid};
+  std::optional<risk::AdmissionV1> admission;
+  std::optional<oms::ReservationView> hold;
+};
+
+class PreallocatedRiskOmsV1;
+
+class PreparedRiskOmsV1 {
+  friend class PreallocatedRiskOmsV1;
+  const PreallocatedRiskOmsV1* owner_{};
+  RiskOmsCommandV1 command_{};
+  RiskOmsResultV1 result_{};
+  std::uint64_t generation_{};
+  std::size_t limit_slot_{},order_slot_{},admission_slot_{},
+      hold_slot_{},receipt_slot_{};
+  bool recordable_{};
+public:
+  [[nodiscard]] RiskOmsStatusV1 status() const noexcept {
+    return result_.status;
+  }
+};
+
+// One owner-thread, volatile simulation authority. No durable commit ACK or
+// Gateway send authority is implied by an Applied result.
+class PreallocatedRiskOmsV1 {
+  struct LimitSlot {
+    risk::QuantityRiskScopeV1 scope{};
+    std::uint64_t maximum{},reserved{};
+    bool used{};
+  };
+  struct OrderSlot {
+    oms::View view{};
+    bool used{};
+  };
+  struct AdmissionSlot {
+    risk::AdmissionV1 admission{};
+    bool used{};
+  };
+  struct HoldSlot {
+    std::uint64_t tenant{},reservation{};
+    oms::ReservationView view{};
+    bool used{};
+  };
+  struct ReceiptSlot {
+    RiskOmsCommandV1 command{};
+    RiskOmsResultV1 result{};
+    bool used{};
+  };
+  std::vector<LimitSlot> limits_;
+  std::vector<OrderSlot> orders_;
+  std::vector<AdmissionSlot> admissions_;
+  std::vector<HoldSlot> holds_;
+  std::vector<ReceiptSlot> receipts_;
+  std::thread::id owner_{};
+  std::uint64_t generation_{1},next_token_{1};
+  bool valid_{},sealed_{},token_exhausted_{};
+  [[nodiscard]] bool on_owner() const noexcept;
+public:
+  PreallocatedRiskOmsV1(std::size_t limit_capacity,
+      std::size_t order_capacity,std::size_t admission_capacity,
+      std::size_t hold_capacity,std::size_t receipt_capacity,
+      std::uint64_t first_token=1);
+  PreallocatedRiskOmsV1(const PreallocatedRiskOmsV1&)=delete;
+  PreallocatedRiskOmsV1& operator=(const PreallocatedRiskOmsV1&)=delete;
+  [[nodiscard]] bool healthy() const noexcept { return valid_; }
+  [[nodiscard]] bool preload_limit(risk::QuantityRiskScopeV1 scope,
+      std::uint64_t maximum) noexcept;
+  [[nodiscard]] bool preload_order(const oms::Order& order) noexcept;
+  [[nodiscard]] bool seal() noexcept;
+  [[nodiscard]] PreparedRiskOmsV1 prepare(
+      const RiskOmsCommandV1& command) const noexcept;
+  [[nodiscard]] RiskOmsResultV1 apply(
+      const PreparedRiskOmsV1& prepared) noexcept;
+  [[nodiscard]] std::optional<std::uint64_t> reserved_lots(
+      risk::QuantityRiskScopeV1 scope) const noexcept;
+  [[nodiscard]] std::optional<oms::View> order_view(
+      std::uint64_t tenant,std::uint64_t order) const noexcept;
+  [[nodiscard]] std::optional<oms::ReservationView> hold_view(
+      std::uint64_t tenant,std::uint64_t reservation) const noexcept;
+};
+
+} // namespace gtrader::trading_sim
