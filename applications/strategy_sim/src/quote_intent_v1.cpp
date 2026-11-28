@@ -37,6 +37,19 @@ QuoteIntentEvaluatorV1::QuoteIntentEvaluatorV1(
   valid_=invalid_reason_==QuoteDecisionReasonV1::None;
 }
 
+QuoteIntentEvaluatorV1::QuoteIntentEvaluatorV1(
+    StrategyIntentConfigV1 config,
+    market_reference::TrustedMarketReferenceCutV1 reference_cut)
+    :QuoteIntentEvaluatorV1(std::move(config),
+                            reference_cut.evidence().reference) {
+  reference_cut_=std::move(reference_cut);
+  if (valid_ && !market_reference::DurableMarketReferenceV1::verify_current(
+                    *reference_cut_)) {
+    valid_=false;
+    invalid_reason_=QuoteDecisionReasonV1::StaleReference;
+  }
+}
+
 QuoteDecisionV1 QuoteIntentEvaluatorV1::evaluate(
     const NormalizedTopOfBookV1& book,
     std::uint64_t evaluation_time_ns) {
@@ -58,6 +71,10 @@ QuoteDecisionV1 QuoteIntentEvaluatorV1::evaluate(
         : QuoteDecisionStatusV1::ReplayNoSignal;
     return decision;
   }
+  if (reference_cut_ &&
+      !market_reference::DurableMarketReferenceV1::verify_current(
+          *reference_cut_))
+    return fail(QuoteDecisionReasonV1::StaleReference);
   if (book.sequence!=seen_.size()+1)
     return fail(QuoteDecisionReasonV1::Gap);
   if (!(book.source==config_.source) || book.venue!=config_.venue ||

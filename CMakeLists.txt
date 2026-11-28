@@ -19,6 +19,16 @@ target_include_directories(gtrader_runtime_fence PUBLIC
 target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
+add_library(gtrader_market_reference STATIC
+  applications/market_reference/src/durable_market_reference_v1.cpp)
+target_include_directories(gtrader_market_reference PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/market_reference/include")
+target_link_libraries(gtrader_market_reference PUBLIC gtrader_contracts)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_market_reference PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_crossing STATIC applications/crossing/src/crossing.cpp)
 target_include_directories(gtrader_crossing PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing/include")
@@ -166,7 +176,8 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp)
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
-target_link_libraries(gtrader_strategy_sim PUBLIC gtrader_contracts)
+target_link_libraries(gtrader_strategy_sim PUBLIC
+  gtrader_contracts gtrader_market_reference)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_strategy_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -177,6 +188,28 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_library(gtrader_market_reference_small_capacity STATIC
+    applications/market_reference/src/durable_market_reference_v1.cpp)
+  target_include_directories(gtrader_market_reference_small_capacity PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/applications/market_reference/include")
+  target_link_libraries(gtrader_market_reference_small_capacity PUBLIC
+    gtrader_contracts)
+  target_compile_definitions(gtrader_market_reference_small_capacity PRIVATE
+    GTRADER_MARKET_REFERENCE_TEST_MAX_BYTES=1024)
+  add_executable(gtrader_market_reference_capacity_test
+    tests/market_reference_capacity_test.cpp)
+  target_link_libraries(gtrader_market_reference_capacity_test PRIVATE
+    gtrader_market_reference_small_capacity)
+  add_test(NAME market_reference_capacity_v1
+    COMMAND gtrader_market_reference_capacity_test)
+
+  add_executable(gtrader_durable_market_reference_v1_test
+    tests/durable_market_reference_v1_test.cpp)
+  target_link_libraries(gtrader_durable_market_reference_v1_test PRIVATE
+    gtrader_market_reference)
+  add_test(NAME durable_market_reference_v1
+    COMMAND gtrader_durable_market_reference_v1_test)
+
   add_executable(gtrader_source_retirement_transition_test
     tests/source_retirement_transition_test.cpp)
   target_link_libraries(gtrader_source_retirement_transition_test PRIVATE
