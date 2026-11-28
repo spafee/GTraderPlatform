@@ -57,7 +57,8 @@ add_library(gtrader_execution_flow STATIC
   applications/execution_flow/src/source_registry.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/source_manifest.cpp
-  applications/execution_flow/src/active_source_prefix_cut_v1.cpp)
+  applications/execution_flow/src/active_source_prefix_cut_v1.cpp
+  applications/execution_flow/src/historical_fact_archive_v1.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
@@ -405,6 +406,12 @@ if(BUILD_TESTING)
     COMMAND gtrader_execution_ingress_journal_test)
 
   add_executable(gtrader_execution_flow_test tests/execution_flow_test.cpp)
+  add_executable(gtrader_historical_fact_archive_v1_test
+    tests/historical_fact_archive_v1_test.cpp)
+  target_link_libraries(gtrader_historical_fact_archive_v1_test PRIVATE
+    gtrader_execution_flow)
+  add_test(NAME historical_fact_archive_v1
+    COMMAND gtrader_historical_fact_archive_v1_test)
   add_executable(gtrader_active_source_prefix_cut_v1_test
     tests/active_source_prefix_cut_v1_test.cpp)
   target_link_libraries(gtrader_active_source_prefix_cut_v1_test PRIVATE

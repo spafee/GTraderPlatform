@@ -179,6 +179,16 @@ public:
       const contracts::ExternalCancelConfirmedV1& fact);
   [[nodiscard]] std::vector<contracts::ExternalCancelConfirmedV1>
   cancel_facts_snapshot() const { return ledger_.cancel_snapshot(); }
+  [[nodiscard]] std::vector<runtime::EventEnvelopeV1>
+  non_economic_snapshot() const {
+    std::vector<runtime::EventEnvelopeV1> result;
+    result.reserve(non_economic_.size());
+    for (const auto& [sequence,envelope]:non_economic_) {
+      (void)sequence;
+      result.push_back(envelope);
+    }
+    return result;
+  }
   [[nodiscard]] IngressAppendResult append_non_economic(
       const runtime::EventEnvelopeV1& envelope);
   [[nodiscard]] IngressAppendResult commit_raw_correction(

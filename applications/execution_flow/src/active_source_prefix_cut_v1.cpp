@@ -58,7 +58,7 @@ bool same_stat(const struct stat& a,const struct stat& b) {
 
 std::optional<std::uint32_t> prefix_crc(
     const ActiveSourcePrefixCutV1& cut) {
-  if (!cut.path.is_absolute() || cut.byte_size==0 ||
+  if (!cut.path.is_absolute() ||
       cut.byte_size>static_cast<std::uint64_t>(LLONG_MAX))
     return std::nullopt;
   const int fd=::open(cut.path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
@@ -106,17 +106,27 @@ std::optional<ActiveSourcePrefixCutV1> capture_active_source_prefix_v1(
   const auto* source=registered(registry,*registry_cut,ingress);
   if (!source) return std::nullopt;
   const auto boundary=ingress.validated_complete_prefix_cut();
-  if (!boundary) return std::nullopt;
+  const auto empty=ingress.last_durable_sequence()==0 &&
+                   ingress.last_classified_sequence()==0 &&
+                   ingress.validated_wal_cut()==
+                       std::optional(std::pair<std::uint64_t,
+                                               std::uint32_t>{0,0});
+  if (!boundary && !empty) return std::nullopt;
   ActiveSourcePrefixCutV1 cut{
       source->stream,source->path,source->device,source->inode,
-      boundary->byte_size,boundary->crc32,boundary->sequence};
+      boundary ? boundary->byte_size : 0,
+      boundary ? boundary->crc32 : 0,
+      boundary ? boundary->sequence : 0};
   const auto actual=prefix_crc(cut);
   const auto after=ingress.validated_complete_prefix_cut();
   return actual && *actual==cut.crc32 &&
          registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
-         after && after->sequence==boundary->sequence &&
-         after->byte_size==boundary->byte_size &&
-         after->crc32==boundary->crc32
+         (empty ? ingress.validated_wal_cut()==
+                      std::optional(std::pair<std::uint64_t,
+                                              std::uint32_t>{0,0}) :
+                  after && after->sequence==boundary->sequence &&
+                  after->byte_size==boundary->byte_size &&
+                  after->crc32==boundary->crc32)
       ? std::optional<ActiveSourcePrefixCutV1>(std::move(cut))
       : std::nullopt;
 }
@@ -131,14 +141,19 @@ bool verify_active_source_prefix_v1(
   if (!source || !same_stream(cut.stream,source->stream) ||
       cut.path!=source->path || cut.device!=source->device ||
       cut.inode!=source->inode ||
-      !ingress.validates_complete_prefix_cut(
-          {cut.classified_sequence,cut.byte_size,cut.crc32}))
+      (cut.classified_sequence==0 ?
+          cut.byte_size!=0 || cut.crc32!=0 ||
+          !ingress.validated_wal_cut() :
+          !ingress.validates_complete_prefix_cut(
+              {cut.classified_sequence,cut.byte_size,cut.crc32})))
     return false;
   const auto actual=prefix_crc(cut);
   return actual && *actual==cut.crc32 &&
          registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
-         ingress.validates_complete_prefix_cut(
-             {cut.classified_sequence,cut.byte_size,cut.crc32});
+         (cut.classified_sequence==0 ?
+              ingress.validated_wal_cut().has_value() :
+              ingress.validates_complete_prefix_cut(
+                  {cut.classified_sequence,cut.byte_size,cut.crc32}));
 }
 
 } // namespace gtrader::execution_flow
