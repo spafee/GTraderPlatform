@@ -105,6 +105,7 @@ public:
   [[nodiscard]] bool seal() noexcept;
   [[nodiscard]] std::optional<std::uint64_t> preload_fingerprint(
       std::uint64_t partition,std::uint64_t epoch) const noexcept;
+  [[nodiscard]] bool pristine_for_replay() const noexcept;
   [[nodiscard]] PreparedRiskOmsV1 prepare(
       const RiskOmsCommandV1& command) const noexcept;
   [[nodiscard]] RiskOmsResultV1 apply(
