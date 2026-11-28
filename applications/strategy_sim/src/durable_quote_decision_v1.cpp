@@ -1,0 +1,389 @@
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <cstdint>
+#include <fcntl.h>
+#include <limits>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace gtrader::strategy_sim {
+namespace {
+using Fields=std::array<std::uint64_t,32>;
+using Bytes=std::vector<std::uint8_t>;
+constexpr std::size_t kFrameSize=4+4+2+2+32*8+4+4;
+#ifndef GTRADER_GQD_MAX_BYTES
+#define GTRADER_GQD_MAX_BYTES (16*1024*1024)
+#endif
+constexpr std::size_t kMaxBytes=GTRADER_GQD_MAX_BYTES;
+static_assert(kMaxBytes>=kFrameSize);
+constexpr std::uint32_t kCommit=0x434f4d54;
+
+void put(Bytes& out,std::uint64_t value,int width) {
+  for (int i=width-1;i>=0;--i)
+    out.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+}
+std::uint64_t get(const Bytes& bytes,std::size_t at,int width) {
+  std::uint64_t result{};
+  for (int i=0;i<width;++i)
+    result=(result<<8)|bytes[at+static_cast<std::size_t>(i)];
+  return result;
+}
+std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t result=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    result^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(result&1U);
+      result=(result>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~result;
+}
+Bytes encode(std::uint16_t type,const Fields& fields) {
+  Bytes bytes{'G','Q','D','1'};
+  put(bytes,kFrameSize,4); put(bytes,1,2); put(bytes,type,2);
+  for (const auto value:fields) put(bytes,value,8);
+  put(bytes,crc(bytes.data(),bytes.size()),4);
+  put(bytes,kCommit,4);
+  return bytes;
+}
+bool decode(const Bytes& bytes,std::size_t offset,std::uint16_t& type,
+            Fields& fields) {
+  if (offset>bytes.size() || bytes.size()-offset<kFrameSize) return false;
+  const auto begin=bytes.begin()+static_cast<std::ptrdiff_t>(offset);
+  const Bytes frame(begin,begin+static_cast<std::ptrdiff_t>(kFrameSize));
+  if (frame[0]!='G' || frame[1]!='Q' || frame[2]!='D' || frame[3]!='1' ||
+      get(frame,4,4)!=kFrameSize || get(frame,8,2)!=1 ||
+      get(frame,kFrameSize-4,4)!=kCommit ||
+      get(frame,kFrameSize-8,4)!=crc(frame.data(),kFrameSize-8))
+    return false;
+  type=static_cast<std::uint16_t>(get(frame,10,2));
+  if (type!=1 && type!=2) return false;
+  for (std::size_t i=0;i<fields.size();++i)
+    fields[i]=get(frame,12+i*8,8);
+  return true;
+}
+bool same_file(int fd,const std::filesystem::path& path) {
+  struct stat opened{},named{};
+  return fd>=0 && ::fstat(fd,&opened)==0 &&
+      ::lstat(path.c_str(),&named)==0 &&
+      S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+bool sync_parent(const std::filesystem::path& path) {
+  const auto parent=path.has_parent_path() ? path.parent_path()
+      : std::filesystem::path(".");
+  const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (fd<0) return false;
+  const bool ok=::fsync(fd)==0;
+  ::close(fd);
+  return ok;
+}
+bool read_all(int fd,Bytes& bytes) {
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto count=::pread(fd,bytes.data()+at,bytes.size()-at,
+                             static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    at+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+std::uint64_t path_hash(const std::filesystem::path& path) {
+  std::uint64_t hash=14695981039346656037ULL;
+  for (const unsigned char byte:path.string()) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  return hash;
+}
+Fields header_fields(const StrategyIntentConfigV1& c,
+                     const market_reference::MarketReferenceCutV1& cut,
+                     std::uint64_t device,std::uint64_t inode) {
+  Fields f{};
+  f[0]=c.source.tenant; f[1]=c.source.feed;
+  f[2]=c.source.partition; f[3]=c.source.epoch;
+  f[4]=c.account; f[5]=c.book; f[6]=c.venue; f[7]=c.instrument;
+  f[8]=static_cast<std::uint64_t>(c.side);
+  f[9]=std::bit_cast<std::uint64_t>(c.threshold_ticks);
+  f[10]=c.lots; f[11]=c.intent_id_base;
+  f[12]=c.max_sequence; f[13]=c.max_age_ns;
+  f[14]=cut.publication_sequence; f[15]=cut.device; f[16]=cut.inode;
+  f[17]=cut.byte_length; f[18]=cut.prefix_crc;
+  f[19]=path_hash(cut.path);
+  f[20]=device; f[21]=inode;
+  return f;
+}
+Fields record_fields(std::uint64_t index,
+                     const DurableQuoteDecisionRecordV1& r) {
+  Fields f{};
+  const auto& q=r.quote;
+  f[0]=index;
+  f[1]=q.source.tenant; f[2]=q.source.feed;
+  f[3]=q.source.partition; f[4]=q.source.epoch;
+  f[5]=q.sequence; f[6]=q.venue; f[7]=q.instrument;
+  f[8]=q.exchange_time_ns; f[9]=q.receive_time_ns;
+  f[10]=q.trading_day.calendar_id;
+  f[11]=q.trading_day.calendar_revision;
+  f[12]=q.trading_day.yyyymmdd;
+  f[13]=std::bit_cast<std::uint64_t>(q.bid_ticks);
+  f[14]=std::bit_cast<std::uint64_t>(q.ask_ticks);
+  f[15]=q.bid_lots; f[16]=q.ask_lots;
+  f[17]=r.evaluation_time_ns;
+  f[18]=static_cast<std::uint64_t>(r.decision.status);
+  f[19]=static_cast<std::uint64_t>(r.decision.reason);
+  if (r.decision.intent) {
+    f[20]=1;
+    const auto& x=*r.decision.intent;
+    f[21]=x.intent_id; f[22]=x.tenant_id;
+    f[23]=x.account_id; f[24]=x.book_id;
+    f[25]=x.venue_id; f[26]=x.instrument_id;
+    f[27]=static_cast<std::uint64_t>(x.side);
+    f[28]=std::bit_cast<std::uint64_t>(x.limit_price_ticks);
+    f[29]=x.open_quantity_lots; f[30]=x.risk_admission_token;
+  }
+  return f;
+}
+std::optional<DurableQuoteDecisionRecordV1> decode_record(const Fields& f) {
+  if (!f[0] || f[12]>std::numeric_limits<std::uint32_t>::max() ||
+      f[31] || f[20]>1 ||
+      f[18]>static_cast<std::uint64_t>(QuoteDecisionStatusV1::Unavailable) ||
+      f[19]>=static_cast<std::uint64_t>(QuoteDecisionReasonV1::JournalUnavailable))
+    return std::nullopt;
+  DurableQuoteDecisionRecordV1 r{};
+  r.quote={{f[1],f[2],f[3],f[4]},f[5],f[6],f[7],f[8],f[9],
+      {f[10],f[11],static_cast<std::uint32_t>(f[12])},
+      std::bit_cast<std::int64_t>(f[13]),
+      std::bit_cast<std::int64_t>(f[14]),f[15],f[16]};
+  r.evaluation_time_ns=f[17];
+  r.decision.status=static_cast<QuoteDecisionStatusV1>(f[18]);
+  r.decision.reason=static_cast<QuoteDecisionReasonV1>(f[19]);
+  if (f[20]) {
+    if (f[27]!=1 && f[27]!=2) return std::nullopt;
+    r.decision.intent=contracts::ExecutionIntentV1{
+        f[21],f[22],f[23],f[24],f[25],f[26],
+        static_cast<contracts::Side>(f[27]),
+        std::bit_cast<std::int64_t>(f[28]),f[29],f[30]};
+  } else {
+    for (std::size_t i=21;i<=30;++i) if (f[i]) return std::nullopt;
+  }
+  return r;
+}
+QuoteDecisionV1 journal_unavailable() {
+  return {QuoteDecisionStatusV1::Unavailable,
+          QuoteDecisionReasonV1::JournalUnavailable,{}};
+}
+QuoteDecisionV1 stale_reference() {
+  return {QuoteDecisionStatusV1::Unavailable,
+          QuoteDecisionReasonV1::StaleReference,{}};
+}
+} // namespace
+
+DurableQuoteDecisionV1::DurableQuoteDecisionV1(
+    std::filesystem::path path,StrategyIntentConfigV1 config,
+    std::filesystem::path reference_path,DecisionJournalOpenModeV1 mode,
+    std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
+    std::function<int(int)> sync,
+    std::function<bool(const std::filesystem::path&)> parent_sync,
+    std::function<ssize_t(int,const void*,std::size_t)> write)
+    :path_(std::move(path)),reference_path_(std::move(reference_path)),
+     config_(std::move(config)),owner_pid_(::getpid()),
+     sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
+     parent_sync_(parent_sync ? std::move(parent_sync) : sync_parent),
+     write_(write ? std::move(write) :
+            std::function<ssize_t(int,const void*,std::size_t)>(::write)) {
+  if (mode==DecisionJournalOpenModeV1::CreateNew) {
+    if (!cut || cut->evidence().path!=reference_path_ ||
+        !market_reference::DurableMarketReferenceV1::verify_current(*cut))
+      return;
+    historical_cut_=cut->evidence();
+    evaluator_=std::make_unique<QuoteIntentEvaluatorV1>(config_,
+                                                         historical_cut_.reference);
+    if (!evaluator_->healthy()) return;
+    descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,
+                       0600);
+  } else {
+    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  }
+  if (descriptor_<0) {
+    status_=errno==ENOENT ? DecisionJournalStatusV1::Missing
+                          : DecisionJournalStatusV1::IoError;
+    return;
+  }
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    status_=errno==EWOULDBLOCK ? DecisionJournalStatusV1::WriterBusy
+                              : DecisionJournalStatusV1::IoError;
+    return;
+  }
+  if (!path_identity_matches()) return;
+  if (mode==DecisionJournalOpenModeV1::RecoverExisting) {
+    recover();
+    if (healthy() && cut) (void)attach_current_cut(*cut);
+    return;
+  }
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0) return;
+  const auto frame=encode(1,header_fields(config_,historical_cut_,
+      static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino)));
+  const auto count=write_(descriptor_,frame.data(),frame.size());
+  if (count!=static_cast<ssize_t>(frame.size()) ||
+      sync_(descriptor_)!=0 || !parent_sync_(path_) ||
+      !path_identity_matches()) return;
+  bytes_=frame;
+  current_cut_=std::move(cut);
+  status_=DecisionJournalStatusV1::Ready;
+}
+DurableQuoteDecisionV1::~DurableQuoteDecisionV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+void DurableQuoteDecisionV1::fail(DecisionJournalStatusV1 status) noexcept {
+  status_=status;
+  current_cut_.reset();
+}
+bool DurableQuoteDecisionV1::path_identity_matches() const noexcept {
+  return owner_pid_==::getpid() && same_file(descriptor_,path_);
+}
+bool DurableQuoteDecisionV1::healthy() const noexcept {
+  return status_==DecisionJournalStatusV1::Ready && path_identity_matches();
+}
+bool DurableQuoteDecisionV1::bytes_match() const {
+  struct stat info{};
+  Bytes present(bytes_.size());
+  return path_identity_matches() && ::fstat(descriptor_,&info)==0 &&
+      info.st_size==static_cast<off_t>(bytes_.size()) &&
+      read_all(descriptor_,present) && present==bytes_ &&
+      path_identity_matches();
+}
+void DurableQuoteDecisionV1::recover() {
+  struct stat info{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
+      info.st_size<static_cast<off_t>(kFrameSize) ||
+      info.st_size>static_cast<off_t>(kMaxBytes) ||
+      info.st_size%static_cast<off_t>(kFrameSize)!=0) {
+    fail(DecisionJournalStatusV1::Corrupt); return;
+  }
+  Bytes before(static_cast<std::size_t>(info.st_size));
+  if (!read_all(descriptor_,before) || sync_(descriptor_)!=0 ||
+      !parent_sync_(path_) || !path_identity_matches()) {
+    fail(DecisionJournalStatusV1::IoError); return;
+  }
+  struct stat after_info{};
+  Bytes after(before.size());
+  if (::fstat(descriptor_,&after_info)!=0 ||
+      after_info.st_size!=info.st_size || !read_all(descriptor_,after) ||
+      after!=before || !path_identity_matches()) {
+    fail(DecisionJournalStatusV1::Corrupt); return;
+  }
+  std::uint16_t type{};
+  Fields header{};
+  if (!decode(before,0,type,header) || type!=1 || !header[14]) {
+    fail(DecisionJournalStatusV1::Corrupt); return;
+  }
+  const auto cut=market_reference::DurableMarketReferenceV1::recover_historical(
+      reference_path_,header[14]);
+  if (!cut || header!=header_fields(config_,*cut,
+          static_cast<std::uint64_t>(info.st_dev),
+          static_cast<std::uint64_t>(info.st_ino))) {
+    fail(DecisionJournalStatusV1::Corrupt); return;
+  }
+  historical_cut_=*cut;
+  evaluator_=std::make_unique<QuoteIntentEvaluatorV1>(config_,cut->reference);
+  if (!evaluator_->healthy()) {
+    fail(DecisionJournalStatusV1::Corrupt); return;
+  }
+  for (std::size_t at=kFrameSize;at<before.size();at+=kFrameSize) {
+    Fields fields{};
+    if (!decode(before,at,type,fields) || type!=2 ||
+        fields[0]!=records_.size()+1) {
+      fail(DecisionJournalStatusV1::Corrupt); return;
+    }
+    const auto saved=decode_record(fields);
+    if (!saved) { fail(DecisionJournalStatusV1::Corrupt); return; }
+    const auto calculated=evaluator_->evaluate(saved->quote,
+                                                saved->evaluation_time_ns);
+    const DurableQuoteDecisionRecordV1 replay{
+        saved->quote,saved->evaluation_time_ns,calculated};
+    if (record_fields(fields[0],replay)!=fields ||
+        calculated.status==QuoteDecisionStatusV1::ReplayCandidate ||
+        calculated.status==QuoteDecisionStatusV1::ReplayNoSignal ||
+        calculated.reason==QuoteDecisionReasonV1::Locked) {
+      fail(DecisionJournalStatusV1::Corrupt); return;
+    }
+    records_.push_back(*saved);
+  }
+  bytes_=std::move(before);
+  status_=DecisionJournalStatusV1::Ready;
+}
+bool DurableQuoteDecisionV1::attach_current_cut(
+    market_reference::TrustedMarketReferenceCutV1 cut) {
+  if (!healthy() ||
+      header_fields(config_,cut.evidence(),0,0)!=
+          header_fields(config_,historical_cut_,0,0) ||
+      !market_reference::DurableMarketReferenceV1::verify_current(cut))
+    return false;
+  current_cut_=std::move(cut);
+  return true;
+}
+std::optional<DurableQuoteDecisionRecordV1> DurableQuoteDecisionV1::record(
+    std::size_t index) const {
+  if (!healthy() || index>=records_.size() ||
+      !bytes_match() ||
+      !market_reference::DurableMarketReferenceV1::verify_historical(
+          historical_cut_)) return std::nullopt;
+  return records_[index];
+}
+QuoteDecisionV1 DurableQuoteDecisionV1::evaluate(
+    const NormalizedTopOfBookV1& quote,std::uint64_t evaluation_time_ns) {
+  if (!healthy() || !evaluator_) return journal_unavailable();
+  if (!bytes_match() ||
+      !market_reference::DurableMarketReferenceV1::verify_historical(
+          historical_cut_)) {
+    fail(DecisionJournalStatusV1::Corrupt); return journal_unavailable();
+  }
+  if (!records_.empty() &&
+      records_.back().decision.status==QuoteDecisionStatusV1::Unavailable)
+    return {QuoteDecisionStatusV1::Unavailable,QuoteDecisionReasonV1::Locked,{}};
+  for (const auto& saved:records_) {
+    if (saved.quote.sequence!=quote.sequence ||
+        (saved.decision.status!=QuoteDecisionStatusV1::Candidate &&
+         saved.decision.status!=QuoteDecisionStatusV1::NoSignal)) continue;
+    if (saved.quote==quote) {
+      auto result=saved.decision;
+      result.status=result.intent ? QuoteDecisionStatusV1::ReplayCandidate
+                                  : QuoteDecisionStatusV1::ReplayNoSignal;
+      return result;
+    }
+    break;
+  }
+  if (!current_cut_ ||
+      !market_reference::DurableMarketReferenceV1::verify_current(*current_cut_))
+    return stale_reference();
+  if (bytes_.size()>kMaxBytes-kFrameSize) {
+    fail(DecisionJournalStatusV1::Capacity); return journal_unavailable();
+  }
+  const auto decision=evaluator_->evaluate(quote,evaluation_time_ns);
+  if (decision.status==QuoteDecisionStatusV1::ReplayCandidate ||
+      decision.status==QuoteDecisionStatusV1::ReplayNoSignal)
+    return decision;
+  const DurableQuoteDecisionRecordV1 record{quote,evaluation_time_ns,decision};
+  const auto frame=encode(2,record_fields(records_.size()+1,record));
+  if (::lseek(descriptor_,0,SEEK_END)<0 ||
+      write_(descriptor_,frame.data(),frame.size())!=
+          static_cast<ssize_t>(frame.size()) ||
+      sync_(descriptor_)!=0 || !parent_sync_(path_) ||
+      !path_identity_matches()) {
+    fail(DecisionJournalStatusV1::IoError); return journal_unavailable();
+  }
+  bytes_.insert(bytes_.end(),frame.begin(),frame.end());
+  records_.push_back(record);
+  return decision;
+}
+
+} // namespace gtrader::strategy_sim

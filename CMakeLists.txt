@@ -174,7 +174,8 @@ target_include_directories(gtrader_source_retirement_sim PUBLIC
 target_link_libraries(gtrader_source_retirement_sim PUBLIC
   gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
 add_library(gtrader_strategy_sim STATIC
-  applications/strategy_sim/src/quote_intent_v1.cpp)
+  applications/strategy_sim/src/quote_intent_v1.cpp
+  applications/strategy_sim/src/durable_quote_decision_v1.cpp)
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_sim PUBLIC
@@ -383,6 +384,39 @@ if(BUILD_TESTING)
     gtrader_contracts)
   add_test(NAME market_reference_v1
     COMMAND gtrader_market_reference_v1_test)
+  add_executable(gtrader_durable_quote_decision_v1_test
+    tests/durable_quote_decision_v1_test.cpp)
+  target_link_libraries(gtrader_durable_quote_decision_v1_test PRIVATE
+    gtrader_strategy_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_quote_decision_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME durable_quote_decision_v1
+    COMMAND gtrader_durable_quote_decision_v1_test)
+  add_library(gtrader_strategy_small_capacity STATIC
+    applications/strategy_sim/src/quote_intent_v1.cpp
+    applications/strategy_sim/src/durable_quote_decision_v1.cpp)
+  target_include_directories(gtrader_strategy_small_capacity PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+  target_link_libraries(gtrader_strategy_small_capacity PUBLIC
+    gtrader_contracts gtrader_market_reference)
+  target_compile_definitions(gtrader_strategy_small_capacity PRIVATE
+    GTRADER_GQD_MAX_BYTES=552)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_small_capacity PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_executable(gtrader_quote_decision_capacity_test
+    tests/quote_decision_capacity_test.cpp)
+  target_link_libraries(gtrader_quote_decision_capacity_test PRIVATE
+    gtrader_strategy_small_capacity)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_quote_decision_capacity_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME quote_decision_capacity_v1
+    COMMAND gtrader_quote_decision_capacity_test)
 
   add_executable(gtrader_durable_risk_fsync_fault_test
     tests/durable_risk_fsync_fault_test.cpp)

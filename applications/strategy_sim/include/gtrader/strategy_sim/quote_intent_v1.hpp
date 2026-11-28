@@ -40,7 +40,7 @@ enum class QuoteDecisionStatusV1 {
 enum class QuoteDecisionReasonV1 {
   None,InvalidConfig,InvalidReference,StaleReference,InvalidTradingDay,
   SourceMismatch,Gap,Conflict,InvalidBook,Stale,
-  TimeRegression,RangeExceeded,Locked
+  TimeRegression,RangeExceeded,Locked,JournalUnavailable
 };
 struct QuoteDecisionV1 {
   QuoteDecisionStatusV1 status{QuoteDecisionStatusV1::Unavailable};

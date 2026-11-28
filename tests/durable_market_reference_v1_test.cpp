@@ -57,6 +57,13 @@ int main() {
       path);
   assert(head && head->publication_sequence==2 &&
          head->reference.instrument.revision==2);
+  const auto historical=
+      market_reference::DurableMarketReferenceV1::recover_historical(path,1);
+  assert(historical && historical->publication_sequence==1 &&
+         historical->reference.instrument.revision==1 &&
+         historical->prefix_crc==first_cut.evidence().prefix_crc);
+  assert(!market_reference::DurableMarketReferenceV1::recover_historical(path,0));
+  assert(!market_reference::DurableMarketReferenceV1::recover_historical(path,3));
   assert(!market_reference::DurableMarketReferenceV1::recover_current(
       path,first_cut));
   assert(market_reference::DurableMarketReferenceV1::verify_historical(
@@ -122,6 +129,8 @@ int main() {
   { std::ofstream file(torn_later,std::ios::app|std::ios::binary); file.put('G'); }
   assert(!market_reference::DurableMarketReferenceV1::recover_current(
       torn_later));
+  assert(!market_reference::DurableMarketReferenceV1::recover_historical(
+      torn_later,1));
   const auto replacement=dir/"replacement.grf1";
   fs::copy_file(path,replacement);
   fs::rename(replacement,path);
@@ -129,6 +138,7 @@ int main() {
       path,latest));
   assert(!market_reference::DurableMarketReferenceV1::recover_trusted(path));
   assert(!market_reference::DurableMarketReferenceV1::recover_current(path));
+  assert(!market_reference::DurableMarketReferenceV1::recover_historical(path,1));
   {
     std::fstream file(path,std::ios::in|std::ios::out|std::ios::binary);
     file.seekp(24);
