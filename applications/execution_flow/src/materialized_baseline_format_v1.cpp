@@ -463,9 +463,8 @@ MaterializedBaselineFormatV1::publish(
   if (!okay) {
     // A failed post-seal check must not leave a complete recoverable seal.
     // On an actual I/O failure invalidation is best-effort.
-    (void)::ftruncate(fd,static_cast<off_t>(body.size()));
-    (void)::fsync(fd);
-    (void)sync_parent(path);
+    if (::ftruncate(fd,static_cast<off_t>(body.size()))==0 &&
+        ::fsync(fd)==0) (void)sync_parent(path);
   }
   ::close(fd);
   if (!okay) return std::nullopt;
