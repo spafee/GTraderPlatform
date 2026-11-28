@@ -8,15 +8,15 @@
 
 namespace gtrader::execution_flow {
 
-// Exact covered GTW6 byte prefix for a still-active registered source.
-// This only proves byte identity; callers must also verify classification
-// and correction evidence before treating the prefix as economic history.
+// Exact GTW6 byte prefix for a still-active registered source. It does not
+// bind a producer sequence to this byte offset. Callers must independently
+// prove that boundary, classification and correction evidence before using
+// it as economic history.
 struct ActiveSourcePrefixCutV1 {
   execution::IngressStreamV1 stream{};
   std::filesystem::path path;
   std::uint64_t device{},inode{},byte_size{};
   std::uint32_t crc32{};
-  std::uint64_t durable_sequence{},classified_sequence{};
 };
 
 [[nodiscard]] std::optional<ActiveSourcePrefixCutV1>

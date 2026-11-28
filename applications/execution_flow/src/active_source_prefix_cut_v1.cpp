@@ -19,13 +19,15 @@ bool same_stream(const execution::IngressStreamV1& a,
 
 const RegisteredIngressSourceV1* registered(
     const DurableIngressSourceRegistry& registry,
+    const SourceRegistryCutV1& registry_cut,
     const execution::ExecutionIngressJournal& ingress) {
-  if (!registry.healthy() || !registry.capture_cut() ||
+  if (!registry.healthy() ||
+      !registry.verify_cut(registry_cut,SourceCutMatchMode::Exact) ||
       !ingress.healthy() || !ingress.path_identity_matches())
     return nullptr;
   const auto identity=ingress.file_identity();
   if (!identity) return nullptr;
-  const auto& sources=registry.sources();
+  const auto& sources=registry_cut.sources;
   const auto found=std::find_if(sources.begin(),sources.end(),
       [&](const RegisteredIngressSourceV1& source) {
         return same_stream(source.stream,ingress.stream()) &&
@@ -99,7 +101,9 @@ std::optional<std::uint32_t> prefix_crc(
 std::optional<ActiveSourcePrefixCutV1> capture_active_source_prefix_v1(
     const DurableIngressSourceRegistry& registry,
     const execution::ExecutionIngressJournal& ingress) {
-  const auto* source=registered(registry,ingress);
+  const auto registry_cut=registry.capture_cut();
+  if (!registry_cut) return std::nullopt;
+  const auto* source=registered(registry,*registry_cut,ingress);
   if (!source) return std::nullopt;
   const auto wal=ingress.validated_wal_cut();
   if (!wal || ingress.last_classified_sequence()!=
@@ -107,10 +111,11 @@ std::optional<ActiveSourcePrefixCutV1> capture_active_source_prefix_v1(
     return std::nullopt;
   ActiveSourcePrefixCutV1 cut{
       source->stream,source->path,source->device,source->inode,
-      wal->first,wal->second,ingress.last_durable_sequence(),
-      ingress.last_classified_sequence()};
+      wal->first,wal->second};
   const auto actual=prefix_crc(cut);
-  return actual && *actual==cut.crc32
+  return actual && *actual==cut.crc32 &&
+         registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
+         ingress.validated_wal_cut()==wal
       ? std::optional<ActiveSourcePrefixCutV1>(std::move(cut))
       : std::nullopt;
 }
@@ -119,17 +124,18 @@ bool verify_active_source_prefix_v1(
     const DurableIngressSourceRegistry& registry,
     const ActiveSourcePrefixCutV1& cut,
     const execution::ExecutionIngressJournal& ingress) {
-  const auto* source=registered(registry,ingress);
+  const auto registry_cut=registry.capture_cut();
+  if (!registry_cut) return false;
+  const auto* source=registered(registry,*registry_cut,ingress);
   if (!source || !same_stream(cut.stream,source->stream) ||
       cut.path!=source->path || cut.device!=source->device ||
       cut.inode!=source->inode ||
-      cut.durable_sequence!=cut.classified_sequence ||
-      ingress.last_durable_sequence()<cut.durable_sequence ||
-      ingress.last_classified_sequence()<cut.classified_sequence ||
       !ingress.validated_wal_cut())
     return false;
   const auto actual=prefix_crc(cut);
-  return actual && *actual==cut.crc32;
+  return actual && *actual==cut.crc32 &&
+         registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
+         ingress.validated_wal_cut().has_value();
 }
 
 } // namespace gtrader::execution_flow
