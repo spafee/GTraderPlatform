@@ -63,6 +63,14 @@ struct IngressFileIdentityV1 {
   std::uint64_t inode{};
 };
 
+// A fully classified raw-sequence boundary at a committed GTW6 frame end.
+// It is a WAL byte prefix, not a consumer checkpoint or a correction proof.
+struct IngressClassifiedPrefixCutV1 {
+  std::uint64_t sequence{};
+  std::uint64_t byte_size{};
+  std::uint32_t crc32{};
+};
+
 enum class IngressOpenMode : std::uint8_t {
   CreateIfMissing, RecoverExisting
 };
@@ -138,6 +146,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::optional<RawCorrectionDiskCut> observed_wal_cut_;
   std::map<std::uint64_t,std::array<std::uint64_t,3>>
       classified_correction_cuts_;
+  std::map<std::uint64_t,std::uint64_t> complete_prefix_offsets_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
@@ -195,6 +204,13 @@ public:
   // observed byte cut, including ordinary facts before a correction.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
   validated_wal_cut() const;
+  // Capture the current complete boundary, or verify a prior boundary
+  // through later appends. A numeric sequence cannot be paired with an
+  // unrelated byte prefix.
+  [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
+  validated_complete_prefix_cut() const;
+  [[nodiscard]] bool validates_complete_prefix_cut(
+      const IngressClassifiedPrefixCutV1& cut) const;
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult apply_committed();
   [[nodiscard]] std::uint64_t last_durable_sequence() const noexcept;
