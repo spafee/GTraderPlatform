@@ -43,7 +43,8 @@ public:
       const strategy_sim::DurableCandidateReceiptV1& candidate,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
-      const execution_flow::OpenedIngressSourcesV1& sources);
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      std::uint64_t expected_venue_session_id=0);
   [[nodiscard]] Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,
       const trading_sim::VerifiedRiskOmsCutV1& cut,
@@ -54,7 +55,8 @@ public:
       const execution_flow::DurableIngressSourceRegistry& registry,
       const execution_flow::OpenedIngressSourcesV1& sources,
       const trading_sim::CommitGateV1& gate,
-      GatewayClaimQueueV1& gateway_queue);
+      GatewayClaimQueueV1& gateway_queue,
+      std::uint64_t expected_venue_session_id=0);
   // A replay receipt can claim only an existing exact Ready. It cannot
   // append a new Ready or retry an Unknown state.
   [[nodiscard]] Gro2ClaimStatusV1 claim_recovered(
@@ -67,10 +69,14 @@ public:
       const execution_flow::DurableIngressSourceRegistry& registry,
       const execution_flow::OpenedIngressSourcesV1& sources,
       const trading_sim::CommitGateV1& gate,
-      GatewayClaimQueueV1& gateway_queue);
+      GatewayClaimQueueV1& gateway_queue,
+      std::uint64_t expected_venue_session_id=0);
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const {
     return wal_.unknown(plan_id);
   }
+  // Persisted route scope only. This does not grant Gateway send authority.
+  [[nodiscard]] std::optional<RoutePlanV1> session_bound_unknown_plan(
+      std::uint64_t plan_id) const;
 };
 
 } // namespace gtrader::ems

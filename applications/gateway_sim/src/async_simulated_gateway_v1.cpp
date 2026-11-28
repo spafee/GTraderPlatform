@@ -8,10 +8,12 @@ AsyncSimulatedGatewayV1::AsyncSimulatedGatewayV1(
     ems::GatewayClaimQueueV1& claims,std::size_t response_capacity,
     std::atomic<bool>* pause_before_pop,
     std::atomic<bool>* pause_before_bind,
-    std::atomic<bool>* entered_before_bind)
+    std::atomic<bool>* entered_before_bind,
+    std::uint64_t venue_session_id)
     :claims_(claims),pause_before_pop_(pause_before_pop),
      pause_before_bind_(pause_before_bind),
-     entered_before_bind_(entered_before_bind) {
+     entered_before_bind_(entered_before_bind),
+     venue_session_id_(venue_session_id) {
   if (!response_capacity ||
       response_capacity>std::numeric_limits<std::uint64_t>::max()/2)
     return;
@@ -27,7 +29,8 @@ void AsyncSimulatedGatewayV1::run() noexcept {
          pause_before_bind_->load(std::memory_order_acquire) &&
          !stop_requested_.load(std::memory_order_acquire))
     std::this_thread::yield();
-  const bool bound=claims_.bind_consumer() && claims_.activate_consumer();
+  const bool bound=claims_.bind_consumer(venue_session_id_) &&
+                   claims_.activate_consumer();
   ready_.store(bound,std::memory_order_release);
   startup_done_.store(true,std::memory_order_release);
   if (!bound) return;
@@ -51,6 +54,9 @@ void AsyncSimulatedGatewayV1::run() noexcept {
     }
     const auto claim=claims_.try_pop();
     if (!claim) {
+      // A different session's claim remains queued for reconciliation.
+      if (stop_requested_.load(std::memory_order_acquire) &&
+          claims_.pending()!=0) break;
       std::this_thread::yield();
       continue;
     }

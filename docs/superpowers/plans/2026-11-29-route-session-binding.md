@@ -52,18 +52,29 @@
 - Modify: `applications/ems/include/gtrader/ems/route_planner_v1.hpp`
 - Modify: `applications/ems/include/gtrader/ems/durable_grc1_route_outbox_v1.hpp`
 - Modify: `applications/ems/src/durable_grc1_route_outbox_v1.cpp`
+- Modify: `applications/ems/include/gtrader/ems/gateway_claim_queue_v1.hpp`
+- Modify: `applications/ems/src/gateway_claim_queue_v1.cpp`
+- Modify: `applications/ems/include/gtrader/ems/async_grc1_outbox_worker_v1.hpp`
+- Modify: `applications/ems/src/async_grc1_outbox_worker_v1.cpp`
+- Modify: `applications/gateway_sim/include/gtrader/gateway_sim/async_simulated_gateway_v1.hpp`
+- Modify: `applications/gateway_sim/src/async_simulated_gateway_v1.cpp`
 - Modify: `applications/gateway_sim/src/simulated_gateway_v1.cpp`
-- Test: `tests/durable_grc1_route_outbox_v1_test.cpp`, `tests/offline_risk_route_test.cpp`
+- Test: `tests/durable_grc1_route_outbox_v1_test.cpp`, `tests/async_grc1_outbox_gateway_v1_test.cpp`
 
 **Interfaces:**
 - `RoutePlanV1` gains `expected_venue_session_id{}` with zero retaining V1 simulation behavior.
 - Direct `enqueue_ready`, `claim_fresh`, and `claim_recovered` gain a final optional `expected_venue_session_id` argument; nonzero selects GRO2 V2 and must match the persisted Ready exactly.
 - `DurableGrc1RouteOutboxV1::session_bound_unknown_plan(plan_id)` returns `std::optional<RoutePlanV1>` only for a healthy V2 Unknown.
+- `GatewayClaimQueueV1::bind_consumer(session_id=0)` permits V1 plans under legacy zero but leaves mismatched V2 plans queued; `AsyncSimulatedGatewayV1` binds its configured session and stops without draining an ineligible head.
+- `AsyncGrc1OutboxWorkerV1::submit_fresh/submit_recovered` carry a final expected session ID through their preallocated request to direct Outbox methods; zero preserves V1 fixtures.
 - `SimulatedGatewayV1::fill` rejects a session different from a nonzero `plan.expected_venue_session_id`.
 
-- [ ] Add a failing direct-Outbox test: session-bound Ready is not resolvable, a mismatched claim cannot publish, an exact claim publishes with the bound session, and restart resolves only its Unknown; V1 Unknown remains unresolvable. Add wrong-session simulated fill test.
-- [ ] Run targeted tests and observe the expected failure.
-- [ ] Thread the binding through validated Ready record, persisted comparison, queue plan, typed Unknown lookup and simulated fill.
-- [ ] Run targeted and full local Debug/Release tests, independent read-only review, exact-head four-matrix CI, merge, and post-merge main CI; commit Task 2 files before PR.
+- [x] Add direct-Outbox tests: session-bound Ready is not resolvable, mismatched claim cannot publish, exact claim publishes with the bound session, restart resolves only its Unknown, V1 Unknown remains unresolvable, wrong-session Gateway retains the claim, and simulated fill rejects mismatched session.
+- [x] Run targeted build and observe missing Outbox API and Async Gateway constructor failures.
+- [x] Thread the binding through validated Ready record, persisted comparison, queue plan, typed Unknown lookup, Gateway consumer gate and simulated fill.
+- [x] Run direct Outbox targeted CTest: 1/1 passed in Debug.
+- [x] Carry the session through Async Outbox submissions and verify its published plan and persisted V2 Unknown; targeted test first failed on the missing API and then passed.
+- [x] Run full local AppleClang 21 Debug/Release builds and CTest: 58/58 passed in each configuration.
+- [ ] Commit Task 2 files, obtain independent read-only review, exact-head four-matrix CI, merge, and post-merge main CI.
 
-The asynchronous Outbox wrapper, nonempty Ingress source validation, and owner projection reconciliation remain later #73 slices; this plan does not claim their acceptance.
+Nonempty Ingress source validation and owner projection reconciliation remain later #73 slices; this plan does not claim their acceptance.

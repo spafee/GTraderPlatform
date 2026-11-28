@@ -34,6 +34,7 @@ class AsyncSimulatedGatewayV1 {
   std::atomic<bool>* pause_before_pop_{};
   std::atomic<bool>* pause_before_bind_{};
   std::atomic<bool>* entered_before_bind_{};
+  std::uint64_t venue_session_id_{};
   std::thread worker_;
   std::thread::id response_owner_{};
   bool response_owner_bound_{},ever_started_{},valid_{};
@@ -43,7 +44,8 @@ public:
                           std::size_t response_capacity,
                           std::atomic<bool>* pause_before_pop=nullptr,
                           std::atomic<bool>* pause_before_bind=nullptr,
-                          std::atomic<bool>* entered_before_bind=nullptr);
+                          std::atomic<bool>* entered_before_bind=nullptr,
+                          std::uint64_t venue_session_id=0);
   ~AsyncSimulatedGatewayV1();
   AsyncSimulatedGatewayV1(const AsyncSimulatedGatewayV1&)=delete;
   AsyncSimulatedGatewayV1& operator=(const AsyncSimulatedGatewayV1&)=delete;

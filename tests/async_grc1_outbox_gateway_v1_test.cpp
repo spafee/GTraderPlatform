@@ -142,7 +142,8 @@ int main() {
          start_stop_status.load(std::memory_order_acquire)==
              gateway_sim::AsyncGatewayStartStatusV1::InvalidConfig);
   ems::GatewayClaimQueueV1 claims(1);
-  gateway_sim::AsyncSimulatedGatewayV1 gateway(claims,1);
+  gateway_sim::AsyncSimulatedGatewayV1 gateway(
+      claims,1,nullptr,nullptr,nullptr,31);
   assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(gateway.bind_response_owner());
   std::atomic<bool> pause_before_pop{true};
@@ -152,7 +153,7 @@ int main() {
       claims,1,1,{evidence},hooks);
   assert(outbox.start()==ems::AsyncOutboxStartStatusV1::Ready);
   assert(outbox.bind_owner());
-  assert(outbox.submit_fresh(70,*applied.cut)==
+  assert(outbox.submit_fresh(70,*applied.cut,0,31)==
          ems::AsyncOutboxSubmitStatusV1::Accepted);
   assert(outbox.submit_fresh(71,*applied.cut)==
          ems::AsyncOutboxSubmitStatusV1::Backpressure);
@@ -166,9 +167,10 @@ int main() {
   const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
       [&] { return gateway.try_poll(); });
   assert(response && response->plan.plan_id==70 &&
+         response->plan.expected_venue_session_id==31 &&
          response->status==gateway_sim::AsyncGatewayResponseStatusV1::
              HandoffObserved);
-  assert(outbox.submit_fresh(70,*applied.cut)==
+  assert(outbox.submit_fresh(70,*applied.cut,0,31)==
          ems::AsyncOutboxSubmitStatusV1::Accepted);
   const auto repeat=wait_for<ems::AsyncOutboxCompletionV1>(
       [&] { return outbox.try_poll(); });
@@ -176,6 +178,13 @@ int main() {
   assert(!gateway.try_poll());
   outbox.stop();
   gateway.stop();
+  {
+    ems::Gro2WalV1 restored(root/"route.gro2",
+        ems::Gro2WalOpenModeV1::RecoverExisting);
+    const auto ready=restored.ready(70);
+    assert(restored.healthy() && restored.unknown(70)==true &&
+           ready && ready->version==2 && ready->fields[46]==31);
+  }
 
   const trading_sim::RiskOmsCommandV1 second_command{
       2,12,second_candidate->intent,902,1,802};

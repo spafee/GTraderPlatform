@@ -1,5 +1,6 @@
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
+#include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 
 #include <cassert>
 #include <atomic>
@@ -184,6 +185,83 @@ int main() {
   assert(observed && consumed.plan.plan_id==70 &&
          consumed.plan.risk_token==result.cut->admission().token);
   gateway.stop();
+  assert(!outbox.session_bound_unknown_plan(70)); // legacy V1 stays legacy
+  const auto bound_route_path=root/"bound-route.gro2";
+  {
+    ems::DurableGrc1RouteOutboxV1 bound_outbox(bound_route_path,grc_path);
+    assert(bound_outbox.enqueue_ready(85,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,31)==
+        ems::Gro2ReadyStatusV1::Appended);
+    assert(!bound_outbox.session_bound_unknown_plan(85)); // Ready only
+    assert(bound_outbox.enqueue_ready(85,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,32)==
+        ems::Gro2ReadyStatusV1::Conflict);
+    ems::GatewayClaimQueueV1 bound_queue(1);
+    gateway_sim::AsyncSimulatedGatewayV1 bound_gateway(
+        bound_queue,1,nullptr,nullptr,nullptr,31);
+    assert(bound_gateway.start()==
+           gateway_sim::AsyncGatewayStartStatusV1::Ready);
+    assert(bound_gateway.bind_response_owner());
+    assert(bound_queue.bind_producer());
+    assert(bound_outbox.claim_fresh(85,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,*gate,
+        bound_queue,32)==ems::Gro2ClaimStatusV1::Unavailable);
+    assert(bound_outbox.unknown(85)==false && bound_queue.pending()==0);
+    assert(bound_outbox.claim_fresh(85,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,*gate,
+        bound_queue,31)==ems::Gro2ClaimStatusV1::Claimed);
+    const auto bound_plan=bound_outbox.session_bound_unknown_plan(85);
+    assert(bound_plan && bound_plan->plan_id==85 &&
+           bound_plan->expected_venue_session_id==31 &&
+           bound_plan->risk_token==result.cut->admission().token);
+    std::optional<gateway_sim::AsyncGatewayResponseV1> bound_response;
+    const auto bound_deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (!(bound_response=bound_gateway.try_poll()) &&
+           std::chrono::steady_clock::now()<bound_deadline)
+      std::this_thread::yield();
+    assert(bound_response && bound_response->plan==*bound_plan);
+    assert(!gateway_sim::SimulatedGatewayV1::fill(
+        *bound_plan,stream,1,801,601,32,2,bound_plan->limit_price_ticks));
+    const auto matching=gateway_sim::SimulatedGatewayV1::fill(
+        *bound_plan,stream,1,801,601,31,2,bound_plan->limit_price_ticks);
+    assert(matching && matching->venue_session_id==31 &&
+           matching->envelope.causation_id==85);
+    bound_gateway.stop();
+  }
+  {
+    ems::DurableGrc1RouteOutboxV1 recovered_bound(bound_route_path,
+        grc_path,ems::Gro2WalOpenModeV1::RecoverExisting);
+    const auto restored=recovered_bound.session_bound_unknown_plan(85);
+    assert(restored && restored->expected_venue_session_id==31 &&
+           restored->order_id==901 && restored->reservation_id==801);
+  }
+  {
+    ems::DurableGrc1RouteOutboxV1 blocked_outbox(
+        root/"blocked-session.gro2",grc_path);
+    assert(blocked_outbox.enqueue_ready(86,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,31)==
+        ems::Gro2ReadyStatusV1::Appended);
+    ems::GatewayClaimQueueV1 blocked_queue(1);
+    gateway_sim::AsyncSimulatedGatewayV1 wrong_gateway(
+        blocked_queue,1,nullptr,nullptr,nullptr,32);
+    assert(wrong_gateway.start()==
+           gateway_sim::AsyncGatewayStartStatusV1::Ready);
+    assert(wrong_gateway.bind_response_owner());
+    assert(blocked_queue.bind_producer());
+    assert(blocked_outbox.claim_fresh(86,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,*gate,
+        blocked_queue,31)==ems::Gro2ClaimStatusV1::Claimed);
+    const auto inspect_until=std::chrono::steady_clock::now()+
+        std::chrono::milliseconds(100);
+    while (std::chrono::steady_clock::now()<inspect_until)
+      std::this_thread::yield();
+    assert(blocked_queue.pending()==1 && !wrong_gateway.try_poll());
+    ::alarm(5);
+    wrong_gateway.stop();
+    ::alarm(0);
+    assert(blocked_queue.pending()==1);
+  }
   const auto uncertain_outbox_path=root/"uncertain-route.gro2";
   {
     int failed_sync_count{};
@@ -314,11 +392,17 @@ int main() {
       *candidate,*manifest,*registry,*sources)==
       ems::Gro2ReadyStatusV1::Appended);
   const auto recovered_route_path=root/"recovered-route.gro2";
+  const auto recovered_bound_path=root/"recovered-bound-route.gro2";
   {
     ems::DurableGrc1RouteOutboxV1 recovered_seed(
         recovered_route_path,grc_path);
     assert(recovered_seed.enqueue_ready(82,*result.cut,*reference_cut,
         *decisions,*candidate,*manifest,*registry,*sources)==
+        ems::Gro2ReadyStatusV1::Appended);
+    ems::DurableGrc1RouteOutboxV1 bound_seed(
+        recovered_bound_path,grc_path);
+    assert(bound_seed.enqueue_ready(87,*result.cut,*reference_cut,
+        *decisions,*candidate,*manifest,*registry,*sources,31)==
         ems::Gro2ReadyStatusV1::Appended);
   }
   worker->stop();
@@ -365,6 +449,31 @@ int main() {
       *decisions,*candidate,*manifest,*registry,*sources,*replay_gate,
       recovered_queue)==ems::Gro2ClaimStatusV1::AlreadyUnknown);
   recovered_gateway.stop();
+  ems::DurableGrc1RouteOutboxV1 recovered_bound_outbox(
+      recovered_bound_path,grc_path,
+      ems::Gro2WalOpenModeV1::RecoverExisting);
+  assert(!recovered_bound_outbox.session_bound_unknown_plan(87));
+  ems::GatewayClaimQueueV1 recovered_bound_queue(1);
+  gateway_sim::AsyncSimulatedGatewayV1 recovered_bound_gateway(
+      recovered_bound_queue,1,nullptr,nullptr,nullptr,31);
+  assert(recovered_bound_gateway.start()==
+         gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(recovered_bound_queue.bind_producer());
+  assert(recovered_bound_outbox.claim_recovered(87,*replay_receipt,
+      *reference_cut,*decisions,*candidate,*manifest,*registry,*sources,
+      *replay_gate,recovered_bound_queue,32)==
+      ems::Gro2ClaimStatusV1::Unavailable);
+  assert(recovered_bound_outbox.unknown(87)==false &&
+         recovered_bound_queue.pending()==0);
+  assert(recovered_bound_outbox.claim_recovered(87,*replay_receipt,
+      *reference_cut,*decisions,*candidate,*manifest,*registry,*sources,
+      *replay_gate,recovered_bound_queue,31)==
+      ems::Gro2ClaimStatusV1::Claimed);
+  const auto recovered_bound_plan=
+      recovered_bound_outbox.session_bound_unknown_plan(87);
+  assert(recovered_bound_plan &&
+         recovered_bound_plan->expected_venue_session_id==31);
+  recovered_bound_gateway.stop();
   replay_worker->stop();
   assert(!outbox.unknown(71));
   bad_candidate=*candidate;

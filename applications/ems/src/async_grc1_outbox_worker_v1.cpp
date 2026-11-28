@@ -73,21 +73,22 @@ void AsyncGrc1OutboxWorkerV1::run() noexcept {
               trading_sim::VerifiedRiskOmsCutV1>(&request.credential)) {
         completion.ready=outbox.enqueue_ready(request.plan_id,*cut,
             journals.reference(),journals.decisions(),evidence.candidate(),
-            journals.manifest(),journals.registry(),journals.sources());
+            journals.manifest(),journals.registry(),journals.sources(),
+            request.expected_venue_session_id);
         if (completion.ready==Gro2ReadyStatusV1::Appended ||
             completion.ready==Gro2ReadyStatusV1::Replay)
           completion.claim=outbox.claim_fresh(request.plan_id,*cut,
               journals.reference(),journals.decisions(),
               evidence.candidate(),journals.manifest(),
               journals.registry(),journals.sources(),
-              evidence.gate(),claims_);
+              evidence.gate(),claims_,request.expected_venue_session_id);
       } else {
         const auto& receipt=std::get<
             trading_sim::ReplayedRiskOmsReceiptV1>(request.credential);
         completion.claim=outbox.claim_recovered(request.plan_id,receipt,
             journals.reference(),journals.decisions(),evidence.candidate(),
             journals.manifest(),journals.registry(),journals.sources(),
-            evidence.gate(),claims_);
+            evidence.gate(),claims_,request.expected_venue_session_id);
       }
       completions_[completion_tail%completions_.size()]=completion;
       completion_tail_.store(completion_tail+1,std::memory_order_release);
@@ -131,15 +132,19 @@ bool AsyncGrc1OutboxWorkerV1::bind_owner() noexcept {
 AsyncOutboxSubmitStatusV1 AsyncGrc1OutboxWorkerV1::submit_fresh(
     std::uint64_t plan_id,
     const trading_sim::VerifiedRiskOmsCutV1& cut,
-    std::size_t evidence_index) noexcept {
-  return enqueue(Request{plan_id,cut,evidence_index});
+    std::size_t evidence_index,
+    std::uint64_t expected_venue_session_id) noexcept {
+  return enqueue(Request{plan_id,cut,evidence_index,
+                         expected_venue_session_id});
 }
 
 AsyncOutboxSubmitStatusV1 AsyncGrc1OutboxWorkerV1::submit_recovered(
     std::uint64_t plan_id,
     const trading_sim::ReplayedRiskOmsReceiptV1& receipt,
-    std::size_t evidence_index) noexcept {
-  return enqueue(Request{plan_id,receipt,evidence_index});
+    std::size_t evidence_index,
+    std::uint64_t expected_venue_session_id) noexcept {
+  return enqueue(Request{plan_id,receipt,evidence_index,
+                         expected_venue_session_id});
 }
 
 AsyncOutboxSubmitStatusV1 AsyncGrc1OutboxWorkerV1::enqueue(

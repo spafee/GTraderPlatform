@@ -32,6 +32,7 @@ class GatewayClaimQueueV1 {
   std::atomic<std::uint32_t> consumer_state_{};
   std::atomic<bool> consumer_active_{};
   std::thread::id producer_{},consumer_{};
+  std::uint64_t consumer_session_id_{};
   bool producer_bound_{},consumer_bound_{},reserved_{},valid_{};
   std::uint64_t reserved_tail_{};
   [[nodiscard]] GatewayReserveStatusV1 try_reserve(
@@ -44,7 +45,8 @@ public:
   GatewayClaimQueueV1(const GatewayClaimQueueV1&)=delete;
   GatewayClaimQueueV1& operator=(const GatewayClaimQueueV1&)=delete;
   [[nodiscard]] bool bind_producer() noexcept;
-  [[nodiscard]] bool bind_consumer() noexcept;
+  [[nodiscard]] bool bind_consumer(
+      std::uint64_t venue_session_id=0) noexcept;
   // Control-plane stop closes admission and waits for the current Outbox
   // reservation to publish or cancel. The consumer must then drain pending.
   void close_for_consumer() noexcept;
