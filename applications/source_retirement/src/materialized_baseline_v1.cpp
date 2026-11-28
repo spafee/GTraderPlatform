@@ -173,16 +173,22 @@ std::optional<execution_flow::MaterializedBaselinePayloadV1> payload(
       result.correction_evidence.end(),[](const auto& a,const auto& b) {
         return a.path<b.path;
       });
-  for (const auto& [scope,lots]:position->lots_snapshot())
+  const auto position_lots=position->lots_snapshot();
+  const auto execution_ids=position->execution_identities();
+  const auto correction_ids=position->correction_identities();
+  const auto revisions=position->correction_revisions();
+  if (!position_lots || !execution_ids || !correction_ids || !revisions)
+    return std::nullopt;
+  for (const auto& [scope,lots]:*position_lots)
     result.lots.push_back({std::get<0>(scope),std::get<1>(scope),
                            std::get<2>(scope),lots});
-  for (const auto& identity:position->execution_identities())
+  for (const auto& identity:*execution_ids)
     result.execution_identities.push_back({std::get<0>(identity),
         std::get<1>(identity),std::get<2>(identity),std::get<3>(identity)});
-  for (const auto& identity:position->correction_identities())
+  for (const auto& identity:*correction_ids)
     result.correction_identities.push_back({std::get<0>(identity),
         std::get<1>(identity),std::get<2>(identity),std::get<3>(identity)});
-  for (const auto& item:position->correction_revisions())
+  for (const auto& item:*revisions)
     result.correction_revisions.push_back({item.tenant_id,item.venue_id,
         item.venue_session_id,item.execution_id,item.correction_id,
         item.predecessor_revision,item.revision});

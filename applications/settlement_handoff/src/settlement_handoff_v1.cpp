@@ -105,8 +105,9 @@ std::optional<SettlementFactHandoffV1> SettlementFactHandoffV1::read(
     result.lines_.push_back(std::move(line));
   }
   const auto projected_totals=projected->lots_snapshot();
-  if (std::vector<std::pair<PositionKey,std::int64_t>>(
-          totals.begin(),totals.end())!=projected_totals ||
+  if (!projected_totals ||
+      std::vector<std::pair<PositionKey,std::int64_t>>(
+          totals.begin(),totals.end())!=*projected_totals ||
       !position_checkpoint.verify(manifest,registry,oms,corrections,sources,
                                   opened_corrections) ||
       position_checkpoint.validated_checkpoint_file_cut()!=checkpoint_cut ||

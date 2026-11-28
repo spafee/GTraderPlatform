@@ -28,6 +28,7 @@ class DurablePositionCheckpointV2 : private runtime::ForkBoundOwnerV1 {
   bool healthy_{};
   PositionCheckpointStatusV2 status_{PositionCheckpointStatusV2::IoError};
   std::optional<std::vector<std::uint8_t>> current_payload_;
+  std::uint16_t current_version_{};
   std::vector<std::vector<std::uint8_t>> history_;
   std::optional<std::array<std::uint64_t,4>> current_file_cut_;
   std::function<int(int)> before_sync_;
@@ -71,6 +72,24 @@ public:
       const std::vector<CorrectionSourceLocationV2>& corrections,
       const std::vector<const execution::ExecutionIngressJournal*>& sources={},
       const std::vector<OpenedCorrectionSourceV2>& opened_corrections={}) const;
+  [[nodiscard]] bool capture_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalFactArchiveV1& archive,
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const execution_flow::RetiredLineageProofV1& proof,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources);
+  [[nodiscard]] bool verify_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalFactArchiveV1& archive,
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const execution_flow::RetiredLineageProofV1& proof,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources) const;
 };
 
 } // namespace gtrader::positions

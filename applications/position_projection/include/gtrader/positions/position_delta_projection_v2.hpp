@@ -4,12 +4,15 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+#include <gtrader/execution_flow/materialized_baseline_format_v1.hpp>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_flow {
@@ -72,6 +75,19 @@ class PositionDeltaProjectionV2 {
   std::vector<FactIdentity> executions_,corrections_;
   std::vector<PositionCorrectionRevisionV2> correction_revisions_;
   std::optional<PositionSnapshotTokenV2> snapshot_token_;
+  struct BaselineState {
+    execution_flow::HistoricalBaselineReferenceV1 reference;
+    execution_flow::RetiredLineageProofV1 proof;
+    execution_flow::HistoricalFactArchiveV1 archive;
+    const execution_flow::DurableSourceManifestV1* manifest{};
+    const execution_flow::DurableIngressSourceRegistry* registry{};
+    const oms::DurableReservationLedger* oms{};
+    std::vector<const execution::ExecutionIngressJournal*> active_sources;
+    std::vector<std::pair<std::uint64_t,std::uint32_t>> wal_cuts;
+    std::array<std::uint64_t,3> oms_cut{};
+  };
+  std::optional<BaselineState> baseline_;
+  [[nodiscard]] bool baseline_matches() const;
 
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild_checked(
       const execution::ExecutionIngressJournal& original_ingress,
@@ -81,6 +97,18 @@ class PositionDeltaProjectionV2 {
       const execution_flow::DurableCorrectionRecoveryV2* checkpoint);
 
 public:
+  [[nodiscard]] static std::optional<PositionDeltaProjectionV2>
+  rebuild_from_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalFactArchiveV1& archive,
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const execution_flow::RetiredLineageProofV1& proof,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources,
+      const std::vector<CorrectionSourceLocationV2>& corrections={},
+      const std::vector<OpenedCorrectionSourceV2>& opened_corrections={});
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild(
       const execution::ExecutionIngressJournal& ingress,
       const execution::DurableCorrectionJournalV2& corrections,
@@ -105,16 +133,32 @@ public:
   [[nodiscard]] std::optional<std::int64_t> delta_lots(
       std::uint64_t tenant,std::uint64_t account,
       std::uint64_t instrument) const;
-  [[nodiscard]] std::vector<std::pair<Key,std::int64_t>> lots_snapshot()
-      const { return {deltas_.begin(),deltas_.end()}; }
-  [[nodiscard]] const std::vector<FactIdentity>& execution_identities()
-      const noexcept { return executions_; }
-  [[nodiscard]] const std::vector<FactIdentity>& correction_identities()
-      const noexcept { return corrections_; }
-  [[nodiscard]] const std::vector<PositionCorrectionRevisionV2>&
-  correction_revisions() const noexcept { return correction_revisions_; }
-  [[nodiscard]] const std::optional<PositionSnapshotTokenV2>& snapshot_token()
-      const noexcept { return snapshot_token_; }
+  [[nodiscard]] std::optional<std::vector<std::pair<Key,std::int64_t>>>
+  lots_snapshot() const {
+    if (!baseline_matches()) return std::nullopt;
+    return std::vector<std::pair<Key,std::int64_t>>{
+        deltas_.begin(),deltas_.end()};
+  }
+  [[nodiscard]] std::optional<std::vector<FactIdentity>>
+  execution_identities() const {
+    if (!baseline_matches()) return std::nullopt;
+    return executions_;
+  }
+  [[nodiscard]] std::optional<std::vector<FactIdentity>>
+  correction_identities() const {
+    if (!baseline_matches()) return std::nullopt;
+    return corrections_;
+  }
+  [[nodiscard]] std::optional<std::vector<PositionCorrectionRevisionV2>>
+  correction_revisions() const {
+    if (!baseline_matches()) return std::nullopt;
+    return correction_revisions_;
+  }
+  [[nodiscard]] std::optional<PositionSnapshotTokenV2> snapshot_token()
+      const {
+    if (!baseline_matches()) return std::nullopt;
+    return snapshot_token_;
+  }
 };
 
 } // namespace gtrader::positions
