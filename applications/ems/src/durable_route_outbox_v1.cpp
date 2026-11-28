@@ -1,0 +1,329 @@
+#include <gtrader/ems/durable_route_outbox_v1.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace gtrader::ems {
+namespace {
+using Fields=std::array<std::uint64_t,32>;
+using Bytes=std::vector<std::uint8_t>;
+constexpr std::size_t kFrameSize=4+4+2+2+32*8+4+4;
+constexpr std::uint32_t kCommit=0x434f4d54;
+
+void put(Bytes& bytes,std::uint64_t value,int width) {
+  for (int i=width-1;i>=0;--i)
+    bytes.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+}
+std::uint64_t get(const Bytes& bytes,std::size_t at,int width) {
+  std::uint64_t result{};
+  for (int i=0;i<width;++i)
+    result=(result<<8)|bytes[at+static_cast<std::size_t>(i)];
+  return result;
+}
+std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t result=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    result^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(result&1U);
+      result=(result>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~result;
+}
+Bytes encode(std::uint16_t type,const Fields& fields) {
+  Bytes bytes{'G','R','O','1'};
+  put(bytes,kFrameSize,4); put(bytes,1,2); put(bytes,type,2);
+  for (const auto value:fields) put(bytes,value,8);
+  put(bytes,crc(bytes.data(),bytes.size()),4);
+  put(bytes,kCommit,4);
+  return bytes;
+}
+bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
+  if (bytes.size()!=kFrameSize || bytes[0]!='G' || bytes[1]!='R' ||
+      bytes[2]!='O' || bytes[3]!='1' ||
+      get(bytes,4,4)!=kFrameSize || get(bytes,8,2)!=1 ||
+      get(bytes,kFrameSize-4,4)!=kCommit ||
+      get(bytes,kFrameSize-8,4)!=crc(bytes.data(),kFrameSize-8))
+    return false;
+  type=static_cast<std::uint16_t>(get(bytes,10,2));
+  if (type!=1 && type!=2) return false;
+  for (std::size_t i=0;i<fields.size();++i)
+    fields[i]=get(bytes,12+i*8,8);
+  return true;
+}
+bool prefix_is_torn_frame(const Bytes& bytes) {
+  const auto ready=encode(1,Fields{});
+  const auto unknown=encode(2,Fields{});
+  const auto prefix=std::min(bytes.size(),std::size_t{12});
+  for (std::size_t i=0;i<prefix;++i)
+    if (bytes[i]!=ready[i] && bytes[i]!=unknown[i]) return false;
+  return true;
+}
+bool same_file(int fd,const std::filesystem::path& path) {
+  struct stat opened{},named{};
+  return fd>=0 && ::fstat(fd,&opened)==0 &&
+         ::lstat(path.c_str(),&named)==0 &&
+         S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+         opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+}
+bool sync_parent(const std::filesystem::path& path) {
+  const auto parent=path.has_parent_path() ? path.parent_path()
+                                            : std::filesystem::path(".");
+  const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (fd<0) return false;
+  const bool ok=::fsync(fd)==0;
+  ::close(fd);
+  return ok;
+}
+bool write_all(int fd,const Bytes& bytes) {
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto count=::write(fd,bytes.data()+at,bytes.size()-at);
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    at+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+bool read_at(int fd,off_t offset,Bytes& bytes) {
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto count=::pread(fd,bytes.data()+at,bytes.size()-at,
+                             offset+static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    at+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+void encode_intent(Fields& f,std::size_t at,
+                   const contracts::ExecutionIntentV1& intent) {
+  f[at]=intent.intent_id;
+  f[at+1]=intent.tenant_id;
+  f[at+2]=intent.account_id;
+  f[at+3]=intent.book_id;
+  f[at+4]=intent.venue_id;
+  f[at+5]=intent.instrument_id;
+  f[at+6]=static_cast<std::uint64_t>(intent.side);
+  f[at+7]=std::bit_cast<std::uint64_t>(intent.limit_price_ticks);
+  f[at+8]=intent.open_quantity_lots;
+  f[at+9]=intent.risk_admission_token;
+}
+contracts::ExecutionIntentV1 decode_intent(const Fields& f,std::size_t at) {
+  return {f[at],f[at+1],f[at+2],f[at+3],f[at+4],f[at+5],
+          static_cast<contracts::Side>(f[at+6]),
+          std::bit_cast<std::int64_t>(f[at+7]),f[at+8],f[at+9]};
+}
+Fields ready_fields(const RoutePlanV1& plan,
+                    const contracts::ExecutionIntentV1& intent,
+                    const risk::AdmissionV1& admission) {
+  Fields f{};
+  encode_intent(f,0,intent);
+  encode_intent(f,10,admission.intent);
+  f[20]=admission.token; f[21]=admission.command_id;
+  f[22]=plan.plan_id; f[23]=plan.order_id;
+  f[24]=plan.order_revision; f[25]=plan.reservation_id;
+  return f;
+}
+bool valid_ready_fields(const Fields& f) {
+  for (std::size_t i=26;i<f.size();++i) if (f[i]) return false;
+  if (!f[0] || !f[1] || !f[2] || !f[4] || !f[5] || !f[8] ||
+      !f[10] || !f[11] || !f[12] || !f[14] || !f[15] || !f[18] ||
+      !f[20] || !f[21] || !f[22] || !f[23] || !f[24] || !f[25] ||
+      (f[6]!=1 && f[6]!=2) || (f[16]!=1 && f[16]!=2))
+    return false;
+  for (std::size_t i=0;i<9;++i)
+    if (f[i]!=f[10+i]) return false;
+  if (f[9]!=f[20] || f[19]!=0) return false;
+  return true;
+}
+} // namespace
+
+DurableRouteOutboxV1::DurableRouteOutboxV1(
+    std::filesystem::path path,OutboxOpenModeV1 mode,
+    std::function<int(int)> sync)
+    :path_(std::move(path)),owner_pid_(::getpid()),
+     sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)) {
+  bool created=false;
+  if (mode==OutboxOpenModeV1::CreateIfMissing) {
+    descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (descriptor_>=0) created=true;
+    else if (errno!=EEXIST) { status_=OutboxStatusV1::IoError; return; }
+  }
+  if (descriptor_<0)
+    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (descriptor_<0) {
+    status_=errno==ENOENT ? OutboxStatusV1::Missing : OutboxStatusV1::IoError;
+    return;
+  }
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    status_=errno==EWOULDBLOCK ? OutboxStatusV1::WriterBusy
+                              : OutboxStatusV1::IoError;
+    return;
+  }
+  if (!same_file(descriptor_,path_) ||
+      (created && !sync_parent(path_))) {
+    status_=OutboxStatusV1::IoError; return;
+  }
+  recover();
+}
+DurableRouteOutboxV1::~DurableRouteOutboxV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+void DurableRouteOutboxV1::fail(OutboxStatusV1 status) noexcept {
+  status_=status;
+}
+bool DurableRouteOutboxV1::path_identity_matches() const noexcept {
+  return owner_pid_==::getpid() && same_file(descriptor_,path_);
+}
+bool DurableRouteOutboxV1::writable() const noexcept {
+  return status_==OutboxStatusV1::Ready && path_identity_matches();
+}
+void DurableRouteOutboxV1::recover() {
+  struct stat info{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
+      info.st_size<0) { fail(OutboxStatusV1::IoError); return; }
+  off_t at{};
+  while (at<info.st_size) {
+    const auto remaining=info.st_size-at;
+    if (remaining<static_cast<off_t>(kFrameSize)) {
+      Bytes tail(static_cast<std::size_t>(remaining));
+      if (at==0 || !read_at(descriptor_,at,tail) ||
+          !prefix_is_torn_frame(tail) ||
+          ::ftruncate(descriptor_,at)!=0 || ::fsync(descriptor_)!=0 ||
+          !path_identity_matches()) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      break;
+    }
+    Bytes bytes(kFrameSize);
+    std::uint16_t type{};
+    Fields f{};
+    if (!read_at(descriptor_,at,bytes) || !decode(bytes,type,f)) {
+      fail(OutboxStatusV1::Corrupt); return;
+    }
+    if (type==1) {
+      if (!valid_ready_fields(f)) { fail(OutboxStatusV1::Corrupt); return; }
+      const auto intent=decode_intent(f,0);
+      const risk::AdmissionV1 admission{f[20],f[21],decode_intent(f,10)};
+      const RoutePlanV1 plan{f[22],intent.intent_id,intent.tenant_id,
+          intent.account_id,f[23],f[24],f[25],intent.venue_id,
+          intent.instrument_id,intent.open_quantity_lots,admission.token,
+          intent.side,intent.limit_price_ticks};
+      for (const auto& [other_id,other]:entries_) {
+        (void)other_id;
+        if (other.admission.token==admission.token) {
+          fail(OutboxStatusV1::Corrupt); return;
+        }
+      }
+      if (!entries_.emplace(plan.plan_id,Entry{plan,intent,admission}).second) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+    } else {
+      for (std::size_t i=0;i<f.size();++i)
+        if (i!=22 && f[i]) { fail(OutboxStatusV1::Corrupt); return; }
+      const auto found=entries_.find(f[22]);
+      if (found==entries_.end() ||
+          found->second.state!=RouteHandoffStateV1::Ready) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      found->second.state=RouteHandoffStateV1::HandoffUnknown;
+    }
+    at+=static_cast<off_t>(kFrameSize);
+  }
+  if (!path_identity_matches() || ::lseek(descriptor_,0,SEEK_END)<0)
+    fail(OutboxStatusV1::IoError);
+  else status_=OutboxStatusV1::Ready;
+}
+bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
+  if (!writable()) return false;
+  const auto bytes=encode(1,ready_fields(entry.plan,entry.intent,
+                                         entry.admission));
+  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+      sync_(descriptor_)!=0 || !path_identity_matches()) {
+    fail(OutboxStatusV1::IoError); return false;
+  }
+  return true;
+}
+bool DurableRouteOutboxV1::append_unknown(std::uint64_t plan_id) {
+  if (!writable()) return false;
+  Fields f{}; f[22]=plan_id;
+  const auto bytes=encode(2,f);
+  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+      sync_(descriptor_)!=0 || !path_identity_matches()) {
+    fail(OutboxStatusV1::IoError); return false;
+  }
+  return true;
+}
+std::optional<RouteHandoffStateV1> DurableRouteOutboxV1::state(
+    std::uint64_t plan_id) const noexcept {
+  if (!healthy()) return std::nullopt;
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end()) return std::nullopt;
+  return found->second.state;
+}
+OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue(
+    std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
+    const risk::AdmissionV1& admission,
+    risk::DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    std::uint64_t order_id,std::uint64_t order_revision,
+    std::uint64_t reservation_id) {
+  if (!writable()) return OutboxEnqueueStatusV1::IoError;
+  const RoutePlanV1 expected{plan_id,intent.intent_id,intent.tenant_id,
+      intent.account_id,order_id,order_revision,reservation_id,
+      intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
+      admission.token,intent.side,intent.limit_price_ticks};
+  const auto existing=entries_.find(plan_id);
+  if (existing!=entries_.end())
+    return ready_fields(existing->second.plan,existing->second.intent,
+                        existing->second.admission)==
+                   ready_fields(expected,intent,admission)
+        ? OutboxEnqueueStatusV1::Replay : OutboxEnqueueStatusV1::Conflict;
+  for (const auto& [other_id,other]:entries_) {
+    (void)other_id;
+    if (other.admission.token==admission.token)
+      return OutboxEnqueueStatusV1::Conflict;
+  }
+  const auto planned=RoutePlannerV1::plan(plan_id,intent,admission,risk,oms,
+      manifest,registry,sources,order_id,order_revision,reservation_id);
+  if (!planned) return OutboxEnqueueStatusV1::Unavailable;
+  Entry entry{*planned,intent,admission};
+  if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
+  entries_.emplace(plan_id,std::move(entry));
+  return OutboxEnqueueStatusV1::Ready;
+}
+OutboxClaimV1 DurableRouteOutboxV1::claim(
+    std::uint64_t plan_id,const risk::DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
+  auto& entry=found->second;
+  if (entry.state==RouteHandoffStateV1::HandoffUnknown)
+    return {OutboxClaimStatusV1::Unknown,{}};
+  if (!RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
+      entry.admission,risk,oms,manifest,registry,sources))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!append_unknown(plan_id)) return {OutboxClaimStatusV1::IoError,{}};
+  entry.state=RouteHandoffStateV1::HandoffUnknown;
+  return {OutboxClaimStatusV1::Claimed,entry.plan};
+}
+
+} // namespace gtrader::ems
