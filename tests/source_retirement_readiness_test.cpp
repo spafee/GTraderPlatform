@@ -328,6 +328,8 @@ int main() {
         *reopened,history_inputs));
     assert(source_retirement::validates_retirement_history_v1(
         *reopened,expanded));
+    assert(recovered_successor->validates_historical_prefix(
+        *reopened,expanded));
     assert(recovered_successor->state(old_stream,expanded,inputs)==
            source_retirement::RetirementSourceStateV1::Unavailable);
     const int checkpoint_fd=::open(risk_checkpoint.path().c_str(),O_RDWR);
@@ -339,6 +341,8 @@ int main() {
            ::fsync(checkpoint_fd)==0);
     assert(!source_retirement::validates_retirement_history_v1(
         *reopened,expanded));
+    assert(!recovered_successor->validates_historical_prefix(
+        *reopened,expanded));
     assert(recovered_successor->state(old_stream,expanded,inputs)==
            source_retirement::RetirementSourceStateV1::Unavailable);
     assert(::pwrite(checkpoint_fd,&first,1,0)==1 &&
@@ -346,9 +350,13 @@ int main() {
     assert(::close(checkpoint_fd)==0);
     assert(source_retirement::validates_retirement_history_v1(
         *reopened,expanded));
+    assert(recovered_successor->validates_historical_prefix(
+        *reopened,expanded));
     assert(old_source.append_non_economic({2,1,7,90,2,1,1,1}).ack==
            execution::AckLevel::BusinessApplied);
     assert(!source_retirement::validates_retirement_history_v1(
+        *reopened,expanded));
+    assert(!recovered_successor->validates_historical_prefix(
         *reopened,expanded));
     assert(recovered_successor->state(old_stream,expanded,inputs)==
            source_retirement::RetirementSourceStateV1::Unavailable);

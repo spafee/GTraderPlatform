@@ -1,7 +1,9 @@
 #include <gtrader/source_retirement/successor_manifest_v1.hpp>
+#include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -90,6 +92,42 @@ bool read_at(int fd,Bytes& bytes) {
     at+=static_cast<std::size_t>(n);
   }
   return true;
+}
+bool matches_file_prefix(const std::filesystem::path& path,const Cut& cut) {
+  if (!valid_path(path) || !cut[0] || !cut[1] || cut[3]>UINT32_MAX)
+    return false;
+  const int fd=::open(path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  struct stat before{},after{};
+  std::uint32_t running=0xffffffffU;
+  bool ok=same_file(fd,path,before) && before.st_size>=0 &&
+      static_cast<std::uint64_t>(before.st_dev)==cut[0] &&
+      static_cast<std::uint64_t>(before.st_ino)==cut[1] &&
+      static_cast<std::uint64_t>(before.st_size)>=cut[2];
+  std::array<std::uint8_t,8192> buffer{};
+  for (std::uint64_t at=0;ok && at<cut[2];) {
+    const auto count=static_cast<std::size_t>(
+        std::min<std::uint64_t>(buffer.size(),cut[2]-at));
+    std::size_t done{};
+    while (done<count) {
+      const auto n=::pread(fd,buffer.data()+done,count-done,
+                           static_cast<off_t>(at+done));
+      if (n<0 && errno==EINTR) continue;
+      if (n<=0) { ok=false; break; }
+      done+=static_cast<std::size_t>(n);
+    }
+    if (ok) for (std::size_t i=0;i<count;++i) {
+      running^=buffer[i];
+      for (int bit=0;bit<8;++bit)
+        running=(running>>1U)^(0xedb88320U&(0U-(running&1U)));
+    }
+    at+=count;
+  }
+  ok=ok && ::fsync(fd)==0 && sync_parent(path) &&
+      same_file(fd,path,after) && stable(before,after) &&
+      static_cast<std::uint32_t>(cut[3])==~running;
+  ::close(fd);
+  return ok;
 }
 std::optional<std::pair<Bytes,Cut>> read_durable(
     const std::filesystem::path& path) {
@@ -296,10 +334,11 @@ DurableSuccessorManifestV1::publish(
 }
 
 std::optional<DurableSuccessorManifestV1>
-DurableSuccessorManifestV1::recover(
+DurableSuccessorManifestV1::recover_checked(
     const std::filesystem::path& path,
     const DurableRetirementTransitionV1& transition,
-    const RetirementHistoryInputsV1& history) {
+    const RetirementHistoryInputsV1& history,
+    bool historical_prefix) {
   const auto frame=read_durable(path);
   if (!frame || frame->first.size()<26) return std::nullopt;
   const auto& bytes=frame->first;
@@ -368,20 +407,24 @@ DurableSuccessorManifestV1::recover(
                                *terminal,*last_sequence,retired});
   }
   if (!found_retired || reader.at!=bytes.size()-8 ||
-      result.entries_.size()!=history.registry.sources().size() ||
+      (historical_prefix
+          ? result.entries_.size()>history.registry.sources().size()
+          : result.entries_.size()!=history.registry.sources().size()) ||
       !validates_retirement_history_v1(transition,history))
     return std::nullopt;
   const auto predecessor_file=read_durable(result.predecessor_path_);
   const auto registry_file=read_durable(result.registry_path_);
-  if (!predecessor_file || !registry_file ||
+  if (!predecessor_file || (!historical_prefix && !registry_file) ||
       predecessor_file->first.size()<4 ||
       predecessor_file->first[0]!='G' ||
       predecessor_file->first[1]!='T' ||
       predecessor_file->first[2]!='M' ||
       predecessor_file->first[3]!='3' ||
       predecessor_file->second!=result.predecessor_ ||
-      registry_file->second!=result.registry_) return std::nullopt;
+      (!historical_prefix && registry_file->second!=result.registry_))
+    return std::nullopt;
   auto registered=history.registry.sources();
+  if (historical_prefix) registered.resize(result.entries_.size());
   std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
     return key(a.stream)<key(b.stream);
   });
@@ -406,7 +449,87 @@ DurableSuccessorManifestV1::recover(
       confirmed->first!=bytes ||
       !validates_retirement_history_v1(transition,history))
     return std::nullopt;
+  if (historical_prefix &&
+      !result.validates_historical_prefix(transition,history))
+    return std::nullopt;
   return result;
+}
+
+std::optional<DurableSuccessorManifestV1>
+DurableSuccessorManifestV1::recover(
+    const std::filesystem::path& path,
+    const DurableRetirementTransitionV1& transition,
+    const RetirementHistoryInputsV1& history) {
+  return recover_checked(path,transition,history,false);
+}
+
+std::optional<DurableSuccessorManifestV1>
+DurableSuccessorManifestV1::recover_historical_prefix(
+    const std::filesystem::path& path,
+    const DurableRetirementTransitionV1& transition,
+    const RetirementHistoryInputsV1& history,
+    const std::array<std::uint64_t,4>& expected_cut) {
+  auto recovered=recover_checked(path,transition,history,true);
+  if (!recovered || recovered->self_!=expected_cut)
+    return std::nullopt;
+  return recovered;
+}
+
+bool DurableSuccessorManifestV1::validates_historical_prefix(
+    const DurableRetirementTransitionV1& transition,
+    const RetirementHistoryInputsV1& history) const {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  if (transition.path()!=transition_path_ ||
+      transition.bound_cut()!=transition_ ||
+      history.predecessor.path()!=predecessor_path_ ||
+      history.registry.path()!=registry_path_ ||
+      !validates_retirement_history_v1(transition,history)) return false;
+  const auto self=read_durable(path_);
+  const auto predecessor=read_durable(predecessor_path_);
+  if (!self || self->second!=self_ || !predecessor ||
+      predecessor->second!=predecessor_ ||
+      entries_.empty() ||
+      history.registry.sources().size()<entries_.size() ||
+      history.current_sources.size()!=history.registry.sources().size() ||
+      !matches_file_prefix(oms_path_,oms_) ||
+      !matches_file_prefix(risk_path_,risk_)) return false;
+  execution_flow::SourceRegistryCutV1 registry_cut;
+  registry_cut.device=registry_[0];
+  registry_cut.inode=registry_[1];
+  registry_cut.byte_size=registry_[2];
+  registry_cut.prefix_crc32=static_cast<std::uint32_t>(registry_[3]);
+  registry_cut.sources.assign(history.registry.sources().begin(),
+      history.registry.sources().begin()+
+          static_cast<std::ptrdiff_t>(entries_.size()));
+  if (registry_[3]>UINT32_MAX || !history.registry.verify_cut(
+          registry_cut,execution_flow::SourceCutMatchMode::Prefix))
+    return false;
+  for (const auto& entry:entries_) {
+    const auto registered=std::find_if(registry_cut.sources.begin(),
+        registry_cut.sources.end(),[&](const auto& source) {
+          return same(source.stream,entry.stream);
+        });
+    const auto journal=std::find_if(history.current_sources.begin(),
+        history.current_sources.end(),[&](const auto* source) {
+          return source && same(source->stream(),entry.stream);
+        });
+    if (registered==registry_cut.sources.end() ||
+        journal==history.current_sources.end() ||
+        entry.path!=registered->path || entry.device!=registered->device ||
+        entry.inode!=registered->inode ||
+        (*journal)->last_durable_sequence()<entry.last_sequence ||
+        (*journal)->last_classified_sequence()<entry.last_sequence ||
+        (entry.retired &&
+         ((*journal)->last_durable_sequence()!=entry.terminal ||
+          (*journal)->last_classified_sequence()!=entry.terminal)))
+      return false;
+  }
+  const auto confirmed=read_durable(path_);
+  return confirmed && confirmed->second==self_ &&
+      confirmed->first==self->first &&
+      history.registry.verify_cut(registry_cut,
+          execution_flow::SourceCutMatchMode::Prefix) &&
+      validates_retirement_history_v1(transition,history);
 }
 
 RetirementSourceStateV1 DurableSuccessorManifestV1::state(
@@ -548,6 +671,135 @@ DurableSuccessorManifestV1::read_combined(
     return std::nullopt;
   return RetirementCombinedReadV1{std::move(*position),scope,*reserved,self_,
       *risk_cut,*risk_checkpoint_cut,*position_checkpoint_cut};
+}
+
+std::optional<DurableCurrentLineageAnchorV1>
+DurableCurrentLineageAnchorV1::publish(
+    const std::filesystem::path& path,
+    const DurableSuccessorManifestV1& retired,
+    const DurableRetirementTransitionV1& transition,
+    const RetirementHistoryInputsV1& history,
+    const RetirementReadinessInputsV1& current,
+    std::function<int(int,bool)> before_sync) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  if (!valid_path(path) || path==retired.path() ||
+      path==current.manifest.path() ||
+      CurrentRetirementViewV1::inspect(retired,transition,history,current,
+          history.retiring_source.stream()).state!=
+              RetirementSourceStateV1::RetiredHistory)
+    return std::nullopt;
+  const auto readiness=RetirementReadinessV1::capture(current);
+  const auto historical=read_durable(retired.path());
+  const auto manifest=read_durable(current.manifest.path());
+  if (!readiness || !historical || !manifest ||
+      historical->second!=retired.bound_cut() ||
+      manifest->second[0]!=current.manifest.file_identity().first ||
+      manifest->second[1]!=current.manifest.file_identity().second)
+    return std::nullopt;
+  Bytes bytes{'G','T','M','5'};
+  put(bytes,0,4); put(bytes,5,2);
+  if (!put_path(bytes,retired.path())) return std::nullopt;
+  put_cut(bytes,retired.bound_cut());
+  if (!put_path(bytes,current.manifest.path())) return std::nullopt;
+  put_cut(bytes,manifest->second);
+  if (bytes.size()+8>kMax) return std::nullopt;
+  const auto length=bytes.size()+8;
+  for (int i=0;i<4;++i)
+    bytes[4+static_cast<std::size_t>(i)]=
+        static_cast<std::uint8_t>(length>>((3-i)*8));
+  put(bytes,crc(bytes,bytes.size()),4);
+  put(bytes,kMarker,4);
+  const int fd=::open(path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|
+                      O_CLOEXEC,S_IRUSR|S_IWUSR);
+  if (fd<0) return std::nullopt;
+  const Bytes prepared(bytes.begin(),bytes.end()-4);
+  const Bytes marker(bytes.end()-4,bytes.end());
+  struct stat before{},after{};
+  Bytes checked(bytes.size());
+  const bool ready=write_all(fd,prepared) &&
+      (!before_sync || before_sync(fd,false)==0) && ::fsync(fd)==0 &&
+      sync_parent(path) && readiness->matches_exact(current) &&
+      retired.validates_historical_prefix(transition,history) &&
+      read_durable(current.manifest.path())==manifest;
+  if (!ready) { ::close(fd); return std::nullopt; }
+  const bool sealed=write_all(fd,marker) &&
+      (!before_sync || before_sync(fd,true)==0) && ::fsync(fd)==0 &&
+      same_file(fd,path,before) &&
+      before.st_size==static_cast<off_t>(bytes.size()) &&
+      read_at(fd,checked) && checked==bytes && sync_parent(path) &&
+      same_file(fd,path,after) && stable(before,after);
+  const Cut expected{static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino),bytes.size(),
+      crc(bytes,bytes.size())};
+  ::close(fd);
+  if (!sealed || !readiness->matches_exact(current))
+    return std::nullopt;
+  return recover(path,transition,history,current,expected);
+}
+
+std::optional<DurableCurrentLineageAnchorV1>
+DurableCurrentLineageAnchorV1::recover(
+    const std::filesystem::path& path,
+    const DurableRetirementTransitionV1& transition,
+    const RetirementHistoryInputsV1& history,
+    const RetirementReadinessInputsV1& current,
+    std::optional<std::array<std::uint64_t,4>> expected_self_cut) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  const auto frame=read_durable(path);
+  if (!frame || (expected_self_cut && frame->second!=*expected_self_cut) ||
+      frame->first.size()<28) return std::nullopt;
+  const auto& bytes=frame->first;
+  if (bytes[0]!='G' || bytes[1]!='T' || bytes[2]!='M' || bytes[3]!='5' ||
+      get(bytes,4,4)!=bytes.size() || get(bytes,8,2)!=5 ||
+      get(bytes,bytes.size()-4,4)!=kMarker ||
+      get(bytes,bytes.size()-8,4)!=crc(bytes,bytes.size()-8))
+    return std::nullopt;
+  Reader reader{bytes,10};
+  const auto retired_path=reader.path();
+  const auto retired_cut=reader.cut();
+  const auto manifest_path=reader.path();
+  const auto manifest_cut=reader.cut();
+  if (!retired_path || !retired_cut || !manifest_path || !manifest_cut ||
+      reader.at!=bytes.size()-8 ||
+      *manifest_path!=current.manifest.path() ||
+      !current.manifest.contains_ancestor(history.predecessor) ||
+      !current.manifest.matches(current.registry)) return std::nullopt;
+  const auto manifest=read_durable(*manifest_path);
+  const auto historical=DurableSuccessorManifestV1::
+      recover_historical_prefix(*retired_path,transition,history,*retired_cut);
+  if (!manifest || manifest->second!=*manifest_cut || !historical)
+    return std::nullopt;
+  const auto confirmed=read_durable(path);
+  if (!confirmed || confirmed->second!=frame->second ||
+      confirmed->first!=bytes) return std::nullopt;
+  DurableCurrentLineageAnchorV1 result;
+  result.path_=path; result.self_=frame->second;
+  result.retired_path_=*retired_path; result.retired_=*retired_cut;
+  result.manifest_path_=*manifest_path; result.manifest_=*manifest_cut;
+  return result;
+}
+
+std::optional<CurrentRetirementReadV1>
+DurableCurrentLineageAnchorV1::read_combined(
+    const DurableRetirementTransitionV1& transition,
+    const RetirementHistoryInputsV1& history,
+    const RetirementReadinessInputsV1& current,
+    risk::QuantityRiskScopeV1 scope,
+    const std::vector<positions::OpenedCorrectionSourceV2>&
+        opened_corrections) const {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  const auto anchored=recover(path_,transition,history,current,self_);
+  if (!anchored || anchored->retired_!=retired_ ||
+      anchored->manifest_!=manifest_) return std::nullopt;
+  const auto retired=DurableSuccessorManifestV1::
+      recover_historical_prefix(retired_path_,transition,history,retired_);
+  if (!retired) return std::nullopt;
+  auto result=CurrentRetirementViewV1::read_combined(
+      *retired,transition,history,current,scope,opened_corrections);
+  const auto after=recover(path_,transition,history,current,self_);
+  if (!result || !after || after->retired_!=retired_ ||
+      after->manifest_!=manifest_) return std::nullopt;
+  return result;
 }
 
 } // namespace gtrader::source_retirement
