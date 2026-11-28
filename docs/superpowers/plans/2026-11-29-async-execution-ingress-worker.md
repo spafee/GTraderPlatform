@@ -44,7 +44,7 @@
 - `AsyncIngressCompletionV1` contains request identity, original report/envelope, `IngressAppendResult`, `AsyncIngressCompletionStatusV1`, and optional `AsyncIngressSourceCutV1{stream,file,prefix}`. Only `BusinessApplied` and `ClassifiedNoEconomic` may carry a cut.
 
 - [x] Create tests for business receipt, replay, conflict, gap, non-economic classification, and fsync failure.
-- [x] Implement preallocated owner rings and a background `ExecutionIngressJournal` writer with typed classified receipts. The owner can distinguish durable-but-unapplied from a business application; `stop()` separately lists accepted IDs that never received a completion.
+- [x] Implement preallocated owner rings and a background `ExecutionIngressJournal` writer with typed classified receipts. The owner can distinguish durable-but-unapplied from a business application; `stop()` lists accepted IDs whose completion the owner has not polled.
 - [x] Build and run `ctest -R async_ingress_worker_v1` in Debug; 1/1 passed on 2026-11-29.
 
 ### Task 2: Recovery, bounded shutdown, and owner isolation
@@ -58,8 +58,8 @@
 - Consumes: Task 1 worker and WAL source identity.
 - Produces: immutable `recovered() const noexcept` span of sequence-ordered `RecoveredIngressEventV1`, optional `recovered_cut() const noexcept`, `unresolved_event_ids() const noexcept` after `stop()`, and explicit startup status for unsupported/over-capacity source state.
 
-- [x] Add recovery, wrong-thread, source-identity, capacity, backpressure, stop, durable-before-apply restart, unsupported-source, and sync-failure tests.
-- [x] Publish an immutable recovered snapshot before `Ready`; reject unsupported or inconsistent source state. Stop closes submission, joins the worker, and returns IDs accepted without completion.
+- [x] Add recovery, wrong-thread, source-identity, capacity, backpressure, stop, durable-before-apply restart, unsupported-source, and sync-failure tests. Review follow-up covers rejected stale trade with no phantom replay, unpolled completion at stop, and durable-but-unapplied business conflict.
+- [x] Publish an immutable recovered snapshot before `Ready`; reject unsupported or inconsistent source state. Stop closes submission, joins the worker, and returns IDs accepted without owner-observed completion.
 - [x] Run full local Debug and Release CMake builds and CTest: 58/58 passed in each configuration on AppleClang 21, 2026-11-29.
 - [ ] Commit the isolated worker slice, obtain independent review, and run exact-head Ubuntu/macOS Debug/Release CI before integration.
 

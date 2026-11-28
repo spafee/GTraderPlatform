@@ -268,6 +268,94 @@ int main() {
            recovered.recovered_cut()->prefix.sequence==1);
     recovered.stop();
   }
+  const auto stale_path=std::filesystem::path(directory)/"stale.gtw";
+  execution::IngressFileIdentityV1 stale_identity{};
+  {
+    execution::ExecutionIngressJournal create(stale_path,stream);
+    assert(create.healthy());
+    stale_identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerV1 stale(
+        stale_path,stream,stale_identity,2,2,4);
+    assert(stale.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(stale.bind_owner());
+    assert(stale.try_submit_non_economic({82,1,7,90,2,800,700,1})==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto informational=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return stale.try_poll(); });
+    assert(informational && informational->status==
+           execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic);
+    for (int attempt=0;attempt<2;++attempt) {
+      assert(stale.try_submit_trade(trade(81,1,581))==
+             execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+      const auto rejected=wait_for<execution::AsyncIngressCompletionV1>(
+          [&] { return stale.try_poll(); });
+      assert(rejected && rejected->status==
+             execution::AsyncIngressCompletionStatusV1::Rejected &&
+             rejected->result.status==execution::IngressAppendStatus::OutOfOrder &&
+             !rejected->cut);
+    }
+    stale.stop();
+  }
+  const auto unpolled_path=std::filesystem::path(directory)/"unpolled.gtw";
+  execution::IngressFileIdentityV1 unpolled_identity{};
+  {
+    execution::ExecutionIngressJournal create(unpolled_path,stream);
+    assert(create.healthy());
+    unpolled_identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerV1 unpolled(
+        unpolled_path,stream,unpolled_identity,2,2,4);
+    assert(unpolled.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(unpolled.bind_owner());
+    assert(unpolled.try_submit_trade(trade(91,1,591))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (unpolled.pending_completions()!=1 &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(unpolled.pending_completions()==1);
+    unpolled.stop();
+    const auto unresolved=unpolled.unresolved_event_ids();
+    assert(unresolved.size()==1 && unresolved[0]==91);
+  }
+  const auto conflict_path=std::filesystem::path(directory)/"conflict.gtw";
+  execution::IngressFileIdentityV1 conflict_identity{};
+  {
+    execution::ExecutionIngressJournal create(conflict_path,stream);
+    assert(create.healthy());
+    conflict_identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerV1 conflict_worker(
+        conflict_path,stream,conflict_identity,2,2,4);
+    assert(conflict_worker.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(conflict_worker.bind_owner());
+    assert(conflict_worker.try_submit_trade(trade(101,1,601))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto first=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return conflict_worker.try_poll(); });
+    assert(first && first->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    assert(conflict_worker.try_submit_trade(trade(102,2,601))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto second=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return conflict_worker.try_poll(); });
+    assert(second && second->status==
+           execution::AsyncIngressCompletionStatusV1::DurableUnapplied &&
+           second->result.ack==execution::AckLevel::DurableCommitted &&
+           !second->cut && conflict_worker.faulted());
+    conflict_worker.stop();
+    assert(conflict_worker.unresolved_event_ids().empty());
+  }
+  {
+    execution::AsyncIngressWorkerV1 quarantined(
+        conflict_path,stream,conflict_identity,2,2,4);
+    assert(quarantined.start()!=execution::AsyncIngressStartStatusV1::Ready);
+  }
   const auto cancel_path=std::filesystem::path(directory)/"cancel.gtw";
   execution::IngressFileIdentityV1 cancel_identity{};
   {

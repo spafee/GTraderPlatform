@@ -101,6 +101,8 @@ public:
       const noexcept;
   [[nodiscard]] std::optional<AsyncIngressSourceCutV1> recovered_cut()
       const noexcept;
+  // After stop, IDs accepted but not observed by owner polling, including
+  // completions still in the ring. Reconcile these against the WAL on restart.
   [[nodiscard]] std::span<const std::uint64_t> unresolved_event_ids()
       const noexcept;
   [[nodiscard]] bool faulted() const noexcept {

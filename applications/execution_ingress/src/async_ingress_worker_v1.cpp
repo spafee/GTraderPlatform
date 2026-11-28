@@ -33,7 +33,7 @@ AsyncIngressWorkerV1::AsyncIngressWorkerV1(
   requests_.resize(request_capacity);
   completions_.resize(completion_capacity);
   recovered_.reserve(recovery_capacity);
-  unresolved_.reserve(request_capacity+1);
+  unresolved_.reserve(request_capacity+completion_capacity+1);
 }
 
 AsyncIngressWorkerV1::~AsyncIngressWorkerV1() { stop(); }
@@ -155,6 +155,11 @@ void AsyncIngressWorkerV1::stop() noexcept {
     std::this_thread::yield();
   stop_requested_.store(true,std::memory_order_release);
   if (worker_.joinable()) worker_.join();
+  const auto completion_head=completion_head_.load(std::memory_order_acquire);
+  const auto completion_tail=completion_tail_.load(std::memory_order_acquire);
+  for (auto at=completion_head;at<completion_tail;++at)
+    unresolved_.push_back(completions_[at%completions_.size()]
+                              .report.envelope.event_id);
   const auto inflight=inflight_event_id_.load(std::memory_order_acquire);
   if (inflight) unresolved_.push_back(inflight);
   const auto head=request_head_.load(std::memory_order_acquire);
