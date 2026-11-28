@@ -389,6 +389,12 @@ if(BUILD_TESTING)
 
   add_executable(gtrader_execution_ingress_journal_test
     tests/execution_ingress_journal_test.cpp)
+  add_executable(gtrader_ingress_classified_prefix_cut_v1_test
+    tests/ingress_classified_prefix_cut_v1_test.cpp)
+  target_link_libraries(gtrader_ingress_classified_prefix_cut_v1_test PRIVATE
+    gtrader_execution_ingress)
+  add_test(NAME ingress_classified_prefix_cut_v1
+    COMMAND gtrader_ingress_classified_prefix_cut_v1_test)
   target_link_libraries(gtrader_execution_ingress_journal_test PRIVATE
     gtrader_execution_ingress)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

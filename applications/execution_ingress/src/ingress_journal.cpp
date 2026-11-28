@@ -907,6 +907,10 @@ void ExecutionIngressJournal::recover() {
         fail(JournalRecoveryStatus::CorruptJournal); return;
       }
       cursor+=frame_size;
+      recompute_classified_sequence();
+      if (last_durable_sequence_!=0 &&
+          last_classified_sequence_==last_durable_sequence_)
+        complete_prefix_offsets_[last_durable_sequence_]=cursor;
       continue;
     }
     if (version==5) {
@@ -932,6 +936,8 @@ void ExecutionIngressJournal::recover() {
       event_sequences_.emplace(fact.envelope.event_id,
                                fact.envelope.producer_sequence);
       cursor+=frame_size;
+      if (last_classified_sequence_==last_durable_sequence_)
+        complete_prefix_offsets_[last_durable_sequence_]=cursor;
       continue;
     }
     if (version==3 || version==4) {
@@ -998,6 +1004,8 @@ void ExecutionIngressJournal::recover() {
       last_classified_sequence_ = last_durable_sequence_;
     event_sequences_.emplace(report.envelope.event_id, last_durable_sequence_);
     cursor += frame_size;
+    if (last_classified_sequence_==last_durable_sequence_)
+      complete_prefix_offsets_[last_durable_sequence_]=cursor;
   }
 
   auto quarantine_path = path_;
@@ -1141,6 +1149,8 @@ IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
   if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
       sequence==last_classified_sequence_+1)
     last_classified_sequence_=sequence;
+  if (last_classified_sequence_==last_durable_sequence_ && observed_wal_cut_)
+    complete_prefix_offsets_[sequence]=observed_wal_cut_->size;
   return {IngressAppendStatus::DurableCommitted,AckLevel::BusinessApplied,
           AppendStatus::Added};
 }
@@ -1342,6 +1352,10 @@ ExecutionIngressJournal::classify_raw_correction(
   }
   classified_correction_cuts_.emplace(event.producer_sequence,*logical_cut);
   recompute_classified_sequence();
+  if (last_durable_sequence_!=0 &&
+      last_classified_sequence_==last_durable_sequence_ &&
+      observed_wal_cut_)
+    complete_prefix_offsets_[last_durable_sequence_]=observed_wal_cut_->size;
   return Status::Classified;
 }
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
@@ -1372,6 +1386,28 @@ std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_wal_cut() const {
   if (!wal_cut_matches()) return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
+}
+std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_complete_prefix_cut() const {
+  const auto wal=validated_wal_cut();
+  const auto found=complete_prefix_offsets_.find(last_durable_sequence_);
+  if (!wal || last_durable_sequence_==0 ||
+      last_classified_sequence_!=last_durable_sequence_ ||
+      found==complete_prefix_offsets_.end() ||
+      found->second!=wal->first)
+    return std::nullopt;
+  return IngressClassifiedPrefixCutV1{
+      last_durable_sequence_,wal->first,wal->second};
+}
+bool ExecutionIngressJournal::validates_complete_prefix_cut(
+    const IngressClassifiedPrefixCutV1& cut) const {
+  const auto found=complete_prefix_offsets_.find(cut.sequence);
+  if (cut.sequence==0 || cut.byte_size==0 ||
+      found==complete_prefix_offsets_.end() ||
+      found->second!=cut.byte_size || !wal_cut_matches())
+    return false;
+  const auto crc=checksum_prefix(descriptor_,cut.byte_size);
+  return crc && *crc==cut.crc32 && wal_cut_matches();
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(
@@ -1543,6 +1579,9 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
     if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
         sequence==last_classified_sequence_+1)
       last_classified_sequence_=sequence;
+    if (last_classified_sequence_==last_durable_sequence_ &&
+        observed_wal_cut_)
+      complete_prefix_offsets_[sequence]=observed_wal_cut_->size;
     pending_.reset();
     return {IngressAppendStatus::BusinessApplied, AckLevel::BusinessApplied,
             applied};
@@ -1552,6 +1591,9 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
   if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
       envelope.producer_sequence==last_classified_sequence_+1)
     last_classified_sequence_=envelope.producer_sequence;
+  if (last_classified_sequence_==last_durable_sequence_ && observed_wal_cut_)
+    complete_prefix_offsets_[envelope.producer_sequence]=
+        observed_wal_cut_->size;
   pending_.reset();
   return {IngressAppendStatus::ClassifiedNonEconomic,
           AckLevel::BusinessApplied, AppendStatus::Invalid};
