@@ -1,0 +1,352 @@
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+namespace gtrader::execution {
+namespace {
+bool valid_capacity(std::size_t value) noexcept {
+  return value>=1 && value<=65536;
+}
+bool matches(const runtime::EventEnvelopeV1& envelope,
+             IngressStreamV1 stream) noexcept {
+  return envelope.valid() && envelope.tenant_id==stream.tenant_id &&
+      envelope.producer_id==stream.producer_id &&
+      envelope.partition_key==stream.partition_key;
+}
+}
+
+AsyncIngressWorkerV1::AsyncIngressWorkerV1(
+    std::filesystem::path path,IngressStreamV1 stream,
+    IngressFileIdentityV1 expected_file,std::size_t request_capacity,
+    std::size_t completion_capacity,std::size_t recovery_capacity,
+    AsyncIngressWorkerHooksV1 hooks)
+    :path_(std::move(path)),stream_(stream),expected_file_(expected_file),
+     hooks_(std::move(hooks)),
+     valid_(!path_.empty() && stream.tenant_id && stream.producer_id &&
+            stream.partition_key && stream.epoch && expected_file.device &&
+            expected_file.inode && valid_capacity(request_capacity) &&
+            valid_capacity(completion_capacity) &&
+            valid_capacity(recovery_capacity)) {
+  if (!valid_) return;
+  requests_.resize(request_capacity);
+  completions_.resize(completion_capacity);
+  recovered_.reserve(recovery_capacity);
+  unresolved_.reserve(request_capacity+1);
+}
+
+AsyncIngressWorkerV1::~AsyncIngressWorkerV1() { stop(); }
+
+AsyncIngressStartStatusV1 AsyncIngressWorkerV1::start() noexcept {
+  if (!valid_) return AsyncIngressStartStatusV1::InvalidConfig;
+  if (ever_started_ || submit_state_.load(std::memory_order_acquire)&1U)
+    return AsyncIngressStartStatusV1::AlreadyStarted;
+  ever_started_=true;
+  try {
+    worker_=std::thread([this] { run(); });
+  } catch (...) {
+    return AsyncIngressStartStatusV1::ThreadError;
+  }
+  while (!startup_done_.load(std::memory_order_acquire))
+    std::this_thread::yield();
+  const auto status=start_status_.load(std::memory_order_acquire);
+  if (status!=AsyncIngressStartStatusV1::Ready) stop();
+  return status;
+}
+
+bool AsyncIngressWorkerV1::bind_owner() noexcept {
+  if (!valid_ || owner_bound_ ||
+      start_status_.load(std::memory_order_acquire)!=
+          AsyncIngressStartStatusV1::Ready ||
+      !ready_.load(std::memory_order_acquire)) return false;
+  owner_=std::this_thread::get_id();
+  owner_bound_=true;
+  return true;
+}
+
+AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_trade(
+    const TradeReportV1& report) noexcept {
+  return enqueue({report,true});
+}
+
+AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_non_economic(
+    const runtime::EventEnvelopeV1& envelope) noexcept {
+  TradeReportV1 report{};
+  report.envelope=envelope;
+  return enqueue({report,false});
+}
+
+AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::enqueue(
+    Request request) noexcept {
+  if (!owner_bound_ || owner_!=std::this_thread::get_id())
+    return AsyncIngressSubmitStatusV1::WrongThread;
+  std::uint32_t state=submit_state_.load(std::memory_order_acquire);
+  for (;;) {
+    if (state&1U) return AsyncIngressSubmitStatusV1::NotReady;
+    if (submit_state_.compare_exchange_weak(state,state+2U,
+            std::memory_order_acq_rel)) break;
+  }
+  const auto finish=[&](AsyncIngressSubmitStatusV1 result) noexcept {
+    submit_state_.fetch_sub(2U,std::memory_order_release);
+    return result;
+  };
+  if (!matches(request.report.envelope,stream_))
+    return finish(AsyncIngressSubmitStatusV1::Invalid);
+  if (!ready_.load(std::memory_order_acquire) ||
+      stop_requested_.load(std::memory_order_acquire) || faulted())
+    return finish(AsyncIngressSubmitStatusV1::NotReady);
+  const auto tail=request_tail_.load(std::memory_order_relaxed);
+  if (tail==std::numeric_limits<std::uint64_t>::max())
+    return finish(AsyncIngressSubmitStatusV1::Backpressure);
+  const auto head=request_head_.load(std::memory_order_acquire);
+  if (tail-head>=requests_.size())
+    return finish(AsyncIngressSubmitStatusV1::Backpressure);
+  requests_[tail%requests_.size()].emplace(request);
+  request_tail_.store(tail+1,std::memory_order_release);
+  return finish(AsyncIngressSubmitStatusV1::TransportAccepted);
+}
+
+std::optional<AsyncIngressCompletionV1>
+AsyncIngressWorkerV1::try_poll() noexcept {
+  if (!owner_bound_ || owner_!=std::this_thread::get_id())
+    return std::nullopt;
+  const auto head=completion_head_.load(std::memory_order_relaxed);
+  const auto tail=completion_tail_.load(std::memory_order_acquire);
+  if (head==tail) return std::nullopt;
+  const auto result=completions_[head%completions_.size()];
+  completion_head_.store(head+1,std::memory_order_release);
+  return result;
+}
+
+std::size_t AsyncIngressWorkerV1::pending_completions() const noexcept {
+  if (!owner_bound_ || owner_!=std::this_thread::get_id()) return 0;
+  const auto head=completion_head_.load(std::memory_order_acquire);
+  const auto tail=completion_tail_.load(std::memory_order_acquire);
+  return static_cast<std::size_t>(tail-head);
+}
+
+std::span<const RecoveredIngressEventV1>
+AsyncIngressWorkerV1::recovered() const noexcept {
+  if (!startup_done_.load(std::memory_order_acquire) ||
+      start_status_.load(std::memory_order_acquire)!=
+          AsyncIngressStartStatusV1::Ready) return {};
+  return recovered_;
+}
+
+std::optional<AsyncIngressSourceCutV1>
+AsyncIngressWorkerV1::recovered_cut() const noexcept {
+  if (!startup_done_.load(std::memory_order_acquire) ||
+      start_status_.load(std::memory_order_acquire)!=
+          AsyncIngressStartStatusV1::Ready) return std::nullopt;
+  return recovered_cut_;
+}
+
+std::span<const std::uint64_t>
+AsyncIngressWorkerV1::unresolved_event_ids() const noexcept {
+  return stop_joined_ ? std::span<const std::uint64_t>(unresolved_) :
+                        std::span<const std::uint64_t>{};
+}
+
+void AsyncIngressWorkerV1::stop() noexcept {
+  if (stop_joined_) return;
+  submit_state_.fetch_or(1U,std::memory_order_acq_rel);
+  while (submit_state_.load(std::memory_order_acquire)!=1U)
+    std::this_thread::yield();
+  stop_requested_.store(true,std::memory_order_release);
+  if (worker_.joinable()) worker_.join();
+  const auto inflight=inflight_event_id_.load(std::memory_order_acquire);
+  if (inflight) unresolved_.push_back(inflight);
+  const auto head=request_head_.load(std::memory_order_acquire);
+  const auto tail=request_tail_.load(std::memory_order_acquire);
+  for (auto at=head;at<tail;++at)
+    unresolved_.push_back(requests_[at%requests_.size()]->report.envelope.event_id);
+  stop_joined_=true;
+}
+
+void AsyncIngressWorkerV1::run() noexcept {
+  try {
+    ExecutionIngressJournal journal(path_,stream_,hooks_.before_sync,
+        IngressOpenMode::RecoverExisting,expected_file_);
+    if (!journal.healthy()) {
+      const auto recovery=journal.recovery_status();
+      start_status_.store(
+          recovery==JournalRecoveryStatus::WriterBusy ?
+              AsyncIngressStartStatusV1::WriterBusy :
+          recovery==JournalRecoveryStatus::SourceMismatch ?
+              AsyncIngressStartStatusV1::SourceMismatch :
+              AsyncIngressStartStatusV1::Unavailable,
+          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    const auto file=journal.file_identity();
+    if (!file || file->device!=expected_file_.device ||
+        file->inode!=expected_file_.inode) {
+      start_status_.store(AsyncIngressStartStatusV1::SourceMismatch,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    if (!journal.cancel_facts_snapshot().empty() ||
+        !journal.raw_corrections().empty() || journal.gap_state() ||
+        journal.quarantined_report() ||
+        journal.last_classified_sequence()!=journal.last_durable_sequence()) {
+      start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    const auto facts=journal.ledger().snapshot();
+    const auto informational=journal.non_economic_snapshot();
+    if (facts.size()+informational.size()>recovered_.capacity()) {
+      start_status_.store(AsyncIngressStartStatusV1::CapacityExceeded,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    for (const auto& report:facts) recovered_.push_back({report,true});
+    for (const auto& envelope:informational) {
+      TradeReportV1 report{};
+      report.envelope=envelope;
+      recovered_.push_back({report,false});
+    }
+    std::sort(recovered_.begin(),recovered_.end(),
+        [](const auto& a,const auto& b) {
+          return a.report.envelope.producer_sequence<
+                 b.report.envelope.producer_sequence;
+        });
+    for (std::size_t i=0;i<recovered_.size();++i) {
+      if (!matches(recovered_[i].report.envelope,stream_) ||
+          (i && (recovered_[i-1].report.envelope.producer_sequence==
+                         std::numeric_limits<std::uint64_t>::max() ||
+                  recovered_[i].report.envelope.producer_sequence!=
+                      recovered_[i-1].report.envelope.producer_sequence+1))) {
+        start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+    }
+    const auto wal=journal.validated_wal_cut();
+    if (!wal || (recovered_.empty() ?
+          (journal.last_durable_sequence()!=0 || wal->first!=0) :
+          recovered_.back().report.envelope.producer_sequence!=
+              journal.last_classified_sequence())) {
+      start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    if (!recovered_.empty()) {
+      const auto prefix=journal.validated_complete_prefix_cut();
+      if (!prefix || prefix->sequence!=journal.last_durable_sequence()) {
+        start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+      recovered_cut_=AsyncIngressSourceCutV1{stream_,*file,*prefix};
+    }
+    start_status_.store(AsyncIngressStartStatusV1::Ready,
+                        std::memory_order_release);
+    ready_.store(true,std::memory_order_release);
+    startup_done_.store(true,std::memory_order_release);
+
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+      const auto completion_tail=completion_tail_.load(
+          std::memory_order_relaxed);
+      const auto completion_head=completion_head_.load(
+          std::memory_order_acquire);
+      if (completion_tail==std::numeric_limits<std::uint64_t>::max() ||
+          completion_tail-completion_head>=completions_.size()) {
+        std::this_thread::yield();
+        continue;
+      }
+      const auto head=request_head_.load(std::memory_order_relaxed);
+      const auto tail=request_tail_.load(std::memory_order_acquire);
+      if (head==tail || (hooks_.pause_before_pop &&
+          hooks_.pause_before_pop->load(std::memory_order_acquire))) {
+        std::this_thread::yield();
+        continue;
+      }
+      const auto request=*requests_[head%requests_.size()];
+      requests_[head%requests_.size()].reset();
+      inflight_event_id_.store(request.report.envelope.event_id,
+                               std::memory_order_release);
+      request_head_.store(head+1,std::memory_order_release);
+      AsyncIngressCompletionV1 completion;
+      completion.report=request.report;
+      completion.economic=request.economic;
+      if (request.economic) {
+        completion.result=journal.commit_durable(request.report);
+        if (completion.result.status==IngressAppendStatus::DurableCommitted &&
+            completion.result.ack==AckLevel::DurableCommitted) {
+          if (hooks_.entered_after_durable)
+            hooks_.entered_after_durable->store(true,
+                std::memory_order_release);
+          while (hooks_.pause_after_durable &&
+                 hooks_.pause_after_durable->load(std::memory_order_acquire) &&
+                 !stop_requested_.load(std::memory_order_acquire))
+            std::this_thread::yield();
+          if (stop_requested_.load(std::memory_order_acquire)) return;
+          completion.result=journal.apply_committed();
+        }
+      } else {
+        completion.result=journal.append_non_economic(
+            request.report.envelope);
+      }
+      const auto& result=completion.result;
+      const bool classified=
+          result.ack==AckLevel::BusinessApplied &&
+          (request.economic ?
+              result.status==IngressAppendStatus::BusinessApplied &&
+                  result.business_status==AppendStatus::Added :
+              result.status==IngressAppendStatus::ClassifiedNonEconomic);
+      if (classified) {
+        const auto prefix=journal.validated_complete_prefix_cut();
+        const auto current_file=journal.file_identity();
+        if (!prefix || !current_file ||
+            current_file->device!=expected_file_.device ||
+            current_file->inode!=expected_file_.inode ||
+            prefix->sequence!=request.report.envelope.producer_sequence) {
+          completion.status=AsyncIngressCompletionStatusV1::Unavailable;
+          faulted_.store(true,std::memory_order_release);
+        } else {
+          completion.status=request.economic ?
+              AsyncIngressCompletionStatusV1::BusinessApplied :
+              AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
+          completion.cut=AsyncIngressSourceCutV1{stream_,*current_file,
+                                                *prefix};
+        }
+      } else if (result.status==IngressAppendStatus::Replay &&
+                 result.ack==AckLevel::BusinessApplied) {
+        completion.status=AsyncIngressCompletionStatusV1::Replay;
+      } else if (result.ack==AckLevel::DurableCommitted) {
+        completion.status=AsyncIngressCompletionStatusV1::DurableUnapplied;
+        faulted_.store(true,std::memory_order_release);
+      } else if (!journal.healthy() ||
+                 result.status==IngressAppendStatus::IoError ||
+                 result.status==IngressAppendStatus::NotHealthy ||
+                 result.status==IngressAppendStatus::BusinessPending) {
+        completion.status=AsyncIngressCompletionStatusV1::Unavailable;
+        faulted_.store(true,std::memory_order_release);
+      } else {
+        completion.status=AsyncIngressCompletionStatusV1::Rejected;
+      }
+      completions_[completion_tail%completions_.size()]=completion;
+      completion_tail_.store(completion_tail+1,std::memory_order_release);
+      inflight_event_id_.store(0,std::memory_order_release);
+      if (faulted()) return;
+    }
+  } catch (...) {
+    faulted_.store(true,std::memory_order_release);
+    if (!startup_done_.load(std::memory_order_acquire)) {
+      start_status_.store(AsyncIngressStartStatusV1::Unavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+    }
+  }
+}
+
+} // namespace gtrader::execution

@@ -1,0 +1,112 @@
+#pragma once
+
+#include <gtrader/execution/ingress_journal.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+#include <thread>
+#include <vector>
+
+namespace gtrader::execution {
+
+enum class AsyncIngressStartStatusV1 : std::uint8_t {
+  Ready,InvalidConfig,AlreadyStarted,ThreadError,WriterBusy,
+  SourceMismatch,UnsupportedSource,CapacityExceeded,Unavailable
+};
+enum class AsyncIngressSubmitStatusV1 : std::uint8_t {
+  TransportAccepted,Backpressure,Invalid,WrongThread,NotReady
+};
+enum class AsyncIngressCompletionStatusV1 : std::uint8_t {
+  BusinessApplied,ClassifiedNoEconomic,Replay,Rejected,
+  DurableUnapplied,Unavailable
+};
+struct AsyncIngressSourceCutV1 {
+  IngressStreamV1 stream{};
+  IngressFileIdentityV1 file{};
+  IngressClassifiedPrefixCutV1 prefix{};
+};
+struct AsyncIngressCompletionV1 {
+  TradeReportV1 report{};
+  bool economic{};
+  AsyncIngressCompletionStatusV1 status{
+      AsyncIngressCompletionStatusV1::Unavailable};
+  IngressAppendResult result{};
+  std::optional<AsyncIngressSourceCutV1> cut;
+};
+struct RecoveredIngressEventV1 {
+  TradeReportV1 report{};
+  bool economic{};
+};
+struct AsyncIngressWorkerHooksV1 {
+  std::atomic<bool>* pause_before_pop{};
+  std::atomic<bool>* pause_after_durable{};
+  std::atomic<bool>* entered_after_durable{};
+  std::function<int(int)> before_sync;
+};
+
+// One source writer on a background thread. TransportAccepted only transfers
+// a value into the bounded ring; only a classified completion may be given
+// to the owner projection. No Journal reference crosses this boundary.
+class AsyncIngressWorkerV1 {
+  struct Request {
+    TradeReportV1 report{};
+    bool economic{};
+  };
+  std::filesystem::path path_;
+  IngressStreamV1 stream_{};
+  IngressFileIdentityV1 expected_file_{};
+  AsyncIngressWorkerHooksV1 hooks_{};
+  std::vector<std::optional<Request>> requests_;
+  std::vector<AsyncIngressCompletionV1> completions_;
+  std::vector<RecoveredIngressEventV1> recovered_;
+  std::optional<AsyncIngressSourceCutV1> recovered_cut_;
+  std::vector<std::uint64_t> unresolved_;
+  alignas(64) std::atomic<std::uint64_t> request_head_{};
+  alignas(64) std::atomic<std::uint64_t> request_tail_{};
+  alignas(64) std::atomic<std::uint64_t> completion_head_{};
+  alignas(64) std::atomic<std::uint64_t> completion_tail_{};
+  std::atomic<std::uint64_t> inflight_event_id_{};
+  // Bit 0 closes admission; bit 1 counts the one in-flight owner submit.
+  std::atomic<std::uint32_t> submit_state_{};
+  std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
+  std::atomic<AsyncIngressStartStatusV1> start_status_{
+      AsyncIngressStartStatusV1::Unavailable};
+  std::thread worker_;
+  std::thread::id owner_{};
+  bool owner_bound_{},ever_started_{},valid_{},stop_joined_{};
+  void run() noexcept;
+  [[nodiscard]] AsyncIngressSubmitStatusV1 enqueue(Request request) noexcept;
+public:
+  AsyncIngressWorkerV1(std::filesystem::path path,IngressStreamV1 stream,
+      IngressFileIdentityV1 expected_file,std::size_t request_capacity,
+      std::size_t completion_capacity,std::size_t recovery_capacity,
+      AsyncIngressWorkerHooksV1 hooks={});
+  ~AsyncIngressWorkerV1();
+  AsyncIngressWorkerV1(const AsyncIngressWorkerV1&)=delete;
+  AsyncIngressWorkerV1& operator=(const AsyncIngressWorkerV1&)=delete;
+  [[nodiscard]] AsyncIngressStartStatusV1 start() noexcept;
+  [[nodiscard]] bool bind_owner() noexcept;
+  [[nodiscard]] AsyncIngressSubmitStatusV1 try_submit_trade(
+      const TradeReportV1& report) noexcept;
+  [[nodiscard]] AsyncIngressSubmitStatusV1 try_submit_non_economic(
+      const runtime::EventEnvelopeV1& envelope) noexcept;
+  [[nodiscard]] std::optional<AsyncIngressCompletionV1> try_poll() noexcept;
+  [[nodiscard]] std::size_t pending_completions() const noexcept;
+  [[nodiscard]] std::span<const RecoveredIngressEventV1> recovered()
+      const noexcept;
+  [[nodiscard]] std::optional<AsyncIngressSourceCutV1> recovered_cut()
+      const noexcept;
+  [[nodiscard]] std::span<const std::uint64_t> unresolved_event_ids()
+      const noexcept;
+  [[nodiscard]] bool faulted() const noexcept {
+    return faulted_.load(std::memory_order_acquire);
+  }
+  void stop() noexcept;
+};
+
+} // namespace gtrader::execution

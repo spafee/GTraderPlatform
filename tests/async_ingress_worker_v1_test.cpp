@@ -1,0 +1,313 @@
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <new>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+thread_local bool count_allocation{};
+thread_local std::size_t allocation_count{};
+
+gtrader::execution::TradeReportV1 trade(std::uint64_t event_id,
+    std::uint64_t sequence,std::uint64_t execution_id) {
+  return {{event_id,1,7,90,sequence,800,700,1},execution_id,
+          101,3,10,4001,7,99,gtrader::contracts::Side::Buy,4,12345};
+}
+
+template<class T,class Poll>
+std::optional<T> wait_for(Poll&& poll) {
+  const auto deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  std::optional<T> value;
+  while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
+    std::this_thread::yield();
+  return value;
+}
+}
+
+void* operator new(std::size_t size) {
+  if (count_allocation) ++allocation_count;
+  if (void* value=std::malloc(size)) return value;
+  throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value,std::size_t) noexcept { std::free(value); }
+
+int main() {
+  using namespace gtrader;
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  char directory[]="/tmp/gtrader-async-ingress-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory)/"reports.gtw";
+  execution::IngressFileIdentityV1 identity{};
+  {
+    execution::ExecutionIngressJournal create(path,stream);
+    assert(create.healthy());
+    identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerV1 worker(
+        path,stream,identity,2,2,4);
+    assert(worker.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(worker.bind_owner());
+    const auto first=trade(41,1,501);
+    std::atomic<std::uint64_t> storage_calls{};
+    runtime::GuardedStoragePortV1 storage(&storage_calls,
+        [](void* context) noexcept {
+          static_cast<std::atomic<std::uint64_t>*>(context)->fetch_add(1);
+          return true;
+        });
+    execution::AsyncIngressSubmitStatusV1 submitted{};
+    count_allocation=true;
+    {
+      runtime::HotPathIoScopeV1 scope;
+      assert(!storage.try_perform());
+      submitted=worker.try_submit_trade(first);
+    }
+    count_allocation=false;
+    assert(submitted==execution::AsyncIngressSubmitStatusV1::TransportAccepted &&
+           allocation_count==0 && storage_calls.load()==0);
+    const auto completion=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(completion && completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
+           completion->result.ack==execution::AckLevel::BusinessApplied &&
+           completion->report.execution_id==501 &&
+           completion->cut && completion->cut->file.device==identity.device &&
+           completion->cut->file.inode==identity.inode &&
+           completion->cut->prefix.sequence==1 &&
+           completion->cut->prefix.byte_size>0);
+    assert(worker.try_submit_trade(first)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto replay=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(replay && replay->status==
+           execution::AsyncIngressCompletionStatusV1::Replay &&
+           !replay->cut);
+    auto changed=first;
+    changed.execution_id=502;
+    assert(worker.try_submit_trade(changed)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto conflict=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(conflict && conflict->status==
+           execution::AsyncIngressCompletionStatusV1::Rejected &&
+           !conflict->cut);
+    const auto gap=trade(43,3,503);
+    assert(worker.try_submit_trade(gap)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto missing=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(missing && missing->result.status==
+           execution::IngressAppendStatus::SequenceGap &&
+           !missing->cut);
+    const runtime::EventEnvelopeV1 informational{42,1,7,90,2,800,700,1};
+    assert(worker.try_submit_non_economic(informational)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto classified=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(classified && classified->status==
+           execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic &&
+           classified->cut && classified->cut->prefix.sequence==2);
+    worker.stop();
+    assert(worker.unresolved_event_ids().empty());
+  }
+  {
+    execution::AsyncIngressWorkerV1 recovered(
+        path,stream,identity,2,2,4);
+    assert(recovered.start()==execution::AsyncIngressStartStatusV1::Ready);
+    const auto events=recovered.recovered();
+    assert(events.size()==2 && events[0].economic &&
+           events[0].report.execution_id==501 &&
+           !events[1].economic &&
+           events[1].report.envelope.producer_sequence==2);
+    const auto cut=recovered.recovered_cut();
+    assert(cut && cut->prefix.sequence==2 &&
+           cut->file.inode==identity.inode);
+    assert(recovered.bind_owner() && !recovered.try_poll());
+    std::atomic<execution::AsyncIngressSubmitStatusV1> outsider_status{};
+    std::thread outsider([&] {
+      outsider_status.store(recovered.try_submit_trade(trade(43,3,503)));
+      assert(!recovered.try_poll());
+    });
+    outsider.join();
+    assert(outsider_status.load()==
+           execution::AsyncIngressSubmitStatusV1::WrongThread);
+    assert(recovered.try_submit_trade(trade(43,3,503))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto next=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return recovered.try_poll(); });
+    assert(next && next->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
+           next->cut && next->cut->prefix.sequence==3);
+    recovered.stop();
+  }
+  {
+    auto wrong=identity;
+    ++wrong.inode;
+    execution::AsyncIngressWorkerV1 mismatch(path,stream,wrong,2,2,4);
+    assert(mismatch.start()==
+           execution::AsyncIngressStartStatusV1::SourceMismatch);
+    execution::AsyncIngressWorkerV1 too_small(path,stream,identity,2,2,1);
+    assert(too_small.start()==
+           execution::AsyncIngressStartStatusV1::CapacityExceeded);
+  }
+  const auto paused_path=std::filesystem::path(directory)/"paused.gtw";
+  execution::IngressFileIdentityV1 paused_identity{};
+  {
+    execution::ExecutionIngressJournal create(paused_path,stream);
+    assert(create.healthy());
+    paused_identity=*create.file_identity();
+  }
+  {
+    std::atomic<bool> pause{true};
+    execution::AsyncIngressWorkerHooksV1 hooks;
+    hooks.pause_before_pop=&pause;
+    execution::AsyncIngressWorkerV1 paused(
+        paused_path,stream,paused_identity,2,1,4,hooks);
+    assert(paused.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(paused.bind_owner());
+    count_allocation=true;
+    const auto first=paused.try_submit_trade(trade(51,1,551));
+    const auto second=paused.try_submit_trade(trade(52,2,552));
+    const auto full=paused.try_submit_trade(trade(53,3,553));
+    count_allocation=false;
+    assert(first==execution::AsyncIngressSubmitStatusV1::TransportAccepted &&
+           second==execution::AsyncIngressSubmitStatusV1::TransportAccepted &&
+           full==execution::AsyncIngressSubmitStatusV1::Backpressure &&
+           allocation_count==0);
+    paused.stop();
+    const auto unresolved=paused.unresolved_event_ids();
+    assert(unresolved.size()==2 && unresolved[0]==51 && unresolved[1]==52);
+    execution::ExecutionIngressJournal empty(
+        paused_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        paused_identity);
+    assert(empty.healthy() && empty.last_durable_sequence()==0);
+  }
+  const auto full_path=std::filesystem::path(directory)/"full.gtw";
+  execution::IngressFileIdentityV1 full_identity{};
+  {
+    execution::ExecutionIngressJournal create(full_path,stream);
+    assert(create.healthy());
+    full_identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerV1 full(
+        full_path,stream,full_identity,2,1,4);
+    assert(full.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(full.bind_owner());
+    assert(full.try_submit_trade(trade(61,1,561))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (full.pending_completions()!=1 &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(full.pending_completions()==1);
+    assert(full.try_submit_trade(trade(62,2,562))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    assert(full.try_submit_trade(trade(63,3,563))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    assert(full.try_submit_trade(trade(64,4,564))==
+           execution::AsyncIngressSubmitStatusV1::Backpressure);
+    for (std::uint64_t sequence=1;sequence<=3;++sequence) {
+      const auto completion=wait_for<execution::AsyncIngressCompletionV1>(
+          [&] { return full.try_poll(); });
+      assert(completion && completion->status==
+             execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
+             completion->cut && completion->cut->prefix.sequence==sequence);
+    }
+    full.stop();
+    assert(full.unresolved_event_ids().empty());
+  }
+  const auto durable_path=std::filesystem::path(directory)/"durable.gtw";
+  execution::IngressFileIdentityV1 durable_identity{};
+  {
+    execution::ExecutionIngressJournal create(durable_path,stream);
+    assert(create.healthy());
+    durable_identity=*create.file_identity();
+  }
+  {
+    std::atomic<bool> pause{true},entered{};
+    execution::AsyncIngressWorkerHooksV1 hooks;
+    hooks.pause_after_durable=&pause;
+    hooks.entered_after_durable=&entered;
+    execution::AsyncIngressWorkerV1 durable(
+        durable_path,stream,durable_identity,2,2,4,hooks);
+    assert(durable.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(durable.bind_owner());
+    assert(durable.try_submit_trade(trade(71,1,571))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (!entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(entered.load(std::memory_order_acquire) && !durable.try_poll());
+    durable.stop();
+    const auto unresolved=durable.unresolved_event_ids();
+    assert(unresolved.size()==1 && unresolved[0]==71);
+  }
+  {
+    execution::AsyncIngressWorkerV1 recovered(
+        durable_path,stream,durable_identity,2,2,4);
+    assert(recovered.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(recovered.recovered().size()==1 &&
+           recovered.recovered()[0].report.execution_id==571);
+    assert(recovered.recovered_cut() &&
+           recovered.recovered_cut()->prefix.sequence==1);
+    recovered.stop();
+  }
+  const auto cancel_path=std::filesystem::path(directory)/"cancel.gtw";
+  execution::IngressFileIdentityV1 cancel_identity{};
+  {
+    execution::ExecutionIngressJournal create(cancel_path,stream);
+    assert(create.healthy());
+    const contracts::ExternalCancelConfirmedV1 confirmed{
+        {81,1,7,90,1,301,1001,1},7,5001,8001,41,
+        10,1001,1,1101,99,contracts::Side::Buy,2};
+    assert(create.append_cancel_confirmed(confirmed).ack==
+           execution::AckLevel::BusinessApplied);
+    cancel_identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerV1 unsupported(
+        cancel_path,stream,cancel_identity,2,2,4);
+    assert(unsupported.start()==
+           execution::AsyncIngressStartStatusV1::UnsupportedSource);
+  }
+  const auto failed_path=std::filesystem::path(directory)/"failed.gtw";
+  execution::IngressFileIdentityV1 failed_identity{};
+  {
+    execution::ExecutionIngressJournal create(failed_path,stream);
+    assert(create.healthy());
+    failed_identity=*create.file_identity();
+  }
+  {
+    execution::AsyncIngressWorkerHooksV1 hooks;
+    hooks.before_sync=[](int) { errno=EIO; return -1; };
+    execution::AsyncIngressWorkerV1 failed(
+        failed_path,stream,failed_identity,2,2,4,hooks);
+    assert(failed.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(failed.bind_owner());
+    assert(failed.try_submit_trade(trade(91,1,591))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto completion=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return failed.try_poll(); });
+    assert(completion && completion->status!=
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
+           !completion->cut && failed.faulted());
+    failed.stop();
+  }
+  std::filesystem::remove_all(directory);
+}
