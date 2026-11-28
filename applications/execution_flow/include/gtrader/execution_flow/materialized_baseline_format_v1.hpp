@@ -90,7 +90,8 @@ public:
       const RetiredLineageProofV1& proof,
       const HistoricalFactArchiveV1& archive,
       const DurableIngressSourceRegistry& registry,
-      const DurableSourceManifestV1& current_manifest);
+      const DurableSourceManifestV1& current_manifest,
+      RetiredWalAccessV1 retired_wal_access=RetiredWalAccessV1::FullPrefix);
   [[nodiscard]] const HistoricalBaselineReferenceV1& reference()
       const noexcept { return reference_; }
   [[nodiscard]] MaterializedCutV1 bound_cut() const noexcept { return self_; }

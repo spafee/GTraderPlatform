@@ -82,6 +82,7 @@ public:
 // margin or durable recovery. A token is valid only while this ledger
 // confirms its scope.
 class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
+  friend class DurableQuantityRiskLedgerV1;
   struct Limit { std::uint64_t maximum{},reserved{}; };
   struct Attempt {
     contracts::ExecutionIntentV1 intent{};
@@ -118,6 +119,9 @@ class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   std::map<ScopedIdentity,CorrectionState> corrections_;
   std::map<ScopedIdentity,ScopedIdentity> corrected_executions_;
   std::uint64_t next_token_{1};
+  [[nodiscard]] ConsumeStatusV1 consume_verified_fill(
+      std::uint64_t token,const execution::TradeReportV1& report,
+      const execution::IngressStreamV1& stream);
 
 public:
   [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,

@@ -278,6 +278,32 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
       fact->quantity_lots!=report.quantity_lots ||
       fact->price_ticks!=report.price_ticks)
     return ConsumeStatusV1::UnconfirmedFact;
+  return consume_verified_fill(token,report,ingress.stream());
+}
+
+ConsumeStatusV1 QuantityRiskLedgerV1::consume_verified_fill(
+    std::uint64_t token,const execution::TradeReportV1& report,
+    const execution::IngressStreamV1& stream) {
+  if (!token || !report.venue_id || !report.venue_session_id ||
+      !report.execution_id || !report.quantity_lots)
+    return ConsumeStatusV1::Invalid;
+  auto active=active_.find(token);
+  if (active==active_.end()) return ConsumeStatusV1::MissingAdmission;
+  const auto& intent=active->second.admission.intent;
+  if (!active->second.order_id ||
+      report.envelope.tenant_id!=intent.tenant_id ||
+      report.account_id!=intent.account_id ||
+      report.venue_id!=intent.venue_id ||
+      report.instrument_id!=intent.instrument_id ||
+      report.side!=intent.side ||
+      report.order_id!=active->second.order_id ||
+      report.order_revision!=active->second.order_revision ||
+      report.price_ticks<=0 ||
+      (intent.side==contracts::Side::Buy &&
+       report.price_ticks>intent.limit_price_ticks) ||
+      (intent.side==contracts::Side::Sell &&
+       report.price_ticks<intent.limit_price_ticks))
+    return ConsumeStatusV1::ScopeMismatch;
   const auto key=std::tuple{intent.tenant_id,report.venue_id,
                             report.venue_session_id,report.execution_id};
   if (const auto old=fills_.find(key);old!=fills_.end()) {
@@ -285,7 +311,7 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
     return old->second==std::pair{token,report.quantity_lots} &&
            evidence!=fill_evidence_.end() &&
            equal(evidence->second.report,report) &&
-           equal(evidence->second.stream,ingress.stream())
+           equal(evidence->second.stream,stream)
         ? ConsumeStatusV1::Replay : ConsumeStatusV1::IdempotencyConflict;
   }
   if (report.quantity_lots>active->second.remaining+
@@ -298,7 +324,7 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
       report.quantity_lots-from_active;
   limit.reserved-=report.quantity_lots;
   fills_.emplace(key,std::pair{token,report.quantity_lots});
-  fill_evidence_.emplace(key,FillEvidence{report,ingress.stream()});
+  fill_evidence_.emplace(key,FillEvidence{report,stream});
   return ConsumeStatusV1::Applied;
 }
 

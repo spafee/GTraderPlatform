@@ -97,6 +97,29 @@ bool valid_path(const std::filesystem::path& path) {
          !text.empty() && text.size()<=kMaxPath &&
          text.find('\0')==std::string::npos;
 }
+std::optional<std::array<std::uint64_t,4>> wal_times(
+    const ActiveSourcePrefixCutV1& cut) {
+  struct stat info{};
+  if (::lstat(cut.path.c_str(),&info)!=0 || !S_ISREG(info.st_mode) ||
+      info.st_size<0 ||
+      static_cast<std::uint64_t>(info.st_dev)!=cut.device ||
+      static_cast<std::uint64_t>(info.st_ino)!=cut.inode ||
+      static_cast<std::uint64_t>(info.st_size)<cut.byte_size)
+    return std::nullopt;
+#ifdef __APPLE__
+  return std::array<std::uint64_t,4>{
+      static_cast<std::uint64_t>(info.st_mtimespec.tv_sec),
+      static_cast<std::uint64_t>(info.st_mtimespec.tv_nsec),
+      static_cast<std::uint64_t>(info.st_ctimespec.tv_sec),
+      static_cast<std::uint64_t>(info.st_ctimespec.tv_nsec)};
+#else
+  return std::array<std::uint64_t,4>{
+      static_cast<std::uint64_t>(info.st_mtim.tv_sec),
+      static_cast<std::uint64_t>(info.st_mtim.tv_nsec),
+      static_cast<std::uint64_t>(info.st_ctim.tv_sec),
+      static_cast<std::uint64_t>(info.st_ctim.tv_nsec)};
+#endif
+}
 void put_path(Bytes& b,const std::filesystem::path& value) {
   const auto text=value.string();
   u16(b,static_cast<std::uint16_t>(text.size()));
@@ -488,6 +511,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
     return std::nullopt;
   HistoricalFactArchiveV1 candidate;
   candidate.path_=file;
+  candidate.format_version_=2;
   candidate.registry_path_=registry.path();
   candidate.registry_cut_=*registry_cut;
   candidate.manifest_path_=manifest.path();
@@ -501,7 +525,9 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
       return std::nullopt;
     const auto cut=capture_active_source_prefix_v1(registry,*input.ingress);
     if (!cut) return std::nullopt;
-    candidate.sources_.push_back({*cut});
+    const auto times=wal_times(*cut);
+    if (!times) return std::nullopt;
+    candidate.sources_.push_back({*cut,*times});
     const auto add=[&](std::uint64_t sequence,HistoricalArchiveValueV1 value,
                        std::array<std::uint64_t,3> correction_cut={}) {
       candidate.facts_.push_back({i,sequence,std::move(value),
@@ -546,7 +572,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
 
   Bytes body{'G','H','A','1'};
   u32(body,0); // frame length
-  u16(body,1);
+  u16(body,2);
   u32(body,static_cast<std::uint32_t>(candidate.sources_.size()));
   u32(body,static_cast<std::uint32_t>(candidate.facts_.size()));
   put_path(body,candidate.registry_path_);
@@ -564,6 +590,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
     put_path(body,cut.path);
     u64(body,cut.device);u64(body,cut.inode);u64(body,cut.byte_size);
     u32(body,cut.crc32);u64(body,cut.classified_sequence);
+    for (const auto value:source.wal_times) u64(body,value);
   }
   for (const auto& fact:candidate.facts_) encode_fact(body,fact);
   if (body.size()>kMaxFile-kSealSize-8 ||
@@ -601,7 +628,9 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
     return std::nullopt;
   for (std::size_t i=0;i<inputs.size();++i)
     if (!verify_active_source_prefix_v1(
-            registry,candidate.sources_[i].prefix,*inputs[i].ingress))
+            registry,candidate.sources_[i].prefix,*inputs[i].ingress) ||
+        wal_times(candidate.sources_[i].prefix)!=
+            candidate.sources_[i].wal_times)
       return std::nullopt;
   auto recovered=recover(file);
   if (!recovered || recovered->self_[0]!=expected[0] ||
@@ -651,11 +680,12 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
   const auto version=header.u16();
   const auto source_count=header.u32();
   const auto fact_count=header.u32();
-  if (!header.okay || version!=1 || !source_count ||
+  if (!header.okay || (version!=1 && version!=2) || !source_count ||
       source_count>kMaxSources || !fact_count ||
       fact_count>kMaxFacts ||
       frame_size<26 || frame_size+kSealSize!=bytes.size())
     return std::nullopt;
+  result.format_version_=version;
   Reader trailer{bytes,frame_size-8,frame_size};
   const auto stored_crc=trailer.u32();
   const auto marker=trailer.u32();
@@ -690,6 +720,12 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
     source.prefix.device=r.u64();source.prefix.inode=r.u64();
     source.prefix.byte_size=r.u64();source.prefix.crc32=r.u32();
     source.prefix.classified_sequence=r.u64();
+    if (version==2) {
+      for (auto& value:source.wal_times) value=r.u64();
+      if (source.wal_times[0]==0 || source.wal_times[2]==0 ||
+          source.wal_times[1]>=1000000000ULL ||
+          source.wal_times[3]>=1000000000ULL) return std::nullopt;
+    }
     if (!r.okay) return std::nullopt;
     result.registry_cut_.sources.push_back({
         source.prefix.stream,source.prefix.path,source.prefix.device,

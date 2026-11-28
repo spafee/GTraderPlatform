@@ -1,5 +1,6 @@
 #include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/execution_flow/historical_fact_archive_v1.hpp>
 #include <gtrader/execution_flow/retired_lineage_proof_v1.hpp>
 #include <gtrader/source_retirement/materialized_baseline_v1.hpp>
@@ -11,6 +12,7 @@
 #include <cassert>
 #include <filesystem>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <string>
 #include <unistd.h>
 
@@ -72,6 +74,8 @@ int main() {
   std::array<std::uint64_t,4> retired_cut{};
   std::array<std::uint64_t,4> transition_cut{};
   std::array<std::uint64_t,4> anchor_cut{};
+  std::optional<execution_flow::HistoricalBaselineReferenceV1>
+      saved_baseline;
   {
     execution::ExecutionIngressJournal old(old_path,old_stream);
     execution::ExecutionIngressJournal next(next_path,next_stream);
@@ -406,8 +410,9 @@ int main() {
         *covered);
     assert(baseline && baseline->reference().archive_cut==
                            covered->bound_cut() &&
-           baseline->reference().archive_version==1 &&
+           baseline->reference().archive_version==2 &&
            baseline->reference().baseline_version==1);
+    saved_baseline=baseline->reference();
     const auto old_identity_after_baseline=old.file_identity();
     assert(old.validated_wal_cut()==old_cut_before_baseline &&
            old_identity_after_baseline &&
@@ -552,10 +557,60 @@ int main() {
     assert(!source_retirement::CurrentRetirementViewV1::read_combined(
         *retired,*transition,history,current,{1,10,99}));
     fs::rename(dir/"third.saved",third_path);
-    fs::rename(old_path,dir/"old.saved");
-    assert(!source_retirement::CurrentRetirementViewV1::read_combined(
-        *retired,*transition,history,current,{1,10,99}));
-    fs::rename(dir/"old.saved",old_path);
+  }
+  {
+    assert(saved_baseline);
+    const int old_blocker=::open(old_path.c_str(),O_RDONLY|O_CLOEXEC);
+    assert(old_blocker>=0 && ::flock(old_blocker,LOCK_EX|LOCK_NB)==0);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::recover_next(
+        latest_path,*base,registry);
+    const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+        saved_baseline->archive_path,saved_baseline->archive_cut);
+    assert(latest && archive);
+    const auto proof=execution_flow::RetiredLineageProofV1::recover(
+        dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",*archive,
+        registry,*latest,anchor_cut);
+    assert(proof);
+    const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
+        saved_baseline->baseline_path,saved_baseline->baseline_cut,*proof,
+        *archive,registry,*latest);
+    assert(format && !format->payload().risk_scopes.empty());
+    execution::ExecutionIngressJournal next(next_path,next_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal third(third_path,third_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    assert(next.healthy() && third.healthy() && oms.healthy());
+    auto forged_payload=format->payload();
+    ++forged_payload.risk_scopes[0].reserved_lots;
+    const auto forged=execution_flow::MaterializedBaselineFormatV1::publish(
+        dir/"forged-risk.ghb",*proof,forged_payload,*archive,registry,*latest);
+    assert(forged);
+    assert(!risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
+        risk_path,*latest,registry,oms,*archive,forged->reference(),*proof,
+        {&next,&third}));
+    auto restored=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
+        risk_path,*latest,registry,oms,*archive,*saved_baseline,*proof,
+        {&next,&third});
+    assert(restored && restored->healthy() &&
+           restored->reserved_lots({1,10,99})==0);
+    fs::rename(saved_baseline->baseline_path,dir/"baseline.saved");
+    assert(fs::copy_file(dir/"baseline.saved",
+                         saved_baseline->baseline_path));
+    assert(!restored->reserved_lots({1,10,99}));
+    assert(!restored->liabilities_snapshot());
+    fs::remove(saved_baseline->baseline_path);
+    fs::rename(dir/"baseline.saved",saved_baseline->baseline_path);
+    assert(restored->reserved_lots({1,10,99})==0);
+    assert(::flock(old_blocker,LOCK_UN)==0 && ::close(old_blocker)==0);
   }
   retired.reset();
   retired_cut={};
@@ -777,6 +832,8 @@ int main() {
                    1,7,4001,500,900,0,1}));
   }
   {
+    const int old_blocker=::open(old_path.c_str(),O_RDONLY|O_CLOEXEC);
+    assert(old_blocker>=0 && ::flock(old_blocker,LOCK_EX|LOCK_NB)==0);
     execution_flow::DurableIngressSourceRegistry registry(registry_path,
         execution_flow::SourceRegistryOpenMode::RecoverExisting);
     const auto first=execution_flow::DurableSourceManifestV1::recover(
@@ -788,7 +845,135 @@ int main() {
     const auto latest=execution_flow::DurableSourceManifestV1::recover_next(
         latest_path,*base,registry);
     const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
-        dir/"history.gha");
+        dir/"corrected-history.gha");
+    assert(latest && archive);
+    const auto proof=execution_flow::RetiredLineageProofV1::recover(
+        dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",*archive,
+        registry,*latest,anchor_cut);
+    assert(proof);
+    const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
+        dir/"corrected.ghb",{},*proof,*archive,registry,*latest);
+    assert(format);
+    execution::ExecutionIngressJournal next(next_path,next_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal third(third_path,third_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    execution::DurableCorrectionJournalV2 corrections(
+        correction_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        correction_identity);
+    execution_flow::DurableCorrectionRecoveryV2 recovery(recovery_path);
+    assert(next.healthy() && third.healthy() && oms.healthy() &&
+           corrections.healthy() && recovery.healthy());
+    auto restored=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
+        risk_path,*latest,registry,oms,*archive,format->reference(),*proof,
+        {&next,&third},{{&third,&corrections,&recovery,&oms}});
+    assert(restored && restored->healthy() &&
+           restored->reserved_lots({1,10,99})==4);
+    assert(restored->route_matches(1,901,1,801));
+    const std::vector<const execution::ExecutionIngressJournal*> active{
+        &next,&third};
+    const risk::RiskCorrectionCheckpointInputsV1 correction_inputs{
+        {&corrections,&recovery}};
+    {
+      risk::DurableRiskConsumerCheckpointV1 successor(dir/"current.grcp2",79);
+      assert(successor.healthy() &&
+             successor.capture_baseline(*latest,registry,*restored,oms,
+                 format->reference(),active,correction_inputs) &&
+             successor.verify_baseline(*latest,registry,*restored,oms,
+                 format->reference(),active,correction_inputs));
+    }
+    risk::DurableRiskConsumerCheckpointV1 successor(
+        dir/"current.grcp2",79,
+        risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
+    assert(successor.healthy() &&
+           successor.verify_baseline(*latest,registry,*restored,oms,
+               format->reference(),active,correction_inputs));
+    fs::rename(dir/"current.grcp2",dir/"current.grcp2.saved");
+    assert(fs::copy_file(dir/"current.grcp2.saved",dir/"current.grcp2"));
+    assert(!successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    fs::remove(dir/"current.grcp2");
+    fs::rename(dir/"current.grcp2.saved",dir/"current.grcp2");
+    assert(successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    assert(third.append_non_economic({704,1,7,80,4,804,704,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(!successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    assert(successor.capture_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    assert(successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    const contracts::ExecutionIntentV1 later_intent{
+        102,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+    const auto later=restored->admit(3,later_intent).admission;
+    assert(later && restored->bind_route(later->token,903,1,803));
+    assert(oms.add({1,903,1,10,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(96,1,903,1,803,1)==oms::Status::Ok);
+    const execution::TradeReportV1 later_fill{
+        {705,1,7,90,2,805,705,1},502,903,1,10,4003,7,99,
+        contracts::Side::Buy,1,100};
+    assert(next.append(later_fill).ack==execution::AckLevel::BusinessApplied);
+    assert(!restored->reserved_lots({1,10,99}));
+    assert(!successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    assert(risk::ExternalFillReconcilerV1::apply(*restored,oms,next,
+        later->token,803,97,later_fill)==
+           risk::FillReconcileStatusV1::Applied);
+    assert(restored->reserved_lots({1,10,99})==4);
+    assert(successor.capture_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    assert(successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    restored.reset();
+    restored=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
+        risk_path,*latest,registry,oms,*archive,format->reference(),*proof,
+        active,{{&third,&corrections,&recovery,&oms}});
+    assert(restored && restored->healthy() &&
+           restored->reserved_lots({1,10,99})==4 &&
+           successor.verify_baseline(*latest,registry,*restored,oms,
+               format->reference(),active,correction_inputs));
+    auto duplicate=fill;
+    duplicate.envelope.event_id=705;
+    duplicate.envelope.producer_id=80;
+    duplicate.envelope.producer_sequence=5;
+    assert(third.append(duplicate).ack==execution::AckLevel::BusinessApplied);
+    assert(!restored->reserved_lots({1,10,99}));
+    assert(!restored->liabilities_snapshot());
+    assert(!restored->route_matches(1,901,1,801));
+    assert(!restored->fill_match(1,1,7,4001,500,4));
+    assert(!successor.verify_baseline(*latest,registry,*restored,oms,
+        format->reference(),active,correction_inputs));
+    auto late=reverse;
+    late.source_event_id=706;
+    late.source_key.event_id=706;
+    late.producer_sequence=6;
+    late.correction_id=901;
+    late.predecessor_revision=1;
+    late.revision=2;
+    assert(third.commit_raw_correction(late).ack==
+           execution::AckLevel::DurableCommitted);
+    assert(!restored->reserved_lots({1,10,99}));
+    assert(!restored->liabilities_snapshot());
+    assert(!restored->route_matches(1,901,1,801));
+    assert(!restored->bind_route(1,901,1,801));
+    assert(::flock(old_blocker,LOCK_UN)==0 && ::close(old_blocker)==0);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::recover_next_prefix(
+        base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::recover_next(
+        latest_path,*base,registry);
+    const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+        dir/"baseline-history.gha");
     assert(latest && archive);
     const execution::IngressStreamV1 fourth_stream{1,70,7,1};
     execution::ExecutionIngressJournal fourth(dir/"fourth.gtw",fourth_stream);
@@ -802,6 +987,21 @@ int main() {
         *archive,registry,*fourth_manifest,anchor_cut);
     assert(proof && proof->retired_stream().epoch==old_stream.epoch &&
            proof->archive_source_index()==0);
+    assert(execution_flow::RetiredLineageProofV1::recover(
+        dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",*archive,
+        registry,*fourth_manifest,anchor_cut,{},
+        execution_flow::RetiredWalAccessV1::MetadataOnly));
+    const int old_writer=::open(old_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(old_writer>=0);
+    std::uint8_t changed{};
+    assert(::pread(old_writer,&changed,1,20)==1);
+    changed^=1;
+    assert(::pwrite(old_writer,&changed,1,20)==1 &&
+           ::fsync(old_writer)==0 && ::close(old_writer)==0);
+    assert(!execution_flow::RetiredLineageProofV1::recover(
+        dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",*archive,
+        registry,*fourth_manifest,anchor_cut,{},
+        execution_flow::RetiredWalAccessV1::MetadataOnly));
   }
   fs::remove_all(dir);
 }

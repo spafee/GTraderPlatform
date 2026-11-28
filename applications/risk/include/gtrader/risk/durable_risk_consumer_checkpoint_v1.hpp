@@ -32,6 +32,7 @@ class DurableRiskConsumerCheckpointV1 : private runtime::ForkBoundOwnerV1 {
   RiskConsumerCheckpointStatusV1 status_{
       RiskConsumerCheckpointStatusV1::IoError};
   std::optional<std::vector<std::uint8_t>> current_payload_;
+  std::uint16_t current_version_{};
   std::optional<std::array<std::uint64_t,4>> current_file_cut_;
   std::function<int(int)> before_sync_;
 
@@ -73,6 +74,24 @@ public:
       const DurableQuantityRiskLedgerV1& risk,
       const oms::DurableReservationLedger& oms,
       const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      const RiskCorrectionCheckpointInputsV1& corrections) const;
+  [[nodiscard]] bool capture_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources,
+      const RiskCorrectionCheckpointInputsV1& corrections);
+  [[nodiscard]] bool verify_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources,
       const RiskCorrectionCheckpointInputsV1& corrections) const;
 };
 
