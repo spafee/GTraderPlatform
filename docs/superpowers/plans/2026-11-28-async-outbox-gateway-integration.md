@@ -44,9 +44,14 @@
 
 ### Task 2: GRO2 durable state machine
 
+The GRO2 codec and storage-only WAL are committed as prerequisites. The
+typed route adapter, source/candidate/reference validation and Gateway
+claim gate below remain open. Storage `healthy()` rereads the full WAL
+on its background caller; measure the scaling cost under P0-6.
+
 **Files:** Create `applications/ems/include/gtrader/ems/durable_grc1_route_outbox_v1.hpp`, `applications/ems/src/durable_grc1_route_outbox_v1.cpp`, `tests/durable_grc1_route_outbox_v1_test.cpp`; modify `CMakeLists.txt`.
 
-**Interfaces:** A new Outbox instance owns a separate GRO2 WAL and exposes background-thread `enqueue_ready(...)`, `claim_with_reserved_gateway_slot(...)`, `state(plan_id)` and recovery. `enqueue_ready` requires a fresh `VerifiedRiskOmsCutV1`; a replay receipt cannot create Ready. A `ReplayedRiskOmsReceiptV1` may only validate and claim an already recovered, exactly matching GRO2 Ready after a current nonblocking gate/worker health check. Ready binds the canonical `RoutePlanV1`, exact GRC1 identity/sequence/cut/device/inode/frame/prefix CRC, GQD1 receipt fingerprint, GRF1 cut fields and source manifest identity. Until P0-4 reconciles execution into the new Risk/OMS projection, both Ready and claim reject any source with a nonzero durable report sequence; they also verify the complete manifest source set, file identities and durable/classified equality. Unknown references one existing Ready plan ID. Recovery rejects duplicate token or plan ID, invalid ordering, full corruption and identity mismatch; a torn final frame is repaired only under the existing WAL policy.
+**Interfaces:** A new Outbox instance owns a separate GRO2 WAL and exposes background-thread `enqueue_ready(...)`, `claim_with_reserved_gateway_slot(...)`, `state(plan_id)` and recovery. `enqueue_ready` requires a fresh `VerifiedRiskOmsCutV1`; a replay receipt cannot create Ready. A `ReplayedRiskOmsReceiptV1` may only validate and claim an already recovered, exactly matching GRO2 Ready after a current nonblocking gate/worker health check. Ready binds the canonical `RoutePlanV1`, exact GRC1 identity/sequence/cut/device/inode/frame/prefix CRC, GQD1 receipt fingerprint, GRF1 cut fields and source manifest identity. Until P0-4 reconciles execution into the new Risk/OMS projection, both Ready and claim reject any source with a nonzero durable report sequence; they also verify the complete manifest source set, file identities and durable/classified equality. Unknown references one existing Ready plan ID. Recovery rejects duplicate token or plan ID, invalid ordering, full corruption and identity mismatch; any torn tail stays intact and unavailable because it may be an uncertain Unknown append.
 
 - [ ] Add failing tests for durable Ready/replay, Unknown once-only, duplicate token, truncated tail, full corruption, wrong GRC1/GQD1/GRF1 binding, failed fsync and path replacement. Explicitly prove GRC1 replay alone cannot create a new Ready and a nonempty unreconciled source cannot create or claim Ready.
 - [ ] Run `durable_grc1_route_outbox_v1` and observe the expected failure.

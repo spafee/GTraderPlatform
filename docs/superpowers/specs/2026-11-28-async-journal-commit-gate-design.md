@@ -194,9 +194,11 @@ GQD1, GRF1, manifest and registry path strings, respectively; 46–47
 must be zero. Hashes are mismatch detectors, not authentication.
 An Unknown frame has only field 0 (plan ID) nonzero. Recovery requires
 one Ready per plan and token, at most one following Unknown, ordered
-CRC-valid frames and matching file identity. A complete corrupt frame
-fails closed; only a verified incomplete final frame may be truncated
-and synced. Neither frame contains a native C++ object layout.
+CRC-valid frames and matching file identity. Any incomplete tail may be
+a partially written Unknown, so GRO2 recovery leaves the file intact
+and unavailable pending external reconciliation; it never truncates
+back to a claimable Ready. A complete corrupt frame also fails closed.
+Neither frame contains a native C++ object layout.
 
 On restart the Outbox worker revalidates the exact GRC1 cut, preload
 configuration, GQD1/GRF1/source evidence and a fresh owner replay
