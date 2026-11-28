@@ -222,6 +222,73 @@ bool confirmed_cancel(const execution::ExecutionIngressJournal& ingress,
   const auto facts=ingress.cancel_facts_snapshot();
   return std::find(facts.begin(),facts.end(),fact)!=facts.end();
 }
+bool same_report(const execution::TradeReportV1& a,
+                 const execution::TradeReportV1& b) {
+  const auto& x=a.envelope;
+  const auto& y=b.envelope;
+  return std::tie(x.event_id,x.tenant_id,x.partition_key,x.producer_id,
+      x.producer_sequence,x.correlation_id,x.causation_id,x.schema_version,
+      a.execution_id,a.order_id,a.order_revision,a.account_id,
+      a.venue_session_id,a.venue_id,a.instrument_id,a.side,a.quantity_lots,
+      a.price_ticks)==
+      std::tie(y.event_id,y.tenant_id,y.partition_key,y.producer_id,
+      y.producer_sequence,y.correlation_id,y.causation_id,y.schema_version,
+      b.execution_id,b.order_id,b.order_revision,b.account_id,
+      b.venue_session_id,b.venue_id,b.instrument_id,b.side,b.quantity_lots,
+      b.price_ticks);
+}
+bool archived_report(const execution_flow::HistoricalFactArchiveV1& archive,
+                     std::size_t source_index,
+                     const execution::TradeReportV1& report) {
+  return std::any_of(archive.facts().begin(),archive.facts().end(),
+      [&](const auto& fact) {
+        const auto* saved=std::get_if<execution::TradeReportV1>(&fact.value);
+        return fact.source_index==source_index && saved &&
+            same_report(*saved,report);
+      });
+}
+bool archived_cancel(const execution_flow::HistoricalFactArchiveV1& archive,
+                     std::size_t source_index,
+                     const contracts::ExternalCancelConfirmedV1& cancel) {
+  return std::any_of(archive.facts().begin(),archive.facts().end(),
+      [&](const auto& fact) {
+        const auto* saved=std::get_if<contracts::ExternalCancelConfirmedV1>(
+            &fact.value);
+        return fact.source_index==source_index && saved && *saved==cancel;
+      });
+}
+bool archived_correction(
+    const execution_flow::HistoricalFactArchiveV1& archive,
+    std::size_t source_index,
+    const execution::ExecutionCorrectionV2& correction) {
+  return std::any_of(archive.facts().begin(),archive.facts().end(),
+      [&](const auto& fact) {
+        const auto* saved=std::get_if<execution::ExecutionCorrectionV2>(
+            &fact.value);
+        return fact.source_index==source_index &&
+            fact.sequence==correction.producer_sequence && saved &&
+            saved->tie()==correction.tie();
+      });
+}
+bool same_liabilities(
+    const RiskLiabilitySnapshotV1& actual,
+    const execution_flow::MaterializedBaselinePayloadV1& expected) {
+  std::vector<execution_flow::MaterializedRiskScopeV1> scopes;
+  std::vector<execution_flow::MaterializedRiskTokenV1> tokens;
+  for (const auto& item:actual.scopes)
+    scopes.push_back({item.scope.tenant_id,item.scope.account_id,
+        item.scope.instrument_id,item.maximum_lots,item.reserved_lots});
+  for (const auto& item:actual.tokens) {
+    const auto& intent=item.admission.intent;
+    tokens.push_back({item.admission.token,intent.tenant_id,
+        intent.account_id,intent.instrument_id,item.admission.command_id,
+        intent.intent_id,intent.open_quantity_lots,item.remaining_lots,
+        item.cancelled_pending_late_fill,item.order_id,item.order_revision,
+        item.reservation_id,item.cancel_fact ?
+            item.cancel_fact->envelope.event_id : 0});
+  }
+  return scopes==expected.risk_scopes && tokens==expected.risk_tokens;
+}
 auto report_key(const execution::TradeReportV1& report) {
   return std::tuple{report.envelope.tenant_id,report.venue_id,
                     report.venue_session_id,report.execution_id};
@@ -517,6 +584,116 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
   }
   recover(false,&sources);
 }
+DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
+    std::filesystem::path path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    BaselineState state,
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence)
+    : path_(std::move(path)),manifest_(manifest),registry_(registry),
+      correction_evidence_(std::move(correction_evidence)),
+      baseline_(std::move(state)) {
+  if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
+      !manifest_.matches(registry_)) {
+    status_=RiskJournalStatusV1::SourceUnavailable;return;
+  }
+  descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (descriptor_<0) {
+    status_=errno==ENOENT ? RiskJournalStatusV1::Missing
+                          : RiskJournalStatusV1::IoError;
+    return;
+  }
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0 ||
+      !same_file(descriptor_,path_)) {
+    fail(RiskJournalStatusV1::SourceUnavailable);return;
+  }
+  recover(false,&baseline_->sources,&baseline_->archive,
+          baseline_->proof.archive_source_index());
+}
+std::unique_ptr<DurableQuantityRiskLedgerV1>
+DurableQuantityRiskLedgerV1::recover_from_baseline(
+    std::filesystem::path path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalFactArchiveV1& archive,
+    const execution_flow::HistoricalBaselineReferenceV1& reference,
+    const execution_flow::RetiredLineageProofV1& proof,
+    const std::vector<const execution::ExecutionIngressJournal*>&
+        active_sources,
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  if (reference.archive_version!=archive.format_version() ||
+      reference.archive_version!=2 || reference.baseline_version!=1 ||
+      reference.archive_path!=archive.path() ||
+      reference.archive_cut!=archive.bound_cut() ||
+      !oms.healthy() || !oms.path_identity_matches() ||
+      !manifest.matches(registry)) return {};
+  const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
+      reference.baseline_path,reference.baseline_cut,proof,archive,registry,
+      manifest,execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!format || format->reference().archive_cut!=reference.archive_cut ||
+      format->reference().archive_path!=reference.archive_path ||
+      format->reference().baseline_path!=reference.baseline_path ||
+      format->reference().baseline_cut!=reference.baseline_cut ||
+      format->payload().risk.path!=path ||
+      format->payload().oms.path!=oms.path())
+    return {};
+  const auto& risk_cut=format->payload().risk.cut;
+  const auto& oms_cut=format->payload().oms.cut;
+  if (risk_cut[2]==0 || oms_cut[2]==0 ||
+      prefix_crc(path,risk_cut[2],risk_cut[0],risk_cut[1])!=risk_cut[3] ||
+      prefix_crc(oms.path(),oms_cut[2],oms_cut[0],oms_cut[1])!=oms_cut[3])
+    return {};
+  const auto live=execution_flow::RetiredLineageProofV1::recover(
+      proof.transition_path(),proof.history_path(),proof.current_path(),
+      archive,registry,manifest,proof.current_cut(),{},
+      execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!live || live->retired_stream().epoch!=proof.retired_stream().epoch ||
+      live->archive_source_index()>=registry.sources().size() ||
+      active_sources.size()+1!=registry.sources().size()) return {};
+  std::vector<const execution::ExecutionIngressJournal*> sources(
+      registry.sources().size());
+  for (const auto* source:active_sources) {
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->gap_state() ||
+        source->last_durable_sequence()!=source->last_classified_sequence())
+      return {};
+    const auto found=std::find_if(registry.sources().begin(),
+        registry.sources().end(),[&](const auto& item) {
+          const auto stream=source->stream();
+          const auto identity=source->file_identity();
+          return identity && item.path==source->path() &&
+              item.device==identity->device && item.inode==identity->inode &&
+              item.stream.tenant_id==stream.tenant_id &&
+              item.stream.producer_id==stream.producer_id &&
+              item.stream.partition_key==stream.partition_key &&
+              item.stream.epoch==stream.epoch;
+        });
+    if (found==registry.sources().end()) return {};
+    const auto index=static_cast<std::size_t>(
+        std::distance(registry.sources().begin(),found));
+    if (index==live->archive_source_index() || sources[index] ||
+        (index<archive.sources().size() &&
+         !archive.verify_source_prefix(registry,index,*source))) return {};
+    for (const auto& correction:source->raw_corrections())
+      if (!archived_correction(archive,index,correction)) return {};
+    sources[index]=source;
+  }
+  for (std::size_t i=0;i<sources.size();++i)
+    if (i!=live->archive_source_index() && !sources[i]) return {};
+  BaselineState state{reference,*live,archive,format->payload(),&oms,
+                      std::move(sources)};
+  auto result=std::unique_ptr<DurableQuantityRiskLedgerV1>(
+      new DurableQuantityRiskLedgerV1(std::move(path),manifest,registry,
+          std::move(state),std::move(correction_evidence)));
+  if (!result->healthy() || !result->oms_consistent(oms) ||
+      !execution_flow::MaterializedBaselineFormatV1::recover(
+          reference.baseline_path,reference.baseline_cut,*live,archive,
+          registry,manifest,
+          execution_flow::RetiredWalAccessV1::MetadataOnly)) return {};
+  return result;
+}
 void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
   healthy_=false; status_=status;
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
@@ -526,7 +703,8 @@ bool DurableQuantityRiskLedgerV1::path_identity_matches() const noexcept {
 }
 bool DurableQuantityRiskLedgerV1::journal_cut_matches() const {
   struct stat before{},after{};
-  if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
+  if (!path_identity_matches() || !baseline_matches() ||
+      ::fstat(descriptor_,&before)!=0 ||
       before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=journal_size_)
     return false;
@@ -558,7 +736,9 @@ bool DurableQuantityRiskLedgerV1::ready_to_write() {
 }
 void DurableQuantityRiskLedgerV1::recover(bool created,
     const std::vector<const execution::ExecutionIngressJournal*>*
-        borrowed_sources) {
+        borrowed_sources,
+    const execution_flow::HistoricalFactArchiveV1* archive,
+    std::optional<std::size_t> retired_index) {
   std::optional<execution_flow::ManifestSourceSubscriptionV1> subscription;
   std::vector<const execution::ExecutionIngressJournal*> source_views;
   if (borrowed_sources) {
@@ -572,12 +752,24 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
       source_views.push_back(source.get());
   }
   if (source_views.size()!=registry_.sources().size() ||
-      source_views.size()!=manifest_.required().size()) {
+      source_views.size()!=manifest_.required().size() ||
+      (archive && (!retired_index ||
+                   *retired_index>=source_views.size())) ||
+      (!archive && retired_index)) {
     fail(RiskJournalStatusV1::SourceUnavailable); return;
   }
   for (std::size_t i=0;i<source_views.size();++i) {
     const auto* source=source_views[i];
     const auto& registered=registry_.sources()[i];
+    if (archive && i==*retired_index && !source) {
+      if (i>=archive->sources().size() ||
+          archive->sources()[i].prefix.path!=registered.path ||
+          archive->sources()[i].prefix.device!=registered.device ||
+          archive->sources()[i].prefix.inode!=registered.inode) {
+        fail(RiskJournalStatusV1::SourceUnavailable);return;
+      }
+      continue;
+    }
     if (!source || !source->healthy() ||
         !source->path_identity_matches() || source->path()!=registered.path ||
         source->stream().tenant_id!=registered.stream.tenant_id ||
@@ -606,8 +798,28 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
       !same_file(descriptor_,path_)) {
     fail(RiskJournalStatusV1::IoError); return;
   }
+  if (baseline_) {
+    const auto& cut=baseline_->payload.risk.cut;
+    if (baseline_->payload.risk.path!=path_ ||
+        cut[2]>all.size() || cut[2]==0 ||
+        static_cast<std::uint64_t>(info.st_dev)!=cut[0] ||
+        static_cast<std::uint64_t>(info.st_ino)!=cut[1] ||
+        crc(all.data(),static_cast<std::size_t>(cut[2]))!=cut[3]) {
+      fail(RiskJournalStatusV1::SourceUnavailable);return;
+    }
+  }
   std::size_t at{};
+  bool baseline_compared=!baseline_;
+  const auto compare_baseline=[&]() {
+    if (!baseline_ || at!=baseline_->payload.risk.cut[2]) return true;
+    baseline_compared=true;
+    return same_liabilities(ledger_.liabilities_snapshot(),
+                            baseline_->payload);
+  };
   while (all.size()-at>=12) {
+    if (!compare_baseline()) {
+      fail(RiskJournalStatusV1::SourceUnavailable);return;
+    }
     if (all[at]=='G' && all[at+1]=='R' && all[at+2]=='K' &&
         all[at+3]=='2') {
       if (all.size()-at<kCorrectionFrame) break;
@@ -626,19 +838,25 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
           fill->second[1]!=fields[21]) {
         fail(RiskJournalStatusV1::Corrupt); return;
       }
-      const auto found=std::find_if(sources->begin(),sources->end(),
-          [&](const auto& source) {
-            if (!source) return false;
-            const auto stream=source->stream();
-            const auto identity=source->file_identity();
-            return identity && stream.tenant_id==fill->second[2] &&
-                stream.producer_id==fill->second[4] &&
-                stream.partition_key==fill->second[3] &&
-                stream.epoch==fill->second[19] &&
-                identity->device==fill->second[20] &&
-                identity->inode==fill->second[21];
+      const auto found=std::find_if(registry_.sources().begin(),
+          registry_.sources().end(),[&](const auto& source) {
+            return source.stream.tenant_id==fill->second[2] &&
+                source.stream.producer_id==fill->second[4] &&
+                source.stream.partition_key==fill->second[3] &&
+                source.stream.epoch==fill->second[19] &&
+                source.device==fill->second[20] &&
+                source.inode==fill->second[21];
           });
-      if (found==sources->end()) {
+      if (found==registry_.sources().end()) {
+        fail(RiskJournalStatusV1::SourceUnavailable); return;
+      }
+      const auto original_index=static_cast<std::size_t>(
+          std::distance(registry_.sources().begin(),found));
+      const auto* original_source=(*sources)[original_index];
+      if (!original_source && (!archive || !retired_index ||
+          original_index!=*retired_index ||
+          !archived_report(*archive,original_index,
+                           decode_report(fill->second)))) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
       }
       const auto evidence=std::find_if(correction_evidence_.begin(),
@@ -694,7 +912,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
           });
       if (event==records.end() ||
           ledger_.apply_correction(fields[0],decode_report(fill->second),
-              (*found)->stream(),*event,fields[1])!=
+              found->stream,*event,fields[1])!=
                   RiskCorrectionStatusV1::Applied) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
       }
@@ -702,7 +920,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
           *correction_source,evidence->corrections,
           evidence->recovery,evidence->oms};
       const auto current=correction_fields(fields[0],
-          decode_report(fill->second),(*found)->stream(),*event,
+          decode_report(fill->second),found->stream,*event,
           fields[1],replay_evidence);
       if (!current || !same_correction_record(fields,*current) ||
           !correction_bindings_.emplace(correction_key(fields),fields).second) {
@@ -758,24 +976,35 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
         fail(RiskJournalStatusV1::Corrupt); return;
       }
       const auto report=decode_report(fields);
-      const auto found=std::find_if(sources->begin(),sources->end(),
-          [&](const auto& source) {
-            if (!source || !same_stream(source->stream(),report,fields[19]))
-              return false;
-            const auto id=source->file_identity();
-            return id && id->device==fields[20] && id->inode==fields[21];
+      const auto registered=std::find_if(registry_.sources().begin(),
+          registry_.sources().end(),[&](const auto& source) {
+            return same_stream(source.stream,report,fields[19]) &&
+                source.device==fields[20] && source.inode==fields[21];
           });
-      if (found==sources->end()) {
+      if (registered==registry_.sources().end()) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
       }
+      const auto source_index=static_cast<std::size_t>(
+          std::distance(registry_.sources().begin(),registered));
+      const auto* source=(*sources)[source_index];
+      if (!source && (!archive || !retired_index ||
+          source_index!=*retired_index ||
+          !archived_report(*archive,source_index,report))) {
+        fail(RiskJournalStatusV1::SourceUnavailable);return;
+      }
+      const auto consume=[&](QuantityRiskLedgerV1& target) {
+        return source ? target.consume_fill(fields[0],report,*source) :
+            target.consume_verified_fill(fields[0],report,
+                                         registered->stream);
+      };
       if (type==4 || type==8) {
         valid=(ledger_.cancel_transferred(fields[0])==(type==8)) &&
-              ledger_.consume_fill(fields[0],report,**found)==
+              consume(ledger_)==
               ConsumeStatusV1::Applied &&
               fields[22]==static_cast<std::uint64_t>(ConsumeStatusV1::Applied);
       } else {
         auto preview=ledger_;
-        const auto status=preview.consume_fill(fields[0],report,**found);
+        const auto status=consume(preview);
         const bool reused_command=std::any_of(fill_bindings_.begin(),
             fill_bindings_.end(),[&](const auto& entry) {
               return entry.second[2]==fields[2] &&
@@ -809,16 +1038,22 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
       if (fields[8]!=1 || !fields[0] || !fields[23] || !fact.valid()) {
         fail(RiskJournalStatusV1::Corrupt); return;
       }
-      const auto found=std::find_if(sources->begin(),sources->end(),
-          [&](const auto& source) {
-            if (!source || !same_stream(source->stream(),fact,fields[20]))
-              return false;
-            const auto id=source->file_identity();
-            return id && id->device==fields[21] &&
-                   id->inode==fields[22];
+      const auto registered=std::find_if(registry_.sources().begin(),
+          registry_.sources().end(),[&](const auto& source) {
+            return same_stream(source.stream,fact,fields[20]) &&
+                source.device==fields[21] && source.inode==fields[22];
           });
-      if (found==sources->end() || !confirmed_cancel(**found,fact)) {
+      if (registered==registry_.sources().end()) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
+      }
+      const auto source_index=static_cast<std::size_t>(
+          std::distance(registry_.sources().begin(),registered));
+      const auto* source=(*sources)[source_index];
+      if (source ? !confirmed_cancel(*source,fact) :
+          (!archive || !retired_index ||
+           source_index!=*retired_index ||
+           !archived_cancel(*archive,source_index,fact))) {
+        fail(RiskJournalStatusV1::SourceUnavailable);return;
       }
       if (type==6) {
         auto preview=ledger_;
@@ -844,6 +1079,9 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
     }
     if (!valid) { fail(RiskJournalStatusV1::Corrupt); return; }
     at+=kFrame;
+  }
+  if (!compare_baseline() || !baseline_compared) {
+    fail(RiskJournalStatusV1::SourceUnavailable);return;
   }
   if (at<all.size()) {
     // A one-byte prefix could be either GRK1 or GRK2. Never discard an
@@ -908,7 +1146,8 @@ bool DurableQuantityRiskLedgerV1::correction_evidence_matches() const {
 bool DurableQuantityRiskLedgerV1::matches_source_generation(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry) const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (!path_identity_matches() || !baseline_matches() ||
+      !manifest_.matches(registry_) ||
       !manifest.matches(registry) ||
       manifest_.path()!=manifest.path() ||
       manifest_.generation()!=manifest.generation() ||
@@ -982,8 +1221,187 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
   return status==RiskCorrectionStatusV1::Applied ||
          status==RiskCorrectionStatusV1::Replay;
 }
+bool DurableQuantityRiskLedgerV1::baseline_matches() const {
+  if (!baseline_) return true;
+  const auto& saved=*baseline_;
+  const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+      saved.reference.archive_path,saved.reference.archive_cut);
+  if (!archive || archive->bound_cut()!=saved.archive.bound_cut() ||
+      !manifest_.matches(registry_)) return false;
+  const auto proof=execution_flow::RetiredLineageProofV1::recover(
+      saved.proof.transition_path(),saved.proof.history_path(),
+      saved.proof.current_path(),*archive,registry_,manifest_,
+      saved.proof.current_cut(),{},
+      execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!proof || proof->archive_source_index()!=
+          saved.proof.archive_source_index() ||
+      proof->retired_stream().epoch!=saved.proof.retired_stream().epoch)
+    return false;
+  const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
+      saved.reference.baseline_path,saved.reference.baseline_cut,
+      *proof,*archive,registry_,manifest_,
+      execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!format ||
+      format->reference().archive_path!=saved.reference.archive_path ||
+      format->reference().archive_cut!=saved.reference.archive_cut ||
+      format->reference().baseline_path!=saved.reference.baseline_path ||
+      format->reference().baseline_cut!=saved.reference.baseline_cut ||
+      format->payload().risk.path!=path_ ||
+      format->payload().risk.cut!=saved.payload.risk.cut ||
+      format->payload().oms.path!=saved.payload.oms.path ||
+      format->payload().oms.cut!=saved.payload.oms.cut ||
+      prefix_crc(path_,saved.payload.risk.cut[2],
+          saved.payload.risk.cut[0],saved.payload.risk.cut[1])!=
+          saved.payload.risk.cut[3] ||
+      prefix_crc(saved.payload.oms.path,saved.payload.oms.cut[2],
+          saved.payload.oms.cut[0],saved.payload.oms.cut[1])!=
+          saved.payload.oms.cut[3] ||
+      saved.sources.size()!=registry_.sources().size()) return false;
+  for (std::size_t i=0;i<saved.sources.size();++i) {
+    const auto* source=saved.sources[i];
+    if (i==proof->archive_source_index()) {
+      if (source) return false;
+      continue;
+    }
+    const auto& registered=registry_.sources()[i];
+    if (!source || !source->healthy() ||
+        !source->path_identity_matches() ||
+        source->path()!=registered.path ||
+        source->last_durable_sequence()!=
+            source->last_classified_sequence() ||
+        source->gap_state())
+      return false;
+    const auto identity=source->file_identity();
+    const auto stream=source->stream();
+    if (!identity || identity->device!=registered.device ||
+        identity->inode!=registered.inode ||
+        stream.tenant_id!=registered.stream.tenant_id ||
+        stream.producer_id!=registered.stream.producer_id ||
+        stream.partition_key!=registered.stream.partition_key ||
+        stream.epoch!=registered.stream.epoch ||
+        (i<archive->sources().size() &&
+         !archive->verify_source_prefix(registry_,i,*source))) return false;
+    for (const auto& correction:source->raw_corrections())
+      if (!archived_correction(*archive,i,correction)) return false;
+  }
+  return true;
+}
+std::optional<execution_flow::MaterializedBoundFileV1>
+DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
+    const execution_flow::HistoricalBaselineReferenceV1& reference) const {
+  if (!baseline_ || !baseline_matches() ||
+      reference.archive_path!=baseline_->reference.archive_path ||
+      reference.archive_cut!=baseline_->reference.archive_cut ||
+      reference.baseline_path!=baseline_->reference.baseline_path ||
+      reference.baseline_cut!=baseline_->reference.baseline_cut ||
+      reference.archive_version!=baseline_->reference.archive_version ||
+      reference.baseline_version!=baseline_->reference.baseline_version)
+    return std::nullopt;
+  return baseline_->payload.risk_checkpoint;
+}
+bool DurableQuantityRiskLedgerV1::baseline_active_sources_match(
+    const execution_flow::HistoricalBaselineReferenceV1& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    const {
+  if (!baseline_prior_checkpoint(reference) ||
+      sources.size()+1!=baseline_->sources.size()) return false;
+  std::size_t at{};
+  for (const auto* source:baseline_->sources) {
+    if (!source) continue;
+    if (at>=sources.size() || sources[at++]!=source) return false;
+  }
+  return at==sources.size();
+}
+bool DurableQuantityRiskLedgerV1::baseline_facts_reconciled() const {
+  if (!baseline_) return true;
+  if (!baseline_matches() || !baseline_->oms ||
+      !baseline_->oms->path_identity_matches()) return false;
+  const auto& oms=*baseline_->oms;
+  const auto oms_cut=oms.journal_position();
+  if (!oms_cut) return false;
+  using Identity=std::tuple<std::uint64_t,std::uint64_t,
+                            std::uint64_t,std::uint64_t>;
+  std::set<Identity> seen_reports,seen_cancels;
+  const auto admissions=ledger_.bound_admissions();
+  const auto check_report=[&](std::size_t index,
+                              const execution::TradeReportV1& report) {
+    if (index>=registry_.sources().size() ||
+        !seen_reports.emplace(report_key(report)).second) return false;
+    const auto found=fill_bindings_.find(report_key(report));
+    if (found==fill_bindings_.end() ||
+        !same_report(report,decode_report(found->second))) return false;
+    const auto& source=registry_.sources()[index];
+    Fields expected{};
+    encode_report(expected,found->second[0],report,source.stream.epoch,
+                  source.device,source.inode);
+    expected[23]=found->second[23];
+    if (expected!=found->second) return false;
+    const auto in_risk=ledger_.fill_match(found->second[0],
+        report.envelope.tenant_id,report.venue_id,
+        report.venue_session_id,report.execution_id,report.quantity_lots);
+    const auto admission=std::find_if(admissions.begin(),admissions.end(),
+        [&](const auto& item) {
+          return item.admission.token==found->second[0];
+        });
+    if (!in_risk || !*in_risk || admission==admissions.end()) return false;
+    const auto in_oms=oms.external_fill_match(
+        report.envelope.tenant_id,report.venue_id,
+        report.venue_session_id,report.execution_id,
+        admission->reservation_id,report.quantity_lots);
+    return in_oms && *in_oms;
+  };
+  const auto check_cancel=[&](std::size_t index,
+      const contracts::ExternalCancelConfirmedV1& fact) {
+    if (index>=registry_.sources().size() ||
+        !seen_cancels.emplace(cancel_key(fact)).second) return false;
+    const auto found=cancel_bindings_.find(cancel_key(fact));
+    if (found==cancel_bindings_.end()) return false;
+    const auto& source=registry_.sources()[index];
+    Fields expected{};
+    encode_cancel(expected,found->second[0],fact,source.stream.epoch,
+                  source.device,source.inode,found->second[23]);
+    auto replay=ledger_;
+    return expected==found->second &&
+        replay.transfer_cancel(found->second[0],fact)==
+            CancelStatusV1::Replay &&
+        oms.command_matches_external_cancel(found->second[23],fact);
+  };
+  const auto retired=baseline_->proof.archive_source_index();
+  for (const auto& fact:baseline_->archive.facts()) {
+    if (fact.source_index!=retired) continue;
+    if (const auto* report=std::get_if<execution::TradeReportV1>(
+            &fact.value)) {
+      if (!check_report(retired,*report)) return false;
+    } else if (const auto* cancel=
+        std::get_if<contracts::ExternalCancelConfirmedV1>(&fact.value)) {
+      if (!check_cancel(retired,*cancel)) return false;
+    }
+  }
+  std::vector<std::uint64_t> cuts(baseline_->sources.size());
+  for (std::size_t i=0;i<baseline_->sources.size();++i) {
+    const auto* source=baseline_->sources[i];
+    if (i==retired) continue;
+    if (!source) return false;
+    cuts[i]=source->last_durable_sequence();
+    for (const auto& report:source->ledger().snapshot())
+      if (!check_report(i,report)) return false;
+    for (const auto& fact:source->cancel_facts_snapshot())
+      if (!check_cancel(i,fact)) return false;
+  }
+  if (seen_reports.size()!=fill_bindings_.size() ||
+      seen_cancels.size()!=cancel_bindings_.size() ||
+      oms.journal_position()!=oms_cut || !baseline_matches()) return false;
+  for (std::size_t i=0;i<baseline_->sources.size();++i)
+    if (i!=retired && baseline_->sources[i]->last_durable_sequence()!=cuts[i])
+      return false;
+  return true;
+}
 bool DurableQuantityRiskLedgerV1::raw_corrections_caught_up() const {
-  for (const auto& source:registry_.sources()) {
+  if (!baseline_matches()) return false;
+  for (std::size_t index=0;index<registry_.sources().size();++index) {
+    if (baseline_ && index==baseline_->proof.archive_source_index())
+      continue;
+    const auto& source=registry_.sources()[index];
     const auto observed=execution::ExecutionIngressJournal::
         observed_raw_corrections(source.path,source.stream,
             {source.device,source.inode});
@@ -1198,7 +1616,8 @@ AdmissionResultV1 DurableQuantityRiskLedgerV1::admit(
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write())
     return {AdmissionStatusV1::DurabilityError,{}};
-  if (!pending_corrections_.empty() || !raw_corrections_caught_up()) {
+  if (!pending_corrections_.empty() || !raw_corrections_caught_up() ||
+      !baseline_facts_reconciled()) {
     return {AdmissionStatusV1::CorrectionPending,{}};
   }
   const auto result=ledger_.admit(command_id,intent);
@@ -1219,7 +1638,7 @@ AdmissionResultV1 DurableQuantityRiskLedgerV1::admit(
   fields[23]=result.admission ? result.admission->token : 0;
   if (!persist(2,fields))
     return {AdmissionStatusV1::DurabilityError,{}};
-  if (!raw_corrections_caught_up())
+  if (!raw_corrections_caught_up() || !baseline_facts_reconciled())
     return {AdmissionStatusV1::CorrectionPending,{}};
   return result;
 }
@@ -1228,7 +1647,7 @@ bool DurableQuantityRiskLedgerV1::verifies(
     const contracts::ExecutionIntentV1& intent) const {
   return path_identity_matches() && manifest_.matches(registry_) &&
          correction_evidence_matches() && pending_corrections_.empty() &&
-         raw_corrections_caught_up() &&
+         raw_corrections_caught_up() && baseline_facts_reconciled() &&
          ledger_.verifies(admission,intent);
 }
 bool DurableQuantityRiskLedgerV1::bind_route(
@@ -1236,20 +1655,20 @@ bool DurableQuantityRiskLedgerV1::bind_route(
     std::uint64_t order_revision,std::uint64_t reservation_id) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !pending_corrections_.empty() ||
-      !raw_corrections_caught_up() ||
+      !raw_corrections_caught_up() || !baseline_facts_reconciled() ||
       !ledger_.bind_route(token,order_id,order_revision,reservation_id))
     return false;
   Fields fields{};
   fields[0]=token; fields[1]=order_id; fields[2]=order_revision;
   fields[3]=reservation_id; fields[22]=1;
   if (!persist(3,fields)) return false;
-  return raw_corrections_caught_up();
+  return raw_corrections_caught_up() && baseline_facts_reconciled();
 }
 bool DurableQuantityRiskLedgerV1::oms_consistent(
     const oms::DurableReservationLedger& oms) const {
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
-      !raw_corrections_caught_up() ||
+      !raw_corrections_caught_up() || !baseline_facts_reconciled() ||
       !ledger_.oms_consistent(oms))
     return false;
   for (const auto& [key,fields] : cancel_bindings_) {
@@ -1259,9 +1678,16 @@ bool DurableQuantityRiskLedgerV1::oms_consistent(
     if (preview.transfer_cancel(fields[0],fact)!=CancelStatusV1::Replay ||
         !oms.command_matches_external_cancel(fields[23],fact)) return false;
   }
-  return true;
+  return raw_corrections_caught_up() && baseline_facts_reconciled();
 }
 bool DurableQuantityRiskLedgerV1::route_matches(
+    std::uint64_t token,std::uint64_t order_id,
+    std::uint64_t order_revision,std::uint64_t reservation_id) const {
+  if (!reconciliation_route_matches(token,order_id,order_revision,
+          reservation_id) || !baseline_facts_reconciled()) return false;
+  return raw_corrections_caught_up() && baseline_facts_reconciled();
+}
+bool DurableQuantityRiskLedgerV1::reconciliation_route_matches(
     std::uint64_t token,std::uint64_t order_id,
     std::uint64_t order_revision,std::uint64_t reservation_id) const {
   return path_identity_matches() && manifest_.matches(registry_) &&
@@ -1270,6 +1696,17 @@ bool DurableQuantityRiskLedgerV1::route_matches(
          ledger_.route_matches(token,order_id,order_revision,reservation_id);
 }
 std::optional<bool> DurableQuantityRiskLedgerV1::fill_match(
+    std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+    std::uint64_t session,std::uint64_t execution_id,
+    std::uint64_t lots) const {
+  if (!baseline_facts_reconciled()) return std::nullopt;
+  const auto result=reconciliation_fill_match(token,tenant,venue,session,
+                                              execution_id,lots);
+  if (!result || !raw_corrections_caught_up() ||
+      !baseline_facts_reconciled()) return std::nullopt;
+  return result;
+}
+std::optional<bool> DurableQuantityRiskLedgerV1::reconciliation_fill_match(
     std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
     std::uint64_t session,std::uint64_t execution_id,
     std::uint64_t lots) const {
@@ -1711,21 +2148,24 @@ std::optional<std::uint64_t> DurableQuantityRiskLedgerV1::reserved_lots(
     QuantityRiskScopeV1 scope) const {
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
-      !raw_corrections_caught_up())
+      !raw_corrections_caught_up() || !baseline_facts_reconciled())
     return std::nullopt;
-  return ledger_.reserved_lots(scope);
+  const auto result=ledger_.reserved_lots(scope);
+  if (!raw_corrections_caught_up() || !baseline_facts_reconciled())
+    return std::nullopt;
+  return result;
 }
 
 std::optional<RiskLiabilitySnapshotV1>
 DurableQuantityRiskLedgerV1::liabilities_snapshot() const {
   if (!journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
-      !raw_corrections_caught_up())
+      !raw_corrections_caught_up() || !baseline_facts_reconciled())
     return std::nullopt;
   auto snapshot=ledger_.liabilities_snapshot();
   if (!journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
-      !raw_corrections_caught_up())
+      !raw_corrections_caught_up() || !baseline_facts_reconciled())
     return std::nullopt;
   return snapshot;
 }

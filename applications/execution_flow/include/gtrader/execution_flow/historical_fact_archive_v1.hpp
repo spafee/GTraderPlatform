@@ -23,6 +23,8 @@ struct HistoricalArchiveSourceInputV1 {
 
 struct HistoricalArchiveSourceV1 {
   ActiveSourcePrefixCutV1 prefix;
+  // Captured at publication; enables stat-only verification of retired WAL.
+  std::array<std::uint64_t,4> wal_times{};
 };
 
 using HistoricalArchiveValueV1=std::variant<
@@ -41,12 +43,15 @@ struct HistoricalArchiveFactV1 {
   std::uint32_t correction_crc32{};
 };
 
-// GHA1 copies complete classified Ingress source prefixes. It does not
+// GHA1 copies complete classified Ingress source prefixes. Frame version 2
+// also binds each WAL's mtime and ctime for stat-only retired-source checks;
+// version 1 remains readable for origin verification only. It does not
 // declare a source retired: GHB1's verified lineage must bind that role and
 // terminal cut. It is not a Risk/Position baseline or authority for new events.
 class HistoricalFactArchiveV1 {
   std::filesystem::path path_;
   HistoricalFactArchiveCutV1 self_{};
+  std::uint16_t format_version_{};
   std::filesystem::path registry_path_,manifest_path_;
   SourceRegistryCutV1 registry_cut_;
   std::pair<std::uint64_t,std::uint64_t> manifest_file_{};
@@ -69,6 +74,9 @@ public:
   }
   [[nodiscard]] HistoricalFactArchiveCutV1 bound_cut() const noexcept {
     return self_;
+  }
+  [[nodiscard]] std::uint16_t format_version() const noexcept {
+    return format_version_;
   }
   [[nodiscard]] const SourceRegistryCutV1& registry_cut() const noexcept {
     return registry_cut_;

@@ -478,10 +478,12 @@ MaterializedBaselineFormatV1::recover(
     const RetiredLineageProofV1& proof,
     const HistoricalFactArchiveV1& archive,
     const DurableIngressSourceRegistry& registry,
-    const DurableSourceManifestV1& current_manifest) {
+    const DurableSourceManifestV1& current_manifest,
+    RetiredWalAccessV1 retired_wal_access) {
   const auto live=RetiredLineageProofV1::recover(
       proof.transition_path(),proof.history_path(),proof.current_path(),
-      archive,registry,current_manifest,proof.current_cut());
+      archive,registry,current_manifest,proof.current_cut(),{},
+      retired_wal_access);
   if (!live || live->transition_cut()!=proof.transition_cut() ||
       live->history_cut()!=proof.history_cut() ||
       live->archive_path()!=proof.archive_path() ||
@@ -535,7 +537,8 @@ MaterializedBaselineFormatV1::recover(
       !evidence_matches(payload)) return std::nullopt;
   const auto final_proof=RetiredLineageProofV1::recover(
       proof.transition_path(),proof.history_path(),proof.current_path(),
-      archive,registry,current_manifest,proof.current_cut());
+      archive,registry,current_manifest,proof.current_cut(),{},
+      retired_wal_access);
   if (!final_proof || !proof_matches(*final_proof,lineage,covered) ||
       !evidence_matches(payload)) return std::nullopt;
   MaterializedBaselineFormatV1 result;
@@ -543,6 +546,7 @@ MaterializedBaselineFormatV1::recover(
   result.transition_=lineage[0].cut;
   result.history_=lineage[1].cut;result.current_=lineage[2].cut;
   result.reference_={lineage[3].path,lineage[3].cut,path,self};
+  result.reference_.archive_version=archive.format_version();
   result.payload_=std::move(payload);
   result.covered_=std::move(covered);
   return result;

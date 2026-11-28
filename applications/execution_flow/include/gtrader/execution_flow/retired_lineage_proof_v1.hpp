@@ -11,9 +11,15 @@
 
 namespace gtrader::execution_flow {
 
+enum class RetiredWalAccessV1 : std::uint8_t {
+  // Publication and origin verification recheck retained WAL bytes.
+  FullPrefix, MetadataOnly
+};
+
 // Pure, offline proof of the retired role and terminal sequence. The proof
-// reads immutable lineage frames and source bytes; it never opens an Ingress
-// journal for replay or uses a caller-selected retired flag.
+// reads immutable lineage frames and active source bytes. MetadataOnly uses
+// the sealed archive's old CRC and checks the retained WAL's named identity
+// and size without opening it. Neither mode replays retired Ingress records.
 class RetiredLineageProofV1 {
   execution::IngressStreamV1 retired_{};
   std::uint64_t terminal_sequence_{};
@@ -35,7 +41,8 @@ public:
       const DurableIngressSourceRegistry& registry,
       const DurableSourceManifestV1& current_manifest,
       std::optional<std::array<std::uint64_t,4>> expected_current_cut={},
-      std::function<void()> before_final_check={});
+      std::function<void()> before_final_check={},
+      RetiredWalAccessV1 retired_wal_access=RetiredWalAccessV1::FullPrefix);
   [[nodiscard]] execution::IngressStreamV1 retired_stream() const noexcept {
     return retired_;
   }

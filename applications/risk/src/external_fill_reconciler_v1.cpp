@@ -15,7 +15,8 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
     std::uint64_t oms_command_id,
     const execution::TradeReportV1& report) {
   if (!token || !reservation_id || !oms_command_id ||
-      !risk.route_matches(token,report.order_id,report.order_revision,
+      !risk.reconciliation_route_matches(token,report.order_id,
+                          report.order_revision,
                           reservation_id) ||
       !oms.path_identity_matches()) return FillReconcileStatusV1::Invalid;
   const auto hold=oms.snapshot_hold(report.envelope.tenant_id,reservation_id);
@@ -90,7 +91,7 @@ FillBatchResultV1 ExternalFillReconcilerV1::apply_all_discovered(
         result!=FillReconcileStatusV1::Divergent)
       return {FillBatchStatusV1::FillFailed,completed};
     const auto& report=item.report;
-    const auto risk_match=risk.fill_match(item.token,
+    const auto risk_match=risk.reconciliation_fill_match(item.token,
         report.envelope.tenant_id,report.venue_id,
         report.venue_session_id,report.execution_id,report.quantity_lots);
     const auto oms_match=oms.external_fill_match(

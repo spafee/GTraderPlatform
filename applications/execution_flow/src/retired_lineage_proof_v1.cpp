@@ -197,6 +197,34 @@ bool prefix_matches(const BoundFile& file,bool exact) {
   ::close(fd);
   return okay;
 }
+bool metadata_matches(const BoundFile& file,bool exact,
+    const std::array<std::uint64_t,4>& captured_times) {
+  if (!valid_path(file.path) || !file.cut[0] || !file.cut[1] ||
+      file.cut[3]>UINT32_MAX ||
+      file.cut[2]>static_cast<std::uint64_t>(LLONG_MAX)) return false;
+  struct stat before{},after{};
+  if (::lstat(file.path.c_str(),&before)!=0 ||
+      !S_ISREG(before.st_mode) || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_dev)!=file.cut[0] ||
+      static_cast<std::uint64_t>(before.st_ino)!=file.cut[1] ||
+      static_cast<std::uint64_t>(before.st_size)<file.cut[2] ||
+      (exact && static_cast<std::uint64_t>(before.st_size)!=file.cut[2]) ||
+      ::lstat(file.path.c_str(),&after)!=0) return false;
+  if (!stable(before,after)) return false;
+#ifdef __APPLE__
+  return captured_times==std::array<std::uint64_t,4>{
+      static_cast<std::uint64_t>(before.st_mtimespec.tv_sec),
+      static_cast<std::uint64_t>(before.st_mtimespec.tv_nsec),
+      static_cast<std::uint64_t>(before.st_ctimespec.tv_sec),
+      static_cast<std::uint64_t>(before.st_ctimespec.tv_nsec)};
+#else
+  return captured_times==std::array<std::uint64_t,4>{
+      static_cast<std::uint64_t>(before.st_mtim.tv_sec),
+      static_cast<std::uint64_t>(before.st_mtim.tv_nsec),
+      static_cast<std::uint64_t>(before.st_ctim.tv_sec),
+      static_cast<std::uint64_t>(before.st_ctim.tv_nsec)};
+#endif
+}
 struct SourceEvidence {
   execution::IngressStreamV1 stream;
   BoundFile wal;
@@ -341,13 +369,16 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
     const DurableIngressSourceRegistry& registry,
     const DurableSourceManifestV1& current_manifest,
     std::optional<Cut> expected_current_cut,
-    std::function<void()> before_final_check) {
+    std::function<void()> before_final_check,
+    RetiredWalAccessV1 retired_wal_access) {
   const auto current_registry=registry.capture_cut();
   const auto saved_archive=HistoricalFactArchiveV1::recover(
       archive.path(),archive.bound_cut());
   const auto archived_manifest=DurableSourceManifestV1::recover(
       archive.manifest_path());
   if (!current_registry || !saved_archive || !archived_manifest ||
+      (retired_wal_access==RetiredWalAccessV1::MetadataOnly &&
+       archive.format_version()!=2) ||
       !registry.verify_cut(*current_registry,SourceCutMatchMode::Exact) ||
       !registry.verify_cut(archive.registry_cut(),
                            SourceCutMatchMode::Prefix) ||
@@ -446,6 +477,7 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
     const auto& old=transition->sources[i];
     const auto& registered=current_registry->sources[i];
     const auto& covered=archive.sources()[i].prefix;
+    const auto& saved=history->entries[i];
     if (key(old.stream)!=key(registered.stream) ||
         old.wal.path!=registered.path ||
         old.wal.cut[0]!=registered.device ||
@@ -456,8 +488,11 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
         covered.inode!=old.wal.cut[1] ||
         covered.classified_sequence<old.sequence ||
         covered.byte_size<old.wal.cut[2] ||
-        !prefix_matches(old.wal,false)) return std::nullopt;
-    const auto& saved=history->entries[i];
+        !(saved.retired && retired_wal_access==
+              RetiredWalAccessV1::MetadataOnly ?
+          metadata_matches(old.wal,false,
+              archive.sources()[i].wal_times) :
+          prefix_matches(old.wal,false))) return std::nullopt;
     if (key(saved.stream)!=key(sorted[i].stream) ||
         saved.path!=sorted[i].wal.path ||
         saved.device!=sorted[i].wal.cut[0] ||
@@ -484,7 +519,10 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
     }
   }
   if (!retired_index) return std::nullopt;
-  if (!prefix_matches(transition->sources[*retired_index].wal,true))
+  if (!(retired_wal_access==RetiredWalAccessV1::MetadataOnly ?
+        metadata_matches(transition->sources[*retired_index].wal,true,
+                         archive.sources()[*retired_index].wal_times) :
+        prefix_matches(transition->sources[*retired_index].wal,true)))
     return std::nullopt;
   for (std::size_t i=0;i<archive.sources().size();++i) {
     const auto& covered=archive.sources()[i].prefix;
@@ -493,8 +531,13 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
         covered.path!=registered.path ||
         covered.device!=registered.device ||
         covered.inode!=registered.inode ||
-        !prefix_matches({covered.path,{covered.device,covered.inode,
-                          covered.byte_size,covered.crc32}},false))
+        !(i==*retired_index && retired_wal_access==
+              RetiredWalAccessV1::MetadataOnly ?
+          metadata_matches({covered.path,{covered.device,covered.inode,
+                            covered.byte_size,covered.crc32}},false,
+                            archive.sources()[i].wal_times) :
+          prefix_matches({covered.path,{covered.device,covered.inode,
+                          covered.byte_size,covered.crc32}},false)))
       return std::nullopt;
   }
   if (before_final_check) before_final_check();
@@ -515,12 +558,20 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
       !parse_transition(*transition_frame) ||
       !parse_history(*history_frame) ||
       !parse_current(*current_frame) ||
-      !prefix_matches(transition->sources[*retired_index].wal,true))
+      !(retired_wal_access==RetiredWalAccessV1::MetadataOnly ?
+        metadata_matches(transition->sources[*retired_index].wal,true,
+                         archive.sources()[*retired_index].wal_times) :
+        prefix_matches(transition->sources[*retired_index].wal,true)))
     return std::nullopt;
-  for (const auto& source:archive.sources()) {
-    const auto& covered=source.prefix;
-    if (!prefix_matches({covered.path,{covered.device,covered.inode,
-                         covered.byte_size,covered.crc32}},false))
+  for (std::size_t i=0;i<archive.sources().size();++i) {
+    const auto& covered=archive.sources()[i].prefix;
+    if (!(i==*retired_index && retired_wal_access==
+              RetiredWalAccessV1::MetadataOnly ?
+          metadata_matches({covered.path,{covered.device,covered.inode,
+                            covered.byte_size,covered.crc32}},false,
+                            archive.sources()[i].wal_times) :
+          prefix_matches({covered.path,{covered.device,covered.inode,
+                          covered.byte_size,covered.crc32}},false)))
       return std::nullopt;
   }
   if (!registry.verify_cut(*current_registry,SourceCutMatchMode::Exact) ||

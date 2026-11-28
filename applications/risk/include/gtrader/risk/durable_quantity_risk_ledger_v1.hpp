@@ -5,11 +5,15 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/execution/fact_ledger.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+#include <gtrader/execution_flow/materialized_baseline_format_v1.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -62,6 +66,7 @@ struct RiskAppliedCorrectionCheckpointV1 {
 // rechecked against the registered Ingress fact before capacity is exposed.
 class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
                                     private runtime::ForkBoundOwnerV1 {
+  friend class ExternalFillReconcilerV1;
   using Fields=std::array<std::uint64_t,24>;
   using CorrectionFields=std::array<std::uint64_t,52>;
   std::filesystem::path path_;
@@ -89,11 +94,27 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,
            std::array<std::filesystem::path,4>> correction_paths_;
+  struct BaselineState {
+    execution_flow::HistoricalBaselineReferenceV1 reference;
+    execution_flow::RetiredLineageProofV1 proof;
+    execution_flow::HistoricalFactArchiveV1 archive;
+    execution_flow::MaterializedBaselinePayloadV1 payload;
+    const oms::DurableReservationLedger* oms{};
+    std::vector<const execution::ExecutionIngressJournal*> sources;
+  };
+  std::optional<BaselineState> baseline_;
 
   void fail(RiskJournalStatusV1 status) noexcept;
   void recover(bool created,
       const std::vector<const execution::ExecutionIngressJournal*>*
-          borrowed_sources=nullptr);
+          borrowed_sources=nullptr,
+      const execution_flow::HistoricalFactArchiveV1* archive=nullptr,
+      std::optional<std::size_t> retired_index={});
+  DurableQuantityRiskLedgerV1(std::filesystem::path path,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      BaselineState state,
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence);
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
@@ -105,11 +126,31 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   [[nodiscard]] bool persist(std::uint16_t type,const Fields& fields);
   [[nodiscard]] bool persist_correction(const CorrectionFields& fields);
   [[nodiscard]] bool correction_evidence_matches() const;
+  [[nodiscard]] bool baseline_matches() const;
+  [[nodiscard]] bool baseline_facts_reconciled() const;
+  [[nodiscard]] bool reconciliation_route_matches(
+      std::uint64_t token,std::uint64_t order_id,
+      std::uint64_t order_revision,std::uint64_t reservation_id) const;
+  [[nodiscard]] std::optional<bool> reconciliation_fill_match(
+      std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
+      std::uint64_t session,std::uint64_t execution_id,
+      std::uint64_t lots) const;
   [[nodiscard]] bool raw_corrections_caught_up() const;
   [[nodiscard]] bool source_classified_or_corrected(
       const execution::ExecutionIngressJournal& source) const;
 
 public:
+  [[nodiscard]] static std::unique_ptr<DurableQuantityRiskLedgerV1>
+  recover_from_baseline(std::filesystem::path path,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalFactArchiveV1& archive,
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const execution_flow::RetiredLineageProofV1& proof,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources,
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence={});
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
@@ -121,6 +162,13 @@ public:
       const DurableQuantityRiskLedgerV1&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] std::optional<execution_flow::MaterializedBoundFileV1>
+  baseline_prior_checkpoint(
+      const execution_flow::HistoricalBaselineReferenceV1& reference) const;
+  [[nodiscard]] bool baseline_active_sources_match(
+      const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources)
+      const;
   [[nodiscard]] const std::filesystem::path& path() const noexcept {
     return path_;
   }
