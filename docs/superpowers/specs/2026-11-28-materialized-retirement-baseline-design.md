@@ -83,7 +83,9 @@ cut. On every baseline restart/read/write gate, open the active WAL and
 compare actual prefix bytes and classification facts to those cuts before
 scanning the suffix. Missing, replaced or changed prefix rejects even if
 its high-water sequence is unchanged. Appends may extend only that exact
-prefix.
+prefix. GHA1 must also prove that each raw sequence watermark ends at the
+record boundary named by its byte cut; a CRC and a numeric watermark checked
+separately do not establish that correspondence.
 
 ## Consumer recovery and current reads
 
