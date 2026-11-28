@@ -228,9 +228,14 @@ Ready to HandoffUnknown, then publishes the reserved claim infallibly.
 A failed or uncertain fsync releases the unpublished reservation,
 produces no send and latches the Outbox unavailable until
 recovery/reconciliation. HandoffUnknown is never automatically
-retried, including after restart. The Gateway worker alone performs
-simulated network handoff, and its response is the only source of
-VenueAcknowledged.
+retried, including after restart. The Gateway worker alone consumes the
+simulated claim. Its response is `HandoffObserved`, not a venue ACK or
+`VenueAcknowledged` authority. A bound queue consumer does not grant
+claim admission; the running Gateway worker must activate it. Stop closes
+admission before joining and drains published claims when possible.
+The Outbox owns frozen decision and source journals; each preloaded
+request evidence entry carries a copied candidate receipt and keeps its
+issuing Gate and its Journal/Business state alive for verification.
 Both worker queues are bounded; the owner receives asynchronous
 completion events and never waits for either worker. P0-4 then covers
 Execution/Position memory transitions. P0-5 covers process

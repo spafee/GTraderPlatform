@@ -12,7 +12,7 @@
 namespace gtrader::gateway_sim {
 
 enum class AsyncGatewayStartStatusV1 : std::uint8_t {
-  Ready,InvalidConfig,AlreadyStarted,ThreadError
+  Ready,InvalidConfig,AlreadyStarted,Stopped,ThreadError
 };
 enum class AsyncGatewayResponseStatusV1 : std::uint8_t {
   HandoffObserved
@@ -31,13 +31,19 @@ class AsyncSimulatedGatewayV1 {
   alignas(64) std::atomic<std::uint64_t> response_head_{};
   alignas(64) std::atomic<std::uint64_t> response_tail_{};
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{};
+  std::atomic<bool>* pause_before_pop_{};
+  std::atomic<bool>* pause_before_bind_{};
+  std::atomic<bool>* entered_before_bind_{};
   std::thread worker_;
   std::thread::id response_owner_{};
   bool response_owner_bound_{},ever_started_{},valid_{};
   void run() noexcept;
 public:
   AsyncSimulatedGatewayV1(ems::GatewayClaimQueueV1& claims,
-                          std::size_t response_capacity);
+                          std::size_t response_capacity,
+                          std::atomic<bool>* pause_before_pop=nullptr,
+                          std::atomic<bool>* pause_before_bind=nullptr,
+                          std::atomic<bool>* entered_before_bind=nullptr);
   ~AsyncSimulatedGatewayV1();
   AsyncSimulatedGatewayV1(const AsyncSimulatedGatewayV1&)=delete;
   AsyncSimulatedGatewayV1& operator=(const AsyncSimulatedGatewayV1&)=delete;

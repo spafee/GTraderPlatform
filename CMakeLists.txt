@@ -166,6 +166,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_ems_sim STATIC
+  applications/ems/src/async_grc1_outbox_worker_v1.cpp
   applications/ems/src/route_planner_v1.cpp
   applications/ems/src/durable_route_outbox_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
@@ -381,6 +382,16 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gateway_claim_queue_v1 COMMAND gtrader_gateway_claim_queue_v1_test)
+  add_executable(gtrader_async_grc1_outbox_gateway_v1_test
+    tests/async_grc1_outbox_gateway_v1_test.cpp)
+  target_link_libraries(gtrader_async_grc1_outbox_gateway_v1_test PRIVATE
+    gtrader_gateway_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_async_grc1_outbox_gateway_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME async_grc1_outbox_gateway_v1
+    COMMAND gtrader_async_grc1_outbox_gateway_v1_test)
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

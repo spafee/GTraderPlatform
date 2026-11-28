@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <span>
 #include <thread>
@@ -43,13 +44,17 @@ struct CommitGateSubmitResultV1 {
 class CommitGateV1;
 class ReplayedRiskOmsReceiptV1 {
   friend class CommitGateV1;
+  const CommitGateV1* issuer_{};
+  std::uint64_t issuer_id_{};
   Grc1AckV1 ack_{};
   RiskOmsCommandV1 command_{};
   risk::AdmissionV1 admission_{};
   oms::ReservationView hold_{};
-  ReplayedRiskOmsReceiptV1(Grc1AckV1 ack,RiskOmsCommandV1 command,
+  ReplayedRiskOmsReceiptV1(const CommitGateV1* issuer,
+      std::uint64_t issuer_id,Grc1AckV1 ack,RiskOmsCommandV1 command,
       risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
-      :ack_(ack),command_(command),admission_(admission),hold_(hold) {}
+      :issuer_(issuer),issuer_id_(issuer_id),ack_(ack),command_(command),
+       admission_(admission),hold_(hold) {}
 public:
   [[nodiscard]] const Grc1AckV1& ack() const noexcept { return ack_; }
   [[nodiscard]] const RiskOmsCommandV1& command() const noexcept {
@@ -103,12 +108,18 @@ struct CommitGatePollResultV1 {
 // yields a fresh VerifiedRiskOmsCutV1.
 class CommitGateV1 {
   [[nodiscard]] static std::uint64_t next_instance_id() noexcept;
+  [[nodiscard]] static PreallocatedRiskOmsV1& require_state(
+      const std::shared_ptr<PreallocatedRiskOmsV1>& state);
+  [[nodiscard]] static Grc1WorkerPortV1 require_worker(
+      const std::shared_ptr<AsyncRiskOmsJournalWorkerV1>& worker);
   struct Pending {
     Grc1RecordV1 record{};
     PreparedRiskOmsV1 prepared{};
     std::uint32_t frame_crc{};
     bool published{};
   };
+  std::shared_ptr<PreallocatedRiskOmsV1> state_owner_;
+  std::shared_ptr<AsyncRiskOmsJournalWorkerV1> worker_owner_;
   PreallocatedRiskOmsV1& state_;
   Grc1WorkerPortV1 port_{};
   const std::uint64_t instance_id_{next_instance_id()};
@@ -128,6 +139,18 @@ public:
   CommitGateV1(PreallocatedRiskOmsV1& state,Grc1WorkerPortV1 port,
       std::uint64_t partition,std::uint64_t epoch) noexcept
       :state_(state),port_(port),partition_(partition),epoch_(epoch) {}
+  // Async consumers use this owner-bearing constructor so a borrowed
+  // worker port and state cannot expire before the Gate itself.
+  CommitGateV1(std::shared_ptr<PreallocatedRiskOmsV1> state,
+      std::shared_ptr<AsyncRiskOmsJournalWorkerV1> worker,
+      std::uint64_t partition,std::uint64_t epoch)
+      :state_owner_(std::move(state)),worker_owner_(std::move(worker)),
+       state_(require_state(state_owner_)),
+       port_(require_worker(worker_owner_)),
+       partition_(partition),epoch_(epoch) {}
+  [[nodiscard]] bool owns_dependencies() const noexcept {
+    return state_owner_ && worker_owner_;
+  }
   [[nodiscard]] CommitGateInitStatusV1 initialize() noexcept;
   [[nodiscard]] CommitGateSubmitResultV1 submit(
       const RiskOmsCommandV1& command) noexcept;
@@ -151,6 +174,11 @@ public:
       const VerifiedRiskOmsCutV1& cut) const noexcept {
     return operational() && cut.issuer_==this &&
         cut.issuer_id_==instance_id_;
+  }
+  [[nodiscard]] bool operational_for(
+      const ReplayedRiskOmsReceiptV1& receipt) const noexcept {
+    return operational() && receipt.issuer_==this &&
+        receipt.issuer_id_==instance_id_;
   }
 };
 

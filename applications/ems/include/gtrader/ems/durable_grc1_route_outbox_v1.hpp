@@ -47,6 +47,19 @@ public:
       const execution_flow::OpenedIngressSourcesV1& sources,
       const trading_sim::CommitGateV1& gate,
       GatewayClaimQueueV1& gateway_queue);
+  // A replay receipt can claim only an existing exact Ready. It cannot
+  // append a new Ready or retry an Unknown state.
+  [[nodiscard]] Gro2ClaimStatusV1 claim_recovered(
+      std::uint64_t plan_id,
+      const trading_sim::ReplayedRiskOmsReceiptV1& receipt,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const strategy_sim::DurableCandidateReceiptV1& candidate,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      const trading_sim::CommitGateV1& gate,
+      GatewayClaimQueueV1& gateway_queue);
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const {
     return wal_.unknown(plan_id);
   }

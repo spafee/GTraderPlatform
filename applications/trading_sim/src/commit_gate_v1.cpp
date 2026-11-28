@@ -2,6 +2,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <limits>
+#include <stdexcept>
 
 namespace gtrader::trading_sim {
 namespace {
@@ -46,6 +47,16 @@ std::uint64_t CommitGateV1::next_instance_id() noexcept {
             std::memory_order_relaxed)) return current;
   }
   return 0;
+}
+PreallocatedRiskOmsV1& CommitGateV1::require_state(
+    const std::shared_ptr<PreallocatedRiskOmsV1>& state) {
+  if (!state) throw std::invalid_argument("CommitGate state is null");
+  return *state;
+}
+Grc1WorkerPortV1 CommitGateV1::require_worker(
+    const std::shared_ptr<AsyncRiskOmsJournalWorkerV1>& worker) {
+  if (!worker) throw std::invalid_argument("CommitGate worker is null");
+  return make_grc1_worker_port(*worker);
 }
 
 Grc1WorkerPortV1 make_grc1_worker_port(
@@ -313,7 +324,8 @@ std::optional<ReplayedRiskOmsReceiptV1> CommitGateV1::replayed_receipt(
         record.prepared_status,entry.frame_crc,entry.prefix_crc};
     const risk::AdmissionV1 admission{
         record.prospective_token,command.risk_command_id,command.intent};
-    return ReplayedRiskOmsReceiptV1(ack,command,admission,*hold);
+    return ReplayedRiskOmsReceiptV1(
+        this,instance_id_,ack,command,admission,*hold);
   }
   return std::nullopt;
 }

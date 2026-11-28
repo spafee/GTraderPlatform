@@ -5,8 +5,13 @@
 namespace gtrader::gateway_sim {
 
 AsyncSimulatedGatewayV1::AsyncSimulatedGatewayV1(
-    ems::GatewayClaimQueueV1& claims,std::size_t response_capacity)
-    :claims_(claims) {
+    ems::GatewayClaimQueueV1& claims,std::size_t response_capacity,
+    std::atomic<bool>* pause_before_pop,
+    std::atomic<bool>* pause_before_bind,
+    std::atomic<bool>* entered_before_bind)
+    :claims_(claims),pause_before_pop_(pause_before_pop),
+     pause_before_bind_(pause_before_bind),
+     entered_before_bind_(entered_before_bind) {
   if (!response_capacity ||
       response_capacity>std::numeric_limits<std::uint64_t>::max()/2)
     return;
@@ -16,15 +21,31 @@ AsyncSimulatedGatewayV1::AsyncSimulatedGatewayV1(
 AsyncSimulatedGatewayV1::~AsyncSimulatedGatewayV1() { stop(); }
 
 void AsyncSimulatedGatewayV1::run() noexcept {
-  const bool bound=claims_.bind_consumer();
+  if (entered_before_bind_)
+    entered_before_bind_->store(true,std::memory_order_release);
+  while (pause_before_bind_ &&
+         pause_before_bind_->load(std::memory_order_acquire) &&
+         !stop_requested_.load(std::memory_order_acquire))
+    std::this_thread::yield();
+  const bool bound=claims_.bind_consumer() && claims_.activate_consumer();
   ready_.store(bound,std::memory_order_release);
   startup_done_.store(true,std::memory_order_release);
   if (!bound) return;
-  while (!stop_requested_.load(std::memory_order_acquire)) {
+  while (!stop_requested_.load(std::memory_order_acquire) ||
+         claims_.pending()!=0) {
     const auto tail=response_tail_.load(std::memory_order_relaxed);
     const auto head=response_head_.load(std::memory_order_acquire);
     if (tail==std::numeric_limits<std::uint64_t>::max() ||
         tail-head>=responses_.size()) {
+      // Shutdown cannot wait for an owner that has stopped polling. Leave
+      // any unobserved Unknown claims queued for reconciliation.
+      if (stop_requested_.load(std::memory_order_acquire)) break;
+      std::this_thread::yield();
+      continue;
+    }
+    if (pause_before_pop_ &&
+        pause_before_pop_->load(std::memory_order_acquire) &&
+        !stop_requested_.load(std::memory_order_acquire)) {
       std::this_thread::yield();
       continue;
     }
@@ -41,6 +62,8 @@ void AsyncSimulatedGatewayV1::run() noexcept {
 
 AsyncGatewayStartStatusV1 AsyncSimulatedGatewayV1::start() noexcept {
   if (!valid_) return AsyncGatewayStartStatusV1::InvalidConfig;
+  if (stop_requested_.load(std::memory_order_acquire))
+    return AsyncGatewayStartStatusV1::Stopped;
   if (ever_started_) return AsyncGatewayStartStatusV1::AlreadyStarted;
   ever_started_=true;
   try {
@@ -75,6 +98,7 @@ AsyncSimulatedGatewayV1::try_poll() noexcept {
 }
 
 void AsyncSimulatedGatewayV1::stop() noexcept {
+  claims_.close_for_consumer();
   stop_requested_.store(true,std::memory_order_release);
   if (worker_.joinable()) worker_.join();
 }

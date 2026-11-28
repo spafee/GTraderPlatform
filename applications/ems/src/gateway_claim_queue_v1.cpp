@@ -33,6 +33,20 @@ bool GatewayClaimQueueV1::bind_consumer() noexcept {
   consumer_bound_=true;
   return true;
 }
+bool GatewayClaimQueueV1::activate_consumer() noexcept {
+  if (!valid_ || !consumer_bound_ ||
+      consumer_!=std::this_thread::get_id() ||
+      consumer_state_.load(std::memory_order_acquire)&1U)
+    return false;
+  consumer_active_.store(true,std::memory_order_release);
+  return true;
+}
+void GatewayClaimQueueV1::close_for_consumer() noexcept {
+  consumer_state_.fetch_or(1U,std::memory_order_acq_rel);
+  while (consumer_state_.load(std::memory_order_acquire)!=1U)
+    std::this_thread::yield();
+  consumer_active_.store(false,std::memory_order_release);
+}
 GatewayReserveStatusV1 GatewayClaimQueueV1::try_reserve(
     const RoutePlanV1& plan) noexcept {
   if (!valid_) return GatewayReserveStatusV1::InvalidConfig;
@@ -40,12 +54,24 @@ GatewayReserveStatusV1 GatewayClaimQueueV1::try_reserve(
     return GatewayReserveStatusV1::WrongThread;
   if (reserved_) return GatewayReserveStatusV1::AlreadyReserved;
   if (!valid_plan(plan)) return GatewayReserveStatusV1::InvalidPlan;
+  if (!consumer_active_.load(std::memory_order_acquire))
+    return GatewayReserveStatusV1::ConsumerUnavailable;
+  std::uint32_t state=consumer_state_.load(std::memory_order_acquire);
+  for (;;) {
+    if (state&1U) return GatewayReserveStatusV1::ConsumerUnavailable;
+    if (consumer_state_.compare_exchange_weak(state,state+2U,
+            std::memory_order_acq_rel)) break;
+  }
   const auto tail=tail_.load(std::memory_order_relaxed);
-  if (tail==std::numeric_limits<std::uint64_t>::max())
+  if (tail==std::numeric_limits<std::uint64_t>::max()) {
+    consumer_state_.fetch_sub(2U,std::memory_order_release);
     return GatewayReserveStatusV1::SequenceExhausted;
+  }
   const auto head=head_.load(std::memory_order_acquire);
-  if (tail-head>=slots_.size())
+  if (tail-head>=slots_.size()) {
+    consumer_state_.fetch_sub(2U,std::memory_order_release);
     return GatewayReserveStatusV1::Backpressure;
+  }
   slots_[tail%slots_.size()]=plan;
   reserved_tail_=tail;
   reserved_=true;
@@ -57,10 +83,13 @@ void GatewayClaimQueueV1::publish_reserved() noexcept {
     std::terminate();
   tail_.store(reserved_tail_+1,std::memory_order_release);
   reserved_=false;
+  consumer_state_.fetch_sub(2U,std::memory_order_release);
 }
 void GatewayClaimQueueV1::cancel_reserved() noexcept {
   if (!producer_bound_ || producer_!=std::this_thread::get_id()) return;
+  if (!reserved_) return;
   reserved_=false;
+  consumer_state_.fetch_sub(2U,std::memory_order_release);
 }
 std::optional<RoutePlanV1> GatewayClaimQueueV1::try_pop() noexcept {
   if (!valid_ || !consumer_bound_ ||
