@@ -15,11 +15,43 @@
 #include <string>
 #include <unistd.h>
 
+namespace {
+void flip_file_byte(const std::filesystem::path& path,
+                    std::streamoff offset) {
+  const auto length=std::filesystem::file_size(path);
+  assert(offset>=0 && static_cast<std::uintmax_t>(offset)<length);
+  std::fstream file(path,std::ios::in|std::ios::out|std::ios::binary);
+  assert(file.is_open());
+  file.seekg(offset);
+  char before{};
+  file.get(before);
+  assert(file.good());
+  const char after=static_cast<char>(static_cast<unsigned char>(before)^1U);
+  assert(after!=before);
+  file.seekp(offset);
+  file.put(after);
+  file.flush();
+  assert(file.good());
+  file.seekg(offset);
+  char observed{};
+  file.get(observed);
+  assert(file.good() && observed==after);
+  file.close();
+  assert(!file.fail() && std::filesystem::file_size(path)==length);
+}
+}
+
 int main() {
   using namespace gtrader;
   std::string pattern="/tmp/gtrader-route-outbox-XXXXXX";
   assert(::mkdtemp(pattern.data()));
   const std::filesystem::path dir(pattern);
+  const auto x_byte=dir/"x-byte";
+  { std::ofstream file(x_byte,std::ios::binary); file.put('X');
+    assert(file.good()); }
+  flip_file_byte(x_byte,0);
+  { std::ifstream file(x_byte,std::ios::binary); char changed{};
+    file.get(changed); assert(file.good() && changed!='X'); }
   const auto ingress_path=dir/"fills.gtw";
   const auto registry_path=dir/"sources.gts";
   const auto manifest_path=dir/"sources.gtm";
@@ -197,16 +229,8 @@ int main() {
     }
     const auto corrupt_type4=dir/"corrupt-decision.gro";
     std::filesystem::copy_file(dir/"pending-decision.gro",corrupt_type4);
-    {
-      std::fstream file(corrupt_type4,
-          std::ios::in|std::ios::out|std::ios::binary);
-      char original{};
-      file.seekg(260);
-      file.get(original);
-      assert(file);
-      file.seekp(260);
-      file.put(static_cast<char>(original^1));
-    }
+    // Offset 260 is inside the type-4 frame payload covered by its CRC.
+    flip_file_byte(corrupt_type4,260);
     {
       ems::DurableRouteOutboxV1 corrupt(corrupt_type4,
           ems::OutboxOpenModeV1::RecoverExisting);
