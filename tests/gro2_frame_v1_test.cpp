@@ -14,6 +14,23 @@ int main() {
   const auto decoded=decode_gro2(*encoded);
   assert(decoded && decoded->kind==Gro2KindV1::Ready &&
          decoded->fields==ready.fields);
+  assert((*encoded)[8]==0 && (*encoded)[9]==1);
+  auto bound=ready;
+  bound.version=2;
+  bound.fields[46]=31;
+  const auto bound_frame=encode_gro2(bound);
+  assert(bound_frame && (*bound_frame)[8]==0 && (*bound_frame)[9]==2);
+  const auto bound_recovered=decode_gro2(*bound_frame);
+  assert(bound_recovered && bound_recovered->version==2 &&
+         bound_recovered->fields==bound.fields);
+  bound.fields[46]=0;
+  assert(!encode_gro2(bound));
+  bound.fields[46]=31;
+  bound.fields[47]=1;
+  assert(!encode_gro2(bound));
+  bound.fields[47]=0;
+  bound.version=3;
+  assert(!encode_gro2(bound));
   auto corrupt=*encoded;
   corrupt[80]^=1;
   assert(!decode_gro2(corrupt));
@@ -43,6 +60,9 @@ int main() {
   assert(recovered_unknown &&
          recovered_unknown->kind==Gro2KindV1::Unknown &&
          recovered_unknown->fields==unknown.fields);
+  unknown.version=2;
+  const auto bound_unknown=encode_gro2(unknown);
+  assert(bound_unknown && decode_gro2(*bound_unknown)->version==2);
   unknown.fields[1]=1;
   assert(!encode_gro2(unknown));
   unknown.fields[1]=0;

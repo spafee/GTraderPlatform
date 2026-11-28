@@ -145,7 +145,8 @@ void Gro2WalV1::recover() {
       entries_.emplace(plan_id,Entry{*record,false});
     } else {
       const auto found=entries_.find(plan_id);
-      if (found==entries_.end() || found->second.unknown) {
+      if (found==entries_.end() || found->second.unknown ||
+          found->second.ready.version!=record->version) {
         status_=Gro2WalStatusV1::Corrupt; return;
       }
       found->second.unknown=true;
@@ -184,7 +185,8 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
   const auto found=entries_.find(plan_id);
   if (found!=entries_.end())
     return found->second.unknown ? Gro2ReadyStatusV1::AlreadyUnknown :
-        found->second.ready.fields==record.fields ?
+        (found->second.ready.version==record.version &&
+         found->second.ready.fields==record.fields) ?
         Gro2ReadyStatusV1::Replay : Gro2ReadyStatusV1::Conflict;
   for (const auto& [id,other]:entries_) {
     (void)id;
@@ -208,6 +210,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
   if (found->second.unknown) return Gro2UnknownStatusV1::AlreadyUnknown;
   Gro2RecordV1 record;
   record.kind=Gro2KindV1::Unknown;
+  record.version=found->second.ready.version;
   record.fields[0]=plan_id;
   if (!append_frame(record)) return Gro2UnknownStatusV1::IoError;
   found->second.unknown=true;

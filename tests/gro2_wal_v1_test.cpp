@@ -201,5 +201,54 @@ int main() {
     Gro2WalV1 recovered(changed_path,Gro2WalOpenModeV1::RecoverExisting);
     assert(recovered.status()==Gro2WalStatusV1::Corrupt);
   }
+  const auto mixed_path=std::filesystem::path(directory)/"mixed.gro2";
+  auto bound=ready;
+  bound.version=2;
+  bound.fields[0]=2;
+  bound.fields[10]=20;
+  bound.fields[46]=31;
+  {
+    Gro2WalV1 mixed(mixed_path);
+    assert(mixed.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(mixed.append_unknown(ready.fields[0])==
+           Gro2UnknownStatusV1::Appended);
+    assert(mixed.append_ready(bound)==Gro2ReadyStatusV1::Appended);
+    assert(mixed.append_ready(bound)==Gro2ReadyStatusV1::Replay);
+    auto changed_session=bound;
+    changed_session.fields[46]=32;
+    assert(mixed.append_ready(changed_session)==
+           Gro2ReadyStatusV1::Conflict);
+    assert(mixed.append_unknown(bound.fields[0])==
+           Gro2UnknownStatusV1::Appended);
+  }
+  {
+    Gro2WalV1 mixed(mixed_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(mixed.healthy() && mixed.unknown(ready.fields[0])==true &&
+           mixed.unknown(bound.fields[0])==true);
+    const auto restored=mixed.ready(bound.fields[0]);
+    assert(restored && restored->version==2 &&
+           restored->fields[46]==31);
+  }
+  const auto wrong_unknown_path=
+      std::filesystem::path(directory)/"wrong-version-unknown.gro2";
+  {
+    Gro2RecordV1 old_unknown;
+    old_unknown.kind=Gro2KindV1::Unknown;
+    old_unknown.fields[0]=bound.fields[0];
+    const auto ready_frame=encode_gro2(bound);
+    const auto unknown_frame=encode_gro2(old_unknown);
+    assert(ready_frame && unknown_frame);
+    std::ofstream file(wrong_unknown_path,std::ios::binary);
+    file.write(reinterpret_cast<const char*>(ready_frame->data()),
+               ready_frame->size());
+    file.write(reinterpret_cast<const char*>(unknown_frame->data()),
+               unknown_frame->size());
+    assert(file);
+  }
+  {
+    Gro2WalV1 invalid(wrong_unknown_path,
+                      Gro2WalOpenModeV1::RecoverExisting);
+    assert(invalid.status()==Gro2WalStatusV1::Corrupt);
+  }
   std::filesystem::remove_all(directory);
 }
