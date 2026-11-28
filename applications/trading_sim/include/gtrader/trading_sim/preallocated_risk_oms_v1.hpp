@@ -33,7 +33,7 @@ struct BoundTradeV1 {
 enum class TradeApplyStatusV1 : std::uint8_t {
   Ready,Applied,Replay,Invalid,Unsealed,WrongThread,StalePrepared,
   MissingAdmission,ScopeMismatch,Overfill,Backpressure,
-  IdempotencyConflict,ArithmeticOverflow,Grc1Pending
+  IdempotencyConflict,ArithmeticOverflow,Grc1Pending,ClaimInFlight
 };
 
 struct RiskOmsCommandV1 {
@@ -89,6 +89,7 @@ public:
 // Gateway send authority is implied by an Applied result.
 class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
+  static constexpr std::uint32_t kRouteFrozen=1U<<31;
   struct LimitSlot {
     risk::QuantityRiskScopeV1 scope{};
     std::uint64_t maximum{},reserved{};
@@ -131,7 +132,9 @@ class PreallocatedRiskOmsV1 {
   std::thread::id owner_{};
   std::uint64_t generation_{1},next_token_{1},first_token_{1};
   bool valid_{},sealed_{},token_exhausted_{},grc1_pending_{};
-  std::atomic<bool> trades_applied_{false};
+  // Low bits count in-flight Outbox claims; high bit permanently revokes
+  // GRC1 route authority before the first applied fill.
+  std::atomic<std::uint32_t> route_claim_state_{};
   [[nodiscard]] bool on_owner() const noexcept;
 public:
   PreallocatedRiskOmsV1(std::size_t limit_capacity,

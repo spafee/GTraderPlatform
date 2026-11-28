@@ -4,7 +4,7 @@
 
 **Goal:** Apply a classified simulated trade to preallocated Risk, OMS, and signed Position state on one owner thread.
 
-**Architecture:** Extend the existing volatile `PreallocatedRiskOmsV1` authority with fixed execution and Position slots and a prepare/apply trade transition. The transition validates a persisted route binding supplied as a value and changes all three views together. Freeze GRC1 admission and route authority after the first fill, until GRC2 causal replay is implemented.
+**Architecture:** Extend the existing volatile `PreallocatedRiskOmsV1` authority with fixed execution and Position slots and a prepare/apply trade transition. The transition validates a persisted route binding supplied as a value and changes all three views together. Freeze GRC1 admission and route authority after the first fill, while a nonblocking claim lease prevents an Outbox publication from crossing that freeze, until GRC2 causal replay is implemented.
 
 **Tech Stack:** C++20 as built by this repository's CMake targets, CTest, existing `TradeReportV1` and `HotPathIoScopeV1`.
 
@@ -25,6 +25,7 @@
 - Wrong plan, venue session, or admission token must reject without touching any view (Task 1).
 - Full execution or Position capacity must reject the new identity without partial state (Task 1).
 - A previously issued GRC1 cut must lose fresh operational authority after the first fill (Task 2).
+- An Outbox claim paused after final validation must finish before the first fill, or be rejected before it begins (Task 3).
 
 ---
 
@@ -65,3 +66,26 @@
 - [x] **Step 3: Implement the freeze.** `quiescent()` requires initialized owner, no pending request, and healthy port. The gate sets a state-owned pending flag after reserve and clears it only after validated ACK and owner apply. `prepare_trade` and `apply_trade` reject a new fill while pending. `prepare_submission` checks `grc1_compatible()` before reserve. `operational()` also checks compatibility; `poll()` remains able to consume an already published ACK. Route a post-fill submission to the append-only status without faulting the gate.
 - [x] **Step 4: Verify pass and broad regression.** Run the exact gate test, then `ctest --test-dir /tmp/gtrader-p04-debug-20261129 --output-on-failure`; expect 57/57 or the updated count with all passing.
 - [x] **Step 5: Commit.** Stage only Task 2 files and its test; commit `fix: freeze GRC1 admission after simulated fill`.
+
+### Task 3: Close Outbox validation-to-publication race
+
+**Files:**
+- Modify: `applications/trading_sim/include/gtrader/trading_sim/preallocated_risk_oms_v1.hpp`
+- Modify: `applications/trading_sim/src/preallocated_risk_oms_v1.cpp`
+- Modify: `applications/trading_sim/include/gtrader/trading_sim/commit_gate_v1.hpp`
+- Modify: `applications/trading_sim/src/commit_gate_v1.cpp`
+- Modify: `applications/ems/include/gtrader/ems/durable_grc1_route_outbox_v1.hpp`
+- Modify: `applications/ems/src/durable_grc1_route_outbox_v1.cpp`
+- Modify: `applications/ems/include/gtrader/ems/async_grc1_outbox_worker_v1.hpp`
+- Modify: `applications/ems/src/async_grc1_outbox_worker_v1.cpp`
+- Test: `tests/async_grc1_outbox_gateway_v1_test.cpp`
+
+**Interfaces:**
+- Consumes: Task 2 GRC1 cut validation and owner-only `apply_trade`.
+- Produces: move-only `RouteClaimLeaseV1`, `CommitGateV1::try_route_claim(cut|receipt) const noexcept`, `TradeApplyStatusV1::ClaimInFlight`, and optional Outbox test pause hooks immediately before Gateway publication.
+
+- [x] **Step 1: Write a failing deterministic interleaving test.** Pause the Outbox worker after its last GRC1 check and before Gateway publication; have owner call `apply_trade`, expect `ClaimInFlight`, no Risk/OMS/Position change, then release the worker and expect one claim. Retry the same prepared fill, expect `Applied`, then expect a new claim from the old cut to be `Unavailable`.
+- [x] **Step 2: Verify the test fails.** Run `cmake --build /tmp/gtrader-p04-debug-20261129 --target gtrader_async_grc1_outbox_gateway_v1_test -j 4 && ctest --test-dir /tmp/gtrader-p04-debug-20261129 -R async_grc1_outbox_gateway_v1 --output-on-failure`; observed assertion failure at the expected `ClaimInFlight` line before implementation.
+- [x] **Step 3: Implement the atomic transition.** A single 32-bit atomic holds the permanent frozen bit and in-flight lease count. Gate acquires a move-only lease only for an operational exact cut/receipt. Both Outbox claim paths hold the lease through `GatewayClaimQueueV1::publish_reserved()` or cancellation. Owner `apply_trade` CAS-freezes from zero before releasing Risk liability; a nonzero lease count returns `ClaimInFlight` without mutation.
+- [x] **Step 4: Verify the deterministic test passes.** Run the same target and CTest command; expect pass. Then run full Debug/Release CTest after rebuilding both configurations.
+- [x] **Step 5: Commit.** Stage only the Task 3 files and this plan/spec update; commit `fix: serialize GRC1 claim with first fill`.

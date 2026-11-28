@@ -94,6 +94,35 @@ Grc1WorkerPortV1 make_grc1_worker_port(
       }};
 }
 
+std::optional<RouteClaimLeaseV1> CommitGateV1::acquire_route_claim()
+    const noexcept {
+  auto& state=state_.route_claim_state_;
+  auto current=state.load(std::memory_order_acquire);
+  while ((current&PreallocatedRiskOmsV1::kRouteFrozen)==0 &&
+         current<PreallocatedRiskOmsV1::kRouteFrozen-1) {
+    if (state.compare_exchange_weak(current,current+1,
+            std::memory_order_acq_rel))
+      return RouteClaimLeaseV1(&state);
+  }
+  return std::nullopt;
+}
+
+std::optional<RouteClaimLeaseV1> CommitGateV1::try_route_claim(
+    const VerifiedRiskOmsCutV1& cut) const noexcept {
+  if (!operational_for(cut)) return std::nullopt;
+  auto lease=acquire_route_claim();
+  if (!lease || !operational_for(cut)) return std::nullopt;
+  return lease;
+}
+
+std::optional<RouteClaimLeaseV1> CommitGateV1::try_route_claim(
+    const ReplayedRiskOmsReceiptV1& receipt) const noexcept {
+  if (!operational_for(receipt)) return std::nullopt;
+  auto lease=acquire_route_claim();
+  if (!lease || !operational_for(receipt)) return std::nullopt;
+  return lease;
+}
+
 CommitGateInitStatusV1 CommitGateV1::initialize() noexcept {
   if (initialized_) return CommitGateInitStatusV1::AlreadyInitialized;
   if (!instance_id_) {

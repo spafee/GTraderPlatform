@@ -180,7 +180,8 @@ bool PreallocatedRiskOmsV1::pristine_for_replay() const noexcept {
 }
 
 bool PreallocatedRiskOmsV1::grc1_compatible() const noexcept {
-  return !trades_applied_.load(std::memory_order_acquire);
+  return (route_claim_state_.load(std::memory_order_acquire)&
+          kRouteFrozen)==0;
 }
 
 PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
@@ -220,7 +221,7 @@ PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
           receipt.command.intent.tenant_id==command.intent.tenant_id &&
           receipt.command.intent.intent_id==command.intent.intent_id)
         return reject(RiskOmsStatusV1::IdempotencyConflict);
-  if (trades_applied_.load(std::memory_order_relaxed))
+  if (route_claim_state_.load(std::memory_order_relaxed)&kRouteFrozen)
     return reject(RiskOmsStatusV1::CausalCutRequired);
   if (generation_==std::numeric_limits<std::uint64_t>::max())
     return reject(RiskOmsStatusV1::Backpressure);
@@ -501,8 +502,15 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
   if (prepared.status_!=TradeApplyStatusV1::Ready)
     return prepared.status_;
   if (grc1_pending_) return TradeApplyStatusV1::Grc1Pending;
-  // Revoke legacy route authority before any liability becomes available.
-  trades_applied_.store(true,std::memory_order_release);
+  // A claim that acquired the low-bit lease must publish or cancel first.
+  // The CAS revokes all future leases before releasing Risk liability.
+  auto claims=route_claim_state_.load(std::memory_order_acquire);
+  if (!(claims&kRouteFrozen)) {
+    std::uint32_t expected{};
+    if (!route_claim_state_.compare_exchange_strong(expected,kRouteFrozen,
+            std::memory_order_acq_rel))
+      return TradeApplyStatusV1::ClaimInFlight;
+  }
   const auto& report=prepared.trade_.report;
   const auto lots=report.quantity_lots;
   limits_[prepared.limit_slot_].reserved-=lots;

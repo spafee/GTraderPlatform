@@ -88,7 +88,12 @@ records; a nonempty source must not be made eligible by relaxing one check.
    for fresh route claims. A pending GRC1 request cannot race a fill; the
    owner projection returns `Grc1Pending` without mutation while that
    request is unresolved. The gate revokes legacy route authority before
-   making released risk quantity visible to another thread. The
+   making released risk quantity visible to another thread. Outbox holds a
+   nonblocking atomic claim lease from GRC1 authorization through Gateway
+   queue publication or cancellation. The first fill freezes GRC1 with a
+   compare-and-swap only when no claim lease is in flight; otherwise it
+   returns retryable `ClaimInFlight` without changing quantities. This closes
+   the final validation-to-publication window without waiting on owner. The
    storage owner starts GRC2 only after the immutable GRC1 predecessor cut is
    recorded. Otherwise a fill can invalidate a prepared GRC1 command or make
    subsequent GRC1 replay falsely exceed the original risk limit.
