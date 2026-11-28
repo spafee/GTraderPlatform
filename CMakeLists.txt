@@ -88,6 +88,16 @@ target_include_directories(gtrader_position_projection PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/position_projection/include")
 target_link_libraries(gtrader_position_projection PUBLIC
   gtrader_execution_ingress gtrader_execution_flow)
+add_library(gtrader_settlement_handoff STATIC
+  applications/settlement_handoff/src/settlement_handoff_v1.cpp)
+target_include_directories(gtrader_settlement_handoff PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/settlement_handoff/include")
+target_link_libraries(gtrader_settlement_handoff PUBLIC
+  gtrader_position_projection)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_settlement_handoff PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_position_projection PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -297,10 +307,16 @@ if(BUILD_TESTING)
   add_executable(gtrader_risk_correction_combined_acceptance_test
     tests/risk_correction_combined_acceptance_test.cpp)
   target_link_libraries(gtrader_risk_correction_combined_acceptance_test PRIVATE
-    gtrader_risk_sim gtrader_position_projection)
+    gtrader_risk_sim gtrader_settlement_handoff)
 
   add_test(NAME risk_correction_combined_acceptance_v1
     COMMAND gtrader_risk_correction_combined_acceptance_test)
+  add_executable(gtrader_settlement_handoff_v1_test
+    tests/settlement_handoff_v1_test.cpp)
+  target_link_libraries(gtrader_settlement_handoff_v1_test PRIVATE
+    gtrader_settlement_handoff)
+  add_test(NAME settlement_handoff_v1
+    COMMAND gtrader_settlement_handoff_v1_test)
   add_executable(gtrader_strategy_intent_v1_test
     tests/strategy_intent_v1_test.cpp)
   target_link_libraries(gtrader_strategy_intent_v1_test PRIVATE
