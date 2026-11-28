@@ -9,6 +9,8 @@ namespace gtrader::source_retirement {
 struct CurrentRetirementReadV1 {
   RetirementCombinedReadV1 combined;
   std::vector<std::uint8_t> current_readiness_evidence;
+  // Source roles at the same fenced cut as the returned quantities.
+  std::vector<RetirementSourceObservationV1> source_states;
 };
 
 class CurrentRetirementViewV1 {

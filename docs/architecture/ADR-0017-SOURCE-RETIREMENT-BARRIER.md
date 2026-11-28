@@ -158,6 +158,18 @@ Risk/Position subscription or omit the retained WAL from origin rebuild.
 Additional registration requires a later manifest generation; the first GTM4
 is unavailable for that changed membership. The full active-set consumer
 contract and combined quantity recovery acceptance remain open.
+
+The later GTM5 current reader now returns the source roles alongside Position
+and Risk quantities under the same revalidated local cut. Its offline test
+adds an economic fill on a still-active successor epoch after the retired
+history cut: stale consumer checkpoints close the read, both checkpoints
+advance after OMS/Risk reconcile, and restart recovers the old plus new lot
+total. A later correction to the old fill again closes the read until both
+consumers advance, then restart recovers the corrected total and the same
+`RetiredHistory`/`Active` roles. A role is never returned from an unavailable
+combined read. The old WAL remains open and required for origin rebuild; this
+does not implement an active-only manifest, materialized baseline, physical
+retention action or external producer attestation.
 The draft prepared-then-sealed GTM4 writer uses a per-user lock file shared by
 cooperating local simulator mutators. Its authority depends on every writer
 honoring that advisory lock and on the private lock path remaining intact.
