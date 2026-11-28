@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -170,6 +171,62 @@ bool read_exact(int fd,Bytes& out) {
   }
   return true;
 }
+bool same_stat(const struct stat& a,const struct stat& b) {
+#ifdef __APPLE__
+  const auto& am=a.st_mtimespec;
+  const auto& bm=b.st_mtimespec;
+  const auto& ac=a.st_ctimespec;
+  const auto& bc=b.st_ctimespec;
+#else
+  const auto& am=a.st_mtim;
+  const auto& bm=b.st_mtim;
+  const auto& ac=a.st_ctim;
+  const auto& bc=b.st_ctim;
+#endif
+  return a.st_dev==b.st_dev && a.st_ino==b.st_ino &&
+         a.st_size==b.st_size &&
+         am.tv_sec==bm.tv_sec && am.tv_nsec==bm.tv_nsec &&
+         ac.tv_sec==bc.tv_sec && ac.tv_nsec==bc.tv_nsec;
+}
+std::optional<std::uint32_t> named_prefix_crc(
+    const std::filesystem::path& file,
+    const std::array<std::uint64_t,3>& cut) {
+  if (!valid_path(file) || !cut[0] || !cut[1] || !cut[2] ||
+      cut[2]>static_cast<std::uint64_t>(LLONG_MAX))
+    return std::nullopt;
+  const int fd=::open(file.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return std::nullopt;
+  struct stat before{},after{},named{};
+  bool okay=::fstat(fd,&before)==0 && S_ISREG(before.st_mode) &&
+      static_cast<std::uint64_t>(before.st_dev)==cut[0] &&
+      static_cast<std::uint64_t>(before.st_ino)==cut[1] &&
+      before.st_size>=0 &&
+      static_cast<std::uint64_t>(before.st_size)>=cut[2];
+  std::array<std::uint8_t,4096> buffer{};
+  std::uint64_t offset{};
+  std::uint32_t crc=0xffffffffU;
+  while (okay && offset<cut[2]) {
+    const auto count=static_cast<std::size_t>(
+        std::min<std::uint64_t>(buffer.size(),cut[2]-offset));
+    const auto n=::pread(fd,buffer.data(),count,
+                         static_cast<off_t>(offset));
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) { okay=false; break; }
+    for (ssize_t i=0;i<n;++i) {
+      crc^=buffer[static_cast<std::size_t>(i)];
+      for (int bit=0;bit<8;++bit) {
+        const auto mask=0U-(crc&1U);
+        crc=(crc>>1U)^(0xedb88320U&mask);
+      }
+    }
+    offset+=static_cast<std::uint64_t>(n);
+  }
+  okay=okay && ::fstat(fd,&after)==0 && same_stat(before,after) &&
+      ::lstat(file.c_str(),&named)==0 && S_ISREG(named.st_mode) &&
+      named.st_dev==after.st_dev && named.st_ino==after.st_ino;
+  ::close(fd);
+  return okay ? std::optional<std::uint32_t>(~crc) : std::nullopt;
+}
 
 void encode_fact(Bytes& b,const HistoricalArchiveFactV1& fact) {
   u32(b,static_cast<std::uint32_t>(fact.source_index));
@@ -217,6 +274,8 @@ void encode_fact(Bytes& b,const HistoricalArchiveFactV1& fact) {
       u64(b,replacement.quantity_lots);i64(b,replacement.price_ticks);
     }
     for (const auto cut:fact.correction_cut) u64(b,cut);
+    put_path(b,fact.correction_path);
+    u32(b,fact.correction_crc32);
   } else {
     envelope(b,std::get<runtime::EventEnvelopeV1>(fact.value));
   }
@@ -273,6 +332,8 @@ std::optional<HistoricalArchiveFactV1> decode_fact(Reader& r) {
       correction.replacement=replacement;
     }
     for (auto& cut:fact.correction_cut) cut=r.u64();
+    fact.correction_path=r.string();
+    fact.correction_crc32=r.u32();
     fact.value=correction;
   } else if (kind==3) {
     fact.value=envelope(r);
@@ -302,7 +363,6 @@ bool valid_facts(const std::vector<HistoricalArchiveSourceV1>& sources,
   if (sources.empty() || sources.size()>kMaxSources ||
       facts.empty() || facts.size()>kMaxFacts)
     return false;
-  std::size_t retired{};
   std::set<std::tuple<std::uint64_t,std::uint64_t,std::uint64_t,
                       std::uint64_t>> streams;
   for (const auto& source:sources) {
@@ -310,13 +370,12 @@ bool valid_facts(const std::vector<HistoricalArchiveSourceV1>& sources,
     if (!p.stream.tenant_id || !p.stream.producer_id ||
         !p.stream.partition_key || !p.stream.epoch ||
         !valid_path(p.path) || !p.device || !p.inode ||
-        !p.byte_size || !p.classified_sequence ||
+        ((p.classified_sequence==0) != (p.byte_size==0)) ||
+        (p.classified_sequence==0 && p.crc32!=0) ||
         !streams.emplace(p.stream.tenant_id,p.stream.producer_id,
                          p.stream.partition_key,p.stream.epoch).second)
       return false;
-    retired+=source.retired ? 1 : 0;
   }
-  if (retired!=1) return false;
   std::vector<std::uint64_t> previous(sources.size());
   std::vector<bool> seen(sources.size());
   std::set<execution::SourceEventKeyV2> event_keys;
@@ -371,13 +430,16 @@ bool valid_facts(const std::vector<HistoricalArchiveSourceV1>& sources,
           correction->source_key.partition_key!=
               source.stream.partition_key ||
           fact.correction_cut[0]==0 || fact.correction_cut[1]==0 ||
-          fact.correction_cut[2]==0)
+          fact.correction_cut[2]==0 ||
+          !valid_path(fact.correction_path))
         return false;
       corrections.push_back(*correction);
     }
   }
   for (std::size_t i=0;i<sources.size();++i)
-    if (!seen[i] || previous[i]!=sources[i].prefix.classified_sequence)
+    if (seen[i] ?
+          previous[i]!=sources[i].prefix.classified_sequence :
+          sources[i].prefix.classified_sequence!=0)
       return false;
   std::sort(corrections.begin(),corrections.end(),
       [](const auto& a,const auto& b) {
@@ -393,6 +455,19 @@ bool valid_facts(const std::vector<HistoricalArchiveSourceV1>& sources,
       return false;
   return true;
 }
+bool correction_evidence_matches(
+    const std::vector<HistoricalArchiveFactV1>& facts) {
+  for (const auto& fact:facts) {
+    if (!std::holds_alternative<execution::ExecutionCorrectionV2>(
+            fact.value))
+      continue;
+    const auto actual=named_prefix_crc(fact.correction_path,
+                                       fact.correction_cut);
+    if (!actual || *actual!=fact.correction_crc32)
+      return false;
+  }
+  return true;
+}
 
 } // namespace
 
@@ -402,7 +477,8 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
     const DurableSourceManifestV1& manifest,
     const std::vector<HistoricalArchiveSourceInputV1>& inputs,
     std::function<int(int)> before_sync) {
-  if (!valid_path(file) || !manifest.healthy() ||
+  if (!valid_path(file) || !valid_path(registry.path()) ||
+      !valid_path(manifest.path()) || !manifest.healthy() ||
       !manifest.matches(registry) ||
       inputs.empty() || inputs.size()!=registry.sources().size() ||
       inputs.size()>kMaxSources)
@@ -417,7 +493,6 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
   candidate.manifest_path_=manifest.path();
   candidate.manifest_file_=manifest.file_identity();
   candidate.manifest_generation_=manifest.generation();
-  std::size_t retired{};
   for (std::size_t i=0;i<inputs.size();++i) {
     const auto& input=inputs[i];
     if (!input.ingress ||
@@ -426,12 +501,11 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
       return std::nullopt;
     const auto cut=capture_active_source_prefix_v1(registry,*input.ingress);
     if (!cut) return std::nullopt;
-    candidate.sources_.push_back({*cut,input.retired});
-    retired+=input.retired ? 1 : 0;
+    candidate.sources_.push_back({*cut});
     const auto add=[&](std::uint64_t sequence,HistoricalArchiveValueV1 value,
                        std::array<std::uint64_t,3> correction_cut={}) {
       candidate.facts_.push_back({i,sequence,std::move(value),
-                                  correction_cut});
+                                  correction_cut,{},0});
     };
     for (const auto& trade:input.ingress->ledger().snapshot())
       add(trade.envelope.producer_sequence,trade);
@@ -445,19 +519,29 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
       const auto durable=input.corrections ?
           input.corrections->validated_durable_cut(correction) :
           std::nullopt;
-      if (!classified || !durable || *classified!=*durable)
+      if (!classified || !durable ||
+          (*classified)[0]!=(*durable)[0] ||
+          (*classified)[1]!=(*durable)[1] ||
+          (*classified)[2]>(*durable)[2])
         return std::nullopt;
-      add(correction.producer_sequence,correction,*classified);
+      const auto correction_path=input.corrections->path();
+      const auto correction_crc=named_prefix_crc(
+          correction_path,*classified);
+      if (!correction_crc) return std::nullopt;
+      candidate.facts_.push_back({
+          i,correction.producer_sequence,correction,*classified,
+          correction_path,*correction_crc});
     }
   }
-  if (retired!=1 || candidate.facts_.size()>kMaxFacts)
+  if (candidate.facts_.size()>kMaxFacts)
     return std::nullopt;
   std::stable_sort(candidate.facts_.begin(),candidate.facts_.end(),
       [](const auto& a,const auto& b) {
         return std::tie(a.source_index,a.sequence)<
                std::tie(b.source_index,b.sequence);
       });
-  if (!valid_facts(candidate.sources_,candidate.facts_))
+  if (!valid_facts(candidate.sources_,candidate.facts_) ||
+      !correction_evidence_matches(candidate.facts_))
     return std::nullopt;
 
   Bytes body{'G','H','A','1'};
@@ -480,7 +564,6 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
     put_path(body,cut.path);
     u64(body,cut.device);u64(body,cut.inode);u64(body,cut.byte_size);
     u32(body,cut.crc32);u64(body,cut.classified_sequence);
-    u8(body,source.retired ? 1 : 0);
   }
   for (const auto& fact:candidate.facts_) encode_fact(body,fact);
   if (body.size()>kMaxFile-kSealSize-8 ||
@@ -513,7 +596,8 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
       static_cast<std::uint64_t>(body.size()+seal.size()),0};
   ::close(fd);
   if (!okay || !registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) ||
-      !manifest.matches(registry))
+      !manifest.matches(registry) ||
+      !correction_evidence_matches(candidate.facts_))
     return std::nullopt;
   for (std::size_t i=0;i<inputs.size();++i)
     if (!verify_active_source_prefix_v1(
@@ -606,9 +690,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
     source.prefix.device=r.u64();source.prefix.inode=r.u64();
     source.prefix.byte_size=r.u64();source.prefix.crc32=r.u32();
     source.prefix.classified_sequence=r.u64();
-    const auto retired=r.u8();
-    if (!r.okay || retired>1) return std::nullopt;
-    source.retired=retired!=0;
+    if (!r.okay) return std::nullopt;
     result.registry_cut_.sources.push_back({
         source.prefix.stream,source.prefix.path,source.prefix.device,
         source.prefix.inode});
@@ -620,30 +702,22 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
     result.facts_.push_back(*fact);
   }
   if (!r.okay || r.at!=r.end ||
-      !valid_facts(result.sources_,result.facts_))
+      !valid_facts(result.sources_,result.facts_) ||
+      !correction_evidence_matches(result.facts_))
     return std::nullopt;
   return result;
 }
 
-bool HistoricalFactArchiveV1::verify_active_prefixes(
+bool HistoricalFactArchiveV1::verify_source_prefix(
     const DurableIngressSourceRegistry& registry,
-    const std::vector<const execution::ExecutionIngressJournal*>& active)
-    const {
-  const auto count=std::count_if(sources_.begin(),sources_.end(),
-                                [](const auto& s) { return !s.retired; });
-  if (active.size()!=static_cast<std::size_t>(count) ||
+    std::size_t source_index,
+    const execution::ExecutionIngressJournal& source) const {
+  if (source_index>=sources_.size() ||
       registry.path()!=registry_path_ ||
       !registry.verify_cut(registry_cut_,SourceCutMatchMode::Prefix))
     return false;
-  std::size_t at{};
-  for (const auto& source:sources_) {
-    if (source.retired) continue;
-    if (!active[at] ||
-        !verify_active_source_prefix_v1(registry,source.prefix,*active[at]))
-      return false;
-    ++at;
-  }
-  return true;
+  return verify_active_source_prefix_v1(
+      registry,sources_[source_index].prefix,source);
 }
 
 } // namespace gtrader::execution_flow

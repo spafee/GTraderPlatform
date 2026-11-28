@@ -18,13 +18,11 @@ using HistoricalFactArchiveCutV1=std::array<std::uint64_t,4>;
 
 struct HistoricalArchiveSourceInputV1 {
   const execution::ExecutionIngressJournal* ingress{};
-  bool retired{};
   const execution::DurableCorrectionJournalV2* corrections{};
 };
 
 struct HistoricalArchiveSourceV1 {
   ActiveSourcePrefixCutV1 prefix;
-  bool retired{};
 };
 
 using HistoricalArchiveValueV1=std::variant<
@@ -39,10 +37,13 @@ struct HistoricalArchiveFactV1 {
   HistoricalArchiveValueV1 value;
   // GTC2 device, inode and classified durable byte cut for corrections.
   std::array<std::uint64_t,3> correction_cut{};
+  std::filesystem::path correction_path;
+  std::uint32_t correction_crc32{};
 };
 
-// GHA1 is an immutable copy of complete classified Ingress source prefixes.
-// It is not the combined Risk/Position baseline or authority for new events.
+// GHA1 copies complete classified Ingress source prefixes. It does not
+// declare a source retired: GHB1's verified lineage must bind that role and
+// terminal cut. It is not a Risk/Position baseline or authority for new events.
 class HistoricalFactArchiveV1 {
   std::filesystem::path path_;
   HistoricalFactArchiveCutV1 self_{};
@@ -87,12 +88,12 @@ public:
       const noexcept { return sources_; }
   [[nodiscard]] const std::vector<HistoricalArchiveFactV1>& facts()
       const noexcept { return facts_; }
-  // Recheck only the already covered active prefixes. New suffix facts and
-  // OMS/Risk/Position reconciliation require separate consumer validation.
-  [[nodiscard]] bool verify_active_prefixes(
+  // Recheck one covered source. A caller uses verified lineage to decide
+  // which sources may be omitted from a current read.
+  [[nodiscard]] bool verify_source_prefix(
       const DurableIngressSourceRegistry& registry,
-      const std::vector<const execution::ExecutionIngressJournal*>& active)
-      const;
+      std::size_t source_index,
+      const execution::ExecutionIngressJournal& source) const;
 };
 
 } // namespace gtrader::execution_flow

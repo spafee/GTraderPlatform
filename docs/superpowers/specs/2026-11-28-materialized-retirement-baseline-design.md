@@ -15,10 +15,12 @@ An invalid baseline returns unavailable, never a partial or zero result.
 depend on a baseline implementation owned by `source_retirement`.
 
 1. `execution_flow` owns immutable **GHA1 covered-prefix fact archive**.
-   It records the exact retired registration and terminal GTW6 cut *and*
-   per-active-stream raw/classified high-water marks. Its bounded, canonical
-   fact set covers the retired source and every active source through those
-   marks, including active-epoch corrections of retired executions. It
+   It records the exact GTS1/GTM3 publication cut and each registered
+   source's raw/classified prefix, without declaring any source retired.
+   GHB1's verified lineage later binds one archived source to its exact
+   retired terminal cut. GHA1's bounded, canonical fact set covers every
+   registered source through its marks, including active-epoch corrections
+   of retired executions. It
    copies all fields required for GRK, OMS and Position replay: scoped source
    and execution keys, raw
    sequence, trade and cancel fields, correction revisions and predecessor
@@ -30,7 +32,8 @@ depend on a baseline implementation owned by `source_retirement`.
    liabilities. It must not import Risk, Position or source_retirement.
    `source_retirement` coordinates publication from concrete consumers,
    converts their snapshots into these neutral records and checks the
-   recovered GHB1. GHB1 binds GTM4 historical prefix, current GTM5, GHA1,
+   recovered GHB1. GHB1 binds the exact retired source/terminal cut, GTM4
+   historical prefix, current GTM5, GHA1,
    exact GRCP1/GPC2 publication cuts, OMS/GRK/correction cuts and covered
    source watermarks.
 3. A value-only `HistoricalBaselineReferenceV1` in `execution_flow`
