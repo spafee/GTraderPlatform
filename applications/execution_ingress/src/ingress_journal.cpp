@@ -1471,11 +1471,18 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
       return {IngressAppendStatus::OutOfOrder, AckLevel::TransportAccepted,
               AppendStatus::Invalid};
     }
-    const auto replay = ledger_.append(report);
-    const auto ack = replay == AppendStatus::Replay
-                         ? AckLevel::BusinessApplied
-                         : AckLevel::TransportAccepted;
-    return {status_for(replay), ack, replay};
+    // A stale report may be replayed only if the WAL already supplied the
+    // identical economic fact. append() would insert a missing older fact in
+    // memory without a matching durable frame.
+    const auto prior=ledger_.find(runtime::identity_of(report.envelope));
+    if (prior && ExecutionFactLedger::identical(*prior,report))
+      return {IngressAppendStatus::Replay,AckLevel::BusinessApplied,
+              AppendStatus::Replay};
+    if (prior || event_sequences_.count(report.envelope.event_id))
+      return {IngressAppendStatus::IdentityConflict,AckLevel::TransportAccepted,
+              AppendStatus::IdentityConflict};
+    return {IngressAppendStatus::OutOfOrder,AckLevel::TransportAccepted,
+            AppendStatus::OutOfOrder};
   }
   if (last_durable_sequence_ != 0 &&
       sequence - last_durable_sequence_ > 1) {

@@ -80,7 +80,8 @@ endif()
 
 add_library(gtrader_execution_ingress STATIC
   applications/execution_ingress/src/ingress_journal.cpp
-  applications/execution_ingress/src/durable_correction_journal_v2.cpp)
+  applications/execution_ingress/src/durable_correction_journal_v2.cpp
+  applications/execution_ingress/src/async_ingress_worker_v1.cpp)
 target_include_directories(gtrader_execution_ingress PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include")
 target_link_libraries(gtrader_execution_ingress PUBLIC
@@ -745,6 +746,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME execution_ingress_fsync_fault
     COMMAND gtrader_ingress_fsync_fault_test)
+
+  add_executable(gtrader_async_ingress_worker_v1_test
+    tests/async_ingress_worker_v1_test.cpp)
+  target_link_libraries(gtrader_async_ingress_worker_v1_test PRIVATE
+    gtrader_execution_ingress gtrader_partition_runtime)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_async_ingress_worker_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME async_ingress_worker_v1
+    COMMAND gtrader_async_ingress_worker_v1_test)
 
   add_executable(gtrader_preallocated_risk_oms_v1_test
     tests/preallocated_risk_oms_v1_test.cpp)
