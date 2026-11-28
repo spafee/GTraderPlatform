@@ -2,6 +2,7 @@
 
 #include <gtrader/contracts/execution_v1.hpp>
 #include <gtrader/contracts/market_reference_v1.hpp>
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -37,7 +38,7 @@ enum class QuoteDecisionStatusV1 {
   Candidate,NoSignal,ReplayCandidate,ReplayNoSignal,Unavailable
 };
 enum class QuoteDecisionReasonV1 {
-  None,InvalidConfig,InvalidReference,InvalidTradingDay,
+  None,InvalidConfig,InvalidReference,StaleReference,InvalidTradingDay,
   SourceMismatch,Gap,Conflict,InvalidBook,Stale,
   TimeRegression,RangeExceeded,Locked
 };
@@ -57,6 +58,7 @@ class QuoteIntentEvaluatorV1 {
   };
   StrategyIntentConfigV1 config_;
   contracts::MarketReferenceV1 reference_;
+  std::optional<market_reference::TrustedMarketReferenceCutV1> reference_cut_;
   bool valid_{},locked_{};
   QuoteDecisionReasonV1 invalid_reason_{QuoteDecisionReasonV1::None};
   std::vector<Seen> seen_;
@@ -64,6 +66,9 @@ class QuoteIntentEvaluatorV1 {
 public:
   QuoteIntentEvaluatorV1(StrategyIntentConfigV1 config,
                          contracts::MarketReferenceV1 reference);
+  QuoteIntentEvaluatorV1(StrategyIntentConfigV1 config,
+                         market_reference::TrustedMarketReferenceCutV1
+                             reference_cut);
   [[nodiscard]] bool healthy() const noexcept { return valid_ && !locked_; }
   [[nodiscard]] QuoteDecisionV1 evaluate(
       const NormalizedTopOfBookV1& book,

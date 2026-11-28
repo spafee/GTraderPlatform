@@ -1,10 +1,15 @@
 #include <gtrader/strategy_sim/quote_intent_v1.hpp>
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
 #include <limits>
+#include <filesystem>
+#include <fstream>
+#include <type_traits>
+#include <unistd.h>
 
 int main() {
   using namespace gtrader;
@@ -112,4 +117,64 @@ int main() {
   assert(day_conflict.evaluate(first,105).intent);
   assert(day_conflict.evaluate(wrong_day,105).reason==
          strategy_sim::QuoteDecisionReasonV1::Conflict);
+
+  namespace fs=std::filesystem;
+  const auto dir=fs::temp_directory_path()/
+      ("gtrader-strategy-reference-cut-"+std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const auto path=dir/"market.grf1";
+  market_reference::DurableMarketReferenceV1 journal(path);
+  assert(journal.healthy());
+  assert(journal.publish(1,reference)==
+         market_reference::ReferencePublishStatusV1::Published);
+  const auto first_cut=*journal.current();
+  strategy_sim::QuoteIntentEvaluatorV1 pinned(config,first_cut);
+  assert(pinned.evaluate(first,105).intent);
+  auto updated_reference=reference;
+  updated_reference.instrument.revision=2;
+  assert(journal.publish(2,updated_reference)==
+         market_reference::ReferencePublishStatusV1::Published);
+  const auto stale_decision=pinned.evaluate(second,106);
+  assert(stale_decision.status==strategy_sim::QuoteDecisionStatusV1::Unavailable &&
+         stale_decision.reason==strategy_sim::QuoteDecisionReasonV1::StaleReference &&
+         !stale_decision.intent);
+  const auto inspection_only=
+      market_reference::DurableMarketReferenceV1::recover_current(path);
+  assert(inspection_only);
+  static_assert(!std::is_constructible_v<
+      strategy_sim::QuoteIntentEvaluatorV1,
+      strategy_sim::StrategyIntentConfigV1,
+      market_reference::MarketReferenceCutV1>);
+  strategy_sim::QuoteIntentEvaluatorV1 updated(config,*journal.current());
+  assert(updated.evaluate(first,105).intent);
+  assert(updated.evaluate(second,106).status==
+         strategy_sim::QuoteDecisionStatusV1::NoSignal);
+  assert(market_reference::DurableMarketReferenceV1::verify_historical(
+      first_cut));
+  strategy_sim::QuoteIntentEvaluatorV1 replaced(config,*journal.current());
+  const auto replacement=dir/"replacement.grf1";
+  fs::copy_file(path,replacement);
+  fs::rename(replacement,path);
+  const auto replaced_decision=replaced.evaluate(first,105);
+  assert(replaced_decision.reason==
+             strategy_sim::QuoteDecisionReasonV1::StaleReference &&
+         !replaced_decision.intent);
+  const auto corrupt_path=dir/"corrupt.grf1";
+  market_reference::DurableMarketReferenceV1 corrupt_journal(corrupt_path);
+  assert(corrupt_journal.publish(1,reference)==
+         market_reference::ReferencePublishStatusV1::Published);
+  strategy_sim::QuoteIntentEvaluatorV1 corrupted(config,
+      *corrupt_journal.current());
+  {
+    std::fstream file(corrupt_path,
+                      std::ios::in|std::ios::out|std::ios::binary);
+    file.seekp(24);
+    file.put('X');
+  }
+  const auto corrupt_decision=corrupted.evaluate(first,105);
+  assert(corrupt_decision.reason==
+             strategy_sim::QuoteDecisionReasonV1::StaleReference &&
+         !corrupt_decision.intent);
+  fs::remove_all(dir);
 }
