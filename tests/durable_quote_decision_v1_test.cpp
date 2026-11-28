@@ -44,6 +44,19 @@ int main() {
     assert(candidate.intent && candidate.intent->intent_id==1001);
     assert(journal.evaluate(second,106).status==
            strategy_sim::QuoteDecisionStatusV1::NoSignal);
+    const auto receipt=journal.candidate_receipt(0);
+    assert(receipt && journal.verifies_candidate(*receipt));
+    assert(!journal.candidate_receipt(1));
+    assert(receipt->intent.intent_id==1001);
+    const auto fingerprint=
+        strategy_sim::candidate_receipt_fingerprint(*receipt);
+    assert(fingerprint!=0);
+    auto changed=*receipt;
+    ++changed.inode;
+    assert(strategy_sim::candidate_receipt_fingerprint(changed)!=fingerprint);
+    changed=*receipt;
+    ++changed.intent.limit_price_ticks;
+    assert(strategy_sim::candidate_receipt_fingerprint(changed)!=fingerprint);
     assert(journal.evaluate(first,999).status==
            strategy_sim::QuoteDecisionStatusV1::ReplayCandidate);
     assert(journal.size()==2);
@@ -56,6 +69,14 @@ int main() {
     assert(journal.record(0)->quote==first);
     assert(journal.record(0)->evaluation_time_ns==105);
     assert(journal.record(0)->decision.intent->intent_id==1001);
+    const auto receipt=journal.candidate_receipt(0);
+    assert(receipt && journal.verifies_candidate(*receipt));
+    auto wrong=*receipt;
+    ++wrong.record_index;
+    assert(!journal.verifies_candidate(wrong));
+    wrong=*receipt;
+    ++wrong.reference_cut.reference.instrument.revision;
+    assert(!journal.verifies_candidate(wrong));
     assert(journal.attach_current_cut(*cut));
     assert(journal.evaluate(first,999).status==
            strategy_sim::QuoteDecisionStatusV1::ReplayCandidate);
@@ -218,6 +239,7 @@ int main() {
       file.put('X');
     }
     assert(!journal.record(0));
+    assert(!journal.candidate_receipt(0));
     assert(journal.evaluate(first,105).reason==
            strategy_sim::QuoteDecisionReasonV1::JournalUnavailable);
     assert(journal.status()==strategy_sim::DecisionJournalStatusV1::Corrupt);
