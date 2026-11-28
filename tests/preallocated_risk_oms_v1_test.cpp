@@ -534,4 +534,72 @@ int main() {
   assert(sells.apply_trade(stale_sell)==
          trading_sim::TradeApplyStatusV1::StalePrepared);
   assert(sells.position_lots(1,10,99)==-2);
+
+  trading_sim::PreallocatedRiskOmsV1 position_full(2,2,2,2,2,1,2,1);
+  assert(position_full.preload_limit({1,10,99},4));
+  assert(position_full.preload_limit({1,10,100},4));
+  assert(position_full.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(position_full.preload_order(
+      {1,902,1,10,7,100,4,contracts::Side::Buy}));
+  assert(position_full.seal());
+  auto other_command=command;
+  other_command.risk_command_id=2;
+  other_command.oms_command_id=12;
+  other_command.intent.intent_id=101;
+  other_command.intent.instrument_id=100;
+  other_command.order_id=902;
+  other_command.reservation_id=802;
+  assert(position_full.apply(position_full.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  assert(position_full.apply(position_full.prepare(other_command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto other_trade=trade;
+  other_trade.report.envelope.event_id=42;
+  other_trade.report.envelope.producer_sequence=2;
+  other_trade.report.envelope.correlation_id=501;
+  other_trade.report.execution_id=102;
+  other_trade.report.order_id=902;
+  other_trade.report.instrument_id=100;
+  other_trade.route_plan_id=501;
+  other_trade.risk_token=2;
+  other_trade.reservation_id=802;
+  assert(position_full.apply_trade(position_full.prepare_trade(trade))==
+         trading_sim::TradeApplyStatusV1::Applied);
+  assert(position_full.prepare_trade(other_trade).status()==
+         trading_sim::TradeApplyStatusV1::Backpressure);
+  assert(position_full.reserved_lots({1,10,100})==4);
+  assert(position_full.hold_view(1,802)->lots==4);
+
+  trading_sim::PreallocatedRiskOmsV1 underflow(1,2,2,2,2,1,2,1);
+  assert(underflow.preload_limit({1,10,99},max));
+  assert(underflow.preload_order(
+      {1,901,1,10,7,99,max,contracts::Side::Sell}));
+  assert(underflow.preload_order(
+      {1,902,1,10,7,99,2,contracts::Side::Sell}));
+  assert(underflow.seal());
+  auto max_sell_command=max_command;
+  max_sell_command.intent.side=contracts::Side::Sell;
+  auto two_sell_command=one_command;
+  two_sell_command.intent.side=contracts::Side::Sell;
+  two_sell_command.intent.open_quantity_lots=2;
+  assert(underflow.apply(underflow.prepare(max_sell_command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  assert(underflow.apply(underflow.prepare(two_sell_command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto max_sell_trade=max_trade;
+  max_sell_trade.report.side=contracts::Side::Sell;
+  auto two_sell_trade=one_trade;
+  two_sell_trade.report.side=contracts::Side::Sell;
+  two_sell_trade.report.quantity_lots=2;
+  two_sell_trade.report.envelope.correlation_id=501;
+  two_sell_trade.route_plan_id=501;
+  assert(underflow.apply_trade(underflow.prepare_trade(max_sell_trade))==
+         trading_sim::TradeApplyStatusV1::Applied);
+  assert(underflow.position_lots(1,10,99)==
+         -std::numeric_limits<std::int64_t>::max());
+  assert(underflow.prepare_trade(two_sell_trade).status()==
+         trading_sim::TradeApplyStatusV1::ArithmeticOverflow);
+  assert(underflow.reserved_lots({1,10,99})==2);
+  assert(underflow.hold_view(1,802)->lots==2);
 }

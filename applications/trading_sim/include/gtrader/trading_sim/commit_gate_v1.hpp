@@ -166,8 +166,17 @@ public:
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
   }
+  // Call on the owner before the first execution fill. No GRC1 request may
+  // remain prepared or awaiting its durable ACK at that transition.
+  [[nodiscard]] bool quiescent() const noexcept {
+    return initialized_ && !faulted() &&
+        owner_==std::this_thread::get_id() && !pending_ &&
+        !state_.grc1_pending_ &&
+        port_.operational && port_.operational(port_.context);
+  }
   [[nodiscard]] bool operational() const noexcept {
-    return instance_id_ && initialized_ && !faulted() && port_.operational &&
+    return instance_id_ && initialized_ && !faulted() &&
+        state_.grc1_compatible() && port_.operational &&
         port_.operational(port_.context);
   }
   [[nodiscard]] bool operational_for(

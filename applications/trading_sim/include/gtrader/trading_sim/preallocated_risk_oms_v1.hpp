@@ -33,7 +33,7 @@ struct BoundTradeV1 {
 enum class TradeApplyStatusV1 : std::uint8_t {
   Ready,Applied,Replay,Invalid,Unsealed,WrongThread,StalePrepared,
   MissingAdmission,ScopeMismatch,Overfill,Backpressure,
-  IdempotencyConflict,ArithmeticOverflow
+  IdempotencyConflict,ArithmeticOverflow,Grc1Pending
 };
 
 struct RiskOmsCommandV1 {
@@ -88,6 +88,7 @@ public:
 // One owner-thread, volatile simulation authority. No durable commit ACK or
 // Gateway send authority is implied by an Applied result.
 class PreallocatedRiskOmsV1 {
+  friend class CommitGateV1;
   struct LimitSlot {
     risk::QuantityRiskScopeV1 scope{};
     std::uint64_t maximum{},reserved{};
@@ -129,7 +130,7 @@ class PreallocatedRiskOmsV1 {
   std::vector<ExecutionSlot> executions_;
   std::thread::id owner_{};
   std::uint64_t generation_{1},next_token_{1},first_token_{1};
-  bool valid_{},sealed_{},token_exhausted_{};
+  bool valid_{},sealed_{},token_exhausted_{},grc1_pending_{};
   std::atomic<bool> trades_applied_{false};
   [[nodiscard]] bool on_owner() const noexcept;
 public:

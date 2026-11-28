@@ -200,6 +200,10 @@ CommitGatePrepareStatusV1 CommitGateV1::prepare_submission(
     last_prepared_status_=pending_->record.prepared_status;
     return CommitGatePrepareStatusV1::RetryLater;
   }
+  if (!state_.grc1_compatible()) {
+    last_prepared_status_=RiskOmsStatusV1::CausalCutRequired;
+    return CommitGatePrepareStatusV1::Unrecordable;
+  }
   const auto prepared=state_.prepare(command);
   last_prepared_status_=prepared.status();
   if (!prepared.recordable()) {
@@ -225,6 +229,7 @@ CommitGatePrepareStatusV1 CommitGateV1::prepare_submission(
     return CommitGatePrepareStatusV1::Fatal;
   }
   pending_=Pending{record,prepared,frame_crc(*frame),false};
+  state_.grc1_pending_=true;
   return CommitGatePrepareStatusV1::Ready;
 }
 
@@ -297,6 +302,7 @@ CommitGatePollResultV1 CommitGateV1::poll() noexcept {
   }
   ++next_sequence_;
   pending_.reset();
+  state_.grc1_pending_=false;
   return result;
 }
 

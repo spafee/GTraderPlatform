@@ -380,6 +380,7 @@ PreparedTradeV1 PreallocatedRiskOmsV1::prepare_trade(
         TradeApplyStatusV1::Replay :
         TradeApplyStatusV1::IdempotencyConflict);
   }
+  if (grc1_pending_) return reject(TradeApplyStatusV1::Grc1Pending);
   bool admission_found=false;
   const risk::AdmissionV1* admission=nullptr;
   for (const auto& entry:admissions_)
@@ -499,6 +500,9 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
     return TradeApplyStatusV1::StalePrepared;
   if (prepared.status_!=TradeApplyStatusV1::Ready)
     return prepared.status_;
+  if (grc1_pending_) return TradeApplyStatusV1::Grc1Pending;
+  // Revoke legacy route authority before any liability becomes available.
+  trades_applied_.store(true,std::memory_order_release);
   const auto& report=prepared.trade_.report;
   const auto lots=report.quantity_lots;
   limits_[prepared.limit_slot_].reserved-=lots;
@@ -515,7 +519,6 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
       signed_lots : -signed_lots;
   position.used=true;
   executions_[prepared.execution_slot_]={prepared.trade_,true};
-  trades_applied_.store(true,std::memory_order_release);
   ++generation_;
   return TradeApplyStatusV1::Applied;
 }
