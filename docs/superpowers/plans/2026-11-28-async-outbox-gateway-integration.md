@@ -48,6 +48,11 @@ The GRO2 codec and storage-only WAL are committed as prerequisites. The
 typed fresh-cut Ready adapter and source/candidate/reference validation
 are implemented in this branch; recovered Ready claim and Gateway gate
 remain open.
+The fresh claim now reserves an unpublished Gateway SPSC slot, verifies the
+issuing Gate and its worker, fsyncs GRO2 Unknown, revalidates the evidence,
+then publishes the slot. A failed Unknown fsync or a post-fsync mismatch
+leaves the slot unpublished. A separate background Outbox worker and
+simulated Gateway response path remain open.
 Storage `healthy()` rereads the full WAL
 on its background caller; measure the scaling cost under P0-6.
 

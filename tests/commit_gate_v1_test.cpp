@@ -69,6 +69,8 @@ Grc1WorkerPortV1 fake_port(FakeJournal& fake) noexcept {
         auto result=state.error;
         state.error.reset();
         return result;
+      },
+      [](void*) noexcept { return true;
       }};
 }
 }

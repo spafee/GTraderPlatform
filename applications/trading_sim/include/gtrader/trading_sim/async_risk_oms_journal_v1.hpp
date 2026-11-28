@@ -149,6 +149,13 @@ public:
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] bool operational() const noexcept {
+    return started_.load(std::memory_order_acquire) &&
+        startup_done_.load(std::memory_order_acquire) &&
+        start_status_.load(std::memory_order_acquire)==
+            Grc1WorkerStartStatusV1::Ready &&
+        !stop_requested_.load(std::memory_order_acquire) && !faulted();
+  }
   void stop() noexcept;
 };
 

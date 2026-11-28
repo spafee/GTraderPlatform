@@ -161,4 +161,57 @@ Gro2ReadyStatusV1 DurableGrc1RouteOutboxV1::enqueue_ready(
   return wal_.append_ready(record);
 }
 
+Gro2ClaimStatusV1 DurableGrc1RouteOutboxV1::claim_fresh(
+    std::uint64_t plan_id,
+    const trading_sim::VerifiedRiskOmsCutV1& cut,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const strategy_sim::DurableCandidateReceiptV1& candidate,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    const trading_sim::CommitGateV1& gate,
+    GatewayClaimQueueV1& gateway_queue) {
+  if (!wal_.healthy()) return Gro2ClaimStatusV1::IoError;
+  const auto state=wal_.unknown(plan_id);
+  if (!state) return Gro2ClaimStatusV1::Missing;
+  if (*state) return Gro2ClaimStatusV1::AlreadyUnknown;
+  if (!gate.operational_for(cut) ||
+      enqueue_ready(plan_id,cut,reference,decisions,candidate,manifest,
+                    registry,sources)!=Gro2ReadyStatusV1::Replay)
+    return Gro2ClaimStatusV1::Unavailable;
+  const auto& command=cut.command();
+  const auto& intent=command.intent;
+  const RoutePlanV1 plan{plan_id,intent.intent_id,intent.tenant_id,
+      intent.account_id,command.order_id,command.order_revision,
+      command.reservation_id,intent.venue_id,intent.instrument_id,
+      intent.open_quantity_lots,cut.admission().token,intent.side,
+      intent.limit_price_ticks};
+  const auto reserved=gateway_queue.try_reserve(plan);
+  if (reserved==GatewayReserveStatusV1::Backpressure)
+    return Gro2ClaimStatusV1::Backpressure;
+  if (reserved!=GatewayReserveStatusV1::Reserved)
+    return Gro2ClaimStatusV1::Unavailable;
+  if (!gate.operational_for(cut) ||
+      enqueue_ready(plan_id,cut,reference,decisions,candidate,manifest,
+                    registry,sources)!=Gro2ReadyStatusV1::Replay) {
+    gateway_queue.cancel_reserved();
+    return Gro2ClaimStatusV1::Unavailable;
+  }
+  const auto written=wal_.append_unknown(plan_id);
+  if (written!=Gro2UnknownStatusV1::Appended) {
+    gateway_queue.cancel_reserved();
+    return written==Gro2UnknownStatusV1::IoError ?
+        Gro2ClaimStatusV1::IoError : Gro2ClaimStatusV1::Unavailable;
+  }
+  if (!gate.operational_for(cut) ||
+      enqueue_ready(plan_id,cut,reference,decisions,candidate,manifest,
+                    registry,sources)!=Gro2ReadyStatusV1::AlreadyUnknown) {
+    gateway_queue.cancel_reserved();
+    return Gro2ClaimStatusV1::Unavailable;
+  }
+  gateway_queue.publish_reserved();
+  return Gro2ClaimStatusV1::Claimed;
+}
+
 } // namespace gtrader::ems

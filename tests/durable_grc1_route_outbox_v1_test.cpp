@@ -1,10 +1,13 @@
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 
 #include <cassert>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <thread>
+#include <unistd.h>
 
 using namespace gtrader;
 
@@ -62,6 +65,15 @@ int main() {
   trading_sim::CommitGateV1 gate(state,
       trading_sim::make_grc1_worker_port(worker),7,11);
   assert(gate.initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+  trading_sim::PreallocatedRiskOmsV1 foreign_state(1,1,2,2,4);
+  assert(foreign_state.preload_limit({1,10,99},10));
+  assert(foreign_state.preload_order(
+      {1,901,1,10,7,99,8,contracts::Side::Buy}));
+  assert(foreign_state.seal());
+  trading_sim::CommitGateV1 foreign_gate(foreign_state,
+      trading_sim::make_grc1_worker_port(worker),7,11);
+  assert(foreign_gate.initialize()==
+         trading_sim::CommitGateInitStatusV1::Ready);
   const trading_sim::RiskOmsCommandV1 command{
       1,11,candidate->intent,901,1,801};
   assert(gate.submit(command).status==
@@ -75,7 +87,17 @@ int main() {
     std::this_thread::yield();
   assert(result.status==trading_sim::CommitGatePollStatusV1::BusinessApplied &&
          result.cut);
-  ems::DurableGrc1RouteOutboxV1 outbox(root/"route.gro2",grc_path);
+  std::atomic<int> sync_count{};
+  std::atomic<bool> unknown_sync_entered{},allow_unknown_sync{};
+  ems::DurableGrc1RouteOutboxV1 outbox(root/"route.gro2",grc_path,
+      ems::Gro2WalOpenModeV1::CreateIfMissing,[&](int fd) {
+        if (sync_count.fetch_add(1,std::memory_order_acq_rel)==1) {
+          unknown_sync_entered.store(true,std::memory_order_release);
+          while (!allow_unknown_sync.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        }
+        return ::fsync(fd);
+      });
   assert(outbox.healthy());
   assert(outbox.enqueue_ready(70,*result.cut,*reference_cut,decisions,
       *candidate,*manifest,registry,*sources)==
@@ -84,6 +106,12 @@ int main() {
   assert(outbox.enqueue_ready(70,*result.cut,*reference_cut,decisions,
       *candidate,*manifest,registry,*sources)==
       ems::Gro2ReadyStatusV1::Replay);
+  ems::GatewayClaimQueueV1 foreign_queue(1);
+  assert(foreign_queue.bind_producer());
+  assert(outbox.claim_fresh(70,*result.cut,*reference_cut,decisions,
+      *candidate,*manifest,registry,*sources,foreign_gate,foreign_queue)==
+      ems::Gro2ClaimStatusV1::Unavailable);
+  assert(outbox.unknown(70)==false && foreign_queue.pending()==0);
   ems::DurableGrc1RouteOutboxV1 wrong_grc(
       root/"wrong-route.gro2",root/"absent.grc1");
   assert(wrong_grc.enqueue_ready(72,*result.cut,*reference_cut,decisions,
@@ -94,6 +122,70 @@ int main() {
   assert(outbox.enqueue_ready(71,*result.cut,*reference_cut,decisions,
       bad_candidate,*manifest,registry,*sources)==
       ems::Gro2ReadyStatusV1::Unavailable);
+  ems::GatewayClaimQueueV1 gateway_queue(1);
+  std::atomic<bool> may_pop{};
+  std::atomic<ems::Gro2ClaimStatusV1> claim_status{
+      ems::Gro2ClaimStatusV1::Unavailable};
+  std::thread gateway([&] {
+    assert(gateway_queue.bind_consumer());
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (!unknown_sync_entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(unknown_sync_entered.load(std::memory_order_acquire));
+    assert(!gateway_queue.try_pop()); // reserved, but Unknown not synced
+    allow_unknown_sync.store(true,std::memory_order_release);
+    while (!may_pop.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    const auto plan=gateway_queue.try_pop();
+    assert(plan && plan->plan_id==70 && plan->risk_token==
+           result.cut->admission().token);
+  });
+  std::thread outbox_thread([&] {
+    assert(gateway_queue.bind_producer());
+    claim_status.store(outbox.claim_fresh(70,*result.cut,*reference_cut,
+        decisions,*candidate,*manifest,registry,*sources,gate,
+        gateway_queue),std::memory_order_release);
+  });
+  outbox_thread.join();
+  assert(claim_status.load(std::memory_order_acquire)==
+         ems::Gro2ClaimStatusV1::Claimed && outbox.unknown(70)==true &&
+         gateway_queue.pending()==1);
+  assert(outbox.claim_fresh(70,*result.cut,*reference_cut,decisions,
+      *candidate,*manifest,registry,*sources,gate,gateway_queue)==
+      ems::Gro2ClaimStatusV1::AlreadyUnknown);
+  may_pop.store(true,std::memory_order_release);
+  gateway.join();
+  const auto uncertain_outbox_path=root/"uncertain-route.gro2";
+  {
+    int failed_sync_count{};
+    ems::DurableGrc1RouteOutboxV1 uncertain(
+        uncertain_outbox_path,grc_path,
+        ems::Gro2WalOpenModeV1::CreateIfMissing,[&](int fd) {
+          if (++failed_sync_count==2) { errno=EIO; return -1; }
+          return ::fsync(fd);
+        });
+    assert(uncertain.enqueue_ready(75,*result.cut,*reference_cut,decisions,
+        *candidate,*manifest,registry,*sources)==
+        ems::Gro2ReadyStatusV1::Appended);
+    ems::GatewayClaimQueueV1 denied_queue(1);
+    assert(denied_queue.bind_producer());
+    assert(uncertain.claim_fresh(75,*result.cut,*reference_cut,decisions,
+        *candidate,*manifest,registry,*sources,gate,denied_queue)==
+        ems::Gro2ClaimStatusV1::IoError);
+    assert(denied_queue.pending()==0 && !uncertain.healthy());
+  }
+  {
+    ems::Gro2WalV1 recovered(
+        uncertain_outbox_path,ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() && recovered.unknown(75)==true);
+  }
+  ems::DurableGrc1RouteOutboxV1 stopped_outbox(
+      root/"stopped-route.gro2",grc_path);
+  assert(stopped_outbox.enqueue_ready(76,*result.cut,*reference_cut,decisions,
+      *candidate,*manifest,registry,*sources)==
+      ems::Gro2ReadyStatusV1::Appended);
   assert(!outbox.unknown(71));
   bad_candidate=*candidate;
   bad_candidate.frame_crc^=1;
@@ -123,5 +215,11 @@ int main() {
       ems::Gro2ReadyStatusV1::Unavailable);
   assert(!outbox.unknown(71));
   worker.stop();
+  ems::GatewayClaimQueueV1 stopped_queue(1);
+  assert(stopped_queue.bind_producer());
+  assert(stopped_outbox.claim_fresh(76,*result.cut,*reference_cut,decisions,
+      *candidate,*manifest,registry,*sources,gate,stopped_queue)==
+      ems::Gro2ClaimStatusV1::Unavailable);
+  assert(stopped_outbox.unknown(76)==false && stopped_queue.pending()==0);
   std::filesystem::remove_all(root);
 }

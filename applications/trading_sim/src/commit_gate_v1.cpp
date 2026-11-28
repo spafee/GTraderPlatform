@@ -5,6 +5,7 @@
 
 namespace gtrader::trading_sim {
 namespace {
+std::atomic<std::uint64_t> next_gate_instance{1};
 std::uint32_t crc_update(std::uint32_t running,
                          const Grc1FrameV1& frame) noexcept {
   for (const auto byte:frame) {
@@ -16,6 +17,7 @@ std::uint32_t crc_update(std::uint32_t running,
   }
   return running;
 }
+
 std::uint32_t frame_crc(const Grc1FrameV1& frame) noexcept {
   std::uint32_t value{};
   for (std::size_t at=180;at<184;++at) value=(value<<8)|frame[at];
@@ -35,6 +37,15 @@ bool result_matches(const Grc1RecordV1& record,
   return result.status==record.prepared_status && !result.admission &&
          !result.hold;
 }
+}
+
+std::uint64_t CommitGateV1::next_instance_id() noexcept {
+  auto current=next_gate_instance.load(std::memory_order_relaxed);
+  while (current!=std::numeric_limits<std::uint64_t>::max()) {
+    if (next_gate_instance.compare_exchange_weak(current,current+1,
+            std::memory_order_relaxed)) return current;
+  }
+  return 0;
 }
 
 Grc1WorkerPortV1 make_grc1_worker_port(
@@ -65,14 +76,22 @@ Grc1WorkerPortV1 make_grc1_worker_port(
       [](void* context) noexcept {
         return static_cast<AsyncRiskOmsJournalWorkerV1*>(context)->
             try_poll_error();
+      },
+      [](void* context) noexcept {
+        return static_cast<AsyncRiskOmsJournalWorkerV1*>(context)->
+            operational();
       }};
 }
 
 CommitGateInitStatusV1 CommitGateV1::initialize() noexcept {
   if (initialized_) return CommitGateInitStatusV1::AlreadyInitialized;
+  if (!instance_id_) {
+    fail();
+    return CommitGateInitStatusV1::InvalidPort;
+  }
   if (!port_.identity || !port_.file_identity || !port_.recovered ||
       !port_.reserve || !port_.publish_reserved ||
-      !port_.poll_ack || !port_.poll_error) {
+      !port_.poll_ack || !port_.poll_error || !port_.operational) {
     fail();
     return CommitGateInitStatusV1::InvalidPort;
   }
@@ -255,7 +274,8 @@ CommitGatePollResultV1 CommitGateV1::poll() noexcept {
   result.business=applied;
   if (record.prepared_status==RiskOmsStatusV1::Ready)
     result.cut=VerifiedRiskOmsCutV1(
-        *ack,record.command,*applied.admission,*applied.hold);
+        this,instance_id_,*ack,record.command,*applied.admission,
+        *applied.hold);
   crc_running_=crc_update(crc_running_,*frame);
   last_cut_=ack->byte_cut;
   file_device_=ack->device;

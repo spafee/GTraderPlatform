@@ -209,7 +209,13 @@ from a newly matched ACK and BusinessApplied transition may do that.
 The replay receipt only identifies a previously committed GRC1 command
 and may validate an already recovered, exactly matching GRO2 Ready.
 Before claiming it, the owner and both workers must still be healthy;
-a later journal fault fails closed. The first single-partition simulated
+a later journal fault fails closed. A fresh-cut claim probes the Journal
+worker through the same `CommitGateV1`
+that issued the cut. The cut carries a process-local gate instance identity,
+so another healthy gate or worker cannot authorize it. The Outbox repeats
+GRC1, candidate, reference and source validation after Unknown fsync and
+before publishing the reserved Gateway slot; if it fails, Unknown remains
+for reconciliation and no claim is published. The first single-partition simulated
 chain does not reconcile incoming execution facts into the new volatile
 Risk/OMS state. Its source validation therefore rejects any nonempty
 ingress source until P0-4 adds the Execution/Position consumer and
