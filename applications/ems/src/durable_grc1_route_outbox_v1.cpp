@@ -335,4 +335,50 @@ DurableGrc1RouteOutboxV1::session_bound_unknown_plan(
       std::bit_cast<std::int64_t>(f[12]),f[46]};
 }
 
+std::optional<RoutePlanV1>
+DurableGrc1RouteOutboxV1::session_bound_unknown_plan_for_source(
+    std::uint64_t plan_id,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution::AsyncIngressSourceCutV1& source) const {
+  const auto ready=wal_.ready(plan_id);
+  const auto plan=session_bound_unknown_plan(plan_id);
+  if (!ready || !plan || ready->version!=2 ||
+      ready->fields[0]!=plan_id ||
+      !source.stream.tenant_id || !source.stream.producer_id ||
+      !source.stream.partition_key || !source.stream.epoch ||
+      !source.file.device || !source.file.inode ||
+      !source.prefix.sequence || !source.prefix.byte_size ||
+      !manifest.healthy() || !registry.healthy() ||
+      !registry.path_identity_matches() ||
+      manifest.required().size()!=1 || registry.sources().size()!=1 ||
+      !manifest.matches(registry)) return std::nullopt;
+  const auto& f=ready->fields;
+  const auto manifest_file=manifest.file_identity();
+  const auto& registered=registry.sources().front();
+  const auto& required=manifest.required().front();
+  if (f[2]!=source.stream.tenant_id ||
+      f[13]!=source.stream.partition_key ||
+      f[34]!=manifest.generation() ||
+      f[35]!=manifest_file.first || f[36]!=manifest_file.second ||
+      f[44]!=path_hash(manifest.path()) ||
+      f[45]!=path_hash(registry.path()) ||
+      !same_stream(registered.stream,source.stream) ||
+      !same_stream(required,source.stream) ||
+      registered.device!=source.file.device ||
+      registered.inode!=source.file.inode) return std::nullopt;
+  const auto cut=registry.capture_cut();
+  if (!cut || cut->version!=1 ||
+      f[37]!=cut->device || f[38]!=cut->inode ||
+      f[39]!=cut->byte_size || f[40]!=cut->prefix_crc32 ||
+      !registry.verify_cut(*cut,
+          execution_flow::SourceCutMatchMode::Exact) ||
+      !manifest.matches(registry) ||
+      wal_.unknown(plan_id)!=true) return std::nullopt;
+  const auto current=wal_.ready(plan_id);
+  if (!current || current->version!=ready->version ||
+      current->fields!=ready->fields) return std::nullopt;
+  return plan;
+}
+
 } // namespace gtrader::ems

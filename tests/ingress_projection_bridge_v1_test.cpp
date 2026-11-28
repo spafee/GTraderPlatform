@@ -1,6 +1,7 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #ifdef NDEBUG
@@ -19,6 +20,14 @@ using namespace gtrader;
 namespace {
 thread_local bool count_allocation{};
 thread_local std::size_t allocation_count{};
+std::uint64_t path_hash(const std::filesystem::path& path) {
+  std::uint64_t hash=14695981039346656037ULL;
+  for (const unsigned char byte:path.string()) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  return hash;
+}
 }
 void* operator new(std::size_t size) {
   if (count_allocation) ++allocation_count;
@@ -35,18 +44,31 @@ int main() {
   const auto ingress_path=root/"fills.gtw";
   const auto outbox_path=root/"routes.gro2";
   const auto grc_path=root/"commands.grc1";
+  const auto registry_path=root/"sources.gts";
+  const auto manifest_path=root/"sources.gtm";
   const execution::IngressStreamV1 stream{1,90,7,42};
   execution::IngressFileIdentityV1 identity{};
   {
     execution::ExecutionIngressJournal journal(ingress_path,stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
     assert(journal.healthy());
     identity=*journal.file_identity();
+    assert(registry.register_source(journal));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
   }
   {
     // A persisted GRO2 V2 Unknown fixture. The separate Outbox tests cover
     // the evidence checks required to write this record in the first place.
     ems::Gro2WalV1 wal(outbox_path);
     assert(wal.healthy());
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    const auto registry_cut=registry.capture_cut();
+    assert(manifest && registry_cut && manifest->matches(registry));
+    const auto manifest_file=manifest->file_identity();
     ems::Gro2RecordV1 ready{};
     ready.version=2;
     for (auto& field:ready.fields) field=1;
@@ -56,13 +78,31 @@ int main() {
     ready.fields[6]=801; ready.fields[7]=7;
     ready.fields[8]=99; ready.fields[9]=4;
     ready.fields[10]=1; ready.fields[11]=1;
-    ready.fields[12]=100; ready.fields[46]=31;
+    ready.fields[12]=100; ready.fields[13]=7;
+    ready.fields[34]=manifest->generation();
+    ready.fields[35]=manifest_file.first;
+    ready.fields[36]=manifest_file.second;
+    ready.fields[37]=registry_cut->device;
+    ready.fields[38]=registry_cut->inode;
+    ready.fields[39]=registry_cut->byte_size;
+    ready.fields[40]=registry_cut->prefix_crc32;
+    ready.fields[44]=path_hash(manifest_path);
+    ready.fields[45]=path_hash(registry_path);
+    ready.fields[46]=31;
     ready.fields[47]=0;
     assert(wal.append_ready(ready)==ems::Gro2ReadyStatusV1::Appended);
     assert(wal.append_unknown(85)==ems::Gro2UnknownStatusV1::Appended);
     ready.fields[0]=86;
     ready.fields[10]=2;
     assert(wal.append_ready(ready)==ems::Gro2ReadyStatusV1::Appended);
+  }
+  const auto foreign_path=root/"foreign.gtw";
+  const execution::IngressStreamV1 foreign_stream{1,91,7,42};
+  execution::IngressFileIdentityV1 foreign_identity{};
+  {
+    execution::ExecutionIngressJournal foreign(foreign_path,foreign_stream);
+    assert(foreign.healthy());
+    foreign_identity=*foreign.file_identity();
   }
   trading_sim::PreallocatedRiskOmsV1 state(1,1,1,1,1,1,2,1);
   assert(state.preload_limit({1,10,99},4));
@@ -93,10 +133,16 @@ int main() {
   std::optional<execution_projection::ResolvedIngressEventV1> resolved;
   std::optional<execution_projection::ResolvedIngressEventV1> informational;
   std::thread background([&] {
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(registry.healthy() && manifest && manifest->matches(registry));
     ems::DurableGrc1RouteOutboxV1 outbox(outbox_path,grc_path,
         ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(outbox.healthy());
-    execution_projection::BackgroundIngressResolverV1 resolver(outbox);
+    execution_projection::BackgroundIngressResolverV1 resolver(
+        outbox,*manifest,registry);
     execution::AsyncIngressWorkerV1 worker(ingress_path,stream,identity,2,2,2);
     assert(worker.start()==execution::AsyncIngressStartStatusV1::Ready);
     assert(worker.bind_owner());
@@ -114,6 +160,14 @@ int main() {
     auto completion=wait_completion();
     assert(completion && completion->status==
            execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    auto wrong_source=*completion->cut;
+    ++wrong_source.file.inode;
+    assert(!outbox.session_bound_unknown_plan_for_source(
+        85,*manifest,registry,wrong_source));
+    wrong_source=*completion->cut;
+    ++wrong_source.stream.epoch;
+    assert(!outbox.session_bound_unknown_plan_for_source(
+        85,*manifest,registry,wrong_source));
     {
       runtime::HotPathIoScopeV1 guard;
       assert(resolver.resolve(*completion).status==
@@ -158,6 +212,26 @@ int main() {
     assert(resolver.resolve(*completion).status==
            execution_projection::ResolveStatusV1::Unavailable);
     worker.stop();
+    execution::AsyncIngressWorkerV1 foreign_worker(
+        foreign_path,foreign_stream,foreign_identity,2,2,2);
+    assert(foreign_worker.start()==
+           execution::AsyncIngressStartStatusV1::Ready);
+    assert(foreign_worker.bind_owner());
+    auto foreign_report=report;
+    foreign_report.envelope.producer_id=91;
+    assert(foreign_worker.try_submit_trade(foreign_report)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto foreign_deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    std::optional<execution::AsyncIngressCompletionV1> foreign_completion;
+    while (!(foreign_completion=foreign_worker.try_poll()) &&
+           std::chrono::steady_clock::now()<foreign_deadline)
+      std::this_thread::yield();
+    assert(foreign_completion && foreign_completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    assert(resolver.resolve(*foreign_completion).status==
+           execution_projection::ResolveStatusV1::Unavailable);
+    foreign_worker.stop();
   });
   background.join();
   assert(resolved && informational);

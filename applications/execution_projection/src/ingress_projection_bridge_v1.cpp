@@ -108,8 +108,9 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
         completion.result.ack!=execution::AckLevel::BusinessApplied ||
         completion.result.business_status!=execution::AppendStatus::Added)
       return {ResolveStatusV1::Unavailable,{}};
-    const auto plan=outbox_.session_bound_unknown_plan(
-        completion.report.envelope.correlation_id);
+    const auto plan=outbox_.session_bound_unknown_plan_for_source(
+        completion.report.envelope.correlation_id,manifest_,registry_,
+        *completion.cut);
     if (!plan || !matches_plan(completion.report,*plan))
       return {ResolveStatusV1::Unavailable,{}};
     const trading_sim::BoundTradeV1 trade{

@@ -160,8 +160,10 @@ separate Issue #73/#4 acceptance work even after this local chain passes.
 
 `BackgroundIngressResolverV1` is the storage-side join for a classified
 `AsyncIngressWorkerV1` completion and a persisted GRO2 V2
-`HandoffUnknown` route. It checks route/session scope and emits an immutable
-value. `AppliedIngressProjectionV1` consumes that value on a distinct owner
+`HandoffUnknown` route. It checks route/session scope, the exact GRO2
+manifest/registry evidence, and the one registered source's stream and file
+identity before emitting an immutable value. `AppliedIngressProjectionV1`
+consumes that value on a distinct owner
 thread, advances preallocated Risk/OMS/Position together, and publishes a
 process-local, single-source applied cut only after success. A non-economic
 classification advances that cut without changing business quantities.
