@@ -192,7 +192,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_current_retirement_view_test
     tests/current_retirement_view_v1_test.cpp)
   target_link_libraries(gtrader_current_retirement_view_test PRIVATE
-    gtrader_source_retirement_sim)
+    gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
   add_test(NAME current_retirement_view_v1
     COMMAND gtrader_current_retirement_view_test)
 endif()
