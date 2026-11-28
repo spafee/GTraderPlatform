@@ -416,10 +416,16 @@ int main() {
          trading_sim::TradeApplyStatusV1::WrongThread);
   assert(fills.prepare_trade(trade).status()==
          trading_sim::TradeApplyStatusV1::Ready);
+  trading_sim::TradeApplyStatusV1 first_trade{};
   count_allocation=true;
-  const auto first_trade=fills.apply_trade(fills.prepare_trade(trade));
+  {
+    runtime::HotPathIoScopeV1 io_scope;
+    assert(!storage.try_perform());
+    first_trade=fills.apply_trade(fills.prepare_trade(trade));
+  }
   count_allocation=false;
-  assert(allocation_count==0);
+  assert(allocation_count==0 && storage.denied_attempts()==3 &&
+         storage_calls.load()==0);
   assert(first_trade==trading_sim::TradeApplyStatusV1::Applied);
   assert(fills.reserved_lots({1,10,99})==2);
   assert(fills.hold_view(1,801)->lots==2);
