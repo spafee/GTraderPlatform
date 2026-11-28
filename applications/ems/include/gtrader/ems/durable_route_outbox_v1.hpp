@@ -1,11 +1,13 @@
 #pragma once
 
 #include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
 
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
+#include <array>
 
 namespace gtrader::ems {
 
@@ -33,6 +35,7 @@ class DurableRouteOutboxV1 {
     contracts::ExecutionIntentV1 intent;
     risk::AdmissionV1 admission;
     RouteHandoffStateV1 state{RouteHandoffStateV1::Ready};
+    std::optional<std::array<std::uint64_t,6>> reference_binding;
   };
   std::filesystem::path path_;
   int descriptor_{-1};
@@ -72,6 +75,17 @@ public:
       const execution_flow::OpenedIngressSourcesV1& sources,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id);
+  [[nodiscard]] OutboxEnqueueStatusV1 enqueue_bound(
+      std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
+      const risk::AdmissionV1& admission,
+      risk::DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id,
+      const market_reference::TrustedMarketReferenceCutV1& cut);
   [[nodiscard]] OutboxClaimV1 claim(
       std::uint64_t plan_id,
       const risk::DurableQuantityRiskLedgerV1& risk,
@@ -79,6 +93,14 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const execution_flow::OpenedIngressSourcesV1& sources);
+  [[nodiscard]] OutboxClaimV1 claim_bound(
+      std::uint64_t plan_id,
+      const risk::DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      const market_reference::TrustedMarketReferenceCutV1& cut);
 };
 
 } // namespace gtrader::ems
