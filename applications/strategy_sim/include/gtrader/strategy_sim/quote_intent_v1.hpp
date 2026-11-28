@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/contracts/execution_v1.hpp>
+#include <gtrader/contracts/market_reference_v1.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -18,6 +19,7 @@ struct NormalizedTopOfBookV1 {
   QuoteSourceV1 source{};
   std::uint64_t sequence{},venue{},instrument{};
   std::uint64_t exchange_time_ns{},receive_time_ns{};
+  contracts::TradingDayV1 trading_day{};
   std::int64_t bid_ticks{},ask_ticks{};
   std::uint64_t bid_lots{},ask_lots{};
   bool operator==(const NormalizedTopOfBookV1&) const = default;
@@ -35,7 +37,8 @@ enum class QuoteDecisionStatusV1 {
   Candidate,NoSignal,ReplayCandidate,ReplayNoSignal,Unavailable
 };
 enum class QuoteDecisionReasonV1 {
-  None,InvalidConfig,SourceMismatch,Gap,Conflict,InvalidBook,Stale,
+  None,InvalidConfig,InvalidReference,InvalidTradingDay,
+  SourceMismatch,Gap,Conflict,InvalidBook,Stale,
   TimeRegression,RangeExceeded,Locked
 };
 struct QuoteDecisionV1 {
@@ -53,11 +56,14 @@ class QuoteIntentEvaluatorV1 {
     QuoteDecisionV1 decision;
   };
   StrategyIntentConfigV1 config_;
+  contracts::MarketReferenceV1 reference_;
   bool valid_{},locked_{};
+  QuoteDecisionReasonV1 invalid_reason_{QuoteDecisionReasonV1::None};
   std::vector<Seen> seen_;
 
 public:
-  explicit QuoteIntentEvaluatorV1(StrategyIntentConfigV1 config);
+  QuoteIntentEvaluatorV1(StrategyIntentConfigV1 config,
+                         contracts::MarketReferenceV1 reference);
   [[nodiscard]] bool healthy() const noexcept { return valid_ && !locked_; }
   [[nodiscard]] QuoteDecisionV1 evaluate(
       const NormalizedTopOfBookV1& book,

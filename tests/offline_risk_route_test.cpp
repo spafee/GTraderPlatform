@@ -45,10 +45,14 @@ int main() {
   auto sources=execution_flow::open_registered_sources(registry);
   assert(sources && sources->size()==1);
   const strategy_sim::QuoteSourceV1 quote_source{1,20,3,7};
+  const contracts::MarketReferenceV1 market_reference{
+      {1,1,"USD",2},{2,1,"America/New_York"},
+      {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
   strategy_sim::QuoteIntentEvaluatorV1 strategy({
-      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10});
+      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10},
+      market_reference);
   const strategy_sim::NormalizedTopOfBookV1 quote{
-      quote_source,1,7,99,100,101,98,99,2,4};
+      quote_source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
   const auto candidate=strategy.evaluate(quote,105);
   assert(candidate.status==strategy_sim::QuoteDecisionStatusV1::Candidate &&
          candidate.intent && candidate.intent->risk_admission_token==0);
