@@ -18,6 +18,8 @@ invocation frame binds call order, normalized quote, evaluation time, exact
 decision status/reason and optional intent. Frames have a version, fixed
 length, CRC and commit marker. File size is bounded at 16 MiB. No raw feed,
 wire schema, external clock proof or venue authority is inferred.
+The lock and file identity checks target accidental local conflicts, not a
+writer that ignores locks and deliberately rewrites bytes and checksums.
 
 The journal opens a no-follow regular file under an exclusive local writer
 lock. Before returning a decision it writes a complete frame, fsyncs the file
