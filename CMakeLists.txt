@@ -183,6 +183,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_gateway_sim STATIC
+  applications/gateway_sim/src/async_simulated_gateway_v1.cpp
   applications/gateway_sim/src/simulated_gateway_v1.cpp
   applications/gateway_sim/src/simulated_terminal_candidate_v1.cpp
   applications/gateway_sim/src/simulated_producer_epoch_v1.cpp)
@@ -364,7 +365,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_grc1_route_outbox_v1_test
     tests/durable_grc1_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_durable_grc1_route_outbox_v1_test PRIVATE
-    gtrader_ems_sim)
+    gtrader_gateway_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_grc1_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

@@ -51,8 +51,10 @@ remain open.
 The fresh claim now reserves an unpublished Gateway SPSC slot, verifies the
 issuing Gate and its worker, fsyncs GRO2 Unknown, revalidates the evidence,
 then publishes the slot. A failed Unknown fsync or a post-fsync mismatch
-leaves the slot unpublished. A separate background Outbox worker and
-simulated Gateway response path remain open.
+leaves the slot unpublished. The separate simulated Gateway consumer is
+implemented with a bounded response ring; its response is
+only `HandoffObserved`, never a venue acknowledgement. The background Outbox
+request worker remains open.
 Storage `healthy()` rereads the full WAL
 on its background caller; measure the scaling cost under P0-6.
 

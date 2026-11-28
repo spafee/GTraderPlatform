@@ -1,4 +1,5 @@
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
+#include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 
 #include <cassert>
 #include <atomic>
@@ -181,6 +182,58 @@ int main() {
         uncertain_outbox_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(recovered.healthy() && recovered.unknown(75)==true);
   }
+  std::atomic<int> simulated_sync_count{};
+  std::atomic<bool> simulated_sync_entered{},allow_simulated_sync{};
+  ems::DurableGrc1RouteOutboxV1 simulated_outbox(
+      root/"simulated-route.gro2",grc_path,
+      ems::Gro2WalOpenModeV1::CreateIfMissing,[&](int fd) {
+        if (simulated_sync_count.fetch_add(1,std::memory_order_acq_rel)==1) {
+          simulated_sync_entered.store(true,std::memory_order_release);
+          while (!allow_simulated_sync.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        }
+        return ::fsync(fd);
+      });
+  assert(simulated_outbox.enqueue_ready(77,*result.cut,*reference_cut,
+      decisions,*candidate,*manifest,registry,*sources)==
+      ems::Gro2ReadyStatusV1::Appended);
+  ems::GatewayClaimQueueV1 simulated_queue(1);
+  gateway_sim::AsyncSimulatedGatewayV1 simulated_gateway(simulated_queue,1);
+  assert(simulated_gateway.start()==
+      gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(simulated_gateway.bind_response_owner());
+  assert(!simulated_gateway.try_poll());
+  std::atomic<ems::Gro2ClaimStatusV1> simulated_claim{
+      ems::Gro2ClaimStatusV1::Unavailable};
+  std::thread simulated_outbox_thread([&] {
+    assert(simulated_queue.bind_producer());
+    simulated_claim.store(simulated_outbox.claim_fresh(77,*result.cut,
+        *reference_cut,decisions,*candidate,*manifest,registry,*sources,
+        gate,simulated_queue),std::memory_order_release);
+  });
+  const auto sync_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!simulated_sync_entered.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now()<sync_deadline)
+    std::this_thread::yield();
+  assert(simulated_sync_entered.load(std::memory_order_acquire));
+  assert(!simulated_gateway.try_poll() && simulated_queue.pending()==0);
+  allow_simulated_sync.store(true,std::memory_order_release);
+  simulated_outbox_thread.join();
+  assert(simulated_claim.load(std::memory_order_acquire)==
+         ems::Gro2ClaimStatusV1::Claimed);
+  std::optional<gateway_sim::AsyncGatewayResponseV1> response;
+  const auto response_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!(response=simulated_gateway.try_poll()) &&
+         std::chrono::steady_clock::now()<response_deadline)
+    std::this_thread::yield();
+  assert(response && response->plan.plan_id==77 &&
+         response->status==gateway_sim::AsyncGatewayResponseStatusV1::
+             HandoffObserved);
+  assert(simulated_outbox.unknown(77)==true);
+  assert(!simulated_gateway.try_poll());
+  simulated_gateway.stop();
   ems::DurableGrc1RouteOutboxV1 stopped_outbox(
       root/"stopped-route.gro2",grc_path);
   assert(stopped_outbox.enqueue_ready(76,*result.cut,*reference_cut,decisions,
