@@ -50,6 +50,10 @@ int main() {
          execution::AckLevel::BusinessApplied);
   assert(execution_flow::verify_active_source_prefix_v1(
       registry,*cut,ingress));
+  auto false_second=*cut;
+  false_second.classified_sequence=2;
+  assert(!execution_flow::verify_active_source_prefix_v1(
+      registry,false_second,ingress));
 
   const int fd=::open(wal.c_str(),O_RDWR);
   assert(fd>=0);
