@@ -33,8 +33,9 @@ std::uint64_t get(const Bytes& bytes,std::size_t at,int width) {
     value=(value<<8)|bytes[at+static_cast<std::size_t>(i)];
   return value;
 }
-std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
-  std::uint32_t result=0xffffffffU;
+std::uint32_t crc(const std::uint8_t* data,std::size_t size,
+                  std::uint32_t running=0xffffffffU) {
+  std::uint32_t result=running;
   for (std::size_t i=0;i<size;++i) {
     result^=data[i];
     for (int bit=0;bit<8;++bit) {
@@ -101,11 +102,12 @@ std::optional<std::uint32_t> prefix_crc(
     std::uint64_t device,std::uint64_t inode) {
   const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (fd<0) return std::nullopt;
-  struct stat info{};
-  if (::fstat(fd,&info)!=0 || !S_ISREG(info.st_mode) || info.st_size<0 ||
-      static_cast<std::uint64_t>(info.st_dev)!=device ||
-      static_cast<std::uint64_t>(info.st_ino)!=inode ||
-      static_cast<std::uint64_t>(info.st_size)<size ||
+  struct stat before{},after{};
+  if (::fstat(fd,&before)!=0 || !S_ISREG(before.st_mode) ||
+      before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_dev)!=device ||
+      static_cast<std::uint64_t>(before.st_ino)!=inode ||
+      static_cast<std::uint64_t>(before.st_size)<size ||
       !same_file(fd,path)) {
     ::close(fd); return std::nullopt;
   }
@@ -127,8 +129,21 @@ std::optional<std::uint32_t> prefix_crc(
     }
     at+=static_cast<std::uint64_t>(n);
   }
-  const bool valid=same_file(fd,path) && ::fstat(fd,&info)==0 &&
-      info.st_size>=0 && static_cast<std::uint64_t>(info.st_size)>=size;
+  const bool valid=same_file(fd,path) && ::fstat(fd,&after)==0 &&
+      after.st_size==before.st_size &&
+#ifdef __APPLE__
+      after.st_mtimespec.tv_sec==before.st_mtimespec.tv_sec &&
+      after.st_mtimespec.tv_nsec==before.st_mtimespec.tv_nsec &&
+      after.st_ctimespec.tv_sec==before.st_ctimespec.tv_sec &&
+      after.st_ctimespec.tv_nsec==before.st_ctimespec.tv_nsec &&
+#else
+      after.st_mtim.tv_sec==before.st_mtim.tv_sec &&
+      after.st_mtim.tv_nsec==before.st_mtim.tv_nsec &&
+      after.st_ctim.tv_sec==before.st_ctim.tv_sec &&
+      after.st_ctim.tv_nsec==before.st_ctim.tv_nsec &&
+#endif
+      after.st_size>=0 &&
+      static_cast<std::uint64_t>(after.st_size)>=size;
   ::close(fd);
   return valid ? std::optional<std::uint32_t>(~result) : std::nullopt;
 }
@@ -487,6 +502,21 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
 DurableQuantityRiskLedgerV1::~DurableQuantityRiskLedgerV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }
+DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
+    std::filesystem::path path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    int read_only_descriptor,
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    : path_(std::move(path)),manifest_(manifest),registry_(registry),
+      descriptor_(read_only_descriptor),
+      correction_evidence_(std::move(correction_evidence)) {
+  if (!same_file(descriptor_,path_)) {
+    fail(RiskJournalStatusV1::SourceUnavailable);return;
+  }
+  recover(false,&sources);
+}
 void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
   healthy_=false; status_=status;
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
@@ -494,10 +524,24 @@ void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
 bool DurableQuantityRiskLedgerV1::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
 }
+bool DurableQuantityRiskLedgerV1::journal_cut_matches() const {
+  struct stat before{},after{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
+      before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_size)!=journal_size_)
+    return false;
+  const auto checksum=prefix_crc(path_,journal_size_,
+      static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino));
+  return checksum && *checksum==journal_crc_ &&
+      ::fstat(descriptor_,&after)==0 && after.st_size>=0 &&
+      static_cast<std::uint64_t>(after.st_size)==journal_size_ &&
+      same_file(descriptor_,path_);
+}
 std::optional<std::array<std::uint64_t,3>>
 DurableQuantityRiskLedgerV1::journal_position() const noexcept {
   struct stat info{};
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (!journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() ||
       ::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
       !path_identity_matches()) return std::nullopt;
@@ -507,17 +551,48 @@ DurableQuantityRiskLedgerV1::journal_position() const noexcept {
       static_cast<std::uint64_t>(info.st_size)};
 }
 bool DurableQuantityRiskLedgerV1::ready_to_write() {
-  if (path_identity_matches() && manifest_.matches(registry_) &&
+  if (journal_cut_matches() && manifest_.matches(registry_) &&
       correction_evidence_matches()) return true;
   if (healthy_) fail(RiskJournalStatusV1::SourceUnavailable);
   return false;
 }
-void DurableQuantityRiskLedgerV1::recover(bool created) {
-  auto subscription=execution_flow::open_manifest_sources(manifest_,registry_);
-  if (!subscription) {
+void DurableQuantityRiskLedgerV1::recover(bool created,
+    const std::vector<const execution::ExecutionIngressJournal*>*
+        borrowed_sources) {
+  std::optional<execution_flow::ManifestSourceSubscriptionV1> subscription;
+  std::vector<const execution::ExecutionIngressJournal*> source_views;
+  if (borrowed_sources) {
+    source_views=*borrowed_sources;
+  } else {
+    subscription=execution_flow::open_manifest_sources(manifest_,registry_);
+    if (!subscription) {
+      fail(RiskJournalStatusV1::SourceUnavailable); return;
+    }
+    for (const auto& source:subscription->sources)
+      source_views.push_back(source.get());
+  }
+  if (source_views.size()!=registry_.sources().size() ||
+      source_views.size()!=manifest_.required().size()) {
     fail(RiskJournalStatusV1::SourceUnavailable); return;
   }
-  const auto* sources=&subscription->sources;
+  for (std::size_t i=0;i<source_views.size();++i) {
+    const auto* source=source_views[i];
+    const auto& registered=registry_.sources()[i];
+    if (!source || !source->healthy() ||
+        !source->path_identity_matches() || source->path()!=registered.path ||
+        source->stream().tenant_id!=registered.stream.tenant_id ||
+        source->stream().producer_id!=registered.stream.producer_id ||
+        source->stream().partition_key!=registered.stream.partition_key ||
+        source->stream().epoch!=registered.stream.epoch) {
+      fail(RiskJournalStatusV1::SourceUnavailable); return;
+    }
+    const auto identity=source->file_identity();
+    if (!identity || identity->device!=registered.device ||
+        identity->inode!=registered.inode) {
+      fail(RiskJournalStatusV1::SourceUnavailable); return;
+    }
+  }
+  const auto* sources=&source_views;
   struct stat info{};
   if (::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
       info.st_size>static_cast<off_t>(kCorrectionFrame*1000000)) {
@@ -624,7 +699,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
       }
       const RiskCorrectionEvidenceV1 replay_evidence{
-          correction_source->get(),evidence->corrections,
+          *correction_source,evidence->corrections,
           evidence->recovery,evidence->oms};
       const auto current=correction_fields(fields[0],
           decode_report(fill->second),(*found)->stream(),*event,
@@ -781,6 +856,8 @@ void DurableQuantityRiskLedgerV1::recover(bool created) {
     fail(RiskJournalStatusV1::SourceUnavailable); return;
   }
   healthy_=true; status_=RiskJournalStatusV1::Ready;
+  journal_size_=all.size();
+  journal_crc_=crc(all.data(),all.size());
   correction_evidence_.clear();
 }
 bool DurableQuantityRiskLedgerV1::persist(
@@ -792,6 +869,8 @@ bool DurableQuantityRiskLedgerV1::persist(
       !manifest_.matches(registry_)) {
     fail(RiskJournalStatusV1::IoError); return false;
   }
+  journal_crc_=crc(bytes.data(),bytes.size(),~journal_crc_);
+  journal_size_+=bytes.size();
   return true;
 }
 bool DurableQuantityRiskLedgerV1::persist_correction(
@@ -803,6 +882,8 @@ bool DurableQuantityRiskLedgerV1::persist_correction(
       !manifest_.matches(registry_)) {
     fail(RiskJournalStatusV1::IoError); return false;
   }
+  journal_crc_=crc(bytes.data(),bytes.size(),~journal_crc_);
+  journal_size_+=bytes.size();
   return true;
 }
 bool DurableQuantityRiskLedgerV1::correction_evidence_matches() const {
@@ -1637,16 +1718,37 @@ std::optional<std::uint64_t> DurableQuantityRiskLedgerV1::reserved_lots(
 
 std::optional<RiskLiabilitySnapshotV1>
 DurableQuantityRiskLedgerV1::liabilities_snapshot() const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (!journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up())
     return std::nullopt;
   auto snapshot=ledger_.liabilities_snapshot();
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (!journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up())
     return std::nullopt;
   return snapshot;
+}
+
+std::optional<RiskLiabilitySnapshotV1>
+DurableQuantityRiskLedgerV1::replay_liabilities_snapshot(
+    const oms::DurableReservationLedger& oms,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const std::vector<RiskCorrectionEvidenceV1>& corrections) const {
+  if (!journal_cut_matches() || !manifest_.matches(registry_) ||
+      !oms.healthy() || !oms.path_identity_matches()) return std::nullopt;
+  const auto saved_position=journal_position();
+  const auto oms_position=oms.journal_position();
+  if (!saved_position || !oms_position) return std::nullopt;
+  const int reader=::open(path_.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (reader<0) return std::nullopt;
+  DurableQuantityRiskLedgerV1 replay(path_,manifest_,registry_,reader,
+                                     corrections,sources);
+  if (!replay.healthy() || !replay.oms_consistent(oms) ||
+      replay.journal_position()!=saved_position ||
+      journal_position()!=saved_position ||
+      oms.journal_position()!=oms_position) return std::nullopt;
+  return replay.liabilities_snapshot();
 }
 
 } // namespace gtrader::risk

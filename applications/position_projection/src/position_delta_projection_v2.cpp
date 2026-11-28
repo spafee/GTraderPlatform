@@ -154,10 +154,15 @@ PositionDeltaProjectionV2::rebuild_opened(
     const auto logical_cut=corrections->validated_durable_cut(
         corrections->records().front());
     if (!logical_cut) return std::nullopt;
-    for (const auto& correction:corrections->records())
+    for (const auto& correction:corrections->records()) {
       if (!correction_ids.emplace(correction.tenant_id,correction.venue_id,
               correction.target.venue_session_id,
               correction.correction_id).second) return std::nullopt;
+      result.correction_revisions_.push_back({correction.tenant_id,
+          correction.venue_id,correction.target.venue_session_id,
+          correction.target.execution_id,correction.correction_id,
+          correction.predecessor_revision,correction.revision});
+    }
     correction_locks.emplace(source_key,OpenedCorrection{
         std::move(owned_checkpoint),std::move(owned_journal),checkpoint,
         corrections,original_key,
@@ -254,6 +259,10 @@ PositionDeltaProjectionV2::rebuild_opened(
       return std::nullopt;
   std::sort(token.sources.begin(),token.sources.end(),[&](const auto& a,
       const auto& b) { return key(a.stream)<key(b.stream); });
+  result.executions_.assign(executions.begin(),executions.end());
+  result.corrections_.assign(correction_ids.begin(),correction_ids.end());
+  std::sort(result.correction_revisions_.begin(),
+            result.correction_revisions_.end());
   result.snapshot_token_=std::move(token);
   return result;
 }

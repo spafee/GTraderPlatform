@@ -61,6 +61,9 @@ public:
   [[nodiscard]] std::array<std::uint64_t,4> bound_cut() const noexcept {
     return self_;
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] std::array<std::uint64_t,4> retired_cut() const noexcept {
     return retired_;
   }

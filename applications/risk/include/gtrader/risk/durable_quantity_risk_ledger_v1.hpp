@@ -68,6 +68,8 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   int descriptor_{-1};
+  std::uint64_t journal_size_{};
+  std::uint32_t journal_crc_{};
   bool healthy_{};
   RiskJournalStatusV1 status_{RiskJournalStatusV1::IoError};
   QuantityRiskLedgerV1 ledger_;
@@ -89,8 +91,17 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
            std::array<std::filesystem::path,4>> correction_paths_;
 
   void fail(RiskJournalStatusV1 status) noexcept;
-  void recover(bool created);
+  void recover(bool created,
+      const std::vector<const execution::ExecutionIngressJournal*>*
+          borrowed_sources=nullptr);
+  DurableQuantityRiskLedgerV1(std::filesystem::path path,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      int read_only_descriptor,
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources);
   [[nodiscard]] bool ready_to_write();
+  [[nodiscard]] bool journal_cut_matches() const;
   [[nodiscard]] bool persist(std::uint16_t type,const Fields& fields);
   [[nodiscard]] bool persist_correction(const CorrectionFields& fields);
   [[nodiscard]] bool correction_evidence_matches() const;
@@ -203,6 +214,12 @@ public:
   // Read-only replayed GRK liabilities at one validated local evidence cut.
   [[nodiscard]] std::optional<RiskLiabilitySnapshotV1>
   liabilities_snapshot() const;
+  // Reparse GRK into a separate ledger against caller-held source locks.
+  // Used only to audit a sealed offline baseline; does not expose a writer.
+  [[nodiscard]] std::optional<RiskLiabilitySnapshotV1>
+  replay_liabilities_snapshot(const oms::DurableReservationLedger& oms,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      const std::vector<RiskCorrectionEvidenceV1>& corrections) const;
 };
 
 } // namespace gtrader::risk
