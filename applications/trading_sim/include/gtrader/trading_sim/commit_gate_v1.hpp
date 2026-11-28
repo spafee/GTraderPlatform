@@ -39,6 +39,27 @@ struct CommitGateSubmitResultV1 {
 };
 
 class CommitGateV1;
+class ReplayedRiskOmsReceiptV1 {
+  friend class CommitGateV1;
+  Grc1AckV1 ack_{};
+  RiskOmsCommandV1 command_{};
+  risk::AdmissionV1 admission_{};
+  oms::ReservationView hold_{};
+  ReplayedRiskOmsReceiptV1(Grc1AckV1 ack,RiskOmsCommandV1 command,
+      risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
+      :ack_(ack),command_(command),admission_(admission),hold_(hold) {}
+public:
+  [[nodiscard]] const Grc1AckV1& ack() const noexcept { return ack_; }
+  [[nodiscard]] const RiskOmsCommandV1& command() const noexcept {
+    return command_;
+  }
+  [[nodiscard]] const risk::AdmissionV1& admission() const noexcept {
+    return admission_;
+  }
+  [[nodiscard]] const oms::ReservationView& hold() const noexcept {
+    return hold_;
+  }
+};
 class VerifiedRiskOmsCutV1 {
   friend class CommitGateV1;
   Grc1AckV1 ack_{};
@@ -103,6 +124,10 @@ public:
   // Valid after Ready on this owner; publishes the reserved request once.
   void publish_prepared() noexcept;
   [[nodiscard]] CommitGatePollResultV1 poll() noexcept;
+  // Recovery evidence only; never authorizes a fresh send without a
+  // separately recovered durable Outbox Ready and external reconciliation.
+  [[nodiscard]] std::optional<ReplayedRiskOmsReceiptV1> replayed_receipt(
+      std::uint64_t sequence) const noexcept;
   [[nodiscard]] bool faulted() const noexcept { return faulted_; }
 };
 

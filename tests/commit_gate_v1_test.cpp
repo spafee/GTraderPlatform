@@ -166,6 +166,24 @@ int main() {
   CommitGateV1 replay_gate(
       replay_state,make_grc1_worker_port(replay_worker),7,11);
   assert(replay_gate.initialize()==CommitGateInitStatusV1::Ready);
+  count_allocation=true;
+  const auto replay_receipt=replay_gate.replayed_receipt(1);
+  count_allocation=false;
+  assert(replay_receipt &&
+         replay_receipt->ack().sequence==1 &&
+         replay_receipt->command().risk_command_id==
+             command.risk_command_id &&
+         replay_receipt->admission().token==1 &&
+         replay_receipt->hold().order==command.order_id &&
+         allocation_count==0);
+  assert(!replay_gate.replayed_receipt(2));
+  std::atomic<bool> wrong_thread_receipt{false};
+  std::thread receipt_outsider([&] {
+    wrong_thread_receipt.store(
+        replay_gate.replayed_receipt(1).has_value());
+  });
+  receipt_outsider.join();
+  assert(!wrong_thread_receipt.load());
   assert(replay_state.reserved_lots({1,10,99})==4 &&
          replay_gate.poll().status==CommitGatePollStatusV1::Idle &&
          replay_gate.submit(command).status==CommitGateSubmitStatusV1::Replay);
@@ -178,6 +196,7 @@ int main() {
       wrong_config,make_grc1_worker_port(replay_worker),7,11);
   assert(wrong_gate.initialize()==CommitGateInitStatusV1::ConfigMismatch &&
          wrong_gate.faulted());
+  assert(!wrong_gate.replayed_receipt(1));
   replay_worker.stop();
   std::filesystem::remove(path);
   for (int variant=0;variant<2;++variant) {
@@ -412,6 +431,23 @@ int main() {
            outcome.business.status==RiskOmsStatusV1::Invalid &&
            !outcome.cut && reject_state.reserved_lots({1,10,99})==0);
     reject_worker.stop();
+  }
+  {
+    PreallocatedRiskOmsV1 replay_reject_state(1,1,2,2,4);
+    assert(replay_reject_state.preload_limit({1,10,99},10));
+    assert(replay_reject_state.preload_order(
+        {1,901,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_reject_state.seal());
+    AsyncRiskOmsJournalWorkerV1 replay_reject_worker(
+        rejection_path,{7,11,*fingerprint},2,2,4);
+    assert(replay_reject_worker.start()==Grc1WorkerStartStatusV1::Ready);
+    assert(replay_reject_worker.bind_owner());
+    CommitGateV1 replay_reject_gate(replay_reject_state,
+        make_grc1_worker_port(replay_reject_worker),7,11);
+    assert(replay_reject_gate.initialize()==CommitGateInitStatusV1::Ready);
+    assert(!replay_reject_gate.replayed_receipt(1) &&
+           !replay_reject_gate.replayed_receipt(2));
+    replay_reject_worker.stop();
   }
   std::filesystem::remove(rejection_path);
   const auto partition_path=std::filesystem::path(directory)/"partition.grc1";
