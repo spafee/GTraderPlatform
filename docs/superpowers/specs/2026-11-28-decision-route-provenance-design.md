@@ -34,8 +34,9 @@ marker. Type 1/2/3 remain readable with unchanged semantics. A fingerprint
 is an accidental mismatch guard, not a cryptographic authentication tag.
 The recovered Entry stores its explicit frame type; type 3 field 31 remains
 the GRF1 path hash, while type 4 field 31 is the decision fingerprint. The
-fingerprint is FNV-1a 64 over the exact native `path.string()` bytes, followed
-by unsigned 64-bit big-endian device, inode, one-based record index, frame
+fingerprint is FNV-1a 64 over the unsigned 64-bit big-endian length of the
+native `path.string()` byte sequence and its exact bytes, followed by unsigned
+64-bit big-endian device, inode, one-based record index, frame
 CRC, then the ten `ExecutionIntentV1` fields in declaration order (signed
 price reinterpreted as its 64-bit two's-complement bits). The caller must use
 the same lexical path spelling after restart; no canonicalization is implied.
@@ -63,8 +64,11 @@ after the check. The no-send simulator boundary remains in force.
 2. Type 4 Ready persists and claims with exact receipt after restart. Legacy
    claim/type 3 claim refuse type 4. Mismatched candidate intent, admission
    token, receipt or cut leaves Ready unchanged; exact replay works.
-3. Type 1/2/3 recovery remains compatible. Corrupt type 4 metadata fails
-   recovery; a torn type 4 tail follows the existing GRO1 torn-tail behavior.
-   A GQD1 file replacement or GRF1 revision change blocks claim.
+3. Type 1/2/3 recovery remains compatible. Type 4 frame CRC or structural
+   damage fails recovery; a torn type 4 tail follows the existing GRO1
+   torn-tail behavior. A type 4 receipt fingerprint changed with a recomputed
+   frame CRC cannot be checked at GRO1 recovery, but must fail at claim when
+   the supplied GQD1 receipt is verified. GQD1 file replacement or GRF1
+   revision change blocks claim.
 4. Run local Debug/Release CTest, exact-head four-matrix CI, review, merge
    and post-merge CI separately.

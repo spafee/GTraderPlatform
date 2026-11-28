@@ -2,6 +2,7 @@
 
 #include <gtrader/ems/route_planner_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 
 #include <filesystem>
 #include <functional>
@@ -30,12 +31,14 @@ struct OutboxClaimV1 {
 // Local single-writer WAL for simulator handoff only. An Unknown entry cannot
 // be claimed again, including after recovery.
 class DurableRouteOutboxV1 {
+  enum class ReadyKind : std::uint8_t { Legacy=1,Reference=3,Decision=4 };
   struct Entry {
     RoutePlanV1 plan;
     contracts::ExecutionIntentV1 intent;
     risk::AdmissionV1 admission;
     RouteHandoffStateV1 state{RouteHandoffStateV1::Ready};
     std::optional<std::array<std::uint64_t,6>> reference_binding;
+    ReadyKind kind{ReadyKind::Legacy};
   };
   std::filesystem::path path_;
   int descriptor_{-1};
@@ -86,6 +89,19 @@ public:
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id,
       const market_reference::TrustedMarketReferenceCutV1& cut);
+  [[nodiscard]] OutboxEnqueueStatusV1 enqueue_decision_bound(
+      std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
+      const risk::AdmissionV1& admission,
+      risk::DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id,
+      const market_reference::TrustedMarketReferenceCutV1& cut,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const strategy_sim::DurableCandidateReceiptV1& receipt);
   [[nodiscard]] OutboxClaimV1 claim(
       std::uint64_t plan_id,
       const risk::DurableQuantityRiskLedgerV1& risk,
@@ -101,6 +117,16 @@ public:
       const execution_flow::DurableIngressSourceRegistry& registry,
       const execution_flow::OpenedIngressSourcesV1& sources,
       const market_reference::TrustedMarketReferenceCutV1& cut);
+  [[nodiscard]] OutboxClaimV1 claim_decision_bound(
+      std::uint64_t plan_id,
+      const risk::DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      const market_reference::TrustedMarketReferenceCutV1& cut,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const strategy_sim::DurableCandidateReceiptV1& receipt);
 };
 
 } // namespace gtrader::ems

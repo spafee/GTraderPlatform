@@ -142,7 +142,7 @@ target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
-  gtrader_market_reference)
+  gtrader_market_reference gtrader_strategy_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_ems_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -302,7 +302,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_offline_risk_route_test
     tests/offline_risk_route_test.cpp)
   target_link_libraries(gtrader_offline_risk_route_test PRIVATE
-    gtrader_gateway_sim gtrader_position_projection gtrader_strategy_sim)
+    gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_offline_risk_route_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -313,7 +313,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
-    gtrader_gateway_sim gtrader_position_projection gtrader_strategy_sim)
+    gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

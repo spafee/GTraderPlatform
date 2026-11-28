@@ -230,11 +230,13 @@ std::uint64_t candidate_receipt_fingerprint(
     hash^=byte;
     hash*=1099511628211ULL;
   };
-  for (const unsigned char byte:receipt.path.string()) add_byte(byte);
   const auto add_u64=[&](std::uint64_t value) {
     for (int i=7;i>=0;--i)
       add_byte(static_cast<std::uint8_t>(value>>(i*8)));
   };
+  const auto path=receipt.path.string();
+  add_u64(path.size());
+  for (const unsigned char byte:path) add_byte(byte);
   add_u64(receipt.device); add_u64(receipt.inode);
   add_u64(receipt.record_index); add_u64(receipt.frame_crc);
   const auto& x=receipt.intent;
