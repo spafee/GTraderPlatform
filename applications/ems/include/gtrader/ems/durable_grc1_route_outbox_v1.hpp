@@ -7,6 +7,7 @@
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
 
 #include <filesystem>
 #include <atomic>
@@ -77,6 +78,15 @@ public:
   // Persisted route scope only. This does not grant Gateway send authority.
   [[nodiscard]] std::optional<RoutePlanV1> session_bound_unknown_plan(
       std::uint64_t plan_id) const;
+  // Background-only: additionally require the exact manifest/registry cut
+  // persisted in GRO2 and one registered source matching this classified
+  // Ingress cut. This remains a projection binding, not send authority.
+  [[nodiscard]] std::optional<RoutePlanV1>
+  session_bound_unknown_plan_for_source(
+      std::uint64_t plan_id,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution::AsyncIngressSourceCutV1& source) const;
 };
 
 } // namespace gtrader::ems

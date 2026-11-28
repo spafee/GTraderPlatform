@@ -1,0 +1,94 @@
+#pragma once
+
+#include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <thread>
+
+namespace gtrader::execution_projection {
+
+// Immutable value copied from the storage side to the owner. Its route
+// binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
+class ResolvedIngressEventV1 {
+  friend class BackgroundIngressResolverV1;
+  friend class AppliedIngressProjectionV1;
+  execution::AsyncIngressCompletionV1 completion_{};
+  std::optional<trading_sim::BoundTradeV1> trade_;
+  std::thread::id resolver_thread_{};
+  ResolvedIngressEventV1(execution::AsyncIngressCompletionV1 completion,
+      std::optional<trading_sim::BoundTradeV1> trade,
+      std::thread::id resolver_thread) noexcept
+      :completion_(completion),trade_(trade),
+       resolver_thread_(resolver_thread) {}
+public:
+  ResolvedIngressEventV1(const ResolvedIngressEventV1&)=default;
+  ResolvedIngressEventV1& operator=(const ResolvedIngressEventV1&)=default;
+};
+
+enum class ResolveStatusV1 : std::uint8_t {
+  Resolved,Replay,Rejected,Unavailable,WrongThread
+};
+struct ResolveIngressResultV1 {
+  ResolveStatusV1 status{ResolveStatusV1::Unavailable};
+  std::optional<ResolvedIngressEventV1> event;
+};
+
+// Construct and use only on a background storage thread that exclusively
+// owns the Outbox WAL. resolve() may check the file and must never be called
+// from the business owner or inside HotPathIoScopeV1.
+class BackgroundIngressResolverV1 {
+  const ems::DurableGrc1RouteOutboxV1& outbox_;
+  const execution_flow::DurableSourceManifestV1& manifest_;
+  const execution_flow::DurableIngressSourceRegistry& registry_;
+  std::thread::id thread_;
+public:
+  explicit BackgroundIngressResolverV1(
+      const ems::DurableGrc1RouteOutboxV1& outbox,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) noexcept
+      :outbox_(outbox),manifest_(manifest),registry_(registry),
+       thread_(std::this_thread::get_id()) {}
+  [[nodiscard]] ResolveIngressResultV1 resolve(
+      const execution::AsyncIngressCompletionV1& completion) const;
+};
+
+// Observation of volatile state. It is not a durable checkpoint or a new
+// Outbox authorization cut; GRC2 must bind and verify it separately.
+struct AppliedIngressCutV1 {
+  execution::AsyncIngressSourceCutV1 source{};
+  std::uint64_t generation{},issuer_id{};
+};
+enum class ApplyIngressStatusV1 : std::uint8_t {
+  Applied,ClassifiedNoEconomic,Replay,RetryLater,WrongThread,
+  WrongSource,OutOfOrder,Unavailable
+};
+struct ApplyIngressResultV1 {
+  ApplyIngressStatusV1 status{ApplyIngressStatusV1::Unavailable};
+  trading_sim::TradeApplyStatusV1 trade_status{
+      trading_sim::TradeApplyStatusV1::Invalid};
+  std::optional<AppliedIngressCutV1> cut;
+};
+
+// One owner-thread, single-source live cut. Startup with existing facts needs
+// interleaved GRC2 recovery before this component can authorize new work.
+class AppliedIngressProjectionV1 {
+  trading_sim::PreallocatedRiskOmsV1& state_;
+  execution::IngressStreamV1 stream_{};
+  execution::IngressFileIdentityV1 file_{};
+  std::thread::id owner_{};
+  std::uint64_t sequence_{},byte_size_{},generation_{1},issuer_id_{};
+  std::optional<ResolvedIngressEventV1> last_;
+public:
+  AppliedIngressProjectionV1(trading_sim::PreallocatedRiskOmsV1& state,
+      execution::IngressStreamV1 stream,
+      execution::IngressFileIdentityV1 file) noexcept;
+  [[nodiscard]] ApplyIngressResultV1 apply(
+      const ResolvedIngressEventV1& event) noexcept;
+  [[nodiscard]] std::optional<AppliedIngressCutV1> applied_cut()
+      const noexcept;
+};
+
+} // namespace gtrader::execution_projection

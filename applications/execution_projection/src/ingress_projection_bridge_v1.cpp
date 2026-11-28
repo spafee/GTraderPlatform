@@ -1,0 +1,192 @@
+#include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <atomic>
+#include <limits>
+#include <tuple>
+
+namespace gtrader::execution_projection {
+namespace {
+bool same_stream(const execution::IngressStreamV1& a,
+                 const execution::IngressStreamV1& b) noexcept {
+  return std::tie(a.tenant_id,a.producer_id,a.partition_key,a.epoch)==
+         std::tie(b.tenant_id,b.producer_id,b.partition_key,b.epoch);
+}
+bool same_file(const execution::IngressFileIdentityV1& a,
+               const execution::IngressFileIdentityV1& b) noexcept {
+  return a.device==b.device && a.inode==b.inode;
+}
+bool same_report(const execution::TradeReportV1& a,
+                 const execution::TradeReportV1& b) noexcept {
+  const auto& x=a.envelope;
+  const auto& y=b.envelope;
+  return std::tie(x.event_id,x.tenant_id,x.partition_key,x.producer_id,
+                  x.producer_sequence,x.correlation_id,x.causation_id,
+                  x.schema_version,a.execution_id,a.order_id,
+                  a.order_revision,a.account_id,a.venue_session_id,
+                  a.venue_id,a.instrument_id,a.side,a.quantity_lots,
+                  a.price_ticks)==
+         std::tie(y.event_id,y.tenant_id,y.partition_key,y.producer_id,
+                  y.producer_sequence,y.correlation_id,y.causation_id,
+                  y.schema_version,b.execution_id,b.order_id,
+                  b.order_revision,b.account_id,b.venue_session_id,
+                  b.venue_id,b.instrument_id,b.side,b.quantity_lots,
+                  b.price_ticks);
+}
+bool same_trade(const trading_sim::BoundTradeV1& a,
+                const trading_sim::BoundTradeV1& b) noexcept {
+  return same_report(a.report,b.report) &&
+         std::tie(a.route_plan_id,a.expected_venue_session_id,
+                  a.risk_token,a.reservation_id)==
+         std::tie(b.route_plan_id,b.expected_venue_session_id,
+                  b.risk_token,b.reservation_id);
+}
+bool same_completion(const execution::AsyncIngressCompletionV1& a,
+                     const execution::AsyncIngressCompletionV1& b) noexcept {
+  if (!same_report(a.report,b.report) || a.economic!=b.economic ||
+      a.status!=b.status || a.result.status!=b.result.status ||
+      a.result.ack!=b.result.ack ||
+      a.result.business_status!=b.result.business_status ||
+      !a.cut || !b.cut) return false;
+  return same_stream(a.cut->stream,b.cut->stream) &&
+         same_file(a.cut->file,b.cut->file) &&
+         std::tie(a.cut->prefix.sequence,a.cut->prefix.byte_size,
+                  a.cut->prefix.crc32)==
+         std::tie(b.cut->prefix.sequence,b.cut->prefix.byte_size,
+                  b.cut->prefix.crc32);
+}
+bool matches_source(const execution::AsyncIngressCompletionV1& completion)
+    noexcept {
+  if (!completion.cut || !completion.cut->file.device ||
+      !completion.cut->file.inode ||
+      !completion.cut->prefix.sequence ||
+      !completion.cut->prefix.byte_size ||
+      completion.cut->prefix.sequence!=
+          completion.report.envelope.producer_sequence) return false;
+  const auto& stream=completion.cut->stream;
+  const auto& envelope=completion.report.envelope;
+  return envelope.valid() && stream.tenant_id==envelope.tenant_id &&
+         stream.producer_id==envelope.producer_id &&
+         stream.partition_key==envelope.partition_key && stream.epoch;
+}
+bool matches_plan(const execution::TradeReportV1& report,
+                  const ems::RoutePlanV1& plan) noexcept {
+  return plan.plan_id && plan.expected_venue_session_id &&
+      plan.risk_token && plan.reservation_id && plan.lots &&
+      report.envelope.correlation_id==plan.plan_id &&
+      report.envelope.tenant_id==plan.tenant_id &&
+      report.account_id==plan.account_id &&
+      report.order_id==plan.order_id &&
+      report.order_revision==plan.order_revision &&
+      report.venue_id==plan.venue_id &&
+      report.venue_session_id==plan.expected_venue_session_id &&
+      report.instrument_id==plan.instrument_id &&
+      report.side==plan.side && report.quantity_lots &&
+      report.quantity_lots<=plan.lots && report.price_ticks>0;
+}
+std::uint64_t next_issuer_id() noexcept {
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1,std::memory_order_relaxed);
+}
+} // namespace
+
+ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
+    const execution::AsyncIngressCompletionV1& completion) const {
+  if (thread_!=std::this_thread::get_id() ||
+      runtime::HotPathIoScopeV1::active())
+    return {ResolveStatusV1::WrongThread,{}};
+  if (completion.status==execution::AsyncIngressCompletionStatusV1::Replay)
+    return {ResolveStatusV1::Replay,{}};
+  if (completion.status==execution::AsyncIngressCompletionStatusV1::Rejected)
+    return {ResolveStatusV1::Rejected,{}};
+  if (!matches_source(completion))
+    return {ResolveStatusV1::Unavailable,{}};
+  if (completion.economic) {
+    if (completion.status!=
+            execution::AsyncIngressCompletionStatusV1::BusinessApplied ||
+        completion.result.status!=execution::IngressAppendStatus::BusinessApplied ||
+        completion.result.ack!=execution::AckLevel::BusinessApplied ||
+        completion.result.business_status!=execution::AppendStatus::Added)
+      return {ResolveStatusV1::Unavailable,{}};
+    const auto plan=outbox_.session_bound_unknown_plan_for_source(
+        completion.report.envelope.correlation_id,manifest_,registry_,
+        *completion.cut);
+    if (!plan || !matches_plan(completion.report,*plan))
+      return {ResolveStatusV1::Unavailable,{}};
+    const trading_sim::BoundTradeV1 trade{
+        completion.report,plan->plan_id,plan->expected_venue_session_id,
+        plan->risk_token,plan->reservation_id};
+    return {ResolveStatusV1::Resolved,
+            ResolvedIngressEventV1(completion,trade,thread_)};
+  }
+  if (completion.status!=
+          execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic ||
+      completion.result.status!=
+          execution::IngressAppendStatus::ClassifiedNonEconomic ||
+      completion.result.ack!=execution::AckLevel::BusinessApplied ||
+      completion.report.execution_id || completion.report.order_id ||
+      completion.report.quantity_lots)
+    return {ResolveStatusV1::Unavailable,{}};
+  return {ResolveStatusV1::Resolved,
+          ResolvedIngressEventV1(completion,std::nullopt,thread_)};
+}
+
+AppliedIngressProjectionV1::AppliedIngressProjectionV1(
+    trading_sim::PreallocatedRiskOmsV1& state,
+    execution::IngressStreamV1 stream,
+    execution::IngressFileIdentityV1 file) noexcept
+    :state_(state),stream_(stream),file_(file),
+     owner_(std::this_thread::get_id()),issuer_id_(next_issuer_id()) {}
+
+std::optional<AppliedIngressCutV1>
+AppliedIngressProjectionV1::applied_cut() const noexcept {
+  if (owner_!=std::this_thread::get_id() || !last_ || !issuer_id_)
+    return std::nullopt;
+  return AppliedIngressCutV1{*last_->completion_.cut,generation_,issuer_id_};
+}
+
+ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
+    const ResolvedIngressEventV1& event) noexcept {
+  if (owner_!=std::this_thread::get_id() ||
+      event.resolver_thread_==owner_)
+    return {ApplyIngressStatusV1::WrongThread,{},{}};
+  const auto& completion=event.completion_;
+  if (!completion.cut || !issuer_id_ || !file_.device || !file_.inode ||
+      !state_.healthy() || !same_stream(completion.cut->stream,stream_) ||
+      !same_file(completion.cut->file,file_) ||
+      !matches_source(completion))
+    return {ApplyIngressStatusV1::WrongSource,{},{}};
+  const auto& prefix=completion.cut->prefix;
+  if (prefix.sequence==sequence_ && last_ &&
+      same_completion(completion,last_->completion_) &&
+      event.trade_.has_value()==last_->trade_.has_value() &&
+      (!event.trade_ || same_trade(*event.trade_,*last_->trade_)))
+    return {ApplyIngressStatusV1::Replay,{},applied_cut()};
+  if (sequence_==std::numeric_limits<std::uint64_t>::max() ||
+      prefix.sequence!=sequence_+1 || prefix.byte_size<=byte_size_ ||
+      generation_==std::numeric_limits<std::uint64_t>::max())
+    return {ApplyIngressStatusV1::OutOfOrder,{},{}};
+  if (completion.economic) {
+    if (!event.trade_) return {ApplyIngressStatusV1::Unavailable,{},{}};
+    const auto prepared=state_.prepare_trade(*event.trade_);
+    const auto trade_status=state_.apply_trade(prepared);
+    if (trade_status==trading_sim::TradeApplyStatusV1::Grc1Pending ||
+        trade_status==trading_sim::TradeApplyStatusV1::ClaimInFlight)
+      return {ApplyIngressStatusV1::RetryLater,trade_status,{}};
+    if (trade_status!=trading_sim::TradeApplyStatusV1::Applied)
+      return {ApplyIngressStatusV1::Unavailable,trade_status,{}};
+  } else if (event.trade_) {
+    return {ApplyIngressStatusV1::Unavailable,{},{}};
+  }
+  sequence_=prefix.sequence;
+  byte_size_=prefix.byte_size;
+  ++generation_;
+  last_=event;
+  return {completion.economic ? ApplyIngressStatusV1::Applied :
+          ApplyIngressStatusV1::ClassifiedNoEconomic,
+          completion.economic ? trading_sim::TradeApplyStatusV1::Applied :
+                                trading_sim::TradeApplyStatusV1::Invalid,
+          applied_cut()};
+}
+
+} // namespace gtrader::execution_projection
