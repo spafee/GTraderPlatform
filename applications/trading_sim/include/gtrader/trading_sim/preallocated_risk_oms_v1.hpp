@@ -12,10 +12,11 @@
 namespace gtrader::trading_sim {
 
 enum class RiskOmsStatusV1 : std::uint8_t {
-  Ready,Applied,Replay,Invalid,MissingLimit,MissingOrder,StaleRevision,
-  ScopeMismatch,LimitExceeded,NoCapacity,ReservationExists,
-  IdempotencyConflict,Backpressure,TokenExhausted,WrongThread,Unsealed,
-  StalePrepared
+  // These numeric codes are persisted by GRC1; append only.
+  Ready=0,Applied=1,Replay=2,Invalid=3,MissingLimit=4,MissingOrder=5,
+  StaleRevision=6,ScopeMismatch=7,LimitExceeded=8,NoCapacity=9,
+  ReservationExists=10,IdempotencyConflict=11,Backpressure=12,
+  TokenExhausted=13,WrongThread=14,Unsealed=15,StalePrepared=16
 };
 
 struct RiskOmsCommandV1 {
@@ -87,7 +88,7 @@ class PreallocatedRiskOmsV1 {
   std::vector<HoldSlot> holds_;
   std::vector<ReceiptSlot> receipts_;
   std::thread::id owner_{};
-  std::uint64_t generation_{1},next_token_{1};
+  std::uint64_t generation_{1},next_token_{1},first_token_{1};
   bool valid_{},sealed_{},token_exhausted_{};
   [[nodiscard]] bool on_owner() const noexcept;
 public:
@@ -102,6 +103,8 @@ public:
       std::uint64_t maximum) noexcept;
   [[nodiscard]] bool preload_order(const oms::Order& order) noexcept;
   [[nodiscard]] bool seal() noexcept;
+  [[nodiscard]] std::optional<std::uint64_t> preload_fingerprint(
+      std::uint64_t partition,std::uint64_t epoch) const noexcept;
   [[nodiscard]] PreparedRiskOmsV1 prepare(
       const RiskOmsCommandV1& command) const noexcept;
   [[nodiscard]] RiskOmsResultV1 apply(

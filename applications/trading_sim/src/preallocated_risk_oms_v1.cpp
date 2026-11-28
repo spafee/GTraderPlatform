@@ -1,6 +1,7 @@
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
 #include <limits>
+#include <string_view>
 #include <tuple>
 
 namespace gtrader::trading_sim {
@@ -33,13 +34,19 @@ bool valid_intent(const contracts::ExecutionIntentV1& intent) noexcept {
       (intent.side==contracts::Side::Buy ||
        intent.side==contracts::Side::Sell);
 }
+void hash_u64(std::uint64_t& hash,std::uint64_t value) noexcept {
+  for (int shift=56;shift>=0;shift-=8) {
+    hash^=static_cast<std::uint8_t>(value>>shift);
+    hash*=1099511628211ULL;
+  }
+}
 }
 
 PreallocatedRiskOmsV1::PreallocatedRiskOmsV1(
     std::size_t limit_capacity,std::size_t order_capacity,
     std::size_t admission_capacity,std::size_t hold_capacity,
     std::size_t receipt_capacity,std::uint64_t first_token)
-    :next_token_(first_token),
+    :next_token_(first_token),first_token_(first_token),
      valid_(first_token && capacity_ok(limit_capacity) &&
             capacity_ok(order_capacity) &&
             capacity_ok(admission_capacity) && capacity_ok(hold_capacity) &&
@@ -93,6 +100,46 @@ bool PreallocatedRiskOmsV1::seal() noexcept {
   owner_=std::this_thread::get_id();
   sealed_=true;
   return true;
+}
+
+std::optional<std::uint64_t> PreallocatedRiskOmsV1::preload_fingerprint(
+    std::uint64_t partition,std::uint64_t epoch) const noexcept {
+  if (!on_owner() || !partition || !epoch) return std::nullopt;
+  std::uint64_t hash=14695981039346656037ULL;
+  for (const unsigned char byte:std::string_view("GRC1PRELOADV1")) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  hash_u64(hash,partition);
+  hash_u64(hash,epoch);
+  hash_u64(hash,first_token_);
+  hash_u64(hash,limits_.size());
+  hash_u64(hash,orders_.size());
+  hash_u64(hash,admissions_.size());
+  hash_u64(hash,holds_.size());
+  hash_u64(hash,receipts_.size());
+  for (const auto& entry:limits_) {
+    hash_u64(hash,entry.used);
+    if (!entry.used) continue;
+    hash_u64(hash,entry.scope.tenant_id);
+    hash_u64(hash,entry.scope.account_id);
+    hash_u64(hash,entry.scope.instrument_id);
+    hash_u64(hash,entry.maximum);
+  }
+  for (const auto& entry:orders_) {
+    hash_u64(hash,entry.used);
+    if (!entry.used) continue;
+    const auto& order=entry.view.order;
+    hash_u64(hash,order.tenant);
+    hash_u64(hash,order.id);
+    hash_u64(hash,order.revision);
+    hash_u64(hash,order.account);
+    hash_u64(hash,order.venue);
+    hash_u64(hash,order.instrument);
+    hash_u64(hash,order.lots);
+    hash_u64(hash,static_cast<std::uint8_t>(order.side));
+  }
+  return hash ? hash : 1;
 }
 
 PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
