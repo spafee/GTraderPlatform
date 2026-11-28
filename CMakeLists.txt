@@ -120,7 +120,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_ems_sim STATIC
-  applications/ems/src/route_planner_v1.cpp)
+  applications/ems/src/route_planner_v1.cpp
+  applications/ems/src/durable_route_outbox_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
 target_link_libraries(gtrader_ems_sim PUBLIC
@@ -265,6 +266,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME offline_risk_route_v1
     COMMAND gtrader_offline_risk_route_test)
+
+  add_executable(gtrader_durable_route_outbox_v1_test
+    tests/durable_route_outbox_v1_test.cpp)
+  target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
+    gtrader_gateway_sim gtrader_position_projection gtrader_strategy_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_route_outbox_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME durable_route_outbox_v1
+    COMMAND gtrader_durable_route_outbox_v1_test)
 
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)

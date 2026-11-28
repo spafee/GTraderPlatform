@@ -109,6 +109,17 @@ int main() {
         70,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,801);
     assert(plan && plan->tenant_id==1 && plan->venue_id==7);
     assert(plan->lots==4 && plan->reservation_id==801);
+    const auto risk_before_verify=risk.journal_position();
+    assert(risk_before_verify);
+    assert(ems::RoutePlannerV1::verifies_bound(
+        *plan,routed,*admitted.admission,risk,oms,*manifest,registry,*sources));
+    assert(risk.journal_position()==risk_before_verify);
+    auto changed_plan=*plan;
+    ++changed_plan.lots;
+    assert(!ems::RoutePlannerV1::verifies_bound(
+        changed_plan,routed,*admitted.admission,risk,oms,*manifest,registry,
+        *sources));
+    assert(risk.journal_position()==risk_before_verify);
     assert(ems::RoutePlannerV1::plan(
         70,routed,*admitted.admission,risk,oms,*manifest,registry,*sources,901,1,801)==plan);
     auto wrong=routed;
