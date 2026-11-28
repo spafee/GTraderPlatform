@@ -33,9 +33,12 @@ bool InMemoryPartitionExecutorV1::bind_owner() noexcept {
 }
 std::size_t InMemoryPartitionExecutorV1::pending() const noexcept {
   if (!valid_) return 0;
-  const auto head=head_.load(std::memory_order_acquire);
-  const auto tail=tail_.load(std::memory_order_acquire);
-  return static_cast<std::size_t>(tail-head);
+  for (;;) {
+    const auto head=head_.load(std::memory_order_acquire);
+    const auto tail=tail_.load(std::memory_order_acquire);
+    if (head==head_.load(std::memory_order_acquire))
+      return static_cast<std::size_t>(tail-head);
+  }
 }
 PartitionSubmitStatusV1 InMemoryPartitionExecutorV1::try_submit(
     const EventEnvelopeV1& event) noexcept {
@@ -78,6 +81,30 @@ PartitionDrainStatusV1 InMemoryPartitionExecutorV1::drain_one(
   const auto& event=slots_[static_cast<std::size_t>(head)&mask_];
   HotPathIoScopeV1 scope;
   if (!transition.prepare(transition.context,event)) {
+    faulted_.store(true,std::memory_order_release);
+    return PartitionDrainStatusV1::PrepareFailed;
+  }
+  transition.commit(transition.context,event);
+  head_.store(head+1,std::memory_order_release);
+  return PartitionDrainStatusV1::Drained;
+}
+PartitionDrainStatusV1 InMemoryPartitionExecutorV1::drain_one_v2(
+    PartitionTransitionV2 transition) noexcept {
+  if (!valid_) return PartitionDrainStatusV1::InvalidConfig;
+  if (!owner_bound_ || owner_thread_!=std::this_thread::get_id())
+    return PartitionDrainStatusV1::WrongThread;
+  if (faulted()) return PartitionDrainStatusV1::Faulted;
+  if (!transition.prepare || !transition.commit)
+    return PartitionDrainStatusV1::InvalidCallback;
+  const auto head=head_.load(std::memory_order_relaxed);
+  const auto tail=tail_.load(std::memory_order_acquire);
+  if (head==tail) return PartitionDrainStatusV1::Empty;
+  const auto& event=slots_[static_cast<std::size_t>(head)&mask_];
+  HotPathIoScopeV1 scope;
+  const auto prepared=transition.prepare(transition.context,event);
+  if (prepared==PartitionPrepareStatusV2::RetryLater)
+    return PartitionDrainStatusV1::Backpressure;
+  if (prepared!=PartitionPrepareStatusV2::Ready) {
     faulted_.store(true,std::memory_order_release);
     return PartitionDrainStatusV1::PrepareFailed;
   }

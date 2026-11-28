@@ -37,6 +37,7 @@ int main() {
       1,11,intent,901,1,801};
   const auto prepared=state.prepare(command);
   assert(prepared.status()==trading_sim::RiskOmsStatusV1::Ready);
+  assert(prepared.recordable() && prepared.prospective_token()==1);
   const auto result=state.apply(prepared);
   assert(result.status==trading_sim::RiskOmsStatusV1::Applied);
   assert(result.admission && result.admission->token==1);
@@ -54,6 +55,7 @@ int main() {
   assert(view && view->external==4 && view->available()==0);
   const auto replay=state.prepare(command);
   assert(replay.status()==trading_sim::RiskOmsStatusV1::Replay);
+  assert(!replay.recordable() && !replay.prospective_token());
   const auto replayed=state.apply(replay);
   assert(replayed.status==trading_sim::RiskOmsStatusV1::Replay);
   assert(replayed.admission && replayed.admission->token==1);
@@ -66,6 +68,7 @@ int main() {
   assert(rejected.seal());
   const auto rejected_plan=rejected.prepare(command);
   assert(rejected_plan.status()==trading_sim::RiskOmsStatusV1::LimitExceeded);
+  assert(rejected_plan.recordable() && !rejected_plan.prospective_token());
   assert(rejected.apply(rejected_plan).status==
          trading_sim::RiskOmsStatusV1::LimitExceeded);
   auto accepted_after_rejection=command;
@@ -146,7 +149,10 @@ int main() {
          trading_sim::RiskOmsStatusV1::ScopeMismatch);
   std::atomic<trading_sim::RiskOmsStatusV1> wrong_thread{};
   std::thread outsider([&] {
-    wrong_thread.store(stale.prepare(no_capacity).status());
+    const auto wrong_plan=stale.prepare(no_capacity);
+    wrong_thread.store(wrong_plan.status());
+    assert(!wrong_plan.recordable() &&
+           !wrong_plan.prospective_token());
     assert(!stale.order_view(1,901));
     assert(stale.apply(first_prepared).status==
            trading_sim::RiskOmsStatusV1::WrongThread);
@@ -164,6 +170,8 @@ int main() {
   const auto saturated_plan=saturated.prepare(second);
   assert(saturated_plan.status()==
          trading_sim::RiskOmsStatusV1::Backpressure);
+  assert(!saturated_plan.recordable() &&
+         !saturated_plan.prospective_token());
   assert(saturated.apply(saturated_plan).status==
          trading_sim::RiskOmsStatusV1::Backpressure);
   auto invalid_after_pressure=second;
@@ -181,9 +189,34 @@ int main() {
   assert(exhausted.preload_order(
       {1,901,1,10,7,99,4,contracts::Side::Buy}));
   assert(exhausted.seal());
-  assert(exhausted.prepare(command).status()==
+  const auto exhausted_plan=exhausted.prepare(command);
+  assert(exhausted_plan.status()==
          trading_sim::RiskOmsStatusV1::TokenExhausted);
+  assert(exhausted_plan.recordable() &&
+         !exhausted_plan.prospective_token());
   assert(exhausted.reserved_lots({1,10,99})==0);
+
+  trading_sim::PreallocatedRiskOmsV1 near_exhausted(
+      1,2,2,2,2,std::numeric_limits<std::uint64_t>::max()-1);
+  assert(near_exhausted.preload_limit({1,10,99},10));
+  assert(near_exhausted.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(near_exhausted.preload_order(
+      {1,902,1,10,7,99,2,contracts::Side::Buy}));
+  assert(near_exhausted.seal());
+  const auto last_token_plan=near_exhausted.prepare(command);
+  assert(last_token_plan.status()==trading_sim::RiskOmsStatusV1::Ready &&
+         last_token_plan.recordable() &&
+         last_token_plan.prospective_token()==
+             std::numeric_limits<std::uint64_t>::max()-1);
+  assert(near_exhausted.apply(last_token_plan).admission->token==
+         std::numeric_limits<std::uint64_t>::max()-1);
+  const auto no_more_tokens=near_exhausted.prepare(
+      accepted_after_rejection);
+  assert(no_more_tokens.status()==
+         trading_sim::RiskOmsStatusV1::TokenExhausted);
+  assert(no_more_tokens.recordable() &&
+         !no_more_tokens.prospective_token());
 
   trading_sim::PreallocatedRiskOmsV1 partial(1,1,2,2,2);
   assert(partial.preload_limit({1,10,99},10));

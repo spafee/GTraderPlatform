@@ -166,4 +166,136 @@ int main() {
   assert(concurrent.pending()==0);
   for (std::uint64_t index=0;index<concurrent_count;++index)
     assert(ordered[index]==index+1);
+
+  InMemoryPartitionExecutorV1 retryable(1,7,9,1,2);
+  assert(retryable.bind_producer() && retryable.bind_owner());
+  assert(retryable.try_submit(event(1,1))==PartitionSubmitStatusV1::Accepted);
+  assert(retryable.try_submit(event(2,2))==PartitionSubmitStatusV1::Accepted);
+  struct RetryContext {
+    unsigned attempts{};
+    unsigned commits{};
+    unsigned published{};
+    bool slot_occupied{true};
+    bool reserved{};
+    std::uint64_t seen[2]{};
+  } retry_context;
+  PartitionTransitionV2 retry_transition{
+      &retry_context,
+      [](void* context,const EventEnvelopeV1&) noexcept {
+        auto& state=*static_cast<RetryContext*>(context);
+        assert(HotPathIoScopeV1::active());
+        ++state.attempts;
+        if (state.slot_occupied)
+          return PartitionPrepareStatusV2::RetryLater;
+        assert(!state.reserved);
+        state.reserved=true;
+        return PartitionPrepareStatusV2::Ready;
+      },
+      [](void* context,const EventEnvelopeV1& value) noexcept {
+        auto& state=*static_cast<RetryContext*>(context);
+        assert(state.reserved);
+        state.reserved=false;
+        state.slot_occupied=true;
+        ++state.published;
+        state.seen[state.commits++]=value.event_id;
+      }};
+  no_allocation=true;
+  assert(retryable.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Backpressure);
+  assert(retryable.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Backpressure);
+  assert(retryable.pending()==2 && !retryable.faulted() &&
+         retry_context.commits==0 && retry_context.published==0 &&
+         !retry_context.reserved);
+  assert(retryable.try_submit(event(3,3))==
+         PartitionSubmitStatusV1::Backpressure);
+  retry_context.slot_occupied=false;
+  assert(retryable.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Drained);
+  assert(retryable.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Backpressure);
+  assert(retryable.pending()==1 && retry_context.published==1);
+  retry_context.slot_occupied=false;
+  assert(retryable.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Drained);
+  no_allocation=false;
+  assert(retryable.pending()==0 && retry_context.commits==2 &&
+         retry_context.published==2 && !retry_context.reserved &&
+         retry_context.seen[0]==1 && retry_context.seen[1]==2);
+  assert(allocation_attempts==0);
+  assert(retryable.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Empty);
+  assert(retryable.drain_one_v2({})==
+         PartitionDrainStatusV1::InvalidCallback);
+  std::atomic<PartitionDrainStatusV1> v2_wrong_thread{};
+  std::thread v2_outsider([&] {
+    v2_wrong_thread.store(retryable.drain_one_v2(retry_transition));
+  });
+  v2_outsider.join();
+  assert(v2_wrong_thread.load()==PartitionDrainStatusV1::WrongThread);
+
+  constexpr std::uint64_t v2_count=256;
+  InMemoryPartitionExecutorV1 concurrent_v2(1,7,9,1,16);
+  assert(concurrent_v2.bind_owner());
+  std::uint64_t v2_ordered[v2_count]{};
+  struct V2Collector {
+    std::uint64_t* output;
+    std::uint64_t count{},last_retried{},retries{};
+  } v2_collector{v2_ordered};
+  PartitionTransitionV2 collect_v2{
+      &v2_collector,
+      [](void* context,const EventEnvelopeV1& value) noexcept {
+        auto& state=*static_cast<V2Collector*>(context);
+        if (value.producer_sequence%7==0 &&
+            state.last_retried!=value.producer_sequence) {
+          state.last_retried=value.producer_sequence;
+          ++state.retries;
+          return PartitionPrepareStatusV2::RetryLater;
+        }
+        return PartitionPrepareStatusV2::Ready;
+      },
+      [](void* context,const EventEnvelopeV1& value) noexcept {
+        auto& state=*static_cast<V2Collector*>(context);
+        state.output[state.count++]=value.event_id;
+      }};
+  std::thread v2_producer([&] {
+    assert(concurrent_v2.bind_producer());
+    for (std::uint64_t sequence=1;sequence<=v2_count;) {
+      const auto status=concurrent_v2.try_submit(event(sequence,sequence));
+      if (status==PartitionSubmitStatusV1::Accepted) ++sequence;
+      else {
+        assert(status==PartitionSubmitStatusV1::Backpressure);
+        std::this_thread::yield();
+      }
+    }
+  });
+  while (v2_collector.count<v2_count) {
+    const auto status=concurrent_v2.drain_one_v2(collect_v2);
+    if (status==PartitionDrainStatusV1::Empty ||
+        status==PartitionDrainStatusV1::Backpressure)
+      std::this_thread::yield();
+    else assert(status==PartitionDrainStatusV1::Drained);
+  }
+  v2_producer.join();
+  assert(v2_collector.retries>0 && concurrent_v2.pending()==0 &&
+         !concurrent_v2.faulted());
+  for (std::uint64_t index=0;index<v2_count;++index)
+    assert(v2_ordered[index]==index+1);
+
+  InMemoryPartitionExecutorV1 fatal_v2(1,7,9,1,2);
+  assert(fatal_v2.bind_producer() && fatal_v2.bind_owner());
+  assert(fatal_v2.try_submit(event(1,1))==PartitionSubmitStatusV1::Accepted);
+  PartitionTransitionV2 fatal_transition{
+      nullptr,
+      [](void*,const EventEnvelopeV1&) noexcept {
+        return PartitionPrepareStatusV2::Fatal;
+      },
+      [](void*,const EventEnvelopeV1&) noexcept {
+        assert(false);
+      }};
+  assert(fatal_v2.drain_one_v2(fatal_transition)==
+         PartitionDrainStatusV1::PrepareFailed);
+  assert(fatal_v2.pending()==1 && fatal_v2.faulted());
+  assert(fatal_v2.drain_one_v2(retry_transition)==
+         PartitionDrainStatusV1::Faulted);
 }

@@ -209,6 +209,7 @@ PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
     result.recordable_=false;
     return reject(RiskOmsStatusV1::Backpressure);
   }
+  result.prospective_token_=next_token_;
   return reject(RiskOmsStatusV1::Ready);
 }
 

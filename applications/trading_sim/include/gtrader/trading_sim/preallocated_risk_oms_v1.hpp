@@ -41,9 +41,17 @@ class PreparedRiskOmsV1 {
   std::size_t limit_slot_{},order_slot_{},admission_slot_{},
       hold_slot_{},receipt_slot_{};
   bool recordable_{};
+  std::optional<std::uint64_t> prospective_token_;
 public:
   [[nodiscard]] RiskOmsStatusV1 status() const noexcept {
     return result_.status;
+  }
+  [[nodiscard]] bool recordable() const noexcept {
+    return recordable_;
+  }
+  [[nodiscard]] std::optional<std::uint64_t>
+  prospective_token() const noexcept {
+    return prospective_token_;
   }
 };
 
