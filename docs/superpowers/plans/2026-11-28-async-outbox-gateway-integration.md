@@ -45,8 +45,10 @@
 ### Task 2: GRO2 durable state machine
 
 The GRO2 codec and storage-only WAL are committed as prerequisites. The
-typed route adapter, source/candidate/reference validation and Gateway
-claim gate below remain open. Storage `healthy()` rereads the full WAL
+typed fresh-cut Ready adapter and source/candidate/reference validation
+are implemented in this branch; recovered Ready claim and Gateway gate
+remain open.
+Storage `healthy()` rereads the full WAL
 on its background caller; measure the scaling cost under P0-6.
 
 **Files:** Create `applications/ems/include/gtrader/ems/durable_grc1_route_outbox_v1.hpp`, `applications/ems/src/durable_grc1_route_outbox_v1.cpp`, `tests/durable_grc1_route_outbox_v1_test.cpp`; modify `CMakeLists.txt`.
