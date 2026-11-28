@@ -80,6 +80,8 @@ std::optional<CurrentRetirementReadV1> CurrentRetirementViewV1::read_combined(
     const std::vector<positions::OpenedCorrectionSourceV2>&
         opened_corrections) {
   runtime::RetirementPublicationFenceV1 publication_guard;
+  if (!scope.tenant_id || !scope.account_id || !scope.instrument_id)
+    return std::nullopt;
   const auto cut=current_cut(retired,transition,history,current);
   if (!cut) return std::nullopt;
   auto position=positions::PositionDeltaProjectionV2::rebuild_opened(
@@ -96,10 +98,20 @@ std::optional<CurrentRetirementReadV1> CurrentRetirementViewV1::read_combined(
       !cut->matches_exact(current) ||
       !retired.validates_historical_prefix(transition,history) ||
       !current.manifest.matches(current.registry)) return std::nullopt;
+  std::vector<RetirementSourceObservationV1> states;
+  states.reserve(current.manifest.required().size());
+  for (const auto& source:current.manifest.required())
+    states.push_back({key(source)==key(history.retiring_source.stream())
+                          ? RetirementSourceStateV1::RetiredHistory
+                          : RetirementSourceStateV1::Active,
+                      source,RetirementSourceReasonV1::None,{}});
+  if (!cut->matches_exact(current) ||
+      !retired.validates_historical_prefix(transition,history))
+    return std::nullopt;
   return CurrentRetirementReadV1{
       {std::move(*position),scope,*reserved,retired.bound_cut(),
        *risk_position,*risk_checkpoint,*position_checkpoint},
-      cut->evidence()};
+      cut->evidence(),std::move(states)};
 }
 
 } // namespace gtrader::source_retirement

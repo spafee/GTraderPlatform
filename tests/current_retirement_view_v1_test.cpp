@@ -1,6 +1,7 @@
 #include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 
+#include <algorithm>
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -21,6 +22,34 @@ int main() {
   // A later registration sorts before the old streams in GTM3, while GTS1
   // still appends it after them.
   const execution::IngressStreamV1 third_stream{1,80,7,1};
+  const auto same_stream=[](const execution::IngressStreamV1& a,
+                            const execution::IngressStreamV1& b) {
+    return a.tenant_id==b.tenant_id &&
+           a.producer_id==b.producer_id &&
+           a.partition_key==b.partition_key && a.epoch==b.epoch;
+  };
+  const auto roles_are_complete=[&](
+      const source_retirement::CurrentRetirementReadV1& read) {
+    if (read.source_states.size()!=3) return false;
+    const auto retired_count=std::count_if(read.source_states.begin(),
+        read.source_states.end(),[&](const auto& item) {
+          return item.state==source_retirement::
+              RetirementSourceStateV1::RetiredHistory &&
+              same_stream(item.source,old_stream) &&
+              item.reason==source_retirement::RetirementSourceReasonV1::None;
+        });
+    const auto active_count=[&](const execution::IngressStreamV1& expected) {
+      return std::count_if(read.source_states.begin(),
+          read.source_states.end(),[&](const auto& item) {
+          return item.state==source_retirement::
+              RetirementSourceStateV1::Active &&
+              same_stream(item.source,expected) &&
+              item.reason==source_retirement::RetirementSourceReasonV1::None;
+        });
+    };
+    return retired_count==1 && active_count(next_stream)==1 &&
+           active_count(third_stream)==1;
+  };
   const auto old_path=dir/"old.gtw",next_path=dir/"next.gtw";
   const auto third_path=dir/"third.gtw",registry_path=dir/"sources.gts";
   const auto base_path=dir/"base.gtm",latest_path=dir/"latest.gtm";
@@ -204,13 +233,44 @@ int main() {
         read_combined(*retired,*transition,history,current,{1,10,99});
     assert(combined && combined->combined.position.delta_lots(1,10,99)==4 &&
            combined->combined.risk_reserved_lots==0 &&
-           !combined->current_readiness_evidence.empty());
+           !combined->current_readiness_evidence.empty() &&
+           roles_are_complete(*combined));
+    assert(!source_retirement::CurrentRetirementViewV1::read_combined(
+        *retired,*transition,history,current,{0,10,99}));
     const auto anchor=source_retirement::DurableCurrentLineageAnchorV1::
         publish(dir/"current.gtm5",*retired,*transition,history,current);
     assert(anchor);
     anchor_cut=anchor->bound_cut();
     assert(anchor->retired_cut()==retired_cut);
     assert(anchor->read_combined(*transition,history,current,{1,10,99}));
+    const contracts::ExecutionIntentV1 active_intent{
+        101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+    const auto active_admission=risk.admit(2,active_intent).admission;
+    assert(active_admission && risk.bind_route(
+        active_admission->token,902,1,802));
+    assert(oms.add({1,902,1,10,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(94,1,902,1,802,1)==oms::Status::Ok);
+    assert(!anchor->read_combined(*transition,history,current,{1,10,99}));
+    const execution::TradeReportV1 active_fill{
+        {704,1,7,90,1,801,704,1},501,902,1,10,4002,7,99,
+        contracts::Side::Buy,1,100};
+    assert(next.append(active_fill).ack==execution::AckLevel::BusinessApplied);
+    assert(risk.register_fill(active_admission->token,95,active_fill,oms,next));
+    assert(oms.apply_external_fill_v2(95,1,7,4002,802,501,1)==
+           oms::Status::Ok);
+    assert(risk.consume_fill(active_admission->token,active_fill,next)==
+           risk::ConsumeStatusV1::Applied);
+    assert(risk.oms_consistent(oms));
+    assert(!anchor->read_combined(*transition,history,current,{1,10,99}));
+    assert(risk_checkpoint.capture(*latest,registry,risk,oms,sources,{}));
+    assert(position_checkpoint.capture(1,*latest,registry,oms,{},sources));
+    const auto with_active_fill=anchor->read_combined(
+        *transition,history,current,{1,10,99});
+    assert(with_active_fill &&
+           with_active_fill->combined.position.delta_lots(1,10,99)==5 &&
+           with_active_fill->combined.risk_reserved_lots==0 &&
+           roles_are_complete(*with_active_fill));
     const auto alien=execution_flow::DurableSourceManifestV1::publish(
         dir/"alien.gtm",1,registry,
         {old_stream,next_stream,third_stream});
@@ -315,7 +375,8 @@ int main() {
     assert(anchor && anchor->bound_cut()==anchor_cut);
     const auto combined=anchor->read_combined(*transition,history,current,
                                              {1,10,99});
-    assert(combined && combined->combined.position.delta_lots(1,10,99)==4);
+    assert(combined && combined->combined.position.delta_lots(1,10,99)==5 &&
+           roles_are_complete(*combined));
     fs::rename(dir/"old.gtm4",dir/"old.gtm4.saved");
     assert(fs::copy_file(dir/"old.gtm4.saved",dir/"old.gtm4"));
     assert(!anchor->read_combined(*transition,history,current,{1,10,99}));
@@ -366,8 +427,9 @@ int main() {
         sources,opened_correction));
     const auto adjusted=anchor->read_combined(*transition,history,corrected,
                                               {1,10,99},opened_correction);
-    assert(adjusted && adjusted->combined.position.delta_lots(1,10,99)==0 &&
+    assert(adjusted && adjusted->combined.position.delta_lots(1,10,99)==1 &&
            adjusted->combined.risk_reserved_lots==4 &&
+           roles_are_complete(*adjusted) &&
            oms.snapshot(1,901)->executed==0);
   }
   {
@@ -433,8 +495,9 @@ int main() {
     assert(anchor);
     const auto combined=anchor->read_combined(*transition,history,current,
                                               {1,10,99},opened_correction);
-    assert(combined && combined->combined.position.delta_lots(1,10,99)==0 &&
+    assert(combined && combined->combined.position.delta_lots(1,10,99)==1 &&
            combined->combined.risk_reserved_lots==4 &&
+           roles_are_complete(*combined) &&
            oms.snapshot(1,901)->executed==0);
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
         risk,oms,old,third,corrections,recovery,1,fill,reverse)==
