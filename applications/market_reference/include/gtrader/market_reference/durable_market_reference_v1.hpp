@@ -61,6 +61,8 @@ public:
   [[nodiscard]] std::optional<TrustedMarketReferenceCutV1> current() const;
   [[nodiscard]] static std::optional<MarketReferenceCutV1> recover_current(
       const std::filesystem::path& path);
+  [[nodiscard]] static std::optional<MarketReferenceCutV1> recover_historical(
+      const std::filesystem::path& path,std::uint64_t publication_sequence);
   [[nodiscard]] static std::optional<TrustedMarketReferenceCutV1> recover_current(
       const std::filesystem::path& path,
       const TrustedMarketReferenceCutV1& expected);

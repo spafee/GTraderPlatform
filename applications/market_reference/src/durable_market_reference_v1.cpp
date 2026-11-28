@@ -385,6 +385,14 @@ DurableMarketReferenceV1::recover_current(
   if (!cuts) return std::nullopt;
   return cuts->back();
 }
+std::optional<MarketReferenceCutV1>
+DurableMarketReferenceV1::recover_historical(
+    const std::filesystem::path& path,std::uint64_t publication_sequence) {
+  if (!publication_sequence) return std::nullopt;
+  const auto cuts=read_cuts(path);
+  if (!cuts || publication_sequence>cuts->size()) return std::nullopt;
+  return (*cuts)[static_cast<std::size_t>(publication_sequence-1)];
+}
 std::optional<TrustedMarketReferenceCutV1>
 DurableMarketReferenceV1::recover_current(
     const std::filesystem::path& path,
