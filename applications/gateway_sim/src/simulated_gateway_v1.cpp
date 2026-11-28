@@ -14,7 +14,9 @@ std::optional<execution::TradeReportV1> SimulatedGatewayV1::fill(
       !plan.risk_token || !plan.lots || plan.limit_price_ticks<=0 ||
       stream.tenant_id!=plan.tenant_id || !stream.producer_id ||
       !stream.partition_key || !stream.epoch || !producer_sequence ||
-      !event_id || !execution_id || !venue_session_id || !lots ||
+      !event_id || !execution_id || !venue_session_id ||
+      (plan.expected_venue_session_id &&
+       venue_session_id!=plan.expected_venue_session_id) || !lots ||
       lots>plan.lots || price_ticks<=0 ||
       (plan.side==contracts::Side::Buy &&
        price_ticks>plan.limit_price_ticks) ||

@@ -31,12 +31,13 @@ std::uint32_t crc32(std::span<const std::uint8_t> bytes) noexcept {
 }
 bool valid(const Gro2RecordV1& record) noexcept {
   const auto& f=record.fields;
-  if (!f[0]) return false;
+  if (!f[0] || (record.version!=1 && record.version!=2)) return false;
   if (record.kind==Gro2KindV1::Unknown) {
     for (std::size_t i=1;i<f.size();++i) if (f[i]) return false;
     return true;
   }
-  if (record.kind!=Gro2KindV1::Ready || f[46] || f[47] ||
+  if (record.kind!=Gro2KindV1::Ready || f[47] ||
+      (record.version==1 ? f[46]!=0 : f[46]==0) ||
       (f[11]!=1 && f[11]!=2)) return false;
   // IDs, quantities, cuts and file identities must be present. CRC values
   // are permitted to be zero, which is a valid CRC-32 output.
@@ -56,7 +57,7 @@ std::optional<Gro2FrameV1> encode_gro2(
   std::size_t at{};
   frame[at++]='G'; frame[at++]='R'; frame[at++]='O'; frame[at++]='2';
   put(frame,at,frame.size(),4);
-  put(frame,at,1,2);
+  put(frame,at,record.version,2);
   put(frame,at,static_cast<std::uint16_t>(record.kind),2);
   for (const auto field:record.fields) put(frame,at,field,8);
   put(frame,at,crc32(std::span(frame.data(),kPayloadEnd)),4);
@@ -70,12 +71,15 @@ std::optional<Gro2RecordV1> decode_gro2(
       frame[0]!='G' || frame[1]!='R' ||
       frame[2]!='O' || frame[3]!='2') return std::nullopt;
   std::size_t at=4;
-  if (get(frame,at,4)!=frame.size() || get(frame,at,2)!=1)
+  if (get(frame,at,4)!=frame.size())
     return std::nullopt;
+  const auto version=get(frame,at,2);
+  if (version!=1 && version!=2) return std::nullopt;
   const auto kind=get(frame,at,2);
   if (kind!=1 && kind!=2) return std::nullopt;
   Gro2RecordV1 record;
   record.kind=static_cast<Gro2KindV1>(kind);
+  record.version=static_cast<std::uint16_t>(version);
   for (auto& field:record.fields) field=get(frame,at,8);
   const auto checksum=get(frame,at,4);
   const auto marker=get(frame,at,4);

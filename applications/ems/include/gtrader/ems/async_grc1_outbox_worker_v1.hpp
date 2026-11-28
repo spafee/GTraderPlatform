@@ -120,6 +120,7 @@ class AsyncGrc1OutboxWorkerV1 {
     std::variant<trading_sim::VerifiedRiskOmsCutV1,
                  trading_sim::ReplayedRiskOmsReceiptV1> credential;
     std::size_t evidence_index{};
+    std::uint64_t expected_venue_session_id{};
   };
   std::filesystem::path gro2_path_,grc1_path_;
   GatewayClaimQueueV1& claims_;
@@ -157,11 +158,13 @@ public:
   [[nodiscard]] AsyncOutboxSubmitStatusV1 submit_fresh(
       std::uint64_t plan_id,
       const trading_sim::VerifiedRiskOmsCutV1& cut,
-      std::size_t evidence_index=0) noexcept;
+      std::size_t evidence_index=0,
+      std::uint64_t expected_venue_session_id=0) noexcept;
   [[nodiscard]] AsyncOutboxSubmitStatusV1 submit_recovered(
       std::uint64_t plan_id,
       const trading_sim::ReplayedRiskOmsReceiptV1& receipt,
-      std::size_t evidence_index=0) noexcept;
+      std::size_t evidence_index=0,
+      std::uint64_t expected_venue_session_id=0) noexcept;
   [[nodiscard]] std::optional<AsyncOutboxCompletionV1> try_poll() noexcept;
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);

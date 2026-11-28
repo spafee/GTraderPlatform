@@ -27,9 +27,11 @@ bool GatewayClaimQueueV1::bind_producer() noexcept {
   producer_bound_=true;
   return true;
 }
-bool GatewayClaimQueueV1::bind_consumer() noexcept {
+bool GatewayClaimQueueV1::bind_consumer(
+    std::uint64_t venue_session_id) noexcept {
   if (!valid_ || consumer_bound_) return false;
   consumer_=std::this_thread::get_id();
+  consumer_session_id_=venue_session_id;
   consumer_bound_=true;
   return true;
 }
@@ -98,6 +100,9 @@ std::optional<RoutePlanV1> GatewayClaimQueueV1::try_pop() noexcept {
   const auto tail=tail_.load(std::memory_order_acquire);
   if (head==tail) return std::nullopt;
   const auto plan=slots_[head%slots_.size()];
+  if (plan.expected_venue_session_id &&
+      plan.expected_venue_session_id!=consumer_session_id_)
+    return std::nullopt;
   head_.store(head+1,std::memory_order_release);
   return plan;
 }
