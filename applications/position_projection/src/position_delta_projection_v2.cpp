@@ -1,6 +1,7 @@
 #include <gtrader/positions/position_delta_projection_v2.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/execution_flow/source_registry.hpp>
+#include <gtrader/execution_flow/active_source_prefix_cut_v1.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -8,6 +9,257 @@
 #include <set>
 
 namespace gtrader::positions {
+
+std::optional<PositionDeltaProjectionV2>
+PositionDeltaProjectionV2::rebuild_from_baseline(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalFactArchiveV1& archive,
+    const execution_flow::HistoricalBaselineReferenceV1& reference,
+    const execution_flow::RetiredLineageProofV1& proof,
+    const std::vector<const execution::ExecutionIngressJournal*>& active_sources,
+    const std::vector<CorrectionSourceLocationV2>& corrections,
+    const std::vector<OpenedCorrectionSourceV2>& opened_corrections) {
+  if (!corrections.empty() || !opened_corrections.empty() ||
+      !manifest.matches(registry) || !oms.healthy() ||
+      !oms.path_identity_matches() || reference.archive_version!=2 ||
+      reference.baseline_version!=1 ||
+      reference.archive_path!=archive.path() ||
+      reference.archive_cut!=archive.bound_cut() ||
+      active_sources.size()+1!=registry.sources().size())
+    return std::nullopt;
+  const auto live=execution_flow::RetiredLineageProofV1::recover(
+      proof.transition_path(),proof.history_path(),proof.current_path(),
+      archive,registry,manifest,proof.current_cut(),{},
+      execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!live || live->archive_source_index()!=proof.archive_source_index())
+    return std::nullopt;
+  const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
+      reference.baseline_path,reference.baseline_cut,*live,archive,registry,
+      manifest,execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!format || format->reference().archive_path!=reference.archive_path ||
+      format->reference().archive_cut!=reference.archive_cut ||
+      format->reference().baseline_cut!=reference.baseline_cut ||
+      format->payload().oms.path!=oms.path()) return std::nullopt;
+  const auto oms_cut=oms.journal_position();
+  if (!oms_cut) return std::nullopt;
+  PositionDeltaProjectionV2 result;
+  std::set<FactIdentity> identities,correction_ids;
+  execution::ExecutionCorrectionLedgerV2 chains;
+  std::vector<execution::TradeReportV1> archived_trades;
+  std::vector<execution::ExecutionCorrectionV2> archived_corrections;
+  const auto add=[&](const execution::TradeReportV1& fact,
+                     std::uint64_t effective_lots) {
+    if (effective_lots>static_cast<std::uint64_t>(
+            std::numeric_limits<std::int64_t>::max())) return false;
+    const auto lots=static_cast<std::int64_t>(effective_lots);
+    const auto change=fact.side==contracts::Side::Buy ? lots : -lots;
+    auto& current=result.deltas_[{fact.envelope.tenant_id,
+        fact.account_id,fact.instrument_id}];
+    if ((change>0 && current>std::numeric_limits<std::int64_t>::max()-change) ||
+        (change<0 && current<std::numeric_limits<std::int64_t>::min()-change))
+      return false;
+    current+=change;
+    return true;
+  };
+  for (const auto& item:archive.facts()) {
+    if (const auto* fact=std::get_if<execution::TradeReportV1>(&item.value)) {
+      const auto& source=archive.sources()[item.source_index].prefix.stream;
+      if (!identities.emplace(fact->envelope.tenant_id,fact->venue_id,
+              fact->venue_session_id,fact->execution_id).second ||
+          chains.append_original(
+              {fact->envelope.tenant_id,fact->venue_id,
+               fact->venue_session_id,fact->execution_id},
+              fact->quantity_lots,
+              {fact->envelope.tenant_id,fact->envelope.producer_id,
+               fact->envelope.partition_key,source.epoch,
+               fact->envelope.event_id})!=
+              execution::CorrectionStatusV2::Applied)
+        return std::nullopt;
+      archived_trades.push_back(*fact);
+    } else if (const auto* correction=
+                   std::get_if<execution::ExecutionCorrectionV2>(&item.value))
+      archived_corrections.push_back(*correction);
+  }
+  std::sort(archived_corrections.begin(),archived_corrections.end(),
+      [](const auto& a,const auto& b) {
+        return std::tie(a.target.tenant_id,a.target.venue_id,
+                        a.target.venue_session_id,a.target.execution_id,
+                        a.revision)<
+               std::tie(b.target.tenant_id,b.target.venue_id,
+                        b.target.venue_session_id,b.target.execution_id,
+                        b.revision);
+      });
+  for (const auto& correction:archived_corrections) {
+    if (chains.apply(correction)!=execution::CorrectionStatusV2::Applied ||
+        !correction_ids.emplace(correction.tenant_id,correction.venue_id,
+             correction.target.venue_session_id,
+             correction.correction_id).second) return std::nullopt;
+    result.correction_revisions_.push_back({correction.tenant_id,
+        correction.venue_id,correction.target.venue_session_id,
+        correction.target.execution_id,correction.correction_id,
+        correction.predecessor_revision,correction.revision});
+  }
+  for (const auto& fact:archived_trades) {
+    const auto effective=chains.effective_lots(
+        {fact.envelope.tenant_id,fact.venue_id,
+         fact.venue_session_id,fact.execution_id});
+    if (!effective || !add(fact,*effective)) return std::nullopt;
+  }
+  std::sort(result.correction_revisions_.begin(),
+            result.correction_revisions_.end());
+  std::vector<execution_flow::MaterializedLotV1> archived_lots;
+  for (const auto& [key,lots]:result.deltas_)
+    archived_lots.push_back({std::get<0>(key),std::get<1>(key),
+                             std::get<2>(key),lots});
+  std::vector<execution_flow::MaterializedFactIdentityV1> archived_ids;
+  for (const auto& id:identities)
+    archived_ids.push_back({std::get<0>(id),std::get<1>(id),
+                            std::get<2>(id),std::get<3>(id)});
+  std::vector<execution_flow::MaterializedFactIdentityV1> archived_correction_ids;
+  for (const auto& id:correction_ids)
+    archived_correction_ids.push_back({std::get<0>(id),std::get<1>(id),
+                                       std::get<2>(id),std::get<3>(id)});
+  std::vector<execution_flow::MaterializedCorrectionRevisionV1>
+      archived_revisions;
+  for (const auto& item:result.correction_revisions_)
+    archived_revisions.push_back({item.tenant_id,item.venue_id,
+        item.venue_session_id,item.execution_id,item.correction_id,
+        item.predecessor_revision,item.revision});
+  if (archived_lots!=format->payload().lots ||
+      archived_ids!=format->payload().execution_identities ||
+      archived_correction_ids!=format->payload().correction_identities ||
+      archived_revisions!=format->payload().correction_revisions)
+    return std::nullopt;
+  std::vector<const execution::ExecutionIngressJournal*> sources(
+      registry.sources().size());
+  std::vector<std::pair<std::uint64_t,std::uint32_t>> cuts(
+      registry.sources().size());
+  for (const auto* source:active_sources) {
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->gap_state() ||
+        source->last_durable_sequence()!=source->last_classified_sequence())
+      return std::nullopt;
+    const auto identity=source->file_identity();
+    if (!identity) return std::nullopt;
+    const auto registered=std::find_if(registry.sources().begin(),
+        registry.sources().end(),[&](const auto& item) {
+          const auto stream=source->stream();
+          return item.path==source->path() &&
+              item.device==identity->device && item.inode==identity->inode &&
+              std::tuple{item.stream.tenant_id,item.stream.producer_id,
+                         item.stream.partition_key,item.stream.epoch}==
+              std::tuple{stream.tenant_id,stream.producer_id,
+                         stream.partition_key,stream.epoch};
+        });
+    if (registered==registry.sources().end()) return std::nullopt;
+    const auto index=static_cast<std::size_t>(
+        std::distance(registry.sources().begin(),registered));
+    if (index==live->archive_source_index() || sources[index] ||
+        (index<archive.sources().size() &&
+         !archive.verify_source_prefix(registry,index,*source)))
+      return std::nullopt;
+    const auto cut=source->validated_wal_cut();
+    if (!cut) return std::nullopt;
+    sources[index]=source;cuts[index]=*cut;
+  }
+  for (std::size_t i=0;i<sources.size();++i) {
+    const auto* source=sources[i];
+    if (i==live->archive_source_index()) {
+      if (source) return std::nullopt;
+      continue;
+    }
+    if (!source) return std::nullopt;
+    const auto floor=i<archive.sources().size() ?
+        archive.sources()[i].prefix.classified_sequence : 0;
+    for (const auto& fact:source->ledger().snapshot())
+      if (fact.envelope.producer_sequence>floor) {
+        if (!identities.emplace(fact.envelope.tenant_id,fact.venue_id,
+                fact.venue_session_id,fact.execution_id).second ||
+            !add(fact,fact.quantity_lots)) return std::nullopt;
+      }
+    for (const auto& correction:source->raw_corrections())
+      if (correction.producer_sequence>floor) return std::nullopt;
+  }
+  result.executions_.assign(identities.begin(),identities.end());
+  result.corrections_.assign(correction_ids.begin(),correction_ids.end());
+  const auto [manifest_device,manifest_inode]=manifest.file_identity();
+  result.snapshot_token_={manifest.generation(),manifest_device,
+      manifest_inode,(*oms_cut)[0],(*oms_cut)[1],(*oms_cut)[2],{}};
+  for (std::size_t i=0;i<sources.size();++i) {
+    const auto* source=sources[i];
+    if (!source) continue;
+    const auto identity=source->file_identity();
+    if (!identity) return std::nullopt;
+    PositionSnapshotSourceV2 state{source->stream(),identity->device,
+        identity->inode,source->last_durable_sequence(),
+        source->last_classified_sequence(),
+        static_cast<std::uint64_t>(source->ledger().snapshot().size()),
+        0,0,0,false};
+    for (const auto& fact:archive.facts())
+      if (fact.source_index==i) {
+        if (const auto* correction=
+                std::get_if<execution::ExecutionCorrectionV2>(&fact.value)) {
+          state.correction_id=correction->correction_id;
+          state.correction_device=fact.correction_cut[0];
+          state.correction_inode=fact.correction_cut[1];
+          state.reconciled=true;
+        }
+      }
+    result.snapshot_token_->sources.push_back(state);
+  }
+  std::sort(result.snapshot_token_->sources.begin(),
+            result.snapshot_token_->sources.end(),
+            [](const auto& a,const auto& b) {
+              const auto key=[](const auto& s) {
+                return std::tuple{s.tenant_id,s.producer_id,
+                                  s.partition_key,s.epoch};
+              };
+              return key(a.stream)<key(b.stream);
+            });
+  result.baseline_=BaselineState{reference,*live,archive,&manifest,&registry,
+      &oms,std::move(sources),std::move(cuts),*oms_cut};
+  if (!result.baseline_matches()) return std::nullopt;
+  return result;
+}
+
+bool PositionDeltaProjectionV2::baseline_matches() const {
+  if (!baseline_) return true;
+  const auto& state=*baseline_;
+  if (!state.manifest || !state.registry || !state.oms ||
+      !state.manifest->matches(*state.registry) ||
+      state.oms->journal_position()!=state.oms_cut)
+    return false;
+  const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+      state.reference.archive_path,state.reference.archive_cut);
+  if (!archive || archive->format_version()!=2) return false;
+  const auto proof=execution_flow::RetiredLineageProofV1::recover(
+      state.proof.transition_path(),state.proof.history_path(),
+      state.proof.current_path(),*archive,*state.registry,*state.manifest,
+      state.proof.current_cut(),{},
+      execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!proof || proof->archive_source_index()!=
+          state.proof.archive_source_index() ||
+      !execution_flow::MaterializedBaselineFormatV1::recover(
+          state.reference.baseline_path,state.reference.baseline_cut,
+          *proof,*archive,*state.registry,*state.manifest,
+          execution_flow::RetiredWalAccessV1::MetadataOnly)) return false;
+  for (std::size_t i=0;i<state.active_sources.size();++i) {
+    const auto* source=state.active_sources[i];
+    if (i==proof->archive_source_index()) {
+      if (source) return false;
+      continue;
+    }
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->last_durable_sequence()!=source->last_classified_sequence() ||
+        source->validated_wal_cut()!=state.wal_cuts[i] ||
+        (i<archive->sources().size() &&
+         !archive->verify_source_prefix(*state.registry,i,*source)))
+      return false;
+  }
+  return state.oms->journal_position()==state.oms_cut;
+}
 
 std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution_flow::DurableSourceManifestV1& manifest,
@@ -439,6 +691,7 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
 std::optional<std::int64_t> PositionDeltaProjectionV2::delta_lots(
     std::uint64_t tenant,std::uint64_t account,
     std::uint64_t instrument) const {
+  if (!baseline_matches()) return std::nullopt;
   const auto it=deltas_.find({tenant,account,instrument});
   if (it==deltas_.end()) return std::nullopt;
   return it->second;

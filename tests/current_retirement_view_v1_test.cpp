@@ -447,12 +447,42 @@ int main() {
            decoded->payload().execution_identities[1]==
                (execution_flow::MaterializedFactIdentityV1{1,7,4002,501}) &&
            decoded->payload().correction_identities.empty());
+    {
+      int checkpoint_sync_calls{};
+      positions::DurablePositionCheckpointV2 failed_position(
+          dir/"failed.gpc3",80,
+          positions::PositionCheckpointOpenModeV2::CreateIfMissing,
+          [&](int) { ++checkpoint_sync_calls; return -1; });
+      assert(failed_position.healthy() &&
+             !failed_position.capture_baseline(*latest,registry,oms,*covered,
+                 decoded->reference(),*baseline_proof,{&next,&third}) &&
+             checkpoint_sync_calls==1);
+    }
+    {
+      positions::DurablePositionCheckpointV2 uncertain_position(
+          dir/"failed.gpc3",80,
+          positions::PositionCheckpointOpenModeV2::RecoverExisting);
+      assert(!uncertain_position.verify_baseline(*latest,registry,oms,
+          *covered,decoded->reference(),*baseline_proof,{&next,&third}));
+    }
+    {
+      positions::DurablePositionCheckpointV2 initial_position(
+          dir/"current.gpc3",80);
+      assert(initial_position.healthy() &&
+             initial_position.capture_baseline(*latest,registry,oms,*covered,
+                 decoded->reference(),*baseline_proof,{&next,&third}) &&
+             initial_position.verify_baseline(*latest,registry,oms,*covered,
+                 decoded->reference(),*baseline_proof,{&next,&third}));
+    }
     auto forged_payload=decoded->payload();
     forged_payload.lots[0].lots=123;
     const auto forged_format=execution_flow::MaterializedBaselineFormatV1::
         publish(dir/"forged-economics.ghb",*baseline_proof,forged_payload,
                 *covered,registry,*latest);
     assert(forged_format);
+    assert(!positions::PositionDeltaProjectionV2::rebuild_from_baseline(
+        *latest,registry,oms,*covered,forged_format->reference(),
+        *baseline_proof,{&next,&third}));
     assert(!source_retirement::MaterializedBaselineV1::recover(
         forged_format->reference().baseline_path,forged_format->bound_cut(),
         *baseline_proof,*covered,current));
@@ -602,14 +632,27 @@ int main() {
         {&next,&third});
     assert(restored && restored->healthy() &&
            restored->reserved_lots({1,10,99})==0);
+    const auto projected=positions::PositionDeltaProjectionV2::
+        rebuild_from_baseline(*latest,registry,oms,*archive,*saved_baseline,
+                              *proof,{&next,&third});
+    assert(projected && projected->delta_lots(1,10,99)==5 &&
+           projected->execution_identities() &&
+           projected->execution_identities()->size()==2);
     fs::rename(saved_baseline->baseline_path,dir/"baseline.saved");
     assert(fs::copy_file(dir/"baseline.saved",
                          saved_baseline->baseline_path));
     assert(!restored->reserved_lots({1,10,99}));
     assert(!restored->liabilities_snapshot());
+    assert(!projected->delta_lots(1,10,99));
+    assert(!projected->lots_snapshot() &&
+           !projected->execution_identities() &&
+           !projected->correction_identities() &&
+           !projected->correction_revisions() &&
+           !projected->snapshot_token());
     fs::remove(saved_baseline->baseline_path);
     fs::rename(dir/"baseline.saved",saved_baseline->baseline_path);
     assert(restored->reserved_lots({1,10,99})==0);
+    assert(projected->delta_lots(1,10,99)==5);
     assert(::flock(old_blocker,LOCK_UN)==0 && ::close(old_blocker)==0);
   }
   retired.reset();
@@ -870,6 +913,42 @@ int main() {
         {&next,&third},{{&third,&corrections,&recovery,&oms}});
     assert(restored && restored->healthy() &&
            restored->reserved_lots({1,10,99})==4);
+    const auto projected=positions::PositionDeltaProjectionV2::
+        rebuild_from_baseline(*latest,registry,oms,*archive,
+                              format->reference(),*proof,{&next,&third});
+    assert(projected && projected->delta_lots(1,10,99)==1 &&
+           projected->snapshot_token() &&
+           projected->snapshot_token()->sources.size()==2 &&
+           projected->correction_identities() &&
+           projected->correction_identities()->size()==1 &&
+           projected->correction_revisions() &&
+           projected->correction_revisions()->size()==1);
+    {
+      positions::DurablePositionCheckpointV2 successor_position(
+          dir/"current.gpc3",80,
+          positions::PositionCheckpointOpenModeV2::RecoverExisting);
+      assert(successor_position.healthy() &&
+             !successor_position.verify_baseline(*latest,registry,oms,
+                 *archive,format->reference(),*proof,{&next,&third}) &&
+             successor_position.capture_baseline(*latest,registry,oms,
+                 *archive,format->reference(),*proof,{&next,&third}) &&
+             successor_position.verify_baseline(*latest,registry,oms,
+                 *archive,format->reference(),*proof,{&next,&third}));
+    }
+    positions::DurablePositionCheckpointV2 successor_position(
+        dir/"current.gpc3",80,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(successor_position.healthy() &&
+           successor_position.verify_baseline(*latest,registry,oms,*archive,
+               format->reference(),*proof,{&next,&third}));
+    fs::rename(dir/"current.gpc3",dir/"current.gpc3.saved");
+    assert(fs::copy_file(dir/"current.gpc3.saved",dir/"current.gpc3"));
+    assert(!successor_position.verify_baseline(*latest,registry,oms,*archive,
+        format->reference(),*proof,{&next,&third}));
+    fs::remove(dir/"current.gpc3");
+    fs::rename(dir/"current.gpc3.saved",dir/"current.gpc3");
+    assert(successor_position.verify_baseline(*latest,registry,oms,*archive,
+        format->reference(),*proof,{&next,&third}));
     assert(restored->route_matches(1,901,1,801));
     const std::vector<const execution::ExecutionIngressJournal*> active{
         &next,&third};
@@ -917,12 +996,30 @@ int main() {
         contracts::Side::Buy,1,100};
     assert(next.append(later_fill).ack==execution::AckLevel::BusinessApplied);
     assert(!restored->reserved_lots({1,10,99}));
+    assert(!successor_position.verify_baseline(*latest,registry,oms,*archive,
+        format->reference(),*proof,active));
     assert(!successor.verify_baseline(*latest,registry,*restored,oms,
         format->reference(),active,correction_inputs));
     assert(risk::ExternalFillReconcilerV1::apply(*restored,oms,next,
         later->token,803,97,later_fill)==
            risk::FillReconcileStatusV1::Applied);
     assert(restored->reserved_lots({1,10,99})==4);
+    assert(!projected->delta_lots(1,10,99));
+    assert(!projected->lots_snapshot() &&
+           !projected->execution_identities() &&
+           !projected->correction_identities() &&
+           !projected->correction_revisions() &&
+           !projected->snapshot_token());
+    const auto advanced=positions::PositionDeltaProjectionV2::
+        rebuild_from_baseline(*latest,registry,oms,*archive,
+                              format->reference(),*proof,active);
+    assert(advanced && advanced->delta_lots(1,10,99)==2 &&
+           advanced->execution_identities() &&
+           advanced->execution_identities()->size()==3);
+    assert(successor_position.capture_baseline(*latest,registry,oms,*archive,
+        format->reference(),*proof,active));
+    assert(successor_position.verify_baseline(*latest,registry,oms,*archive,
+        format->reference(),*proof,active));
     assert(successor.capture_baseline(*latest,registry,*restored,oms,
         format->reference(),active,correction_inputs));
     assert(successor.verify_baseline(*latest,registry,*restored,oms,
@@ -940,6 +1037,11 @@ int main() {
     duplicate.envelope.producer_id=80;
     duplicate.envelope.producer_sequence=5;
     assert(third.append(duplicate).ack==execution::AckLevel::BusinessApplied);
+    assert(!successor_position.verify_baseline(*latest,registry,oms,*archive,
+        format->reference(),*proof,active));
+    assert(!advanced->delta_lots(1,10,99));
+    assert(!positions::PositionDeltaProjectionV2::rebuild_from_baseline(
+        *latest,registry,oms,*archive,format->reference(),*proof,active));
     assert(!restored->reserved_lots({1,10,99}));
     assert(!restored->liabilities_snapshot());
     assert(!restored->route_matches(1,901,1,801));
