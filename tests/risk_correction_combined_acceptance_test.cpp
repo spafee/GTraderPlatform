@@ -2,6 +2,7 @@
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
+#include <gtrader/settlement/settlement_handoff_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -94,8 +95,18 @@ int main() {
     assert(risk.reserved_lots({1,10,99})==1);
     assert(risk.admit(2,second).status==risk::AdmissionStatusV1::Accepted);
     assert(risk.reserved_lots({1,10,99})==4);
+    positions::DurablePositionCheckpointV2 early_position(
+        dir/"early-position.gpc2",81);
+    assert(early_position.capture(1,*manifest,registry,oms,{},
+        {&original,&successor}));
+    assert(settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,early_position,{},
+        {&original,&successor},{}));
     assert(successor.commit_raw_correction(reverse).ack==
            execution::AckLevel::DurableCommitted);
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,early_position,{},
+        {&original,&successor},{}));
     {
       execution::DurableCorrectionJournalV2 created(correction_path);
       assert(created.commit(reverse)==
@@ -110,6 +121,13 @@ int main() {
     const auto binding=execution_flow::bind_correction_file(logical,corrections);
     assert(binding);
     execution_flow::DurableCorrectionRecoveryV2 recovery(recovery_path,*binding);
+    const positions::CorrectionSourceLocationV2 correction_location{
+        successor_stream,correction_path,recovery_path};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
+        {successor_stream,&corrections,&recovery}};
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,early_position,{correction_location},
+        {&original,&successor},opened_correction));
     auto next=first;
     next.intent_id=102;
     next.open_quantity_lots=1;
@@ -117,10 +135,9 @@ int main() {
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
         risk,oms,original,successor,corrections,recovery,1,partial,reverse)==
         risk::CorrectionReconcileStatusV1::Applied);
-    const positions::CorrectionSourceLocationV2 correction_location{
-        successor_stream,correction_path,recovery_path};
-    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
-        {successor_stream,&corrections,&recovery}};
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,early_position,{correction_location},
+        {&original,&successor},opened_correction));
     positions::DurablePositionCheckpointV2 pending_position(
         dir/"pending.gpc2",79);
     assert(!pending_position.capture(1,*manifest,registry,oms,
@@ -145,6 +162,12 @@ int main() {
     positions::DurablePositionCheckpointV2 position(position_path,78);
     assert(position.capture(1,*manifest,registry,oms,{correction_location},
         {&original,&successor},opened_correction));
+    const auto before_restart=settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction);
+    assert(before_restart && before_restart->lines().size()==2 &&
+           before_restart->lines()[0].effective_lots==0 &&
+           before_restart->lines()[1].effective_lots==1);
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(
@@ -187,6 +210,24 @@ int main() {
         *manifest,registry,oms,{correction_location},{&original,&successor},
         opened_correction);
     assert(projected && projected->delta_lots(1,10,99)==1);
+    const auto handoff=settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction);
+    assert(handoff && handoff->lines().size()==2 &&
+           handoff->lines()[0].original.execution_id==500 &&
+           handoff->lines()[0].effective_lots==0 &&
+           !handoff->lines()[0].effective_price_ticks &&
+           handoff->lines()[0].correction &&
+           handoff->lines()[0].correction->correction_id==900 &&
+           handoff->lines()[1].original.execution_id==501 &&
+           handoff->lines()[1].effective_lots==1 &&
+           !handoff->lines()[1].correction &&
+           handoff->snapshot_token().sources.size()==2);
+    auto wrong_location=correction_location;
+    wrong_location.stream=original_stream;
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{wrong_location},
+        {&original,&successor},opened_correction));
     assert(risk::ExternalFillReconcilerV1::apply(
         risk,oms,successor,1,801,97,late_fill)==
         risk::FillReconcileStatusV1::Replay);
@@ -204,18 +245,49 @@ int main() {
     const auto moved=std::filesystem::path(successor_path.string()+".moved");
     std::filesystem::rename(successor_path,moved);
     std::filesystem::copy_file(moved,successor_path);
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction));
     assert(!checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
     std::filesystem::remove(successor_path);
     std::filesystem::rename(moved,successor_path);
     assert(checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    const auto moved_correction=
+        std::filesystem::path(correction_path.string()+".moved");
+    std::filesystem::rename(correction_path,moved_correction);
+    std::filesystem::copy_file(moved_correction,correction_path);
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction));
+    std::filesystem::remove(correction_path);
+    std::filesystem::rename(moved_correction,correction_path);
+    assert(settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction));
     auto next=first;
     next.intent_id=103;
     next.open_quantity_lots=1;
     assert(risk.admit(4,next).status==risk::AdmissionStatusV1::LimitExceeded);
     assert(!checkpoint.verify(*manifest,registry,risk,oms,
         {&original,&successor},{{&corrections,&recovery}}));
+    assert(oms.add({1,902,1,10,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction));
+    assert(position.capture(1,*manifest,registry,oms,{correction_location},
+        {&original,&successor},opened_correction));
+    assert(settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction));
+    const execution::IngressStreamV1 third_stream{1,80,7,1};
+    execution::ExecutionIngressJournal third(dir/"third.gtw",third_stream);
+    assert(third.healthy() && registry.register_source(third));
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,{correction_location},
+        {&original,&successor},opened_correction));
   }
   std::filesystem::remove_all(dir);
 }
