@@ -121,6 +121,51 @@ std::uint32_t crc_update(std::uint32_t running,
 }
 }
 
+bool verify_grc1_durable_cut(const std::filesystem::path& path,
+                            const Grc1AckV1& ack,
+                            const RiskOmsCommandV1& command) noexcept {
+  constexpr auto frame_size=Grc1FrameV1{}.size();
+  if (!ack.identity.partition || !ack.identity.epoch ||
+      !ack.identity.preload_fingerprint || !ack.sequence ||
+      !ack.device || !ack.inode ||
+      ack.sequence>std::numeric_limits<std::uint64_t>::max()/frame_size ||
+      ack.byte_cut!=ack.sequence*frame_size ||
+      ack.byte_cut>static_cast<std::uint64_t>(
+          std::numeric_limits<off_t>::max())) return false;
+  const Grc1RecordV1 expected{ack.identity,ack.sequence,command,
+                              ack.prepared_status,ack.prospective_token};
+  const auto expected_frame=encode_grc1(expected);
+  if (!expected_frame || frame_crc(*expected_frame)!=ack.frame_crc)
+    return false;
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  struct stat before{},after{};
+  bool verified=same_file(fd,path,&before) &&
+      static_cast<std::uint64_t>(before.st_dev)==ack.device &&
+      static_cast<std::uint64_t>(before.st_ino)==ack.inode &&
+      before.st_size>=0 &&
+      static_cast<std::uint64_t>(before.st_size)>=ack.byte_cut;
+  std::uint32_t running=0xffffffffU;
+  for (std::uint64_t sequence=1;verified && sequence<=ack.sequence;
+       ++sequence) {
+    Grc1FrameV1 frame{};
+    const auto offset=(sequence-1)*frame_size;
+    verified=read_all_at(fd,frame,offset) &&
+             decode_grc1(frame,ack.identity,sequence).has_value();
+    if (verified) {
+      running=crc_update(running,frame);
+      if (sequence==ack.sequence) verified=frame==*expected_frame;
+    }
+  }
+  verified=verified && ~running==ack.prefix_crc &&
+           same_file(fd,path,&after) &&
+           before.st_size==after.st_size && same_times(before,after) &&
+           static_cast<std::uint64_t>(after.st_dev)==ack.device &&
+           static_cast<std::uint64_t>(after.st_ino)==ack.inode;
+  ::close(fd);
+  return verified;
+}
+
 AsyncRiskOmsJournalWorkerV1::AsyncRiskOmsJournalWorkerV1(
     std::filesystem::path path,Grc1IdentityV1 identity,
     std::size_t request_capacity,std::size_t ack_capacity,

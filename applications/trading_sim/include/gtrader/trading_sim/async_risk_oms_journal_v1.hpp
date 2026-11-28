@@ -55,6 +55,11 @@ struct Grc1AckV1 {
   RiskOmsStatusV1 prepared_status{RiskOmsStatusV1::Invalid};
   std::uint32_t frame_crc{},prefix_crc{};
 };
+// Background/control-plane only: reopen and validate the exact durable
+// prefix represented by an ACK. A true result does not grant send authority.
+[[nodiscard]] bool verify_grc1_durable_cut(
+    const std::filesystem::path& path,const Grc1AckV1& ack,
+    const RiskOmsCommandV1& command) noexcept;
 struct Grc1RecoveryEntryV1 {
   Grc1RecordV1 record{};
   std::uint64_t byte_cut{},device{},inode{};

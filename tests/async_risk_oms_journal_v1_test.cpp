@@ -93,6 +93,7 @@ int main() {
   const auto path=std::filesystem::path(directory)/"commands.grc1";
   const Grc1RecordV1 worker_record{
       identity,1,command,RiskOmsStatusV1::Ready,73};
+  Grc1AckV1 first_ack{};
   {
     AsyncRiskOmsJournalWorkerV1 worker(path,identity,2,2,16);
     assert(worker.start()==Grc1WorkerStartStatusV1::Ready);
@@ -123,9 +124,46 @@ int main() {
            ack->prospective_token==73 && ack->byte_cut==188 &&
            ack->device && ack->inode && ack->frame_crc &&
            ack->prefix_crc && allocation_count==0);
+    assert(verify_grc1_durable_cut(path,*ack,command));
+    first_ack=*ack;
+    auto wrong_command=command;
+    wrong_command.intent.open_quantity_lots++;
+    assert(!verify_grc1_durable_cut(path,*ack,wrong_command));
+    auto wrong_cut=*ack;
+    wrong_cut.prefix_crc^=1;
+    assert(!verify_grc1_durable_cut(path,wrong_cut,command));
+    wrong_cut=*ack;
+    wrong_cut.inode++;
+    assert(!verify_grc1_durable_cut(path,wrong_cut,command));
     assert(std::filesystem::file_size(path)==188);
     worker.stop();
     assert(worker.start()==Grc1WorkerStartStatusV1::InvalidConfig);
+  }
+  {
+    std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+    assert(file);
+    file.seekg(80);
+    char original{};
+    file.get(original);
+    assert(file);
+    file.seekp(80);
+    const char changed_byte=static_cast<char>(original^1);
+    file.put(changed_byte);
+    file.flush();
+    assert(file && !verify_grc1_durable_cut(path,first_ack,command));
+    file.seekp(80);
+    file.put(original);
+    file.flush();
+    assert(file && verify_grc1_durable_cut(path,first_ack,command));
+  }
+  {
+    const auto moved=path.string()+".moved";
+    std::filesystem::rename(path,moved);
+    std::filesystem::create_symlink(moved,path);
+    assert(!verify_grc1_durable_cut(path,first_ack,command));
+    std::filesystem::remove(path);
+    std::filesystem::rename(moved,path);
+    assert(verify_grc1_durable_cut(path,first_ack,command));
   }
   {
     AsyncRiskOmsJournalWorkerV1 recovered(path,identity,2,2,16);
@@ -147,6 +185,8 @@ int main() {
       std::this_thread::yield();
     assert(ack && ack->sequence==2 && ack->byte_cut==376 &&
            ack->prefix_crc!=entries[0].prefix_crc);
+    assert(verify_grc1_durable_cut(path,*ack,command));
+    assert(verify_grc1_durable_cut(path,first_ack,command));
     recovered.stop();
   }
   {
