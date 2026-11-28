@@ -93,7 +93,23 @@ layout: magic, frame length, version, configured partition/epoch and
 preload fingerprint, monotonic journal sequence, full
 `RiskOmsCommandV1` payload, expected prepared business status,
 prospective admission token (zero for rejection), CRC-32, and commit
-marker. As with the existing GTW/GRK/OMJ pattern,
+marker.
+
+The V1 frame is 188 bytes: `GRC1` (4), length (4), version (2),
+record type (2), partition/epoch/fingerprint/sequence (four 8-byte
+integers), then fifteen 8-byte command fields in this order:
+Risk command ID, OMS command ID, intent ID, tenant, account, book,
+venue, instrument, side, signed limit-price ticks as its 64-bit bit
+pattern, open lots, asserted Risk token, order ID, order revision,
+reservation ID. Prepared status and prospective token are each 8
+bytes, followed by CRC-32 over the preceding 180 bytes and the
+4-byte commit marker. Reserved status/side/type values fail decode.
+The fingerprint is a deterministic hash of the ordered preload scopes
+and orders, table capacities, partition/epoch and first token; callers
+cannot provide an unchecked arbitrary fingerprint as proof of preload
+equivalence.
+
+As with the existing GTW/GRK/OMJ pattern,
 a full frame is written then fsynced; directory creation is synced;
 open descriptor and named path identity are checked before and after
 sync. A failed or uncertain write/fsync/path check yields no durable

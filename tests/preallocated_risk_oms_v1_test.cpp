@@ -31,6 +31,33 @@ int main() {
   assert(state.preload_limit({1,10,99},5));
   assert(state.preload_order({1,901,1,10,7,99,4,contracts::Side::Buy}));
   assert(state.seal());
+  const auto fingerprint=state.preload_fingerprint(7,11);
+  assert(fingerprint && *fingerprint);
+  trading_sim::PreallocatedRiskOmsV1 same_preload(1,1,2,2,4);
+  assert(same_preload.preload_limit({1,10,99},5));
+  assert(same_preload.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(same_preload.seal());
+  assert(same_preload.preload_fingerprint(7,11)==fingerprint);
+  assert(same_preload.preload_fingerprint(7,12)!=fingerprint);
+  trading_sim::PreallocatedRiskOmsV1 changed_capacity(1,1,2,2,5);
+  assert(changed_capacity.preload_limit({1,10,99},5));
+  assert(changed_capacity.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(changed_capacity.seal());
+  assert(changed_capacity.preload_fingerprint(7,11)!=fingerprint);
+  trading_sim::PreallocatedRiskOmsV1 changed_limit(1,1,2,2,4);
+  assert(changed_limit.preload_limit({1,10,99},6));
+  assert(changed_limit.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(changed_limit.seal());
+  assert(changed_limit.preload_fingerprint(7,11)!=fingerprint);
+  trading_sim::PreallocatedRiskOmsV1 changed_first_token(1,1,2,2,4,2);
+  assert(changed_first_token.preload_limit({1,10,99},5));
+  assert(changed_first_token.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(changed_first_token.seal());
+  assert(changed_first_token.preload_fingerprint(7,11)!=fingerprint);
   const contracts::ExecutionIntentV1 intent{
       100,1,10,3,7,99,contracts::Side::Buy,100,4,0};
   const trading_sim::RiskOmsCommandV1 command{
@@ -40,6 +67,7 @@ int main() {
   assert(prepared.recordable() && prepared.prospective_token()==1);
   const auto result=state.apply(prepared);
   assert(result.status==trading_sim::RiskOmsStatusV1::Applied);
+  assert(state.preload_fingerprint(7,11)==fingerprint);
   assert(result.admission && result.admission->token==1);
   assert(result.hold && result.hold->order==901 &&
          result.hold->lots==4);
