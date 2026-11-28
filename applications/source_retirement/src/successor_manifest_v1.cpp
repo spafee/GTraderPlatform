@@ -779,6 +779,83 @@ DurableCurrentLineageAnchorV1::recover(
   return result;
 }
 
+std::optional<DurableCurrentLineageAnchorV1>
+DurableCurrentLineageAnchorV1::recover_baseline(
+    const std::filesystem::path& path,
+    const execution_flow::RetiredLineageProofV1& proof,
+    const execution_flow::HistoricalFactArchiveV1& archive,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& current_manifest,
+    std::optional<std::array<std::uint64_t,4>> expected_self_cut) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  const auto live=execution_flow::RetiredLineageProofV1::recover(
+      proof.transition_path(),proof.history_path(),proof.current_path(),
+      archive,registry,current_manifest,proof.current_cut(),{},
+      execution_flow::RetiredWalAccessV1::MetadataOnly);
+  if (!live || path!=proof.current_path() ||
+      live->history_cut()!=proof.history_cut() ||
+      live->transition_cut()!=proof.transition_cut())
+    return std::nullopt;
+  const auto frame=read_durable(path);
+  if (!frame || frame->second!=proof.current_cut() ||
+      (expected_self_cut && frame->second!=*expected_self_cut) ||
+      frame->first.size()<28) return std::nullopt;
+  const auto& bytes=frame->first;
+  if (bytes[0]!='G' || bytes[1]!='T' || bytes[2]!='M' || bytes[3]!='5' ||
+      get(bytes,4,4)!=bytes.size() || get(bytes,8,2)!=5 ||
+      get(bytes,bytes.size()-4,4)!=kMarker ||
+      get(bytes,bytes.size()-8,4)!=crc(bytes,bytes.size()-8))
+    return std::nullopt;
+  Reader reader{bytes,10};
+  const auto retired_path=reader.path();
+  const auto retired_cut=reader.cut();
+  const auto manifest_path=reader.path();
+  const auto manifest_cut=reader.cut();
+  if (!retired_path || !retired_cut || !manifest_path || !manifest_cut ||
+      reader.at!=bytes.size()-8 ||
+      *retired_path!=live->history_path() ||
+      *retired_cut!=live->history_cut()) return std::nullopt;
+  const auto manifest=read_durable(*manifest_path);
+  const auto confirmed=read_durable(path);
+  if (!manifest || manifest->second!=*manifest_cut ||
+      !confirmed || confirmed->second!=frame->second ||
+      confirmed->first!=bytes) return std::nullopt;
+  DurableCurrentLineageAnchorV1 result;
+  result.path_=path; result.self_=frame->second;
+  result.retired_path_=*retired_path; result.retired_=*retired_cut;
+  result.manifest_path_=*manifest_path; result.manifest_=*manifest_cut;
+  return result;
+}
+
+std::optional<CurrentRetirementReadV1>
+DurableCurrentLineageAnchorV1::read_combined(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const risk::DurableQuantityRiskLedgerV1& risk,
+    const risk::DurableRiskConsumerCheckpointV1& risk_checkpoint,
+    const positions::DurablePositionCheckpointV2& position_checkpoint,
+    const execution_flow::HistoricalFactArchiveV1& archive,
+    const execution_flow::HistoricalBaselineReferenceV1& reference,
+    const execution_flow::RetiredLineageProofV1& proof,
+    const std::vector<const execution::ExecutionIngressJournal*>& active,
+    const risk::RiskCorrectionCheckpointInputsV1& risk_corrections,
+    risk::QuantityRiskScopeV1 scope) const {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  const auto before=recover_baseline(path_,proof,archive,registry,manifest,
+                                      self_);
+  if (!before || before->retired_!=retired_ ||
+      before->manifest_!=manifest_) return std::nullopt;
+  auto result=CurrentRetirementViewV1::read_combined(
+      manifest,registry,oms,risk,risk_checkpoint,position_checkpoint,archive,
+      reference,proof,active,risk_corrections,scope);
+  const auto after=recover_baseline(path_,proof,archive,registry,manifest,
+                                     self_);
+  if (!result || !after || after->retired_!=retired_ ||
+      after->manifest_!=manifest_) return std::nullopt;
+  return result;
+}
+
 std::optional<CurrentRetirementReadV1>
 DurableCurrentLineageAnchorV1::read_combined(
     const DurableRetirementTransitionV1& transition,
