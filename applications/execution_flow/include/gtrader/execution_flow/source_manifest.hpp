@@ -60,6 +60,12 @@ public:
       const std::filesystem::path& path,
       const DurableSourceManifestV1& predecessor,
       const DurableIngressSourceRegistry& registry);
+  // Rebuild an older validated GTM3 lineage after later registrations.
+  // The result is historical prefix evidence, never a current subscription.
+  [[nodiscard]] static std::optional<DurableSourceManifestV1>
+  recover_next_prefix(const std::filesystem::path& path,
+      const DurableSourceManifestV1& predecessor,
+      const DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
   [[nodiscard]] const std::filesystem::path& path() const noexcept {
     return path_;
@@ -73,6 +79,9 @@ public:
       const noexcept { return required_; }
   [[nodiscard]] bool matches(const DurableIngressSourceRegistry& registry)
       const;
+  // True only for an object recovered through its validated GTM3 lineage.
+  [[nodiscard]] bool contains_ancestor(
+      const DurableSourceManifestV1& ancestor) const;
   // Historical generation check: all of this manifest's registered sources
   // remain present with the same identities, while later additions may exist.
   [[nodiscard]] bool validates_registered_prefix(

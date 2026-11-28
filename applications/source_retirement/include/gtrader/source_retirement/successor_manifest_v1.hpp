@@ -64,6 +64,11 @@ class DurableSuccessorManifestV1 {
   std::filesystem::path oms_path_,risk_path_;
   std::vector<Entry> entries_;
   std::uint64_t generation_{};
+  [[nodiscard]] static std::optional<DurableSuccessorManifestV1>
+  recover_checked(const std::filesystem::path& path,
+                  const DurableRetirementTransitionV1& transition,
+                  const RetirementHistoryInputsV1& history,
+                  bool historical_prefix);
 public:
   [[nodiscard]] static std::optional<DurableSuccessorManifestV1> publish(
       const std::filesystem::path& path,
@@ -75,6 +80,23 @@ public:
       const std::filesystem::path& path,
       const DurableRetirementTransitionV1& transition,
       const RetirementHistoryInputsV1& history);
+  [[nodiscard]] static std::optional<DurableSuccessorManifestV1>
+  recover_historical_prefix(const std::filesystem::path& path,
+      const DurableRetirementTransitionV1& transition,
+      const RetirementHistoryInputsV1& history,
+      const std::array<std::uint64_t,4>& expected_cut);
+  // Later registrations may extend GTS1 while the immutable GTM4 retirement
+  // frame and its original source/OMS/Risk prefixes remain valid. This does
+  // not certify the current source set or consumer checkpoints.
+  [[nodiscard]] bool validates_historical_prefix(
+      const DurableRetirementTransitionV1& transition,
+      const RetirementHistoryInputsV1& history) const;
+  [[nodiscard]] std::array<std::uint64_t,4> bound_cut() const noexcept {
+    return self_;
+  }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] RetirementSourceStateV1 state(
       const execution::IngressStreamV1& stream,
       const RetirementHistoryInputsV1& history,

@@ -342,10 +342,71 @@ DurableSourceManifestV1::recover_next(
   return next;
 }
 
+std::optional<DurableSourceManifestV1>
+DurableSourceManifestV1::recover_next_prefix(
+    const std::filesystem::path& path,
+    const DurableSourceManifestV1& predecessor,
+    const DurableIngressSourceRegistry& registry) {
+  auto next=recover(path);
+  if (!next || path==predecessor.path_ ||
+      predecessor.generation_==UINT64_MAX ||
+      next->generation_!=predecessor.generation_+1 ||
+      next->required_.size()<=predecessor.required_.size() ||
+      next->required_.size()>registry.sources().size() ||
+      !predecessor.validates_registered_prefix(registry))
+    return std::nullopt;
+  const Predecessor bound{predecessor.generation_,predecessor.device_,
+                          predecessor.inode_,predecessor.checksum_};
+  if (next->predecessor_frame_!=bound) return std::nullopt;
+  auto registered=std::vector<RegisteredIngressSourceV1>(
+      registry.sources().begin(),registry.sources().begin()+
+          static_cast<std::ptrdiff_t>(next->required_.size()));
+  std::sort(registered.begin(),registered.end(),[](const auto& a,
+                                                     const auto& b) {
+    return key(a.stream)<key(b.stream);
+  });
+  for (std::size_t i=0;i<next->required_.size();++i) {
+    if (key(next->required_[i])!=key(registered[i].stream) ||
+        next->file_identities_[i]!=
+            std::pair{registered[i].device,registered[i].inode})
+      return std::nullopt;
+  }
+  for (std::size_t i=0;i<predecessor.required_.size();++i) {
+    const auto prior=std::find_if(next->required_.begin(),
+        next->required_.end(),[&](const auto& stream) {
+          return key(stream)==key(predecessor.required_[i]);
+        });
+    if (prior==next->required_.end() ||
+        next->file_identities_[static_cast<std::size_t>(
+            prior-next->required_.begin())]!=predecessor.file_identities_[i])
+      return std::nullopt;
+  }
+  next->lineage_=predecessor.lineage_;
+  next->lineage_.push_back({predecessor.path_,predecessor.device_,
+                            predecessor.inode_,predecessor.generation_,
+                            predecessor.checksum_});
+  if (!next->validates_registered_prefix(registry)) return std::nullopt;
+  return next;
+}
+
 bool DurableSourceManifestV1::matches(
     const DurableIngressSourceRegistry& registry) const {
   return required_.size()==registry.sources().size() &&
          matches_registered_subset(registry);
+}
+
+bool DurableSourceManifestV1::contains_ancestor(
+    const DurableSourceManifestV1& ancestor) const {
+  if (!healthy_ || !ancestor.healthy_ ||
+      generation_<=ancestor.generation_) return false;
+  return std::any_of(lineage_.begin(),lineage_.end(),
+      [&](const LineageFile& prior) {
+        return prior.path==ancestor.path_ &&
+            prior.device==ancestor.device_ &&
+            prior.inode==ancestor.inode_ &&
+            prior.generation==ancestor.generation_ &&
+            prior.checksum==ancestor.checksum_;
+      });
 }
 
 std::optional<ManifestSourceSubscriptionV1> open_manifest_sources(
