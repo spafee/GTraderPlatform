@@ -14,18 +14,33 @@ bool valid_config(const StrategyIntentConfigV1& c) {
       c.max_sequence<=std::numeric_limits<std::uint64_t>::max()-
           c.intent_id_base;
 }
+bool matches_reference(const StrategyIntentConfigV1& c,
+                       const contracts::MarketReferenceV1& r) {
+  return r.valid() && r.book.tenant_id==c.source.tenant &&
+      r.book.account_id==c.account && r.book.book_id==c.book &&
+      r.instrument.venue_id==c.venue &&
+      r.instrument.instrument_id==c.instrument;
+}
 QuoteDecisionV1 unavailable(QuoteDecisionReasonV1 reason) {
   return {QuoteDecisionStatusV1::Unavailable,reason,{}};
 }
 } // namespace
 
-QuoteIntentEvaluatorV1::QuoteIntentEvaluatorV1(StrategyIntentConfigV1 config)
-    :config_(std::move(config)),valid_(valid_config(config_)) {}
+QuoteIntentEvaluatorV1::QuoteIntentEvaluatorV1(
+    StrategyIntentConfigV1 config,contracts::MarketReferenceV1 reference)
+    :config_(std::move(config)),reference_(std::move(reference)) {
+  invalid_reason_=!valid_config(config_)
+      ? QuoteDecisionReasonV1::InvalidConfig
+      : !matches_reference(config_,reference_)
+          ? QuoteDecisionReasonV1::InvalidReference
+          : QuoteDecisionReasonV1::None;
+  valid_=invalid_reason_==QuoteDecisionReasonV1::None;
+}
 
 QuoteDecisionV1 QuoteIntentEvaluatorV1::evaluate(
     const NormalizedTopOfBookV1& book,
     std::uint64_t evaluation_time_ns) {
-  if (!valid_) return unavailable(QuoteDecisionReasonV1::InvalidConfig);
+  if (!valid_) return unavailable(invalid_reason_);
   if (locked_) return unavailable(QuoteDecisionReasonV1::Locked);
   const auto fail=[&](QuoteDecisionReasonV1 reason) {
     locked_=true;
@@ -48,6 +63,10 @@ QuoteDecisionV1 QuoteIntentEvaluatorV1::evaluate(
   if (!(book.source==config_.source) || book.venue!=config_.venue ||
       book.instrument!=config_.instrument)
     return fail(QuoteDecisionReasonV1::SourceMismatch);
+  if (!book.trading_day.valid() ||
+      book.trading_day.calendar_id!=reference_.calendar.id ||
+      book.trading_day.calendar_revision!=reference_.calendar.revision)
+    return fail(QuoteDecisionReasonV1::InvalidTradingDay);
   if (book.bid_ticks<=0 || book.ask_ticks<=book.bid_ticks ||
       !book.bid_lots || !book.ask_lots || !book.exchange_time_ns ||
       !book.receive_time_ns || !evaluation_time_ns ||

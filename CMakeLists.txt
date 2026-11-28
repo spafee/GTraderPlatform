@@ -300,6 +300,12 @@ if(BUILD_TESTING)
     gtrader_strategy_sim)
   add_test(NAME strategy_intent_v1
     COMMAND gtrader_strategy_intent_v1_test)
+  add_executable(gtrader_market_reference_v1_test
+    tests/market_reference_v1_test.cpp)
+  target_link_libraries(gtrader_market_reference_v1_test PRIVATE
+    gtrader_contracts)
+  add_test(NAME market_reference_v1
+    COMMAND gtrader_market_reference_v1_test)
 
   add_executable(gtrader_durable_risk_fsync_fault_test
     tests/durable_risk_fsync_fault_test.cpp)
