@@ -78,7 +78,7 @@ int main() {
     ready.fields[6]=801; ready.fields[7]=7;
     ready.fields[8]=99; ready.fields[9]=4;
     ready.fields[10]=1; ready.fields[11]=1;
-    ready.fields[12]=100; ready.fields[13]=7;
+    ready.fields[12]=100; ready.fields[13]=99;
     ready.fields[34]=manifest->generation();
     ready.fields[35]=manifest_file.first;
     ready.fields[36]=manifest_file.second;
@@ -265,10 +265,17 @@ int main() {
   assert(state.reserved_lots({1,10,99})==2);
   assert(state.order_view(1,901)->executed==2);
   assert(state.position_lots(1,10,99)==2);
-  assert(projection.apply(*resolved).status==
-         execution_projection::ApplyIngressStatusV1::Replay);
+  count_allocation=true;
+  execution_projection::ApplyIngressResultV1 replayed,info_applied;
+  {
+    runtime::HotPathIoScopeV1 guard;
+    replayed=projection.apply(*resolved);
+    info_applied=projection.apply(*informational);
+  }
+  count_allocation=false;
+  assert(allocation_count==0);
+  assert(replayed.status==execution_projection::ApplyIngressStatusV1::Replay);
   assert(state.position_lots(1,10,99)==2);
-  const auto info_applied=projection.apply(*informational);
   assert(info_applied.status==
          execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
   assert(info_applied.cut && info_applied.cut->source.prefix.sequence==2);

@@ -357,8 +357,9 @@ DurableGrc1RouteOutboxV1::session_bound_unknown_plan_for_source(
   const auto manifest_file=manifest.file_identity();
   const auto& registered=registry.sources().front();
   const auto& required=manifest.required().front();
+  // GRC1's command partition and the Ingress producer partition are
+  // independent; the manifest and registry bind the latter.
   if (f[2]!=source.stream.tenant_id ||
-      f[13]!=source.stream.partition_key ||
       f[34]!=manifest.generation() ||
       f[35]!=manifest_file.first || f[36]!=manifest_file.second ||
       f[44]!=path_hash(manifest.path()) ||
