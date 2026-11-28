@@ -1,5 +1,7 @@
 #include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/execution_flow/historical_fact_archive_v1.hpp>
+#include <gtrader/execution_flow/retired_lineage_proof_v1.hpp>
 
 #include <algorithm>
 #ifdef NDEBUG
@@ -243,6 +245,82 @@ int main() {
     anchor_cut=anchor->bound_cut();
     assert(anchor->retired_cut()==retired_cut);
     assert(anchor->read_combined(*transition,history,current,{1,10,99}));
+    const auto archive=execution_flow::HistoricalFactArchiveV1::publish(
+        dir/"history.gha",registry,*latest,
+        {{&old,nullptr},{&next,nullptr},{&third,nullptr}});
+    assert(archive);
+    const auto proof=execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest);
+    assert(proof && proof->retired_stream().epoch==old_stream.epoch &&
+           proof->terminal_sequence()==old.last_classified_sequence());
+    assert(execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest,anchor_cut));
+    const auto hidden_candidate=dir/"candidate-hidden.gtt";
+    bool swapped_candidate=false;
+    assert(!execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest,anchor_cut,[&] {
+          fs::rename(terminal->path(),hidden_candidate);
+          fs::copy_file(hidden_candidate,terminal->path());
+          swapped_candidate=true;
+        }));
+    assert(swapped_candidate);
+    fs::remove(terminal->path());
+    fs::rename(hidden_candidate,terminal->path());
+    const auto hidden_anchor=dir/"current-hidden.gtm5";
+    fs::rename(dir/"current.gtm5",hidden_anchor);
+    fs::copy_file(hidden_anchor,dir/"current.gtm5");
+    assert(!execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest,anchor_cut));
+    fs::remove(dir/"current.gtm5");
+    fs::rename(hidden_anchor,dir/"current.gtm5");
+    const auto terminal_size=fs::file_size(old_path);
+    {
+      const int old_fd=::open(old_path.c_str(),O_WRONLY|O_APPEND);
+      assert(old_fd>=0);
+      const std::uint8_t extra_byte{0x42};
+      assert(::write(old_fd,&extra_byte,1)==1 && ::fsync(old_fd)==0 &&
+             ::close(old_fd)==0);
+      assert(!execution_flow::RetiredLineageProofV1::recover(
+          transition->path(),retired->path(),dir/"current.gtm5",
+          *archive,registry,*latest));
+      fs::resize_file(old_path,terminal_size);
+    }
+    assert(execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest));
+    for (const auto& evidence_path:{transition->path(),retired->path(),
+                                    fs::path(dir/"current.gtm5")}) {
+      const int evidence_fd=::open(evidence_path.c_str(),O_RDWR);
+      assert(evidence_fd>=0);
+      std::uint8_t saved_byte{};
+      assert(::pread(evidence_fd,&saved_byte,1,20)==1);
+      const auto changed_byte=static_cast<std::uint8_t>(saved_byte^1);
+      assert(::pwrite(evidence_fd,&changed_byte,1,20)==1 &&
+             ::fsync(evidence_fd)==0);
+      assert(!execution_flow::RetiredLineageProofV1::recover(
+          transition->path(),retired->path(),dir/"current.gtm5",
+          *archive,registry,*latest));
+      assert(::pwrite(evidence_fd,&saved_byte,1,20)==1 &&
+             ::fsync(evidence_fd)==0 && ::close(evidence_fd)==0);
+    }
+    const auto hidden_old=dir/"old-hidden.gtw";
+    fs::rename(old_path,hidden_old);
+    assert(!execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest));
+    fs::copy_file(hidden_old,old_path);
+    assert(!execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest));
+    fs::remove(old_path);
+    fs::rename(hidden_old,old_path);
+    assert(execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest));
     const contracts::ExecutionIntentV1 active_intent{
         101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
     const auto active_admission=risk.admit(2,active_intent).admission;
@@ -261,6 +339,9 @@ int main() {
            oms::Status::Ok);
     assert(risk.consume_fill(active_admission->token,active_fill,next)==
            risk::ConsumeStatusV1::Applied);
+    assert(execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),dir/"current.gtm5",
+        *archive,registry,*latest));
     assert(risk.oms_consistent(oms));
     assert(!anchor->read_combined(*transition,history,current,{1,10,99}));
     assert(risk_checkpoint.capture(*latest,registry,risk,oms,sources,{}));
@@ -504,6 +585,33 @@ int main() {
         risk::CorrectionReconcileStatusV1::Replay);
     assert(oms.snapshot(1,901)->executed==0 &&
            risk.reserved_lots({1,10,99})==4);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::recover_next_prefix(
+        base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::recover_next(
+        latest_path,*base,registry);
+    const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+        dir/"history.gha");
+    assert(latest && archive);
+    const execution::IngressStreamV1 fourth_stream{1,70,7,1};
+    execution::ExecutionIngressJournal fourth(dir/"fourth.gtw",fourth_stream);
+    assert(fourth.healthy() && registry.register_source(fourth));
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        publish_next(dir/"fourth.gtm",4,registry,
+            {old_stream,next_stream,third_stream,fourth_stream},*latest);
+    assert(fourth_manifest && fourth_manifest->matches(registry));
+    const auto proof=execution_flow::RetiredLineageProofV1::recover(
+        dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",
+        *archive,registry,*fourth_manifest,anchor_cut);
+    assert(proof && proof->retired_stream().epoch==old_stream.epoch &&
+           proof->archive_source_index()==0);
   }
   fs::remove_all(dir);
 }
