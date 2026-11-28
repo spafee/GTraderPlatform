@@ -83,6 +83,88 @@ int main() {
                           *sources,901,1,801)==
            ems::OutboxEnqueueStatusV1::Conflict);
   }
+  const auto reference_path=dir/"reference.grf";
+  market_reference::DurableMarketReferenceV1 reference_journal(reference_path);
+  assert(reference_journal.healthy());
+  assert(reference_journal.publish(1,market_reference)==
+         market_reference::ReferencePublishStatusV1::Published);
+  const auto cut1=reference_journal.current();
+  assert(cut1);
+  const auto bound_path=dir/"bound.gro";
+  {
+    ems::DurableRouteOutboxV1 bound(bound_path);
+    assert(bound.healthy());
+    assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,registry,
+                               *sources,901,1,801,*cut1)==
+           ems::OutboxEnqueueStatusV1::Ready);
+    assert(bound.claim(80,risk,oms,*manifest,registry,*sources).status==
+           ems::OutboxClaimStatusV1::Unavailable);
+  }
+  {
+    ems::DurableRouteOutboxV1 recovered(
+        bound_path,ems::OutboxOpenModeV1::RecoverExisting);
+    assert(recovered.healthy());
+    assert(recovered.enqueue_bound(80,routed,*admission,risk,oms,*manifest,
+                                   registry,*sources,901,1,801,*cut1)==
+           ems::OutboxEnqueueStatusV1::Replay);
+    auto revised=market_reference;
+    revised.instrument.revision=2;
+    assert(reference_journal.publish(2,revised)==
+           market_reference::ReferencePublishStatusV1::Published);
+    const auto cut2=reference_journal.current();
+    assert(cut2);
+    assert(recovered.claim_bound(80,risk,oms,*manifest,registry,*sources,
+                                 *cut1).status==
+           ems::OutboxClaimStatusV1::Unavailable);
+    assert(recovered.claim_bound(80,risk,oms,*manifest,registry,*sources,
+                                 *cut2).status==
+           ems::OutboxClaimStatusV1::Unavailable);
+    assert(recovered.state(80)==ems::RouteHandoffStateV1::Ready);
+    assert(recovered.enqueue_bound(80,routed,*admission,risk,oms,*manifest,
+                                   registry,*sources,901,1,801,*cut2)==
+           ems::OutboxEnqueueStatusV1::Conflict);
+    assert(recovered.enqueue_bound(81,routed,*admission,risk,oms,*manifest,
+                                   registry,*sources,901,1,801,*cut1)==
+           ems::OutboxEnqueueStatusV1::Unavailable);
+  }
+  const auto current_cut=reference_journal.current();
+  assert(current_cut);
+  auto other_book=market_reference;
+  other_book.book.book_id=301;
+  market_reference::DurableMarketReferenceV1 other_reference(
+      dir/"other-reference.grf");
+  assert(other_reference.publish(1,other_book)==
+         market_reference::ReferencePublishStatusV1::Published);
+  const auto other_cut=other_reference.current();
+  assert(other_cut);
+  {
+    ems::DurableRouteOutboxV1 bound(dir/"current-bound.gro");
+    assert(bound.enqueue_bound(82,routed,*admission,risk,oms,*manifest,
+                               registry,*sources,901,1,801,*other_cut)==
+           ems::OutboxEnqueueStatusV1::Unavailable);
+    assert(!bound.state(82));
+    assert(bound.enqueue_bound(82,routed,*admission,risk,oms,*manifest,
+                               registry,*sources,901,1,801,*current_cut)==
+           ems::OutboxEnqueueStatusV1::Ready);
+    assert(bound.claim_bound(82,risk,oms,*manifest,registry,*sources,
+                             *current_cut).status==
+           ems::OutboxClaimStatusV1::Claimed);
+  }
+  const auto recover_bound_path=dir/"recover-bound.gro";
+  {
+    ems::DurableRouteOutboxV1 bound(recover_bound_path);
+    assert(bound.enqueue_bound(83,routed,*admission,risk,oms,*manifest,
+                               registry,*sources,901,1,801,*current_cut)==
+           ems::OutboxEnqueueStatusV1::Ready);
+  }
+  {
+    ems::DurableRouteOutboxV1 bound(
+        recover_bound_path,ems::OutboxOpenModeV1::RecoverExisting);
+    assert(bound.healthy());
+    assert(bound.claim_bound(83,risk,oms,*manifest,registry,*sources,
+                             *current_cut).status==
+           ems::OutboxClaimStatusV1::Claimed);
+  }
   // A failed sync returns no plan, even if its complete frame is later found.
   const auto uncertain_path=dir/"uncertain.gro";
   {

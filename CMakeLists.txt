@@ -141,7 +141,8 @@ add_library(gtrader_ems_sim STATIC
 target_include_directories(gtrader_ems_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/ems/include")
 target_link_libraries(gtrader_ems_sim PUBLIC
-  gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow)
+  gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
+  gtrader_market_reference)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_ems_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)

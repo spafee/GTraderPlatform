@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -56,7 +57,7 @@ bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
       get(bytes,kFrameSize-8,4)!=crc(bytes.data(),kFrameSize-8))
     return false;
   type=static_cast<std::uint16_t>(get(bytes,10,2));
-  if (type!=1 && type!=2) return false;
+  if (type!=1 && type!=2 && type!=3) return false;
   for (std::size_t i=0;i<fields.size();++i)
     fields[i]=get(bytes,12+i*8,8);
   return true;
@@ -64,9 +65,11 @@ bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
 bool prefix_is_torn_frame(const Bytes& bytes) {
   const auto ready=encode(1,Fields{});
   const auto unknown=encode(2,Fields{});
+  const auto bound=encode(3,Fields{});
   const auto prefix=std::min(bytes.size(),std::size_t{12});
   for (std::size_t i=0;i<prefix;++i)
-    if (bytes[i]!=ready[i] && bytes[i]!=unknown[i]) return false;
+    if (bytes[i]!=ready[i] && bytes[i]!=unknown[i] && bytes[i]!=bound[i])
+      return false;
   return true;
 }
 bool same_file(int fd,const std::filesystem::path& path) {
@@ -124,19 +127,46 @@ contracts::ExecutionIntentV1 decode_intent(const Fields& f,std::size_t at) {
           static_cast<contracts::Side>(f[at+6]),
           std::bit_cast<std::int64_t>(f[at+7]),f[at+8],f[at+9]};
 }
+std::array<std::uint64_t,6> reference_fields(
+    const market_reference::MarketReferenceCutV1& cut) {
+  std::uint64_t hash=14695981039346656037ULL;
+  for (const unsigned char byte:cut.path.string()) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  return {cut.publication_sequence,cut.device,cut.inode,cut.byte_length,
+          cut.prefix_crc,hash};
+}
+bool reference_scope_matches(const contracts::ExecutionIntentV1& intent,
+    const market_reference::MarketReferenceCutV1& cut) {
+  const auto& r=cut.reference;
+  return r.valid() && r.book.tenant_id==intent.tenant_id &&
+      r.book.account_id==intent.account_id && r.book.book_id==intent.book_id &&
+      r.instrument.venue_id==intent.venue_id &&
+      r.instrument.instrument_id==intent.instrument_id;
+}
 Fields ready_fields(const RoutePlanV1& plan,
                     const contracts::ExecutionIntentV1& intent,
-                    const risk::AdmissionV1& admission) {
+                    const risk::AdmissionV1& admission,
+                    const std::optional<std::array<std::uint64_t,6>>& binding
+                        =std::nullopt) {
   Fields f{};
   encode_intent(f,0,intent);
   encode_intent(f,10,admission.intent);
   f[20]=admission.token; f[21]=admission.command_id;
   f[22]=plan.plan_id; f[23]=plan.order_id;
   f[24]=plan.order_revision; f[25]=plan.reservation_id;
+  if (binding) for (std::size_t i=0;i<binding->size();++i)
+    f[26+i]=(*binding)[i];
   return f;
 }
-bool valid_ready_fields(const Fields& f) {
-  for (std::size_t i=26;i<f.size();++i) if (f[i]) return false;
+bool valid_ready_fields(const Fields& f,bool bound) {
+  if (bound) {
+    for (std::size_t i=26;i<30;++i) if (!f[i]) return false;
+    if (f[30]>std::numeric_limits<std::uint32_t>::max()) return false;
+  } else {
+    for (std::size_t i=26;i<f.size();++i) if (f[i]) return false;
+  }
   if (!f[0] || !f[1] || !f[2] || !f[4] || !f[5] || !f[8] ||
       !f[10] || !f[11] || !f[12] || !f[14] || !f[15] || !f[18] ||
       !f[20] || !f[21] || !f[22] || !f[23] || !f[24] || !f[25] ||
@@ -212,8 +242,10 @@ void DurableRouteOutboxV1::recover() {
     if (!read_at(descriptor_,at,bytes) || !decode(bytes,type,f)) {
       fail(OutboxStatusV1::Corrupt); return;
     }
-    if (type==1) {
-      if (!valid_ready_fields(f)) { fail(OutboxStatusV1::Corrupt); return; }
+    if (type==1 || type==3) {
+      if (!valid_ready_fields(f,type==3)) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
       const auto intent=decode_intent(f,0);
       const risk::AdmissionV1 admission{f[20],f[21],decode_intent(f,10)};
       const RoutePlanV1 plan{f[22],intent.intent_id,intent.tenant_id,
@@ -226,7 +258,15 @@ void DurableRouteOutboxV1::recover() {
           fail(OutboxStatusV1::Corrupt); return;
         }
       }
-      if (!entries_.emplace(plan.plan_id,Entry{plan,intent,admission}).second) {
+      std::optional<std::array<std::uint64_t,6>> binding;
+      if (type==3) {
+        binding.emplace();
+        for (std::size_t i=0;i<binding->size();++i)
+          (*binding)[i]=f[26+i];
+      }
+      if (!entries_.emplace(plan.plan_id,
+                            Entry{plan,intent,admission,
+                                  RouteHandoffStateV1::Ready,binding}).second) {
         fail(OutboxStatusV1::Corrupt); return;
       }
     } else {
@@ -247,8 +287,9 @@ void DurableRouteOutboxV1::recover() {
 }
 bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
   if (!writable()) return false;
-  const auto bytes=encode(1,ready_fields(entry.plan,entry.intent,
-                                         entry.admission));
+  const auto bytes=encode(entry.reference_binding ? 3 : 1,
+      ready_fields(entry.plan,entry.intent,entry.admission,
+                   entry.reference_binding));
   if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
       sync_(descriptor_)!=0 || !path_identity_matches()) {
     fail(OutboxStatusV1::IoError); return false;
@@ -301,7 +342,49 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue(
   const auto planned=RoutePlannerV1::plan(plan_id,intent,admission,risk,oms,
       manifest,registry,sources,order_id,order_revision,reservation_id);
   if (!planned) return OutboxEnqueueStatusV1::Unavailable;
-  Entry entry{*planned,intent,admission};
+  Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,{}};
+  if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
+  entries_.emplace(plan_id,std::move(entry));
+  return OutboxEnqueueStatusV1::Ready;
+}
+OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_bound(
+    std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
+    const risk::AdmissionV1& admission,
+    risk::DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    std::uint64_t order_id,std::uint64_t order_revision,
+    std::uint64_t reservation_id,
+    const market_reference::TrustedMarketReferenceCutV1& cut) {
+  if (!writable()) return OutboxEnqueueStatusV1::IoError;
+  const auto binding=reference_fields(cut.evidence());
+  const RoutePlanV1 expected{plan_id,intent.intent_id,intent.tenant_id,
+      intent.account_id,order_id,order_revision,reservation_id,
+      intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
+      admission.token,intent.side,intent.limit_price_ticks};
+  const auto existing=entries_.find(plan_id);
+  if (existing!=entries_.end())
+    return ready_fields(existing->second.plan,existing->second.intent,
+                        existing->second.admission,
+                        existing->second.reference_binding)==
+                   ready_fields(expected,intent,admission,binding)
+        ? OutboxEnqueueStatusV1::Replay : OutboxEnqueueStatusV1::Conflict;
+  if (!reference_scope_matches(intent,cut.evidence()) ||
+      !market_reference::DurableMarketReferenceV1::verify_current(cut))
+    return OutboxEnqueueStatusV1::Unavailable;
+  for (const auto& [other_id,other]:entries_) {
+    (void)other_id;
+    if (other.admission.token==admission.token)
+      return OutboxEnqueueStatusV1::Conflict;
+  }
+  const auto planned=RoutePlannerV1::plan(plan_id,intent,admission,risk,oms,
+      manifest,registry,sources,order_id,order_revision,reservation_id);
+  if (!planned ||
+      !market_reference::DurableMarketReferenceV1::verify_current(cut))
+    return OutboxEnqueueStatusV1::Unavailable;
+  Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,binding};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;
@@ -318,8 +401,33 @@ OutboxClaimV1 DurableRouteOutboxV1::claim(
   auto& entry=found->second;
   if (entry.state==RouteHandoffStateV1::HandoffUnknown)
     return {OutboxClaimStatusV1::Unknown,{}};
+  if (entry.reference_binding) return {OutboxClaimStatusV1::Unavailable,{}};
   if (!RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
       entry.admission,risk,oms,manifest,registry,sources))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!append_unknown(plan_id)) return {OutboxClaimStatusV1::IoError,{}};
+  entry.state=RouteHandoffStateV1::HandoffUnknown;
+  return {OutboxClaimStatusV1::Claimed,entry.plan};
+}
+OutboxClaimV1 DurableRouteOutboxV1::claim_bound(
+    std::uint64_t plan_id,const risk::DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    const market_reference::TrustedMarketReferenceCutV1& cut) {
+  if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
+  auto& entry=found->second;
+  if (entry.state==RouteHandoffStateV1::HandoffUnknown)
+    return {OutboxClaimStatusV1::Unknown,{}};
+  if (!entry.reference_binding ||
+      *entry.reference_binding!=reference_fields(cut.evidence()) ||
+      !reference_scope_matches(entry.intent,cut.evidence()) ||
+      !market_reference::DurableMarketReferenceV1::verify_current(cut) ||
+      !RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
+          entry.admission,risk,oms,manifest,registry,sources))
     return {OutboxClaimStatusV1::Unavailable,{}};
   if (!append_unknown(plan_id)) return {OutboxClaimStatusV1::IoError,{}};
   entry.state=RouteHandoffStateV1::HandoffUnknown;
