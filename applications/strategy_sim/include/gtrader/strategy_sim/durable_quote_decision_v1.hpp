@@ -22,6 +22,16 @@ struct DurableQuoteDecisionRecordV1 {
   std::uint64_t evaluation_time_ns{};
   QuoteDecisionV1 decision;
 };
+struct DurableCandidateReceiptV1 {
+  std::filesystem::path path;
+  std::uint64_t device{},inode{},record_index{};
+  std::uint32_t frame_crc{};
+  market_reference::MarketReferenceCutV1 reference_cut;
+  contracts::ExecutionIntentV1 intent;
+};
+
+[[nodiscard]] std::uint64_t candidate_receipt_fingerprint(
+    const DurableCandidateReceiptV1& receipt);
 
 // One local, single-writer strategy history for one config and GRF1 cut.
 // Recovery permits historical inspection; append needs a matching current
@@ -64,6 +74,10 @@ public:
   [[nodiscard]] std::size_t size() const noexcept { return records_.size(); }
   [[nodiscard]] std::optional<DurableQuoteDecisionRecordV1> record(
       std::size_t index) const;
+  [[nodiscard]] std::optional<DurableCandidateReceiptV1> candidate_receipt(
+      std::size_t index) const;
+  [[nodiscard]] bool verifies_candidate(
+      const DurableCandidateReceiptV1& receipt) const;
   [[nodiscard]] QuoteDecisionV1 evaluate(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns);

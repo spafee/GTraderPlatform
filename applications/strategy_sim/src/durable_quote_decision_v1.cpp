@@ -183,7 +183,70 @@ QuoteDecisionV1 stale_reference() {
   return {QuoteDecisionStatusV1::Unavailable,
           QuoteDecisionReasonV1::StaleReference,{}};
 }
+bool same_intent(const contracts::ExecutionIntentV1& a,
+                 const contracts::ExecutionIntentV1& b) {
+  return a.intent_id==b.intent_id && a.tenant_id==b.tenant_id &&
+      a.account_id==b.account_id && a.book_id==b.book_id &&
+      a.venue_id==b.venue_id && a.instrument_id==b.instrument_id &&
+      a.side==b.side && a.limit_price_ticks==b.limit_price_ticks &&
+      a.open_quantity_lots==b.open_quantity_lots &&
+      a.risk_admission_token==b.risk_admission_token;
+}
+bool same_reference(const contracts::MarketReferenceV1& a,
+                    const contracts::MarketReferenceV1& b) {
+  return a.currency.id==b.currency.id &&
+      a.currency.revision==b.currency.revision &&
+      a.currency.code==b.currency.code &&
+      a.currency.minor_units==b.currency.minor_units &&
+      a.calendar.id==b.calendar.id &&
+      a.calendar.revision==b.calendar.revision &&
+      a.calendar.zone_label==b.calendar.zone_label &&
+      a.book.tenant_id==b.book.tenant_id &&
+      a.book.account_id==b.book.account_id &&
+      a.book.book_id==b.book.book_id &&
+      a.book.revision==b.book.revision &&
+      a.instrument.venue_id==b.instrument.venue_id &&
+      a.instrument.instrument_id==b.instrument.instrument_id &&
+      a.instrument.revision==b.instrument.revision &&
+      a.instrument.quote_currency_id==b.instrument.quote_currency_id &&
+      a.instrument.calendar_id==b.instrument.calendar_id &&
+      a.instrument.price_tick.coefficient==
+          b.instrument.price_tick.coefficient &&
+      a.instrument.price_tick.scale==b.instrument.price_tick.scale &&
+      a.instrument.lot_size.coefficient==
+          b.instrument.lot_size.coefficient &&
+      a.instrument.lot_size.scale==b.instrument.lot_size.scale &&
+      a.instrument.contract_multiplier.coefficient==
+          b.instrument.contract_multiplier.coefficient &&
+      a.instrument.contract_multiplier.scale==
+          b.instrument.contract_multiplier.scale;
+}
 } // namespace
+
+std::uint64_t candidate_receipt_fingerprint(
+    const DurableCandidateReceiptV1& receipt) {
+  std::uint64_t hash=14695981039346656037ULL;
+  const auto add_byte=[&](std::uint8_t byte) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  };
+  const auto add_u64=[&](std::uint64_t value) {
+    for (int i=7;i>=0;--i)
+      add_byte(static_cast<std::uint8_t>(value>>(i*8)));
+  };
+  const auto path=receipt.path.string();
+  add_u64(path.size());
+  for (const unsigned char byte:path) add_byte(byte);
+  add_u64(receipt.device); add_u64(receipt.inode);
+  add_u64(receipt.record_index); add_u64(receipt.frame_crc);
+  const auto& x=receipt.intent;
+  add_u64(x.intent_id); add_u64(x.tenant_id); add_u64(x.account_id);
+  add_u64(x.book_id); add_u64(x.venue_id); add_u64(x.instrument_id);
+  add_u64(static_cast<std::uint64_t>(x.side));
+  add_u64(std::bit_cast<std::uint64_t>(x.limit_price_ticks));
+  add_u64(x.open_quantity_lots); add_u64(x.risk_admission_token);
+  return hash;
+}
 
 DurableQuoteDecisionV1::DurableQuoteDecisionV1(
     std::filesystem::path path,StrategyIntentConfigV1 config,
@@ -338,6 +401,41 @@ std::optional<DurableQuoteDecisionRecordV1> DurableQuoteDecisionV1::record(
       !market_reference::DurableMarketReferenceV1::verify_historical(
           historical_cut_)) return std::nullopt;
   return records_[index];
+}
+std::optional<DurableCandidateReceiptV1>
+DurableQuoteDecisionV1::candidate_receipt(std::size_t index) const {
+  const auto saved=record(index);
+  if (!saved || saved->decision.status!=QuoteDecisionStatusV1::Candidate ||
+      !saved->decision.intent ||
+      index>std::numeric_limits<std::uint64_t>::max()-1 ||
+      index+1>records_.size()) return std::nullopt;
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || !path_identity_matches())
+    return std::nullopt;
+  const auto crc_at=(index+2)*kFrameSize-8;
+  return DurableCandidateReceiptV1{
+      path_,static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),index+1,
+      static_cast<std::uint32_t>(get(bytes_,crc_at,4)),
+      historical_cut_,*saved->decision.intent};
+}
+bool DurableQuoteDecisionV1::verifies_candidate(
+    const DurableCandidateReceiptV1& receipt) const {
+  if (!receipt.record_index) return false;
+  const auto actual=candidate_receipt(
+      static_cast<std::size_t>(receipt.record_index-1));
+  if (!actual) return false;
+  const auto& a=actual->reference_cut;
+  const auto& b=receipt.reference_cut;
+  return actual->path==receipt.path &&
+      actual->device==receipt.device && actual->inode==receipt.inode &&
+      actual->record_index==receipt.record_index &&
+      actual->frame_crc==receipt.frame_crc &&
+      a.path==b.path && a.device==b.device && a.inode==b.inode &&
+      a.byte_length==b.byte_length && a.prefix_crc==b.prefix_crc &&
+      a.publication_sequence==b.publication_sequence &&
+      same_reference(a.reference,b.reference) &&
+      same_intent(actual->intent,receipt.intent);
 }
 QuoteDecisionV1 DurableQuoteDecisionV1::evaluate(
     const NormalizedTopOfBookV1& quote,std::uint64_t evaluation_time_ns) {

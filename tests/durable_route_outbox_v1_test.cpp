@@ -4,20 +4,54 @@
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/strategy_sim/quote_intent_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 
 #include <cassert>
 #include <filesystem>
+#include <fstream>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <string>
 #include <unistd.h>
 
+namespace {
+void flip_file_byte(const std::filesystem::path& path,
+                    std::streamoff offset) {
+  const auto length=std::filesystem::file_size(path);
+  assert(offset>=0 && static_cast<std::uintmax_t>(offset)<length);
+  std::fstream file(path,std::ios::in|std::ios::out|std::ios::binary);
+  assert(file.is_open());
+  file.seekg(offset);
+  char before{};
+  file.get(before);
+  assert(file.good());
+  const char after=static_cast<char>(static_cast<unsigned char>(before)^1U);
+  assert(after!=before);
+  file.seekp(offset);
+  file.put(after);
+  file.flush();
+  assert(file.good());
+  file.seekg(offset);
+  char observed{};
+  file.get(observed);
+  assert(file.good() && observed==after);
+  file.close();
+  assert(!file.fail() && std::filesystem::file_size(path)==length);
+}
+}
+
 int main() {
   using namespace gtrader;
   std::string pattern="/tmp/gtrader-route-outbox-XXXXXX";
   assert(::mkdtemp(pattern.data()));
   const std::filesystem::path dir(pattern);
+  const auto x_byte=dir/"x-byte";
+  { std::ofstream file(x_byte,std::ios::binary); file.put('X');
+    assert(file.good()); }
+  flip_file_byte(x_byte,0);
+  { std::ifstream file(x_byte,std::ios::binary); char changed{};
+    file.get(changed); assert(file.good() && changed!='X'); }
   const auto ingress_path=dir/"fills.gtw";
   const auto registry_path=dir/"sources.gts";
   const auto manifest_path=dir/"sources.gtm";
@@ -90,6 +124,60 @@ int main() {
          market_reference::ReferencePublishStatusV1::Published);
   const auto cut1=reference_journal.current();
   assert(cut1);
+  const strategy_sim::StrategyIntentConfigV1 decision_config{
+      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
+  const auto decision_path=dir/"decision.gqd";
+  strategy_sim::DurableCandidateReceiptV1 receipt;
+  {
+    strategy_sim::DurableQuoteDecisionV1 decisions(decision_path,
+        decision_config,reference_path,
+        strategy_sim::DecisionJournalOpenModeV1::CreateNew,cut1);
+    assert(decisions.healthy());
+    assert(decisions.evaluate(quote,105).intent);
+    const auto issued=decisions.candidate_receipt(0);
+    assert(issued);
+    receipt=*issued;
+    ems::DurableRouteOutboxV1 bound(dir/"decision-bound.gro");
+    auto changed=routed;
+    ++changed.limit_price_ticks;
+    assert(bound.enqueue_decision_bound(75,changed,*admission,risk,oms,
+        *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
+        ems::OutboxEnqueueStatusV1::Unavailable);
+    assert(!bound.state(75));
+    assert(bound.enqueue_decision_bound(75,routed,*admission,risk,oms,
+        *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
+        ems::OutboxEnqueueStatusV1::Ready);
+    assert(bound.claim(75,risk,oms,*manifest,registry,*sources).status==
+           ems::OutboxClaimStatusV1::Unavailable);
+    assert(bound.claim_bound(75,risk,oms,*manifest,registry,*sources,*cut1)
+               .status==ems::OutboxClaimStatusV1::Unavailable);
+  }
+  {
+    strategy_sim::DurableQuoteDecisionV1 decisions(decision_path,
+        decision_config,reference_path,
+        strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,cut1);
+    ems::DurableRouteOutboxV1 bound(dir/"decision-bound.gro",
+        ems::OutboxOpenModeV1::RecoverExisting);
+    assert(decisions.healthy() && bound.healthy());
+    assert(bound.enqueue_decision_bound(75,routed,*admission,risk,oms,
+        *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
+        ems::OutboxEnqueueStatusV1::Replay);
+    auto wrong=receipt;
+    ++wrong.record_index;
+    assert(bound.enqueue_decision_bound(75,routed,*admission,risk,oms,
+        *manifest,registry,*sources,901,1,801,*cut1,decisions,wrong)==
+        ems::OutboxEnqueueStatusV1::Conflict);
+    assert(bound.claim_decision_bound(75,risk,oms,*manifest,registry,*sources,
+        *cut1,decisions,wrong).status==
+        ems::OutboxClaimStatusV1::Unavailable);
+    assert(bound.claim_decision_bound(75,risk,oms,*manifest,registry,*sources,
+        *cut1,decisions,receipt).status==
+        ems::OutboxClaimStatusV1::Claimed);
+    ems::DurableRouteOutboxV1 pending(dir/"pending-decision.gro");
+    assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
+        *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
+        ems::OutboxEnqueueStatusV1::Ready);
+  }
   const auto bound_path=dir/"bound.gro";
   {
     ems::DurableRouteOutboxV1 bound(bound_path);
@@ -113,6 +201,61 @@ int main() {
            market_reference::ReferencePublishStatusV1::Published);
     const auto cut2=reference_journal.current();
     assert(cut2);
+    {
+      strategy_sim::DurableQuoteDecisionV1 decisions(decision_path,
+          decision_config,reference_path,
+          strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
+      ems::DurableRouteOutboxV1 pending(dir/"pending-decision.gro",
+          ems::OutboxOpenModeV1::RecoverExisting);
+      assert(decisions.healthy() && pending.healthy());
+      assert(pending.claim_decision_bound(76,risk,oms,*manifest,registry,
+          *sources,*cut1,decisions,receipt).status==
+          ems::OutboxClaimStatusV1::Unavailable);
+      assert(pending.claim_bound(76,risk,oms,*manifest,registry,*sources,
+          *cut1).status==ems::OutboxClaimStatusV1::Unavailable);
+      assert(pending.state(76)==ems::RouteHandoffStateV1::Ready);
+    }
+    const auto torn_type4=dir/"torn-decision.gro";
+    std::filesystem::copy_file(dir/"pending-decision.gro",torn_type4);
+    { std::ofstream file(torn_type4,std::ios::app|std::ios::binary);
+      file.put('G'); }
+    {
+      ems::DurableRouteOutboxV1 recovered(torn_type4,
+          ems::OutboxOpenModeV1::RecoverExisting);
+      assert(recovered.healthy() &&
+             recovered.state(76)==ems::RouteHandoffStateV1::Ready);
+      assert(recovered.claim_bound(76,risk,oms,*manifest,registry,*sources,
+          *cut1).status==ems::OutboxClaimStatusV1::Unavailable);
+    }
+    const auto corrupt_type4=dir/"corrupt-decision.gro";
+    std::filesystem::copy_file(dir/"pending-decision.gro",corrupt_type4);
+    // Offset 260 is inside the type-4 frame payload covered by its CRC.
+    flip_file_byte(corrupt_type4,260);
+    {
+      ems::DurableRouteOutboxV1 corrupt(corrupt_type4,
+          ems::OutboxOpenModeV1::RecoverExisting);
+      assert(corrupt.status()==ems::OutboxStatusV1::Corrupt);
+    }
+    const auto changed_gqd=dir/"replaced-decision.gqd";
+    {
+      strategy_sim::DurableQuoteDecisionV1 decisions(changed_gqd,
+          decision_config,reference_path,
+          strategy_sim::DecisionJournalOpenModeV1::CreateNew,cut2);
+      assert(decisions.evaluate(quote,105).intent);
+      const auto proof=decisions.candidate_receipt(0);
+      assert(proof);
+      ems::DurableRouteOutboxV1 pending(dir/"replaced-decision.gro");
+      assert(pending.enqueue_decision_bound(77,routed,*admission,risk,oms,
+          *manifest,registry,*sources,901,1,801,*cut2,decisions,*proof)==
+          ems::OutboxEnqueueStatusV1::Ready);
+      const auto replacement=dir/"replacement-decision.gqd";
+      std::filesystem::copy_file(changed_gqd,replacement);
+      std::filesystem::rename(replacement,changed_gqd);
+      assert(pending.claim_decision_bound(77,risk,oms,*manifest,registry,
+          *sources,*cut2,decisions,*proof).status==
+          ems::OutboxClaimStatusV1::Unavailable);
+      assert(pending.state(77)==ems::RouteHandoffStateV1::Ready);
+    }
     assert(recovered.claim_bound(80,risk,oms,*manifest,registry,*sources,
                                  *cut1).status==
            ems::OutboxClaimStatusV1::Unavailable);
