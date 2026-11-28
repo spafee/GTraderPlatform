@@ -142,6 +142,11 @@ std::optional<std::uint64_t> PreallocatedRiskOmsV1::preload_fingerprint(
   return hash ? hash : 1;
 }
 
+bool PreallocatedRiskOmsV1::pristine_for_replay() const noexcept {
+  // Only apply() advances generation; preload is sealed before replay.
+  return on_owner() && generation_==1;
+}
+
 PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
     const RiskOmsCommandV1& command) const noexcept {
   PreparedRiskOmsV1 result;

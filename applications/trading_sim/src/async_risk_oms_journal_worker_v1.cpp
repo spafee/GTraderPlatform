@@ -168,26 +168,54 @@ bool AsyncRiskOmsJournalWorkerV1::bind_owner() noexcept {
 }
 Grc1SubmitStatusV1 AsyncRiskOmsJournalWorkerV1::try_submit(
     const Grc1RecordV1& record) noexcept {
+  const auto reserved=try_reserve(record);
+  switch (reserved) {
+    case Grc1ReserveStatusV1::Reserved:
+      publish_reserved();
+      return Grc1SubmitStatusV1::Accepted;
+    case Grc1ReserveStatusV1::Backpressure:
+    case Grc1ReserveStatusV1::AlreadyReserved:
+      return Grc1SubmitStatusV1::Backpressure;
+    case Grc1ReserveStatusV1::WrongThread:
+      return Grc1SubmitStatusV1::WrongThread;
+    case Grc1ReserveStatusV1::InvalidRecord:
+      return Grc1SubmitStatusV1::InvalidRecord;
+    case Grc1ReserveStatusV1::SequenceGap:
+      return Grc1SubmitStatusV1::SequenceGap;
+    case Grc1ReserveStatusV1::NotReady:
+      return Grc1SubmitStatusV1::NotReady;
+  }
+  return Grc1SubmitStatusV1::NotReady;
+}
+Grc1ReserveStatusV1 AsyncRiskOmsJournalWorkerV1::try_reserve(
+    const Grc1RecordV1& record) noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id())
-    return Grc1SubmitStatusV1::WrongThread;
+    return Grc1ReserveStatusV1::WrongThread;
   if (!started_.load(std::memory_order_acquire) || faulted() ||
       stop_requested_.load(std::memory_order_acquire))
-    return Grc1SubmitStatusV1::NotReady;
+    return Grc1ReserveStatusV1::NotReady;
+  if (reserved_) return Grc1ReserveStatusV1::AlreadyReserved;
   if (record.identity!=identity_ || !encode_grc1(record))
-    return Grc1SubmitStatusV1::InvalidRecord;
+    return Grc1ReserveStatusV1::InvalidRecord;
   if (record.sequence!=next_submit_sequence_)
-    return Grc1SubmitStatusV1::SequenceGap;
+    return Grc1ReserveStatusV1::SequenceGap;
   if (next_submit_sequence_>receipt_capacity_)
-    return Grc1SubmitStatusV1::Backpressure;
+    return Grc1ReserveStatusV1::Backpressure;
   const auto tail=request_tail_.load(std::memory_order_relaxed);
   const auto head=request_head_.load(std::memory_order_acquire);
-  if (tail-head>=requests_.size()) return Grc1SubmitStatusV1::Backpressure;
+  if (tail-head>=requests_.size()) return Grc1ReserveStatusV1::Backpressure;
   requests_[static_cast<std::size_t>(tail%requests_.size())]=record;
-  request_tail_.store(tail+1,std::memory_order_release);
+  reserved_tail_=tail;
+  reserved_=true;
+  return Grc1ReserveStatusV1::Reserved;
+}
+void AsyncRiskOmsJournalWorkerV1::publish_reserved() noexcept {
+  if (!reserved_ || owner_!=std::this_thread::get_id()) return;
+  request_tail_.store(reserved_tail_+1,std::memory_order_release);
+  reserved_=false;
   if (next_submit_sequence_==std::numeric_limits<std::uint64_t>::max())
     faulted_.store(true,std::memory_order_release);
   else ++next_submit_sequence_;
-  return Grc1SubmitStatusV1::Accepted;
 }
 std::optional<Grc1AckV1> AsyncRiskOmsJournalWorkerV1::try_poll() noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id())
@@ -210,6 +238,12 @@ std::size_t AsyncRiskOmsJournalWorkerV1::pending_acks() const noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id()) return 0;
   const auto head=ack_head_.load(std::memory_order_relaxed);
   const auto tail=ack_tail_.load(std::memory_order_acquire);
+  return static_cast<std::size_t>(tail-head);
+}
+std::size_t AsyncRiskOmsJournalWorkerV1::pending_requests() const noexcept {
+  if (!owner_bound_ || owner_!=std::this_thread::get_id()) return 0;
+  const auto tail=request_tail_.load(std::memory_order_relaxed);
+  const auto head=request_head_.load(std::memory_order_acquire);
   return static_cast<std::size_t>(tail-head);
 }
 std::span<const Grc1RecoveryEntryV1>
@@ -318,6 +352,9 @@ void AsyncRiskOmsJournalWorkerV1::run() noexcept {
         after.st_dev!=info.st_dev || after.st_ino!=info.st_ino ||
         !same_times(info,after))
       status=Grc1WorkerStartStatusV1::IoError;
+    else file_identity_={
+        static_cast<std::uint64_t>(after.st_dev),
+        static_cast<std::uint64_t>(after.st_ino)};
   }
   start_status_.store(status,std::memory_order_release);
   startup_done_.store(true,std::memory_order_release);

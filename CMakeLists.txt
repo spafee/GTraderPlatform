@@ -33,7 +33,8 @@ endif()
 add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
-  applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp)
+  applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp
+  applications/trading_sim/src/commit_gate_v1.cpp)
 target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/trading_sim/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/risk/include"
@@ -42,7 +43,7 @@ target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include")
 target_link_libraries(gtrader_trading_sim PUBLIC
-  gtrader_contracts Threads::Threads)
+  gtrader_contracts gtrader_partition_runtime Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_trading_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -716,6 +717,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME async_risk_oms_journal_v1
     COMMAND gtrader_async_risk_oms_journal_v1_test)
+
+  add_executable(gtrader_commit_gate_v1_test
+    tests/commit_gate_v1_test.cpp)
+  target_link_libraries(gtrader_commit_gate_v1_test PRIVATE
+    gtrader_trading_sim gtrader_partition_runtime)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_commit_gate_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME commit_gate_v1 COMMAND gtrader_commit_gate_v1_test)
 
   # Run manually against a disposable, mounted filesystem with <=64 MiB capacity.
   add_executable(gtrader_ingress_diskfull_probe

@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <cstddef>
+#include <limits>
 
 namespace gtrader::trading_sim {
 namespace {
@@ -55,7 +56,8 @@ bool valid(const Grc1RecordV1& record) noexcept {
          record.identity.preload_fingerprint && record.sequence &&
          command.risk_command_id && command.oms_command_id &&
          command.intent.tenant_id && recordable(record.prepared_status) &&
-         side<=static_cast<std::uint8_t>(contracts::Side::Sell) &&
+         (record.prepared_status==RiskOmsStatusV1::Invalid ||
+          side<=static_cast<std::uint8_t>(contracts::Side::Sell)) &&
          (record.prepared_status!=RiskOmsStatusV1::Ready ||
           (side && record.prospective_token)) &&
          (record.prepared_status==RiskOmsStatusV1::Ready ||
@@ -128,7 +130,7 @@ std::optional<Grc1RecordV1> decode_grc1(
   intent.venue_id=get(frame,at,8);
   intent.instrument_id=get(frame,at,8);
   const auto side=get(frame,at,8);
-  if (side>static_cast<std::uint8_t>(contracts::Side::Sell))
+  if (side>std::numeric_limits<std::uint8_t>::max())
     return std::nullopt;
   intent.side=static_cast<contracts::Side>(side);
   intent.limit_price_ticks=std::bit_cast<std::int64_t>(get(frame,at,8));

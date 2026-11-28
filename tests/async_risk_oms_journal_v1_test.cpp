@@ -80,6 +80,13 @@ int main() {
   const Grc1RecordV1 rejection{
       identity,72,command,RiskOmsStatusV1::Invalid,0};
   assert(encode_grc1(rejection));
+  auto bad_side=rejection;
+  bad_side.command.intent.side=static_cast<contracts::Side>(99);
+  const auto bad_side_frame=encode_grc1(bad_side);
+  assert(bad_side_frame);
+  const auto bad_side_decoded=decode_grc1(*bad_side_frame,identity,72);
+  assert(bad_side_decoded &&
+         static_cast<std::uint8_t>(bad_side_decoded->command.intent.side)==99);
 
   char directory[]="/tmp/gtrader-grc1-worker-XXXXXX";
   assert(::mkdtemp(directory));
@@ -155,6 +162,32 @@ int main() {
     repaired.stop();
   }
   std::filesystem::remove(path);
+  const auto reserved_path=std::filesystem::path(directory)/"reserved.grc1";
+  {
+    std::atomic<bool> pause_reserved{true};
+    Grc1WorkerHooksV1 reserve_hooks;
+    reserve_hooks.pause_before_pop=&pause_reserved;
+    AsyncRiskOmsJournalWorkerV1 worker(
+        reserved_path,identity,2,2,16,reserve_hooks);
+    assert(worker.start()==Grc1WorkerStartStatusV1::Ready);
+    assert(worker.bind_owner());
+    assert(worker.try_reserve(worker_record)==Grc1ReserveStatusV1::Reserved);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    assert(std::filesystem::file_size(reserved_path)==0 &&
+           worker.pending_acks()==0 && worker.pending_requests()==0);
+    worker.publish_reserved();
+    assert(worker.pending_requests()==1);
+    pause_reserved.store(false,std::memory_order_release);
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    std::optional<Grc1AckV1> ack;
+    while (!(ack=worker.try_poll()) &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(ack && ack->sequence==1 && ack->byte_cut==188);
+    worker.stop();
+  }
+  std::filesystem::remove(reserved_path);
   const auto queue_path=std::filesystem::path(directory)/"queue.grc1";
   struct IoObservation {
     std::thread::id owner;

@@ -18,6 +18,10 @@ struct Grc1IdentityV1 {
   std::uint64_t partition{},epoch{},preload_fingerprint{};
   bool operator==(const Grc1IdentityV1&) const = default;
 };
+struct Grc1FileIdentityV1 {
+  std::uint64_t device{},inode{};
+  bool operator==(const Grc1FileIdentityV1&) const = default;
+};
 
 struct Grc1RecordV1 {
   Grc1IdentityV1 identity{};
@@ -40,6 +44,10 @@ enum class Grc1WorkerStartStatusV1 : std::uint8_t {
 };
 enum class Grc1SubmitStatusV1 : std::uint8_t {
   Accepted,Backpressure,WrongThread,InvalidRecord,SequenceGap,NotReady
+};
+enum class Grc1ReserveStatusV1 : std::uint8_t {
+  Reserved,Backpressure,WrongThread,InvalidRecord,SequenceGap,
+  NotReady,AlreadyReserved
 };
 struct Grc1AckV1 {
   Grc1IdentityV1 identity{};
@@ -79,6 +87,7 @@ struct Grc1WorkerHooksV1 {
 class AsyncRiskOmsJournalWorkerV1 {
   std::filesystem::path path_;
   Grc1IdentityV1 identity_{};
+  Grc1FileIdentityV1 file_identity_{};
   Grc1WorkerHooksV1 hooks_{};
   std::vector<Grc1RecordV1> requests_;
   std::vector<Grc1AckV1> acks_;
@@ -95,10 +104,11 @@ class AsyncRiskOmsJournalWorkerV1 {
   std::thread worker_;
   std::thread::id owner_{};
   std::uint64_t next_submit_sequence_{1};
+  std::uint64_t reserved_tail_{};
   std::uint64_t worker_next_sequence_{1},worker_byte_cut_{};
   std::uint32_t worker_crc_running_{0xffffffffU};
   std::size_t recovered_count_{},receipt_capacity_{};
-  bool owner_bound_{},ever_started_{},valid_{};
+  bool owner_bound_{},ever_started_{},valid_{},reserved_{};
   void probe(Grc1IoPointV1 point) const noexcept;
   void run() noexcept;
 public:
@@ -111,13 +121,25 @@ public:
   AsyncRiskOmsJournalWorkerV1& operator=(
       const AsyncRiskOmsJournalWorkerV1&)=delete;
   [[nodiscard]] Grc1WorkerStartStatusV1 start();
+  [[nodiscard]] Grc1IdentityV1 identity() const noexcept { return identity_; }
+  [[nodiscard]] Grc1FileIdentityV1 file_identity() const noexcept {
+    if (!startup_done_.load(std::memory_order_acquire) ||
+        start_status_.load(std::memory_order_acquire)!=
+            Grc1WorkerStartStatusV1::Ready) return {};
+    return file_identity_;
+  }
   [[nodiscard]] bool bind_owner() noexcept;
   [[nodiscard]] Grc1SubmitStatusV1 try_submit(
       const Grc1RecordV1& record) noexcept;
+  [[nodiscard]] Grc1ReserveStatusV1 try_reserve(
+      const Grc1RecordV1& record) noexcept;
+  // Valid only after Reserved on this owner; publication cannot fail.
+  void publish_reserved() noexcept;
   [[nodiscard]] std::optional<Grc1AckV1> try_poll() noexcept;
   [[nodiscard]] std::optional<Grc1WorkerErrorV1>
   try_poll_error() noexcept;
   [[nodiscard]] std::size_t pending_acks() const noexcept;
+  [[nodiscard]] std::size_t pending_requests() const noexcept;
   [[nodiscard]] std::span<const Grc1RecoveryEntryV1> recovered() const noexcept;
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);

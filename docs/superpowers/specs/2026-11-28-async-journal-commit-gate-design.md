@@ -103,7 +103,10 @@ venue, instrument, side, signed limit-price ticks as its 64-bit bit
 pattern, open lots, asserted Risk token, order ID, order revision,
 reservation ID. Prepared status and prospective token are each 8
 bytes, followed by CRC-32 over the preceding 180 bytes and the
-4-byte commit marker. Reserved status/side/type values fail decode.
+4-byte commit marker. Reserved status/type values fail decode. An
+`Invalid` prepared rejection may preserve an invalid one-byte side
+value for exact first-result replay; other statuses require Buy/Sell
+(or zero only where `Invalid` is expected).
 The fingerprint is a deterministic hash of the ordered preload scopes
 and orders, table capacities, partition/epoch and first token; callers
 cannot provide an unchecked arbitrary fingerprint as proof of preload
@@ -130,7 +133,11 @@ enabling submission. The worker never invokes owner-bound
 `prepare/apply`, and the owner never reads the WAL file. Replaying a
 frame recomputes prepared status and token, then the final result, and
 requires exact equality with the stored status/token before moving to
-the next frame. A mismatch leaves the partition unavailable.
+the next frame. A mismatch leaves the partition unavailable. The gate
+requires a pristine sealed Risk/OMS instance before replay; a matching
+preload fingerprint alone cannot authorize a pre-applied unjournaled
+admission or hold. It pins the worker's startup file device/inode before
+accepting any fresh ACK.
 No send eligibility is restored by replay alone: the Outbox state and
 external session must be separately reconciled. Crash after fsync but
 before ACK is replay-safe; retry with the same IDs returns the first

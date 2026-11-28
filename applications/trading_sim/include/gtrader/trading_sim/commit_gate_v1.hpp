@@ -1,0 +1,109 @@
+#pragma once
+
+#include <gtrader/trading_sim/async_risk_oms_journal_v1.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <thread>
+
+namespace gtrader::trading_sim {
+
+struct Grc1WorkerPortV1 {
+  void* context{};
+  Grc1IdentityV1 (*identity)(void*) noexcept{};
+  Grc1FileIdentityV1 (*file_identity)(void*) noexcept{};
+  std::span<const Grc1RecoveryEntryV1> (*recovered)(void*) noexcept{};
+  Grc1ReserveStatusV1 (*reserve)(void*,const Grc1RecordV1&) noexcept{};
+  void (*publish_reserved)(void*) noexcept{};
+  std::optional<Grc1AckV1> (*poll_ack)(void*) noexcept{};
+  std::optional<Grc1WorkerErrorV1> (*poll_error)(void*) noexcept{};
+};
+[[nodiscard]] Grc1WorkerPortV1 make_grc1_worker_port(
+    AsyncRiskOmsJournalWorkerV1& worker) noexcept;
+
+enum class CommitGateInitStatusV1 : std::uint8_t {
+  Ready,WrongThread,ConfigMismatch,StateNotPristine,ReplayMismatch,InvalidPort,
+  AlreadyInitialized
+};
+enum class CommitGateSubmitStatusV1 : std::uint8_t {
+  TransportAccepted,Busy,Backpressure,Replay,Unrecordable,
+  Faulted,WrongThread
+};
+enum class CommitGatePrepareStatusV1 : std::uint8_t {
+  Ready,RetryLater,Replay,Unrecordable,Fatal,WrongThread
+};
+struct CommitGateSubmitResultV1 {
+  CommitGateSubmitStatusV1 status{CommitGateSubmitStatusV1::Faulted};
+  RiskOmsStatusV1 prepared_status{RiskOmsStatusV1::Invalid};
+};
+
+class CommitGateV1;
+class VerifiedRiskOmsCutV1 {
+  friend class CommitGateV1;
+  Grc1AckV1 ack_{};
+  RiskOmsCommandV1 command_{};
+  risk::AdmissionV1 admission_{};
+  oms::ReservationView hold_{};
+  VerifiedRiskOmsCutV1(Grc1AckV1 ack,RiskOmsCommandV1 command,
+      risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
+      :ack_(ack),command_(command),admission_(admission),hold_(hold) {}
+public:
+  VerifiedRiskOmsCutV1(const VerifiedRiskOmsCutV1&)=default;
+  VerifiedRiskOmsCutV1& operator=(const VerifiedRiskOmsCutV1&)=default;
+  [[nodiscard]] const Grc1AckV1& ack() const noexcept { return ack_; }
+  [[nodiscard]] const RiskOmsCommandV1& command() const noexcept {
+    return command_;
+  }
+  [[nodiscard]] const risk::AdmissionV1& admission() const noexcept {
+    return admission_;
+  }
+  [[nodiscard]] const oms::ReservationView& hold() const noexcept {
+    return hold_;
+  }
+};
+
+enum class CommitGatePollStatusV1 : std::uint8_t {
+  Idle,Pending,BusinessApplied,Faulted,WrongThread
+};
+struct CommitGatePollResultV1 {
+  CommitGatePollStatusV1 status{CommitGatePollStatusV1::Idle};
+  RiskOmsResultV1 business{};
+  std::optional<VerifiedRiskOmsCutV1> cut;
+};
+
+// One owner, one pending economic command. A replayed GRC1 record never
+// yields a fresh VerifiedRiskOmsCutV1.
+class CommitGateV1 {
+  struct Pending {
+    Grc1RecordV1 record{};
+    PreparedRiskOmsV1 prepared{};
+    std::uint32_t frame_crc{};
+    bool published{};
+  };
+  PreallocatedRiskOmsV1& state_;
+  Grc1WorkerPortV1 port_{};
+  std::uint64_t partition_{},epoch_{},next_sequence_{1},last_cut_{},
+      file_device_{},file_inode_{};
+  std::uint32_t crc_running_{0xffffffffU};
+  std::thread::id owner_{};
+  std::optional<Pending> pending_;
+  RiskOmsStatusV1 last_prepared_status_{RiskOmsStatusV1::Invalid};
+  bool initialized_{},faulted_{};
+  void fail() noexcept { faulted_=true; pending_.reset(); }
+public:
+  CommitGateV1(PreallocatedRiskOmsV1& state,Grc1WorkerPortV1 port,
+      std::uint64_t partition,std::uint64_t epoch) noexcept
+      :state_(state),port_(port),partition_(partition),epoch_(epoch) {}
+  [[nodiscard]] CommitGateInitStatusV1 initialize() noexcept;
+  [[nodiscard]] CommitGateSubmitResultV1 submit(
+      const RiskOmsCommandV1& command) noexcept;
+  [[nodiscard]] CommitGatePrepareStatusV1 prepare_submission(
+      const RiskOmsCommandV1& command) noexcept;
+  // Valid after Ready on this owner; publishes the reserved request once.
+  void publish_prepared() noexcept;
+  [[nodiscard]] CommitGatePollResultV1 poll() noexcept;
+  [[nodiscard]] bool faulted() const noexcept { return faulted_; }
+};
+
+} // namespace gtrader::trading_sim
