@@ -1,0 +1,203 @@
+#include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <new>
+#include <thread>
+#include <unistd.h>
+
+using namespace gtrader;
+namespace {
+thread_local bool count_allocation{};
+thread_local std::size_t allocation_count{};
+}
+void* operator new(std::size_t size) {
+  if (count_allocation) ++allocation_count;
+  if (void* value=std::malloc(size)) return value;
+  throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value,std::size_t) noexcept { std::free(value); }
+
+int main() {
+  char directory[]="/tmp/gtrader-ingress-projection-XXXXXX";
+  assert(::mkdtemp(directory));
+  const std::filesystem::path root(directory);
+  const auto ingress_path=root/"fills.gtw";
+  const auto outbox_path=root/"routes.gro2";
+  const auto grc_path=root/"commands.grc1";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  execution::IngressFileIdentityV1 identity{};
+  {
+    execution::ExecutionIngressJournal journal(ingress_path,stream);
+    assert(journal.healthy());
+    identity=*journal.file_identity();
+  }
+  {
+    // A persisted GRO2 V2 Unknown fixture. The separate Outbox tests cover
+    // the evidence checks required to write this record in the first place.
+    ems::Gro2WalV1 wal(outbox_path);
+    assert(wal.healthy());
+    ems::Gro2RecordV1 ready{};
+    ready.version=2;
+    for (auto& field:ready.fields) field=1;
+    ready.fields[0]=85; ready.fields[1]=100;
+    ready.fields[2]=1; ready.fields[3]=10;
+    ready.fields[4]=901; ready.fields[5]=1;
+    ready.fields[6]=801; ready.fields[7]=7;
+    ready.fields[8]=99; ready.fields[9]=4;
+    ready.fields[10]=1; ready.fields[11]=1;
+    ready.fields[12]=100; ready.fields[46]=31;
+    ready.fields[47]=0;
+    assert(wal.append_ready(ready)==ems::Gro2ReadyStatusV1::Appended);
+    assert(wal.append_unknown(85)==ems::Gro2UnknownStatusV1::Appended);
+    ready.fields[0]=86;
+    ready.fields[10]=2;
+    assert(wal.append_ready(ready)==ems::Gro2ReadyStatusV1::Appended);
+  }
+  trading_sim::PreallocatedRiskOmsV1 state(1,1,1,1,1,1,2,1);
+  assert(state.preload_limit({1,10,99},4));
+  assert(state.preload_order({1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(state.seal());
+  trading_sim::RiskOmsCommandV1 command{};
+  command.risk_command_id=1;
+  command.oms_command_id=11;
+  command.intent={100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+  command.order_id=901;
+  command.order_revision=1;
+  command.reservation_id=801;
+  assert(state.apply(state.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+
+  execution::TradeReportV1 report{};
+  report.envelope={41,1,7,90,1,85,700,1};
+  report.execution_id=601;
+  report.order_id=901;
+  report.order_revision=1;
+  report.account_id=10;
+  report.venue_session_id=31;
+  report.venue_id=7;
+  report.instrument_id=99;
+  report.side=contracts::Side::Buy;
+  report.quantity_lots=2;
+  report.price_ticks=100;
+  std::optional<execution_projection::ResolvedIngressEventV1> resolved;
+  std::optional<execution_projection::ResolvedIngressEventV1> informational;
+  std::thread background([&] {
+    ems::DurableGrc1RouteOutboxV1 outbox(outbox_path,grc_path,
+        ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(outbox.healthy());
+    execution_projection::BackgroundIngressResolverV1 resolver(outbox);
+    execution::AsyncIngressWorkerV1 worker(ingress_path,stream,identity,2,2,2);
+    assert(worker.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(worker.bind_owner());
+    const auto wait_completion=[&] {
+      const auto deadline=std::chrono::steady_clock::now()+
+          std::chrono::seconds(5);
+      std::optional<execution::AsyncIngressCompletionV1> completion;
+      while (!(completion=worker.try_poll()) &&
+             std::chrono::steady_clock::now()<deadline)
+        std::this_thread::yield();
+      return completion;
+    };
+    assert(worker.try_submit_trade(report)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    auto completion=wait_completion();
+    assert(completion && completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    {
+      runtime::HotPathIoScopeV1 guard;
+      assert(resolver.resolve(*completion).status==
+             execution_projection::ResolveStatusV1::WrongThread);
+    }
+    const auto result=resolver.resolve(*completion);
+    assert(result.status==execution_projection::ResolveStatusV1::Resolved);
+    resolved=result.event;
+    const runtime::EventEnvelopeV1 info{42,1,7,90,2,85,700,1};
+    assert(worker.try_submit_non_economic(info)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    completion=wait_completion();
+    assert(completion && completion->status==
+           execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic);
+    const auto info_result=resolver.resolve(*completion);
+    assert(info_result.status==
+           execution_projection::ResolveStatusV1::Resolved);
+    informational=info_result.event;
+    auto wrong_session=report;
+    wrong_session.envelope.event_id=43;
+    wrong_session.envelope.producer_sequence=3;
+    wrong_session.execution_id=602;
+    wrong_session.venue_session_id=32;
+    assert(worker.try_submit_trade(wrong_session)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    completion=wait_completion();
+    assert(completion && completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    assert(resolver.resolve(*completion).status==
+           execution_projection::ResolveStatusV1::Unavailable);
+    auto ready_only=wrong_session;
+    ready_only.envelope.event_id=44;
+    ready_only.envelope.producer_sequence=4;
+    ready_only.envelope.correlation_id=86;
+    ready_only.execution_id=603;
+    ready_only.venue_session_id=31;
+    assert(worker.try_submit_trade(ready_only)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    completion=wait_completion();
+    assert(completion && completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    assert(resolver.resolve(*completion).status==
+           execution_projection::ResolveStatusV1::Unavailable);
+    worker.stop();
+  });
+  background.join();
+  assert(resolved && informational);
+  execution_projection::AppliedIngressProjectionV1 projection(
+      state,stream,identity);
+  assert(projection.apply(*informational).status==
+         execution_projection::ApplyIngressStatusV1::OutOfOrder);
+  auto wrong_file=identity;
+  ++wrong_file.inode;
+  execution_projection::AppliedIngressProjectionV1 wrong_source(
+      state,stream,wrong_file);
+  assert(wrong_source.apply(*resolved).status==
+         execution_projection::ApplyIngressStatusV1::WrongSource);
+  std::atomic<execution_projection::ApplyIngressStatusV1> other_status{};
+  std::thread outsider([&] {
+    other_status.store(projection.apply(*resolved).status);
+  });
+  outsider.join();
+  assert(other_status.load()==
+         execution_projection::ApplyIngressStatusV1::WrongThread);
+  execution_projection::ApplyIngressResultV1 applied;
+  count_allocation=true;
+  {
+    runtime::HotPathIoScopeV1 guard;
+    applied=projection.apply(*resolved);
+  }
+  count_allocation=false;
+  assert(allocation_count==0);
+  assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied);
+  assert(applied.cut && applied.cut->source.prefix.sequence==1);
+  assert(state.reserved_lots({1,10,99})==2);
+  assert(state.order_view(1,901)->executed==2);
+  assert(state.position_lots(1,10,99)==2);
+  assert(projection.apply(*resolved).status==
+         execution_projection::ApplyIngressStatusV1::Replay);
+  assert(state.position_lots(1,10,99)==2);
+  const auto info_applied=projection.apply(*informational);
+  assert(info_applied.status==
+         execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
+  assert(info_applied.cut && info_applied.cut->source.prefix.sequence==2);
+  assert(state.position_lots(1,10,99)==2);
+  std::filesystem::remove_all(root);
+}

@@ -155,3 +155,21 @@ The first implementation commit covers step 1, then work proceeds through
 the remaining steps before treating P0-4 as accepted. Process-kill,
 multi-source correction, real venue recovery, and cross-node fencing remain
 separate Issue #73/#4 acceptance work even after this local chain passes.
+
+## Current implementation boundary
+
+`BackgroundIngressResolverV1` is the storage-side join for a classified
+`AsyncIngressWorkerV1` completion and a persisted GRO2 V2
+`HandoffUnknown` route. It checks route/session scope and emits an immutable
+value. `AppliedIngressProjectionV1` consumes that value on a distinct owner
+thread, advances preallocated Risk/OMS/Position together, and publishes a
+process-local, single-source applied cut only after success. A non-economic
+classification advances that cut without changing business quantities.
+The owner path does not read the WAL or Outbox.
+
+The caller currently transfers this value between threads. An owned bounded
+bridge ring, complete startup replay, GRC2 causal commands, manifest-wide
+cuts, and nonempty-source Outbox validation remain required before fresh
+post-fill admission or route claims can use this cut. A resolver failure
+leaves the owner cut behind the durable source and must stop fresh claims;
+the volatile cut is not itself a durable authorization.
