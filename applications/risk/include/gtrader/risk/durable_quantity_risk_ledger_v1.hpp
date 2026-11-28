@@ -200,6 +200,9 @@ public:
       const oms::DurableReservationLedger& oms);
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots(
       QuantityRiskScopeV1 scope) const;
+  // Read-only replayed GRK liabilities at one validated local evidence cut.
+  [[nodiscard]] std::optional<RiskLiabilitySnapshotV1>
+  liabilities_snapshot() const;
 };
 
 } // namespace gtrader::risk

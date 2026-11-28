@@ -253,7 +253,8 @@ int main() {
         transition->path(),retired->path(),dir/"current.gtm5",
         *archive,registry,*latest);
     assert(proof && proof->retired_stream().epoch==old_stream.epoch &&
-           proof->terminal_sequence()==old.last_classified_sequence());
+           proof->terminal_sequence()==old.last_classified_sequence() &&
+           proof->archive_cut()==archive->bound_cut());
     assert(execution_flow::RetiredLineageProofV1::recover(
         transition->path(),retired->path(),dir/"current.gtm5",
         *archive,registry,*latest,anchor_cut));
@@ -352,6 +353,13 @@ int main() {
            with_active_fill->combined.position.delta_lots(1,10,99)==5 &&
            with_active_fill->combined.risk_reserved_lots==0 &&
            roles_are_complete(*with_active_fill));
+    const auto liabilities=risk.liabilities_snapshot();
+    assert(liabilities && liabilities->scopes.size()==1 &&
+           liabilities->scopes[0].scope==
+               (risk::QuantityRiskScopeV1{1,10,99}) &&
+           liabilities->scopes[0].maximum_lots==5 &&
+           liabilities->scopes[0].reserved_lots==0 &&
+           liabilities->tokens.size()==2);
     const auto alien=execution_flow::DurableSourceManifestV1::publish(
         dir/"alien.gtm",1,registry,
         {old_stream,next_stream,third_stream});
@@ -512,6 +520,11 @@ int main() {
            adjusted->combined.risk_reserved_lots==4 &&
            roles_are_complete(*adjusted) &&
            oms.snapshot(1,901)->executed==0);
+    const auto corrected_liabilities=risk.liabilities_snapshot();
+    assert(corrected_liabilities &&
+           corrected_liabilities->scopes.size()==1 &&
+           corrected_liabilities->scopes[0].reserved_lots==4 &&
+           corrected_liabilities->tokens.size()==2);
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(registry_path,

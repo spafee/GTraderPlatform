@@ -1635,4 +1635,18 @@ std::optional<std::uint64_t> DurableQuantityRiskLedgerV1::reserved_lots(
   return ledger_.reserved_lots(scope);
 }
 
+std::optional<RiskLiabilitySnapshotV1>
+DurableQuantityRiskLedgerV1::liabilities_snapshot() const {
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !correction_evidence_matches() || !pending_corrections_.empty() ||
+      !raw_corrections_caught_up())
+    return std::nullopt;
+  auto snapshot=ledger_.liabilities_snapshot();
+  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+      !correction_evidence_matches() || !pending_corrections_.empty() ||
+      !raw_corrections_caught_up())
+    return std::nullopt;
+  return snapshot;
+}
+
 } // namespace gtrader::risk

@@ -30,6 +30,21 @@ struct BoundRiskAdmissionV1 {
   std::uint64_t order_id{},order_revision{},reservation_id{};
 };
 
+struct RiskScopeLiabilityV1 {
+  QuantityRiskScopeV1 scope{};
+  std::uint64_t maximum_lots{},reserved_lots{};
+};
+struct RiskTokenLiabilityV1 {
+  AdmissionV1 admission{};
+  std::uint64_t remaining_lots{},cancelled_pending_late_fill{};
+  std::uint64_t order_id{},order_revision{},reservation_id{};
+  std::optional<contracts::ExternalCancelConfirmedV1> cancel_fact;
+};
+struct RiskLiabilitySnapshotV1 {
+  std::vector<RiskScopeLiabilityV1> scopes;
+  std::vector<RiskTokenLiabilityV1> tokens;
+};
+
 enum class AdmissionStatusV1 : std::uint8_t {
   Accepted, Replay, Invalid, MissingLimit, LimitExceeded,
   IdempotencyConflict, DurabilityError, CorrectionPending
@@ -119,6 +134,7 @@ public:
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id) const;
   [[nodiscard]] std::vector<BoundRiskAdmissionV1> bound_admissions() const;
+  [[nodiscard]] RiskLiabilitySnapshotV1 liabilities_snapshot() const;
   // nullopt means the scoped identity exists with a different token/lots.
   [[nodiscard]] std::optional<bool> fill_match(
       std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,

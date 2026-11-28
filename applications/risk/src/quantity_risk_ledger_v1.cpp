@@ -147,6 +147,21 @@ QuantityRiskLedgerV1::bound_admissions() const {
   return result;
 }
 
+RiskLiabilitySnapshotV1 QuantityRiskLedgerV1::liabilities_snapshot() const {
+  RiskLiabilitySnapshotV1 result;
+  result.scopes.reserve(limits_.size());
+  result.tokens.reserve(active_.size());
+  for (const auto& [scope,limit]:limits_)
+    result.scopes.push_back({scope,limit.maximum,limit.reserved});
+  for (const auto& [token,active]:active_) {
+    (void)token;
+    result.tokens.push_back({active.admission,active.remaining,
+        active.cancelled_pending_late_fill,active.order_id,
+        active.order_revision,active.reservation_id,active.cancel_fact});
+  }
+  return result;
+}
+
 std::optional<bool> QuantityRiskLedgerV1::fill_match(
     std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
     std::uint64_t session,std::uint64_t execution_id,
