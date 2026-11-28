@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <vector>
 
 namespace gtrader::execution_flow {
 
@@ -20,6 +21,10 @@ class RetiredLineageProofV1 {
   std::array<std::uint64_t,4> transition_cut_{};
   std::array<std::uint64_t,4> history_cut_{};
   std::array<std::uint64_t,4> current_cut_{};
+  std::filesystem::path transition_path_,history_path_,current_path_;
+  std::filesystem::path archive_path_;
+  std::array<std::uint64_t,4> archive_cut_{};
+  std::vector<ActiveSourcePrefixCutV1> covered_;
 
 public:
   [[nodiscard]] static std::optional<RetiredLineageProofV1> recover(
@@ -49,6 +54,23 @@ public:
   [[nodiscard]] std::array<std::uint64_t,4> current_cut() const noexcept {
     return current_cut_;
   }
+  [[nodiscard]] const std::filesystem::path& transition_path() const noexcept {
+    return transition_path_;
+  }
+  [[nodiscard]] const std::filesystem::path& history_path() const noexcept {
+    return history_path_;
+  }
+  [[nodiscard]] const std::filesystem::path& current_path() const noexcept {
+    return current_path_;
+  }
+  [[nodiscard]] const std::filesystem::path& archive_path() const noexcept {
+    return archive_path_;
+  }
+  [[nodiscard]] std::array<std::uint64_t,4> archive_cut() const noexcept {
+    return archive_cut_;
+  }
+  [[nodiscard]] const std::vector<ActiveSourcePrefixCutV1>& covered_cuts()
+      const noexcept { return covered_; }
 };
 
 } // namespace gtrader::execution_flow

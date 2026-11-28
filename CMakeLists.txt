@@ -61,6 +61,8 @@ target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/historical_fact_archive_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/retired_lineage_proof_v1.cpp)
+target_sources(gtrader_execution_flow PRIVATE
+  applications/execution_flow/src/materialized_baseline_format_v1.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
@@ -154,6 +156,8 @@ add_library(gtrader_source_retirement_sim STATIC
   applications/source_retirement/src/retirement_history_v1.cpp
   applications/source_retirement/src/successor_manifest_v1.cpp
   applications/source_retirement/src/current_retirement_view_v1.cpp)
+target_sources(gtrader_source_retirement_sim PRIVATE
+  applications/source_retirement/src/materialized_baseline_v1.cpp)
 target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC

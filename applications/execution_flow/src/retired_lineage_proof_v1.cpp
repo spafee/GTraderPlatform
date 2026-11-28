@@ -532,6 +532,13 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
   proof.transition_cut_=transition_bound;
   proof.history_cut_=history_frame->cut;
   proof.current_cut_=current_frame->cut;
+  proof.transition_path_=transition_path;
+  proof.history_path_=history_path;
+  proof.current_path_=current_path;
+  proof.archive_path_=archive.path();
+  proof.archive_cut_=archive.bound_cut();
+  for (const auto& source:archive.sources())
+    proof.covered_.push_back(source.prefix);
   return proof;
 }
 

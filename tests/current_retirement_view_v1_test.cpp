@@ -2,6 +2,7 @@
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/execution_flow/historical_fact_archive_v1.hpp>
 #include <gtrader/execution_flow/retired_lineage_proof_v1.hpp>
+#include <gtrader/source_retirement/materialized_baseline_v1.hpp>
 
 #include <algorithm>
 #ifdef NDEBUG
@@ -253,7 +254,8 @@ int main() {
         transition->path(),retired->path(),dir/"current.gtm5",
         *archive,registry,*latest);
     assert(proof && proof->retired_stream().epoch==old_stream.epoch &&
-           proof->terminal_sequence()==old.last_classified_sequence());
+           proof->terminal_sequence()==old.last_classified_sequence() &&
+           proof->archive_cut()==archive->bound_cut());
     assert(execution_flow::RetiredLineageProofV1::recover(
         transition->path(),retired->path(),dir/"current.gtm5",
         *archive,registry,*latest,anchor_cut));
@@ -352,6 +354,147 @@ int main() {
            with_active_fill->combined.position.delta_lots(1,10,99)==5 &&
            with_active_fill->combined.risk_reserved_lots==0 &&
            roles_are_complete(*with_active_fill));
+    const auto liabilities=risk.liabilities_snapshot();
+    assert(liabilities && liabilities->scopes.size()==1 &&
+           liabilities->scopes[0].scope==
+               (risk::QuantityRiskScopeV1{1,10,99}) &&
+           liabilities->scopes[0].maximum_lots==5 &&
+           liabilities->scopes[0].reserved_lots==0 &&
+           liabilities->tokens.size()==2);
+    const auto replayed_liabilities=risk.replay_liabilities_snapshot(
+        oms,sources,{});
+    assert(replayed_liabilities &&
+           replayed_liabilities->scopes.size()==liabilities->scopes.size() &&
+           replayed_liabilities->tokens.size()==liabilities->tokens.size() &&
+           replayed_liabilities->scopes[0].reserved_lots==0);
+    const auto risk_before_external_append=risk.journal_position();
+    assert(risk_before_external_append);
+    const int risk_append_fd=::open(risk_path.c_str(),O_WRONLY|O_APPEND);
+    assert(risk_append_fd>=0);
+    const std::uint8_t rogue_byte=0x7fU;
+    assert(::write(risk_append_fd,&rogue_byte,1)==1 &&
+           ::fsync(risk_append_fd)==0 && ::close(risk_append_fd)==0);
+    assert(!risk.liabilities_snapshot());
+    fs::resize_file(risk_path,(*risk_before_external_append)[2]);
+    assert(risk.liabilities_snapshot());
+    const int risk_tamper_fd=::open(risk_path.c_str(),O_RDWR);
+    assert(risk_tamper_fd>=0);
+    std::uint8_t risk_byte{};
+    assert(::pread(risk_tamper_fd,&risk_byte,1,20)==1);
+    const std::uint8_t changed_risk_byte=risk_byte^1U;
+    assert(::pwrite(risk_tamper_fd,&changed_risk_byte,1,20)==1 &&
+           ::fsync(risk_tamper_fd)==0);
+    assert(!risk.liabilities_snapshot());
+    assert(::pwrite(risk_tamper_fd,&risk_byte,1,20)==1 &&
+           ::fsync(risk_tamper_fd)==0 && ::close(risk_tamper_fd)==0);
+    assert(risk.liabilities_snapshot());
+    assert(!source_retirement::MaterializedBaselineV1::publish(
+        dir/"stale-baseline.ghb",*retired,*anchor,*transition,history,
+        current,*archive));
+    const auto covered=execution_flow::HistoricalFactArchiveV1::publish(
+        dir/"baseline-history.gha",registry,*latest,
+        {{&old,nullptr},{&next,nullptr},{&third,nullptr}});
+    assert(covered);
+    const auto old_cut_before_baseline=old.validated_wal_cut();
+    const auto old_identity_before_baseline=old.file_identity();
+    assert(old_cut_before_baseline && old_identity_before_baseline);
+    assert(!source_retirement::MaterializedBaselineV1::publish(
+        dir/"failed-baseline.ghb",*retired,*anchor,*transition,history,
+        current,*covered,[](int) { return -1; }));
+    const auto baseline=source_retirement::MaterializedBaselineV1::publish(
+        dir/"baseline.ghb",*retired,*anchor,*transition,history,current,
+        *covered);
+    assert(baseline && baseline->reference().archive_cut==
+                           covered->bound_cut() &&
+           baseline->reference().archive_version==1 &&
+           baseline->reference().baseline_version==1);
+    const auto old_identity_after_baseline=old.file_identity();
+    assert(old.validated_wal_cut()==old_cut_before_baseline &&
+           old_identity_after_baseline &&
+           old_identity_after_baseline->device==
+               old_identity_before_baseline->device &&
+           old_identity_after_baseline->inode==
+               old_identity_before_baseline->inode);
+    const auto baseline_proof=execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),anchor->path(),*covered,registry,
+        *latest,anchor_cut);
+    assert(baseline_proof);
+    int sync_calls{};
+    assert(!source_retirement::MaterializedBaselineV1::publish(
+        dir/"uncertain-seal.ghb",*retired,*anchor,*transition,history,
+        current,*covered,[&](int) { return ++sync_calls==2 ? -1 : 0; }));
+    assert(sync_calls==2);
+    assert(!execution_flow::MaterializedBaselineFormatV1::recover(
+        dir/"uncertain-seal.ghb",{},*baseline_proof,*covered,registry,
+        *latest));
+    const auto decoded=execution_flow::MaterializedBaselineFormatV1::recover(
+        baseline->reference().baseline_path,
+        baseline->reference().baseline_cut,*baseline_proof,*covered,registry,
+        *latest);
+    assert(decoded && decoded->payload().lots.size()==1 &&
+           decoded->payload().lots[0].lots==5 &&
+           decoded->payload().risk_scopes.size()==1 &&
+           decoded->payload().risk_scopes[0].reserved_lots==0 &&
+           decoded->payload().risk_tokens.size()==2 &&
+           decoded->payload().execution_identities.size()==2 &&
+           decoded->payload().execution_identities[0]==
+               (execution_flow::MaterializedFactIdentityV1{1,7,4001,500}) &&
+           decoded->payload().execution_identities[1]==
+               (execution_flow::MaterializedFactIdentityV1{1,7,4002,501}) &&
+           decoded->payload().correction_identities.empty());
+    auto forged_payload=decoded->payload();
+    forged_payload.lots[0].lots=123;
+    const auto forged_format=execution_flow::MaterializedBaselineFormatV1::
+        publish(dir/"forged-economics.ghb",*baseline_proof,forged_payload,
+                *covered,registry,*latest);
+    assert(forged_format);
+    assert(!source_retirement::MaterializedBaselineV1::recover(
+        forged_format->reference().baseline_path,forged_format->bound_cut(),
+        *baseline_proof,*covered,current));
+    const auto restored_baseline=source_retirement::MaterializedBaselineV1::
+        recover(baseline->reference().baseline_path,
+                baseline->reference().baseline_cut,*baseline_proof,*covered,
+                current);
+    assert(restored_baseline &&
+           restored_baseline->reference().archive_cut==covered->bound_cut());
+    const auto copied_baseline=dir/"copied-baseline.ghb";
+    fs::copy_file(baseline->reference().baseline_path,copied_baseline);
+    assert(!execution_flow::MaterializedBaselineFormatV1::recover(
+        copied_baseline,baseline->reference().baseline_cut,*baseline_proof,
+        *covered,registry,*latest));
+    fs::resize_file(copied_baseline,fs::file_size(copied_baseline)-1);
+    assert(!execution_flow::MaterializedBaselineFormatV1::recover(
+        copied_baseline,{},*baseline_proof,*covered,registry,*latest));
+    fs::remove(copied_baseline);
+    fs::copy_file(baseline->reference().baseline_path,copied_baseline);
+    {
+      const int baseline_fd=::open(copied_baseline.c_str(),O_RDWR);
+      assert(baseline_fd>=0);
+      std::uint8_t value{};
+      assert(::pread(baseline_fd,&value,1,35)==1);
+      value^=1;
+      assert(::pwrite(baseline_fd,&value,1,35)==1 &&
+             ::fsync(baseline_fd)==0 && ::close(baseline_fd)==0);
+    }
+    assert(!execution_flow::MaterializedBaselineFormatV1::recover(
+        copied_baseline,{},*baseline_proof,*covered,registry,*latest));
+    const int archive_fd=::open(covered->path().c_str(),O_RDWR);
+    assert(archive_fd>=0);
+    std::uint8_t archive_byte{};
+    assert(::pread(archive_fd,&archive_byte,1,35)==1);
+    const std::uint8_t damaged_archive_byte=archive_byte^1U;
+    assert(::pwrite(archive_fd,&damaged_archive_byte,1,35)==1 &&
+           ::fsync(archive_fd)==0);
+    assert(!source_retirement::MaterializedBaselineV1::recover(
+        baseline->reference().baseline_path,
+        baseline->reference().baseline_cut,*baseline_proof,*covered,
+        current));
+    assert(::pwrite(archive_fd,&archive_byte,1,35)==1 &&
+           ::fsync(archive_fd)==0 && ::close(archive_fd)==0);
+    assert(source_retirement::MaterializedBaselineV1::recover(
+        baseline->reference().baseline_path,
+        baseline->reference().baseline_cut,*baseline_proof,*covered,
+        current));
     const auto alien=execution_flow::DurableSourceManifestV1::publish(
         dir/"alien.gtm",1,registry,
         {old_stream,next_stream,third_stream});
@@ -391,6 +534,14 @@ int main() {
         *retired,*transition,history,current,{1,10,99}));
     assert(risk_checkpoint.capture(*latest,registry,risk,oms,sources,{}));
     assert(position_checkpoint.capture(1,*latest,registry,oms,{},sources));
+    assert(execution_flow::MaterializedBaselineFormatV1::recover(
+        baseline->reference().baseline_path,
+        baseline->reference().baseline_cut,*baseline_proof,*covered,registry,
+        *latest));
+    assert(!source_retirement::MaterializedBaselineV1::recover(
+        baseline->reference().baseline_path,
+        baseline->reference().baseline_cut,*baseline_proof,*covered,
+        current));
     assert(source_retirement::CurrentRetirementViewV1::read_combined(
         *retired,*transition,history,current,{1,10,99}));
     auto invalid=current;
@@ -512,6 +663,16 @@ int main() {
            adjusted->combined.risk_reserved_lots==4 &&
            roles_are_complete(*adjusted) &&
            oms.snapshot(1,901)->executed==0);
+    const auto corrected_liabilities=risk.liabilities_snapshot();
+    assert(corrected_liabilities &&
+           corrected_liabilities->scopes.size()==1 &&
+           corrected_liabilities->scopes[0].reserved_lots==4 &&
+           corrected_liabilities->tokens.size()==2);
+    const auto replayed_corrected=risk.replay_liabilities_snapshot(
+        oms,sources,{{&third,&corrections,&recovery,&oms}});
+    assert(replayed_corrected && replayed_corrected->scopes.size()==1 &&
+           replayed_corrected->scopes[0].reserved_lots==4 &&
+           replayed_corrected->tokens.size()==2);
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(registry_path,
@@ -585,6 +746,35 @@ int main() {
         risk::CorrectionReconcileStatusV1::Replay);
     assert(oms.snapshot(1,901)->executed==0 &&
            risk.reserved_lots({1,10,99})==4);
+    const auto retired_history=source_retirement::
+        DurableSuccessorManifestV1::recover_historical_prefix(
+            dir/"old.gtm4",*transition,history,anchor->retired_cut());
+    assert(retired_history);
+    const auto corrected_archive=execution_flow::HistoricalFactArchiveV1::
+        publish(dir/"corrected-history.gha",registry,*latest,
+                {{&old,nullptr},{&next,nullptr},{&third,&corrections}});
+    assert(corrected_archive);
+    const auto corrected_baseline=source_retirement::MaterializedBaselineV1::
+        publish(dir/"corrected.ghb",*retired_history,*anchor,*transition,
+                history,current,*corrected_archive);
+    assert(corrected_baseline);
+    const auto corrected_proof=execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired_history->path(),anchor->path(),
+        *corrected_archive,registry,*latest,anchor_cut);
+    assert(corrected_proof);
+    const auto corrected_frame=execution_flow::MaterializedBaselineFormatV1::
+        recover(corrected_baseline->reference().baseline_path,
+                corrected_baseline->reference().baseline_cut,*corrected_proof,
+                *corrected_archive,registry,*latest);
+    assert(corrected_frame && corrected_frame->payload().lots.size()==1 &&
+           corrected_frame->payload().lots[0].lots==1 &&
+           corrected_frame->payload().risk_scopes.size()==1 &&
+           corrected_frame->payload().risk_scopes[0].reserved_lots==4 &&
+           corrected_frame->payload().correction_identities.size()==1 &&
+           corrected_frame->payload().correction_revisions.size()==1 &&
+           corrected_frame->payload().correction_revisions[0]==
+               (execution_flow::MaterializedCorrectionRevisionV1{
+                   1,7,4001,500,900,0,1}));
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(registry_path,

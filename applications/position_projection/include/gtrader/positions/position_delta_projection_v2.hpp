@@ -55,13 +55,22 @@ struct PositionSnapshotTokenV2 {
   std::uint64_t oms_size{};
   std::vector<PositionSnapshotSourceV2> sources;
 };
+struct PositionCorrectionRevisionV2 {
+  std::uint64_t tenant_id{},venue_id{},venue_session_id{},execution_id{};
+  std::uint64_t correction_id{},predecessor_revision{},revision{};
+  auto operator<=>(const PositionCorrectionRevisionV2&) const = default;
+};
 
 // Offline effective lot projection. The manifest-backed overload holds all
 // registered sources and one bound correction pair per corrected stream.
 // Unresolvable chains return unavailable rather than partial quantities.
 class PositionDeltaProjectionV2 {
   using Key=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>;
+  using FactIdentity=std::tuple<std::uint64_t,std::uint64_t,
+                                std::uint64_t,std::uint64_t>;
   std::map<Key,std::int64_t> deltas_;
+  std::vector<FactIdentity> executions_,corrections_;
+  std::vector<PositionCorrectionRevisionV2> correction_revisions_;
   std::optional<PositionSnapshotTokenV2> snapshot_token_;
 
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild_checked(
@@ -98,6 +107,12 @@ public:
       std::uint64_t instrument) const;
   [[nodiscard]] std::vector<std::pair<Key,std::int64_t>> lots_snapshot()
       const { return {deltas_.begin(),deltas_.end()}; }
+  [[nodiscard]] const std::vector<FactIdentity>& execution_identities()
+      const noexcept { return executions_; }
+  [[nodiscard]] const std::vector<FactIdentity>& correction_identities()
+      const noexcept { return corrections_; }
+  [[nodiscard]] const std::vector<PositionCorrectionRevisionV2>&
+  correction_revisions() const noexcept { return correction_revisions_; }
   [[nodiscard]] const std::optional<PositionSnapshotTokenV2>& snapshot_token()
       const noexcept { return snapshot_token_; }
 };
