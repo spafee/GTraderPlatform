@@ -73,6 +73,6 @@
 
 **Files:** Extend `tests/ingress_projection_bridge_v1_test.cpp` or add `tests/grc2_causal_flow_v1_test.cpp`; update the design spec and PR/Issue evidence.
 
-- [ ] Run simulated Gateway → Ingress → Risk/OMS/Position → GRC2 admission → restart replay with exact quantities and no second economic application.
-- [ ] Run full local Debug/Release CMake build and CTest, thread-level storage syscall tracing where supported, and targeted fault tests. Record command/output separately from CI.
+- [x] Run simulated Gateway → Ingress → Risk/OMS/Position → GRC2 admission → restart replay with exact quantities and no second economic application.
+- [x] Run full local Debug/Release CMake build and CTest, thread-level storage syscall tracing where supported, and targeted fault tests. Record command/output separately from CI.
 - [ ] Request independent read-only review and fix Critical/Important findings. Push Draft PR linked to #73, obtain exact-head Ubuntu/macOS Debug/Release CI, merge under the existing authorization only after CLEAN review/CI, then verify post-merge main CI.

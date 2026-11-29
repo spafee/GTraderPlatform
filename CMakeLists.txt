@@ -305,6 +305,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME causal_recovery_v1
     COMMAND gtrader_causal_recovery_v1_test)
+  add_executable(gtrader_grc2_causal_flow_v1_test
+    tests/grc2_causal_flow_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_causal_flow_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_causal_flow_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_causal_flow_v1
+    COMMAND gtrader_grc2_causal_flow_v1_test)
   add_executable(gtrader_ingress_projection_bridge_v1_test
     tests/ingress_projection_bridge_v1_test.cpp)
   target_link_libraries(gtrader_ingress_projection_bridge_v1_test PRIVATE
