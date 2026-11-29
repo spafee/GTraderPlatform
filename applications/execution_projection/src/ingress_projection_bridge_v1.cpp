@@ -1,4 +1,5 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <atomic>
@@ -90,6 +91,14 @@ std::uint64_t next_issuer_id() noexcept {
 }
 } // namespace
 
+bool ResolvedIngressEventV1::same_authority(
+    const ResolvedIngressEventV1& other) const noexcept {
+  return resolver_thread_==other.resolver_thread_ &&
+         same_completion(completion_,other.completion_) &&
+         trade_.has_value()==other.trade_.has_value() &&
+         (!trade_ || same_trade(*trade_,*other.trade_));
+}
+
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
     const execution::AsyncIngressCompletionV1& completion) const {
   if (thread_!=std::this_thread::get_id() ||
@@ -102,16 +111,20 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
   if (!matches_source(completion))
     return {ResolveStatusV1::Unavailable,{}};
   if (completion.economic) {
-    if (!outbox_) return {ResolveStatusV1::Unavailable,{}};
+    if (!outbox_ && !grc2_outbox_)
+      return {ResolveStatusV1::Unavailable,{}};
     if (completion.status!=
             execution::AsyncIngressCompletionStatusV1::BusinessApplied ||
         completion.result.status!=execution::IngressAppendStatus::BusinessApplied ||
         completion.result.ack!=execution::AckLevel::BusinessApplied ||
         completion.result.business_status!=execution::AppendStatus::Added)
       return {ResolveStatusV1::Unavailable,{}};
-    const auto plan=outbox_->session_bound_unknown_plan_for_source(
-        completion.report.envelope.correlation_id,manifest_,registry_,
-        *completion.cut);
+    const auto plan=grc2_outbox_ ?
+        grc2_outbox_->session_bound_unknown_plan_for_source(
+            completion.report.envelope.correlation_id,*completion.cut) :
+        outbox_->session_bound_unknown_plan_for_source(
+            completion.report.envelope.correlation_id,manifest_,registry_,
+            *completion.cut);
     if (!plan || !matches_plan(completion.report,*plan))
       return {ResolveStatusV1::Unavailable,{}};
     const trading_sim::BoundTradeV1 trade{

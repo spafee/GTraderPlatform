@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <thread>
+#include <vector>
 
 namespace gtrader::execution_projection {
 
@@ -30,6 +32,8 @@ class CausalRecoveryV1 {
   const execution_flow::DurableSourceManifestV1& manifest_;
   std::thread::id owner_{};
   bool attempted_{};
+  bool completed_{};
+  std::vector<std::optional<Grc2RoutePermitV1>> recovered_permits_;
 public:
   CausalRecoveryV1(trading_sim::PreallocatedRiskOmsV1& state,
       trading_sim::CommitGateV1& grc1_gate,
@@ -47,6 +51,12 @@ public:
        registry_(registry),manifest_(manifest),
        owner_(std::this_thread::get_id()) {}
   [[nodiscard]] CausalRecoveryStatusV1 recover() noexcept;
+  [[nodiscard]] std::optional<Grc2RoutePermitV1> recovered_route_permit(
+      std::uint64_t grc2_sequence) const noexcept {
+    if (owner_!=std::this_thread::get_id() || !completed_ || !grc2_sequence ||
+        grc2_sequence>recovered_permits_.size()) return std::nullopt;
+    return recovered_permits_[grc2_sequence-1];
+  }
 };
 
 } // namespace gtrader::execution_projection

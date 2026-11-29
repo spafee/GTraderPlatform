@@ -2,6 +2,7 @@
 
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
+#include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -32,6 +33,7 @@ struct Grc2GateCompletionResultV1 {
       Grc2GateCompletionStatusV1::Faulted};
   std::optional<trading_sim::RiskOmsResultV1> business;
   std::optional<trading_sim::Grc2JournalAckV1> ack;
+  std::optional<Grc2RoutePermitV1> route_permit;
 };
 
 // Owner-thread gate. The caller routes every storage completion to exactly

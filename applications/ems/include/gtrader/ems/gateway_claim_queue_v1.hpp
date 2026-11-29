@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace gtrader::gateway_sim { class AsyncSimulatedGatewayV1; }
+namespace gtrader::execution_projection { class Grc2RouteOutboxV1; }
 
 namespace gtrader::ems {
 class DurableGrc1RouteOutboxV1;
@@ -24,6 +25,7 @@ enum class GatewayReserveStatusV1 : std::uint8_t {
 // invisible to the consumer until the Outbox has durably written Unknown.
 class GatewayClaimQueueV1 {
   friend class DurableGrc1RouteOutboxV1;
+  friend class execution_projection::Grc2RouteOutboxV1;
   friend class gateway_sim::AsyncSimulatedGatewayV1;
   std::vector<RoutePlanV1> slots_;
   alignas(64) std::atomic<std::uint64_t> head_{};
@@ -37,6 +39,12 @@ class GatewayClaimQueueV1 {
   std::uint64_t reserved_tail_{};
   [[nodiscard]] GatewayReserveStatusV1 try_reserve(
       const RoutePlanV1& plan) noexcept;
+  [[nodiscard]] bool active_session_matches(
+      std::uint64_t expected) const noexcept {
+    return expected &&
+        consumer_active_.load(std::memory_order_acquire) &&
+        consumer_session_id_==expected;
+  }
   [[nodiscard]] bool activate_consumer() noexcept;
   void publish_reserved() noexcept;
   void cancel_reserved() noexcept;

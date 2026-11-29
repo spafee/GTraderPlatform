@@ -70,7 +70,10 @@ int main() {
     assert(first && anchor.witness_write(*first) &&
            anchor.witnessed_cut().sequence==1 &&
            anchor.witnessed_cut().prefix_crc==first->prefix_crc);
+    assert(anchor.verifies_witnessed_ack(*first));
+    assert(!anchor.verifies_witnessed_ack(bad));
     second=*journal.append(record(2));
+    assert(!anchor.verifies_witnessed_ack(second));
     // Crash after journal fsync, before witness/owner ACK.
   }
   {
@@ -83,6 +86,34 @@ int main() {
     assert(anchor.catch_up(journal.recovered()) &&
            anchor.witnessed_cut().sequence==2 &&
            anchor.witnessed_cut().prefix_crc==second.prefix_crc);
+    assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    assert(anchor.verifies_witnessed_ack(second));
+    auto altered=second;
+    altered.prefix_crc^=1;
+    assert(!anchor.verifies_witnessed_ack(altered));
+    const int fd=::open(log_path.c_str(),O_RDWR);
+    assert(fd>=0);
+    char saved{};
+    assert(::pread(fd,&saved,1,40)==1);
+    const char changed=static_cast<char>(saved^1);
+    assert(::pwrite(fd,&changed,1,40)==1 && ::fsync(fd)==0);
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    assert(::pwrite(fd,&saved,1,40)==1 && ::fsync(fd)==0);
+    ::close(fd);
+    assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    const auto moved_log=dir/"commands-moved.grc2";
+    std::filesystem::rename(log_path,moved_log);
+    std::ofstream(log_path).close();
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    std::filesystem::remove(log_path);
+    std::filesystem::rename(moved_log,log_path);
+    const auto moved_anchor=dir/"anchor-moved.gra2";
+    std::filesystem::rename(anchor_path,moved_anchor);
+    std::ofstream(anchor_path).close();
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    std::filesystem::remove(anchor_path);
+    std::filesystem::rename(moved_anchor,anchor_path);
+    assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
   }
   {
     Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),

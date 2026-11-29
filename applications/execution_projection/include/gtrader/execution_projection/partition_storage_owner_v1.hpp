@@ -1,7 +1,12 @@
 #pragma once
 
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
+#include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/ems/gateway_claim_queue_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
 #include <atomic>
@@ -22,17 +27,18 @@ enum class PartitionStorageOpenModeV1 : std::uint8_t {
 enum class PartitionStorageStartStatusV1 : std::uint8_t {
   Ready,RecoveryRequired,InvalidConfig,AlreadyStarted,ThreadError,
   WriterBusy,PredecessorUnavailable,SourceUnavailable,CausalUnavailable,
-  CapacityExceeded
+  CapacityExceeded,RouteUnavailable
 };
 enum class PartitionStorageSubmitStatusV1 : std::uint8_t {
   Accepted,Backpressure,Invalid,WrongThread,NotReady
 };
 enum class PartitionStorageCompletionStatusV1 : std::uint8_t {
   IngressApplied,IngressNoEconomic,IngressReplay,IngressRejected,
-  CausalDurable,CausalStaleCut,CausalRejected,Unavailable
+  CausalDurable,CausalStaleCut,CausalRejected,Unavailable,
+  RouteReady,RouteClaimed,RouteBackpressure,RouteUnavailable,RouteIoError
 };
 enum class PartitionStorageRequestKindV1 : std::uint8_t {
-  EconomicIngress,NonEconomicIngress,CausalCommand
+  EconomicIngress,NonEconomicIngress,CausalCommand,RouteReady,RouteClaim
 };
 struct PartitionStorageCompletionV1 {
   PartitionStorageRequestKindV1 kind{
@@ -42,6 +48,7 @@ struct PartitionStorageCompletionV1 {
       PartitionStorageCompletionStatusV1::Unavailable};
   std::optional<execution::AsyncIngressCompletionV1> ingress;
   std::optional<trading_sim::Grc2JournalAckV1> causal_ack;
+  std::optional<ResolvedIngressEventV1> resolved;
 };
 struct PartitionStorageUnresolvedV1 {
   PartitionStorageRequestKindV1 kind{
@@ -51,8 +58,17 @@ struct PartitionStorageUnresolvedV1 {
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
   std::atomic<bool>* pause_observed{};
+  std::atomic<bool>* pause_before_recovery_validation{};
+  std::atomic<bool>* recovery_validation_entered{};
   trading_sim::Grc2JournalHooksV1 grc2{};
   trading_sim::Grc2AnchorHooksV1 anchor{};
+};
+struct PartitionRouteWiringV1 {
+  std::filesystem::path gro2_path,decision_path;
+  strategy_sim::StrategyIntentConfigV1 decision_config{};
+  std::filesystem::path reference_path;
+  market_reference::TrustedMarketReferenceCutV1 reference_cut{};
+  ems::GatewayClaimQueueV1* gateway_queue{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -60,6 +76,7 @@ struct PartitionStorageConfigV1 {
   std::size_t request_capacity{},completion_capacity{},recovery_capacity{};
   PartitionStorageOpenModeV1 mode{PartitionStorageOpenModeV1::CreateNew};
   PartitionStorageHooksV1 hooks{};
+  std::optional<PartitionRouteWiringV1> route{};
 };
 
 // A single background writer owns the active Ingress WAL, immutable GRC1
@@ -68,20 +85,26 @@ struct PartitionStorageConfigV1 {
 // event keeps startup in RecoveryRequired until interleaved replay is added.
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
+  friend class Grc2CommitGateV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
     std::uint64_t id{};
     execution::TradeReportV1 report{};
     trading_sim::Grc2RecordV1 causal{};
+    std::optional<Grc2RoutePermitV1> route_permit;
+    std::size_t candidate_index{};
+    std::uint64_t expected_session{};
   };
   PartitionStorageConfigV1 config_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   const execution_flow::DurableSourceManifestV1& manifest_;
   std::vector<Request> requests_;
   std::vector<PartitionStorageCompletionV1> completions_;
+  std::optional<PartitionStorageCompletionV1> polled_causal_;
   std::vector<execution::RecoveredIngressEventV1> recovered_ingress_;
   std::vector<execution::AsyncIngressSourceCutV1> recovered_source_cuts_;
+  std::vector<ResolvedIngressEventV1> recovered_resolved_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
   std::vector<PartitionStorageUnresolvedV1> unresolved_;
   alignas(64) std::atomic<std::uint64_t> request_head_{},request_tail_{};
@@ -105,6 +128,8 @@ class AsyncPartitionStorageOwnerV1 {
   void run() noexcept;
   [[nodiscard]] bool activate_recovered(
       const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
+  [[nodiscard]] bool consume_polled_causal(
+      const PartitionStorageCompletionV1& completion) noexcept;
 public:
   AsyncPartitionStorageOwnerV1(PartitionStorageConfigV1 config,
       const execution_flow::DurableIngressSourceRegistry& registry,
@@ -125,12 +150,20 @@ public:
       const runtime::EventEnvelopeV1& envelope) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_grc2(
       const trading_sim::Grc2RecordV1& record) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session) noexcept;
   [[nodiscard]] std::optional<PartitionStorageCompletionV1> try_poll()
       noexcept;
   [[nodiscard]] std::span<const execution::RecoveredIngressEventV1>
   recovered_ingress() const noexcept;
   [[nodiscard]] std::span<const execution::AsyncIngressSourceCutV1>
   recovered_source_cuts() const noexcept;
+  [[nodiscard]] std::span<const ResolvedIngressEventV1>
+  recovered_resolved() const noexcept;
   [[nodiscard]] std::span<const trading_sim::Grc2JournalAckV1>
   recovered_grc2() const noexcept;
   [[nodiscard]] std::span<const PartitionStorageUnresolvedV1>
