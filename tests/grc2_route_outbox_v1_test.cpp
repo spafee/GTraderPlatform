@@ -15,9 +15,11 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -29,6 +31,8 @@ using namespace gtrader;
 static_assert(std::is_trivially_copyable_v<
     execution_projection::Grc2RoutePermitV1>);
 namespace {
+thread_local bool count_owner_allocations{};
+thread_local std::size_t owner_allocations{};
 template<class T,class Poll>
 std::optional<T> wait_for(Poll&& poll) {
   const auto deadline=std::chrono::steady_clock::now()+
@@ -38,6 +42,18 @@ std::optional<T> wait_for(Poll&& poll) {
     std::this_thread::yield();
   return value;
 }
+} // namespace
+
+void* operator new(std::size_t size) {
+  if (count_owner_allocations) ++owner_allocations;
+  if (void* value=std::malloc(size)) return value;
+  throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value,std::size_t) noexcept {
+  std::free(value);
+}
+namespace {
 
 void worker_economic_route_flow() {
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
@@ -135,7 +151,7 @@ void worker_economic_route_flow() {
   assert(gateway.bind_response_owner());
   std::atomic<bool> pause_worker{},pause_observed{};
   execution_projection::PartitionStorageConfigV1 config{
-      ingress_path,grc1_path,grc2_path,anchor_path,binding,2,2,4,
+      ingress_path,grc1_path,grc2_path,anchor_path,binding,2,1,4,
       execution_projection::PartitionStorageOpenModeV1::CreateNew};
   config.hooks.pause_before_pop=&pause_worker;
   config.hooks.pause_observed=&pause_observed;
@@ -179,6 +195,15 @@ void worker_economic_route_flow() {
   assert(admitted.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted.route_permit && state.reserved_lots({1,10,99})==4);
+  std::atomic<execution_projection::PartitionStorageSubmitStatusV1>
+      wrong_producer{};
+  std::thread another_producer([&] {
+    wrong_producer.store(storage.try_submit_route_ready(
+        86,*admitted.route_permit,0,31),std::memory_order_release);
+  });
+  another_producer.join();
+  assert(wrong_producer.load(std::memory_order_acquire)==
+         execution_projection::PartitionStorageSubmitStatusV1::WrongThread);
   pause_worker.store(true,std::memory_order_release);
   const auto pause_deadline=std::chrono::steady_clock::now()+
       std::chrono::seconds(5);
@@ -188,12 +213,16 @@ void worker_economic_route_flow() {
   assert(pause_observed.load(std::memory_order_acquire));
   {
     runtime::HotPathIoScopeV1 hot_path;
+    owner_allocations=0;
+    count_owner_allocations=true;
     assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
            execution_projection::PartitionStorageSubmitStatusV1::Accepted);
     assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
            execution_projection::PartitionStorageSubmitStatusV1::Accepted);
     assert(storage.try_submit_route_ready(87,*admitted.route_permit,0,31)==
            execution_projection::PartitionStorageSubmitStatusV1::Backpressure);
+    count_owner_allocations=false;
+    assert(owner_allocations==0);
   }
   pause_worker.store(false,std::memory_order_release);
   const auto ready=wait_for<execution_projection::PartitionStorageCompletionV1>(
@@ -557,8 +586,9 @@ int main() {
       {7,11,*fingerprint},*predecessor,
       {stream,source_file,0,0,0},authority};
   ems::GatewayClaimQueueV1 worker_claims(1);
+  std::atomic<bool> pause_worker_gateway{true};
   gateway_sim::AsyncSimulatedGatewayV1 worker_gateway(
-      worker_claims,1,nullptr,nullptr,nullptr,31);
+      worker_claims,1,&pause_worker_gateway,nullptr,nullptr,31);
   assert(worker_gateway.start()==
          gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(worker_gateway.bind_response_owner());
@@ -648,11 +678,8 @@ int main() {
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return storage.try_poll(); });
   assert(worker_claimed && worker_claimed->status==
-         execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
-  const auto worker_response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
-      [&] { return worker_gateway.try_poll(); });
-  assert(worker_response && worker_response->plan.plan_id==84 &&
-         worker_response->plan.expected_venue_session_id==31);
+         execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed &&
+         worker_claims.pending()==1);
   const trading_sim::RiskOmsCommandV1 command_c{
       3,13,candidate_c->intent,903,1,803};
   assert(gate.submit(command_c,*applied.cut).status==
@@ -666,6 +693,26 @@ int main() {
   assert(admitted_c.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted_c.route_permit && state.reserved_lots({1,10,99})==8);
+  assert(storage.try_submit_route_ready(87,*admitted_c.route_permit,2,31)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto worker_ready_c=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(worker_ready_c && worker_ready_c->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteReady);
+  assert(storage.try_submit_route_claim(87,*admitted_c.route_permit,2,31)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto worker_full=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(worker_full && worker_full->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteBackpressure &&
+         worker_claims.pending()==1);
+  pause_worker_gateway.store(false,std::memory_order_release);
+  const auto worker_response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+      [&] { return worker_gateway.try_poll(); });
+  assert(worker_response && worker_response->plan.plan_id==84 &&
+         worker_response->plan.expected_venue_session_id==31);
   storage.stop();
   worker_gateway.stop();
   {
