@@ -55,6 +55,71 @@ TradeReportV1 report(std::uint64_t event_id, std::uint64_t sequence,
       12345};
 }
 
+std::vector<std::uint8_t> read_bytes(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(input),
+          std::istreambuf_iterator<char>()};
+}
+
+void test_exact_durable_report_query_is_read_only_and_fails_closed() {
+  TempDirectory temp;
+  const auto path=temp.path/"report-proof.wal";
+  const auto exact=report(1,10,500);
+  {
+    ExecutionIngressJournal journal(path,stream);
+    assert(journal.commit_durable(exact).ack==AckLevel::DurableCommitted);
+    const auto original=read_bytes(path);
+    const auto cut=journal.validated_wal_cut();
+    assert(cut && cut->first==original.size());
+    const auto check=[&](const TradeReportV1& candidate,bool expected) {
+      const auto before=read_bytes(path);
+      const auto count=journal.ledger().size();
+      assert(journal.durable_report_matches(candidate)==expected);
+      assert(read_bytes(path)==before && journal.ledger().size()==count);
+      assert(journal.validated_wal_cut()==cut);
+    };
+    check(exact,true);
+    auto changed=exact;
+    changed.execution_id++;
+    check(changed,false);
+    changed=exact;
+    changed.quantity_lots++;
+    check(changed,false);
+    changed=exact;
+    changed.price_ticks++;
+    check(changed,false);
+    check(report(2,11,501),false);
+    assert(journal.apply_committed().ack==AckLevel::BusinessApplied);
+    check(exact,true);
+    assert(read_bytes(path)==original);
+  }
+  {
+    ExecutionIngressJournal recovered(path,stream);
+    assert(recovered.healthy() && recovered.ledger().size()==1);
+    const auto cut=recovered.validated_wal_cut();
+    assert(cut && recovered.durable_report_matches(exact));
+    const auto original=read_bytes(path);
+    assert(read_bytes(path)==original && recovered.ledger().size()==1);
+    std::filesystem::resize_file(path,0); // same inode, changed byte cut
+    const auto truncated=read_bytes(path);
+    assert(!recovered.durable_report_matches(exact));
+    assert(!recovered.validated_wal_cut());
+    assert(read_bytes(path)==truncated && recovered.ledger().size()==1);
+  }
+  const auto replaced_path=temp.path/"replaced-report.wal";
+  {
+    ExecutionIngressJournal journal(replaced_path,stream);
+    assert(journal.commit_durable(exact).ack==AckLevel::DurableCommitted);
+    const auto original=read_bytes(replaced_path);
+    const auto moved=temp.path/"original-report.wal";
+    std::filesystem::rename(replaced_path,moved);
+    std::filesystem::copy_file(moved,replaced_path);
+    assert(!journal.durable_report_matches(exact));
+    assert(!journal.validated_wal_cut());
+    assert(read_bytes(replaced_path)==original && journal.ledger().size()==0);
+  }
+}
+
 void test_durable_append_replays_once_after_restart() {
   TempDirectory temp;
   const auto path = temp.path / "ingress.wal";
@@ -100,6 +165,10 @@ void test_durable_ack_before_business_apply_is_replayed_after_restart() {
   assert(recovered.healthy());
   assert(recovered.last_durable_sequence() == 10);
   assert(recovered.ledger().size() == 1);
+  const auto before=read_bytes(path);
+  assert(recovered.durable_report_matches(report(1,10,500)));
+  assert(recovered.validated_wal_cut() && read_bytes(path)==before);
+  assert(recovered.ledger().size()==1);
 }
 
 void test_process_crash_after_durable_ack_replays_once() {
@@ -857,6 +926,7 @@ void test_raw_correction_shares_trade_sequence_watermark() {
 } // namespace
 
 int main() {
+  test_exact_durable_report_query_is_read_only_and_fails_closed();
   test_durable_append_replays_once_after_restart();
   test_durable_ack_before_business_apply_is_replayed_after_restart();
   test_process_crash_after_durable_ack_replays_once();

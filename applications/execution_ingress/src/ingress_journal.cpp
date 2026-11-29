@@ -1387,6 +1387,18 @@ ExecutionIngressJournal::validated_wal_cut() const {
   if (!wal_cut_matches()) return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }
+bool ExecutionIngressJournal::durable_report_matches(
+    const TradeReportV1& report) const {
+  if (!healthy_ || descriptor_<0 || !report.envelope.valid() ||
+      !matches_stream(report,stream_) || !path_identity_matches() ||
+      !wal_cut_matches()) return false;
+  const auto expected=encode(report,stream_.epoch,true);
+  if (pending_ && pending_->economic &&
+      encode(pending_->report,stream_.epoch,true)==expected)
+    return true;
+  const auto prior=ledger_.find(runtime::identity_of(report.envelope));
+  return prior && encode(*prior,stream_.epoch,true)==expected;
+}
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_complete_prefix_cut() const {
   const auto wal=validated_wal_cut();
