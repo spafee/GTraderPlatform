@@ -43,10 +43,10 @@ std::filesystem::path temp_dir() {
 }
 Grc2JournalWitnessV1 witness(const Grc2JournalAckV1& ack) {
   return {{ack.device,ack.inode},ack.record.sequence,
-          ack.byte_cut,ack.prefix_crc};
+          ack.byte_cut,ack.prefix_crc,ack.frame_crc};
 }
 Grc2JournalWitnessV1 genesis(Grc2FileIdentityV1 file) {
-  return {file,0,0,0};
+  return {file,0,0,0,0};
 }
 }
 int main() {

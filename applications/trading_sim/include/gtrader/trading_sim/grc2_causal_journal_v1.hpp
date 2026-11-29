@@ -17,6 +17,8 @@ struct Grc2JournalBindingV1 {
   Grc2IngressCutV1 ingress_genesis{};
   Grc2SourceAuthorityV1 source_authority{};
 };
+[[nodiscard]] bool valid_grc2_journal_binding(
+    const Grc2JournalBindingV1& value) noexcept;
 struct Grc2FileIdentityV1 {
   std::uint64_t device{},inode{};
   bool operator==(const Grc2FileIdentityV1&) const = default;
@@ -26,7 +28,7 @@ struct Grc2FileIdentityV1 {
 struct Grc2JournalWitnessV1 {
   Grc2FileIdentityV1 file{};
   std::uint64_t sequence{},byte_cut{};
-  std::uint32_t prefix_crc{};
+  std::uint32_t prefix_crc{},frame_crc{};
 };
 enum class Grc2JournalOpenModeV1 : std::uint8_t {
   CreateIfMissing,RecoverExisting

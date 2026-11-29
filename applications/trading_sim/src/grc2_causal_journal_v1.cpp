@@ -82,7 +82,10 @@ std::uint32_t frame_crc(const Grc2FrameV1& frame) noexcept {
          (static_cast<std::uint32_t>(frame[373])<<16U)|
          (static_cast<std::uint32_t>(frame[374])<<8U)|frame[375];
 }
-bool valid_binding(const Grc2JournalBindingV1& value) noexcept {
+} // namespace
+
+bool valid_grc2_journal_binding(
+    const Grc2JournalBindingV1& value) noexcept {
   const auto& p=value.predecessor;
   const auto& g=value.ingress_genesis;
   const auto& s=value.source_authority;
@@ -101,6 +104,7 @@ bool valid_binding(const Grc2JournalBindingV1& value) noexcept {
       s.registry_device && s.registry_inode && s.registry_byte_size &&
       s.manifest_path_hash && s.registry_path_hash;
 }
+namespace {
 bool same_stream(const Grc2IngressCutV1& a,
                  const Grc2IngressCutV1& b) noexcept {
   return a.stream.tenant_id==b.stream.tenant_id &&
@@ -120,7 +124,7 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
      recovery_capacity_(recovery_capacity),
      last_ingress_(binding.ingress_genesis) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
-      path_.filename().empty() || !valid_binding(binding_) ||
+      path_.filename().empty() || !valid_grc2_journal_binding(binding_) ||
       recovery_capacity<1 || recovery_capacity>65536 ||
       (mode==Grc2JournalOpenModeV1::RecoverExisting &&
        (!witness || !witness->file.device ||
@@ -128,7 +132,8 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
         witness->sequence>std::numeric_limits<std::uint64_t>::max()/
             Grc2FrameV1{}.size() ||
         witness->byte_cut!=witness->sequence*Grc2FrameV1{}.size() ||
-        (!witness->sequence && witness->prefix_crc))) ||
+        (!witness->sequence &&
+         (witness->prefix_crc || witness->frame_crc)))) ||
       (mode==Grc2JournalOpenModeV1::CreateIfMissing && witness))
     return;
   recovered_.reserve(recovery_capacity);
@@ -206,7 +211,9 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
       (recovered_[static_cast<std::size_t>(witness->sequence-1)].byte_cut!=
            witness->byte_cut ||
        recovered_[static_cast<std::size_t>(witness->sequence-1)].prefix_crc!=
-           witness->prefix_crc)) {
+           witness->prefix_crc ||
+       recovered_[static_cast<std::size_t>(witness->sequence-1)].frame_crc!=
+           witness->frame_crc)) {
     fail(Grc2JournalStatusV1::BindingMismatch);
     return;
   }

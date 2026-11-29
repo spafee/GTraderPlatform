@@ -1,0 +1,211 @@
+#include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <fcntl.h>
+#include <unistd.h>
+
+using namespace gtrader;
+using namespace gtrader::trading_sim;
+namespace {
+Grc2JournalBindingV1 binding() {
+  return {{7,11,13},{{8,9},1,188,0x12345678},
+          {{1,90,70,42},{10,11},0,0,0},
+          {1,12,13,0x9abcdef0,14,15,256,0xabcdef01,16,17}};
+}
+Grc2RecordV1 record(std::uint64_t sequence) {
+  const auto bound=binding();
+  Grc2RecordV1 value{};
+  value.identity=bound.identity;
+  value.sequence=sequence;
+  value.predecessor=bound.predecessor;
+  value.ingress=bound.ingress_genesis;
+  value.source_authority=bound.source_authority;
+  value.command.risk_command_id=100+sequence;
+  value.command.oms_command_id=200+sequence;
+  value.command.intent={300+sequence,1,10,20,30,40,
+                        contracts::Side::Buy,100,2,0};
+  value.command.order_id=400+sequence;
+  value.command.order_revision=1;
+  value.command.reservation_id=500+sequence;
+  value.prepared_status=RiskOmsStatusV1::Ready;
+  value.prospective_token=600+sequence;
+  return value;
+}
+std::filesystem::path temp_dir() {
+  char name[]="/tmp/gtrader-grc2-anchor-XXXXXX";
+  assert(::mkdtemp(name));
+  return name;
+}
+}
+int main() {
+  const auto dir=temp_dir();
+  const auto log_path=dir/"commands.grc2";
+  const auto anchor_path=dir/"transition.gra2";
+  Grc2JournalAckV1 second{};
+  {
+    Grc2CausalJournalV1 journal(log_path,binding(),4);
+    assert(journal.healthy());
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+    assert(anchor.healthy() && anchor.witnessed_cut().sequence==0);
+    Grc2TransitionAnchorV1 duplicate(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+    assert(duplicate.status()==Grc2AnchorStatusV1::AlreadyExists);
+    const auto first=journal.append(record(1));
+    assert(first);
+    auto bad=*first;
+    bad.frame_crc^=1;
+    assert(!anchor.witness_write(bad) && anchor.healthy());
+    bad=*first;
+    bad.prefix_crc^=1;
+    assert(!anchor.witness_write(bad) && anchor.healthy());
+    bad=*first;
+    ++bad.record.command.risk_command_id;
+    assert(!anchor.witness_write(bad) && anchor.healthy());
+    assert(first && anchor.witness_write(*first) &&
+           anchor.witnessed_cut().sequence==1 &&
+           anchor.witnessed_cut().prefix_crc==first->prefix_crc);
+    second=*journal.append(record(2));
+    // Crash after journal fsync, before witness/owner ACK.
+  }
+  {
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(anchor.healthy() && anchor.witnessed_cut().sequence==1);
+    Grc2CausalJournalV1 journal(log_path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy() && journal.recovered().size()==2);
+    assert(anchor.catch_up(journal.recovered()) &&
+           anchor.witnessed_cut().sequence==2 &&
+           anchor.witnessed_cut().prefix_crc==second.prefix_crc);
+  }
+  {
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(anchor.healthy());
+    Grc2CausalJournalV1 journal(log_path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy());
+    const auto moved=dir/"transition-moved.gra2";
+    std::filesystem::rename(anchor_path,moved);
+    std::ofstream(anchor_path).close();
+    assert(!anchor.catch_up(journal.recovered()) &&
+           anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
+    std::filesystem::remove(anchor_path);
+    std::filesystem::rename(moved,anchor_path);
+  }
+  {
+    auto changed=binding();
+    changed.source_authority.manifest_checksum^=1;
+    Grc2TransitionAnchorV1 mismatch(anchor_path,log_path,changed,
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(mismatch.status()==Grc2AnchorStatusV1::BindingMismatch);
+  }
+  assert(::truncate(anchor_path.c_str(),236)==0);
+  {
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(anchor.healthy() && anchor.witnessed_cut().sequence==0);
+    assert(!anchor.catch_up({}) &&
+           anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
+  }
+  {
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(anchor.healthy() && anchor.witnessed_cut().sequence==0);
+    Grc2CausalJournalV1 journal(log_path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy() && journal.recovered().size()==2);
+    assert(anchor.catch_up(journal.recovered()) &&
+           anchor.witnessed_cut().sequence==2);
+  }
+  assert(::truncate(log_path.c_str(),380)==0);
+  {
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
+  }
+  {
+    const auto unsynced_log=dir/"unsynced.grc2";
+    const auto unsynced_anchor=dir/"unsynced.gra2";
+    Grc2CausalJournalV1 journal(unsynced_log,binding(),4);
+    assert(journal.healthy());
+    Grc2TransitionAnchorV1 anchor(unsynced_anchor,unsynced_log,binding(),
+        Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity(),
+        {0,false,true});
+    assert(anchor.status()==Grc2AnchorStatusV1::IoError);
+    Grc2TransitionAnchorV1 retry(unsynced_anchor,unsynced_log,binding(),
+        Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+    assert(retry.status()==Grc2AnchorStatusV1::AlreadyExists);
+  }
+  {
+    const auto damaged_log=dir/"damaged.grc2";
+    const auto damaged_anchor=dir/"damaged.gra2";
+    Grc2CausalJournalV1 journal(damaged_log,binding(),4);
+    assert(journal.healthy());
+    {
+      Grc2TransitionAnchorV1 anchor(damaged_anchor,damaged_log,binding(),
+          Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+      assert(anchor.healthy());
+    }
+    const int fd=::open(damaged_anchor.c_str(),O_RDWR);
+    assert(fd>=0);
+    char byte{};
+    assert(::pread(fd,&byte,1,40)==1);
+    byte^=1;
+    assert(::pwrite(fd,&byte,1,40)==1 && ::fsync(fd)==0);
+    ::close(fd);
+    Grc2TransitionAnchorV1 corrupt(damaged_anchor,damaged_log,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(corrupt.status()==Grc2AnchorStatusV1::Corrupt);
+  }
+  {
+    const auto partial_log=dir/"partial.grc2";
+    const auto partial_anchor=dir/"partial.gra2";
+    Grc2CausalJournalV1 journal(partial_log,binding(),4);
+    assert(journal.healthy());
+    {
+      Grc2TransitionAnchorV1 anchor(partial_anchor,partial_log,binding(),
+          Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity(),
+          {0,false,false,13,false});
+      assert(anchor.healthy());
+      const auto write=journal.append(record(1));
+      assert(write && !anchor.witness_write(*write) &&
+             anchor.status()==Grc2AnchorStatusV1::IoError);
+    }
+    Grc2TransitionAnchorV1 torn(partial_anchor,partial_log,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(torn.status()==Grc2AnchorStatusV1::Corrupt);
+  }
+  {
+    const auto sync_log=dir/"witness-sync.grc2";
+    const auto sync_anchor=dir/"witness-sync.gra2";
+    {
+      Grc2CausalJournalV1 journal(sync_log,binding(),4);
+      assert(journal.healthy());
+      {
+        Grc2TransitionAnchorV1 anchor(sync_anchor,sync_log,binding(),
+            Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity(),
+            {0,false,false,0,true});
+        assert(anchor.healthy());
+        const auto write=journal.append(record(1));
+        assert(write && !anchor.witness_write(*write) &&
+               anchor.status()==Grc2AnchorStatusV1::IoError);
+      }
+    }
+    // The complete witness may have reached disk despite a failed sync.
+    // It never produced an owner ACK, and restart validates both records.
+    Grc2TransitionAnchorV1 recovered(sync_anchor,sync_log,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() && recovered.witnessed_cut().sequence==1);
+    Grc2CausalJournalV1 replay(sync_log,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},recovered.witnessed_cut());
+    assert(replay.healthy() && replay.recovered().size()==1);
+  }
+  std::filesystem::remove_all(dir);
+}
