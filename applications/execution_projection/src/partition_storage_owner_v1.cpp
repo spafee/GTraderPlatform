@@ -321,9 +321,37 @@ AsyncPartitionStorageOwnerV1::try_poll() noexcept {
   if (head==tail) return std::nullopt;
   const auto result=completions_[head%completions_.size()];
   completion_head_.store(head+1,std::memory_order_release);
-  if (result.kind==PartitionStorageRequestKindV1::CausalCommand)
+  if (result.kind==PartitionStorageRequestKindV1::CausalCommand) {
     causal_pending_=false;
+    polled_causal_=result;
+  }
   return result;
+}
+
+bool AsyncPartitionStorageOwnerV1::consume_polled_causal(
+    const PartitionStorageCompletionV1& completion) noexcept {
+  if (!owner_bound_ || owner_!=std::this_thread::get_id() ||
+      !polled_causal_) return false;
+  const auto& actual=*polled_causal_;
+  if (completion.kind!=PartitionStorageRequestKindV1::CausalCommand ||
+      actual.kind!=completion.kind ||
+      actual.request_id!=completion.request_id ||
+      actual.status!=completion.status ||
+      actual.ingress.has_value()!=completion.ingress.has_value() ||
+      actual.causal_ack.has_value()!=completion.causal_ack.has_value())
+    return false;
+  if (actual.causal_ack) {
+    const auto& a=*actual.causal_ack;
+    const auto& b=*completion.causal_ack;
+    const auto a_frame=trading_sim::encode_grc2(a.record);
+    const auto b_frame=trading_sim::encode_grc2(b.record);
+    if (!a_frame || !b_frame || *a_frame!=*b_frame ||
+        a.byte_cut!=b.byte_cut || a.device!=b.device ||
+        a.inode!=b.inode || a.frame_crc!=b.frame_crc ||
+        a.prefix_crc!=b.prefix_crc) return false;
+  }
+  polled_causal_.reset();
+  return true;
 }
 
 std::span<const execution::RecoveredIngressEventV1>

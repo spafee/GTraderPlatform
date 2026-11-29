@@ -196,6 +196,8 @@ Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
   runtime::HotPathIoScopeV1 scope;
   if (completion.kind!=PartitionStorageRequestKindV1::CausalCommand)
     return {Grc2GateCompletionStatusV1::Ignored,{},{},{}};
+  if (!storage_.consume_polled_causal(completion))
+    return {Grc2GateCompletionStatusV1::Ignored,{},{},{}};
   if (!pending_ || completion.request_id!=
           pending_->record.command.risk_command_id) {
     fail();

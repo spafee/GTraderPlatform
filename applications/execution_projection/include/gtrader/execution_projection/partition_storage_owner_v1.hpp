@@ -68,6 +68,7 @@ struct PartitionStorageConfigV1 {
 // event keeps startup in RecoveryRequired until interleaved replay is added.
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
+  friend class Grc2CommitGateV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
@@ -80,6 +81,7 @@ class AsyncPartitionStorageOwnerV1 {
   const execution_flow::DurableSourceManifestV1& manifest_;
   std::vector<Request> requests_;
   std::vector<PartitionStorageCompletionV1> completions_;
+  std::optional<PartitionStorageCompletionV1> polled_causal_;
   std::vector<execution::RecoveredIngressEventV1> recovered_ingress_;
   std::vector<execution::AsyncIngressSourceCutV1> recovered_source_cuts_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
@@ -105,6 +107,8 @@ class AsyncPartitionStorageOwnerV1 {
   void run() noexcept;
   [[nodiscard]] bool activate_recovered(
       const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
+  [[nodiscard]] bool consume_polled_causal(
+      const PartitionStorageCompletionV1& completion) noexcept;
 public:
   AsyncPartitionStorageOwnerV1(PartitionStorageConfigV1 config,
       const execution_flow::DurableIngressSourceRegistry& registry,

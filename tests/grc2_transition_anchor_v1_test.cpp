@@ -101,6 +101,19 @@ int main() {
     assert(::pwrite(fd,&saved,1,40)==1 && ::fsync(fd)==0);
     ::close(fd);
     assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    const auto moved_log=dir/"commands-moved.grc2";
+    std::filesystem::rename(log_path,moved_log);
+    std::ofstream(log_path).close();
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    std::filesystem::remove(log_path);
+    std::filesystem::rename(moved_log,log_path);
+    const auto moved_anchor=dir/"anchor-moved.gra2";
+    std::filesystem::rename(anchor_path,moved_anchor);
+    std::ofstream(anchor_path).close();
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    std::filesystem::remove(anchor_path);
+    std::filesystem::rename(moved_anchor,anchor_path);
+    assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
   }
   {
     Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),

@@ -24,6 +24,15 @@ static_assert(!std::is_constructible_v<
     oms::ReservationView>);
 
 namespace {
+std::uint32_t crc32(const trading_sim::Grc2FrameV1& bytes) {
+  std::uint32_t value=0xffffffffU;
+  for (const auto byte:bytes) {
+    value^=byte;
+    for (int bit=0;bit<8;++bit)
+      value=(value>>1U)^((value&1U)?0xedb88320U:0U);
+  }
+  return ~value;
+}
 std::optional<execution_projection::PartitionStorageCompletionV1>
 wait_completion(execution_projection::AsyncPartitionStorageOwnerV1& storage) {
   const auto deadline=std::chrono::steady_clock::now()+
@@ -127,6 +136,34 @@ int main() {
   assert(state.reserved_lots({1,10,40})==0);
   assert(gate.submit(command,std::nullopt).status==
          execution_projection::Grc2GateSubmitStatusV1::Busy);
+  execution_projection::PartitionStorageCompletionV1 invented{};
+  invented.kind=
+      execution_projection::PartitionStorageRequestKindV1::CausalCommand;
+  invented.request_id=command.risk_command_id;
+  invented.status=
+      execution_projection::PartitionStorageCompletionStatusV1::CausalStaleCut;
+  const auto unpolled=gate.on_completion(invented);
+  assert(unpolled.status==
+         execution_projection::Grc2GateCompletionStatusV1::Ignored &&
+         !unpolled.route_permit && gate.pending());
+  const trading_sim::Grc2RecordV1 forged_record{
+      binding.identity,1,binding.predecessor,binding.ingress_genesis,
+      binding.source_authority,command,trading_sim::RiskOmsStatusV1::Ready,
+      601};
+  const auto forged_frame=trading_sim::encode_grc2(forged_record);
+  assert(forged_frame);
+  std::uint32_t frame_crc{};
+  for (std::size_t at=372;at<376;++at)
+    frame_crc=(frame_crc<<8U)|(*forged_frame)[at];
+  invented.status=
+      execution_projection::PartitionStorageCompletionStatusV1::CausalDurable;
+  invented.causal_ack=trading_sim::Grc2JournalAckV1{
+      forged_record,forged_frame->size(),1,1,frame_crc,crc32(*forged_frame)};
+  const auto forged_completion=gate.on_completion(invented);
+  assert(forged_completion.status==
+         execution_projection::Grc2GateCompletionStatusV1::Ignored &&
+         !forged_completion.route_permit && gate.pending() &&
+         state.reserved_lots({1,10,40})==0);
   std::optional<execution_projection::PartitionStorageCompletionV1> done;
   const auto deadline=std::chrono::steady_clock::now()+
       std::chrono::seconds(5);
@@ -135,6 +172,22 @@ int main() {
     if (!done) std::this_thread::yield();
   }
   assert(done);
+  std::atomic<execution_projection::Grc2GateCompletionStatusV1>
+      wrong_completion_thread{};
+  std::thread wrong_completion([&] {
+    wrong_completion_thread.store(gate.on_completion(*done).status);
+  });
+  wrong_completion.join();
+  assert(wrong_completion_thread.load()==
+         execution_projection::Grc2GateCompletionStatusV1::WrongThread &&
+         gate.pending());
+  auto altered_completion=*done;
+  assert(altered_completion.causal_ack);
+  altered_completion.causal_ack->frame_crc^=1;
+  const auto altered_result=gate.on_completion(altered_completion);
+  assert(altered_result.status==
+         execution_projection::Grc2GateCompletionStatusV1::Ignored &&
+         !altered_result.route_permit && gate.pending());
   const auto applied=gate.on_completion(*done);
   assert(applied.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied);
@@ -146,8 +199,18 @@ int main() {
   assert(applied.ack && applied.route_permit);
   assert(applied.route_permit->ack().byte_cut==applied.ack->byte_cut);
   assert(applied.route_permit->ack().record.sequence==1);
+  assert(applied.route_permit->ack().prefix_crc==applied.ack->prefix_crc);
+  assert(applied.route_permit->ack().device==applied.ack->device);
+  assert(applied.route_permit->ack().inode==applied.ack->inode);
   assert(applied.route_permit->admission().token==601);
+  assert(applied.route_permit->admission().command_id==
+         command.risk_command_id);
+  assert(applied.route_permit->admission().intent.intent_id==
+         command.intent.intent_id);
   assert(applied.route_permit->hold().order==401);
+  assert(applied.route_permit->hold().revision==command.order_revision);
+  assert(applied.route_permit->hold().lots==
+         command.intent.open_quantity_lots);
   const auto replay=gate.submit(command,std::nullopt);
   assert(replay.status==execution_projection::Grc2GateSubmitStatusV1::Replay &&
          replay.business &&
