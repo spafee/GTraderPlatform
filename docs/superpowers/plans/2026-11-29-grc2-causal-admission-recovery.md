@@ -43,10 +43,11 @@
 
 **Files:** Create `applications/trading_sim/include/gtrader/trading_sim/grc2_causal_journal_v1.hpp`, corresponding source and test; create `applications/execution_projection/include/gtrader/execution_projection/partition_storage_owner_v1.hpp`, corresponding source/test; modify `CMakeLists.txt`.
 
-**Interfaces:** `Grc2CausalJournalV1::append(record)` returns a durable ACK containing exact frame and prefix CRC, file identity and byte cut; `recover()` returns ordered records with those cuts. `AsyncPartitionStorageOwnerV1` owns the active `ExecutionIngressJournal` and GRC2 journal on one background thread, with bounded rings for Ingress and causal command requests and typed completions. It serializes the current source prefix validation immediately before and after GRC2 append.
+**Interfaces:** `Grc2CausalJournalV1::append(record)` returns a durable ACK containing exact frame and prefix CRC, file identity and byte cut; recovery requires an expected GRC2 file identity from a separate durable transition anchor and returns ordered records with those cuts. Create uses `O_EXCL` only, so an existing unanchored file never silently becomes a fresh GRC2 log. `AsyncPartitionStorageOwnerV1` owns the active `ExecutionIngressJournal` and GRC2 journal on one background thread, with bounded rings for Ingress and causal command requests and typed completions. It serializes the current source prefix validation immediately before and after GRC2 append.
 
 - [ ] Test partial write, fsync failure, uncertain tail, replacement, wrong predecessor, queue saturation, stop with unresolved IDs, and nonblocking owner submission.
 - [ ] Implement, run target Debug/Release tests, commit.
+- [ ] Persist and verify a transition anchor containing the GRC2 file identity before any GRC2 append; it must bind the immutable GRC1 predecessor and source authority and survive restart before recovery is enabled.
 - [x] Implement the synchronous storage-thread GRC2 journal and test short write, failed sync without ACK, restart replay, file replacement, corrupted tail, binding mismatch, writer lock, monotone cuts, and recovery capacity. Debug/Release targeted CTest each 2/2. The shared asynchronous owner and its ring/fault tests remain to be done.
 
 ### Task 3: Freeze GRC1 and admit only behind a verified cut

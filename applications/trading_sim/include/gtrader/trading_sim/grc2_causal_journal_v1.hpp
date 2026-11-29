@@ -17,11 +17,15 @@ struct Grc2JournalBindingV1 {
   Grc2IngressCutV1 ingress_genesis{};
   Grc2SourceAuthorityV1 source_authority{};
 };
+struct Grc2FileIdentityV1 {
+  std::uint64_t device{},inode{};
+  bool operator==(const Grc2FileIdentityV1&) const = default;
+};
 enum class Grc2JournalOpenModeV1 : std::uint8_t {
   CreateIfMissing,RecoverExisting
 };
 enum class Grc2JournalStatusV1 : std::uint8_t {
-  Ready,InvalidConfig,Missing,WriterBusy,IoError,Corrupt,
+  Ready,InvalidConfig,Missing,AlreadyExists,WriterBusy,IoError,Corrupt,
   CapacityExceeded,BindingMismatch
 };
 struct Grc2JournalAckV1 {
@@ -32,6 +36,7 @@ struct Grc2JournalAckV1 {
 struct Grc2JournalHooksV1 {
   std::size_t fail_write_after_bytes{};
   bool fail_data_sync{};
+  bool fail_parent_sync{};
 };
 
 // Synchronous storage-thread component. The partition storage owner must
@@ -56,7 +61,8 @@ public:
   Grc2CausalJournalV1(std::filesystem::path path,
       Grc2JournalBindingV1 binding,std::size_t recovery_capacity,
       Grc2JournalOpenModeV1 mode=Grc2JournalOpenModeV1::CreateIfMissing,
-      Grc2JournalHooksV1 hooks={});
+      Grc2JournalHooksV1 hooks={},
+      std::optional<Grc2FileIdentityV1> expected_file=std::nullopt);
   ~Grc2CausalJournalV1();
   Grc2CausalJournalV1(const Grc2CausalJournalV1&)=delete;
   Grc2CausalJournalV1& operator=(const Grc2CausalJournalV1&)=delete;
@@ -69,6 +75,11 @@ public:
   }
   [[nodiscard]] std::uint64_t next_sequence() const noexcept {
     return next_sequence_;
+  }
+  [[nodiscard]] std::optional<Grc2FileIdentityV1> file_identity()
+      const noexcept {
+    if (!healthy()) return std::nullopt;
+    return Grc2FileIdentityV1{device_,inode_};
   }
   [[nodiscard]] std::optional<Grc2JournalAckV1> append(
       const Grc2RecordV1& record) noexcept;

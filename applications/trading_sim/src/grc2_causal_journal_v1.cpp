@@ -114,27 +114,31 @@ bool same_stream(const Grc2IngressCutV1& a,
 Grc2CausalJournalV1::Grc2CausalJournalV1(
     std::filesystem::path path,Grc2JournalBindingV1 binding,
     std::size_t recovery_capacity,Grc2JournalOpenModeV1 mode,
-    Grc2JournalHooksV1 hooks)
+    Grc2JournalHooksV1 hooks,
+    std::optional<Grc2FileIdentityV1> expected_file)
     :path_(std::move(path)),binding_(binding),hooks_(hooks),
      recovery_capacity_(recovery_capacity),
      last_ingress_(binding.ingress_genesis) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       path_.filename().empty() || !valid_binding(binding_) ||
-      recovery_capacity<1 || recovery_capacity>65536) return;
+      recovery_capacity<1 || recovery_capacity>65536 ||
+      (mode==Grc2JournalOpenModeV1::RecoverExisting &&
+       (!expected_file || !expected_file->device ||
+        !expected_file->inode)) ||
+      (mode==Grc2JournalOpenModeV1::CreateIfMissing && expected_file))
+    return;
   recovered_.reserve(recovery_capacity);
-  bool created=false;
   if (mode==Grc2JournalOpenModeV1::CreateIfMissing) {
     descriptor_=::open(path_.c_str(),
         O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (descriptor_>=0) created=true;
-    else if (errno==EEXIST)
-      descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
   } else {
     descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
   }
   if (descriptor_<0) {
     status_=(mode==Grc2JournalOpenModeV1::RecoverExisting &&
              errno==ENOENT) ? Grc2JournalStatusV1::Missing :
+            (mode==Grc2JournalOpenModeV1::CreateIfMissing &&
+             errno==EEXIST) ? Grc2JournalStatusV1::AlreadyExists :
                             Grc2JournalStatusV1::IoError;
     return;
   }
@@ -145,8 +149,15 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
   }
   struct stat before{},after{};
   if (!same_file(descriptor_,path_,before) || before.st_size<0 ||
-      (created && !sync_parent(path_))) {
+      hooks_.fail_parent_sync || !sync_parent(path_)) {
     fail(Grc2JournalStatusV1::IoError);
+    return;
+  }
+  if (expected_file &&
+      (*expected_file!=Grc2FileIdentityV1{
+          static_cast<std::uint64_t>(before.st_dev),
+          static_cast<std::uint64_t>(before.st_ino)})) {
+    fail(Grc2JournalStatusV1::BindingMismatch);
     return;
   }
   const auto size=static_cast<std::uint64_t>(before.st_size);
