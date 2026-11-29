@@ -223,6 +223,11 @@ public:
   // A raw durable report without its classification has no such cut.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
   validated_classified_prefix_cut(std::uint64_t sequence) const;
+  // Reconstruct all historical classified boundaries in one WAL scan.
+  // bytes_scanned reports actual WAL bytes read for bounded-recovery checks.
+  [[nodiscard]] std::optional<std::vector<IngressClassifiedPrefixCutV1>>
+  validated_classified_prefix_cuts(
+      std::uint64_t* bytes_scanned=nullptr) const;
   [[nodiscard]] bool validates_complete_prefix_cut(
       const IngressClassifiedPrefixCutV1& cut) const;
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);

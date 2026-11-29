@@ -60,6 +60,7 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
         !(gate_binding.predecessor==binding_.predecessor) ||
         !(gate_binding.ingress_genesis==binding_.ingress_genesis) ||
         !(gate_binding.source_authority==binding_.source_authority) ||
+        !grc1_worker_.configure_replay_only() ||
         grc1_worker_.start()!=trading_sim::Grc1WorkerStartStatusV1::Ready ||
         !grc1_worker_.bind_owner() ||
         grc1_gate_.initialize()!=trading_sim::CommitGateInitStatusV1::Ready)

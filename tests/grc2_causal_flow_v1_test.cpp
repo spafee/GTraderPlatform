@@ -179,6 +179,7 @@ int main() {
   assert(ingress_done && ingress_done->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressApplied &&
          ingress_done->ingress);
+  const auto first_ingress_bytes=ingress_done->ingress->cut->prefix.byte_size;
   ingress_time=std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now()-ingress_start);
   std::optional<execution_projection::ResolvedIngressEventV1> resolved;
@@ -223,7 +224,41 @@ int main() {
              trading_sim::RiskOmsStatusV1::Applied &&
          state.reserved_lots({1,10,99})==4 &&
          state.position_lots(1,10,99)==2);
+  auto later_fill=*fill;
+  later_fill.envelope.event_id=702;
+  later_fill.envelope.producer_sequence=2;
+  later_fill.execution_id=602;
+  assert(storage.try_submit_trade(later_fill)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto later_done=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(later_done && later_done->status==
+         execution_projection::PartitionStorageCompletionStatusV1::IngressApplied &&
+         later_done->ingress);
+  std::optional<execution_projection::ResolvedIngressEventV1> later_resolved;
+  std::thread later_resolver_thread([&] {
+    ems::DurableGrc1RouteOutboxV1 outbox(
+        outbox_path,grc1_path,ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(outbox.healthy());
+    execution_projection::BackgroundIngressResolverV1 resolver(
+        outbox,*manifest,registry);
+    const auto result=resolver.resolve(*later_done->ingress);
+    assert(result.status==execution_projection::ResolveStatusV1::Resolved);
+    later_resolved=result.event;
+  });
+  later_resolver_thread.join();
+  assert(later_resolved && projection.apply(*later_resolved).status==
+         execution_projection::ApplyIngressStatusV1::Applied &&
+         state.reserved_lots({1,10,99})==2 &&
+         state.position_lots(1,10,99)==4 &&
+         state.order_view(1,901)->executed==4);
   storage.stop();
+  {
+    trading_sim::AsyncRiskOmsJournalWorkerV1 legacy(
+        grc1_path,{7,11,*fingerprint},2,2,4);
+    assert(legacy.start()==trading_sim::Grc1WorkerStartStatusV1::Retired);
+  }
 
   trading_sim::PreallocatedRiskOmsV1 replay_state(1,2,3,3,5,1,2,1);
   assert(preload(replay_state));
@@ -243,9 +278,9 @@ int main() {
       replay_projection,replay_gate,binding,outbox_path,registry,*manifest);
   const auto recovery_start=std::chrono::steady_clock::now();
   assert(recovery.recover()==execution_projection::CausalRecoveryStatusV1::Ready &&
-         replay_state.reserved_lots({1,10,99})==4 &&
-         replay_state.position_lots(1,10,99)==2 &&
-         replay_state.order_view(1,901)->executed==2 &&
+         replay_state.reserved_lots({1,10,99})==2 &&
+         replay_state.position_lots(1,10,99)==4 &&
+         replay_state.order_view(1,901)->executed==4 &&
          replay_state.hold_view(1,802)->lots==2);
   recovery_time=std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now()-recovery_start);
@@ -258,7 +293,7 @@ int main() {
           [&] { return replay_storage.try_poll(); });
   assert(duplicate && duplicate->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressReplay &&
-         replay_state.position_lots(1,10,99)==2);
+         replay_state.position_lots(1,10,99)==4);
   std::printf("claim_us=%lld gateway_after_claim_us=%lld "
               "ingress_receipt_us=%lld causal_receipt_us=%lld "
               "recovery_us=%lld\n",
@@ -268,5 +303,26 @@ int main() {
       static_cast<long long>(causal_time.count()),
       static_cast<long long>(recovery_time.count()));
   replay_storage.stop();
+  std::filesystem::resize_file(ingress_path,first_ingress_bytes);
+  trading_sim::PreallocatedRiskOmsV1 truncated_state(1,2,3,3,5,1,2,1);
+  assert(preload(truncated_state));
+  trading_sim::AsyncRiskOmsJournalWorkerV1 truncated_grc1(
+      grc1_path,{7,11,*fingerprint},2,2,4);
+  trading_sim::CommitGateV1 truncated_old_gate(
+      truncated_state,trading_sim::make_grc1_worker_port(truncated_grc1),7,11);
+  execution_projection::AsyncPartitionStorageOwnerV1 truncated_storage(
+      storage_config,registry,*manifest);
+  execution_projection::AppliedIngressProjectionV1 truncated_projection(
+      truncated_state,stream,ingress_file);
+  execution_projection::Grc2CommitGateV1 truncated_gate(
+      truncated_state,truncated_projection,truncated_storage,binding,
+      *predecessor);
+  execution_projection::CausalRecoveryV1 truncated_recovery(
+      truncated_state,truncated_old_gate,truncated_grc1,truncated_storage,
+      truncated_projection,truncated_gate,binding,outbox_path,registry,*manifest);
+  assert(truncated_recovery.recover()!=
+         execution_projection::CausalRecoveryStatusV1::Ready);
+  assert(!truncated_state.healthy() && !truncated_storage.owner_ready() &&
+         !truncated_projection.applied_cut());
   std::filesystem::remove_all(dir);
 }

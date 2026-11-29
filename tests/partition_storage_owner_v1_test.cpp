@@ -1,6 +1,7 @@
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/trading_sim/async_risk_oms_journal_v1.hpp>
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -117,6 +118,10 @@ int main() {
     assert(!pending.bind_owner());
     pending.stop();
   }
+  // Each following block is a separate transition fixture that reuses the
+  // empty GRC1 file; discard only that fixture's independent marker.
+  assert(std::filesystem::remove(
+      trading_sim::grc2_source_witness_path_v1(grc1_path)));
   {
     std::atomic<bool> pause{true};
     auto queue=config;
@@ -153,6 +158,8 @@ int main() {
            owner.unresolved()[0].kind==
                execution_projection::PartitionStorageRequestKindV1::CausalCommand);
   }
+  assert(std::filesystem::remove(
+      trading_sim::grc2_source_witness_path_v1(grc1_path)));
   {
     auto wrong=config;
     wrong.grc2_path=dir/"wrong.grc2";
@@ -199,6 +206,8 @@ int main() {
     assert(recovered.recovered_grc2().size()==1);
     recovered.stop();
   }
+  assert(std::filesystem::remove(
+      trading_sim::grc2_source_witness_path_v1(grc1_path)));
   {
     execution_projection::AsyncPartitionStorageOwnerV1 owner(
         config,registry,*manifest);
@@ -304,10 +313,20 @@ int main() {
         bad_manifest_path);
     assert(bad_manifest && bad_manifest->matches(sources));
     auto bad_bound=bound;
+    const auto bad_grc1_path=dir/"corrupt-old.grc1";
+    {
+      trading_sim::AsyncRiskOmsJournalWorkerV1 bad_grc1(
+          bad_grc1_path,{7,11,13},2,2,4);
+      assert(bad_grc1.start()==
+             trading_sim::Grc1WorkerStartStatusV1::Ready);
+      bad_bound.predecessor.file=bad_grc1.file_identity();
+      bad_grc1.stop();
+    }
     bad_bound.ingress_genesis.file=bad_file;
     bad_bound.source_authority=authority(*bad_manifest,sources);
     auto bad_config=config;
     bad_config.ingress_path=bad_ingress;
+    bad_config.grc1_path=bad_grc1_path;
     bad_config.grc2_path=dir/"corrupt.grc2";
     bad_config.anchor_path=dir/"corrupt.gra2";
     bad_config.binding=bad_bound;
@@ -350,6 +369,90 @@ int main() {
         execution_projection::PartitionStorageCompletionStatusV1::Unavailable &&
         !done->causal_ack && owner.faulted());
     owner.stop();
+  }
+  {
+    const auto capacity_ingress=dir/"capacity-fills.gtw";
+    const auto capacity_grc1=dir/"capacity-old.grc1";
+    const auto capacity_registry=dir/"capacity-sources.gts";
+    const auto capacity_manifest=dir/"capacity-sources.gtm";
+    execution::IngressFileIdentityV1 source_file{};
+    {
+      execution::ExecutionIngressJournal journal(capacity_ingress,stream);
+      execution_flow::DurableIngressSourceRegistry sources(capacity_registry);
+      assert(journal.healthy());
+      source_file=*journal.file_identity();
+      assert(sources.register_source(journal));
+      assert(execution_flow::DurableSourceManifestV1::publish(
+          capacity_manifest,1,sources,{stream}));
+    }
+    trading_sim::Grc1FileIdentityV1 old_file{};
+    {
+      trading_sim::AsyncRiskOmsJournalWorkerV1 old(
+          capacity_grc1,{7,11,13},2,2,4);
+      assert(old.start()==trading_sim::Grc1WorkerStartStatusV1::Ready);
+      old_file=old.file_identity();
+      old.stop();
+    }
+    execution_flow::DurableIngressSourceRegistry sources(
+        capacity_registry,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto source_manifest=execution_flow::DurableSourceManifestV1::recover(
+        capacity_manifest);
+    assert(source_manifest && source_manifest->matches(sources));
+    const trading_sim::Grc2JournalBindingV1 capacity_binding{
+        {7,11,13},{old_file,0,0,0},
+        {stream,source_file,0,0,0},authority(*source_manifest,sources)};
+    execution_projection::PartitionStorageConfigV1 capacity_config{
+        capacity_ingress,capacity_grc1,dir/"capacity.grc2",
+        dir/"capacity.gra2",capacity_binding,2,2,1,
+        execution_projection::PartitionStorageOpenModeV1::CreateNew};
+    {
+      execution_projection::AsyncPartitionStorageOwnerV1 owner(
+          capacity_config,sources,*source_manifest);
+      assert(owner.start()==
+             execution_projection::PartitionStorageStartStatusV1::Ready);
+      assert(owner.bind_owner());
+      const runtime::EventEnvelopeV1 first{901,1,70,90,1,0,0,1};
+      const runtime::EventEnvelopeV1 second{902,1,70,90,2,0,0,1};
+      assert(owner.try_submit_non_economic(first)==
+             execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+      const auto deadline=std::chrono::steady_clock::now()+
+          std::chrono::seconds(5);
+      std::optional<execution_projection::PartitionStorageCompletionV1> done;
+      while (!done && std::chrono::steady_clock::now()<deadline) {
+        done=owner.try_poll();
+        if (!done) std::this_thread::yield();
+      }
+      assert(done && done->status==
+             execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic);
+      assert(owner.try_submit_non_economic(second)==
+             execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+      done.reset();
+      while (!done && std::chrono::steady_clock::now()<deadline) {
+        done=owner.try_poll();
+        if (!done) std::this_thread::yield();
+      }
+      assert(done && done->status==
+             execution_projection::PartitionStorageCompletionStatusV1::IngressRejected &&
+             !owner.faulted());
+      owner.stop();
+    }
+    capacity_config.mode=
+        execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+    execution_projection::AsyncPartitionStorageOwnerV1 restarted(
+        capacity_config,sources,*source_manifest);
+    assert(restarted.start()==
+           execution_projection::PartitionStorageStartStatusV1::RecoveryRequired &&
+           restarted.recovered_ingress().size()==1);
+    restarted.stop();
+    // The first acknowledged non-economic event has no GRC2 commit. Its
+    // independent source witness must still reject a same-inode GTW rollback.
+    assert(::truncate(capacity_ingress.c_str(),0)==0);
+    execution_projection::AsyncPartitionStorageOwnerV1 rolled_back(
+        capacity_config,sources,*source_manifest);
+    assert(rolled_back.start()==
+           execution_projection::PartitionStorageStartStatusV1::SourceUnavailable);
+    rolled_back.stop();
   }
   std::filesystem::remove_all(dir);
 }

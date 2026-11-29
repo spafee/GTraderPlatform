@@ -207,5 +207,27 @@ int main() {
         Grc2JournalOpenModeV1::RecoverExisting,{},recovered.witnessed_cut());
     assert(replay.healthy() && replay.recovered().size()==1);
   }
+  {
+    const auto failed_anchor=dir/"recovery-sync.gra2";
+    const auto failed_log=dir/"recovery-sync-anchor.grc2";
+    {
+      Grc2CausalJournalV1 journal(failed_log,binding(),4);
+      assert(journal.healthy());
+      Grc2TransitionAnchorV1 anchor(failed_anchor,failed_log,binding(),
+          Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+      assert(anchor.healthy());
+      const auto write=journal.append(record(1));
+      assert(write && anchor.witness_write(*write));
+    }
+    Grc2TransitionAnchorV1 anchor(failed_anchor,failed_log,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting,{},
+        {0,false,false,0,true});
+    assert(anchor.healthy());
+    Grc2CausalJournalV1 journal(failed_log,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy());
+    assert(!anchor.catch_up(journal.recovered()) &&
+           anchor.status()==Grc2AnchorStatusV1::IoError);
+  }
   std::filesystem::remove_all(dir);
 }

@@ -1,4 +1,5 @@
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -160,7 +161,9 @@ bool valid_capacity(std::size_t value) noexcept {
 }
 bool valid_paths(const PartitionStorageConfigV1& config) {
   const std::array paths{config.ingress_path,config.grc1_path,
-                         config.grc2_path,config.anchor_path};
+                         config.grc2_path,config.anchor_path,
+                         trading_sim::grc2_source_witness_path_v1(
+                             config.grc1_path)};
   for (const auto& path:paths)
     if (!path.is_absolute() || path.lexically_normal()!=path ||
         path.filename().empty()) return false;
@@ -450,6 +453,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           return a.report.envelope.producer_sequence<
                  b.report.envelope.producer_sequence;
         });
+    const auto classified_cuts=ingress.validated_classified_prefix_cuts();
+    if (!classified_cuts) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    auto cut_it=classified_cuts->begin();
     for (std::size_t i=0;i<recovered_ingress_.size();++i) {
       const auto& envelope=recovered_ingress_[i].report.envelope;
       if (envelope.tenant_id!=genesis.stream.tenant_id ||
@@ -462,20 +473,36 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         startup_done_.store(true,std::memory_order_release);
         return;
       }
-      const auto cut=ingress.validated_classified_prefix_cut(
-          envelope.producer_sequence);
-      if (!cut || !ingress.validates_complete_prefix_cut(*cut)) {
+      while (cut_it!=classified_cuts->end() &&
+             cut_it->sequence<envelope.producer_sequence) ++cut_it;
+      if (cut_it==classified_cuts->end() ||
+          cut_it->sequence!=envelope.producer_sequence) {
         start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
         return;
       }
-      recovered_source_cuts_.push_back({genesis.stream,*ingress_file,*cut});
+      recovered_source_cuts_.push_back({genesis.stream,*ingress_file,*cut_it});
     }
     if (config_.mode==PartitionStorageOpenModeV1::CreateNew &&
         (!recovered_ingress_.empty() || ingress.last_durable_sequence() ||
          source_cut_state(ingress,genesis,genesis)!=
              SourceCutState::Exact)) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    trading_sim::Grc2SourceWitnessV1 source_witness(
+        trading_sim::grc2_source_witness_path_v1(config_.grc1_path),
+        config_.binding,
+        config_.mode==PartitionStorageOpenModeV1::CreateNew ?
+            trading_sim::Grc2SourceWitnessOpenModeV1::CreateNew :
+            trading_sim::Grc2SourceWitnessOpenModeV1::RecoverExisting);
+    const auto witnessed_source=source_witness.high_water();
+    if (!witnessed_source ||
+        source_cut_state(ingress,*witnessed_source,genesis)==
+            SourceCutState::Unavailable) {
       start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
                           std::memory_order_release);
       startup_done_.store(true,std::memory_order_release);
@@ -539,7 +566,16 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
              !recovery_activation_requested_.load(std::memory_order_acquire))
         std::this_thread::yield();
       if (stop_requested_.load(std::memory_order_acquire)) return;
+      const bool source_exact=source_cut_state(
+          ingress,recovery_activation_cut_,genesis)==SourceCutState::Exact;
+      const auto witnessed=source_witness.high_water();
+      const bool witness_ready=source_exact && witnessed &&
+          (witnessed->sequence==recovery_activation_cut_.sequence ?
+              *witnessed==recovery_activation_cut_ :
+              witnessed->sequence<recovery_activation_cut_.sequence &&
+              source_witness.append(recovery_activation_cut_));
       if (!grc2->healthy() || !anchor->healthy() ||
+          !witness_ready ||
           !predecessor_matches(predecessor.fd,config_.grc1_path,
                                config_.binding) ||
           !source_authority_matches(manifest_,registry_,config_.binding,
@@ -628,7 +664,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         ingress_done.report=request.report;
         ingress_done.economic=
             request.kind==PartitionStorageRequestKindV1::EconomicIngress;
-        if (ingress_done.economic) {
+        const bool new_sequence_over_capacity=
+            ingress.last_durable_sequence()>=config_.recovery_capacity &&
+            request.report.envelope.producer_sequence>
+                ingress.last_durable_sequence();
+        if (new_sequence_over_capacity) {
+          ingress_done.result={execution::IngressAppendStatus::Invalid,
+                               execution::AckLevel::TransportAccepted,
+                               execution::AppendStatus::Invalid};
+        } else if (ingress_done.economic) {
           ingress_done.result=ingress.commit_durable(request.report);
           if (ingress_done.result.status==
                   execution::IngressAppendStatus::DurableCommitted &&
@@ -655,6 +699,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             done.status=PartitionStorageCompletionStatusV1::Unavailable;
             faulted_.store(true,std::memory_order_release);
           } else {
+            const trading_sim::Grc2IngressCutV1 witnessed_cut{
+                genesis.stream,*file,cut->sequence,cut->byte_size,
+                cut->crc32};
+            if (!source_witness.append(witnessed_cut) ||
+                source_cut_state(ingress,witnessed_cut,genesis)!=
+                    SourceCutState::Exact) {
+              done.status=PartitionStorageCompletionStatusV1::Unavailable;
+              faulted_.store(true,std::memory_order_release);
+            } else {
             ingress_done.status=ingress_done.economic ?
                 execution::AsyncIngressCompletionStatusV1::BusinessApplied :
                 execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
@@ -663,6 +716,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             done.status=ingress_done.economic ?
                 PartitionStorageCompletionStatusV1::IngressApplied :
                 PartitionStorageCompletionStatusV1::IngressNoEconomic;
+            }
           }
         } else if (result.status==execution::IngressAppendStatus::Replay &&
                    result.ack==execution::AckLevel::BusinessApplied) {

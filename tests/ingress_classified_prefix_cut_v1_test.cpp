@@ -40,12 +40,23 @@ int main() {
     assert(second && second->sequence==2 &&
            second->byte_size>first_cut.byte_size);
     assert(ingress.validates_complete_prefix_cut(*second));
+    std::uint64_t scanned_bytes{};
+    const auto cuts=ingress.validated_classified_prefix_cuts(&scanned_bytes);
+    assert(cuts && cuts->size()==2 && (*cuts)[0].sequence==1 &&
+           (*cuts)[0].byte_size==first_cut.byte_size &&
+           (*cuts)[0].crc32==first_cut.crc32 &&
+           (*cuts)[1].sequence==2 &&
+           (*cuts)[1].crc32==second->crc32 &&
+           scanned_bytes==second->byte_size);
   }
   {
     execution::ExecutionIngressJournal ingress(
         wal,stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(ingress.healthy());
     assert(ingress.validates_complete_prefix_cut(first_cut));
+    std::uint64_t scanned_bytes{};
+    const auto cuts=ingress.validated_classified_prefix_cuts(&scanned_bytes);
+    assert(cuts && cuts->size()==2 && scanned_bytes==cuts->back().byte_size);
     auto false_second=first_cut;
     false_second.sequence=2;
     assert(!ingress.validates_complete_prefix_cut(false_second));
@@ -57,6 +68,7 @@ int main() {
     const auto changed=static_cast<std::uint8_t>(saved^1);
     assert(::pwrite(fd,&changed,1,10)==1 && ::fsync(fd)==0);
     assert(!ingress.validates_complete_prefix_cut(first_cut));
+    assert(!ingress.validated_classified_prefix_cuts());
     assert(::pwrite(fd,&saved,1,10)==1 && ::fsync(fd)==0);
     assert(::close(fd)==0);
     assert(ingress.validates_complete_prefix_cut(first_cut));
@@ -105,6 +117,27 @@ int main() {
     assert(recovered.healthy());
     assert(recovered.validates_complete_prefix_cut(original_cut));
     assert(recovered.validates_complete_prefix_cut(corrected_cut));
+  }
+  {
+    const auto longer_wal=dir/"longer.gtw";
+    constexpr std::uint64_t kRecoveryCapacity=128;
+    {
+      execution::ExecutionIngressJournal ingress(longer_wal,stream);
+      assert(ingress.healthy());
+      for (std::uint64_t sequence=1;sequence<=kRecoveryCapacity;++sequence)
+        assert(ingress.append_non_economic(
+            {1000+sequence,1,7,90,sequence,0,0,1}).ack==
+            execution::AckLevel::BusinessApplied);
+    }
+    execution::ExecutionIngressJournal recovered(
+        longer_wal,stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(recovered.healthy());
+    std::uint64_t scanned_bytes{};
+    const auto cuts=recovered.validated_classified_prefix_cuts(&scanned_bytes);
+    assert(cuts && cuts->size()==kRecoveryCapacity &&
+           cuts->front().sequence==1 &&
+           cuts->back().sequence==kRecoveryCapacity &&
+           scanned_bytes==fs::file_size(longer_wal));
   }
   fs::remove_all(dir);
 }

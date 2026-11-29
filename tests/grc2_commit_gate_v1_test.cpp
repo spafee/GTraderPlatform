@@ -503,7 +503,7 @@ int main() {
       registry,*manifest);
   const auto torn_status=torn_recovery.recover();
   assert(torn_status==
-         execution_projection::CausalRecoveryStatusV1::ReplayMismatch);
+         execution_projection::CausalRecoveryStatusV1::SourceUnavailable);
   assert(!torn_storage.owner_ready() && !torn_projection.applied_cut() &&
          !torn_state.healthy());
   std::filesystem::rename(ingress_path,dir/"torn-fills.gtw");

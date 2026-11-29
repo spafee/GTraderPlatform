@@ -1,4 +1,5 @@
 #include <gtrader/trading_sim/async_risk_oms_journal_v1.hpp>
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -236,7 +237,8 @@ Grc1ReserveStatusV1 AsyncRiskOmsJournalWorkerV1::try_reserve(
     const Grc1RecordV1& record) noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id())
     return Grc1ReserveStatusV1::WrongThread;
-  if (!started_.load(std::memory_order_acquire) || faulted() ||
+  if (access_==Access::ReplayOnly ||
+      !started_.load(std::memory_order_acquire) || faulted() ||
       stop_requested_.load(std::memory_order_acquire))
     return Grc1ReserveStatusV1::NotReady;
   if (reserved_) return Grc1ReserveStatusV1::AlreadyReserved;
@@ -317,10 +319,16 @@ void AsyncRiskOmsJournalWorkerV1::run() noexcept {
   }
   bool created=false;
   probe(Grc1IoPointV1::Open);
-  int fd=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-  if (fd>=0) created=true;
-  else if (errno==EEXIST)
-    fd=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  int fd=-1;
+  if (access_==Access::ReplayOnly) {
+    fd=::open(path_.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  } else {
+    fd=::open(path_.c_str(),
+              O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if (fd>=0) created=true;
+    else if (errno==EEXIST)
+      fd=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  }
   if (fd<0) {
     start_status_.store(Grc1WorkerStartStatusV1::IoError,
                         std::memory_order_release);
@@ -330,13 +338,26 @@ void AsyncRiskOmsJournalWorkerV1::run() noexcept {
   Grc1WorkerStartStatusV1 status=Grc1WorkerStartStatusV1::Ready;
   struct stat info{};
   probe(Grc1IoPointV1::Lock);
-  if (::flock(fd,LOCK_EX|LOCK_NB)!=0)
+  if (::flock(fd,(access_==Access::ReplayOnly ? LOCK_SH : LOCK_EX)|
+                 LOCK_NB)!=0)
     status=Grc1WorkerStartStatusV1::WriterBusy;
   else {
     probe(Grc1IoPointV1::IdentityCheck);
     if (!same_file(fd,path_,&info) || info.st_size<0)
       status=Grc1WorkerStartStatusV1::IoError;
-    else if (created) {
+    else {
+      struct stat marker{};
+      const auto marker_path=grc2_source_witness_path_v1(path_);
+      if (::lstat(marker_path.c_str(),&marker)==0) {
+        if (!S_ISREG(marker.st_mode))
+          status=Grc1WorkerStartStatusV1::IoError;
+        else if (access_==Access::Writable)
+          status=Grc1WorkerStartStatusV1::Retired;
+      } else if (errno!=ENOENT || access_==Access::ReplayOnly) {
+        status=Grc1WorkerStartStatusV1::IoError;
+      }
+    }
+    if (status==Grc1WorkerStartStatusV1::Ready && created) {
       probe(Grc1IoPointV1::ParentSync);
       if (!sync_parent(path_)) status=Grc1WorkerStartStatusV1::IoError;
     }
@@ -370,17 +391,21 @@ void AsyncRiskOmsJournalWorkerV1::run() noexcept {
       if (status==Grc1WorkerStartStatusV1::Ready) {
         const auto complete_cut=complete*Grc1FrameV1{}.size();
         if (size!=complete_cut) {
-          probe(Grc1IoPointV1::IdentityCheck);
-          const bool same_before=same_file(fd,path_);
-          probe(Grc1IoPointV1::Append);
-          const bool truncated=same_before &&
-              ::ftruncate(fd,static_cast<off_t>(complete_cut))==0;
-          probe(Grc1IoPointV1::DataSync);
-          struct stat repaired{};
-          if (!truncated || ::fsync(fd)!=0 ||
-              !same_file(fd,path_,&repaired))
-            status=Grc1WorkerStartStatusV1::IoError;
-          else info=repaired;
+          if (access_==Access::ReplayOnly)
+            status=Grc1WorkerStartStatusV1::Corrupt;
+          else {
+            probe(Grc1IoPointV1::IdentityCheck);
+            const bool same_before=same_file(fd,path_);
+            probe(Grc1IoPointV1::Append);
+            const bool truncated=same_before &&
+                ::ftruncate(fd,static_cast<off_t>(complete_cut))==0;
+            probe(Grc1IoPointV1::DataSync);
+            struct stat repaired{};
+            if (!truncated || ::fsync(fd)!=0 ||
+                !same_file(fd,path_,&repaired))
+              status=Grc1WorkerStartStatusV1::IoError;
+            else info=repaired;
+          }
         }
         if (status==Grc1WorkerStartStatusV1::Ready) {
           worker_next_sequence_=complete+1;
@@ -404,6 +429,13 @@ void AsyncRiskOmsJournalWorkerV1::run() noexcept {
   start_status_.store(status,std::memory_order_release);
   startup_done_.store(true,std::memory_order_release);
   if (status!=Grc1WorkerStartStatusV1::Ready) {
+    ::close(fd);
+    return;
+  }
+
+  if (access_==Access::ReplayOnly) {
+    while (!stop_requested_.load(std::memory_order_acquire))
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
     ::close(fd);
     return;
   }

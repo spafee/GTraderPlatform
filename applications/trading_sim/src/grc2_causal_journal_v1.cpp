@@ -217,6 +217,14 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
     fail(Grc2JournalStatusV1::BindingMismatch);
     return;
   }
+  // A complete frame from a failed pre-crash sync is not an authority until
+  // this opened journal has crossed a new durability barrier. The anchor is
+  // synced only after this constructor succeeds.
+  if (mode==Grc2JournalOpenModeV1::RecoverExisting &&
+      (hooks_.fail_data_sync || ::fsync(descriptor_)!=0)) {
+    fail(Grc2JournalStatusV1::IoError);
+    return;
+  }
   if (!same_file(descriptor_,path_,after) ||
       before.st_size!=after.st_size || !same_times(before,after)) {
     fail(Grc2JournalStatusV1::IoError);

@@ -402,6 +402,14 @@ bool Grc2TransitionAnchorV1::catch_up(
     fail(Grc2AnchorStatusV1::BindingMismatch);
     return false;
   }
+  // The recovered GRC2 constructor syncs the journal first. Now make any
+  // complete pre-crash witness durable before it can authorize activation.
+  if (hooks_.fail_witness_data_sync || ::fsync(descriptor_)!=0 ||
+      !file_matches() ||
+      !journal_matches(recovered.size()*Grc2FrameV1{}.size(),true)) {
+    fail(Grc2AnchorStatusV1::IoError);
+    return false;
+  }
   if (witness_.sequence) {
     const auto& bound=recovered[static_cast<std::size_t>(
         witness_.sequence-1)];

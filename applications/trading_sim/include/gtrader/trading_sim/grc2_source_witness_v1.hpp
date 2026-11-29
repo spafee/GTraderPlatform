@@ -1,0 +1,53 @@
+#pragma once
+
+#include <gtrader/trading_sim/grc2_causal_journal_v1.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+
+namespace gtrader::trading_sim {
+
+// The path is stable across restarts and is also the durable GRC1 retirement
+// marker. A legacy writable GRC1 worker rejects it under the GRC1 file lock.
+[[nodiscard]] std::filesystem::path grc2_source_witness_path_v1(
+    const std::filesystem::path& grc1_path);
+
+enum class Grc2SourceWitnessOpenModeV1 : std::uint8_t {
+  CreateNew,RecoverExisting
+};
+enum class Grc2SourceWitnessStatusV1 : std::uint8_t {
+  Ready,InvalidConfig,AlreadyExists,Missing,WriterBusy,Corrupt,
+  BindingMismatch,IoError
+};
+
+// Independent, append-only high-water evidence for classified GTW prefixes.
+// The storage thread writes a cut before returning BusinessApplied to the
+// owner. Recovery must validate the last witnessed prefix before activation.
+class Grc2SourceWitnessV1 {
+  std::filesystem::path path_;
+  Grc2JournalBindingV1 binding_{};
+  Grc2IngressCutV1 high_water_{};
+  Grc2SourceWitnessStatusV1 status_{
+      Grc2SourceWitnessStatusV1::InvalidConfig};
+  std::uint64_t byte_cut_{};
+  int descriptor_{-1};
+public:
+  Grc2SourceWitnessV1(std::filesystem::path path,
+      Grc2JournalBindingV1 binding,Grc2SourceWitnessOpenModeV1 mode);
+  ~Grc2SourceWitnessV1();
+  Grc2SourceWitnessV1(const Grc2SourceWitnessV1&)=delete;
+  Grc2SourceWitnessV1& operator=(const Grc2SourceWitnessV1&)=delete;
+  [[nodiscard]] bool healthy() const noexcept {
+    return status_==Grc2SourceWitnessStatusV1::Ready;
+  }
+  [[nodiscard]] Grc2SourceWitnessStatusV1 status() const noexcept {
+    return status_;
+  }
+  [[nodiscard]] std::optional<Grc2IngressCutV1> high_water() const noexcept {
+    return healthy() ? std::optional{high_water_} : std::nullopt;
+  }
+  [[nodiscard]] bool append(const Grc2IngressCutV1& cut) noexcept;
+};
+
+} // namespace gtrader::trading_sim

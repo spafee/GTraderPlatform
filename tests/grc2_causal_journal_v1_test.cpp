@@ -173,6 +173,19 @@ int main() {
            recovered.recovered()[0].record.sequence==1);
   }
   {
+    const auto barrier_path=dir/"recovery-sync.grc2";
+    Grc2JournalAckV1 durable{};
+    {
+      Grc2CausalJournalV1 journal(barrier_path,binding(),4);
+      assert(journal.healthy());
+      durable=*journal.append(record(1));
+    }
+    Grc2CausalJournalV1 failed(barrier_path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{0,true,false},
+        witness(durable));
+    assert(failed.status()==Grc2JournalStatusV1::IoError);
+  }
+  {
     const auto corrupt_path=dir/"corrupt.grc2";
     Grc2FileIdentityV1 corrupt_file{};
     {

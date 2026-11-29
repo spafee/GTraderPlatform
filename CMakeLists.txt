@@ -36,6 +36,7 @@ add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp
   applications/trading_sim/src/grc2_causal_frame_v1.cpp
   applications/trading_sim/src/grc2_causal_journal_v1.cpp
+  applications/trading_sim/src/grc2_source_witness_v1.cpp
   applications/trading_sim/src/grc2_transition_anchor_v1.cpp
   applications/trading_sim/src/commit_gate_v1.cpp)
 target_include_directories(gtrader_trading_sim PUBLIC

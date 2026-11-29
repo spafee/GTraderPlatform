@@ -40,7 +40,7 @@ using Grc1FrameV1=std::array<std::uint8_t,188>;
     std::uint64_t expected_sequence) noexcept;
 
 enum class Grc1WorkerStartStatusV1 : std::uint8_t {
-  Ready,InvalidConfig,WriterBusy,IoError,Corrupt,CapacityExceeded
+  Ready,InvalidConfig,WriterBusy,IoError,Corrupt,CapacityExceeded,Retired
 };
 enum class Grc1SubmitStatusV1 : std::uint8_t {
   Accepted,Backpressure,WrongThread,InvalidRecord,SequenceGap,NotReady
@@ -90,6 +90,7 @@ struct Grc1WorkerHooksV1 {
 // Quiesce the owner before stop(); an Accepted request racing with shutdown
 // has no durability proof until a matching ACK or a verified restart replay.
 class AsyncRiskOmsJournalWorkerV1 {
+  enum class Access : std::uint8_t { Writable,ReplayOnly };
   std::filesystem::path path_;
   Grc1IdentityV1 identity_{};
   Grc1FileIdentityV1 file_identity_{};
@@ -114,6 +115,7 @@ class AsyncRiskOmsJournalWorkerV1 {
   std::uint32_t worker_crc_running_{0xffffffffU};
   std::size_t recovered_count_{},receipt_capacity_{};
   bool owner_bound_{},ever_started_{},valid_{},reserved_{};
+  Access access_{Access::Writable};
   void probe(Grc1IoPointV1 point) const noexcept;
   void run() noexcept;
 public:
@@ -126,6 +128,14 @@ public:
   AsyncRiskOmsJournalWorkerV1& operator=(
       const AsyncRiskOmsJournalWorkerV1&)=delete;
   [[nodiscard]] Grc1WorkerStartStatusV1 start();
+  // Startup coordinator only. Replay-only mode may read the durable GRC1
+  // predecessor after its causal retirement marker exists, but cannot append.
+  [[nodiscard]] bool configure_replay_only() noexcept {
+    if (ever_started_ || started_.load(std::memory_order_acquire))
+      return false;
+    access_=Access::ReplayOnly;
+    return true;
+  }
   [[nodiscard]] Grc1IdentityV1 identity() const noexcept { return identity_; }
   [[nodiscard]] Grc1FileIdentityV1 file_identity() const noexcept {
     if (!startup_done_.load(std::memory_order_acquire) ||
