@@ -47,7 +47,7 @@ extern "C" int open(const char* path,int flags,...) {
   return real_open(path,flags);
 }
 
-int main() {
+void run_case(int mutation) {
   using namespace gtrader;
   namespace fs=std::filesystem;
   std::string pattern="/tmp/gtrader-cumulative-baseline-XXXXXX";
@@ -675,8 +675,17 @@ int main() {
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
     third_forbidden.store(nullptr);
-    fs::last_write_time(old_path,
-        fs::last_write_time(old_path)+std::chrono::seconds(1));
+    if (mutation==0) {
+      fs::last_write_time(old_path,
+          fs::last_write_time(old_path)+std::chrono::seconds(1));
+    } else {
+      const auto path=mutation==1 ? dir/"third.gtt" : fourth_manifest_path;
+      const int fd=::open(path.c_str(),O_WRONLY|O_APPEND);
+      assert(fd>=0);
+      const char byte='x';
+      assert(::write(fd,&byte,1)==1);
+      assert(::close(fd)==0);
+    }
     first_forbidden.store(old_path.c_str());
     second_forbidden.store(next_path.c_str());
     third_forbidden.store(third_path.c_str());
@@ -688,4 +697,8 @@ int main() {
     second_forbidden.store(nullptr);
     third_forbidden.store(nullptr);
   }
+}
+
+int main() {
+  for (int mutation=0;mutation<3;++mutation) run_case(mutation);
 }
