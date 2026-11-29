@@ -529,8 +529,9 @@ void worker_economic_route_flow() {
   });
   wrong_thread.join();
   assert(!wrong_thread_permit.load(std::memory_order_acquire));
+  std::atomic<bool> pause_replay_gateway{true};
   gateway_sim::AsyncSimulatedGatewayV1 replay_gateway(
-      replay_claims,1,nullptr,nullptr,nullptr,31);
+      replay_claims,1,&pause_replay_gateway,nullptr,nullptr,31);
   assert(replay_gateway.start()==
          gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(replay_gateway.bind_response_owner() &&
@@ -543,6 +544,8 @@ void worker_economic_route_flow() {
           [&] { return replay_storage.try_poll(); });
   assert(claimed_c && claimed_c->status==
          execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
+  const auto gateway_only_start=std::chrono::steady_clock::now();
+  pause_replay_gateway.store(false,std::memory_order_release);
   const auto replay_handoff=wait_for<gateway_sim::AsyncGatewayResponseV1>(
       [&] { return replay_gateway.try_poll(); });
   const auto gateway_response=std::chrono::steady_clock::now();
@@ -556,13 +559,15 @@ void worker_economic_route_flow() {
     };
     std::fprintf(stderr,
         "grc2_route_latency_ns projection=%lld grc2_submit=%lld "
-        "grc2_completion=%lld submit=%lld ready=%lld gateway=%lld\n",
+        "grc2_completion=%lld submit=%lld ready=%lld gateway=%lld "
+        "gateway_only=%lld\n",
         static_cast<long long>(ns(projection_start,projection_end)),
         static_cast<long long>(ns(grc2_submit_start,grc2_submit_end)),
         static_cast<long long>(ns(grc2_completion_start,grc2_completion_end)),
         static_cast<long long>(ns(ready_submit_start,ready_submit_end)),
         static_cast<long long>(ns(ready_submit_start,ready_completion)),
-        static_cast<long long>(ns(claim_submit_start,gateway_response)));
+        static_cast<long long>(ns(claim_submit_start,gateway_response)),
+        static_cast<long long>(ns(gateway_only_start,gateway_response)));
   }
   auto wrong_session=gateway_sim::SimulatedGatewayV1::fill(
       replay_handoff->plan,stream,3,703,603,31,1,100);

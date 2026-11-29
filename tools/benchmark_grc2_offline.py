@@ -19,7 +19,7 @@ import time
 
 FIELDS = (
     "projection", "grc2_submit", "grc2_completion",
-    "submit", "ready", "gateway",
+    "submit", "ready", "gateway", "gateway_only",
 )
 SAMPLE = re.compile(
     r"grc2_route_latency_ns "
@@ -30,7 +30,7 @@ SAMPLE = re.compile(
 def parse_sample(stderr: str) -> dict[str, int]:
     match = SAMPLE.fullmatch(stderr.strip())
     if match is None:
-        raise ValueError("expected one complete six-phase latency line")
+        raise ValueError("expected one complete seven-phase latency line")
     return dict(zip(FIELDS, (int(value) for value in match.groups())))
 
 
@@ -98,7 +98,7 @@ def create_report(binary: Path, warmup: int, runs: int) -> dict[str, object]:
         for field in FIELDS
     }
     return {
-        "schema": "gtrader-grc2-offline-benchmark-v1",
+        "schema": "gtrader-grc2-offline-benchmark-v2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "binary_path": str(binary.resolve()),
         "binary_sha256": binary_digest,
