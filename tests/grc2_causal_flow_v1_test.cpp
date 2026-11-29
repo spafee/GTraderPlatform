@@ -9,10 +9,15 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <poll.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -56,13 +61,14 @@ int main() {
     assert(execution_flow::DurableSourceManifestV1::publish(
         manifest_path,1,registry,{stream}));
   }
-  execution_flow::DurableIngressSourceRegistry registry(
+  std::optional<execution_flow::DurableIngressSourceRegistry> registry;
+  registry.emplace(
       registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
   const auto manifest=execution_flow::DurableSourceManifestV1::recover(
       manifest_path);
-  auto registered=execution_flow::open_registered_sources(registry);
+  auto registered=execution_flow::open_registered_sources(*registry);
   assert(manifest && registered && registered->size()==1 &&
-         manifest->matches(registry));
+         manifest->matches(*registry));
   const strategy_sim::QuoteSourceV1 quote_source{1,20,3,7};
   const contracts::MarketReferenceV1 market{
       {1,1,"USD",2},{2,1,"America/New_York"},
@@ -119,11 +125,11 @@ int main() {
     assert(gateway.bind_response_owner() && claims.bind_producer());
     ems::DurableGrc1RouteOutboxV1 outbox(outbox_path,grc1_path);
     assert(outbox.enqueue_ready(85,*old_done->cut,*reference_cut,
-        decisions,*candidate,*manifest,registry,*registered,31)==
+        decisions,*candidate,*manifest,*registry,*registered,31)==
         ems::Gro2ReadyStatusV1::Appended);
     const auto claim_start=std::chrono::steady_clock::now();
     assert(outbox.claim_fresh(85,*old_done->cut,*reference_cut,
-        decisions,*candidate,*manifest,registry,*registered,old_gate,
+        decisions,*candidate,*manifest,*registry,*registered,old_gate,
         claims,31)==ems::Gro2ClaimStatusV1::Claimed);
     const auto claim_end=std::chrono::steady_clock::now();
     claim_time=std::chrono::duration_cast<std::chrono::microseconds>(
@@ -146,7 +152,7 @@ int main() {
   const auto predecessor=old_gate.freeze_for_causal();
   assert(predecessor && predecessor->sequence==1);
   grc1.stop();
-  const auto registry_cut=registry.capture_cut();
+  const auto registry_cut=registry->capture_cut();
   assert(registry_cut);
   const auto manifest_file=manifest->file_identity();
   const trading_sim::Grc2SourceAuthorityV1 authority{
@@ -162,7 +168,7 @@ int main() {
       ingress_path,grc1_path,dir/"commands.grc2",dir/"anchor.gra2",
       binding,2,2,4,execution_projection::PartitionStorageOpenModeV1::CreateNew};
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
-      storage_config,registry,*manifest);
+      storage_config,*registry,*manifest);
   assert(storage.start()==execution_projection::PartitionStorageStartStatusV1::Ready);
   assert(storage.bind_owner());
   execution_projection::AppliedIngressProjectionV1 projection(
@@ -188,7 +194,7 @@ int main() {
         outbox_path,grc1_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(outbox.healthy());
     execution_projection::BackgroundIngressResolverV1 resolver(
-        outbox,*manifest,registry);
+        outbox,*manifest,*registry);
     const auto result=resolver.resolve(*ingress_done->ingress);
     assert(result.status==execution_projection::ResolveStatusV1::Resolved);
     resolved=result.event;
@@ -242,7 +248,7 @@ int main() {
         outbox_path,grc1_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(outbox.healthy());
     execution_projection::BackgroundIngressResolverV1 resolver(
-        outbox,*manifest,registry);
+        outbox,*manifest,*registry);
     const auto result=resolver.resolve(*later_done->ingress);
     assert(result.status==execution_projection::ResolveStatusV1::Resolved);
     later_resolved=result.event;
@@ -260,28 +266,110 @@ int main() {
     assert(legacy.start()==trading_sim::Grc1WorkerStartStatusV1::Retired);
   }
 
+  // A separate process durably classifies source sequence 3, then dies
+  // before its business owner can apply that completion. The parent must
+  // reconstruct the cut and quantities from disk rather than shared memory.
+  storage_config.mode=
+      execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+  registry.reset();
+  int classified_pipe[2]{};
+  assert(::pipe(classified_pipe)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    assert(::close(classified_pipe[0])==0);
+    execution_flow::DurableIngressSourceRegistry child_registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto child_manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(child_manifest && child_manifest->matches(child_registry));
+    trading_sim::PreallocatedRiskOmsV1 child_state(1,2,3,3,5,1,2,1);
+    assert(preload(child_state));
+    trading_sim::AsyncRiskOmsJournalWorkerV1 child_grc1(
+        grc1_path,{7,11,*fingerprint},2,2,4);
+    trading_sim::CommitGateV1 child_old_gate(
+        child_state,trading_sim::make_grc1_worker_port(child_grc1),7,11);
+    execution_projection::AsyncPartitionStorageOwnerV1 child_storage(
+        storage_config,child_registry,*child_manifest);
+    execution_projection::AppliedIngressProjectionV1 child_projection(
+        child_state,stream,ingress_file);
+    execution_projection::Grc2CommitGateV1 child_gate(
+        child_state,child_projection,child_storage,binding,*predecessor);
+    execution_projection::CausalRecoveryV1 child_recovery(
+        child_state,child_old_gate,child_grc1,child_storage,
+        child_projection,child_gate,binding,outbox_path,child_registry,
+        *child_manifest);
+    assert(child_recovery.recover()==
+           execution_projection::CausalRecoveryStatusV1::Ready);
+    const runtime::EventEnvelopeV1 information{703,1,7,90,3,85,0,1};
+    assert(child_storage.try_submit_non_economic(information)==
+           execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    const auto classified=wait_for<
+        execution_projection::PartitionStorageCompletionV1>(
+            [&] { return child_storage.try_poll(); });
+    assert(classified && classified->status==
+           execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic);
+    const std::uint8_t ready=0x5a;
+    assert(::write(classified_pipe[1],&ready,1)==1);
+    assert(::close(classified_pipe[1])==0);
+    ::raise(SIGKILL);
+    ::_exit(2);
+  }
+  assert(::close(classified_pipe[1])==0);
+  struct pollfd classified_ready{classified_pipe[0],POLLIN,0};
+  const auto classified_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(10);
+  int observed{};
+  for (;;) {
+    const auto remaining=std::chrono::duration_cast<
+        std::chrono::milliseconds>(classified_deadline-
+                                   std::chrono::steady_clock::now()).count();
+    if (remaining<=0) break;
+    observed=::poll(&classified_ready,1,static_cast<int>(remaining));
+    if (observed>=0 || errno!=EINTR) break;
+  }
+  if (observed!=1 || !(classified_ready.revents&POLLIN)) {
+    ::kill(child,SIGKILL);
+    int ignored{};
+    while (::waitpid(child,&ignored,0)<0 && errno==EINTR) {}
+    assert(false && "child did not reach the durable classification point");
+  }
+  std::uint8_t ready{};
+  assert(::read(classified_pipe[0],&ready,1)==1 && ready==0x5a);
+  assert(::close(classified_pipe[0])==0);
+  int child_status{};
+  pid_t reaped{};
+  do { reaped=::waitpid(child,&child_status,0); }
+  while (reaped<0 && errno==EINTR);
+  assert(reaped==child &&
+         WIFSIGNALED(child_status) && WTERMSIG(child_status)==SIGKILL);
+  registry.emplace(
+      registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  assert(registry->healthy() && manifest->matches(*registry));
+
   trading_sim::PreallocatedRiskOmsV1 replay_state(1,2,3,3,5,1,2,1);
   assert(preload(replay_state));
   trading_sim::AsyncRiskOmsJournalWorkerV1 replay_grc1(
       grc1_path,{7,11,*fingerprint},2,2,4);
   trading_sim::CommitGateV1 replay_old_gate(
       replay_state,trading_sim::make_grc1_worker_port(replay_grc1),7,11);
-  storage_config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
   execution_projection::AsyncPartitionStorageOwnerV1 replay_storage(
-      storage_config,registry,*manifest);
+      storage_config,*registry,*manifest);
   execution_projection::AppliedIngressProjectionV1 replay_projection(
       replay_state,stream,ingress_file);
   execution_projection::Grc2CommitGateV1 replay_gate(
       replay_state,replay_projection,replay_storage,binding,*predecessor);
   execution_projection::CausalRecoveryV1 recovery(
       replay_state,replay_old_gate,replay_grc1,replay_storage,
-      replay_projection,replay_gate,binding,outbox_path,registry,*manifest);
+      replay_projection,replay_gate,binding,outbox_path,*registry,*manifest);
   const auto recovery_start=std::chrono::steady_clock::now();
   assert(recovery.recover()==execution_projection::CausalRecoveryStatusV1::Ready &&
          replay_state.reserved_lots({1,10,99})==2 &&
          replay_state.position_lots(1,10,99)==4 &&
          replay_state.order_view(1,901)->executed==4 &&
-         replay_state.hold_view(1,802)->lots==2);
+         replay_state.hold_view(1,802)->lots==2 &&
+         replay_projection.applied_cut() &&
+         replay_projection.applied_cut()->source.prefix.sequence==3);
   recovery_time=std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now()-recovery_start);
   assert(replay_gate.submit(admit_b,*replay_projection.applied_cut()).status==
@@ -311,7 +399,7 @@ int main() {
   trading_sim::CommitGateV1 truncated_old_gate(
       truncated_state,trading_sim::make_grc1_worker_port(truncated_grc1),7,11);
   execution_projection::AsyncPartitionStorageOwnerV1 truncated_storage(
-      storage_config,registry,*manifest);
+      storage_config,*registry,*manifest);
   execution_projection::AppliedIngressProjectionV1 truncated_projection(
       truncated_state,stream,ingress_file);
   execution_projection::Grc2CommitGateV1 truncated_gate(
@@ -319,7 +407,7 @@ int main() {
       *predecessor);
   execution_projection::CausalRecoveryV1 truncated_recovery(
       truncated_state,truncated_old_gate,truncated_grc1,truncated_storage,
-      truncated_projection,truncated_gate,binding,outbox_path,registry,*manifest);
+      truncated_projection,truncated_gate,binding,outbox_path,*registry,*manifest);
   assert(truncated_recovery.recover()!=
          execution_projection::CausalRecoveryStatusV1::Ready);
   assert(!truncated_state.healthy() && !truncated_storage.owner_ready() &&
