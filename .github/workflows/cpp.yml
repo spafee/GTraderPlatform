@@ -20,6 +20,12 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Hot-path trace parser tests
         run: python3 tests/grc2_hot_path_trace_parser_test.py
+      - name: Offline GRC2 latency sampler tests
+        env:
+          GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test
+        run: |
+          python3 tests/grc2_offline_benchmark_test.py
+          python3 tools/benchmark_grc2_offline.py --binary build/gtrader_grc2_route_outbox_v1_test --warmup 1 --runs 8 --output "${RUNNER_TEMP}/grc2-offline-smoke.json"
       - name: Trace GRC2 business-thread storage syscalls
         if: runner.os == 'Linux'
         run: |
