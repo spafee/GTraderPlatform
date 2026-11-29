@@ -113,12 +113,70 @@ void exhaustion() {
   BoundedSpscQueueV1<int,std::uint8_t> queue(1);
   assert(queue.bind_producer()==QueueStatusV1::Ok);
   assert(queue.bind_consumer()==QueueStatusV1::Ok);
-  for (int value=0;value<255;++value) {
+  for (int value=0;value<254;++value) {
     assert(queue.try_emplace(value)==QueueStatusV1::Ok);
     assert(*queue.try_take().value==value);
   }
+  assert(queue.try_emplace(254)==QueueStatusV1::Ok);
   assert(queue.try_emplace(256)==QueueStatusV1::SequenceExhausted);
+  assert(queue.try_reserve(257)==QueueStatusV1::SequenceExhausted);
+  assert(queue.front().value && *queue.front().value==254);
+  assert(*queue.try_take().value==254);
   assert(queue.pending()==0);
+  assert(queue.try_emplace(258)==QueueStatusV1::SequenceExhausted);
+}
+
+void reservation_across_threads() {
+  BoundedSpscQueueV1<int> queue(1);
+  assert(queue.bind_consumer()==QueueStatusV1::Ok);
+  std::atomic<int> phase{0};
+  auto wait_phase=[&](int expected) {
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (phase.load(std::memory_order_acquire)<expected &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(phase.load(std::memory_order_acquire)>=expected);
+  };
+  std::thread producer([&] {
+    assert(queue.bind_producer()==QueueStatusV1::Ok);
+    assert(queue.try_reserve(42)==QueueStatusV1::Ok);
+    phase.store(1,std::memory_order_release);
+    wait_phase(2);
+    assert(queue.abort_reserved()==QueueStatusV1::Ok);
+    assert(queue.try_reserve(43)==QueueStatusV1::Ok);
+    phase.store(3,std::memory_order_release);
+    wait_phase(4);
+    assert(queue.publish_reserved()==QueueStatusV1::Ok);
+    phase.store(5,std::memory_order_release);
+  });
+  wait_phase(1);
+  assert(queue.front().status==QueueStatusV1::Empty && queue.pending()==0);
+  phase.store(2,std::memory_order_release);
+  wait_phase(3);
+  assert(queue.try_take().status==QueueStatusV1::Empty && queue.pending()==0);
+  phase.store(4,std::memory_order_release);
+  wait_phase(5);
+  const auto taken=queue.try_take();
+  assert(taken.status==QueueStatusV1::Ok && taken.value && *taken.value==43);
+  producer.join();
+}
+
+struct OverloadedAddress {
+  int value;
+  explicit OverloadedAddress(int number) noexcept : value(number) {}
+  int* operator&() noexcept { return &value; }
+  const int* operator&() const noexcept { return &value; }
+};
+
+void front_uses_real_address() {
+  BoundedSpscQueueV1<OverloadedAddress> queue(1);
+  assert(queue.bind_producer()==QueueStatusV1::Ok);
+  assert(queue.bind_consumer()==QueueStatusV1::Ok);
+  assert(queue.try_emplace(7)==QueueStatusV1::Ok);
+  const auto front=queue.front();
+  assert(front.status==QueueStatusV1::Ok && front.value->value==7);
+  assert(queue.try_take().value->value==7);
 }
 
 void two_thread_stress() {
@@ -156,8 +214,10 @@ void two_thread_stress() {
 
 int main() {
   capacity_and_fifo();
+  reservation_across_threads();
   reserve_visibility_and_abort();
   thread_binding();
   exhaustion();
+  front_uses_real_address();
   two_thread_stress();
 }

@@ -523,7 +523,9 @@ int main() {
     std::fprintf(stderr,
         "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":1,"
         "\"transport_ns\":%llu,\"durable_ns\":%llu,"
-        "\"gateway_ns\":%llu,\"allocations\":null}\n",
+        "\"gateway_ns\":%llu,\"allocations\":null,"
+        "\"publish_ns\":null,\"take_apply_ns\":null,"
+        "\"batch_elapsed_ns\":null}\n",
         static_cast<unsigned long long>(durable_ns+gateway_ns),
         static_cast<unsigned long long>(durable_ns),
         static_cast<unsigned long long>(gateway_ns));

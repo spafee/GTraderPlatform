@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <type_traits>
@@ -180,6 +181,7 @@ public:
     return QueueStatusV1::Ok;
   }
 
+  // Consumer-only view; the pointer expires on this consumer's next take.
   [[nodiscard]] QueueFrontResultV1<T> front() noexcept {
     if (!valid_) return {QueueStatusV1::InvalidConfig,nullptr};
     if (!on_consumer()) return {QueueStatusV1::WrongThread,nullptr};
@@ -188,7 +190,7 @@ public:
     if (head==tail) return {QueueStatusV1::Empty,nullptr};
     const auto& slot=slots_[static_cast<std::size_t>(head)%slots_.size()];
     return {slot ? QueueStatusV1::Ok : QueueStatusV1::InvalidConfig,
-            slot ? &*slot : nullptr};
+            slot ? std::addressof(*slot) : nullptr};
   }
 
   [[nodiscard]] QueueTakeResultV1<T> try_take() noexcept {

@@ -2,7 +2,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <limits>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -17,7 +16,8 @@ bool number(const char* value,unsigned long long& result) {
   return !errno && end && !*end;
 }
 
-bool run_fixture(const std::filesystem::path& binary,std::string& output) {
+bool run_fixture(const std::filesystem::path& binary,
+                 unsigned long long iterations,std::string& output) {
   int descriptors[2];
   if (::pipe(descriptors)!=0) return false;
   const auto child=::fork();
@@ -30,6 +30,9 @@ bool run_fixture(const std::filesystem::path& binary,std::string& output) {
     if (::dup2(descriptors[1],STDERR_FILENO)<0) ::_exit(127);
     ::close(descriptors[1]);
     if (::setenv("GTRADER_SPSC_BENCHMARK_SAMPLE","1",1)!=0) ::_exit(127);
+    const auto count=std::to_string(iterations);
+    if (::setenv("GTRADER_SPSC_BENCHMARK_ITERATIONS",count.c_str(),1)!=0)
+      ::_exit(127);
     const auto name=binary.string();
     ::execl(name.c_str(),name.c_str(),static_cast<char*>(nullptr));
     ::_exit(127);
@@ -51,7 +54,8 @@ bool run_fixture(const std::filesystem::path& binary,std::string& output) {
 }
 
 struct Sample {
-  unsigned long long transport{},durable{},gateway{},allocations{};
+  unsigned long long iterations{},transport{},durable{},gateway{},allocations{},
+      publish{},take_apply{},batch_elapsed{};
 };
 bool parse_sample(std::string_view scenario,const std::string& output,
                   Sample& sample) {
@@ -64,18 +68,24 @@ bool parse_sample(std::string_view scenario,const std::string& output,
   int fields{};
   if (scenario=="bridge") {
     fields=std::sscanf(line.c_str(),
-        "{\"scenario\":\"bridge\",\"capacity\":2,\"iterations\":1,"
+        "{\"scenario\":\"bridge\",\"capacity\":2,\"iterations\":%llu,"
         "\"transport_ns\":%llu,\"durable_ns\":0,\"gateway_ns\":0,"
-        "\"allocations\":%llu}%n",
-        &sample.transport,&sample.allocations,&consumed);
-    if (fields!=2) return false;
+        "\"allocations\":%llu,\"publish_ns\":%llu,"
+        "\"take_apply_ns\":%llu,\"batch_elapsed_ns\":%llu}%n",
+        &sample.iterations,&sample.transport,&sample.allocations,
+        &sample.publish,&sample.take_apply,&sample.batch_elapsed,&consumed);
+    if (fields!=6 || sample.transport!=sample.publish+sample.take_apply ||
+        !sample.batch_elapsed) return false;
   } else {
     fields=std::sscanf(line.c_str(),
-        "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":1,"
+        "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":%llu,"
         "\"transport_ns\":%llu,\"durable_ns\":%llu,"
-        "\"gateway_ns\":%llu,\"allocations\":null}%n",
-        &sample.transport,&sample.durable,&sample.gateway,&consumed);
-    if (fields!=3 || sample.transport!=sample.durable+sample.gateway)
+        "\"gateway_ns\":%llu,\"allocations\":null,"
+        "\"publish_ns\":null,\"take_apply_ns\":null,"
+        "\"batch_elapsed_ns\":null}%n",
+        &sample.iterations,&sample.transport,&sample.durable,
+        &sample.gateway,&consumed);
+    if (fields!=4 || sample.transport!=sample.durable+sample.gateway)
       return false;
   }
   return consumed>0 &&
@@ -99,39 +109,36 @@ int main(int argc,char** argv) {
   }
   if (!iterations || iterations>10000 ||
       !((scenario=="bridge" && capacity==2) ||
-        (scenario=="grc1_claim" && capacity==1))) {
+        (scenario=="grc1_claim" && capacity==1 && iterations==1))) {
     std::fprintf(stderr,"unsupported fixture scenario or capacity\n");
     return 2;
   }
   const auto sibling=std::filesystem::path(argv[0]).parent_path()/
       (scenario=="bridge" ? "gtrader_owned_ingress_bridge_v1_test" :
                             "gtrader_durable_grc1_route_outbox_v1_test");
-  Sample aggregate;
-  for (unsigned long long index=0;index<iterations;++index) {
-    std::string output;
-    if (!run_fixture(sibling,output)) {
-      std::fprintf(stderr,"fixture failed: %s\n",output.c_str());
-      return 1;
-    }
-    Sample sample;
-    if (!parse_sample(scenario,output,sample)) {
-      std::fprintf(stderr,"malformed fixture sample: %s\n",output.c_str());
-      return 1;
-    }
-    aggregate.transport+=sample.transport;
-    aggregate.durable+=sample.durable;
-    aggregate.gateway+=sample.gateway;
-    aggregate.allocations+=sample.allocations;
+  std::string output;
+  if (!run_fixture(sibling,iterations,output)) {
+    std::fprintf(stderr,"fixture failed: %s\n",output.c_str());
+    return 1;
+  }
+  Sample sample;
+  if (!parse_sample(scenario,output,sample) || sample.iterations!=iterations) {
+    std::fprintf(stderr,"malformed fixture sample: %s\n",output.c_str());
+    return 1;
   }
   if (scenario=="bridge")
     std::printf("{\"scenario\":\"bridge\",\"capacity\":2,"
         "\"iterations\":%llu,\"transport_ns\":%llu,"
-        "\"durable_ns\":0,\"gateway_ns\":0,\"allocations\":%llu}\n",
-        iterations,aggregate.transport,aggregate.allocations);
+        "\"durable_ns\":0,\"gateway_ns\":0,\"allocations\":%llu,"
+        "\"publish_ns\":%llu,\"take_apply_ns\":%llu,"
+        "\"batch_elapsed_ns\":%llu}\n",
+        iterations,sample.transport,sample.allocations,sample.publish,
+        sample.take_apply,sample.batch_elapsed);
   else
     std::printf("{\"scenario\":\"grc1_claim\",\"capacity\":1,"
         "\"iterations\":%llu,\"transport_ns\":%llu,"
         "\"durable_ns\":%llu,\"gateway_ns\":%llu,"
-        "\"allocations\":null}\n",
-        iterations,aggregate.transport,aggregate.durable,aggregate.gateway);
+        "\"allocations\":null,\"publish_ns\":null,"
+        "\"take_apply_ns\":null,\"batch_elapsed_ns\":null}\n",
+        iterations,sample.transport,sample.durable,sample.gateway);
 }

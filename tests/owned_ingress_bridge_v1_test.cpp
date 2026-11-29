@@ -101,7 +101,6 @@ int main() {
   assert(bridge.try_publish(wrong_provenance)==
          execution_projection::BridgePublishStatusV1::WrongThread);
   std::atomic<bool> full{},drained{};
-  std::atomic<std::uint64_t> sampled_publish_ns{};
   std::thread producer([&] {
     execution_projection::BackgroundIngressResolverV1 resolver(
         outbox,*manifest,registry);
@@ -119,13 +118,8 @@ int main() {
       const auto resolved=resolver.resolve(completions[i]);
       assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
       if (i<2) {
-        const auto before=std::chrono::steady_clock::now();
         const auto published=bridge.try_publish(resolved);
-        const auto after=std::chrono::steady_clock::now();
         assert(published==execution_projection::BridgePublishStatusV1::Accepted);
-        if (i==0) sampled_publish_ns.store(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                after-before).count(),std::memory_order_release);
       }
       else {
         assert(bridge.try_publish(resolved)==
@@ -152,13 +146,13 @@ int main() {
   const bool trace_bridge=std::getenv("GTRADER_SPSC_TRACE_WINDOW")!=nullptr;
   if (trace_bridge) {
     constexpr char begin[]="GTRADER_SPSC_BEGIN:bridge_take_apply\n";
-    (void)::write(STDERR_FILENO,begin,sizeof begin-1);
+    assert(::write(STDERR_FILENO,begin,sizeof begin-1)==
+           static_cast<ssize_t>(sizeof begin-1));
     if (std::getenv("GTRADER_SPSC_TRACE_INJECT_IO")) {
       const int descriptor=::open("/dev/null",O_RDONLY);
       if (descriptor>=0) ::close(descriptor);
     }
   }
-  const auto sampled_take_start=std::chrono::steady_clock::now();
   {
     runtime::HotPathIoScopeV1 guard;
     first=bridge.try_take();
@@ -167,10 +161,10 @@ int main() {
     assert(projection.apply(*first.event).status==
            execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
   }
-  const auto sampled_take_end=std::chrono::steady_clock::now();
   if (trace_bridge) {
     constexpr char end[]="GTRADER_SPSC_END:bridge_take_apply\n";
-    (void)::write(STDERR_FILENO,end,sizeof end-1);
+    assert(::write(STDERR_FILENO,end,sizeof end-1)==
+           static_cast<ssize_t>(sizeof end-1));
   }
   count_allocation=false;
   assert(allocation_count==0);
@@ -189,15 +183,78 @@ int main() {
   assert(bridge.pending()==0 && bridge.try_take().status==
          execution_projection::BridgeTakeStatusV1::Empty);
   if (std::getenv("GTRADER_SPSC_BENCHMARK_SAMPLE")) {
-    const auto take_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
-        sampled_take_end-sampled_take_start).count();
+    const auto* count_text=std::getenv("GTRADER_SPSC_BENCHMARK_ITERATIONS");
+    char* end=nullptr;
+    const auto iterations=count_text ? std::strtoull(count_text,&end,10) : 1;
+    assert(iterations>0 && iterations<=10000 &&
+           (!count_text || (end && !*end)));
+    execution_projection::OwnedIngressBridgeV1 measured(2);
+    assert(measured.healthy());
+    std::atomic<bool> ready{},go{};
+    std::atomic<std::uint64_t> publish_total{};
+    std::thread measured_producer([&] {
+      execution_projection::BackgroundIngressResolverV1 resolver(
+          outbox,*manifest,registry);
+      const auto resolved=resolver.resolve(completions[2]);
+      assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
+      assert(measured.bind_producer()==execution_projection::BridgeBindStatusV1::Bound);
+      ready.store(true,std::memory_order_release);
+      wait_for(go);
+      std::uint64_t elapsed{};
+      for (std::uint64_t count=0;count<iterations;) {
+        const auto start=std::chrono::steady_clock::now();
+        const auto status=measured.try_publish(resolved);
+        const auto finish=std::chrono::steady_clock::now();
+        if (status==execution_projection::BridgePublishStatusV1::Accepted) {
+          elapsed+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+              finish-start).count();
+          ++count;
+        } else {
+          assert(status==execution_projection::BridgePublishStatusV1::Full);
+          std::this_thread::yield();
+        }
+      }
+      publish_total.store(elapsed,std::memory_order_release);
+    });
+    wait_for(ready);
+    allocation_count=0;
+    count_allocation=true;
+    const auto batch_start=std::chrono::steady_clock::now();
+    go.store(true,std::memory_order_release);
+    std::uint64_t take_total{};
+    for (std::uint64_t count=0;count<iterations;) {
+      const auto start=std::chrono::steady_clock::now();
+      const auto taken=measured.try_take();
+      if (taken.status==execution_projection::BridgeTakeStatusV1::Taken) {
+        assert(taken.event);
+        assert(projection.apply(*taken.event).status==
+               execution_projection::ApplyIngressStatusV1::Replay);
+        const auto finish=std::chrono::steady_clock::now();
+        take_total+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            finish-start).count();
+        ++count;
+      } else {
+        assert(taken.status==execution_projection::BridgeTakeStatusV1::Empty);
+        std::this_thread::yield();
+      }
+    }
+    const auto batch_end=std::chrono::steady_clock::now();
+    count_allocation=false;
+    measured_producer.join();
+    assert(measured.pending()==0);
+    const auto publish_ns=publish_total.load(std::memory_order_acquire);
+    const auto batch_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        batch_end-batch_start).count();
     std::fprintf(stderr,
-        "{\"scenario\":\"bridge\",\"capacity\":2,\"iterations\":1,"
-        "\"transport_ns\":%llu,\"durable_ns\":0,\"gateway_ns\":0,"
-        "\"allocations\":%zu}\n",
-        static_cast<unsigned long long>(
-            sampled_publish_ns.load(std::memory_order_acquire)+take_ns),
-        allocation_count);
+        "{\"scenario\":\"bridge\",\"capacity\":2,"
+        "\"iterations\":%llu,\"transport_ns\":%llu,"
+        "\"durable_ns\":0,\"gateway_ns\":0,\"allocations\":%zu,"
+        "\"publish_ns\":%llu,\"take_apply_ns\":%llu,"
+        "\"batch_elapsed_ns\":%llu}\n",
+        iterations,static_cast<unsigned long long>(publish_ns+take_total),
+        allocation_count,static_cast<unsigned long long>(publish_ns),
+        static_cast<unsigned long long>(take_total),
+        static_cast<unsigned long long>(batch_ns));
   }
   std::filesystem::remove_all(dir);
 }

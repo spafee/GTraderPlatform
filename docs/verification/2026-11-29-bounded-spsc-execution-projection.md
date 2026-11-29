@@ -27,22 +27,36 @@ in the domain wrapper. This is one business domain, not cross-domain reuse.
 ## Comparable local Debug samples
 
 AppleClang 21.0.0.21000101, macOS, `CMAKE_BUILD_TYPE=Debug`, capacity 2,
-100 measured runs and 5 warmups per phase. The same real bridge fixture
-records one resolved publish plus one owner take/apply each run. Raw samples,
-host metadata and invocation are in
-[`data/2026-11-29-spsc-bridge-before-debug.json`](data/2026-11-29-spsc-bridge-before-debug.json)
+100 measured runs and 5 warmups per phase. Each run executes 1,000 successful
+publishes and owner takes/applies in one process after the durable fixture
+setup. The before binary uses product code from detached commit `4ab02d0`;
+the after binary uses product code from `923b043`. The same test-only batch
+measurement source was overlaid onto the baseline checkout. Each report
+records its actual measured fixture binary SHA-256 and base source revision.
+Raw samples, host metadata and invocation are in
+[`data/2026-11-29-spsc-bridge-before-batch-debug.json`](data/2026-11-29-spsc-bridge-before-batch-debug.json)
 and
-[`data/2026-11-29-spsc-bridge-after-debug.json`](data/2026-11-29-spsc-bridge-after-debug.json).
+[`data/2026-11-29-spsc-bridge-after-batch-debug.json`](data/2026-11-29-spsc-bridge-after-batch-debug.json).
 
-| Phase | P50 | P99 | P99.9 | Owner allocations |
+| Code | Publish P50/P99/P99.9 | Owner take/apply P50/P99/P99.9 | Batch throughput P50 | Owner allocations |
 | --- | ---: | ---: | ---: | ---: |
-| Original bridge | 4.417 µs | 6.959 µs | 6.959 µs | 0 |
-| Shared SPSC bridge | 1.917 µs | 5.250 µs | 5.584 µs | 0 |
+| Original bridge | 0.336/5.055/5.329 µs | 1.271/5.067/5.789 µs | 0.559 million ops/s | 0 |
+| Shared SPSC bridge | 0.148/0.242/0.284 µs | 0.659/0.851/1.038 µs | 1.354 million ops/s | 0 |
 
 These are single-host Debug fixture samples, not production latency or a
-throughput/SLO claim. Each fixture also constructs and verifies offline
-durable state outside the measured interval; the run-level throughput in raw
-JSON includes that setup and is not queue throughput. Scheduling and cache
-state may account for some of the observed difference. The migrated owner
+throughput/SLO claim. The batch throughput excludes durable setup and counts
+completed owner takes; the separate process-run rate in raw JSON includes
+setup and is not queue throughput. Scheduling and cache state may account
+for some of the observed difference, so the numbers do not establish a
+general speedup. The migrated owner
 window contains no Journal call, but this slice does not prove zero storage
 I/O across the complete Risk/OMS/EMS/Ingress trading path.
+
+The pre-EMS GRC1 sample is in
+[`data/2026-11-29-spsc-grc1-before-claim-debug.json`](data/2026-11-29-spsc-grc1-before-claim-debug.json).
+It measures a recovered durable claim followed by the caller's remaining
+poll until a simulated Gateway response. The Gateway may have processed
+the claim before the poll starts; `gateway_ns` is **not** Gateway-side
+latency. This sample is not a valid baseline for Gateway-thread migration
+performance. A Gateway-thread interval must be captured before Task 3's
+EMS transport change.

@@ -16,8 +16,10 @@ import tempfile
 import time
 
 FIELDS = ("scenario", "capacity", "iterations", "transport_ns",
-          "durable_ns", "gateway_ns", "allocations")
-TIMINGS = ("transport_ns", "durable_ns", "gateway_ns")
+          "durable_ns", "gateway_ns", "allocations", "publish_ns",
+          "take_apply_ns", "batch_elapsed_ns")
+TIMINGS = ("transport_ns", "durable_ns", "gateway_ns", "publish_ns",
+           "take_apply_ns")
 
 
 def parse_sample(line: str, scenario: str, capacity: int) -> dict:
@@ -29,7 +31,8 @@ def parse_sample(line: str, scenario: str, capacity: int) -> dict:
         raise ValueError("fixture sample has missing or extra fields")
     if sample["scenario"] != scenario or sample["capacity"] != capacity:
         raise ValueError("fixture identity differs from request")
-    for key in FIELDS[1:-1]:
+    for key in ("capacity", "iterations", "transport_ns", "durable_ns",
+                "gateway_ns"):
         if type(sample[key]) is not int or sample[key] < 0:
             raise ValueError(f"invalid {key}")
     if sample["allocations"] is not None and (
@@ -37,6 +40,18 @@ def parse_sample(line: str, scenario: str, capacity: int) -> dict:
         raise ValueError("invalid allocations")
     if scenario == "bridge" and sample["allocations"] is None:
         raise ValueError("bridge fixture must count owner allocations")
+    if scenario == "bridge":
+        for key in ("publish_ns", "take_apply_ns", "batch_elapsed_ns"):
+            if type(sample[key]) is not int or sample[key] < 0:
+                raise ValueError(f"invalid {key}")
+        if sample["transport_ns"] != (sample["publish_ns"] +
+                                      sample["take_apply_ns"]):
+            raise ValueError("transport is not the sum of its two phases")
+        if sample["batch_elapsed_ns"] == 0:
+            raise ValueError("batch elapsed time must be positive")
+    elif any(sample[key] is not None for key in
+             ("publish_ns", "take_apply_ns", "batch_elapsed_ns")):
+        raise ValueError("GRC1 has no in-process bridge batch")
     if sample["iterations"] < 1 or capacity < 1:
         raise ValueError("iterations and capacity must be positive")
     return sample
@@ -81,7 +96,14 @@ def create_report(binary: Path, scenario: str, capacity: int,
         raise ValueError("binary or scenario invalid")
     if capacity < 1 or iterations < 1 or warmup < 0 or runs < 1:
         raise ValueError("capacity, iterations and runs must be positive")
+    fixture = binary.parent / (
+        "gtrader_owned_ingress_bridge_v1_test" if scenario == "bridge"
+        else "gtrader_durable_grc1_route_outbox_v1_test"
+    )
+    if not fixture.is_file():
+        raise ValueError(f"measured fixture binary is missing: {fixture}")
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    fixture_digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
     for _ in range(warmup):
         run_fixture(binary, scenario, capacity, iterations)
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -90,28 +112,43 @@ def create_report(binary: Path, scenario: str, capacity: int,
                for _ in range(runs)]
     elapsed = time.perf_counter_ns() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    latencies = {key: {
+        "p50": nearest_rank([s[key] for s in samples], .5),
+        "p99": nearest_rank([s[key] for s in samples], .99),
+        "p99_9": nearest_rank([s[key] for s in samples], .999),
+    } for key in TIMINGS if samples[0][key] is not None}
+    batch_rates = ([iterations * 1e9 / s["batch_elapsed_ns"] for s in samples]
+                   if scenario == "bridge" else None)
     return {
         "schema": "gtrader-spsc-migration-benchmark-v1",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "binary_path": str(binary.resolve()), "binary_sha256": digest,
+        "fixture_binary_path": str(fixture.resolve()),
+        "fixture_binary_sha256": fixture_digest,
         "host": host_metadata(), "scenario": scenario, "capacity": capacity,
         "iterations_per_run": iterations, "warmup_runs": warmup,
         "measured_runs": runs, "elapsed_seconds": elapsed / 1e9,
-        "fixture_operations_per_second": runs * iterations * 1e9 / elapsed,
+        "process_fixture_runs_per_second": runs * 1e9 / elapsed,
+        "batch_operations_per_second": ({
+            "p50": nearest_rank(batch_rates, .5),
+            "p99": nearest_rank(batch_rates, .99),
+            "p99_9": nearest_rank(batch_rates, .999),
+        } if batch_rates is not None else None),
         "child_cpu_user_seconds": after.ru_utime - before.ru_utime,
         "child_cpu_system_seconds": after.ru_stime - before.ru_stime,
-        "latency_ns": {key: {
-            "p50": nearest_rank([s[key] for s in samples], .5),
-            "p99": nearest_rank([s[key] for s in samples], .99),
-            "p99_9": nearest_rank([s[key] for s in samples], .999),
-        } for key in TIMINGS},
+        "latency_ns": latencies,
+        "latency_ns_per_operation": {
+            key: {rank: value / iterations for rank, value in values.items()}
+            for key, values in latencies.items()
+        },
         "allocation_count": (sum(s["allocations"] for s in samples)
                              if all(s["allocations"] is not None
                                     for s in samples) else "unavailable"),
         "metric_semantics": (
-            "bridge publish plus owner take/apply" if scenario == "bridge"
-            else "recovered durable claim plus simulated Gateway response; "
-                 "the transport interval includes durable wait"
+            "bridge in-process successful publish plus owner take/apply; "
+            "batch throughput excludes durable setup" if scenario == "bridge"
+            else "recovered durable claim plus caller-side remaining Gateway poll; "
+                 "transport includes durable wait; Gateway-side interval unavailable"
         ),
         "samples": samples,
     }
@@ -129,6 +166,7 @@ def main() -> int:
     parser.add_argument("--compiler", required=True)
     parser.add_argument("--build-type", required=True, choices=("Debug", "Release"))
     parser.add_argument("--build-flags", required=True)
+    parser.add_argument("--source-revision", required=True)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.output.exists():
@@ -140,6 +178,7 @@ def main() -> int:
         report["compiler"] = args.compiler
         report["build_type"] = args.build_type
         report["build_flags"] = args.build_flags
+        report["source_revision"] = args.source_revision
         report["invocation"] = [str(args.binary), "--scenario", args.scenario,
                                 "--capacity", str(args.capacity), "--iterations",
                                 str(args.iterations)]

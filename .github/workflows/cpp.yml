@@ -29,7 +29,7 @@ jobs:
           python3 tests/grc2_offline_benchmark_test.py
           python3 tools/benchmark_grc2_offline.py --binary build/gtrader_grc2_route_outbox_v1_test --warmup 1 --runs 8 --output "${RUNNER_TEMP}/grc2-offline-smoke.json"
           python3 tests/spsc_migration_benchmark_test.py
-          python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario bridge --capacity 2 --iterations 1 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --output "${RUNNER_TEMP}/spsc-bridge-smoke.json"
+          python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario bridge --capacity 2 --iterations 1000 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-bridge-smoke.json"
       - name: Trace GRC2 business-thread storage syscalls
         if: runner.os == 'Linux'
         run: |
