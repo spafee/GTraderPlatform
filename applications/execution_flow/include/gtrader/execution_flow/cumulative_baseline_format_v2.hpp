@@ -11,6 +11,9 @@ namespace gtrader::execution_flow {
 
 struct HistoricalBaselineReferenceV2 {
   MaterializedBoundFileV1 archive,baseline,cumulative;
+  std::uint16_t archive_version{2};
+  std::uint16_t baseline_version{1};
+  std::uint16_t cumulative_version{2};
 };
 
 // Compact cumulative role endorsement. Its verified result permits offline

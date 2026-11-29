@@ -384,6 +384,10 @@ void run_case(int mutation) {
                               first_reference.baseline_cut};
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         wrong_reference,registry,*fourth_manifest,{&third,&fourth}));
+    wrong_reference=cumulative->reference();
+    wrong_reference.cumulative_version=3;
+    assert(!execution_flow::CumulativeBaselineFormatV2::recover(
+        wrong_reference,registry,*fourth_manifest,{&third,&fourth}));
     assert(forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
@@ -594,6 +598,10 @@ void run_case(int mutation) {
            forbidden_opens.load()==0);
     auto swapped_chain=refreshed->reference();
     swapped_chain.cumulative=third_cumulative->reference().cumulative;
+    assert(!execution_flow::CumulativeBaselineFormatV2::recover(
+        swapped_chain,registry,*fifth_manifest,{&fourth,&fifth}));
+    swapped_chain=refreshed->reference();
+    swapped_chain.cumulative_version=2;
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         swapped_chain,registry,*fifth_manifest,{&fourth,&fifth}));
     assert(forbidden_opens.load()==0);

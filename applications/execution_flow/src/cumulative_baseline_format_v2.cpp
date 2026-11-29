@@ -691,7 +691,7 @@ publish_chained(
     for (std::size_t i=0;i<sources.size();++i)
       if (!retired.contains(i)) active.push_back(sources[i]);
     result=CumulativeBaselineFormatV2::recover(
-        {frame.latest_archive,frame.latest_baseline,{path,*self}},
+        {frame.latest_archive,frame.latest_baseline,{path,*self},2,1,3},
         registry,manifest,active);
   }
   okay=okay && result.has_value();
@@ -735,8 +735,12 @@ CumulativeBaselineFormatV2::recover(
     const std::vector<const execution::ExecutionIngressJournal*>&
         active_sources) {
   runtime::RetirementPublicationFenceV1 publication_guard;
+  if (reference.archive_version!=2 || reference.baseline_version!=1 ||
+      (reference.cumulative_version!=2 &&
+       reference.cumulative_version!=3)) return std::nullopt;
   const auto top_frame=read_frame(reference.cumulative);
-  if (!top_frame) return std::nullopt;
+  if (!top_frame || top_frame->version!=reference.cumulative_version)
+    return std::nullopt;
   if (top_frame->version==3) {
     const auto registry_cut=registry.capture_cut();
     std::set<std::pair<std::uint64_t,std::uint64_t>> seen;
