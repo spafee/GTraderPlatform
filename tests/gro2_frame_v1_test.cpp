@@ -30,6 +30,15 @@ int main() {
   assert(!encode_gro2(bound));
   bound.fields[47]=0;
   bound.version=3;
+  const auto causal_frame=encode_gro2(bound);
+  assert(causal_frame && (*causal_frame)[8]==0 && (*causal_frame)[9]==3);
+  const auto causal_recovered=decode_gro2(*causal_frame);
+  assert(causal_recovered && causal_recovered->version==3 &&
+         causal_recovered->fields==bound.fields);
+  bound.fields[46]=0;
+  assert(!encode_gro2(bound));
+  bound.fields[46]=31;
+  bound.version=4;
   assert(!encode_gro2(bound));
   auto corrupt=*encoded;
   corrupt[80]^=1;
@@ -63,6 +72,9 @@ int main() {
   unknown.version=2;
   const auto bound_unknown=encode_gro2(unknown);
   assert(bound_unknown && decode_gro2(*bound_unknown)->version==2);
+  unknown.version=3;
+  const auto causal_unknown=encode_gro2(unknown);
+  assert(causal_unknown && decode_gro2(*causal_unknown)->version==3);
   unknown.fields[1]=1;
   assert(!encode_gro2(unknown));
   unknown.fields[1]=0;

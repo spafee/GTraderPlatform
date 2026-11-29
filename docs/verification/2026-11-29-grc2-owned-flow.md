@@ -18,3 +18,8 @@ On the starting `main` merge `ddb823d94e6fa52f8fc291ef69447f53cff766a9`
 CTest each passed 67/67. `grc2_causal_flow_v1` passed 10 consecutive runs
 in each configuration. The later main containing GRO2 V3 and this PR's exact
 HEAD CI require separate validation before integration.
+
+After PR #88 merged, this branch incorporated `main` at
+`66649d4dd3328be33c1d756a7b7fbe99b7b12802`. The combined tree's full
+macOS Debug and Release CTest each passed 67/67. Exact-head Ubuntu/macOS
+Debug/Release CI and post-merge main CI remain pending.
