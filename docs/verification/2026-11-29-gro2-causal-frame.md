@@ -20,4 +20,17 @@ Verification on macOS AppleClang 21:
 - Debug: `cmake -S . -B /tmp/gtrader-grc2-route-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON`; full build and `ctest --test-dir /tmp/gtrader-grc2-route-debug --output-on-failure -j2`: 66/66 passed.
 - Release: same configuration at `/tmp/gtrader-grc2-route-release` with `-DCMAKE_BUILD_TYPE=Release`; full build and CTest: 66/66 passed.
 
-Linux, exact-head CI, independent review, and post-merge main CI are pending.
+At the initial format commit, Linux, exact-head CI, independent review, and
+post-merge main CI were pending.
+
+## Subsequent integration evidence
+
+The original format-only head `358213592230d59a708117319c746f0ee1769e13`
+passed exact-head Ubuntu/macOS Debug/Release CI run 46218111516, all four
+Build/Test jobs. Independent read-only review found no Critical or Important
+finding and confirmed that the GRC1 Outbox cannot treat V3 as send authority.
+After PRs #87 and #86 merged to `main`, this branch merged main through
+`ddb823d94e6fa52f8fc291ef69447f53cff766a9`. The combined tree passed
+local macOS Debug and Release full CTest, 67/67 each. A new exact-head
+four-matrix CI and post-merge main CI are still required for this combined
+head.

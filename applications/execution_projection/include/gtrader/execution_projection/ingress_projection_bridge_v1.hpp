@@ -10,6 +10,7 @@
 #include <thread>
 
 namespace gtrader::execution_projection {
+class OwnedIngressBridgeV1;
 class CausalRecoveryV1;
 
 // Immutable value copied from the storage side to the owner. Its route
@@ -17,6 +18,7 @@ class CausalRecoveryV1;
 class ResolvedIngressEventV1 {
   friend class BackgroundIngressResolverV1;
   friend class AppliedIngressProjectionV1;
+  friend class OwnedIngressBridgeV1;
   execution::AsyncIngressCompletionV1 completion_{};
   std::optional<trading_sim::BoundTradeV1> trade_;
   std::thread::id resolver_thread_{};
