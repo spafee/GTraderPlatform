@@ -105,6 +105,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(gtrader_fenced_ingress_sim STATIC
+  applications/ingress_fencing_sim/src/fenced_ingress_simulation_v1.cpp)
+target_include_directories(gtrader_fenced_ingress_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/ingress_fencing_sim/include")
+target_link_libraries(gtrader_fenced_ingress_sim PUBLIC
+  gtrader_fencing_sim gtrader_execution_ingress)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_fenced_ingress_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_execution_flow STATIC
   applications/execution_flow/src/confirmed_pair.cpp
   applications/execution_flow/src/durable_correction_recovery_v2.cpp
@@ -942,6 +953,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME simulated_epoch_fence_v1
     COMMAND gtrader_simulated_epoch_fence_v1_test)
+
+  add_executable(gtrader_fenced_ingress_simulation_v1_test
+    tests/fenced_ingress_simulation_v1_test.cpp)
+  target_link_libraries(gtrader_fenced_ingress_simulation_v1_test PRIVATE
+    gtrader_fenced_ingress_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_fenced_ingress_simulation_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME fenced_ingress_simulation_v1
+    COMMAND gtrader_fenced_ingress_simulation_v1_test)
 
   # Run manually against a disposable, mounted filesystem with <=64 MiB capacity.
   add_executable(gtrader_ingress_diskfull_probe
