@@ -1,13 +1,13 @@
 #pragma once
 
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <thread>
-#include <vector>
 
 namespace gtrader::execution_projection {
 
@@ -29,9 +29,7 @@ struct BridgeTakeResultV1 {
 // owner polls without allocation, journal access or waiting on the producer.
 // The producer must be stopped and joined before destroying this ring.
 class OwnedIngressBridgeV1 {
-  std::vector<std::optional<ResolvedIngressEventV1>> slots_;
-  alignas(64) std::atomic<std::uint64_t> head_{};
-  alignas(64) std::atomic<std::uint64_t> tail_{};
+  runtime::BoundedSpscQueueV1<ResolvedIngressEventV1> queue_;
   // 0 unbound, 1 binding, 2 bound. Readers acquire 2 before producer_.
   std::atomic<std::uint8_t> producer_state_{};
   const std::thread::id owner_;

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -435,15 +436,20 @@ int main() {
   assert(recovered_outbox.claim_recovered(83,*replay_receipt,*reference_cut,
       *decisions,*candidate,*manifest,*registry,*sources,*replay_gate,
       recovered_queue)==ems::Gro2ClaimStatusV1::Missing);
-  assert(recovered_outbox.claim_recovered(82,*replay_receipt,*reference_cut,
+  const auto claim_start=std::chrono::steady_clock::now();
+  const auto measured_claim=recovered_outbox.claim_recovered(82,*replay_receipt,*reference_cut,
       *decisions,*candidate,*manifest,*registry,*sources,*replay_gate,
-      recovered_queue)==ems::Gro2ClaimStatusV1::Claimed);
+      recovered_queue);
+  const auto claim_end=std::chrono::steady_clock::now();
+  assert(measured_claim==ems::Gro2ClaimStatusV1::Claimed);
   std::optional<gateway_sim::AsyncGatewayResponseV1> recovered_response;
+  const auto gateway_start=std::chrono::steady_clock::now();
   const auto recovered_deadline=std::chrono::steady_clock::now()+
       std::chrono::seconds(5);
   while (!(recovered_response=recovered_gateway.try_poll()) &&
          std::chrono::steady_clock::now()<recovered_deadline)
     std::this_thread::yield();
+  const auto gateway_end=std::chrono::steady_clock::now();
   assert(recovered_response && recovered_response->plan.plan_id==82);
   assert(recovered_outbox.claim_recovered(82,*replay_receipt,*reference_cut,
       *decisions,*candidate,*manifest,*registry,*sources,*replay_gate,
@@ -509,5 +515,20 @@ int main() {
       *candidate,*manifest,*registry,*sources,*gate,stopped_queue)==
       ems::Gro2ClaimStatusV1::Unavailable);
   assert(stopped_outbox.unknown(76)==false && stopped_queue.pending()==0);
+  if (std::getenv("GTRADER_SPSC_BENCHMARK_SAMPLE")) {
+    const auto durable_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        claim_end-claim_start).count();
+    const auto gateway_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        gateway_end-gateway_start).count();
+    std::fprintf(stderr,
+        "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":1,"
+        "\"transport_ns\":%llu,\"durable_ns\":%llu,"
+        "\"gateway_ns\":%llu,\"allocations\":null,"
+        "\"publish_ns\":null,\"take_apply_ns\":null,"
+        "\"batch_elapsed_ns\":null}\n",
+        static_cast<unsigned long long>(durable_ns+gateway_ns),
+        static_cast<unsigned long long>(durable_ns),
+        static_cast<unsigned long long>(gateway_ns));
+  }
   std::filesystem::remove_all(root);
 }
