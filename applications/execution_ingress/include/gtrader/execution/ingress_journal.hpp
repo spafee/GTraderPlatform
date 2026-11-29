@@ -214,6 +214,10 @@ public:
   // observed byte cut, including ordinary facts before a correction.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
   validated_wal_cut() const;
+  // Read-only exact economic report proof against the currently named WAL.
+  // A matching sequence or file identity alone is insufficient.
+  [[nodiscard]] bool durable_report_matches(
+      const TradeReportV1& report) const;
   // Capture the current complete boundary, or verify a prior boundary
   // through later appends. A numeric sequence cannot be paired with an
   // unrelated byte prefix.
