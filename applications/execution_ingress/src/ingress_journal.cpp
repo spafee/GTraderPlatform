@@ -1399,6 +1399,20 @@ ExecutionIngressJournal::validated_complete_prefix_cut() const {
   return IngressClassifiedPrefixCutV1{
       last_durable_sequence_,wal->first,wal->second};
 }
+std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_classified_prefix_cut(
+    std::uint64_t sequence) const {
+  if (!sequence || sequence>last_classified_sequence_ ||
+      !wal_cut_matches()) return std::nullopt;
+  const auto found=complete_prefix_offsets_.find(sequence);
+  if (found==complete_prefix_offsets_.end() || !found->second)
+    return std::nullopt;
+  const auto crc=checksum_prefix(descriptor_,found->second);
+  if (!crc) return std::nullopt;
+  const IngressClassifiedPrefixCutV1 cut{sequence,found->second,*crc};
+  return validates_complete_prefix_cut(cut) ?
+      std::optional{cut} : std::nullopt;
+}
 bool ExecutionIngressJournal::validates_complete_prefix_cut(
     const IngressClassifiedPrefixCutV1& cut) const {
   const auto found=complete_prefix_offsets_.find(cut.sequence);

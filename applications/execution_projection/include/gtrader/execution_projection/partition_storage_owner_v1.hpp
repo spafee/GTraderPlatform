@@ -79,6 +79,7 @@ class AsyncPartitionStorageOwnerV1 {
   std::vector<Request> requests_;
   std::vector<PartitionStorageCompletionV1> completions_;
   std::vector<execution::RecoveredIngressEventV1> recovered_ingress_;
+  std::vector<execution::AsyncIngressSourceCutV1> recovered_source_cuts_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
   std::vector<PartitionStorageUnresolvedV1> unresolved_;
   alignas(64) std::atomic<std::uint64_t> request_head_{},request_tail_{};
@@ -121,6 +122,8 @@ public:
       noexcept;
   [[nodiscard]] std::span<const execution::RecoveredIngressEventV1>
   recovered_ingress() const noexcept;
+  [[nodiscard]] std::span<const execution::AsyncIngressSourceCutV1>
+  recovered_source_cuts() const noexcept;
   [[nodiscard]] std::span<const trading_sim::Grc2JournalAckV1>
   recovered_grc2() const noexcept;
   [[nodiscard]] std::span<const PartitionStorageUnresolvedV1>

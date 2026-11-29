@@ -219,6 +219,10 @@ public:
   // unrelated byte prefix.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
   validated_complete_prefix_cut() const;
+  // Recovery only: reconstruct an exact historical classified boundary.
+  // A raw durable report without its classification has no such cut.
+  [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
+  validated_classified_prefix_cut(std::uint64_t sequence) const;
   [[nodiscard]] bool validates_complete_prefix_cut(
       const IngressClassifiedPrefixCutV1& cut) const;
   [[nodiscard]] IngressAppendResult commit_durable(const TradeReportV1& report);

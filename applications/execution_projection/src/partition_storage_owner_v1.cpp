@@ -185,6 +185,7 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
   requests_.resize(config_.request_capacity);
   completions_.resize(config_.completion_capacity);
   recovered_ingress_.reserve(config_.recovery_capacity);
+  recovered_source_cuts_.reserve(config_.recovery_capacity);
   recovered_grc2_.reserve(config_.recovery_capacity);
   unresolved_.reserve(config_.request_capacity+
                       config_.completion_capacity+1);
@@ -315,6 +316,16 @@ AsyncPartitionStorageOwnerV1::recovered_ingress() const noexcept {
   return recovered_ingress_;
 }
 
+std::span<const execution::AsyncIngressSourceCutV1>
+AsyncPartitionStorageOwnerV1::recovered_source_cuts() const noexcept {
+  if (!startup_done_.load(std::memory_order_acquire) ||
+      (start_status_.load(std::memory_order_acquire)!=
+           PartitionStorageStartStatusV1::Ready &&
+       start_status_.load(std::memory_order_acquire)!=
+           PartitionStorageStartStatusV1::RecoveryRequired)) return {};
+  return recovered_source_cuts_;
+}
+
 std::span<const trading_sim::Grc2JournalAckV1>
 AsyncPartitionStorageOwnerV1::recovered_grc2() const noexcept {
   if (!startup_done_.load(std::memory_order_acquire) ||
@@ -434,6 +445,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         startup_done_.store(true,std::memory_order_release);
         return;
       }
+      const auto cut=ingress.validated_classified_prefix_cut(
+          envelope.producer_sequence);
+      if (!cut || !ingress.validates_complete_prefix_cut(*cut)) {
+        start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+      recovered_source_cuts_.push_back({genesis.stream,*ingress_file,*cut});
     }
     if (config_.mode==PartitionStorageOpenModeV1::CreateNew &&
         (!recovered_ingress_.empty() || ingress.last_durable_sequence() ||

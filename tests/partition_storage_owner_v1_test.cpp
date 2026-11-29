@@ -274,6 +274,12 @@ int main() {
            execution_projection::PartitionStorageStartStatusV1::RecoveryRequired);
     assert(restarted.recovered_grc2().size()==2 &&
            restarted.recovered_ingress().size()==1);
+    assert(restarted.recovered_source_cuts().size()==1 &&
+           restarted.recovered_source_cuts()[0].prefix.sequence==1 &&
+           restarted.recovered_source_cuts()[0].prefix.byte_size==
+               restarted.recovered_grc2()[1].record.ingress.byte_size &&
+           restarted.recovered_source_cuts()[0].prefix.crc32==
+               restarted.recovered_grc2()[1].record.ingress.prefix_crc32);
     assert(!restarted.bind_owner());
     restarted.stop();
   }
