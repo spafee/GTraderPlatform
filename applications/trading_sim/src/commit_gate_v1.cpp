@@ -335,6 +335,23 @@ CommitGatePollResultV1 CommitGateV1::poll() noexcept {
   return result;
 }
 
+std::optional<Grc1PredecessorCutV1> CommitGateV1::freeze_for_causal()
+    noexcept {
+  if (!quiescent()) return std::nullopt;
+  runtime::HotPathIoScopeV1 scope;
+  if (!causal_frozen_) {
+    std::uint32_t expected{};
+    if (!state_.route_claim_state_.compare_exchange_strong(expected,
+            PreallocatedRiskOmsV1::kRouteFrozen,
+            std::memory_order_acq_rel)) return std::nullopt;
+    state_.causal_transition_frozen_=true;
+    causal_frozen_=true;
+  }
+  return Grc1PredecessorCutV1{
+      {file_device_,file_inode_},next_sequence_-1,last_cut_,
+      ~crc_running_};
+}
+
 std::optional<ReplayedRiskOmsReceiptV1> CommitGateV1::replayed_receipt(
     std::uint64_t sequence) const noexcept {
   if (!initialized_ || faulted_ || owner_!=std::this_thread::get_id() ||

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/trading_sim/async_risk_oms_journal_v1.hpp>
+#include <gtrader/trading_sim/grc2_causal_frame_v1.hpp>
 
 #include <cstdint>
 #include <atomic>
@@ -148,6 +149,7 @@ class CommitGateV1 {
   std::optional<Pending> pending_;
   RiskOmsStatusV1 last_prepared_status_{RiskOmsStatusV1::Invalid};
   bool initialized_{};
+  bool causal_frozen_{};
   std::atomic<bool> faulted_{};
   [[nodiscard]] std::optional<RouteClaimLeaseV1>
   acquire_route_claim() const noexcept;
@@ -179,6 +181,10 @@ public:
   // Valid after Ready on this owner; publishes the reserved request once.
   void publish_prepared() noexcept;
   [[nodiscard]] CommitGatePollResultV1 poll() noexcept;
+  // Atomically revoke GRC1 route claims and admissions. The returned
+  // predecessor is immutable and can seed a GRC2 transition anchor.
+  [[nodiscard]] std::optional<Grc1PredecessorCutV1>
+  freeze_for_causal() noexcept;
   // Recovery evidence only; never authorizes a fresh send without a
   // separately recovered durable Outbox Ready and external reconciliation.
   [[nodiscard]] std::optional<ReplayedRiskOmsReceiptV1> replayed_receipt(

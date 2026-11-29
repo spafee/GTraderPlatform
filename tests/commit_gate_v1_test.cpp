@@ -264,6 +264,7 @@ int main() {
     assert(fill_gate.prepare_submission(later)==
            CommitGatePrepareStatusV1::Ready);
     assert(!fill_gate.quiescent());
+    assert(!fill_gate.freeze_for_causal());
     assert(fill_state.apply_trade(prepared_fill)==
            TradeApplyStatusV1::Grc1Pending);
     assert(fill_state.reserved_lots({1,10,99})==4);
@@ -277,6 +278,18 @@ int main() {
     } while (std::chrono::steady_clock::now()<second_deadline);
     assert(fill_result.status==CommitGatePollStatusV1::BusinessApplied);
     assert(fill_gate.quiescent());
+    assert(fill_result.cut);
+    auto claim=fill_gate.try_route_claim(*fill_result.cut);
+    assert(claim && !fill_gate.freeze_for_causal());
+    claim.reset();
+    const auto predecessor=fill_gate.freeze_for_causal();
+    assert(predecessor && predecessor->sequence==2 &&
+           predecessor->byte_size==376 &&
+           predecessor->file.device==fill_result.cut->ack().device &&
+           predecessor->file.inode==fill_result.cut->ack().inode &&
+           predecessor->prefix_crc32==fill_result.cut->ack().prefix_crc);
+    assert(fill_gate.freeze_for_causal()==predecessor);
+    assert(!fill_gate.try_route_claim(*fill_result.cut));
     assert(fill_state.apply_trade(fill_state.prepare_trade(fill_trade))==
            TradeApplyStatusV1::Applied);
     assert(!fill_gate.operational_for(*fill_result.cut));

@@ -1399,6 +1399,97 @@ ExecutionIngressJournal::validated_complete_prefix_cut() const {
   return IngressClassifiedPrefixCutV1{
       last_durable_sequence_,wal->first,wal->second};
 }
+std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_classified_prefix_cut(
+    std::uint64_t sequence) const {
+  if (!sequence || sequence>last_classified_sequence_ ||
+      !wal_cut_matches()) return std::nullopt;
+  const auto found=complete_prefix_offsets_.find(sequence);
+  if (found==complete_prefix_offsets_.end() || !found->second)
+    return std::nullopt;
+  const auto crc=checksum_prefix(descriptor_,found->second);
+  if (!crc) return std::nullopt;
+  const IngressClassifiedPrefixCutV1 cut{sequence,found->second,*crc};
+  return validates_complete_prefix_cut(cut) ?
+      std::optional{cut} : std::nullopt;
+}
+std::optional<std::vector<IngressClassifiedPrefixCutV1>>
+ExecutionIngressJournal::validated_classified_prefix_cuts(
+    std::uint64_t* bytes_scanned) const {
+  if (bytes_scanned) *bytes_scanned=0;
+  struct stat before{},after{};
+  if (!healthy_ || !observed_wal_cut_ || descriptor_<0 ||
+      !same_file_at_path(descriptor_,path_) ||
+      ::fstat(descriptor_,&before)!=0 || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_size)!=observed_wal_cut_->size)
+    return std::nullopt;
+  std::vector<IngressClassifiedPrefixCutV1> cuts;
+  cuts.reserve(complete_prefix_offsets_.size());
+  std::array<std::uint8_t,4096> bytes{};
+  std::uint64_t at{};
+  std::uint32_t running=0xffffffffU;
+  std::uint64_t prior_offset{};
+  for (const auto& [sequence,offset]:complete_prefix_offsets_) {
+    if (!sequence || sequence>last_classified_sequence_ ||
+        offset<=prior_offset || offset>observed_wal_cut_->size)
+      return std::nullopt;
+    while (at<offset) {
+      const auto wanted=static_cast<std::size_t>(
+          std::min<std::uint64_t>(bytes.size(),offset-at));
+      const auto count=::pread(descriptor_,bytes.data(),wanted,
+                               static_cast<off_t>(at));
+      if (count<0 && errno==EINTR) continue;
+      if (count<=0) return std::nullopt;
+      for (ssize_t i=0;i<count;++i) {
+        running^=bytes[static_cast<std::size_t>(i)];
+        for (int bit=0;bit<8;++bit) {
+          const auto mask=0U-(running&1U);
+          running=(running>>1U)^(0xedb88320U&mask);
+        }
+      }
+      at+=static_cast<std::uint64_t>(count);
+      if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
+    }
+    cuts.push_back({sequence,offset,~running});
+    prior_offset=offset;
+  }
+  while (at<observed_wal_cut_->size) {
+    const auto wanted=static_cast<std::size_t>(
+        std::min<std::uint64_t>(bytes.size(),observed_wal_cut_->size-at));
+    const auto count=::pread(descriptor_,bytes.data(),wanted,
+                             static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return std::nullopt;
+    for (ssize_t i=0;i<count;++i) {
+      running^=bytes[static_cast<std::size_t>(i)];
+      for (int bit=0;bit<8;++bit) {
+        const auto mask=0U-(running&1U);
+        running=(running>>1U)^(0xedb88320U&mask);
+      }
+    }
+    at+=static_cast<std::uint64_t>(count);
+    if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
+  }
+  if (~running!=observed_wal_cut_->checksum ||
+      !same_file_at_path(descriptor_,path_) ||
+      ::fstat(descriptor_,&after)!=0 ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size)
+    return std::nullopt;
+#ifdef __APPLE__
+  if (before.st_mtimespec.tv_sec!=after.st_mtimespec.tv_sec ||
+      before.st_mtimespec.tv_nsec!=after.st_mtimespec.tv_nsec ||
+      before.st_ctimespec.tv_sec!=after.st_ctimespec.tv_sec ||
+      before.st_ctimespec.tv_nsec!=after.st_ctimespec.tv_nsec)
+#else
+  if (before.st_mtim.tv_sec!=after.st_mtim.tv_sec ||
+      before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec ||
+      before.st_ctim.tv_sec!=after.st_ctim.tv_sec ||
+      before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec)
+#endif
+    return std::nullopt;
+  return cuts;
+}
 bool ExecutionIngressJournal::validates_complete_prefix_cut(
     const IngressClassifiedPrefixCutV1& cut) const {
   const auto found=complete_prefix_offsets_.find(cut.sequence);

@@ -1,0 +1,243 @@
+#include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <limits>
+#include <tuple>
+
+namespace gtrader::execution_projection {
+namespace {
+bool same_stream(const execution::IngressStreamV1& a,
+                 const execution::IngressStreamV1& b) noexcept {
+  return std::tie(a.tenant_id,a.producer_id,a.partition_key,a.epoch)==
+         std::tie(b.tenant_id,b.producer_id,b.partition_key,b.epoch);
+}
+bool same_source(const execution::AsyncIngressSourceCutV1& a,
+                 const execution::AsyncIngressSourceCutV1& b) noexcept {
+  return same_stream(a.stream,b.stream) &&
+         a.file.device==b.file.device && a.file.inode==b.file.inode &&
+         a.prefix.sequence==b.prefix.sequence &&
+         a.prefix.byte_size==b.prefix.byte_size &&
+         a.prefix.crc32==b.prefix.crc32;
+}
+std::uint32_t crc_update(std::uint32_t running,
+                         const trading_sim::Grc2FrameV1& frame) noexcept {
+  for (const auto byte:frame) {
+    running^=byte;
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(running&1U);
+      running=(running>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return running;
+}
+std::uint32_t frame_crc(const trading_sim::Grc2FrameV1& frame) noexcept {
+  std::uint32_t value{};
+  for (std::size_t at=frame.size()-8;at<frame.size()-4;++at)
+    value=(value<<8U)|frame[at];
+  return value;
+}
+bool result_matches(const trading_sim::Grc2RecordV1& record,
+                    const trading_sim::RiskOmsResultV1& result) noexcept {
+  if (record.prepared_status==trading_sim::RiskOmsStatusV1::Ready)
+    return result.status==trading_sim::RiskOmsStatusV1::Applied &&
+           result.admission && result.hold &&
+           result.admission->token==record.prospective_token &&
+           result.admission->command_id==record.command.risk_command_id &&
+           result.hold->order==record.command.order_id &&
+           result.hold->revision==record.command.order_revision &&
+           result.hold->lots==record.command.intent.open_quantity_lots &&
+           result.hold->route==oms::Route::External;
+  return result.status==record.prepared_status && !result.admission &&
+         !result.hold;
+}
+} // namespace
+
+Grc2GateInitStatusV1 Grc2CommitGateV1::initialize() noexcept {
+  if (initialized_) return Grc2GateInitStatusV1::AlreadyInitialized;
+  if (!trading_sim::valid_grc2_journal_binding(binding_) ||
+      !(binding_.predecessor==frozen_predecessor_))
+    return Grc2GateInitStatusV1::InvalidBinding;
+  const auto fingerprint=state_.preload_fingerprint(
+      binding_.identity.partition,binding_.identity.epoch);
+  if (!fingerprint) return Grc2GateInitStatusV1::WrongThread;
+  if (*fingerprint!=binding_.identity.preload_fingerprint ||
+      state_.grc1_compatible() || !state_.causal_transition_frozen_)
+    return Grc2GateInitStatusV1::StateMismatch;
+  if (!projection_.matches_genesis(binding_.ingress_genesis))
+    return Grc2GateInitStatusV1::SourceMismatch;
+  if (!storage_.owner_ready())
+    return Grc2GateInitStatusV1::StorageUnavailable;
+  if (!storage_.recovered_grc2().empty() ||
+      !storage_.recovered_ingress().empty())
+    return Grc2GateInitStatusV1::RecoveryRequired;
+  owner_=std::this_thread::get_id();
+  initialized_=true;
+  return Grc2GateInitStatusV1::Ready;
+}
+
+bool Grc2CommitGateV1::resume_recovered(
+    std::span<const trading_sim::Grc2JournalAckV1> recovered) noexcept {
+  if (initialized_ || faulted_ ||
+      !trading_sim::valid_grc2_journal_binding(binding_) ||
+      !(binding_.predecessor==frozen_predecessor_) ||
+      !state_.causal_transition_frozen_ ||
+      !storage_.owner_ready() ||
+      recovered.size()!=storage_.recovered_grc2().size()) {
+    fail();
+    return false;
+  }
+  const auto fingerprint=state_.preload_fingerprint(
+      binding_.identity.partition,binding_.identity.epoch);
+  if (!fingerprint || *fingerprint!=binding_.identity.preload_fingerprint) {
+    fail();
+    return false;
+  }
+  for (const auto& ack:recovered) {
+    const auto frame=trading_sim::encode_grc2(ack.record);
+    if (!frame || ack.record.identity!=binding_.identity ||
+        !(ack.record.predecessor==binding_.predecessor) ||
+        !(ack.record.source_authority==binding_.source_authority) ||
+        ack.record.sequence!=next_sequence_ ||
+        byte_cut_>std::numeric_limits<std::uint64_t>::max()-frame->size() ||
+        ack.byte_cut!=byte_cut_+frame->size() ||
+        !ack.device || !ack.inode ||
+        (file_device_ && (ack.device!=file_device_ ||
+                          ack.inode!=file_inode_)) ||
+        ack.frame_crc!=frame_crc(*frame) ||
+        ack.prefix_crc!=~crc_update(crc_running_,*frame) ||
+        next_sequence_==std::numeric_limits<std::uint64_t>::max()) {
+      fail();
+      return false;
+    }
+    crc_running_=crc_update(crc_running_,*frame);
+    byte_cut_=ack.byte_cut;
+    file_device_=ack.device;
+    file_inode_=ack.inode;
+    ++next_sequence_;
+  }
+  owner_=std::this_thread::get_id();
+  initialized_=true;
+  return true;
+}
+
+bool Grc2CommitGateV1::matches_current_cut(
+    const std::optional<AppliedIngressCutV1>& cut,
+    trading_sim::Grc2IngressCutV1& ingress) const noexcept {
+  const auto current=projection_.applied_cut();
+  if (!cut) {
+    if (current || !projection_.matches_genesis(binding_.ingress_genesis))
+      return false;
+    ingress=binding_.ingress_genesis;
+    return true;
+  }
+  if (!current || cut->generation!=current->generation ||
+      cut->issuer_id!=current->issuer_id ||
+      !same_source(cut->source,current->source)) return false;
+  const auto& source=cut->source;
+  if (!same_stream(source.stream,binding_.ingress_genesis.stream) ||
+      source.file.device!=binding_.ingress_genesis.file.device ||
+      source.file.inode!=binding_.ingress_genesis.file.inode ||
+      !source.prefix.sequence || !source.prefix.byte_size) return false;
+  ingress={source.stream,source.file,source.prefix.sequence,
+           source.prefix.byte_size,source.prefix.crc32};
+  return true;
+}
+
+Grc2GateSubmitResultV1 Grc2CommitGateV1::submit(
+    const trading_sim::RiskOmsCommandV1& command,
+    std::optional<AppliedIngressCutV1> cut) noexcept {
+  if (!initialized_ || faulted_)
+    return {Grc2GateSubmitStatusV1::Faulted,{},{}};
+  if (owner_!=std::this_thread::get_id())
+    return {Grc2GateSubmitStatusV1::WrongThread,
+            trading_sim::RiskOmsStatusV1::WrongThread,{}};
+  if (!storage_.owner_ready())
+    return {Grc2GateSubmitStatusV1::Faulted,{},{}};
+  runtime::HotPathIoScopeV1 scope;
+  if (pending_)
+    return {Grc2GateSubmitStatusV1::Busy,
+            pending_->record.prepared_status,{}};
+  if (const auto original=state_.original_result_for(command))
+    return {Grc2GateSubmitStatusV1::Replay,original->status,original};
+  const auto prepared=state_.prepare_causal(command);
+  if (!prepared.recordable())
+    return {Grc2GateSubmitStatusV1::Unrecordable,prepared.status(),{}};
+  trading_sim::Grc2IngressCutV1 ingress{};
+  if (!matches_current_cut(cut,ingress))
+    return {Grc2GateSubmitStatusV1::StaleCut,prepared.status(),{}};
+  if (next_sequence_==std::numeric_limits<std::uint64_t>::max()) {
+    fail();
+    return {Grc2GateSubmitStatusV1::Faulted,prepared.status(),{}};
+  }
+  const trading_sim::Grc2RecordV1 record{
+      binding_.identity,next_sequence_,binding_.predecessor,ingress,
+      binding_.source_authority,command,prepared.status(),
+      prepared.prospective_token().value_or(0)};
+  if (!trading_sim::encode_grc2(record)) {
+    fail();
+    return {Grc2GateSubmitStatusV1::Faulted,prepared.status(),{}};
+  }
+  const auto submitted=storage_.try_submit_grc2(record);
+  if (submitted==PartitionStorageSubmitStatusV1::Backpressure)
+    return {Grc2GateSubmitStatusV1::Backpressure,prepared.status(),{}};
+  if (submitted!=PartitionStorageSubmitStatusV1::Accepted) {
+    fail();
+    return {Grc2GateSubmitStatusV1::Faulted,prepared.status(),{}};
+  }
+  pending_=Pending{record,prepared};
+  return {Grc2GateSubmitStatusV1::TransportAccepted,prepared.status(),{}};
+}
+
+Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
+    const PartitionStorageCompletionV1& completion) noexcept {
+  if (!initialized_ || faulted_) return {};
+  if (owner_!=std::this_thread::get_id())
+    return {Grc2GateCompletionStatusV1::WrongThread,{},{}};
+  runtime::HotPathIoScopeV1 scope;
+  if (completion.kind!=PartitionStorageRequestKindV1::CausalCommand)
+    return {Grc2GateCompletionStatusV1::Ignored,{},{}};
+  if (!pending_ || completion.request_id!=
+          pending_->record.command.risk_command_id) {
+    fail();
+    return {};
+  }
+  if (completion.status==PartitionStorageCompletionStatusV1::CausalStaleCut &&
+      !completion.causal_ack) {
+    pending_.reset();
+    return {Grc2GateCompletionStatusV1::RetryCut,{},{}};
+  }
+  if (completion.status!=PartitionStorageCompletionStatusV1::CausalDurable ||
+      !completion.causal_ack) {
+    fail();
+    return {};
+  }
+  const auto& ack=*completion.causal_ack;
+  const auto frame=trading_sim::encode_grc2(pending_->record);
+  const auto ack_frame=trading_sim::encode_grc2(ack.record);
+  if (!frame || !ack_frame || *frame!=*ack_frame ||
+      ack.record.sequence!=next_sequence_ ||
+      byte_cut_>std::numeric_limits<std::uint64_t>::max()-frame->size() ||
+      ack.byte_cut!=byte_cut_+frame->size() ||
+      !ack.device || !ack.inode ||
+      (file_device_ && (ack.device!=file_device_ ||
+                        ack.inode!=file_inode_)) ||
+      ack.frame_crc!=frame_crc(*frame) ||
+      ack.prefix_crc!=~crc_update(crc_running_,*frame)) {
+    fail();
+    return {};
+  }
+  const auto business=state_.apply(pending_->prepared);
+  if (!result_matches(pending_->record,business)) {
+    fail();
+    return {};
+  }
+  crc_running_=crc_update(crc_running_,*frame);
+  byte_cut_=ack.byte_cut;
+  file_device_=ack.device;
+  file_inode_=ack.inode;
+  ++next_sequence_;
+  pending_.reset();
+  return {Grc2GateCompletionStatusV1::BusinessApplied,business,ack};
+}
+
+} // namespace gtrader::execution_projection

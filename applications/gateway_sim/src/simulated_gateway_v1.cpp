@@ -26,7 +26,7 @@ std::optional<execution::TradeReportV1> SimulatedGatewayV1::fill(
        plan.side!=contracts::Side::Sell)) return std::nullopt;
   return execution::TradeReportV1{
       {event_id,plan.tenant_id,stream.partition_key,stream.producer_id,
-       producer_sequence,plan.intent_id,plan.plan_id,1},
+       producer_sequence,plan.plan_id,plan.plan_id,1},
       execution_id,plan.order_id,plan.order_revision,plan.account_id,
       venue_session_id,plan.venue_id,plan.instrument_id,plan.side,
       lots,price_ticks};
