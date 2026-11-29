@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <new>
 #include <thread>
 #include <unistd.h>
@@ -148,6 +149,15 @@ int main() {
   execution_projection::AppliedIngressProjectionV1 projection(state,stream,file);
   count_allocation=true;
   execution_projection::BridgeTakeResultV1 first;
+  const bool trace_bridge=std::getenv("GTRADER_SPSC_TRACE_WINDOW")!=nullptr;
+  if (trace_bridge) {
+    constexpr char begin[]="GTRADER_SPSC_BEGIN:bridge_take_apply\n";
+    (void)::write(STDERR_FILENO,begin,sizeof begin-1);
+    if (std::getenv("GTRADER_SPSC_TRACE_INJECT_IO")) {
+      const int descriptor=::open("/dev/null",O_RDONLY);
+      if (descriptor>=0) ::close(descriptor);
+    }
+  }
   const auto sampled_take_start=std::chrono::steady_clock::now();
   {
     runtime::HotPathIoScopeV1 guard;
@@ -158,6 +168,10 @@ int main() {
            execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
   }
   const auto sampled_take_end=std::chrono::steady_clock::now();
+  if (trace_bridge) {
+    constexpr char end[]="GTRADER_SPSC_END:bridge_take_apply\n";
+    (void)::write(STDERR_FILENO,end,sizeof end-1);
+  }
   count_allocation=false;
   assert(allocation_count==0);
   drained.store(true,std::memory_order_release);

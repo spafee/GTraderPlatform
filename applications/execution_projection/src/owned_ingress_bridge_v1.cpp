@@ -1,7 +1,8 @@
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 
-#include <limits>
+#include <exception>
 #include <type_traits>
+#include <utility>
 
 namespace gtrader::execution_projection {
 namespace {
@@ -11,9 +12,12 @@ static_assert(std::is_nothrow_move_constructible_v<ResolvedIngressEventV1>);
 }
 
 OwnedIngressBridgeV1::OwnedIngressBridgeV1(std::size_t capacity)
-    :slots_(capacity>=2 && capacity<=kMaximumCapacity ? capacity : 0),
+    :queue_(capacity>=2 && capacity<=kMaximumCapacity ? capacity : 0),
      owner_(std::this_thread::get_id()),
-     valid_(capacity>=2 && capacity<=kMaximumCapacity) {}
+     valid_(capacity>=2 && capacity<=kMaximumCapacity) {
+  if (valid_ && queue_.bind_consumer()!=runtime::QueueStatusV1::Ok)
+    std::terminate();
+}
 
 BridgeBindStatusV1 OwnedIngressBridgeV1::bind_producer() noexcept {
   if (!valid_) return BridgeBindStatusV1::Invalid;
@@ -23,6 +27,8 @@ BridgeBindStatusV1 OwnedIngressBridgeV1::bind_producer() noexcept {
   if (producer_state_.compare_exchange_strong(
           unbound,1,std::memory_order_acq_rel,std::memory_order_acquire)) {
     producer_=current;
+    if (queue_.bind_producer()!=runtime::QueueStatusV1::Ok)
+      std::terminate();
     producer_state_.store(2,std::memory_order_release);
     return BridgeBindStatusV1::Bound;
   }
@@ -42,41 +48,34 @@ BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish(
     return BridgePublishStatusV1::WrongThread;
   if (resolved.status!=ResolveStatusV1::Resolved || !resolved.event)
     return BridgePublishStatusV1::NotResolved;
-  const auto tail=tail_.load(std::memory_order_relaxed);
-  const auto head=head_.load(std::memory_order_acquire);
-  if (tail-head>=slots_.size() ||
-      tail==std::numeric_limits<std::uint64_t>::max())
-    return BridgePublishStatusV1::Full;
-  slots_[static_cast<std::size_t>(tail%slots_.size())].emplace(
-      *resolved.event);
-  tail_.store(tail+1,std::memory_order_release);
-  return BridgePublishStatusV1::Accepted;
+  const auto status=queue_.try_emplace(*resolved.event);
+  switch (status) {
+    case runtime::QueueStatusV1::Ok:
+      return BridgePublishStatusV1::Accepted;
+    case runtime::QueueStatusV1::Full:
+    case runtime::QueueStatusV1::SequenceExhausted:
+      return BridgePublishStatusV1::Full;
+    case runtime::QueueStatusV1::WrongThread:
+      return BridgePublishStatusV1::WrongThread;
+    default:
+      return BridgePublishStatusV1::Invalid;
+  }
 }
 
 BridgeTakeResultV1 OwnedIngressBridgeV1::try_take() noexcept {
   if (!valid_) return {BridgeTakeStatusV1::Invalid,{}};
   if (std::this_thread::get_id()!=owner_)
     return {BridgeTakeStatusV1::WrongThread,{}};
-  const auto head=head_.load(std::memory_order_relaxed);
-  const auto tail=tail_.load(std::memory_order_acquire);
-  if (head==tail) return {BridgeTakeStatusV1::Empty,{}};
-  auto& slot=slots_[static_cast<std::size_t>(head%slots_.size())];
-  if (!slot) return {BridgeTakeStatusV1::Invalid,{}};
-  BridgeTakeResultV1 taken{BridgeTakeStatusV1::Taken,
-                           std::move(*slot)};
-  slot.reset();
-  head_.store(head+1,std::memory_order_release);
-  return taken;
+  auto taken=queue_.try_take();
+  if (taken.status==runtime::QueueStatusV1::Empty)
+    return {BridgeTakeStatusV1::Empty,{}};
+  if (taken.status!=runtime::QueueStatusV1::Ok)
+    return {BridgeTakeStatusV1::Invalid,{}};
+  return {BridgeTakeStatusV1::Taken,std::move(taken.value)};
 }
 
 std::size_t OwnedIngressBridgeV1::pending() const noexcept {
-  if (!valid_) return 0;
-  std::uint64_t head{},tail{};
-  do {
-    head=head_.load(std::memory_order_acquire);
-    tail=tail_.load(std::memory_order_acquire);
-  } while (head!=head_.load(std::memory_order_acquire));
-  return static_cast<std::size_t>(tail-head);
+  return valid_ ? queue_.pending() : 0;
 }
 
 } // namespace gtrader::execution_projection
