@@ -296,6 +296,7 @@ int main() {
   assert(fatal_v2.drain_one_v2(fatal_transition)==
          PartitionDrainStatusV1::PrepareFailed);
   assert(fatal_v2.pending()==1 && fatal_v2.faulted());
+  assert(!fatal_v2.healthy());
   assert(fatal_v2.drain_one_v2(retry_transition)==
          PartitionDrainStatusV1::Faulted);
 }

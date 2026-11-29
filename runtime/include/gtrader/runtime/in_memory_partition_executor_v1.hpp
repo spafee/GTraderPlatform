@@ -57,7 +57,8 @@ public:
       std::uint64_t first_sequence,std::size_t capacity);
   InMemoryPartitionExecutorV1(const InMemoryPartitionExecutorV1&)=delete;
   InMemoryPartitionExecutorV1& operator=(const InMemoryPartitionExecutorV1&)=delete;
-  [[nodiscard]] bool healthy() const noexcept { return valid_; }
+  // A fatal owner transition makes the partition unavailable to callers.
+  [[nodiscard]] bool healthy() const noexcept { return valid_ && !faulted(); }
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;
   [[nodiscard]] bool faulted() const noexcept {
