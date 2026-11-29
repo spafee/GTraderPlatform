@@ -20,6 +20,7 @@ using Bytes=std::vector<std::uint8_t>;
 using Cut=std::array<std::uint64_t,4>;
 constexpr std::array<std::uint8_t,4> kMagic{'G','P','C','2'};
 constexpr std::array<std::uint8_t,4> kBaselineMagic{'G','P','C','3'};
+constexpr std::array<std::uint8_t,4> kCumulativeMagic{'G','P','C','4'};
 constexpr std::uint32_t kMarker=0x434f4d54;
 constexpr std::size_t kMaxFrame=2*1024*1024;
 
@@ -177,7 +178,7 @@ bool read_path_cut(const Bytes& payload,std::size_t& at,BoundFile& result) {
 }
 std::optional<Evidence> decode_evidence(const Bytes& payload,
                                         std::uint16_t version=2) {
-  if (version!=2 && version!=3) return std::nullopt;
+  if (version!=2 && version!=3 && version!=4) return std::nullopt;
   if (payload.size()<66 || !get(payload,0,8) || !get(payload,8,8))
     return std::nullopt;
   Evidence result;
@@ -232,9 +233,9 @@ std::optional<Evidence> decode_evidence(const Bytes& payload,
       return std::nullopt;
     result.files.push_back(std::move(file));
   }
-  if (version==3) {
+  if (version>=3) {
     if (correction_count!=0) return std::nullopt;
-    for (std::size_t i=0;i<3;++i) {
+    for (std::size_t i=0;i<(version==4 ? 4U : 3U);++i) {
       BoundFile file;
       if (!read_path_cut(payload,at,file) ||
           !paths.insert(file.path).second) return std::nullopt;
@@ -255,12 +256,14 @@ bool follows(const Evidence& old,const Evidence& next) {
       old.files[1].cut[1]!=next.files[1].cut[1] ||
       old.files[2].cut[0]!=next.files[2].cut[0] ||
       old.files[2].cut[1]!=next.files[2].cut[1]) return false;
-  if (old.version==3) {
-    if (old.files.size()<6 || next.files.size()<6) return false;
-    for (std::size_t i=0;i<3;++i) {
-      const auto& a=old.files[old.files.size()-3+i];
-      const auto& b=next.files[next.files.size()-3+i];
-      if (i<2) {
+  if (old.version>=3) {
+    const auto extras=old.version==4 ? 4U : 3U;
+    if (old.files.size()<3+extras || next.files.size()<3+extras)
+      return false;
+    for (std::size_t i=0;i<extras;++i) {
+      const auto& a=old.files[old.files.size()-extras+i];
+      const auto& b=next.files[next.files.size()-extras+i];
+      if (i+1<extras) {
         // A new sealed archive/baseline may cover a reconciled correction.
         // The prior frame remains bound to its original immutable paths.
         if (a.path==b.path && a.cut!=b.cut) return false;
@@ -503,8 +506,93 @@ std::optional<Bytes> baseline_snapshot(std::uint64_t consumer_id,
     return std::nullopt;
   return out;
 }
+std::optional<Bytes> cumulative_snapshot(std::uint64_t consumer_id,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& active) {
+  if (!consumer_id || active.size()>1024) return std::nullopt;
+  const auto projected=PositionDeltaProjectionV2::
+      rebuild_from_cumulative_baseline(manifest,registry,oms,reference,active);
+  const auto verified=execution_flow::CumulativeBaselineFormatV2::recover(
+      reference,registry,manifest,active);
+  const auto baseline=execution_flow::MaterializedBaselineFormatV1::
+      inspect_frame(reference.baseline.path,reference.baseline.cut);
+  const auto manifest_cut=file_cut(manifest.path());
+  const auto registry_cut=file_cut(registry.path());
+  const auto oms_cut=file_cut(oms.path());
+  if (!projected || !verified || !baseline || !manifest_cut ||
+      !registry_cut || !oms_cut ||
+      baseline->payload.position_checkpoint.path.empty() ||
+      file_cut(reference.archive.path,reference.archive.cut[2])!=
+          reference.archive.cut ||
+      file_cut(reference.baseline.path,reference.baseline.cut[2])!=
+          reference.baseline.cut ||
+      file_cut(reference.cumulative.path,reference.cumulative.cut[2])!=
+          reference.cumulative.cut ||
+      file_cut(baseline->payload.position_checkpoint.path,
+               baseline->payload.position_checkpoint.cut[2])!=
+          baseline->payload.position_checkpoint.cut)
+    return std::nullopt;
+  const auto lots=projected->lots_snapshot();
+  if (!lots || lots->size()>65535) return std::nullopt;
+  Bytes out;
+  put(out,consumer_id); put(out,2); put(out,manifest.generation());
+  for (const auto field:{(*manifest_cut)[0],(*manifest_cut)[1],
+                         (*oms_cut)[0],(*oms_cut)[1],(*oms_cut)[2]})
+    put(out,field);
+  std::vector<const execution::ExecutionIngressJournal*> sorted=active;
+  std::sort(sorted.begin(),sorted.end(),[](const auto* a,const auto* b) {
+    return key(a->stream())<key(b->stream());
+  });
+  put(out,sorted.size(),2);
+  for (std::size_t i=0;i<sorted.size();++i) {
+    const auto* source=sorted[i];
+    if (!source || (i && key(sorted[i-1]->stream())==key(source->stream())))
+      return std::nullopt;
+    const auto identity=source->file_identity();
+    if (!identity) return std::nullopt;
+    const auto stream=source->stream();
+    for (const auto field:{stream.tenant_id,stream.producer_id,
+        stream.partition_key,stream.epoch,identity->device,identity->inode,
+        source->last_durable_sequence(),source->last_classified_sequence(),
+        static_cast<std::uint64_t>(source->ledger().snapshot().size()),
+        std::uint64_t{0},std::uint64_t{0},std::uint64_t{0}})
+      put(out,field);
+    put(out,0,1);
+  }
+  put(out,lots->size(),2);
+  for (const auto& [position,value]:*lots) {
+    put(out,std::get<0>(position));put(out,std::get<1>(position));
+    put(out,std::get<2>(position));
+    put(out,static_cast<std::uint64_t>(value));
+  }
+  if (!put_path_cut(out,manifest.path(),*manifest_cut) ||
+      !put_path_cut(out,registry.path(),*registry_cut) ||
+      !put_path_cut(out,oms.path(),*oms_cut)) return std::nullopt;
+  for (const auto* source:sorted) {
+    const auto cut=file_cut(source->path());
+    if (!cut || !put_path_cut(out,source->path(),*cut))
+      return std::nullopt;
+  }
+  put(out,0,2);
+  if (!put_path_cut(out,reference.archive.path,reference.archive.cut) ||
+      !put_path_cut(out,reference.baseline.path,reference.baseline.cut) ||
+      !put_path_cut(out,reference.cumulative.path,reference.cumulative.cut) ||
+      !put_path_cut(out,baseline->payload.position_checkpoint.path,
+                    baseline->payload.position_checkpoint.cut) ||
+      out.size()>kMaxFrame-20 || !manifest.matches(registry) ||
+      oms.journal_position()!=
+          std::optional<std::array<std::uint64_t,3>>({(*oms_cut)[0],
+                                                       (*oms_cut)[1],
+                                                       (*oms_cut)[2]}))
+    return std::nullopt;
+  return out;
+}
 Bytes frame(const Bytes& payload,std::uint16_t version=2) {
-  const auto& magic=version==3 ? kBaselineMagic : kMagic;
+  const auto& magic=version==4 ? kCumulativeMagic :
+                    version==3 ? kBaselineMagic : kMagic;
   Bytes out(magic.begin(),magic.end());
   put(out,payload.size()+20,4); put(out,version,2); put(out,0,2);
   out.insert(out.end(),payload.begin(),payload.end());
@@ -574,14 +662,17 @@ void DurablePositionCheckpointV2::recover(bool created) {
     if (!read_exact(descriptor_,at,header.data(),header.size()) ||
         (!std::equal(kMagic.begin(),kMagic.end(),header.begin()) &&
          !std::equal(kBaselineMagic.begin(),kBaselineMagic.end(),
+                     header.begin()) &&
+         !std::equal(kCumulativeMagic.begin(),kCumulativeMagic.end(),
                      header.begin()))) {
       fail(PositionCheckpointStatusV2::Corrupt); return;
     }
     const auto length=get(header,4,4);
     const auto version=static_cast<std::uint16_t>(get(header,8,2));
-    const auto expected_magic=version==3 ? kBaselineMagic : kMagic;
+    const auto expected_magic=version==4 ? kCumulativeMagic :
+                              version==3 ? kBaselineMagic : kMagic;
     if (length<36 || length>kMaxFrame ||
-        (version!=2 && version!=3) ||
+        (version!=2 && version!=3 && version!=4) ||
         !std::equal(expected_magic.begin(),expected_magic.end(),
                     header.begin()) ||
         (current_payload_ && version!=current_version_) ||
@@ -820,6 +911,92 @@ bool DurablePositionCheckpointV2::verify_baseline(
                                        archive,reference,proof,active);
   return current && *current==*current_payload_ &&
       file_cut(path_)==current_file_cut_ && history_valid(history_,3);
+}
+
+bool DurablePositionCheckpointV2::capture_cumulative_baseline(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& active) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (!healthy_ || (current_payload_ && current_version_!=4) ||
+      !same_file(descriptor_,path_) || !current_file_cut_ ||
+      file_cut(path_)!=current_file_cut_ || !history_valid(history_,4))
+    return false;
+  const auto before=cumulative_snapshot(consumer_id_,manifest,registry,oms,
+                                        reference,active);
+  if (!before) return false;
+  const auto next=decode_evidence(*before,4);
+  const auto prior=current_payload_ ? decode_evidence(*current_payload_,4) :
+                                      std::optional<Evidence>{};
+  if (!next || (prior && !follows(*prior,*next))) return false;
+  if (current_payload_==before) {
+    const auto after=cumulative_snapshot(consumer_id_,manifest,registry,oms,
+                                         reference,active);
+    return after && *after==*before && history_valid(history_,4) &&
+        file_cut(path_)==current_file_cut_;
+  }
+  const auto bytes=frame(*before,4);
+  const Bytes prepared(bytes.begin(),bytes.end()-4);
+  const Bytes marker(bytes.end()-4,bytes.end());
+  const auto offset=(*current_file_cut_)[2];
+  const auto expected_crc=~crc_update(
+      ~static_cast<std::uint32_t>((*current_file_cut_)[3]),
+      bytes.data(),bytes.size());
+  if (bytes.size()>kMaxFrame ||
+      ::lseek(descriptor_,0,SEEK_END)!=static_cast<off_t>(offset) ||
+      !write_all(descriptor_,prepared) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 || !write_all(descriptor_,marker) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
+    fail(PositionCheckpointStatusV2::IoError); return false;
+  }
+  Bytes written(bytes.size());
+  if (!read_exact(descriptor_,offset,written.data(),written.size()) ||
+      written!=bytes) {
+    fail(PositionCheckpointStatusV2::IoError); return false;
+  }
+  const auto after=cumulative_snapshot(consumer_id_,manifest,registry,oms,
+                                       reference,active);
+  if (!after || *after!=*before || !history_valid(history_,4) ||
+      !evidence_prefixes_match(*next)) {
+    fail(PositionCheckpointStatusV2::IoError); return false;
+  }
+  const auto next_cut=file_cut(path_);
+  if (!next_cut || (*next_cut)[0]!=(*current_file_cut_)[0] ||
+      (*next_cut)[1]!=(*current_file_cut_)[1] ||
+      (*next_cut)[2]!=offset+bytes.size() ||
+      (*next_cut)[3]!=expected_crc ||
+      !read_exact(descriptor_,offset,written.data(),written.size()) ||
+      written!=bytes) {
+    fail(PositionCheckpointStatusV2::IoError); return false;
+  }
+  current_payload_=*before;
+  current_version_=4;
+  history_.push_back(*before);
+  current_file_cut_=*next_cut;
+  if (!history_valid(history_,4) || file_cut(path_)!=current_file_cut_) {
+    fail(PositionCheckpointStatusV2::IoError); return false;
+  }
+  return true;
+}
+
+bool DurablePositionCheckpointV2::verify_cumulative_baseline(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& active) const {
+  if (!healthy_ || !current_payload_ || current_version_!=4 ||
+      !current_file_cut_ || !same_file(descriptor_,path_) ||
+      file_cut(path_)!=current_file_cut_ || !history_valid(history_,4))
+    return false;
+  const auto current=cumulative_snapshot(consumer_id_,manifest,registry,oms,
+                                          reference,active);
+  return current && *current==*current_payload_ &&
+      file_cut(path_)==current_file_cut_ && history_valid(history_,4);
 }
 
 std::optional<std::array<std::uint64_t,4>>

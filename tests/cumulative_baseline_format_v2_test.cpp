@@ -546,6 +546,55 @@ void run_case(int mutation) {
            compact_position->correction_identities()==
                full_position->correction_identities() &&
            forbidden_opens.load()==0);
+    {
+    risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(
+        dir/"cumulative.grcp3",87);
+    assert(risk_checkpoint.capture_cumulative_baseline(*manifest,registry,
+        *compact_risk,oms,second_cumulative_reference,{&third,&fourth},{}));
+    assert(risk_checkpoint.verify_cumulative_baseline(*manifest,registry,
+        *compact_risk,oms,second_cumulative_reference,{&third,&fourth},{}) &&
+        forbidden_opens.load()==0);
+    positions::DurablePositionCheckpointV2 position_checkpoint(
+        dir/"cumulative.gpc4",88);
+    assert(position_checkpoint.capture_cumulative_baseline(*manifest,registry,
+        oms,second_cumulative_reference,{&third,&fourth}));
+    assert(position_checkpoint.verify_cumulative_baseline(*manifest,registry,
+        oms,second_cumulative_reference,{&third,&fourth}) &&
+        forbidden_opens.load()==0);
+    assert(third.append_non_economic({707,1,7,80,3,507,707,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(!compact_position->lots_snapshot() &&
+           !risk_checkpoint.verify_cumulative_baseline(*manifest,registry,
+               *compact_risk,oms,second_cumulative_reference,
+               {&third,&fourth},{}) &&
+           !position_checkpoint.verify_cumulative_baseline(*manifest,registry,
+               oms,second_cumulative_reference,{&third,&fourth}));
+    assert(risk_checkpoint.capture_cumulative_baseline(*manifest,registry,
+        *compact_risk,oms,second_cumulative_reference,{&third,&fourth},{}));
+    assert(risk_checkpoint.verify_cumulative_baseline(*manifest,registry,
+        *compact_risk,oms,second_cumulative_reference,{&third,&fourth},{}) &&
+        !position_checkpoint.verify_cumulative_baseline(*manifest,registry,
+            oms,second_cumulative_reference,{&third,&fourth}));
+    assert(position_checkpoint.capture_cumulative_baseline(*manifest,registry,
+        oms,second_cumulative_reference,{&third,&fourth}));
+    assert(position_checkpoint.verify_cumulative_baseline(*manifest,registry,
+        oms,second_cumulative_reference,{&third,&fourth}) &&
+        forbidden_opens.load()==0);
+    }
+    risk::DurableRiskConsumerCheckpointV1 recovered_risk_checkpoint(
+        dir/"cumulative.grcp3",87,
+        risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
+    positions::DurablePositionCheckpointV2 recovered_position_checkpoint(
+        dir/"cumulative.gpc4",88,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(recovered_risk_checkpoint.healthy() &&
+           recovered_position_checkpoint.healthy() &&
+           recovered_risk_checkpoint.verify_cumulative_baseline(*manifest,
+               registry,*compact_risk,oms,second_cumulative_reference,
+               {&third,&fourth},{}) &&
+           recovered_position_checkpoint.verify_cumulative_baseline(*manifest,
+               registry,oms,second_cumulative_reference,{&third,&fourth}) &&
+           forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
   }
@@ -580,7 +629,7 @@ void run_case(int mutation) {
     gateway_sim::SimulatedProducerEpochV1 producer(dir/"third.gtp",third,
         registry);
     const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::publish(
-        dir/"third.gtt",third,registry,2);
+        dir/"third.gtt",third,registry,3);
     assert(terminal && producer.close(*terminal));
     const std::vector<const execution::ExecutionIngressJournal*> sources{
         &old,&next,&third,&fourth};
@@ -730,6 +779,12 @@ void run_case(int mutation) {
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         third_cumulative->reference(),registry,*fifth_manifest,
         {&fourth,&fifth}));
+    assert(!risk::DurableQuantityRiskLedgerV1::
+        recover_from_cumulative_baseline(risk_path,*fifth_manifest,registry,
+            oms,third_cumulative->reference(),{&fourth,&fifth}));
+    assert(!positions::PositionDeltaProjectionV2::
+        rebuild_from_cumulative_baseline(*fifth_manifest,registry,oms,
+            third_cumulative->reference(),{&fourth,&fifth}));
     assert(forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
@@ -789,6 +844,20 @@ void run_case(int mutation) {
            (refreshed_payload->payload.lots.empty() ||
             (refreshed_payload->payload.lots.size()==1 &&
              refreshed_payload->payload.lots[0].lots==0)));
+    forbidden_opens.store(0);
+    first_forbidden.store(old_path.c_str());
+    second_forbidden.store(next_path.c_str());
+    third_forbidden.store(third_path.c_str());
+    const auto projected_refresh=positions::PositionDeltaProjectionV2::
+        rebuild_from_cumulative_baseline(*fifth_manifest,registry,oms,
+            refreshed->reference(),{&fourth,&fifth});
+    assert(projected_refresh && projected_refresh->correction_identities() &&
+           projected_refresh->correction_identities()->size()==1 &&
+           projected_refresh->lots_snapshot() &&
+           forbidden_opens.load()==0);
+    first_forbidden.store(nullptr);
+    second_forbidden.store(nullptr);
+    third_forbidden.store(nullptr);
     assert(wal_snapshot(old_path)==old_before_correction &&
            wal_snapshot(next_path)==next_before_correction &&
            wal_snapshot(third_path)==third_before_correction);
@@ -867,6 +936,64 @@ void run_case(int mutation) {
         recover_next_prefix(fourth_manifest_path,*latest,registry);
     assert(fourth_manifest);
     const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next(fifth_manifest_path,*fourth_manifest,registry);
+    assert(fifth_manifest);
+    oms::DurableReservationLedger oms(oms_path);
+    execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal fifth(fifth_path,fifth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    struct stat correction_info{};
+    assert(::lstat((dir/"late.gtc").c_str(),&correction_info)==0);
+    execution::DurableCorrectionJournalV2 corrections(
+        dir/"late.gtc",execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        execution::CorrectionFileIdentityV2{
+            static_cast<std::uint64_t>(correction_info.st_dev),
+            static_cast<std::uint64_t>(correction_info.st_ino)});
+    execution_flow::DurableCorrectionRecoveryV2 recovery(dir/"late.gtr");
+    assert(oms.healthy() && fourth.healthy() && fifth.healthy() &&
+           corrections.healthy() && recovery.healthy() &&
+           recovery.checkpointed());
+    forbidden_opens.store(0);
+    first_forbidden.store(old_path.c_str());
+    second_forbidden.store(next_path.c_str());
+    third_forbidden.store(third_path.c_str());
+    const auto compact_risk=risk::DurableQuantityRiskLedgerV1::
+        recover_from_cumulative_baseline(risk_path,*fifth_manifest,registry,
+            oms,refreshed_reference,{&fourth,&fifth},
+            {{&fourth,&corrections,&recovery,&oms}});
+    assert(compact_risk && compact_risk->reserved_lots({1,10,99})==4 &&
+           forbidden_opens.load()==0);
+    risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(
+        dir/"refresh.grcp3",89);
+    positions::DurablePositionCheckpointV2 position_checkpoint(
+        dir/"refresh.gpc4",90);
+    assert(risk_checkpoint.capture_cumulative_baseline(*fifth_manifest,
+        registry,*compact_risk,oms,refreshed_reference,{&fourth,&fifth},
+        {{&corrections,&recovery}}));
+    assert(position_checkpoint.capture_cumulative_baseline(*fifth_manifest,
+        registry,oms,refreshed_reference,{&fourth,&fifth}) &&
+        forbidden_opens.load()==0);
+    first_forbidden.store(nullptr);
+    second_forbidden.store(nullptr);
+    third_forbidden.store(nullptr);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fourth_manifest_path,*latest,registry);
+    assert(fourth_manifest);
+    const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
         recover_next_prefix(fifth_manifest_path,*fourth_manifest,registry);
     assert(fifth_manifest);
     execution::ExecutionIngressJournal sixth(sixth_path,sixth_stream);
@@ -907,6 +1034,17 @@ void run_case(int mutation) {
     execution::ExecutionIngressJournal sixth(sixth_path,sixth_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     assert(fourth.healthy() && fifth.healthy() && sixth.healthy());
+    oms::DurableReservationLedger oms(oms_path);
+    struct stat correction_info{};
+    assert(::lstat((dir/"late.gtc").c_str(),&correction_info)==0);
+    execution::DurableCorrectionJournalV2 corrections(
+        dir/"late.gtc",execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        execution::CorrectionFileIdentityV2{
+            static_cast<std::uint64_t>(correction_info.st_dev),
+            static_cast<std::uint64_t>(correction_info.st_ino)});
+    execution_flow::DurableCorrectionRecoveryV2 recovery(dir/"late.gtr");
+    assert(oms.healthy() && corrections.healthy() && recovery.healthy() &&
+           recovery.checkpointed());
     forbidden_opens.store(0);
     first_forbidden.store(old_path.c_str());
     second_forbidden.store(next_path.c_str());
@@ -915,6 +1053,31 @@ void run_case(int mutation) {
         refreshed_reference,registry,*sixth_manifest,
         {&fourth,&fifth,&sixth});
     assert(recovered && recovered->retired_sources().size()==3 &&
+           forbidden_opens.load()==0);
+    const auto compact_risk=risk::DurableQuantityRiskLedgerV1::
+        recover_from_cumulative_baseline(risk_path,*sixth_manifest,registry,
+            oms,refreshed_reference,{&fourth,&fifth,&sixth},
+            {{&fourth,&corrections,&recovery,&oms}});
+    const auto compact_position=positions::PositionDeltaProjectionV2::
+        rebuild_from_cumulative_baseline(*sixth_manifest,registry,oms,
+            refreshed_reference,{&fourth,&fifth,&sixth});
+    assert(compact_risk && compact_position &&
+           compact_risk->reserved_lots({1,10,99})==4 &&
+           compact_position->correction_identities() &&
+           compact_position->correction_identities()->size()==1 &&
+           forbidden_opens.load()==0);
+    risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(
+        dir/"refresh.grcp3",89,
+        risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
+    positions::DurablePositionCheckpointV2 position_checkpoint(
+        dir/"refresh.gpc4",90,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    assert(risk_checkpoint.healthy() && position_checkpoint.healthy() &&
+           risk_checkpoint.capture_cumulative_baseline(*sixth_manifest,
+               registry,*compact_risk,oms,refreshed_reference,
+               {&fourth,&fifth,&sixth},{{&corrections,&recovery}}) &&
+           position_checkpoint.capture_cumulative_baseline(*sixth_manifest,
+               registry,oms,refreshed_reference,{&fourth,&fifth,&sixth}) &&
            forbidden_opens.load()==0);
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         refreshed_reference,registry,*sixth_manifest,{&fourth,&fifth}));
@@ -946,6 +1109,14 @@ void run_case(int mutation) {
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         refreshed_reference,registry,*sixth_manifest,
         {&fourth,&fifth,&sixth}));
+    assert(!compact_risk->liabilities_snapshot() &&
+           !compact_position->lots_snapshot() &&
+           !risk_checkpoint.verify_cumulative_baseline(*sixth_manifest,
+               registry,*compact_risk,oms,refreshed_reference,
+               {&fourth,&fifth,&sixth},{{&corrections,&recovery}}) &&
+           !position_checkpoint.verify_cumulative_baseline(*sixth_manifest,
+               registry,oms,refreshed_reference,
+               {&fourth,&fifth,&sixth}));
     assert(forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);

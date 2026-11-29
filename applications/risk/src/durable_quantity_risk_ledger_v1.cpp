@@ -1377,12 +1377,43 @@ DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
     return std::nullopt;
   return baseline_->payload.risk_checkpoint;
 }
+std::optional<execution_flow::MaterializedBoundFileV1>
+DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
+    const execution_flow::HistoricalBaselineReferenceV2& reference) const {
+  if (!baseline_ || !baseline_->cumulative || !baseline_matches() ||
+      reference.archive.path!=baseline_->cumulative->archive.path ||
+      reference.archive.cut!=baseline_->cumulative->archive.cut ||
+      reference.baseline.path!=baseline_->cumulative->baseline.path ||
+      reference.baseline.cut!=baseline_->cumulative->baseline.cut ||
+      reference.cumulative.path!=baseline_->cumulative->cumulative.path ||
+      reference.cumulative.cut!=baseline_->cumulative->cumulative.cut ||
+      reference.archive_version!=baseline_->cumulative->archive_version ||
+      reference.baseline_version!=baseline_->cumulative->baseline_version ||
+      reference.cumulative_version!=
+          baseline_->cumulative->cumulative_version)
+    return std::nullopt;
+  return baseline_->payload.risk_checkpoint;
+}
 bool DurableQuantityRiskLedgerV1::baseline_active_sources_match(
     const execution_flow::HistoricalBaselineReferenceV1& reference,
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
   if (!baseline_prior_checkpoint(reference) ||
       sources.size()+1!=baseline_->sources.size()) return false;
+  std::size_t at{};
+  for (const auto* source:baseline_->sources) {
+    if (!source) continue;
+    if (at>=sources.size() || sources[at++]!=source) return false;
+  }
+  return at==sources.size();
+}
+bool DurableQuantityRiskLedgerV1::baseline_active_sources_match(
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    const {
+  if (!baseline_prior_checkpoint(reference) ||
+      sources.size()+baseline_->retired_indices.size()!=
+          baseline_->sources.size()) return false;
   std::size_t at{};
   for (const auto* source:baseline_->sources) {
     if (!source) continue;

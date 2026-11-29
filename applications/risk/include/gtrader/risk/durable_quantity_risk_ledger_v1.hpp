@@ -178,8 +178,15 @@ public:
   [[nodiscard]] std::optional<execution_flow::MaterializedBoundFileV1>
   baseline_prior_checkpoint(
       const execution_flow::HistoricalBaselineReferenceV1& reference) const;
+  [[nodiscard]] std::optional<execution_flow::MaterializedBoundFileV1>
+  baseline_prior_checkpoint(
+      const execution_flow::HistoricalBaselineReferenceV2& reference) const;
   [[nodiscard]] bool baseline_active_sources_match(
       const execution_flow::HistoricalBaselineReferenceV1& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources)
+      const;
+  [[nodiscard]] bool baseline_active_sources_match(
+      const execution_flow::HistoricalBaselineReferenceV2& reference,
       const std::vector<const execution::ExecutionIngressJournal*>& sources)
       const;
   [[nodiscard]] const std::filesystem::path& path() const noexcept {
