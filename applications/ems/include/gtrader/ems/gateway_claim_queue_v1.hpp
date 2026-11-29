@@ -1,13 +1,13 @@
 #pragma once
 
 #include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <thread>
-#include <vector>
 
 namespace gtrader::gateway_sim { class AsyncSimulatedGatewayV1; }
 namespace gtrader::execution_projection { class Grc2RouteOutboxV1; }
@@ -27,16 +27,13 @@ class GatewayClaimQueueV1 {
   friend class DurableGrc1RouteOutboxV1;
   friend class execution_projection::Grc2RouteOutboxV1;
   friend class gateway_sim::AsyncSimulatedGatewayV1;
-  std::vector<RoutePlanV1> slots_;
-  alignas(64) std::atomic<std::uint64_t> head_{};
-  alignas(64) std::atomic<std::uint64_t> tail_{};
+  runtime::BoundedSpscQueueV1<RoutePlanV1> queue_;
   // Bit 0 closes admission; bit 1 counts the one in-flight reservation.
   std::atomic<std::uint32_t> consumer_state_{};
   std::atomic<bool> consumer_active_{};
   std::thread::id producer_{},consumer_{};
   std::uint64_t consumer_session_id_{};
   bool producer_bound_{},consumer_bound_{},reserved_{},valid_{};
-  std::uint64_t reserved_tail_{};
   [[nodiscard]] GatewayReserveStatusV1 try_reserve(
       const RoutePlanV1& plan) noexcept;
   [[nodiscard]] bool active_session_matches(

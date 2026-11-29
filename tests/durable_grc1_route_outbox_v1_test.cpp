@@ -12,9 +12,53 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <fcntl.h>
 #include <unistd.h>
 
 using namespace gtrader;
+
+namespace {
+struct GatewayClaimProbe {
+  std::chrono::steady_clock::time_point before;
+  std::uint64_t successful_ns{};
+  std::uint64_t successful_count{};
+};
+void before_gateway_claim(void* context) noexcept {
+  auto& probe=*static_cast<GatewayClaimProbe*>(context);
+  probe.before=std::chrono::steady_clock::now();
+}
+void after_gateway_claim(void* context,bool consumed) noexcept {
+  if (!consumed) return;
+  auto& probe=*static_cast<GatewayClaimProbe*>(context);
+  probe.successful_ns=static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now()-probe.before).count());
+  ++probe.successful_count;
+}
+struct GatewayTraceContext {
+  bool emitted{},inside{};
+};
+void before_gateway_trace(void* context) noexcept {
+  auto& trace=*static_cast<GatewayTraceContext*>(context);
+  if (trace.emitted) return;
+  constexpr char begin[]="GTRADER_SPSC_BEGIN:gateway_claim\n";
+  assert(::write(STDERR_FILENO,begin,sizeof(begin)-1)==sizeof(begin)-1);
+  trace.inside=true;
+  trace.emitted=true;
+  if (std::getenv("GTRADER_SPSC_TRACE_INJECT_IO")) {
+    const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+    assert(fd>=0);
+    assert(::close(fd)==0);
+  }
+}
+void after_gateway_trace(void* context,bool) noexcept {
+  auto& trace=*static_cast<GatewayTraceContext*>(context);
+  if (!trace.inside) return;
+  constexpr char end[]="GTRADER_SPSC_END:gateway_claim\n";
+  assert(::write(STDERR_FILENO,end,sizeof(end)-1)==sizeof(end)-1);
+  trace.inside=false;
+}
+} // namespace
 
 int main() {
   char directory[]="/tmp/gtrader-grc1-outbox-XXXXXX";
@@ -164,7 +208,8 @@ int main() {
          std::chrono::steady_clock::now()<gateway_sync_deadline)
     std::this_thread::yield();
   assert(unknown_sync_entered.load(std::memory_order_acquire));
-  assert(!gateway.try_poll()); // reserved, but Unknown not synced
+  assert(!gateway.try_poll() && gateway_queue.pending()==0);
+  // Reserved, but durable Unknown has not synced: nothing is visible.
   allow_unknown_sync.store(true,std::memory_order_release);
   outbox_thread.join();
   assert(claim_status.load(std::memory_order_acquire)==
@@ -428,7 +473,21 @@ int main() {
   ems::DurableGrc1RouteOutboxV1 recovered_outbox(recovered_route_path,
       grc_path,ems::Gro2WalOpenModeV1::RecoverExisting);
   ems::GatewayClaimQueueV1 recovered_queue(1);
-  gateway_sim::AsyncSimulatedGatewayV1 recovered_gateway(recovered_queue,1);
+  GatewayClaimProbe gateway_probe;
+  GatewayTraceContext trace_context;
+  const bool trace_gateway=std::getenv("GTRADER_SPSC_TRACE_WINDOW") &&
+      std::string_view(std::getenv("GTRADER_SPSC_TRACE_WINDOW"))=="gateway_claim";
+  std::atomic<bool> trace_pause{trace_gateway};
+  const gateway_sim::AsyncGatewayTraceHookV1 gateway_trace{
+      before_gateway_claim,after_gateway_claim,&gateway_probe};
+  const gateway_sim::AsyncGatewayTraceHookV1 syscall_trace{
+      before_gateway_trace,after_gateway_trace,&trace_context};
+  gateway_sim::AsyncSimulatedGatewayV1 recovered_gateway(
+      recovered_queue,1,trace_gateway ? &trace_pause : nullptr,
+      nullptr,nullptr,0,
+      trace_gateway ? syscall_trace :
+      std::getenv("GTRADER_SPSC_BENCHMARK_SAMPLE") ? gateway_trace :
+          gateway_sim::AsyncGatewayTraceHookV1{});
   assert(recovered_gateway.start()==
       gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(recovered_gateway.bind_response_owner());
@@ -442,6 +501,7 @@ int main() {
       recovered_queue);
   const auto claim_end=std::chrono::steady_clock::now();
   assert(measured_claim==ems::Gro2ClaimStatusV1::Claimed);
+  trace_pause.store(false,std::memory_order_release);
   std::optional<gateway_sim::AsyncGatewayResponseV1> recovered_response;
   const auto gateway_start=std::chrono::steady_clock::now();
   const auto recovered_deadline=std::chrono::steady_clock::now()+
@@ -455,6 +515,9 @@ int main() {
       *decisions,*candidate,*manifest,*registry,*sources,*replay_gate,
       recovered_queue)==ems::Gro2ClaimStatusV1::AlreadyUnknown);
   recovered_gateway.stop();
+  if (std::getenv("GTRADER_SPSC_BENCHMARK_SAMPLE"))
+    assert(gateway_probe.successful_count==1 &&
+           gateway_probe.successful_ns>0);
   ems::DurableGrc1RouteOutboxV1 recovered_bound_outbox(
       recovered_bound_path,grc_path,
       ems::Gro2WalOpenModeV1::RecoverExisting);
@@ -523,12 +586,14 @@ int main() {
     std::fprintf(stderr,
         "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":1,"
         "\"transport_ns\":%llu,\"durable_ns\":%llu,"
-        "\"gateway_ns\":%llu,\"allocations\":null,"
+        "\"gateway_ns\":%llu,\"gateway_side_ns\":%llu,"
+        "\"allocations\":null,"
         "\"publish_ns\":null,\"take_apply_ns\":null,"
         "\"batch_elapsed_ns\":null}\n",
         static_cast<unsigned long long>(durable_ns+gateway_ns),
         static_cast<unsigned long long>(durable_ns),
-        static_cast<unsigned long long>(gateway_ns));
+        static_cast<unsigned long long>(gateway_ns),
+        static_cast<unsigned long long>(gateway_probe.successful_ns));
   }
   std::filesystem::remove_all(root);
 }

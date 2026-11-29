@@ -15,14 +15,16 @@ bool valid_plan(const RoutePlanV1& plan) noexcept {
 }
 } // namespace
 
-GatewayClaimQueueV1::GatewayClaimQueueV1(std::size_t capacity) {
+GatewayClaimQueueV1::GatewayClaimQueueV1(std::size_t capacity)
+    :queue_(capacity && capacity<=
+        std::numeric_limits<std::uint64_t>::max()/2 ? capacity : 0) {
   if (!capacity || capacity>std::numeric_limits<std::uint64_t>::max()/2)
     return;
-  slots_.resize(capacity);
-  valid_=true;
+  valid_=queue_.valid();
 }
 bool GatewayClaimQueueV1::bind_producer() noexcept {
   if (!valid_ || producer_bound_) return false;
+  if (queue_.bind_producer()!=runtime::QueueStatusV1::Ok) return false;
   producer_=std::this_thread::get_id();
   producer_bound_=true;
   return true;
@@ -30,6 +32,7 @@ bool GatewayClaimQueueV1::bind_producer() noexcept {
 bool GatewayClaimQueueV1::bind_consumer(
     std::uint64_t venue_session_id) noexcept {
   if (!valid_ || consumer_bound_) return false;
+  if (queue_.bind_consumer()!=runtime::QueueStatusV1::Ok) return false;
   consumer_=std::this_thread::get_id();
   consumer_session_id_=venue_session_id;
   consumer_bound_=true;
@@ -64,18 +67,17 @@ GatewayReserveStatusV1 GatewayClaimQueueV1::try_reserve(
     if (consumer_state_.compare_exchange_weak(state,state+2U,
             std::memory_order_acq_rel)) break;
   }
-  const auto tail=tail_.load(std::memory_order_relaxed);
-  if (tail==std::numeric_limits<std::uint64_t>::max()) {
+  const auto queued=queue_.try_reserve(plan);
+  if (queued!=runtime::QueueStatusV1::Ok) {
     consumer_state_.fetch_sub(2U,std::memory_order_release);
-    return GatewayReserveStatusV1::SequenceExhausted;
+    if (queued==runtime::QueueStatusV1::Full)
+      return GatewayReserveStatusV1::Backpressure;
+    if (queued==runtime::QueueStatusV1::SequenceExhausted)
+      return GatewayReserveStatusV1::SequenceExhausted;
+    if (queued==runtime::QueueStatusV1::AlreadyReserved)
+      return GatewayReserveStatusV1::AlreadyReserved;
+    return GatewayReserveStatusV1::InvalidConfig;
   }
-  const auto head=head_.load(std::memory_order_acquire);
-  if (tail-head>=slots_.size()) {
-    consumer_state_.fetch_sub(2U,std::memory_order_release);
-    return GatewayReserveStatusV1::Backpressure;
-  }
-  slots_[tail%slots_.size()]=plan;
-  reserved_tail_=tail;
   reserved_=true;
   return GatewayReserveStatusV1::Reserved;
 }
@@ -83,38 +85,31 @@ void GatewayClaimQueueV1::publish_reserved() noexcept {
   if (!valid_ || !producer_bound_ ||
       producer_!=std::this_thread::get_id() || !reserved_)
     std::terminate();
-  tail_.store(reserved_tail_+1,std::memory_order_release);
+  if (queue_.publish_reserved()!=runtime::QueueStatusV1::Ok)
+    std::terminate();
   reserved_=false;
   consumer_state_.fetch_sub(2U,std::memory_order_release);
 }
 void GatewayClaimQueueV1::cancel_reserved() noexcept {
   if (!producer_bound_ || producer_!=std::this_thread::get_id()) return;
   if (!reserved_) return;
+  if (queue_.abort_reserved()!=runtime::QueueStatusV1::Ok)
+    std::terminate();
   reserved_=false;
   consumer_state_.fetch_sub(2U,std::memory_order_release);
 }
 std::optional<RoutePlanV1> GatewayClaimQueueV1::try_pop() noexcept {
   if (!valid_ || !consumer_bound_ ||
       consumer_!=std::this_thread::get_id()) return std::nullopt;
-  const auto head=head_.load(std::memory_order_relaxed);
-  const auto tail=tail_.load(std::memory_order_acquire);
-  if (head==tail) return std::nullopt;
-  const auto plan=slots_[head%slots_.size()];
-  if (plan.expected_venue_session_id &&
-      plan.expected_venue_session_id!=consumer_session_id_)
+  const auto next=queue_.front();
+  if (next.status!=runtime::QueueStatusV1::Ok) return std::nullopt;
+  if (next.value->expected_venue_session_id &&
+      next.value->expected_venue_session_id!=consumer_session_id_)
     return std::nullopt;
-  head_.store(head+1,std::memory_order_release);
-  return plan;
+  return queue_.try_take().value;
 }
 std::size_t GatewayClaimQueueV1::pending() const noexcept {
-  std::uint64_t first{},second{},tail{};
-  do {
-    first=head_.load(std::memory_order_acquire);
-    tail=tail_.load(std::memory_order_acquire);
-    second=head_.load(std::memory_order_acquire);
-  } while (first!=second);
-  const auto count=tail-first;
-  return count<=slots_.size() ? static_cast<std::size_t>(count) : 0;
+  return queue_.pending();
 }
 
 } // namespace gtrader::ems
