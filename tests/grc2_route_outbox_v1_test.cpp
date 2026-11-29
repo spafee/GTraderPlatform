@@ -544,6 +544,7 @@ void worker_economic_route_flow() {
           [&] { return replay_storage.try_poll(); });
   assert(claimed_c && claimed_c->status==
          execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
+  assert(replay_claims.pending()==1 && !replay_gateway.try_poll());
   const auto gateway_only_start=std::chrono::steady_clock::now();
   pause_replay_gateway.store(false,std::memory_order_release);
   const auto replay_handoff=wait_for<gateway_sim::AsyncGatewayResponseV1>(

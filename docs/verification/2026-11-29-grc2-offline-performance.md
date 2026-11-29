@@ -101,6 +101,10 @@ thread scheduling, queue consumption, response publication and polling, but
 does not include the Claim journal write or fsync. The broader `gateway`
 phase still starts before Claim submission and ends at the same response.
 Neither phase is a venue ACK or a network round trip.
+Before releasing the Gateway, the fixture asserts that exactly one Claim is
+pending and that no response is available. A controlled change removing the
+pause hook caused this assertion to fail; restoring the hook passed. The
+sampler rejects a zero, negative or out-of-range Gateway-only interval.
 
 The parser and report schema are versioned to
 `gtrader-grc2-offline-benchmark-v2`; v1 raw reports above retain their
@@ -113,13 +117,14 @@ metadata. All 1,024 samples in each report have
 
 | Phase (microseconds) | Debug P50 / P99 / P99.9 | Release P50 / P99 / P99.9 |
 | --- | ---: | ---: |
-| Claim submission through simulated response (`gateway`) | 3,441.667 / 41,164.959 / 257,128.375 | 1,411.333 / 5,898.750 / 14,382.084 |
-| Durable Claim completed, Gateway released through response (`gateway_only`) | 2.125 / 10,027.042 / 20,889.292 | 0.542 / 53.917 / 1,218.750 |
+| Claim submission through simulated response (`gateway`) | 3,047.125 / 8,083.750 / 23,790.333 | 1,395.750 / 6,132.042 / 22,418.292 |
+| Durable Claim completed, Gateway released through response (`gateway_only`) | 0.708 / 137.792 / 5,519.958 | 0.458 / 79.166 / 955.250 |
 
-The Debug batch took 162.380 seconds (6.306 fixture runs/s); Release took
-53.790 seconds (19.037 fixture runs/s). Both ran on the same Apple M2 host
-with eight logical cores, without CPU pinning. The one-minute load averages
-were high: Debug 25.63→18.15 and Release 17.02→10.84. These are observed
+The Debug batch took 87.540 seconds (11.697 fixture runs/s); Release took
+52.522 seconds (19.496 fixture runs/s). Both ran on the same arm64 macOS
+25.6.0 host with eight logical cores, without CPU pinning; the raw reports
+do not record the machine model. The one-minute load averages
+were high: Debug 13.56→9.64 and Release 9.02→8.55. These are observed
 offline samples under different desktop load, not a controlled Debug/Release
 comparison or an order-throughput measure. Linux and production Gateway
 latency remain unmeasured.

@@ -31,7 +31,10 @@ def parse_sample(stderr: str) -> dict[str, int]:
     match = SAMPLE.fullmatch(stderr.strip())
     if match is None:
         raise ValueError("expected one complete seven-phase latency line")
-    return dict(zip(FIELDS, (int(value) for value in match.groups())))
+    sample = dict(zip(FIELDS, (int(value) for value in match.groups())))
+    if not 0 < sample["gateway_only"] <= sample["gateway"]:
+        raise ValueError("gateway-only interval must fit within gateway interval")
+    return sample
 
 
 def nearest_rank(values: list[int], quantile: float) -> int:

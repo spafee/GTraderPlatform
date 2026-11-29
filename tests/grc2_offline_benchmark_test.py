@@ -40,17 +40,20 @@ class BenchmarkContractTest(unittest.TestCase):
         self.assertEqual(tool.nearest_rank(values, 0.99), 990)
         self.assertEqual(tool.nearest_rank(values, 0.999), 999)
 
-    def test_parser_requires_one_complete_nonnegative_sample(self):
+    def test_parser_requires_one_complete_bounded_sample(self):
         tool = load_tool()
         line = (
             "grc2_route_latency_ns projection=1 grc2_submit=2 "
-            "grc2_completion=3 submit=4 ready=5 gateway=6 "
+            "grc2_completion=3 submit=4 ready=5 gateway=8 "
             "gateway_only=7\n"
         )
-        self.assertEqual(tool.parse_sample(line), dict(zip(FIELDS, range(1, 8))))
+        self.assertEqual(tool.parse_sample(line),
+                         dict(zip(FIELDS, (1, 2, 3, 4, 5, 8, 7))))
         for invalid in (
             line.replace(" gateway_only=7", ""),
             line.replace(" gateway_only=7", " gateway_only=-7"),
+            line.replace(" gateway_only=7", " gateway_only=0"),
+            line.replace(" gateway_only=7", " gateway_only=9"),
             line + line,
             line.replace(" gateway_only=7", " gateway_only=7 gateway_only=8"),
         ):
@@ -72,7 +75,7 @@ class BenchmarkContractTest(unittest.TestCase):
                 "n=int(p.read_text()) if p.exists() else 0\n"
                 "p.write_text(str(n+1))\n"
                 "print('grc2_route_latency_ns projection=1 grc2_submit=2 "
-                "grc2_completion=3 submit=4 ready=5 gateway=6 "
+                "grc2_completion=3 submit=4 ready=5 gateway=8 "
                 "gateway_only=7', "
                 "file=sys.stderr)\n"
             )
@@ -90,7 +93,7 @@ class BenchmarkContractTest(unittest.TestCase):
             self.assertEqual(report["measured_runs"], 3)
             self.assertEqual(report["warmup_runs"], 1)
             self.assertEqual(report["latency_ns"]["gateway"],
-                             {"p50": 6, "p99": 6, "p99_9": 6})
+                             {"p50": 8, "p99": 8, "p99_9": 8})
             self.assertEqual(report["latency_ns"]["gateway_only"],
                              {"p50": 7, "p99": 7, "p99_9": 7})
             self.assertGreater(report["fixture_runs_per_second"], 0)
@@ -121,7 +124,7 @@ class BenchmarkContractTest(unittest.TestCase):
                 "import sys\n"
                 f"Path({str(output)!r}).write_text('other writer')\n"
                 "print('grc2_route_latency_ns projection=1 grc2_submit=2 "
-                "grc2_completion=3 submit=4 ready=5 gateway=6 "
+                "grc2_completion=3 submit=4 ready=5 gateway=8 "
                 "gateway_only=7', "
                 "file=sys.stderr)\n"
             )
