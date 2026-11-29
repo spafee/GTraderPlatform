@@ -275,8 +275,48 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_source(
     const execution::AsyncIngressSourceCutV1& source) const {
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
-  if (!ready || ready->version!=3) return std::nullopt;
+  if (!ready) return std::nullopt;
   const auto& f=ready->fields;
+  if (ready->version==2) {
+    const auto file=ingress_.file_identity();
+    const auto manifest_file=manifest_.file_identity();
+    const auto cut=registry_.capture_cut();
+    if (!plan_id || f[0]!=plan_id || !f[46] ||
+        !source.prefix.sequence || !source.prefix.byte_size ||
+        !ingress_.healthy() || !ingress_.path_identity_matches() ||
+        !file || !same_stream(source.stream,ingress_.stream()) ||
+        source.file.device!=file->device ||
+        source.file.inode!=file->inode ||
+        !ingress_.validates_complete_prefix_cut(source.prefix) ||
+        !manifest_.healthy() || !registry_.healthy() ||
+        !registry_.path_identity_matches() ||
+        manifest_.required().size()!=1 ||
+        registry_.sources().size()!=1 ||
+        !manifest_.matches(registry_) || !cut || cut->version!=1 ||
+        f[2]!=source.stream.tenant_id ||
+        f[34]!=manifest_.generation() ||
+        f[35]!=manifest_file.first || f[36]!=manifest_file.second ||
+        f[37]!=cut->device || f[38]!=cut->inode ||
+        f[39]!=cut->byte_size || f[40]!=cut->prefix_crc32 ||
+        f[44]!=trading_sim::grc2_path_hash_v1(manifest_.path()) ||
+        f[45]!=trading_sim::grc2_path_hash_v1(registry_.path()) ||
+        !same_stream(manifest_.required().front(),source.stream) ||
+        !same_stream(registry_.sources().front().stream,source.stream) ||
+        registry_.sources().front().path!=ingress_.path() ||
+        registry_.sources().front().device!=file->device ||
+        registry_.sources().front().inode!=file->inode ||
+        !registry_.verify_cut(*cut,
+            execution_flow::SourceCutMatchMode::Exact) ||
+        wal_.unknown(plan_id)!=true)
+      return std::nullopt;
+    const auto current=wal_.ready(plan_id);
+    if (!current || current->version!=ready->version ||
+        current->fields!=ready->fields) return std::nullopt;
+    return ems::RoutePlanV1{f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],
+        f[9],f[10],static_cast<contracts::Side>(f[11]),
+        std::bit_cast<std::int64_t>(f[12]),f[46]};
+  }
+  if (ready->version!=3) return std::nullopt;
   const auto file=ingress_.file_identity();
   const auto cut=registry_.capture_cut();
   const auto manifest_file=manifest_.file_identity();
