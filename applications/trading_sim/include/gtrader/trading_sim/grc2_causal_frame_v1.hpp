@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 
@@ -39,8 +40,10 @@ struct Grc2IngressCutV1 {
 };
 struct Grc2SourceAuthorityV1 {
   std::uint64_t manifest_generation{},manifest_device{},manifest_inode{};
+  std::uint32_t manifest_checksum{};
   std::uint64_t registry_device{},registry_inode{},registry_byte_size{};
   std::uint32_t registry_prefix_crc32{};
+  // FNV-1a 64 over the bytes of path.string(), matching the GRO2 convention.
   std::uint64_t manifest_path_hash{},registry_path_hash{};
   bool operator==(const Grc2SourceAuthorityV1&) const = default;
 };
@@ -55,7 +58,10 @@ struct Grc2RecordV1 {
   std::uint64_t prospective_token{};
 };
 
-using Grc2FrameV1=std::array<std::uint8_t,372>;
+using Grc2FrameV1=std::array<std::uint8_t,380>;
+
+[[nodiscard]] std::uint64_t grc2_path_hash_v1(
+    const std::filesystem::path& path);
 
 [[nodiscard]] std::optional<Grc2FrameV1> encode_grc2(
     const Grc2RecordV1& record) noexcept;

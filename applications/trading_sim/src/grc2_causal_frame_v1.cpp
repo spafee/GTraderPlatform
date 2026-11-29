@@ -7,7 +7,7 @@
 namespace gtrader::trading_sim {
 namespace {
 constexpr std::uint32_t kCommit=0x434f4d54U;
-constexpr std::size_t kPayloadEnd=364;
+constexpr std::size_t kPayloadEnd=372;
 
 void put(Grc2FrameV1& frame,std::size_t& at,std::uint64_t value,
          unsigned width) noexcept {
@@ -85,6 +85,15 @@ bool valid(const Grc2RecordV1& record) noexcept {
 }
 } // namespace
 
+std::uint64_t grc2_path_hash_v1(const std::filesystem::path& path) {
+  std::uint64_t hash=14695981039346656037ULL;
+  for (const unsigned char byte:path.string()) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  return hash;
+}
+
 std::optional<Grc2FrameV1> encode_grc2(
     const Grc2RecordV1& record) noexcept {
   if (!valid(record)) return std::nullopt;
@@ -117,6 +126,7 @@ std::optional<Grc2FrameV1> encode_grc2(
   put(frame,at,source.manifest_generation,8);
   put(frame,at,source.manifest_device,8);
   put(frame,at,source.manifest_inode,8);
+  put(frame,at,source.manifest_checksum,8);
   put(frame,at,source.registry_device,8);
   put(frame,at,source.registry_inode,8);
   put(frame,at,source.registry_byte_size,8);
@@ -190,6 +200,10 @@ std::optional<Grc2RecordV1> decode_grc2(
   source.manifest_generation=get(frame,at,8);
   source.manifest_device=get(frame,at,8);
   source.manifest_inode=get(frame,at,8);
+  const auto manifest_crc=get(frame,at,8);
+  if (manifest_crc>std::numeric_limits<std::uint32_t>::max())
+    return std::nullopt;
+  source.manifest_checksum=static_cast<std::uint32_t>(manifest_crc);
   source.registry_device=get(frame,at,8);
   source.registry_inode=get(frame,at,8);
   source.registry_byte_size=get(frame,at,8);

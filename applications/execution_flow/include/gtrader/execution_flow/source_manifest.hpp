@@ -73,6 +73,9 @@ public:
   [[nodiscard]] std::uint64_t generation() const noexcept {
     return generation_;
   }
+  [[nodiscard]] std::uint32_t checksum() const noexcept {
+    return checksum_;
+  }
   [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> file_identity()
       const noexcept { return {device_,inode_}; }
   [[nodiscard]] const std::vector<execution::IngressStreamV1>& required()
