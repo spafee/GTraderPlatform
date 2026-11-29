@@ -16,6 +16,21 @@ enum class RetiredWalAccessV1 : std::uint8_t {
   FullPrefix, MetadataOnly
 };
 
+struct BoundLineageFileV1 {
+  std::filesystem::path path;
+  std::array<std::uint64_t,4> cut{};
+};
+
+// Immutable role claim only. Current source and business evidence must be
+// checked separately before this can authorize omitting an Ingress WAL.
+struct RetiredRoleFrameV1 {
+  execution::IngressStreamV1 retired_stream{};
+  std::uint64_t terminal_sequence{};
+  std::size_t source_index{};
+  std::filesystem::path path;
+  std::uint64_t device{},inode{};
+};
+
 // Pure, offline proof of the retired role and terminal sequence. The proof
 // reads immutable lineage frames and active source bytes. MetadataOnly uses
 // the sealed archive's old CRC and checks the retained WAL's named identity
@@ -33,6 +48,9 @@ class RetiredLineageProofV1 {
   std::vector<ActiveSourcePrefixCutV1> covered_;
 
 public:
+  [[nodiscard]] static std::optional<RetiredRoleFrameV1> inspect_immutable(
+      const std::array<BoundLineageFileV1,3>& lineage,
+      const std::vector<ActiveSourcePrefixCutV1>& covered);
   [[nodiscard]] static std::optional<RetiredLineageProofV1> recover(
       const std::filesystem::path& transition_path,
       const std::filesystem::path& history_path,

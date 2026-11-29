@@ -361,6 +361,141 @@ std::optional<CurrentEvidence> parse_current(const Frame& frame) {
 }
 } // namespace
 
+std::optional<RetiredRoleFrameV1>
+RetiredLineageProofV1::inspect_immutable(
+    const std::array<BoundLineageFileV1,3>& lineage,
+    const std::vector<ActiveSourcePrefixCutV1>& covered) {
+  if (covered.empty() || covered.size()>256) return std::nullopt;
+  const auto transition_frame=read_frame(
+      lineage[0].path,{'G','T','R','T'},1);
+  const auto history_frame=read_frame(
+      lineage[1].path,{'G','T','M','4'},4,lineage[1].cut);
+  const auto current_frame=read_frame(
+      lineage[2].path,{'G','T','M','5'},5,lineage[2].cut);
+  if (!transition_frame || !history_frame || !current_frame)
+    return std::nullopt;
+  const auto transition=parse_transition(*transition_frame);
+  const auto history=parse_history(*history_frame);
+  const auto current=parse_current(*current_frame);
+  if (!transition || !history || !current ||
+      transition->generation==UINT64_MAX ||
+      history->generation!=transition->generation+1 ||
+      history->transition.path!=lineage[0].path ||
+      current->history.path!=lineage[1].path ||
+      current->history.cut!=lineage[1].cut ||
+      history->predecessor.path!=transition->manifest.path ||
+      history->predecessor.cut!=transition->manifest.cut ||
+      history->registry.path!=transition->registry.path ||
+      history->registry.cut!=transition->registry.cut ||
+      history->oms.path!=transition->oms.path ||
+      history->oms.cut!=transition->oms.cut ||
+      history->risk.path!=transition->risk.path ||
+      history->risk.cut!=transition->risk.cut ||
+      transition->sources.size()!=history->entries.size() ||
+      transition->sources.size()>covered.size()) return std::nullopt;
+  const auto transition_crc=static_cast<std::uint64_t>(
+      (static_cast<std::uint32_t>(transition_frame->bytes[
+          transition_frame->bytes.size()-8])<<24U)|
+      (static_cast<std::uint32_t>(transition_frame->bytes[
+          transition_frame->bytes.size()-7])<<16U)|
+      (static_cast<std::uint32_t>(transition_frame->bytes[
+          transition_frame->bytes.size()-6])<<8U)|
+      transition_frame->bytes[transition_frame->bytes.size()-5]);
+  const Cut transition_bound{transition_frame->cut[0],
+      transition_frame->cut[1],transition_frame->cut[2],transition_crc};
+  if (transition_bound!=lineage[0].cut ||
+      history->transition.cut!=transition_bound) return std::nullopt;
+  const auto predecessor=DurableSourceManifestV1::recover(
+      transition->manifest.path);
+  if (!predecessor ||
+      predecessor->generation()!=transition->generation)
+    return std::nullopt;
+  const auto candidate=read_frame(
+      transition->candidate.path,{'G','T','T','1'},1,
+      transition->candidate.cut);
+  const auto producer=read_frame(
+      transition->producer.path,{'G','T','P','1'},1,
+      transition->producer.cut);
+  if (!candidate || !producer || candidate->bytes.size()!=74 ||
+      producer->bytes.size()!=90) return std::nullopt;
+  Reader candidate_reader{candidate->bytes,10,candidate->bytes.size()-8};
+  Reader producer_reader{producer->bytes,10,producer->bytes.size()-8};
+  const auto terminal_stream=candidate_reader.stream();
+  const auto terminal_device=candidate_reader.integer(8);
+  const auto terminal_inode=candidate_reader.integer(8);
+  const auto terminal_sequence=candidate_reader.integer(8);
+  const auto closed_stream=producer_reader.stream();
+  const auto closed_device=producer_reader.integer(8);
+  const auto closed_inode=producer_reader.integer(8);
+  const auto closed_sequence=producer_reader.integer(8);
+  const auto candidate_device=producer_reader.integer(8);
+  const auto candidate_inode=producer_reader.integer(8);
+  if (!terminal_stream || !terminal_device || !terminal_inode ||
+      !terminal_sequence || !closed_stream || !closed_device ||
+      !closed_inode || !closed_sequence || !candidate_device ||
+      !candidate_inode || !candidate_reader.done() ||
+      !producer_reader.done() ||
+      key(*terminal_stream)!=key(*closed_stream) ||
+      *terminal_device!=*closed_device ||
+      *terminal_inode!=*closed_inode ||
+      *terminal_sequence!=*closed_sequence ||
+      *candidate_device!=candidate->cut[0] ||
+      *candidate_inode!=candidate->cut[1]) return std::nullopt;
+  std::vector<SourceEvidence> sorted=transition->sources;
+  std::sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b) {
+    return key(a.stream)<key(b.stream);
+  });
+  std::optional<std::size_t> retired_index;
+  for (std::size_t i=0;i<transition->sources.size();++i) {
+    const auto& source=transition->sources[i];
+    const auto& archived=covered[i];
+    const auto& saved=history->entries[i];
+    if (key(source.stream)!=key(archived.stream) ||
+        source.wal.path!=archived.path ||
+        source.wal.cut[0]!=archived.device ||
+        source.wal.cut[1]!=archived.inode ||
+        source.sequence>archived.classified_sequence ||
+        source.wal.cut[2]>archived.byte_size ||
+        key(saved.stream)!=key(sorted[i].stream) ||
+        saved.path!=sorted[i].wal.path ||
+        saved.device!=sorted[i].wal.cut[0] ||
+        saved.inode!=sorted[i].wal.cut[1] ||
+        saved.last_sequence!=sorted[i].sequence)
+      return std::nullopt;
+    if (saved.retired) {
+      if (retired_index || key(saved.stream)!=key(*terminal_stream) ||
+          saved.device!=*terminal_device ||
+          saved.inode!=*terminal_inode ||
+          saved.terminal!=*terminal_sequence)
+        return std::nullopt;
+      for (std::size_t j=0;j<transition->sources.size();++j)
+        if (key(transition->sources[j].stream)==key(saved.stream)) {
+          retired_index=j;
+          break;
+        }
+      if (!retired_index ||
+          covered[*retired_index].classified_sequence!=*terminal_sequence ||
+          covered[*retired_index].byte_size!=
+              transition->sources[*retired_index].wal.cut[2])
+        return std::nullopt;
+    }
+  }
+  if (!retired_index ||
+      !read_frame(lineage[0].path,{'G','T','R','T'},1,
+                  transition_frame->cut) ||
+      !read_frame(lineage[1].path,{'G','T','M','4'},4,
+                  lineage[1].cut) ||
+      !read_frame(lineage[2].path,{'G','T','M','5'},5,
+                  lineage[2].cut) ||
+      !read_frame(transition->candidate.path,{'G','T','T','1'},1,
+                  transition->candidate.cut) ||
+      !read_frame(transition->producer.path,{'G','T','P','1'},1,
+                  transition->producer.cut)) return std::nullopt;
+  const auto& retired=transition->sources[*retired_index];
+  return RetiredRoleFrameV1{*terminal_stream,*terminal_sequence,
+      *retired_index,retired.wal.path,retired.wal.cut[0],retired.wal.cut[1]};
+}
+
 std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
     const std::filesystem::path& transition_path,
     const std::filesystem::path& history_path,

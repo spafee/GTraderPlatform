@@ -90,6 +90,20 @@ public:
       const execution_flow::RetiredLineageProofV1& proof,
       const std::vector<const execution::ExecutionIngressJournal*>&
           active_sources) const;
+  [[nodiscard]] bool capture_cumulative_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalBaselineReferenceV2& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources);
+  [[nodiscard]] bool verify_cumulative_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalBaselineReferenceV2& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources) const;
 };
 
 } // namespace gtrader::positions
