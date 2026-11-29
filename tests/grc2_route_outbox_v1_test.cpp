@@ -16,6 +16,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -235,6 +238,99 @@ int main() {
          admitted_c.route_permit && state.reserved_lots({1,10,99})==12);
   storage.stop();
 
+  // Kill a separate process after Unknown fsync but before the reserved
+  // Gateway slot becomes visible. Recovery must keep Unknown one-way.
+  const auto killed_gro2_path=dir/"killed-before-publish.gro2";
+  int durable_pipe[2]{};
+  assert(::pipe(durable_pipe)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    assert(::close(durable_pipe[0])==0);
+    execution::ExecutionIngressJournal child_ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        source_file);
+    trading_sim::Grc2TransitionAnchorV1 child_anchor(
+        anchor_path,grc2_path,binding,
+        trading_sim::Grc2AnchorOpenModeV1::RecoverExisting);
+    const auto child_reference=
+        market_reference::DurableMarketReferenceV1::recover_trusted(
+            dir/"reference.grf");
+    strategy_sim::DurableQuoteDecisionV1 child_decisions(
+        dir/"decision.gqd",decision_config,dir/"reference.grf",
+        strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
+    assert(child_ingress.healthy() && child_anchor.healthy() &&
+           child_reference && child_decisions.healthy());
+    std::atomic<bool> pause_publish{true},entered_publish{};
+    execution_projection::Grc2RouteOutboxV1 child_outbox(
+        killed_gro2_path,grc2_path,child_ingress,child_anchor,
+        *child_reference,child_decisions,*manifest,registry,
+        ems::Gro2WalOpenModeV1::CreateIfMissing,{},
+        &pause_publish,&entered_publish);
+    assert(child_outbox.enqueue_ready(94,*admitted.route_permit,1,31)==
+           ems::Gro2ReadyStatusV1::Appended);
+    ems::GatewayClaimQueueV1 child_claims(1);
+    gateway_sim::AsyncSimulatedGatewayV1 child_gateway(
+        child_claims,1,nullptr,nullptr,nullptr,31);
+    assert(child_gateway.start()==
+           gateway_sim::AsyncGatewayStartStatusV1::Ready);
+    assert(child_claims.bind_producer());
+    std::thread witness([&] {
+      assert(child_gateway.bind_response_owner());
+      const auto deadline=std::chrono::steady_clock::now()+
+          std::chrono::seconds(5);
+      while (!entered_publish.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now()<deadline)
+        std::this_thread::yield();
+      assert(entered_publish.load(std::memory_order_acquire));
+      assert(child_outbox.unknown(94)==true &&
+             child_claims.pending()==0 && !child_gateway.try_poll());
+      const std::uint8_t durable=0x5a;
+      assert(::write(durable_pipe[1],&durable,1)==1);
+    });
+    assert(child_outbox.claim_fresh(
+        94,*admitted.route_permit,1,31,child_claims)==
+        ems::Gro2ClaimStatusV1::Claimed);
+    witness.join();
+    ::_exit(2); // The parent must kill before publication.
+  }
+  assert(::close(durable_pipe[1])==0);
+  struct pollfd durable_ready{durable_pipe[0],POLLIN,0};
+  const auto durable_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(10);
+  int observed{};
+  for (;;) {
+    const auto remaining=std::chrono::duration_cast<
+        std::chrono::milliseconds>(durable_deadline-
+                                   std::chrono::steady_clock::now()).count();
+    if (remaining<=0) break;
+    observed=::poll(&durable_ready,1,static_cast<int>(remaining));
+    if (observed>=0 || errno!=EINTR) break;
+  }
+  if (observed!=1 || !(durable_ready.revents&POLLIN)) {
+    ::kill(child,SIGKILL);
+    int ignored{};
+    while (::waitpid(child,&ignored,0)<0 && errno==EINTR) {}
+    assert(false && "child did not reach durable Unknown before publication");
+  }
+  std::uint8_t durable{};
+  assert(::read(durable_pipe[0],&durable,1)==1 && durable==0x5a);
+  assert(::close(durable_pipe[0])==0);
+  assert(::kill(child,SIGKILL)==0);
+  int child_status{};
+  pid_t reaped{};
+  do { reaped=::waitpid(child,&child_status,0); }
+  while (reaped<0 && errno==EINTR);
+  assert(reaped==child && WIFSIGNALED(child_status) &&
+         WTERMSIG(child_status)==SIGKILL);
+  {
+    ems::Gro2WalV1 killed_recovered(
+        killed_gro2_path,ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(killed_recovered.healthy() &&
+           killed_recovered.ready(94)->version==3 &&
+           killed_recovered.unknown(94)==true);
+  }
+
   execution::ExecutionIngressJournal active_ingress(
       ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
       source_file);
@@ -284,6 +380,15 @@ int main() {
       claims,2,&pause_gateway,nullptr,nullptr,31);
   assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(gateway.bind_response_owner() && claims.bind_producer());
+  execution_projection::Grc2RouteOutboxV1 killed_outbox(
+      killed_gro2_path,grc2_path,active_ingress,anchor,
+      *recovered_reference,recovered_decisions,*manifest,registry,
+      ems::Gro2WalOpenModeV1::RecoverExisting);
+  assert(killed_outbox.unknown(94)==true &&
+         killed_outbox.claim_fresh(
+             94,*admitted.route_permit,1,31,claims)==
+             ems::Gro2ClaimStatusV1::AlreadyUnknown &&
+         claims.pending()==0);
   execution_projection::Grc2RouteOutboxV1 wrong_session_outbox(
       dir/"wrong-session.gro2",grc2_path,active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,

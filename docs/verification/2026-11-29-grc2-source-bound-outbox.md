@@ -36,6 +36,11 @@ single-source simulation, not an end-to-end or production acceptance.
   queue leaves the second V3 plan Ready with no Unknown or published claim;
   it can be claimed after the first slot drains. Replacing the Ingress,
   reference, manifest or registry path rejects claim before Unknown.
+- A separate child process pauses after GRO2 Unknown fsync and before the
+  reserved simulated Gateway slot is published. The child checks zero
+  pending claims and signals the parent. The parent kills it, recovers the V3
+  Ready/Unknown pair, and confirms another claim returns AlreadyUnknown
+  without publishing.
 - macOS Debug full build and CTest: 68/68 passed.
 - macOS Release full build and CTest: 68/68 passed.
 - `git diff --check`: passed.
@@ -48,6 +53,6 @@ single-source simulation, not an end-to-end or production acceptance.
 ## Remaining before merge or Issue acceptance
 
 The running storage owner does not yet own GRO2/GQD1/GRF1 route processing
-or accept bounded route requests. Process-kill, interleaved restart and B fill
-projection tests remain. There is no real venue ACK or live trading path.
+or accept bounded route requests. Interleaved restart and B fill projection
+tests remain. There is no real venue ACK or live trading path.
 Issue #73 remains open.
