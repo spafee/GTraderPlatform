@@ -525,6 +525,7 @@ int main() {
   assert(old_done && old_done->cut &&
          old_done->status==
              trading_sim::CommitGatePollStatusV1::BusinessApplied);
+  std::optional<ems::RoutePlanV1> legacy_plan;
   {
     auto registered=execution_flow::open_registered_sources(registry);
     assert(registered && registered->size()==1);
@@ -545,6 +546,7 @@ int main() {
     const auto legacy_response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
         [&] { return legacy_gateway.try_poll(); });
     assert(legacy_response && legacy_response->plan.plan_id==85);
+    legacy_plan=legacy_response->plan;
     legacy_gateway.stop();
   }
   const auto predecessor=old_gate.freeze_for_causal();
@@ -564,7 +566,7 @@ int main() {
       ingress_path,grc1_path,grc2_path,anchor_path,binding,2,2,4,
       execution_projection::PartitionStorageOpenModeV1::CreateNew};
   config.route=execution_projection::PartitionRouteWiringV1{
-      dir/"worker-routes.gro2",dir/"decision.gqd",decision_config,
+      gro2_path,dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&worker_claims};
   {
     auto aliased=config;
@@ -595,19 +597,23 @@ int main() {
       state,projection,storage,binding,*predecessor);
   assert(gate.initialize()==
          execution_projection::Grc2GateInitStatusV1::Ready);
-  const runtime::EventEnvelopeV1 classified{701,1,7,90,1,86,0,1};
-  assert(storage.try_submit_non_economic(classified)==
+  const auto fill_a=gateway_sim::SimulatedGatewayV1::fill(
+      *legacy_plan,stream,1,701,601,31,4,100);
+  assert(fill_a);
+  assert(storage.try_submit_trade(*fill_a)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
   const auto ingress_done=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return storage.try_poll(); });
   assert(ingress_done && ingress_done->status==
-         execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic &&
+         execution_projection::PartitionStorageCompletionStatusV1::IngressApplied &&
          ingress_done->ingress && ingress_done->resolved);
   const auto applied=projection.apply(*ingress_done->resolved);
   assert(applied.status==
-         execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
-         applied.cut && applied.cut->source.prefix.sequence==1);
+         execution_projection::ApplyIngressStatusV1::Applied &&
+         applied.cut && applied.cut->source.prefix.sequence==1 &&
+         state.reserved_lots({1,10,99})==0 &&
+         state.position_lots(1,10,99)==4);
   const trading_sim::RiskOmsCommandV1 command{
       2,12,candidate->intent,902,1,802};
   assert(gate.submit(command,*applied.cut).status==
@@ -620,7 +626,7 @@ int main() {
   const auto admitted=gate.on_completion(*causal_done);
   assert(admitted.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
-         admitted.route_permit && state.reserved_lots({1,10,99})==8);
+         admitted.route_permit && state.reserved_lots({1,10,99})==4);
   {
     runtime::HotPathIoScopeV1 hot_path;
     assert(storage.try_submit_route_ready(
@@ -659,9 +665,49 @@ int main() {
   const auto admitted_c=gate.on_completion(*causal_c);
   assert(admitted_c.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
-         admitted_c.route_permit && state.reserved_lots({1,10,99})==12);
+         admitted_c.route_permit && state.reserved_lots({1,10,99})==8);
   storage.stop();
   worker_gateway.stop();
+  {
+    ems::GatewayClaimQueueV1 replay_claims(1);
+    auto replay_config=config;
+    replay_config.mode=
+        execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+    replay_config.route->gateway_queue=&replay_claims;
+    trading_sim::PreallocatedRiskOmsV1 replay_state(1,3,4,4,6,1,2,1);
+    assert(replay_state.preload_limit({1,10,99},12));
+    assert(replay_state.preload_order(
+        {1,901,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_state.preload_order(
+        {1,902,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_state.preload_order(
+        {1,903,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_state.seal());
+    trading_sim::AsyncRiskOmsJournalWorkerV1 replay_grc1(
+        grc1_path,{7,11,*fingerprint},2,2,4);
+    trading_sim::CommitGateV1 replay_old_gate(
+        replay_state,trading_sim::make_grc1_worker_port(replay_grc1),7,11);
+    execution_projection::AsyncPartitionStorageOwnerV1 replay_storage(
+        replay_config,registry,*manifest);
+    execution_projection::AppliedIngressProjectionV1 replay_projection(
+        replay_state,stream,source_file);
+    execution_projection::Grc2CommitGateV1 replay_gate(
+        replay_state,replay_projection,replay_storage,binding,*predecessor);
+    execution_projection::CausalRecoveryV1 recovery(
+        replay_state,replay_old_gate,replay_grc1,replay_storage,
+        replay_projection,replay_gate,binding,gro2_path,registry,*manifest);
+    assert(recovery.recover()==
+           execution_projection::CausalRecoveryStatusV1::Ready);
+    assert(replay_state.position_lots(1,10,99)==4 &&
+           replay_state.reserved_lots({1,10,99})==8 &&
+           replay_state.order_view(1,901)->executed==4 &&
+           replay_state.order_view(1,902)->external==4 &&
+           replay_state.order_view(1,903)->external==4 &&
+           replay_claims.pending()==0);
+    assert(recovery.recovered_route_permit(1) &&
+           recovery.recovered_route_permit(2));
+    replay_storage.stop();
+  }
 
   // Kill a separate process after Unknown fsync but before the reserved
   // Gateway slot becomes visible. Recovery must keep Unknown one-way.
@@ -779,12 +825,20 @@ int main() {
       ems::Gro2WalOpenModeV1::CreateIfMissing);
   assert(wrong_path.enqueue_ready(86,*admitted.route_permit,1,31)==
          ems::Gro2ReadyStatusV1::Unavailable);
+  // The worker has stopped. The following separate GRO2 file is an
+  // adapter-only fault fixture, never a second live partition writer.
   execution_projection::Grc2RouteOutboxV1 outbox(
-      gro2_path,grc2_path,active_ingress,anchor,*recovered_reference,
+      dir/"standalone-routes.gro2",grc2_path,active_ingress,anchor,
+      *recovered_reference,
       recovered_decisions,
-      *manifest,registry,ems::Gro2WalOpenModeV1::RecoverExisting);
+      *manifest,registry,ems::Gro2WalOpenModeV1::CreateIfMissing);
   assert(outbox.healthy());
-  const auto legacy_bound=outbox.session_bound_unknown_plan_for_source(
+  execution_projection::Grc2RouteOutboxV1 mixed_outbox(
+      gro2_path,grc2_path,active_ingress,anchor,*recovered_reference,
+      recovered_decisions,*manifest,registry,
+      ems::Gro2WalOpenModeV1::RecoverExisting);
+  assert(mixed_outbox.healthy());
+  const auto legacy_bound=mixed_outbox.session_bound_unknown_plan_for_source(
       85,applied.cut->source);
   assert(legacy_bound && legacy_bound->plan_id==85 &&
          legacy_bound->expected_venue_session_id==31);

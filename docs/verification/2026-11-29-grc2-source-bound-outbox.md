@@ -54,6 +54,12 @@ single-source simulation, not an end-to-end or production acceptance.
   applies one fill to Risk/OMS/Position. A wrong-session report produces no
   resolved trade or business-state change and faults the storage owner for
   recovery.
+- The mixed-version fixture first routes A through legacy GRC1 GRO2 V2,
+  then the same storage worker classifies A's economic fill from that V2
+  Unknown and admits B against the resulting positive source cut through
+  GRC2. Its shared GRO2 file contains A's V2 Unknown and B's V3 Unknown;
+  route-enabled restart replays the V2 fill and both GRC2 admissions to the
+  same Risk/OMS/Position quantities without publishing either Unknown again.
 - On restart, the storage worker recovers the same GRO2 writer and resolves
   historical V3 reports before business replay. The V2 lookup branch is
   covered by the separate legacy-record fixture above.
@@ -78,15 +84,14 @@ single-source simulation, not an end-to-end or production acceptance.
 - `git diff --check`: passed.
 - Independent read-only review found the original GQD1 ownership test gap
   and noncanonical CRC acceptance; both received covering tests and fixes.
-- Draft PR head `7031d5e` had successful Ubuntu/macOS Debug/Release CI.
-  The worker-owned recovery and reconstructed permit changes in this update
-  need fresh exact-head CI after push.
+- Draft PR head `92a4783` had successful Ubuntu/macOS Debug/Release CI.
+  The mixed V2/V3 fixture change in this update needs fresh exact-head CI
+  after push.
 
 ## Remaining before merge or Issue acceptance
 
 The route-enabled recovery path now uses its worker-owned V2/V3 lookup;
-the older no-route configuration retains its legacy resolver. A combined
-V2/V3 economic replay, more route-specific completion-ring, producer
-ownership, fault and latency evidence remain. There is no real venue ACK
-or live trading path.
+the older no-route configuration retains its legacy resolver. More
+route-specific completion-ring, producer ownership, fault and latency
+evidence remain. There is no real venue ACK or live trading path.
 Issue #73 remains open.
