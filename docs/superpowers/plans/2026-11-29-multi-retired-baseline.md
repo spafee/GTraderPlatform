@@ -51,14 +51,14 @@
 
 ## Task 3: Cumulative publisher from origin
 
-**Files:** `applications/source_retirement/include/gtrader/source_retirement/cumulative_materialized_baseline_v2.hpp`, `applications/source_retirement/src/cumulative_materialized_baseline_v2.cpp`, `tests/cumulative_materialized_baseline_v2_test.cpp`, `CMakeLists.txt`.
+**Files:** `applications/source_retirement/include/gtrader/source_retirement/cumulative_materialized_baseline_v2.hpp`, `applications/source_retirement/src/cumulative_materialized_baseline_v2.cpp`, the existing real retirement fixture in `tests/cumulative_baseline_format_v2_test.cpp`, `CMakeLists.txt`.
 
 **Interface:** A coordinator publishes fresh GHA1/GHB1 and then GHB2 under one local retirement fence. It derives the new role from a GTRT1/GTM4/GTM5 proof for Extend, or preserves the set for Refresh. It independently rebuilds Risk/OMS and Position from all retained origin sources, captures their checkpoint and correction cuts, and returns no success until all mutable inputs are rechecked after GHB2 seal.
 
-- [ ] Add a failing two-retirement origin-parity test and a late correction Refresh test; capture old WAL identities/bytes before and after.
-- [ ] Implement Extend/Refresh coordinator with exclusive new paths and no in-place replacement.
-- [ ] Run targeted tests and full Debug CTest, including prepared/seal/fsync failure and retry at a new path.
-- [ ] Commit the publisher slice.
+- [x] Add a failing two-retirement origin-parity test and a late correction Refresh test; capture old WAL identities/bytes before and after.
+- [x] Implement Extend/Refresh coordinator with exclusive new paths and no in-place replacement.
+- [x] Run targeted tests and full Debug CTest, including prepared/seal/fsync failure and retry at a new path.
+- [x] Commit the publisher slice.
 
 ## Task 4: Risk/Position recovery and successor checkpoints
 
