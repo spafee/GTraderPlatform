@@ -13,6 +13,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include <new>
 #include <poll.h>
 #include <signal.h>
+#include <string_view>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -81,6 +83,49 @@ void with_in_place_change(const std::filesystem::path& path,
   assert(::fsync(fd)==0);
   assert(::close(fd)==0);
 }
+enum class TraceWindowKind : std::size_t {
+  ClassifiedProjection,Grc2Submit,Grc2Completion,
+  RouteReady,RouteClaim,RouteBackpressure
+};
+constexpr std::array<std::string_view,6> trace_begins{
+    "GTRADER_HOT_BEGIN:classified_projection\n",
+    "GTRADER_HOT_BEGIN:grc2_submit\n",
+    "GTRADER_HOT_BEGIN:grc2_completion\n",
+    "GTRADER_HOT_BEGIN:route_ready\n",
+    "GTRADER_HOT_BEGIN:route_claim\n",
+    "GTRADER_HOT_BEGIN:route_backpressure\n"};
+constexpr std::array<std::string_view,6> trace_ends{
+    "GTRADER_HOT_END:classified_projection\n",
+    "GTRADER_HOT_END:grc2_submit\n",
+    "GTRADER_HOT_END:grc2_completion\n",
+    "GTRADER_HOT_END:route_ready\n",
+    "GTRADER_HOT_END:route_claim\n",
+    "GTRADER_HOT_END:route_backpressure\n"};
+class TraceHotWindow {
+  bool enabled_{std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr};
+  std::size_t index_{};
+public:
+  explicit TraceHotWindow(TraceWindowKind kind)
+      :index_(static_cast<std::size_t>(kind)) {
+    if (!enabled_) return;
+    assert(index_<trace_begins.size());
+    const auto marker=trace_begins[index_];
+    assert(::write(STDERR_FILENO,marker.data(),marker.size())==
+           static_cast<ssize_t>(marker.size()));
+    static bool injected{};
+    if (!injected && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO")) {
+      injected=true;
+      const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+      assert(fd>=0 && ::close(fd)==0);
+    }
+  }
+  ~TraceHotWindow() {
+    if (!enabled_) return;
+    const auto marker=trace_ends[index_];
+    assert(::write(STDERR_FILENO,marker.data(),marker.size())==
+           static_cast<ssize_t>(marker.size()));
+  }
+};
 } // namespace
 
 void* operator new(std::size_t size) {
@@ -217,20 +262,30 @@ void worker_economic_route_flow() {
   assert(classified_done && classified_done->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic &&
          classified_done->resolved);
-  const auto first=projection.apply(*classified_done->resolved);
+  const auto first=[&] {
+    TraceHotWindow trace(TraceWindowKind::ClassifiedProjection);
+    return projection.apply(*classified_done->resolved);
+  }();
   assert(first.status==
          execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
          first.cut && first.cut->source.prefix.sequence==1);
   const trading_sim::RiskOmsCommandV1 command{
       1,11,candidate->intent,902,1,802};
-  assert(gate.submit(command,*first.cut).status==
+  const auto submitted=[&] {
+    TraceHotWindow trace(TraceWindowKind::Grc2Submit);
+    return gate.submit(command,*first.cut);
+  }();
+  assert(submitted.status==
          execution_projection::Grc2GateSubmitStatusV1::TransportAccepted);
   const auto durable=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return storage.try_poll(); });
   assert(durable && durable->status==
          execution_projection::PartitionStorageCompletionStatusV1::CausalDurable);
-  const auto admitted=gate.on_completion(*durable);
+  const auto admitted=[&] {
+    TraceHotWindow trace(TraceWindowKind::Grc2Completion);
+    return gate.on_completion(*durable);
+  }();
   assert(admitted.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted.route_permit && state.reserved_lots({1,10,99})==4);
@@ -254,12 +309,21 @@ void worker_economic_route_flow() {
     runtime::HotPathIoScopeV1 hot_path;
     owner_allocations=0;
     count_owner_allocations=true;
-    assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
-           execution_projection::PartitionStorageSubmitStatusV1::Accepted);
-    assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
-           execution_projection::PartitionStorageSubmitStatusV1::Accepted);
-    assert(storage.try_submit_route_ready(87,*admitted.route_permit,0,31)==
-           execution_projection::PartitionStorageSubmitStatusV1::Backpressure);
+    {
+      TraceHotWindow trace(TraceWindowKind::RouteReady);
+      assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
+             execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    }
+    {
+      TraceHotWindow trace(TraceWindowKind::RouteClaim);
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
+             execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    }
+    {
+      TraceHotWindow trace(TraceWindowKind::RouteBackpressure);
+      assert(storage.try_submit_route_ready(87,*admitted.route_permit,0,31)==
+             execution_projection::PartitionStorageSubmitStatusV1::Backpressure);
+    }
     count_owner_allocations=false;
     assert(owner_allocations==0);
   }

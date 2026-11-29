@@ -18,5 +18,20 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Hot-path trace parser tests
+        run: python3 tests/grc2_hot_path_trace_parser_test.py
+      - name: Trace GRC2 business-thread storage syscalls
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v strace >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --inject > injected-trace.log 2>&1; then
+            cat injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window classified_projection.*open(at|at2)?\(.*"/dev/null"' injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test
       - name: Repeat durable outbox corruption test
         run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure
