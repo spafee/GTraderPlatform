@@ -59,6 +59,9 @@ single-source simulation, not an end-to-end or production acceptance.
   hot-path marker with zero counted owner-thread allocations. A one-slot
   completion ring still delivers Ready then Claimed in order. The marker and
   allocator counter do not constitute kernel syscall tracing.
+- After a classified fill advances the source from cut 1 to cut 2, the
+  worker rejects a fresh Ready using the old cut-1 permit; the simulated
+  Gateway has no pending claim or response.
 - The mixed-version fixture first routes A through legacy GRC1 GRO2 V2,
   then the same storage worker classifies A's economic fill from that V2
   Unknown and admits B against the resulting positive source cut through
@@ -90,14 +93,33 @@ single-source simulation, not an end-to-end or production acceptance.
 - `git diff --check`: passed.
 - Independent read-only review found the original GQD1 ownership test gap
   and noncanonical CRC acceptance; both received covering tests and fixes.
-- Draft PR head `92a4783` had successful Ubuntu/macOS Debug/Release CI.
-  The mixed V2/V3 fixture change in this update needs fresh exact-head CI
-  after push.
+- Draft PR head `b7677eb` had successful Ubuntu/macOS Debug/Release CI
+  in both triggered workflow runs. The additional regression assertions in
+  this update need fresh exact-head CI after push.
+- Injected Unknown fsync failure returns IoError with no published claim.
+  Reopening the bytes produced by this fixture recovers Unknown and a
+  subsequent explicit claim returns AlreadyUnknown; no retry is published.
+- Ten local fixture runs per configuration measured distinct phases, in
+  nanoseconds, on this macOS host:
+
+  | Phase | Debug median / max | Release median / max |
+  | --- | ---: | ---: |
+  | Owner-thread Ready request enqueue | 355 / 417 | 167 / 292 |
+  | Ready request through durable completion | 764,979 / 786,250 | 358,500 / 368,125 |
+  | Claim request through simulated Gateway response | 3,027,167 / 3,069,083 | 1,365,500 / 1,627,209 |
+
+  The intervals include thread scheduling; Ready includes storage work and
+  fsync, while Gateway response includes claim processing and simulated
+  handoff. They are small offline samples, not a production latency or
+  throughput guarantee. The fixture prints raw nanosecond samples when
+  `GTRADER_GRC2_LATENCY_REPORT=1`.
 
 ## Remaining before merge or Issue acceptance
 
 The route-enabled recovery path now uses its worker-owned V2/V3 lookup;
-the older no-route configuration retains its legacy resolver. More fault,
-syscall-trace and latency evidence remain. There is no real venue ACK or
-live trading path.
+the older no-route configuration retains its legacy resolver. Kernel
+thread-level storage syscall evidence remains unavailable: local `dtruss`
+cannot initialize because it requires additional privileges. The scoped
+hot-path marker and allocation count do not prove absence of arbitrary
+syscalls. There is no real venue ACK or live trading path.
 Issue #73 remains open.

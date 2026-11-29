@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -254,6 +255,16 @@ void worker_economic_route_flow() {
          state.reserved_lots({1,10,99})==0 &&
          state.position_lots(1,10,99)==4 &&
          state.order_view(1,902)->executed==4);
+  // The source moved beyond the cut in the old permit. Even a different
+  // plan ID must not turn that permit into a new Ready or Gateway claim.
+  assert(storage.try_submit_route_ready(88,*admitted.route_permit,0,31)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto stale_ready=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(stale_ready && stale_ready->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteUnavailable &&
+         !gateway.try_poll() && claims.pending()==0);
   const trading_sim::RiskOmsCommandV1 command_c{
       2,12,candidate_c->intent,903,1,803};
   assert(gate.submit(command_c,*applied.cut).status==
@@ -267,11 +278,14 @@ void worker_economic_route_flow() {
   assert(admitted_c.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted_c.route_permit && state.reserved_lots({1,10,99})==4);
+  const auto ready_submit_start=std::chrono::steady_clock::now();
   assert(storage.try_submit_route_ready(87,*admitted_c.route_permit,1,31)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto ready_submit_end=std::chrono::steady_clock::now();
   const auto ready_c=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return storage.try_poll(); });
+  const auto ready_completion=std::chrono::steady_clock::now();
   assert(ready_c && ready_c->status==
          execution_projection::PartitionStorageCompletionStatusV1::RouteReady);
   storage.stop();
@@ -413,6 +427,7 @@ void worker_economic_route_flow() {
          gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(replay_gateway.bind_response_owner() &&
          !replay_gateway.try_poll());
+  const auto claim_submit_start=std::chrono::steady_clock::now();
   assert(replay_storage.try_submit_route_claim(87,*recovered_permit,1,31)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
   const auto claimed_c=wait_for<
@@ -422,9 +437,20 @@ void worker_economic_route_flow() {
          execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
   const auto replay_handoff=wait_for<gateway_sim::AsyncGatewayResponseV1>(
       [&] { return replay_gateway.try_poll(); });
+  const auto gateway_response=std::chrono::steady_clock::now();
   assert(replay_handoff && replay_handoff->plan.plan_id==87 &&
          replay_handoff->plan.risk_token==
              recovered_permit->admission().token);
+  if (std::getenv("GTRADER_GRC2_LATENCY_REPORT")) {
+    const auto ns=[](auto start,auto end) {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(
+          end-start).count();
+    };
+    std::fprintf(stderr,"grc2_route_latency_ns submit=%lld ready=%lld gateway=%lld\n",
+        static_cast<long long>(ns(ready_submit_start,ready_submit_end)),
+        static_cast<long long>(ns(ready_submit_start,ready_completion)),
+        static_cast<long long>(ns(claim_submit_start,gateway_response)));
+  }
   auto wrong_session=gateway_sim::SimulatedGatewayV1::fill(
       replay_handoff->plan,stream,3,703,603,31,1,100);
   assert(wrong_session);
@@ -958,19 +984,31 @@ int main() {
   std::filesystem::remove(ingress_path);
   std::filesystem::rename(moved_ingress,ingress_path);
   int sync_count{};
-  execution_projection::Grc2RouteOutboxV1 failed_sync(
+  {
+    execution_projection::Grc2RouteOutboxV1 failed_sync(
+        dir/"failed-sync.gro2",grc2_path,active_ingress,anchor,
+        *recovered_reference,recovered_decisions,*manifest,registry,
+        ems::Gro2WalOpenModeV1::CreateIfMissing,
+        [&](int fd) {
+          if (++sync_count==2) { errno=EIO; return -1; }
+          return ::fsync(fd);
+        });
+    assert(failed_sync.enqueue_ready(91,*admitted.route_permit,1,31)==
+           ems::Gro2ReadyStatusV1::Appended);
+    assert(failed_sync.claim_fresh(91,*admitted.route_permit,1,31,claims)==
+           ems::Gro2ClaimStatusV1::IoError);
+  }
+  assert(claims.pending()==0);
+  execution_projection::Grc2RouteOutboxV1 recovered_failed_sync(
       dir/"failed-sync.gro2",grc2_path,active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,
-      ems::Gro2WalOpenModeV1::CreateIfMissing,
-      [&](int fd) {
-        if (++sync_count==2) { errno=EIO; return -1; }
-        return ::fsync(fd);
-      });
-  assert(failed_sync.enqueue_ready(91,*admitted.route_permit,1,31)==
-         ems::Gro2ReadyStatusV1::Appended);
-  assert(failed_sync.claim_fresh(91,*admitted.route_permit,1,31,claims)==
-         ems::Gro2ClaimStatusV1::IoError);
-  assert(claims.pending()==0);
+      ems::Gro2WalOpenModeV1::RecoverExisting);
+  assert(recovered_failed_sync.healthy() &&
+         recovered_failed_sync.unknown(91)==true &&
+         recovered_failed_sync.claim_fresh(
+             91,*admitted.route_permit,1,31,claims)==
+             ems::Gro2ClaimStatusV1::AlreadyUnknown &&
+         claims.pending()==0);
   assert(outbox.claim_fresh(86,*admitted.route_permit,1,31,claims)==
          ems::Gro2ClaimStatusV1::Claimed);
   assert(claims.pending()==1);
