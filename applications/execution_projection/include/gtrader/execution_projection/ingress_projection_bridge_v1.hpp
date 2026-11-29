@@ -9,12 +9,14 @@
 #include <thread>
 
 namespace gtrader::execution_projection {
+class OwnedIngressBridgeV1;
 
 // Immutable value copied from the storage side to the owner. Its route
 // binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
 class ResolvedIngressEventV1 {
   friend class BackgroundIngressResolverV1;
   friend class AppliedIngressProjectionV1;
+  friend class OwnedIngressBridgeV1;
   execution::AsyncIngressCompletionV1 completion_{};
   std::optional<trading_sim::BoundTradeV1> trade_;
   std::thread::id resolver_thread_{};

@@ -199,7 +199,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_execution_projection_sim STATIC
-  applications/execution_projection/src/ingress_projection_bridge_v1.cpp)
+  applications/execution_projection/src/ingress_projection_bridge_v1.cpp
+  applications/execution_projection/src/owned_ingress_bridge_v1.cpp)
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
@@ -248,6 +249,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME ingress_projection_bridge_v1
     COMMAND gtrader_ingress_projection_bridge_v1_test)
+  add_executable(gtrader_owned_ingress_bridge_v1_test
+    tests/owned_ingress_bridge_v1_test.cpp)
+  target_link_libraries(gtrader_owned_ingress_bridge_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_owned_ingress_bridge_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME owned_ingress_bridge_v1
+    COMMAND gtrader_owned_ingress_bridge_v1_test)
   add_library(gtrader_market_reference_small_capacity STATIC
     applications/market_reference/src/durable_market_reference_v1.cpp)
   target_include_directories(gtrader_market_reference_small_capacity PUBLIC
