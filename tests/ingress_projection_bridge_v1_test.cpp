@@ -1,4 +1,5 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <new>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 using namespace gtrader;
@@ -130,9 +132,11 @@ int main() {
   report.side=contracts::Side::Buy;
   report.quantity_lots=2;
   report.price_ticks=100;
-  std::optional<execution_projection::ResolvedIngressEventV1> resolved;
-  std::optional<execution_projection::ResolvedIngressEventV1> informational;
+  execution_projection::OwnedIngressBridgeV1 bridge(2);
+  assert(bridge.healthy());
   std::thread background([&] {
+    assert(bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
     const auto manifest=execution_flow::DurableSourceManifestV1::recover(
@@ -175,7 +179,8 @@ int main() {
     }
     const auto result=resolver.resolve(*completion);
     assert(result.status==execution_projection::ResolveStatusV1::Resolved);
-    resolved=result.event;
+    assert(bridge.try_publish(result)==
+           execution_projection::BridgePublishStatusV1::Accepted);
     const runtime::EventEnvelopeV1 info{42,1,7,90,2,85,700,1};
     assert(worker.try_submit_non_economic(info)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
@@ -185,7 +190,8 @@ int main() {
     const auto info_result=resolver.resolve(*completion);
     assert(info_result.status==
            execution_projection::ResolveStatusV1::Resolved);
-    informational=info_result.event;
+    assert(bridge.try_publish(info_result)==
+           execution_projection::BridgePublishStatusV1::Accepted);
     auto wrong_session=report;
     wrong_session.envelope.event_id=43;
     wrong_session.envelope.producer_sequence=3;
@@ -234,6 +240,21 @@ int main() {
     foreign_worker.stop();
   });
   background.join();
+  assert(bridge.pending()==2);
+  count_allocation=true;
+  execution_projection::BridgeTakeResultV1 first,second;
+  {
+    runtime::HotPathIoScopeV1 guard;
+    first=bridge.try_take();
+    second=bridge.try_take();
+  }
+  count_allocation=false;
+  assert(allocation_count==0);
+  auto resolved=std::move(first.event);
+  auto informational=std::move(second.event);
+  assert(first.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         second.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         bridge.pending()==0);
   assert(resolved && informational);
   execution_projection::AppliedIngressProjectionV1 projection(
       state,stream,identity);
