@@ -37,7 +37,7 @@
 - Modify: `tests/execution_ingress_journal_test.cpp`
 
 **Interfaces:**
-- Add `[[nodiscard]] bool durable_report_matches(const TradeReportV1& report) const;` to `ExecutionIngressJournal`. It returns true only for the exact economic report in recovered pending state or applied Ledger, after current WAL path identity and full observed byte-cut/CRC checks. Add `IngressDurableWalCutV1 { std::uint64_t byte_size; std::uint32_t crc32; }` and `[[nodiscard]] std::optional<IngressDurableWalCutV1> durable_wal_cut() const;` to expose only a currently verified named WAL cut. Neither query appends, repairs, creates files or advances state.
+- Add `[[nodiscard]] bool durable_report_matches(const TradeReportV1& report) const;` to `ExecutionIngressJournal`. It returns true only for the exact economic report in recovered pending state or applied Ledger, after current WAL path identity and full observed byte-cut/CRC checks. Reuse the existing `validated_wal_cut()` for the verified named WAL byte size and CRC; do not add a second cut API. The new query neither appends, repairs, creates files nor advances state.
 
 - [ ] **Step 1: Write failing proof tests.** Check true immediately after `commit_durable()` and after `apply_committed()`/restart; false for same sequence with changed execution ID, quantity or price, missing report, replaced path and same-inode truncation. Check the cut has the exact observed byte size/CRC before/after replay and becomes unavailable after tampering. Assert file bytes and Ledger size unchanged by every query.
 - [ ] **Step 2: Run the red test.** Build `gtrader_execution_ingress_journal_test` in `/tmp/gtrader-fenced-debug`; expect missing method compile failure.
@@ -77,7 +77,7 @@
 
 - [ ] **Step 1: Write adapter red tests.** Grant then commit one economic report; same report replay does not change WAL bytes or Ledger size; same operation ID with changed field conflicts before Ingress; stale token, wrong stream/epoch/scope/path/file and skipped sequence invoke no Ingress callback and create no `.gap` file.
 - [ ] **Step 2: Run the red test.** Configure/build `gtrader_fenced_ingress_simulation_v1_test` in `/tmp/gtrader-fenced-debug`; expect missing target/header failure.
-- [ ] **Step 3: Implement canonical encoding and source preflight.** Use `report.envelope.producer_sequence` as operation ID, exact expected file identity and `journal.stream()/path()/file_identity()`, first/next sequence checks, `durable_wal_cut()` for the exact byte cut, and `durable_report_matches()` for WAL-only or prior-effect replay.
+- [ ] **Step 3: Implement canonical encoding and source preflight.** Use `report.envelope.producer_sequence` as operation ID, exact expected file identity and `journal.stream()/path()/file_identity()`, first/next sequence checks, the existing `validated_wal_cut()` for the exact byte cut, and `durable_report_matches()` for WAL-only or prior-effect replay.
 - [ ] **Step 4: Implement commit mapping.** Call `submit_durable()` with a callback that returns true only for exact `DurableCommitted` or existing exact Replay evidence; after effect sync recheck named WAL identity and byte cut before returning Applied. On uncertain Journal/simulator outcome or callback exception, close this adapter until explicit recovery; a simple stale-token rejection does not poison authority.
 - [ ] **Step 5: Verify and commit.** Run targeted adapter, simulator and Journal tests; stage only Task 3 files; commit `feat(sim): fence offline Ingress durable commit`.
 
