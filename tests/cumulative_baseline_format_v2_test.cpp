@@ -465,6 +465,102 @@ void run_case(int mutation) {
     const auto latest=execution_flow::DurableSourceManifestV1::
         recover_next_prefix(latest_path,*base,registry);
     assert(latest);
+    const auto manifest=execution_flow::DurableSourceManifestV1::
+        recover_next(fourth_manifest_path,*latest,registry);
+    assert(manifest);
+    oms::DurableReservationLedger oms(oms_path);
+    std::optional<risk::RiskLiabilitySnapshotV1> full_liabilities;
+    {
+      risk::DurableQuantityRiskLedgerV1 full_risk(risk_path,*manifest,registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting);
+      assert(full_risk.healthy());
+      full_liabilities=full_risk.liabilities_snapshot();
+      assert(full_liabilities);
+    }
+    execution::ExecutionIngressJournal third(third_path,third_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    assert(oms.healthy() && third.healthy() && fourth.healthy());
+    assert(third.append_non_economic({706,1,7,80,2,506,706,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    std::optional<positions::PositionDeltaProjectionV2> full_position;
+    {
+      execution::ExecutionIngressJournal old(old_path,old_stream,{},
+          execution::IngressOpenMode::RecoverExisting);
+      execution::ExecutionIngressJournal next(next_path,next_stream,{},
+          execution::IngressOpenMode::RecoverExisting);
+      assert(old.healthy() && next.healthy());
+      full_position=positions::PositionDeltaProjectionV2::rebuild_opened(
+          *manifest,registry,oms,{}, {&old,&next,&third,&fourth},{});
+      assert(full_position);
+    }
+    forbidden_opens.store(0);
+    first_forbidden.store(old_path.c_str());
+    second_forbidden.store(next_path.c_str());
+    const auto compact_risk=risk::DurableQuantityRiskLedgerV1::
+        recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
+            second_cumulative_reference,{&third,&fourth});
+    const auto compact_position=positions::PositionDeltaProjectionV2::
+        rebuild_from_cumulative_baseline(*manifest,registry,oms,
+            second_cumulative_reference,{&third,&fourth});
+    assert(compact_risk && compact_position && forbidden_opens.load()==0);
+    assert(!risk::DurableQuantityRiskLedgerV1::
+        recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
+            second_cumulative_reference,{&third}));
+    assert(!positions::PositionDeltaProjectionV2::
+        rebuild_from_cumulative_baseline(*manifest,registry,oms,
+            second_cumulative_reference,{&third,&third}));
+    const auto compact_liabilities=compact_risk->liabilities_snapshot();
+    assert(compact_liabilities &&
+           compact_liabilities->scopes.size()==full_liabilities->scopes.size() &&
+           compact_liabilities->tokens.size()==full_liabilities->tokens.size());
+    for (std::size_t i=0;i<full_liabilities->scopes.size();++i) {
+      assert(compact_liabilities->scopes[i].scope==
+                 full_liabilities->scopes[i].scope &&
+             compact_liabilities->scopes[i].maximum_lots==
+                 full_liabilities->scopes[i].maximum_lots &&
+             compact_liabilities->scopes[i].reserved_lots==
+                 full_liabilities->scopes[i].reserved_lots);
+    }
+    for (std::size_t i=0;i<full_liabilities->tokens.size();++i) {
+      const auto& actual=compact_liabilities->tokens[i];
+      const auto& expected=full_liabilities->tokens[i];
+      assert(actual.admission.token==expected.admission.token &&
+             actual.admission.command_id==expected.admission.command_id &&
+             actual.admission.intent.intent_id==
+                 expected.admission.intent.intent_id &&
+             actual.admission.intent.open_quantity_lots==
+                 expected.admission.intent.open_quantity_lots &&
+             actual.remaining_lots==expected.remaining_lots &&
+             actual.cancelled_pending_late_fill==
+                 expected.cancelled_pending_late_fill &&
+             actual.order_id==expected.order_id &&
+             actual.order_revision==expected.order_revision &&
+             actual.reservation_id==expected.reservation_id &&
+             actual.cancel_fact.has_value()==expected.cancel_fact.has_value());
+    }
+    assert(compact_position->lots_snapshot()==full_position->lots_snapshot() &&
+           compact_position->execution_identities()==
+               full_position->execution_identities() &&
+           compact_position->correction_identities()==
+               full_position->correction_identities() &&
+           forbidden_opens.load()==0);
+    first_forbidden.store(nullptr);
+    second_forbidden.store(nullptr);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
     const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
         recover_next(fourth_manifest_path,*latest,registry);
     assert(fourth_manifest);
@@ -484,7 +580,7 @@ void run_case(int mutation) {
     gateway_sim::SimulatedProducerEpochV1 producer(dir/"third.gtp",third,
         registry);
     const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::publish(
-        dir/"third.gtt",third,registry,1);
+        dir/"third.gtt",third,registry,2);
     assert(terminal && producer.close(*terminal));
     const std::vector<const execution::ExecutionIngressJournal*> sources{
         &old,&next,&third,&fourth};

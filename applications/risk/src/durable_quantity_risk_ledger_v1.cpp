@@ -608,7 +608,7 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     fail(RiskJournalStatusV1::SourceUnavailable);return;
   }
   recover(false,&baseline_->sources,&baseline_->archive,
-          baseline_->proof.archive_source_index());
+          baseline_->retired_indices);
 }
 std::unique_ptr<DurableQuantityRiskLedgerV1>
 DurableQuantityRiskLedgerV1::recover_from_baseline(
@@ -682,8 +682,9 @@ DurableQuantityRiskLedgerV1::recover_from_baseline(
   }
   for (std::size_t i=0;i<sources.size();++i)
     if (i!=live->archive_source_index() && !sources[i]) return {};
-  BaselineState state{reference,*live,archive,format->payload(),&oms,
-                      std::move(sources)};
+  BaselineState state{reference,*live,std::nullopt,
+                      {live->archive_source_index()},archive,
+                      format->payload(),&oms,std::move(sources)};
   auto result=std::unique_ptr<DurableQuantityRiskLedgerV1>(
       new DurableQuantityRiskLedgerV1(std::move(path),manifest,registry,
           std::move(state),std::move(correction_evidence)));
@@ -692,6 +693,60 @@ DurableQuantityRiskLedgerV1::recover_from_baseline(
           reference.baseline_path,reference.baseline_cut,*live,archive,
           registry,manifest,
           execution_flow::RetiredWalAccessV1::MetadataOnly)) return {};
+  return result;
+}
+std::unique_ptr<DurableQuantityRiskLedgerV1>
+DurableQuantityRiskLedgerV1::recover_from_cumulative_baseline(
+    std::filesystem::path path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>&
+        active_sources,
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  if (!oms.healthy() || !oms.path_identity_matches() ||
+      !manifest.matches(registry)) return {};
+  const auto verified=execution_flow::CumulativeBaselineFormatV2::recover(
+      reference,registry,manifest,active_sources);
+  const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+      reference.archive.path,reference.archive.cut);
+  const auto frame=execution_flow::MaterializedBaselineFormatV1::inspect_frame(
+      reference.baseline.path,reference.baseline.cut);
+  if (!verified || !archive || !frame ||
+      frame->payload.risk.path!=path ||
+      frame->payload.oms.path!=oms.path() ||
+      !execution_flow::MaterializedBaselineFormatV1::
+          verify_payload_evidence(frame->payload)) return {};
+  const auto& risk_cut=frame->payload.risk.cut;
+  const auto& oms_cut=frame->payload.oms.cut;
+  if (risk_cut[2]==0 || oms_cut[2]==0 ||
+      prefix_crc(path,risk_cut[2],risk_cut[0],risk_cut[1])!=risk_cut[3] ||
+      prefix_crc(oms.path(),oms_cut[2],oms_cut[0],oms_cut[1])!=oms_cut[3])
+    return {};
+  std::set<std::size_t> retired_indices;
+  for (const auto& role:verified->retired_sources())
+    if (!retired_indices.insert(role.source_index).second) return {};
+  if (active_sources.size()+retired_indices.size()!=
+      registry.sources().size()) return {};
+  std::vector<const execution::ExecutionIngressJournal*> sources(
+      registry.sources().size());
+  std::size_t active_at{};
+  for (std::size_t i=0;i<sources.size();++i)
+    if (!retired_indices.contains(i)) sources[i]=active_sources[active_at++];
+  const execution_flow::HistoricalBaselineReferenceV1 latest{
+      reference.archive.path,reference.archive.cut,
+      reference.baseline.path,reference.baseline.cut,
+      reference.archive_version,reference.baseline_version};
+  BaselineState state{latest,std::nullopt,reference,
+                      std::move(retired_indices),*archive,frame->payload,
+                      &oms,std::move(sources)};
+  auto result=std::unique_ptr<DurableQuantityRiskLedgerV1>(
+      new DurableQuantityRiskLedgerV1(std::move(path),manifest,registry,
+          std::move(state),std::move(correction_evidence)));
+  if (!result->healthy() || !result->oms_consistent(oms) ||
+      !result->baseline_matches()) return {};
   return result;
 }
 void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
@@ -738,7 +793,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
     const std::vector<const execution::ExecutionIngressJournal*>*
         borrowed_sources,
     const execution_flow::HistoricalFactArchiveV1* archive,
-    std::optional<std::size_t> retired_index) {
+    std::set<std::size_t> retired_indices) {
   std::optional<execution_flow::ManifestSourceSubscriptionV1> subscription;
   std::vector<const execution::ExecutionIngressJournal*> source_views;
   if (borrowed_sources) {
@@ -753,15 +808,16 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
   }
   if (source_views.size()!=registry_.sources().size() ||
       source_views.size()!=manifest_.required().size() ||
-      (archive && (!retired_index ||
-                   *retired_index>=source_views.size())) ||
-      (!archive && retired_index)) {
+      (archive && retired_indices.empty()) ||
+      (!archive && !retired_indices.empty()) ||
+      (!retired_indices.empty() &&
+       *retired_indices.rbegin()>=source_views.size())) {
     fail(RiskJournalStatusV1::SourceUnavailable); return;
   }
   for (std::size_t i=0;i<source_views.size();++i) {
     const auto* source=source_views[i];
     const auto& registered=registry_.sources()[i];
-    if (archive && i==*retired_index && !source) {
+    if (archive && retired_indices.contains(i) && !source) {
       if (i>=archive->sources().size() ||
           archive->sources()[i].prefix.path!=registered.path ||
           archive->sources()[i].prefix.device!=registered.device ||
@@ -853,8 +909,8 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
       const auto original_index=static_cast<std::size_t>(
           std::distance(registry_.sources().begin(),found));
       const auto* original_source=(*sources)[original_index];
-      if (!original_source && (!archive || !retired_index ||
-          original_index!=*retired_index ||
+      if (!original_source && (!archive ||
+          !retired_indices.contains(original_index) ||
           !archived_report(*archive,original_index,
                            decode_report(fill->second)))) {
         fail(RiskJournalStatusV1::SourceUnavailable); return;
@@ -987,8 +1043,8 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
       const auto source_index=static_cast<std::size_t>(
           std::distance(registry_.sources().begin(),registered));
       const auto* source=(*sources)[source_index];
-      if (!source && (!archive || !retired_index ||
-          source_index!=*retired_index ||
+      if (!source && (!archive ||
+          !retired_indices.contains(source_index) ||
           !archived_report(*archive,source_index,report))) {
         fail(RiskJournalStatusV1::SourceUnavailable);return;
       }
@@ -1050,8 +1106,7 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
           std::distance(registry_.sources().begin(),registered));
       const auto* source=(*sources)[source_index];
       if (source ? !confirmed_cancel(*source,fact) :
-          (!archive || !retired_index ||
-           source_index!=*retired_index ||
+          (!archive || !retired_indices.contains(source_index) ||
            !archived_cancel(*archive,source_index,fact))) {
         fail(RiskJournalStatusV1::SourceUnavailable);return;
       }
@@ -1228,28 +1283,51 @@ bool DurableQuantityRiskLedgerV1::baseline_matches() const {
       saved.reference.archive_path,saved.reference.archive_cut);
   if (!archive || archive->bound_cut()!=saved.archive.bound_cut() ||
       !manifest_.matches(registry_)) return false;
-  const auto proof=execution_flow::RetiredLineageProofV1::recover(
-      saved.proof.transition_path(),saved.proof.history_path(),
-      saved.proof.current_path(),*archive,registry_,manifest_,
-      saved.proof.current_cut(),{},
-      execution_flow::RetiredWalAccessV1::MetadataOnly);
-  if (!proof || proof->archive_source_index()!=
-          saved.proof.archive_source_index() ||
-      proof->retired_stream().epoch!=saved.proof.retired_stream().epoch)
-    return false;
-  const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
-      saved.reference.baseline_path,saved.reference.baseline_cut,
-      *proof,*archive,registry_,manifest_,
-      execution_flow::RetiredWalAccessV1::MetadataOnly);
-  if (!format ||
-      format->reference().archive_path!=saved.reference.archive_path ||
-      format->reference().archive_cut!=saved.reference.archive_cut ||
-      format->reference().baseline_path!=saved.reference.baseline_path ||
-      format->reference().baseline_cut!=saved.reference.baseline_cut ||
-      format->payload().risk.path!=path_ ||
-      format->payload().risk.cut!=saved.payload.risk.cut ||
-      format->payload().oms.path!=saved.payload.oms.path ||
-      format->payload().oms.cut!=saved.payload.oms.cut ||
+  if (saved.cumulative) {
+    std::vector<const execution::ExecutionIngressJournal*> active;
+    for (const auto* source:saved.sources)
+      if (source) active.push_back(source);
+    const auto verified=execution_flow::CumulativeBaselineFormatV2::recover(
+        *saved.cumulative,registry_,manifest_,active);
+    if (!verified || verified->retired_sources().size()!=
+                     saved.retired_indices.size()) return false;
+    for (const auto& role:verified->retired_sources())
+      if (!saved.retired_indices.contains(role.source_index)) return false;
+    const auto frame=execution_flow::MaterializedBaselineFormatV1::
+        inspect_frame(saved.reference.baseline_path,
+                      saved.reference.baseline_cut);
+    if (!frame || frame->payload.risk.path!=path_ ||
+        frame->payload.risk.cut!=saved.payload.risk.cut ||
+        frame->payload.oms.path!=saved.payload.oms.path ||
+        frame->payload.oms.cut!=saved.payload.oms.cut) return false;
+  } else {
+    if (!saved.proof || saved.retired_indices!=
+        std::set<std::size_t>{saved.proof->archive_source_index()})
+      return false;
+    const auto proof=execution_flow::RetiredLineageProofV1::recover(
+        saved.proof->transition_path(),saved.proof->history_path(),
+        saved.proof->current_path(),*archive,registry_,manifest_,
+        saved.proof->current_cut(),{},
+        execution_flow::RetiredWalAccessV1::MetadataOnly);
+    if (!proof || proof->archive_source_index()!=
+            saved.proof->archive_source_index() ||
+        proof->retired_stream().epoch!=saved.proof->retired_stream().epoch)
+      return false;
+    const auto format=execution_flow::MaterializedBaselineFormatV1::recover(
+        saved.reference.baseline_path,saved.reference.baseline_cut,
+        *proof,*archive,registry_,manifest_,
+        execution_flow::RetiredWalAccessV1::MetadataOnly);
+    if (!format ||
+        format->reference().archive_path!=saved.reference.archive_path ||
+        format->reference().archive_cut!=saved.reference.archive_cut ||
+        format->reference().baseline_path!=saved.reference.baseline_path ||
+        format->reference().baseline_cut!=saved.reference.baseline_cut ||
+        format->payload().risk.path!=path_ ||
+        format->payload().risk.cut!=saved.payload.risk.cut ||
+        format->payload().oms.path!=saved.payload.oms.path ||
+        format->payload().oms.cut!=saved.payload.oms.cut) return false;
+  }
+  if (
       prefix_crc(path_,saved.payload.risk.cut[2],
           saved.payload.risk.cut[0],saved.payload.risk.cut[1])!=
           saved.payload.risk.cut[3] ||
@@ -1259,7 +1337,7 @@ bool DurableQuantityRiskLedgerV1::baseline_matches() const {
       saved.sources.size()!=registry_.sources().size()) return false;
   for (std::size_t i=0;i<saved.sources.size();++i) {
     const auto* source=saved.sources[i];
-    if (i==proof->archive_source_index()) {
+    if (saved.retired_indices.contains(i)) {
       if (source) return false;
       continue;
     }
@@ -1289,7 +1367,7 @@ bool DurableQuantityRiskLedgerV1::baseline_matches() const {
 std::optional<execution_flow::MaterializedBoundFileV1>
 DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
     const execution_flow::HistoricalBaselineReferenceV1& reference) const {
-  if (!baseline_ || !baseline_matches() ||
+  if (!baseline_ || baseline_->cumulative || !baseline_matches() ||
       reference.archive_path!=baseline_->reference.archive_path ||
       reference.archive_cut!=baseline_->reference.archive_cut ||
       reference.baseline_path!=baseline_->reference.baseline_path ||
@@ -1366,21 +1444,20 @@ bool DurableQuantityRiskLedgerV1::baseline_facts_reconciled() const {
             CancelStatusV1::Replay &&
         oms.command_matches_external_cancel(found->second[23],fact);
   };
-  const auto retired=baseline_->proof.archive_source_index();
   for (const auto& fact:baseline_->archive.facts()) {
-    if (fact.source_index!=retired) continue;
+    if (!baseline_->retired_indices.contains(fact.source_index)) continue;
     if (const auto* report=std::get_if<execution::TradeReportV1>(
             &fact.value)) {
-      if (!check_report(retired,*report)) return false;
+      if (!check_report(fact.source_index,*report)) return false;
     } else if (const auto* cancel=
         std::get_if<contracts::ExternalCancelConfirmedV1>(&fact.value)) {
-      if (!check_cancel(retired,*cancel)) return false;
+      if (!check_cancel(fact.source_index,*cancel)) return false;
     }
   }
   std::vector<std::uint64_t> cuts(baseline_->sources.size());
   for (std::size_t i=0;i<baseline_->sources.size();++i) {
     const auto* source=baseline_->sources[i];
-    if (i==retired) continue;
+    if (baseline_->retired_indices.contains(i)) continue;
     if (!source) return false;
     cuts[i]=source->last_durable_sequence();
     for (const auto& report:source->ledger().snapshot())
@@ -1392,14 +1469,15 @@ bool DurableQuantityRiskLedgerV1::baseline_facts_reconciled() const {
       seen_cancels.size()!=cancel_bindings_.size() ||
       oms.journal_position()!=oms_cut || !baseline_matches()) return false;
   for (std::size_t i=0;i<baseline_->sources.size();++i)
-    if (i!=retired && baseline_->sources[i]->last_durable_sequence()!=cuts[i])
+    if (!baseline_->retired_indices.contains(i) &&
+        baseline_->sources[i]->last_durable_sequence()!=cuts[i])
       return false;
   return true;
 }
 bool DurableQuantityRiskLedgerV1::raw_corrections_caught_up() const {
   if (!baseline_matches()) return false;
   for (std::size_t index=0;index<registry_.sources().size();++index) {
-    if (baseline_ && index==baseline_->proof.archive_source_index())
+    if (baseline_ && baseline_->retired_indices.contains(index))
       continue;
     const auto& source=registry_.sources()[index];
     const auto observed=execution::ExecutionIngressJournal::
