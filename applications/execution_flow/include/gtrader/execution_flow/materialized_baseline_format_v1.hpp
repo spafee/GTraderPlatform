@@ -88,6 +88,10 @@ public:
   [[nodiscard]] static std::optional<MaterializedBaselineFrameV1>
   inspect_frame(const std::filesystem::path& path,
                 std::optional<MaterializedCutV1> expected_cut={});
+  // Checks the neutral payload's bound file prefixes without consulting an
+  // Ingress WAL. This does not validate source membership or retired roles.
+  [[nodiscard]] static bool verify_payload_evidence(
+      const MaterializedBaselinePayloadV1& payload);
   [[nodiscard]] static std::optional<MaterializedBaselineFormatV1> publish(
       const std::filesystem::path& path,
       const RetiredLineageProofV1& proof,

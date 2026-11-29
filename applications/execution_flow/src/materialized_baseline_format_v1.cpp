@@ -462,6 +462,11 @@ MaterializedBaselineFormatV1::inspect_frame(
   return inspect_immutable_frame(path,expected_cut);
 }
 
+bool MaterializedBaselineFormatV1::verify_payload_evidence(
+    const MaterializedBaselinePayloadV1& payload) {
+  return valid_payload(payload) && evidence_matches(payload);
+}
+
 std::optional<MaterializedBaselineFormatV1>
 MaterializedBaselineFormatV1::publish(
     const std::filesystem::path& path,

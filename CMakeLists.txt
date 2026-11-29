@@ -108,6 +108,8 @@ target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/retired_lineage_proof_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/materialized_baseline_format_v1.cpp)
+target_sources(gtrader_execution_flow PRIVATE
+  applications/execution_flow/src/cumulative_baseline_format_v2.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
@@ -389,6 +391,12 @@ if(BUILD_TESTING)
     gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
   add_test(NAME current_retirement_view_v1
     COMMAND gtrader_current_retirement_view_test)
+  add_executable(gtrader_cumulative_baseline_format_v2_test
+    tests/cumulative_baseline_format_v2_test.cpp)
+  target_link_libraries(gtrader_cumulative_baseline_format_v2_test PRIVATE
+    gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
+  add_test(NAME cumulative_baseline_format_v2
+    COMMAND gtrader_cumulative_baseline_format_v2_test)
 endif()
 
 if(BUILD_TESTING)
