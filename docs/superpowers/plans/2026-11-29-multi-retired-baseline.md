@@ -62,14 +62,14 @@
 
 ## Task 4: Risk/Position recovery and successor checkpoints
 
-**Files:** `applications/risk/src/durable_quantity_risk_ledger_v1.cpp`, `applications/risk/include/gtrader/risk/durable_quantity_risk_ledger_v1.hpp`, `applications/risk/src/durable_risk_consumer_checkpoint_v1.cpp`, `applications/position_projection/src/position_delta_projection_v2.cpp`, `applications/position_projection/include/gtrader/positions/position_delta_projection_v2.hpp`, `applications/position_projection/src/durable_position_checkpoint_v2.cpp`, associated headers and `tests/cumulative_baseline_consumer_v2_test.cpp`.
+**Files:** `applications/risk/src/durable_quantity_risk_ledger_v1.cpp`, `applications/risk/include/gtrader/risk/durable_quantity_risk_ledger_v1.hpp`, `applications/risk/src/durable_risk_consumer_checkpoint_v1.cpp`, `applications/position_projection/src/position_delta_projection_v2.cpp`, `applications/position_projection/include/gtrader/positions/position_delta_projection_v2.hpp`, `applications/position_projection/src/durable_position_checkpoint_v2.cpp`, associated headers and the real multi-generation fixture in `tests/cumulative_baseline_format_v2_test.cpp`.
 
 **Interface:** New explicit `recover_from_cumulative_baseline` and `rebuild_from_cumulative_baseline` entry points take the verified GHB2 reference and opened active journals. Replace one optional retired index in shared replay internals with a verified set, without changing the V1 public API. GRCP3/GPC4 bind the same GHB2 cut and exact active source watermarks.
 
-- [ ] Add a red test forbidding both retired WAL opens while comparing Risk liabilities, Position lots and all identities to full-origin after an active append.
-- [ ] Implement generic retired-set replay, revalidating the baseline on every Risk admission, route and Position read gate.
-- [ ] Add red then green tests for missing active source, duplicate identity, raw pending correction, one-sided checkpoint advance and new-source suffix from zero.
-- [ ] Run targeted Debug/Release and full Debug CTest; commit the consumer/checkpoint slice.
+- [x] Add a red test forbidding both retired WAL opens while comparing Risk liabilities, Position lots and all identities to full-origin after an active append.
+- [x] Implement generic retired-set replay, revalidating the baseline on every Risk admission, route and Position read gate.
+- [x] Add red then green tests for missing active source, duplicate identity, raw pending correction, one-sided checkpoint advance and new-source suffix from zero.
+- [x] Run targeted Debug/Release and full Debug CTest; commit the consumer/checkpoint slice.
 
 ## Task 5: Fenced combined read and integration delivery
 
