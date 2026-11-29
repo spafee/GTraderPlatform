@@ -155,7 +155,18 @@ CumulativeMaterializedBaselineV2::publish_refresh(
     const RetirementHistoryInputsV1& history,
     const RetirementReadinessInputsV1& current,
     CumulativePublicationHooksV2 hooks) {
-  auto published=publish_origin(paths,predecessor,true,retired,anchor,
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  std::optional<DurableCurrentLineageAnchorV1> fresh_anchor;
+  if (anchor.manifest_path()!=current.manifest.path()) {
+    if (!valid_path(paths.anchor) || paths.anchor==anchor.path() ||
+        paths.anchor==paths.archive || paths.anchor==paths.baseline ||
+        paths.anchor==paths.cumulative) return std::nullopt;
+    fresh_anchor=DurableCurrentLineageAnchorV1::publish(
+        paths.anchor,retired,transition,history,current);
+    if (!fresh_anchor) return std::nullopt;
+  }
+  const auto& current_anchor=fresh_anchor ? *fresh_anchor : anchor;
+  auto published=publish_origin(paths,predecessor,true,retired,current_anchor,
                                 transition,history,current,std::move(hooks));
   if (!published) return std::nullopt;
   CumulativeMaterializedBaselineV2 result;

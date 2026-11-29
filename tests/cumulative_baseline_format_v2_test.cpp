@@ -104,6 +104,8 @@ void run_case(int mutation) {
   execution_flow::HistoricalBaselineReferenceV1 second_reference;
   execution_flow::HistoricalBaselineReferenceV2 second_cumulative_reference;
   execution_flow::HistoricalBaselineReferenceV2 refreshed_reference;
+  std::optional<source_retirement::DurableCurrentLineageAnchorV1>
+      third_anchor;
   {
     execution::ExecutionIngressJournal old(old_path,old_stream);
     execution::ExecutionIngressJournal next(next_path,next_stream);
@@ -769,6 +771,7 @@ void run_case(int mutation) {
     const auto anchor=source_retirement::DurableCurrentLineageAnchorV1::
         publish(dir/"third.gtm5",*retired,*transition,history,current);
     assert(anchor);
+    third_anchor=*anchor;
     const auto third_cumulative=source_retirement::
         CumulativeMaterializedBaselineV2::publish_extend(
             {dir/"third.gha",dir/"third.ghb",
@@ -801,6 +804,16 @@ void run_case(int mutation) {
     first_forbidden.store(old_path.c_str());
     second_forbidden.store(next_path.c_str());
     third_forbidden.store(third_path.c_str());
+    const auto old_baseline_unavailable=[&] {
+      return !execution_flow::CumulativeBaselineFormatV2::recover(
+                  third_cumulative->reference(),registry,*fifth_manifest,
+                  {&fourth,&fifth}) &&
+          !positions::PositionDeltaProjectionV2::
+              rebuild_from_cumulative_baseline(*fifth_manifest,registry,oms,
+                  third_cumulative->reference(),{&fourth,&fifth}) &&
+          forbidden_opens.load()==0;
+    };
+    assert(old_baseline_unavailable());
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         third_cumulative->reference(),registry,*fifth_manifest,
         {&fourth,&fifth}));
@@ -822,6 +835,7 @@ void run_case(int mutation) {
              initial.file_identity());
       correction_identity=*initial.file_identity();
     }
+    assert(old_baseline_unavailable());
     execution::DurableCorrectionJournalV2 corrections(
         dir/"late.gtc",execution::CorrectionJournalOpenModeV2::RecoverExisting,
         correction_identity);
@@ -835,13 +849,20 @@ void run_case(int mutation) {
                                                         *binding);
     assert(risk.register_pending_correction(1,fill,fourth,reverse,
                                             corrections,recovery));
+    assert(old_baseline_unavailable());
     assert(recovery.reconcile(old,fourth,corrections,oms)==
            execution_flow::CorrectionFlowStatusV2::Applied);
+    assert(old_baseline_unavailable());
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
         risk,oms,old,fourth,corrections,recovery,1,fill,reverse)==
         risk::CorrectionReconcileStatusV1::Applied);
+    assert(old_baseline_unavailable());
     assert(fourth.classify_raw_correction(reverse,corrections)==
            execution::RawCorrectionClassificationStatusV1::Classified);
+    assert(!positions::PositionDeltaProjectionV2::
+        rebuild_from_cumulative_baseline(*fifth_manifest,registry,oms,
+            third_cumulative->reference(),{&fourth,&fifth}) &&
+           forbidden_opens.load()==0);
     const positions::CorrectionSourceLocationV2 location{
         fourth_stream,corrections.path(),recovery.path()};
     const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
@@ -1090,7 +1111,7 @@ void run_case(int mutation) {
         {&fourth,&fifth,&sixth});
     assert(recovered && recovered->retired_sources().size()==3 &&
            forbidden_opens.load()==0);
-    const auto compact_risk=risk::DurableQuantityRiskLedgerV1::
+    auto compact_risk=risk::DurableQuantityRiskLedgerV1::
         recover_from_cumulative_baseline(risk_path,*sixth_manifest,registry,
             oms,refreshed_reference,{&fourth,&fifth,&sixth},
             {{&fourth,&corrections,&recovery,&oms}});
@@ -1127,6 +1148,107 @@ void run_case(int mutation) {
                      RetirementSourceStateV1::RetiredHistory;
                })==3 && forbidden_opens.load()==0);
     if (mutation==4) {
+      first_forbidden.store(nullptr);
+      second_forbidden.store(nullptr);
+      third_forbidden.store(nullptr);
+      execution::ExecutionIngressJournal old(old_path,old_stream,{},
+          execution::IngressOpenMode::RecoverExisting);
+      execution::ExecutionIngressJournal next(next_path,next_stream,{},
+          execution::IngressOpenMode::RecoverExisting);
+      execution::ExecutionIngressJournal third(third_path,third_stream,{},
+          execution::IngressOpenMode::RecoverExisting);
+      assert(old.healthy() && next.healthy() && third.healthy() &&
+             third_anchor);
+      gateway_sim::SimulatedProducerEpochV1 producer(dir/"third.gtp",third,
+          registry,gateway_sim::SimulatedProducerOpenModeV1::RecoverExisting);
+      const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::recover(
+          dir/"third.gtt");
+      const auto transition=source_retirement::DurableRetirementTransitionV1::
+          recover_bound(dir/"third.gtrt",third_transition_cut);
+      assert(terminal && transition);
+      const std::vector<const execution::ExecutionIngressJournal*> all_sources{
+          &old,&next,&third,&fourth,&fifth,&sixth};
+      const source_retirement::RetirementHistoryInputsV1 history{
+          *fourth_manifest,registry,third,*terminal,producer,all_sources};
+      const auto retired=source_retirement::DurableSuccessorManifestV1::
+          recover_historical_prefix(dir/"third.gtm4",*transition,history,
+                                    third_history_cut);
+      assert(retired);
+      risk::DurableRiskConsumerCheckpointV1 origin_risk_checkpoint(
+          dir/"sixth-origin.grcp",91);
+      positions::DurablePositionCheckpointV2 origin_position_checkpoint(
+          dir/"sixth-origin.gpc2",92);
+      const positions::CorrectionSourceLocationV2 correction_location{
+          fourth_stream,corrections.path(),recovery.path()};
+      assert(origin_risk_checkpoint.capture(*sixth_manifest,registry,
+          *compact_risk,oms,all_sources,{{&corrections,&recovery}}));
+      assert(origin_position_checkpoint.capture(1,*sixth_manifest,registry,
+          oms,{correction_location},all_sources,
+          {{fourth_stream,&corrections,&recovery}}));
+      const source_retirement::RetirementReadinessInputsV1 current{
+          *sixth_manifest,registry,third,*terminal,producer,oms,*compact_risk,
+          origin_risk_checkpoint,origin_position_checkpoint,all_sources,
+          {{&corrections,&recovery}},{correction_location}};
+      assert(!source_retirement::CumulativeMaterializedBaselineV2::
+          publish_refresh({dir/"missing-anchor.gha",
+                           dir/"missing-anchor.ghb",
+                           dir/"missing-anchor.ghb2"},refreshed_reference,
+              *retired,*third_anchor,*transition,history,current));
+      assert(!fs::exists(dir/"missing-anchor.gha"));
+      const auto rebased=source_retirement::
+          CumulativeMaterializedBaselineV2::publish_refresh(
+              {dir/"rebased.gha",dir/"rebased.ghb",dir/"rebased.ghb2",
+               dir/"rebased.gtm5"},refreshed_reference,*retired,
+              *third_anchor,*transition,history,current);
+      assert(rebased && fs::exists(dir/"rebased.gtm5") &&
+             rebased->retired_sources().size()==3);
+      const auto fresh_anchor=source_retirement::
+          DurableCurrentLineageAnchorV1::recover(dir/"rebased.gtm5",
+              *transition,history,current);
+      const auto rebased_frame=execution_flow::
+          MaterializedBaselineFormatV1::inspect_frame(
+              rebased->latest_reference().baseline_path,
+              rebased->latest_reference().baseline_cut);
+      assert(fresh_anchor && rebased_frame &&
+             rebased_frame->lineage[2].path==fresh_anchor->path() &&
+             rebased_frame->lineage[2].cut==fresh_anchor->bound_cut() &&
+             rebased_frame->lineage[2].cut!=third_anchor->bound_cut());
+      compact_risk.reset();
+      first_forbidden.store(old_path.c_str());
+      second_forbidden.store(next_path.c_str());
+      third_forbidden.store(third_path.c_str());
+      const auto rebased_recovered=execution_flow::
+          CumulativeBaselineFormatV2::recover(rebased->reference(),registry,
+              *sixth_manifest,{&fourth,&fifth,&sixth});
+      assert(rebased_recovered &&
+             rebased_recovered->retired_sources().size()==3 &&
+             forbidden_opens.load()==0);
+      const auto rebased_risk=risk::DurableQuantityRiskLedgerV1::
+          recover_from_cumulative_baseline(risk_path,*sixth_manifest,registry,
+              oms,rebased->reference(),{&fourth,&fifth,&sixth},
+              {{&fourth,&corrections,&recovery,&oms}});
+      const auto rebased_position=positions::PositionDeltaProjectionV2::
+          rebuild_from_cumulative_baseline(*sixth_manifest,registry,oms,
+              rebased->reference(),{&fourth,&fifth,&sixth});
+      assert(rebased_risk && rebased_position);
+      risk::DurableRiskConsumerCheckpointV1 rebased_risk_checkpoint(
+          dir/"rebased.grcp3",93);
+      positions::DurablePositionCheckpointV2 rebased_position_checkpoint(
+          dir/"rebased.gpc4",94);
+      assert(rebased_risk_checkpoint.capture_cumulative_baseline(
+          *sixth_manifest,registry,*rebased_risk,oms,rebased->reference(),
+          {&fourth,&fifth,&sixth},{{&corrections,&recovery}}));
+      assert(rebased_position_checkpoint.capture_cumulative_baseline(
+          *sixth_manifest,registry,oms,rebased->reference(),
+          {&fourth,&fifth,&sixth}));
+      const auto rebased_combined=source_retirement::CurrentRetirementViewV1::
+          read_combined(*sixth_manifest,registry,oms,*rebased_risk,
+              rebased_risk_checkpoint,rebased_position_checkpoint,
+              rebased->reference(),{&fourth,&fifth,&sixth},
+              {{&corrections,&recovery}},{1,10,99});
+      assert(rebased_combined && rebased_combined->source_states.size()==6 &&
+             rebased_combined->combined.risk_reserved_lots==4 &&
+             forbidden_opens.load()==0);
       execution::ExecutionCorrectionV2 pending{
           708,1,7,60,1,2,901,700,{1,7,4001,500},1,2,
           execution::CorrectionKindV2::Reverse};
@@ -1135,12 +1257,12 @@ void run_case(int mutation) {
       assert(fifth.commit_raw_correction(pending).ack==
              execution::AckLevel::DurableCommitted);
       assert(!source_retirement::CurrentRetirementViewV1::read_combined(
-          *sixth_manifest,registry,oms,*compact_risk,risk_checkpoint,
-          position_checkpoint,refreshed_reference,
+          *sixth_manifest,registry,oms,*rebased_risk,rebased_risk_checkpoint,
+          rebased_position_checkpoint,rebased->reference(),
           {&fourth,&fifth,&sixth},{{&corrections,&recovery}},
           {1,10,99}));
-      assert(!compact_risk->liabilities_snapshot() &&
-             !compact_position->lots_snapshot() &&
+      assert(!rebased_risk->liabilities_snapshot() &&
+             !rebased_position->lots_snapshot() &&
              forbidden_opens.load()==0);
       first_forbidden.store(nullptr);
       second_forbidden.store(nullptr);

@@ -1,8 +1,9 @@
 # Cumulative materialized retirement baseline, 2026-11-29
 
-Status: local offline implementation on `codex/multi-retired-baseline`. GitHub
-review, exact-head CI and main integration are pending. This record covers
-the code through `aace04298faa430011362a46a1c933625c5d300e`.
+Status: local offline implementation on `codex/multi-retired-baseline`. An
+independent read-only review and local tests are complete; exact-head CI and
+main integration are pending. This record covers
+the branch through the manifest-rebase Refresh follow-up.
 
 ## Evidence and behavior
 
@@ -30,12 +31,25 @@ the code through `aace04298faa430011362a46a1c933625c5d300e`.
   changed terminal or manifest lineage, changed retired WAL metadata, or an
   identical GHB2 copy at a different inode. A new registered source starts
   from sequence zero and must be present in both successor checkpoints.
+- After a sixth source changes the manifest, Refresh publishes a new GTM5 at
+  a caller-supplied fresh path before GHA1/GHB1/GHB2. The test checks that
+  GHB1 binds its exact cut, recovers all three retired roles, and restarts
+  paired GRCP3/GPC4 and the combined read without retired WAL opens. Omitting
+  the new anchor path rejects publication before creating an archive.
+- A late correction keeps the prior GHB2 and Position fast read unavailable
+  after raw commit and after each correction journal, Risk pending, OMS
+  reconciliation and Risk reconciliation write. The Position fast read also
+  stays unavailable after classification, before checkpoint advance and
+  Refresh. The later fresh GHB2 and paired checkpoints restore the read.
 
 The real multi-generation fixture is in
 `tests/cumulative_baseline_format_v2_test.cpp`. It extends the existing
 origin-backed setup instead of duplicating that setup in a second test file.
-The raw-pending stage and the fully reconciled Refresh are both tested; the
-fixture does not separately assert every intermediate reconciliation write.
+The fixture asserts the individual partial reconciliation stages above. A
+Risk cold recovery cannot be run concurrently with the origin Risk writer
+because the Risk journal holds an exclusive lock; the verified GHB2 and
+Position gates cover that writer phase, and Risk cold recovery is checked
+after restart.
 
 ## Local commands and observed results
 
@@ -52,6 +66,9 @@ git diff --check
 Debug CTest: **69/69 passed**. Release CTest: **69/69 passed**. The targeted
 `cumulative_baseline_format_v2` test also passed in both configurations.
 These are source/build/test results, not online venue or production evidence.
+The independent reviewer found no confirmed fail-open path in the final
+incremental diff. A rebase-specific checkpoint restart was not repeated;
+the paired checkpoint restart is covered in the earlier cumulative path.
 
 ## Remaining boundaries
 

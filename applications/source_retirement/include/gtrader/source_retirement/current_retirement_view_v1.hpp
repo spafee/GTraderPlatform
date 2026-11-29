@@ -130,6 +130,9 @@ public:
   [[nodiscard]] std::array<std::uint64_t,4> retired_cut() const noexcept {
     return retired_;
   }
+  [[nodiscard]] const std::filesystem::path& manifest_path() const noexcept {
+    return manifest_path_;
+  }
 };
 
 } // namespace gtrader::source_retirement

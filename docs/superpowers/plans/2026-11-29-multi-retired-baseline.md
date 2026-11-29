@@ -73,13 +73,13 @@
 
 ## Task 5: Fenced combined read and integration delivery
 
-**Files:** `applications/source_retirement/src/current_retirement_view_v1.cpp`, `applications/source_retirement/include/gtrader/source_retirement/current_retirement_view_v1.hpp`, `tests/cumulative_current_retirement_view_v2_test.cpp`, `docs/verification/2026-11-29-multi-retired-baseline.md`.
+**Files:** `applications/source_retirement/src/current_retirement_view_v1.cpp`, `applications/source_retirement/include/gtrader/source_retirement/current_retirement_view_v1.hpp`, `tests/cumulative_baseline_format_v2_test.cpp`, `docs/verification/2026-11-29-multi-retired-baseline.md`. The existing real multi-generation fixture covers the combined read without duplicating its origin setup in a second test file.
 
 **Interface:** Add an explicit cumulative `read_combined` overload that verifies GHB2, Risk GRCP3, Position GPC4, registry/manifest and all source cuts under one local fence. Report each retired source as `RetiredHistory`, and return unavailable for any skew.
 
-- [ ] Add red end-to-end tests for two and three retirements, active append, later registration, raw late correction before classification, partial reconciliation and Refresh reopening.
-- [ ] Implement the combined read and post-read recheck; require no opens of any retired WAL in the interposed fast path.
-- [ ] Run full macOS Debug and Release CTest plus focused fault injection; record exact commands, counts and boundaries.
+- [x] Add red end-to-end tests for two and three retirements, active append, later registration, raw late correction before classification, partial reconciliation and Refresh reopening.
+- [x] Implement the combined read and post-read recheck; require no opens of any retired WAL in the interposed fast path.
+- [x] Run full macOS Debug and Release CTest plus focused fault injection; record exact commands, counts and boundaries.
 - [ ] Request independent read-only review, address findings, push Draft PR and verify exact-head Ubuntu/macOS Debug/Release CI.
 - [ ] Under the existing merge authorization, merge only after review and exact-head checks, then verify main CI and update Issue #4 with evidence and remaining boundaries.
 

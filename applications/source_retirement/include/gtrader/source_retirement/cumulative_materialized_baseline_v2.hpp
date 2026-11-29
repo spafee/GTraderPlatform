@@ -11,6 +11,9 @@ namespace gtrader::source_retirement {
 
 struct CumulativePublicationPathsV2 {
   std::filesystem::path archive,baseline,cumulative;
+  // Required by Refresh when the current manifest differs from the supplied
+  // GTM5 anchor's manifest. The coordinator publishes a fresh anchor here.
+  std::filesystem::path anchor;
 };
 struct CumulativePublicationHooksV2 {
   std::function<int(int)> archive_before_sync;
