@@ -1,0 +1,348 @@
+#include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
+
+#include <cerrno>
+#include <cstdint>
+#include <fcntl.h>
+#include <limits>
+#include <map>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace gtrader::runtime {
+namespace {
+using Bytes=std::vector<std::uint8_t>;
+constexpr std::size_t kMaximumFile=16U*1024U*1024U;
+constexpr std::size_t kMaximumFrame=4096;
+constexpr std::uint32_t kCommit=0x434f4d54U;
+constexpr std::size_t kHeader=16,kTrailer=8;
+
+struct File {
+  int fd{-1};
+  ~File() { if (fd>=0) ::close(fd); }
+  File(const File&)=delete;
+  File& operator=(const File&)=delete;
+  File()=default;
+};
+struct State {
+  std::uint64_t term{},owner{};
+  std::map<std::uint64_t,std::string> effects;
+  std::size_t length{};
+  std::uint64_t device{},inode{};
+};
+
+void put(Bytes& out,std::uint64_t value,int width) {
+  for (int i=width-1;i>=0;--i)
+    out.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+}
+std::uint64_t get(const Bytes& bytes,std::size_t& at,int width) {
+  std::uint64_t value{};
+  for (int i=0;i<width;++i) value=(value<<8)|bytes[at++];
+  return value;
+}
+std::uint32_t crc(const std::uint8_t* data,std::size_t length) {
+  std::uint32_t value=0xffffffffU;
+  for (std::size_t i=0;i<length;++i) {
+    value^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(value&1U);
+      value=(value>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~value;
+}
+Bytes frame(std::uint8_t kind,const Bytes& payload) {
+  Bytes out{'G','F','E','1'};
+  put(out,kHeader+payload.size()+kTrailer,4);
+  put(out,1,2); put(out,kind,1); put(out,0,1);
+  put(out,crc(out.data(),out.size()),4);
+  out.insert(out.end(),payload.begin(),payload.end());
+  put(out,crc(out.data(),out.size()),4);
+  put(out,kCommit,4);
+  return out;
+}
+Bytes genesis(SimulatedFenceScopeV1 scope,std::uint64_t device,
+              std::uint64_t inode) {
+  Bytes payload;
+  put(payload,scope.tenant_id,8);
+  put(payload,scope.producer_id,8);
+  put(payload,scope.partition_key,8);
+  put(payload,device,8); put(payload,inode,8);
+  return frame(1,payload);
+}
+Bytes grant_frame(std::uint64_t term,std::uint64_t owner) {
+  Bytes payload;
+  put(payload,term,8); put(payload,owner,8);
+  return frame(2,payload);
+}
+Bytes effect_frame(std::uint64_t term,std::uint64_t owner,
+                   std::uint64_t operation_id,std::string_view value) {
+  Bytes payload;
+  put(payload,term,8); put(payload,owner,8);
+  put(payload,operation_id,8); put(payload,value.size(),2);
+  payload.insert(payload.end(),value.begin(),value.end());
+  return frame(3,payload);
+}
+bool same_file(int fd,const std::filesystem::path& path,
+               std::uint64_t expected_device=0,
+               std::uint64_t expected_inode=0) {
+  struct stat opened{},named{};
+  return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+      S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+      opened.st_nlink==1 && opened.st_dev==named.st_dev &&
+      opened.st_ino==named.st_ino &&
+      (!expected_device ||
+       (static_cast<std::uint64_t>(opened.st_dev)==expected_device &&
+        static_cast<std::uint64_t>(opened.st_ino)==expected_inode));
+}
+bool sync_parent(const std::filesystem::path& path) {
+  File parent;
+  parent.fd=::open(path.parent_path().c_str(),
+                   O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  return parent.fd>=0 && ::fsync(parent.fd)==0;
+}
+bool lock(File& file) {
+  while (::flock(file.fd,LOCK_EX)!=0) {
+    if (errno!=EINTR) return false;
+  }
+  return true;
+}
+bool write_all(int fd,const Bytes& bytes,std::size_t offset,
+               const std::function<ssize_t(int,const void*,std::size_t,
+                                            off_t)>& write) {
+  std::size_t done{};
+  while (done<bytes.size()) {
+    const auto count=write ? write(fd,bytes.data()+done,bytes.size()-done,
+                                   static_cast<off_t>(offset+done)) :
+        ::pwrite(fd,bytes.data()+done,bytes.size()-done,
+                 static_cast<off_t>(offset+done));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    done+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+bool read_all(int fd,Bytes& bytes) {
+  struct stat info{};
+  if (::fstat(fd,&info)!=0 || info.st_size<=0 ||
+      static_cast<std::uint64_t>(info.st_size)>kMaximumFile) return false;
+  bytes.resize(static_cast<std::size_t>(info.st_size));
+  std::size_t done{};
+  while (done<bytes.size()) {
+    const auto count=::pread(fd,bytes.data()+done,bytes.size()-done,
+                             static_cast<off_t>(done));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return false;
+    done+=static_cast<std::size_t>(count);
+  }
+  return true;
+}
+bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
+           SimulatedFenceScopeV1 scope,State& state,bool first) {
+  if (length<kHeader+kTrailer ||
+      bytes[start]!='G' || bytes[start+1]!='F' ||
+      bytes[start+2]!='E' || bytes[start+3]!='1') return false;
+  std::size_t at=start+4;
+  if (get(bytes,at,4)!=length || get(bytes,at,2)!=1) return false;
+  const auto kind=get(bytes,at,1);
+  if (get(bytes,at,1)!=0) return false;
+  if (get(bytes,at,4)!=crc(bytes.data()+start,kHeader-4)) return false;
+  const auto end=start+length-kTrailer;
+  if (crc(bytes.data()+start,length-kTrailer)!=
+      [&] { auto p=end; return get(bytes,p,4); }() ||
+      [&] { auto p=end+4; return get(bytes,p,4); }()!=kCommit)
+    return false;
+  if (first) {
+    if (kind!=1 || end-at!=40 ||
+        get(bytes,at,8)!=scope.tenant_id ||
+        get(bytes,at,8)!=scope.producer_id ||
+        get(bytes,at,8)!=scope.partition_key) return false;
+    state.device=get(bytes,at,8); state.inode=get(bytes,at,8);
+    return state.device && state.inode && at==end;
+  }
+  if (kind==2) {
+    if (end-at!=16 || state.term==std::numeric_limits<std::uint64_t>::max())
+      return false;
+    const auto term=get(bytes,at,8),owner=get(bytes,at,8);
+    if (term!=state.term+1 || !owner) return false;
+    state.term=term; state.owner=owner;
+    return at==end;
+  }
+  if (kind==3) {
+    if (end-at<26) return false;
+    const auto term=get(bytes,at,8),owner=get(bytes,at,8);
+    const auto operation=get(bytes,at,8);
+    const auto size=get(bytes,at,2);
+    if (!state.term || term!=state.term || owner!=state.owner || !operation ||
+        size<1 || size>1024 || at+size!=end ||
+        state.effects.count(operation)) return false;
+    state.effects.emplace(operation,std::string(
+        reinterpret_cast<const char*>(bytes.data()+at),
+        static_cast<std::size_t>(size)));
+    return true;
+  }
+  return false;
+}
+bool load(File& file,const std::filesystem::path& path,
+          SimulatedFenceScopeV1 scope,std::uint64_t expected_device,
+          std::uint64_t expected_inode,const std::function<int(int)>& sync,
+          State& state) {
+  if (!same_file(file.fd,path,expected_device,expected_inode)) return false;
+  Bytes bytes;
+  if (!read_all(file.fd,bytes)) return false;
+  std::size_t at{};
+  bool first=true;
+  while (at<bytes.size()) {
+    const auto remaining=bytes.size()-at;
+    if (remaining<kHeader) break;
+    if (bytes[at]!='G' || bytes[at+1]!='F' ||
+        bytes[at+2]!='E' || bytes[at+3]!='1') return false;
+    auto checksum_at=at+kHeader-4;
+    if (get(bytes,checksum_at,4)!=crc(bytes.data()+at,kHeader-4))
+      return false;
+    auto length_at=at+4;
+    const auto length=get(bytes,length_at,4);
+    if (length<kHeader+kTrailer || length>kMaximumFrame) return false;
+    if (length>remaining) break;
+    if (!apply(bytes,at,static_cast<std::size_t>(length),scope,state,first))
+      return false;
+    first=false;
+    at+=static_cast<std::size_t>(length);
+  }
+  if (first || (expected_device && state.device!=expected_device) ||
+      (expected_inode && state.inode!=expected_inode) ||
+      !same_file(file.fd,path,state.device,state.inode)) return false;
+  if (at<bytes.size()) {
+    if (::ftruncate(file.fd,static_cast<off_t>(at))!=0 ||
+        (sync ? sync(file.fd) : ::fsync(file.fd))!=0 ||
+        !same_file(file.fd,path,state.device,state.inode)) return false;
+  }
+  state.length=at;
+  return true;
+}
+bool append(File& file,const std::filesystem::path& path,
+            const Bytes& bytes,std::size_t at,std::uint64_t device,
+            std::uint64_t inode,const std::function<int(int)>& sync,
+            const std::function<ssize_t(int,const void*,std::size_t,
+                                         off_t)>& write) {
+  struct stat before{};
+  return bytes.size()<=kMaximumFile-at &&
+      same_file(file.fd,path,device,inode) &&
+      ::fstat(file.fd,&before)==0 &&
+      before.st_size==static_cast<off_t>(at) &&
+      write_all(file.fd,bytes,at,write) &&
+      (sync ? sync(file.fd) : ::fsync(file.fd))==0 &&
+      same_file(file.fd,path,device,inode);
+}
+bool opened(File& file,const std::filesystem::path& path) {
+  file.fd=::open(path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  return file.fd>=0 && lock(file);
+}
+} // namespace
+
+SimulatedEpochFenceV1::SimulatedEpochFenceV1(
+    std::filesystem::path path,SimulatedFenceScopeV1 scope,
+    SimulatedFenceOpenV1 mode,std::function<int(int)> sync_hook,
+    std::function<ssize_t(int,const void*,std::size_t,off_t)> write_hook)
+    :path_(std::move(path)),scope_(scope),sync_(std::move(sync_hook)),
+     write_(std::move(write_hook)),
+     owner_pid_(::getpid()) {
+  if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
+      !scope_.tenant_id || !scope_.producer_id || !scope_.partition_key)
+    return;
+  File file;
+  if (mode==SimulatedFenceOpenV1::CreateNew) {
+    file.fd=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|
+                   O_CLOEXEC,S_IRUSR|S_IWUSR);
+    if (file.fd<0 || !lock(file)) return;
+    struct stat info{};
+    if (::fstat(file.fd,&info)!=0 || !same_file(file.fd,path_)) return;
+    device_=static_cast<std::uint64_t>(info.st_dev);
+    inode_=static_cast<std::uint64_t>(info.st_ino);
+    const auto bytes=genesis(scope_,device_,inode_);
+    if (!write_all(file.fd,bytes,0,write_) ||
+        (sync_ ? sync_(file.fd) : ::fsync(file.fd))!=0 ||
+        !sync_parent(path_) || !same_file(file.fd,path_,device_,inode_))
+      return;
+  } else {
+    if (!opened(file,path_)) return;
+    State state;
+    if (!load(file,path_,scope_,0,0,sync_,state)) return;
+    device_=state.device; inode_=state.inode;
+  }
+  healthy_=true;
+}
+
+bool SimulatedEpochFenceV1::healthy() const noexcept {
+  return owner_pid_==::getpid() && healthy_.load();
+}
+
+std::optional<SimulatedFenceTokenV1>
+SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
+  if (owner_pid_!=::getpid()) return std::nullopt;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy() || !owner_id) return std::nullopt;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+    healthy_=false; return std::nullopt;
+  }
+  if (state.term==std::numeric_limits<std::uint64_t>::max()) {
+    healthy_=false; return std::nullopt;
+  }
+  const auto term=state.term+1;
+  if (!append(file,path_,grant_frame(term,owner_id),state.length,
+              device_,inode_,sync_,write_)) {
+    healthy_=false; return std::nullopt;
+  }
+  return SimulatedFenceTokenV1{scope_,term,owner_id};
+}
+
+SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
+    const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
+    std::string_view payload) {
+  if (owner_pid_!=::getpid()) return SimulatedFenceSubmitV1::Unavailable;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy()) return SimulatedFenceSubmitV1::Unavailable;
+  if (!operation_id || payload.empty() || payload.size()>1024)
+    return SimulatedFenceSubmitV1::Unavailable;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+    healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
+  }
+  if (token.scope!=scope_ || token.term!=state.term ||
+      token.owner_id!=state.owner ||
+      !state.term) return SimulatedFenceSubmitV1::Fenced;
+  const auto prior=state.effects.find(operation_id);
+  if (prior!=state.effects.end())
+    return prior->second==payload ? SimulatedFenceSubmitV1::Replay
+                                  : SimulatedFenceSubmitV1::Conflict;
+  if (!append(file,path_,effect_frame(state.term,state.owner,operation_id,
+                                      payload),state.length,device_,inode_,
+              sync_,write_)) {
+    healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
+  }
+  return SimulatedFenceSubmitV1::Applied;
+}
+
+std::optional<SimulatedFenceSnapshotV1> SimulatedEpochFenceV1::snapshot() {
+  if (owner_pid_!=::getpid()) return std::nullopt;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy()) return std::nullopt;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+    healthy_=false; return std::nullopt;
+  }
+  return SimulatedFenceSnapshotV1{state.term,state.owner,
+                                  state.effects.size()};
+}
+
+} // namespace gtrader::runtime

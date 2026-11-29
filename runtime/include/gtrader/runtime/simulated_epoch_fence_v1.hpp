@@ -1,0 +1,66 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <sys/types.h>
+
+namespace gtrader::runtime {
+
+// Offline protocol model only. These tokens do not authorize live writes.
+struct SimulatedFenceScopeV1 {
+  std::uint64_t tenant_id{},producer_id{},partition_key{};
+  bool operator==(const SimulatedFenceScopeV1&) const=default;
+};
+
+struct SimulatedFenceTokenV1 {
+  SimulatedFenceScopeV1 scope;
+  std::uint64_t term{},owner_id{};
+};
+
+struct SimulatedFenceSnapshotV1 {
+  std::uint64_t term{},owner_id{};
+  std::size_t effect_count{};
+};
+
+enum class SimulatedFenceOpenV1 { CreateNew,RecoverExisting };
+enum class SimulatedFenceSubmitV1 {
+  Applied,Replay,Fenced,Conflict,Unavailable
+};
+
+class SimulatedEpochFenceV1 {
+  std::filesystem::path path_;
+  SimulatedFenceScopeV1 scope_;
+  std::function<int(int)> sync_;
+  std::function<ssize_t(int,const void*,std::size_t,off_t)> write_;
+  std::uint64_t device_{},inode_{};
+  pid_t owner_pid_{};
+  std::mutex operation_mutex_;
+  std::atomic<bool> healthy_{false};
+
+public:
+  // Test-only hooks run under the object mutex and must not reenter it.
+  SimulatedEpochFenceV1(std::filesystem::path path,
+                        SimulatedFenceScopeV1 scope,
+                        SimulatedFenceOpenV1 mode,
+                        std::function<int(int)> sync_hook={},
+                        std::function<ssize_t(int,const void*,std::size_t,
+                                              off_t)> write_hook={});
+  SimulatedEpochFenceV1(const SimulatedEpochFenceV1&)=delete;
+  SimulatedEpochFenceV1& operator=(const SimulatedEpochFenceV1&)=delete;
+
+  [[nodiscard]] bool healthy() const noexcept;
+  [[nodiscard]] std::optional<SimulatedFenceTokenV1>
+  grant(std::uint64_t owner_id);
+  [[nodiscard]] SimulatedFenceSubmitV1
+  submit(const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
+         std::string_view payload);
+  [[nodiscard]] std::optional<SimulatedFenceSnapshotV1> snapshot();
+};
+
+} // namespace gtrader::runtime

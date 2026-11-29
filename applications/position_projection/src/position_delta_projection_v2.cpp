@@ -42,6 +42,58 @@ PositionDeltaProjectionV2::rebuild_from_baseline(
       format->reference().archive_cut!=reference.archive_cut ||
       format->reference().baseline_cut!=reference.baseline_cut ||
       format->payload().oms.path!=oms.path()) return std::nullopt;
+  return rebuild_verified({reference,*live,std::nullopt,
+      {live->archive_source_index()},archive,&manifest,&registry,&oms,
+      {},{},{}},
+      format->payload(),active_sources);
+}
+
+std::optional<PositionDeltaProjectionV2>
+PositionDeltaProjectionV2::rebuild_from_cumulative_baseline(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>&
+        active_sources) {
+  if (!manifest.matches(registry) || !oms.healthy() ||
+      !oms.path_identity_matches()) return std::nullopt;
+  const auto verified=execution_flow::CumulativeBaselineFormatV2::recover(
+      reference,registry,manifest,active_sources);
+  const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
+      reference.archive.path,reference.archive.cut);
+  const auto frame=execution_flow::MaterializedBaselineFormatV1::inspect_frame(
+      reference.baseline.path,reference.baseline.cut);
+  if (!verified || !archive || !frame ||
+      frame->payload.oms.path!=oms.path() ||
+      !execution_flow::MaterializedBaselineFormatV1::
+          verify_payload_evidence(frame->payload)) return std::nullopt;
+  std::set<std::size_t> retired_indices;
+  for (const auto& role:verified->retired_sources())
+    if (!retired_indices.insert(role.source_index).second)
+      return std::nullopt;
+  const execution_flow::HistoricalBaselineReferenceV1 latest{
+      reference.archive.path,reference.archive.cut,
+      reference.baseline.path,reference.baseline.cut,
+      reference.archive_version,reference.baseline_version};
+  return rebuild_verified({latest,std::nullopt,reference,
+      std::move(retired_indices),*archive,&manifest,&registry,&oms,
+      {},{},{}},
+      frame->payload,active_sources);
+}
+
+std::optional<PositionDeltaProjectionV2>
+PositionDeltaProjectionV2::rebuild_verified(
+    BaselineState state,
+    const execution_flow::MaterializedBaselinePayloadV1& payload,
+    const std::vector<const execution::ExecutionIngressJournal*>&
+        active_sources) {
+  const auto& archive=state.archive;
+  const auto& manifest=*state.manifest;
+  const auto& registry=*state.registry;
+  const auto& oms=*state.oms;
+  if (active_sources.size()+state.retired_indices.size()!=
+      registry.sources().size()) return std::nullopt;
   const auto oms_cut=oms.journal_position();
   if (!oms_cut) return std::nullopt;
   PositionDeltaProjectionV2 result;
@@ -127,10 +179,10 @@ PositionDeltaProjectionV2::rebuild_from_baseline(
     archived_revisions.push_back({item.tenant_id,item.venue_id,
         item.venue_session_id,item.execution_id,item.correction_id,
         item.predecessor_revision,item.revision});
-  if (archived_lots!=format->payload().lots ||
-      archived_ids!=format->payload().execution_identities ||
-      archived_correction_ids!=format->payload().correction_identities ||
-      archived_revisions!=format->payload().correction_revisions)
+  if (archived_lots!=payload.lots ||
+      archived_ids!=payload.execution_identities ||
+      archived_correction_ids!=payload.correction_identities ||
+      archived_revisions!=payload.correction_revisions)
     return std::nullopt;
   std::vector<const execution::ExecutionIngressJournal*> sources(
       registry.sources().size());
@@ -156,7 +208,7 @@ PositionDeltaProjectionV2::rebuild_from_baseline(
     if (registered==registry.sources().end()) return std::nullopt;
     const auto index=static_cast<std::size_t>(
         std::distance(registry.sources().begin(),registered));
-    if (index==live->archive_source_index() || sources[index] ||
+    if (state.retired_indices.contains(index) || sources[index] ||
         (index<archive.sources().size() &&
          !archive.verify_source_prefix(registry,index,*source)))
       return std::nullopt;
@@ -166,7 +218,7 @@ PositionDeltaProjectionV2::rebuild_from_baseline(
   }
   for (std::size_t i=0;i<sources.size();++i) {
     const auto* source=sources[i];
-    if (i==live->archive_source_index()) {
+    if (state.retired_indices.contains(i)) {
       if (source) return std::nullopt;
       continue;
     }
@@ -218,8 +270,10 @@ PositionDeltaProjectionV2::rebuild_from_baseline(
               };
               return key(a.stream)<key(b.stream);
             });
-  result.baseline_=BaselineState{reference,*live,archive,&manifest,&registry,
-      &oms,std::move(sources),std::move(cuts),*oms_cut};
+  state.active_sources=std::move(sources);
+  state.wal_cuts=std::move(cuts);
+  state.oms_cut=*oms_cut;
+  result.baseline_=std::move(state);
   if (!result.baseline_matches()) return std::nullopt;
   return result;
 }
@@ -234,20 +288,35 @@ bool PositionDeltaProjectionV2::baseline_matches() const {
   const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
       state.reference.archive_path,state.reference.archive_cut);
   if (!archive || archive->format_version()!=2) return false;
-  const auto proof=execution_flow::RetiredLineageProofV1::recover(
-      state.proof.transition_path(),state.proof.history_path(),
-      state.proof.current_path(),*archive,*state.registry,*state.manifest,
-      state.proof.current_cut(),{},
-      execution_flow::RetiredWalAccessV1::MetadataOnly);
-  if (!proof || proof->archive_source_index()!=
-          state.proof.archive_source_index() ||
-      !execution_flow::MaterializedBaselineFormatV1::recover(
-          state.reference.baseline_path,state.reference.baseline_cut,
-          *proof,*archive,*state.registry,*state.manifest,
-          execution_flow::RetiredWalAccessV1::MetadataOnly)) return false;
+  if (state.cumulative) {
+    std::vector<const execution::ExecutionIngressJournal*> active;
+    for (const auto* source:state.active_sources)
+      if (source) active.push_back(source);
+    const auto verified=execution_flow::CumulativeBaselineFormatV2::recover(
+        *state.cumulative,*state.registry,*state.manifest,active);
+    if (!verified || verified->retired_sources().size()!=
+                     state.retired_indices.size()) return false;
+    for (const auto& role:verified->retired_sources())
+      if (!state.retired_indices.contains(role.source_index)) return false;
+  } else {
+    if (!state.proof || state.retired_indices!=
+        std::set<std::size_t>{state.proof->archive_source_index()})
+      return false;
+    const auto proof=execution_flow::RetiredLineageProofV1::recover(
+        state.proof->transition_path(),state.proof->history_path(),
+        state.proof->current_path(),*archive,*state.registry,*state.manifest,
+        state.proof->current_cut(),{},
+        execution_flow::RetiredWalAccessV1::MetadataOnly);
+    if (!proof || proof->archive_source_index()!=
+            state.proof->archive_source_index() ||
+        !execution_flow::MaterializedBaselineFormatV1::recover(
+            state.reference.baseline_path,state.reference.baseline_cut,
+            *proof,*archive,*state.registry,*state.manifest,
+            execution_flow::RetiredWalAccessV1::MetadataOnly)) return false;
+  }
   for (std::size_t i=0;i<state.active_sources.size();++i) {
     const auto* source=state.active_sources[i];
-    if (i==proof->archive_source_index()) {
+    if (state.retired_indices.contains(i)) {
       if (source) return false;
       continue;
     }

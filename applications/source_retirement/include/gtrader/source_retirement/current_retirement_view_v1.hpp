@@ -1,11 +1,12 @@
 #pragma once
 
 #include <gtrader/source_retirement/successor_manifest_v1.hpp>
+#include <gtrader/execution_flow/cumulative_baseline_format_v2.hpp>
 
 namespace gtrader::source_retirement {
 
 enum class CurrentRetirementEvidenceKindV1 : std::uint8_t {
-  OriginReadiness, MaterializedBaseline
+  OriginReadiness, MaterializedBaseline, CumulativeBaseline
 };
 
 // A local current read combining an older immutable retirement cut with a
@@ -22,6 +23,21 @@ struct CurrentRetirementReadV1 {
 
 class CurrentRetirementViewV1 {
 public:
+  // The GHB2 role set and both successor checkpoints are checked at one
+  // local cut. Caller holds only active Ingress journals; no retired WAL opens.
+  [[nodiscard]] static std::optional<CurrentRetirementReadV1>
+  read_combined(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const risk::DurableQuantityRiskLedgerV1& risk,
+      const risk::DurableRiskConsumerCheckpointV1& risk_checkpoint,
+      const positions::DurablePositionCheckpointV2& position_checkpoint,
+      const execution_flow::HistoricalBaselineReferenceV2& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources,
+      const risk::RiskCorrectionCheckpointInputsV1& risk_corrections,
+      risk::QuantityRiskScopeV1 scope);
   // Explicit offline fast path. The caller keeps every active source locked;
   // retired Ingress is represented only by verified archive/lineage evidence.
   [[nodiscard]] static std::optional<CurrentRetirementReadV1>
@@ -113,6 +129,9 @@ public:
   }
   [[nodiscard]] std::array<std::uint64_t,4> retired_cut() const noexcept {
     return retired_;
+  }
+  [[nodiscard]] const std::filesystem::path& manifest_path() const noexcept {
+    return manifest_path_;
   }
 };
 

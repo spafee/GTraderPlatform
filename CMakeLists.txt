@@ -19,6 +19,16 @@ target_include_directories(gtrader_runtime_fence PUBLIC
 target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
+add_library(gtrader_fencing_sim STATIC
+  runtime/src/simulated_epoch_fence_v1.cpp)
+target_include_directories(gtrader_fencing_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_fencing_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_partition_runtime STATIC
   runtime/src/in_memory_partition_executor_v1.cpp
   runtime/src/hot_path_io_guard_v1.cpp)
@@ -108,6 +118,8 @@ target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/retired_lineage_proof_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/materialized_baseline_format_v1.cpp)
+target_sources(gtrader_execution_flow PRIVATE
+  applications/execution_flow/src/cumulative_baseline_format_v2.cpp)
 target_include_directories(gtrader_execution_flow PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
@@ -227,6 +239,8 @@ add_library(gtrader_source_retirement_sim STATIC
   applications/source_retirement/src/current_retirement_view_v1.cpp)
 target_sources(gtrader_source_retirement_sim PRIVATE
   applications/source_retirement/src/materialized_baseline_v1.cpp)
+target_sources(gtrader_source_retirement_sim PRIVATE
+  applications/source_retirement/src/cumulative_materialized_baseline_v2.cpp)
 target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC
@@ -389,6 +403,12 @@ if(BUILD_TESTING)
     gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
   add_test(NAME current_retirement_view_v1
     COMMAND gtrader_current_retirement_view_test)
+  add_executable(gtrader_cumulative_baseline_format_v2_test
+    tests/cumulative_baseline_format_v2_test.cpp)
+  target_link_libraries(gtrader_cumulative_baseline_format_v2_test PRIVATE
+    gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
+  add_test(NAME cumulative_baseline_format_v2
+    COMMAND gtrader_cumulative_baseline_format_v2_test)
 endif()
 
 if(BUILD_TESTING)
@@ -911,6 +931,17 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME commit_gate_v1 COMMAND gtrader_commit_gate_v1_test)
+
+  add_executable(gtrader_simulated_epoch_fence_v1_test
+    tests/simulated_epoch_fence_v1_test.cpp)
+  target_link_libraries(gtrader_simulated_epoch_fence_v1_test PRIVATE
+    gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_simulated_epoch_fence_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME simulated_epoch_fence_v1
+    COMMAND gtrader_simulated_epoch_fence_v1_test)
 
   # Run manually against a disposable, mounted filesystem with <=64 MiB capacity.
   add_executable(gtrader_ingress_diskfull_probe

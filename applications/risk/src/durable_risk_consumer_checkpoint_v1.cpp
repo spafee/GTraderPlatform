@@ -276,11 +276,22 @@ std::optional<Bytes> baseline_snapshot(std::uint64_t consumer_id,
     const oms::DurableReservationLedger& oms,
     const execution_flow::HistoricalBaselineReferenceV1& reference,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
-    const RiskCorrectionCheckpointInputsV1& corrections) {
-  const auto prior=risk.baseline_prior_checkpoint(reference);
+    const RiskCorrectionCheckpointInputsV1& corrections,
+    const execution_flow::HistoricalBaselineReferenceV2* cumulative=nullptr) {
+  const auto prior=cumulative ? risk.baseline_prior_checkpoint(*cumulative) :
+                               risk.baseline_prior_checkpoint(reference);
+  if (cumulative &&
+      (cumulative->archive.path!=reference.archive_path ||
+       cumulative->archive.cut!=reference.archive_cut ||
+       cumulative->baseline.path!=reference.baseline_path ||
+       cumulative->baseline.cut!=reference.baseline_cut ||
+       cumulative->archive_version!=reference.archive_version ||
+       cumulative->baseline_version!=reference.baseline_version))
+    return std::nullopt;
   if (!consumer_id || !prior || !manifest.matches(registry) ||
       !risk.matches_source_generation(manifest,registry) ||
-      !risk.baseline_active_sources_match(reference,sources) ||
+      !(cumulative ? risk.baseline_active_sources_match(*cumulative,sources) :
+                      risk.baseline_active_sources_match(reference,sources)) ||
       !risk.oms_consistent(oms) || sources.size()>256 ||
       corrections.size()>4096) return std::nullopt;
   const auto applied=risk.applied_corrections_snapshot();
@@ -293,14 +304,20 @@ std::optional<Bytes> baseline_snapshot(std::uint64_t consumer_id,
   const auto prior_cut=file_cut(prior->path);
   const auto archive_cut=file_cut(reference.archive_path);
   const auto baseline_cut=file_cut(reference.baseline_path);
+  const auto cumulative_cut=cumulative ? file_cut(cumulative->cumulative.path) :
+                                      std::optional<Cut>{};
   const auto risk_cut=file_cut(risk.path(),risk_position);
   const auto oms_cut=file_cut(oms.path(),oms_position);
   if (!manifest_cut || !registry_cut || !prior_cut || !archive_cut ||
       !baseline_cut || !risk_cut || !oms_cut ||
       *prior_cut!=prior->cut || *archive_cut!=reference.archive_cut ||
-      *baseline_cut!=reference.baseline_cut) return std::nullopt;
+      *baseline_cut!=reference.baseline_cut ||
+      (cumulative && (!cumulative_cut ||
+                      *cumulative_cut!=cumulative->cumulative.cut)))
+    return std::nullopt;
   Bytes out;
-  put(out,consumer_id); put(out,2); put(out,manifest.generation());
+  put(out,consumer_id); put(out,cumulative ? 3 : 2);
+  put(out,manifest.generation());
   if (!put_path(out,manifest.path())) return std::nullopt;
   put_cut(out,*manifest_cut);
   if (!put_path(out,registry.path())) return std::nullopt;
@@ -311,6 +328,10 @@ std::optional<Bytes> baseline_snapshot(std::uint64_t consumer_id,
   put_cut(out,*archive_cut);
   if (!put_path(out,reference.baseline_path)) return std::nullopt;
   put_cut(out,*baseline_cut);
+  if (cumulative) {
+    if (!put_path(out,cumulative->cumulative.path)) return std::nullopt;
+    put_cut(out,*cumulative_cut);
+  }
   if (!put_path(out,risk.path())) return std::nullopt;
   put_cut(out,*risk_cut);
   if (!put_path(out,oms.path())) return std::nullopt;
@@ -468,7 +489,9 @@ void DurableRiskConsumerCheckpointV1::recover(bool created) {
     }
     Bytes bytes(length);
     if (!read_all(descriptor_,at,bytes.data(),bytes.size()) ||
-        (get(bytes,8,2)!=1 && get(bytes,8,2)!=2) ||
+        (get(bytes,8,2)!=1 && get(bytes,8,2)!=2 &&
+         get(bytes,8,2)!=3) ||
+        (current_payload_ && get(bytes,8,2)!=current_version_) ||
         get(bytes,10,2)!=0 ||
         get(bytes,length-4,4)!=kMarker ||
         get(bytes,length-8,4)!=crc(bytes,length-8)) {
@@ -609,6 +632,73 @@ bool DurableRiskConsumerCheckpointV1::verify_baseline(
     return false;
   const auto current=baseline_snapshot(consumer_id_,manifest,registry,risk,
       oms,reference,sources,corrections);
+  return current && *current==*current_payload_;
+}
+
+bool DurableRiskConsumerCheckpointV1::capture_cumulative_baseline(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const RiskCorrectionCheckpointInputsV1& corrections) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (!healthy_ || (current_payload_ && current_version_!=3) ||
+      !same_file(descriptor_,path_) || !current_file_cut_ ||
+      file_cut(path_)!=current_file_cut_) return false;
+  const execution_flow::HistoricalBaselineReferenceV1 latest{
+      reference.archive.path,reference.archive.cut,
+      reference.baseline.path,reference.baseline.cut,
+      reference.archive_version,reference.baseline_version};
+  const auto before=baseline_snapshot(consumer_id_,manifest,registry,risk,oms,
+      latest,sources,corrections,&reference);
+  if (!before) return false;
+  if (current_payload_==before) {
+    const auto after=baseline_snapshot(consumer_id_,manifest,registry,risk,
+        oms,latest,sources,corrections,&reference);
+    return after && *after==*before && file_cut(path_)==current_file_cut_;
+  }
+  const auto bytes=frame(*before,3);
+  const Bytes prepared(bytes.begin(),bytes.end()-4);
+  const Bytes marker(bytes.end()-4,bytes.end());
+  if (bytes.size()>kMaxFrame || ::lseek(descriptor_,0,SEEK_END)<0 ||
+      !write_all(descriptor_,prepared) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 || !write_all(descriptor_,marker) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
+    fail(RiskConsumerCheckpointStatusV1::IoError);return false;
+  }
+  const auto after=baseline_snapshot(consumer_id_,manifest,registry,risk,oms,
+      latest,sources,corrections,&reference);
+  if (!after || *after!=*before) return false;
+  current_payload_=*before;
+  current_version_=3;
+  current_file_cut_=file_cut(path_);
+  if (!current_file_cut_) {
+    fail(RiskConsumerCheckpointStatusV1::IoError);return false;
+  }
+  return true;
+}
+
+bool DurableRiskConsumerCheckpointV1::verify_cumulative_baseline(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::HistoricalBaselineReferenceV2& reference,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const RiskCorrectionCheckpointInputsV1& corrections) const {
+  if (!healthy_ || !current_payload_ || current_version_!=3 ||
+      !same_file(descriptor_,path_) || !current_file_cut_ ||
+      file_cut(path_)!=current_file_cut_) return false;
+  const execution_flow::HistoricalBaselineReferenceV1 latest{
+      reference.archive.path,reference.archive.cut,
+      reference.baseline.path,reference.baseline.cut,
+      reference.archive_version,reference.baseline_version};
+  const auto current=baseline_snapshot(consumer_id_,manifest,registry,risk,
+      oms,latest,sources,corrections,&reference);
   return current && *current==*current_payload_;
 }
 
