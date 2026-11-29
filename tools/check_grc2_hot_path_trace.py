@@ -15,44 +15,62 @@ import tempfile
 from pathlib import Path
 
 
-BEGIN = "GTRADER_HOT_BEGIN"
-END = "GTRADER_HOT_END"
+EXPECTED_WINDOWS = (
+    "classified_projection", "grc2_submit", "grc2_completion",
+    "route_ready", "route_claim", "route_backpressure",
+)
 
 
 class TraceViolation(RuntimeError):
     pass
 
 
-def check_trace_files(paths, minimum_windows):
+def marker_line(kind, label):
+    message = f"GTRADER_HOT_{kind}:{label}"
+    size = len(message) + 1
+    return f'write(2, "{message}\\n", {size}) = {size}'
+
+
+def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS):
     if not paths:
         raise TraceViolation("missing per-thread trace files")
-    windows = 0
+    completed = []
+    owner_path = None
     for path in paths:
-        inside = False
+        inside = None
         for line_number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-            is_marker_write = line.lstrip().startswith('write(2, "GTRADER_HOT_')
-            if BEGIN in line and is_marker_write:
-                if inside:
-                    raise TraceViolation(f"nested owner window at {path}:{line_number}")
-                inside = True
+            if "GTRADER_HOT_" in line:
+                if owner_path is None:
+                    owner_path = path
+                elif owner_path != path:
+                    raise TraceViolation(
+                        f"markers span owner threads {owner_path.name} and {path.name}"
+                    )
+                if inside is None:
+                    if len(completed) >= len(expected_windows):
+                        raise TraceViolation(f"unexpected extra window at {path}:{line_number}")
+                    label = expected_windows[len(completed)]
+                    if line != marker_line("BEGIN", label):
+                        raise TraceViolation(f"malformed or out-of-order begin at {path}:{line_number}: {line}")
+                    inside = label
+                else:
+                    if line != marker_line("END", inside):
+                        raise TraceViolation(f"malformed or mismatched end at {path}:{line_number}: {line}")
+                    completed.append(inside)
+                    inside = None
                 continue
-            if END in line and is_marker_write:
-                if not inside:
-                    raise TraceViolation(f"unmatched end marker at {path}:{line_number}")
-                inside = False
-                windows += 1
-                continue
-            if inside and not line.startswith(("--- SIG", "+++ exited")):
+            if inside is not None and not line.startswith(("--- SIG", "+++ exited")):
                 raise TraceViolation(
-                    f"forbidden syscall in owner thread {path.name}:{line_number}: {line}"
+                    f"forbidden syscall in owner window {inside} "
+                    f"thread {path.name}:{line_number}: {line}"
                 )
-        if inside:
+        if inside is not None:
             raise TraceViolation(f"unfinished owner window in {path}")
-    if windows < minimum_windows:
+    if len(completed) != len(expected_windows):
         raise TraceViolation(
-            f"expected at least {minimum_windows} owner windows, found {windows}"
+            f"expected exact windows {expected_windows}, found {tuple(completed)}"
         )
-    return windows
+    return len(completed)
 
 
 def run_trace(binary, inject):
@@ -79,7 +97,7 @@ def run_trace(binary, inject):
             raise TraceViolation(
                 f"fixture/strace exited {result.returncode}: {result.stderr[-1000:]}"
             )
-        return check_trace_files(sorted(prefix.parent.glob("trace.*")), 5)
+        return check_trace_files(sorted(prefix.parent.glob("trace.*")))
 
 
 def main():

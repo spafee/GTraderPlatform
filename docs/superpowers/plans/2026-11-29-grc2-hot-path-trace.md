@@ -35,7 +35,7 @@
 
 - [ ] Write parser tests for clean owner/worker split, owner storage I/O, missing/unbalanced windows and injected open; run them red before the parser exists.
 - [ ] Add test-only scopes around GRC2 gate submit/completion, projection apply, and route Ready/Claim submissions without changing ordinary fixture assertions.
-- [ ] Implement strace runner/parser; require at least five owner windows and reject every non-marker syscall in them. Positive-control mode exits nonzero with an `open` violation.
+- [ ] Implement strace runner/parser; require the six named windows in order on one owner thread and reject every non-marker syscall in them. Positive-control mode exits nonzero with the classified-projection `/dev/null` open violation.
 - [ ] Run Python parser tests, macOS focused Debug/Release CTest and `git diff --check`; commit task-owned files.
 
 ### Task 2: Ubuntu exact-head CI and evidence

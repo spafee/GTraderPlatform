@@ -11,18 +11,21 @@ physical databases, live Gateway traffic or production deployment.
 
 ## Design
 
-- The existing route fixture emits short, fixed begin/end markers to stderr
+- The existing route fixture emits six short, distinctly labeled begin/end
+  markers to stderr
   only when `GTRADER_TRACE_HOT_PATH=1`. Marked windows cover GRC2 gate
   submit/completion, projection apply, and bounded Ready/Claim submissions
   on the business owner thread. The markers are test instrumentation only.
 - A Linux runner traces each thread into a separate file with `strace -ff`
-  and the `%file,%desc` syscall classes. A Python checker finds every marked
-  window, requires the expected window count, and rejects any traced syscall
-  between markers except the two marker writes themselves. Worker-thread
+  and the `%file,%desc` syscall classes. A Python checker requires all six
+  labels in order on one trace thread, verifies complete marker writes, and
+  rejects any traced syscall between markers except the two marker writes.
+  Worker-thread
   storage calls remain outside the owner-thread windows and do not count as
   violations. The checker reports the thread and offending syscall.
-- A positive control injects an `open` of `/dev/null` inside one marked
-  window. The fixture still completes, but the checker must reject this run.
+- A positive control injects an `open` of `/dev/null` inside the classified
+  projection window. The fixture still completes, but the checker must reject
+  this exact window, syscall and path.
   A missing trace tool, trace files, markers or successful positive control
   fails the CI step; there is no silent skip.
 - The normal CTest run does not set tracing environment variables. On
