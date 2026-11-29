@@ -371,7 +371,7 @@ SimulatedFenceSourceBindingV1 source_binding(
   assert(::fstat(fd,&info)==0);
   ::close(fd);
   return {scope,scope.tenant_id,scope.producer_id,scope.partition_key,7,
-          wal,static_cast<std::uint64_t>(info.st_dev),
+          std::filesystem::canonical(wal),static_cast<std::uint64_t>(info.st_dev),
           static_cast<std::uint64_t>(info.st_ino),1};
 }
 
@@ -387,18 +387,18 @@ void source_binding_and_serialized_effect() {
   const auto token=first.grant(74);
   assert(token);
   int calls{};
-  assert(first.submit_durable(*token,1,"report",[&] { ++calls; return false; })==
+  assert(first.submit_durable(binding,*token,1,"report",[&] { ++calls; return false; })==
          SimulatedFenceSubmitV1::Unavailable);
   assert(first.snapshot()->effect_count==0);
-  assert(first.submit_durable(*token,1,"report",[&]() -> bool {
+  assert(first.submit_durable(binding,*token,1,"report",[&]() -> bool {
     ++calls; throw 1;
   })==SimulatedFenceSubmitV1::Unavailable);
   assert(first.snapshot()->effect_count==0);
-  assert(first.submit_durable(*token,1,"report",[&] { ++calls; return true; })==
+  assert(first.submit_durable(binding,*token,1,"report",[&] { ++calls; return true; })==
          SimulatedFenceSubmitV1::Applied);
-  assert(first.submit_durable(*token,1,"report",[&] { ++calls; return true; })==
+  assert(first.submit_durable(binding,*token,1,"report",[&] { ++calls; return true; })==
          SimulatedFenceSubmitV1::Replay);
-  assert(first.submit_durable(*token,1,"changed",[&] { ++calls; return true; })==
+  assert(first.submit_durable(binding,*token,1,"changed",[&] { ++calls; return true; })==
          SimulatedFenceSubmitV1::Conflict);
   assert(calls==3);
   assert(first.snapshot()->effect_count==1);
@@ -406,7 +406,7 @@ void source_binding_and_serialized_effect() {
   SimulatedEpochFenceV1 recovered(path,scope,
                                   SimulatedFenceOpenV1::RecoverExisting);
   assert(recovered.healthy() && recovered.bind_source(binding));
-  assert(recovered.submit_durable(*token,1,"report",[&] { ++calls; return true; })==
+  assert(recovered.submit_durable(binding,*token,1,"report",[&] { ++calls; return true; })==
          SimulatedFenceSubmitV1::Replay);
   assert(calls==3);
 }
@@ -425,7 +425,7 @@ void legacy_grant_and_replaced_source_fail_closed() {
   assert(::rename(binding.wal_path.c_str(),
                   (binding.wal_path.string()+".moved").c_str())==0);
   int calls{};
-  assert(fresh.submit_durable(*token,2,"report",[&] { ++calls; return true; })==
+  assert(fresh.submit_durable(binding,*token,2,"report",[&] { ++calls; return true; })==
          SimulatedFenceSubmitV1::Unavailable);
   assert(calls==0 && fresh.snapshot()->effect_count==0);
 }
@@ -448,12 +448,27 @@ void source_aliases_and_callback_window_fail_closed() {
   const auto token=fence.grant(94);
   assert(token);
   int calls{};
-  assert(fence.submit_durable(*token,1,"report",[&] { ++calls; return true; },
+  assert(fence.submit_durable(binding,*token,1,"report",[&] { ++calls; return true; },
       [&] {
         assert(::rename(binding.wal_path.c_str(),
                         (binding.wal_path.string()+".moved").c_str())==0);
       })==SimulatedFenceSubmitV1::Unavailable);
   assert(calls==1 && fence.snapshot()->effect_count==0);
+}
+
+void parent_directory_symlink_is_not_a_source_path() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{111,112,113};
+  const auto real=path.parent_path()/"real";
+  assert(std::filesystem::create_directory(real));
+  const auto binding=source_binding(real/"ingress.wal",scope);
+  const auto alias_dir=path.parent_path()/"alias";
+  assert(::symlink(real.c_str(),alias_dir.c_str())==0);
+  auto alias=binding;
+  alias.wal_path=alias_dir/"ingress.wal";
+  SimulatedEpochFenceV1 fence(path,scope,SimulatedFenceOpenV1::CreateNew);
+  assert(!fence.bind_source(alias));
+  assert(fence.bind_source(binding));
 }
 
 void callback_precedes_new_term_under_file_lock() {
@@ -469,7 +484,7 @@ void callback_precedes_new_term_under_file_lock() {
   std::atomic<bool> in_callback{false},release{false},grant_started{false};
   SimulatedFenceSubmitV1 outcome{};
   std::thread writer([&] {
-    outcome=first.submit_durable(*old,1,"report",[&] {
+    outcome=first.submit_durable(binding,*old,1,"report",[&] {
       in_callback=true;
       while (!release) std::this_thread::yield();
       return true;
@@ -489,7 +504,7 @@ void callback_precedes_new_term_under_file_lock() {
   const auto state=second.snapshot();
   assert(state && state->term==2 && state->effect_count==1);
   int calls{};
-  assert(first.submit_durable(*old,2,"late",[&] { ++calls; return true; })==
+  assert(first.submit_durable(binding,*old,2,"late",[&] { ++calls; return true; })==
          SimulatedFenceSubmitV1::Fenced);
   assert(calls==0);
 }
@@ -511,5 +526,6 @@ int main() {
   source_binding_and_serialized_effect();
   legacy_grant_and_replaced_source_fail_closed();
   source_aliases_and_callback_window_fail_closed();
+  parent_directory_symlink_is_not_a_source_path();
   callback_precedes_new_term_under_file_lock();
 }

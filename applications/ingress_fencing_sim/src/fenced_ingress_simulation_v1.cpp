@@ -1,6 +1,7 @@
 #include <gtrader/ingress_fencing_sim/fenced_ingress_simulation_v1.hpp>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -8,6 +9,11 @@
 namespace gtrader::ingress_fencing_sim {
 namespace {
 using Bytes=std::string;
+
+std::mutex& adapter_operations() {
+  static std::mutex mutex;
+  return mutex;
+}
 
 void put(Bytes& bytes,std::uint64_t value,int width) {
   for (int i=0;i<width;++i) {
@@ -100,6 +106,7 @@ bool FencedIngressSimulationV1::source_matches() const {
 
 std::optional<runtime::SimulatedFenceTokenV1>
 FencedIngressSimulationV1::grant(std::uint64_t owner_id) {
+  const std::lock_guard lock(adapter_operations());
   if (!available_ || !source_matches() || !authority_.bind_source(source_))
     return std::nullopt;
   return authority_.grant(owner_id);
@@ -109,6 +116,7 @@ runtime::SimulatedFenceSubmitV1 FencedIngressSimulationV1::commit(
     const runtime::SimulatedFenceTokenV1& token,
     const execution::TradeReportV1& report) {
   using Result=runtime::SimulatedFenceSubmitV1;
+  const std::lock_guard lock(adapter_operations());
   const auto& event=report.envelope;
   if (!available_ || !source_matches() || !event.valid() ||
       event.tenant_id!=source_.tenant_id ||
@@ -120,7 +128,7 @@ runtime::SimulatedFenceSubmitV1 FencedIngressSimulationV1::commit(
   if (payload.empty() || payload.size()>1024) return Result::Unavailable;
   std::optional<std::pair<std::uint64_t,std::uint32_t>> committed_cut;
   bool entered_ingress=false;
-  const auto result=authority_.submit_durable(token,event.producer_sequence,
+  const auto result=authority_.submit_durable(source_,token,event.producer_sequence,
       payload,[&] {
         if (!source_matches()) return false;
         if (journal_.durable_report_matches(report)) {

@@ -71,6 +71,7 @@ public:
   submit(const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
          std::string_view payload);
   [[nodiscard]] SimulatedFenceSubmitV1 submit_durable(
+      const SimulatedFenceSourceBindingV1& expected_source,
       const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
       std::string_view payload,const std::function<bool()>& durable_effect,
       const std::function<void()>& after_effect_hook={});

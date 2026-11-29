@@ -19,7 +19,7 @@ struct TempDirectory {
     char pattern[]="/tmp/gtrader-fenced-ingress-XXXXXX";
     const auto created=::mkdtemp(pattern);
     assert(created);
-    path=created;
+    path=std::filesystem::canonical(created);
   }
   ~TempDirectory() { std::filesystem::remove_all(path); }
 };
@@ -99,6 +99,13 @@ void invalid_source_or_sequence_has_no_ingress_side_effect() {
                                                           binding(journal));
   const auto token=adapter.grant(11);
   assert(token);
+  wrong=binding(journal); wrong.first_producer_sequence=11;
+  ingress_fencing_sim::FencedIngressSimulationV1 altered_first(authority,journal,
+                                                                wrong);
+  assert(altered_first.commit(*token,report(11))==
+         runtime::SimulatedFenceSubmitV1::Unavailable);
+  assert(journal.last_durable_sequence()==0 &&
+         authority.snapshot()->effect_count==0);
   assert(adapter.commit(*token,report(12))==
          runtime::SimulatedFenceSubmitV1::Unavailable);
   assert(journal.last_durable_sequence()==0 &&
@@ -287,13 +294,19 @@ void writer_busy_then_recovered_successor() {
   const auto wal=temp.path/"ingress.wal";
   const auto log=temp.path/"authority.log";
   runtime::SimulatedFenceSourceBindingV1 source;
+  std::optional<runtime::SimulatedFenceTokenV1> next;
   {
     execution::ExecutionIngressJournal owner(wal,stream);
     source=binding(owner);
     runtime::SimulatedEpochFenceV1 authority(log,scope,
         runtime::SimulatedFenceOpenV1::CreateNew);
     ingress_fencing_sim::FencedIngressSimulationV1 first(authority,owner,source);
-    assert(first.grant(11));
+    const auto old=first.grant(11);
+    assert(old);
+    next=authority.grant(12); // term 2 is durable while old WAL lock remains held
+    assert(next && next->term==2);
+    assert(first.commit(*old,report())==runtime::SimulatedFenceSubmitV1::Fenced);
+    assert(owner.last_durable_sequence()==0);
     execution::ExecutionIngressJournal busy(wal,stream,{},
         execution::IngressOpenMode::RecoverExisting,
         execution::IngressFileIdentityV1{source.wal_device,source.wal_inode});
@@ -301,7 +314,9 @@ void writer_busy_then_recovered_successor() {
            busy.recovery_status()==execution::JournalRecoveryStatus::WriterBusy);
     ingress_fencing_sim::FencedIngressSimulationV1 successor(authority,busy,
                                                               source);
-    assert(!successor.grant(12));
+    assert(!successor.grant(13));
+    assert(successor.commit(*next,report())==
+           runtime::SimulatedFenceSubmitV1::Unavailable);
   }
   execution::ExecutionIngressJournal journal(wal,stream,{},
       execution::IngressOpenMode::RecoverExisting,
@@ -310,9 +325,7 @@ void writer_busy_then_recovered_successor() {
       runtime::SimulatedFenceOpenV1::RecoverExisting);
   ingress_fencing_sim::FencedIngressSimulationV1 successor(authority,journal,
                                                             source);
-  const auto token=successor.grant(12);
-  assert(token && token->term==2);
-  assert(successor.commit(*token,report())==
+  assert(successor.commit(*next,report())==
          runtime::SimulatedFenceSubmitV1::Applied);
 }
 

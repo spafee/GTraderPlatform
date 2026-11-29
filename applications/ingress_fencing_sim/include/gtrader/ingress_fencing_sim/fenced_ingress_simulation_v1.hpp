@@ -9,6 +9,8 @@
 namespace gtrader::ingress_fencing_sim {
 
 // Offline two-log protocol model. Never connects to a Gateway or venue.
+// Adapter operations are serialized within this process. Direct Journal
+// access must follow ExecutionIngressJournal's external-serialization contract.
 class FencedIngressSimulationV1 {
   runtime::SimulatedEpochFenceV1& authority_;
   execution::ExecutionIngressJournal& journal_;

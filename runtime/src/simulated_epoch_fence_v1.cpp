@@ -129,6 +129,14 @@ bool same_file(int fd,const std::filesystem::path& path,
         static_cast<std::uint64_t>(opened.st_ino)==expected_inode));
 }
 bool source_file_matches(const SimulatedFenceSourceBindingV1& source) {
+  // O_NOFOLLOW protects only the final component. Reject a linked parent too.
+  for (auto parent=source.wal_path.parent_path(); !parent.empty();
+       parent=parent.parent_path()) {
+    struct stat info{};
+    if (::lstat(parent.c_str(),&info)!=0 || !S_ISDIR(info.st_mode))
+      return false;
+    if (parent==parent.root_path()) break;
+  }
   File file;
   file.fd=::open(source.wal_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   return file.fd>=0 &&
@@ -412,6 +420,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
 }
 
 SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_durable(
+    const SimulatedFenceSourceBindingV1& expected_source,
     const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
     std::string_view payload,const std::function<bool()>& durable_effect,
     const std::function<void()>& after_effect_hook) {
@@ -425,7 +434,8 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_durable(
       !load(file,path_,scope_,device_,inode_,sync_,state)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
-  if (!state.binding || !source_file_matches(*state.binding))
+  if (!state.binding || *state.binding!=expected_source ||
+      !source_file_matches(*state.binding))
     return SimulatedFenceSubmitV1::Unavailable;
   if (token.scope!=scope_ || token.term!=state.term ||
       token.owner_id!=state.owner || !state.term)
