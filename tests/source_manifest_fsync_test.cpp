@@ -170,6 +170,39 @@ int main() {
     assert(recovered && !recovered->matches(sources));
     racing_registry=nullptr;
     racing_ingress=nullptr;
+
+    const auto retry_path=race_dir/"generation-1-retry.gtm";
+    const auto first=execution_flow::DurableSourceManifestV1::publish(
+        retry_path,1,sources,{old_stream,new_stream});
+    assert(first && first->matches(sources));
+    const execution::IngressStreamV1 third_stream{1,96,13,52};
+    const execution::IngressStreamV1 fourth_stream{1,96,13,53};
+    execution::ExecutionIngressJournal third_source(
+        race_dir/"third.wal",third_stream);
+    execution::ExecutionIngressJournal fourth_source(
+        race_dir/"fourth.wal",fourth_stream);
+    assert(third_source.healthy() && fourth_source.healthy() &&
+           sources.register_source(third_source));
+    const auto successor_path=race_dir/"generation-2.gtm";
+    manifest_name=successor_path.string();
+    racing_registry=&sources;
+    racing_ingress=&fourth_source;
+    registrations_during_sync=0;
+    registration_during_sync_succeeded=false;
+    register_during_manifest_sync=true;
+    const auto successor=execution_flow::DurableSourceManifestV1::
+        publish_next(successor_path,2,sources,
+            {old_stream,new_stream,third_stream},*first);
+    assert(!successor && registrations_during_sync==1 &&
+           registration_during_sync_succeeded &&
+           sources.sources().size()==4 && fs::exists(successor_path));
+    const auto recovered_successor=execution_flow::
+        DurableSourceManifestV1::recover(successor_path);
+    assert(recovered_successor && !recovered_successor->matches(sources) &&
+           !execution_flow::DurableSourceManifestV1::recover_next(
+               successor_path,*first,sources));
+    racing_registry=nullptr;
+    racing_ingress=nullptr;
   }
   fs::remove_all(dir);
 }
