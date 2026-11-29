@@ -229,6 +229,8 @@ add_library(gtrader_source_retirement_sim STATIC
   applications/source_retirement/src/current_retirement_view_v1.cpp)
 target_sources(gtrader_source_retirement_sim PRIVATE
   applications/source_retirement/src/materialized_baseline_v1.cpp)
+target_sources(gtrader_source_retirement_sim PRIVATE
+  applications/source_retirement/src/cumulative_materialized_baseline_v2.cpp)
 target_include_directories(gtrader_source_retirement_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/source_retirement/include")
 target_link_libraries(gtrader_source_retirement_sim PUBLIC

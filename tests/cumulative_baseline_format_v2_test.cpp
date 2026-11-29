@@ -1,5 +1,8 @@
 #include <gtrader/execution_flow/cumulative_baseline_format_v2.hpp>
 #include <gtrader/source_retirement/materialized_baseline_v1.hpp>
+#include <gtrader/source_retirement/cumulative_materialized_baseline_v2.hpp>
+#include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -13,7 +16,12 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 
 namespace {
@@ -47,6 +55,17 @@ extern "C" int open(const char* path,int flags,...) {
   return real_open(path,flags);
 }
 
+auto wal_snapshot(const std::filesystem::path& path) {
+  struct stat info{};
+  assert(::lstat(path.c_str(),&info)==0 && S_ISREG(info.st_mode));
+  std::ifstream input(path,std::ios::binary);
+  assert(input.good());
+  const std::string bytes(std::istreambuf_iterator<char>{input},{});
+  assert(!input.bad() && info.st_size>=0 &&
+         bytes.size()==static_cast<std::size_t>(info.st_size));
+  return std::tuple{info.st_dev,info.st_ino,bytes};
+}
+
 void run_case(int mutation) {
   using namespace gtrader;
   namespace fs=std::filesystem;
@@ -59,6 +78,9 @@ void run_case(int mutation) {
   const execution::IngressStreamV1 fourth_stream{1,70,7,1};
   const execution::IngressStreamV1 fifth_stream{1,60,7,1};
   const execution::IngressStreamV1 sixth_stream{1,50,7,1};
+  const execution::TradeReportV1 fill{
+      {700,1,7,90,1,800,700,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,4,90};
   const auto old_path=dir/"old.gtw";
   const auto next_path=dir/"next.gtw";
   const auto third_path=dir/"third.gtw";
@@ -110,8 +132,18 @@ void run_case(int mutation) {
         execution::IngressOpenMode::RecoverExisting);
     assert(risk.healthy() && oms.healthy());
     assert(risk.set_limit({1,10,99},5));
-    assert(old.append_non_economic({101,1,7,90,1,501,101,1}).ack==
-           execution::AckLevel::BusinessApplied);
+    const contracts::ExecutionIntentV1 intent{
+        100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+    assert(risk.admit(1,intent).admission);
+    assert(risk.bind_route(1,901,1,801));
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
+    assert(old.append(fill).ack==execution::AckLevel::BusinessApplied);
+    assert(risk.register_fill(1,92,fill,oms,old));
+    assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
+           oms::Status::Ok);
+    assert(risk.consume_fill(1,fill,old)==risk::ConsumeStatusV1::Applied);
     assert(next.append_non_economic({102,1,7,90,1,502,102,1}).ack==
            execution::AckLevel::BusinessApplied);
     gateway_sim::SimulatedProducerEpochV1 producer(dir/"old.gtp",old,registry);
@@ -327,20 +359,49 @@ void run_case(int mutation) {
         publish(dir/"next.gtm5",*next_retired,*next_transition,
                 next_history,next_current);
     assert(next_anchor);
-    const auto second_archive=execution_flow::HistoricalFactArchiveV1::publish(
-        dir/"second.gha",registry,*fourth_manifest,
-        {{&old,nullptr},{&next,nullptr},{&third,nullptr},{&fourth,nullptr}});
-    assert(second_archive);
-    const auto second_baseline=source_retirement::MaterializedBaselineV1::
-        publish(dir/"second.ghb",*next_retired,*next_anchor,*next_transition,
-                next_history,next_current,*second_archive);
-    assert(second_baseline);
-    second_reference=second_baseline->reference();
-
-    const auto cumulative=execution_flow::CumulativeBaselineFormatV2::
-        publish_extend(dir/"cumulative.ghb2",first_reference,
-                       second_reference,registry,*fourth_manifest,sources);
+    const auto old_before=wal_snapshot(old_path);
+    const auto next_before=wal_snapshot(next_path);
+    source_retirement::CumulativePublicationHooksV2 archive_fault;
+    archive_fault.archive_before_sync=[](int) { return -1; };
+    assert(!source_retirement::CumulativeMaterializedBaselineV2::
+        publish_extend({dir/"archive-fault.gha",dir/"archive-fault.ghb",
+                        dir/"archive-fault.ghb2"},first_reference,
+                       *next_retired,*next_anchor,*next_transition,
+                       next_history,next_current,std::move(archive_fault)));
+    assert(!fs::exists(dir/"archive-fault.ghb") &&
+           !fs::exists(dir/"archive-fault.ghb2"));
+    source_retirement::CumulativePublicationHooksV2 baseline_fault;
+    baseline_fault.baseline_before_sync=[](int) { return -1; };
+    assert(!source_retirement::CumulativeMaterializedBaselineV2::
+        publish_extend({dir/"baseline-fault.gha",dir/"baseline-fault.ghb",
+                        dir/"baseline-fault.ghb2"},first_reference,
+                       *next_retired,*next_anchor,*next_transition,
+                       next_history,next_current,std::move(baseline_fault)));
+    assert(!fs::exists(dir/"baseline-fault.ghb2"));
+    unsigned coordinator_sync_calls{};
+    source_retirement::CumulativePublicationHooksV2 failed_hooks;
+    failed_hooks.cumulative_before_sync=[&](int) {
+      return ++coordinator_sync_calls==2 ? -1 : 0;
+    };
+    const auto failed_coordinator=source_retirement::
+        CumulativeMaterializedBaselineV2::publish_extend(
+            {dir/"failed-second.gha",dir/"failed-second.ghb",
+             dir/"failed-second.ghb2"},first_reference,
+            *next_retired,*next_anchor,*next_transition,
+            next_history,next_current,std::move(failed_hooks));
+    assert(!failed_coordinator && coordinator_sync_calls==2 &&
+           fs::exists(dir/"failed-second.ghb2"));
+    const auto cumulative=source_retirement::CumulativeMaterializedBaselineV2::
+        publish_extend({dir/"second.gha",dir/"second.ghb",
+                        dir/"cumulative.ghb2"},first_reference,
+                       *next_retired,*next_anchor,*next_transition,
+                       next_history,next_current);
     assert(cumulative && cumulative->retired_sources().size()==2);
+    assert(fs::file_size(dir/"failed-second.ghb2")<
+           fs::file_size(dir/"cumulative.ghb2"));
+    assert(wal_snapshot(old_path)==old_before &&
+           wal_snapshot(next_path)==next_before);
+    second_reference=cumulative->latest_reference();
     second_cumulative_reference=cumulative->reference();
     unsigned sync_calls{};
     const auto failed_seal=execution_flow::CumulativeBaselineFormatV2::
@@ -538,48 +599,133 @@ void run_case(int mutation) {
     const auto anchor=source_retirement::DurableCurrentLineageAnchorV1::
         publish(dir/"third.gtm5",*retired,*transition,history,current);
     assert(anchor);
-    const auto archive=execution_flow::HistoricalFactArchiveV1::publish(
-        dir/"third.gha",registry,*fifth_manifest,
-        {{&old,nullptr},{&next,nullptr},{&third,nullptr},{&fourth,nullptr},
-         {&fifth,nullptr}});
-    assert(archive);
-    const auto baseline=source_retirement::MaterializedBaselineV1::publish(
-        dir/"third.ghb",*retired,*anchor,*transition,history,current,*archive);
-    assert(baseline);
-    const auto third_cumulative=execution_flow::CumulativeBaselineFormatV2::
-        publish_extend(dir/"third-cumulative.ghb2",
-                       second_cumulative_reference,baseline->reference(),
-                       registry,*fifth_manifest,sources);
+    const auto third_cumulative=source_retirement::
+        CumulativeMaterializedBaselineV2::publish_extend(
+            {dir/"third.gha",dir/"third.ghb",
+             dir/"third-cumulative.ghb2"},second_cumulative_reference,
+            *retired,*anchor,*transition,history,current);
     assert(third_cumulative && third_cumulative->retired_sources().size()==3);
+    const auto prior_payload=execution_flow::MaterializedBaselineFormatV1::
+        inspect_frame(third_cumulative->latest_reference().baseline_path,
+                      third_cumulative->latest_reference().baseline_cut);
+    assert(prior_payload && prior_payload->payload.lots.size()==1 &&
+           prior_payload->payload.lots[0].lots==4 &&
+           prior_payload->payload.risk_scopes.size()==1 &&
+           prior_payload->payload.risk_scopes[0].reserved_lots==0);
     assert(!execution_flow::CumulativeBaselineFormatV2::publish_refresh(
         dir/"wrong-refresh.ghb2",second_cumulative_reference,
-        baseline->reference(),registry,*fifth_manifest,sources));
-    const auto refresh_archive=execution_flow::HistoricalFactArchiveV1::
-        publish(dir/"refresh.gha",registry,*fifth_manifest,
-                {{&old,nullptr},{&next,nullptr},{&third,nullptr},
-                 {&fourth,nullptr},{&fifth,nullptr}});
-    assert(refresh_archive);
-    const auto refresh_baseline=source_retirement::MaterializedBaselineV1::
-        publish(dir/"refresh.ghb",*retired,*anchor,*transition,
-                history,current,*refresh_archive);
-    assert(refresh_baseline);
-    const auto refreshed=execution_flow::CumulativeBaselineFormatV2::
-        publish_refresh(dir/"refresh.ghb2",third_cumulative->reference(),
-                        refresh_baseline->reference(),registry,
-                        *fifth_manifest,sources);
+        third_cumulative->latest_reference(),registry,*fifth_manifest,sources));
+    const auto old_before_correction=wal_snapshot(old_path);
+    const auto next_before_correction=wal_snapshot(next_path);
+    const auto third_before_correction=wal_snapshot(third_path);
+    assert(fourth.append_non_economic({702,1,7,70,2,502,702,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    execution::ExecutionCorrectionV2 reverse{
+        703,1,7,70,1,3,900,700,{1,7,4001,500},0,1,
+        execution::CorrectionKindV2::Reverse};
+    reverse.source_key={1,70,7,1,703};
+    reverse.target_source_key={1,90,7,42,700};
+    assert(fourth.commit_raw_correction(reverse).ack==
+           execution::AckLevel::DurableCommitted);
+    forbidden_opens.store(0);
+    first_forbidden.store(old_path.c_str());
+    second_forbidden.store(next_path.c_str());
+    third_forbidden.store(third_path.c_str());
+    assert(!execution_flow::CumulativeBaselineFormatV2::recover(
+        third_cumulative->reference(),registry,*fifth_manifest,
+        {&fourth,&fifth}));
+    assert(forbidden_opens.load()==0);
+    first_forbidden.store(nullptr);
+    second_forbidden.store(nullptr);
+    third_forbidden.store(nullptr);
+    execution::CorrectionFileIdentityV2 correction_identity{};
+    {
+      execution::DurableCorrectionJournalV2 initial(dir/"late.gtc");
+      assert(initial.healthy() && initial.commit(reverse)==
+             execution::CorrectionStatusV2::DurableCommitted &&
+             initial.file_identity());
+      correction_identity=*initial.file_identity();
+    }
+    execution::DurableCorrectionJournalV2 corrections(
+        dir/"late.gtc",execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        correction_identity);
+    assert(corrections.healthy());
+    const execution_flow::CorrectionBindingV2 logical{
+        reverse.target,reverse.target_source_key,reverse.source_key,900,93};
+    const auto binding=execution_flow::bind_correction_file(logical,
+                                                            corrections);
+    assert(binding);
+    execution_flow::DurableCorrectionRecoveryV2 recovery(dir/"late.gtr",
+                                                        *binding);
+    assert(risk.register_pending_correction(1,fill,fourth,reverse,
+                                            corrections,recovery));
+    assert(recovery.reconcile(old,fourth,corrections,oms)==
+           execution_flow::CorrectionFlowStatusV2::Applied);
+    assert(risk::ExternalCorrectionReconcilerV1::reconcile(
+        risk,oms,old,fourth,corrections,recovery,1,fill,reverse)==
+        risk::CorrectionReconcileStatusV1::Applied);
+    assert(fourth.classify_raw_correction(reverse,corrections)==
+           execution::RawCorrectionClassificationStatusV1::Classified);
+    const positions::CorrectionSourceLocationV2 location{
+        fourth_stream,corrections.path(),recovery.path()};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened_correction{
+        {fourth_stream,&corrections,&recovery}};
+    assert(risk_checkpoint.capture(*fifth_manifest,registry,risk,oms,sources,
+                                   {{&corrections,&recovery}}));
+    assert(position_checkpoint.capture(1,*fifth_manifest,registry,oms,
+                                       {location},sources,opened_correction));
+    auto corrected=current;
+    corrected.risk_corrections={{&corrections,&recovery}};
+    corrected.position_corrections={location};
+    const auto refreshed=source_retirement::CumulativeMaterializedBaselineV2::
+        publish_refresh({dir/"refresh.gha",dir/"refresh.ghb",
+                         dir/"refresh.ghb2"},third_cumulative->reference(),
+                        *retired,*anchor,*transition,history,corrected);
     assert(refreshed && refreshed->retired_sources().size()==3);
+    const auto refreshed_payload=execution_flow::MaterializedBaselineFormatV1::
+        inspect_frame(refreshed->latest_reference().baseline_path,
+                      refreshed->latest_reference().baseline_cut);
+    assert(refreshed_payload &&
+           refreshed_payload->payload.risk_scopes.size()==1 &&
+           refreshed_payload->payload.risk_scopes[0].reserved_lots==4 &&
+           refreshed_payload->payload.correction_identities.size()==1 &&
+           refreshed_payload->payload.correction_revisions.size()==1 &&
+           (refreshed_payload->payload.lots.empty() ||
+            (refreshed_payload->payload.lots.size()==1 &&
+             refreshed_payload->payload.lots[0].lots==0)));
+    assert(wal_snapshot(old_path)==old_before_correction &&
+           wal_snapshot(next_path)==next_before_correction &&
+           wal_snapshot(third_path)==third_before_correction);
     assert(!execution_flow::CumulativeBaselineFormatV2::publish_extend(
         dir/"duplicate-retirement.ghb2",third_cumulative->reference(),
-        refresh_baseline->reference(),registry,*fifth_manifest,sources));
+        refreshed->latest_reference(),registry,*fifth_manifest,sources));
     unsigned refresh_sync_calls{};
     const auto failed_refresh=execution_flow::CumulativeBaselineFormatV2::
         publish_refresh(dir/"failed-refresh.ghb2",
                         third_cumulative->reference(),
-                        refresh_baseline->reference(),registry,
+                        refreshed->latest_reference(),registry,
                         *fifth_manifest,sources,
                         [&](int) { return ++refresh_sync_calls==2 ? -1 : 0; });
     assert(!failed_refresh && refresh_sync_calls==2 &&
            fs::file_size(dir/"failed-refresh.ghb2")<
+               fs::file_size(dir/"refresh.ghb2"));
+    const auto failed_postcheck=execution_flow::CumulativeBaselineFormatV2::
+        publish_refresh(dir/"failed-postcheck.ghb2",
+                        third_cumulative->reference(),
+                        refreshed->latest_reference(),registry,
+                        *fifth_manifest,sources,{},[] { return false; });
+    assert(!failed_postcheck &&
+           fs::file_size(dir/"failed-postcheck.ghb2")<
+               fs::file_size(dir/"refresh.ghb2"));
+    const auto thrown_postcheck=execution_flow::CumulativeBaselineFormatV2::
+        publish_refresh(dir/"thrown-postcheck.ghb2",
+                        third_cumulative->reference(),
+                        refreshed->latest_reference(),registry,
+                        *fifth_manifest,sources,{},[]() -> bool {
+                          throw std::runtime_error("post-seal rejection");
+                        });
+    assert(!thrown_postcheck &&
+           fs::file_size(dir/"thrown-postcheck.ghb2")<
                fs::file_size(dir/"refresh.ghb2"));
     refreshed_reference=refreshed->reference();
     forbidden_opens.store(0);

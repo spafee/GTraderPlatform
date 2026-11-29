@@ -88,6 +88,11 @@ bool sync_parent(const std::filesystem::path& path) {
   ::close(fd);
   return okay;
 }
+bool post_seal_passes(const std::function<bool()>& check) noexcept {
+  if (!check) return true;
+  try { return check(); }
+  catch (...) { return false; }
+}
 std::optional<Cut> exact_cut(const std::filesystem::path& path) {
   if (!valid_path(path)) return std::nullopt;
   const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
@@ -467,7 +472,8 @@ CumulativeBaselineFormatV2::publish_extend(
     const DurableIngressSourceRegistry& registry,
     const DurableSourceManifestV1& manifest,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
-    std::function<int(int)> before_sync) {
+    std::function<int(int)> before_sync,
+    std::function<bool()> post_seal_check) {
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (!valid_path(path) || !manifest.matches(registry) ||
       sources.size()!=registry.sources().size() ||
@@ -575,7 +581,7 @@ CumulativeBaselineFormatV2::publish_extend(
             active.push_back(sources[i]);
         return active;
       }());
-  okay=okay && result.has_value();
+  okay=okay && result.has_value() && post_seal_passes(post_seal_check);
   if (!okay && ::ftruncate(fd,static_cast<off_t>(body_size))==0 &&
       ::fsync(fd)==0) (void)sync_parent(path);
   ::close(fd);
@@ -591,7 +597,8 @@ publish_chained(
     const DurableSourceManifestV1& manifest,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
     std::uint8_t operation,
-    std::function<int(int)> before_sync) {
+    std::function<int(int)> before_sync,
+    std::function<bool()> post_seal_check) {
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (!valid_path(path) || !manifest.matches(registry) ||
       sources.size()!=registry.sources().size() ||
@@ -694,7 +701,7 @@ publish_chained(
         {frame.latest_archive,frame.latest_baseline,{path,*self},2,1,3},
         registry,manifest,active);
   }
-  okay=okay && result.has_value();
+  okay=okay && result.has_value() && post_seal_passes(post_seal_check);
   if (!okay && ::ftruncate(fd,static_cast<off_t>(body_size))==0 &&
       ::fsync(fd)==0) (void)sync_parent(path);
   ::close(fd);
@@ -709,9 +716,11 @@ CumulativeBaselineFormatV2::publish_extend(
     const DurableIngressSourceRegistry& registry,
     const DurableSourceManifestV1& manifest,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
-    std::function<int(int)> before_sync) {
+    std::function<int(int)> before_sync,
+    std::function<bool()> post_seal_check) {
   return publish_chained(path,predecessor,latest,registry,manifest,sources,
-                         1,std::move(before_sync));
+                         1,std::move(before_sync),
+                         std::move(post_seal_check));
 }
 
 std::optional<CumulativeBaselineFormatV2>
@@ -722,9 +731,11 @@ CumulativeBaselineFormatV2::publish_refresh(
     const DurableIngressSourceRegistry& registry,
     const DurableSourceManifestV1& manifest,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
-    std::function<int(int)> before_sync) {
+    std::function<int(int)> before_sync,
+    std::function<bool()> post_seal_check) {
   return publish_chained(path,predecessor,latest,registry,manifest,sources,
-                         2,std::move(before_sync));
+                         2,std::move(before_sync),
+                         std::move(post_seal_check));
 }
 
 std::optional<CumulativeBaselineFormatV2>
