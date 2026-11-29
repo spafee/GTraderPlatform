@@ -34,6 +34,7 @@ add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp
+  applications/trading_sim/src/grc2_causal_frame_v1.cpp
   applications/trading_sim/src/commit_gate_v1.cpp)
 target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/trading_sim/include"
@@ -238,6 +239,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_executable(gtrader_grc2_causal_frame_v1_test
+    tests/grc2_causal_frame_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_causal_frame_v1_test PRIVATE
+    gtrader_trading_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_causal_frame_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_causal_frame_v1
+    COMMAND gtrader_grc2_causal_frame_v1_test)
   add_executable(gtrader_ingress_projection_bridge_v1_test
     tests/ingress_projection_bridge_v1_test.cpp)
   target_link_libraries(gtrader_ingress_projection_bridge_v1_test PRIVATE
