@@ -1,4 +1,5 @@
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
+#include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
@@ -188,8 +189,11 @@ int main() {
   const auto first_ingress_bytes=ingress_done->ingress->cut->prefix.byte_size;
   ingress_time=std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now()-ingress_start);
-  std::optional<execution_projection::ResolvedIngressEventV1> resolved;
+  execution_projection::OwnedIngressBridgeV1 resolved_bridge(2);
+  assert(resolved_bridge.healthy());
   std::thread resolver_thread([&] {
+    assert(resolved_bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
     ems::DurableGrc1RouteOutboxV1 outbox(
         outbox_path,grc1_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(outbox.healthy());
@@ -197,10 +201,14 @@ int main() {
         outbox,*manifest,*registry);
     const auto result=resolver.resolve(*ingress_done->ingress);
     assert(result.status==execution_projection::ResolveStatusV1::Resolved);
-    resolved=result.event;
+    assert(resolved_bridge.try_publish(result)==
+           execution_projection::BridgePublishStatusV1::Accepted);
   });
   resolver_thread.join();
-  assert(resolved && projection.apply(*resolved).status==
+  const auto resolved=resolved_bridge.try_take();
+  assert(resolved.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         resolved.event && resolved_bridge.pending()==0 &&
+         projection.apply(*resolved.event).status==
          execution_projection::ApplyIngressStatusV1::Applied &&
          state.reserved_lots({1,10,99})==2 &&
          state.position_lots(1,10,99)==2 &&
@@ -242,8 +250,11 @@ int main() {
   assert(later_done && later_done->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressApplied &&
          later_done->ingress);
-  std::optional<execution_projection::ResolvedIngressEventV1> later_resolved;
+  execution_projection::OwnedIngressBridgeV1 later_bridge(2);
+  assert(later_bridge.healthy());
   std::thread later_resolver_thread([&] {
+    assert(later_bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
     ems::DurableGrc1RouteOutboxV1 outbox(
         outbox_path,grc1_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(outbox.healthy());
@@ -251,10 +262,15 @@ int main() {
         outbox,*manifest,*registry);
     const auto result=resolver.resolve(*later_done->ingress);
     assert(result.status==execution_projection::ResolveStatusV1::Resolved);
-    later_resolved=result.event;
+    assert(later_bridge.try_publish(result)==
+           execution_projection::BridgePublishStatusV1::Accepted);
   });
   later_resolver_thread.join();
-  assert(later_resolved && projection.apply(*later_resolved).status==
+  const auto later_resolved=later_bridge.try_take();
+  assert(later_resolved.status==
+             execution_projection::BridgeTakeStatusV1::Taken &&
+         later_resolved.event && later_bridge.pending()==0 &&
+         projection.apply(*later_resolved.event).status==
          execution_projection::ApplyIngressStatusV1::Applied &&
          state.reserved_lots({1,10,99})==2 &&
          state.position_lots(1,10,99)==4 &&

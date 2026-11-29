@@ -174,8 +174,12 @@ state and new submissions unavailable. The integrated simulated Gateway
 test consumes a durable claim, produces a matching report, applies a later
 admission and verifies the quantities again after restart.
 
-This implementation handles one active source and no corrections. The caller
-still transfers resolved values between threads; an owned bounded bridge
-ring, manifest-wide composition, process-kill evidence, real venue recovery
-and cross-node fencing remain separate Issue #73/#4 acceptance work. The
-volatile cut is an observation of owner state, not durable send authority.
+This implementation handles one active source and no corrections. The
+integrated GRC2 simulation passes resolved economic values through the owned
+bounded bridge before owner application. The test caller still coordinates
+the resolver thread and bridge lifetime; a production runtime adapter is
+not established. One process-kill window has been tested after durable
+non-economic classification and before owner apply. Manifest-wide cut
+composition, other crash windows, real venue recovery and cross-node fencing
+remain separate Issue #73/#4 acceptance work. The volatile cut is an
+observation of owner state, not durable send authority.
