@@ -1,10 +1,12 @@
 #pragma once
 
-#include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
+#include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
 #include <atomic>
 #include <filesystem>

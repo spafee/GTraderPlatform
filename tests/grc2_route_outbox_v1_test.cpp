@@ -6,6 +6,7 @@
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -20,9 +21,12 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 
 using namespace gtrader;
+static_assert(std::is_trivially_copyable_v<
+    execution_projection::Grc2RoutePermitV1>);
 namespace {
 template<class T,class Poll>
 std::optional<T> wait_for(Poll&& poll) {
@@ -32,6 +36,203 @@ std::optional<T> wait_for(Poll&& poll) {
   while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
     std::this_thread::yield();
   return value;
+}
+
+void worker_economic_route_flow() {
+  char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
+  assert(::mkdtemp(name));
+  const std::filesystem::path dir(name);
+  const auto ingress_path=dir/"fills.gtw";
+  const auto grc1_path=dir/"old.grc1";
+  const auto grc2_path=dir/"new.grc2";
+  const auto anchor_path=dir/"anchor.gra2";
+  const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  execution::IngressFileIdentityV1 source_file{};
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(ingress.healthy());
+    source_file=*ingress.file_identity();
+    assert(registry.register_source(ingress));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
+  }
+  execution_flow::DurableIngressSourceRegistry registry(
+      registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+      manifest_path);
+  assert(manifest && manifest->matches(registry));
+  const auto registry_cut=registry.capture_cut();
+  assert(registry_cut);
+  const auto manifest_file=manifest->file_identity();
+  const trading_sim::Grc2SourceAuthorityV1 authority{
+      manifest->generation(),manifest_file.first,manifest_file.second,
+      manifest->checksum(),registry_cut->device,registry_cut->inode,
+      registry_cut->byte_size,registry_cut->prefix_crc32,
+      trading_sim::grc2_path_hash_v1(manifest_path),
+      trading_sim::grc2_path_hash_v1(registry_path)};
+
+  const strategy_sim::QuoteSourceV1 quote_source{1,20,3,7};
+  const contracts::MarketReferenceV1 market{
+      {1,1,"USD",2},{2,1,"America/New_York"},
+      {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
+  auto reference=std::make_unique<
+      market_reference::DurableMarketReferenceV1>(dir/"reference.grf");
+  assert(reference->publish(1,market)==
+         market_reference::ReferencePublishStatusV1::Published);
+  const auto reference_cut=reference->current();
+  assert(reference_cut);
+  const strategy_sim::StrategyIntentConfigV1 decision_config{
+      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
+  auto decisions=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
+      dir/"decision.gqd",decision_config,dir/"reference.grf",
+      strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut);
+  const strategy_sim::NormalizedTopOfBookV1 quote{
+      quote_source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
+  assert(decisions->evaluate(quote,105).intent);
+  const auto candidate=decisions->candidate_receipt(0);
+  assert(candidate);
+
+  trading_sim::PreallocatedRiskOmsV1 state(1,1,2,2,4,1,2,1);
+  assert(state.preload_limit({1,10,99},4));
+  assert(state.preload_order(
+      {1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.seal());
+  const auto fingerprint=state.preload_fingerprint(7,11);
+  assert(fingerprint);
+  trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
+      grc1_path,{7,11,*fingerprint},2,2,4);
+  assert(grc1.start()==trading_sim::Grc1WorkerStartStatusV1::Ready);
+  assert(grc1.bind_owner());
+  trading_sim::CommitGateV1 old_gate(
+      state,trading_sim::make_grc1_worker_port(grc1),7,11);
+  assert(old_gate.initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+  const auto predecessor=old_gate.freeze_for_causal();
+  assert(predecessor && predecessor->sequence==0);
+  grc1.stop();
+  decisions.reset();
+  reference.reset();
+
+  const trading_sim::Grc2JournalBindingV1 binding{
+      {7,11,*fingerprint},*predecessor,{stream,source_file,0,0,0},
+      authority};
+  ems::GatewayClaimQueueV1 claims(1);
+  gateway_sim::AsyncSimulatedGatewayV1 gateway(
+      claims,1,nullptr,nullptr,nullptr,31);
+  assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(gateway.bind_response_owner());
+  std::atomic<bool> pause_worker{},pause_observed{};
+  execution_projection::PartitionStorageConfigV1 config{
+      ingress_path,grc1_path,grc2_path,anchor_path,binding,2,2,4,
+      execution_projection::PartitionStorageOpenModeV1::CreateNew};
+  config.hooks.pause_before_pop=&pause_worker;
+  config.hooks.pause_observed=&pause_observed;
+  config.route=execution_projection::PartitionRouteWiringV1{
+      dir/"routes.gro2",dir/"decision.gqd",decision_config,
+      dir/"reference.grf",*reference_cut,&claims};
+  execution_projection::AsyncPartitionStorageOwnerV1 storage(
+      config,registry,*manifest);
+  assert(storage.start()==
+         execution_projection::PartitionStorageStartStatusV1::Ready);
+  assert(storage.bind_owner());
+  execution_projection::AppliedIngressProjectionV1 projection(
+      state,stream,source_file);
+  execution_projection::Grc2CommitGateV1 gate(
+      state,projection,storage,binding,*predecessor);
+  assert(gate.initialize()==
+         execution_projection::Grc2GateInitStatusV1::Ready);
+  const runtime::EventEnvelopeV1 classified{701,1,7,90,1,86,0,1};
+  assert(storage.try_submit_non_economic(classified)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto classified_done=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(classified_done && classified_done->status==
+         execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic &&
+         classified_done->resolved);
+  const auto first=projection.apply(*classified_done->resolved);
+  assert(first.status==
+         execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
+         first.cut && first.cut->source.prefix.sequence==1);
+  const trading_sim::RiskOmsCommandV1 command{
+      1,11,candidate->intent,902,1,802};
+  assert(gate.submit(command,*first.cut).status==
+         execution_projection::Grc2GateSubmitStatusV1::TransportAccepted);
+  const auto durable=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(durable && durable->status==
+         execution_projection::PartitionStorageCompletionStatusV1::CausalDurable);
+  const auto admitted=gate.on_completion(*durable);
+  assert(admitted.status==
+         execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
+         admitted.route_permit && state.reserved_lots({1,10,99})==4);
+  pause_worker.store(true,std::memory_order_release);
+  const auto pause_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!pause_observed.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now()<pause_deadline)
+    std::this_thread::yield();
+  assert(pause_observed.load(std::memory_order_acquire));
+  {
+    runtime::HotPathIoScopeV1 hot_path;
+    assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
+           execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
+           execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    assert(storage.try_submit_route_ready(87,*admitted.route_permit,0,31)==
+           execution_projection::PartitionStorageSubmitStatusV1::Backpressure);
+  }
+  pause_worker.store(false,std::memory_order_release);
+  const auto ready=wait_for<execution_projection::PartitionStorageCompletionV1>(
+      [&] { return storage.try_poll(); });
+  assert(ready && ready->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteReady);
+  const auto claimed=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(claimed && claimed->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
+  const auto handoff=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+      [&] { return gateway.try_poll(); });
+  assert(handoff && handoff->plan.plan_id==86);
+  const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+      handoff->plan,stream,2,702,602,31,4,100);
+  assert(fill);
+  assert(storage.try_submit_trade(*fill)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto fill_done=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(fill_done && fill_done->status==
+         execution_projection::PartitionStorageCompletionStatusV1::IngressApplied &&
+         fill_done->resolved);
+  const auto applied=projection.apply(*fill_done->resolved);
+  assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied &&
+         applied.cut && applied.cut->source.prefix.sequence==2 &&
+         state.reserved_lots({1,10,99})==0 &&
+         state.position_lots(1,10,99)==4 &&
+         state.order_view(1,902)->executed==4);
+  auto wrong_session=gateway_sim::SimulatedGatewayV1::fill(
+      handoff->plan,stream,3,703,603,31,1,100);
+  assert(wrong_session);
+  wrong_session->venue_session_id=32;
+  assert(storage.try_submit_trade(*wrong_session)==
+         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const auto rejected=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(rejected && rejected->status==
+         execution_projection::PartitionStorageCompletionStatusV1::Unavailable &&
+         !rejected->resolved && storage.faulted() &&
+         state.reserved_lots({1,10,99})==0 &&
+         state.position_lots(1,10,99)==4 &&
+         state.order_view(1,902)->executed==4);
+  storage.stop();
+  gateway.stop();
+  std::filesystem::remove_all(dir);
 }
 }
 
@@ -167,15 +368,40 @@ int main() {
   const auto predecessor=old_gate.freeze_for_causal();
   assert(predecessor && predecessor->sequence==1);
   grc1.stop();
-  decisions.reset();
-  reference.reset();
 
   const trading_sim::Grc2JournalBindingV1 binding{
       {7,11,*fingerprint},*predecessor,
       {stream,source_file,0,0,0},authority};
+  ems::GatewayClaimQueueV1 worker_claims(1);
+  gateway_sim::AsyncSimulatedGatewayV1 worker_gateway(
+      worker_claims,1,nullptr,nullptr,nullptr,31);
+  assert(worker_gateway.start()==
+         gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(worker_gateway.bind_response_owner());
   execution_projection::PartitionStorageConfigV1 config{
       ingress_path,grc1_path,grc2_path,anchor_path,binding,2,2,4,
       execution_projection::PartitionStorageOpenModeV1::CreateNew};
+  config.route=execution_projection::PartitionRouteWiringV1{
+      dir/"worker-routes.gro2",dir/"decision.gqd",decision_config,
+      dir/"reference.grf",*reference_cut,&worker_claims};
+  {
+    auto aliased=config;
+    aliased.route->gro2_path=manifest_path;
+    execution_projection::AsyncPartitionStorageOwnerV1 invalid_storage(
+        aliased,registry,*manifest);
+    assert(invalid_storage.start()==
+           execution_projection::PartitionStorageStartStatusV1::InvalidConfig);
+  }
+  {
+    execution_projection::AsyncPartitionStorageOwnerV1 busy_storage(
+        config,registry,*manifest);
+    assert(busy_storage.start()==
+           execution_projection::PartitionStorageStartStatusV1::WriterBusy);
+    assert(!std::filesystem::exists(grc2_path) &&
+           !std::filesystem::exists(anchor_path));
+  }
+  decisions.reset();
+  reference.reset();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
   assert(storage.start()==
@@ -195,18 +421,8 @@ int main() {
           [&] { return storage.try_poll(); });
   assert(ingress_done && ingress_done->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic &&
-         ingress_done->ingress);
-  std::optional<execution_projection::ResolvedIngressEventV1> resolved;
-  std::thread resolver_thread([&] {
-    execution_projection::BackgroundIngressResolverV1 resolver(
-        *manifest,registry);
-    const auto result=resolver.resolve(*ingress_done->ingress);
-    assert(result.status==execution_projection::ResolveStatusV1::Resolved);
-    resolved=result.event;
-  });
-  resolver_thread.join();
-  assert(resolved);
-  const auto applied=projection.apply(*resolved);
+         ingress_done->ingress && ingress_done->resolved);
+  const auto applied=projection.apply(*ingress_done->resolved);
   assert(applied.status==
          execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
          applied.cut && applied.cut->source.prefix.sequence==1);
@@ -223,6 +439,32 @@ int main() {
   assert(admitted.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted.route_permit && state.reserved_lots({1,10,99})==8);
+  {
+    runtime::HotPathIoScopeV1 hot_path;
+    assert(storage.try_submit_route_ready(
+        84,*admitted.route_permit,1,31)==
+        execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  }
+  const auto worker_ready=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(worker_ready && worker_ready->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteReady);
+  {
+    runtime::HotPathIoScopeV1 hot_path;
+    assert(storage.try_submit_route_claim(
+        84,*admitted.route_permit,1,31)==
+        execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  }
+  const auto worker_claimed=wait_for<
+      execution_projection::PartitionStorageCompletionV1>(
+          [&] { return storage.try_poll(); });
+  assert(worker_claimed && worker_claimed->status==
+         execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
+  const auto worker_response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+      [&] { return worker_gateway.try_poll(); });
+  assert(worker_response && worker_response->plan.plan_id==84 &&
+         worker_response->plan.expected_venue_session_id==31);
   const trading_sim::RiskOmsCommandV1 command_c{
       3,13,candidate_c->intent,903,1,803};
   assert(gate.submit(command_c,*applied.cut).status==
@@ -237,6 +479,7 @@ int main() {
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted_c.route_permit && state.reserved_lots({1,10,99})==12);
   storage.stop();
+  worker_gateway.stop();
 
   // Kill a separate process after Unknown fsync but before the reserved
   // Gateway slot becomes visible. Recovery must keep Unknown one-way.
@@ -512,4 +755,5 @@ int main() {
       93,report_source));
   gateway.stop();
   std::filesystem::remove_all(dir);
+  worker_economic_route_flow();
 }

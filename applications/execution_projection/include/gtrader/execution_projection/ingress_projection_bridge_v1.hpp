@@ -12,6 +12,7 @@
 namespace gtrader::execution_projection {
 class OwnedIngressBridgeV1;
 class CausalRecoveryV1;
+class Grc2RouteOutboxV1;
 
 // Immutable value copied from the storage side to the owner. Its route
 // binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
@@ -45,6 +46,7 @@ struct ResolveIngressResultV1 {
 // from the business owner or inside HotPathIoScopeV1.
 class BackgroundIngressResolverV1 {
   const ems::DurableGrc1RouteOutboxV1* outbox_{};
+  const Grc2RouteOutboxV1* grc2_outbox_{};
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   std::thread::id thread_;
@@ -59,6 +61,12 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry) noexcept
       :manifest_(manifest),registry_(registry),
+       thread_(std::this_thread::get_id()) {}
+  BackgroundIngressResolverV1(
+      const Grc2RouteOutboxV1& outbox,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) noexcept
+      :grc2_outbox_(&outbox),manifest_(manifest),registry_(registry),
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;

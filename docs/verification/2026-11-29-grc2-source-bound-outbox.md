@@ -23,6 +23,12 @@ single-source simulation, not an end-to-end or production acceptance.
 - The same Outbox can resolve a persisted GRC1 V2 Unknown plan under its
   existing manifest/registry binding, with an additional verified historical
   prefix from the active single-source Ingress journal.
+- The optional route wiring lets the existing partition storage worker own
+  the fixed GQD1/GRF1 evidence and GRO2 writer with the active Ingress and
+  GRC2 journals. Business-thread Ready and Claim requests copy a typed permit
+  through the preallocated ring. The worker also resolves classified Ingress
+  events against that GRO2 owner before copying a bound event to the business
+  thread.
 
 ## Verification observed
 
@@ -41,18 +47,27 @@ single-source simulation, not an end-to-end or production acceptance.
   pending claims and signals the parent. The parent kills it, recovers the V3
   Ready/Unknown pair, and confirms another claim returns AlreadyUnknown
   without publishing.
+- The worker fixture verifies a busy GQD1 writer prevents startup before
+  GRC2 files are created, a full route request ring returns Backpressure,
+  and an aliased GRO2/manifest path is invalid. Its simulated
+  GRC2 Ready → durable route → Gateway handoff → classified fill chain
+  applies one fill to Risk/OMS/Position. A wrong-session report produces no
+  resolved trade or business-state change and faults the storage owner for
+  recovery.
 - macOS Debug full build and CTest: 68/68 passed.
 - macOS Release full build and CTest: 68/68 passed.
 - `git diff --check`: passed.
 - Independent read-only review found the original GQD1 ownership test gap
   and noncanonical CRC acceptance; both received covering tests and fixes.
-- Draft PR head `ad32f99` had four successful CI matrix jobs. The V2 lookup
-  and full-queue/file-replacement changes in this update need fresh
-  exact-head CI after push.
+- Draft PR head `40135f1` had successful Ubuntu/macOS Debug/Release CI.
+  The worker-owned route processing in this update needs fresh exact-head
+  CI after push.
 
 ## Remaining before merge or Issue acceptance
 
-The running storage owner does not yet own GRO2/GQD1/GRF1 route processing
-or accept bounded route requests. Interleaved restart and B fill projection
-tests remain. There is no real venue ACK or live trading path.
+Interleaved restart still opens a separate legacy V2 GRO2 reader and must be
+converted to the worker-owned V2/V3 lookup before the route-enabled recovery
+path can be used. More route-specific completion-ring, producer ownership,
+fault and latency evidence remains. There is no real venue ACK or live
+trading path.
 Issue #73 remains open.

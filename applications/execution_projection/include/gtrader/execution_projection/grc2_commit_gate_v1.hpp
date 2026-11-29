@@ -2,6 +2,7 @@
 
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
+#include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -26,28 +27,6 @@ struct Grc2GateSubmitResultV1 {
 };
 enum class Grc2GateCompletionStatusV1 : std::uint8_t {
   Ignored,BusinessApplied,RetryCut,Faulted,WrongThread
-};
-// This process-local value is minted only after the owner applies a witnessed
-// Ready command. The storage worker must still revalidate durable evidence.
-class Grc2RoutePermitV1 {
-  friend class Grc2CommitGateV1;
-  friend class CausalRecoveryV1;
-  trading_sim::Grc2JournalAckV1 ack_{};
-  risk::AdmissionV1 admission_{};
-  oms::ReservationView hold_{};
-  Grc2RoutePermitV1(trading_sim::Grc2JournalAckV1 ack,
-      risk::AdmissionV1 admission,oms::ReservationView hold) noexcept
-      :ack_(ack),admission_(admission),hold_(hold) {}
-public:
-  [[nodiscard]] const trading_sim::Grc2JournalAckV1& ack() const noexcept {
-    return ack_;
-  }
-  [[nodiscard]] const risk::AdmissionV1& admission() const noexcept {
-    return admission_;
-  }
-  [[nodiscard]] const oms::ReservationView& hold() const noexcept {
-    return hold_;
-  }
 };
 struct Grc2GateCompletionResultV1 {
   Grc2GateCompletionStatusV1 status{
