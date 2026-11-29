@@ -16,6 +16,11 @@ std::atomic<bool> replace_during_manifest_sync{false};
 std::atomic<int> replacements{0};
 std::atomic<bool> fail_during_manifest_sync{false};
 std::atomic<int> failed_syncs{0};
+std::atomic<bool> register_during_manifest_sync{false};
+std::atomic<int> registrations_during_sync{0};
+std::atomic<bool> registration_during_sync_succeeded{false};
+gtrader::execution_flow::DurableIngressSourceRegistry* racing_registry{};
+const gtrader::execution::ExecutionIngressJournal* racing_ingress{};
 std::string manifest_name;
 std::string wal_name;
 std::string detached_name;
@@ -42,6 +47,16 @@ extern "C" int fsync(int descriptor) {
     ++failed_syncs;
     errno=EIO;
     return -1;
+  }
+  if (register_during_manifest_sync.load() &&
+      ::fstat(descriptor,&held)==0 && S_ISREG(held.st_mode) &&
+      ::lstat(manifest_name.c_str(),&named)==0 &&
+      held.st_dev==named.st_dev && held.st_ino==named.st_ino) {
+    register_during_manifest_sync=false;
+    ++registrations_during_sync;
+    registration_during_sync_succeeded.store(
+        racing_registry && racing_ingress &&
+        racing_registry->register_source(*racing_ingress));
   }
   using Sync=int (*)(int);
   static const Sync real_sync=[] {
@@ -126,6 +141,35 @@ int main() {
     assert(reconciled && reconciled->matches(sources));
     assert(!execution_flow::DurableSourceManifestV1::publish_next(
         second_path,2,sources,{old_stream,new_stream},*first));
+  }
+  {
+    const auto race_dir=dir/"registration-race";
+    fs::create_directory(race_dir);
+    const auto race_manifest=race_dir/"generation-1.gtm";
+    const execution::IngressStreamV1 old_stream{1,96,13,50};
+    const execution::IngressStreamV1 new_stream{1,96,13,51};
+    execution_flow::DurableIngressSourceRegistry sources(
+        race_dir/"sources.gts");
+    execution::ExecutionIngressJournal old_source(
+        race_dir/"old.wal",old_stream);
+    execution::ExecutionIngressJournal new_source(
+        race_dir/"new.wal",new_stream);
+    assert(old_source.healthy() && new_source.healthy() &&
+           sources.register_source(old_source));
+    manifest_name=race_manifest.string();
+    racing_registry=&sources;
+    racing_ingress=&new_source;
+    register_during_manifest_sync=true;
+    const auto published=execution_flow::DurableSourceManifestV1::publish(
+        race_manifest,1,sources,{old_stream});
+    assert(!published && registrations_during_sync==1 &&
+           registration_during_sync_succeeded &&
+           sources.sources().size()==2 && fs::exists(race_manifest));
+    const auto recovered=execution_flow::DurableSourceManifestV1::recover(
+        race_manifest);
+    assert(recovered && !recovered->matches(sources));
+    racing_registry=nullptr;
+    racing_ingress=nullptr;
   }
   fs::remove_all(dir);
 }
