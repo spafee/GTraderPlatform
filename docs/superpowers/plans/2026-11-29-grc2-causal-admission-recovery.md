@@ -47,6 +47,7 @@
 
 - [ ] Test partial write, fsync failure, uncertain tail, replacement, wrong predecessor, queue saturation, stop with unresolved IDs, and nonblocking owner submission.
 - [ ] Implement, run target Debug/Release tests, commit.
+- [x] Implement the synchronous storage-thread GRC2 journal and test short write, failed sync without ACK, restart replay, file replacement, corrupted tail, binding mismatch, writer lock, monotone cuts, and recovery capacity. Debug/Release targeted CTest each 2/2. The shared asynchronous owner and its ring/fault tests remain to be done.
 
 ### Task 3: Freeze GRC1 and admit only behind a verified cut
 
