@@ -248,7 +248,8 @@ int main() {
     std::fprintf(stderr,
         "{\"scenario\":\"bridge\",\"capacity\":2,"
         "\"iterations\":%llu,\"transport_ns\":%llu,"
-        "\"durable_ns\":0,\"gateway_ns\":0,\"allocations\":%zu,"
+        "\"durable_ns\":0,\"gateway_ns\":0,"
+        "\"gateway_side_ns\":0,\"allocations\":%zu,"
         "\"publish_ns\":%llu,\"take_apply_ns\":%llu,"
         "\"batch_elapsed_ns\":%llu}\n",
         iterations,static_cast<unsigned long long>(publish_ns+take_total),

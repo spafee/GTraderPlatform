@@ -30,6 +30,7 @@ jobs:
           python3 tools/benchmark_grc2_offline.py --binary build/gtrader_grc2_route_outbox_v1_test --warmup 1 --runs 8 --output "${RUNNER_TEMP}/grc2-offline-smoke.json"
           python3 tests/spsc_migration_benchmark_test.py
           python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario bridge --capacity 2 --iterations 1000 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-bridge-smoke.json"
+          python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario grc1_claim --capacity 1 --iterations 1 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-grc1-smoke.json"
       - name: Trace GRC2 business-thread storage syscalls
         if: runner.os == 'Linux'
         run: |
@@ -52,5 +53,14 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window bridge_take_apply.*open(at|at2)?\(.*"/dev/null"' injected-spsc-trace.log
           python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_owned_ingress_bridge_v1_test --window bridge_take_apply
+      - name: Trace migrated Gateway claim window
+        if: runner.os == 'Linux'
+        run: |
+          if python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_durable_grc1_route_outbox_v1_test --window gateway_claim --inject > injected-gateway-trace.log 2>&1; then
+            cat injected-gateway-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window gateway_claim.*open(at|at2)?\(.*"/dev/null"' injected-gateway-trace.log
+          python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_durable_grc1_route_outbox_v1_test --window gateway_claim
       - name: Repeat durable outbox corruption test
         run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure

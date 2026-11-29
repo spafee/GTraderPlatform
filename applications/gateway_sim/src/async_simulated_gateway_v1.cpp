@@ -9,11 +9,11 @@ AsyncSimulatedGatewayV1::AsyncSimulatedGatewayV1(
     std::atomic<bool>* pause_before_pop,
     std::atomic<bool>* pause_before_bind,
     std::atomic<bool>* entered_before_bind,
-    std::uint64_t venue_session_id)
+    std::uint64_t venue_session_id,AsyncGatewayTraceHookV1 trace_hook)
     :claims_(claims),pause_before_pop_(pause_before_pop),
      pause_before_bind_(pause_before_bind),
      entered_before_bind_(entered_before_bind),
-     venue_session_id_(venue_session_id) {
+     venue_session_id_(venue_session_id),trace_hook_(trace_hook) {
   if (!response_capacity ||
       response_capacity>std::numeric_limits<std::uint64_t>::max()/2)
     return;
@@ -52,7 +52,10 @@ void AsyncSimulatedGatewayV1::run() noexcept {
       std::this_thread::yield();
       continue;
     }
+    if (trace_hook_.before) trace_hook_.before(trace_hook_.context);
     const auto claim=claims_.try_pop();
+    if (trace_hook_.after)
+      trace_hook_.after(trace_hook_.context,claim.has_value());
     if (!claim) {
       // A different session's claim remains queued for reconciliation.
       if (stop_requested_.load(std::memory_order_acquire) &&

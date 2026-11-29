@@ -25,6 +25,7 @@ class SampleContractTest(unittest.TestCase):
         line = json.dumps({
             "scenario": "bridge", "capacity": 2, "iterations": 1,
             "transport_ns": 42, "durable_ns": 0, "gateway_ns": 0,
+            "gateway_side_ns": 0,
             "allocations": 0, "publish_ns": 17, "take_apply_ns": 25,
             "batch_elapsed_ns": 50,
         })
@@ -32,6 +33,7 @@ class SampleContractTest(unittest.TestCase):
         claim = json.dumps({
             "scenario": "grc1_claim", "capacity": 1, "iterations": 1,
             "transport_ns": 80, "durable_ns": 60, "gateway_ns": 20,
+            "gateway_side_ns": 7,
             "allocations": None, "publish_ns": None,
             "take_apply_ns": None, "batch_elapsed_ns": None,
         })
@@ -62,6 +64,7 @@ class SampleContractTest(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "print('{\"scenario\":\"bridge\",\"capacity\":2,\"iterations\":1,"
                 "\"transport_ns\":42,\"durable_ns\":0,\"gateway_ns\":0,"
+                "\"gateway_side_ns\":0,"
                 "\"allocations\":0,\"publish_ns\":17,\"take_apply_ns\":25,"
                 "\"batch_elapsed_ns\":50}')\n"
             )

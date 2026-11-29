@@ -23,6 +23,13 @@ struct AsyncGatewayResponseV1 {
   ems::RoutePlanV1 plan{};
 };
 
+// Optional offline fixture hook around the Gateway thread's claim take.
+struct AsyncGatewayTraceHookV1 {
+  void (*before)(void*) noexcept{};
+  void (*after)(void*,bool) noexcept{};
+  void* context{};
+};
+
 // Offline handoff observer. A response means only that the simulated
 // Gateway consumed a durably published claim; it is not a venue ACK.
 class AsyncSimulatedGatewayV1 {
@@ -35,6 +42,7 @@ class AsyncSimulatedGatewayV1 {
   std::atomic<bool>* pause_before_bind_{};
   std::atomic<bool>* entered_before_bind_{};
   std::uint64_t venue_session_id_{};
+  AsyncGatewayTraceHookV1 trace_hook_{};
   std::thread worker_;
   std::thread::id response_owner_{};
   bool response_owner_bound_{},ever_started_{},valid_{};
@@ -45,7 +53,8 @@ public:
                           std::atomic<bool>* pause_before_pop=nullptr,
                           std::atomic<bool>* pause_before_bind=nullptr,
                           std::atomic<bool>* entered_before_bind=nullptr,
-                          std::uint64_t venue_session_id=0);
+                          std::uint64_t venue_session_id=0,
+                          AsyncGatewayTraceHookV1 trace_hook={});
   ~AsyncSimulatedGatewayV1();
   AsyncSimulatedGatewayV1(const AsyncSimulatedGatewayV1&)=delete;
   AsyncSimulatedGatewayV1& operator=(const AsyncSimulatedGatewayV1&)=delete;

@@ -16,9 +16,9 @@ import tempfile
 import time
 
 FIELDS = ("scenario", "capacity", "iterations", "transport_ns",
-          "durable_ns", "gateway_ns", "allocations", "publish_ns",
+          "durable_ns", "gateway_ns", "gateway_side_ns", "allocations", "publish_ns",
           "take_apply_ns", "batch_elapsed_ns")
-TIMINGS = ("transport_ns", "durable_ns", "gateway_ns", "publish_ns",
+TIMINGS = ("transport_ns", "durable_ns", "gateway_ns", "gateway_side_ns", "publish_ns",
            "take_apply_ns")
 
 
@@ -32,7 +32,7 @@ def parse_sample(line: str, scenario: str, capacity: int) -> dict:
     if sample["scenario"] != scenario or sample["capacity"] != capacity:
         raise ValueError("fixture identity differs from request")
     for key in ("capacity", "iterations", "transport_ns", "durable_ns",
-                "gateway_ns"):
+                "gateway_ns", "gateway_side_ns"):
         if type(sample[key]) is not int or sample[key] < 0:
             raise ValueError(f"invalid {key}")
     if sample["allocations"] is not None and (
@@ -41,6 +41,8 @@ def parse_sample(line: str, scenario: str, capacity: int) -> dict:
     if scenario == "bridge" and sample["allocations"] is None:
         raise ValueError("bridge fixture must count owner allocations")
     if scenario == "bridge":
+        if sample["gateway_side_ns"] != 0:
+            raise ValueError("bridge has no Gateway claim")
         for key in ("publish_ns", "take_apply_ns", "batch_elapsed_ns"):
             if type(sample[key]) is not int or sample[key] < 0:
                 raise ValueError(f"invalid {key}")
@@ -49,6 +51,8 @@ def parse_sample(line: str, scenario: str, capacity: int) -> dict:
             raise ValueError("transport is not the sum of its two phases")
         if sample["batch_elapsed_ns"] == 0:
             raise ValueError("batch elapsed time must be positive")
+    elif sample["gateway_side_ns"] == 0:
+        raise ValueError("GRC1 Gateway-side interval is missing")
     elif any(sample[key] is not None for key in
              ("publish_ns", "take_apply_ns", "batch_elapsed_ns")):
         raise ValueError("GRC1 has no in-process bridge batch")
@@ -148,7 +152,8 @@ def create_report(binary: Path, scenario: str, capacity: int,
             "bridge in-process successful publish plus owner take/apply; "
             "batch throughput excludes durable setup" if scenario == "bridge"
             else "recovered durable claim plus caller-side remaining Gateway poll; "
-                 "transport includes durable wait; Gateway-side interval unavailable"
+                 "separate Gateway-thread successful try_pop interval; "
+                 "transport includes durable wait"
         ),
         "samples": samples,
     }

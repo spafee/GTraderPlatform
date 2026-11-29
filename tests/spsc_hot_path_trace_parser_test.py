@@ -46,6 +46,24 @@ class ParserTest(unittest.TestCase):
                 with self.assertRaises(TraceViolation):
                     self.check(owner, worker)
 
+    def test_gateway_claim_window_and_negative_cases(self):
+        label = "gateway_claim"
+        begin = marker("BEGIN", label)
+        end = marker("END", label)
+        self.assertEqual(self.check(begin + "\n" + end + "\n",
+                                    'fsync(5) = 0\n', label), 1)
+        for owner, worker in (
+            ("", ""),
+            (begin + "\n", ""),
+            (begin + "\n", end + "\n"),
+            (begin + '\nopenat(AT_FDCWD, "/dev/null", O_RDONLY) = 3\n'
+             + end + "\n", ""),
+            (begin + "\n" + marker("END", label, returned=1) + "\n", ""),
+        ):
+            with self.subTest(owner=owner, worker=worker):
+                with self.assertRaises(TraceViolation):
+                    self.check(owner, worker, label)
+
 
 if __name__ == "__main__":
     unittest.main()

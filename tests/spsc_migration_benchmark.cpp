@@ -54,7 +54,8 @@ bool run_fixture(const std::filesystem::path& binary,
 }
 
 struct Sample {
-  unsigned long long iterations{},transport{},durable{},gateway{},allocations{},
+  unsigned long long iterations{},transport{},durable{},gateway{},
+      gateway_side{},allocations{},
       publish{},take_apply{},batch_elapsed{};
 };
 bool parse_sample(std::string_view scenario,const std::string& output,
@@ -70,6 +71,7 @@ bool parse_sample(std::string_view scenario,const std::string& output,
     fields=std::sscanf(line.c_str(),
         "{\"scenario\":\"bridge\",\"capacity\":2,\"iterations\":%llu,"
         "\"transport_ns\":%llu,\"durable_ns\":0,\"gateway_ns\":0,"
+        "\"gateway_side_ns\":0,"
         "\"allocations\":%llu,\"publish_ns\":%llu,"
         "\"take_apply_ns\":%llu,\"batch_elapsed_ns\":%llu}%n",
         &sample.iterations,&sample.transport,&sample.allocations,
@@ -80,12 +82,14 @@ bool parse_sample(std::string_view scenario,const std::string& output,
     fields=std::sscanf(line.c_str(),
         "{\"scenario\":\"grc1_claim\",\"capacity\":1,\"iterations\":%llu,"
         "\"transport_ns\":%llu,\"durable_ns\":%llu,"
-        "\"gateway_ns\":%llu,\"allocations\":null,"
+        "\"gateway_ns\":%llu,\"gateway_side_ns\":%llu,"
+        "\"allocations\":null,"
         "\"publish_ns\":null,\"take_apply_ns\":null,"
         "\"batch_elapsed_ns\":null}%n",
         &sample.iterations,&sample.transport,&sample.durable,
-        &sample.gateway,&consumed);
-    if (fields!=4 || sample.transport!=sample.durable+sample.gateway)
+        &sample.gateway,&sample.gateway_side,&consumed);
+    if (fields!=5 || !sample.gateway_side ||
+        sample.transport!=sample.durable+sample.gateway)
       return false;
   }
   return consumed>0 &&
@@ -129,7 +133,8 @@ int main(int argc,char** argv) {
   if (scenario=="bridge")
     std::printf("{\"scenario\":\"bridge\",\"capacity\":2,"
         "\"iterations\":%llu,\"transport_ns\":%llu,"
-        "\"durable_ns\":0,\"gateway_ns\":0,\"allocations\":%llu,"
+        "\"durable_ns\":0,\"gateway_ns\":0,"
+        "\"gateway_side_ns\":0,\"allocations\":%llu,"
         "\"publish_ns\":%llu,\"take_apply_ns\":%llu,"
         "\"batch_elapsed_ns\":%llu}\n",
         iterations,sample.transport,sample.allocations,sample.publish,
@@ -138,7 +143,9 @@ int main(int argc,char** argv) {
     std::printf("{\"scenario\":\"grc1_claim\",\"capacity\":1,"
         "\"iterations\":%llu,\"transport_ns\":%llu,"
         "\"durable_ns\":%llu,\"gateway_ns\":%llu,"
+        "\"gateway_side_ns\":%llu,"
         "\"allocations\":null,\"publish_ns\":null,"
         "\"take_apply_ns\":null,\"batch_elapsed_ns\":null}\n",
-        iterations,sample.transport,sample.durable,sample.gateway);
+        iterations,sample.transport,sample.durable,sample.gateway,
+        sample.gateway_side);
 }
