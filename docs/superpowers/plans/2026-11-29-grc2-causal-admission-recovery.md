@@ -66,8 +66,8 @@
 
 **Interfaces:** Recovery validates the immutable GRC1 predecessor and exact current source/manifest, replays GRC1, then applies classified Ingress records through each GRC2 bound cut before applying that command; after the last command it applies remaining classified records. It verifies historical GTW prefixes with `ExecutionIngressJournal::validates_complete_prefix_cut` and resolves each economic report to a persisted GRO2 V2 Unknown binding. It enables fresh work only after all records match.
 
-- [ ] Test repeated restart, old cut beyond WAL, changed predecessor, admission depending on a later fill, duplicate execution, non-economic event, source replacement/truncation and incomplete classification.
-- [ ] Implement and run Debug/Release targets; commit.
+- [x] Test repeated restart, old cut beyond WAL, changed predecessor, admission depending on a later fill, duplicate execution, non-economic event, source replacement/truncation and incomplete classification.
+- [x] Implement and run Debug/Release targets; commit.
 
 ### Task 5: End-to-end gate and delivery
 

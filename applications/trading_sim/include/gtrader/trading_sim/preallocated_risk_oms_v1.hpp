@@ -11,7 +11,10 @@
 #include <thread>
 #include <vector>
 
-namespace gtrader::execution_projection { class Grc2CommitGateV1; }
+namespace gtrader::execution_projection {
+class Grc2CommitGateV1;
+class CausalRecoveryV1;
+}
 
 namespace gtrader::trading_sim {
 
@@ -92,6 +95,7 @@ public:
 class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
   friend class execution_projection::Grc2CommitGateV1;
+  friend class execution_projection::CausalRecoveryV1;
   static constexpr std::uint32_t kRouteFrozen=1U<<31;
   struct LimitSlot {
     risk::QuantityRiskScopeV1 scope{};

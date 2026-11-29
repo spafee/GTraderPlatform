@@ -10,6 +10,7 @@
 #include <thread>
 
 namespace gtrader::execution_projection {
+class CausalRecoveryV1;
 
 // Immutable value copied from the storage side to the owner. Its route
 // binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
@@ -41,7 +42,7 @@ struct ResolveIngressResultV1 {
 // owns the Outbox WAL. resolve() may check the file and must never be called
 // from the business owner or inside HotPathIoScopeV1.
 class BackgroundIngressResolverV1 {
-  const ems::DurableGrc1RouteOutboxV1& outbox_;
+  const ems::DurableGrc1RouteOutboxV1* outbox_{};
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   std::thread::id thread_;
@@ -50,7 +51,12 @@ public:
       const ems::DurableGrc1RouteOutboxV1& outbox,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry) noexcept
-      :outbox_(outbox),manifest_(manifest),registry_(registry),
+      :outbox_(&outbox),manifest_(manifest),registry_(registry),
+       thread_(std::this_thread::get_id()) {}
+  BackgroundIngressResolverV1(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) noexcept
+      :manifest_(manifest),registry_(registry),
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;
@@ -76,12 +82,17 @@ struct ApplyIngressResultV1 {
 // One owner-thread, single-source live cut. Startup with existing facts needs
 // interleaved GRC2 recovery before this component can authorize new work.
 class AppliedIngressProjectionV1 {
+  friend class CausalRecoveryV1;
   trading_sim::PreallocatedRiskOmsV1& state_;
   execution::IngressStreamV1 stream_{};
   execution::IngressFileIdentityV1 file_{};
   std::thread::id owner_{};
   std::uint64_t sequence_{},byte_size_{},generation_{1},issuer_id_{};
   std::optional<ResolvedIngressEventV1> last_;
+  bool recovering_{};
+  [[nodiscard]] bool begin_recovery() noexcept;
+  [[nodiscard]] bool finish_recovery(
+      const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
 public:
   AppliedIngressProjectionV1(trading_sim::PreallocatedRiskOmsV1& state,
       execution::IngressStreamV1 stream,

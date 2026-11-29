@@ -204,6 +204,7 @@ endif()
 add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/ingress_projection_bridge_v1.cpp
   applications/execution_projection/src/grc2_commit_gate_v1.cpp
+  applications/execution_projection/src/causal_recovery_v1.cpp
   applications/execution_projection/src/partition_storage_owner_v1.cpp)
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
@@ -294,6 +295,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME grc2_commit_gate_v1
     COMMAND gtrader_grc2_commit_gate_v1_test)
+  add_executable(gtrader_causal_recovery_v1_test
+    tests/causal_recovery_v1_test.cpp)
+  target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_causal_recovery_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME causal_recovery_v1
+    COMMAND gtrader_causal_recovery_v1_test)
   add_executable(gtrader_ingress_projection_bridge_v1_test
     tests/ingress_projection_bridge_v1_test.cpp)
   target_link_libraries(gtrader_ingress_projection_bridge_v1_test PRIVATE

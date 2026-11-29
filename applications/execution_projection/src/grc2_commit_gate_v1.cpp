@@ -75,6 +75,51 @@ Grc2GateInitStatusV1 Grc2CommitGateV1::initialize() noexcept {
   return Grc2GateInitStatusV1::Ready;
 }
 
+bool Grc2CommitGateV1::resume_recovered(
+    std::span<const trading_sim::Grc2JournalAckV1> recovered) noexcept {
+  if (initialized_ || faulted_ ||
+      !trading_sim::valid_grc2_journal_binding(binding_) ||
+      !(binding_.predecessor==frozen_predecessor_) ||
+      !state_.causal_transition_frozen_ ||
+      !storage_.owner_ready() ||
+      recovered.size()!=storage_.recovered_grc2().size()) {
+    fail();
+    return false;
+  }
+  const auto fingerprint=state_.preload_fingerprint(
+      binding_.identity.partition,binding_.identity.epoch);
+  if (!fingerprint || *fingerprint!=binding_.identity.preload_fingerprint) {
+    fail();
+    return false;
+  }
+  for (const auto& ack:recovered) {
+    const auto frame=trading_sim::encode_grc2(ack.record);
+    if (!frame || ack.record.identity!=binding_.identity ||
+        !(ack.record.predecessor==binding_.predecessor) ||
+        !(ack.record.source_authority==binding_.source_authority) ||
+        ack.record.sequence!=next_sequence_ ||
+        byte_cut_>std::numeric_limits<std::uint64_t>::max()-frame->size() ||
+        ack.byte_cut!=byte_cut_+frame->size() ||
+        !ack.device || !ack.inode ||
+        (file_device_ && (ack.device!=file_device_ ||
+                          ack.inode!=file_inode_)) ||
+        ack.frame_crc!=frame_crc(*frame) ||
+        ack.prefix_crc!=~crc_update(crc_running_,*frame) ||
+        next_sequence_==std::numeric_limits<std::uint64_t>::max()) {
+      fail();
+      return false;
+    }
+    crc_running_=crc_update(crc_running_,*frame);
+    byte_cut_=ack.byte_cut;
+    file_device_=ack.device;
+    file_inode_=ack.inode;
+    ++next_sequence_;
+  }
+  owner_=std::this_thread::get_id();
+  initialized_=true;
+  return true;
+}
+
 bool Grc2CommitGateV1::matches_current_cut(
     const std::optional<AppliedIngressCutV1>& cut,
     trading_sim::Grc2IngressCutV1& ingress) const noexcept {

@@ -198,6 +198,7 @@ PartitionStorageStartStatusV1 AsyncPartitionStorageOwnerV1::start() noexcept {
   if (ever_started_ || submit_state_.load(std::memory_order_acquire)&1U)
     return PartitionStorageStartStatusV1::AlreadyStarted;
   ever_started_=true;
+  start_thread_=std::this_thread::get_id();
   try {
     worker_=std::thread([this] { run(); });
   } catch (...) {
@@ -219,6 +220,22 @@ bool AsyncPartitionStorageOwnerV1::bind_owner() noexcept {
   owner_=std::this_thread::get_id();
   owner_bound_=true;
   return true;
+}
+
+bool AsyncPartitionStorageOwnerV1::activate_recovered(
+    const trading_sim::Grc2IngressCutV1& final_cut) noexcept {
+  if (start_thread_!=std::this_thread::get_id() ||
+      start_status_.load(std::memory_order_acquire)!=
+          PartitionStorageStartStatusV1::RecoveryRequired ||
+      recovery_activation_requested_.load(std::memory_order_acquire) ||
+      stop_requested_.load(std::memory_order_acquire)) return false;
+  recovery_activation_cut_=final_cut;
+  recovery_activation_requested_.store(true,std::memory_order_release);
+  while (!ready_.load(std::memory_order_acquire) &&
+         !faulted_.load(std::memory_order_acquire) &&
+         !stop_requested_.load(std::memory_order_acquire))
+    std::this_thread::yield();
+  return ready_.load(std::memory_order_acquire) && !faulted();
 }
 
 PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
@@ -518,9 +535,23 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     ready_.store(!recovery_required,std::memory_order_release);
     startup_done_.store(true,std::memory_order_release);
     if (recovery_required) {
-      while (!stop_requested_.load(std::memory_order_acquire))
+      while (!stop_requested_.load(std::memory_order_acquire) &&
+             !recovery_activation_requested_.load(std::memory_order_acquire))
         std::this_thread::yield();
-      return;
+      if (stop_requested_.load(std::memory_order_acquire)) return;
+      if (!grc2->healthy() || !anchor->healthy() ||
+          !predecessor_matches(predecessor.fd,config_.grc1_path,
+                               config_.binding) ||
+          !source_authority_matches(manifest_,registry_,config_.binding,
+                                    config_.ingress_path) ||
+          source_cut_state(ingress,recovery_activation_cut_,genesis)!=
+              SourceCutState::Exact) {
+        faulted_.store(true,std::memory_order_release);
+        return;
+      }
+      start_status_.store(PartitionStorageStartStatusV1::Ready,
+                          std::memory_order_release);
+      ready_.store(true,std::memory_order_release);
     }
     while (!stop_requested_.load(std::memory_order_acquire)) {
       if (config_.hooks.pause_before_pop &&

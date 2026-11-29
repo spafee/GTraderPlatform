@@ -102,13 +102,14 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
   if (!matches_source(completion))
     return {ResolveStatusV1::Unavailable,{}};
   if (completion.economic) {
+    if (!outbox_) return {ResolveStatusV1::Unavailable,{}};
     if (completion.status!=
             execution::AsyncIngressCompletionStatusV1::BusinessApplied ||
         completion.result.status!=execution::IngressAppendStatus::BusinessApplied ||
         completion.result.ack!=execution::AckLevel::BusinessApplied ||
         completion.result.business_status!=execution::AppendStatus::Added)
       return {ResolveStatusV1::Unavailable,{}};
-    const auto plan=outbox_.session_bound_unknown_plan_for_source(
+    const auto plan=outbox_->session_bound_unknown_plan_for_source(
         completion.report.envelope.correlation_id,manifest_,registry_,
         *completion.cut);
     if (!plan || !matches_plan(completion.report,*plan))
@@ -140,9 +141,35 @@ AppliedIngressProjectionV1::AppliedIngressProjectionV1(
 
 std::optional<AppliedIngressCutV1>
 AppliedIngressProjectionV1::applied_cut() const noexcept {
-  if (owner_!=std::this_thread::get_id() || !last_ || !issuer_id_)
+  if (owner_!=std::this_thread::get_id() || !last_ || !issuer_id_ ||
+      recovering_)
     return std::nullopt;
   return AppliedIngressCutV1{*last_->completion_.cut,generation_,issuer_id_};
+}
+
+bool AppliedIngressProjectionV1::begin_recovery() noexcept {
+  if (owner_!=std::this_thread::get_id() || recovering_ || last_ ||
+      !issuer_id_ || !file_.device || !file_.inode) return false;
+  recovering_=true;
+  return true;
+}
+
+bool AppliedIngressProjectionV1::finish_recovery(
+    const trading_sim::Grc2IngressCutV1& final_cut) noexcept {
+  if (owner_!=std::this_thread::get_id() || !recovering_ ||
+      !same_stream(stream_,final_cut.stream) ||
+      !same_file(file_,final_cut.file)) return false;
+  if (!last_) {
+    if (final_cut.sequence || final_cut.byte_size ||
+        final_cut.prefix_crc32) return false;
+  } else {
+    const auto& prefix=last_->completion_.cut->prefix;
+    if (final_cut.sequence!=prefix.sequence ||
+        final_cut.byte_size!=prefix.byte_size ||
+        final_cut.prefix_crc32!=prefix.crc32) return false;
+  }
+  recovering_=false;
+  return true;
 }
 
 bool AppliedIngressProjectionV1::matches_genesis(

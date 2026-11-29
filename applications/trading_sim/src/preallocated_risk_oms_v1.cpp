@@ -554,7 +554,7 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
 
 std::optional<std::uint64_t> PreallocatedRiskOmsV1::reserved_lots(
     risk::QuantityRiskScopeV1 scope) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:limits_)
     if (entry.used && entry.scope==scope) return entry.reserved;
   return std::nullopt;
@@ -562,7 +562,7 @@ std::optional<std::uint64_t> PreallocatedRiskOmsV1::reserved_lots(
 
 std::optional<oms::View> PreallocatedRiskOmsV1::order_view(
     std::uint64_t tenant,std::uint64_t order) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:orders_)
     if (entry.used && entry.view.order.tenant==tenant &&
         entry.view.order.id==order) return entry.view;
@@ -571,7 +571,7 @@ std::optional<oms::View> PreallocatedRiskOmsV1::order_view(
 
 std::optional<oms::ReservationView> PreallocatedRiskOmsV1::hold_view(
     std::uint64_t tenant,std::uint64_t reservation) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:holds_)
     if (entry.used && entry.tenant==tenant &&
         entry.reservation==reservation) return entry.view;
@@ -581,7 +581,7 @@ std::optional<oms::ReservationView> PreallocatedRiskOmsV1::hold_view(
 std::optional<std::int64_t> PreallocatedRiskOmsV1::position_lots(
     std::uint64_t tenant,std::uint64_t account,
     std::uint64_t instrument) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:positions_)
     if (entry.used && entry.tenant==tenant && entry.account==account &&
         entry.instrument==instrument) return entry.lots;

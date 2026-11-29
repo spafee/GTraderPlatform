@@ -8,6 +8,7 @@
 #include <thread>
 
 namespace gtrader::execution_projection {
+class CausalRecoveryV1;
 
 enum class Grc2GateInitStatusV1 : std::uint8_t {
   Ready,AlreadyInitialized,WrongThread,InvalidBinding,StateMismatch,
@@ -37,6 +38,7 @@ struct Grc2GateCompletionResultV1 {
 // one consumer; Ingress completions remain with the projection bridge.
 // A lost ACK never applies volatile business state and requires replay.
 class Grc2CommitGateV1 {
+  friend class CausalRecoveryV1;
   struct Pending {
     trading_sim::Grc2RecordV1 record{};
     trading_sim::PreparedRiskOmsV1 prepared{};
@@ -54,6 +56,8 @@ class Grc2CommitGateV1 {
   [[nodiscard]] bool matches_current_cut(
       const std::optional<AppliedIngressCutV1>& cut,
       trading_sim::Grc2IngressCutV1& ingress) const noexcept;
+  [[nodiscard]] bool resume_recovered(
+      std::span<const trading_sim::Grc2JournalAckV1> recovered) noexcept;
   void fail() noexcept { faulted_=true; pending_.reset(); }
 public:
   Grc2CommitGateV1(trading_sim::PreallocatedRiskOmsV1& state,

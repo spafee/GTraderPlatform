@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace gtrader::execution_projection {
+class CausalRecoveryV1;
 
 enum class PartitionStorageOpenModeV1 : std::uint8_t {
   CreateNew,RecoverExisting
@@ -66,6 +67,7 @@ struct PartitionStorageConfigV1 {
 // owner only copies values through preallocated SPSC rings. A prior durable
 // event keeps startup in RecoveryRequired until interleaved replay is added.
 class AsyncPartitionStorageOwnerV1 {
+  friend class CausalRecoveryV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
@@ -89,15 +91,20 @@ class AsyncPartitionStorageOwnerV1 {
       PartitionStorageRequestKindV1::EconomicIngress};
   std::atomic<std::uint32_t> submit_state_{};
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
+  std::atomic<bool> recovery_activation_requested_{};
+  trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
   std::atomic<PartitionStorageStartStatusV1> start_status_{
       PartitionStorageStartStatusV1::InvalidConfig};
   std::thread worker_;
   std::thread::id owner_{};
+  std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(Request request)
       noexcept;
   void run() noexcept;
+  [[nodiscard]] bool activate_recovered(
+      const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
 public:
   AsyncPartitionStorageOwnerV1(PartitionStorageConfigV1 config,
       const execution_flow::DurableIngressSourceRegistry& registry,
