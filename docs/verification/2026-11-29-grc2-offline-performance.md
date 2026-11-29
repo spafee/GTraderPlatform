@@ -81,9 +81,55 @@ This provides one macOS offline batch per build type and exact raw samples.
 It does not establish sustained in-process business throughput, CPU use by
 thread/core under variable offered load, Linux or NUMA-sensitive latency,
 cross-host Fencing, a complete end-to-end intent-to-send distribution, or
-production Gateway/venue behavior. A **Gateway-only simulated round-trip**
-distribution is still missing: the `gateway` field starts before durable
-Claim submission and therefore includes storage work and handoff latency.
+production Gateway/venue behavior. The original six-phase `gateway` field
+starts before durable Claim submission and includes storage work and
+handoff latency; the follow-up below measures a separate Gateway response
+window after durable Claim completion.
 The full call-graph storage I/O proof
 also remains open; the separate Linux thread-level syscall trace covers
 only six named simulated owner windows.
+
+## Follow-up: isolated simulated Gateway response window
+
+The follow-up fixture measures a seventh phase, `gateway_only`, separately
+from the existing `gateway` phase. It pauses the simulated Gateway before
+it pops a claim, waits for the storage owner's durable `RouteClaimed`
+completion, then starts a steady-clock timer immediately before releasing
+the pause. It stops after the owner polls the simulated Gateway response.
+The claim was already durable when this timer started; the interval includes
+thread scheduling, queue consumption, response publication and polling, but
+does not include the Claim journal write or fsync. The broader `gateway`
+phase still starts before Claim submission and ends at the same response.
+Neither phase is a venue ACK or a network round trip.
+Before releasing the Gateway, the fixture asserts that exactly one Claim is
+pending and that no response is available. A controlled change removing the
+pause hook caused this assertion to fail; restoring the hook passed. The
+sampler rejects a zero, negative or out-of-range Gateway-only interval.
+
+The parser and report schema are versioned to
+`gtrader-grc2-offline-benchmark-v2`; v1 raw reports above retain their
+original six-field meaning. The new [Debug](data/grc2-gateway-debug-1024-20261129.json)
+and [Release](data/grc2-gateway-release-1024-20261129.json) reports each
+contain 16 warmups and 1,024 successful measured fresh-process runs, all
+raw nanosecond samples, binary SHA-256, child CPU time, load and host
+metadata. All 1,024 samples in each report have
+`0 < gateway_only <= gateway`. The same nearest-rank definition applies.
+
+| Phase (microseconds) | Debug P50 / P99 / P99.9 | Release P50 / P99 / P99.9 |
+| --- | ---: | ---: |
+| Claim submission through simulated response (`gateway`) | 3,047.125 / 8,083.750 / 23,790.333 | 1,395.750 / 6,132.042 / 22,418.292 |
+| Durable Claim completed, Gateway released through response (`gateway_only`) | 0.708 / 137.792 / 5,519.958 | 0.458 / 79.166 / 955.250 |
+
+The Debug batch took 87.540 seconds (11.697 fixture runs/s); Release took
+52.522 seconds (19.496 fixture runs/s). Both ran on the same arm64 macOS
+25.6.0 host with eight logical cores, without CPU pinning; the raw reports
+do not record the machine model. The one-minute load averages
+were high: Debug 13.56→9.64 and Release 9.02→8.55. These are observed
+offline samples under different desktop load, not a controlled Debug/Release
+comparison or an order-throughput measure. Linux and production Gateway
+latency remain unmeasured.
+
+The follow-up branch's macOS Debug and Release full builds and CTest each
+passed 68/68; its real-fixture Python sampler contract tests passed 6/6 in
+each configuration. Exact-head CI, independent review and merge evidence
+are tracked in the follow-up PR, separate from these local measurements.
