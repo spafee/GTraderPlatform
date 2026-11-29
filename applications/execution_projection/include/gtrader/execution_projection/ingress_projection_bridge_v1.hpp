@@ -3,6 +3,7 @@
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
+#include <gtrader/trading_sim/grc2_causal_frame_v1.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -89,6 +90,8 @@ public:
       const ResolvedIngressEventV1& event) noexcept;
   [[nodiscard]] std::optional<AppliedIngressCutV1> applied_cut()
       const noexcept;
+  [[nodiscard]] bool matches_genesis(
+      const trading_sim::Grc2IngressCutV1& genesis) const noexcept;
 };
 
 } // namespace gtrader::execution_projection

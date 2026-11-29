@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+namespace gtrader::execution_projection { class Grc2CommitGateV1; }
+
 namespace gtrader::trading_sim {
 
 enum class RiskOmsStatusV1 : std::uint8_t {
@@ -89,6 +91,7 @@ public:
 // Gateway send authority is implied by an Applied result.
 class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
+  friend class execution_projection::Grc2CommitGateV1;
   static constexpr std::uint32_t kRouteFrozen=1U<<31;
   struct LimitSlot {
     risk::QuantityRiskScopeV1 scope{};
@@ -131,11 +134,18 @@ class PreallocatedRiskOmsV1 {
   std::vector<ExecutionSlot> executions_;
   std::thread::id owner_{};
   std::uint64_t generation_{1},next_token_{1},first_token_{1};
-  bool valid_{},sealed_{},token_exhausted_{},grc1_pending_{};
+  bool valid_{},sealed_{},token_exhausted_{},grc1_pending_{},
+      causal_transition_frozen_{};
   // Low bits count in-flight Outbox claims; high bit permanently revokes
   // GRC1 route authority before the first applied fill.
   std::atomic<std::uint32_t> route_claim_state_{};
   [[nodiscard]] bool on_owner() const noexcept;
+  [[nodiscard]] PreparedRiskOmsV1 prepare_impl(
+      const RiskOmsCommandV1& command,bool causal) const noexcept;
+  [[nodiscard]] PreparedRiskOmsV1 prepare_causal(
+      const RiskOmsCommandV1& command) const noexcept;
+  [[nodiscard]] std::optional<RiskOmsResultV1> original_result_for(
+      const RiskOmsCommandV1& command) const noexcept;
 public:
   PreallocatedRiskOmsV1(std::size_t limit_capacity,
       std::size_t order_capacity,std::size_t admission_capacity,

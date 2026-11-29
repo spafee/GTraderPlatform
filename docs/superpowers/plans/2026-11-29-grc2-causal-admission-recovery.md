@@ -57,8 +57,8 @@
 
 **Interfaces:** `CommitGateV1::freeze_for_causal()` returns an immutable GRC1 predecessor cut only if no prepared request or claim lease is in flight. `Grc2CommitGateV1` verifies the current `AppliedIngressCutV1` (or explicit manifest-bound genesis), prepares using a private causal state method, submits to the shared storage owner and applies only its exact durable ACK. A duplicate command returns its original result; a changed payload conflicts.
 
-- [ ] Test admit-A/fill-A/admit-B at a limit of A lots, pending GRC1 ACK, claim lease, stale cut, full ring, lost ACK and duplicate command.
-- [ ] Implement and run Debug/Release targets; commit.
+- [x] Test admit-A/fill-A/admit-B at a limit of A lots, pending GRC1 ACK, claim lease, stale cut, full ring, lost ACK and duplicate command.
+- [x] Implement and run Debug/Release targets; commit.
 
 ### Task 4: Interleaved startup replay
 

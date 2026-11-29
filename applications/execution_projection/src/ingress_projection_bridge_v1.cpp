@@ -145,6 +145,14 @@ AppliedIngressProjectionV1::applied_cut() const noexcept {
   return AppliedIngressCutV1{*last_->completion_.cut,generation_,issuer_id_};
 }
 
+bool AppliedIngressProjectionV1::matches_genesis(
+    const trading_sim::Grc2IngressCutV1& genesis) const noexcept {
+  return owner_==std::this_thread::get_id() && !last_ && issuer_id_ &&
+         same_stream(stream_,genesis.stream) &&
+         same_file(file_,genesis.file) && !genesis.sequence &&
+         !genesis.byte_size && !genesis.prefix_crc32;
+}
+
 ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     const ResolvedIngressEventV1& event) noexcept {
   if (owner_!=std::this_thread::get_id() ||

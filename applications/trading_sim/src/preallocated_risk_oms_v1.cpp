@@ -186,6 +186,25 @@ bool PreallocatedRiskOmsV1::grc1_compatible() const noexcept {
 
 PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
     const RiskOmsCommandV1& command) const noexcept {
+  return prepare_impl(command,false);
+}
+
+PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare_causal(
+    const RiskOmsCommandV1& command) const noexcept {
+  return prepare_impl(command,true);
+}
+
+std::optional<RiskOmsResultV1> PreallocatedRiskOmsV1::original_result_for(
+    const RiskOmsCommandV1& command) const noexcept {
+  if (!on_owner()) return std::nullopt;
+  for (const auto& receipt:receipts_)
+    if (receipt.used && same_command(receipt.command,command))
+      return receipt.result;
+  return std::nullopt;
+}
+
+PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare_impl(
+    const RiskOmsCommandV1& command,bool causal) const noexcept {
   PreparedRiskOmsV1 result;
   result.owner_=this;
   result.command_=command;
@@ -221,7 +240,9 @@ PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
           receipt.command.intent.tenant_id==command.intent.tenant_id &&
           receipt.command.intent.intent_id==command.intent.intent_id)
         return reject(RiskOmsStatusV1::IdempotencyConflict);
-  if (route_claim_state_.load(std::memory_order_relaxed)&kRouteFrozen)
+  if ((causal && !causal_transition_frozen_) ||
+      causal != static_cast<bool>(
+          route_claim_state_.load(std::memory_order_acquire)&kRouteFrozen))
     return reject(RiskOmsStatusV1::CausalCutRequired);
   if (generation_==std::numeric_limits<std::uint64_t>::max())
     return reject(RiskOmsStatusV1::Backpressure);

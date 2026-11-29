@@ -505,6 +505,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     while (!stop_requested_.load(std::memory_order_acquire)) {
       if (config_.hooks.pause_before_pop &&
           config_.hooks.pause_before_pop->load(std::memory_order_acquire)) {
+        if (config_.hooks.pause_observed)
+          config_.hooks.pause_observed->store(true,
+              std::memory_order_release);
         std::this_thread::yield();
         continue;
       }

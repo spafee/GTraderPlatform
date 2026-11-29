@@ -344,6 +344,7 @@ std::optional<Grc1PredecessorCutV1> CommitGateV1::freeze_for_causal()
     if (!state_.route_claim_state_.compare_exchange_strong(expected,
             PreallocatedRiskOmsV1::kRouteFrozen,
             std::memory_order_acq_rel)) return std::nullopt;
+    state_.causal_transition_frozen_=true;
     causal_frozen_=true;
   }
   return Grc1PredecessorCutV1{

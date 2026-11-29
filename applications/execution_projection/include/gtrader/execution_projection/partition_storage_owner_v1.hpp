@@ -49,6 +49,7 @@ struct PartitionStorageUnresolvedV1 {
 };
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
+  std::atomic<bool>* pause_observed{};
   trading_sim::Grc2JournalHooksV1 grc2{};
   trading_sim::Grc2AnchorHooksV1 anchor{};
 };
@@ -106,6 +107,10 @@ public:
       const AsyncPartitionStorageOwnerV1&)=delete;
   [[nodiscard]] PartitionStorageStartStatusV1 start() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;
+  [[nodiscard]] bool owner_ready() const noexcept {
+    return owner_bound_ && owner_==std::this_thread::get_id() &&
+           ready_.load(std::memory_order_acquire) && !faulted();
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
