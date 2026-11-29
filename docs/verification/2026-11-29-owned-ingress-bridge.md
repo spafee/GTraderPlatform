@@ -44,3 +44,16 @@ must be recorded separately.
 Independent read-only code review found no Critical or Important issue. It
 noted that a longer repeated fill/drain test would extend wraparound
 coverage; the current capacity-two test crosses one wrap and checks order.
+
+## Integration with GRC2 main (2026-11-29)
+
+The bridge branch merged `main` at `94690058848b44bcdf7006fcaf0c19bcd1de0729`
+after PRs #85 and #87. The two text conflicts were resolved by retaining
+both source registrations in `CMakeLists.txt` and both forward declarations
+in `ingress_projection_bridge_v1.hpp`; no business behavior was removed.
+The combined tree built with AppleClang 21 and passed full macOS Debug and
+Release CTest, 67/67 each, using `-j2` builds and tests at
+`/tmp/gtrader-bridge-integration-{debug,release}`. The original PR head
+`09b47737c67059ae5e07149e5ae5753bc94a157b` passed exact-head
+Ubuntu/macOS Debug/Release CI run 46216351312 (attempt 2), but the new
+combined head needs its own four-matrix CI before merge.

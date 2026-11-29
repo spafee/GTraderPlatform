@@ -34,6 +34,10 @@ add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp
+  applications/trading_sim/src/grc2_causal_frame_v1.cpp
+  applications/trading_sim/src/grc2_causal_journal_v1.cpp
+  applications/trading_sim/src/grc2_source_witness_v1.cpp
+  applications/trading_sim/src/grc2_transition_anchor_v1.cpp
   applications/trading_sim/src/commit_gate_v1.cpp)
 target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/trading_sim/include"
@@ -200,11 +204,15 @@ endif()
 
 add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/ingress_projection_bridge_v1.cpp
-  applications/execution_projection/src/owned_ingress_bridge_v1.cpp)
+  applications/execution_projection/src/owned_ingress_bridge_v1.cpp
+  applications/execution_projection/src/grc2_commit_gate_v1.cpp
+  applications/execution_projection/src/causal_recovery_v1.cpp
+  applications/execution_projection/src/partition_storage_owner_v1.cpp)
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
-  gtrader_gateway_sim gtrader_execution_ingress gtrader_trading_sim)
+  gtrader_gateway_sim gtrader_execution_ingress gtrader_execution_flow
+  gtrader_trading_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_execution_projection_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -239,6 +247,76 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(BUILD_TESTING)
+  add_executable(gtrader_grc2_causal_frame_v1_test
+    tests/grc2_causal_frame_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_causal_frame_v1_test PRIVATE
+    gtrader_trading_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_causal_frame_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_causal_frame_v1
+    COMMAND gtrader_grc2_causal_frame_v1_test)
+  add_executable(gtrader_grc2_causal_journal_v1_test
+    tests/grc2_causal_journal_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_causal_journal_v1_test PRIVATE
+    gtrader_trading_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_causal_journal_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_causal_journal_v1
+    COMMAND gtrader_grc2_causal_journal_v1_test)
+  add_executable(gtrader_grc2_transition_anchor_v1_test
+    tests/grc2_transition_anchor_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_transition_anchor_v1_test PRIVATE
+    gtrader_trading_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_transition_anchor_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_transition_anchor_v1
+    COMMAND gtrader_grc2_transition_anchor_v1_test)
+  add_executable(gtrader_partition_storage_owner_v1_test
+    tests/partition_storage_owner_v1_test.cpp)
+  target_link_libraries(gtrader_partition_storage_owner_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_partition_storage_owner_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME partition_storage_owner_v1
+    COMMAND gtrader_partition_storage_owner_v1_test)
+  add_executable(gtrader_grc2_commit_gate_v1_test
+    tests/grc2_commit_gate_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_commit_gate_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_commit_gate_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_commit_gate_v1
+    COMMAND gtrader_grc2_commit_gate_v1_test)
+  add_executable(gtrader_causal_recovery_v1_test
+    tests/causal_recovery_v1_test.cpp)
+  target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_causal_recovery_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME causal_recovery_v1
+    COMMAND gtrader_causal_recovery_v1_test)
+  add_executable(gtrader_grc2_causal_flow_v1_test
+    tests/grc2_causal_flow_v1_test.cpp)
+  target_link_libraries(gtrader_grc2_causal_flow_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_grc2_causal_flow_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_test(NAME grc2_causal_flow_v1
+    COMMAND gtrader_grc2_causal_flow_v1_test)
   add_executable(gtrader_ingress_projection_bridge_v1_test
     tests/ingress_projection_bridge_v1_test.cpp)
   target_link_libraries(gtrader_ingress_projection_bridge_v1_test PRIVATE

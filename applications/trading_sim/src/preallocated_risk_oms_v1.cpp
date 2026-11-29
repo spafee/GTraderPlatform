@@ -186,6 +186,25 @@ bool PreallocatedRiskOmsV1::grc1_compatible() const noexcept {
 
 PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
     const RiskOmsCommandV1& command) const noexcept {
+  return prepare_impl(command,false);
+}
+
+PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare_causal(
+    const RiskOmsCommandV1& command) const noexcept {
+  return prepare_impl(command,true);
+}
+
+std::optional<RiskOmsResultV1> PreallocatedRiskOmsV1::original_result_for(
+    const RiskOmsCommandV1& command) const noexcept {
+  if (!on_owner()) return std::nullopt;
+  for (const auto& receipt:receipts_)
+    if (receipt.used && same_command(receipt.command,command))
+      return receipt.result;
+  return std::nullopt;
+}
+
+PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare_impl(
+    const RiskOmsCommandV1& command,bool causal) const noexcept {
   PreparedRiskOmsV1 result;
   result.owner_=this;
   result.command_=command;
@@ -221,7 +240,9 @@ PreparedRiskOmsV1 PreallocatedRiskOmsV1::prepare(
           receipt.command.intent.tenant_id==command.intent.tenant_id &&
           receipt.command.intent.intent_id==command.intent.intent_id)
         return reject(RiskOmsStatusV1::IdempotencyConflict);
-  if (route_claim_state_.load(std::memory_order_relaxed)&kRouteFrozen)
+  if ((causal && !causal_transition_frozen_) ||
+      causal != static_cast<bool>(
+          route_claim_state_.load(std::memory_order_acquire)&kRouteFrozen))
     return reject(RiskOmsStatusV1::CausalCutRequired);
   if (generation_==std::numeric_limits<std::uint64_t>::max())
     return reject(RiskOmsStatusV1::Backpressure);
@@ -533,7 +554,7 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
 
 std::optional<std::uint64_t> PreallocatedRiskOmsV1::reserved_lots(
     risk::QuantityRiskScopeV1 scope) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:limits_)
     if (entry.used && entry.scope==scope) return entry.reserved;
   return std::nullopt;
@@ -541,7 +562,7 @@ std::optional<std::uint64_t> PreallocatedRiskOmsV1::reserved_lots(
 
 std::optional<oms::View> PreallocatedRiskOmsV1::order_view(
     std::uint64_t tenant,std::uint64_t order) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:orders_)
     if (entry.used && entry.view.order.tenant==tenant &&
         entry.view.order.id==order) return entry.view;
@@ -550,7 +571,7 @@ std::optional<oms::View> PreallocatedRiskOmsV1::order_view(
 
 std::optional<oms::ReservationView> PreallocatedRiskOmsV1::hold_view(
     std::uint64_t tenant,std::uint64_t reservation) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:holds_)
     if (entry.used && entry.tenant==tenant &&
         entry.reservation==reservation) return entry.view;
@@ -560,7 +581,7 @@ std::optional<oms::ReservationView> PreallocatedRiskOmsV1::hold_view(
 std::optional<std::int64_t> PreallocatedRiskOmsV1::position_lots(
     std::uint64_t tenant,std::uint64_t account,
     std::uint64_t instrument) const noexcept {
-  if (!on_owner()) return std::nullopt;
+  if (!valid_ || !on_owner()) return std::nullopt;
   for (const auto& entry:positions_)
     if (entry.used && entry.tenant==tenant && entry.account==account &&
         entry.instrument==instrument) return entry.lots;

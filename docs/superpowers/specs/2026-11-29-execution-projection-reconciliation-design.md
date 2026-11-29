@@ -158,20 +158,24 @@ separate Issue #73/#4 acceptance work even after this local chain passes.
 
 ## Current implementation boundary
 
-`BackgroundIngressResolverV1` is the storage-side join for a classified
-`AsyncIngressWorkerV1` completion and a persisted GRO2 V2
-`HandoffUnknown` route. It checks route/session scope, the exact GRO2
-manifest/registry evidence, and the one registered source's stream and file
-identity before emitting an immutable value. `AppliedIngressProjectionV1`
-consumes that value on a distinct owner
-thread, advances preallocated Risk/OMS/Position together, and publishes a
-process-local, single-source applied cut only after success. A non-economic
-classification advances that cut without changing business quantities.
-The owner path does not read the WAL or Outbox.
+`AsyncPartitionStorageOwnerV1` serializes one registered Ingress source and
+GRC2 writes on a background thread. `BackgroundIngressResolverV1` joins each
+classified economic receipt to a persisted GRO2 V2 `HandoffUnknown` route
+with matching manifest, registry, source file and venue session evidence.
+`AppliedIngressProjectionV1` advances preallocated Risk/OMS/Position on its
+owner thread and publishes a process-local cut after success. A non-economic
+classification advances that cut without changing quantities.
 
-The caller currently transfers this value between threads. An owned bounded
-bridge ring, complete startup replay, GRC2 causal commands, manifest-wide
-cuts, and nonempty-source Outbox validation remain required before fresh
-post-fill admission or route claims can use this cut. A resolver failure
-leaves the owner cut behind the durable source and must stop fresh claims;
-the volatile cut is not itself a durable authorization.
+`Grc2CommitGateV1` admits a later command only against that applied cut, and
+`CausalRecoveryV1` reconstructs the frozen GRC1 predecessor before
+interleaving classified Ingress and GRC2 records at their recorded cuts.
+Recovery with a mismatched predecessor, WAL, route binding or result keeps the
+state and new submissions unavailable. The integrated simulated Gateway
+test consumes a durable claim, produces a matching report, applies a later
+admission and verifies the quantities again after restart.
+
+This implementation handles one active source and no corrections. The caller
+still transfers resolved values between threads; an owned bounded bridge
+ring, manifest-wide composition, process-kill evidence, real venue recovery
+and cross-node fencing remain separate Issue #73/#4 acceptance work. The
+volatile cut is an observation of owner state, not durable send authority.
