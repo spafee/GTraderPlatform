@@ -54,6 +54,9 @@ public:
     return status_==Grc2AnchorStatusV1::Ready;
   }
   [[nodiscard]] Grc2AnchorStatusV1 status() const noexcept { return status_; }
+  [[nodiscard]] const std::filesystem::path& journal_path() const noexcept {
+    return journal_path_;
+  }
   [[nodiscard]] Grc2JournalWitnessV1 witnessed_cut() const noexcept {
     return healthy() ? witness_ : Grc2JournalWitnessV1{};
   }
