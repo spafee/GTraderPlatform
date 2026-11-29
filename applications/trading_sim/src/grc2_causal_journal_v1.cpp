@@ -115,7 +115,7 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
     std::filesystem::path path,Grc2JournalBindingV1 binding,
     std::size_t recovery_capacity,Grc2JournalOpenModeV1 mode,
     Grc2JournalHooksV1 hooks,
-    std::optional<Grc2FileIdentityV1> expected_file)
+    std::optional<Grc2JournalWitnessV1> witness)
     :path_(std::move(path)),binding_(binding),hooks_(hooks),
      recovery_capacity_(recovery_capacity),
      last_ingress_(binding.ingress_genesis) {
@@ -123,9 +123,13 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
       path_.filename().empty() || !valid_binding(binding_) ||
       recovery_capacity<1 || recovery_capacity>65536 ||
       (mode==Grc2JournalOpenModeV1::RecoverExisting &&
-       (!expected_file || !expected_file->device ||
-        !expected_file->inode)) ||
-      (mode==Grc2JournalOpenModeV1::CreateIfMissing && expected_file))
+       (!witness || !witness->file.device ||
+        !witness->file.inode ||
+        witness->sequence>std::numeric_limits<std::uint64_t>::max()/
+            Grc2FrameV1{}.size() ||
+        witness->byte_cut!=witness->sequence*Grc2FrameV1{}.size() ||
+        (!witness->sequence && witness->prefix_crc))) ||
+      (mode==Grc2JournalOpenModeV1::CreateIfMissing && witness))
     return;
   recovered_.reserve(recovery_capacity);
   if (mode==Grc2JournalOpenModeV1::CreateIfMissing) {
@@ -153,8 +157,8 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
     fail(Grc2JournalStatusV1::IoError);
     return;
   }
-  if (expected_file &&
-      (*expected_file!=Grc2FileIdentityV1{
+  if (witness &&
+      (witness->file!=Grc2FileIdentityV1{
           static_cast<std::uint64_t>(before.st_dev),
           static_cast<std::uint64_t>(before.st_ino)})) {
     fail(Grc2JournalStatusV1::BindingMismatch);
@@ -167,6 +171,10 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
     return;
   }
   const auto count=size/frame_size;
+  if (witness && count<witness->sequence) {
+    fail(Grc2JournalStatusV1::BindingMismatch);
+    return;
+  }
   if (count>recovery_capacity_) {
     fail(Grc2JournalStatusV1::CapacityExceeded);
     return;
@@ -193,6 +201,14 @@ Grc2CausalJournalV1::Grc2CausalJournalV1(
         static_cast<std::uint64_t>(before.st_ino),frame_crc(frame),
         ~crc_running_});
     last_ingress_=record->ingress;
+  }
+  if (witness && witness->sequence &&
+      (recovered_[static_cast<std::size_t>(witness->sequence-1)].byte_cut!=
+           witness->byte_cut ||
+       recovered_[static_cast<std::size_t>(witness->sequence-1)].prefix_crc!=
+           witness->prefix_crc)) {
+    fail(Grc2JournalStatusV1::BindingMismatch);
+    return;
   }
   if (!same_file(descriptor_,path_,after) ||
       before.st_size!=after.st_size || !same_times(before,after)) {

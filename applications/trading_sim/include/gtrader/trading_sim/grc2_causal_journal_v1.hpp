@@ -21,6 +21,13 @@ struct Grc2FileIdentityV1 {
   std::uint64_t device{},inode{};
   bool operator==(const Grc2FileIdentityV1&) const = default;
 };
+// Supplied only by a separately fsynced transition/commit witness. Sequence
+// zero is the initial empty file; a positive cut is the last owner ACK.
+struct Grc2JournalWitnessV1 {
+  Grc2FileIdentityV1 file{};
+  std::uint64_t sequence{},byte_cut{};
+  std::uint32_t prefix_crc{};
+};
 enum class Grc2JournalOpenModeV1 : std::uint8_t {
   CreateIfMissing,RecoverExisting
 };
@@ -43,6 +50,8 @@ struct Grc2JournalHooksV1 {
 // invoke this only on its background thread, after validating the matching
 // Ingress source prefix. No ACK is issued until the frame is fsync durable.
 // An uncertain or torn tail fails closed on reopen; it is never truncated.
+// A journal write result is private to the storage owner until its matching
+// independent witness is durable. Never expose it as a business owner ACK.
 class Grc2CausalJournalV1 {
   std::filesystem::path path_;
   Grc2JournalBindingV1 binding_{};
@@ -62,7 +71,7 @@ public:
       Grc2JournalBindingV1 binding,std::size_t recovery_capacity,
       Grc2JournalOpenModeV1 mode=Grc2JournalOpenModeV1::CreateIfMissing,
       Grc2JournalHooksV1 hooks={},
-      std::optional<Grc2FileIdentityV1> expected_file=std::nullopt);
+      std::optional<Grc2JournalWitnessV1> witness=std::nullopt);
   ~Grc2CausalJournalV1();
   Grc2CausalJournalV1(const Grc2CausalJournalV1&)=delete;
   Grc2CausalJournalV1& operator=(const Grc2CausalJournalV1&)=delete;

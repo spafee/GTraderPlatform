@@ -41,11 +41,20 @@ std::filesystem::path temp_dir() {
   assert(::mkdtemp(name));
   return name;
 }
+Grc2JournalWitnessV1 witness(const Grc2JournalAckV1& ack) {
+  return {{ack.device,ack.inode},ack.record.sequence,
+          ack.byte_cut,ack.prefix_crc};
+}
+Grc2JournalWitnessV1 genesis(Grc2FileIdentityV1 file) {
+  return {file,0,0,0};
+}
 }
 int main() {
   const auto dir=temp_dir();
   const auto path=dir/"commands.grc2";
   Grc2JournalAckV1 first{};
+  Grc2JournalAckV1 second{};
+  Grc2JournalAckV1 third{};
   Grc2FileIdentityV1 original_file{};
   {
     Grc2CausalJournalV1 journal(path,binding(),4);
@@ -59,46 +68,48 @@ int main() {
     later.ingress.sequence=1;
     later.ingress.byte_size=512;
     later.ingress.prefix_crc32=0x87654321;
-    const auto second=journal.append(later);
-    assert(second && second->byte_cut==760 &&
-           second->prefix_crc!=first.prefix_crc);
+    second=*journal.append(later);
+    assert(second.byte_cut==760 &&
+           second.prefix_crc!=first.prefix_crc);
     assert(!journal.append(record(3))); // Ingress cut may not regress.
     assert(journal.healthy());
   }
   {
     Grc2CausalJournalV1 journal(path,binding(),4,
                                 Grc2JournalOpenModeV1::RecoverExisting,
-                                {},original_file);
+                                {},witness(second));
     assert(journal.healthy() && journal.recovered().size()==2 &&
            journal.next_sequence()==3 &&
            journal.recovered()[0].prefix_crc==first.prefix_crc &&
            journal.recovered()[1].record.ingress.sequence==1);
-    auto third=record(3);
-    third.ingress=journal.recovered()[1].record.ingress;
-    assert(journal.append(third));
+    auto third_record=record(3);
+    third_record.ingress=journal.recovered()[1].record.ingress;
+    const auto applied=journal.append(third_record);
+    assert(applied);
+    third=*applied;
   }
   {
     auto changed=binding();
     changed.source_authority.manifest_checksum^=1;
     Grc2CausalJournalV1 journal(path,changed,4,
                                 Grc2JournalOpenModeV1::RecoverExisting,
-                                {},original_file);
+                                {},witness(third));
     assert(journal.status()==Grc2JournalStatusV1::BindingMismatch);
   }
   {
     Grc2CausalJournalV1 full(path,binding(),2,
                              Grc2JournalOpenModeV1::RecoverExisting,
-                             {},original_file);
+                             {},witness(third));
     assert(full.status()==Grc2JournalStatusV1::CapacityExceeded);
   }
   {
     Grc2CausalJournalV1 holder(path,binding(),4,
                                Grc2JournalOpenModeV1::RecoverExisting,
-                               {},original_file);
+                               {},witness(third));
     assert(holder.healthy());
     Grc2CausalJournalV1 other(path,binding(),4,
                               Grc2JournalOpenModeV1::RecoverExisting,
-                              {},original_file);
+                              {},witness(third));
     assert(other.status()==Grc2JournalStatusV1::WriterBusy);
     const auto moved=dir/"moved.grc2";
     std::filesystem::rename(path,moved);
@@ -121,7 +132,7 @@ int main() {
     std::ofstream(path).close();
     Grc2CausalJournalV1 replaced(path,binding(),4,
                                   Grc2JournalOpenModeV1::RecoverExisting,
-                                  {},original_file);
+                                  {},witness(third));
     assert(replaced.status()==Grc2JournalStatusV1::BindingMismatch);
     std::filesystem::remove(path);
     std::filesystem::rename(moved,path);
@@ -139,7 +150,7 @@ int main() {
     }
     Grc2CausalJournalV1 torn(short_path,binding(),4,
                              Grc2JournalOpenModeV1::RecoverExisting,
-                             {},short_file);
+                             {},genesis(short_file));
     assert(torn.status()==Grc2JournalStatusV1::Corrupt);
   }
   {
@@ -157,7 +168,7 @@ int main() {
     // replays it exactly once rather than issuing a second admission.
     Grc2CausalJournalV1 recovered(sync_path,binding(),4,
                                    Grc2JournalOpenModeV1::RecoverExisting,
-                                   {},sync_file);
+                                   {},genesis(sync_file));
     assert(recovered.healthy() && recovered.recovered().size()==1 &&
            recovered.recovered()[0].record.sequence==1);
   }
@@ -178,7 +189,7 @@ int main() {
     ::close(fd);
     Grc2CausalJournalV1 corrupt(corrupt_path,binding(),4,
                                 Grc2JournalOpenModeV1::RecoverExisting,
-                                {},corrupt_file);
+                                {},genesis(corrupt_file));
     assert(corrupt.status()==Grc2JournalStatusV1::Corrupt);
   }
   {
@@ -189,6 +200,20 @@ int main() {
     assert(unsynced.status()==Grc2JournalStatusV1::IoError);
     Grc2CausalJournalV1 retry(unsynced_path,binding(),4);
     assert(retry.status()==Grc2JournalStatusV1::AlreadyExists);
+  }
+  {
+    const auto truncated_path=dir/"truncated.grc2";
+    Grc2JournalAckV1 durable{};
+    {
+      Grc2CausalJournalV1 journal(truncated_path,binding(),4);
+      assert(journal.healthy());
+      durable=*journal.append(record(1));
+    }
+    assert(::truncate(truncated_path.c_str(),0)==0);
+    Grc2CausalJournalV1 lost(truncated_path,binding(),4,
+                             Grc2JournalOpenModeV1::RecoverExisting,
+                             {},witness(durable));
+    assert(lost.status()==Grc2JournalStatusV1::BindingMismatch);
   }
   std::filesystem::remove_all(dir);
 }

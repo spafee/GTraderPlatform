@@ -47,7 +47,7 @@
 
 - [ ] Test partial write, fsync failure, uncertain tail, replacement, wrong predecessor, queue saturation, stop with unresolved IDs, and nonblocking owner submission.
 - [ ] Implement, run target Debug/Release tests, commit.
-- [ ] Persist and verify a transition anchor containing the GRC2 file identity before any GRC2 append; it must bind the immutable GRC1 predecessor and source authority and survive restart before recovery is enabled.
+- [ ] Persist and verify a transition anchor containing the GRC2 file identity before any GRC2 append; it must bind the immutable GRC1 predecessor and source authority. After each GRC2 frame fsync, append and fsync an independent sequence/byte/prefix witness before publishing the owner ACK. Recovery requires that witness and rejects same-inode truncation below it; a complete unwitnessed suffix must be validated and witnessed before fresh work. An uncertain or torn suffix stays unavailable.
 - [x] Implement the synchronous storage-thread GRC2 journal and test short write, failed sync without ACK, restart replay, file replacement, corrupted tail, binding mismatch, writer lock, monotone cuts, and recovery capacity. Debug/Release targeted CTest each 2/2. The shared asynchronous owner and its ring/fault tests remain to be done.
 
 ### Task 3: Freeze GRC1 and admit only behind a verified cut
