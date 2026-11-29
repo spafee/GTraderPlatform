@@ -11,7 +11,10 @@
 
 The first domain merged in PR #98 at `5ed9190f2d58ecb44568e5a384d45fce1f69a667`;
 its post-merge main four-matrix CI passed. The second domain began from that
-verified main tree. The GRC1/GRC2/Gateway characterization tests passed 4/4
+verified main tree and later merged post-PR #99 main
+`b579cbaf31c1d05ed60a1d23276e7df3d7f08188` without conflicts. Fresh
+combined-tree macOS Debug and Release full builds and CTest each passed 72/72.
+The GRC1/GRC2/Gateway characterization tests passed 4/4
 both before and after EMS transport replacement. In the GRC1 fixture, a
 reservation is invisible before durable Unknown sync, sync failure leaves no
 visible claim, a session-mismatched claim remains queued, and replay/stop
@@ -38,8 +41,14 @@ The bridge window is `bridge_take_apply`; the Gateway window is
 `gateway_claim` around `claims_.try_pop()` on the Gateway worker thread.
 Background Outbox worker storage I/O outside those windows is allowed.
 Synthetic parser tests also reject missing, malformed, split-thread and
-in-window storage traces. On macOS the parser and CTest run locally, but the
+in-window storage traces; local parser tests passed 4/4 and benchmark parser
+tests passed 3/3. A local marker-only fixture run emitted exactly one
+Gateway claim begin/end pair. On macOS the parser and CTest run locally, but the
 Linux syscall trace is a CI-only gate.
+
+Independent read-only whole-branch review found no Critical or Important
+code issues. The measured Gateway p99 regression and baseline phase-label
+qualification remain explicit above and in the EMS evidence.
 
 ## Limits
 

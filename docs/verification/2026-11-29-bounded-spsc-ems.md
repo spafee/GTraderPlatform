@@ -15,6 +15,9 @@ targeted EMS/GRC1/GRC2/Gateway characterization tests 4/4, including a new
 assertion that a reserved claim is absent from `pending()` before Unknown
 sync. The migrated wrapper passed the same four tests 4/4.
 
+After merging the verified PR #99 main tree, fresh local macOS Debug and
+Release full CMake builds and CTest each passed 72/72.
+
 ## Measured fixture
 
 Both measurements used the same recovered GRC1 claim fixture at capacity 1,
@@ -39,7 +42,7 @@ poll sample is not a Gateway-thread baseline. Raw reports:
 
 ## Remaining gates
 
-Run full Debug and Release suites and the Linux Gateway-thread storage
-syscall trace on the combined branch before claiming acceptance. This
+The Linux Gateway-thread storage syscall trace and exact-head four-matrix CI
+remain external gates before integration. This
 simulation does not establish full Risk/OMS/EMS/Ingress zero-I/O or a
 production Gateway transport migration. Issue #73 remains open.
