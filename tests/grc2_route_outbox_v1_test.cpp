@@ -262,19 +262,23 @@ void worker_economic_route_flow() {
   assert(classified_done && classified_done->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressNoEconomic &&
          classified_done->resolved);
+  const auto projection_start=std::chrono::steady_clock::now();
   const auto first=[&] {
     TraceHotWindow trace(TraceWindowKind::ClassifiedProjection);
     return projection.apply(*classified_done->resolved);
   }();
+  const auto projection_end=std::chrono::steady_clock::now();
   assert(first.status==
          execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
          first.cut && first.cut->source.prefix.sequence==1);
   const trading_sim::RiskOmsCommandV1 command{
       1,11,candidate->intent,902,1,802};
+  const auto grc2_submit_start=std::chrono::steady_clock::now();
   const auto submitted=[&] {
     TraceHotWindow trace(TraceWindowKind::Grc2Submit);
     return gate.submit(command,*first.cut);
   }();
+  const auto grc2_submit_end=std::chrono::steady_clock::now();
   assert(submitted.status==
          execution_projection::Grc2GateSubmitStatusV1::TransportAccepted);
   const auto durable=wait_for<
@@ -282,10 +286,12 @@ void worker_economic_route_flow() {
           [&] { return storage.try_poll(); });
   assert(durable && durable->status==
          execution_projection::PartitionStorageCompletionStatusV1::CausalDurable);
+  const auto grc2_completion_start=std::chrono::steady_clock::now();
   const auto admitted=[&] {
     TraceHotWindow trace(TraceWindowKind::Grc2Completion);
     return gate.on_completion(*durable);
   }();
+  const auto grc2_completion_end=std::chrono::steady_clock::now();
   assert(admitted.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted.route_permit && state.reserved_lots({1,10,99})==4);
@@ -548,7 +554,12 @@ void worker_economic_route_flow() {
       return std::chrono::duration_cast<std::chrono::nanoseconds>(
           end-start).count();
     };
-    std::fprintf(stderr,"grc2_route_latency_ns submit=%lld ready=%lld gateway=%lld\n",
+    std::fprintf(stderr,
+        "grc2_route_latency_ns projection=%lld grc2_submit=%lld "
+        "grc2_completion=%lld submit=%lld ready=%lld gateway=%lld\n",
+        static_cast<long long>(ns(projection_start,projection_end)),
+        static_cast<long long>(ns(grc2_submit_start,grc2_submit_end)),
+        static_cast<long long>(ns(grc2_completion_start,grc2_completion_end)),
         static_cast<long long>(ns(ready_submit_start,ready_submit_end)),
         static_cast<long long>(ns(ready_submit_start,ready_completion)),
         static_cast<long long>(ns(claim_submit_start,gateway_response)));

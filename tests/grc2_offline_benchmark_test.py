@@ -1,0 +1,144 @@
+"""Contract tests for the offline GRC2 latency sampler."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOL = ROOT / "tools" / "benchmark_grc2_offline.py"
+FIELDS = (
+    "projection",
+    "grc2_submit",
+    "grc2_completion",
+    "submit",
+    "ready",
+    "gateway",
+)
+
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location("benchmark_grc2_offline", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class BenchmarkContractTest(unittest.TestCase):
+    def test_nearest_rank_uses_actual_order_statistics(self):
+        tool = load_tool()
+        values = list(range(1000, 0, -1))
+        self.assertEqual(tool.nearest_rank(values, 0.50), 500)
+        self.assertEqual(tool.nearest_rank(values, 0.99), 990)
+        self.assertEqual(tool.nearest_rank(values, 0.999), 999)
+
+    def test_parser_requires_one_complete_nonnegative_sample(self):
+        tool = load_tool()
+        line = (
+            "grc2_route_latency_ns projection=1 grc2_submit=2 "
+            "grc2_completion=3 submit=4 ready=5 gateway=6\n"
+        )
+        self.assertEqual(tool.parse_sample(line), dict(zip(FIELDS, range(1, 7))))
+        for invalid in (
+            line.replace(" gateway=6", ""),
+            line.replace(" gateway=6", " gateway=-6"),
+            line + line,
+            line.replace(" gateway=6", " gateway=6 gateway=7"),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    tool.parse_sample(invalid)
+
+    def test_cli_counts_only_successful_measured_runs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "fixture.py"
+            counter = root / "count"
+            output = root / "result.json"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n"
+                "import sys\n"
+                f"p=Path({str(counter)!r})\n"
+                "n=int(p.read_text()) if p.exists() else 0\n"
+                "p.write_text(str(n+1))\n"
+                "print('grc2_route_latency_ns projection=1 grc2_submit=2 "
+                "grc2_completion=3 submit=4 ready=5 gateway=6', "
+                "file=sys.stderr)\n"
+            )
+            binary.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--binary", str(binary),
+                 "--warmup", "1", "--runs", "3", "--output", str(output)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(counter.read_text(), "4")
+            report = json.loads(output.read_text())
+            self.assertEqual(report["measured_runs"], 3)
+            self.assertEqual(report["warmup_runs"], 1)
+            self.assertEqual(report["latency_ns"]["gateway"],
+                             {"p50": 6, "p99": 6, "p99_9": 6})
+            self.assertGreater(report["fixture_runs_per_second"], 0)
+
+    def test_cli_rejects_failed_child_without_publishing_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "failed.py"
+            output = root / "result.json"
+            binary.write_text("#!/usr/bin/env python3\nraise SystemExit(7)\n")
+            binary.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--binary", str(binary),
+                 "--warmup", "0", "--runs", "2", "--output", str(output)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+
+    def test_cli_preserves_report_created_during_sampling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "racing.py"
+            output = root / "result.json"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n"
+                "import sys\n"
+                f"Path({str(output)!r}).write_text('other writer')\n"
+                "print('grc2_route_latency_ns projection=1 grc2_submit=2 "
+                "grc2_completion=3 submit=4 ready=5 gateway=6', "
+                "file=sys.stderr)\n"
+            )
+            binary.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--binary", str(binary),
+                 "--warmup", "0", "--runs", "1", "--output", str(output)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(output.read_text(), "other writer")
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+    @unittest.skipUnless(os.getenv("GTRADER_GRC2_BENCHMARK_BINARY"),
+                         "real fixture binary not supplied")
+    def test_real_fixture_emits_all_measured_phases(self):
+        tool = load_tool()
+        result = subprocess.run(
+            [os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]],
+            env={**os.environ, "GTRADER_GRC2_LATENCY_REPORT": "1"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(tool.parse_sample(result.stderr)), set(FIELDS))
+
+
+if __name__ == "__main__":
+    unittest.main()
