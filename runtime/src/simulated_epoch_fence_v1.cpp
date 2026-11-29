@@ -18,7 +18,7 @@ using Bytes=std::vector<std::uint8_t>;
 constexpr std::size_t kMaximumFile=16U*1024U*1024U;
 constexpr std::size_t kMaximumFrame=4096;
 constexpr std::uint32_t kCommit=0x434f4d54U;
-constexpr std::size_t kHeader=12,kTrailer=8;
+constexpr std::size_t kHeader=16,kTrailer=8;
 
 struct File {
   int fd{-1};
@@ -58,6 +58,7 @@ Bytes frame(std::uint8_t kind,const Bytes& payload) {
   Bytes out{'G','F','E','1'};
   put(out,kHeader+payload.size()+kTrailer,4);
   put(out,1,2); put(out,kind,1); put(out,0,1);
+  put(out,crc(out.data(),out.size()),4);
   out.insert(out.end(),payload.begin(),payload.end());
   put(out,crc(out.data(),out.size()),4);
   put(out,kCommit,4);
@@ -109,11 +110,15 @@ bool lock(File& file) {
   }
   return true;
 }
-bool write_all(int fd,const Bytes& bytes,std::size_t offset) {
+bool write_all(int fd,const Bytes& bytes,std::size_t offset,
+               const std::function<ssize_t(int,const void*,std::size_t,
+                                            off_t)>& write) {
   std::size_t done{};
   while (done<bytes.size()) {
-    const auto count=::pwrite(fd,bytes.data()+done,bytes.size()-done,
-                              static_cast<off_t>(offset+done));
+    const auto count=write ? write(fd,bytes.data()+done,bytes.size()-done,
+                                   static_cast<off_t>(offset+done)) :
+        ::pwrite(fd,bytes.data()+done,bytes.size()-done,
+                 static_cast<off_t>(offset+done));
     if (count<0 && errno==EINTR) continue;
     if (count<=0) return false;
     done+=static_cast<std::size_t>(count);
@@ -144,6 +149,7 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
   if (get(bytes,at,4)!=length || get(bytes,at,2)!=1) return false;
   const auto kind=get(bytes,at,1);
   if (get(bytes,at,1)!=0) return false;
+  if (get(bytes,at,4)!=crc(bytes.data()+start,kHeader-4)) return false;
   const auto end=start+length-kTrailer;
   if (crc(bytes.data()+start,length-kTrailer)!=
       [&] { auto p=end; return get(bytes,p,4); }() ||
@@ -170,7 +176,7 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
     const auto term=get(bytes,at,8),owner=get(bytes,at,8);
     const auto operation=get(bytes,at,8);
     const auto size=get(bytes,at,2);
-    if (term!=state.term || owner!=state.owner || !operation ||
+    if (!state.term || term!=state.term || owner!=state.owner || !operation ||
         size<1 || size>1024 || at+size!=end ||
         state.effects.count(operation)) return false;
     state.effects.emplace(operation,std::string(
@@ -194,6 +200,9 @@ bool load(File& file,const std::filesystem::path& path,
     if (remaining<kHeader) break;
     if (bytes[at]!='G' || bytes[at+1]!='F' ||
         bytes[at+2]!='E' || bytes[at+3]!='1') return false;
+    auto checksum_at=at+kHeader-4;
+    if (get(bytes,checksum_at,4)!=crc(bytes.data()+at,kHeader-4))
+      return false;
     auto length_at=at+4;
     const auto length=get(bytes,length_at,4);
     if (length<kHeader+kTrailer || length>kMaximumFrame) return false;
@@ -216,13 +225,15 @@ bool load(File& file,const std::filesystem::path& path,
 }
 bool append(File& file,const std::filesystem::path& path,
             const Bytes& bytes,std::size_t at,std::uint64_t device,
-            std::uint64_t inode,const std::function<int(int)>& sync) {
+            std::uint64_t inode,const std::function<int(int)>& sync,
+            const std::function<ssize_t(int,const void*,std::size_t,
+                                         off_t)>& write) {
   struct stat before{};
   return bytes.size()<=kMaximumFile-at &&
       same_file(file.fd,path,device,inode) &&
       ::fstat(file.fd,&before)==0 &&
       before.st_size==static_cast<off_t>(at) &&
-      write_all(file.fd,bytes,at) &&
+      write_all(file.fd,bytes,at,write) &&
       (sync ? sync(file.fd) : ::fsync(file.fd))==0 &&
       same_file(file.fd,path,device,inode);
 }
@@ -234,8 +245,10 @@ bool opened(File& file,const std::filesystem::path& path) {
 
 SimulatedEpochFenceV1::SimulatedEpochFenceV1(
     std::filesystem::path path,SimulatedFenceScopeV1 scope,
-    SimulatedFenceOpenV1 mode,std::function<int(int)> sync_hook)
+    SimulatedFenceOpenV1 mode,std::function<int(int)> sync_hook,
+    std::function<ssize_t(int,const void*,std::size_t,off_t)> write_hook)
     :path_(std::move(path)),scope_(scope),sync_(std::move(sync_hook)),
+     write_(std::move(write_hook)),
      owner_pid_(::getpid()) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !scope_.tenant_id || !scope_.producer_id || !scope_.partition_key)
@@ -250,7 +263,7 @@ SimulatedEpochFenceV1::SimulatedEpochFenceV1(
     device_=static_cast<std::uint64_t>(info.st_dev);
     inode_=static_cast<std::uint64_t>(info.st_ino);
     const auto bytes=genesis(scope_,device_,inode_);
-    if (!write_all(file.fd,bytes,0) ||
+    if (!write_all(file.fd,bytes,0,write_) ||
         (sync_ ? sync_(file.fd) : ::fsync(file.fd))!=0 ||
         !sync_parent(path_) || !same_file(file.fd,path_,device_,inode_))
       return;
@@ -281,7 +294,7 @@ SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
   }
   const auto term=state.term+1;
   if (!append(file,path_,grant_frame(term,owner_id),state.length,
-              device_,inode_,sync_)) {
+              device_,inode_,sync_,write_)) {
     healthy_=false; return std::nullopt;
   }
   return SimulatedFenceTokenV1{scope_,term,owner_id};
@@ -293,14 +306,14 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
   if (!healthy()) return SimulatedFenceSubmitV1::Unavailable;
   if (!operation_id || payload.empty() || payload.size()>1024)
     return SimulatedFenceSubmitV1::Unavailable;
-  if (token.scope!=scope_) return SimulatedFenceSubmitV1::Fenced;
   File file;
   State state;
   if (!opened(file,path_) ||
       !load(file,path_,scope_,device_,inode_,sync_,state)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
-  if (token.term!=state.term || token.owner_id!=state.owner ||
+  if (token.scope!=scope_ || token.term!=state.term ||
+      token.owner_id!=state.owner ||
       !state.term) return SimulatedFenceSubmitV1::Fenced;
   const auto prior=state.effects.find(operation_id);
   if (prior!=state.effects.end())
@@ -308,7 +321,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
                                   : SimulatedFenceSubmitV1::Conflict;
   if (!append(file,path_,effect_frame(state.term,state.owner,operation_id,
                                       payload),state.length,device_,inode_,
-              sync_)) {
+              sync_,write_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   return SimulatedFenceSubmitV1::Applied;

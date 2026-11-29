@@ -22,7 +22,8 @@
 - A still-live old process submits after reassignment: return `Fenced` after reloading the durable term.
 - Same operation ID in a newer term: same payload is `Replay`, changed payload is `Conflict`.
 - Complete corrupt frame after a valid prefix: fail closed rather than recover that prefix as current.
-- Missing or replaced pathname after construction: no mutation and `Unavailable`.
+- Missing or replaced pathname after construction: no successful ACK and
+  `Unavailable`; a moved old inode may contain an unacknowledged frame.
 - Failed or uncertain fsync: no `Applied`/token ACK; recover exact surviving frames and idempotently retry.
 
 ---
@@ -40,7 +41,7 @@
 - `enum class SimulatedFenceOpenV1 {CreateNew, RecoverExisting}`.
 - `enum class SimulatedFenceSubmitV1 {Applied, Replay, Fenced, Conflict, Unavailable}`.
 - `SimulatedEpochFenceV1(path, scope, open_mode, sync_hook={})`; `std::optional<SimulatedFenceTokenV1> grant(uint64_t owner_id)`; `SimulatedFenceSubmitV1 submit(token, uint64_t operation_id, std::string_view payload)`; `std::optional<SimulatedFenceSnapshotV1> snapshot()` with term, owner and effect count.
-- `sync_hook` is `std::function<int(int)>` and replaces only the file fsync call for fault tests; directory sync always uses the real syscall.
+- `sync_hook` is `std::function<int(int)>` and replaces only the file fsync call for fault tests; `write_hook` is `std::function<ssize_t(int,const void*,size_t,off_t)>` and replaces `pwrite` for short-write faults. Directory sync always uses the real syscall.
 
 - [ ] **Step 1: Write a failing test.** New log grants owner A term 1, applies operation 7 once, replays identical operation, rejects changed payload, grants owner B term 2, fences A, and replays operation 7 under B. Assert snapshot term/owner/effect count and repeat after `RecoverExisting`.
 - [ ] **Step 2: Run the targeted test and verify it fails.** Configure and build only `gtrader_simulated_epoch_fence_v1_test`; expect missing target or symbol before implementation.

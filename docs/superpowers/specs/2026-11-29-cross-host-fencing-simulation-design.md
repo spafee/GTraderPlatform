@@ -53,15 +53,18 @@ reassign while the previous process is alive but paused, and that process
 must reload authority state before its next effect. The log has
 length, version, CRC and commit marker on every grant, reassignment and
 effect record. It is created exclusively under a caller-supplied absolute
-path, with no-follow open, a lock on a fresh descriptor, file and parent
+path, with a header CRC that checks the declared frame length before
+tail truncation, no-follow open, a lock on a fresh descriptor, file and parent
 directory sync, and descriptor/path identity checks. Existing-log recovery
 never creates a missing path, validates every complete record, discards only
 an incomplete trailing record, and reconstructs owner, term and operation
 identities. A complete malformed record fails closed. Sync uncertainty may
 leave a complete frame; restart may accept it, so the caller retries by ID
 and never assumes that a missing ACK means no effect. A replacement path or
-inherited writer descriptor is unavailable. These local mechanics test the
-protocol; they are not a distributed consensus or storage guarantee.
+inherited writer descriptor is unavailable. A rename between the prewrite
+identity check and the final check can leave an unacknowledged frame on the
+orphaned inode; it cannot produce a successful ACK. These local mechanics
+test the protocol; they are not a distributed consensus or storage guarantee.
 
 ## Linearization and crash rules
 

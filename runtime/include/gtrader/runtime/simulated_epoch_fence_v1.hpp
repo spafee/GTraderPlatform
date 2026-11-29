@@ -36,6 +36,7 @@ class SimulatedEpochFenceV1 {
   std::filesystem::path path_;
   SimulatedFenceScopeV1 scope_;
   std::function<int(int)> sync_;
+  std::function<ssize_t(int,const void*,std::size_t,off_t)> write_;
   std::uint64_t device_{},inode_{};
   pid_t owner_pid_{};
   std::atomic<bool> healthy_{false};
@@ -44,7 +45,9 @@ public:
   SimulatedEpochFenceV1(std::filesystem::path path,
                         SimulatedFenceScopeV1 scope,
                         SimulatedFenceOpenV1 mode,
-                        std::function<int(int)> sync_hook={});
+                        std::function<int(int)> sync_hook={},
+                        std::function<ssize_t(int,const void*,std::size_t,
+                                              off_t)> write_hook={});
   SimulatedEpochFenceV1(const SimulatedEpochFenceV1&)=delete;
   SimulatedEpochFenceV1& operator=(const SimulatedEpochFenceV1&)=delete;
 
