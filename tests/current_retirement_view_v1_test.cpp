@@ -443,6 +443,20 @@ int main() {
            baseline->reference().archive_version==2 &&
            baseline->reference().baseline_version==1);
     saved_baseline=baseline->reference();
+    forbidden_retired_opens.store(0);
+    forbidden_retired_wal.store(old_path.c_str());
+    const auto static_frame=execution_flow::MaterializedBaselineFormatV1::
+        inspect_frame(baseline->reference().baseline_path,
+                      baseline->reference().baseline_cut);
+    assert(static_frame &&
+           static_frame->lineage[0].path==transition->path() &&
+           static_frame->lineage[1].path==retired->path() &&
+           static_frame->lineage[2].path==anchor->path() &&
+           static_frame->lineage[3].path==covered->path() &&
+           static_frame->payload.lots.size()==1 &&
+           static_frame->payload.lots[0].lots==5 &&
+           forbidden_retired_opens.load()==0);
+    forbidden_retired_wal.store(nullptr);
     const auto old_identity_after_baseline=old.file_identity();
     assert(old.validated_wal_cut()==old_cut_before_baseline &&
            old_identity_after_baseline &&
