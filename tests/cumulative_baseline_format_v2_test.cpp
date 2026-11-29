@@ -1,6 +1,7 @@
 #include <gtrader/execution_flow/cumulative_baseline_format_v2.hpp>
 #include <gtrader/source_retirement/materialized_baseline_v1.hpp>
 #include <gtrader/source_retirement/cumulative_materialized_baseline_v2.hpp>
+#include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 
@@ -8,6 +9,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -561,6 +563,21 @@ void run_case(int mutation) {
     assert(position_checkpoint.verify_cumulative_baseline(*manifest,registry,
         oms,second_cumulative_reference,{&third,&fourth}) &&
         forbidden_opens.load()==0);
+    const auto combined=source_retirement::CurrentRetirementViewV1::
+        read_combined(*manifest,registry,oms,*compact_risk,risk_checkpoint,
+            position_checkpoint,second_cumulative_reference,
+            {&third,&fourth},{},{1,10,99});
+    assert(combined && combined->combined.risk_reserved_lots==0 &&
+           combined->combined.position.delta_lots(1,10,99)==4 &&
+           combined->evidence_kind==source_retirement::
+               CurrentRetirementEvidenceKindV1::CumulativeBaseline &&
+           combined->combined.successor_cut==
+               second_cumulative_reference.cumulative.cut &&
+           std::count_if(combined->source_states.begin(),
+               combined->source_states.end(),[](const auto& source) {
+                 return source.state==source_retirement::
+                     RetirementSourceStateV1::RetiredHistory;
+               })==2 && forbidden_opens.load()==0);
     assert(third.append_non_economic({707,1,7,80,3,507,707,1}).ack==
            execution::AckLevel::BusinessApplied);
     assert(!compact_position->lots_snapshot() &&
@@ -575,11 +592,19 @@ void run_case(int mutation) {
         *compact_risk,oms,second_cumulative_reference,{&third,&fourth},{}) &&
         !position_checkpoint.verify_cumulative_baseline(*manifest,registry,
             oms,second_cumulative_reference,{&third,&fourth}));
+    assert(!source_retirement::CurrentRetirementViewV1::read_combined(
+        *manifest,registry,oms,*compact_risk,risk_checkpoint,
+        position_checkpoint,second_cumulative_reference,{&third,&fourth},
+        {},{1,10,99}));
     assert(position_checkpoint.capture_cumulative_baseline(*manifest,registry,
         oms,second_cumulative_reference,{&third,&fourth}));
     assert(position_checkpoint.verify_cumulative_baseline(*manifest,registry,
         oms,second_cumulative_reference,{&third,&fourth}) &&
         forbidden_opens.load()==0);
+    assert(source_retirement::CurrentRetirementViewV1::read_combined(
+        *manifest,registry,oms,*compact_risk,risk_checkpoint,
+        position_checkpoint,second_cumulative_reference,{&third,&fourth},
+        {},{1,10,99}));
     }
     risk::DurableRiskConsumerCheckpointV1 recovered_risk_checkpoint(
         dir/"cumulative.grcp3",87,
@@ -974,6 +999,17 @@ void run_case(int mutation) {
     assert(position_checkpoint.capture_cumulative_baseline(*fifth_manifest,
         registry,oms,refreshed_reference,{&fourth,&fifth}) &&
         forbidden_opens.load()==0);
+    const auto combined=source_retirement::CurrentRetirementViewV1::
+        read_combined(*fifth_manifest,registry,oms,*compact_risk,
+            risk_checkpoint,position_checkpoint,refreshed_reference,
+            {&fourth,&fifth},{{&corrections,&recovery}},{1,10,99});
+    assert(combined && combined->combined.risk_reserved_lots==4 &&
+           combined->combined.position.delta_lots(1,10,99)==0 &&
+           std::count_if(combined->source_states.begin(),
+               combined->source_states.end(),[](const auto& source) {
+                 return source.state==source_retirement::
+                     RetirementSourceStateV1::RetiredHistory;
+               })==3 && forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
     third_forbidden.store(nullptr);
@@ -1079,6 +1115,38 @@ void run_case(int mutation) {
            position_checkpoint.capture_cumulative_baseline(*sixth_manifest,
                registry,oms,refreshed_reference,{&fourth,&fifth,&sixth}) &&
            forbidden_opens.load()==0);
+    const auto combined=source_retirement::CurrentRetirementViewV1::
+        read_combined(*sixth_manifest,registry,oms,*compact_risk,
+            risk_checkpoint,position_checkpoint,refreshed_reference,
+            {&fourth,&fifth,&sixth},{{&corrections,&recovery}},{1,10,99});
+    assert(combined && combined->source_states.size()==6 &&
+           combined->combined.risk_reserved_lots==4 &&
+           std::count_if(combined->source_states.begin(),
+               combined->source_states.end(),[](const auto& source) {
+                 return source.state==source_retirement::
+                     RetirementSourceStateV1::RetiredHistory;
+               })==3 && forbidden_opens.load()==0);
+    if (mutation==4) {
+      execution::ExecutionCorrectionV2 pending{
+          708,1,7,60,1,2,901,700,{1,7,4001,500},1,2,
+          execution::CorrectionKindV2::Reverse};
+      pending.source_key={1,60,7,1,708};
+      pending.target_source_key={1,90,7,42,700};
+      assert(fifth.commit_raw_correction(pending).ack==
+             execution::AckLevel::DurableCommitted);
+      assert(!source_retirement::CurrentRetirementViewV1::read_combined(
+          *sixth_manifest,registry,oms,*compact_risk,risk_checkpoint,
+          position_checkpoint,refreshed_reference,
+          {&fourth,&fifth,&sixth},{{&corrections,&recovery}},
+          {1,10,99}));
+      assert(!compact_risk->liabilities_snapshot() &&
+             !compact_position->lots_snapshot() &&
+             forbidden_opens.load()==0);
+      first_forbidden.store(nullptr);
+      second_forbidden.store(nullptr);
+      third_forbidden.store(nullptr);
+      return;
+    }
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
         refreshed_reference,registry,*sixth_manifest,{&fourth,&fifth}));
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
@@ -1111,6 +1179,11 @@ void run_case(int mutation) {
         {&fourth,&fifth,&sixth}));
     assert(!compact_risk->liabilities_snapshot() &&
            !compact_position->lots_snapshot() &&
+           !source_retirement::CurrentRetirementViewV1::read_combined(
+               *sixth_manifest,registry,oms,*compact_risk,risk_checkpoint,
+               position_checkpoint,refreshed_reference,
+               {&fourth,&fifth,&sixth},{{&corrections,&recovery}},
+               {1,10,99}) &&
            !risk_checkpoint.verify_cumulative_baseline(*sixth_manifest,
                registry,*compact_risk,oms,refreshed_reference,
                {&fourth,&fifth,&sixth},{{&corrections,&recovery}}) &&
@@ -1125,5 +1198,5 @@ void run_case(int mutation) {
 }
 
 int main() {
-  for (int mutation=0;mutation<4;++mutation) run_case(mutation);
+  for (int mutation=0;mutation<5;++mutation) run_case(mutation);
 }
