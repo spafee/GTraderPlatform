@@ -17,8 +17,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <fcntl.h>
 #include <memory>
 #include <new>
 #include <poll.h>
@@ -27,6 +29,7 @@
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <vector>
 
 using namespace gtrader;
 static_assert(std::is_trivially_copyable_v<
@@ -42,6 +45,41 @@ std::optional<T> wait_for(Poll&& poll) {
   while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
     std::this_thread::yield();
   return value;
+}
+std::uint32_t frame_crc(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t result=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    result^=data[i];
+    for (int bit=0;bit<8;++bit)
+      result=(result>>1U)^((result&1U)?0xedb88320U:0U);
+  }
+  return ~result;
+}
+template<class Check>
+void with_in_place_change(const std::filesystem::path& path,
+                          std::size_t offset,bool valid_frame,
+                          Check&& check) {
+  const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+  assert(fd>=0);
+  const auto size=std::filesystem::file_size(path);
+  assert(size>offset && size<=4096);
+  std::vector<std::uint8_t> original(size),changed(size);
+  assert(::pread(fd,original.data(),size,0)==static_cast<ssize_t>(size));
+  changed=original;
+  changed[offset]^=1;
+  if (valid_frame) {
+    assert(size>=8);
+    const auto checksum=frame_crc(changed.data(),size-8);
+    for (std::size_t i=0;i<4;++i)
+      changed[size-8+i]=static_cast<std::uint8_t>(
+          checksum>>(8*(3-i)));
+  }
+  assert(::pwrite(fd,changed.data(),size,0)==static_cast<ssize_t>(size));
+  assert(::fsync(fd)==0);
+  check();
+  assert(::pwrite(fd,original.data(),size,0)==static_cast<ssize_t>(size));
+  assert(::fsync(fd)==0);
+  assert(::close(fd)==0);
 }
 } // namespace
 
@@ -1009,6 +1047,44 @@ int main() {
              91,*admitted.route_permit,1,31,claims)==
              ems::Gro2ClaimStatusV1::AlreadyUnknown &&
          claims.pending()==0);
+  const char* fault_name="";
+  const auto reject_changed_authority=[&] {
+    const auto ready_status=outbox.enqueue_ready(
+        95,*admitted.route_permit,1,31);
+    if (ready_status!=ems::Gro2ReadyStatusV1::Unavailable)
+      std::fprintf(stderr,"fault %s Ready status %d\n",fault_name,
+                   static_cast<int>(ready_status));
+    assert(ready_status==ems::Gro2ReadyStatusV1::Unavailable);
+    const auto claim_status=outbox.claim_fresh(
+        86,*admitted.route_permit,1,31,claims);
+    if (claim_status!=ems::Gro2ClaimStatusV1::Unavailable)
+      std::fprintf(stderr,"fault %s Claim status %d\n",fault_name,
+                   static_cast<int>(claim_status));
+    assert(claim_status==ems::Gro2ClaimStatusV1::Unavailable);
+    assert(!outbox.ready(95) && outbox.unknown(86)==false &&
+           claims.pending()==0);
+  };
+  // Change bytes under the same inode, not merely the named path. The
+  // manifest and registry variants keep their frames' CRCs valid while
+  // changing the registered producer/member identity.
+  fault_name="Ingress";
+  with_in_place_change(ingress_path,0,false,reject_changed_authority);
+  fault_name="GQD1";
+  with_in_place_change(dir/"decision.gqd",0,false,
+                       reject_changed_authority);
+  fault_name="GRF1";
+  with_in_place_change(dir/"reference.grf",0,false,
+                       reject_changed_authority);
+  fault_name="manifest member";
+  with_in_place_change(manifest_path,37,true,reject_changed_authority);
+  fault_name="registry cut";
+  with_in_place_change(registry_path,25,true,reject_changed_authority);
+  auto missing_witness=anchor_path;
+  missing_witness+=".missing";
+  fault_name="missing GRC2 anchor witness";
+  std::filesystem::rename(anchor_path,missing_witness);
+  reject_changed_authority();
+  std::filesystem::rename(missing_witness,anchor_path);
   assert(outbox.claim_fresh(86,*admitted.route_permit,1,31,claims)==
          ems::Gro2ClaimStatusV1::Claimed);
   assert(claims.pending()==1);

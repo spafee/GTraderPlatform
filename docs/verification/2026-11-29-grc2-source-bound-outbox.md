@@ -47,6 +47,13 @@ single-source simulation, not an end-to-end or production acceptance.
   pending claims and signals the parent. The parent kills it, recovers the V3
   Ready/Unknown pair, and confirms another claim returns AlreadyUnknown
   without publishing.
+- Whole-branch independent review requested direct mutation coverage. The
+  adapter fixture now changes Ingress, GQD1 and GRF1 bytes under their
+  existing inodes; it also changes the registered producer in valid-CRC
+  manifest and registry frames, and removes the GRC2 anchor witness path.
+  Every fault rejects both a new Ready and an existing Ready claim, leaves
+  Unknown absent and the Gateway queue empty. Restoring the evidence permits
+  the original Ready claim to succeed.
 - The worker fixture verifies a busy GQD1 writer prevents startup before
   GRC2 files are created, a full route request ring returns Backpressure,
   and an aliased GRO2/manifest path is invalid. Its simulated
@@ -93,9 +100,9 @@ single-source simulation, not an end-to-end or production acceptance.
 - `git diff --check`: passed.
 - Independent read-only review found the original GQD1 ownership test gap
   and noncanonical CRC acceptance; both received covering tests and fixes.
-- Draft PR head `b7677eb` had successful Ubuntu/macOS Debug/Release CI
-  in both triggered workflow runs. The additional regression assertions in
-  this update need fresh exact-head CI after push.
+- Draft PR head `28dae35` had successful Ubuntu/macOS Debug/Release CI
+  in both triggered workflow runs. The independent-review fault matrix in
+  this update needs fresh exact-head CI after push.
 - Injected Unknown fsync failure returns IoError with no published claim.
   Reopening the bytes produced by this fixture recovers Unknown and a
   subsequent explicit claim returns AlreadyUnknown; no retry is published.
