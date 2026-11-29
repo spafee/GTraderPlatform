@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <new>
@@ -99,6 +100,7 @@ int main() {
   assert(bridge.try_publish(wrong_provenance)==
          execution_projection::BridgePublishStatusV1::WrongThread);
   std::atomic<bool> full{},drained{};
+  std::atomic<std::uint64_t> sampled_publish_ns{};
   std::thread producer([&] {
     execution_projection::BackgroundIngressResolverV1 resolver(
         outbox,*manifest,registry);
@@ -115,9 +117,15 @@ int main() {
     for (std::size_t i=0;i<completions.size();++i) {
       const auto resolved=resolver.resolve(completions[i]);
       assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
-      if (i<2)
-        assert(bridge.try_publish(resolved)==
-               execution_projection::BridgePublishStatusV1::Accepted);
+      if (i<2) {
+        const auto before=std::chrono::steady_clock::now();
+        const auto published=bridge.try_publish(resolved);
+        const auto after=std::chrono::steady_clock::now();
+        assert(published==execution_projection::BridgePublishStatusV1::Accepted);
+        if (i==0) sampled_publish_ns.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                after-before).count(),std::memory_order_release);
+      }
       else {
         assert(bridge.try_publish(resolved)==
                execution_projection::BridgePublishStatusV1::Full);
@@ -140,6 +148,7 @@ int main() {
   execution_projection::AppliedIngressProjectionV1 projection(state,stream,file);
   count_allocation=true;
   execution_projection::BridgeTakeResultV1 first;
+  const auto sampled_take_start=std::chrono::steady_clock::now();
   {
     runtime::HotPathIoScopeV1 guard;
     first=bridge.try_take();
@@ -148,6 +157,7 @@ int main() {
     assert(projection.apply(*first.event).status==
            execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
   }
+  const auto sampled_take_end=std::chrono::steady_clock::now();
   count_allocation=false;
   assert(allocation_count==0);
   drained.store(true,std::memory_order_release);
@@ -164,5 +174,16 @@ int main() {
   }
   assert(bridge.pending()==0 && bridge.try_take().status==
          execution_projection::BridgeTakeStatusV1::Empty);
+  if (std::getenv("GTRADER_SPSC_BENCHMARK_SAMPLE")) {
+    const auto take_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        sampled_take_end-sampled_take_start).count();
+    std::fprintf(stderr,
+        "{\"scenario\":\"bridge\",\"capacity\":2,\"iterations\":1,"
+        "\"transport_ns\":%llu,\"durable_ns\":0,\"gateway_ns\":0,"
+        "\"allocations\":%zu}\n",
+        static_cast<unsigned long long>(
+            sampled_publish_ns.load(std::memory_order_acquire)+take_ns),
+        allocation_count);
+  }
   std::filesystem::remove_all(dir);
 }

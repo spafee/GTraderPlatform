@@ -627,6 +627,22 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME in_memory_partition_executor_v1
     COMMAND gtrader_in_memory_partition_executor_v1_test)
+  add_executable(gtrader_bounded_spsc_queue_v1_test
+    tests/bounded_spsc_queue_v1_test.cpp)
+  target_link_libraries(gtrader_bounded_spsc_queue_v1_test PRIVATE
+    gtrader_contracts Threads::Threads)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_bounded_spsc_queue_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME bounded_spsc_queue_v1
+    COMMAND gtrader_bounded_spsc_queue_v1_test)
+  add_executable(gtrader_spsc_migration_benchmark
+    tests/spsc_migration_benchmark.cpp)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_spsc_migration_benchmark PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
   add_library(gtrader_strategy_small_capacity STATIC
     applications/strategy_sim/src/quote_intent_v1.cpp
     applications/strategy_sim/src/durable_quote_decision_v1.cpp)
