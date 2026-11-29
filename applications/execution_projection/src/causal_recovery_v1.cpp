@@ -21,6 +21,15 @@ bool matches_cut(const trading_sim::Grc2IngressCutV1& expected,
          expected.byte_size==actual.prefix.byte_size &&
          expected.prefix_crc32==actual.prefix.crc32;
 }
+bool same_intent(const contracts::ExecutionIntentV1& a,
+                 const contracts::ExecutionIntentV1& b) noexcept {
+  return std::tie(a.intent_id,a.tenant_id,a.account_id,a.book_id,
+                  a.venue_id,a.instrument_id,a.side,a.limit_price_ticks,
+                  a.open_quantity_lots,a.risk_admission_token)==
+         std::tie(b.intent_id,b.tenant_id,b.account_id,b.book_id,
+                  b.venue_id,b.instrument_id,b.side,b.limit_price_ticks,
+                  b.open_quantity_lots,b.risk_admission_token);
+}
 bool result_matches(const trading_sim::Grc2RecordV1& record,
                     const trading_sim::RiskOmsResultV1& result) noexcept {
   if (record.prepared_status==trading_sim::RiskOmsStatusV1::Ready)
@@ -28,10 +37,15 @@ bool result_matches(const trading_sim::Grc2RecordV1& record,
            result.admission && result.hold &&
            result.admission->token==record.prospective_token &&
            result.admission->command_id==record.command.risk_command_id &&
+           same_intent(result.admission->intent,record.command.intent) &&
            result.hold->order==record.command.order_id &&
            result.hold->revision==record.command.order_revision &&
            result.hold->lots==record.command.intent.open_quantity_lots &&
-           result.hold->route==oms::Route::External;
+           result.hold->route==oms::Route::External &&
+           !result.hold->peer && !result.hold->cancel_pending &&
+           !result.hold->cancel_confirmed &&
+           !result.hold->cancelled_lots &&
+           !result.hold->cancel_request_id;
   return result.status==record.prepared_status && !result.admission &&
          !result.hold;
 }
@@ -60,6 +74,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
         !(gate_binding.predecessor==binding_.predecessor) ||
         !(gate_binding.ingress_genesis==binding_.ingress_genesis) ||
         !(gate_binding.source_authority==binding_.source_authority) ||
+        (storage_.config_.route &&
+         storage_.config_.route->gro2_path!=outbox_path_) ||
         !grc1_worker_.configure_replay_only() ||
         grc1_worker_.start()!=trading_sim::Grc1WorkerStartStatusV1::Ready ||
         !grc1_worker_.bind_owner() ||
@@ -90,48 +106,57 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
     }
     std::vector<ResolvedIngressEventV1> resolved;
     resolved.reserve(events.size());
-    bool resolved_ok=true;
-    std::thread resolver_thread([&] {
-      try {
-        bool economic_seen=false;
-        for (const auto& event:events)
-          economic_seen=economic_seen || event.economic;
-        std::optional<ems::DurableGrc1RouteOutboxV1> outbox;
-        if (economic_seen) {
-          outbox.emplace(outbox_path_,storage_.config_.grc1_path,
-              ems::Gro2WalOpenModeV1::RecoverExisting);
-          if (!outbox->healthy()) { resolved_ok=false; return; }
-        }
-        std::optional<BackgroundIngressResolverV1> resolver;
-        if (outbox) resolver.emplace(*outbox,manifest_,registry_);
-        else resolver.emplace(manifest_,registry_);
-        for (std::size_t i=0;i<events.size();++i) {
-          execution::AsyncIngressCompletionV1 completion{};
-          completion.report=events[i].report;
-          completion.economic=events[i].economic;
-          completion.cut=cuts[i];
-          completion.status=events[i].economic ?
-              execution::AsyncIngressCompletionStatusV1::BusinessApplied :
-              execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
-          completion.result={
-              events[i].economic ?
-                  execution::IngressAppendStatus::BusinessApplied :
-                  execution::IngressAppendStatus::ClassifiedNonEconomic,
-              execution::AckLevel::BusinessApplied,
-              events[i].economic ? execution::AppendStatus::Added :
-                                   execution::AppendStatus::Invalid};
-          const auto result=resolver->resolve(completion);
-          if (result.status!=ResolveStatusV1::Resolved || !result.event) {
-            resolved_ok=false;
-            return;
+    if (storage_.config_.route) {
+      const auto from_worker=storage_.recovered_resolved();
+      if (from_worker.size()!=events.size())
+        return abort(CausalRecoveryStatusV1::RouteUnavailable);
+      resolved.assign(from_worker.begin(),from_worker.end());
+    } else {
+      bool resolved_ok=true;
+      std::thread resolver_thread([&] {
+        try {
+          bool economic_seen=false;
+          for (const auto& event:events)
+            economic_seen=economic_seen || event.economic;
+          std::optional<ems::DurableGrc1RouteOutboxV1> outbox;
+          if (economic_seen) {
+            outbox.emplace(outbox_path_,storage_.config_.grc1_path,
+                ems::Gro2WalOpenModeV1::RecoverExisting);
+            if (!outbox->healthy()) { resolved_ok=false; return; }
           }
-          resolved.push_back(*result.event);
-        }
-      } catch (...) { resolved_ok=false; }
-    });
-    resolver_thread.join();
-    if (!resolved_ok || resolved.size()!=events.size())
-      return abort(CausalRecoveryStatusV1::RouteUnavailable);
+          std::optional<BackgroundIngressResolverV1> resolver;
+          if (outbox) resolver.emplace(*outbox,manifest_,registry_);
+          else resolver.emplace(manifest_,registry_);
+          for (std::size_t i=0;i<events.size();++i) {
+            execution::AsyncIngressCompletionV1 completion{};
+            completion.report=events[i].report;
+            completion.economic=events[i].economic;
+            completion.cut=cuts[i];
+            completion.status=events[i].economic ?
+                execution::AsyncIngressCompletionStatusV1::BusinessApplied :
+                execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
+            completion.result={
+                events[i].economic ?
+                    execution::IngressAppendStatus::BusinessApplied :
+                    execution::IngressAppendStatus::ClassifiedNonEconomic,
+                execution::AckLevel::BusinessApplied,
+                events[i].economic ? execution::AppendStatus::Added :
+                                     execution::AppendStatus::Invalid};
+            const auto result=resolver->resolve(completion);
+            if (result.status!=ResolveStatusV1::Resolved || !result.event) {
+              resolved_ok=false;
+              return;
+            }
+            resolved.push_back(*result.event);
+          }
+        } catch (...) { resolved_ok=false; }
+      });
+      resolver_thread.join();
+      if (!resolved_ok || resolved.size()!=events.size())
+        return abort(CausalRecoveryStatusV1::RouteUnavailable);
+    }
+    std::vector<std::optional<Grc2RoutePermitV1>> recovered_permits;
+    recovered_permits.reserve(causal.size());
     std::size_t applied{};
     for (std::size_t i=0;i<causal.size();++i) {
       const auto& record=causal[i].record;
@@ -159,9 +184,17 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
       if (!prepared.recordable() ||
           prepared.status()!=record.prepared_status ||
           prepared.prospective_token().value_or(0)!=
-              record.prospective_token ||
-          !result_matches(record,state_.apply(prepared)))
+              record.prospective_token)
         return abort(CausalRecoveryStatusV1::ReplayMismatch);
+      const auto business=state_.apply(prepared);
+      if (!result_matches(record,business))
+        return abort(CausalRecoveryStatusV1::ReplayMismatch);
+      if (record.prepared_status==trading_sim::RiskOmsStatusV1::Ready) {
+        recovered_permits.emplace_back(Grc2RoutePermitV1(
+            causal[i],*business.admission,*business.hold));
+      } else {
+        recovered_permits.emplace_back(std::nullopt);
+      }
     }
     while (applied<events.size()) {
       const auto result=projection_.apply(resolved[applied]);
@@ -181,6 +214,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
         !grc2_gate_.resume_recovered(causal) ||
         !projection_.finish_recovery(final_cut))
       return abort(CausalRecoveryStatusV1::ActivationFailed);
+    recovered_permits_=std::move(recovered_permits);
+    completed_=true;
     return CausalRecoveryStatusV1::Ready;
   } catch (...) {
     return abort(CausalRecoveryStatusV1::ReplayMismatch);

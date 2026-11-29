@@ -54,20 +54,39 @@ single-source simulation, not an end-to-end or production acceptance.
   applies one fill to Risk/OMS/Position. A wrong-session report produces no
   resolved trade or business-state change and faults the storage owner for
   recovery.
+- On restart, the storage worker recovers the same GRO2 writer and resolves
+  historical V3 reports before business replay. The V2 lookup branch is
+  covered by the separate legacy-record fixture above.
+  The fixture replays B's fill to the same Risk/OMS/Position quantities,
+  reconstructs C's process-local permit only after Ready admission replay,
+  and claims C's persisted Ready through the worker. B's prior Unknown is
+  not published again. A later wrong-session C report cannot change the
+  replayed quantities.
+- Independent review found that a failed historical lookup initially bound
+  the Gateway queue producer too early. Startup now binds it only after all
+  historical reports resolve. A valid GRO2 copy with B's Unknown removed
+  fails startup, and restoring the original GRO2 succeeds with the same
+  queue object.
+- Review also found a startup-to-activation gap: business replay could use
+  copied route bindings after GRO2/GQD1/GRF1 changed. Before activation, the
+  worker now checks current Outbox, decision and reference evidence, resolves
+  every historical report again, and compares the copied binding. Controlled
+  swaps of each of those three paths during the activation pause all fail
+  recovery; the original files then recover using the same unbound queue.
 - macOS Debug full build and CTest: 68/68 passed.
 - macOS Release full build and CTest: 68/68 passed.
 - `git diff --check`: passed.
 - Independent read-only review found the original GQD1 ownership test gap
   and noncanonical CRC acceptance; both received covering tests and fixes.
-- Draft PR head `40135f1` had successful Ubuntu/macOS Debug/Release CI.
-  The worker-owned route processing in this update needs fresh exact-head
-  CI after push.
+- Draft PR head `7031d5e` had successful Ubuntu/macOS Debug/Release CI.
+  The worker-owned recovery and reconstructed permit changes in this update
+  need fresh exact-head CI after push.
 
 ## Remaining before merge or Issue acceptance
 
-Interleaved restart still opens a separate legacy V2 GRO2 reader and must be
-converted to the worker-owned V2/V3 lookup before the route-enabled recovery
-path can be used. More route-specific completion-ring, producer ownership,
-fault and latency evidence remains. There is no real venue ACK or live
-trading path.
+The route-enabled recovery path now uses its worker-owned V2/V3 lookup;
+the older no-route configuration retains its legacy resolver. A combined
+V2/V3 economic replay, more route-specific completion-ring, producer
+ownership, fault and latency evidence remain. There is no real venue ACK
+or live trading path.
 Issue #73 remains open.

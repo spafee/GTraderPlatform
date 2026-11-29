@@ -160,6 +160,24 @@ SourceCutState source_cut_state(
 bool valid_capacity(std::size_t value) noexcept {
   return value>=1 && value<=65536;
 }
+execution::AsyncIngressCompletionV1 recovered_completion(
+    const execution::RecoveredIngressEventV1& event,
+    const execution::AsyncIngressSourceCutV1& cut) noexcept {
+  execution::AsyncIngressCompletionV1 completion{};
+  completion.report=event.report;
+  completion.economic=event.economic;
+  completion.cut=cut;
+  completion.status=event.economic ?
+      execution::AsyncIngressCompletionStatusV1::BusinessApplied :
+      execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
+  completion.result={
+      event.economic ? execution::IngressAppendStatus::BusinessApplied :
+                       execution::IngressAppendStatus::ClassifiedNonEconomic,
+      execution::AckLevel::BusinessApplied,
+      event.economic ? execution::AppendStatus::Added :
+                       execution::AppendStatus::Invalid};
+  return completion;
+}
 bool valid_paths(const PartitionStorageConfigV1& config) {
   const std::array paths{config.ingress_path,config.grc1_path,
                          config.grc2_path,config.anchor_path,
@@ -215,6 +233,7 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
   completions_.resize(config_.completion_capacity);
   recovered_ingress_.reserve(config_.recovery_capacity);
   recovered_source_cuts_.reserve(config_.recovery_capacity);
+  recovered_resolved_.reserve(config_.recovery_capacity);
   recovered_grc2_.reserve(config_.recovery_capacity);
   unresolved_.reserve(config_.request_capacity+
                       config_.completion_capacity+1);
@@ -431,6 +450,16 @@ AsyncPartitionStorageOwnerV1::recovered_source_cuts() const noexcept {
        start_status_.load(std::memory_order_acquire)!=
            PartitionStorageStartStatusV1::RecoveryRequired)) return {};
   return recovered_source_cuts_;
+}
+
+std::span<const ResolvedIngressEventV1>
+AsyncPartitionStorageOwnerV1::recovered_resolved() const noexcept {
+  if (!startup_done_.load(std::memory_order_acquire) ||
+      (start_status_.load(std::memory_order_acquire)!=
+           PartitionStorageStartStatusV1::Ready &&
+       start_status_.load(std::memory_order_acquire)!=
+           PartitionStorageStartStatusV1::RecoveryRequired)) return {};
+  return recovered_resolved_;
 }
 
 std::span<const trading_sim::Grc2JournalAckV1>
@@ -668,12 +697,23 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           config_.mode==PartitionStorageOpenModeV1::CreateNew ?
               ems::Gro2WalOpenModeV1::CreateIfMissing :
               ems::Gro2WalOpenModeV1::RecoverExisting);
-      if (!route_outbox->healthy() ||
-          !wiring.gateway_queue->bind_producer()) {
+      if (!route_outbox->healthy()) {
         start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
         return;
+      }
+      BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_);
+      for (std::size_t i=0;i<recovered_ingress_.size();++i) {
+        const auto result=resolver.resolve(recovered_completion(
+            recovered_ingress_[i],recovered_source_cuts_[i]));
+        if (result.status!=ResolveStatusV1::Resolved || !result.event) {
+          start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
+                              std::memory_order_release);
+          startup_done_.store(true,std::memory_order_release);
+          return;
+        }
+        recovered_resolved_.push_back(*result.event);
       }
     }
     // Even an empty recovered log needs the partition's preload and frozen
@@ -681,6 +721,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     const bool recovery_required=
         config_.mode==PartitionStorageOpenModeV1::RecoverExisting ||
         !recovered_ingress_.empty() || !recovered_grc2_.empty();
+    if (!recovery_required && config_.route &&
+        !config_.route->gateway_queue->bind_producer()) {
+      start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
     const auto startup=recovery_required ?
         PartitionStorageStartStatusV1::RecoveryRequired :
         PartitionStorageStartStatusV1::Ready;
@@ -692,6 +739,36 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
              !recovery_activation_requested_.load(std::memory_order_acquire))
         std::this_thread::yield();
       if (stop_requested_.load(std::memory_order_acquire)) return;
+      if (config_.hooks.recovery_validation_entered)
+        config_.hooks.recovery_validation_entered->store(
+            true,std::memory_order_release);
+      while (config_.hooks.pause_before_recovery_validation &&
+             config_.hooks.pause_before_recovery_validation->load(
+                 std::memory_order_acquire) &&
+             !stop_requested_.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      if (stop_requested_.load(std::memory_order_acquire)) return;
+      bool route_evidence_ready=true;
+      if (route_outbox) {
+        route_evidence_ready=
+            route_outbox->healthy() && route_decisions->healthy() &&
+            market_reference::DurableMarketReferenceV1::verify_current(
+                *route_reference) &&
+            recovered_resolved_.size()==recovered_ingress_.size();
+        if (route_evidence_ready) {
+          BackgroundIngressResolverV1 resolver(
+              *route_outbox,manifest_,registry_);
+          for (std::size_t i=0;i<recovered_ingress_.size();++i) {
+            const auto fresh=resolver.resolve(recovered_completion(
+                recovered_ingress_[i],recovered_source_cuts_[i]));
+            if (fresh.status!=ResolveStatusV1::Resolved || !fresh.event ||
+                !fresh.event->same_authority(recovered_resolved_[i])) {
+              route_evidence_ready=false;
+              break;
+            }
+          }
+        }
+      }
       const bool source_exact=source_cut_state(
           ingress,recovery_activation_cut_,genesis)==SourceCutState::Exact;
       const auto witnessed=source_witness.high_water();
@@ -700,7 +777,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               *witnessed==recovery_activation_cut_ :
               witnessed->sequence<recovery_activation_cut_.sequence &&
               source_witness.append(recovery_activation_cut_));
-      if (!grc2->healthy() || !anchor->healthy() ||
+      if (!route_evidence_ready || !grc2->healthy() || !anchor->healthy() ||
           !witness_ready ||
           !predecessor_matches(predecessor.fd,config_.grc1_path,
                                config_.binding) ||
@@ -708,6 +785,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                                     config_.ingress_path) ||
           source_cut_state(ingress,recovery_activation_cut_,genesis)!=
               SourceCutState::Exact) {
+        faulted_.store(true,std::memory_order_release);
+        return;
+      }
+      if (config_.route &&
+          !config_.route->gateway_queue->bind_producer()) {
         faulted_.store(true,std::memory_order_release);
         return;
       }

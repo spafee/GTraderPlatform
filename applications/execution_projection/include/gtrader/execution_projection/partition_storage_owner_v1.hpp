@@ -58,6 +58,8 @@ struct PartitionStorageUnresolvedV1 {
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
   std::atomic<bool>* pause_observed{};
+  std::atomic<bool>* pause_before_recovery_validation{};
+  std::atomic<bool>* recovery_validation_entered{};
   trading_sim::Grc2JournalHooksV1 grc2{};
   trading_sim::Grc2AnchorHooksV1 anchor{};
 };
@@ -102,6 +104,7 @@ class AsyncPartitionStorageOwnerV1 {
   std::optional<PartitionStorageCompletionV1> polled_causal_;
   std::vector<execution::RecoveredIngressEventV1> recovered_ingress_;
   std::vector<execution::AsyncIngressSourceCutV1> recovered_source_cuts_;
+  std::vector<ResolvedIngressEventV1> recovered_resolved_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
   std::vector<PartitionStorageUnresolvedV1> unresolved_;
   alignas(64) std::atomic<std::uint64_t> request_head_{},request_tail_{};
@@ -159,6 +162,8 @@ public:
   recovered_ingress() const noexcept;
   [[nodiscard]] std::span<const execution::AsyncIngressSourceCutV1>
   recovered_source_cuts() const noexcept;
+  [[nodiscard]] std::span<const ResolvedIngressEventV1>
+  recovered_resolved() const noexcept;
   [[nodiscard]] std::span<const trading_sim::Grc2JournalAckV1>
   recovered_grc2() const noexcept;
   [[nodiscard]] std::span<const PartitionStorageUnresolvedV1>

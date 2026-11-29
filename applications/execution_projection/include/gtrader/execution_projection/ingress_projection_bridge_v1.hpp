@@ -31,6 +31,8 @@ class ResolvedIngressEventV1 {
 public:
   ResolvedIngressEventV1(const ResolvedIngressEventV1&)=default;
   ResolvedIngressEventV1& operator=(const ResolvedIngressEventV1&)=default;
+  [[nodiscard]] bool same_authority(
+      const ResolvedIngressEventV1& other) const noexcept;
 };
 
 enum class ResolveStatusV1 : std::uint8_t {

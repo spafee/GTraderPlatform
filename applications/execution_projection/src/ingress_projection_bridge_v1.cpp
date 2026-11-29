@@ -91,6 +91,14 @@ std::uint64_t next_issuer_id() noexcept {
 }
 } // namespace
 
+bool ResolvedIngressEventV1::same_authority(
+    const ResolvedIngressEventV1& other) const noexcept {
+  return resolver_thread_==other.resolver_thread_ &&
+         same_completion(completion_,other.completion_) &&
+         trade_.has_value()==other.trade_.has_value() &&
+         (!trade_ || same_trade(*trade_,*other.trade_));
+}
+
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
     const execution::AsyncIngressCompletionV1& completion) const {
   if (thread_!=std::this_thread::get_id() ||
