@@ -28,23 +28,23 @@
 
 ## Task 1: Immutable lineage and GHB1 decoding without Ingress access
 
-**Files:** `applications/execution_flow/include/gtrader/execution_flow/cumulative_retired_lineage_v2.hpp`, `applications/execution_flow/src/cumulative_retired_lineage_v2.cpp`, `applications/execution_flow/src/retired_lineage_proof_v1.cpp`, `applications/execution_flow/src/materialized_baseline_format_v1.cpp`, `tests/cumulative_retired_lineage_v2_test.cpp`, `CMakeLists.txt`.
+**Files:** `applications/execution_flow/include/gtrader/execution_flow/retired_lineage_proof_v1.hpp`, `applications/execution_flow/src/retired_lineage_proof_v1.cpp`, `applications/execution_flow/include/gtrader/execution_flow/materialized_baseline_format_v1.hpp`, `applications/execution_flow/src/materialized_baseline_format_v1.cpp`, `tests/current_retirement_view_v1_test.cpp`.
 
-**Interface:** Add a lower-level immutable decoder that returns each GTRT1/GTM4/GTM5 role, source identity, terminal sequence and exact file cuts, plus a GHB1 frame decoder that returns its bound archive/proof cuts and neutral payload without opening any Ingress WAL. A separate generalized metadata verifier accepts the complete statically derived retired set and latest GHA1; only then may it skip opening every retired WAL. Keep dynamic `RetiredLineageProofV1::recover` and `MaterializedBaselineFormatV1::recover` behavior unchanged. No decoder result alone grants a current role.
+**Interface:** Add a lower-level immutable inspector that returns the one GTRT1/GTM4/GTM5 role, source identity, terminal sequence and exact file cuts, plus a GHB1 frame inspector that returns its bound archive/proof cuts and neutral payload without opening any Ingress WAL. Keep dynamic `RetiredLineageProofV1::recover` and `MaterializedBaselineFormatV1::recover` behavior unchanged. Neither static result grants a current role. Task 2 owns generalized multi-retired metadata verification because only a validated GHB2 chain may supply that role set.
 
-- [ ] Add a test that creates two real retirement/archival generations, forbids opening both retired WAL paths, and asserts immutable decode of both roles plus exact source/terminal cuts.
-- [ ] Run the target test and record the expected red failure from the missing immutable API.
-- [ ] Implement bounded static decoding and frame/lineage/cut checks, then the generalized all-retired metadata verifier against the latest archive. Do not call existing V1 dynamic recovery for old links.
-- [ ] Rerun the target test and full Debug CTest; check tampered predecessor and identical-content inode replacement failures.
-- [ ] Commit this independently testable parser slice.
+- [x] Add a test using the existing real GHB1 publication fixture, forbid opening its retired WAL, and assert static frame/payload and role/terminal cuts.
+- [x] Run the target test and record the expected red failures from the two missing static APIs.
+- [x] Implement bounded static frame and lineage decoding without changing V1 dynamic recovery.
+- [x] Rerun the target test and full Debug CTest; both static operations keep the old WAL closed.
+- [x] Commit the two independently testable parser slices.
 
 ## Task 2: GHB2 cumulative endorsement and verifier
 
 **Files:** `applications/execution_flow/include/gtrader/execution_flow/cumulative_baseline_format_v2.hpp`, `applications/execution_flow/src/cumulative_baseline_format_v2.cpp`, `tests/cumulative_baseline_format_v2_test.cpp`, `CMakeLists.txt`.
 
-**Interface:** `HistoricalBaselineReferenceV2` binds latest GHA1, latest GHB1 and GHB2 paths/versions/exact cuts. `CumulativeBaselineFormatV2::publish_extend` accepts one already verified new retirement and a verified predecessor reference; `publish_refresh` accepts the same retired set and a fresh latest GHA1/GHB1. `recover` returns a verified, sorted retired source set only after whole-chain static checks plus latest-archive current-source checks. Limit chain depth/source count to 256 and reject cycles.
+**Interface:** `HistoricalBaselineReferenceV2` binds latest GHA1, latest GHB1 and GHB2 paths/versions/exact cuts. `CumulativeBaselineFormatV2::publish_extend` accepts one already verified new retirement and a verified predecessor reference; `publish_refresh` accepts the same retired set and a fresh latest GHA1/GHB1. `recover` derives the complete role set from static predecessor/role frames, then performs generalized metadata-only verification for **all** retired WALs against latest GHA1 and full prefix checks for active WALs. It returns a verified, sorted retired source set only after both phases. Do not call V1 dynamic recovery for older links. Limit chain depth/source count to 256 and reject cycles.
 
-- [ ] Add red tests for two and three retirements, Extend/Refresh, duplicate/omitted source, changed terminal, broken ancestry, swapped file, torn seal and uncertain fsync.
+- [ ] Add red tests constructing two real retirement/archival generations, then a third, Extend/Refresh, duplicate/omitted source, changed terminal, broken ancestry, swapped file, torn seal and uncertain fsync. Forbid opening every retired WAL on recovery.
 - [ ] Implement the GHB2 frame, durable two-phase seal and post-seal verification. At publication fully verify older source prefixes; at recovery use static predecessor cuts and latest terminal metadata.
 - [ ] Run targeted Debug/Release tests and full Debug CTest; verify no old WAL open under the test interposer.
 - [ ] Commit the format/verifier slice.
