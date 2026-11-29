@@ -65,6 +65,15 @@ struct MaterializedBaselinePayloadV1 {
   std::vector<MaterializedRiskTokenV1> risk_tokens;
 };
 
+// CRC/seal-checked frame contents only. No source, lineage or business
+// evidence has been verified against current files by this inspection.
+struct MaterializedBaselineFrameV1 {
+  MaterializedCutV1 self_cut{};
+  std::array<MaterializedBoundFileV1,4> lineage;
+  std::vector<ActiveSourcePrefixCutV1> covered;
+  MaterializedBaselinePayloadV1 payload;
+};
+
 // GHB1's neutral sealed format. Codec publication alone is not business
 // authority: source_retirement checks Risk/OMS/Position before and after it.
 class MaterializedBaselineFormatV1 {
@@ -76,6 +85,13 @@ class MaterializedBaselineFormatV1 {
   std::vector<ActiveSourcePrefixCutV1> covered_;
 
 public:
+  [[nodiscard]] static std::optional<MaterializedBaselineFrameV1>
+  inspect_frame(const std::filesystem::path& path,
+                std::optional<MaterializedCutV1> expected_cut={});
+  // Checks the neutral payload's bound file prefixes without consulting an
+  // Ingress WAL. This does not validate source membership or retired roles.
+  [[nodiscard]] static bool verify_payload_evidence(
+      const MaterializedBaselinePayloadV1& payload);
   [[nodiscard]] static std::optional<MaterializedBaselineFormatV1> publish(
       const std::filesystem::path& path,
       const RetiredLineageProofV1& proof,

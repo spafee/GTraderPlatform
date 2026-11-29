@@ -393,7 +393,79 @@ MaterializedBaselinePayloadV1 read_payload(Reader& r) {
   }
   return payload;
 }
+
+std::optional<MaterializedBaselineFrameV1> inspect_immutable_frame(
+    const std::filesystem::path& path,
+    std::optional<MaterializedCutV1> expected_cut) {
+  if (!valid_path(path)) return std::nullopt;
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return std::nullopt;
+  struct stat before{},after{};
+  bool okay=named(fd,path,before) && before.st_size>=static_cast<off_t>(34) &&
+      before.st_size<=static_cast<off_t>(kMaxFile);
+  Bytes bytes;
+  if (okay) {
+    bytes.resize(static_cast<std::size_t>(before.st_size));
+    okay=read_all(fd,bytes) && named(fd,path,after) &&
+        same_stat(before,after);
+  }
+  ::close(fd);
+  if (!okay || bytes[0]!='G' || bytes[1]!='H' ||
+      bytes[2]!='B' || bytes[3]!='1') return std::nullopt;
+  const MaterializedCutV1 self{
+      static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino),bytes.size(),
+      crc32(bytes.data(),bytes.size())};
+  if (expected_cut && *expected_cut!=self) return std::nullopt;
+  Reader header{bytes,4,bytes.size()};
+  const auto frame_size=header.integer(4),version=header.integer(2);
+  if (!header.okay || version!=1 || frame_size<18 ||
+      frame_size+kSealSize!=bytes.size()) return std::nullopt;
+  Reader trailer{bytes,static_cast<std::size_t>(frame_size-8),
+                 static_cast<std::size_t>(frame_size)};
+  const auto checksum=trailer.integer(4),marker=trailer.integer(4);
+  Reader seal{bytes,static_cast<std::size_t>(frame_size),bytes.size()};
+  const auto s0=seal.integer(1),s1=seal.integer(1),
+      s2=seal.integer(1),s3=seal.integer(1);
+  if (!trailer.okay || checksum!=crc32(bytes.data(),frame_size-8) ||
+      marker!=kMarker || s0!='G' || s1!='H' || s2!='B' || s3!='S' ||
+      seal.integer(4)!=checksum || seal.integer(4)!=frame_size ||
+      seal.integer(4)!=kMarker || !seal.okay) return std::nullopt;
+  Reader r{bytes,10,static_cast<std::size_t>(frame_size-8)};
+  std::array<MaterializedBoundFileV1,4> lineage;
+  for (auto& file:lineage) file=r.bound();
+  const auto source_count=r.integer(2);
+  if (!r.okay || !source_count || source_count>kMaxSources)
+    return std::nullopt;
+  std::vector<ActiveSourcePrefixCutV1> covered;
+  for (std::size_t i=0;r.okay && i<source_count;++i)
+    covered.push_back(read_source(r));
+  auto payload=read_payload(r);
+  if (!r.okay || r.at!=r.end || !valid_payload(payload))
+    return std::nullopt;
+  for (const auto& file:lineage)
+    if (!valid_bound(file)) return std::nullopt;
+  for (const auto& source:covered)
+    if (!valid_path(source.path) || !source.device || !source.inode ||
+        !source.stream.tenant_id || !source.stream.producer_id ||
+        !source.stream.partition_key || !source.stream.epoch)
+      return std::nullopt;
+  return MaterializedBaselineFrameV1{
+      self,std::move(lineage),std::move(covered),std::move(payload)};
+}
 } // namespace
+
+std::optional<MaterializedBaselineFrameV1>
+MaterializedBaselineFormatV1::inspect_frame(
+    const std::filesystem::path& path,
+    std::optional<MaterializedCutV1> expected_cut) {
+  return inspect_immutable_frame(path,expected_cut);
+}
+
+bool MaterializedBaselineFormatV1::verify_payload_evidence(
+    const MaterializedBaselinePayloadV1& payload) {
+  return valid_payload(payload) && evidence_matches(payload);
+}
 
 std::optional<MaterializedBaselineFormatV1>
 MaterializedBaselineFormatV1::publish(
@@ -488,67 +560,26 @@ MaterializedBaselineFormatV1::recover(
       live->history_cut()!=proof.history_cut() ||
       live->archive_path()!=proof.archive_path() ||
       live->archive_cut()!=proof.archive_cut()) return std::nullopt;
-  if (!valid_path(path)) return std::nullopt;
-  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-  if (fd<0) return std::nullopt;
-  struct stat before{},after{};
-  bool okay=named(fd,path,before) && before.st_size>=static_cast<off_t>(34) &&
-      before.st_size<=static_cast<off_t>(kMaxFile);
-  Bytes bytes;
-  if (okay) {
-    bytes.resize(static_cast<std::size_t>(before.st_size));
-    okay=read_all(fd,bytes) && named(fd,path,after) &&
-        same_stat(before,after);
-  }
-  ::close(fd);
-  if (!okay || bytes[0]!='G' || bytes[1]!='H' ||
-      bytes[2]!='B' || bytes[3]!='1') return std::nullopt;
-  const MaterializedCutV1 self{
-      static_cast<std::uint64_t>(before.st_dev),
-      static_cast<std::uint64_t>(before.st_ino),bytes.size(),
-      crc32(bytes.data(),bytes.size())};
-  if (expected_cut && *expected_cut!=self) return std::nullopt;
-  Reader header{bytes,4,bytes.size()};
-  const auto frame_size=header.integer(4),version=header.integer(2);
-  if (!header.okay || version!=1 || frame_size<18 ||
-      frame_size+kSealSize!=bytes.size()) return std::nullopt;
-  Reader trailer{bytes,static_cast<std::size_t>(frame_size-8),
-                 static_cast<std::size_t>(frame_size)};
-  const auto checksum=trailer.integer(4),marker=trailer.integer(4);
-  Reader seal{bytes,static_cast<std::size_t>(frame_size),bytes.size()};
-  const auto s0=seal.integer(1),s1=seal.integer(1),
-      s2=seal.integer(1),s3=seal.integer(1);
-  if (!trailer.okay || checksum!=crc32(bytes.data(),frame_size-8) ||
-      marker!=kMarker || s0!='G' || s1!='H' || s2!='B' || s3!='S' ||
-      seal.integer(4)!=checksum || seal.integer(4)!=frame_size ||
-      seal.integer(4)!=kMarker || !seal.okay) return std::nullopt;
-  Reader r{bytes,10,static_cast<std::size_t>(frame_size-8)};
-  std::array<MaterializedBoundFileV1,4> lineage;
-  for (auto& file:lineage) file=r.bound();
-  const auto source_count=r.integer(2);
-  if (!r.okay || !source_count || source_count>kMaxSources)
-    return std::nullopt;
-  std::vector<ActiveSourcePrefixCutV1> covered;
-  for (std::size_t i=0;r.okay && i<source_count;++i)
-    covered.push_back(read_source(r));
-  auto payload=read_payload(r);
-  if (!r.okay || r.at!=r.end || !valid_payload(payload) ||
-      !proof_matches(*live,lineage,covered) ||
-      !evidence_matches(payload)) return std::nullopt;
+  auto frame=inspect_frame(path,expected_cut);
+  if (!frame || !proof_matches(*live,frame->lineage,frame->covered) ||
+      !evidence_matches(frame->payload)) return std::nullopt;
   const auto final_proof=RetiredLineageProofV1::recover(
       proof.transition_path(),proof.history_path(),proof.current_path(),
       archive,registry,current_manifest,proof.current_cut(),{},
       retired_wal_access);
-  if (!final_proof || !proof_matches(*final_proof,lineage,covered) ||
-      !evidence_matches(payload)) return std::nullopt;
+  if (!final_proof || !proof_matches(*final_proof,frame->lineage,
+                                     frame->covered) ||
+      !evidence_matches(frame->payload)) return std::nullopt;
   MaterializedBaselineFormatV1 result;
-  result.path_=path;result.self_=self;
-  result.transition_=lineage[0].cut;
-  result.history_=lineage[1].cut;result.current_=lineage[2].cut;
-  result.reference_={lineage[3].path,lineage[3].cut,path,self};
+  result.path_=path;result.self_=frame->self_cut;
+  result.transition_=frame->lineage[0].cut;
+  result.history_=frame->lineage[1].cut;
+  result.current_=frame->lineage[2].cut;
+  result.reference_={frame->lineage[3].path,frame->lineage[3].cut,
+                     path,frame->self_cut};
   result.reference_.archive_version=archive.format_version();
-  result.payload_=std::move(payload);
-  result.covered_=std::move(covered);
+  result.payload_=std::move(frame->payload);
+  result.covered_=std::move(frame->covered);
   return result;
 }
 

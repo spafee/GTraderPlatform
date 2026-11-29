@@ -5,12 +5,14 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/execution_flow/materialized_baseline_format_v1.hpp>
+#include <gtrader/execution_flow/cumulative_baseline_format_v2.hpp>
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -77,7 +79,9 @@ class PositionDeltaProjectionV2 {
   std::optional<PositionSnapshotTokenV2> snapshot_token_;
   struct BaselineState {
     execution_flow::HistoricalBaselineReferenceV1 reference;
-    execution_flow::RetiredLineageProofV1 proof;
+    std::optional<execution_flow::RetiredLineageProofV1> proof;
+    std::optional<execution_flow::HistoricalBaselineReferenceV2> cumulative;
+    std::set<std::size_t> retired_indices;
     execution_flow::HistoricalFactArchiveV1 archive;
     const execution_flow::DurableSourceManifestV1* manifest{};
     const execution_flow::DurableIngressSourceRegistry* registry{};
@@ -88,6 +92,11 @@ class PositionDeltaProjectionV2 {
   };
   std::optional<BaselineState> baseline_;
   [[nodiscard]] bool baseline_matches() const;
+  [[nodiscard]] static std::optional<PositionDeltaProjectionV2>
+  rebuild_verified(BaselineState state,
+      const execution_flow::MaterializedBaselinePayloadV1& payload,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources);
 
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild_checked(
       const execution::ExecutionIngressJournal& original_ingress,
@@ -109,6 +118,14 @@ public:
           active_sources,
       const std::vector<CorrectionSourceLocationV2>& corrections={},
       const std::vector<OpenedCorrectionSourceV2>& opened_corrections={});
+  [[nodiscard]] static std::optional<PositionDeltaProjectionV2>
+  rebuild_from_cumulative_baseline(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::HistoricalBaselineReferenceV2& reference,
+      const std::vector<const execution::ExecutionIngressJournal*>&
+          active_sources);
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild(
       const execution::ExecutionIngressJournal& ingress,
       const execution::DurableCorrectionJournalV2& corrections,
