@@ -103,6 +103,30 @@ class BenchmarkContractTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(output.exists())
 
+    def test_cli_preserves_report_created_during_sampling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "racing.py"
+            output = root / "result.json"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n"
+                "import sys\n"
+                f"Path({str(output)!r}).write_text('other writer')\n"
+                "print('grc2_route_latency_ns projection=1 grc2_submit=2 "
+                "grc2_completion=3 submit=4 ready=5 gateway=6', "
+                "file=sys.stderr)\n"
+            )
+            binary.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--binary", str(binary),
+                 "--warmup", "0", "--runs", "1", "--output", str(output)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(output.read_text(), "other writer")
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
     @unittest.skipUnless(os.getenv("GTRADER_GRC2_BENCHMARK_BINARY"),
                          "real fixture binary not supplied")
     def test_real_fixture_emits_all_measured_phases(self):

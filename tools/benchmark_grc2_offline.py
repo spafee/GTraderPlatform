@@ -125,6 +125,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"refusing to overwrite existing report: {args.output}")
+    temp_path = None
     try:
         report = create_report(args.binary, args.warmup, args.runs)
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -135,10 +136,13 @@ def main() -> int:
             temp_path = Path(stream.name)
             json.dump(report, stream, separators=(",", ":"))
             stream.write("\n")
-        temp_path.replace(args.output)
+        os.link(temp_path, args.output)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"GRC2 benchmark failed: {error}", file=sys.stderr)
         return 1
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     print(f"GRC2 benchmark wrote {args.output} ({args.runs} measured runs)")
     return 0
 

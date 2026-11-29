@@ -81,6 +81,9 @@ This provides one macOS offline batch per build type and exact raw samples.
 It does not establish sustained in-process business throughput, CPU use by
 thread/core under variable offered load, Linux or NUMA-sensitive latency,
 cross-host Fencing, a complete end-to-end intent-to-send distribution, or
-production Gateway/venue behavior. The full call-graph storage I/O proof
+production Gateway/venue behavior. A **Gateway-only simulated round-trip**
+distribution is still missing: the `gateway` field starts before durable
+Claim submission and therefore includes storage work and handoff latency.
+The full call-graph storage I/O proof
 also remains open; the separate Linux thread-level syscall trace covers
 only six named simulated owner windows.
