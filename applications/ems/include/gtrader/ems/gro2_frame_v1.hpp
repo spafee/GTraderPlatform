@@ -10,6 +10,11 @@ namespace gtrader::ems {
 enum class Gro2KindV1 : std::uint16_t { Ready=1,Unknown=2 };
 struct Gro2RecordV1 {
   Gro2KindV1 kind{Gro2KindV1::Ready};
+  // V1: GRC1 empty-source route; V2: GRC1 plus expected Gateway session;
+  // V3: GRC2 causal route. In V3, fields 13..21 identify the GRC2 ACK,
+  // field 41 hashes its journal path, and fields 34..40 and 44..45 retain
+  // manifest/registry identity. The GRC2 record carries its source cut.
+  // Decoding any version grants no Gateway claim authority.
   std::uint16_t version{1};
   std::array<std::uint64_t,48> fields{};
 };

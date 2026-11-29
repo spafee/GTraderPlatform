@@ -229,6 +229,25 @@ int main() {
     assert(restored && restored->version==2 &&
            restored->fields[46]==31);
   }
+  const auto causal_path=std::filesystem::path(directory)/"causal.gro2";
+  auto causal=bound;
+  causal.version=3;
+  causal.fields[0]=3;
+  causal.fields[10]=30;
+  {
+    Gro2WalV1 wal(causal_path);
+    assert(wal.append_ready(causal)==Gro2ReadyStatusV1::Appended);
+    assert(wal.append_ready(causal)==Gro2ReadyStatusV1::Replay);
+    assert(wal.append_unknown(causal.fields[0])==
+           Gro2UnknownStatusV1::Appended);
+  }
+  {
+    Gro2WalV1 recovered(causal_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() && recovered.unknown(causal.fields[0])==true);
+    const auto restored=recovered.ready(causal.fields[0]);
+    assert(restored && restored->version==3 &&
+           restored->fields==causal.fields);
+  }
   const auto wrong_unknown_path=
       std::filesystem::path(directory)/"wrong-version-unknown.gro2";
   {
