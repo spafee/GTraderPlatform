@@ -73,7 +73,11 @@ returned. An effect frame's durable commit precedes `Applied`. A stale
 writer racing with reassignment is decided by log order: if its effect
 commits first, it is valid in the old term; if reassignment commits first,
 the old token is fenced. After an uncertain write or fsync, the writer closes
-itself to further operations. Recovery validates the exact surviving log;
+itself to further operations. Calls on the same object are serialized so a
+second thread cannot pass an earlier health check and commit after that
+failure. An inherited object checks its construction PID before taking its
+mutex and refuses child-process operations. Recovery validates the exact
+surviving log;
 it must not skip a corrupt complete frame or claim an ambiguous term.
 
 The simulated receiver owns operation identity across terms. This is a
@@ -113,4 +117,5 @@ fresh owner term, reassign from authority control, submit an idempotent
 operation, inspect recovered state. Use C++20 and existing POSIX conventions.
 Test faults via injected sync functions and child processes; do not weaken
 existing CMake or CI gates. Do not wire this simulator into live Ingress or
-the current retirement fence.
+the current retirement fence. Fault hooks run under the object mutex and
+must not call the same object's methods.

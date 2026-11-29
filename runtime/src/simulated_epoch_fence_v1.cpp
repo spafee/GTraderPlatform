@@ -282,6 +282,8 @@ bool SimulatedEpochFenceV1::healthy() const noexcept {
 
 std::optional<SimulatedFenceTokenV1>
 SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
+  if (owner_pid_!=::getpid()) return std::nullopt;
+  const std::lock_guard lock(operation_mutex_);
   if (!healthy() || !owner_id) return std::nullopt;
   File file;
   State state;
@@ -303,6 +305,8 @@ SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
 SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
     const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
     std::string_view payload) {
+  if (owner_pid_!=::getpid()) return SimulatedFenceSubmitV1::Unavailable;
+  const std::lock_guard lock(operation_mutex_);
   if (!healthy()) return SimulatedFenceSubmitV1::Unavailable;
   if (!operation_id || payload.empty() || payload.size()>1024)
     return SimulatedFenceSubmitV1::Unavailable;
@@ -328,6 +332,8 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
 }
 
 std::optional<SimulatedFenceSnapshotV1> SimulatedEpochFenceV1::snapshot() {
+  if (owner_pid_!=::getpid()) return std::nullopt;
+  const std::lock_guard lock(operation_mutex_);
   if (!healthy()) return std::nullopt;
   File file;
   State state;

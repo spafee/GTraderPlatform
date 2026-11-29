@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <sys/types.h>
@@ -39,9 +40,11 @@ class SimulatedEpochFenceV1 {
   std::function<ssize_t(int,const void*,std::size_t,off_t)> write_;
   std::uint64_t device_{},inode_{};
   pid_t owner_pid_{};
+  std::mutex operation_mutex_;
   std::atomic<bool> healthy_{false};
 
 public:
+  // Test-only hooks run under the object mutex and must not reenter it.
   SimulatedEpochFenceV1(std::filesystem::path path,
                         SimulatedFenceScopeV1 scope,
                         SimulatedFenceOpenV1 mode,

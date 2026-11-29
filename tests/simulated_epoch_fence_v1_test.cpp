@@ -1,11 +1,14 @@
 #include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -63,7 +66,7 @@ void living_old_owner_is_fenced() {
   assert(child>=0);
   if (child==0) {
     ::close(ready[0]); ::close(resume[1]);
-    if (first.healthy()) ::_exit(5);
+    if (first.healthy() || first.grant(99) || first.snapshot()) ::_exit(5);
     SimulatedEpochFenceV1 second(path,scope,
                                  SimulatedFenceOpenV1::RecoverExisting);
     const char signal='R';
@@ -227,6 +230,47 @@ void process_exit_after_sync_recovers() {
          state->effect_count==1);
 }
 
+void failed_sync_closes_concurrent_calls_on_same_object() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{29,30,31};
+  SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNew);
+  const auto owner=first.grant(111);
+  assert(owner);
+  std::atomic<bool> entered{false},second_started{false},release{false};
+  std::atomic<int> sync_calls{};
+  SimulatedEpochFenceV1 writer(path,scope,
+      SimulatedFenceOpenV1::RecoverExisting,
+      [&](int fd) {
+        if (++sync_calls==1) {
+          entered=true;
+          while (!release) std::this_thread::yield();
+          errno=EIO;
+          return -1;
+        }
+        return ::fsync(fd);
+      });
+  SimulatedFenceSubmitV1 submitted{};
+  std::optional<SimulatedFenceTokenV1> second_token;
+  std::thread first_call([&] {
+    submitted=writer.submit(*owner,120,"uncertain");
+  });
+  while (!entered) std::this_thread::yield();
+  std::thread second_call([&] {
+    second_started=true;
+    second_token=writer.grant(112);
+  });
+  while (!second_started) std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  release=true;
+  first_call.join(); second_call.join();
+  assert(submitted==SimulatedFenceSubmitV1::Unavailable);
+  assert(!second_token && !writer.healthy() && sync_calls==1);
+  SimulatedEpochFenceV1 recovered(path,scope,
+                                  SimulatedFenceOpenV1::RecoverExisting);
+  const auto state=recovered.snapshot();
+  assert(state && state->term==1 && state->effect_count==1);
+}
+
 void torn_tail_and_complete_corruption() {
   const auto path=new_path();
   const SimulatedFenceScopeV1 scope{7,8,9};
@@ -328,6 +372,7 @@ int main() {
   uncertain_reassignment_reloads();
   partial_write_recovery();
   process_exit_after_sync_recovers();
+  failed_sync_closes_concurrent_calls_on_same_object();
   torn_tail_and_complete_corruption();
   corrupt_length_cannot_rewind_term();
   replacement_during_sync_fails_closed();

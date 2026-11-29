@@ -25,6 +25,7 @@
 - Missing or replaced pathname after construction: no successful ACK and
   `Unavailable`; a moved old inode may contain an unacknowledged frame.
 - Failed or uncertain fsync: no `Applied`/token ACK; recover exact surviving frames and idempotently retry.
+- Two threads using one object: an uncertain sync poisons it before a queued operation can grant or submit.
 
 ---
 
@@ -59,6 +60,7 @@
 **Interfaces:** Uses Task 1's API and wire format; no API expansion unless required by a demonstrated fault.
 
 - [ ] **Step 1: Write failing acceptance tests.** Fork two child processes against one log. Hold old process alive, reassign in the other process, resume old process and assert `Fenced`; separately race effect versus reassignment and assert the log order determines the result. Inject sync failure after frame write, reopen and retry the same ID; assert either one recovered effect and `Replay`, or no effect and one `Applied`, never two. Corrupt a complete frame, tear a final frame, and replace the pathname during injected sync; assert specified fail-closed outcomes.
+- [ ] **Step 1a: Prove object-level fail-closed.** Queue a grant in another thread while an effect sync hook is paused, then fail that sync; the grant must not return a token. Check an inherited object refuses operations after fork.
 - [ ] **Step 2: Run targeted tests to observe failures.** Record the failing case(s); do not weaken assertions to fit an implementation.
 - [ ] **Step 3: Fix the observed protocol defects and document limits.** In particular, a failed sync closes the current operation; recovery rechecks the exact log and named file identity. Note that the single local file/lock models a linearizable authority and receiver but does not provide cross-host fencing.
 - [ ] **Step 4: Run full local Debug and Release CMake/CTest.** Record actual commands, SHA and test totals in the verification document; distinguish simulated fault results from production claims.
