@@ -456,6 +456,18 @@ int main() {
            static_frame->payload.lots.size()==1 &&
            static_frame->payload.lots[0].lots==5 &&
            forbidden_retired_opens.load()==0);
+    const std::array<execution_flow::BoundLineageFileV1,3> frames{{
+        {static_frame->lineage[0].path,static_frame->lineage[0].cut},
+        {static_frame->lineage[1].path,static_frame->lineage[1].cut},
+        {static_frame->lineage[2].path,static_frame->lineage[2].cut}}};
+    const auto static_role=execution_flow::RetiredLineageProofV1::
+        inspect_immutable(frames,static_frame->covered);
+    assert(static_role &&
+           static_role->retired_stream.epoch==old_stream.epoch &&
+           static_role->terminal_sequence==1 &&
+           static_role->source_index==0 &&
+           static_role->path==old_path &&
+           forbidden_retired_opens.load()==0);
     forbidden_retired_wal.store(nullptr);
     const auto old_identity_after_baseline=old.file_identity();
     assert(old.validated_wal_cut()==old_cut_before_baseline &&
