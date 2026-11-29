@@ -362,6 +362,137 @@ void copied_replacement_is_rejected() {
   assert(!replacement.healthy());
   assert(!first.grant(62));
 }
+
+SimulatedFenceSourceBindingV1 source_binding(
+    const std::filesystem::path& wal,SimulatedFenceScopeV1 scope) {
+  const int fd=::open(wal.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+  assert(fd>=0);
+  struct stat info{};
+  assert(::fstat(fd,&info)==0);
+  ::close(fd);
+  return {scope,scope.tenant_id,scope.producer_id,scope.partition_key,7,
+          wal,static_cast<std::uint64_t>(info.st_dev),
+          static_cast<std::uint64_t>(info.st_ino),1};
+}
+
+void source_binding_and_serialized_effect() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  const auto binding=source_binding(path.parent_path()/"ingress.wal",scope);
+  SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNew);
+  assert(first.bind_source(binding));
+  assert(first.bind_source(binding));
+  auto wrong=binding; ++wrong.source_epoch;
+  assert(!first.bind_source(wrong));
+  const auto token=first.grant(74);
+  assert(token);
+  int calls{};
+  assert(first.submit_durable(*token,1,"report",[&] { ++calls; return false; })==
+         SimulatedFenceSubmitV1::Unavailable);
+  assert(first.snapshot()->effect_count==0);
+  assert(first.submit_durable(*token,1,"report",[&]() -> bool {
+    ++calls; throw 1;
+  })==SimulatedFenceSubmitV1::Unavailable);
+  assert(first.snapshot()->effect_count==0);
+  assert(first.submit_durable(*token,1,"report",[&] { ++calls; return true; })==
+         SimulatedFenceSubmitV1::Applied);
+  assert(first.submit_durable(*token,1,"report",[&] { ++calls; return true; })==
+         SimulatedFenceSubmitV1::Replay);
+  assert(first.submit_durable(*token,1,"changed",[&] { ++calls; return true; })==
+         SimulatedFenceSubmitV1::Conflict);
+  assert(calls==3);
+  assert(first.snapshot()->effect_count==1);
+  assert(first.bind_source(binding));
+  SimulatedEpochFenceV1 recovered(path,scope,
+                                  SimulatedFenceOpenV1::RecoverExisting);
+  assert(recovered.healthy() && recovered.bind_source(binding));
+  assert(recovered.submit_durable(*token,1,"report",[&] { ++calls; return true; })==
+         SimulatedFenceSubmitV1::Replay);
+  assert(calls==3);
+}
+
+void legacy_grant_and_replaced_source_fail_closed() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{81,82,83};
+  const auto binding=source_binding(path.parent_path()/"ingress.wal",scope);
+  SimulatedEpochFenceV1 legacy(path,scope,SimulatedFenceOpenV1::CreateNew);
+  assert(legacy.grant(84));
+  assert(!legacy.bind_source(binding));
+  SimulatedEpochFenceV1 fresh(new_path(),scope,SimulatedFenceOpenV1::CreateNew);
+  assert(fresh.bind_source(binding));
+  const auto token=fresh.grant(85);
+  assert(token);
+  assert(::rename(binding.wal_path.c_str(),
+                  (binding.wal_path.string()+".moved").c_str())==0);
+  int calls{};
+  assert(fresh.submit_durable(*token,2,"report",[&] { ++calls; return true; })==
+         SimulatedFenceSubmitV1::Unavailable);
+  assert(calls==0 && fresh.snapshot()->effect_count==0);
+}
+
+void source_aliases_and_callback_window_fail_closed() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{91,92,93};
+  const auto binding=source_binding(path.parent_path()/"ingress.wal",scope);
+  SimulatedEpochFenceV1 fence(path,scope,SimulatedFenceOpenV1::CreateNew);
+  auto alias=binding;
+  alias.wal_path=path.parent_path()/"alias.wal";
+  assert(::symlink(binding.wal_path.c_str(),alias.wal_path.c_str())==0);
+  assert(!fence.bind_source(alias));
+  assert(::unlink(alias.wal_path.c_str())==0);
+  assert(::link(binding.wal_path.c_str(),alias.wal_path.c_str())==0);
+  assert(!fence.bind_source(alias));
+  assert(!fence.bind_source(binding));
+  assert(::unlink(alias.wal_path.c_str())==0);
+  assert(fence.bind_source(binding));
+  const auto token=fence.grant(94);
+  assert(token);
+  int calls{};
+  assert(fence.submit_durable(*token,1,"report",[&] { ++calls; return true; },
+      [&] {
+        assert(::rename(binding.wal_path.c_str(),
+                        (binding.wal_path.string()+".moved").c_str())==0);
+      })==SimulatedFenceSubmitV1::Unavailable);
+  assert(calls==1 && fence.snapshot()->effect_count==0);
+}
+
+void callback_precedes_new_term_under_file_lock() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{101,102,103};
+  const auto binding=source_binding(path.parent_path()/"ingress.wal",scope);
+  SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNew);
+  assert(first.bind_source(binding));
+  const auto old=first.grant(104);
+  assert(old);
+  SimulatedEpochFenceV1 second(path,scope,SimulatedFenceOpenV1::RecoverExisting);
+  assert(second.healthy());
+  std::atomic<bool> in_callback{false},release{false},grant_started{false};
+  SimulatedFenceSubmitV1 outcome{};
+  std::thread writer([&] {
+    outcome=first.submit_durable(*old,1,"report",[&] {
+      in_callback=true;
+      while (!release) std::this_thread::yield();
+      return true;
+    });
+  });
+  while (!in_callback) std::this_thread::yield();
+  std::optional<SimulatedFenceTokenV1> newer;
+  std::thread granter([&] {
+    grant_started=true;
+    newer=second.grant(105);
+  });
+  while (!grant_started) std::this_thread::yield();
+  release=true;
+  writer.join(); granter.join();
+  assert(outcome==SimulatedFenceSubmitV1::Applied);
+  assert(newer && newer->term==2);
+  const auto state=second.snapshot();
+  assert(state && state->term==2 && state->effect_count==1);
+  int calls{};
+  assert(first.submit_durable(*old,2,"late",[&] { ++calls; return true; })==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(calls==0);
+}
 } // namespace
 
 int main() {
@@ -377,4 +508,8 @@ int main() {
   corrupt_length_cannot_rewind_term();
   replacement_during_sync_fails_closed();
   copied_replacement_is_rejected();
+  source_binding_and_serialized_effect();
+  legacy_grant_and_replaced_source_fail_closed();
+  source_aliases_and_callback_window_fail_closed();
+  callback_precedes_new_term_under_file_lock();
 }

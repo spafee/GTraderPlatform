@@ -28,6 +28,15 @@ struct SimulatedFenceSnapshotV1 {
   std::size_t effect_count{};
 };
 
+// Fixed offline source identity; never authorizes a production Gateway action.
+struct SimulatedFenceSourceBindingV1 {
+  SimulatedFenceScopeV1 scope;
+  std::uint64_t tenant_id{},producer_id{},partition_key{},source_epoch{};
+  std::filesystem::path wal_path;
+  std::uint64_t wal_device{},wal_inode{},first_producer_sequence{};
+  bool operator==(const SimulatedFenceSourceBindingV1&) const=default;
+};
+
 enum class SimulatedFenceOpenV1 { CreateNew,RecoverExisting };
 enum class SimulatedFenceSubmitV1 {
   Applied,Replay,Fenced,Conflict,Unavailable
@@ -57,9 +66,14 @@ public:
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] std::optional<SimulatedFenceTokenV1>
   grant(std::uint64_t owner_id);
+  [[nodiscard]] bool bind_source(const SimulatedFenceSourceBindingV1& source);
   [[nodiscard]] SimulatedFenceSubmitV1
   submit(const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
          std::string_view payload);
+  [[nodiscard]] SimulatedFenceSubmitV1 submit_durable(
+      const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
+      std::string_view payload,const std::function<bool()>& durable_effect,
+      const std::function<void()>& after_effect_hook={});
   [[nodiscard]] std::optional<SimulatedFenceSnapshotV1> snapshot();
 };
 

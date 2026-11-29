@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -32,6 +33,7 @@ struct State {
   std::map<std::uint64_t,std::string> effects;
   std::size_t length{};
   std::uint64_t device{},inode{};
+  std::optional<SimulatedFenceSourceBindingV1> binding;
 };
 
 void put(Bytes& out,std::uint64_t value,int width) {
@@ -86,6 +88,34 @@ Bytes effect_frame(std::uint64_t term,std::uint64_t owner,
   payload.insert(payload.end(),value.begin(),value.end());
   return frame(3,payload);
 }
+Bytes binding_frame(const SimulatedFenceSourceBindingV1& source) {
+  Bytes payload;
+  put(payload,source.scope.tenant_id,8);
+  put(payload,source.scope.producer_id,8);
+  put(payload,source.scope.partition_key,8);
+  put(payload,source.tenant_id,8);
+  put(payload,source.producer_id,8);
+  put(payload,source.partition_key,8);
+  put(payload,source.source_epoch,8);
+  const auto path=source.wal_path.string();
+  put(payload,path.size(),2);
+  payload.insert(payload.end(),path.begin(),path.end());
+  put(payload,source.wal_device,8);
+  put(payload,source.wal_inode,8);
+  put(payload,source.first_producer_sequence,8);
+  return frame(4,payload);
+}
+bool valid_source(const SimulatedFenceSourceBindingV1& source,
+                  SimulatedFenceScopeV1 scope) {
+  const auto path=source.wal_path.string();
+  return source.scope==scope && source.tenant_id && source.producer_id &&
+      source.partition_key && source.source_epoch &&
+      source.wal_device && source.wal_inode &&
+      source.first_producer_sequence && source.wal_path.is_absolute() &&
+      source.wal_path.lexically_normal()==source.wal_path &&
+      !path.empty() && path.size()<=kMaximumFrame-128 &&
+      path.find('\0')==std::string::npos;
+}
 bool same_file(int fd,const std::filesystem::path& path,
                std::uint64_t expected_device=0,
                std::uint64_t expected_inode=0) {
@@ -97,6 +127,12 @@ bool same_file(int fd,const std::filesystem::path& path,
       (!expected_device ||
        (static_cast<std::uint64_t>(opened.st_dev)==expected_device &&
         static_cast<std::uint64_t>(opened.st_ino)==expected_inode));
+}
+bool source_file_matches(const SimulatedFenceSourceBindingV1& source) {
+  File file;
+  file.fd=::open(source.wal_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  return file.fd>=0 &&
+      same_file(file.fd,source.wal_path,source.wal_device,source.wal_inode);
 }
 bool sync_parent(const std::filesystem::path& path) {
   File parent;
@@ -162,6 +198,28 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
         get(bytes,at,8)!=scope.partition_key) return false;
     state.device=get(bytes,at,8); state.inode=get(bytes,at,8);
     return state.device && state.inode && at==end;
+  }
+  if (kind==4) {
+    if (state.term || state.binding || end-at<82) return false;
+    SimulatedFenceSourceBindingV1 source;
+    source.scope={get(bytes,at,8),get(bytes,at,8),get(bytes,at,8)};
+    source.tenant_id=get(bytes,at,8);
+    source.producer_id=get(bytes,at,8);
+    source.partition_key=get(bytes,at,8);
+    source.source_epoch=get(bytes,at,8);
+    const auto path_size=get(bytes,at,2);
+    if (!path_size || path_size>kMaximumFrame-128 || at+path_size+24!=end)
+      return false;
+    source.wal_path=std::filesystem::path(std::string(
+        reinterpret_cast<const char*>(bytes.data()+at),
+        static_cast<std::size_t>(path_size)));
+    at+=static_cast<std::size_t>(path_size);
+    source.wal_device=get(bytes,at,8);
+    source.wal_inode=get(bytes,at,8);
+    source.first_producer_sequence=get(bytes,at,8);
+    if (!valid_source(source,scope) || at!=end) return false;
+    state.binding=std::move(source);
+    return true;
   }
   if (kind==2) {
     if (end-at!=16 || state.term==std::numeric_limits<std::uint64_t>::max())
@@ -280,6 +338,28 @@ bool SimulatedEpochFenceV1::healthy() const noexcept {
   return owner_pid_==::getpid() && healthy_.load();
 }
 
+bool SimulatedEpochFenceV1::bind_source(
+    const SimulatedFenceSourceBindingV1& source) {
+  if (owner_pid_!=::getpid()) return false;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy() || !valid_source(source,scope_) ||
+      !source_file_matches(source)) return false;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+    healthy_=false; return false;
+  }
+  if (state.binding) return *state.binding==source &&
+                            source_file_matches(source);
+  if (state.term || !state.effects.empty()) return false;
+  if (!append(file,path_,binding_frame(source),state.length,
+              device_,inode_,sync_,write_)) {
+    healthy_=false; return false;
+  }
+  return source_file_matches(source);
+}
+
 std::optional<SimulatedFenceTokenV1>
 SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
   if (owner_pid_!=::getpid()) return std::nullopt;
@@ -323,6 +403,45 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
   if (prior!=state.effects.end())
     return prior->second==payload ? SimulatedFenceSubmitV1::Replay
                                   : SimulatedFenceSubmitV1::Conflict;
+  if (!append(file,path_,effect_frame(state.term,state.owner,operation_id,
+                                      payload),state.length,device_,inode_,
+              sync_,write_)) {
+    healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
+  }
+  return SimulatedFenceSubmitV1::Applied;
+}
+
+SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_durable(
+    const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
+    std::string_view payload,const std::function<bool()>& durable_effect,
+    const std::function<void()>& after_effect_hook) {
+  if (owner_pid_!=::getpid()) return SimulatedFenceSubmitV1::Unavailable;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy() || !operation_id || payload.empty() || payload.size()>1024 ||
+      !durable_effect) return SimulatedFenceSubmitV1::Unavailable;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+    healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
+  }
+  if (!state.binding || !source_file_matches(*state.binding))
+    return SimulatedFenceSubmitV1::Unavailable;
+  if (token.scope!=scope_ || token.term!=state.term ||
+      token.owner_id!=state.owner || !state.term)
+    return SimulatedFenceSubmitV1::Fenced;
+  const auto prior=state.effects.find(operation_id);
+  if (prior!=state.effects.end())
+    return prior->second==payload ? SimulatedFenceSubmitV1::Replay
+                                  : SimulatedFenceSubmitV1::Conflict;
+  try {
+    if (!durable_effect()) return SimulatedFenceSubmitV1::Unavailable;
+    if (after_effect_hook) after_effect_hook();
+  } catch (...) {
+    return SimulatedFenceSubmitV1::Unavailable;
+  }
+  if (!source_file_matches(*state.binding))
+    return SimulatedFenceSubmitV1::Unavailable;
   if (!append(file,path_,effect_frame(state.term,state.owner,operation_id,
                                       payload),state.length,device_,inode_,
               sync_,write_)) {
