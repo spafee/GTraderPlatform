@@ -159,7 +159,9 @@ DurableSourceManifestV1::publish_generation(
     std::optional<std::array<std::uint64_t,4>> predecessor) {
   if (!generation || !registry.path_identity_matches() ||
       !path.is_absolute() || path.lexically_normal()!=path) return std::nullopt;
-  auto registered=registry.sources();
+  const auto registry_cut=registry.capture_cut();
+  if (!registry_cut) return std::nullopt;
+  auto registered=registry_cut->sources;
   std::sort(registered.begin(),registered.end(),[](const auto& a,const auto& b) {
     return key(a.stream)<key(b.stream);
   });
@@ -187,7 +189,8 @@ DurableSourceManifestV1::publish_generation(
   const bool ok=write_all(fd,bytes) && ::fsync(fd)==0 &&
                 same_file(fd,path,info) && sync_parent(path) &&
                 registry.path_identity_matches() &&
-                registered_paths_match(registered);
+                registered_paths_match(registered) &&
+                registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact);
   ::close(fd);
   if (!ok) return std::nullopt;
   DurableSourceManifestV1 result;
@@ -208,6 +211,7 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::publish(
     const std::filesystem::path& path,std::uint64_t generation,
     const DurableIngressSourceRegistry& registry,
     const std::vector<execution::IngressStreamV1>& required) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
   if (generation!=1) return std::nullopt;
   return publish_generation(path,generation,registry,required,std::nullopt);
 }
@@ -309,6 +313,7 @@ DurableSourceManifestV1::publish_next(
     const DurableIngressSourceRegistry& registry,
     const std::vector<execution::IngressStreamV1>& required,
     const DurableSourceManifestV1& predecessor) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
   if (!predecessor.permits_addition(generation,registry) ||
       path==predecessor.path_) return std::nullopt;
   const Predecessor bound{predecessor.generation_,predecessor.device_,
