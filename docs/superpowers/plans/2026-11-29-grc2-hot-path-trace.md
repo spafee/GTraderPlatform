@@ -33,10 +33,10 @@
 
 **Interfaces:** `GTRADER_TRACE_HOT_PATH=1` enables fixed `GTRADER_HOT_BEGIN`/`GTRADER_HOT_END` stderr writes in a test-only RAII scope. `GTRADER_TRACE_HOT_PATH_INJECT_IO=1` adds one `/dev/null` open inside the first scope. The Python checker exports `check_trace_files(paths, minimum_windows)` and CLI `--binary PATH [--inject]`.
 
-- [ ] Write parser tests for clean owner/worker split, owner storage I/O, missing/unbalanced windows and injected open; run them red before the parser exists.
-- [ ] Add test-only scopes around GRC2 gate submit/completion, projection apply, and route Ready/Claim submissions without changing ordinary fixture assertions.
-- [ ] Implement strace runner/parser; require the six named windows in order on one owner thread and reject every non-marker syscall in them. Positive-control mode exits nonzero with the classified-projection `/dev/null` open violation.
-- [ ] Run Python parser tests, macOS focused Debug/Release CTest and `git diff --check`; commit task-owned files.
+- [x] Write parser tests for clean owner/worker split, owner storage I/O, missing/unbalanced windows and injected open; run them red before the parser exists.
+- [x] Add test-only scopes around GRC2 gate submit/completion, projection apply, and route Ready/Claim submissions without changing ordinary fixture assertions.
+- [x] Implement strace runner/parser; require the six named windows in order on one owner thread and reject every non-marker syscall in them. Positive-control mode exits nonzero with the classified-projection `/dev/null` open violation.
+- [x] Run Python parser tests, macOS focused Debug/Release CTest and `git diff --check`; commit task-owned files.
 
 ### Task 2: Ubuntu exact-head CI and evidence
 
@@ -44,6 +44,6 @@
 
 **Interfaces:** Ubuntu Debug/Release CI runs `python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --inject` expecting a reported violation, then the clean run expecting success. macOS keeps ordinary CTest; no DTrace claim.
 
-- [ ] Add the Linux CI step, installing `strace` only if absent; make the positive control fail CI if the checker unexpectedly accepts it.
-- [ ] Verify parser self-tests and full local macOS Debug/Release CTest; record current local DTrace privilege limit and exact coverage in verification doc.
+- [x] Add the Linux CI step, installing `strace` only if absent; make the positive control fail CI if the checker unexpectedly accepts it.
+- [x] Verify parser self-tests and full local macOS Debug/Release CTest; record current local DTrace privilege limit and exact coverage in verification doc.
 - [ ] Push a Draft PR linked to #73; inspect actual Ubuntu Debug/Release trace step and all four CTest jobs at exact HEAD, obtain independent review, fix findings, then merge under existing user authorization and check main CI.

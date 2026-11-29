@@ -1,6 +1,7 @@
 # GRC2 business-thread syscall trace checkpoint
 
-Status: Draft Issue #73 evidence slice, not whole trading hot-path acceptance.
+Status: Draft PR #91 checkpoint for Issue #73, not whole trading hot-path
+acceptance.
 
 The integration fixture emits six test-only owner-thread begin/end windows
 when `GTRADER_TRACE_HOT_PATH=1`. They cover classified projection apply,
@@ -17,13 +18,29 @@ parser's synthetic tests cover worker I/O outside the owner window,
 owner open, missing windows, split owner threads and malformed/short-written
 markers.
 
-Observed locally on macOS before the CI run: Python parser tests 6/6;
-focused macOS Debug/Release `grc2_route_outbox_v1` CTest 1/1 each; tracing
-enabled without `strace` produced six begin/end pairs and the fixture still
-passed. The local `dtruss` probe could not initialize because it needs
-additional privileges, so no local kernel syscall assertion is claimed.
+Observed locally on macOS: Python parser tests 6/6; full Debug/Release
+CMake build and CTest 68/68 each; tracing enabled without `strace` produced
+six begin/end pairs and the fixture still passed. The local `dtruss` probe
+could not initialize because it needs additional privileges, so no local
+kernel syscall assertion is claimed.
 
-Exact-head Linux trace results, full four-matrix CI, independent review and
-post-merge main CI are pending. This covers only the named GRC2 simulation
-calls. It does not inspect every Risk, OMS, Crossing, Gateway or database
-call path and does not measure uninstrumented latency or throughput.
+Independent read-only review of `7f901c4` reproduced false passes for
+short-written markers, a missing sixth window and markers spread across two
+trace threads. Commit `6af8415` fixes those cases and requires the six
+distinct labels in order on one thread; the six synthetic parser tests pass.
+The positive control now checks the first window and exact `/dev/null` open.
+
+Exact code HEAD `6af841553764c21ba2530ad14ab0401ec07fe701` passed both
+[push CI](https://github.com/spafee/GTraderPlatform/actions/runs/46230045227)
+and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/46230049977):
+Ubuntu 24.04/macOS 15 × Debug/Release Test and parser steps succeeded in
+both runs. Each Ubuntu Debug/Release trace step succeeded. The Ubuntu Debug
+log shows the injected `openat("/dev/null")` rejected in
+`classified_projection`, then six clean owner windows with zero traced
+file/descriptor syscalls. macOS trace steps were intentionally skipped.
+
+This covers only the named GRC2 simulation calls. It does not inspect every
+Risk, OMS, Crossing, Gateway or database call path and does not measure
+uninstrumented latency or throughput. This documentation update requires its
+own exact-head CI; PR #91 records that result before merge. Post-merge main
+CI is pending.
