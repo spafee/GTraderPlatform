@@ -44,10 +44,10 @@
 
 **Interface:** `HistoricalBaselineReferenceV2` binds latest GHA1, latest GHB1 and GHB2 paths/versions/exact cuts. `CumulativeBaselineFormatV2::publish_extend` accepts one already verified new retirement and a verified predecessor reference; `publish_refresh` accepts the same retired set and a fresh latest GHA1/GHB1. `recover` derives the complete role set from static predecessor/role frames, then performs generalized metadata-only verification for **all** retired WALs against latest GHA1 and full prefix checks for active WALs. It returns a verified, sorted retired source set only after both phases. Do not call V1 dynamic recovery for older links. Limit chain depth/source count to 256 and reject cycles.
 
-- [ ] Add red tests constructing two real retirement/archival generations, then a third, Extend/Refresh, duplicate/omitted source, changed terminal, broken ancestry, swapped file, torn seal and uncertain fsync. Forbid opening every retired WAL on recovery.
-- [ ] Implement the GHB2 frame, durable two-phase seal and post-seal verification. At publication fully verify older source prefixes; at recovery use static predecessor cuts and latest terminal metadata.
-- [ ] Run targeted Debug/Release tests and full Debug CTest; verify no old WAL open under the test interposer.
-- [ ] Commit the format/verifier slice.
+- [x] Add red tests constructing two real retirement/archival generations, then a third, Extend/Refresh, duplicate/omitted source, changed terminal, broken ancestry, swapped file, torn seal and uncertain fsync. Forbid opening every retired WAL on recovery.
+- [x] Implement the GHB2 frame, durable two-phase seal and post-seal verification. At publication fully verify older source prefixes; at recovery use static predecessor cuts and latest terminal metadata.
+- [x] Run targeted Debug/Release tests and full Debug CTest; verify no old WAL open under the test interposer.
+- [x] Commit the format/verifier slice.
 
 ## Task 3: Cumulative publisher from origin
 
