@@ -678,6 +678,10 @@ void run_case(int mutation) {
     if (mutation==0) {
       fs::last_write_time(old_path,
           fs::last_write_time(old_path)+std::chrono::seconds(1));
+    } else if (mutation==3) {
+      const auto replacement=dir/"replacement.ghb2";
+      assert(fs::copy_file(refreshed_reference.cumulative.path,replacement));
+      fs::rename(replacement,refreshed_reference.cumulative.path);
     } else {
       const auto path=mutation==1 ? dir/"third.gtt" : fourth_manifest_path;
       const int fd=::open(path.c_str(),O_WRONLY|O_APPEND);
@@ -700,5 +704,5 @@ void run_case(int mutation) {
 }
 
 int main() {
-  for (int mutation=0;mutation<3;++mutation) run_case(mutation);
+  for (int mutation=0;mutation<4;++mutation) run_case(mutation);
 }
