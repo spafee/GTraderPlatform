@@ -28,6 +28,22 @@ public:
       const std::vector<const execution::ExecutionIngressJournal*>& sources,
       std::function<int(int)> before_sync={});
   [[nodiscard]] static std::optional<CumulativeBaselineFormatV2>
+  publish_extend(const std::filesystem::path& path,
+      const HistoricalBaselineReferenceV2& predecessor,
+      const HistoricalBaselineReferenceV1& latest,
+      const DurableIngressSourceRegistry& registry,
+      const DurableSourceManifestV1& manifest,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      std::function<int(int)> before_sync={});
+  [[nodiscard]] static std::optional<CumulativeBaselineFormatV2>
+  publish_refresh(const std::filesystem::path& path,
+      const HistoricalBaselineReferenceV2& predecessor,
+      const HistoricalBaselineReferenceV1& latest,
+      const DurableIngressSourceRegistry& registry,
+      const DurableSourceManifestV1& manifest,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      std::function<int(int)> before_sync={});
+  [[nodiscard]] static std::optional<CumulativeBaselineFormatV2>
   recover(const HistoricalBaselineReferenceV2& reference,
       const DurableIngressSourceRegistry& registry,
       const DurableSourceManifestV1& manifest,

@@ -201,7 +201,10 @@ bool metadata_matches(const HistoricalArchiveSourceV1& source) {
 }
 struct Frame {
   Cut self{};
+  std::uint16_t version{2};
+  std::uint8_t operation{1};
   MaterializedBoundFileV1 predecessor_archive,predecessor_baseline;
+  std::optional<MaterializedBoundFileV1> predecessor_cumulative;
   MaterializedBoundFileV1 latest_archive,latest_baseline;
   MaterializedBoundFileV1 registry,manifest;
   std::vector<RetiredRoleFrameV1> roles;
@@ -228,7 +231,7 @@ std::optional<Frame> read_frame(const MaterializedBoundFileV1& file) {
     return std::nullopt;
   Reader header{bytes,4,bytes.size()};
   const auto frame_size=header.integer(4),version=header.integer(2);
-  if (!header.okay || version!=2 || frame_size<18 ||
+  if (!header.okay || (version!=2 && version!=3) || frame_size<18 ||
       frame_size+kSealSize!=bytes.size()) return std::nullopt;
   Reader trailer{bytes,static_cast<std::size_t>(frame_size-8),
                  static_cast<std::size_t>(frame_size)};
@@ -244,14 +247,21 @@ std::optional<Frame> read_frame(const MaterializedBoundFileV1& file) {
   const auto operation=r.integer(1);
   Frame result;
   result.self=file.cut;
+  result.version=static_cast<std::uint16_t>(version);
+  result.operation=static_cast<std::uint8_t>(operation);
+  const auto predecessor_kind=version==3 ? r.integer(1) : 1;
   result.predecessor_archive=r.bound();
   result.predecessor_baseline=r.bound();
+  if (predecessor_kind==2) result.predecessor_cumulative=r.bound();
   result.latest_archive=r.bound();
   result.latest_baseline=r.bound();
   result.registry=r.bound();
   result.manifest=r.bound();
   const auto count=r.integer(2);
-  if (!r.okay || operation!=1 || count!=2) return std::nullopt;
+  if (!r.okay || (operation!=1 && operation!=2) ||
+      (version==2 && (operation!=1 || predecessor_kind!=1 || count!=2)) ||
+      (version==3 && predecessor_kind!=2) ||
+      count<2 || count>256) return std::nullopt;
   for (std::size_t i=0;r.okay && i<count;++i) {
     RetiredRoleFrameV1 role;
     role.retired_stream={r.integer(8),r.integer(8),r.integer(8),
@@ -264,6 +274,8 @@ std::optional<Frame> read_frame(const MaterializedBoundFileV1& file) {
   if (!r.okay || r.at!=r.end ||
       !valid_bound(result.predecessor_archive) ||
       !valid_bound(result.predecessor_baseline) ||
+      (result.predecessor_cumulative &&
+       !valid_bound(*result.predecessor_cumulative)) ||
       !valid_bound(result.latest_archive) ||
       !valid_bound(result.latest_baseline) ||
       !valid_bound(result.registry) || !valid_bound(result.manifest))
@@ -281,11 +293,22 @@ std::optional<Frame> read_frame(const MaterializedBoundFileV1& file) {
   return result;
 }
 std::optional<Bytes> encode_frame(const Frame& frame) {
-  if (frame.roles.size()!=2) return std::nullopt;
+  if (frame.roles.size()<2 || frame.roles.size()>256 ||
+      (frame.version==2 &&
+       (frame.roles.size()!=2 || frame.operation!=1 ||
+        frame.predecessor_cumulative)) ||
+      (frame.version==3 && !frame.predecessor_cumulative) ||
+      (frame.version!=2 && frame.version!=3) ||
+      (frame.operation!=1 && frame.operation!=2)) return std::nullopt;
   Bytes body{'G','H','B','2'};
-  put(body,0,4);put(body,2,2);put(body,1,1);
+  put(body,0,4);put(body,frame.version,2);put(body,frame.operation,1);
+  if (frame.version==3) put(body,2,1);
   for (const auto& file:{frame.predecessor_archive,
-       frame.predecessor_baseline,frame.latest_archive,
+       frame.predecessor_baseline})
+    if (!valid_bound(file) || !put_bound(body,file)) return std::nullopt;
+  if (frame.predecessor_cumulative &&
+      !put_bound(body,*frame.predecessor_cumulative)) return std::nullopt;
+  for (const auto& file:{frame.latest_archive,
        frame.latest_baseline,frame.registry,frame.manifest})
     if (!valid_bound(file) || !put_bound(body,file)) return std::nullopt;
   put(body,frame.roles.size(),2);
@@ -314,6 +337,125 @@ std::optional<Bytes> encode_frame(const Frame& frame) {
   put(seal,checksum,4);put(seal,frame_size,4);put(seal,kMarker,4);
   body.insert(body.end(),seal.begin(),seal.end());
   return body;
+}
+struct VerifiedPair {
+  HistoricalFactArchiveV1 archive;
+  MaterializedBaselineFrameV1 baseline;
+  RetiredRoleFrameV1 role;
+};
+std::optional<VerifiedPair> inspect_pair(
+    const MaterializedBoundFileV1& archive_file,
+    const MaterializedBoundFileV1& baseline_file,
+    const DurableIngressSourceRegistry& registry,
+    const DurableSourceManifestV1& current_manifest) {
+  const auto archive=HistoricalFactArchiveV1::recover(
+      archive_file.path,archive_file.cut);
+  const auto baseline=MaterializedBaselineFormatV1::inspect_frame(
+      baseline_file.path,baseline_file.cut);
+  if (!archive || !baseline || archive->format_version()!=2 ||
+      archive->registry_path()!=registry.path() ||
+      !registry.verify_cut(archive->registry_cut(),
+                           SourceCutMatchMode::Prefix) ||
+      baseline->lineage[3].path!=archive_file.path ||
+      baseline->lineage[3].cut!=archive_file.cut ||
+      baseline->covered.size()!=archive->sources().size() ||
+      !MaterializedBaselineFormatV1::verify_payload_evidence(
+          baseline->payload)) return std::nullopt;
+  const auto archived_manifest=DurableSourceManifestV1::recover(
+      archive->manifest_path());
+  if (!archived_manifest ||
+      archive->manifest_file()!=archived_manifest->file_identity() ||
+      archive->manifest_generation()!=archived_manifest->generation() ||
+      (current_manifest.path()!=archived_manifest->path() &&
+       !current_manifest.contains_ancestor(*archived_manifest)))
+    return std::nullopt;
+  for (std::size_t i=0;i<baseline->covered.size();++i)
+    if (!same_source(baseline->covered[i],archive->sources()[i].prefix))
+      return std::nullopt;
+  const std::array<BoundLineageFileV1,3> lineage{{
+      {baseline->lineage[0].path,baseline->lineage[0].cut},
+      {baseline->lineage[1].path,baseline->lineage[1].cut},
+      {baseline->lineage[2].path,baseline->lineage[2].cut}}};
+  const auto role=RetiredLineageProofV1::inspect_immutable(
+      lineage,baseline->covered);
+  if (!role || role->source_index>=archive->sources().size())
+    return std::nullopt;
+  const auto& source=archive->sources()[role->source_index].prefix;
+  if (stream_key(role->retired_stream)!=stream_key(source.stream) ||
+      role->path!=source.path || role->device!=source.device ||
+      role->inode!=source.inode ||
+      role->terminal_sequence!=source.classified_sequence)
+    return std::nullopt;
+  return VerifiedPair{*archive,*baseline,*role};
+}
+struct VerifiedChain {
+  Frame frame;
+  VerifiedPair latest;
+  std::vector<RetiredRoleFrameV1> roles;
+};
+std::optional<VerifiedChain> inspect_chain(
+    const HistoricalBaselineReferenceV2& reference,
+    const DurableIngressSourceRegistry& registry,
+    const DurableSourceManifestV1& manifest,
+    std::set<std::pair<std::uint64_t,std::uint64_t>>& seen,
+    std::size_t depth) {
+  if (depth>256 ||
+      !seen.insert({reference.cumulative.cut[0],
+                    reference.cumulative.cut[1]}).second)
+    return std::nullopt;
+  const auto frame=read_frame(reference.cumulative);
+  if (!frame || frame->latest_archive.path!=reference.archive.path ||
+      frame->latest_archive.cut!=reference.archive.cut ||
+      frame->latest_baseline.path!=reference.baseline.path ||
+      frame->latest_baseline.cut!=reference.baseline.cut ||
+      frame->registry.path!=registry.path()) return std::nullopt;
+  const auto latest=inspect_pair(frame->latest_archive,
+      frame->latest_baseline,registry,manifest);
+  if (!latest || frame->manifest.path!=latest->archive.manifest_path() ||
+      exact_cut(frame->manifest.path)!=frame->manifest.cut ||
+      frame->registry.cut!=Cut{latest->archive.registry_cut().device,
+          latest->archive.registry_cut().inode,
+          latest->archive.registry_cut().byte_size,
+          latest->archive.registry_cut().prefix_crc32})
+    return std::nullopt;
+  std::vector<RetiredRoleFrameV1> roles;
+  std::optional<RetiredRoleFrameV1> predecessor_latest_role;
+  std::size_t predecessor_source_count{};
+  if (frame->predecessor_cumulative) {
+    const auto predecessor=inspect_chain({frame->predecessor_archive,
+        frame->predecessor_baseline,*frame->predecessor_cumulative},
+        registry,manifest,seen,depth+1);
+    if (!predecessor) return std::nullopt;
+    roles=predecessor->roles;
+    predecessor_latest_role=predecessor->latest.role;
+    predecessor_source_count=predecessor->latest.archive.sources().size();
+  } else {
+    const auto predecessor=inspect_pair(frame->predecessor_archive,
+        frame->predecessor_baseline,registry,manifest);
+    if (!predecessor) return std::nullopt;
+    roles.push_back(predecessor->role);
+    predecessor_latest_role=predecessor->role;
+    predecessor_source_count=predecessor->archive.sources().size();
+  }
+  if (predecessor_source_count>latest->archive.sources().size())
+    return std::nullopt;
+  if (frame->operation==1) {
+    if (roles.size()>=256) return std::nullopt;
+    for (const auto& existing:roles)
+      if (stream_key(existing.retired_stream)==
+          stream_key(latest->role.retired_stream)) return std::nullopt;
+    roles.push_back(latest->role);
+    std::sort(roles.begin(),roles.end(),[](const auto& a,const auto& b) {
+      return stream_key(a.retired_stream)<stream_key(b.retired_stream);
+    });
+  } else if (!predecessor_latest_role ||
+             !same_role(*predecessor_latest_role,latest->role)) {
+    return std::nullopt;
+  }
+  if (frame->roles.size()!=roles.size()) return std::nullopt;
+  for (std::size_t i=0;i<roles.size();++i)
+    if (!same_role(frame->roles[i],roles[i])) return std::nullopt;
+  return VerifiedChain{*frame,*latest,std::move(roles)};
 }
 } // namespace
 
@@ -441,6 +583,151 @@ CumulativeBaselineFormatV2::publish_extend(
 }
 
 std::optional<CumulativeBaselineFormatV2>
+publish_chained(
+    const std::filesystem::path& path,
+    const HistoricalBaselineReferenceV2& predecessor,
+    const HistoricalBaselineReferenceV1& latest,
+    const DurableIngressSourceRegistry& registry,
+    const DurableSourceManifestV1& manifest,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    std::uint8_t operation,
+    std::function<int(int)> before_sync) {
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  if (!valid_path(path) || !manifest.matches(registry) ||
+      sources.size()!=registry.sources().size() ||
+      (operation!=1 && operation!=2) ||
+      latest.archive_version!=2 || latest.baseline_version!=1)
+    return std::nullopt;
+  std::set<std::size_t> prior_indices;
+  const auto prior_frame=read_frame(predecessor.cumulative);
+  if (!prior_frame) return std::nullopt;
+  for (const auto& role:prior_frame->roles)
+    if (!prior_indices.insert(role.source_index).second ||
+        role.source_index>=sources.size()) return std::nullopt;
+  std::vector<const execution::ExecutionIngressJournal*> prior_active;
+  for (std::size_t i=0;i<sources.size();++i)
+    if (!prior_indices.contains(i)) prior_active.push_back(sources[i]);
+  const auto verified_predecessor=CumulativeBaselineFormatV2::recover(
+      predecessor,registry,manifest,prior_active);
+  const auto archive=HistoricalFactArchiveV1::recover(
+      latest.archive_path,latest.archive_cut);
+  const auto baseline=MaterializedBaselineFormatV1::inspect_frame(
+      latest.baseline_path,latest.baseline_cut);
+  const auto manifest_cut=exact_cut(manifest.path());
+  if (!verified_predecessor || !archive || !baseline || !manifest_cut ||
+      archive->sources().size()!=sources.size() ||
+      !registry.verify_cut(archive->registry_cut(),SourceCutMatchMode::Exact))
+    return std::nullopt;
+  const auto proof=RetiredLineageProofV1::recover(
+      baseline->lineage[0].path,baseline->lineage[1].path,
+      baseline->lineage[2].path,*archive,registry,manifest,
+      baseline->lineage[2].cut);
+  if (!proof || !MaterializedBaselineFormatV1::recover(
+          latest.baseline_path,latest.baseline_cut,*proof,*archive,
+          registry,manifest)) return std::nullopt;
+  const auto latest_pair=inspect_pair({latest.archive_path,latest.archive_cut},
+      {latest.baseline_path,latest.baseline_cut},registry,manifest);
+  const auto prior_pair=inspect_pair(predecessor.archive,
+      predecessor.baseline,registry,manifest);
+  if (!latest_pair || !prior_pair ||
+      (operation==1 &&
+       verified_predecessor->retired_sources().size()>=256))
+    return std::nullopt;
+  if (operation==1) {
+    for (const auto& role:verified_predecessor->retired_sources())
+      if (stream_key(role.retired_stream)==
+              stream_key(latest_pair->role.retired_stream) ||
+          role.source_index==latest_pair->role.source_index)
+        return std::nullopt;
+  } else if (!same_role(prior_pair->role,latest_pair->role)) {
+    return std::nullopt;
+  }
+  for (std::size_t i=0;i<sources.size();++i) {
+    if (!sources[i]) return std::nullopt;
+    const auto current=capture_active_source_prefix_v1(registry,*sources[i]);
+    if (!current || !same_source(*current,archive->sources()[i].prefix) ||
+        !archive->verify_source_prefix(registry,i,*sources[i]))
+      return std::nullopt;
+  }
+  Frame frame;
+  frame.version=3;
+  frame.operation=operation;
+  frame.predecessor_archive=predecessor.archive;
+  frame.predecessor_baseline=predecessor.baseline;
+  frame.predecessor_cumulative=predecessor.cumulative;
+  frame.latest_archive={latest.archive_path,latest.archive_cut};
+  frame.latest_baseline={latest.baseline_path,latest.baseline_cut};
+  frame.registry={registry.path(),{archive->registry_cut().device,
+      archive->registry_cut().inode,archive->registry_cut().byte_size,
+      archive->registry_cut().prefix_crc32}};
+  frame.manifest={manifest.path(),*manifest_cut};
+  frame.roles=verified_predecessor->retired_sources();
+  if (operation==1) frame.roles.push_back(latest_pair->role);
+  std::sort(frame.roles.begin(),frame.roles.end(),
+      [](const auto& a,const auto& b) {
+        return stream_key(a.retired_stream)<stream_key(b.retired_stream);
+      });
+  const auto bytes=encode_frame(frame);
+  if (!bytes) return std::nullopt;
+  const int fd=::open(path.c_str(),
+                      O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+  if (fd<0) return std::nullopt;
+  const std::size_t body_size=bytes->size()-kSealSize;
+  const Bytes body(bytes->begin(),bytes->begin()+
+      static_cast<std::ptrdiff_t>(body_size));
+  const Bytes seal(bytes->begin()+static_cast<std::ptrdiff_t>(body_size),
+                   bytes->end());
+  bool okay=write_all(fd,body) &&
+      (!before_sync || before_sync(fd)==0) && ::fsync(fd)==0 &&
+      sync_parent(path);
+  if (okay) okay=(!before_sync || before_sync(fd)==0) &&
+      write_all(fd,seal) && ::fsync(fd)==0 && sync_parent(path);
+  const auto self=okay ? exact_cut(path) : std::nullopt;
+  std::optional<CumulativeBaselineFormatV2> result;
+  if (self) {
+    std::set<std::size_t> retired;
+    for (const auto& role:frame.roles) retired.insert(role.source_index);
+    std::vector<const execution::ExecutionIngressJournal*> active;
+    for (std::size_t i=0;i<sources.size();++i)
+      if (!retired.contains(i)) active.push_back(sources[i]);
+    result=CumulativeBaselineFormatV2::recover(
+        {frame.latest_archive,frame.latest_baseline,{path,*self}},
+        registry,manifest,active);
+  }
+  okay=okay && result.has_value();
+  if (!okay && ::ftruncate(fd,static_cast<off_t>(body_size))==0 &&
+      ::fsync(fd)==0) (void)sync_parent(path);
+  ::close(fd);
+  return okay ? result : std::nullopt;
+}
+
+std::optional<CumulativeBaselineFormatV2>
+CumulativeBaselineFormatV2::publish_extend(
+    const std::filesystem::path& path,
+    const HistoricalBaselineReferenceV2& predecessor,
+    const HistoricalBaselineReferenceV1& latest,
+    const DurableIngressSourceRegistry& registry,
+    const DurableSourceManifestV1& manifest,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    std::function<int(int)> before_sync) {
+  return publish_chained(path,predecessor,latest,registry,manifest,sources,
+                         1,std::move(before_sync));
+}
+
+std::optional<CumulativeBaselineFormatV2>
+CumulativeBaselineFormatV2::publish_refresh(
+    const std::filesystem::path& path,
+    const HistoricalBaselineReferenceV2& predecessor,
+    const HistoricalBaselineReferenceV1& latest,
+    const DurableIngressSourceRegistry& registry,
+    const DurableSourceManifestV1& manifest,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    std::function<int(int)> before_sync) {
+  return publish_chained(path,predecessor,latest,registry,manifest,sources,
+                         2,std::move(before_sync));
+}
+
+std::optional<CumulativeBaselineFormatV2>
 CumulativeBaselineFormatV2::recover(
     const HistoricalBaselineReferenceV2& reference,
     const DurableIngressSourceRegistry& registry,
@@ -448,6 +735,84 @@ CumulativeBaselineFormatV2::recover(
     const std::vector<const execution::ExecutionIngressJournal*>&
         active_sources) {
   runtime::RetirementPublicationFenceV1 publication_guard;
+  const auto top_frame=read_frame(reference.cumulative);
+  if (!top_frame) return std::nullopt;
+  if (top_frame->version==3) {
+    const auto registry_cut=registry.capture_cut();
+    std::set<std::pair<std::uint64_t,std::uint64_t>> seen;
+    const auto chain=inspect_chain(reference,registry,manifest,seen,1);
+    if (!registry_cut || !chain || !manifest.matches(registry) ||
+        chain->latest.archive.sources().size()>registry_cut->sources.size() ||
+        chain->roles.size()>registry_cut->sources.size())
+      return std::nullopt;
+    const auto& archive=chain->latest.archive;
+    for (std::size_t i=0;i<archive.sources().size();++i) {
+      const auto& saved=archive.sources()[i].prefix;
+      const auto& current=registry_cut->sources[i];
+      if (stream_key(saved.stream)!=stream_key(current.stream) ||
+          saved.path!=current.path || saved.device!=current.device ||
+          saved.inode!=current.inode) return std::nullopt;
+    }
+    std::set<std::size_t> retired_indices;
+    for (const auto& role:chain->roles) {
+      if (role.source_index>=archive.sources().size() ||
+          !retired_indices.insert(role.source_index).second)
+        return std::nullopt;
+      const auto& saved=archive.sources()[role.source_index];
+      if (stream_key(role.retired_stream)!=
+              stream_key(saved.prefix.stream) ||
+          role.path!=saved.prefix.path ||
+          role.device!=saved.prefix.device ||
+          role.inode!=saved.prefix.inode ||
+          role.terminal_sequence!=saved.prefix.classified_sequence ||
+          !metadata_matches(saved)) return std::nullopt;
+    }
+    if (active_sources.size()!=registry_cut->sources.size()-
+                                   chain->roles.size()) return std::nullopt;
+    std::vector<ActiveSourcePrefixCutV1> active_cuts;
+    std::size_t active_at{};
+    for (std::size_t i=0;i<registry_cut->sources.size();++i) {
+      if (retired_indices.contains(i)) continue;
+      const auto* source=active_sources[active_at++];
+      if (!source) return std::nullopt;
+      const auto current=capture_active_source_prefix_v1(registry,*source);
+      if (!current ||
+          stream_key(current->stream)!=
+              stream_key(registry_cut->sources[i].stream) ||
+          current->path!=registry_cut->sources[i].path ||
+          current->device!=registry_cut->sources[i].device ||
+          current->inode!=registry_cut->sources[i].inode ||
+          (i<archive.sources().size() &&
+           !archive.verify_source_prefix(registry,i,*source)))
+        return std::nullopt;
+      active_cuts.push_back(*current);
+    }
+    std::set<std::pair<std::uint64_t,std::uint64_t>> final_seen;
+    const auto final_chain=inspect_chain(reference,registry,manifest,
+                                         final_seen,1);
+    if (!final_chain ||
+        !registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) ||
+        !manifest.matches(registry) ||
+        final_chain->roles.size()!=chain->roles.size())
+      return std::nullopt;
+    for (std::size_t i=0;i<chain->roles.size();++i)
+      if (!same_role(chain->roles[i],final_chain->roles[i]) ||
+          !metadata_matches(archive.sources()[chain->roles[i].source_index]))
+        return std::nullopt;
+    active_at=0;
+    for (std::size_t i=0;i<registry_cut->sources.size();++i) {
+      if (retired_indices.contains(i)) continue;
+      const auto current=capture_active_source_prefix_v1(
+          registry,*active_sources[active_at]);
+      if (!current || !same_source(*current,active_cuts[active_at]))
+        return std::nullopt;
+      ++active_at;
+    }
+    CumulativeBaselineFormatV2 result;
+    result.reference_=reference;
+    result.retired_=chain->roles;
+    return result;
+  }
   const auto frame=read_frame(reference.cumulative);
   const auto registry_cut=registry.capture_cut();
   if (!frame || !registry_cut ||

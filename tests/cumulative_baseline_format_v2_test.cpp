@@ -19,14 +19,17 @@
 namespace {
 std::atomic<const char*> first_forbidden{nullptr};
 std::atomic<const char*> second_forbidden{nullptr};
+std::atomic<const char*> third_forbidden{nullptr};
 std::atomic<unsigned> forbidden_opens{0};
 }
 
 extern "C" int open(const char* path,int flags,...) {
   const auto* first=first_forbidden.load();
   const auto* second=second_forbidden.load();
+  const auto* third=third_forbidden.load();
   if (path && ((first && std::strcmp(path,first)==0) ||
-               (second && std::strcmp(path,second)==0))) {
+               (second && std::strcmp(path,second)==0) ||
+               (third && std::strcmp(path,third)==0))) {
     forbidden_opens.fetch_add(1);
     errno=EACCES;
     return -1;
@@ -54,20 +57,29 @@ int main() {
   const execution::IngressStreamV1 next_stream{1,90,7,43};
   const execution::IngressStreamV1 third_stream{1,80,7,1};
   const execution::IngressStreamV1 fourth_stream{1,70,7,1};
+  const execution::IngressStreamV1 fifth_stream{1,60,7,1};
+  const execution::IngressStreamV1 sixth_stream{1,50,7,1};
   const auto old_path=dir/"old.gtw";
   const auto next_path=dir/"next.gtw";
   const auto third_path=dir/"third.gtw";
   const auto fourth_path=dir/"fourth.gtw";
+  const auto fifth_path=dir/"fifth.gtw";
+  const auto sixth_path=dir/"sixth.gtw";
   const auto registry_path=dir/"sources.gts";
   const auto base_path=dir/"base.gtm";
   const auto latest_path=dir/"latest.gtm";
   const auto fourth_manifest_path=dir/"fourth.gtm";
+  const auto fifth_manifest_path=dir/"fifth.gtm";
+  const auto sixth_manifest_path=dir/"sixth.gtm";
   const auto risk_path=dir/"risk.grk";
   const auto oms_path=dir/"orders.omj";
   std::array<std::uint64_t,4> old_transition_cut{},old_history_cut{};
   std::array<std::uint64_t,4> next_transition_cut{},next_history_cut{};
+  std::array<std::uint64_t,4> third_transition_cut{},third_history_cut{};
   execution_flow::HistoricalBaselineReferenceV1 first_reference;
   execution_flow::HistoricalBaselineReferenceV1 second_reference;
+  execution_flow::HistoricalBaselineReferenceV2 second_cumulative_reference;
+  execution_flow::HistoricalBaselineReferenceV2 refreshed_reference;
   {
     execution::ExecutionIngressJournal old(old_path,old_stream);
     execution::ExecutionIngressJournal next(next_path,next_stream);
@@ -329,6 +341,7 @@ int main() {
         publish_extend(dir/"cumulative.ghb2",first_reference,
                        second_reference,registry,*fourth_manifest,sources);
     assert(cumulative && cumulative->retired_sources().size()==2);
+    second_cumulative_reference=cumulative->reference();
     unsigned sync_calls{};
     const auto failed_seal=execution_flow::CumulativeBaselineFormatV2::
         publish_extend(dir/"failed-seal.ghb2",first_reference,
@@ -374,14 +387,305 @@ int main() {
     assert(forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next(fourth_manifest_path,*latest,registry);
+    assert(fourth_manifest);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*fourth_manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    execution::ExecutionIngressJournal old(old_path,old_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal next(next_path,next_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal third(third_path,third_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    assert(risk.healthy() && oms.healthy() && old.healthy() &&
+           next.healthy() && third.healthy() && fourth.healthy());
+    gateway_sim::SimulatedProducerEpochV1 producer(dir/"third.gtp",third,
+        registry);
+    const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::publish(
+        dir/"third.gtt",third,registry,1);
+    assert(terminal && producer.close(*terminal));
+    const std::vector<const execution::ExecutionIngressJournal*> sources{
+        &old,&next,&third,&fourth};
+    risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"third.grcp",83);
+    positions::DurablePositionCheckpointV2 position_checkpoint(
+        dir/"third.gpc2",84);
+    assert(risk_checkpoint.capture(*fourth_manifest,registry,risk,oms,
+                                   sources,{}));
+    assert(position_checkpoint.capture(1,*fourth_manifest,registry,oms,{},
+                                       sources));
+    const source_retirement::RetirementReadinessInputsV1 current{
+        *fourth_manifest,registry,third,*terminal,producer,oms,risk,
+        risk_checkpoint,position_checkpoint,sources,{},{}};
+    const auto readiness=source_retirement::RetirementReadinessV1::capture(
+        current);
+    assert(readiness);
+    const auto transition=source_retirement::DurableRetirementTransitionV1::
+        publish(dir/"third.gtrt",*readiness,current);
+    assert(transition);
+    third_transition_cut=transition->bound_cut();
+    const source_retirement::RetirementHistoryInputsV1 history{
+        *fourth_manifest,registry,third,*terminal,producer,sources};
+    const auto retired=source_retirement::DurableSuccessorManifestV1::publish(
+        dir/"third.gtm4",*transition,history,current);
+    assert(retired);
+    third_history_cut=retired->bound_cut();
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fourth_manifest_path,*latest,registry);
+    assert(fourth_manifest);
+    execution::ExecutionIngressJournal fifth(fifth_path,fifth_stream);
+    assert(fifth.healthy() && registry.register_source(fifth));
+    assert(fifth.append_non_economic({105,1,7,60,1,505,105,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
+        publish_next(fifth_manifest_path,5,registry,
+            {old_stream,next_stream,third_stream,fourth_stream,fifth_stream},
+            *fourth_manifest);
+    assert(fifth_manifest);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fourth_manifest_path,*latest,registry);
+    assert(fourth_manifest);
+    const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next(fifth_manifest_path,*fourth_manifest,registry);
+    assert(fifth_manifest);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*fifth_manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    execution::ExecutionIngressJournal old(old_path,old_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal next(next_path,next_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal third(third_path,third_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal fifth(fifth_path,fifth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    assert(risk.healthy() && oms.healthy() && old.healthy() &&
+           next.healthy() && third.healthy() && fourth.healthy() &&
+           fifth.healthy());
+    gateway_sim::SimulatedProducerEpochV1 producer(dir/"third.gtp",third,
+        registry,gateway_sim::SimulatedProducerOpenModeV1::RecoverExisting);
+    const auto terminal=gateway_sim::SimulatedTerminalCandidateV1::recover(
+        dir/"third.gtt");
+    const auto transition=source_retirement::DurableRetirementTransitionV1::
+        recover_bound(dir/"third.gtrt",third_transition_cut);
+    assert(terminal && transition);
+    const std::vector<const execution::ExecutionIngressJournal*> sources{
+        &old,&next,&third,&fourth,&fifth};
+    risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"fifth.grcp",85);
+    positions::DurablePositionCheckpointV2 position_checkpoint(
+        dir/"fifth.gpc2",86);
+    assert(risk_checkpoint.capture(*fifth_manifest,registry,risk,oms,
+                                   sources,{}));
+    assert(position_checkpoint.capture(1,*fifth_manifest,registry,oms,{},
+                                       sources));
+    const source_retirement::RetirementHistoryInputsV1 history{
+        *fourth_manifest,registry,third,*terminal,producer,sources};
+    const auto retired=source_retirement::DurableSuccessorManifestV1::
+        recover_historical_prefix(dir/"third.gtm4",*transition,history,
+                                  third_history_cut);
+    assert(retired);
+    const source_retirement::RetirementReadinessInputsV1 current{
+        *fifth_manifest,registry,third,*terminal,producer,oms,risk,
+        risk_checkpoint,position_checkpoint,sources,{},{}};
+    const auto anchor=source_retirement::DurableCurrentLineageAnchorV1::
+        publish(dir/"third.gtm5",*retired,*transition,history,current);
+    assert(anchor);
+    const auto archive=execution_flow::HistoricalFactArchiveV1::publish(
+        dir/"third.gha",registry,*fifth_manifest,
+        {{&old,nullptr},{&next,nullptr},{&third,nullptr},{&fourth,nullptr},
+         {&fifth,nullptr}});
+    assert(archive);
+    const auto baseline=source_retirement::MaterializedBaselineV1::publish(
+        dir/"third.ghb",*retired,*anchor,*transition,history,current,*archive);
+    assert(baseline);
+    const auto third_cumulative=execution_flow::CumulativeBaselineFormatV2::
+        publish_extend(dir/"third-cumulative.ghb2",
+                       second_cumulative_reference,baseline->reference(),
+                       registry,*fifth_manifest,sources);
+    assert(third_cumulative && third_cumulative->retired_sources().size()==3);
+    assert(!execution_flow::CumulativeBaselineFormatV2::publish_refresh(
+        dir/"wrong-refresh.ghb2",second_cumulative_reference,
+        baseline->reference(),registry,*fifth_manifest,sources));
+    const auto refresh_archive=execution_flow::HistoricalFactArchiveV1::
+        publish(dir/"refresh.gha",registry,*fifth_manifest,
+                {{&old,nullptr},{&next,nullptr},{&third,nullptr},
+                 {&fourth,nullptr},{&fifth,nullptr}});
+    assert(refresh_archive);
+    const auto refresh_baseline=source_retirement::MaterializedBaselineV1::
+        publish(dir/"refresh.ghb",*retired,*anchor,*transition,
+                history,current,*refresh_archive);
+    assert(refresh_baseline);
+    const auto refreshed=execution_flow::CumulativeBaselineFormatV2::
+        publish_refresh(dir/"refresh.ghb2",third_cumulative->reference(),
+                        refresh_baseline->reference(),registry,
+                        *fifth_manifest,sources);
+    assert(refreshed && refreshed->retired_sources().size()==3);
+    assert(!execution_flow::CumulativeBaselineFormatV2::publish_extend(
+        dir/"duplicate-retirement.ghb2",third_cumulative->reference(),
+        refresh_baseline->reference(),registry,*fifth_manifest,sources));
+    unsigned refresh_sync_calls{};
+    const auto failed_refresh=execution_flow::CumulativeBaselineFormatV2::
+        publish_refresh(dir/"failed-refresh.ghb2",
+                        third_cumulative->reference(),
+                        refresh_baseline->reference(),registry,
+                        *fifth_manifest,sources,
+                        [&](int) { return ++refresh_sync_calls==2 ? -1 : 0; });
+    assert(!failed_refresh && refresh_sync_calls==2 &&
+           fs::file_size(dir/"failed-refresh.ghb2")<
+               fs::file_size(dir/"refresh.ghb2"));
+    refreshed_reference=refreshed->reference();
+    forbidden_opens.store(0);
+    first_forbidden.store(old_path.c_str());
+    second_forbidden.store(next_path.c_str());
+    third_forbidden.store(third_path.c_str());
+    const auto recovered=execution_flow::CumulativeBaselineFormatV2::recover(
+        third_cumulative->reference(),registry,*fifth_manifest,
+        {&fourth,&fifth});
+    assert(recovered && recovered->retired_sources().size()==3 &&
+           forbidden_opens.load()==0);
+    const auto reopened_refresh=execution_flow::CumulativeBaselineFormatV2::
+        recover(refreshed->reference(),registry,*fifth_manifest,
+                {&fourth,&fifth});
+    assert(reopened_refresh && reopened_refresh->retired_sources().size()==3 &&
+           forbidden_opens.load()==0);
+    auto swapped_chain=refreshed->reference();
+    swapped_chain.cumulative=third_cumulative->reference().cumulative;
+    assert(!execution_flow::CumulativeBaselineFormatV2::recover(
+        swapped_chain,registry,*fifth_manifest,{&fourth,&fifth}));
+    assert(forbidden_opens.load()==0);
+    first_forbidden.store(nullptr);
+    second_forbidden.store(nullptr);
+    third_forbidden.store(nullptr);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fourth_manifest_path,*latest,registry);
+    assert(fourth_manifest);
+    const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fifth_manifest_path,*fourth_manifest,registry);
+    assert(fifth_manifest);
+    execution::ExecutionIngressJournal sixth(sixth_path,sixth_stream);
+    assert(sixth.healthy() && registry.register_source(sixth));
+    assert(sixth.append_non_economic({106,1,7,50,1,506,106,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    const auto sixth_manifest=execution_flow::DurableSourceManifestV1::
+        publish_next(sixth_manifest_path,6,registry,
+            {old_stream,next_stream,third_stream,fourth_stream,
+             fifth_stream,sixth_stream},*fifth_manifest);
+    assert(sixth_manifest);
+  }
+  {
+    execution_flow::DurableIngressSourceRegistry registry(registry_path,
+        execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto first=execution_flow::DurableSourceManifestV1::recover(
+        dir/"first.gtm");
+    assert(first);
+    const auto base=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(base_path,*first,registry);
+    assert(base);
+    const auto latest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(latest_path,*base,registry);
+    assert(latest);
+    const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fourth_manifest_path,*latest,registry);
+    assert(fourth_manifest);
+    const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next_prefix(fifth_manifest_path,*fourth_manifest,registry);
+    assert(fifth_manifest);
+    const auto sixth_manifest=execution_flow::DurableSourceManifestV1::
+        recover_next(sixth_manifest_path,*fifth_manifest,registry);
+    assert(sixth_manifest);
+    execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal fifth(fifth_path,fifth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    execution::ExecutionIngressJournal sixth(sixth_path,sixth_stream,{},
+        execution::IngressOpenMode::RecoverExisting);
+    assert(fourth.healthy() && fifth.healthy() && sixth.healthy());
+    forbidden_opens.store(0);
+    first_forbidden.store(old_path.c_str());
+    second_forbidden.store(next_path.c_str());
+    third_forbidden.store(third_path.c_str());
+    const auto recovered=execution_flow::CumulativeBaselineFormatV2::recover(
+        refreshed_reference,registry,*sixth_manifest,
+        {&fourth,&fifth,&sixth});
+    assert(recovered && recovered->retired_sources().size()==3 &&
+           forbidden_opens.load()==0);
+    assert(!execution_flow::CumulativeBaselineFormatV2::recover(
+        refreshed_reference,registry,*sixth_manifest,{&fourth,&fifth}));
+    assert(!execution_flow::CumulativeBaselineFormatV2::recover(
+        refreshed_reference,registry,*sixth_manifest,
+        {&fourth,&fifth,&fifth}));
+    assert(forbidden_opens.load()==0);
+    first_forbidden.store(nullptr);
+    second_forbidden.store(nullptr);
+    third_forbidden.store(nullptr);
     fs::last_write_time(old_path,
         fs::last_write_time(old_path)+std::chrono::seconds(1));
     first_forbidden.store(old_path.c_str());
     second_forbidden.store(next_path.c_str());
+    third_forbidden.store(third_path.c_str());
     assert(!execution_flow::CumulativeBaselineFormatV2::recover(
-        cumulative->reference(),registry,*fourth_manifest,{&third,&fourth}));
+        refreshed_reference,registry,*sixth_manifest,
+        {&fourth,&fifth,&sixth}));
     assert(forbidden_opens.load()==0);
     first_forbidden.store(nullptr);
     second_forbidden.store(nullptr);
+    third_forbidden.store(nullptr);
   }
 }
