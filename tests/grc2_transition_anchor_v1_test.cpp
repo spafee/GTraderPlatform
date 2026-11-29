@@ -70,7 +70,10 @@ int main() {
     assert(first && anchor.witness_write(*first) &&
            anchor.witnessed_cut().sequence==1 &&
            anchor.witnessed_cut().prefix_crc==first->prefix_crc);
+    assert(anchor.verifies_witnessed_ack(*first));
+    assert(!anchor.verifies_witnessed_ack(bad));
     second=*journal.append(record(2));
+    assert(!anchor.verifies_witnessed_ack(second));
     // Crash after journal fsync, before witness/owner ACK.
   }
   {
@@ -83,6 +86,21 @@ int main() {
     assert(anchor.catch_up(journal.recovered()) &&
            anchor.witnessed_cut().sequence==2 &&
            anchor.witnessed_cut().prefix_crc==second.prefix_crc);
+    assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    assert(anchor.verifies_witnessed_ack(second));
+    auto altered=second;
+    altered.prefix_crc^=1;
+    assert(!anchor.verifies_witnessed_ack(altered));
+    const int fd=::open(log_path.c_str(),O_RDWR);
+    assert(fd>=0);
+    char saved{};
+    assert(::pread(fd,&saved,1,40)==1);
+    const char changed=static_cast<char>(saved^1);
+    assert(::pwrite(fd,&changed,1,40)==1 && ::fsync(fd)==0);
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    assert(::pwrite(fd,&saved,1,40)==1 && ::fsync(fd)==0);
+    ::close(fd);
+    assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
   }
   {
     Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),

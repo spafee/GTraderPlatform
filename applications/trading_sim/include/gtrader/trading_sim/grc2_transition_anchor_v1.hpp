@@ -57,6 +57,8 @@ public:
   [[nodiscard]] Grc2JournalWitnessV1 witnessed_cut() const noexcept {
     return healthy() ? witness_ : Grc2JournalWitnessV1{};
   }
+  [[nodiscard]] bool verifies_witnessed_ack(
+      const Grc2JournalAckV1& ack) const noexcept;
   [[nodiscard]] bool witness_write(const Grc2JournalAckV1& write) noexcept;
   [[nodiscard]] bool catch_up(
       std::span<const Grc2JournalAckV1> recovered) noexcept;

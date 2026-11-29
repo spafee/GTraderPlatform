@@ -192,10 +192,10 @@ Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
     const PartitionStorageCompletionV1& completion) noexcept {
   if (!initialized_ || faulted_) return {};
   if (owner_!=std::this_thread::get_id())
-    return {Grc2GateCompletionStatusV1::WrongThread,{},{}};
+    return {Grc2GateCompletionStatusV1::WrongThread,{},{},{}};
   runtime::HotPathIoScopeV1 scope;
   if (completion.kind!=PartitionStorageRequestKindV1::CausalCommand)
-    return {Grc2GateCompletionStatusV1::Ignored,{},{}};
+    return {Grc2GateCompletionStatusV1::Ignored,{},{},{}};
   if (!pending_ || completion.request_id!=
           pending_->record.command.risk_command_id) {
     fail();
@@ -204,7 +204,7 @@ Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
   if (completion.status==PartitionStorageCompletionStatusV1::CausalStaleCut &&
       !completion.causal_ack) {
     pending_.reset();
-    return {Grc2GateCompletionStatusV1::RetryCut,{},{}};
+    return {Grc2GateCompletionStatusV1::RetryCut,{},{},{}};
   }
   if (completion.status!=PartitionStorageCompletionStatusV1::CausalDurable ||
       !completion.causal_ack) {
@@ -237,7 +237,13 @@ Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
   file_inode_=ack.inode;
   ++next_sequence_;
   pending_.reset();
-  return {Grc2GateCompletionStatusV1::BusinessApplied,business,ack};
+  std::optional<Grc2RoutePermitV1> permit;
+  if (ack.record.prepared_status==trading_sim::RiskOmsStatusV1::Ready &&
+      business.status==trading_sim::RiskOmsStatusV1::Applied &&
+      business.admission && business.hold)
+    permit.emplace(Grc2RoutePermitV1(
+        ack,*business.admission,*business.hold));
+  return {Grc2GateCompletionStatusV1::BusinessApplied,business,ack,permit};
 }
 
 } // namespace gtrader::execution_projection

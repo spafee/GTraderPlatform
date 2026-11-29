@@ -11,9 +11,17 @@
 #include <chrono>
 #include <filesystem>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 
 using namespace gtrader;
+
+static_assert(!std::is_default_constructible_v<
+    execution_projection::Grc2RoutePermitV1>);
+static_assert(!std::is_constructible_v<
+    execution_projection::Grc2RoutePermitV1,
+    trading_sim::Grc2JournalAckV1,risk::AdmissionV1,
+    oms::ReservationView>);
 
 namespace {
 std::optional<execution_projection::PartitionStorageCompletionV1>
@@ -135,6 +143,11 @@ int main() {
          applied.business->admission &&
          applied.business->admission->token==601 &&
          state.reserved_lots({1,10,40})==2);
+  assert(applied.ack && applied.route_permit);
+  assert(applied.route_permit->ack().byte_cut==applied.ack->byte_cut);
+  assert(applied.route_permit->ack().record.sequence==1);
+  assert(applied.route_permit->admission().token==601);
+  assert(applied.route_permit->hold().order==401);
   const auto replay=gate.submit(command,std::nullopt);
   assert(replay.status==execution_projection::Grc2GateSubmitStatusV1::Replay &&
          replay.business &&
@@ -211,8 +224,10 @@ int main() {
   assert(done && done->status==
          execution_projection::PartitionStorageCompletionStatusV1::IngressApplied &&
          done->ingress);
-  assert(gate.on_completion(*done).status==
-         execution_projection::Grc2GateCompletionStatusV1::Ignored);
+  const auto ignored=gate.on_completion(*done);
+  assert(ignored.status==
+         execution_projection::Grc2GateCompletionStatusV1::Ignored &&
+         !ignored.route_permit);
   // The source is now ahead of the business owner. Its old genesis cut
   // cannot admit a new command, even though the command is recordable.
   assert(gate.submit(next,std::nullopt).status==
@@ -226,8 +241,10 @@ int main() {
   }
   assert(stale && stale->status==
          execution_projection::PartitionStorageCompletionStatusV1::CausalStaleCut);
-  assert(gate.on_completion(*stale).status==
-         execution_projection::Grc2GateCompletionStatusV1::RetryCut);
+  const auto retry=gate.on_completion(*stale);
+  assert(retry.status==
+         execution_projection::Grc2GateCompletionStatusV1::RetryCut &&
+         !retry.route_permit);
   assert(state.reserved_lots({1,10,40})==2);
   std::optional<execution_projection::ResolvedIngressEventV1> resolved;
   std::thread resolver_thread([&] {
@@ -270,6 +287,8 @@ int main() {
          rejected.business->admission &&
          rejected.business->admission->token==602 &&
          state.reserved_lots({1,10,40})==1);
+  assert(rejected.route_permit &&
+         rejected.route_permit->ack().record.ingress.sequence==1);
   const auto rejected_replay=gate.submit(next,*applied_source.cut);
   assert(rejected_replay.status==
          execution_projection::Grc2GateSubmitStatusV1::Replay &&
@@ -395,6 +414,7 @@ int main() {
              result.business &&
              result.business->status==
                  trading_sim::RiskOmsStatusV1::LimitExceeded &&
+             !result.route_permit &&
              replay_state.reserved_lots({1,10,40})==2);
     }
     recovered_storage.stop();

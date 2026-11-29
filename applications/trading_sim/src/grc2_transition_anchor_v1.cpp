@@ -362,6 +362,43 @@ bool Grc2TransitionAnchorV1::verify_write(
   return valid;
 }
 
+bool Grc2TransitionAnchorV1::verifies_witnessed_ack(
+    const Grc2JournalAckV1& ack) const noexcept {
+  if (!healthy() || !ack.record.sequence ||
+      ack.record.sequence>witness_.sequence ||
+      ack.device!=witness_.file.device ||
+      ack.inode!=witness_.file.inode ||
+      ack.record.identity!=binding_.identity ||
+      !(ack.record.predecessor==binding_.predecessor) ||
+      !(ack.record.source_authority==binding_.source_authority) ||
+      !file_matches()) return false;
+  struct stat before{},after{};
+  if (!same_file(descriptor_,path_,before) || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_size)!=byte_cut_) return false;
+  Header actual_header{};
+  if (!read_all(descriptor_,actual_header,0) ||
+      actual_header!=header(binding_,witness_.file,
+                            grc2_path_hash_v1(journal_path_))) return false;
+  bool bound=false;
+  for (std::uint64_t sequence=1;sequence<=witness_.sequence;++sequence) {
+    Witness bytes{};
+    if (!read_all(descriptor_,bytes,
+                  Header{}.size()+(sequence-1)*Witness{}.size()) ||
+        !valid_witness(bytes,sequence)) return false;
+    if (sequence==ack.record.sequence)
+      bound=get(bytes,20,8)==ack.byte_cut &&
+            get(bytes,28,8)==ack.prefix_crc &&
+            get(bytes,36,8)==ack.frame_crc;
+    if (sequence==witness_.sequence &&
+        (get(bytes,20,8)!=witness_.byte_cut ||
+         get(bytes,28,8)!=witness_.prefix_crc ||
+         get(bytes,36,8)!=witness_.frame_crc)) return false;
+  }
+  return bound && verify_write(ack) &&
+      same_file(descriptor_,path_,after) &&
+      before.st_size==after.st_size && same_times(before,after);
+}
+
 bool Grc2TransitionAnchorV1::witness_write(
     const Grc2JournalAckV1& write) noexcept {
   if (!healthy() || write.device!=witness_.file.device ||
