@@ -19,6 +19,16 @@ target_include_directories(gtrader_runtime_fence PUBLIC
 target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
+add_library(gtrader_fencing_sim STATIC
+  runtime/src/simulated_epoch_fence_v1.cpp)
+target_include_directories(gtrader_fencing_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_fencing_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 add_library(gtrader_partition_runtime STATIC
   runtime/src/in_memory_partition_executor_v1.cpp
   runtime/src/hot_path_io_guard_v1.cpp)
@@ -911,6 +921,17 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME commit_gate_v1 COMMAND gtrader_commit_gate_v1_test)
+
+  add_executable(gtrader_simulated_epoch_fence_v1_test
+    tests/simulated_epoch_fence_v1_test.cpp)
+  target_link_libraries(gtrader_simulated_epoch_fence_v1_test PRIVATE
+    gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_simulated_epoch_fence_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME simulated_epoch_fence_v1
+    COMMAND gtrader_simulated_epoch_fence_v1_test)
 
   # Run manually against a disposable, mounted filesystem with <=64 MiB capacity.
   add_executable(gtrader_ingress_diskfull_probe
