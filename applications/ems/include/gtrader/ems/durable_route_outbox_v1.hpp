@@ -18,7 +18,7 @@ enum class OutboxStatusV1 : std::uint8_t {
 };
 enum class RouteHandoffStateV1 : std::uint8_t { Ready, HandoffUnknown };
 enum class OutboxEnqueueStatusV1 : std::uint8_t {
-  Ready, Replay, Conflict, Unavailable, IoError
+  Ready, Replay, Conflict, Unavailable, IoError, HotPathForbidden
 };
 enum class OutboxClaimStatusV1 : std::uint8_t {
   Claimed, Unknown, Missing, Unavailable, IoError

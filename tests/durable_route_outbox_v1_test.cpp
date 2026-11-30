@@ -5,6 +5,7 @@
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/strategy_sim/quote_intent_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -101,6 +102,13 @@ int main() {
     ems::DurableRouteOutboxV1 competing(
         outbox_path,ems::OutboxOpenModeV1::RecoverExisting);
     assert(competing.status()==ems::OutboxStatusV1::WriterBusy);
+    {
+      gtrader::runtime::HotPathIoScopeV1 owner_scope;
+      assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
+                            *sources,901,1,801)==
+             ems::OutboxEnqueueStatusV1::HotPathForbidden);
+      assert(!outbox.state(70));
+    }
     assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
                           *sources,901,1,801)==
            ems::OutboxEnqueueStatusV1::Ready);
@@ -174,6 +182,13 @@ int main() {
         *cut1,decisions,receipt).status==
         ems::OutboxClaimStatusV1::Claimed);
     ems::DurableRouteOutboxV1 pending(dir/"pending-decision.gro");
+    {
+      gtrader::runtime::HotPathIoScopeV1 owner_scope;
+      assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
+          *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
+          ems::OutboxEnqueueStatusV1::HotPathForbidden);
+      assert(!pending.state(76));
+    }
     assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
         *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
         ems::OutboxEnqueueStatusV1::Ready);
@@ -182,6 +197,13 @@ int main() {
   {
     ems::DurableRouteOutboxV1 bound(bound_path);
     assert(bound.healthy());
+    {
+      gtrader::runtime::HotPathIoScopeV1 owner_scope;
+      assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,
+          registry,*sources,901,1,801,*cut1)==
+          ems::OutboxEnqueueStatusV1::HotPathForbidden);
+      assert(!bound.state(80));
+    }
     assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,registry,
                                *sources,901,1,801,*cut1)==
            ems::OutboxEnqueueStatusV1::Ready);
