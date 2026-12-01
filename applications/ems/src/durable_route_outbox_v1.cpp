@@ -484,6 +484,8 @@ OutboxClaimV1 DurableRouteOutboxV1::claim(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
   if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
@@ -506,6 +508,8 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_bound(
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources,
     const market_reference::TrustedMarketReferenceCutV1& cut) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
   if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
@@ -532,6 +536,8 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_decision_bound(
     const market_reference::TrustedMarketReferenceCutV1& cut,
     const strategy_sim::DurableQuoteDecisionV1& decisions,
     const strategy_sim::DurableCandidateReceiptV1& receipt) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
   if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};

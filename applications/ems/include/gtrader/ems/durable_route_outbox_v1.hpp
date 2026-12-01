@@ -21,7 +21,7 @@ enum class OutboxEnqueueStatusV1 : std::uint8_t {
   Ready, Replay, Conflict, Unavailable, IoError, HotPathForbidden
 };
 enum class OutboxClaimStatusV1 : std::uint8_t {
-  Claimed, Unknown, Missing, Unavailable, IoError
+  Claimed, Unknown, Missing, Unavailable, IoError, HotPathForbidden
 };
 struct OutboxClaimV1 {
   OutboxClaimStatusV1 status{OutboxClaimStatusV1::Unavailable};
