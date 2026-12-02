@@ -84,6 +84,16 @@ public:
     return ledger_.external_fill_match(tenant,venue,session,
         execution_id,reservation,lots);
   }
+  [[nodiscard]] std::optional<bool> external_fill_order_match(
+      std::uint64_t tenant,std::uint64_t venue,std::uint64_t session,
+      std::uint64_t execution_id,std::uint64_t order_id,
+      std::uint64_t revision,std::uint64_t account,
+      std::uint64_t instrument,Side side) const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.external_fill_order_match(tenant,venue,session,
+        execution_id,order_id,revision,account,instrument,side);
+  }
   [[nodiscard]] std::optional<bool> command_id_used(
       std::uint64_t tenant,std::uint64_t command_id) const {
     std::lock_guard lock(operation_mutex_);

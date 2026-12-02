@@ -440,7 +440,13 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
           *reservation,lots)!=true)
         return false;
     }
-    return original_ingress.observed_wal_matches_disk(*original_cut) &&
+    const auto order_match=oms.external_fill_order_match(
+        binding_.target.tenant_id,binding_.target.venue_id,
+        binding_.target.venue_session_id,binding_.target.execution_id,
+        original->order_id,original->order_revision,original->account_id,
+        original->instrument_id,original->side);
+    return order_match!=false &&
+           original_ingress.observed_wal_matches_disk(*original_cut) &&
            correction_ingress.observed_wal_matches_disk(*correction_cut) &&
            corrections.journal_position()==correction_journal_cut &&
            oms.path_identity_matches() && journal_position()==recovery_cut;

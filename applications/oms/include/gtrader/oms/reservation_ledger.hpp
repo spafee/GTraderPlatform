@@ -76,6 +76,20 @@ class ReservationLedger {
   std::map<Key,CancelCommandRecord> cancel_dedup_;
   std::map<ScopedKey,CancelCommand> cancel_acks_;
   std::map<CancelEventKey,CancelCommand> cancel_events_;
+  [[nodiscard]] bool external_reservation_matches_order(
+      std::uint64_t tenant,std::uint64_t reservation,
+      std::uint64_t order_id,std::uint64_t revision,std::uint64_t account,
+      std::uint64_t venue,std::uint64_t instrument,Side side) const {
+    const auto hold=holds_.find({tenant,reservation});
+    const auto order=orders_.find({tenant,order_id});
+    return hold!=holds_.end() && order!=orders_.end() &&
+           hold->second.route==Route::External &&
+           hold->second.order==order_id && hold->second.revision==revision &&
+           order->second.order.account==account &&
+           order->second.order.venue==venue &&
+           order->second.order.instrument==instrument &&
+           order->second.order.side==side;
+  }
   View* find(std::uint64_t tenant,std::uint64_t id) {
     auto it=orders_.find({tenant,id});
     return it==orders_.end()?nullptr:&it->second;
@@ -440,15 +454,8 @@ public:
     const auto fill=external_fills_.find(
         {tenant,scope_venue,session,execution_id});
     if (fill==external_fills_.end()) return false;
-    const auto hold=holds_.find({tenant,fill->second.first});
-    const auto order=orders_.find({tenant,order_id});
-    return hold!=holds_.end() && order!=orders_.end() &&
-           hold->second.order==order_id &&
-           hold->second.revision==order_revision &&
-           order->second.order.account==account &&
-           order->second.order.venue==venue &&
-           order->second.order.instrument==instrument &&
-           order->second.order.side==side &&
+    return external_reservation_matches_order(tenant,fill->second.first,
+               order_id,order_revision,account,venue,instrument,side) &&
            reversed!=reversed_external_executions_.end() &&
            correction!=external_corrections_.end() &&
            reversed->second==correction_id &&
@@ -684,6 +691,18 @@ public:
     if (found==external_fills_.end()) return false;
     if (found->second!=std::pair{reservation,lots}) return std::nullopt;
     return true;
+  }
+  // An absent scoped fill has no order binding to inspect.
+  [[nodiscard]] std::optional<bool> external_fill_order_match(
+      std::uint64_t tenant,std::uint64_t venue,std::uint64_t session,
+      std::uint64_t execution_id,std::uint64_t order_id,
+      std::uint64_t revision,std::uint64_t account,
+      std::uint64_t instrument,Side side) const {
+    std::lock_guard lock(mutex_);
+    const auto fill=external_fills_.find({tenant,venue,session,execution_id});
+    if (fill==external_fills_.end()) return std::nullopt;
+    return external_reservation_matches_order(tenant,fill->second.first,
+        order_id,revision,account,venue,instrument,side);
   }
   [[nodiscard]] bool command_id_used(std::uint64_t tenant,
       std::uint64_t command_id) const {
