@@ -16,14 +16,15 @@ namespace gtrader::execution {
 
 enum class AsyncIngressStartStatusV1 : std::uint8_t {
   Ready,InvalidConfig,AlreadyStarted,ThreadError,WriterBusy,
-  SourceMismatch,UnsupportedSource,CapacityExceeded,Unavailable
+  SourceMismatch,UnsupportedSource,CapacityExceeded,Unavailable,
+  UnclassifiedRaw
 };
 enum class AsyncIngressSubmitStatusV1 : std::uint8_t {
   TransportAccepted,Backpressure,Invalid,WrongThread,NotReady
 };
 enum class AsyncIngressCompletionStatusV1 : std::uint8_t {
   BusinessApplied,ClassifiedNoEconomic,Replay,Rejected,
-  DurableUnapplied,Unavailable
+  DurableUnapplied,Unavailable,RawDurableUnclassified
 };
 enum class EconomicAdmissionStatusV1 : std::uint8_t {
   Authorized, Rejected, Unavailable
@@ -74,6 +75,7 @@ class AsyncIngressWorkerV1 {
   std::vector<AsyncIngressCompletionV1> completions_;
   std::vector<RecoveredIngressEventV1> recovered_;
   std::optional<AsyncIngressSourceCutV1> recovered_cut_;
+  std::optional<TradeReportV1> recovered_unclassified_;
   std::vector<std::uint64_t> unresolved_;
   alignas(64) std::atomic<std::uint64_t> request_head_{};
   alignas(64) std::atomic<std::uint64_t> request_tail_{};
@@ -110,6 +112,11 @@ public:
       const noexcept;
   [[nodiscard]] std::optional<AsyncIngressSourceCutV1> recovered_cut()
       const noexcept;
+  [[nodiscard]] std::optional<TradeReportV1> recovered_unclassified_raw()
+      const noexcept {
+    return startup_done_.load(std::memory_order_acquire) ?
+        recovered_unclassified_ : std::nullopt;
+  }
   // After stop, IDs accepted but not observed by owner polling, including
   // completions still in the ring. Reconcile these against the WAL on restart.
   [[nodiscard]] std::span<const std::uint64_t> unresolved_event_ids()

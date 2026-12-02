@@ -27,6 +27,8 @@ constexpr std::uint8_t kNonEconomicKind = 2;
 constexpr std::uint8_t kCorrectionKind = 3;
 constexpr std::uint8_t kCancelKind = 4;
 constexpr std::uint8_t kCorrectionClassificationKind = 5;
+constexpr std::uint8_t kRawUnclassifiedKind = 6;
+constexpr std::uint8_t kEconomicAuthorizedKind = 7;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 constexpr std::size_t kHeaderSize = 18;
 constexpr std::size_t kPayloadSize = 133;
@@ -40,6 +42,8 @@ constexpr std::size_t kV4FrameSize=kV3FrameSize+7*8;
 constexpr std::size_t kCancelFields=19;
 constexpr std::size_t kV5FrameSize=kHeaderSize+1+kCancelFields*8+kTrailerSize;
 constexpr std::size_t kV6FrameSize=kHeaderSize+1+6*8+kTrailerSize;
+constexpr std::size_t kV7FrameSize=kV2FrameSize;
+constexpr std::size_t kV8FrameSize=kHeaderSize+1+4*8+kTrailerSize;
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -183,6 +187,56 @@ std::vector<std::uint8_t> encode(const TradeReportV1& report,
   put_u32(bytes, checksum(bytes.data(), bytes.size()));
   put_u32(bytes, kCommitMarker);
   return bytes;
+}
+
+std::vector<std::uint8_t> encode_raw_trade(
+    const TradeReportV1& report,std::uint64_t epoch) {
+  auto bytes=encode(report,epoch,true);
+  bytes[8]=0;
+  bytes[9]=7;
+  bytes[kHeaderSize]=kRawUnclassifiedKind;
+  const auto crc=checksum(bytes.data(),bytes.size()-kTrailerSize);
+  for (std::size_t i=0;i<4;++i)
+    bytes[bytes.size()-kTrailerSize+i]=
+        static_cast<std::uint8_t>(crc>>(24U-8U*i));
+  return bytes;
+}
+
+std::vector<std::uint8_t> encode_economic_marker(
+    std::uint64_t epoch,std::uint64_t event_id,std::uint64_t sequence,
+    std::uint64_t raw_end,std::uint32_t raw_crc) {
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(kV8FrameSize);
+  bytes.insert(bytes.end(),kMagic.begin(),kMagic.end());
+  put_u32(bytes,static_cast<std::uint32_t>(kV8FrameSize));
+  put_u16(bytes,8);
+  put_u64(bytes,epoch);
+  put_u8(bytes,kEconomicAuthorizedKind);
+  for (const auto value:{event_id,sequence,raw_end,
+                          static_cast<std::uint64_t>(raw_crc)})
+    put_u64(bytes,value);
+  put_u32(bytes,checksum(bytes.data(),bytes.size()));
+  put_u32(bytes,kCommitMarker);
+  return bytes;
+}
+
+bool decode_economic_marker(const std::vector<std::uint8_t>& bytes,
+    std::uint64_t& epoch,std::uint64_t& event_id,std::uint64_t& sequence,
+    std::uint64_t& raw_end,std::uint32_t& raw_crc) {
+  if (bytes.size()!=kV8FrameSize) return false;
+  std::size_t cursor=10;
+  std::uint8_t kind{};
+  std::uint64_t crc{};
+  if (!get_u64(bytes,cursor,epoch) || !get_u8(bytes,cursor,kind) ||
+      kind!=kEconomicAuthorizedKind ||
+      !get_u64(bytes,cursor,event_id) ||
+      !get_u64(bytes,cursor,sequence) ||
+      !get_u64(bytes,cursor,raw_end) ||
+      !get_u64(bytes,cursor,crc) || crc>0xffffffffULL ||
+      cursor!=bytes.size()-kTrailerSize || !event_id || !sequence ||
+      !raw_end) return false;
+  raw_crc=static_cast<std::uint32_t>(crc);
+  return true;
 }
 
 std::array<std::uint64_t,kCorrectionFields> correction_fields(
@@ -350,15 +404,20 @@ bool decode_correction(const std::vector<std::uint8_t>& bytes,
 }
 
 bool decode(const std::vector<std::uint8_t>& bytes, std::uint16_t version,
-            std::uint64_t& epoch, TradeReportV1& report, bool& economic) {
+            std::uint64_t& epoch, TradeReportV1& report, bool& economic,
+            bool* raw_unclassified=nullptr) {
   if ((version == 1 && bytes.size() != kV1FrameSize) ||
-      (version == 2 && bytes.size() != kV2FrameSize)) return false;
+      (version == 2 && bytes.size() != kV2FrameSize) ||
+      (version == 7 && bytes.size() != kV7FrameSize)) return false;
   std::size_t cursor = 10;
   if (!get_u64(bytes, cursor, epoch)) return false;
   std::uint8_t kind = kTradeKind;
-  if (version == 2 && !get_u8(bytes, cursor, kind)) return false;
-  if (kind != kTradeKind && kind != kNonEconomicKind) return false;
+  if (version != 1 && !get_u8(bytes, cursor, kind)) return false;
+  if ((version==7 && kind!=kRawUnclassifiedKind) ||
+      (version!=7 && kind!=kTradeKind && kind!=kNonEconomicKind))
+    return false;
   economic = kind == kTradeKind;
+  if (raw_unclassified) *raw_unclassified=version==7;
   auto& envelope = report.envelope;
   std::uint8_t side{};
   if (!get_u64(bytes, cursor, envelope.event_id) ||
@@ -382,7 +441,7 @@ bool decode(const std::vector<std::uint8_t>& bytes, std::uint16_t version,
   if (!get_u64(bytes, cursor, report.quantity_lots) ||
       !get_i64(bytes, cursor, report.price_ticks) ||
       cursor != bytes.size() - kTrailerSize) return false;
-  return economic ||
+  return economic || version==7 ||
          (report.execution_id == 0 && report.order_id == 0 &&
           report.order_revision == 0 && report.account_id == 0 &&
           report.venue_session_id == 0 && report.venue_id == 0 &&
@@ -515,6 +574,16 @@ ExecutionIngressJournal::~ExecutionIngressJournal() {
 }
 
 void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
+  if (pending_ && pending_->raw_unclassified) {
+    {
+      std::lock_guard lock(ledger_.mutex_);
+      ledger_.facts_.clear();
+      ledger_.cancel_facts_.clear();
+    }
+    non_economic_.clear();
+    complete_prefix_offsets_.clear();
+    last_classified_sequence_=0;
+  }
   healthy_ = false;
   recovery_status_ = status;
   if (descriptor_ >= 0) {
@@ -861,7 +930,7 @@ void ExecutionIngressJournal::recover() {
       return;
     }
     if (version != 1 && version != 2 && version != 3 && version != 4 &&
-        version != 5 && version != 6) {
+        version != 5 && version != 6 && version != 7 && version != 8) {
       fail(JournalRecoveryStatus::UnsupportedVersion);
       return;
     }
@@ -869,7 +938,9 @@ void ExecutionIngressJournal::recover() {
                                version == 2 ? kV2FrameSize :
                                version == 3 ? kV3FrameSize :
                                version == 4 ? kV4FrameSize :
-                               version == 5 ? kV5FrameSize : kV6FrameSize;
+                               version == 5 ? kV5FrameSize :
+                               version == 6 ? kV6FrameSize :
+                               version == 7 ? kV7FrameSize : kV8FrameSize;
     if (frame_size != expected_size) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
@@ -892,6 +963,42 @@ void ExecutionIngressJournal::recover() {
         stored_checksum != checksum(frame.data(), frame_size - kTrailerSize)) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
+    }
+
+    if (pending_ && pending_->raw_unclassified && version!=8) {
+      fail(JournalRecoveryStatus::CorruptJournal);
+      return;
+    }
+    if (version==8) {
+      std::uint64_t epoch{},event_id{},sequence{},raw_end{};
+      std::uint32_t raw_crc{};
+      if (!decode_economic_marker(frame,epoch,event_id,sequence,raw_end,
+              raw_crc) || !pending_ || !pending_->raw_unclassified ||
+          epoch!=stream_.epoch ||
+          event_id!=pending_->report.envelope.event_id ||
+          sequence!=pending_->report.envelope.producer_sequence ||
+          raw_end!=cursor || raw_end!=pending_raw_end_ ||
+          raw_crc!=pending_raw_crc_) {
+        fail(JournalRecoveryStatus::CorruptJournal);
+        return;
+      }
+      if (!recovery_admission_ || !recovery_admission_(pending_->report)) {
+        fail(JournalRecoveryStatus::SourceMismatch);
+        return;
+      }
+      if (ledger_.append_internal(pending_->report,false)!=
+          AppendStatus::Added) {
+        fail(JournalRecoveryStatus::BusinessConflict);
+        return;
+      }
+      recompute_classified_sequence();
+      pending_.reset();
+      pending_raw_end_=0;
+      pending_raw_crc_=0;
+      cursor+=frame_size;
+      if (last_classified_sequence_==last_durable_sequence_)
+        complete_prefix_offsets_[sequence]=cursor;
+      continue;
     }
 
     if (version==6) {
@@ -968,8 +1075,9 @@ void ExecutionIngressJournal::recover() {
 
     std::uint64_t record_epoch{};
     TradeReportV1 report{};
-    bool economic{};
-    if (!decode(frame, version, record_epoch, report, economic) ||
+    bool economic{},raw_unclassified{};
+    if (!decode(frame, version, record_epoch, report, economic,
+            &raw_unclassified) ||
         record_epoch != stream_.epoch ||
         !matches_stream(report, stream_) || !report.envelope.valid()) {
       fail(JournalRecoveryStatus::CorruptJournal);
@@ -985,7 +1093,11 @@ void ExecutionIngressJournal::recover() {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
-    if (economic) {
+    if (raw_unclassified) {
+      pending_=Record{report,false,true};
+      pending_raw_end_=cursor+frame_size;
+      pending_raw_crc_=checksum(frame.data(),frame.size());
+    } else if (economic) {
       if (recovery_admission_ && !recovery_admission_(report)) {
         fail(JournalRecoveryStatus::SourceMismatch);
         return;
@@ -1005,8 +1117,9 @@ void ExecutionIngressJournal::recover() {
       non_economic_.emplace(report.envelope.producer_sequence, report.envelope);
     }
     last_durable_sequence_ = report.envelope.producer_sequence;
-    if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
-        last_durable_sequence_==last_classified_sequence_+1)
+    if (!raw_unclassified &&
+        ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
+         last_durable_sequence_==last_classified_sequence_+1))
       last_classified_sequence_ = last_durable_sequence_;
     event_sequences_.emplace(report.envelope.event_id, last_durable_sequence_);
     cursor += frame_size;
@@ -1051,6 +1164,10 @@ void ExecutionIngressJournal::recover() {
   }
   for (const auto& event:raw_corrections_)
     raw_correction_cuts_.emplace(event.source_key,*observed_wal_cut_);
+  if (pending_ && pending_->raw_unclassified) {
+    fail(JournalRecoveryStatus::UnclassifiedRaw);
+    return;
+  }
   healthy_ = true;
 }
 
@@ -1420,7 +1537,8 @@ ExecutionIngressJournal::validated_complete_prefix_cut() const {
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_classified_prefix_cut(
     std::uint64_t sequence) const {
-  if (!sequence || sequence>last_classified_sequence_ ||
+  if ((pending_ && pending_->raw_unclassified) ||
+      !sequence || sequence>last_classified_sequence_ ||
       !wal_cut_matches()) return std::nullopt;
   const auto found=complete_prefix_offsets_.find(sequence);
   if (found==complete_prefix_offsets_.end() || !found->second)
@@ -1436,7 +1554,8 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
     std::uint64_t* bytes_scanned) const {
   if (bytes_scanned) *bytes_scanned=0;
   struct stat before{},after{};
-  if (!healthy_ || !observed_wal_cut_ || descriptor_<0 ||
+  if (!healthy_ || (pending_ && pending_->raw_unclassified) ||
+      !observed_wal_cut_ || descriptor_<0 ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&before)!=0 || before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=observed_wal_cut_->size)
@@ -1511,7 +1630,8 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
 bool ExecutionIngressJournal::validates_complete_prefix_cut(
     const IngressClassifiedPrefixCutV1& cut) const {
   const auto found=complete_prefix_offsets_.find(cut.sequence);
-  if (cut.sequence==0 || cut.byte_size==0 ||
+  if ((pending_ && pending_->raw_unclassified) ||
+      cut.sequence==0 || cut.byte_size==0 ||
       found==complete_prefix_offsets_.end() ||
       found->second!=cut.byte_size || !wal_cut_matches())
     return false;
@@ -1522,7 +1642,19 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (recovery_admission_)
+    return {IngressAppendStatus::AdmissionUnavailable,
+            AckLevel::TransportAccepted,AppendStatus::Invalid};
   return commit_record({report, true});
+}
+
+IngressAppendResult ExecutionIngressJournal::commit_raw_trade(
+    const TradeReportV1& report) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (!recovery_admission_)
+    return {IngressAppendStatus::AdmissionUnavailable,
+            AckLevel::TransportAccepted,AppendStatus::Invalid};
+  return commit_record({report,false,true});
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record) {
@@ -1537,9 +1669,16 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
             AppendStatus::Invalid};
   }
   if (pending_) {
-    if (encode(pending_->report, stream_.epoch, pending_->economic) ==
-        encode(report, stream_.epoch, record.economic)) {
-      return {IngressAppendStatus::DurableCommitted, AckLevel::DurableCommitted,
+    const auto prior=pending_->raw_unclassified ?
+        encode_raw_trade(pending_->report,stream_.epoch) :
+        encode(pending_->report,stream_.epoch,pending_->economic);
+    const auto candidate=record.raw_unclassified ?
+        encode_raw_trade(report,stream_.epoch) :
+        encode(report,stream_.epoch,record.economic);
+    if (prior==candidate) {
+      return {record.raw_unclassified ? IngressAppendStatus::RawDurable :
+                  IngressAppendStatus::DurableCommitted,
+              AckLevel::DurableCommitted,
               AppendStatus::Invalid};
     }
     return {IngressAppendStatus::BusinessPending, AckLevel::TransportAccepted,
@@ -1576,6 +1715,17 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
                                 : IngressAppendStatus::OutOfOrder;
       return {conflict, AckLevel::TransportAccepted, AppendStatus::Invalid};
     }
+    if (record.raw_unclassified) {
+      const auto prior=ledger_.find(runtime::identity_of(report.envelope));
+      if (prior && ExecutionFactLedger::identical(*prior,report))
+        return {IngressAppendStatus::Replay,AckLevel::BusinessApplied,
+                AppendStatus::Replay};
+      if (prior || event_sequences_.count(report.envelope.event_id))
+        return {IngressAppendStatus::IdentityConflict,
+                AckLevel::TransportAccepted,AppendStatus::IdentityConflict};
+      return {IngressAppendStatus::OutOfOrder,AckLevel::TransportAccepted,
+              AppendStatus::OutOfOrder};
+    }
     if (!record.economic) {
       return {IngressAppendStatus::OutOfOrder, AckLevel::TransportAccepted,
               AppendStatus::Invalid};
@@ -1611,13 +1761,16 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
             AppendStatus::IdentityConflict};
   }
 
-  const auto frame = encode(report, stream_.epoch, record.economic);
+  const auto frame = record.raw_unclassified ?
+      encode_raw_trade(report,stream_.epoch) :
+      encode(report, stream_.epoch, record.economic);
   if (!same_file_at_path(descriptor_, path_)) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
-  if (frame.size() != kV2FrameSize) {
+  if (frame.size() != (record.raw_unclassified ?
+          kV7FrameSize : kV2FrameSize)) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
@@ -1651,8 +1804,55 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
             AppendStatus::Invalid};
   }
   pending_ = record;
-  return {IngressAppendStatus::DurableCommitted, AckLevel::DurableCommitted,
+  if (record.raw_unclassified) {
+    pending_raw_end_=observed_wal_cut_->size;
+    pending_raw_crc_=checksum(frame.data(),frame.size());
+  }
+  return {record.raw_unclassified ? IngressAppendStatus::RawDurable :
+              IngressAppendStatus::DurableCommitted,
+          AckLevel::DurableCommitted,
           AppendStatus::Invalid};
+}
+
+IngressAppendResult ExecutionIngressJournal::classify_raw_trade() {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (!healthy_ || descriptor_<0)
+    return {IngressAppendStatus::NotHealthy,AckLevel::TransportAccepted,
+            AppendStatus::Invalid};
+  if (!pending_ || !pending_->raw_unclassified)
+    return {IngressAppendStatus::BusinessPending,
+            AckLevel::TransportAccepted,AppendStatus::Invalid};
+  if (!recovery_admission_ || !recovery_admission_(pending_->report)) {
+    fail(JournalRecoveryStatus::UnclassifiedRaw);
+    return {IngressAppendStatus::AdmissionUnavailable,
+            AckLevel::DurableCommitted,AppendStatus::Invalid};
+  }
+  if (!wal_cut_matches() || !same_file_at_path(descriptor_,path_)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
+  const auto& envelope=pending_->report.envelope;
+  const auto marker=encode_economic_marker(stream_.epoch,envelope.event_id,
+      envelope.producer_sequence,pending_raw_end_,pending_raw_crc_);
+  if (!write_all(descriptor_,marker.data(),marker.size()) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 ||
+      !same_file_at_path(descriptor_,path_) || !advance_wal_cut(marker)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
+  if (!recovery_admission_(pending_->report)) {
+    fail(JournalRecoveryStatus::SourceMismatch);
+    return {IngressAppendStatus::AdmissionUnavailable,
+            AckLevel::DurableCommitted,AppendStatus::Invalid};
+  }
+  pending_->raw_unclassified=false;
+  pending_->economic=true;
+  pending_raw_end_=0;
+  pending_raw_crc_=0;
+  return apply_committed();
 }
 
 IngressAppendResult ExecutionIngressJournal::apply_committed() {
@@ -1671,6 +1871,9 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
     return {IngressAppendStatus::BusinessPending, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
+  if (pending_->raw_unclassified)
+    return {IngressAppendStatus::AdmissionUnavailable,
+            AckLevel::DurableCommitted,AppendStatus::Invalid};
   if (pending_->economic) {
     const auto applied = ledger_.append_internal(pending_->report, false);
     if (applied != AppendStatus::Added) {
