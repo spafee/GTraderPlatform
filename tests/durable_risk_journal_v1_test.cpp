@@ -1,6 +1,7 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
+#include <gtrader/execution/durable_correction_journal_v2.hpp>
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
@@ -134,7 +135,13 @@ void test_v7_reconciliation_unblocks_risk_admission() {
            handoff->lines().front().original.execution_id==fill.execution_id &&
            handoff->lines().front().effective_lots==fill.quantity_lots &&
            handoff->lines().front().effective_price_ticks==fill.price_ticks);
+    execution::DurableCorrectionJournalV2 empty_corrections(dir/"empty.gtc");
+    const auto direct=positions::PositionDeltaProjectionV2::rebuild(
+        recovered,empty_corrections,oms);
+    assert(direct && direct->delta_lots(1,10,99)==4);
     authority_valid=false;
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        recovered,empty_corrections,oms));
     assert(!recovered.validated_complete_prefix_cut());
     assert(!positions::PositionDeltaProjectionV1::rebuild(recovered));
     assert(!position_checkpoint.verify(*manifest,registry,oms,{},
@@ -147,6 +154,16 @@ void test_v7_reconciliation_unblocks_risk_admission() {
            risk::AdmissionStatusV1::CorrectionPending);
   }
   risk.reset();
+  authority_valid=true;
+  assert(!positions::PositionDeltaProjectionV2::rebuild(
+      *manifest,registry,oms,{}));
+  const auto reopened_projection=positions::PositionDeltaProjectionV2::rebuild(
+      *manifest,registry,oms,{},verifier);
+  assert(reopened_projection && reopened_projection->delta_lots(1,10,99)==4 &&
+         reopened_projection->snapshot_token());
+  authority_valid=false;
+  assert(!positions::PositionDeltaProjectionV2::rebuild(
+      *manifest,registry,oms,{},verifier));
   authority_valid=true;
   {
     risk::DurableQuantityRiskLedgerV1 unverified(dir/"risk.grk",*manifest,
@@ -270,6 +287,17 @@ void test_mixed_v8_v9_risk_restart_requires_both_authorities() {
         *pending.validated_unclassified_raw_cut(),{1,2,3}};
     assert(pending.reconcile_unclassified_raw(witness).status==
            execution::IngressAppendStatus::ReconciliationCommitted);
+  }
+  {
+    oms::DurableReservationLedger oms(dir/"orders.omj");
+    assert(oms.healthy());
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{},verify_v9));
+    assert(!positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{},{},admit_legacy));
+    const auto both=positions::PositionDeltaProjectionV2::rebuild(
+        *manifest,registry,oms,{},verify_v9,admit_legacy);
+    assert(both && both->delta_lots(1,10,99)==2 && both->snapshot_token());
   }
   {
     risk::DurableQuantityRiskLedgerV1 missing_v8(risk_path,*manifest,registry,
