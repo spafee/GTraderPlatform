@@ -665,7 +665,8 @@ if(BUILD_TESTING)
   add_executable(gtrader_risk_correction_combined_acceptance_test
     tests/risk_correction_combined_acceptance_test.cpp)
   target_link_libraries(gtrader_risk_correction_combined_acceptance_test PRIVATE
-    gtrader_risk_sim gtrader_settlement_handoff)
+    gtrader_gateway_sim gtrader_ems_sim gtrader_settlement_handoff
+    gtrader_risk_sim)
 
   add_test(NAME risk_correction_combined_acceptance_v1
     COMMAND gtrader_risk_correction_combined_acceptance_test)
