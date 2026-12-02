@@ -6,6 +6,7 @@
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/execution_flow/active_source_prefix_cut_v1.hpp>
+#include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
 #include <atomic>
@@ -17,6 +18,8 @@
 #include <ctime>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <fcntl.h>
 #include <memory>
 #include <optional>
@@ -841,7 +844,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
           const auto verifier=[&](const execution::TradeReportV1& candidate,
                                   const execution::IngressReconciliationWitnessV1&
                                       evidence) {
-            return recovered_outbox.verifies_reconciliation_witness(
+            return recovered_outbox.verify_reconciliation_authority(
                 candidate,evidence,ingress_path,*ingress_manifest,
                 ingress_registry);
           };
@@ -911,10 +914,57 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                    recovered.validated_complete_prefix_cut() &&
                    execution_flow::capture_active_source_prefix_v1(
                        ingress_registry,recovered));
+            {
+              assert(raw_plan);
+              const auto& fill=facts.back();
+              const auto tenant=fill.envelope.tenant_id;
+              const auto expected=raw_plan->reservation_id;
+              const auto wrong=expected+1;
+              const auto lots=fill.quantity_lots;
+              const auto oms_path=root/"reservation-proof.oms";
+              oms::DurableReservationLedger oms(oms_path);
+              assert(oms.add({tenant,fill.order_id,fill.order_revision,
+                  fill.account_id,fill.venue_id,fill.instrument_id,lots*2,
+                  fill.side})==oms::Status::Ok);
+              assert(oms.reserve_external(100,tenant,fill.order_id,
+                  fill.order_revision,expected,lots)==oms::Status::Ok);
+              assert(oms.reserve_external(101,tenant,fill.order_id,
+                  fill.order_revision,wrong,lots)==oms::Status::Ok);
+              const auto read_oms=[&] {
+                std::ifstream input(oms_path,std::ios::binary);
+                assert(input);
+                return std::string(std::istreambuf_iterator<char>(input),{});
+              };
+              const auto unchanged=read_oms();
+              const auto event=runtime::identity_of(fill.envelope);
+              assert(execution_flow::apply_confirmed_external(
+                  oms,recovered,{tenant,fill.order_id,fill.order_revision,wrong},
+                  event,102)==execution_flow::FlowStatus::Mismatch);
+              assert(read_oms()==unchanged);
+              assert(oms.snapshot_hold(tenant,expected)->lots==lots &&
+                     oms.snapshot_hold(tenant,wrong)->lots==lots);
+
+              const execution_flow::AdmittedExternalV1 admitted{
+                  tenant,fill.order_id,fill.order_revision,expected};
+              assert(recovered.reconciled_external_reservation(fill)==expected);
+              assert(execution_flow::apply_confirmed_external(
+                  oms,recovered,admitted,event,102)==execution_flow::FlowStatus::Applied);
+              assert(execution_flow::apply_confirmed_external(
+                  oms,recovered,admitted,event,102)==execution_flow::FlowStatus::Replay);
+              const auto applied=read_oms();
+              assert(applied!=unchanged &&
+                     oms.snapshot_hold(tenant,expected)->lots==0 &&
+                     oms.snapshot_hold(tenant,wrong)->lots==lots);
+              assert(execution_flow::apply_confirmed_external(
+                  oms,recovered,{tenant,fill.order_id,fill.order_revision,wrong},
+                  event,102)==execution_flow::FlowStatus::Mismatch);
+              assert(read_oms()==applied);
+            }
             std::filesystem::resize_file(outbox_path,outbox_size+1);
             assert(!recovered.validated_complete_prefix_cut() &&
                    !recovered.validated_classified_prefix_cuts() &&
                    !recovered.durable_report_matches(facts.back()) &&
+                   !recovered.reconciled_external_reservation(facts.back()) &&
                    !execution_flow::capture_active_source_prefix_v1(
                        ingress_registry,recovered));
             std::filesystem::resize_file(outbox_path,outbox_size);

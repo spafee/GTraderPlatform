@@ -57,37 +57,50 @@ void test_confirmed_external_rechecks_v9_authority() {
   bool authorized=true;
   const auto verify=[&](const TradeReportV1& report,
                         const IngressReconciliationWitnessV1& witness) {
-    return authorized && report.execution_id==fill.execution_id &&
-        witness.authority_bytes==std::vector<std::uint8_t>{1};
+    if (!authorized || report.execution_id!=fill.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1})
+      return execution::IngressReconciliationVerificationV1(false);
+    return execution::IngressReconciliationVerificationV1::
+        for_external_reservation(7001);
   };
   write_v9_report(ingress_path,stream,fill,verify);
+  oms::DurableReservationLedger orders(oms_path);
+  assert(orders.add({1,2001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+  assert(orders.reserve_external(70,1,2001,1,7001,60)==oms::Status::Ok);
+  const auto confirm=[&](const ExecutionIngressJournal& ingress) {
+    return execution_flow::apply_confirmed_external(
+        orders,ingress,{1,2001,1,7001},runtime::identity_of(fill.envelope),72);
+  };
+  const auto reserved=wal_bytes(oms_path);
+  {
+    ExecutionIngressJournal old_authority(ingress_path,stream,{},
+        IngressOpenMode::RecoverExisting,{},{},
+        [&](const TradeReportV1& report,const IngressReconciliationWitnessV1& witness) {
+          return static_cast<bool>(verify(report,witness));
+        });
+    assert(old_authority.healthy() && old_authority.durable_report_matches(fill));
+    assert(!old_authority.reconciled_external_reservation(fill));
+    assert(confirm(old_authority)==execution_flow::FlowStatus::NotCommitted);
+    assert(wal_bytes(oms_path)==reserved);
+  }
   {
     ExecutionIngressJournal ingress(ingress_path,stream,{},
         IngressOpenMode::RecoverExisting,{},{},verify);
-    oms::DurableReservationLedger orders(oms_path);
-    assert(orders.add({1,2001,1,10,7,99,80,contracts::Side::Buy})==
-           oms::Status::Ok);
-    assert(orders.reserve_external(70,1,2001,1,7001,60)==oms::Status::Ok);
-    const auto confirm=[&] {
-      return execution_flow::apply_confirmed_external(
-          orders,ingress,{1,2001,1,7001},runtime::identity_of(fill.envelope),72);
-    };
-    const auto reserved=wal_bytes(oms_path);
     assert(ingress.durable_report_matches(fill));
     authorized=false;
     assert(ingress.healthy() && !ingress.durable_report_matches(fill));
-    assert(confirm()==execution_flow::FlowStatus::NotCommitted);
+    assert(confirm(ingress)==execution_flow::FlowStatus::NotCommitted);
     assert(wal_bytes(oms_path)==reserved);
     const auto after_denial=orders.snapshot(1,2001);
     assert(after_denial && after_denial->executed==0 && after_denial->external==60);
 
     authorized=true;
-    assert(confirm()==execution_flow::FlowStatus::Applied);
-    assert(confirm()==execution_flow::FlowStatus::Replay);
+    assert(confirm(ingress)==execution_flow::FlowStatus::Applied);
+    assert(confirm(ingress)==execution_flow::FlowStatus::Replay);
     const auto applied=wal_bytes(oms_path);
     assert(applied!=reserved);
     authorized=false;
-    assert(confirm()==execution_flow::FlowStatus::NotCommitted);
+    assert(confirm(ingress)==execution_flow::FlowStatus::NotCommitted);
     assert(wal_bytes(oms_path)==applied);
     const auto after_replay=orders.snapshot(1,2001);
     assert(after_replay && after_replay->executed==10 && after_replay->external==50);

@@ -657,8 +657,7 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
                                                  IngressOpenMode mode,
                                                  std::optional<IngressFileIdentityV1> expected_file,
                                                  std::function<bool(const TradeReportV1&)> recovery_admission,
-                                                 std::function<bool(const TradeReportV1&,
-                                                     const IngressReconciliationWitnessV1&)>
+                                                 IngressReconciliationVerifierV1
                                                      reconciliation_verifier)
     : path_(std::move(path)), before_sync_(std::move(before_sync)),
       recovery_admission_(std::move(recovery_admission)),
@@ -1860,6 +1859,20 @@ bool ExecutionIngressJournal::durable_report_matches(
     return true;
   const auto prior=ledger_.find(runtime::identity_of(report.envelope));
   return prior && encode(*prior,stream_.epoch,true)==expected;
+}
+std::optional<std::uint64_t> ExecutionIngressJournal::reconciled_external_reservation(
+    const TradeReportV1& report) const {
+  if (!reconciliation_verifier_ || !durable_report_matches(report))
+    return std::nullopt;
+  const auto sequence=report.envelope.producer_sequence;
+  for (const auto& [saved,witness]:recovered_reconciliations_) {
+    if (saved.envelope.producer_sequence!=sequence) continue;
+    const auto verified=reconciliation_verifier_(saved,witness);
+    const auto reservation_id=verified.external_reservation_id();
+    if (!verified || !reservation_id || !wal_cut_matches()) return std::nullopt;
+    return reservation_id;
+  }
+  return std::nullopt;
 }
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_complete_prefix_cut() const {

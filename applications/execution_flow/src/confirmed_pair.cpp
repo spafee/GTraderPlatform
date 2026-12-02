@@ -143,9 +143,11 @@ FlowStatus apply_confirmed_external(
   if (!orders.healthy()) return FlowStatus::OmsRejected;
   const auto fact = ingress.ledger().find(event);
   if (!fact) return FlowStatus::NotCommitted;
-  if (ingress.recovered_via_reconciliation(fact->envelope.producer_sequence) &&
-      !ingress.durable_report_matches(*fact))
-    return FlowStatus::NotCommitted;
+  if (ingress.recovered_via_reconciliation(fact->envelope.producer_sequence)) {
+    const auto reservation=ingress.reconciled_external_reservation(*fact);
+    if (!reservation) return FlowStatus::NotCommitted;
+    if (*reservation!=admitted.reservation_id) return FlowStatus::Mismatch;
+  }
   const auto order = orders.snapshot(admitted.tenant_id, admitted.order_id);
   const auto hold = orders.snapshot_hold(admitted.tenant_id,
                                          admitted.reservation_id);
