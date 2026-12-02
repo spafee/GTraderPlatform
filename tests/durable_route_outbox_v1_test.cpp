@@ -112,8 +112,8 @@ int main() {
       assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
                             *sources,901,1,801)==
              ems::OutboxEnqueueStatusV1::HotPathForbidden);
-      assert(!outbox.state(70));
     }
+    assert(!outbox.state(70));
     assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
                           *sources,901,1,801)==
            ems::OutboxEnqueueStatusV1::Ready);
@@ -210,8 +210,8 @@ int main() {
       assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
           *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
           ems::OutboxEnqueueStatusV1::HotPathForbidden);
-      assert(!pending.state(76));
     }
+    assert(!pending.state(76));
     assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
         *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
         ems::OutboxEnqueueStatusV1::Ready);
@@ -225,8 +225,8 @@ int main() {
       assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,
           registry,*sources,901,1,801,*cut1)==
           ems::OutboxEnqueueStatusV1::HotPathForbidden);
-      assert(!bound.state(80));
     }
+    assert(!bound.state(80));
     assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,registry,
                                *sources,901,1,801,*cut1)==
            ems::OutboxEnqueueStatusV1::Ready);
