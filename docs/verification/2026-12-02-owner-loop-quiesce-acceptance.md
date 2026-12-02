@@ -1,0 +1,9 @@
+# Owner Event Loop bounded quiesce: offline acceptance record
+
+Status: local Debug/Release full validation passed; exact-head and post-merge CI pending. No live trading.
+
+The actual `OwnerDurableSimulationLoopV1` previously spun inside `retire_route_ports()` until a producer left its submission critical section. This slice closes admission with one atomic bit operation and returns `false` if an admitted submission or completed-command accounting remains outstanding. A later owner call can retire the borrowed Outbox port after the final fill and all accepted commands finish; projection ticking remains available. `try_submit()` uses one atomic increment for in-flight admission rather than an unbounded weak-CAS retry. A request admitted before quiesce may finish; a request arriving after closure returns `InvalidConfig`.
+
+The new `owner_durable_quiesce_inflight_v1` test pauses a producer after admission and verifies the owner can request quiesce, continue `tick()`, reject another submit, then retire the port after the producer exits. A CTest timeout is a deadlock guard. The paused producer is deliberately on the wrong executor producer thread; it proves the control-plane in-flight accounting and closure race, not a valid cross-thread business submission. The normal actual causal adapter test remains in the same fixture.
+
+Local macOS Debug/Release targeted tests each passed 2/2; full serial builds and CTest passed 82/82 each (121.18 s and 61.09 s). Trace parser passed 11/11. Independent read-only review found no Critical or Important issue. Exact-head Ubuntu/macOS Debug/Release and post-merge main CI pending. This is the first bounded retirement operation; it does not yet define complete Quiescing/Draining/Stopped/Faulted Runtime states or drive recovered Ready events through the Event Loop. Issues #73/#4/#5 remain open.

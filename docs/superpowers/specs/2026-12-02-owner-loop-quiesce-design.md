@@ -1,0 +1,9 @@
+# Owner Event Loop nonblocking retirement design
+
+Status: approved offline Runtime direction from Issue #73's 2026-12-02 architecture handoff. Scope is the first bounded quiesce operation, not the full lifecycle or recovery scheduler.
+
+`OwnerDurableSimulationLoopV1::retire_route_ports()` currently closes admission and spins until all in-flight submissions exit. A paused producer can therefore stall the business owner indefinitely. The method should close admission with one atomic operation, inspect the in-flight count once, and return `false` if it is nonzero or previously accepted commands remain incomplete. A later owner call may finish retirement after submissions and completion ports drain. New requests must be rejected after quiesce begins; a submission admitted before quiesce may finish. Owner `tick()` continues to process already allowed completions while retirement is pending. The route port and source lease are released only when the previously required final-fill and completed-command conditions hold.
+
+The submission admission CAS retry loop must also have a fixed operation budget. A single atomic increment may acquire an in-flight slot before the quiesce bit is set; a request that sees the bit set immediately releases its slot and returns `InvalidConfig`. The producer does not wait for the owner. This changes no WAL or business authority.
+
+A test-only latch pauses a producer after entering the in-flight slot. The owner requests retirement and must return without waiting, may still tick, rejects new submission, then finishes retirement after the producer exits. The test keeps the existing actual simulated causal path. CTest has a deadlock-guard timeout; assertions check the result and port-retirement boundaries. This is process-local and does not yet define full `Quiescing`/`Draining`/`Stopped`/`Faulted` public states or Event Loop-driven recovery.
