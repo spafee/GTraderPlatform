@@ -559,6 +559,9 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME owner_durable_boundary_v1
     COMMAND gtrader_owner_durable_boundary_v1_test)
+  add_test(NAME owner_durable_quiesce_pending_v1
+    COMMAND ${CMAKE_COMMAND} -E env GTRADER_TEST_QUIESCE_PENDING=1
+      $<TARGET_FILE:gtrader_owner_durable_boundary_v1_test>)
   add_test(NAME owner_durable_gateway_stop_v1
     COMMAND gtrader_owner_durable_boundary_v1_test)
   set_tests_properties(owner_durable_gateway_stop_v1 PROPERTIES

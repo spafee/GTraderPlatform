@@ -88,11 +88,13 @@ runtime::PartitionSubmitStatusV1 OwnerDurableSimulationLoopV1::try_submit(
 }
 
 bool OwnerDurableSimulationLoopV1::retire_route_ports() noexcept {
-  if (owner_!=std::this_thread::get_id() || !last_fill_ || active_ ||
-      route_cut_ || route_submitted_ || !outbox_)
+  if (owner_!=std::this_thread::get_id() || !outbox_)
     return false;
+  // Close producer admission even when an accepted command still needs to
+  // complete. The owner can keep ticking and retry retirement later.
   submit_state_.fetch_or(1U,std::memory_order_acq_rel);
-  if (submit_state_.load(std::memory_order_acquire)!=1U ||
+  if (!last_fill_ || active_ || route_cut_ || route_submitted_ ||
+      submit_state_.load(std::memory_order_acquire)!=1U ||
       completed_commands_!=submitted_commands_.load(std::memory_order_acquire)) {
     return false;
   }
