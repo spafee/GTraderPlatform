@@ -55,7 +55,12 @@ std::optional<T> wait_for(Poll&& poll) {
   return value;
 }
 
-bool causal_path_reaches_projection(bool gateway_stop_case=false) {
+bool causal_path_reaches_projection(bool gateway_stop_case=false,
+                                    bool grc1_stop_case=false,
+                                    bool outbox_stop_case=false,
+                                    bool grc1_sync_case=false,
+                                    bool grc1_write_case=false,
+                                    bool grc1_ack_lost_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -116,6 +121,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
   std::atomic<bool> pause_grc1{true};
   trading_sim::Grc1WorkerHooksV1 grc_hooks{};
   grc_hooks.pause_before_pop=&pause_grc1;
+  grc_hooks.fail_data_sync=grc1_sync_case;
+  grc_hooks.fail_write_after_bytes=grc1_write_case ? 3 : 0;
   grc_hooks.before_io=[](void*,trading_sim::Grc1IoPointV1 point) noexcept {
     if (point==trading_sim::Grc1IoPointV1::DataSync)
       trace_marker("GTRADER_HOT_WORKER:grc1_sync\n");
@@ -182,7 +189,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
   const runtime::EventEnvelopeV1 queued_event{104,1,7,5,4,72,103,1};
   const std::array descriptors{
       execution_projection::SimulationCommandDescriptorV1{
-          rejection_event,rejected_command,69,0,31,stream,1,700,600,2,100},
+          rejection_event,grc1_sync_case || grc1_write_case ?
+              command : rejected_command,69,0,31,stream,1,700,600,2,100},
       execution_projection::SimulationCommandDescriptorV1{
           command_event,command,70,0,31,stream,1,701,601,2,100},
       execution_projection::SimulationCommandDescriptorV1{
@@ -213,9 +221,62 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
   };
   trace_marker("GTRADER_HOT_BEGIN:business_route\n");
   inject_owner_io("business");
+  if (grc1_sync_case || grc1_write_case) {
+    assert(simulation.try_submit(rejection_event)==
+           runtime::PartitionSubmitStatusV1::Accepted);
+    assert(timed_tick().command==runtime::PartitionDrainStatusV1::Drained);
+    pause_grc1.store(false,std::memory_order_release);
+    const auto faulted=wait_for<runtime::EventLoopTickResultV1>([&]
+        () -> std::optional<runtime::EventLoopTickResultV1> {
+      const auto result=timed_tick();
+      return result.status==runtime::EventLoopTickStatusV1::Faulted ?
+          std::optional(result) : std::nullopt;
+    });
+    assert(faulted && simulation.faulted() && journal->faulted() &&
+           !simulation.last_verified_cut() &&
+           state->reserved_lots({1,10,99})==0 && claims.pending()==0 &&
+           !gateway.try_poll());
+    trace_marker("GTRADER_HOT_END:business_route\n");
+    outbox->stop();
+    gateway.stop();
+    journal->stop();
+    auto replay_state=std::make_shared<trading_sim::PreallocatedRiskOmsV1>(
+        1,1,2,2,4,1,2,1);
+    assert(replay_state->preload_limit({1,10,99},10));
+    assert(replay_state->preload_order(
+        {1,901,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_state->seal());
+    auto replay_journal=std::make_shared<
+        trading_sim::AsyncRiskOmsJournalWorkerV1>(
+            grc_path,trading_sim::Grc1IdentityV1{7,11,*fingerprint},2,2,4);
+    assert(replay_journal->start()==
+           trading_sim::Grc1WorkerStartStatusV1::Ready);
+    assert(replay_journal->bind_owner());
+    trading_sim::CommitGateV1 replay_gate(
+        replay_state,replay_journal,7,11);
+    assert(replay_gate.initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+    assert(static_cast<bool>(replay_gate.replayed_receipt(1))==grc1_sync_case &&
+           replay_state->reserved_lots({1,10,99})==
+               (grc1_sync_case ? 4U : 0U) && claims.pending()==0);
+    replay_journal->stop();
+    std::filesystem::remove_all(root);
+    return true;
+  }
   auto wrong_correlation=command_event;
   wrong_correlation.correlation_id=71;
   assert(simulation.try_submit(wrong_correlation)==
+         runtime::PartitionSubmitStatusV1::InvalidEnvelope);
+  auto wrong_tenant=command_event;
+  wrong_tenant.tenant_id=2;
+  assert(simulation.try_submit(wrong_tenant)==
+         runtime::PartitionSubmitStatusV1::InvalidEnvelope);
+  auto wrong_partition=command_event;
+  wrong_partition.partition_key=8;
+  assert(simulation.try_submit(wrong_partition)==
+         runtime::PartitionSubmitStatusV1::InvalidEnvelope);
+  auto wrong_producer=command_event;
+  wrong_producer.producer_id=6;
+  assert(simulation.try_submit(wrong_producer)==
          runtime::PartitionSubmitStatusV1::InvalidEnvelope);
   assert(simulation.try_submit(rejection_event)==
          runtime::PartitionSubmitStatusV1::Accepted);
@@ -239,6 +300,17 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
   assert(timed_tick().command==runtime::PartitionDrainStatusV1::Backpressure &&
          executor.pending()==2 && simulation.completed_commands()==1);
   assert(!simulation.last_verified_cut() && claims.pending()==0);
+  if (grc1_stop_case) {
+    journal->stop();
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Faulted &&
+           simulation.faulted() && !simulation.last_verified_cut() &&
+           state->reserved_lots({1,10,99})==0 && claims.pending()==0);
+    trace_marker("GTRADER_HOT_END:business_route\n");
+    outbox->stop();
+    gateway.stop();
+    std::filesystem::remove_all(root);
+    return true;
+  }
   const auto ack_start=std::chrono::steady_clock::now();
   pause_grc1.store(false,std::memory_order_release);
   const auto ack_deadline=std::chrono::steady_clock::now()+
@@ -247,6 +319,35 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
          std::chrono::steady_clock::now()<ack_deadline)
     std::this_thread::yield();
   assert(journal->has_pending_ack());
+  if (grc1_ack_lost_case) {
+    journal->stop();
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Faulted &&
+           simulation.faulted() && !simulation.last_verified_cut() &&
+           state->reserved_lots({1,10,99})==0 && claims.pending()==0);
+    trace_marker("GTRADER_HOT_END:business_route\n");
+    outbox->stop();
+    gateway.stop();
+    auto replay_state=std::make_shared<trading_sim::PreallocatedRiskOmsV1>(
+        1,1,2,2,4,1,2,1);
+    assert(replay_state->preload_limit({1,10,99},10));
+    assert(replay_state->preload_order(
+        {1,901,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_state->seal());
+    auto replay_journal=std::make_shared<
+        trading_sim::AsyncRiskOmsJournalWorkerV1>(
+            grc_path,trading_sim::Grc1IdentityV1{7,11,*fingerprint},2,2,4);
+    assert(replay_journal->start()==
+           trading_sim::Grc1WorkerStartStatusV1::Ready);
+    assert(replay_journal->bind_owner());
+    trading_sim::CommitGateV1 replay_gate(
+        replay_state,replay_journal,7,11);
+    assert(replay_gate.initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+    assert(replay_gate.replayed_receipt(2) &&
+           replay_state->reserved_lots({1,10,99})==4 && claims.pending()==0);
+    replay_journal->stop();
+    std::filesystem::remove_all(root);
+    return true;
+  }
   const auto before_ack_tick=tick_calls;
   (void)timed_tick();
   const auto admitted=simulation.last_verified_cut();
@@ -257,6 +358,34 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
          tick_calls==before_ack_tick+1 &&
          simulation.completed_commands()==2 &&
          simulation.last_completed_event_id()==command_event.event_id);
+  if (outbox_stop_case) {
+    (void)timed_tick();
+    outbox->stop();
+    const auto unresolved=outbox->unresolved_plan_ids();
+    assert(unresolved.size()==1 && unresolved[0]==70);
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Faulted &&
+           simulation.faulted() && !simulation.last_outbox_completion() &&
+           !simulation.last_fill() && claims.pending()==0 &&
+           state->reserved_lots({1,10,99})==4);
+    trace_marker("GTRADER_HOT_END:business_route\n");
+    gateway.stop();
+    {
+      ems::Gro2WalV1 inspect(outbox_path,
+          ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(inspect.healthy() && !inspect.ready(70) &&
+             !inspect.unknown(70));
+    }
+    ems::GatewayClaimQueueV1 restart_claims(1);
+    ems::AsyncGrc1OutboxWorkerV1 restarted_outbox(
+        outbox_path,grc_path,restart_claims,1,1,{evidence});
+    assert(restarted_outbox.start()==ems::AsyncOutboxStartStatusV1::Ready);
+    assert(restarted_outbox.bind_owner());
+    assert(restart_claims.pending()==0 && !restarted_outbox.try_poll());
+    restarted_outbox.stop();
+    journal->stop();
+    std::filesystem::remove_all(root);
+    return true;
+  }
   const auto outbox_start=std::chrono::steady_clock::now();
   pause_outbox.store(false,std::memory_order_release);
   const auto routed=wait_for<ems::AsyncOutboxCompletionV1>([&]
@@ -527,5 +656,10 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false) {
 
 int main() {
   assert(causal_path_reaches_projection(
-      std::getenv("GTRADER_TEST_GATEWAY_STOP")!=nullptr));
+      std::getenv("GTRADER_TEST_GATEWAY_STOP")!=nullptr,
+      std::getenv("GTRADER_TEST_GRC1_STOP")!=nullptr,
+      std::getenv("GTRADER_TEST_OUTBOX_STOP")!=nullptr,
+      std::getenv("GTRADER_TEST_GRC1_SYNC")!=nullptr,
+      std::getenv("GTRADER_TEST_GRC1_WRITE")!=nullptr,
+      std::getenv("GTRADER_TEST_GRC1_ACK_LOST")!=nullptr));
 }
