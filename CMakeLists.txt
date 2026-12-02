@@ -546,6 +546,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME async_grc1_outbox_gateway_v1
     COMMAND gtrader_async_grc1_outbox_gateway_v1_test)
+  add_executable(gtrader_owner_durable_boundary_v1_test
+    tests/owner_durable_boundary_v1_test.cpp)
+  target_link_libraries(gtrader_owner_durable_boundary_v1_test PRIVATE
+    gtrader_gateway_sim gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_owner_durable_boundary_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME owner_durable_boundary_v1
+    COMMAND gtrader_owner_durable_boundary_v1_test)
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

@@ -1,0 +1,220 @@
+#include <gtrader/ems/async_grc1_outbox_worker_v1.hpp>
+#include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
+#include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
+#include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
+#include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
+#include <gtrader/execution/async_ingress_worker_v1.hpp>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <unistd.h>
+
+using namespace gtrader;
+
+namespace {
+template<class T,class Poll>
+std::optional<T> wait_for(Poll&& poll) {
+  const auto deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  std::optional<T> value;
+  while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
+    std::this_thread::yield();
+  return value;
+}
+
+bool causal_path_reaches_projection() {
+  char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
+  assert(::mkdtemp(directory));
+  const std::filesystem::path root(directory);
+  const auto ingress_path=root/"fills.gtw";
+  const auto grc_path=root/"commands.grc1";
+  const auto outbox_path=root/"route.gro2";
+  const auto registry_path=root/"sources.gts";
+  const auto manifest_path=root/"sources.gtm";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  execution::IngressFileIdentityV1 ingress_file{};
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(ingress.healthy());
+    ingress_file=*ingress.file_identity();
+    assert(registry.register_source(ingress));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
+  }
+  auto registry=std::make_unique<
+      execution_flow::DurableIngressSourceRegistry>(
+          registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  auto manifest=execution_flow::DurableSourceManifestV1::recover(manifest_path);
+  auto opened=execution_flow::open_registered_sources(*registry);
+  assert(manifest && opened && opened->size()==1);
+  auto sources=std::make_unique<execution_flow::OpenedIngressSourcesV1>(
+      std::move(*opened));
+
+  const strategy_sim::QuoteSourceV1 quote_source{1,20,3,7};
+  const contracts::MarketReferenceV1 market{
+      {1,1,"USD",2},{2,1,"America/New_York"},
+      {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
+  market_reference::DurableMarketReferenceV1 reference(root/"reference.grf");
+  assert(reference.publish(1,market)==
+         market_reference::ReferencePublishStatusV1::Published);
+  const auto reference_value=reference.current();
+  assert(reference_value);
+  auto reference_cut=std::make_shared<
+      market_reference::TrustedMarketReferenceCutV1>(*reference_value);
+  const strategy_sim::StrategyIntentConfigV1 config{
+      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
+  auto decisions=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
+      root/"decision.gqd",config,root/"reference.grf",
+      strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_value);
+  const strategy_sim::NormalizedTopOfBookV1 quote{
+      quote_source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
+  assert(decisions->evaluate(quote,105).intent);
+  const auto candidate=decisions->candidate_receipt(0);
+  assert(candidate);
+
+  auto state=std::make_shared<trading_sim::PreallocatedRiskOmsV1>(
+      1,1,2,2,4,1,2,1);
+  assert(state->preload_limit({1,10,99},10));
+  assert(state->preload_order({1,901,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state->seal());
+  const auto fingerprint=state->preload_fingerprint(7,11);
+  assert(fingerprint);
+  std::atomic<bool> pause_grc1{true};
+  trading_sim::Grc1WorkerHooksV1 grc_hooks{};
+  grc_hooks.pause_before_pop=&pause_grc1;
+  auto journal=std::make_shared<trading_sim::AsyncRiskOmsJournalWorkerV1>(
+      grc_path,trading_sim::Grc1IdentityV1{7,11,*fingerprint},2,2,4,
+      grc_hooks);
+  assert(journal->start()==trading_sim::Grc1WorkerStartStatusV1::Ready);
+  assert(journal->bind_owner());
+  auto gate=std::make_shared<trading_sim::CommitGateV1>(
+      state,journal,7,11);
+  assert(gate->initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+
+  auto frozen=std::make_shared<ems::FrozenAsyncOutboxJournalsV1>(
+      *reference_cut,*candidate,std::move(*manifest),
+      std::move(decisions),std::move(registry),std::move(sources));
+  auto evidence=std::make_shared<ems::AsyncOutboxEvidenceV1>(frozen,gate);
+  assert(frozen->valid() && evidence->valid());
+  ems::GatewayClaimQueueV1 claims(1);
+  gateway_sim::AsyncSimulatedGatewayV1 gateway(
+      claims,1,nullptr,nullptr,nullptr,31);
+  assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(gateway.bind_response_owner());
+  auto outbox=std::make_unique<ems::AsyncGrc1OutboxWorkerV1>(
+      outbox_path,grc_path,claims,2,2,
+      std::vector<std::shared_ptr<const ems::AsyncOutboxEvidenceV1>>{
+          evidence});
+  assert(outbox->start()==ems::AsyncOutboxStartStatusV1::Ready);
+  assert(outbox->bind_owner());
+
+  const trading_sim::RiskOmsCommandV1 command{
+      1,11,candidate->intent,901,1,801};
+  assert(gate->submit(command).status==
+         trading_sim::CommitGateSubmitStatusV1::TransportAccepted);
+  assert(gate->poll().status==
+         trading_sim::CommitGatePollStatusV1::Pending);
+  assert(!gateway.try_poll() && claims.pending()==0);
+  pause_grc1.store(false,std::memory_order_release);
+  const auto admitted=wait_for<trading_sim::CommitGatePollResultV1>([&]
+      () -> std::optional<trading_sim::CommitGatePollResultV1> {
+    auto result=gate->poll();
+    return result.status==trading_sim::CommitGatePollStatusV1::Pending ?
+        std::nullopt : std::optional(result);
+  });
+  assert(admitted && admitted->status==
+         trading_sim::CommitGatePollStatusV1::BusinessApplied &&
+         admitted->cut && state->reserved_lots({1,10,99})==4);
+
+  assert(outbox->submit_fresh(70,*admitted->cut,0,31)==
+         ems::AsyncOutboxSubmitStatusV1::Accepted);
+  const auto completion=wait_for<ems::AsyncOutboxCompletionV1>(
+      [&] { return outbox->try_poll(); });
+  assert(completion && completion->plan_id==70 &&
+         completion->ready==ems::Gro2ReadyStatusV1::Appended &&
+         completion->claim==ems::Gro2ClaimStatusV1::Claimed);
+  const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+      [&] { return gateway.try_poll(); });
+  assert(response && response->status==
+         gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved &&
+         response->plan.plan_id==70 &&
+         response->plan.order_id==901 &&
+         response->plan.order_revision==1 &&
+         response->plan.reservation_id==801 &&
+         response->plan.expected_venue_session_id==31);
+  const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+      response->plan,stream,1,701,601,31,2,100);
+  assert(fill && fill->envelope.correlation_id==70 &&
+         fill->order_id==901 && fill->venue_session_id==31);
+  outbox->stop();
+  gateway.stop();
+  outbox.reset();
+  evidence.reset();
+  frozen.reset();
+
+  execution_projection::OwnedIngressBridgeV1 bridge(2);
+  assert(bridge.healthy());
+  std::optional<execution::TradeReportV1> report_slot;
+  std::atomic<bool> report_ready{false};
+  std::thread ingress_owner([&] {
+    while (!report_ready.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    assert(report_slot);
+    assert(bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
+    execution_flow::DurableIngressSourceRegistry ingress_registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto ingress_manifest=
+        execution_flow::DurableSourceManifestV1::recover(manifest_path);
+    assert(ingress_manifest && ingress_registry.healthy());
+    ems::DurableGrc1RouteOutboxV1 recovered_outbox(
+        outbox_path,grc_path,ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered_outbox.healthy());
+    execution_projection::BackgroundIngressResolverV1 resolver(
+        recovered_outbox,*ingress_manifest,ingress_registry);
+    execution::AsyncIngressWorkerV1 ingress(
+        ingress_path,stream,ingress_file,2,2,2);
+    assert(ingress.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(ingress.bind_owner());
+    assert(ingress.try_submit_trade(*report_slot)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto ingress_completion=wait_for<
+        execution::AsyncIngressCompletionV1>([&] { return ingress.try_poll(); });
+    assert(ingress_completion && ingress_completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    const auto resolved=resolver.resolve(*ingress_completion);
+    assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
+    assert(bridge.try_publish(resolved)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    ingress.stop();
+  });
+  report_slot=*fill;
+  report_ready.store(true,std::memory_order_release);
+  ingress_owner.join();
+  auto taken=bridge.try_take();
+  assert(taken.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         taken.event);
+  execution_projection::AppliedIngressProjectionV1 projection(
+      *state,stream,ingress_file);
+  const auto applied=projection.apply(*taken.event);
+  const bool success=applied.status==
+          execution_projection::ApplyIngressStatusV1::Applied &&
+      state->reserved_lots({1,10,99})==2 &&
+      state->order_view(1,901)->executed==2 &&
+      state->position_lots(1,10,99)==2;
+  journal->stop();
+  std::filesystem::remove_all(root);
+  return success;
+}
+}
+
+int main() {
+  assert(causal_path_reaches_projection());
+}
