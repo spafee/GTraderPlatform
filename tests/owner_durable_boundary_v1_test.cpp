@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -108,10 +109,13 @@ bool causal_path_reaches_projection() {
       claims,1,nullptr,nullptr,nullptr,31);
   assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(gateway.bind_response_owner());
+  std::atomic<bool> pause_outbox{true};
+  ems::AsyncOutboxWorkerHooksV1 outbox_hooks{};
+  outbox_hooks.pause_before_pop=&pause_outbox;
   auto outbox=std::make_unique<ems::AsyncGrc1OutboxWorkerV1>(
-      outbox_path,grc_path,claims,2,2,
+      outbox_path,grc_path,claims,1,2,
       std::vector<std::shared_ptr<const ems::AsyncOutboxEvidenceV1>>{
-          evidence});
+          evidence},outbox_hooks);
   assert(outbox->start()==ems::AsyncOutboxStartStatusV1::Ready);
   assert(outbox->bind_owner());
 
@@ -135,6 +139,10 @@ bool causal_path_reaches_projection() {
 
   assert(outbox->submit_fresh(70,*admitted->cut,0,31)==
          ems::AsyncOutboxSubmitStatusV1::Accepted);
+  assert(outbox->submit_fresh(71,*admitted->cut,0,31)==
+         ems::AsyncOutboxSubmitStatusV1::Backpressure);
+  assert(claims.pending()==0 && !gateway.try_poll());
+  pause_outbox.store(false,std::memory_order_release);
   const auto completion=wait_for<ems::AsyncOutboxCompletionV1>(
       [&] { return outbox->try_poll(); });
   assert(completion && completion->plan_id==70 &&
@@ -153,9 +161,39 @@ bool causal_path_reaches_projection() {
       response->plan,stream,1,701,601,31,2,100);
   assert(fill && fill->envelope.correlation_id==70 &&
          fill->order_id==901 && fill->venue_session_id==31);
+  assert(!gateway_sim::SimulatedGatewayV1::fill(
+      response->plan,stream,1,702,602,32,2,100));
   outbox->stop();
+  assert(outbox->submit_fresh(72,*admitted->cut,0,31)==
+         ems::AsyncOutboxSubmitStatusV1::NotReady);
   gateway.stop();
   outbox.reset();
+  {
+  ems::GatewayClaimQueueV1 failed_claims(1);
+  gateway_sim::AsyncSimulatedGatewayV1 failed_gateway(failed_claims,1);
+  assert(failed_gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(failed_gateway.bind_response_owner());
+  int sync_count=0;
+  ems::AsyncOutboxWorkerHooksV1 failed_hooks{};
+  failed_hooks.sync=[&](int fd) {
+    if (++sync_count==2) { errno=EIO; return -1; }
+    return ::fsync(fd);
+  };
+  ems::AsyncGrc1OutboxWorkerV1 failed_outbox(
+      root/"failed.gro2",grc_path,failed_claims,1,1,{evidence},failed_hooks);
+  assert(failed_outbox.start()==ems::AsyncOutboxStartStatusV1::Ready);
+  assert(failed_outbox.bind_owner());
+  assert(failed_outbox.submit_fresh(73,*admitted->cut,0,31)==
+         ems::AsyncOutboxSubmitStatusV1::Accepted);
+  const auto failed=wait_for<ems::AsyncOutboxCompletionV1>(
+      [&] { return failed_outbox.try_poll(); });
+  assert(failed && failed->ready==ems::Gro2ReadyStatusV1::Appended &&
+         failed->claim==ems::Gro2ClaimStatusV1::IoError &&
+         failed_outbox.faulted() && failed_claims.pending()==0 &&
+         !failed_gateway.try_poll());
+  failed_outbox.stop();
+  failed_gateway.stop();
+  }
   evidence.reset();
   frozen.reset();
 
@@ -163,6 +201,7 @@ bool causal_path_reaches_projection() {
   assert(bridge.healthy());
   std::optional<execution::TradeReportV1> report_slot;
   std::atomic<bool> report_ready{false};
+  std::atomic<bool> replay_seen{false};
   std::thread ingress_owner([&] {
     while (!report_ready.load(std::memory_order_acquire))
       std::this_thread::yield();
@@ -194,6 +233,31 @@ bool causal_path_reaches_projection() {
     assert(bridge.try_publish(resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
     ingress.stop();
+    execution::AsyncIngressWorkerV1 restarted(
+        ingress_path,stream,ingress_file,2,2,2);
+    assert(restarted.start()==execution::AsyncIngressStartStatusV1::Ready);
+    const auto recovered=restarted.recovered();
+    assert(recovered.size()==1 && recovered[0].economic &&
+           recovered[0].report.execution_id==fill->execution_id);
+    assert(restarted.bind_owner());
+    assert(restarted.try_submit_trade(*report_slot)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto replay=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return restarted.try_poll(); });
+    assert(replay && replay->status==
+           execution::AsyncIngressCompletionStatusV1::Replay && !replay->cut);
+    auto reordered=*report_slot;
+    reordered.envelope.event_id=703;
+    reordered.envelope.producer_sequence=3;
+    reordered.execution_id=603;
+    assert(restarted.try_submit_trade(reordered)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto gap=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return restarted.try_poll(); });
+    assert(gap && gap->result.status==
+           execution::IngressAppendStatus::SequenceGap && !gap->cut);
+    replay_seen.store(true,std::memory_order_release);
+    restarted.stop();
   });
   report_slot=*fill;
   report_ready.store(true,std::memory_order_release);
@@ -208,7 +272,7 @@ bool causal_path_reaches_projection() {
           execution_projection::ApplyIngressStatusV1::Applied &&
       state->reserved_lots({1,10,99})==2 &&
       state->order_view(1,901)->executed==2 &&
-      state->position_lots(1,10,99)==2;
+      state->position_lots(1,10,99)==2 && replay_seen.load();
   journal->stop();
   std::filesystem::remove_all(root);
   return success;
