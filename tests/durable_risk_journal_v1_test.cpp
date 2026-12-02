@@ -161,6 +161,25 @@ void test_v7_reconciliation_unblocks_risk_admission() {
       *manifest,registry,oms,{},verifier);
   assert(reopened_projection && reopened_projection->delta_lots(1,10,99)==4 &&
          reopened_projection->snapshot_token());
+  const auto checkpoint_path=dir/"position-reopen.gpc2";
+  {
+    positions::DurablePositionCheckpointV2 automatic(checkpoint_path,76,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},verifier);
+    assert(automatic.capture(1,*manifest,registry,oms,{}));
+    const auto cut=automatic.validated_checkpoint_file_cut();
+    assert(cut && automatic.verify(*manifest,registry,oms,{}));
+    authority_valid=false;
+    assert(!automatic.capture(1,*manifest,registry,oms,{}) &&
+           !automatic.verify(*manifest,registry,oms,{}) &&
+           automatic.validated_checkpoint_file_cut()==cut);
+  }
+  {
+    positions::DurablePositionCheckpointV2 automatic(checkpoint_path,76,
+        positions::PositionCheckpointOpenModeV2::RecoverExisting,{},verifier);
+    assert(automatic.healthy() && !automatic.verify(*manifest,registry,oms,{}));
+    authority_valid=true;
+    assert(automatic.verify(*manifest,registry,oms,{}));
+  }
   authority_valid=false;
   assert(!positions::PositionDeltaProjectionV2::rebuild(
       *manifest,registry,oms,{},verifier));
@@ -298,6 +317,11 @@ void test_mixed_v8_v9_risk_restart_requires_both_authorities() {
     const auto both=positions::PositionDeltaProjectionV2::rebuild(
         *manifest,registry,oms,{},verify_v9,admit_legacy);
     assert(both && both->delta_lots(1,10,99)==2 && both->snapshot_token());
+    positions::DurablePositionCheckpointV2 checkpoint(dir/"mixed.gpc2",75,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_v9,admit_legacy);
+    assert(checkpoint.capture(1,*manifest,registry,oms,{}) &&
+           checkpoint.verify(*manifest,registry,oms,{}));
   }
   {
     risk::DurableQuantityRiskLedgerV1 missing_v8(risk_path,*manifest,registry,

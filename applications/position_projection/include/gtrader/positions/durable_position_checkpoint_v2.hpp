@@ -32,16 +32,21 @@ class DurablePositionCheckpointV2 : private runtime::ForkBoundOwnerV1 {
   std::vector<std::vector<std::uint8_t>> history_;
   std::optional<std::array<std::uint64_t,4>> current_file_cut_;
   std::function<int(int)> before_sync_;
+  execution::IngressReconciliationVerifierV1 verify_reconciliation_;
+  std::function<bool(const execution::TradeReportV1&)> recovery_admission_;
 
   void fail(PositionCheckpointStatusV2 status) noexcept;
   void recover(bool created);
 
 public:
+  // Recovery callbacks apply when capture or verify opens the sources.
   DurablePositionCheckpointV2(std::filesystem::path path,
       std::uint64_t consumer_id,
       PositionCheckpointOpenModeV2 mode=
           PositionCheckpointOpenModeV2::CreateIfMissing,
-      std::function<int(int)> before_sync={});
+      std::function<int(int)> before_sync={},
+      execution::IngressReconciliationVerifierV1 verify_reconciliation={},
+      std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
   ~DurablePositionCheckpointV2();
   DurablePositionCheckpointV2(const DurablePositionCheckpointV2&)=delete;
   DurablePositionCheckpointV2& operator=(
