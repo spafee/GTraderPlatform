@@ -256,6 +256,9 @@ public:
       IngressStreamV1 stream,IngressFileIdentityV1 identity,
       IngressReconciliationVerifierV1 reconciliation_verifier={},
       std::function<bool(const TradeReportV1&)> recovery_admission={});
+  // True for a report sequence replayed through a verified V9 marker.
+  [[nodiscard]] bool recovered_via_reconciliation(
+      std::uint64_t sequence) const noexcept;
   // The exact WAL prefix observed immediately after a raw correction commit
   // or after recovery. Returns unavailable if that prefix changed in place.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>

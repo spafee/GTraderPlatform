@@ -26,6 +26,7 @@ AsyncIngressWorkerV1::AsyncIngressWorkerV1(
      hooks_(std::move(hooks)),
      valid_(!path_.empty() &&
             (!hooks_.strict_economic_admission || hooks_.admit_economic) &&
+            (!hooks_.verify_reconciliation || hooks_.strict_economic_admission) &&
             stream.tenant_id && stream.producer_id &&
             stream.partition_key && stream.epoch && expected_file.device &&
             expected_file.inode && valid_capacity(request_capacity) &&
@@ -130,7 +131,7 @@ std::size_t AsyncIngressWorkerV1::pending_completions() const noexcept {
 
 std::span<const RecoveredIngressEventV1>
 AsyncIngressWorkerV1::recovered() const noexcept {
-  if (!startup_done_.load(std::memory_order_acquire) ||
+  if (faulted() || !startup_done_.load(std::memory_order_acquire) ||
       start_status_.load(std::memory_order_acquire)!=
           AsyncIngressStartStatusV1::Ready) return {};
   return recovered_;
@@ -138,7 +139,7 @@ AsyncIngressWorkerV1::recovered() const noexcept {
 
 std::optional<AsyncIngressSourceCutV1>
 AsyncIngressWorkerV1::recovered_cut() const noexcept {
-  if (!startup_done_.load(std::memory_order_acquire) ||
+  if (faulted() || !startup_done_.load(std::memory_order_acquire) ||
       start_status_.load(std::memory_order_acquire)!=
           AsyncIngressStartStatusV1::Ready) return std::nullopt;
   return recovered_cut_;
@@ -180,7 +181,8 @@ void AsyncIngressWorkerV1::run() noexcept {
                 [this](const TradeReportV1& report) {
                   return hooks_.admit_economic(report)==
                       EconomicAdmissionStatusV1::Authorized;
-                }) : std::function<bool(const TradeReportV1&)>{});
+                }) : std::function<bool(const TradeReportV1&)>{},
+        hooks_.verify_reconciliation);
     if (!journal.healthy()) {
       recovered_unclassified_=journal.unclassified_raw_report();
       const auto recovery=journal.recovery_status();
@@ -217,8 +219,12 @@ void AsyncIngressWorkerV1::run() noexcept {
     const auto informational=journal.non_economic_snapshot();
     if (hooks_.strict_economic_admission) {
       for (const auto& report:facts) {
-        if (hooks_.admit_economic(report)!=
-            EconomicAdmissionStatusV1::Authorized) {
+        // The final WAL check revalidates V9 witnesses. Ordinary and V8
+        // records still require the legacy startup admission recheck.
+        if (!journal.recovered_via_reconciliation(
+                report.envelope.producer_sequence) &&
+            hooks_.admit_economic(report)!=
+                EconomicAdmissionStatusV1::Authorized) {
           start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
                               std::memory_order_release);
           startup_done_.store(true,std::memory_order_release);
@@ -305,7 +311,10 @@ void AsyncIngressWorkerV1::run() noexcept {
       AsyncIngressCompletionV1 completion;
       completion.report=request.report;
       completion.economic=request.economic;
-      if (request.economic) {
+      if (hooks_.verify_reconciliation && !journal.validated_wal_cut()) {
+        // Leave the default unavailable result without writing this request.
+        faulted_.store(true,std::memory_order_release);
+      } else if (request.economic) {
         if (hooks_.strict_economic_admission) {
           completion.result=journal.commit_raw_trade(request.report);
         } else {
@@ -322,8 +331,12 @@ void AsyncIngressWorkerV1::run() noexcept {
                  !stop_requested_.load(std::memory_order_acquire))
             std::this_thread::yield();
           if (stop_requested_.load(std::memory_order_acquire)) return;
-          completion.result=hooks_.strict_economic_admission ?
-              journal.classify_raw_trade() : journal.apply_committed();
+          if (hooks_.verify_reconciliation && !journal.validated_wal_cut()) {
+            completion.result.status=IngressAppendStatus::AdmissionUnavailable;
+          } else {
+            completion.result=hooks_.strict_economic_admission ?
+                journal.classify_raw_trade() : journal.apply_committed();
+          }
         }
       } else {
         completion.result=journal.append_non_economic(
@@ -343,6 +356,10 @@ void AsyncIngressWorkerV1::run() noexcept {
             current_file->device!=expected_file_.device ||
             current_file->inode!=expected_file_.inode ||
             prefix->sequence!=request.report.envelope.producer_sequence) {
+          if (hooks_.verify_reconciliation)
+            completion.result={IngressAppendStatus::AdmissionUnavailable,
+                               AckLevel::DurableCommitted,
+                               AppendStatus::Invalid};
           completion.status=AsyncIngressCompletionStatusV1::Unavailable;
           faulted_.store(true,std::memory_order_release);
         } else {
@@ -354,7 +371,12 @@ void AsyncIngressWorkerV1::run() noexcept {
         }
       } else if (result.status==IngressAppendStatus::Replay &&
                  result.ack==AckLevel::BusinessApplied) {
-        completion.status=AsyncIngressCompletionStatusV1::Replay;
+        if (hooks_.verify_reconciliation && !journal.validated_wal_cut()) {
+          completion.result={};
+          faulted_.store(true,std::memory_order_release);
+        } else {
+          completion.status=AsyncIngressCompletionStatusV1::Replay;
+        }
       } else if (result.status==IngressAppendStatus::AdmissionUnavailable &&
                  result.ack==AckLevel::DurableCommitted &&
                  hooks_.strict_economic_admission) {

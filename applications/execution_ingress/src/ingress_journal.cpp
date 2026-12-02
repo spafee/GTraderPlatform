@@ -1825,6 +1825,16 @@ ExecutionIngressJournal::validated_classification_cut(
     return std::nullopt;
   return found->second;
 }
+bool ExecutionIngressJournal::recovered_via_reconciliation(
+    std::uint64_t sequence) const noexcept {
+  const auto found=std::lower_bound(
+      recovered_reconciliations_.begin(),recovered_reconciliations_.end(),
+      sequence,[](const auto& entry,std::uint64_t target) {
+        return entry.second.raw.sequence<target;
+      });
+  return healthy_ && found!=recovered_reconciliations_.end() &&
+         found->second.raw.sequence==sequence;
+}
 bool ExecutionIngressJournal::reconciliation_authority_matches() const {
   for (const auto& [report,witness]:recovered_reconciliations_)
     if (!reconciliation_verifier_ ||
