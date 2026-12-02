@@ -37,6 +37,29 @@ bool same_stream(const execution::IngressStreamV1& a,
   return std::tie(a.tenant_id,a.producer_id,a.partition_key,a.epoch)==
          std::tie(b.tenant_id,b.producer_id,b.partition_key,b.epoch);
 }
+bool same_raw_cut(const execution::IngressUnclassifiedRawCutV1& a,
+                  const execution::IngressUnclassifiedRawCutV1& b) noexcept {
+  return same_stream(a.stream,b.stream) &&
+      std::tie(a.file.device,a.file.inode,a.event_id,a.sequence,
+               a.byte_size,a.prefix_crc32,a.frame_crc32)==
+      std::tie(b.file.device,b.file.inode,b.event_id,b.sequence,
+               b.byte_size,b.prefix_crc32,b.frame_crc32);
+}
+bool matches_raw_report_plan(const execution::TradeReportV1& report,
+                             const RoutePlanV1& plan) noexcept {
+  return plan.plan_id && plan.expected_venue_session_id &&
+      plan.risk_token && plan.reservation_id && plan.lots &&
+      report.envelope.correlation_id==plan.plan_id &&
+      report.envelope.tenant_id==plan.tenant_id &&
+      report.account_id==plan.account_id &&
+      report.order_id==plan.order_id &&
+      report.order_revision==plan.order_revision &&
+      report.venue_id==plan.venue_id &&
+      report.venue_session_id==plan.expected_venue_session_id &&
+      report.instrument_id==plan.instrument_id &&
+      report.side==plan.side && report.quantity_lots &&
+      report.quantity_lots<=plan.lots && report.price_ticks>0;
+}
 bool sources_ready(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
@@ -379,6 +402,60 @@ DurableGrc1RouteOutboxV1::session_bound_unknown_plan_for_source(
   const auto current=wal_.ready(plan_id);
   if (!current || current->version!=ready->version ||
       current->fields!=ready->fields) return std::nullopt;
+  return plan;
+}
+
+std::optional<RoutePlanV1>
+DurableGrc1RouteOutboxV1::session_bound_unknown_plan_for_raw(
+    const execution::ExecutionIngressJournal& ingress,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry) const {
+  const auto report=ingress.unclassified_raw_report();
+  const auto raw=ingress.validated_unclassified_raw_cut();
+  if (!report || !raw || !raw->file.device || !raw->file.inode ||
+      !raw->event_id || !raw->sequence || !raw->byte_size ||
+      !same_stream(raw->stream,ingress.stream()) ||
+      raw->event_id!=report->envelope.event_id ||
+      raw->sequence!=report->envelope.producer_sequence ||
+      raw->stream.tenant_id!=report->envelope.tenant_id ||
+      raw->stream.producer_id!=report->envelope.producer_id ||
+      raw->stream.partition_key!=report->envelope.partition_key ||
+      !manifest.healthy() || !registry.healthy() ||
+      !registry.path_identity_matches() ||
+      manifest.required().size()!=1 || registry.sources().size()!=1 ||
+      !manifest.matches(registry)) return std::nullopt;
+  const auto plan_id=report->envelope.correlation_id;
+  const auto ready=wal_.ready(plan_id);
+  const auto plan=session_bound_unknown_plan(plan_id);
+  if (!ready || !plan || ready->version!=2 ||
+      ready->fields[0]!=plan_id ||
+      !matches_raw_report_plan(*report,*plan)) return std::nullopt;
+  const auto& f=ready->fields;
+  const auto manifest_file=manifest.file_identity();
+  const auto& registered=registry.sources().front();
+  if (f[2]!=raw->stream.tenant_id ||
+      f[34]!=manifest.generation() ||
+      f[35]!=manifest_file.first || f[36]!=manifest_file.second ||
+      f[44]!=path_hash(manifest.path()) ||
+      f[45]!=path_hash(registry.path()) ||
+      !same_stream(manifest.required().front(),raw->stream) ||
+      !same_stream(registered.stream,raw->stream) ||
+      registered.path!=ingress.path() ||
+      registered.device!=raw->file.device ||
+      registered.inode!=raw->file.inode) return std::nullopt;
+  const auto cut=registry.capture_cut();
+  if (!cut || cut->version!=1 ||
+      f[37]!=cut->device || f[38]!=cut->inode ||
+      f[39]!=cut->byte_size || f[40]!=cut->prefix_crc32 ||
+      !registry.verify_cut(*cut,
+          execution_flow::SourceCutMatchMode::Exact) ||
+      !manifest.matches(registry) ||
+      wal_.unknown(plan_id)!=true) return std::nullopt;
+  const auto current=wal_.ready(plan_id);
+  const auto current_raw=ingress.validated_unclassified_raw_cut();
+  if (!current || current->version!=ready->version ||
+      current->fields!=ready->fields || !current_raw ||
+      !same_raw_cut(*raw,*current_raw)) return std::nullopt;
   return plan;
 }
 
