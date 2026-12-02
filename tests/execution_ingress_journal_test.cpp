@@ -1004,6 +1004,55 @@ void test_unclassified_raw_blocks_fact_replay_until_marked() {
   }
 }
 
+void test_pending_reconciliation_rechecks_wal_after_each_locked_verifier() {
+  TempDirectory temp;
+  const auto first=report(351,1,951);
+  auto repriced=first;
+  ++repriced.price_ticks;
+  const auto replacement_path=temp.path/"replacement.gtw";
+  {
+    ExecutionIngressJournal replacement(replacement_path,stream);
+    assert(replacement.append(repriced).ack==AckLevel::BusinessApplied);
+  }
+  const auto replacement=read_bytes(replacement_path);
+  for (const unsigned rewrite_at:{2U,3U}) {
+    const auto path=temp.path/("callback-"+std::to_string(rewrite_at)+".gtw");
+    {
+      ExecutionIngressJournal writer(path,stream);
+      assert(writer.append(first).ack==AckLevel::BusinessApplied);
+    }
+    {
+      ExecutionIngressJournal writer(path,stream,{},
+          gtrader::execution::IngressOpenMode::RecoverExisting,{},
+          [](const TradeReportV1&) { return true; });
+      assert(writer.commit_raw_trade(report(352,2,952)).status==
+             IngressAppendStatus::RawDurable);
+    }
+    const auto initial_size=std::filesystem::file_size(path);
+    unsigned calls{};
+    ExecutionIngressJournal pending(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},
+        [&](const TradeReportV1&,const IngressReconciliationWitnessV1&) {
+          if (++calls==rewrite_at) {
+            std::fstream output(path,std::ios::binary|std::ios::in|std::ios::out);
+            output.write(reinterpret_cast<const char*>(replacement.data()),
+                         static_cast<std::streamsize>(replacement.size()));
+            output.close();
+            assert(output);
+          }
+          return true;
+        });
+    const auto cut=pending.validated_unclassified_raw_cut();
+    assert(cut);
+    const auto result=pending.reconcile_unclassified_raw({1,*cut,{1}});
+    assert(calls==rewrite_at);
+    assert(result.status==IngressAppendStatus::AdmissionUnavailable &&
+           pending.ledger().snapshot().empty());
+    const auto final_size=std::filesystem::file_size(path);
+    assert(rewrite_at==2 ? final_size==initial_size : final_size>initial_size);
+  }
+}
+
 void test_historical_v7_requires_durable_reconciliation_witness() {
   TempDirectory temp;
   const auto path=temp.path/"reconciled.gtw";
@@ -1551,6 +1600,7 @@ void test_complete_raw_and_marker_corruption_fail_closed() {
 } // namespace
 
 int main() {
+  test_pending_reconciliation_rechecks_wal_after_each_locked_verifier();
   test_historical_v7_requires_durable_reconciliation_witness();
   test_unclassified_raw_blocks_fact_replay_until_marked();
   test_marked_raw_requires_strict_recovery_authority();

@@ -117,8 +117,8 @@ bool get_i64(const std::vector<std::uint8_t>& bytes, std::size_t& cursor,
   return true;
 }
 
-std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
-  std::uint32_t crc = 0xffffffffU;
+void update_checksum(std::uint32_t& crc,const std::uint8_t* bytes,
+                     std::size_t size) noexcept {
   for (std::size_t i = 0; i < size; ++i) {
     crc ^= bytes[i];
     for (int bit = 0; bit < 8; ++bit) {
@@ -126,14 +126,30 @@ std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
       crc = (crc >> 1U) ^ (0xedb88320U & mask);
     }
   }
+}
+std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
+  std::uint32_t crc = 0xffffffffU;
+  update_checksum(crc,bytes,size);
   return ~crc;
 }
+// The framed CRC has a fixed residue for equal-length valid frames.
+// Keep an independent in-memory fingerprint alongside the protocol CRC.
+constexpr std::uint64_t kFingerprintSeed=14695981039346656037ULL;
+void update_fingerprint(std::uint64_t& fingerprint,const std::uint8_t* bytes,
+                        std::size_t size) noexcept {
+  for (std::size_t i=0;i<size;++i) {
+    fingerprint^=bytes[i];
+    fingerprint*=1099511628211ULL;
+  }
+}
 std::optional<std::uint32_t> checksum_prefix(int descriptor,
-                                             std::uint64_t size) {
+                                             std::uint64_t size,
+                                             std::uint64_t* fingerprint=nullptr) {
   struct stat info{};
   if (::fstat(descriptor,&info)!=0 || info.st_size<0 ||
       static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
   std::uint32_t crc=0xffffffffU;
+  if (fingerprint) *fingerprint=kFingerprintSeed;
   std::array<std::uint8_t,4096> bytes{};
   std::uint64_t at{};
   while (at<size) {
@@ -143,13 +159,9 @@ std::optional<std::uint32_t> checksum_prefix(int descriptor,
                             static_cast<off_t>(at));
     if (count<0 && errno==EINTR) continue;
     if (count<=0) return std::nullopt;
-    for (ssize_t i=0;i<count;++i) {
-      crc^=bytes[static_cast<std::size_t>(i)];
-      for (int bit=0;bit<8;++bit) {
-        const auto mask=0U-(crc&1U);
-        crc=(crc>>1U)^(0xedb88320U&mask);
-      }
-    }
+    const auto read=static_cast<std::size_t>(count);
+    update_checksum(crc,bytes.data(),read);
+    if (fingerprint) update_fingerprint(*fingerprint,bytes.data(),read);
     at+=static_cast<std::uint64_t>(count);
   }
   if (::fstat(descriptor,&info)!=0 || info.st_size<0 ||
@@ -723,8 +735,11 @@ ExecutionIngressJournal::validated_unclassified_raw_cut() const {
       read_exact(fd,pending_raw_end_-kV7FrameSize,frame.data(),frame.size()) &&
       frame==encode_raw_trade(pending_->report,stream_.epoch) &&
       checksum(frame.data(),frame.size())==pending_raw_crc_;
-  const auto crc=stable ? checksum_prefix(fd,pending_raw_end_) : std::nullopt;
+  std::uint64_t fingerprint{};
+  const auto crc=stable ? checksum_prefix(fd,pending_raw_end_,&fingerprint) :
+                          std::nullopt;
   const bool unchanged=crc && *crc==observed_wal_cut_->checksum &&
+      fingerprint==observed_wal_fingerprint_ &&
       same_file_at_path(fd,path_) && ::fstat(fd,&after)==0 &&
       before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
       before.st_size==after.st_size;
@@ -739,7 +754,8 @@ ExecutionIngressJournal::validated_unclassified_raw_cut() const {
 }
 
 void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
-  if (pending_ && pending_->raw_unclassified) {
+  if ((!healthy_ && status==JournalRecoveryStatus::IoError) ||
+      (pending_ && pending_->raw_unclassified)) {
     {
       std::lock_guard lock(ledger_.mutex_);
       ledger_.facts_.clear();
@@ -757,32 +773,19 @@ void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
   }
 }
 
-bool ExecutionIngressJournal::refresh_wal_cut() {
-  struct stat before{},after{};
-  if (descriptor_<0 || !same_file_at_path(descriptor_,path_) ||
-      ::fstat(descriptor_,&before)!=0 || before.st_size<0)
-    return false;
-  const auto crc=checksum_prefix(
-      descriptor_,static_cast<std::uint64_t>(before.st_size));
-  if (!crc || !same_file_at_path(descriptor_,path_) ||
-      ::fstat(descriptor_,&after)!=0 ||
-      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
-      before.st_size!=after.st_size) return false;
-  observed_wal_cut_=RawCorrectionDiskCut{
-      static_cast<std::uint64_t>(before.st_size),*crc};
-  return true;
-}
-
 bool ExecutionIngressJournal::wal_cut_matches() const {
-  struct stat info{};
+  struct stat info{},after{};
   if (!observed_wal_cut_ || descriptor_<0 ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
       static_cast<std::uint64_t>(info.st_size)!=observed_wal_cut_->size)
     return false;
-  const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size);
+  std::uint64_t fingerprint{};
+  const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size,&fingerprint);
   return crc && *crc==observed_wal_cut_->checksum &&
-         same_file_at_path(descriptor_,path_);
+         fingerprint==observed_wal_fingerprint_ &&
+         same_file_at_path(descriptor_,path_) &&
+         ::fstat(descriptor_,&after)==0 && info.st_size==after.st_size;
 }
 
 bool ExecutionIngressJournal::advance_wal_cut(
@@ -795,15 +798,25 @@ bool ExecutionIngressJournal::advance_wal_cut(
       static_cast<std::uint64_t>(before.st_size)-observed_wal_cut_->size!=
           expected_frame.size()) return false;
   std::vector<std::uint8_t> written(expected_frame.size());
-  const auto prior=checksum_prefix(descriptor_,observed_wal_cut_->size);
+  std::uint64_t prior_fingerprint{};
+  const auto prior=checksum_prefix(
+      descriptor_,observed_wal_cut_->size,&prior_fingerprint);
   if (!prior || *prior!=observed_wal_cut_->checksum ||
+      prior_fingerprint!=observed_wal_fingerprint_ ||
       !read_exact(descriptor_,observed_wal_cut_->size,
                   written.data(),written.size()) ||
       written!=expected_frame) return false;
+  std::uint64_t full_fingerprint{},prior_after_fingerprint{};
   const auto full=checksum_prefix(
-      descriptor_,static_cast<std::uint64_t>(before.st_size));
-  const auto prior_after=checksum_prefix(descriptor_,observed_wal_cut_->size);
+      descriptor_,static_cast<std::uint64_t>(before.st_size),&full_fingerprint);
+  const auto prior_after=checksum_prefix(
+      descriptor_,observed_wal_cut_->size,&prior_after_fingerprint);
+  auto expected_fingerprint=prior_fingerprint;
+  update_fingerprint(expected_fingerprint,expected_frame.data(),
+                     expected_frame.size());
   if (!full || !prior_after || *prior_after!=*prior ||
+      full_fingerprint!=expected_fingerprint ||
+      prior_after_fingerprint!=prior_fingerprint ||
       !read_exact(descriptor_,observed_wal_cut_->size,
                   written.data(),written.size()) ||
       written!=expected_frame || !same_file_at_path(descriptor_,path_) ||
@@ -812,6 +825,7 @@ bool ExecutionIngressJournal::advance_wal_cut(
       before.st_size!=after.st_size) return false;
   observed_wal_cut_=RawCorrectionDiskCut{
       static_cast<std::uint64_t>(after.st_size),*full};
+  observed_wal_fingerprint_=full_fingerprint;
   return true;
 }
 
@@ -1161,6 +1175,8 @@ void ExecutionIngressJournal::recover() {
   }
   const auto file_size = static_cast<std::uint64_t>(info.st_size);
   std::uint64_t cursor = 0;
+  std::uint32_t parsed_crc=0xffffffffU;
+  auto parsed_fingerprint=kFingerprintSeed;
   bool truncated_tail = false;
 
   while (cursor < file_size) {
@@ -1243,6 +1259,8 @@ void ExecutionIngressJournal::recover() {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
+    update_checksum(parsed_crc,frame.data(),frame.size());
+    update_fingerprint(parsed_fingerprint,frame.data(),frame.size());
 
     if (pending_ && pending_->raw_unclassified &&
         version!=8 && version!=9) {
@@ -1465,7 +1483,14 @@ void ExecutionIngressJournal::recover() {
   }
 
   if (truncated_tail) {
-    if (::ftruncate(descriptor_, static_cast<off_t>(cursor)) != 0 ||
+    std::uint64_t retained_fingerprint{};
+    const auto retained=checksum_prefix(descriptor_,cursor,&retained_fingerprint);
+    struct stat current{};
+    if (!retained || *retained!=~parsed_crc ||
+        retained_fingerprint!=parsed_fingerprint ||
+        !same_file_at_path(descriptor_,path_) ||
+        ::fstat(descriptor_,&current)!=0 || current.st_size!=info.st_size ||
+        ::ftruncate(descriptor_, static_cast<off_t>(cursor)) != 0 ||
         ::fsync(descriptor_) != 0) {
       fail(JournalRecoveryStatus::IoError);
       return;
@@ -1484,7 +1509,9 @@ void ExecutionIngressJournal::recover() {
     fail(JournalRecoveryStatus::CorruptJournal);
     return;
   }
-  if (!refresh_wal_cut()) {
+  observed_wal_cut_=RawCorrectionDiskCut{cursor,~parsed_crc};
+  observed_wal_fingerprint_=parsed_fingerprint;
+  if (!wal_cut_matches()) {
     fail(JournalRecoveryStatus::IoError); return;
   }
   for (const auto& event:raw_corrections_)
@@ -1961,6 +1988,7 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
   std::array<std::uint8_t,4096> bytes{};
   std::uint64_t at{};
   std::uint32_t running=0xffffffffU;
+  auto fingerprint=kFingerprintSeed;
   std::uint64_t prior_offset{};
   for (const auto& [sequence,offset]:complete_prefix_offsets_) {
     if (!sequence || sequence>last_classified_sequence_ ||
@@ -1973,13 +2001,9 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
                                static_cast<off_t>(at));
       if (count<0 && errno==EINTR) continue;
       if (count<=0) return std::nullopt;
-      for (ssize_t i=0;i<count;++i) {
-        running^=bytes[static_cast<std::size_t>(i)];
-        for (int bit=0;bit<8;++bit) {
-          const auto mask=0U-(running&1U);
-          running=(running>>1U)^(0xedb88320U&mask);
-        }
-      }
+      const auto read=static_cast<std::size_t>(count);
+      update_checksum(running,bytes.data(),read);
+      update_fingerprint(fingerprint,bytes.data(),read);
       at+=static_cast<std::uint64_t>(count);
       if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
     }
@@ -1993,17 +2017,14 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
                              static_cast<off_t>(at));
     if (count<0 && errno==EINTR) continue;
     if (count<=0) return std::nullopt;
-    for (ssize_t i=0;i<count;++i) {
-      running^=bytes[static_cast<std::size_t>(i)];
-      for (int bit=0;bit<8;++bit) {
-        const auto mask=0U-(running&1U);
-        running=(running>>1U)^(0xedb88320U&mask);
-      }
-    }
+    const auto read=static_cast<std::size_t>(count);
+    update_checksum(running,bytes.data(),read);
+    update_fingerprint(fingerprint,bytes.data(),read);
     at+=static_cast<std::uint64_t>(count);
     if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
   }
   if (~running!=observed_wal_cut_->checksum ||
+      fingerprint!=observed_wal_fingerprint_ ||
       !reconciliation_authority_matches() ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
@@ -2275,10 +2296,10 @@ IngressAppendResult ExecutionIngressJournal::reconcile_unclassified_raw(
     return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
             AppendStatus::Invalid};
   }
-  if (!wal_cut_matches() ||
-      !reconciled_raw_matches_file(descriptor_,path_,stream_,
+  if (!reconciled_raw_matches_file(descriptor_,path_,stream_,
           pending_->report,pending_raw_end_,pending_raw_crc_,witness,true) ||
-      !reconciliation_verifier_(pending_->report,witness)) {
+      !reconciliation_verifier_(pending_->report,witness) ||
+      !wal_cut_matches()) {
     fail(JournalRecoveryStatus::SourceMismatch);
     return rejected();
   }
@@ -2294,7 +2315,8 @@ IngressAppendResult ExecutionIngressJournal::reconcile_unclassified_raw(
   }
   if (!reconciled_raw_matches_file(descriptor_,path_,stream_,
           pending_->report,pending_raw_end_,pending_raw_crc_,witness,false) ||
-      !reconciliation_verifier_(pending_->report,witness)) {
+      !reconciliation_verifier_(pending_->report,witness) ||
+      !wal_cut_matches()) {
     fail(JournalRecoveryStatus::SourceMismatch);
     return rejected();
   }
