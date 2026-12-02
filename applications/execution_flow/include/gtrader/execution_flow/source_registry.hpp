@@ -107,11 +107,14 @@ open_registered_sources_observed(
     execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
     std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
 
-// Preflight every registered WAL before applying any pair. A missing,
-// replaced, corrupt or locked source fails the whole scan closed.
+// Reopen every registered WAL with the supplied recovery authority. Recheck
+// witness and admission policies, then compare every observed WAL with disk
+// before applying a pair.
 [[nodiscard]] PairDirectoryScan reconcile_registered_pair_directory(
     const std::filesystem::path& pairs_directory,
     oms::DurableReservationLedger& oms,
-    const DurableIngressSourceRegistry& registry);
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
 
 } // namespace gtrader::execution_flow

@@ -1848,6 +1848,18 @@ ExecutionIngressJournal::validated_wal_cut() const {
     return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }
+bool ExecutionIngressJournal::validates_recovery_admission() const {
+  if (!healthy()) return false;
+  if (!recovery_admission_) return true;
+  for (const auto& report:ledger_.snapshot()) {
+    if (!recovered_via_reconciliation(report.envelope.producer_sequence) &&
+        !recovery_admission_(report)) return false;
+  }
+  return true;
+}
+bool ExecutionIngressJournal::observed_wal_matches_disk() const {
+  return healthy() && wal_cut_matches();
+}
 bool ExecutionIngressJournal::durable_report_matches(
     const TradeReportV1& report) const {
   if (!healthy_ || descriptor_<0 || !report.envelope.valid() ||

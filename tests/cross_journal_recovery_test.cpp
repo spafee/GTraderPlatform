@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -365,6 +366,153 @@ int main() {
     assert(projection && projection->source_fact_count()==4);
     assert(projection->delta_lots(1,10,99)==40);
     assert(projection->delta_lots(1,20,99)==-40);
+  }
+  {
+    using namespace execution;
+    using namespace execution_flow;
+    auto next_pair=binding;
+    next_pair.command_id=5;
+    next_pair.buy_event.event_id=101;
+    next_pair.sell_event.event_id=102;
+    const auto next_path=pair_binding_path(pairs_directory,next_pair);
+    auto next_buy=buy_report;
+    next_buy.envelope.event_id=101;
+    next_buy.envelope.producer_sequence=14;
+    next_buy.execution_id=505;
+    next_buy.quantity_lots=5;
+    auto next_sell=sell_report;
+    next_sell.envelope.event_id=102;
+    next_sell.envelope.producer_sequence=15;
+    next_sell.execution_id=506;
+    next_sell.quantity_lots=5;
+    auto admitted=next_buy;
+    admitted.envelope.event_id=103;
+    admitted.envelope.producer_sequence=16;
+    admitted.execution_id=507;
+    auto reconciled=admitted;
+    reconciled.envelope.event_id=104;
+    reconciled.envelope.producer_sequence=17;
+    reconciled.execution_id=508;
+    bool admission_active=true;
+    bool revoke_admission_after_open=false;
+    const auto admit=[&](const TradeReportV1& report) {
+      if (report.execution_id==admitted.execution_id) return admission_active;
+      return report.execution_id>=501 &&
+          report.execution_id<admitted.execution_id;
+    };
+    int witness_checks=0;
+    bool revoke_after_open=false;
+    const auto verify=[&](const TradeReportV1& report,
+                          const IngressReconciliationWitnessV1& witness) {
+      ++witness_checks;
+      if (revoke_admission_after_open && witness_checks==2)
+        admission_active=false;
+      return (!revoke_after_open || witness_checks==1) &&
+          report.execution_id==reconciled.execution_id &&
+          witness.authority_bytes==std::vector<std::uint8_t>{1};
+    };
+
+    {
+      ExecutionIngressJournal ingress(ingress_path,stream);
+      assert(ingress.healthy());
+      assert(ingress.append(next_buy).ack==AckLevel::BusinessApplied);
+      assert(ingress.append(next_sell).ack==AckLevel::BusinessApplied);
+    }
+    {
+      ExecutionIngressJournal ingress(ingress_path,stream,{},
+          IngressOpenMode::RecoverExisting,{},admit,verify);
+      assert(ingress.healthy());
+      assert(ingress.commit_raw_trade(admitted).status==IngressAppendStatus::RawDurable);
+      assert(ingress.classify_raw_trade().ack==AckLevel::BusinessApplied);
+      assert(ingress.commit_raw_trade(reconciled).status==IngressAppendStatus::RawDurable);
+    }
+    {
+      ExecutionIngressJournal pending(ingress_path,stream,{},
+          IngressOpenMode::RecoverExisting,{},admit,verify);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut);
+      assert(pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+             IngressAppendStatus::ReconciliationCommitted);
+    }
+    {
+      DurablePairRecovery next(next_path,next_pair);
+      assert(next.healthy() && !next.checkpointed());
+    }
+    const auto bytes=[](const std::filesystem::path& path) {
+      std::ifstream input(path,std::ios::binary);
+      assert(input);
+      return std::string(std::istreambuf_iterator<char>(input),{});
+    };
+    const auto initial_oms=bytes(oms_path);
+    const auto initial_pair=bytes(next_path);
+    const auto initial_ingress=bytes(ingress_path);
+    oms::DurableReservationLedger oms(oms_path);
+    DurableIngressSourceRegistry registry(registry_path,
+        SourceRegistryOpenMode::RecoverExisting);
+    assert(!reconcile_registered_pair_directory(pairs_directory,oms,registry).scanned);
+    assert(!reconcile_registered_pair_directory(pairs_directory,oms,registry,verify).scanned);
+    assert(!reconcile_registered_pair_directory(pairs_directory,oms,registry,{},admit).scanned);
+    witness_checks=0;
+    revoke_after_open=true;
+    assert(!reconcile_registered_pair_directory(
+        pairs_directory,oms,registry,verify,admit).scanned);
+    assert(witness_checks>=2);
+    assert(bytes(oms_path)==initial_oms && bytes(next_path)==initial_pair &&
+           bytes(ingress_path)==initial_ingress);
+
+    revoke_after_open=false;
+    witness_checks=0;
+    revoke_admission_after_open=true;
+    assert(!reconcile_registered_pair_directory(
+        pairs_directory,oms,registry,verify,admit).scanned);
+    assert(!admission_active && bytes(oms_path)==initial_oms &&
+           bytes(next_path)==initial_pair && bytes(ingress_path)==initial_ingress);
+    revoke_admission_after_open=false;
+    admission_active=true;
+
+    const auto earlier_path=directory/"earlier.gtw";
+    DurableIngressSourceRegistry ordered_registry(directory/"ordered.gts");
+    {
+      ExecutionIngressJournal earlier(earlier_path,{1,91,7,43});
+      assert(earlier.healthy() && ordered_registry.register_source(earlier));
+      ExecutionIngressJournal ingress(ingress_path,stream,{},
+          IngressOpenMode::RecoverExisting,{},admit,verify);
+      assert(ingress.healthy() && ordered_registry.register_source(ingress));
+    }
+    const auto earlier_bytes=bytes(earlier_path);
+    witness_checks=0;
+    const auto change_earlier=[&](const TradeReportV1& report,
+                               const IngressReconciliationWitnessV1& witness) {
+      if (!verify(report,witness)) return false;
+      if (witness_checks==2) {
+        std::ofstream output(earlier_path,std::ios::binary|std::ios::app);
+        output.put('x');
+        assert(output);
+      }
+      return true;
+    };
+    assert(!reconcile_registered_pair_directory(
+        pairs_directory,oms,ordered_registry,change_earlier,admit).scanned);
+    assert(bytes(earlier_path)==earlier_bytes+"x");
+    assert(bytes(oms_path)==initial_oms && bytes(next_path)==initial_pair &&
+           bytes(ingress_path)==initial_ingress);
+    std::filesystem::resize_file(earlier_path,earlier_bytes.size());
+
+    const auto scan=reconcile_registered_pair_directory(
+        pairs_directory,oms,registry,verify,admit);
+    assert(scan.scanned && scan.entries.size()==4);
+    assert(scan.entries.back().path==next_path &&
+           scan.entries.back().flow_status==FlowStatus::Applied &&
+           scan.entries.back().checkpointed);
+    assert(oms.snapshot(1,1001)->executed==45 &&
+           oms.snapshot(1,1002)->executed==45);
+    const auto updated_oms=bytes(oms_path);
+    const auto updated_pair=bytes(next_path);
+    const auto replay=reconcile_registered_pair_directory(
+        pairs_directory,oms,registry,verify,admit);
+    assert(replay.scanned && replay.entries.back().flow_status==FlowStatus::Replay);
+    assert(bytes(oms_path)==updated_oms && bytes(next_path)==updated_pair &&
+           bytes(ingress_path)==initial_ingress);
   }
   auto changed = binding;
   changed.admitted.buy_reservation_id = 9999;
