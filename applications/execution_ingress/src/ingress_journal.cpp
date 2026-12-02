@@ -573,6 +573,43 @@ ExecutionIngressJournal::~ExecutionIngressJournal() {
   if (descriptor_ >= 0) ::close(descriptor_);
 }
 
+std::optional<IngressUnclassifiedRawCutV1>
+ExecutionIngressJournal::validated_unclassified_raw_cut() const {
+  if (!pending_ || !pending_->raw_unclassified || !pending_raw_file_ ||
+      pending_raw_end_<kV7FrameSize ||
+      !observed_wal_cut_ || observed_wal_cut_->size!=pending_raw_end_)
+    return std::nullopt;
+  const bool borrowed=descriptor_>=0;
+  const int fd=borrowed ? descriptor_ :
+      ::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if (fd<0) return std::nullopt;
+  const auto close_fd=[&] { if (!borrowed) ::close(fd); };
+  struct stat before{},after{};
+  std::vector<std::uint8_t> frame(kV7FrameSize);
+  const bool stable=(borrowed || ::flock(fd,LOCK_SH|LOCK_NB)==0) &&
+      same_file_at_path(fd,path_) && ::fstat(fd,&before)==0 &&
+      S_ISREG(before.st_mode) && before.st_size>=0 &&
+      static_cast<std::uint64_t>(before.st_dev)==pending_raw_file_->device &&
+      static_cast<std::uint64_t>(before.st_ino)==pending_raw_file_->inode &&
+      static_cast<std::uint64_t>(before.st_size)==pending_raw_end_ &&
+      read_exact(fd,pending_raw_end_-kV7FrameSize,frame.data(),frame.size()) &&
+      frame==encode_raw_trade(pending_->report,stream_.epoch) &&
+      checksum(frame.data(),frame.size())==pending_raw_crc_;
+  const auto crc=stable ? checksum_prefix(fd,pending_raw_end_) : std::nullopt;
+  const bool unchanged=crc && *crc==observed_wal_cut_->checksum &&
+      same_file_at_path(fd,path_) && ::fstat(fd,&after)==0 &&
+      before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
+      before.st_size==after.st_size;
+  close_fd();
+  if (!unchanged) return std::nullopt;
+  return IngressUnclassifiedRawCutV1{stream_,
+      {static_cast<std::uint64_t>(before.st_dev),
+       static_cast<std::uint64_t>(before.st_ino)},
+      pending_->report.envelope.event_id,
+      pending_->report.envelope.producer_sequence,pending_raw_end_,
+      *crc,pending_raw_crc_};
+}
+
 void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
   if (pending_ && pending_->raw_unclassified) {
     {
@@ -1097,6 +1134,13 @@ void ExecutionIngressJournal::recover() {
       pending_=Record{report,false,true};
       pending_raw_end_=cursor+frame_size;
       pending_raw_crc_=checksum(frame.data(),frame.size());
+      struct stat raw_file{};
+      if (::fstat(descriptor_,&raw_file)!=0) {
+        fail(JournalRecoveryStatus::IoError); return;
+      }
+      pending_raw_file_=IngressFileIdentityV1{
+          static_cast<std::uint64_t>(raw_file.st_dev),
+          static_cast<std::uint64_t>(raw_file.st_ino)};
     } else if (economic) {
       if (recovery_admission_ && !recovery_admission_(report)) {
         fail(JournalRecoveryStatus::SourceMismatch);
@@ -1807,6 +1851,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
   if (record.raw_unclassified) {
     pending_raw_end_=observed_wal_cut_->size;
     pending_raw_crc_=checksum(frame.data(),frame.size());
+    pending_raw_file_=file_identity();
   }
   return {record.raw_unclassified ? IngressAppendStatus::RawDurable :
               IngressAppendStatus::DurableCommitted,

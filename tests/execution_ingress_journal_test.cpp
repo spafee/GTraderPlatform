@@ -944,6 +944,7 @@ void test_unclassified_raw_blocks_fact_replay_until_marked() {
            !journal.validated_complete_prefix_cut());
     assert(journal.unclassified_raw_report() &&
            journal.unclassified_raw_report()->execution_id==901);
+    assert(journal.validated_unclassified_raw_cut());
     const auto raw_bytes=read_bytes(path);
     assert(journal.commit_raw_trade(first).status==
            IngressAppendStatus::RawDurable &&
@@ -971,6 +972,25 @@ void test_unclassified_raw_blocks_fact_replay_until_marked() {
            recovered.ledger().snapshot().empty() &&
            !recovered.validated_complete_prefix_cut() &&
            !recovered.validated_classified_prefix_cut(1));
+    const auto raw_cut=recovered.validated_unclassified_raw_cut();
+    assert(raw_cut && raw_cut->event_id==301 && raw_cut->sequence==1 &&
+           raw_cut->byte_size==read_bytes(path).size() &&
+           raw_cut->file.device && raw_cut->file.inode);
+    auto changed=read_bytes(path);
+    const auto replacement=temp.path/"replacement.gtw";
+    {
+      std::ofstream duplicate(replacement,std::ios::binary);
+      duplicate.write(reinterpret_cast<const char*>(changed.data()),
+                      static_cast<std::streamsize>(changed.size()));
+    }
+    std::filesystem::rename(replacement,path);
+    assert(!recovered.validated_unclassified_raw_cut());
+    changed[32]^=1;
+    std::ofstream output(path,std::ios::binary|std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(changed.data()),
+                 static_cast<std::streamsize>(changed.size()));
+    output.close();
+    assert(!recovered.validated_unclassified_raw_cut());
   }
 }
 

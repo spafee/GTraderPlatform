@@ -66,6 +66,15 @@ struct IngressFileIdentityV1 {
   std::uint64_t inode{};
 };
 
+// Exact on-disk evidence for a trailing V7 report. This is not an
+// authorization or a classified source cut.
+struct IngressUnclassifiedRawCutV1 {
+  IngressStreamV1 stream{};
+  IngressFileIdentityV1 file{};
+  std::uint64_t event_id{},sequence{},byte_size{};
+  std::uint32_t prefix_crc32{},frame_crc32{};
+};
+
 // A fully classified raw-sequence boundary at a committed GTW6 frame end.
 // It is a WAL byte prefix, not a consumer checkpoint or a correction proof.
 struct IngressClassifiedPrefixCutV1 {
@@ -137,6 +146,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::optional<Record> pending_;
   std::uint64_t pending_raw_end_{};
   std::uint32_t pending_raw_crc_{};
+  std::optional<IngressFileIdentityV1> pending_raw_file_;
   std::optional<TradeReportV1> quarantined_report_;
   std::optional<AppendStatus> quarantine_reason_;
   std::uint64_t quarantined_offset_{};
@@ -193,6 +203,8 @@ public:
     return pending_ && pending_->raw_unclassified ?
         std::optional{pending_->report} : std::nullopt;
   }
+  [[nodiscard]] std::optional<IngressUnclassifiedRawCutV1>
+  validated_unclassified_raw_cut() const;
   [[nodiscard]] IngressAppendResult append_cancel_confirmed(
       const contracts::ExternalCancelConfirmedV1& fact);
   [[nodiscard]] std::vector<contracts::ExternalCancelConfirmedV1>
