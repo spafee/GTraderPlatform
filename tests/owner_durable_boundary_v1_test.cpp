@@ -62,7 +62,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                                     bool grc1_write_case=false,
                                     bool grc1_ack_lost_case=false,
                                     bool ready_recover_case=false,
-                                    bool quiesce_inflight_case=false) {
+                                    bool quiesce_inflight_case=false,
+                                    bool wrong_session_new_sequence_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -628,11 +629,49 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(recovered_outbox.healthy());
     execution_projection::BackgroundIngressResolverV1 resolver(
         recovered_outbox,*ingress_manifest,ingress_registry);
+    const auto admit_report=[&](const execution::TradeReportV1& candidate) {
+      if (!ingress_manifest->healthy() || !ingress_registry.healthy() ||
+          !ingress_registry.path_identity_matches() ||
+          !ingress_manifest->matches(ingress_registry) ||
+          ingress_manifest->required().size()!=1 ||
+          ingress_registry.sources().size()!=1)
+        return execution::EconomicAdmissionStatusV1::Unavailable;
+      const auto& registered=ingress_registry.sources().front();
+      const auto& required=ingress_manifest->required().front();
+      const auto same_stream=[&](const execution::IngressStreamV1& value) {
+        return value.tenant_id==stream.tenant_id &&
+            value.producer_id==stream.producer_id &&
+            value.partition_key==stream.partition_key &&
+            value.epoch==stream.epoch;
+      };
+      if (!same_stream(registered.stream) || !same_stream(required) ||
+          registered.device!=ingress_file.device ||
+          registered.inode!=ingress_file.inode)
+        return execution::EconomicAdmissionStatusV1::Unavailable;
+      const auto plan=recovered_outbox.session_bound_unknown_plan(
+          candidate.envelope.correlation_id);
+      if (!plan) return execution::EconomicAdmissionStatusV1::Unavailable;
+      const bool matches=plan->plan_id && plan->risk_token &&
+          plan->reservation_id && plan->lots &&
+          candidate.envelope.tenant_id==plan->tenant_id &&
+          candidate.account_id==plan->account_id &&
+          candidate.order_id==plan->order_id &&
+          candidate.order_revision==plan->order_revision &&
+          candidate.venue_id==plan->venue_id &&
+          candidate.venue_session_id==plan->expected_venue_session_id &&
+          candidate.instrument_id==plan->instrument_id &&
+          candidate.side==plan->side && candidate.quantity_lots &&
+          candidate.quantity_lots<=plan->lots && candidate.price_ticks>0;
+      return matches ? execution::EconomicAdmissionStatusV1::Authorized :
+                       execution::EconomicAdmissionStatusV1::Rejected;
+    };
     execution::AsyncIngressWorkerHooksV1 ingress_hooks{};
     ingress_hooks.before_sync=[](int fd) {
       trace_marker("GTRADER_HOT_WORKER:ingress_sync\n");
       return ::fsync(fd);
     };
+    ingress_hooks.strict_economic_admission=true;
+    ingress_hooks.admit_economic=admit_report;
     execution::AsyncIngressWorkerV1 ingress(
         ingress_path,stream,ingress_file,2,2,2,ingress_hooks);
     assert(ingress.start()==execution::AsyncIngressStartStatusV1::Ready);
@@ -657,9 +696,11 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(bridge.try_publish(resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
     ingress.stop();
+    auto restart_hooks=ingress_hooks;
+    restart_hooks.before_sync={};
     {
     execution::AsyncIngressWorkerV1 restarted(
-        ingress_path,stream,ingress_file,2,2,2);
+        ingress_path,stream,ingress_file,2,2,2,restart_hooks);
     assert(restarted.start()==execution::AsyncIngressStartStatusV1::Ready);
     const auto recovered=restarted.recovered();
     assert(recovered.size()==1 && recovered[0].economic &&
@@ -695,11 +736,33 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(bridge.try_publish(classified_resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
     assert(bridge.pending()==2);
+    if (wrong_session_new_sequence_case) {
+      auto novel_wrong_session=report;
+      novel_wrong_session.envelope.event_id=703;
+      novel_wrong_session.envelope.producer_sequence=3;
+      novel_wrong_session.execution_id=603;
+      novel_wrong_session.venue_session_id=32;
+      assert(restarted.try_submit_trade(novel_wrong_session)==
+             execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+      const auto wrong_new=wait_for<execution::AsyncIngressCompletionV1>(
+          [&] { return restarted.try_poll(); });
+      assert(wrong_new && resolver.resolve(*wrong_new).status!=
+             execution_projection::ResolveStatusV1::Resolved);
+      assert(wrong_new->status==
+             execution::AsyncIngressCompletionStatusV1::Rejected &&
+             !wrong_new->cut);
+      restarted.stop();
+      execution::ExecutionIngressJournal inspect(
+          ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+          ingress_file);
+      assert(inspect.healthy() && inspect.ledger().snapshot().size()==1);
+      return;
+    }
     replay_seen.store(true,std::memory_order_release);
     restarted.stop();
     }
     execution::AsyncIngressWorkerV1 final_recovery(
-        ingress_path,stream,ingress_file,2,2,2);
+        ingress_path,stream,ingress_file,2,2,2,restart_hooks);
     assert(final_recovery.start()==execution::AsyncIngressStartStatusV1::Ready);
     const auto final_events=final_recovery.recovered();
     assert(final_events.size()==2 && final_events[0].economic &&
@@ -721,6 +784,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
   assert(report_handoff.pending()==1);
   allow_report_take.store(true,std::memory_order_release);
   ingress_owner.join();
+  if (wrong_session_new_sequence_case) return true;
   trace_marker("GTRADER_HOT_BEGIN:business_projection\n");
   const auto applied=wait_for<execution_projection::ApplyIngressResultV1>([&]
       () -> std::optional<execution_projection::ApplyIngressResultV1> {
@@ -775,5 +839,6 @@ int main() {
       std::getenv("GTRADER_TEST_GRC1_WRITE")!=nullptr,
       std::getenv("GTRADER_TEST_GRC1_ACK_LOST")!=nullptr,
       std::getenv("GTRADER_TEST_READY_RECOVER")!=nullptr,
-      std::getenv("GTRADER_TEST_QUIESCE_INFLIGHT")!=nullptr));
+      std::getenv("GTRADER_TEST_QUIESCE_INFLIGHT")!=nullptr,
+      std::getenv("GTRADER_TEST_WRONG_SESSION_NEW_SEQUENCE")!=nullptr));
 }
