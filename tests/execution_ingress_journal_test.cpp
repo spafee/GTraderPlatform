@@ -17,6 +17,7 @@ using gtrader::contracts::Side;
 using gtrader::execution::AckLevel;
 using gtrader::execution::ExecutionIngressJournal;
 using gtrader::execution::IngressAppendStatus;
+using gtrader::execution::IngressReconciliationWitnessV1;
 using gtrader::execution::IngressStreamV1;
 using gtrader::execution::JournalRecoveryStatus;
 using gtrader::execution::TradeReportV1;
@@ -542,7 +543,7 @@ void test_unknown_record_version_fails_closed() {
   {
     std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
     wal.seekp(8, std::ios::beg);
-    const char version[] = {0, 9};
+    const char version[] = {0, 10};
     wal.write(version, sizeof(version));
   }
 
@@ -1002,6 +1003,150 @@ void test_unclassified_raw_blocks_fact_replay_until_marked() {
   }
 }
 
+void test_historical_v7_requires_durable_reconciliation_witness() {
+  TempDirectory temp;
+  const auto path=temp.path/"reconciled.gtw";
+  const auto first=report(351,1,951);
+  {
+    ExecutionIngressJournal journal(path,stream,{},
+        gtrader::execution::IngressOpenMode::CreateIfMissing,{},
+        [](const TradeReportV1&) { return false; });
+    assert(journal.healthy());
+    assert(journal.commit_raw_trade(first).status==
+           IngressAppendStatus::RawDurable);
+  }
+  const auto raw_bytes=read_bytes(path);
+  IngressReconciliationWitnessV1 witness{};
+  {
+    ExecutionIngressJournal pending(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting);
+    assert(!pending.healthy() &&
+           pending.recovery_status()==JournalRecoveryStatus::UnclassifiedRaw);
+    witness.raw=*pending.validated_unclassified_raw_cut();
+    witness.authority_bytes={0x47,0x52,0x4f,0x32};
+    assert(pending.reconcile_unclassified_raw(witness).status==
+           IngressAppendStatus::AdmissionUnavailable);
+    assert(read_bytes(path)==raw_bytes && pending.ledger().snapshot().empty());
+  }
+  const auto verifies=[](const TradeReportV1& candidate,
+                         const IngressReconciliationWitnessV1& evidence) {
+    return candidate.execution_id==951 &&
+           evidence.authority_bytes==
+               std::vector<std::uint8_t>({0x47,0x52,0x4f,0x32});
+  };
+  {
+    ExecutionIngressJournal pending(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(!pending.healthy() &&
+           pending.recovery_status()==JournalRecoveryStatus::UnclassifiedRaw);
+    auto wrong_cut=witness;
+    wrong_cut.raw.prefix_crc32^=1;
+    assert(pending.reconcile_unclassified_raw(wrong_cut).status==
+           IngressAppendStatus::AdmissionUnavailable &&
+           read_bytes(path)==raw_bytes);
+    auto wrong_authority=witness;
+    wrong_authority.authority_bytes[0]^=1;
+    assert(pending.reconcile_unclassified_raw(wrong_authority).status==
+           IngressAppendStatus::AdmissionUnavailable &&
+           read_bytes(path)==raw_bytes);
+    assert(pending.reconcile_unclassified_raw(witness).status==
+           IngressAppendStatus::ReconciliationCommitted);
+    assert(!pending.healthy() && pending.ledger().snapshot().empty() &&
+           read_bytes(path).size()>raw_bytes.size());
+  }
+  {
+    ExecutionIngressJournal missing_verifier(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting);
+    assert(!missing_verifier.healthy() &&
+           missing_verifier.ledger().snapshot().empty());
+  }
+  {
+    ExecutionIngressJournal recovered(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(recovered.healthy() && recovered.ledger().snapshot().size()==1 &&
+           recovered.validated_complete_prefix_cut());
+  }
+  const auto marked_bytes=read_bytes(path);
+  {
+    ExecutionIngressJournal denied(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},
+        [](const TradeReportV1&,
+           const IngressReconciliationWitnessV1&) { return false; });
+    assert(!denied.healthy() &&
+           denied.recovery_status()==JournalRecoveryStatus::SourceMismatch &&
+           denied.ledger().snapshot().empty() &&
+           read_bytes(path)==marked_bytes);
+  }
+  const auto torn_path=temp.path/"torn-reconciled.gtw";
+  std::filesystem::copy_file(path,torn_path);
+  std::filesystem::resize_file(torn_path,marked_bytes.size()-1);
+  {
+    ExecutionIngressJournal torn(torn_path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(!torn.healthy() &&
+           torn.recovery_status()==JournalRecoveryStatus::UnclassifiedRaw &&
+           torn.ledger().snapshot().empty() &&
+           read_bytes(torn_path)==raw_bytes);
+  }
+  const auto corrupt_path=temp.path/"corrupt-reconciled.gtw";
+  std::filesystem::copy_file(path,corrupt_path);
+  {
+    std::fstream output(corrupt_path,
+        std::ios::binary|std::ios::in|std::ios::out);
+    output.seekp(static_cast<std::streamoff>(raw_bytes.size()+30));
+    const char changed=0x5a;
+    output.write(&changed,1);
+  }
+  {
+    ExecutionIngressJournal corrupt(corrupt_path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(!corrupt.healthy() &&
+           corrupt.recovery_status()==JournalRecoveryStatus::CorruptJournal &&
+           corrupt.ledger().snapshot().empty());
+  }
+  const auto uncertain_path=temp.path/"uncertain-reconciled.gtw";
+  {
+    ExecutionIngressJournal raw(uncertain_path,stream,{},
+        gtrader::execution::IngressOpenMode::CreateIfMissing,{},
+        [](const TradeReportV1&) { return false; });
+    assert(raw.commit_raw_trade(first).status==IngressAppendStatus::RawDurable);
+  }
+  {
+    ExecutionIngressJournal pending(uncertain_path,stream,
+        [](int) { return -1; },
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(!pending.healthy() && pending.unclassified_raw_report());
+    IngressReconciliationWitnessV1 uncertain{1,
+        *pending.validated_unclassified_raw_cut(),
+        {0x47,0x52,0x4f,0x32}};
+    assert(pending.reconcile_unclassified_raw(uncertain).status==
+           IngressAppendStatus::IoError &&
+           pending.ledger().snapshot().empty());
+  }
+  {
+    ExecutionIngressJournal recovered(uncertain_path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(recovered.healthy() && recovered.ledger().snapshot().size()==1);
+  }
+  bool replaced{};
+  const auto replacement=temp.path/"replaced-during-verify.gtw";
+  {
+    ExecutionIngressJournal raced(path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},
+        [&](const TradeReportV1& candidate,
+            const IngressReconciliationWitnessV1& evidence) {
+          if (!replaced) {
+            std::filesystem::copy_file(path,replacement);
+            std::filesystem::rename(replacement,path);
+            replaced=true;
+          }
+          return verifies(candidate,evidence);
+        });
+    assert(replaced && !raced.healthy() &&
+           raced.ledger().snapshot().empty());
+  }
+}
+
 void test_marked_raw_requires_strict_recovery_authority() {
   TempDirectory temp;
   const auto path=temp.path/"marked.gtw";
@@ -1313,6 +1458,7 @@ void test_complete_raw_and_marker_corruption_fail_closed() {
 } // namespace
 
 int main() {
+  test_historical_v7_requires_durable_reconciliation_witness();
   test_unclassified_raw_blocks_fact_replay_until_marked();
   test_marked_raw_requires_strict_recovery_authority();
   test_raw_and_marker_sync_uncertainty_fail_closed();

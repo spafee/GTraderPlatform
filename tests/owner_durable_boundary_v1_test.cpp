@@ -5,6 +5,7 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/execution_flow/active_source_prefix_cut_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
 #include <atomic>
@@ -67,7 +68,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                                     bool wrong_session_new_sequence_case=false,
                                     bool recoverable_raw_case=false,
                                     bool wrong_price_raw_case=false,
-                                    bool invalid_execution_raw_case=false) {
+                                    bool invalid_execution_raw_case=false,
+                                    bool reconciled_raw_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -707,7 +709,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     ingress.stop();
     auto restart_hooks=ingress_hooks;
     restart_hooks.before_sync={};
-    if (recoverable_raw_case || wrong_price_raw_case ||
+    if (recoverable_raw_case || reconciled_raw_case || wrong_price_raw_case ||
         invalid_execution_raw_case) {
       restart_hooks.admit_economic=[&](
           const execution::TradeReportV1& candidate) {
@@ -755,6 +757,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
            execution_projection::BridgePublishStatusV1::Accepted);
     assert(bridge.pending()==2);
     if (wrong_session_new_sequence_case || recoverable_raw_case ||
+        reconciled_raw_case ||
         wrong_price_raw_case || invalid_execution_raw_case) {
       auto novel_wrong_session=report;
       novel_wrong_session.envelope.event_id=703;
@@ -794,13 +797,78 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                  (invalid_execution_raw_case ? 0U : 603U) &&
              inspect.ledger().snapshot().empty() &&
              !inspect.validated_complete_prefix_cut());
+      assert(!execution_flow::capture_active_source_prefix_v1(
+          ingress_registry,inspect));
       const auto raw_plan=recovered_outbox.session_bound_unknown_plan_for_raw(
           inspect,*ingress_manifest,ingress_registry);
-      assert(raw_plan.has_value()==recoverable_raw_case);
+      assert(raw_plan.has_value()==
+             (recoverable_raw_case || reconciled_raw_case));
       if (raw_plan)
         assert(raw_plan->plan_id==report.envelope.correlation_id &&
                raw_plan->expected_venue_session_id==31);
-      if (recoverable_raw_case) {
+      if (recoverable_raw_case || reconciled_raw_case) {
+        const auto witness=recovered_outbox.reconciliation_witness_for_raw(
+            inspect,*ingress_manifest,ingress_registry);
+        assert(witness && !witness->authority_bytes.empty() &&
+               recovered_outbox.verifies_reconciliation_witness(
+                   *inspect.unclassified_raw_report(),*witness,ingress_path,
+                   *ingress_manifest,ingress_registry));
+        auto changed_report=*inspect.unclassified_raw_report();
+        changed_report.execution_id++;
+        assert(!recovered_outbox.verifies_reconciliation_witness(
+            changed_report,*witness,ingress_path,*ingress_manifest,
+            ingress_registry));
+        if (reconciled_raw_case) {
+          const auto verifier=[&](const execution::TradeReportV1& candidate,
+                                  const execution::IngressReconciliationWitnessV1&
+                                      evidence) {
+            return recovered_outbox.verifies_reconciliation_witness(
+                candidate,evidence,ingress_path,*ingress_manifest,
+                ingress_registry);
+          };
+          execution::ExecutionIngressJournal pending(
+              ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+              ingress_file,[&](const execution::TradeReportV1& candidate) {
+                return admit_report(candidate)==
+                    execution::EconomicAdmissionStatusV1::Authorized;
+              },verifier);
+          assert(!pending.healthy() && pending.recovery_status()==
+              execution::JournalRecoveryStatus::UnclassifiedRaw);
+          assert(pending.reconcile_unclassified_raw(*witness).status==
+              execution::IngressAppendStatus::ReconciliationCommitted &&
+              pending.ledger().snapshot().empty());
+          ems::DurableGrc1RouteOutboxV1 missing_outbox(
+              root/"missing-reconcile.gro2",grc_path,
+              ems::Gro2WalOpenModeV1::RecoverExisting);
+          execution::ExecutionIngressJournal denied(
+              ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+              ingress_file,[&](const execution::TradeReportV1& candidate) {
+                return admit_report(candidate)==
+                    execution::EconomicAdmissionStatusV1::Authorized;
+              },[&](const execution::TradeReportV1& candidate,
+                     const execution::IngressReconciliationWitnessV1& evidence) {
+                return missing_outbox.verifies_reconciliation_witness(
+                    candidate,evidence,ingress_path,*ingress_manifest,
+                    ingress_registry);
+              });
+          assert(!denied.healthy() && denied.recovery_status()==
+              execution::JournalRecoveryStatus::SourceMismatch &&
+              denied.ledger().snapshot().empty());
+          execution::ExecutionIngressJournal recovered(
+              ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+              ingress_file,[&](const execution::TradeReportV1& candidate) {
+                return admit_report(candidate)==
+                    execution::EconomicAdmissionStatusV1::Authorized;
+              },verifier);
+          const auto facts=recovered.ledger().snapshot();
+          assert(recovered.healthy() && facts.size()==2 &&
+                 facts.front().execution_id==report.execution_id &&
+                 facts.back().execution_id==603 &&
+                 recovered.validated_complete_prefix_cut() &&
+                 execution_flow::capture_active_source_prefix_v1(
+                     ingress_registry,recovered));
+          return;
+        }
         ems::DurableGrc1RouteOutboxV1 absent_outbox(
             root/"absent-route.gro2",grc_path,
             ems::Gro2WalOpenModeV1::RecoverExisting);
@@ -816,6 +884,9 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
         std::filesystem::rename(replacement,ingress_path);
         assert(!recovered_outbox.session_bound_unknown_plan_for_raw(
             inspect,*ingress_manifest,ingress_registry));
+        assert(!recovered_outbox.verifies_reconciliation_witness(
+            *inspect.unclassified_raw_report(),*witness,ingress_path,
+            *ingress_manifest,ingress_registry));
       }
       return;
     }
@@ -846,6 +917,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
   allow_report_take.store(true,std::memory_order_release);
   ingress_owner.join();
   if (wrong_session_new_sequence_case || recoverable_raw_case ||
+      reconciled_raw_case ||
       wrong_price_raw_case || invalid_execution_raw_case) {
     journal->stop();
     std::filesystem::remove_all(root);
@@ -910,5 +982,6 @@ int main() {
       std::getenv("GTRADER_TEST_WRONG_SESSION_NEW_SEQUENCE")!=nullptr,
       std::getenv("GTRADER_TEST_RECOVERABLE_RAW")!=nullptr,
       std::getenv("GTRADER_TEST_WRONG_PRICE_RAW")!=nullptr,
-      std::getenv("GTRADER_TEST_INVALID_EXECUTION_RAW")!=nullptr));
+      std::getenv("GTRADER_TEST_INVALID_EXECUTION_RAW")!=nullptr,
+      std::getenv("GTRADER_TEST_RECONCILED_RAW")!=nullptr));
 }

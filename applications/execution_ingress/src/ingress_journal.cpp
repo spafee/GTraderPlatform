@@ -29,6 +29,7 @@ constexpr std::uint8_t kCancelKind = 4;
 constexpr std::uint8_t kCorrectionClassificationKind = 5;
 constexpr std::uint8_t kRawUnclassifiedKind = 6;
 constexpr std::uint8_t kEconomicAuthorizedKind = 7;
+constexpr std::uint8_t kReconciledEconomicKind = 8;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 constexpr std::size_t kHeaderSize = 18;
 constexpr std::size_t kPayloadSize = 133;
@@ -44,6 +45,8 @@ constexpr std::size_t kV5FrameSize=kHeaderSize+1+kCancelFields*8+kTrailerSize;
 constexpr std::size_t kV6FrameSize=kHeaderSize+1+6*8+kTrailerSize;
 constexpr std::size_t kV7FrameSize=kV2FrameSize;
 constexpr std::size_t kV8FrameSize=kHeaderSize+1+4*8+kTrailerSize;
+constexpr std::size_t kMaxReconciliationAuthorityBytes=4096;
+constexpr std::size_t kV9FixedSize=kHeaderSize+1+2+9*8+2*4+4+kTrailerSize;
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -237,6 +240,91 @@ bool decode_economic_marker(const std::vector<std::uint8_t>& bytes,
       !raw_end) return false;
   raw_crc=static_cast<std::uint32_t>(crc);
   return true;
+}
+
+bool same_raw_cut(const IngressUnclassifiedRawCutV1& a,
+                  const IngressUnclassifiedRawCutV1& b) noexcept {
+  return a.stream.tenant_id==b.stream.tenant_id &&
+      a.stream.producer_id==b.stream.producer_id &&
+      a.stream.partition_key==b.stream.partition_key &&
+      a.stream.epoch==b.stream.epoch &&
+      a.file.device==b.file.device && a.file.inode==b.file.inode &&
+      a.event_id==b.event_id && a.sequence==b.sequence &&
+      a.byte_size==b.byte_size &&
+      a.prefix_crc32==b.prefix_crc32 &&
+      a.frame_crc32==b.frame_crc32;
+}
+
+bool valid_witness_shape(const IngressReconciliationWitnessV1& witness) {
+  const auto& raw=witness.raw;
+  return witness.version==1 && !witness.authority_bytes.empty() &&
+      witness.authority_bytes.size()<=kMaxReconciliationAuthorityBytes &&
+      raw.stream.tenant_id && raw.stream.producer_id &&
+      raw.stream.partition_key && raw.stream.epoch &&
+      raw.file.device && raw.file.inode && raw.event_id &&
+      raw.sequence && raw.byte_size;
+}
+
+std::vector<std::uint8_t> encode_reconciliation_marker(
+    const IngressReconciliationWitnessV1& witness) {
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(kV9FixedSize+witness.authority_bytes.size());
+  bytes.insert(bytes.end(),kMagic.begin(),kMagic.end());
+  put_u32(bytes,static_cast<std::uint32_t>(
+      kV9FixedSize+witness.authority_bytes.size()));
+  put_u16(bytes,9);
+  put_u64(bytes,witness.raw.stream.epoch);
+  put_u8(bytes,kReconciledEconomicKind);
+  put_u16(bytes,witness.version);
+  const auto& raw=witness.raw;
+  for (const auto value:{raw.stream.tenant_id,raw.stream.producer_id,
+                         raw.stream.partition_key,raw.stream.epoch,
+                         raw.file.device,raw.file.inode,raw.event_id,
+                         raw.sequence,raw.byte_size})
+    put_u64(bytes,value);
+  put_u32(bytes,raw.prefix_crc32);
+  put_u32(bytes,raw.frame_crc32);
+  put_u32(bytes,static_cast<std::uint32_t>(witness.authority_bytes.size()));
+  bytes.insert(bytes.end(),witness.authority_bytes.begin(),
+               witness.authority_bytes.end());
+  put_u32(bytes,checksum(bytes.data(),bytes.size()));
+  put_u32(bytes,kCommitMarker);
+  return bytes;
+}
+
+std::optional<IngressReconciliationWitnessV1>
+decode_reconciliation_marker(const std::vector<std::uint8_t>& bytes) {
+  if (bytes.size()<kV9FixedSize+1 ||
+      bytes.size()>kV9FixedSize+kMaxReconciliationAuthorityBytes)
+    return std::nullopt;
+  std::size_t cursor=10;
+  std::uint64_t epoch{};
+  std::uint8_t kind{};
+  IngressReconciliationWitnessV1 witness{};
+  auto& raw=witness.raw;
+  std::uint32_t authority_size{};
+  if (!get_u64(bytes,cursor,epoch) || !get_u8(bytes,cursor,kind) ||
+      kind!=kReconciledEconomicKind ||
+      !get_u16(bytes,cursor,witness.version) ||
+      !get_u64(bytes,cursor,raw.stream.tenant_id) ||
+      !get_u64(bytes,cursor,raw.stream.producer_id) ||
+      !get_u64(bytes,cursor,raw.stream.partition_key) ||
+      !get_u64(bytes,cursor,raw.stream.epoch) ||
+      !get_u64(bytes,cursor,raw.file.device) ||
+      !get_u64(bytes,cursor,raw.file.inode) ||
+      !get_u64(bytes,cursor,raw.event_id) ||
+      !get_u64(bytes,cursor,raw.sequence) ||
+      !get_u64(bytes,cursor,raw.byte_size) ||
+      !get_u32(bytes,cursor,raw.prefix_crc32) ||
+      !get_u32(bytes,cursor,raw.frame_crc32) ||
+      !get_u32(bytes,cursor,authority_size) ||
+      authority_size==0 || authority_size>kMaxReconciliationAuthorityBytes ||
+      cursor+authority_size!=bytes.size()-kTrailerSize ||
+      epoch!=raw.stream.epoch) return std::nullopt;
+  witness.authority_bytes.assign(bytes.begin()+static_cast<std::ptrdiff_t>(cursor),
+                                 bytes.end()-static_cast<std::ptrdiff_t>(kTrailerSize));
+  return valid_witness_shape(witness) ? std::optional{std::move(witness)} :
+                                        std::nullopt;
 }
 
 std::array<std::uint64_t,kCorrectionFields> correction_fields(
@@ -493,6 +581,42 @@ bool same_file_at_path(int descriptor,
          opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
 }
 
+bool reconciled_raw_matches_file(
+    int descriptor,const std::filesystem::path& path,
+    const IngressStreamV1& stream,const TradeReportV1& report,
+    std::uint64_t raw_end,std::uint32_t raw_frame_crc,
+    const IngressReconciliationWitnessV1& witness,bool exact_size) {
+  if (!valid_witness_shape(witness) ||
+      witness.raw.stream.tenant_id!=stream.tenant_id ||
+      witness.raw.stream.producer_id!=stream.producer_id ||
+      witness.raw.stream.partition_key!=stream.partition_key ||
+      witness.raw.stream.epoch!=stream.epoch ||
+      witness.raw.event_id!=report.envelope.event_id ||
+      witness.raw.sequence!=report.envelope.producer_sequence ||
+      witness.raw.byte_size!=raw_end ||
+      witness.raw.frame_crc32!=raw_frame_crc ||
+      raw_end<kV7FrameSize || !same_file_at_path(descriptor,path))
+    return false;
+  struct stat before{},after{};
+  if (::fstat(descriptor,&before)!=0 || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_dev)!=witness.raw.file.device ||
+      static_cast<std::uint64_t>(before.st_ino)!=witness.raw.file.inode ||
+      (exact_size ? static_cast<std::uint64_t>(before.st_size)!=raw_end :
+                    static_cast<std::uint64_t>(before.st_size)<raw_end))
+    return false;
+  const auto encoded=encode_raw_trade(report,stream.epoch);
+  std::vector<std::uint8_t> stored(encoded.size());
+  if (checksum(encoded.data(),encoded.size())!=raw_frame_crc ||
+      !read_exact(descriptor,raw_end-kV7FrameSize,stored.data(),stored.size()) ||
+      stored!=encoded) return false;
+  const auto prefix=checksum_prefix(descriptor,raw_end);
+  return prefix && *prefix==witness.raw.prefix_crc32 &&
+      same_file_at_path(descriptor,path) &&
+      ::fstat(descriptor,&after)==0 &&
+      before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
+      before.st_size==after.st_size;
+}
+
 bool matches_stream(const TradeReportV1& report,
                     const IngressStreamV1& stream) noexcept {
   return report.envelope.tenant_id == stream.tenant_id &&
@@ -532,9 +656,14 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
                                                  std::function<int(int)> before_sync,
                                                  IngressOpenMode mode,
                                                  std::optional<IngressFileIdentityV1> expected_file,
-                                                 std::function<bool(const TradeReportV1&)> recovery_admission)
+                                                 std::function<bool(const TradeReportV1&)> recovery_admission,
+                                                 std::function<bool(const TradeReportV1&,
+                                                     const IngressReconciliationWitnessV1&)>
+                                                     reconciliation_verifier)
     : path_(std::move(path)), before_sync_(std::move(before_sync)),
-      recovery_admission_(std::move(recovery_admission)), stream_(stream) {
+      recovery_admission_(std::move(recovery_admission)),
+      reconciliation_verifier_(std::move(reconciliation_verifier)),
+      stream_(stream) {
   if (stream_.tenant_id == 0 || stream_.producer_id == 0 ||
       stream_.partition_key == 0 || stream_.epoch == 0) {
     fail(JournalRecoveryStatus::CorruptJournal);
@@ -967,7 +1096,8 @@ void ExecutionIngressJournal::recover() {
       return;
     }
     if (version != 1 && version != 2 && version != 3 && version != 4 &&
-        version != 5 && version != 6 && version != 7 && version != 8) {
+        version != 5 && version != 6 && version != 7 && version != 8 &&
+        version != 9) {
       fail(JournalRecoveryStatus::UnsupportedVersion);
       return;
     }
@@ -977,8 +1107,12 @@ void ExecutionIngressJournal::recover() {
                                version == 4 ? kV4FrameSize :
                                version == 5 ? kV5FrameSize :
                                version == 6 ? kV6FrameSize :
-                               version == 7 ? kV7FrameSize : kV8FrameSize;
-    if (frame_size != expected_size) {
+                               version == 7 ? kV7FrameSize :
+                               version == 8 ? kV8FrameSize : frame_size;
+    if (frame_size != expected_size ||
+        (version==9 && (frame_size<kV9FixedSize+1 ||
+                        frame_size>kV9FixedSize+
+                            kMaxReconciliationAuthorityBytes))) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
@@ -1002,7 +1136,8 @@ void ExecutionIngressJournal::recover() {
       return;
     }
 
-    if (pending_ && pending_->raw_unclassified && version!=8) {
+    if (pending_ && pending_->raw_unclassified &&
+        version!=8 && version!=9) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
     }
@@ -1032,6 +1167,43 @@ void ExecutionIngressJournal::recover() {
       pending_.reset();
       pending_raw_end_=0;
       pending_raw_crc_=0;
+      cursor+=frame_size;
+      if (last_classified_sequence_==last_durable_sequence_)
+        complete_prefix_offsets_[sequence]=cursor;
+      continue;
+    }
+    if (version==9) {
+      const auto witness=decode_reconciliation_marker(frame);
+      if (!witness || !pending_ || !pending_->raw_unclassified ||
+          witness->raw.byte_size!=cursor ||
+          !reconciled_raw_matches_file(descriptor_,path_,stream_,
+              pending_->report,pending_raw_end_,pending_raw_crc_,
+              *witness,false)) {
+        fail(JournalRecoveryStatus::CorruptJournal);
+        return;
+      }
+      if (!reconciliation_verifier_ ||
+          !reconciliation_verifier_(pending_->report,*witness)) {
+        fail(JournalRecoveryStatus::SourceMismatch);
+        return;
+      }
+      if (!reconciled_raw_matches_file(descriptor_,path_,stream_,
+              pending_->report,pending_raw_end_,pending_raw_crc_,
+              *witness,false)) {
+        fail(JournalRecoveryStatus::SourceMismatch);
+        return;
+      }
+      if (ledger_.append_internal(pending_->report,false)!=
+          AppendStatus::Added) {
+        fail(JournalRecoveryStatus::BusinessConflict);
+        return;
+      }
+      const auto sequence=pending_->report.envelope.producer_sequence;
+      recompute_classified_sequence();
+      pending_.reset();
+      pending_raw_end_=0;
+      pending_raw_crc_=0;
+      pending_raw_file_.reset();
       cursor+=frame_size;
       if (last_classified_sequence_==last_durable_sequence_)
         complete_prefix_offsets_[sequence]=cursor;
@@ -1898,6 +2070,58 @@ IngressAppendResult ExecutionIngressJournal::classify_raw_trade() {
   pending_raw_end_=0;
   pending_raw_crc_=0;
   return apply_committed();
+}
+
+IngressAppendResult ExecutionIngressJournal::reconcile_unclassified_raw(
+    const IngressReconciliationWitnessV1& witness) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  const auto rejected=[] {
+    return IngressAppendResult{IngressAppendStatus::AdmissionUnavailable,
+        AckLevel::DurableCommitted,AppendStatus::Invalid};
+  };
+  if (healthy_ || descriptor_>=0 ||
+      recovery_status_!=JournalRecoveryStatus::UnclassifiedRaw ||
+      !pending_ || !pending_->raw_unclassified ||
+      !reconciliation_verifier_ || !valid_witness_shape(witness))
+    return rejected();
+  const auto current=validated_unclassified_raw_cut();
+  if (!current || !same_raw_cut(*current,witness.raw) ||
+      !reconciliation_verifier_(pending_->report,witness))
+    return rejected();
+  descriptor_=::open(path_.c_str(),O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW);
+  if (descriptor_<0 || ::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
+  if (!wal_cut_matches() ||
+      !reconciled_raw_matches_file(descriptor_,path_,stream_,
+          pending_->report,pending_raw_end_,pending_raw_crc_,witness,true) ||
+      !reconciliation_verifier_(pending_->report,witness)) {
+    fail(JournalRecoveryStatus::SourceMismatch);
+    return rejected();
+  }
+  const auto marker=encode_reconciliation_marker(witness);
+  if (!write_all(descriptor_,marker.data(),marker.size()) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 ||
+      !same_file_at_path(descriptor_,path_) ||
+      !advance_wal_cut(marker)) {
+    fail(JournalRecoveryStatus::IoError);
+    return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+            AppendStatus::Invalid};
+  }
+  if (!reconciled_raw_matches_file(descriptor_,path_,stream_,
+          pending_->report,pending_raw_end_,pending_raw_crc_,witness,false) ||
+      !reconciliation_verifier_(pending_->report,witness)) {
+    fail(JournalRecoveryStatus::SourceMismatch);
+    return rejected();
+  }
+  // The old failed Journal has discarded earlier in-memory facts. A new
+  // verifier-bound recovery must replay the whole prefix before use.
+  fail(JournalRecoveryStatus::UnclassifiedRaw);
+  return {IngressAppendStatus::ReconciliationCommitted,
+          AckLevel::DurableCommitted,AppendStatus::Invalid};
 }
 
 IngressAppendResult ExecutionIngressJournal::apply_committed() {
