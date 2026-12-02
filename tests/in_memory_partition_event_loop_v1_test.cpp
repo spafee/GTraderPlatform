@@ -32,6 +32,36 @@ struct State {
   unsigned commits{};
 };
 
+struct ThreeCommandState {
+  bool a_pending{},ack_ready{},hold_b{true};
+  unsigned ack_ticks{},tick_count{},committed{};
+  std::array<std::uint64_t,3> order{};
+};
+
+CompletionPollStatusV1 poll_three(void* raw) noexcept {
+  auto& state=*static_cast<ThreeCommandState*>(raw);
+  if (!state.a_pending) return CompletionPollStatusV1::Empty;
+  if (!state.ack_ready) return CompletionPollStatusV1::RetryLater;
+  state.a_pending=false;
+  state.ack_ticks=state.tick_count;
+  return CompletionPollStatusV1::Consumed;
+}
+
+PartitionTransitionV2 three_transition(ThreeCommandState& state) {
+  return {&state,
+      [](void* raw,const EventEnvelopeV1& event) noexcept {
+        auto& value=*static_cast<ThreeCommandState*>(raw);
+        if (value.a_pending || (event.producer_sequence==2 && value.hold_b))
+          return PartitionPrepareStatusV2::RetryLater;
+        return PartitionPrepareStatusV2::Ready;
+      },
+      [](void* raw,const EventEnvelopeV1& event) noexcept {
+        auto& value=*static_cast<ThreeCommandState*>(raw);
+        value.order[value.committed++]=event.producer_sequence;
+        if (event.producer_sequence==1) value.a_pending=true;
+      }};
+}
+
 CompletionPollStatusV1 poll_ack(void* raw) noexcept {
   auto& state=*static_cast<State*>(raw);
   ++state.polls;
@@ -131,4 +161,34 @@ int main() {
          one.polls==1 && two.polls==1 && one.commits==1);
   assert(two_port_loop.tick().completions==2 &&
          one.polls==2 && two.polls==2 && one.commits==1);
+
+  ThreeCommandState abc;
+  InMemoryPartitionExecutorV1 abc_executor(1,7,9,1,2);
+  assert(abc_executor.bind_producer());
+  const std::array abc_ports{CompletionPortV1{&abc,&poll_three}};
+  InMemoryPartitionEventLoopV1 abc_loop(
+      abc_executor,three_transition(abc),abc_ports);
+  assert(abc_loop.bind_owner());
+  assert(abc_executor.try_submit(event(1))==PartitionSubmitStatusV1::Accepted);
+  ++abc.tick_count;
+  assert(abc_loop.tick().command==PartitionDrainStatusV1::Drained);
+  assert(abc_executor.try_submit(event(2))==PartitionSubmitStatusV1::Accepted);
+  assert(abc_executor.try_submit(event(3))==PartitionSubmitStatusV1::Accepted);
+  assert(abc_executor.try_submit(event(4))==PartitionSubmitStatusV1::Backpressure);
+  ++abc.tick_count;
+  assert(abc_loop.tick().command==PartitionDrainStatusV1::Backpressure);
+  abc.ack_ready=true;
+  ++abc.tick_count;
+  const auto ack_tick=abc_loop.tick();
+  assert(ack_tick.completions==1 &&
+         ack_tick.command==PartitionDrainStatusV1::Backpressure &&
+         abc.ack_ticks==3 && abc.committed==1 &&
+         abc_executor.pending()==2);
+  abc.hold_b=false;
+  ++abc.tick_count;
+  assert(abc_loop.tick().command==PartitionDrainStatusV1::Drained);
+  ++abc.tick_count;
+  assert(abc_loop.tick().command==PartitionDrainStatusV1::Drained);
+  assert((abc.order==std::array<std::uint64_t,3>{1,2,3}) &&
+         abc_executor.pending()==0);
 }

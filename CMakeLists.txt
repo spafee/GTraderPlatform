@@ -558,6 +558,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME owner_durable_boundary_v1
     COMMAND gtrader_owner_durable_boundary_v1_test)
+  add_test(NAME owner_durable_gateway_stop_v1
+    COMMAND gtrader_owner_durable_boundary_v1_test)
+  set_tests_properties(owner_durable_gateway_stop_v1 PROPERTIES
+    ENVIRONMENT "GTRADER_TEST_GATEWAY_STOP=1")
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

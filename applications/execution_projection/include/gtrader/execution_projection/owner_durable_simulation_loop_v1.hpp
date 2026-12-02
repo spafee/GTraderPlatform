@@ -7,8 +7,10 @@
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 
 #include <array>
+#include <atomic>
 #include <optional>
 #include <span>
+#include <thread>
 
 namespace gtrader::execution_projection {
 
@@ -26,6 +28,7 @@ struct SimulationCommandDescriptorV1 {
 // Offline consumer with borrowed, owner-bound ports. Descriptors and their
 // backing storage must outlive the loop; no descriptor is built on a tick.
 class OwnerDurableSimulationLoopV1 {
+  static constexpr std::size_t kMaxDescriptors=8;
   runtime::InMemoryPartitionExecutorV1& executor_;
   trading_sim::CommitGateV1& gate_;
   ems::AsyncGrc1OutboxWorkerV1* outbox_;
@@ -33,16 +36,24 @@ class OwnerDurableSimulationLoopV1 {
   OwnedIngressBridgeV1& bridge_;
   AppliedIngressProjectionV1& projection_;
   runtime::BoundedSpscQueueV1<execution::TradeReportV1>& reports_;
-  std::span<const SimulationCommandDescriptorV1> descriptors_;
+  std::array<SimulationCommandDescriptorV1,kMaxDescriptors> descriptors_{};
+  std::size_t descriptor_count_{};
+  bool descriptors_valid_{};
   std::array<runtime::CompletionPortV1,5> ports_{};
   runtime::InMemoryPartitionEventLoopV1 loop_;
   const SimulationCommandDescriptorV1* active_{};
   std::optional<trading_sim::VerifiedRiskOmsCutV1> route_cut_;
   std::optional<trading_sim::VerifiedRiskOmsCutV1> last_cut_;
+  std::optional<trading_sim::RiskOmsResultV1> last_business_;
   std::optional<ems::AsyncOutboxCompletionV1> last_outbox_;
   std::optional<execution::TradeReportV1> last_fill_;
   std::optional<ResolvedIngressEventV1> retained_projection_;
   std::optional<ApplyIngressResultV1> last_projection_;
+  std::thread::id owner_{};
+  std::atomic<std::uint64_t> submitted_commands_{};
+  std::atomic<std::uint32_t> submit_state_{};
+  std::uint64_t completed_commands_{},last_completed_event_id_{};
+  std::array<std::uint64_t,kMaxDescriptors> completed_event_ids_{};
   bool route_submitted_{},faulted_{};
 
   static runtime::PartitionPrepareStatusV2 prepare(
@@ -71,8 +82,19 @@ public:
   [[nodiscard]] bool retire_route_ports() noexcept;
   [[nodiscard]] bool faulted() const noexcept { return faulted_; }
   [[nodiscard]] const auto& last_verified_cut() const noexcept { return last_cut_; }
+  [[nodiscard]] const auto& last_business_result() const noexcept { return last_business_; }
   [[nodiscard]] const auto& last_outbox_completion() const noexcept { return last_outbox_; }
   [[nodiscard]] const auto& last_fill() const noexcept { return last_fill_; }
   [[nodiscard]] const auto& last_projection_result() const noexcept { return last_projection_; }
+  [[nodiscard]] std::uint64_t completed_commands() const noexcept {
+    return completed_commands_;
+  }
+  [[nodiscard]] std::uint64_t last_completed_event_id() const noexcept {
+    return last_completed_event_id_;
+  }
+  [[nodiscard]] std::uint64_t completed_event_id(std::size_t index) const noexcept {
+    return index<completed_commands_ && index<completed_event_ids_.size() ?
+        completed_event_ids_[index] : 0;
+  }
 };
 }

@@ -21,32 +21,78 @@ OwnerDurableSimulationLoopV1::OwnerDurableSimulationLoopV1(
     std::span<const SimulationCommandDescriptorV1> descriptors) noexcept
     :executor_(executor),gate_(gate),outbox_(&outbox),gateway_(gateway),
      bridge_(bridge),projection_(projection),reports_(reports),
-     descriptors_(descriptors),
+     descriptor_count_(descriptors.size()),
+     descriptors_valid_(!descriptors.empty() &&
+                        descriptors.size()<=kMaxDescriptors),
      ports_{{{this,&poll_gate},{this,&poll_route},{this,&poll_outbox},
              {this,&poll_gateway},{this,&poll_projection}}},
-     loop_(executor,{this,&prepare,&commit},ports_) {}
+     loop_(executor,{this,&prepare,&commit},ports_) {
+  if (!descriptors_valid_) return;
+  for (std::size_t i=0;i<descriptor_count_;++i) {
+    if (!descriptors[i].event.valid() || !descriptors[i].plan_id ||
+        !descriptors[i].venue_session_id || !descriptors[i].fill_sequence ||
+        !descriptors[i].fill_event_id || !descriptors[i].execution_id ||
+        !descriptors[i].fill_lots) {
+      descriptors_valid_=false;
+      return;
+    }
+    for (std::size_t j=0;j<i;++j)
+      if (same_event(descriptors[i].event,descriptors[j].event) ||
+          descriptors[i].plan_id==descriptors[j].plan_id) {
+        descriptors_valid_=false;
+        return;
+      }
+    descriptors_[i]=descriptors[i];
+  }
+}
 
 const SimulationCommandDescriptorV1* OwnerDurableSimulationLoopV1::find(
     const runtime::EventEnvelopeV1& event) const noexcept {
-  for (const auto& descriptor:descriptors_)
-    if (same_event(descriptor.event,event)) return &descriptor;
+  if (!descriptors_valid_) return nullptr;
+  for (std::size_t i=0;i<descriptor_count_;++i)
+    if (same_event(descriptors_[i].event,event)) return &descriptors_[i];
   return nullptr;
 }
 
 bool OwnerDurableSimulationLoopV1::bind_owner() noexcept {
-  return !descriptors_.empty() && loop_.bind_owner();
+  if (!descriptors_valid_ || !gateway_.response_owner_ready() ||
+      !loop_.bind_owner()) return false;
+  owner_=std::this_thread::get_id();
+  return true;
 }
 
 runtime::PartitionSubmitStatusV1 OwnerDurableSimulationLoopV1::try_submit(
     const runtime::EventEnvelopeV1& event) noexcept {
-  if (!outbox_) return runtime::PartitionSubmitStatusV1::InvalidConfig;
-  if (!find(event)) return runtime::PartitionSubmitStatusV1::InvalidEnvelope;
-  return executor_.try_submit(event);
+  std::uint32_t state=submit_state_.load(std::memory_order_acquire);
+  for (;;) {
+    if (state&1U) return runtime::PartitionSubmitStatusV1::InvalidConfig;
+    if (submit_state_.compare_exchange_weak(state,state+2U,
+            std::memory_order_acq_rel,std::memory_order_acquire)) break;
+  }
+  if (!descriptors_valid_ || !find(event)) {
+    submit_state_.fetch_sub(2U,std::memory_order_release);
+    return descriptors_valid_ ?
+        runtime::PartitionSubmitStatusV1::InvalidEnvelope :
+        runtime::PartitionSubmitStatusV1::InvalidConfig;
+  }
+  const auto status=executor_.try_submit(event);
+  if (status==runtime::PartitionSubmitStatusV1::Accepted)
+    submitted_commands_.fetch_add(1,std::memory_order_release);
+  submit_state_.fetch_sub(2U,std::memory_order_release);
+  return status;
 }
 
 bool OwnerDurableSimulationLoopV1::retire_route_ports() noexcept {
-  if (!last_fill_ || !last_outbox_ || route_cut_ || !outbox_)
+  if (owner_!=std::this_thread::get_id() || !last_fill_ || active_ ||
+      route_cut_ || route_submitted_ || !outbox_)
     return false;
+  submit_state_.fetch_or(1U,std::memory_order_acq_rel);
+  while (submit_state_.load(std::memory_order_acquire)!=1U)
+    std::this_thread::yield();
+  if (completed_commands_!=submitted_commands_.load(std::memory_order_acquire)) {
+    submit_state_.fetch_and(~1U,std::memory_order_release);
+    return false;
+  }
   outbox_=nullptr;
   return true;
 }
@@ -77,7 +123,10 @@ runtime::PartitionPrepareStatusV2 OwnerDurableSimulationLoopV1::prepare(
 
 void OwnerDurableSimulationLoopV1::commit(
     void* context,const runtime::EventEnvelopeV1&) noexcept {
-  static_cast<OwnerDurableSimulationLoopV1*>(context)->gate_.publish_prepared();
+  auto& self=*static_cast<OwnerDurableSimulationLoopV1*>(context);
+  self.last_cut_.reset();
+  self.last_business_.reset();
+  self.gate_.publish_prepared();
 }
 
 runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_gate(
@@ -88,8 +137,18 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_gate(
   const auto result=self.gate_.poll();
   if (result.status==trading_sim::CommitGatePollStatusV1::Pending)
     return runtime::CompletionPollStatusV1::RetryLater;
-  if (result.status!=trading_sim::CommitGatePollStatusV1::BusinessApplied ||
-      !result.cut) return runtime::CompletionPollStatusV1::Fatal;
+  if (result.status!=trading_sim::CommitGatePollStatusV1::BusinessApplied)
+    return runtime::CompletionPollStatusV1::Fatal;
+  self.last_business_=result.business;
+  if (self.completed_commands_<self.completed_event_ids_.size())
+    self.completed_event_ids_[self.completed_commands_]=
+        self.active_->event.event_id;
+  ++self.completed_commands_;
+  self.last_completed_event_id_=self.active_->event.event_id;
+  if (!result.cut) {
+    self.active_=nullptr;
+    return runtime::CompletionPollStatusV1::Consumed;
+  }
   self.route_cut_=*result.cut;
   self.last_cut_=*result.cut;
   return runtime::CompletionPollStatusV1::Consumed;
@@ -108,6 +167,7 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_route(
   if (status!=ems::AsyncOutboxSubmitStatusV1::Accepted)
     return runtime::CompletionPollStatusV1::Fatal;
   self.route_cut_.reset();
+  self.last_outbox_.reset();
   self.route_submitted_=true;
   return runtime::CompletionPollStatusV1::Consumed;
 }
@@ -119,7 +179,9 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_outbox(
     return runtime::CompletionPollStatusV1::Empty;
   if (!self.outbox_) return runtime::CompletionPollStatusV1::Fatal;
   auto completion=self.outbox_->try_poll();
-  if (!completion) return runtime::CompletionPollStatusV1::Empty;
+  if (!completion) return self.outbox_->stopping() || self.outbox_->faulted() ?
+      runtime::CompletionPollStatusV1::Fatal :
+      runtime::CompletionPollStatusV1::Empty;
   self.last_outbox_=*completion;
   if (completion->plan_id!=self.active_->plan_id ||
       completion->ready!=ems::Gro2ReadyStatusV1::Appended ||
@@ -131,8 +193,10 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_outbox(
 runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_gateway(
     void* context) noexcept {
   auto& self=*static_cast<OwnerDurableSimulationLoopV1*>(context);
-  if (!self.last_outbox_ || self.last_fill_)
+  if (!self.route_submitted_ || !self.last_outbox_)
     return runtime::CompletionPollStatusV1::Empty;
+  if (self.gateway_.stopping() || !self.gateway_.response_owner_ready())
+    return runtime::CompletionPollStatusV1::Fatal;
   const auto reserve=self.reports_.try_reserve();
   if (reserve==runtime::QueueStatusV1::Full)
     return runtime::CompletionPollStatusV1::RetryLater;
@@ -164,6 +228,8 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_gateway(
       self.reports_.publish_reserved()!=runtime::QueueStatusV1::Ok)
     return runtime::CompletionPollStatusV1::Fatal;
   self.last_fill_=*fill;
+  self.active_=nullptr;
+  self.route_submitted_=false;
   return runtime::CompletionPollStatusV1::Consumed;
 }
 
@@ -183,7 +249,8 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_projection(
     return runtime::CompletionPollStatusV1::RetryLater;
   self.last_projection_=applied;
   self.retained_projection_.reset();
-  return applied.status==ApplyIngressStatusV1::Applied ?
+  return applied.status==ApplyIngressStatusV1::Applied ||
+         applied.status==ApplyIngressStatusV1::ClassifiedNoEconomic ?
       runtime::CompletionPollStatusV1::Consumed :
       runtime::CompletionPollStatusV1::Fatal;
 }
