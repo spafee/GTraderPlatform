@@ -1,0 +1,7 @@
+# V7 reconciliation witness implementation plan
+
+1. Introduce a versioned, serializable economic witness contract in `execution_ingress` with an exact raw cut and opaque authority bytes. Keep Journal independent of GRO2 headers. Add a distinct WAL marker version; old V8 recovery remains compatible and strict.
+2. Add a background authority builder beside `BackgroundIngressResolverV1`. It checks the exact V7 cut, registered stream/inode, manifest and registry cut, GRO2 Ready/Unknown record, and full `RoutePlanV1` against the persisted report. Recheck every source immediately before and after marker persistence.
+3. Add explicit Journal reconciliation for a trailing V7 using the witness. It may write only while holding the same WAL writer identity. Recovery of the new marker calls a versioned witness verifier before Fact Ledger replay. Missing verifier or changed evidence fails closed.
+4. Add deterministic coverage for wrong session, missing/changed GRO2, replaced WAL, changed manifest/registry, duplicate/conflicting report, V7/marker sync uncertainty, torn marker, crash after marker sync, and old V8 compatibility. Include a pending-V7 Position/Risk/Settlement completeness case.
+5. Run macOS Debug/Release complete build and CTest, independent review, exact-head Ubuntu/macOS Debug/Release CI, then merge under the existing user authorization and verify main CI. Keep Issue #4 open for live venue and cross-host validation.
