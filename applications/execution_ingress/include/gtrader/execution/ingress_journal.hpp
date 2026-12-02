@@ -298,6 +298,8 @@ public:
   [[nodiscard]] bool validates_recovery_admission() const;
   // Check the observed WAL bytes and identity without invoking policy callbacks.
   [[nodiscard]] bool observed_wal_matches_disk() const;
+  [[nodiscard]] bool observed_wal_matches_disk(
+      const std::pair<std::uint64_t,std::uint32_t>& expected_cut) const;
   // Read-only exact economic report proof against the currently named WAL.
   // A matching sequence or file identity alone is insufficient.
   [[nodiscard]] bool durable_report_matches(
