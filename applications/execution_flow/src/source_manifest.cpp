@@ -244,8 +244,9 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
 }
 
 bool DurableSourceManifestV1::matches_registered_subset(
-    const DurableIngressSourceRegistry& registry) const {
-  if (!healthy_ || !registry.path_identity_matches() ||
+    const DurableIngressSourceRegistry& registry,
+    bool require_exact_membership) const {
+  if (!healthy_ ||
       (generation_>1 && (!predecessor_frame_ || lineage_.empty())) ||
       (generation_==1 && predecessor_frame_)) return false;
   if (generation_>1) {
@@ -270,13 +271,16 @@ bool DurableSourceManifestV1::matches_registered_subset(
       current->file_identities_!=file_identities_) return false;
   for (std::size_t i=0;i<required_.size();++i)
     if (key(current->required_[i])!=key(required_[i])) return false;
-  if (!registered_paths_match(registry.sources())) return false;
+  const auto registered=registry.validated_registrations();
+  if (!registered ||
+      (require_exact_membership && required_.size()!=registered->size()) ||
+      !registered_paths_match(*registered)) return false;
   for (std::size_t i=0;i<required_.size();++i) {
-    const auto found=std::find_if(registry.sources().begin(),
-        registry.sources().end(),[&](const auto& source) {
+    const auto found=std::find_if(registered->begin(),
+        registered->end(),[&](const auto& source) {
           return key(source.stream)==key(required_[i]);
         });
-    if (found==registry.sources().end() ||
+    if (found==registered->end() ||
         std::pair{found->device,found->inode}!=file_identities_[i])
       return false;
   }
@@ -396,8 +400,7 @@ DurableSourceManifestV1::recover_next_prefix(
 
 bool DurableSourceManifestV1::matches(
     const DurableIngressSourceRegistry& registry) const {
-  return required_.size()==registry.sources().size() &&
-         matches_registered_subset(registry);
+  return matches_registered_subset(registry,true);
 }
 
 bool DurableSourceManifestV1::contains_ancestor(

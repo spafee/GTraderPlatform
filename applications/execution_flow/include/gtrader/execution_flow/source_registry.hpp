@@ -71,6 +71,9 @@ public:
   [[nodiscard]] SourceRegistryStatus status() const noexcept { return status_; }
   [[nodiscard]] const std::vector<RegisteredIngressSourceV1>& sources()
       const noexcept { return sources_; }
+  // Local membership backed by the bytes of the held registry descriptor.
+  [[nodiscard]] std::optional<std::vector<RegisteredIngressSourceV1>>
+  validated_registrations() const;
   [[nodiscard]] bool register_source(
       const execution::ExecutionIngressJournal& ingress);
   [[nodiscard]] std::optional<SourceRegistryCutV1> capture_cut() const;

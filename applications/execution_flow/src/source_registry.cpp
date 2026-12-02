@@ -147,6 +147,44 @@ std::vector<std::uint8_t> encode(const RegisteredIngressSourceV1& source) {
   put_u32(frame,kMarker);
   return frame;
 }
+
+bool registrations_match_disk(int descriptor,const std::filesystem::path& path,
+    const std::vector<RegisteredIngressSourceV1>& sources,
+    std::optional<std::size_t> torn_file_size={}) {
+  struct stat before{},after{};
+  if (!same_file(descriptor,path) || ::fstat(descriptor,&before)!=0 ||
+      before.st_size<0) return false;
+  const auto size=static_cast<std::size_t>(before.st_size);
+  if (torn_file_size && size!=*torn_file_size) return false;
+  std::vector<std::uint8_t> frame;
+  std::size_t offset{};
+  for (const auto& source:sources) {
+    const auto expected=encode(source);
+    if (expected.size()>size-offset) return false;
+    frame.resize(expected.size());
+    if (!read_exact(descriptor,offset,frame) || frame!=expected) return false;
+    offset+=frame.size();
+  }
+  if ((!torn_file_size && offset!=size) || !same_file(descriptor,path) ||
+      ::fstat(descriptor,&after)!=0 || before.st_size!=after.st_size)
+    return false;
+#ifdef __APPLE__
+  const auto& modified_before=before.st_mtimespec;
+  const auto& modified_after=after.st_mtimespec;
+  const auto& changed_before=before.st_ctimespec;
+  const auto& changed_after=after.st_ctimespec;
+#else
+  const auto& modified_before=before.st_mtim;
+  const auto& modified_after=after.st_mtim;
+  const auto& changed_before=before.st_ctim;
+  const auto& changed_after=after.st_ctim;
+#endif
+  return modified_before.tv_sec==modified_after.tv_sec &&
+      modified_before.tv_nsec==modified_after.tv_nsec &&
+      changed_before.tv_sec==changed_after.tv_sec &&
+      changed_before.tv_nsec==changed_after.tv_nsec;
+}
+
 bool decode(const std::vector<std::uint8_t>& frame,
             RegisteredIngressSourceV1& source) {
   if (frame.size()<kFixedSize || frame.size()>kFixedSize+kMaxPathSize ||
@@ -234,6 +272,13 @@ DurableIngressSourceRegistry::~DurableIngressSourceRegistry() {
 bool DurableIngressSourceRegistry::path_identity_matches() const noexcept {
   return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
 }
+std::optional<std::vector<RegisteredIngressSourceV1>>
+DurableIngressSourceRegistry::validated_registrations() const {
+  std::lock_guard lock(cut_mutex_);
+  if (!healthy_ || !registrations_match_disk(descriptor_,path_,sources_))
+    return std::nullopt;
+  return sources_;
+}
 std::optional<std::pair<std::uint64_t,std::uint64_t>>
 DurableIngressSourceRegistry::file_identity() const noexcept {
   struct stat info{};
@@ -287,8 +332,12 @@ void DurableIngressSourceRegistry::recover(SourceRegistryOpenMode mode) {
     offset+=length;
   }
   if (offset<size &&
-      (::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||
+      (!registrations_match_disk(descriptor_,path_,sources_,size) ||
+       ::ftruncate(descriptor_,static_cast<off_t>(offset))!=0 ||
        ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_))) {
+    fail(SourceRegistryStatus::IoError); return;
+  }
+  if (!registrations_match_disk(descriptor_,path_,sources_)) {
     fail(SourceRegistryStatus::IoError); return;
   }
   if (sources_.empty() && mode==SourceRegistryOpenMode::RecoverExisting) {
@@ -316,6 +365,9 @@ bool DurableIngressSourceRegistry::register_source(
   if (!ingress.path_identity_matches()) {
     fail(SourceRegistryStatus::SourceMismatch); return false;
   }
+  if (!registrations_match_disk(descriptor_,path_,sources_)) {
+    fail(SourceRegistryStatus::IoError); return false;
+  }
   for (const auto& existing : sources_) {
     if (same_registration(existing,source)) return true;
     if (same_stream(existing.stream,source.stream) ||
@@ -337,6 +389,10 @@ bool DurableIngressSourceRegistry::register_source(
     fail(SourceRegistryStatus::SourceMismatch); return false;
   }
   sources_.push_back(source);
+  if (!registrations_match_disk(descriptor_,path_,sources_)) {
+    sources_.pop_back();
+    fail(SourceRegistryStatus::IoError); return false;
+  }
   return true;
 }
 
@@ -406,15 +462,15 @@ RegisteredSourceOpenResultV1 open_registered_sources_observed(
     const DurableIngressSourceRegistry& registry,
     execution::IngressReconciliationVerifierV1 reconciliation_verifier,
     std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
-  if (!registry.path_identity_matches() || registry.sources().empty())
-    return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
   // Recovery callbacks can register another source. Hold our starting
   // membership by value across recovery and verify it again before return.
-  const auto registrations=registry.sources();
+  const auto registrations=registry.validated_registrations();
+  if (!registrations || registrations->empty())
+    return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
   OpenedIngressSourcesV1 opened;
-  opened.reserve(registrations.size());
-  for (std::size_t i=0;i<registrations.size();++i) {
-    const auto& source=registrations[i];
+  opened.reserve(registrations->size());
+  for (std::size_t i=0;i<registrations->size();++i) {
+    const auto& source=(*registrations)[i];
     struct stat before{},after{};
     if (::lstat(source.path.c_str(),&before)!=0)
       return {errno==ENOENT ? RegisteredSourceOpenStatusV1::MissingSource :
@@ -456,8 +512,8 @@ RegisteredSourceOpenResultV1 open_registered_sources_observed(
       return {RegisteredSourceOpenStatusV1::IdentityMismatch,i,{}};
     opened.push_back(std::move(journal));
   }
-  if (!registry.path_identity_matches() ||
-      !same_registrations(registrations,registry.sources()))
+  const auto current=registry.validated_registrations();
+  if (!current || !same_registrations(*registrations,*current))
     return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
   // Check the bytes observed during recovery after the last user callback.
   for (std::size_t i=0;i<opened.size();++i) {
@@ -495,13 +551,20 @@ PairDirectoryScan reconcile_registered_pair_directory(
     if (!journal->validated_wal_cut()) return {};
   for (const auto& journal : *opened)
     if (!journal->validates_recovery_admission()) return {};
+  runtime::RetirementPublicationFenceV1 publication_guard;
+  const auto registrations=registry.validated_registrations();
+  if (!registrations || registrations->size()!=opened->size()) return {};
   references.reserve(opened->size());
-  // A later source's policy can invalidate an earlier observed disk cut.
-  for (const auto& journal : *opened) {
-    if (!journal->observed_wal_matches_disk()) return {};
-    references.push_back(*journal);
+  // The policy callbacks can change either source bytes or membership.
+  for (std::size_t i=0;i<opened->size();++i) {
+    const auto& journal=*(*opened)[i];
+    const auto identity=journal.file_identity();
+    if (!identity || !journal.observed_wal_matches_disk() ||
+        !same_registration((*registrations)[i],
+            {journal.stream(),journal.path(),identity->device,identity->inode}))
+      return {};
+    references.push_back(journal);
   }
-  if (!registry.path_identity_matches()) return {};
   return reconcile_pair_directory(pairs_directory,oms,references);
 }
 

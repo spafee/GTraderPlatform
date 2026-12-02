@@ -1,5 +1,7 @@
 #include <gtrader/execution_flow/source_registry.hpp>
+#include <gtrader/execution_flow/source_manifest.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -8,6 +10,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -27,6 +30,8 @@ std::atomic<bool> replace_after_lstat{false};
 std::atomic<int> replaced_after_lstat{0};
 std::string prechecked_wal;
 std::string prechecked_backup;
+int registry_rewrite_fd{-1};
+const std::vector<char>* registry_rewrite_bytes{};
 }
 
 extern "C" int lstat(const char* path,struct stat* info) {
@@ -78,7 +83,16 @@ extern "C" int fsync(int descriptor) {
     std::memcpy(&result,&symbol,sizeof(result));
     return result;
   }();
-  return real_sync ? real_sync(descriptor) : -1;
+  const auto result=real_sync ? real_sync(descriptor) : -1;
+  if (result==0 && registry_rewrite_bytes && ::fstat(descriptor,&info)==0 &&
+      info.st_dev==target_device && info.st_ino==target_inode) {
+    const auto& bytes=*registry_rewrite_bytes;
+    registry_rewrite_bytes=nullptr;
+    assert(::pwrite(registry_rewrite_fd,bytes.data(),bytes.size(),0)==
+           static_cast<ssize_t>(bytes.size()));
+    assert(real_sync(registry_rewrite_fd)==0);
+  }
+  return result;
 }
 
 int main() {
@@ -422,6 +436,110 @@ int main() {
                                 RegistryUnavailable);
     const auto reopened=execution_flow::open_registered_sources_observed(registry);
     assert(reopened.sources && reopened.sources->size()==3);
+  }
+  {
+    using OpenStatus=execution_flow::RegisteredSourceOpenStatusV1;
+    const auto path=directory/"registry-content.gts";
+    const auto alternate_path=directory/"alternate-content.gts";
+    const auto wal=directory/"registry-content.wal";
+    execution_flow::DurableIngressSourceRegistry registry(path);
+    {
+      execution_flow::DurableIngressSourceRegistry alternate(alternate_path);
+      execution::ExecutionIngressJournal source(wal,{1,100,13,53});
+      assert(alternate.register_source(source));
+    }
+    {
+      execution::ExecutionIngressJournal source(wal,{1,100,13,52});
+      assert(registry.register_source(source));
+      const execution::TradeReportV1 fill{
+          {900,1,13,100,1,100,70,1},501,901,1,10,4001,7,99,
+          contracts::Side::Buy,1,100};
+      assert(source.append(fill).ack==execution::AckLevel::BusinessApplied);
+    }
+    const auto read=[](const fs::path& input) {
+      std::ifstream file(input,std::ios::binary);
+      assert(file);
+      return std::vector<char>(std::istreambuf_iterator<char>(file),{});
+    };
+    const auto original=read(path);
+    const auto replacement=read(alternate_path);
+    assert(original.size()==replacement.size() && original!=replacement);
+    const auto manifest=execution_flow::DurableSourceManifestV1::publish(
+        directory/"registry-content.gtm",1,registry,{{1,100,13,52}});
+    assert(manifest && manifest->matches(registry));
+    const auto rewrite=[&](const std::vector<char>& bytes) {
+      std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+      assert(file);
+      file.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+      file.close();
+      assert(file);
+    };
+    unsigned calls{};
+    const auto changed=execution_flow::open_registered_sources_observed(
+        registry,{},[&](const execution::TradeReportV1&) {
+          ++calls;
+          rewrite(replacement);
+          return true;
+        });
+    assert(calls==1 && read(path)==replacement);
+    assert(!changed.sources && changed.status==OpenStatus::RegistryUnavailable);
+    assert(!manifest->matches(registry) &&
+           !manifest->validates_registered_prefix(registry));
+    const auto already_changed=execution_flow::open_registered_sources_observed(
+        registry,{},[&](const execution::TradeReportV1&) {
+          ++calls;
+          return true;
+        });
+    assert(calls==1 && !already_changed.sources &&
+           already_changed.status==OpenStatus::RegistryUnavailable);
+    rewrite(original);
+    assert(manifest->matches(registry));
+    {
+      const auto reopened=execution_flow::open_registered_sources_observed(registry);
+      assert(reopened.sources && reopened.sources->size()==1);
+    }
+    {
+      const auto pairs=directory/"registry-proof-pairs";
+      assert(fs::create_directory(pairs));
+      oms::DurableReservationLedger oms(directory/"registry-proof.omj");
+      unsigned admissions{};
+      const auto scan=execution_flow::reconcile_registered_pair_directory(
+          pairs,oms,registry,{},[&](const execution::TradeReportV1&) {
+            if (++admissions==2) rewrite(replacement);
+            return true;
+          });
+      assert(admissions==2 && !scan.scanned);
+      rewrite(original);
+      assert(execution_flow::reconcile_registered_pair_directory(
+          pairs,oms,registry).scanned);
+    }
+    rewrite(replacement);
+    {
+      execution::ExecutionIngressJournal source(wal,{1,100,13,52});
+      assert(!registry.register_source(source));
+      assert(read(path)==replacement);
+    }
+    rewrite(original);
+    {
+      execution_flow::DurableIngressSourceRegistry recovered(
+          path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+      assert(recovered.healthy());
+      execution::ExecutionIngressJournal successor(
+          directory/"registry-next.wal",{1,100,13,54});
+      struct stat info{};
+      registry_rewrite_fd=::open(path.c_str(),O_RDWR);
+      assert(registry_rewrite_fd>=0 && ::fstat(registry_rewrite_fd,&info)==0);
+      target_device=info.st_dev;
+      target_inode=info.st_ino;
+      registry_rewrite_bytes=&replacement;
+      assert(!recovered.register_source(successor));
+      assert(!registry_rewrite_bytes && ::close(registry_rewrite_fd)==0);
+      registry_rewrite_fd=-1;
+      assert(!recovered.healthy() && recovered.sources().size()==1);
+      const auto disk=read(path);
+      assert(disk.size()>replacement.size() &&
+             std::equal(replacement.begin(),replacement.end(),disk.begin()));
+    }
   }
   fs::remove_all(directory);
 }
