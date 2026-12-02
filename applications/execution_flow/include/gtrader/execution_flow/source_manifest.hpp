@@ -39,7 +39,8 @@ class DurableSourceManifestV1 {
                      const std::vector<execution::IngressStreamV1>& required,
                      std::optional<std::array<std::uint64_t,4>> predecessor);
   [[nodiscard]] bool matches_registered_subset(
-      const DurableIngressSourceRegistry& registry) const;
+      const DurableIngressSourceRegistry& registry,
+      bool require_exact_membership=false) const;
   [[nodiscard]] bool permits_addition(
       std::uint64_t next_generation,
       const DurableIngressSourceRegistry& registry) const;
