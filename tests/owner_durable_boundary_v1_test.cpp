@@ -11,14 +11,32 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <cstring>
 #include <thread>
 #include <unistd.h>
 
 using namespace gtrader;
 
 namespace {
+bool tracing() { return std::getenv("GTRADER_TRACE_OWNER_BOUNDARY")!=nullptr; }
+
+void trace_marker(const char* marker) {
+  if (tracing())
+    assert(::write(STDERR_FILENO,marker,std::strlen(marker))==
+           static_cast<ssize_t>(std::strlen(marker)));
+}
+
+void inject_owner_io(const char* owner) {
+  const char* selected=std::getenv("GTRADER_TRACE_INJECT_OWNER");
+  if (selected && std::strcmp(selected,owner)==0) {
+    const int fd=::open("/dev/null",O_RDONLY);
+    if (fd>=0) ::close(fd);
+  }
+}
+
 template<class T,class Poll>
 std::optional<T> wait_for(Poll&& poll) {
   const auto deadline=std::chrono::steady_clock::now()+
@@ -90,6 +108,10 @@ bool causal_path_reaches_projection() {
   std::atomic<bool> pause_grc1{true};
   trading_sim::Grc1WorkerHooksV1 grc_hooks{};
   grc_hooks.pause_before_pop=&pause_grc1;
+  grc_hooks.before_io=[](void*,trading_sim::Grc1IoPointV1 point) noexcept {
+    if (point==trading_sim::Grc1IoPointV1::DataSync)
+      trace_marker("GTRADER_HOT_WORKER:grc1_sync\n");
+  };
   auto journal=std::make_shared<trading_sim::AsyncRiskOmsJournalWorkerV1>(
       grc_path,trading_sim::Grc1IdentityV1{7,11,*fingerprint},2,2,4,
       grc_hooks);
@@ -112,6 +134,10 @@ bool causal_path_reaches_projection() {
   std::atomic<bool> pause_outbox{true};
   ems::AsyncOutboxWorkerHooksV1 outbox_hooks{};
   outbox_hooks.pause_before_pop=&pause_outbox;
+  outbox_hooks.sync=[](int fd) {
+    trace_marker("GTRADER_HOT_WORKER:gro2_sync\n");
+    return ::fsync(fd);
+  };
   auto outbox=std::make_unique<ems::AsyncGrc1OutboxWorkerV1>(
       outbox_path,grc_path,claims,1,2,
       std::vector<std::shared_ptr<const ems::AsyncOutboxEvidenceV1>>{
@@ -119,6 +145,8 @@ bool causal_path_reaches_projection() {
   assert(outbox->start()==ems::AsyncOutboxStartStatusV1::Ready);
   assert(outbox->bind_owner());
 
+  trace_marker("GTRADER_HOT_BEGIN:business_route\n");
+  inject_owner_io("business");
   const trading_sim::RiskOmsCommandV1 command{
       1,11,candidate->intent,901,1,801};
   assert(gate->submit(command).status==
@@ -163,6 +191,7 @@ bool causal_path_reaches_projection() {
          fill->order_id==901 && fill->venue_session_id==31);
   assert(!gateway_sim::SimulatedGatewayV1::fill(
       response->plan,stream,1,702,602,32,2,100));
+  trace_marker("GTRADER_HOT_END:business_route\n");
   outbox->stop();
   assert(outbox->submit_fresh(72,*admitted->cut,0,31)==
          ems::AsyncOutboxSubmitStatusV1::NotReady);
@@ -218,10 +247,17 @@ bool causal_path_reaches_projection() {
     assert(recovered_outbox.healthy());
     execution_projection::BackgroundIngressResolverV1 resolver(
         recovered_outbox,*ingress_manifest,ingress_registry);
+    execution::AsyncIngressWorkerHooksV1 ingress_hooks{};
+    ingress_hooks.before_sync=[](int fd) {
+      trace_marker("GTRADER_HOT_WORKER:ingress_sync\n");
+      return ::fsync(fd);
+    };
     execution::AsyncIngressWorkerV1 ingress(
-        ingress_path,stream,ingress_file,2,2,2);
+        ingress_path,stream,ingress_file,2,2,2,ingress_hooks);
     assert(ingress.start()==execution::AsyncIngressStartStatusV1::Ready);
     assert(ingress.bind_owner());
+    trace_marker("GTRADER_HOT_BEGIN:ingress_owner\n");
+    inject_owner_io("ingress");
     assert(ingress.try_submit_trade(*report_slot)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto ingress_completion=wait_for<
@@ -232,6 +268,7 @@ bool causal_path_reaches_projection() {
     assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
     assert(bridge.try_publish(resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
+    trace_marker("GTRADER_HOT_END:ingress_owner\n");
     ingress.stop();
     execution::AsyncIngressWorkerV1 restarted(
         ingress_path,stream,ingress_file,2,2,2);
@@ -262,12 +299,14 @@ bool causal_path_reaches_projection() {
   report_slot=*fill;
   report_ready.store(true,std::memory_order_release);
   ingress_owner.join();
+  trace_marker("GTRADER_HOT_BEGIN:business_projection\n");
   auto taken=bridge.try_take();
   assert(taken.status==execution_projection::BridgeTakeStatusV1::Taken &&
          taken.event);
   execution_projection::AppliedIngressProjectionV1 projection(
       *state,stream,ingress_file);
   const auto applied=projection.apply(*taken.event);
+  trace_marker("GTRADER_HOT_END:business_projection\n");
   const bool success=applied.status==
           execution_projection::ApplyIngressStatusV1::Applied &&
       state->reserved_lots({1,10,99})==2 &&
