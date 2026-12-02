@@ -1860,6 +1860,13 @@ bool ExecutionIngressJournal::validates_recovery_admission() const {
 bool ExecutionIngressJournal::observed_wal_matches_disk() const {
   return healthy() && wal_cut_matches();
 }
+bool ExecutionIngressJournal::observed_wal_matches_disk(
+    const std::pair<std::uint64_t,std::uint32_t>& expected_cut) const {
+  return observed_wal_cut_ &&
+         observed_wal_cut_->size==expected_cut.first &&
+         observed_wal_cut_->checksum==expected_cut.second &&
+         observed_wal_matches_disk();
+}
 bool ExecutionIngressJournal::durable_report_matches(
     const TradeReportV1& report) const {
   if (!healthy_ || descriptor_<0 || !report.envelope.valid() ||

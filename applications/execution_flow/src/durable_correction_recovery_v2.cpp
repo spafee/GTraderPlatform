@@ -292,10 +292,10 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   }
   const auto original_cut=original_ingress.validated_wal_cut();
   const auto correction_cut=correction_ingress.validated_wal_cut();
-  if (!original_cut || !correction_cut ||
-      !corrections.healthy() || !oms.healthy() ||
-      !corrections.path_identity_matches() ||
-      !oms.path_identity_matches())
+  const auto correction_journal_cut=corrections.journal_position();
+  auto recovery_cut=journal_position();
+  if (!original_cut || !correction_cut || !correction_journal_cut ||
+      !recovery_cut || !oms.healthy() || !oms.path_identity_matches())
     return CorrectionFlowStatusV2::Mismatch;
   if (binding_.correction_file.device &&
       !corrections.matches_file_identity(binding_.correction_file))
@@ -356,7 +356,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   if (!raw_found)
     return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
                          : CorrectionFlowStatusV2::Pending;
-  if (!correction_ingress.validated_raw_correction_cut(*raw_found))
+  const auto raw_event=*raw_found;
+  if (!correction_ingress.validated_raw_correction_cut(raw_event))
     return CorrectionFlowStatusV2::Mismatch;
   const auto replay=corrections.replay_into(chains);
   if (replay!=execution::CorrectionStatusV2::Applied)
@@ -386,16 +387,17 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   });
   if (found==records.end()) return checkpointed_ ? CorrectionFlowStatusV2::Mismatch
                                                   : CorrectionFlowStatusV2::Pending;
-  const bool replacing=found->kind==execution::CorrectionKindV2::Replace;
-  const auto expected_lots=replacing ? found->replacement->quantity_lots : 0;
+  const auto event=*found;
+  const bool replacing=event.kind==execution::CorrectionKindV2::Replace;
+  const auto expected_lots=replacing ? event.replacement->quantity_lots : 0;
   const auto effective=chains.effective_lots(binding_.target);
-  if (found->source_key.tie()!=binding_.correction_source.tie() ||
-      found->target_source_key.tie()!=source.tie() ||
-      found->tie()!=raw_found->tie() ||
+  if (event.source_key.tie()!=binding_.correction_source.tie() ||
+      event.target_source_key.tie()!=source.tie() ||
+      event.tie()!=raw_event.tie() ||
       !effective || *effective!=expected_lots)
     return CorrectionFlowStatusV2::Mismatch;
   if (replacing) {
-    const auto& replacement=*found->replacement;
+    const auto& replacement=*event.replacement;
     if (replacement.account_id!=original->account_id ||
         replacement.instrument_id!=original->instrument_id ||
         replacement.side!=original->side ||
@@ -408,7 +410,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         binding_.oms_command_id,binding_.target.tenant_id,
         binding_.target.venue_id,binding_.target.venue_session_id,
         binding_.target.execution_id,binding_.correction_id,
-        original->quantity_lots,original->price_ticks,*found->replacement);
+        original->quantity_lots,original->price_ticks,*event.replacement);
     return oms.external_reverse_command_recorded(
         binding_.oms_command_id,binding_.target.tenant_id,
         binding_.target.venue_id,binding_.target.venue_session_id,
@@ -420,23 +422,41 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         original->venue_id,original->instrument_id,original->side,
         original->venue_session_id);
   };
-  const auto sources_match=[&] {
-    return original_ingress.validated_wal_cut()==original_cut &&
-           correction_ingress.validated_wal_cut()==correction_cut;
+  const bool reconciled=original_ingress.recovered_via_reconciliation(
+      original->envelope.producer_sequence);
+  const auto evidence_matches=[&] {
+    if (original_ingress.validated_wal_cut()!=original_cut ||
+        correction_ingress.validated_wal_cut()!=correction_cut)
+      return false;
+    if (reconciled) {
+      const auto reservation=original_ingress.reconciled_external_reservation(
+          *original);
+      // An already recorded Replace changes the stored fill quantity.
+      const auto lots=replacing && recorded()
+          ? expected_lots : original->quantity_lots;
+      if (!reservation || oms.external_fill_match(
+          binding_.target.tenant_id,binding_.target.venue_id,
+          binding_.target.venue_session_id,binding_.target.execution_id,
+          *reservation,lots)!=true)
+        return false;
+    }
+    return original_ingress.observed_wal_matches_disk(*original_cut) &&
+           correction_ingress.observed_wal_matches_disk(*correction_cut) &&
+           corrections.journal_position()==correction_journal_cut &&
+           oms.path_identity_matches() && journal_position()==recovery_cut;
   };
   if (checkpointed_) {
-    if (!recorded() || !sources_match() ||
-        !corrections.path_identity_matches() ||
-        !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
+    if (!recorded() || !evidence_matches())
+      return CorrectionFlowStatusV2::Mismatch;
     return CorrectionFlowStatusV2::Replay;
   }
-  if (!sources_match()) return CorrectionFlowStatusV2::Mismatch;
+  if (!evidence_matches()) return CorrectionFlowStatusV2::Mismatch;
   const auto result=replacing
       ? oms.replace_external_fill_v2(
           binding_.oms_command_id,binding_.target.tenant_id,
           binding_.target.venue_id,binding_.target.venue_session_id,
           binding_.target.execution_id,binding_.correction_id,
-          original->quantity_lots,original->price_ticks,*found->replacement)
+          original->quantity_lots,original->price_ticks,*event.replacement)
       : oms.reverse_external_fill_v2(
           binding_.oms_command_id,binding_.target.tenant_id,
           binding_.target.venue_id,binding_.target.venue_session_id,
@@ -447,9 +467,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   if (result!=oms::Status::Ok && result!=oms::Status::Replay)
     return CorrectionFlowStatusV2::OmsRejected;
   if (!recorded()) return CorrectionFlowStatusV2::Mismatch;
-  if (!sources_match() ||
-      !corrections.path_identity_matches() ||
-      !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
+  if (!evidence_matches()) return CorrectionFlowStatusV2::Mismatch;
   const auto marker=encode(2,binding_);
   if (!same_file(descriptor_,path_) || !write_frame(descriptor_,marker) ||
       ::fsync(descriptor_)!=0 || !same_file(descriptor_,path_)) {
@@ -457,7 +475,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
     return CorrectionFlowStatusV2::CheckpointIoError;
   }
   checkpointed_=true;
-  if (!sources_match()) return CorrectionFlowStatusV2::Mismatch;
+  (*recovery_cut)[2]+=marker.size();
+  if (!evidence_matches()) return CorrectionFlowStatusV2::Mismatch;
   return result==oms::Status::Ok ? CorrectionFlowStatusV2::Applied
                                  : CorrectionFlowStatusV2::Replay;
 }
