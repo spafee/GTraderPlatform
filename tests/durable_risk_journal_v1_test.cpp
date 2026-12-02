@@ -1,4 +1,7 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
+#include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
+#include <gtrader/positions/durable_position_checkpoint_v2.hpp>
+#include <gtrader/settlement/settlement_handoff_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -7,10 +10,234 @@
 #include <filesystem>
 #include <fstream>
 #include <fcntl.h>
+#include <memory>
 #include <string>
+#include <vector>
 #include <unistd.h>
 
+void test_v7_reconciliation_unblocks_risk_admission() {
+  using namespace gtrader;
+  std::string pattern="/tmp/gtrader-risk-v7-reconciled-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const auto ingress_path=dir/"fills.gtw";
+  const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  const execution::TradeReportV1 fill{
+      {700,1,7,90,1,100,70,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,4,100};
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::CreateIfMissing,{},
+        [](const execution::TradeReportV1&) { return false; });
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(ingress.healthy() && registry.register_source(ingress));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
+  }
+  execution_flow::DurableIngressSourceRegistry registry(
+      registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+      manifest_path);
+  assert(manifest && registry.healthy());
+  bool authority_valid=true;
+  const auto verifier=[&](const execution::TradeReportV1& candidate,
+      const execution::IngressReconciliationWitnessV1& witness) {
+    return authority_valid && candidate.execution_id==500 &&
+           witness.authority_bytes==std::vector<std::uint8_t>({1,2,3});
+  };
+  auto risk=std::make_unique<risk::DurableQuantityRiskLedgerV1>(
+      dir/"risk.grk",*manifest,registry,
+      risk::RiskJournalOpenModeV1::CreateIfMissing,
+      std::vector<risk::RiskCorrectionEvidenceV1>{},verifier);
+  assert(risk->healthy() && risk->set_limit({1,10,99},5));
+  oms::DurableReservationLedger oms(dir/"orders.omj");
+  risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(
+      dir/"risk.grcp",77);
+  positions::DurablePositionCheckpointV2 position_checkpoint(
+      dir/"position.gpc2",75);
+  assert(oms.healthy() && risk_checkpoint.healthy() &&
+         position_checkpoint.healthy());
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},
+        [](const execution::TradeReportV1&) { return false; });
+    assert(ingress.healthy());
+    assert(risk_checkpoint.capture(*manifest,registry,*risk,oms,{&ingress},{}));
+    assert(position_checkpoint.capture(1,*manifest,registry,oms,{},
+        {&ingress}));
+    assert(ingress.commit_raw_trade(fill).status==
+           execution::IngressAppendStatus::RawDurable);
+    assert(!risk_checkpoint.verify(*manifest,registry,*risk,oms,
+        {&ingress},{}));
+    assert(!position_checkpoint.verify(*manifest,registry,oms,{},
+        {&ingress}));
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position_checkpoint,{}, {&ingress},{}));
+  }
+  const contracts::ExecutionIntentV1 intent{
+      100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+  assert(risk->admit(1,intent).status==
+         risk::AdmissionStatusV1::CorrectionPending);
+  {
+    execution::ExecutionIngressJournal pending(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{}, {},verifier);
+    assert(!pending.healthy() && pending.validated_unclassified_raw_cut());
+    const execution::IngressReconciliationWitnessV1 witness{1,
+        *pending.validated_unclassified_raw_cut(),{1,2,3}};
+    assert(pending.reconcile_unclassified_raw(witness).status==
+           execution::IngressAppendStatus::ReconciliationCommitted);
+  }
+  {
+    execution::ExecutionIngressJournal recovered(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{}, {},verifier);
+    assert(recovered.healthy() && recovered.ledger().snapshot().size()==1);
+    authority_valid=false;
+    assert(risk->admit(1,intent).status==
+           risk::AdmissionStatusV1::CorrectionPending);
+    authority_valid=true;
+    assert(risk->admit(1,intent).status==risk::AdmissionStatusV1::Accepted);
+    authority_valid=false;
+    auto next=intent;
+    next.intent_id++;
+    assert(risk->admit(2,next).status==
+           risk::AdmissionStatusV1::CorrectionPending);
+  }
+  risk.reset();
+  authority_valid=true;
+  {
+    risk::DurableQuantityRiskLedgerV1 unverified(dir/"risk.grk",*manifest,
+        registry,risk::RiskJournalOpenModeV1::RecoverExisting);
+    assert(!unverified.healthy());
+  }
+  risk::DurableQuantityRiskLedgerV1 reopened(dir/"risk.grk",*manifest,
+      registry,risk::RiskJournalOpenModeV1::RecoverExisting,{},verifier);
+  assert(reopened.healthy());
+  auto next=intent;
+  next.intent_id++;
+  next.open_quantity_lots=1;
+  authority_valid=false;
+  assert(reopened.admit(3,next).status==
+         risk::AdmissionStatusV1::CorrectionPending);
+  authority_valid=true;
+  assert(reopened.admit(3,next).status==risk::AdmissionStatusV1::Accepted);
+  std::filesystem::remove_all(dir);
+}
+
+void test_mixed_v8_v9_risk_restart_requires_both_authorities() {
+  using namespace gtrader;
+  std::string pattern="/tmp/gtrader-risk-mixed-v8-v9-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const auto ingress_path=dir/"fills.gtw";
+  const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
+  const auto risk_path=dir/"risk.grk";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  const execution::TradeReportV1 legacy{
+      {699,1,7,90,1,99,69,1},501,900,1,10,4001,7,99,
+      contracts::Side::Buy,1,100};
+  const execution::TradeReportV1 historical{
+      {700,1,7,90,2,100,70,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,1,100};
+  const auto admit_legacy=[](const execution::TradeReportV1& report) {
+    return report.execution_id==501;
+  };
+  const auto verify_v9=[](const execution::TradeReportV1& report,
+      const execution::IngressReconciliationWitnessV1& witness) {
+    return report.execution_id==500 &&
+           witness.authority_bytes==std::vector<std::uint8_t>({1,2,3});
+  };
+  {
+    execution::ExecutionIngressJournal journal(ingress_path,stream);
+    execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    assert(journal.healthy() && registry.register_source(journal));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
+  }
+  execution_flow::DurableIngressSourceRegistry registry(
+      registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+      manifest_path);
+  assert(manifest);
+  {
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
+    assert(risk.healthy() && risk.set_limit({1,10,99},5));
+  }
+  {
+    execution::ExecutionIngressJournal journal(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},admit_legacy,verify_v9);
+    assert(journal.healthy());
+    assert(journal.commit_raw_trade(legacy).status==
+           execution::IngressAppendStatus::RawDurable);
+    assert(journal.classify_raw_trade().status==
+           execution::IngressAppendStatus::BusinessApplied);
+    assert(journal.commit_raw_trade(historical).status==
+           execution::IngressAppendStatus::RawDurable);
+  }
+  {
+    execution::ExecutionIngressJournal pending(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},admit_legacy,verify_v9);
+    assert(!pending.healthy() && pending.validated_unclassified_raw_cut());
+    const execution::IngressReconciliationWitnessV1 witness{1,
+        *pending.validated_unclassified_raw_cut(),{1,2,3}};
+    assert(pending.reconcile_unclassified_raw(witness).status==
+           execution::IngressAppendStatus::ReconciliationCommitted);
+  }
+  {
+    risk::DurableQuantityRiskLedgerV1 missing_v8(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_v9);
+    assert(!missing_v8.healthy());
+  }
+  {
+    risk::DurableQuantityRiskLedgerV1 missing_v9(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting,{}, {},admit_legacy);
+    assert(!missing_v9.healthy());
+  }
+  {
+    risk::DurableQuantityRiskLedgerV1 recovered(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_v9,admit_legacy);
+    assert(recovered.healthy());
+    const contracts::ExecutionIntentV1 intent{
+        101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
+    assert(recovered.admit(1,intent).status==
+           risk::AdmissionStatusV1::Accepted);
+    auto conflict=historical;
+    conflict.envelope.event_id=701;
+    conflict.envelope.producer_sequence=3;
+    {
+      execution::ExecutionIngressJournal journal(ingress_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},admit_legacy,verify_v9);
+      assert(journal.healthy() && journal.commit_raw_trade(conflict).status==
+             execution::IngressAppendStatus::RawDurable);
+    }
+    {
+      execution::ExecutionIngressJournal pending(ingress_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},admit_legacy,verify_v9);
+      assert(!pending.healthy() && pending.validated_unclassified_raw_cut());
+      const execution::IngressReconciliationWitnessV1 witness{1,
+          *pending.validated_unclassified_raw_cut(),{1,2,3}};
+      assert(pending.reconcile_unclassified_raw(witness).status==
+             execution::IngressAppendStatus::ReconciliationCommitted);
+    }
+    {
+      execution::ExecutionIngressJournal rejected(ingress_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},admit_legacy,verify_v9);
+      assert(!rejected.healthy() && rejected.recovery_status()==
+          execution::JournalRecoveryStatus::BusinessConflict);
+    }
+    auto next=intent;
+    next.intent_id++;
+    assert(recovered.admit(2,next).status==
+           risk::AdmissionStatusV1::CorrectionPending);
+  }
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
+  test_v7_reconciliation_unblocks_risk_admission();
+  test_mixed_v8_v9_risk_restart_requires_both_authorities();
   using namespace gtrader;
   std::string pattern="/tmp/gtrader-durable-risk-XXXXXX";
   assert(::mkdtemp(pattern.data()));

@@ -4,6 +4,7 @@
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/execution/fact_ledger.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/execution_flow/materialized_baseline_format_v1.hpp>
 #include <gtrader/execution_flow/cumulative_baseline_format_v2.hpp>
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -88,6 +90,8 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
                       std::uint64_t,std::uint64_t>,Fields>
       pending_corrections_;
   std::vector<RiskCorrectionEvidenceV1> correction_evidence_;
+  execution::IngressReconciliationVerifierV1 reconciliation_verifier_;
+  std::function<bool(const execution::TradeReportV1&)> recovery_admission_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,CorrectionFields>
       correction_bindings_;
@@ -118,13 +122,17 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       BaselineState state,
-      std::vector<RiskCorrectionEvidenceV1> correction_evidence);
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+      execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+      std::function<bool(const execution::TradeReportV1&)> recovery_admission);
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       int read_only_descriptor,
       std::vector<RiskCorrectionEvidenceV1> correction_evidence,
-      const std::vector<const execution::ExecutionIngressJournal*>& sources);
+      const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+      std::function<bool(const execution::TradeReportV1&)> recovery_admission);
   [[nodiscard]] bool ready_to_write();
   [[nodiscard]] bool journal_cut_matches() const;
   [[nodiscard]] bool persist(std::uint16_t type,const Fields& fields);
@@ -154,7 +162,10 @@ public:
       const execution_flow::RetiredLineageProofV1& proof,
       const std::vector<const execution::ExecutionIngressJournal*>&
           active_sources,
-      std::vector<RiskCorrectionEvidenceV1> correction_evidence={});
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence={},
+      execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+      std::function<bool(const execution::TradeReportV1&)>
+          recovery_admission={});
   [[nodiscard]] static std::unique_ptr<DurableQuantityRiskLedgerV1>
   recover_from_cumulative_baseline(std::filesystem::path path,
       const execution_flow::DurableSourceManifestV1& manifest,
@@ -163,12 +174,18 @@ public:
       const execution_flow::HistoricalBaselineReferenceV2& reference,
       const std::vector<const execution::ExecutionIngressJournal*>&
           active_sources,
-      std::vector<RiskCorrectionEvidenceV1> correction_evidence={});
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence={},
+      execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+      std::function<bool(const execution::TradeReportV1&)>
+          recovery_admission={});
   DurableQuantityRiskLedgerV1(std::filesystem::path path,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       RiskJournalOpenModeV1 mode=RiskJournalOpenModeV1::CreateIfMissing,
-      std::vector<RiskCorrectionEvidenceV1> correction_evidence={});
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence={},
+      execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+      std::function<bool(const execution::TradeReportV1&)>
+          recovery_admission={});
   ~DurableQuantityRiskLedgerV1();
   DurableQuantityRiskLedgerV1(const DurableQuantityRiskLedgerV1&)=delete;
   DurableQuantityRiskLedgerV1& operator=(

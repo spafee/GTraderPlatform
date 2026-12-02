@@ -94,6 +94,19 @@ public:
       const execution::ExecutionIngressJournal& ingress,
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry) const;
+  [[nodiscard]] std::optional<execution::IngressReconciliationWitnessV1>
+  reconciliation_witness_for_raw(
+      const execution::ExecutionIngressJournal& ingress,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) const;
+  // External authority half of V9 verification. Journal separately checks
+  // the named WAL and its full V7 prefix against witness.raw.
+  [[nodiscard]] bool verifies_reconciliation_witness(
+      const execution::TradeReportV1& report,
+      const execution::IngressReconciliationWitnessV1& witness,
+      const std::filesystem::path& ingress_path,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) const;
 };
 
 } // namespace gtrader::ems

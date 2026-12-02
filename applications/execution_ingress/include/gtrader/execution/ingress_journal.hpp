@@ -46,7 +46,8 @@ enum class IngressAppendStatus : std::uint8_t {
   UnsupportedVersion,
   NotHealthy,
   RawDurable,
-  AdmissionUnavailable
+  AdmissionUnavailable,
+  ReconciliationCommitted
 };
 
 enum class JournalRecoveryStatus : std::uint8_t {
@@ -74,6 +75,16 @@ struct IngressUnclassifiedRawCutV1 {
   std::uint64_t event_id{},sequence{},byte_size{};
   std::uint32_t prefix_crc32{},frame_crc32{};
 };
+
+// The Journal persists this value but does not interpret authority_bytes.
+// A versioned external verifier must bind them to durable route authority.
+struct IngressReconciliationWitnessV1 {
+  std::uint16_t version{1};
+  IngressUnclassifiedRawCutV1 raw{};
+  std::vector<std::uint8_t> authority_bytes;
+};
+using IngressReconciliationVerifierV1=std::function<bool(
+    const TradeReportV1&,const IngressReconciliationWitnessV1&)>;
 
 // A fully classified raw-sequence boundary at a committed GTW6 frame end.
 // It is a WAL byte prefix, not a consumer checkpoint or a correction proof.
@@ -136,6 +147,8 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   std::function<int(int)> before_sync_;
   std::function<bool(const TradeReportV1&)> recovery_admission_;
+  std::function<bool(const TradeReportV1&,
+      const IngressReconciliationWitnessV1&)> reconciliation_verifier_;
   IngressStreamV1 stream_;
   int descriptor_{-1};
   bool healthy_{};
@@ -185,7 +198,10 @@ public:
                           IngressOpenMode mode=IngressOpenMode::CreateIfMissing,
                           std::optional<IngressFileIdentityV1> expected_file={},
                           std::function<bool(const TradeReportV1&)>
-                              recovery_admission={});
+                              recovery_admission={},
+                          std::function<bool(const TradeReportV1&,
+                              const IngressReconciliationWitnessV1&)>
+                              reconciliation_verifier={});
   ~ExecutionIngressJournal();
 
   ExecutionIngressJournal(const ExecutionIngressJournal&) = delete;
@@ -198,6 +214,8 @@ public:
   [[nodiscard]] IngressAppendResult commit_raw_trade(
       const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult classify_raw_trade();
+  [[nodiscard]] IngressAppendResult reconcile_unclassified_raw(
+      const IngressReconciliationWitnessV1& witness);
   [[nodiscard]] std::optional<TradeReportV1> unclassified_raw_report()
       const noexcept {
     return pending_ && pending_->raw_unclassified ?
@@ -232,7 +250,9 @@ public:
   // concurrently changing snapshot is unavailable to admission callers.
   [[nodiscard]] static std::optional<std::vector<ExecutionCorrectionV2>>
   observed_raw_corrections(const std::filesystem::path& path,
-      IngressStreamV1 stream,IngressFileIdentityV1 identity);
+      IngressStreamV1 stream,IngressFileIdentityV1 identity,
+      IngressReconciliationVerifierV1 reconciliation_verifier={},
+      std::function<bool(const TradeReportV1&)> recovery_admission={});
   // The exact WAL prefix observed immediately after a raw correction commit
   // or after recovery. Returns unavailable if that prefix changed in place.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>

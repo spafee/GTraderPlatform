@@ -610,6 +610,10 @@ if(BUILD_TESTING)
     COMMAND gtrader_owner_durable_boundary_v1_test)
   set_tests_properties(owner_durable_invalid_execution_raw_v1 PROPERTIES
     ENVIRONMENT "GTRADER_TEST_INVALID_EXECUTION_RAW=1")
+  add_test(NAME owner_durable_reconciled_raw_v1
+    COMMAND gtrader_owner_durable_boundary_v1_test)
+  set_tests_properties(owner_durable_reconciled_raw_v1 PROPERTIES
+    ENVIRONMENT "GTRADER_TEST_RECONCILED_RAW=1")
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -622,7 +626,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)
   target_link_libraries(gtrader_durable_risk_journal_v1_test PRIVATE
-    gtrader_risk_sim gtrader_execution_flow)
+    gtrader_risk_sim gtrader_execution_flow gtrader_settlement_handoff)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_risk_journal_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

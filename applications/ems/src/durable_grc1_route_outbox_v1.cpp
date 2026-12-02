@@ -1,8 +1,10 @@
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <set>
+#include <sys/stat.h>
 #include <thread>
 #include <tuple>
 
@@ -44,6 +46,45 @@ bool same_raw_cut(const execution::IngressUnclassifiedRawCutV1& a,
                a.byte_size,a.prefix_crc32,a.frame_crc32)==
       std::tie(b.file.device,b.file.inode,b.event_id,b.sequence,
                b.byte_size,b.prefix_crc32,b.frame_crc32);
+}
+std::array<std::uint64_t,18> report_fields(
+    const execution::TradeReportV1& report) noexcept {
+  const auto& e=report.envelope;
+  return {e.event_id,e.tenant_id,e.partition_key,e.producer_id,
+      e.producer_sequence,e.correlation_id,e.causation_id,e.schema_version,
+      report.execution_id,report.order_id,report.order_revision,
+      report.account_id,report.venue_session_id,report.venue_id,
+      report.instrument_id,static_cast<std::uint64_t>(report.side),
+      report.quantity_lots,std::bit_cast<std::uint64_t>(report.price_ticks)};
+}
+std::optional<std::vector<std::uint8_t>> authority_bytes(
+    const Gro2RecordV1& ready,const execution::TradeReportV1& report) {
+  const auto frame=encode_gro2(ready);
+  if (!frame) return std::nullopt;
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(4+frame->size()+18*8);
+  bytes.insert(bytes.end(),{'G','R','W','1'});
+  bytes.insert(bytes.end(),frame->begin(),frame->end());
+  for (const auto value:report_fields(report))
+    for (int shift=56;shift>=0;shift-=8)
+      bytes.push_back(static_cast<std::uint8_t>(value>>shift));
+  return bytes;
+}
+std::optional<Gro2RecordV1> authority_ready(
+    const execution::IngressReconciliationWitnessV1& witness,
+    const execution::TradeReportV1& report) {
+  constexpr std::size_t kSize=4+Gro2FrameV1{}.size()+18*8;
+  if (witness.version!=1 || witness.authority_bytes.size()!=kSize ||
+      !std::equal(witness.authority_bytes.begin(),
+          witness.authority_bytes.begin()+4,"GRW1"))
+    return std::nullopt;
+  const auto frame=std::span<const std::uint8_t>(
+      witness.authority_bytes.data()+4,Gro2FrameV1{}.size());
+  const auto ready=decode_gro2(frame);
+  if (!ready || ready->kind!=Gro2KindV1::Ready || ready->version!=2)
+    return std::nullopt;
+  return authority_bytes(*ready,report)==witness.authority_bytes ?
+      ready : std::nullopt;
 }
 bool matches_raw_report_plan(const execution::TradeReportV1& report,
                              const RoutePlanV1& plan) noexcept {
@@ -466,6 +507,90 @@ DurableGrc1RouteOutboxV1::session_bound_unknown_plan_for_raw(
       current->fields!=ready->fields || !current_raw ||
       !same_raw_cut(*raw,*current_raw)) return std::nullopt;
   return plan;
+}
+
+std::optional<execution::IngressReconciliationWitnessV1>
+DurableGrc1RouteOutboxV1::reconciliation_witness_for_raw(
+    const execution::ExecutionIngressJournal& ingress,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry) const {
+  const auto plan=session_bound_unknown_plan_for_raw(
+      ingress,manifest,registry);
+  const auto report=ingress.unclassified_raw_report();
+  const auto raw=ingress.validated_unclassified_raw_cut();
+  if (!plan || !report || !raw ||
+      plan->plan_id!=report->envelope.correlation_id) return std::nullopt;
+  const auto ready=wal_.ready(plan->plan_id);
+  if (!ready || ready->kind!=Gro2KindV1::Ready || ready->version!=2)
+    return std::nullopt;
+  const auto bytes=authority_bytes(*ready,*report);
+  if (!bytes) return std::nullopt;
+  execution::IngressReconciliationWitnessV1 witness{1,*raw,*bytes};
+  const auto current_raw=ingress.validated_unclassified_raw_cut();
+  if (!current_raw || !same_raw_cut(*raw,*current_raw) ||
+      !verifies_reconciliation_witness(*report,witness,ingress.path(),
+          manifest,registry)) return std::nullopt;
+  return witness;
+}
+
+bool DurableGrc1RouteOutboxV1::verifies_reconciliation_witness(
+    const execution::TradeReportV1& report,
+    const execution::IngressReconciliationWitnessV1& witness,
+    const std::filesystem::path& ingress_path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry) const {
+  const auto expected=authority_ready(witness,report);
+  const auto plan_id=report.envelope.correlation_id;
+  const auto ready=wal_.ready(plan_id);
+  const auto plan=session_bound_unknown_plan(plan_id);
+  const auto& raw=witness.raw;
+  struct stat named{};
+  if (!expected || !ready || !plan ||
+      ready->kind!=Gro2KindV1::Ready || ready->version!=2 ||
+      ready->fields!=expected->fields ||
+      !wal_.healthy() || !wal_.path_identity_matches() ||
+      !matches_raw_report_plan(report,*plan) ||
+      raw.stream.tenant_id!=report.envelope.tenant_id ||
+      raw.stream.producer_id!=report.envelope.producer_id ||
+      raw.stream.partition_key!=report.envelope.partition_key ||
+      !raw.stream.epoch || !raw.file.device || !raw.file.inode ||
+      raw.event_id!=report.envelope.event_id ||
+      raw.sequence!=report.envelope.producer_sequence ||
+      !raw.byte_size ||
+      ::lstat(ingress_path.c_str(),&named)!=0 ||
+      !S_ISREG(named.st_mode) ||
+      static_cast<std::uint64_t>(named.st_dev)!=raw.file.device ||
+      static_cast<std::uint64_t>(named.st_ino)!=raw.file.inode ||
+      !manifest.healthy() || !registry.healthy() ||
+      !registry.path_identity_matches() ||
+      manifest.required().size()!=1 || registry.sources().size()!=1 ||
+      !manifest.matches(registry)) return false;
+  const auto& f=ready->fields;
+  const auto manifest_file=manifest.file_identity();
+  const auto& registered=registry.sources().front();
+  if (f[0]!=plan_id || f[2]!=raw.stream.tenant_id ||
+      f[34]!=manifest.generation() ||
+      f[35]!=manifest_file.first || f[36]!=manifest_file.second ||
+      f[44]!=path_hash(manifest.path()) ||
+      f[45]!=path_hash(registry.path()) ||
+      !same_stream(manifest.required().front(),raw.stream) ||
+      !same_stream(registered.stream,raw.stream) ||
+      registered.path!=ingress_path ||
+      registered.device!=raw.file.device ||
+      registered.inode!=raw.file.inode) return false;
+  const auto cut=registry.capture_cut();
+  if (!cut || cut->version!=1 ||
+      f[37]!=cut->device || f[38]!=cut->inode ||
+      f[39]!=cut->byte_size || f[40]!=cut->prefix_crc32 ||
+      !registry.verify_cut(*cut,
+          execution_flow::SourceCutMatchMode::Exact) ||
+      !manifest.matches(registry) ||
+      wal_.unknown(plan_id)!=true) return false;
+  const auto current=wal_.ready(plan_id);
+  return current && current->kind==ready->kind &&
+      current->version==ready->version &&
+      current->fields==ready->fields &&
+      wal_.healthy() && wal_.path_identity_matches();
 }
 
 } // namespace gtrader::ems
