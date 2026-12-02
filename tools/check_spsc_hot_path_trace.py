@@ -81,7 +81,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--window", required=True,
-                        choices=("bridge_take_apply", "gateway_claim"))
+                        choices=("bridge_take_apply", "gateway_claim", "strategy_owner"))
     parser.add_argument("--inject", action="store_true")
     args = parser.parse_args()
     try:

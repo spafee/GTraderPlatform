@@ -260,11 +260,12 @@ target_link_libraries(gtrader_source_retirement_sim PUBLIC
   gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
 add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp
-  applications/strategy_sim/src/durable_quote_decision_v1.cpp)
+  applications/strategy_sim/src/durable_quote_decision_v1.cpp
+  applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_sim PUBLIC
-  gtrader_contracts gtrader_market_reference)
+  gtrader_contracts gtrader_market_reference gtrader_partition_runtime)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_strategy_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -696,6 +697,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME durable_quote_decision_v1
     COMMAND gtrader_durable_quote_decision_v1_test)
+  add_executable(gtrader_strategy_quote_event_loop_v1_test
+    tests/strategy_quote_event_loop_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_quote_event_loop_v1_test PRIVATE
+    gtrader_strategy_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_quote_event_loop_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_quote_event_loop_v1
+    COMMAND gtrader_strategy_quote_event_loop_v1_test)
   add_executable(gtrader_in_memory_partition_executor_v1_test
     tests/in_memory_partition_executor_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_partition_executor_v1_test PRIVATE
