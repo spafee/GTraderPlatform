@@ -4,14 +4,94 @@
 #include <gtrader/oms/reservation_ledger.hpp>
 
 #include <cassert>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace gtrader;
 
+namespace {
+
+std::string wal_bytes(const std::filesystem::path& path) {
+  std::ifstream input(path,std::ios::binary);
+  assert(input);
+  return {std::istreambuf_iterator<char>(input),{}};
+}
+
+void test_confirmed_external_rechecks_v9_authority() {
+  using namespace execution;
+  char pattern[]="/tmp/gtrader-oms-witness-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const std::filesystem::path dir(pattern);
+  const auto ingress_path=dir/"ingress.gtw";
+  const auto oms_path=dir/"orders.oms";
+  const IngressStreamV1 stream{1,90,7,42};
+  const TradeReportV1 fill{{1,1,7,90,1,800,700,1},900,2001,1,10,
+      4001,7,99,contracts::Side::Buy,10,100};
+  {
+    ExecutionIngressJournal journal(ingress_path,stream,{},
+        IngressOpenMode::CreateIfMissing,{},
+        [](const TradeReportV1&) { return false; });
+    assert(journal.commit_raw_trade(fill).status==IngressAppendStatus::RawDurable);
+  }
+  bool authorized=true;
+  const auto verify=[&](const TradeReportV1& report,
+                        const IngressReconciliationWitnessV1& witness) {
+    return authorized && report.execution_id==fill.execution_id &&
+        witness.authority_bytes==std::vector<std::uint8_t>{1};
+  };
+  {
+    ExecutionIngressJournal pending(ingress_path,stream,{},
+        IngressOpenMode::RecoverExisting,{},{},verify);
+    const auto cut=pending.validated_unclassified_raw_cut();
+    assert(cut);
+    assert(pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+           IngressAppendStatus::ReconciliationCommitted);
+  }
+  {
+    ExecutionIngressJournal ingress(ingress_path,stream,{},
+        IngressOpenMode::RecoverExisting,{},{},verify);
+    oms::DurableReservationLedger orders(oms_path);
+    assert(orders.add({1,2001,1,10,7,99,80,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(orders.reserve_external(70,1,2001,1,7001,60)==oms::Status::Ok);
+    const auto confirm=[&] {
+      return execution_flow::apply_confirmed_external(
+          orders,ingress,{1,2001,1,7001},runtime::identity_of(fill.envelope),72);
+    };
+    const auto reserved=wal_bytes(oms_path);
+    assert(ingress.durable_report_matches(fill));
+    authorized=false;
+    assert(ingress.healthy() && !ingress.durable_report_matches(fill));
+    assert(confirm()==execution_flow::FlowStatus::NotCommitted);
+    assert(wal_bytes(oms_path)==reserved);
+    const auto after_denial=orders.snapshot(1,2001);
+    assert(after_denial && after_denial->executed==0 && after_denial->external==60);
+
+    authorized=true;
+    assert(confirm()==execution_flow::FlowStatus::Applied);
+    assert(confirm()==execution_flow::FlowStatus::Replay);
+    const auto applied=wal_bytes(oms_path);
+    assert(applied!=reserved);
+    authorized=false;
+    assert(confirm()==execution_flow::FlowStatus::NotCommitted);
+    assert(wal_bytes(oms_path)==applied);
+    const auto after_replay=orders.snapshot(1,2001);
+    assert(after_replay && after_replay->executed==10 && after_replay->external==50);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+} // namespace
+
 int main() {
+  test_confirmed_external_rechecks_v9_authority();
   const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
       contracts::Side::Buy,110,80,3101};
   const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
