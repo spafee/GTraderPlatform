@@ -209,7 +209,7 @@ bool valid_view(const Cut& cut,const Token& token,
   }
   for (const auto& line:lines) {
     std::uint64_t lots=line.original.quantity_lots;
-    std::optional<std::int64_t> price=line.original.price_ticks;
+    auto price=line.original.price_ticks;
     if (line.correction) {
       const auto& correction=*line.correction;
       const auto& source=correction.source_key;
@@ -246,10 +246,12 @@ bool valid_view(const Cut& cut,const Token& token,
         price=replacement.price_ticks;
       } else {
         lots=0;
-        price.reset();
+        price=0;
       }
     }
-    if (line.effective_lots!=lots || line.effective_price_ticks!=price)
+    if (line.effective_lots!=lots ||
+        line.effective_price_ticks.has_value()!=(price>0) ||
+        line.effective_price_ticks.value_or(0)!=price)
       return false;
   }
   for (const auto& [key,source]:sources) {
