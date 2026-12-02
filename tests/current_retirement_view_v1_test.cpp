@@ -16,6 +16,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
+#include <functional>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <string>
@@ -95,12 +96,14 @@ int main() {
       {700,1,7,90,1,800,700,1},500,901,1,10,4001,7,99,
       contracts::Side::Buy,4,90};
   std::uint64_t witnessed_reservation=801;
+  std::function<void()> observe_verification;
   const auto verify_old=[&](const execution::TradeReportV1& report,
       const execution::IngressReconciliationWitnessV1& witness) {
     using Verification=execution::IngressReconciliationVerificationV1;
     if (report.execution_id!=fill.execution_id ||
         witness.authority_bytes!=std::vector<std::uint8_t>{1})
       return Verification(false);
+    if (observe_verification) observe_verification();
     return Verification::for_external_reservation(witnessed_reservation);
   };
   execution::ExecutionCorrectionV2 reverse{
@@ -530,6 +533,30 @@ int main() {
         transition->path(),retired->path(),anchor->path(),*covered,registry,
         *latest,anchor_cut);
     assert(baseline_proof);
+    {
+      unsigned verifications{};
+      observe_verification=[&] { ++verifications; };
+      const auto read_origin=[&] {
+        return source_retirement::MaterializedBaselineV1::recover(
+            dir/"baseline.ghb",baseline->reference().baseline_cut,
+            *baseline_proof,*covered,current);
+      };
+      assert(read_origin());
+      const auto last_verification=verifications;
+      assert(last_verification>0);
+      verifications=0;
+      bool replaced=false;
+      observe_verification=[&] {
+        if (++verifications!=last_verification) return;
+        fs::rename(dir/"baseline.ghb",dir/"detached.ghb");
+        fs::copy_file(dir/"detached.ghb",dir/"baseline.ghb");
+        replaced=true;
+      };
+      assert(!read_origin() && replaced);
+      observe_verification={};
+      fs::rename(dir/"detached.ghb",dir/"baseline.ghb");
+      assert(read_origin());
+    }
     int sync_calls{};
     assert(!source_retirement::MaterializedBaselineV1::publish(
         dir/"uncertain-seal.ghb",*retired,*anchor,*transition,history,
