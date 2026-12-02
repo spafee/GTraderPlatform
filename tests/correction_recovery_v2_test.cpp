@@ -104,12 +104,17 @@ int main() {
     std::filesystem::rename(moved_recovery,binding_path);
     assert(oms.snapshot(1,901)->executed==0);
   }
+  enum class SourceAuthority { Ordinary, TypedV9, ReportOnlyV9 };
   enum class V9Fault { None, DetachCorrection, DetachCheckpoint, AppendCorrection };
-  const auto verify_v9_route=[&](const char* name,bool typed,
-                                 std::uint64_t booked_reservation,
-                                 bool replacing=false,
-                                 V9Fault fault=V9Fault::None,
-                                 bool oms_ahead=false) {
+  struct CorrectionCase {
+    SourceAuthority authority{SourceAuthority::TypedV9};
+    std::uint64_t booked_reservation{801},booked_order{901};
+    V9Fault fault{V9Fault::None};
+    bool replacing{},oms_ahead{};
+  };
+  const auto verify_route=[&](const char* name,const CorrectionCase& options) {
+    const bool v9=options.authority!=SourceAuthority::Ordinary;
+    bool typed=options.authority==SourceAuthority::TypedV9;
     const auto path=directory/name;
     std::filesystem::create_directories(path);
     const auto wal=path/"source.gtw";
@@ -122,7 +127,7 @@ int main() {
     bool fault_armed=false,fault_injected=false;
     ExecutionIngressJournal* opened_source=nullptr;
     const auto detached=path/"detached";
-    const auto replace_file=fault==V9Fault::DetachCorrection
+    const auto replace_file=options.fault==V9Fault::DetachCorrection
         ? "correction.gtc" : "reverse.gtr";
     const auto verifier=[&](const TradeReportV1& report,
                             const IngressReconciliationWitnessV1& witness) {
@@ -133,7 +138,7 @@ int main() {
       // The seventh call is the last typed decision before the OMS write.
       if (fault_armed && ++verifier_calls==7) {
         fault_armed=false;
-        if (fault==V9Fault::AppendCorrection) {
+        if (options.fault==V9Fault::AppendCorrection) {
           auto competing=reverse;
           competing.source_event_id=702;
           competing.source_key.event_id=702;
@@ -151,37 +156,42 @@ int main() {
       return typed ? Verification::for_external_reservation(reservation)
                    : Verification(true);
     };
-    {
-      ExecutionIngressJournal ingress(wal,stream,{},
-          IngressOpenMode::CreateIfMissing,{},
-          [](const TradeReportV1&) { return false; });
-      assert(ingress.commit_raw_trade(original).status==
-             IngressAppendStatus::RawDurable);
-    }
-    {
-      ExecutionIngressJournal pending(wal,stream,{},
-          IngressOpenMode::RecoverExisting,{},{},verifier);
-      const auto cut=pending.validated_unclassified_raw_cut();
-      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
-             IngressAppendStatus::ReconciliationCommitted);
+    if (v9) {
+      {
+        ExecutionIngressJournal ingress(wal,stream,{},
+            IngressOpenMode::CreateIfMissing,{},
+            [](const TradeReportV1&) { return false; });
+        assert(ingress.commit_raw_trade(original).status==
+               IngressAppendStatus::RawDurable);
+      }
+      {
+        ExecutionIngressJournal pending(wal,stream,{},
+            IngressOpenMode::RecoverExisting,{},{},verifier);
+        const auto cut=pending.validated_unclassified_raw_cut();
+        assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+               IngressAppendStatus::ReconciliationCommitted);
+      }
     }
     ExecutionIngressJournal ingress(wal,stream,{},
-        IngressOpenMode::RecoverExisting,{},{},verifier);
+        v9 ? IngressOpenMode::RecoverExisting : IngressOpenMode::CreateIfMissing,
+        {},{},verifier);
+    if (!v9)
+      assert(ingress.append(original).ack==AckLevel::BusinessApplied);
     opened_source=&ingress;
     DurableCorrectionJournalV2 corrections(path/"correction.gtc");
     oms::DurableReservationLedger oms(path/"orders.omj");
     DurableCorrectionRecoveryV2 recovery(path/"reverse.gtr",binding);
     assert(ingress.healthy() && oms.healthy() && recovery.healthy());
-    assert(ingress.recovered_via_reconciliation(10));
-    assert(oms.add({1,901,1,10,7,99,8,contracts::Side::Buy})==
+    assert(ingress.recovered_via_reconciliation(10)==v9);
+    assert(oms.add({1,options.booked_order,1,10,7,99,8,contracts::Side::Buy})==
            oms::Status::Ok);
-    assert(oms.reserve_external(91,1,901,1,reservation,4)==oms::Status::Ok);
-    assert(oms.reserve_external(94,1,901,1,other_reservation,4)==
+    assert(oms.reserve_external(91,1,options.booked_order,1,reservation,4)==oms::Status::Ok);
+    assert(oms.reserve_external(94,1,options.booked_order,1,other_reservation,4)==
            oms::Status::Ok);
-    assert(oms.apply_external_fill_v2(92,1,7,4001,booked_reservation,500,4)==
+    assert(oms.apply_external_fill_v2(92,1,7,4001,options.booked_reservation,500,4)==
            oms::Status::Ok);
     auto event=reverse;
-    if (replacing) {
+    if (options.replacing) {
       event.kind=CorrectionKindV2::Replace;
       event.replacement.emplace();
       auto& replacement=*event.replacement;
@@ -196,8 +206,8 @@ int main() {
     assert(ingress.commit_raw_correction(event).ack==
            AckLevel::DurableCommitted);
     assert(corrections.commit(event)==CorrectionStatusV2::DurableCommitted);
-    if (oms_ahead) {
-      assert(replacing && event.replacement);
+    if (options.oms_ahead) {
+      assert(options.replacing && event.replacement);
       assert(oms.replace_external_fill_v2(93,1,7,4001,500,900,
           original.quantity_lots,original.price_ticks,*event.replacement)==
              oms::Status::Ok);
@@ -206,28 +216,30 @@ int main() {
     const auto oms_cut=oms.journal_position();
     const auto checkpoint=recovery.journal_position();
     assert(oms_cut && checkpoint);
-    if (fault!=V9Fault::None) {
+    if (options.fault!=V9Fault::None) {
       fault_armed=true;
       assert(recovery.reconcile(ingress,corrections,oms)==
              CorrectionFlowStatusV2::Mismatch);
       assert(fault_injected);
-      if (fault!=V9Fault::AppendCorrection)
+      if (options.fault!=V9Fault::AppendCorrection)
         std::filesystem::rename(detached,path/replace_file);
       assert(!recovery.checkpointed() &&
              recovery.journal_position()==checkpoint &&
              oms.journal_position()==oms_cut &&
-             oms.snapshot(1,901)->executed==4);
-    } else if (!typed || booked_reservation!=reservation) {
+             oms.snapshot(1,options.booked_order)->executed==4);
+    } else if ((v9 && (!typed || options.booked_reservation!=reservation)) ||
+               options.booked_order!=original.order_id) {
       assert(recovery.reconcile(ingress,corrections,oms)==
              CorrectionFlowStatusV2::Mismatch);
       assert(!recovery.checkpointed() && recovery.journal_position()==checkpoint &&
-             oms.journal_position()==oms_cut && oms.snapshot(1,901)->executed==4);
+             oms.journal_position()==oms_cut &&
+             oms.snapshot(1,options.booked_order)->executed==4);
     } else {
       assert(recovery.reconcile(ingress,corrections,oms)==
-             (oms_ahead ? CorrectionFlowStatusV2::Replay
+             (options.oms_ahead ? CorrectionFlowStatusV2::Replay
                         : CorrectionFlowStatusV2::Applied));
       assert(recovery.checkpointed() &&
-             oms.snapshot(1,901)->executed==(replacing ? 2 : 0));
+             oms.snapshot(1,options.booked_order)->executed==(options.replacing ? 2 : 0));
       assert(recovery.reconcile(ingress,corrections,oms)==
              CorrectionFlowStatusV2::Replay);
       const auto applied_cut=oms.journal_position();
@@ -239,15 +251,17 @@ int main() {
              recovery.journal_position()==applied_checkpoint);
     }
   };
-  verify_v9_route("v9-wrong-reservation",true,802);
-  verify_v9_route("v9-report-only",false,801);
-  verify_v9_route("v9-authorized-reservation",true,801);
-  verify_v9_route("v9-authorized-replace",true,801,true);
-  verify_v9_route("v9-replace-oms-ahead",true,801,true,V9Fault::None,true);
-  verify_v9_route("v9-detached-correction",true,801,false,V9Fault::DetachCorrection);
-  verify_v9_route("v9-detached-checkpoint",true,801,false,V9Fault::DetachCheckpoint);
-  verify_v9_route("v9-competing-correction",true,801,false,
-                  V9Fault::AppendCorrection);
+  verify_route("v9-wrong-reservation",{.booked_reservation=802});
+  verify_route("v9-report-only",{.authority=SourceAuthority::ReportOnlyV9});
+  verify_route("v9-authorized-reservation",{});
+  verify_route("v9-authorized-replace",{.replacing=true});
+  verify_route("v9-replace-oms-ahead",{.replacing=true,.oms_ahead=true});
+  verify_route("v9-detached-correction",{.fault=V9Fault::DetachCorrection});
+  verify_route("v9-detached-checkpoint",{.fault=V9Fault::DetachCheckpoint});
+  verify_route("v9-competing-correction",{.fault=V9Fault::AppendCorrection});
+  verify_route("v9-reservation-on-wrong-order",{.booked_order=902});
+  verify_route("ordinary-wrong-order",
+               {.authority=SourceAuthority::Ordinary,.booked_order=902});
   const auto competing_raw_path=directory/"competing-raw.gtw";
   std::filesystem::copy_file(ingress_path,competing_raw_path);
   {
