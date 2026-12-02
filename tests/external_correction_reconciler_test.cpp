@@ -6,6 +6,8 @@
 #endif
 #include <cassert>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <unistd.h>
 
@@ -19,17 +21,28 @@ void test_external_correction(bool reconciled) {
   const execution::TradeReportV1 fill{
       {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
       contracts::Side::Buy,4,90};
-  bool authority_valid=true;
+  bool authority_valid=true,withdraw_on_successor=false;
+  std::uint64_t authority_reservation=801;
+  const execution::TradeReportV1 successor_fill{
+      {703,1,7,90,1,800,700,1},501,902,1,10,4002,7,99,
+      contracts::Side::Buy,1,90};
   const auto verifier=[&](const execution::TradeReportV1& report,
       const execution::IngressReconciliationWitnessV1& witness) {
     using Verification=execution::IngressReconciliationVerificationV1;
+    if (report.execution_id==successor_fill.execution_id &&
+        witness.authority_bytes==std::vector<std::uint8_t>{4}) {
+      if (withdraw_on_successor) authority_reservation=0;
+      return Verification(true);
+    }
     if (!authority_valid || report.execution_id!=fill.execution_id ||
         witness.authority_bytes!=std::vector<std::uint8_t>{1,2,3})
       return Verification(false);
-    return Verification::for_external_reservation(801);
+    return authority_reservation
+        ? Verification::for_external_reservation(authority_reservation)
+        : Verification(true);
   };
   execution::ExecutionCorrectionV2 reverse{
-      701,1,7,90,43,1,900,700,{1,7,4001,500},0,1,
+      701,1,7,90,43,reconciled ? 2U : 1U,900,700,{1,7,4001,500},0,1,
       execution::CorrectionKindV2::Reverse};
   reverse.source_key={1,90,7,43,701};
   reverse.target_source_key={1,90,7,42,700};
@@ -53,6 +66,20 @@ void test_external_correction(bool reconciled) {
     assert(execution_flow::DurableSourceManifestV1::publish(
         manifest_path,1,registry,{original_stream,successor_stream}));
   }
+  if (reconciled) {
+    {
+      execution::ExecutionIngressJournal successor(successor_path,
+          successor_stream,{},execution::IngressOpenMode::RecoverExisting,{},
+          [](const execution::TradeReportV1&) { return false; });
+      assert(successor.commit_raw_trade(successor_fill).status==
+             execution::IngressAppendStatus::RawDurable);
+    }
+    execution::ExecutionIngressJournal pending(successor_path,successor_stream,
+        {},execution::IngressOpenMode::RecoverExisting,{},{},verifier);
+    const auto cut=pending.validated_unclassified_raw_cut();
+    assert(cut && pending.reconcile_unclassified_raw({1,*cut,{4}}).status==
+           execution::IngressAppendStatus::ReconciliationCommitted);
+  }
   {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
@@ -62,7 +89,8 @@ void test_external_correction(bool reconciled) {
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
         risk::RiskJournalOpenModeV1::CreateIfMissing,{},verifier);
     execution::ExecutionIngressJournal successor(
-        successor_path,successor_stream,{},execution::IngressOpenMode::RecoverExisting);
+        successor_path,successor_stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},verifier);
     oms::DurableReservationLedger oms(oms_path);
     assert(risk.healthy() && successor.healthy() &&
            oms.healthy());
@@ -108,6 +136,15 @@ void test_external_correction(bool reconciled) {
           risk::CorrectionReconcileStatusV1::Pending);
       assert(successor.commit_raw_correction(reverse).ack==
              execution::AckLevel::DurableCommitted);
+      if (reconciled) {
+        const auto risk_cut=risk.journal_position();
+        withdraw_on_successor=true;
+        assert(!risk.register_pending_correction(1,fill,successor,reverse,
+            initial,pending_recovery));
+        assert(authority_reservation==0 && risk.journal_position()==risk_cut);
+        withdraw_on_successor=false;
+        authority_reservation=801;
+      }
       const contracts::ExecutionIntentV1 blocked{
           101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
       assert(risk.admit(100,blocked).status==
@@ -170,6 +207,44 @@ void test_external_correction(bool reconciled) {
           recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
       authority_valid=true;
       assert(risk.journal_position()==risk_cut);
+      const auto oms_cut=oms.journal_position();
+      withdraw_on_successor=true;
+      assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+          recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+      assert(authority_reservation==0 && risk.journal_position()==risk_cut &&
+             oms.journal_position()==oms_cut);
+      withdraw_on_successor=false;
+      authority_reservation=801;
+      {
+        std::ifstream stream(original_path,std::ios::binary);
+        assert(stream);
+        const std::string saved(std::istreambuf_iterator<char>{stream},{});
+        assert(!saved.empty());
+        stream.close();
+        std::filesystem::resize_file(original_path,0);
+        assert(!risk.correction_eligible(1,fill,reverse,93));
+        assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+            recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+        assert(risk.journal_position()==risk_cut &&
+               oms.journal_position()==oms_cut);
+        std::ofstream restored(original_path,std::ios::binary);
+        assert(restored.write(saved.data(),
+                              static_cast<std::streamsize>(saved.size())));
+        restored.close();
+        assert(restored && original.durable_report_matches(fill));
+      }
+      for (const std::uint64_t reservation : {0,802}) {
+        authority_reservation=reservation;
+        assert(original.durable_report_matches(fill));
+        assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+            recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+        assert(!risk.correction_eligible(1,fill,reverse,93));
+        assert(!risk.register_pending_correction(1,fill,successor,reverse,
+            corrections,recovery));
+        assert(risk.journal_position()==risk_cut &&
+               oms.journal_position()==oms_cut);
+      }
+      authority_reservation=801;
     }
     assert(recovery.reconcile(original,successor,corrections,oms)==
            execution_flow::CorrectionFlowStatusV2::Replay);
@@ -177,6 +252,17 @@ void test_external_correction(bool reconciled) {
         risk,oms,original,successor,corrections,recovery,1,fill,reverse)==
         risk::CorrectionReconcileStatusV1::Applied);
     assert(risk.reserved_lots({1,10,99})==4);
+    if (reconciled) {
+      const auto risk_cut=risk.journal_position();
+      withdraw_on_successor=true;
+      assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+          recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+      assert(authority_reservation==0 && risk.journal_position()==risk_cut);
+      withdraw_on_successor=false;
+      authority_reservation=801;
+      assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+          recovery,oms)==risk::RiskCorrectionStatusV1::Replay);
+    }
   }
   {
     execution_flow::DurableIngressSourceRegistry registry(
@@ -212,7 +298,8 @@ void test_external_correction(bool reconciled) {
         original_path,original_stream,{},execution::IngressOpenMode::RecoverExisting,
         {},{},verifier);
     execution::ExecutionIngressJournal successor(
-        successor_path,successor_stream,{},execution::IngressOpenMode::RecoverExisting);
+        successor_path,successor_stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},verifier);
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
         risk,oms,original,successor,corrections,recovery,1,fill,reverse)==
         risk::CorrectionReconcileStatusV1::Replay);
@@ -221,11 +308,12 @@ void test_external_correction(bool reconciled) {
   // withhold admission until that record is classified and reconciled.
   {
     execution::ExecutionIngressJournal successor(
-        successor_path,successor_stream,{},execution::IngressOpenMode::RecoverExisting);
+        successor_path,successor_stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},verifier);
     auto unbound=reverse;
     unbound.source_event_id=702;
     unbound.source_key.event_id=702;
-    unbound.producer_sequence=2;
+    unbound.producer_sequence=reverse.producer_sequence+1;
     // Same logical key, different raw source event: key-only matching must
     // not mistake this for the already applied GRK2 result.
     assert(successor.commit_raw_correction(unbound).ack==

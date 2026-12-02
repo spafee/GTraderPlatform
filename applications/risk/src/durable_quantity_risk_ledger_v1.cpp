@@ -1535,12 +1535,24 @@ bool DurableQuantityRiskLedgerV1::original_fill_source_available(
         source.stream.producer_id!=fill[4] ||
         source.stream.epoch!=fill[19] ||
         source.device!=fill[20] || source.inode!=fill[21]) continue;
+    const auto original=decode_report(fill);
     if (baseline_ && baseline_->retired_indices.contains(index))
       return baseline_matches() &&
-          archived_report(baseline_->archive,index,decode_report(fill));
+          archived_report(baseline_->archive,index,original);
+    const auto verify=[&](const execution::TradeReportV1& report,
+        const execution::IngressReconciliationWitnessV1& witness) {
+      using Verification=execution::IngressReconciliationVerificationV1;
+      if (!reconciliation_verifier_) return Verification(false);
+      const auto verified=reconciliation_verifier_(report,witness);
+      if (same_report(report,original) &&
+          !ledger_.route_matches(fill[0],report.order_id,report.order_revision,
+                                verified.external_reservation_id()))
+        return Verification(false);
+      return verified;
+    };
     return execution::ExecutionIngressJournal::observed_raw_corrections(
         source.path,source.stream,{source.device,source.inode},
-        reconciliation_verifier_,recovery_admission_).has_value();
+        verify,recovery_admission_,&original).has_value();
   }
   return false;
 }
@@ -1631,8 +1643,9 @@ bool DurableQuantityRiskLedgerV1::register_pending_correction(
   const auto& binding=recovery.binding();
   const auto gtc=corrections.file_identity();
   const auto wal=correction_ingress.file_identity();
+  const auto wal_cut=correction_ingress.validated_wal_cut();
   const auto raw=correction_ingress.validated_raw_correction_cut(correction);
-  if (!gtc || !wal || !raw ||
+  if (!gtc || !wal || !wal_cut || !raw ||
       binding.target.tie()!=correction.target.tie() ||
       binding.original_source.tie()!=correction.target_source_key.tie() ||
       binding.correction_source.tie()!=correction.source_key.tie() ||
@@ -1659,7 +1672,15 @@ bool DurableQuantityRiskLedgerV1::register_pending_correction(
             source.path==correction_ingress.path() &&
             source.device==wal->device && source.inode==wal->inode;
       });
-  if (registered==registry_.sources().end()) return false;
+  const auto evidence_matches=[&] {
+    return correction_eligible(token,original,correction,
+                               binding.oms_command_id) &&
+           correction_ingress.observed_wal_matches_disk(*wal_cut) &&
+           corrections.path_identity_matches() &&
+           recovery.path_identity_matches();
+  };
+  if (registered==registry_.sources().end() || !evidence_matches())
+    return false;
   const auto fields=pending_fields(token,original,correction,
       binding.oms_command_id,*wal,*gtc);
   const auto key=pending_key(fields);
@@ -1667,10 +1688,8 @@ bool DurableQuantityRiskLedgerV1::register_pending_correction(
   if (const auto old=pending_corrections_.find(key);
       old!=pending_corrections_.end()) return old->second==fields;
   if (!persist(9,fields)) return false;
-  const auto after=corrections.file_identity();
-  if (!correction_eligible(token,original,correction,binding.oms_command_id) ||
-      correction_ingress.validated_raw_correction_cut(correction)!=raw ||
-      !after || after->device!=gtc->device || after->inode!=gtc->inode) {
+  if (correction_ingress.validated_raw_correction_cut(correction)!=raw ||
+      !evidence_matches()) {
     fail(RiskJournalStatusV1::SourceUnavailable); return false;
   }
   pending_corrections_.emplace(key,fields);
@@ -1698,8 +1717,8 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
                 fill->second[20],fill->second[21]);
   expected[23]=fill->second[23];
   if (expected!=fill->second) return Status::ScopeMismatch;
-  if (!original_fill_source_available(fill->second))
-    return Status::EvidenceUnavailable;
+  const auto wal_cut=correction_ingress.validated_wal_cut();
+  if (!wal_cut) return Status::EvidenceUnavailable;
   const RiskCorrectionEvidenceV1 evidence{
       &correction_ingress,&corrections,&recovery,&oms};
   const auto fields=correction_fields(token,original,original_stream,
@@ -1717,7 +1736,13 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
             source.device==identity->device &&
             source.inode==identity->inode;
       });
-  if (registered==registry_.sources().end())
+  const auto paths=evidence_paths(evidence);
+  const auto evidence_matches=[&] {
+    return original_fill_source_available(fill->second) &&
+           correction_ingress.observed_wal_matches_disk(*wal_cut) &&
+           bound_prefixes_match(*fields,paths);
+  };
+  if (registered==registry_.sources().end() || !evidence_matches())
     return Status::EvidenceUnavailable;
   if (!pending_corrections_.empty()) {
     const auto pending=pending_corrections_.find(correction_key(correction));
@@ -1741,10 +1766,8 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
   if (!persist_correction(*fields)) return Status::DurabilityError;
   const auto current=correction_fields(token,original,original_stream,
       correction,recovery.binding().oms_command_id,evidence);
-  const auto paths=evidence_paths(evidence);
   if (!current || !same_correction_record(*fields,*current) ||
-      !original_fill_source_available(fill->second) ||
-      !bound_prefixes_match(*fields,paths)) {
+      !evidence_matches()) {
     fail(RiskJournalStatusV1::SourceUnavailable);
     return Status::DurabilityError;
   }

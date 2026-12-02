@@ -952,7 +952,8 @@ ExecutionIngressJournal::observed_raw_corrections(
     const std::filesystem::path& path,IngressStreamV1 stream,
     IngressFileIdentityV1 identity,
     IngressReconciliationVerifierV1 reconciliation_verifier,
-    std::function<bool(const TradeReportV1&)> recovery_admission) {
+    std::function<bool(const TradeReportV1&)> recovery_admission,
+    const TradeReportV1* required_trade) {
   const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
   if (fd<0) return std::nullopt;
   const auto close_fd=[&] { ::close(fd); };
@@ -1141,8 +1142,15 @@ ExecutionIngressJournal::observed_raw_corrections(
       before.st_size==after.st_size &&
       timestamps_stable && same_file_at_path(fd,path);
   close_fd();
-  return stable && !pending_raw ?
-      std::optional{std::move(corrections)} : std::nullopt;
+  if (!stable || pending_raw) return std::nullopt;
+  if (required_trade) {
+    const auto report=observed_facts.find(
+        runtime::identity_of(required_trade->envelope));
+    if (!report || encode(*report,stream.epoch,true)!=
+                   encode(*required_trade,stream.epoch,true))
+      return std::nullopt;
+  }
+  return corrections;
 }
 
 void ExecutionIngressJournal::recover() {
