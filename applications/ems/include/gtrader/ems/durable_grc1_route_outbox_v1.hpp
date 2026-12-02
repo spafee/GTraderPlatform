@@ -87,6 +87,13 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const execution::AsyncIngressSourceCutV1& source) const;
+  // Background reconciliation only. The V7 raw cut is not a classified cut
+  // and this query never grants a fresh Gateway send permit.
+  [[nodiscard]] std::optional<RoutePlanV1>
+  session_bound_unknown_plan_for_raw(
+      const execution::ExecutionIngressJournal& ingress,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry) const;
 };
 
 } // namespace gtrader::ems
