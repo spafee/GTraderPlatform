@@ -539,6 +539,17 @@ bool DurableGrc1RouteOutboxV1::verifies_reconciliation_witness(
     const std::filesystem::path& ingress_path,
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry) const {
+  return static_cast<bool>(verify_reconciliation_authority(
+      report,witness,ingress_path,manifest,registry));
+}
+
+execution::IngressReconciliationVerificationV1
+DurableGrc1RouteOutboxV1::verify_reconciliation_authority(
+    const execution::TradeReportV1& report,
+    const execution::IngressReconciliationWitnessV1& witness,
+    const std::filesystem::path& ingress_path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry) const {
   const auto expected=authority_ready(witness,report);
   const auto plan_id=report.envelope.correlation_id;
   const auto ready=wal_.ready(plan_id);
@@ -587,10 +598,12 @@ bool DurableGrc1RouteOutboxV1::verifies_reconciliation_witness(
       !manifest.matches(registry) ||
       wal_.unknown(plan_id)!=true) return false;
   const auto current=wal_.ready(plan_id);
-  return current && current->kind==ready->kind &&
-      current->version==ready->version &&
-      current->fields==ready->fields &&
-      wal_.healthy() && wal_.path_identity_matches();
+  if (!current || current->kind!=ready->kind ||
+      current->version!=ready->version ||
+      current->fields!=ready->fields ||
+      !wal_.healthy() || !wal_.path_identity_matches()) return false;
+  return execution::IngressReconciliationVerificationV1::
+      for_external_reservation(plan->reservation_id);
 }
 
 } // namespace gtrader::ems

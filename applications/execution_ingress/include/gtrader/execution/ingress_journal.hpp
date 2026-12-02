@@ -83,8 +83,30 @@ struct IngressReconciliationWitnessV1 {
   IngressUnclassifiedRawCutV1 raw{};
   std::vector<std::uint8_t> authority_bytes;
 };
-using IngressReconciliationVerifierV1=std::function<bool(
-    const TradeReportV1&,const IngressReconciliationWitnessV1&)>;
+class IngressReconciliationVerificationV1 {
+  bool verified_{};
+  std::uint64_t external_reservation_id_{};
+
+public:
+  // Existing report verifiers can establish authority without a route binding.
+  constexpr IngressReconciliationVerificationV1(bool verified) noexcept
+      :verified_(verified) {}
+  [[nodiscard]] static constexpr IngressReconciliationVerificationV1
+  for_external_reservation(std::uint64_t reservation_id) noexcept {
+    IngressReconciliationVerificationV1 result(reservation_id!=0);
+    result.external_reservation_id_=reservation_id;
+    return result;
+  }
+  [[nodiscard]] constexpr explicit operator bool() const noexcept {
+    return verified_;
+  }
+  [[nodiscard]] constexpr std::uint64_t external_reservation_id() const noexcept {
+    return external_reservation_id_;
+  }
+};
+using IngressReconciliationVerifierV1=
+    std::function<IngressReconciliationVerificationV1(
+        const TradeReportV1&,const IngressReconciliationWitnessV1&)>;
 
 // A fully classified raw-sequence boundary at a committed GTW6 frame end.
 // It is a WAL byte prefix, not a consumer checkpoint or a correction proof.
@@ -147,8 +169,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::filesystem::path path_;
   std::function<int(int)> before_sync_;
   std::function<bool(const TradeReportV1&)> recovery_admission_;
-  std::function<bool(const TradeReportV1&,
-      const IngressReconciliationWitnessV1&)> reconciliation_verifier_;
+  IngressReconciliationVerifierV1 reconciliation_verifier_;
   IngressStreamV1 stream_;
   int descriptor_{-1};
   bool healthy_{};
@@ -202,8 +223,7 @@ public:
                           std::optional<IngressFileIdentityV1> expected_file={},
                           std::function<bool(const TradeReportV1&)>
                               recovery_admission={},
-                          std::function<bool(const TradeReportV1&,
-                              const IngressReconciliationWitnessV1&)>
+                          IngressReconciliationVerifierV1
                               reconciliation_verifier={});
   ~ExecutionIngressJournal();
 
@@ -273,6 +293,10 @@ public:
   // Read-only exact economic report proof against the currently named WAL.
   // A matching sequence or file identity alone is insufficient.
   [[nodiscard]] bool durable_report_matches(
+      const TradeReportV1& report) const;
+  // Query the reservation certified by this journal's V9 verifier for the
+  // exact recovered report. Report-only verification yields no reservation.
+  [[nodiscard]] std::optional<std::uint64_t> reconciled_external_reservation(
       const TradeReportV1& report) const;
   // Capture the current complete boundary, or verify a prior boundary
   // through later appends. A numeric sequence cannot be paired with an
