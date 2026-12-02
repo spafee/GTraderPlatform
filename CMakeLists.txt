@@ -164,6 +164,7 @@ target_include_directories(gtrader_position_projection PUBLIC
 target_link_libraries(gtrader_position_projection PUBLIC
   gtrader_execution_ingress gtrader_execution_flow)
 add_library(gtrader_settlement_handoff STATIC
+  applications/settlement_handoff/src/durable_settlement_inbox_v1.cpp
   applications/settlement_handoff/src/settlement_handoff_v1.cpp)
 target_include_directories(gtrader_settlement_handoff PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/settlement_handoff/include")
@@ -682,6 +683,12 @@ if(BUILD_TESTING)
     gtrader_settlement_handoff)
   add_test(NAME settlement_handoff_v1
     COMMAND gtrader_settlement_handoff_v1_test)
+  add_executable(gtrader_settlement_inbox_v1_test
+    tests/settlement_inbox_v1_test.cpp)
+  target_link_libraries(gtrader_settlement_inbox_v1_test PRIVATE
+    gtrader_settlement_handoff)
+  add_test(NAME settlement_inbox_v1
+    COMMAND gtrader_settlement_inbox_v1_test)
   add_executable(gtrader_strategy_intent_v1_test
     tests/strategy_intent_v1_test.cpp)
   target_link_libraries(gtrader_strategy_intent_v1_test PRIVATE
