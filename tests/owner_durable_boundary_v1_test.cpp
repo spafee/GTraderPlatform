@@ -4,6 +4,7 @@
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -223,18 +224,42 @@ bool causal_path_reaches_projection() {
   failed_outbox.stop();
   failed_gateway.stop();
   }
+  {
+    ems::Gro2WalV1 recovered_failed(root/"failed.gro2",
+        ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered_failed.healthy() && recovered_failed.ready(73) &&
+           recovered_failed.unknown(73).has_value());
+  }
+  {
+    ems::GatewayClaimQueueV1 restart_claims(1);
+    ems::AsyncGrc1OutboxWorkerV1 restarted_failed_outbox(
+        root/"failed.gro2",grc_path,restart_claims,1,1,{evidence});
+    assert(restarted_failed_outbox.start()==
+           ems::AsyncOutboxStartStatusV1::Ready);
+    assert(restarted_failed_outbox.bind_owner());
+    assert(restart_claims.pending()==0 && !restarted_failed_outbox.try_poll());
+    restarted_failed_outbox.stop();
+  }
   evidence.reset();
   frozen.reset();
 
   execution_projection::OwnedIngressBridgeV1 bridge(2);
   assert(bridge.healthy());
-  std::optional<execution::TradeReportV1> report_slot;
-  std::atomic<bool> report_ready{false};
+  runtime::BoundedSpscQueueV1<execution::TradeReportV1> report_handoff(1);
+  assert(report_handoff.bind_producer()==runtime::QueueStatusV1::Ok);
+  std::atomic<bool> allow_report_take{false};
   std::atomic<bool> replay_seen{false};
   std::thread ingress_owner([&] {
-    while (!report_ready.load(std::memory_order_acquire))
+    assert(report_handoff.bind_consumer()==runtime::QueueStatusV1::Ok);
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (!allow_report_take.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now()<deadline)
       std::this_thread::yield();
-    assert(report_slot);
+    assert(allow_report_take.load(std::memory_order_acquire));
+    auto received=report_handoff.try_take();
+    assert(received.status==runtime::QueueStatusV1::Ok && received.value);
+    const auto& report=*received.value;
     assert(bridge.bind_producer()==
            execution_projection::BridgeBindStatusV1::Bound);
     execution_flow::DurableIngressSourceRegistry ingress_registry(
@@ -258,17 +283,17 @@ bool causal_path_reaches_projection() {
     assert(ingress.bind_owner());
     trace_marker("GTRADER_HOT_BEGIN:ingress_owner\n");
     inject_owner_io("ingress");
-    assert(ingress.try_submit_trade(*report_slot)==
+    assert(ingress.try_submit_trade(report)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto ingress_completion=wait_for<
         execution::AsyncIngressCompletionV1>([&] { return ingress.try_poll(); });
     assert(ingress_completion && ingress_completion->status==
            execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    trace_marker("GTRADER_HOT_END:ingress_owner\n");
     const auto resolved=resolver.resolve(*ingress_completion);
     assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
     assert(bridge.try_publish(resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
-    trace_marker("GTRADER_HOT_END:ingress_owner\n");
     ingress.stop();
     execution::AsyncIngressWorkerV1 restarted(
         ingress_path,stream,ingress_file,2,2,2);
@@ -277,15 +302,29 @@ bool causal_path_reaches_projection() {
     assert(recovered.size()==1 && recovered[0].economic &&
            recovered[0].report.execution_id==fill->execution_id);
     assert(restarted.bind_owner());
-    assert(restarted.try_submit_trade(*report_slot)==
+    assert(restarted.try_submit_trade(report)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto replay=wait_for<execution::AsyncIngressCompletionV1>(
         [&] { return restarted.try_poll(); });
     assert(replay && replay->status==
            execution::AsyncIngressCompletionStatusV1::Replay && !replay->cut);
-    auto reordered=*report_slot;
+    auto wrong_session=report;
+    wrong_session.envelope.event_id=702;
+    wrong_session.envelope.producer_sequence=2;
+    wrong_session.execution_id=602;
+    wrong_session.venue_session_id=32;
+    assert(restarted.try_submit_trade(wrong_session)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto wrong_completion=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return restarted.try_poll(); });
+    assert(wrong_completion && wrong_completion->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    assert(resolver.resolve(*wrong_completion).status==
+           execution_projection::ResolveStatusV1::Unavailable);
+    assert(bridge.pending()==1);
+    auto reordered=report;
     reordered.envelope.event_id=703;
-    reordered.envelope.producer_sequence=3;
+    reordered.envelope.producer_sequence=4;
     reordered.execution_id=603;
     assert(restarted.try_submit_trade(reordered)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
@@ -296,8 +335,9 @@ bool causal_path_reaches_projection() {
     replay_seen.store(true,std::memory_order_release);
     restarted.stop();
   });
-  report_slot=*fill;
-  report_ready.store(true,std::memory_order_release);
+  assert(report_handoff.try_emplace(*fill)==runtime::QueueStatusV1::Ok);
+  assert(report_handoff.try_emplace(*fill)==runtime::QueueStatusV1::Full);
+  allow_report_take.store(true,std::memory_order_release);
   ingress_owner.join();
   trace_marker("GTRADER_HOT_BEGIN:business_projection\n");
   auto taken=bridge.try_take();

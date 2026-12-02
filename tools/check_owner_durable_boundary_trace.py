@@ -18,7 +18,7 @@ class TraceViolation(RuntimeError):
 OWNER_LABELS = ("business_route", "business_projection", "ingress_owner")
 WORKER_LABELS = ("grc1_sync", "gro2_sync", "ingress_sync")
 MARKER = re.compile(r'^write\(2, "GTRADER_HOT_(BEGIN|END|WORKER):([a-z0-9_]+)\\n", (\d+)\) = (\d+)$')
-SYNC = re.compile(r'^(?:fsync|fdatasync)\(')
+SYNC = re.compile(r'^(?:fsync|fdatasync)\([^\n]*\) = 0$')
 
 
 def check_trace_files(paths: list[Path]) -> int:
@@ -62,7 +62,12 @@ def check_trace_files(paths: list[Path]) -> int:
                     f"forbidden syscall in owner window {active} "
                     f"thread {path.name}:{number}: {line}"
                 )
-            if pending_sync is not None and SYNC.match(line):
+            if pending_sync is not None:
+                if not SYNC.fullmatch(line):
+                    raise TraceViolation(
+                        f"worker marker {pending_sync} not followed by successful "
+                        f"sync at {path}:{number}: {line}"
+                    )
                 pending_sync = None
         if active is not None:
             raise TraceViolation(f"unfinished owner window {active} in {path}")

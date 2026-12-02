@@ -91,6 +91,20 @@ class TraceParserTest(unittest.TestCase):
         with self.assertRaises(TraceViolation):
             check_trace_files(paths)
 
+    def test_failed_worker_sync(self):
+        paths = self.clean()
+        paths[-1].write_text(paths[-1].read_text().replace(
+            "fsync(3) = 0", "fsync(3) = -1 EIO (Input/output error)"))
+        with self.assertRaises(TraceViolation):
+            check_trace_files(paths)
+
+    def test_intervening_worker_syscall(self):
+        paths = self.clean()
+        paths[-1].write_text(paths[-1].read_text().replace(
+            "fsync(3) = 0", "fstat(3, ...) = 0\nfsync(3) = 0"))
+        with self.assertRaises(TraceViolation):
+            check_trace_files(paths)
+
 
 if __name__ == "__main__":
     unittest.main()
