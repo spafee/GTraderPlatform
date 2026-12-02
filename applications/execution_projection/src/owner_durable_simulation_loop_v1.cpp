@@ -134,6 +134,8 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_gate(
   auto& self=*static_cast<OwnerDurableSimulationLoopV1*>(context);
   if (!self.active_ || self.route_cut_ || self.route_submitted_)
     return runtime::CompletionPollStatusV1::Empty;
+  if (!self.gate_.operational())
+    return runtime::CompletionPollStatusV1::Fatal;
   const auto result=self.gate_.poll();
   if (result.status==trading_sim::CommitGatePollStatusV1::Pending)
     return runtime::CompletionPollStatusV1::RetryLater;

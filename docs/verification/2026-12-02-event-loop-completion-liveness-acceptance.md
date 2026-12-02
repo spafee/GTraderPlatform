@@ -1,6 +1,6 @@
 # Event Loop completion liveness: offline acceptance record
 
-Status: local validation passed; exact-head and post-merge CI pending. This is an offline Safe Mode simulation. It sends no live order, uses no trading account, and establishes no venue ACK or production SLO.
+Status: PR #103 merged as `c7d65f84465cd374b3cdf5bf8fbf2d4a37939271`; exact-head push/PR and post-merge main CI passed Ubuntu/macOS Debug/Release 4/4 each. This is an offline Safe Mode simulation. It sends no live order, uses no trading account, and establishes no venue ACK or production SLO.
 
 ## Implemented boundary
 
@@ -15,11 +15,11 @@ The existing owner/durable causal fixture tests wrong correlation, duplicate com
 
 The Runtime test includes deterministic A/B/C queue saturation: A's ACK is consumed on tick 3 while B remains at the FIFO head and C remains queued; B and C then commit in source order. The real adapter fixture also queues B and C while A's GRC1 worker is paused. Once the ACK is published, one `tick()` consumes it while B remains queued; A proceeds through Outbox and Gateway, then B/C durable `LimitExceeded` outcomes complete in source order. B/C are deliberately no-route rejected business commands, so this does not prove three simultaneous routed fills or parallel Gateway handoffs.
 
-The Linux `strace -ff` owner and worker TID check is still gated in `.github/workflows/cpp.yml` for this fixture. Local macOS cannot provide that Linux result. The checked owner window includes the actual adapter `tick()` calls and excludes setup/recovery I/O. Exact-head CI and injected-open positive controls must be read from the new PR before integration.
+The Linux `strace -ff` owner and worker TID check is still gated in `.github/workflows/cpp.yml` for this fixture. Local macOS cannot provide that Linux result. The checked owner window includes the actual adapter `tick()` calls and excludes setup/recovery I/O. Exact-head Linux CI confirmed worker/owner TID separation, clean owner syscall windows, and rejection of injected owner `openat` in both Debug and Release.
 
 Local macOS Debug and Release full builds each completed 75/75 CTest before the test-only allocation probe was moved to a separate translation unit (116.72 s and 115.60 s respectively). After that move, the affected owner/durable and Gateway-stop tests passed 2/2 in each mode. The trace parser regression suite completed 11/11. An independent read-only review identified four Important boundary issues and one Gateway-stop/full-queue ordering issue; all were corrected and the reviewer found no remaining Critical/Important issue.
 
-The first PR HEAD `f9304fd` failed Ubuntu Release Build under GCC `-Werror=mismatched-new-delete`: the test-only allocation probe defined `operator new/delete` in the large fixture translation unit. The probe was moved to its own test source file; local Debug/Release affected tests passed after the change. A fresh exact-head CI run is required. The first run's cancelled jobs and failed Build are retained as historical evidence, not counted as green.
+The first PR HEAD `f9304fd` failed Ubuntu Release Build under GCC `-Werror=mismatched-new-delete`: the test-only allocation probe defined `operator new/delete` in the large fixture translation unit. The probe was moved to its own test source file; local Debug/Release affected tests passed after the change. The final HEAD `e649766c81e4291612657f7c413bba927f3da8d1` passed [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/46838681269) and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/46838691757), 4/4 each. The first run's cancelled jobs and failed Build remain historical evidence, not counted as green.
 
 ## Repeatable Release sample
 
@@ -36,4 +36,4 @@ Median fixture tick calls per wall second: 1,522,736.8. Median process CPU time 
 
 ## Remaining gates and scope
 
-Exact-head Ubuntu/macOS Debug/Release CI, Linux trace positive/negative controls and post-merge main CI must be recorded before this slice is called integrated. The first consumer proves one simulated route plus queued durable no-route business outcomes. Multiple simultaneous routed fills, all fault permutations, a second-domain reuse count and broader Issues #73/#4/#5 remain open.
+[Post-merge main CI](https://github.com/spafee/GTraderPlatform/actions/runs/46839618878) passed Ubuntu/macOS Debug/Release 4/4. This slice is integrated. The first consumer proves one simulated route plus queued durable no-route business outcomes. Multiple simultaneous routed fills, all fault permutations, a second-domain reuse count and broader Issues #73/#4/#5 remain open.
