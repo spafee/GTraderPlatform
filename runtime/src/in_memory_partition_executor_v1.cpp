@@ -33,12 +33,11 @@ bool InMemoryPartitionExecutorV1::bind_owner() noexcept {
 }
 std::size_t InMemoryPartitionExecutorV1::pending() const noexcept {
   if (!valid_) return 0;
-  for (;;) {
-    const auto head=head_.load(std::memory_order_acquire);
-    const auto tail=tail_.load(std::memory_order_acquire);
-    if (head==head_.load(std::memory_order_acquire))
-      return static_cast<std::size_t>(tail-head);
-  }
+  const auto head=head_.load(std::memory_order_acquire);
+  const auto tail=tail_.load(std::memory_order_acquire);
+  const auto difference=tail>=head ? tail-head : 0;
+  return static_cast<std::size_t>(difference>capacity_ ? capacity_ :
+                                  difference);
 }
 PartitionSubmitStatusV1 InMemoryPartitionExecutorV1::try_submit(
     const EventEnvelopeV1& event) noexcept {

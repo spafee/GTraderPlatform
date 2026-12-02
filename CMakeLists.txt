@@ -31,6 +31,7 @@ endif()
 
 add_library(gtrader_partition_runtime STATIC
   runtime/src/in_memory_partition_executor_v1.cpp
+  runtime/src/in_memory_partition_event_loop_v1.cpp
   runtime/src/hot_path_io_guard_v1.cpp)
 target_include_directories(gtrader_partition_runtime PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
@@ -648,6 +649,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME in_memory_partition_executor_v1
     COMMAND gtrader_in_memory_partition_executor_v1_test)
+  add_executable(gtrader_in_memory_partition_event_loop_v1_test
+    tests/in_memory_partition_event_loop_v1_test.cpp)
+  target_link_libraries(gtrader_in_memory_partition_event_loop_v1_test PRIVATE
+    gtrader_partition_runtime gtrader_contracts)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_in_memory_partition_event_loop_v1_test PRIVATE
+      -UNDEBUG)
+  endif()
+  add_test(NAME in_memory_partition_event_loop_v1
+    COMMAND gtrader_in_memory_partition_event_loop_v1_test)
   add_executable(gtrader_bounded_spsc_queue_v1_test
     tests/bounded_spsc_queue_v1_test.cpp)
   target_link_libraries(gtrader_bounded_spsc_queue_v1_test PRIVATE

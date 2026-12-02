@@ -64,6 +64,8 @@ public:
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
   }
+  // Bounded, approximate occupancy sample. Never use as an admission,
+  // durable-authority or Gateway-send decision; queue operations own those.
   [[nodiscard]] std::size_t pending() const noexcept;
   [[nodiscard]] PartitionSubmitStatusV1 try_submit(
       const EventEnvelopeV1& event) noexcept;
