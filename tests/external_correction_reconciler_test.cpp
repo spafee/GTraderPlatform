@@ -9,7 +9,7 @@
 #include <string>
 #include <unistd.h>
 
-int main() {
+void test_external_correction(bool reconciled) {
   using namespace gtrader;
   std::string pattern="/tmp/gtrader-external-correction-XXXXXX";
   assert(::mkdtemp(pattern.data()));
@@ -19,6 +19,12 @@ int main() {
   const execution::TradeReportV1 fill{
       {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
       contracts::Side::Buy,4,90};
+  bool authority_valid=true;
+  const auto verifier=[&](const execution::TradeReportV1& report,
+      const execution::IngressReconciliationWitnessV1& witness) {
+    return authority_valid && report.execution_id==fill.execution_id &&
+           witness.authority_bytes==std::vector<std::uint8_t>{1,2,3};
+  };
   execution::ExecutionCorrectionV2 reverse{
       701,1,7,90,43,1,900,700,{1,7,4001,500},0,1,
       execution::CorrectionKindV2::Reverse};
@@ -50,13 +56,12 @@ int main() {
     const auto manifest=execution_flow::DurableSourceManifestV1::recover(
         manifest_path);
     assert(manifest);
-    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
-    execution::ExecutionIngressJournal original(
-        original_path,original_stream,{},execution::IngressOpenMode::RecoverExisting);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::CreateIfMissing,{},verifier);
     execution::ExecutionIngressJournal successor(
         successor_path,successor_stream,{},execution::IngressOpenMode::RecoverExisting);
     oms::DurableReservationLedger oms(oms_path);
-    assert(risk.healthy() && original.healthy() && successor.healthy() &&
+    assert(risk.healthy() && successor.healthy() &&
            oms.healthy());
     assert(risk.set_limit({1,10,99},5));
     const contracts::ExecutionIntentV1 intent{
@@ -65,7 +70,25 @@ int main() {
     assert(risk.bind_route(1,901,1,801));
     assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
     assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
-    assert(original.append(fill).ack==execution::AckLevel::BusinessApplied);
+    if (reconciled) {
+      {
+        execution::ExecutionIngressJournal writer(original_path,original_stream,
+            {},execution::IngressOpenMode::RecoverExisting,{},
+            [](const execution::TradeReportV1&) { return false; });
+        assert(writer.commit_raw_trade(fill).status==
+               execution::IngressAppendStatus::RawDurable);
+      }
+      execution::ExecutionIngressJournal pending(original_path,original_stream,
+          {},execution::IngressOpenMode::RecoverExisting,{}, {},verifier);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1,2,3}})
+          .status==execution::IngressAppendStatus::ReconciliationCommitted);
+    }
+    execution::ExecutionIngressJournal original(original_path,original_stream,
+        {},execution::IngressOpenMode::RecoverExisting,{}, {},verifier);
+    assert(original.healthy());
+    if (!reconciled)
+      assert(original.append(fill).ack==execution::AckLevel::BusinessApplied);
     assert(risk.register_fill(1,92,fill,oms,original));
     assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
            oms::Status::Ok);
@@ -116,6 +139,14 @@ int main() {
         risk,oms,original,successor,corrections,recovery,2,fill,reverse)==
         risk::CorrectionReconcileStatusV1::Conflict);
     assert(oms.snapshot(1,901)->executed==4 && !recovery.checkpointed());
+    if (reconciled) {
+      const auto risk_cut=risk.journal_position();
+      authority_valid=false;
+      assert(!risk.register_pending_correction(1,fill,successor,reverse,
+          corrections,recovery));
+      authority_valid=true;
+      assert(risk.journal_position()==risk_cut);
+    }
     assert(risk.register_pending_correction(1,fill,successor,reverse,
         corrections,recovery));
     std::filesystem::copy_file(risk_path,pending_risk_path);
@@ -129,6 +160,14 @@ int main() {
     assert(risk.admit(100,next).status==
            risk::AdmissionStatusV1::CorrectionPending);
     assert(recovery.checkpointed() && oms.snapshot(1,901)->executed==0);
+    if (reconciled) {
+      const auto risk_cut=risk.journal_position();
+      authority_valid=false;
+      assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+          recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+      authority_valid=true;
+      assert(risk.journal_position()==risk_cut);
+    }
     assert(recovery.reconcile(original,successor,corrections,oms)==
            execution_flow::CorrectionFlowStatusV2::Replay);
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
@@ -143,7 +182,7 @@ int main() {
         manifest_path);
     assert(manifest);
     risk::DurableQuantityRiskLedgerV1 pending(pending_risk_path,*manifest,
-        registry,risk::RiskJournalOpenModeV1::RecoverExisting);
+        registry,risk::RiskJournalOpenModeV1::RecoverExisting,{},verifier);
     const contracts::ExecutionIntentV1 next{
         101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
     assert(pending.healthy() && !pending.reserved_lots({1,10,99}));
@@ -164,10 +203,11 @@ int main() {
     const risk::RiskCorrectionEvidenceV1 evidence{
         nullptr,&corrections,&recovery,&oms};
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting,{evidence});
+        risk::RiskJournalOpenModeV1::RecoverExisting,{evidence},verifier);
     assert(risk.healthy() && risk.reserved_lots({1,10,99})==4);
     execution::ExecutionIngressJournal original(
-        original_path,original_stream,{},execution::IngressOpenMode::RecoverExisting);
+        original_path,original_stream,{},execution::IngressOpenMode::RecoverExisting,
+        {},{},verifier);
     execution::ExecutionIngressJournal successor(
         successor_path,successor_stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
@@ -202,7 +242,7 @@ int main() {
     const risk::RiskCorrectionEvidenceV1 evidence{
         nullptr,&corrections,&recovery,&oms};
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting,{evidence});
+        risk::RiskJournalOpenModeV1::RecoverExisting,{evidence},verifier);
     const contracts::ExecutionIntentV1 next{
         101,1,10,300,7,99,contracts::Side::Buy,100,1,0};
     assert(risk.healthy());
@@ -210,4 +250,9 @@ int main() {
            risk::AdmissionStatusV1::CorrectionPending);
   }
   std::filesystem::remove_all(dir);
+}
+
+int main() {
+  test_external_correction(false);
+  test_external_correction(true);
 }

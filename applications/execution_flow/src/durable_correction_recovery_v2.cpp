@@ -290,10 +290,10 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
     fail(CorrectionRecoveryStatusV2::IoError);
     return CorrectionFlowStatusV2::CheckpointIoError;
   }
-  if (!original_ingress.healthy() || !correction_ingress.healthy() ||
+  const auto original_cut=original_ingress.validated_wal_cut();
+  const auto correction_cut=correction_ingress.validated_wal_cut();
+  if (!original_cut || !correction_cut ||
       !corrections.healthy() || !oms.healthy() ||
-      !original_ingress.path_identity_matches() ||
-      !correction_ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches())
     return CorrectionFlowStatusV2::Mismatch;
@@ -420,13 +420,17 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         original->venue_id,original->instrument_id,original->side,
         original->venue_session_id);
   };
+  const auto sources_match=[&] {
+    return original_ingress.validated_wal_cut()==original_cut &&
+           correction_ingress.validated_wal_cut()==correction_cut;
+  };
   if (checkpointed_) {
-    if (!recorded() || !original_ingress.path_identity_matches() ||
-        !correction_ingress.path_identity_matches() ||
+    if (!recorded() || !sources_match() ||
         !corrections.path_identity_matches() ||
         !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
     return CorrectionFlowStatusV2::Replay;
   }
+  if (!sources_match()) return CorrectionFlowStatusV2::Mismatch;
   const auto result=replacing
       ? oms.replace_external_fill_v2(
           binding_.oms_command_id,binding_.target.tenant_id,
@@ -443,8 +447,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   if (result!=oms::Status::Ok && result!=oms::Status::Replay)
     return CorrectionFlowStatusV2::OmsRejected;
   if (!recorded()) return CorrectionFlowStatusV2::Mismatch;
-  if (!original_ingress.path_identity_matches() ||
-      !correction_ingress.path_identity_matches() ||
+  if (!sources_match() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches()) return CorrectionFlowStatusV2::Mismatch;
   const auto marker=encode(2,binding_);
@@ -454,6 +457,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
     return CorrectionFlowStatusV2::CheckpointIoError;
   }
   checkpointed_=true;
+  if (!sources_match()) return CorrectionFlowStatusV2::Mismatch;
   return result==oms::Status::Ok ? CorrectionFlowStatusV2::Applied
                                  : CorrectionFlowStatusV2::Replay;
 }

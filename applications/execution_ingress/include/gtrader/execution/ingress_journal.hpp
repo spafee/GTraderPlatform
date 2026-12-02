@@ -177,6 +177,8 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::map<std::uint64_t,std::array<std::uint64_t,3>>
       classified_correction_cuts_;
   std::map<std::uint64_t,std::uint64_t> complete_prefix_offsets_;
+  std::vector<std::pair<TradeReportV1,IngressReconciliationWitnessV1>>
+      recovered_reconciliations_;
 
   void recover();
   void fail(JournalRecoveryStatus status) noexcept;
@@ -188,6 +190,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
   [[nodiscard]] bool refresh_wal_cut();
   [[nodiscard]] bool wal_cut_matches() const;
+  [[nodiscard]] bool reconciliation_authority_matches() const;
   [[nodiscard]] bool advance_wal_cut(
       const std::vector<std::uint8_t>& expected_frame);
   void recompute_classified_sequence();

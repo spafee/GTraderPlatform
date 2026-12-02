@@ -1,4 +1,5 @@
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/execution/durable_correction_journal_v2.hpp>
 
 #include <cassert>
 #include <csignal>
@@ -1132,6 +1133,33 @@ void test_historical_v7_requires_durable_reconciliation_witness() {
     ExecutionIngressJournal recovered(uncertain_path,stream,{},
         gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
     assert(recovered.healthy() && recovered.ledger().snapshot().size()==1);
+  }
+  {
+    using namespace gtrader::execution;
+    bool authority_valid=true;
+    ExecutionIngressJournal recovered(path,stream,{},
+        IngressOpenMode::RecoverExisting,{}, {},
+        [&](const TradeReportV1& candidate,
+            const IngressReconciliationWitnessV1& evidence) {
+          return authority_valid && verifies(candidate,evidence);
+        });
+    ExecutionCorrectionV2 reverse{
+        352,1,7,90,42,2,952,351,{1,7,4001,951},0,1,
+        CorrectionKindV2::Reverse};
+    reverse.source_key={1,90,7,42,352};
+    reverse.target_source_key={1,90,7,42,351};
+    DurableCorrectionJournalV2 logical(temp.path/"reconciled.gtc");
+    assert(recovered.healthy() &&
+           recovered.commit_raw_correction(reverse).ack==
+               AckLevel::DurableCommitted &&
+           logical.commit(reverse)==CorrectionStatusV2::DurableCommitted);
+    assert(recovered.classify_raw_correction(reverse,logical)==
+           RawCorrectionClassificationStatusV1::Classified);
+    assert(recovered.validated_raw_correction_cut(reverse) &&
+           recovered.validated_classification_cut(reverse));
+    authority_valid=false;
+    assert(!recovered.validated_raw_correction_cut(reverse) &&
+           !recovered.validated_classification_cut(reverse));
   }
   bool replaced{};
   const auto replacement=temp.path/"replaced-during-verify.gtw";

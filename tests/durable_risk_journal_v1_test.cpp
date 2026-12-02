@@ -1,6 +1,8 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
+#include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
+#include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
 
 #ifdef NDEBUG
@@ -97,8 +99,48 @@ void test_v7_reconciliation_unblocks_risk_admission() {
     assert(risk->admit(1,intent).status==
            risk::AdmissionStatusV1::CorrectionPending);
     authority_valid=true;
-    assert(risk->admit(1,intent).status==risk::AdmissionStatusV1::Accepted);
+    const auto admitted=risk->admit(1,intent);
+    assert(admitted.status==risk::AdmissionStatusV1::Accepted &&
+           admitted.admission);
+    const auto token=admitted.admission->token;
+    assert(risk->bind_route(token,901,1,801));
+    assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
+    assert(!risk_checkpoint.capture(*manifest,registry,*risk,oms,
+        {&recovered},{}));
+    const auto risk_cut=risk->journal_position();
     authority_valid=false;
+    assert(!risk->register_fill(token,92,fill,oms,recovered));
+    assert(risk->consume_fill(token,fill,recovered)==
+           risk::ConsumeStatusV1::UnconfirmedFact);
+    assert(risk->journal_position()==risk_cut);
+    authority_valid=true;
+    assert(risk::ExternalFillReconcilerV1::apply(
+        *risk,oms,recovered,token,801,92,fill)==
+        risk::FillReconcileStatusV1::Applied);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        *risk,oms,recovered,token,801,92,fill)==
+        risk::FillReconcileStatusV1::Replay);
+    assert(oms.snapshot(1,901)->executed==4);
+    assert(risk->reserved_lots({1,10,99})==0);
+    assert(risk_checkpoint.capture(*manifest,registry,*risk,oms,
+        {&recovered},{}));
+    assert(position_checkpoint.capture(1,*manifest,registry,oms,{},
+        {&recovered}));
+    const auto handoff=settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position_checkpoint,{}, {&recovered},{});
+    assert(handoff && handoff->lines().size()==1 &&
+           handoff->lines().front().original.execution_id==fill.execution_id &&
+           handoff->lines().front().effective_lots==fill.quantity_lots &&
+           handoff->lines().front().effective_price_ticks==fill.price_ticks);
+    authority_valid=false;
+    assert(!recovered.validated_complete_prefix_cut());
+    assert(!positions::PositionDeltaProjectionV1::rebuild(recovered));
+    assert(!position_checkpoint.verify(*manifest,registry,oms,{},
+        {&recovered}));
+    assert(!settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position_checkpoint,{}, {&recovered},{}));
     auto next=intent;
     next.intent_id++;
     assert(risk->admit(2,next).status==
@@ -114,6 +156,19 @@ void test_v7_reconciliation_unblocks_risk_admission() {
   risk::DurableQuantityRiskLedgerV1 reopened(dir/"risk.grk",*manifest,
       registry,risk::RiskJournalOpenModeV1::RecoverExisting,{},verifier);
   assert(reopened.healthy());
+  {
+    execution::ExecutionIngressJournal recovered(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{}, {},verifier);
+    assert(recovered.healthy());
+    assert(risk_checkpoint.verify(*manifest,registry,reopened,oms,
+        {&recovered},{}));
+    assert(position_checkpoint.verify(*manifest,registry,oms,{},
+        {&recovered}));
+    const auto handoff=settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position_checkpoint,{}, {&recovered},{});
+    assert(handoff && handoff->lines().size()==1 &&
+           handoff->lines().front().original.execution_id==fill.execution_id);
+  }
   auto next=intent;
   next.intent_id++;
   next.open_quantity_lots=1;
@@ -121,7 +176,38 @@ void test_v7_reconciliation_unblocks_risk_admission() {
   assert(reopened.admit(3,next).status==
          risk::AdmissionStatusV1::CorrectionPending);
   authority_valid=true;
-  assert(reopened.admit(3,next).status==risk::AdmissionStatusV1::Accepted);
+  const auto next_admission=reopened.admit(3,next);
+  assert(next_admission.status==risk::AdmissionStatusV1::Accepted &&
+         next_admission.admission);
+  {
+    execution::ExecutionIngressJournal recovered(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{}, {},verifier);
+    const auto token=next_admission.admission->token;
+    const contracts::ExternalCancelConfirmedV1 cancel{
+        {701,1,7,90,2,101,700,1},7,4001,8001,94,
+        10,902,1,802,99,contracts::Side::Buy,1};
+    assert(recovered.healthy() && reopened.bind_route(token,902,1,802));
+    assert(oms.add({1,902,1,10,7,99,1,contracts::Side::Buy})==
+           oms::Status::Ok);
+    assert(oms.reserve_external(93,1,902,1,802,1)==oms::Status::Ok);
+    assert(oms.request_cancel_external(94,1,802)==oms::Status::Ok);
+    assert(recovered.append_cancel_confirmed(cancel).ack==
+           execution::AckLevel::BusinessApplied);
+    const auto before_registration=reopened.journal_position();
+    authority_valid=false;
+    assert(!reopened.register_cancel(token,95,cancel,oms,recovered));
+    assert(reopened.journal_position()==before_registration);
+    authority_valid=true;
+    assert(reopened.register_cancel(token,95,cancel,oms,recovered));
+    const auto before_transfer=reopened.journal_position();
+    authority_valid=false;
+    assert(reopened.transfer_cancel(token,cancel,recovered)==
+           risk::CancelStatusV1::UnconfirmedFact);
+    assert(reopened.journal_position()==before_transfer);
+    authority_valid=true;
+    assert(reopened.transfer_cancel(token,cancel,recovered)==
+           risk::CancelStatusV1::Applied);
+  }
   std::filesystem::remove_all(dir);
 }
 

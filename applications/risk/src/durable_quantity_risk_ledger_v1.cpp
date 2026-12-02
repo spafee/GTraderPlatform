@@ -1280,7 +1280,8 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
   encode_report(expected,token,original,original_stream.epoch,
                 fill->second[20],fill->second[21]);
   expected[23]=fill->second[23];
-  if (expected!=fill->second) return false;
+  if (expected!=fill->second ||
+      !original_fill_source_available(fill->second)) return false;
   for (const auto& [key,fields]:pending_corrections_) {
     (void)key;
     if (fields[3]==original.envelope.tenant_id &&
@@ -1524,6 +1525,24 @@ bool DurableQuantityRiskLedgerV1::baseline_facts_reconciled() const {
       return false;
   return true;
 }
+bool DurableQuantityRiskLedgerV1::original_fill_source_available(
+    const Fields& fill) const {
+  for (std::size_t index=0;index<registry_.sources().size();++index) {
+    const auto& source=registry_.sources()[index];
+    if (source.stream.tenant_id!=fill[2] ||
+        source.stream.partition_key!=fill[3] ||
+        source.stream.producer_id!=fill[4] ||
+        source.stream.epoch!=fill[19] ||
+        source.device!=fill[20] || source.inode!=fill[21]) continue;
+    if (baseline_ && baseline_->retired_indices.contains(index))
+      return baseline_matches() &&
+          archived_report(baseline_->archive,index,decode_report(fill));
+    return execution::ExecutionIngressJournal::observed_raw_corrections(
+        source.path,source.stream,{source.device,source.inode},
+        reconciliation_verifier_,recovery_admission_).has_value();
+  }
+  return false;
+}
 bool DurableQuantityRiskLedgerV1::raw_corrections_caught_up() const {
   if (!baseline_matches()) return false;
   for (std::size_t index=0;index<registry_.sources().size();++index) {
@@ -1648,7 +1667,8 @@ bool DurableQuantityRiskLedgerV1::register_pending_correction(
       old!=pending_corrections_.end()) return old->second==fields;
   if (!persist(9,fields)) return false;
   const auto after=corrections.file_identity();
-  if (correction_ingress.validated_raw_correction_cut(correction)!=raw ||
+  if (!correction_eligible(token,original,correction,binding.oms_command_id) ||
+      correction_ingress.validated_raw_correction_cut(correction)!=raw ||
       !after || after->device!=gtc->device || after->inode!=gtc->inode) {
     fail(RiskJournalStatusV1::SourceUnavailable); return false;
   }
@@ -1677,6 +1697,8 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
                 fill->second[20],fill->second[21]);
   expected[23]=fill->second[23];
   if (expected!=fill->second) return Status::ScopeMismatch;
+  if (!original_fill_source_available(fill->second))
+    return Status::EvidenceUnavailable;
   const RiskCorrectionEvidenceV1 evidence{
       &correction_ingress,&corrections,&recovery,&oms};
   const auto fields=correction_fields(token,original,original_stream,
@@ -1720,6 +1742,7 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
       correction,recovery.binding().oms_command_id,evidence);
   const auto paths=evidence_paths(evidence);
   if (!current || !same_correction_record(*fields,*current) ||
+      !original_fill_source_available(fill->second) ||
       !bound_prefixes_match(*fields,paths)) {
     fail(RiskJournalStatusV1::SourceUnavailable);
     return Status::DurabilityError;
@@ -1851,7 +1874,8 @@ bool DurableQuantityRiskLedgerV1::register_fill(
     const oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
-  if (!ready_to_write() || !oms_command_id) return false;
+  if (!ready_to_write() || !oms_command_id ||
+      !ingress.durable_report_matches(report)) return false;
   const auto identity=ingress.file_identity();
   const auto stream=ingress.stream();
   const auto registered=std::find_if(registry_.sources().begin(),
@@ -1912,7 +1936,8 @@ bool DurableQuantityRiskLedgerV1::register_fill(
   if (!persist(5,fields)) return false;
   const auto final_identity=ingress.file_identity();
   if (!final_identity || final_identity->device!=identity->device ||
-      final_identity->inode!=identity->inode) {
+      final_identity->inode!=identity->inode ||
+      !ingress.durable_report_matches(report)) {
     fail(RiskJournalStatusV1::SourceUnavailable); return false;
   }
   fill_bindings_.emplace(report_key(report),fields);
@@ -1925,7 +1950,8 @@ bool DurableQuantityRiskLedgerV1::register_cancel(
     const execution::ExecutionIngressJournal& ingress) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !oms_command_id || !fact.valid() ||
-      !confirmed_cancel(ingress,fact) || !oms.path_identity_matches())
+      !ingress.validated_wal_cut() || !confirmed_cancel(ingress,fact) ||
+      !oms.path_identity_matches())
     return false;
   const auto identity=ingress.file_identity();
   const auto stream=ingress.stream();
@@ -1973,7 +1999,7 @@ bool DurableQuantityRiskLedgerV1::register_cancel(
   if (!persist(6,fields)) return false;
   const auto after=ingress.file_identity();
   if (!after || after->device!=identity->device ||
-      after->inode!=identity->inode) {
+      after->inode!=identity->inode || !ingress.validated_wal_cut()) {
     fail(RiskJournalStatusV1::SourceUnavailable); return false;
   }
   cancel_bindings_.emplace(cancel_key(fact),fields);
@@ -1985,7 +2011,8 @@ CancelStatusV1 DurableQuantityRiskLedgerV1::transfer_cancel(
     const execution::ExecutionIngressJournal& ingress) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write()) return CancelStatusV1::DurabilityError;
-  if (!fact.valid() || !confirmed_cancel(ingress,fact))
+  if (!fact.valid() || !ingress.validated_wal_cut() ||
+      !confirmed_cancel(ingress,fact))
     return CancelStatusV1::UnconfirmedFact;
   const auto identity=ingress.file_identity();
   const auto stream=ingress.stream();
@@ -2004,7 +2031,7 @@ CancelStatusV1 DurableQuantityRiskLedgerV1::transfer_cancel(
   const auto result=ledger_.transfer_cancel(token,fact);
   const auto after=ingress.file_identity();
   if (!after || after->device!=identity->device ||
-      after->inode!=identity->inode) {
+      after->inode!=identity->inode || !ingress.validated_wal_cut()) {
     fail(RiskJournalStatusV1::SourceUnavailable);
     return CancelStatusV1::DurabilityError;
   }
@@ -2237,6 +2264,8 @@ ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write())
     return ConsumeStatusV1::DurabilityError;
+  if (!ingress.validated_wal_cut())
+    return ConsumeStatusV1::UnconfirmedFact;
   const auto identity=ingress.file_identity();
   const auto stream=ingress.stream();
   const auto registered=std::find_if(registry_.sources().begin(),
@@ -2267,7 +2296,8 @@ ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     return ConsumeStatusV1::DurabilityError;
   const auto final_identity=ingress.file_identity();
   if (!final_identity || final_identity->device!=identity->device ||
-      final_identity->inode!=identity->inode) {
+      final_identity->inode!=identity->inode ||
+      !ingress.durable_report_matches(report)) {
     fail(RiskJournalStatusV1::SourceUnavailable);
     return ConsumeStatusV1::DurabilityError;
   }
