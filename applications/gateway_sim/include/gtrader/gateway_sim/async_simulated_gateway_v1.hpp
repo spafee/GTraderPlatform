@@ -60,6 +60,13 @@ public:
   AsyncSimulatedGatewayV1& operator=(const AsyncSimulatedGatewayV1&)=delete;
   [[nodiscard]] AsyncGatewayStartStatusV1 start() noexcept;
   [[nodiscard]] bool bind_response_owner() noexcept;
+  [[nodiscard]] bool response_owner_ready() const noexcept {
+    return ready_.load(std::memory_order_acquire) &&
+        response_owner_bound_ && response_owner_==std::this_thread::get_id();
+  }
+  [[nodiscard]] bool stopping() const noexcept {
+    return stop_requested_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::optional<AsyncGatewayResponseV1> try_poll() noexcept;
   void stop() noexcept;
 };

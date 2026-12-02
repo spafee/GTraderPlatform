@@ -151,6 +151,11 @@ public:
   // Valid only after Reserved on this owner; publication cannot fail.
   void publish_reserved() noexcept;
   [[nodiscard]] std::optional<Grc1AckV1> try_poll() noexcept;
+  // Diagnostic observation only; Gate::poll remains the ACK authority.
+  [[nodiscard]] bool has_pending_ack() const noexcept {
+    return ack_tail_.load(std::memory_order_acquire)!=
+        ack_head_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::optional<Grc1WorkerErrorV1>
   try_poll_error() noexcept;
   [[nodiscard]] std::size_t pending_acks() const noexcept;

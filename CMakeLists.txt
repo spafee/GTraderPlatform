@@ -31,6 +31,7 @@ endif()
 
 add_library(gtrader_partition_runtime STATIC
   runtime/src/in_memory_partition_executor_v1.cpp
+  runtime/src/in_memory_partition_event_loop_v1.cpp
   runtime/src/hot_path_io_guard_v1.cpp)
 target_include_directories(gtrader_partition_runtime PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
@@ -227,6 +228,7 @@ endif()
 
 add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/ingress_projection_bridge_v1.cpp
+  applications/execution_projection/src/owner_durable_simulation_loop_v1.cpp
   applications/execution_projection/src/owned_ingress_bridge_v1.cpp
   applications/execution_projection/src/grc2_commit_gate_v1.cpp
   applications/execution_projection/src/grc2_route_outbox_v1.cpp
@@ -547,7 +549,8 @@ if(BUILD_TESTING)
   add_test(NAME async_grc1_outbox_gateway_v1
     COMMAND gtrader_async_grc1_outbox_gateway_v1_test)
   add_executable(gtrader_owner_durable_boundary_v1_test
-    tests/owner_durable_boundary_v1_test.cpp)
+    tests/owner_durable_boundary_v1_test.cpp
+    tests/owner_tick_allocation_probe.cpp)
   target_link_libraries(gtrader_owner_durable_boundary_v1_test PRIVATE
     gtrader_gateway_sim gtrader_execution_projection_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -556,6 +559,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME owner_durable_boundary_v1
     COMMAND gtrader_owner_durable_boundary_v1_test)
+  add_test(NAME owner_durable_gateway_stop_v1
+    COMMAND gtrader_owner_durable_boundary_v1_test)
+  set_tests_properties(owner_durable_gateway_stop_v1 PROPERTIES
+    ENVIRONMENT "GTRADER_TEST_GATEWAY_STOP=1")
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -648,6 +655,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME in_memory_partition_executor_v1
     COMMAND gtrader_in_memory_partition_executor_v1_test)
+  add_executable(gtrader_in_memory_partition_event_loop_v1_test
+    tests/in_memory_partition_event_loop_v1_test.cpp)
+  target_link_libraries(gtrader_in_memory_partition_event_loop_v1_test PRIVATE
+    gtrader_partition_runtime gtrader_contracts)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_in_memory_partition_event_loop_v1_test PRIVATE
+      -UNDEBUG)
+  endif()
+  add_test(NAME in_memory_partition_event_loop_v1
+    COMMAND gtrader_in_memory_partition_event_loop_v1_test)
   add_executable(gtrader_bounded_spsc_queue_v1_test
     tests/bounded_spsc_queue_v1_test.cpp)
   target_link_libraries(gtrader_bounded_spsc_queue_v1_test PRIVATE

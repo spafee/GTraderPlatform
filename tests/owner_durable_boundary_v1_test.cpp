@@ -1,3 +1,4 @@
+#include <gtrader/execution_projection/owner_durable_simulation_loop_v1.hpp>
 #include <gtrader/ems/async_grc1_outbox_worker_v1.hpp>
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
@@ -9,7 +10,10 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <array>
 #include <cerrno>
+#include <cstdio>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
@@ -20,6 +24,9 @@
 #include <unistd.h>
 
 using namespace gtrader;
+
+extern thread_local bool count_owner_allocation;
+extern thread_local std::size_t owner_allocations;
 
 namespace {
 bool tracing() { return std::getenv("GTRADER_TRACE_OWNER_BOUNDARY")!=nullptr; }
@@ -48,7 +55,7 @@ std::optional<T> wait_for(Poll&& poll) {
   return value;
 }
 
-bool causal_path_reaches_projection() {
+bool causal_path_reaches_projection(bool gateway_stop_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -128,8 +135,10 @@ bool causal_path_reaches_projection() {
   auto evidence=std::make_shared<ems::AsyncOutboxEvidenceV1>(frozen,gate);
   assert(frozen->valid() && evidence->valid());
   ems::GatewayClaimQueueV1 claims(1);
+  std::atomic<bool> pause_gateway{gateway_stop_case};
   gateway_sim::AsyncSimulatedGatewayV1 gateway(
-      claims,1,nullptr,nullptr,nullptr,31);
+      claims,1,gateway_stop_case ? &pause_gateway : nullptr,
+      nullptr,nullptr,31);
   assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(gateway.bind_response_owner());
   std::atomic<bool> pause_outbox{true};
@@ -146,55 +155,159 @@ bool causal_path_reaches_projection() {
   assert(outbox->start()==ems::AsyncOutboxStartStatusV1::Ready);
   assert(outbox->bind_owner());
 
+  execution_projection::OwnedIngressBridgeV1 bridge(2);
+  runtime::BoundedSpscQueueV1<execution::TradeReportV1> report_handoff(1);
+  assert(report_handoff.bind_producer()==runtime::QueueStatusV1::Ok);
+  execution_projection::AppliedIngressProjectionV1 projection(*state,stream,ingress_file);
+  const trading_sim::RiskOmsCommandV1 command{1,11,candidate->intent,901,1,801};
+  auto rejected_command=command;
+  rejected_command.risk_command_id=2;
+  rejected_command.oms_command_id=12;
+  rejected_command.reservation_id=802;
+  rejected_command.intent.intent_id=1001;
+  rejected_command.intent.open_quantity_lots=11;
+  auto blocked_command=rejected_command;
+  blocked_command.risk_command_id=3;
+  blocked_command.oms_command_id=13;
+  blocked_command.reservation_id=803;
+  blocked_command.intent.intent_id=1002;
+  auto queued_command=rejected_command;
+  queued_command.risk_command_id=4;
+  queued_command.oms_command_id=14;
+  queued_command.reservation_id=804;
+  queued_command.intent.intent_id=1003;
+  const runtime::EventEnvelopeV1 rejection_event{101,1,7,5,1,69,0,1};
+  const runtime::EventEnvelopeV1 command_event{102,1,7,5,2,70,0,1};
+  const runtime::EventEnvelopeV1 blocked_event{103,1,7,5,3,71,102,1};
+  const runtime::EventEnvelopeV1 queued_event{104,1,7,5,4,72,103,1};
+  const std::array descriptors{
+      execution_projection::SimulationCommandDescriptorV1{
+          rejection_event,rejected_command,69,0,31,stream,1,700,600,2,100},
+      execution_projection::SimulationCommandDescriptorV1{
+          command_event,command,70,0,31,stream,1,701,601,2,100},
+      execution_projection::SimulationCommandDescriptorV1{
+          blocked_event,blocked_command,71,0,31,stream,2,702,602,2,100},
+      execution_projection::SimulationCommandDescriptorV1{
+          queued_event,queued_command,72,0,31,stream,3,703,603,2,100}};
+  runtime::InMemoryPartitionExecutorV1 executor(1,7,5,1,2);
+  assert(executor.bind_producer());
+  execution_projection::OwnerDurableSimulationLoopV1 simulation(
+      executor,*gate,*outbox,gateway,bridge,projection,report_handoff,
+      descriptors);
+  assert(simulation.bind_owner());
+  const bool measuring=std::getenv("GTRADER_MEASURE_OWNER_BOUNDARY")!=nullptr;
+  std::array<std::int64_t,4096> tick_ns{};
+  std::size_t tick_count{},tick_calls{};
+  const auto wall_start=std::chrono::steady_clock::now();
+  const auto cpu_start=std::clock();
+  auto timed_tick=[&] {
+    const auto start=std::chrono::steady_clock::now();
+    count_owner_allocation=measuring;
+    const auto result=simulation.tick();
+    count_owner_allocation=false;
+    ++tick_calls;
+    if (measuring && tick_count<tick_ns.size())
+      tick_ns[tick_count++]=std::chrono::duration_cast<
+          std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+    return result;
+  };
   trace_marker("GTRADER_HOT_BEGIN:business_route\n");
   inject_owner_io("business");
-  const trading_sim::RiskOmsCommandV1 command{
-      1,11,candidate->intent,901,1,801};
-  assert(gate->submit(command).status==
-         trading_sim::CommitGateSubmitStatusV1::TransportAccepted);
-  assert(gate->poll().status==
-         trading_sim::CommitGatePollStatusV1::Pending);
-  assert(!gateway.try_poll() && claims.pending()==0);
+  auto wrong_correlation=command_event;
+  wrong_correlation.correlation_id=71;
+  assert(simulation.try_submit(wrong_correlation)==
+         runtime::PartitionSubmitStatusV1::InvalidEnvelope);
+  assert(simulation.try_submit(rejection_event)==
+         runtime::PartitionSubmitStatusV1::Accepted);
+  assert(timed_tick().command==runtime::PartitionDrainStatusV1::Drained);
   pause_grc1.store(false,std::memory_order_release);
-  const auto admitted=wait_for<trading_sim::CommitGatePollResultV1>([&]
-      () -> std::optional<trading_sim::CommitGatePollResultV1> {
-    auto result=gate->poll();
-    return result.status==trading_sim::CommitGatePollStatusV1::Pending ?
-        std::nullopt : std::optional(result);
+  const auto refused=wait_for<trading_sim::RiskOmsResultV1>([&]
+      () -> std::optional<trading_sim::RiskOmsResultV1> {
+    (void)timed_tick();
+    return simulation.last_business_result();
   });
-  assert(admitted && admitted->status==
-         trading_sim::CommitGatePollStatusV1::BusinessApplied &&
-         admitted->cut && state->reserved_lots({1,10,99})==4);
-
-  assert(outbox->submit_fresh(70,*admitted->cut,0,31)==
-         ems::AsyncOutboxSubmitStatusV1::Accepted);
-  assert(outbox->submit_fresh(71,*admitted->cut,0,31)==
-         ems::AsyncOutboxSubmitStatusV1::Backpressure);
-  assert(claims.pending()==0 && !gateway.try_poll());
+  assert(refused && refused->status==trading_sim::RiskOmsStatusV1::LimitExceeded &&
+         !simulation.last_verified_cut() && claims.pending()==0);
+  pause_grc1.store(true,std::memory_order_release);
+  assert(simulation.try_submit(command_event)==runtime::PartitionSubmitStatusV1::Accepted);
+  assert(simulation.try_submit(command_event)==runtime::PartitionSubmitStatusV1::Duplicate);
+  assert(timed_tick().command==runtime::PartitionDrainStatusV1::Drained);
+  assert(simulation.try_submit(blocked_event)==
+         runtime::PartitionSubmitStatusV1::Accepted);
+  assert(simulation.try_submit(queued_event)==
+         runtime::PartitionSubmitStatusV1::Accepted);
+  assert(timed_tick().command==runtime::PartitionDrainStatusV1::Backpressure &&
+         executor.pending()==2 && simulation.completed_commands()==1);
+  assert(!simulation.last_verified_cut() && claims.pending()==0);
+  const auto ack_start=std::chrono::steady_clock::now();
+  pause_grc1.store(false,std::memory_order_release);
+  const auto ack_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!journal->has_pending_ack() &&
+         std::chrono::steady_clock::now()<ack_deadline)
+    std::this_thread::yield();
+  assert(journal->has_pending_ack());
+  const auto before_ack_tick=tick_calls;
+  (void)timed_tick();
+  const auto admitted=simulation.last_verified_cut();
+  const auto ack_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now()-ack_start).count();
+  assert(admitted && state->reserved_lots({1,10,99})==4 &&
+         claims.pending()==0 && executor.pending()==2 &&
+         tick_calls==before_ack_tick+1 &&
+         simulation.completed_commands()==2 &&
+         simulation.last_completed_event_id()==command_event.event_id);
+  const auto outbox_start=std::chrono::steady_clock::now();
   pause_outbox.store(false,std::memory_order_release);
-  const auto completion=wait_for<ems::AsyncOutboxCompletionV1>(
-      [&] { return outbox->try_poll(); });
-  assert(completion && completion->plan_id==70 &&
-         completion->ready==ems::Gro2ReadyStatusV1::Appended &&
-         completion->claim==ems::Gro2ClaimStatusV1::Claimed);
-  const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
-      [&] { return gateway.try_poll(); });
-  assert(response && response->status==
-         gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved &&
-         response->plan.plan_id==70 &&
-         response->plan.order_id==901 &&
-         response->plan.order_revision==1 &&
-         response->plan.reservation_id==801 &&
-         response->plan.expected_venue_session_id==31);
-  const auto fill=gateway_sim::SimulatedGatewayV1::fill(
-      response->plan,stream,1,701,601,31,2,100);
+  const auto routed=wait_for<ems::AsyncOutboxCompletionV1>([&]
+      () -> std::optional<ems::AsyncOutboxCompletionV1> {
+    (void)timed_tick();
+    return simulation.last_outbox_completion();
+  });
+  assert(routed && routed->plan_id==70 &&
+         routed->ready==ems::Gro2ReadyStatusV1::Appended &&
+         routed->claim==ems::Gro2ClaimStatusV1::Claimed);
+  if (gateway_stop_case) {
+    assert(report_handoff.try_emplace(execution::TradeReportV1{})==
+           runtime::QueueStatusV1::Ok);
+    gateway.stop();
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Faulted &&
+           simulation.faulted() && report_handoff.pending()==1);
+    trace_marker("GTRADER_HOT_END:business_route\n");
+    outbox->stop();
+    journal->stop();
+    std::filesystem::remove_all(root);
+    return true;
+  }
+  const auto gateway_start=std::chrono::steady_clock::now();
+  const auto fill=wait_for<execution::TradeReportV1>([&]
+      () -> std::optional<execution::TradeReportV1> {
+    (void)timed_tick();
+    return simulation.last_fill();
+  });
+  const auto gateway_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now()-gateway_start).count();
+  const auto outbox_to_fill_ns=std::chrono::duration_cast<
+      std::chrono::nanoseconds>(std::chrono::steady_clock::now()-outbox_start).count();
   assert(fill && fill->envelope.correlation_id==70 &&
          fill->order_id==901 && fill->venue_session_id==31);
-  assert(!gateway_sim::SimulatedGatewayV1::fill(
-      response->plan,stream,1,702,602,32,2,100));
+  const auto queued_done=wait_for<trading_sim::RiskOmsResultV1>([&]
+      () -> std::optional<trading_sim::RiskOmsResultV1> {
+    (void)timed_tick();
+    return simulation.completed_commands()==4 ?
+        simulation.last_business_result() : std::nullopt;
+  });
+  assert(queued_done && queued_done->status==
+         trading_sim::RiskOmsStatusV1::LimitExceeded &&
+         simulation.completed_event_id(2)==blocked_event.event_id &&
+         simulation.completed_event_id(3)==queued_event.event_id &&
+         claims.pending()==0 && state->reserved_lots({1,10,99})==4);
   trace_marker("GTRADER_HOT_END:business_route\n");
+  assert(simulation.retire_route_ports());
+  assert(simulation.try_submit(command_event)==
+         runtime::PartitionSubmitStatusV1::InvalidConfig);
   outbox->stop();
-  assert(outbox->submit_fresh(72,*admitted->cut,0,31)==
+  assert(outbox->submit_fresh(72,*admitted,0,31)==
          ems::AsyncOutboxSubmitStatusV1::NotReady);
   gateway.stop();
   outbox.reset();
@@ -213,10 +326,15 @@ bool causal_path_reaches_projection() {
       root/"failed.gro2",grc_path,failed_claims,1,1,{evidence},failed_hooks);
   assert(failed_outbox.start()==ems::AsyncOutboxStartStatusV1::Ready);
   assert(failed_outbox.bind_owner());
-  assert(failed_outbox.submit_fresh(73,*admitted->cut,0,31)==
+  assert(failed_outbox.submit_fresh(73,*admitted,0,31)==
          ems::AsyncOutboxSubmitStatusV1::Accepted);
   const auto failed=wait_for<ems::AsyncOutboxCompletionV1>(
       [&] { return failed_outbox.try_poll(); });
+  const auto fault_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!failed_outbox.faulted() &&
+         std::chrono::steady_clock::now()<fault_deadline)
+    std::this_thread::yield();
   assert(failed && failed->ready==ems::Gro2ReadyStatusV1::Appended &&
          failed->claim==ems::Gro2ClaimStatusV1::IoError &&
          failed_outbox.faulted() && failed_claims.pending()==0 &&
@@ -243,10 +361,7 @@ bool causal_path_reaches_projection() {
   evidence.reset();
   frozen.reset();
 
-  execution_projection::OwnedIngressBridgeV1 bridge(2);
   assert(bridge.healthy());
-  runtime::BoundedSpscQueueV1<execution::TradeReportV1> report_handoff(1);
-  assert(report_handoff.bind_producer()==runtime::QueueStatusV1::Ok);
   std::atomic<bool> allow_report_take{false};
   std::atomic<bool> replay_seen{false};
   std::thread ingress_owner([&] {
@@ -287,6 +402,12 @@ bool causal_path_reaches_projection() {
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto ingress_completion=wait_for<
         execution::AsyncIngressCompletionV1>([&] { return ingress.try_poll(); });
+    if (!ingress_completion || ingress_completion->status!=
+        execution::AsyncIngressCompletionStatusV1::BusinessApplied)
+      std::fprintf(stderr,"ingress_debug available=%d status=%d result=%d\n",
+                   static_cast<bool>(ingress_completion),
+                   ingress_completion ? static_cast<int>(ingress_completion->status) : -1,
+                   ingress_completion ? static_cast<int>(ingress_completion->result.status) : -1);
     assert(ingress_completion && ingress_completion->status==
            execution::AsyncIngressCompletionStatusV1::BusinessApplied);
     trace_marker("GTRADER_HOT_END:ingress_owner\n");
@@ -320,7 +441,19 @@ bool causal_path_reaches_projection() {
            !wrong_completion->cut);
     assert(resolver.resolve(*wrong_completion).status==
            execution_projection::ResolveStatusV1::Rejected);
-    assert(bridge.pending()==1);
+    const runtime::EventEnvelopeV1 information{702,1,7,90,2,70,701,1};
+    assert(restarted.try_submit_non_economic(information)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto classified=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return restarted.try_poll(); });
+    assert(classified && classified->status==
+           execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic);
+    const auto classified_resolved=resolver.resolve(*classified);
+    assert(classified_resolved.status==
+           execution_projection::ResolveStatusV1::Resolved);
+    assert(bridge.try_publish(classified_resolved)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(bridge.pending()==2);
     replay_seen.store(true,std::memory_order_release);
     restarted.stop();
     }
@@ -328,12 +461,13 @@ bool causal_path_reaches_projection() {
         ingress_path,stream,ingress_file,2,2,2);
     assert(final_recovery.start()==execution::AsyncIngressStartStatusV1::Ready);
     const auto final_events=final_recovery.recovered();
-    assert(final_events.size()==1 && final_events[0].economic &&
-           final_events[0].report.execution_id==report.execution_id);
+    assert(final_events.size()==2 && final_events[0].economic &&
+           final_events[0].report.execution_id==report.execution_id &&
+           !final_events[1].economic);
     assert(final_recovery.bind_owner());
     auto reordered=report;
     reordered.envelope.event_id=703;
-    reordered.envelope.producer_sequence=3;
+    reordered.envelope.producer_sequence=4;
     reordered.execution_id=603;
     assert(final_recovery.try_submit_trade(reordered)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
@@ -343,23 +477,48 @@ bool causal_path_reaches_projection() {
            execution::IngressAppendStatus::SequenceGap && !gap->cut);
     final_recovery.stop();
   });
-  assert(report_handoff.try_emplace(*fill)==runtime::QueueStatusV1::Ok);
-  assert(report_handoff.try_emplace(*fill)==runtime::QueueStatusV1::Full);
+  assert(report_handoff.pending()==1);
   allow_report_take.store(true,std::memory_order_release);
   ingress_owner.join();
   trace_marker("GTRADER_HOT_BEGIN:business_projection\n");
-  auto taken=bridge.try_take();
-  assert(taken.status==execution_projection::BridgeTakeStatusV1::Taken &&
-         taken.event);
-  execution_projection::AppliedIngressProjectionV1 projection(
-      *state,stream,ingress_file);
-  const auto applied=projection.apply(*taken.event);
+  const auto applied=wait_for<execution_projection::ApplyIngressResultV1>([&]
+      () -> std::optional<execution_projection::ApplyIngressResultV1> {
+    (void)timed_tick();
+    return simulation.last_projection_result();
+  });
   trace_marker("GTRADER_HOT_END:business_projection\n");
-  const bool success=applied.status==
+  const bool success=applied && applied->status==
           execution_projection::ApplyIngressStatusV1::Applied &&
       state->reserved_lots({1,10,99})==2 &&
       state->order_view(1,901)->executed==2 &&
       state->position_lots(1,10,99)==2 && replay_seen.load();
+  (void)timed_tick();
+  assert(simulation.last_projection_result() &&
+         simulation.last_projection_result()->status==
+             execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
+         bridge.pending()==0 && state->position_lots(1,10,99)==2);
+  if (measuring) {
+    const auto wall_total_ns=std::chrono::duration_cast<
+        std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wall_start).count();
+    const auto cpu_ns=static_cast<std::int64_t>(
+        (std::clock()-cpu_start)*1000000000.0/CLOCKS_PER_SEC);
+    std::fprintf(stderr,"GTRADER_MEASURE,wall_ack_ns,%lld\n",
+                 static_cast<long long>(ack_ns));
+    std::fprintf(stderr,"GTRADER_MEASURE,wall_gateway_ns,%lld\n",
+                 static_cast<long long>(gateway_ns));
+    std::fprintf(stderr,"GTRADER_MEASURE,wall_outbox_to_fill_ns,%lld\n",
+                 static_cast<long long>(outbox_to_fill_ns));
+    std::fprintf(stderr,"GTRADER_MEASURE,wall_total_ns,%lld\n",
+                 static_cast<long long>(wall_total_ns));
+    std::fprintf(stderr,"GTRADER_MEASURE,tick_calls,%zu\n",tick_calls);
+    std::fprintf(stderr,"GTRADER_MEASURE,cpu_process_ns,%lld\n",
+                 static_cast<long long>(cpu_ns));
+    std::fprintf(stderr,"GTRADER_MEASURE,owner_allocations,%zu\n",
+                 owner_allocations);
+    for (std::size_t i=0;i<tick_count;++i)
+      std::fprintf(stderr,"GTRADER_MEASURE,owner_tick_ns,%lld\n",
+                   static_cast<long long>(tick_ns[i]));
+  }
   journal->stop();
   std::filesystem::remove_all(root);
   return success;
@@ -367,5 +526,6 @@ bool causal_path_reaches_projection() {
 }
 
 int main() {
-  assert(causal_path_reaches_projection());
+  assert(causal_path_reaches_projection(
+      std::getenv("GTRADER_TEST_GATEWAY_STOP")!=nullptr));
 }
