@@ -25,6 +25,12 @@ struct SimulationCommandDescriptorV1 {
   std::int64_t fill_price_ticks{};
 };
 
+// Deterministic offline fault latch. Null in normal simulation runs.
+struct OwnerDurableLoopHooksV1 {
+  std::atomic<bool>* pause_after_admission{};
+  std::atomic<bool>* entered_after_admission{};
+};
+
 // Offline consumer with borrowed, owner-bound ports. Descriptors and their
 // backing storage must outlive the loop; no descriptor is built on a tick.
 class OwnerDurableSimulationLoopV1 {
@@ -52,6 +58,7 @@ class OwnerDurableSimulationLoopV1 {
   std::thread::id owner_{};
   std::atomic<std::uint64_t> submitted_commands_{};
   std::atomic<std::uint32_t> submit_state_{};
+  OwnerDurableLoopHooksV1 hooks_{};
   std::uint64_t completed_commands_{},last_completed_event_id_{};
   std::array<std::uint64_t,kMaxDescriptors> completed_event_ids_{};
   bool route_submitted_{},faulted_{};
@@ -72,13 +79,15 @@ public:
       gateway_sim::AsyncSimulatedGatewayV1& gateway,OwnedIngressBridgeV1& bridge,
       AppliedIngressProjectionV1& projection,
       runtime::BoundedSpscQueueV1<execution::TradeReportV1>& reports,
-      std::span<const SimulationCommandDescriptorV1> descriptors) noexcept;
+      std::span<const SimulationCommandDescriptorV1> descriptors,
+      OwnerDurableLoopHooksV1 hooks={}) noexcept;
   [[nodiscard]] bool bind_owner() noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const runtime::EventEnvelopeV1&) noexcept;
   [[nodiscard]] runtime::EventLoopTickResultV1 tick() noexcept;
-  // After the final simulated fill, retire route polling before the worker
-  // and its source-registry lease are destroyed. Projection may keep ticking.
+  // Request quiescence and return false while an admitted submit or prior
+  // command is unfinished. A later owner call may retire route polling before
+  // the worker/source lease is destroyed. Projection may keep ticking.
   [[nodiscard]] bool retire_route_ports() noexcept;
   [[nodiscard]] bool faulted() const noexcept { return faulted_; }
   [[nodiscard]] const auto& last_verified_cut() const noexcept { return last_cut_; }

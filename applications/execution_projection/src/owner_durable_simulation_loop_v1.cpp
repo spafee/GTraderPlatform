@@ -18,7 +18,8 @@ OwnerDurableSimulationLoopV1::OwnerDurableSimulationLoopV1(
     gateway_sim::AsyncSimulatedGatewayV1& gateway,OwnedIngressBridgeV1& bridge,
     AppliedIngressProjectionV1& projection,
     runtime::BoundedSpscQueueV1<execution::TradeReportV1>& reports,
-    std::span<const SimulationCommandDescriptorV1> descriptors) noexcept
+    std::span<const SimulationCommandDescriptorV1> descriptors,
+    OwnerDurableLoopHooksV1 hooks) noexcept
     :executor_(executor),gate_(gate),outbox_(&outbox),gateway_(gateway),
      bridge_(bridge),projection_(projection),reports_(reports),
      descriptor_count_(descriptors.size()),
@@ -26,7 +27,7 @@ OwnerDurableSimulationLoopV1::OwnerDurableSimulationLoopV1(
                         descriptors.size()<=kMaxDescriptors),
      ports_{{{this,&poll_gate},{this,&poll_route},{this,&poll_outbox},
              {this,&poll_gateway},{this,&poll_projection}}},
-     loop_(executor,{this,&prepare,&commit},ports_) {
+     loop_(executor,{this,&prepare,&commit},ports_),hooks_(hooks) {
   if (!descriptors_valid_) return;
   for (std::size_t i=0;i<descriptor_count_;++i) {
     if (!descriptors[i].event.valid() || !descriptors[i].plan_id ||
@@ -63,12 +64,16 @@ bool OwnerDurableSimulationLoopV1::bind_owner() noexcept {
 
 runtime::PartitionSubmitStatusV1 OwnerDurableSimulationLoopV1::try_submit(
     const runtime::EventEnvelopeV1& event) noexcept {
-  std::uint32_t state=submit_state_.load(std::memory_order_acquire);
-  for (;;) {
-    if (state&1U) return runtime::PartitionSubmitStatusV1::InvalidConfig;
-    if (submit_state_.compare_exchange_weak(state,state+2U,
-            std::memory_order_acq_rel,std::memory_order_acquire)) break;
+  const auto prior=submit_state_.fetch_add(2U,std::memory_order_acq_rel);
+  if (prior&1U) {
+    submit_state_.fetch_sub(2U,std::memory_order_release);
+    return runtime::PartitionSubmitStatusV1::InvalidConfig;
   }
+  if (hooks_.entered_after_admission)
+    hooks_.entered_after_admission->store(true,std::memory_order_release);
+  while (hooks_.pause_after_admission &&
+         hooks_.pause_after_admission->load(std::memory_order_acquire))
+    std::this_thread::yield();
   if (!descriptors_valid_ || !find(event)) {
     submit_state_.fetch_sub(2U,std::memory_order_release);
     return descriptors_valid_ ?
@@ -87,10 +92,8 @@ bool OwnerDurableSimulationLoopV1::retire_route_ports() noexcept {
       route_cut_ || route_submitted_ || !outbox_)
     return false;
   submit_state_.fetch_or(1U,std::memory_order_acq_rel);
-  while (submit_state_.load(std::memory_order_acquire)!=1U)
-    std::this_thread::yield();
-  if (completed_commands_!=submitted_commands_.load(std::memory_order_acquire)) {
-    submit_state_.fetch_and(~1U,std::memory_order_release);
+  if (submit_state_.load(std::memory_order_acquire)!=1U ||
+      completed_commands_!=submitted_commands_.load(std::memory_order_acquire)) {
     return false;
   }
   outbox_=nullptr;

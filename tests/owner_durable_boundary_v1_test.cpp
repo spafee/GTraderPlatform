@@ -61,7 +61,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                                     bool grc1_sync_case=false,
                                     bool grc1_write_case=false,
                                     bool grc1_ack_lost_case=false,
-                                    bool ready_recover_case=false) {
+                                    bool ready_recover_case=false,
+                                    bool quiesce_inflight_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -200,9 +201,15 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
           queued_event,queued_command,72,0,31,stream,3,703,603,2,100}};
   runtime::InMemoryPartitionExecutorV1 executor(1,7,5,1,2);
   assert(executor.bind_producer());
+  std::atomic<bool> pause_submit{},submit_entered{};
+  execution_projection::OwnerDurableLoopHooksV1 loop_hooks{};
+  if (quiesce_inflight_case) {
+    loop_hooks.pause_after_admission=&pause_submit;
+    loop_hooks.entered_after_admission=&submit_entered;
+  }
   execution_projection::OwnerDurableSimulationLoopV1 simulation(
       executor,*gate,*outbox,gateway,bridge,projection,report_handoff,
-      descriptors);
+      descriptors,loop_hooks);
   assert(simulation.bind_owner());
   const bool measuring=std::getenv("GTRADER_MEASURE_OWNER_BOUNDARY")!=nullptr;
   std::array<std::int64_t,4096> tick_ns{};
@@ -512,6 +519,31 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
          simulation.completed_event_id(3)==queued_event.event_id &&
          claims.pending()==0 && state->reserved_lots({1,10,99})==4);
   trace_marker("GTRADER_HOT_END:business_route\n");
+  if (quiesce_inflight_case) {
+    submit_entered.store(false,std::memory_order_release);
+    pause_submit.store(true,std::memory_order_release);
+    std::atomic<runtime::PartitionSubmitStatusV1> in_flight_status{};
+    std::thread producer([&] {
+      in_flight_status.store(simulation.try_submit(command_event),
+          std::memory_order_release);
+    });
+    const auto deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (!submit_entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    assert(submit_entered.load(std::memory_order_acquire));
+    assert(!simulation.retire_route_ports());
+    const auto during_quiesce=timed_tick();
+    assert(during_quiesce.status==runtime::EventLoopTickStatusV1::Idle ||
+           during_quiesce.status==runtime::EventLoopTickStatusV1::Progress);
+    assert(simulation.try_submit(command_event)==
+           runtime::PartitionSubmitStatusV1::InvalidConfig);
+    pause_submit.store(false,std::memory_order_release);
+    producer.join();
+    assert(in_flight_status.load(std::memory_order_acquire)==
+           runtime::PartitionSubmitStatusV1::WrongThread);
+  }
   assert(simulation.retire_route_ports());
   assert(simulation.try_submit(command_event)==
          runtime::PartitionSubmitStatusV1::InvalidConfig);
@@ -742,5 +774,6 @@ int main() {
       std::getenv("GTRADER_TEST_GRC1_SYNC")!=nullptr,
       std::getenv("GTRADER_TEST_GRC1_WRITE")!=nullptr,
       std::getenv("GTRADER_TEST_GRC1_ACK_LOST")!=nullptr,
-      std::getenv("GTRADER_TEST_READY_RECOVER")!=nullptr));
+      std::getenv("GTRADER_TEST_READY_RECOVER")!=nullptr,
+      std::getenv("GTRADER_TEST_QUIESCE_INFLIGHT")!=nullptr));
 }
