@@ -1,12 +1,12 @@
 # P0 离线交易 owner 与 durable worker 边界验收设计
 
-状态：待用户批准。基线：`spafee/GTraderPlatform` main `6e8fa0ac93f608bf988a0c5f222cdffb60695013`。关联 [Issue #73](https://github.com/spafee/GTraderPlatform/issues/73)、[Issue #4](https://github.com/spafee/GTraderPlatform/issues/4) 和 [Issue #5](https://github.com/spafee/GTraderPlatform/issues/5)。
+状态：用户于 2026-12-02 批准设计并授权直接实施。原设计基线为 main `6e8fa0ac93f608bf988a0c5f222cdffb60695013`；实施基线已合入 PR #102，为 main `13dc0dcfb12bca7cd8b1e4b63af1160ae621be3c`。关联 [Issue #73](https://github.com/spafee/GTraderPlatform/issues/73)、[Issue #4](https://github.com/spafee/GTraderPlatform/issues/4) 和 [Issue #5](https://github.com/spafee/GTraderPlatform/issues/5)。
 
 ## 意图与现状
 
 Issue #73 要求交易业务 owner 线程只处理预加载内存状态，向后台 durable worker 非阻塞提交，并在可靠提交 ACK 后才允许模拟 Gateway 外发。`CommitGateV1` 已把 `PreallocatedRiskOmsV1` 与 `AsyncRiskOmsJournalWorkerV1` 连接；`AsyncGrc1OutboxWorkerV1` 已让 worker 写 GRO2 Ready/Unknown 并通过 `GatewayClaimQueueV1` 发布给 `AsyncSimulatedGatewayV1`；`AsyncIngressWorkerV1`、`OwnedIngressBridgeV1` 和 `AppliedIngressProjectionV1` 提供另一半离线入站/投影路径。PR #98–#100 已合并公共 SPSC 到两个业务域，四矩阵主线 CI 通过。
 
-`grc2_causal_flow_v1_test.cpp` **已经**形成一次 GRC1 admission→模拟 Gateway fill→Ingress→Projection 的因果轨迹，并包含重启回放；本切片不重复开发那条业务语义。该测试的 route Ready/Claim 在测试线程直接调用同步 `DurableGrc1RouteOutboxV1`，入站后段使用 GRC2 storage owner；`async_grc1_outbox_gateway_v1_test.cpp` 验证 GRC1→异步 Outbox→模拟 Gateway，而 `ingress_projection_bridge_v1_test.cpp` 的报告由测试直接构造。尚没有同一条轨迹在**两个异步持久化边界**（GRC1/GRO2 与 Ingress）上验证 owner 非阻塞和线程级 syscall 隔离。现有 Linux trace 只覆盖 GRC2 与两个队列窗口，不能据此声明 #73 全链路无存储 I/O。`DurableRouteOutboxV1::enqueue()`、`DurableReservationLedger::execute_and_log()` 和 `DurableQuantityRiskLedgerV1::persist()` 是旧的同步离线 API，调用线程可能执行 `write`/`fsync`；目前应用源码没有发现前两者的业务直接调用者，但不能把这个静态发现当作运行时隔离证明。
+`grc2_causal_flow_v1_test.cpp` **已经**形成一次 GRC1 admission→模拟 Gateway fill→Ingress→Projection 的因果轨迹，并包含重启回放；本切片不重复开发那条业务语义。该测试的 route Ready/Claim 在测试线程直接调用同步 `DurableGrc1RouteOutboxV1`，入站后段使用 GRC2 storage owner；`async_grc1_outbox_gateway_v1_test.cpp` 验证 GRC1→异步 Outbox→模拟 Gateway，而 `ingress_projection_bridge_v1_test.cpp` 的报告由测试直接构造。尚没有同一条轨迹在**两个异步持久化边界**（GRC1/GRO2 与 Ingress）上验证 owner 非阻塞和线程级 syscall 隔离。现有 Linux trace 只覆盖 GRC2 与两个队列窗口，不能据此声明 #73 全链路无存储 I/O。PR #102 已让旧 `DurableRouteOutboxV1` 六个同步 enqueue/claim 入口拒绝带 `HotPathIoScopeV1` 的调用，但未覆盖所有未标记调用者；`DurableReservationLedger::execute_and_log()` 和 `DurableQuantityRiskLedgerV1::persist()` 仍是调用线程可写盘的同步离线 API。静态调用者清单也不能当作运行时隔离证明。
 
 ## 本切片目标和成功标准
 
