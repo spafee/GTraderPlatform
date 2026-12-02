@@ -373,6 +373,14 @@ struct VerifiedPair {
   MaterializedBaselineFrameV1 baseline;
   RetiredRoleFrameV1 role;
 };
+bool active_cuts_still_match(
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const std::vector<ActiveSourcePrefixCutV1>& cuts) {
+  for (std::size_t i=0;i<sources.size();++i)
+    if (!sources[i]->observed_wal_matches_disk(
+            {cuts[i].byte_size,cuts[i].crc32})) return false;
+  return true;
+}
 std::optional<VerifiedPair> inspect_pair(
     const MaterializedBoundFileV1& archive_file,
     const MaterializedBoundFileV1& baseline_file,
@@ -848,6 +856,15 @@ CumulativeBaselineFormatV2::recover(
         return std::nullopt;
       active_cuts.push_back(*current);
     }
+    active_at=0;
+    for (std::size_t i=0;i<registry_cut->sources.size();++i) {
+      if (retired_indices.contains(i)) continue;
+      const auto current=capture_active_source_prefix_v1(
+          registry,*active_sources[active_at]);
+      if (!current || !same_source(*current,active_cuts[active_at]))
+        return std::nullopt;
+      ++active_at;
+    }
     std::set<std::pair<std::uint64_t,std::uint64_t>> final_seen;
     const auto final_chain=inspect_chain(reference,registry,manifest,
                                          final_seen,1);
@@ -860,15 +877,8 @@ CumulativeBaselineFormatV2::recover(
       if (!same_role(chain->roles[i],final_chain->roles[i]) ||
           !metadata_matches(archive.sources()[chain->roles[i].source_index]))
         return std::nullopt;
-    active_at=0;
-    for (std::size_t i=0;i<registry_cut->sources.size();++i) {
-      if (retired_indices.contains(i)) continue;
-      const auto current=capture_active_source_prefix_v1(
-          registry,*active_sources[active_at]);
-      if (!current || !same_source(*current,active_cuts[active_at]))
-        return std::nullopt;
-      ++active_at;
-    }
+    if (!active_cuts_still_match(active_sources,active_cuts))
+      return std::nullopt;
     CumulativeBaselineFormatV2 result;
     result.reference_=reference;
     result.retired_=chain->roles;
@@ -991,6 +1001,15 @@ CumulativeBaselineFormatV2::recover(
       return std::nullopt;
     active_cuts.push_back(*captured);
   }
+  active_at=0;
+  for (std::size_t i=0;i<registry_cut->sources.size();++i) {
+    if (retired_indices.contains(i)) continue;
+    const auto* source=active_sources[active_at];
+    const auto recaptured=capture_active_source_prefix_v1(registry,*source);
+    if (!recaptured || !same_source(*recaptured,active_cuts[active_at]))
+      return std::nullopt;
+    ++active_at;
+  }
   if (!read_frame(reference.cumulative) ||
       !HistoricalFactArchiveV1::recover(
           frame->predecessor_archive.path,frame->predecessor_archive.cut) ||
@@ -1009,15 +1028,8 @@ CumulativeBaselineFormatV2::recover(
   for (const auto& role:roles)
     if (!metadata_matches(new_archive->sources()[role.source_index]))
       return std::nullopt;
-  active_at=0;
-  for (std::size_t i=0;i<registry_cut->sources.size();++i) {
-    if (retired_indices.contains(i)) continue;
-    const auto* source=active_sources[active_at];
-    const auto recaptured=capture_active_source_prefix_v1(registry,*source);
-    if (!recaptured || !same_source(*recaptured,active_cuts[active_at]))
-      return std::nullopt;
-    ++active_at;
-  }
+  if (!active_cuts_still_match(active_sources,active_cuts))
+    return std::nullopt;
   CumulativeBaselineFormatV2 result;
   result.reference_=reference;
   result.retired_=std::move(roles);

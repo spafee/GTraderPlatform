@@ -47,7 +47,9 @@ extern "C" int open(const char* path,int flags,...) {
   return real_open(path,flags);
 }
 
-int main() {
+int main(int argc,char** argv) {
+  const bool test_late_replacement=argc==2 && std::string(argv[1])=="--late-replacement";
+  assert(argc==1 || test_late_replacement);
   using namespace gtrader;
   namespace fs=std::filesystem;
   std::string pattern="/tmp/gtrader-current-retirement-XXXXXX";
@@ -859,6 +861,79 @@ int main() {
         execution::IngressOpenMode::RecoverExisting);
     oms::DurableReservationLedger oms(oms_path);
     assert(next.healthy() && third.healthy() && oms.healthy());
+    if (test_late_replacement) {
+      const execution::IngressStreamV1 fourth_stream{1,70,7,1};
+      const auto fourth_path=dir/"fourth-v9.gtw";
+      const execution::TradeReportV1 active_fill{
+          {900,1,7,70,1,800,700,1},600,1001,1,10,5001,7,99,
+          contracts::Side::Buy,1,100};
+      {
+        execution::ExecutionIngressJournal raw(fourth_path,fourth_stream,{},
+            execution::IngressOpenMode::CreateIfMissing,{},
+            [](const execution::TradeReportV1&) { return false; });
+        assert(registry.register_source(raw));
+        assert(raw.commit_raw_trade(active_fill).status==
+               execution::IngressAppendStatus::RawDurable);
+      }
+      const auto extended=execution_flow::DurableSourceManifestV1::publish_next(
+          dir/"extended.gtm",4,registry,
+          {old_stream,next_stream,third_stream,fourth_stream},*latest);
+      assert(extended);
+      unsigned calls{};
+      unsigned replace_at{};
+      std::function<void()> replace_artifact;
+      const auto verify_fourth=[&](const execution::TradeReportV1& report,
+          const execution::IngressReconciliationWitnessV1& witness) {
+        using Verification=execution::IngressReconciliationVerificationV1;
+        if (++calls==replace_at && replace_artifact) replace_artifact();
+        if (report.execution_id!=active_fill.execution_id ||
+            witness.authority_bytes!=std::vector<std::uint8_t>{2})
+          return Verification(false);
+        return Verification::for_external_reservation(901);
+      };
+      {
+        execution::ExecutionIngressJournal pending(fourth_path,fourth_stream,
+            {},execution::IngressOpenMode::RecoverExisting,{},{},verify_fourth);
+        const auto cut=pending.validated_unclassified_raw_cut();
+        assert(cut && pending.reconcile_unclassified_raw({1,*cut,{2}}).status==
+               execution::IngressAppendStatus::ReconciliationCommitted);
+      }
+      execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_fourth);
+      const auto extended_proof=execution_flow::RetiredLineageProofV1::recover(
+          dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",*archive,
+          registry,*extended,anchor_cut,{},
+          execution_flow::RetiredWalAccessV1::MetadataOnly);
+      assert(fourth.healthy() && extended_proof);
+      forbidden_retired_opens.store(0);
+      forbidden_retired_wal.store(old_path.c_str());
+      const auto projection=positions::PositionDeltaProjectionV2::
+          rebuild_from_baseline(*extended,registry,oms,*archive,
+              *saved_baseline,*extended_proof,{&next,&third,&fourth});
+      assert(projection && projection->delta_lots(1,10,99)==6);
+      for (const auto& path:{saved_baseline->baseline_path,
+                             saved_baseline->archive_path}) {
+        calls=0;
+        assert(projection->snapshot_token() && calls>0);
+        replace_at=calls;
+        calls=0;
+        bool replaced=false;
+        const auto detached=dir/"detached-evidence";
+        replace_artifact=[&] {
+          fs::rename(path,detached);
+          assert(fs::copy_file(detached,path));
+          replaced=true;
+        };
+        assert(!projection->snapshot_token() && replaced);
+        replace_artifact={};
+        fs::rename(detached,path);
+        assert(projection->snapshot_token());
+      }
+      assert(forbidden_retired_opens.load()==0);
+      forbidden_retired_wal.store(nullptr);
+      fs::remove_all(dir);
+      return 0;
+    }
     auto risk=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
         risk_path,*latest,registry,oms,*archive,*saved_baseline,*proof,
         {&next,&third});

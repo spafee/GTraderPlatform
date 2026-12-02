@@ -417,6 +417,8 @@ if(BUILD_TESTING)
     gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
   add_test(NAME current_retirement_view_v1
     COMMAND gtrader_current_retirement_view_test)
+  add_test(NAME retirement_position_artifact_binding
+    COMMAND gtrader_current_retirement_view_test --late-replacement)
   add_executable(gtrader_cumulative_baseline_format_v2_test
     tests/cumulative_baseline_format_v2_test.cpp)
   target_link_libraries(gtrader_cumulative_baseline_format_v2_test PRIVATE
@@ -425,6 +427,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_cumulative_baseline_format_v2_test)
   add_test(NAME cumulative_baseline_v9_reservation
     COMMAND gtrader_cumulative_baseline_format_v2_test --v9)
+  add_test(NAME cumulative_retirement_artifact_binding
+    COMMAND gtrader_cumulative_baseline_format_v2_test --late-replacement)
 endif()
 
 if(BUILD_TESTING)

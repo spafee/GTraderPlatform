@@ -17,6 +17,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
+#include <functional>
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
@@ -68,7 +69,7 @@ auto wal_snapshot(const std::filesystem::path& path) {
   return std::tuple{info.st_dev,info.st_ino,bytes};
 }
 
-void run_case(int mutation,bool v9=false) {
+void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
   using namespace gtrader;
   namespace fs=std::filesystem;
   std::string pattern="/tmp/gtrader-cumulative-baseline-XXXXXX";
@@ -440,6 +441,78 @@ void run_case(int mutation,bool v9=false) {
     second_reference=cumulative->latest_reference();
     second_cumulative_reference=cumulative->reference();
     assert(second_cumulative_reference.archive_version==(v9 ? 3 : 2));
+    if (test_late_replacement) {
+      const execution::TradeReportV1 active_fill{
+          {900,1,7,60,1,800,700,1},600,1001,1,10,5001,7,99,
+          contracts::Side::Buy,1,100};
+      {
+        execution::ExecutionIngressJournal raw(fifth_path,fifth_stream,{},
+            execution::IngressOpenMode::CreateIfMissing,{},
+            [](const execution::TradeReportV1&) { return false; });
+        assert(registry.register_source(raw));
+        assert(raw.commit_raw_trade(active_fill).status==
+               execution::IngressAppendStatus::RawDurable);
+      }
+      const auto extended=execution_flow::DurableSourceManifestV1::publish_next(
+          fifth_manifest_path,5,registry,
+          {old_stream,next_stream,third_stream,fourth_stream,fifth_stream},
+          *fourth_manifest);
+      assert(extended);
+      unsigned calls{};
+      unsigned replace_at{};
+      std::function<void()> replace_artifact;
+      const auto verify_fifth=[&](const execution::TradeReportV1& report,
+          const execution::IngressReconciliationWitnessV1& witness) {
+        using Verification=execution::IngressReconciliationVerificationV1;
+        if (++calls==replace_at && replace_artifact) replace_artifact();
+        if (report.execution_id!=active_fill.execution_id ||
+            witness.authority_bytes!=std::vector<std::uint8_t>{2})
+          return Verification(false);
+        return Verification::for_external_reservation(901);
+      };
+      {
+        execution::ExecutionIngressJournal pending(fifth_path,fifth_stream,
+            {},execution::IngressOpenMode::RecoverExisting,{},{},verify_fifth);
+        const auto cut=pending.validated_unclassified_raw_cut();
+        assert(cut && pending.reconcile_unclassified_raw({1,*cut,{2}}).status==
+               execution::IngressAppendStatus::ReconciliationCommitted);
+      }
+      execution::ExecutionIngressJournal fifth(fifth_path,fifth_stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_fifth);
+      assert(fifth.healthy());
+      const auto recover=[&] {
+        return execution_flow::CumulativeBaselineFormatV2::recover(
+            second_cumulative_reference,registry,*extended,
+            {&third,&fourth,&fifth});
+      };
+      first_forbidden.store(old_path.c_str());
+      second_forbidden.store(next_path.c_str());
+      forbidden_opens.store(0);
+      for (const auto& path:{second_cumulative_reference.archive.path,
+                             second_cumulative_reference.baseline.path,
+                             second_cumulative_reference.cumulative.path}) {
+        calls=0;
+        assert(recover() && calls>0);
+        replace_at=calls;
+        calls=0;
+        bool replaced=false;
+        const auto detached=dir/"detached-evidence";
+        replace_artifact=[&] {
+          fs::rename(path,detached);
+          assert(fs::copy_file(detached,path));
+          replaced=true;
+        };
+        assert(!recover() && replaced);
+        replace_artifact={};
+        fs::rename(detached,path);
+        assert(recover());
+      }
+      assert(forbidden_opens.load()==0);
+      first_forbidden.store(nullptr);
+      second_forbidden.store(nullptr);
+      fs::remove_all(dir);
+      return;
+    }
     if (v9) {
       unsigned changed_at_seal{};
       const auto refused=execution_flow::CumulativeBaselineFormatV2::
@@ -1378,6 +1451,10 @@ void run_case(int mutation,bool v9=false) {
 }
 
 int main(int argc,char** argv) {
+  if (argc==2 && std::string(argv[1])=="--late-replacement") {
+    run_case(4,true,true);
+    return 0;
+  }
   if (argc==2 && std::string(argv[1])=="--v9") {
     run_case(4,true);
     return 0;

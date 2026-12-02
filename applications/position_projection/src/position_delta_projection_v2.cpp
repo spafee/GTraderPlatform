@@ -292,6 +292,19 @@ bool PositionDeltaProjectionV2::baseline_matches() const {
       state.reference.archive_path,state.reference.archive_cut);
   if (!archive ||
       archive->format_version()!=state.reference.archive_version) return false;
+  for (std::size_t i=0;i<state.active_sources.size();++i) {
+    const auto* source=state.active_sources[i];
+    if (state.retired_indices.contains(i)) {
+      if (source) return false;
+      continue;
+    }
+    if (!source || !source->healthy() || !source->path_identity_matches() ||
+        source->last_durable_sequence()!=source->last_classified_sequence() ||
+        source->validated_wal_cut()!=state.wal_cuts[i] ||
+        (i<archive->sources().size() &&
+         !archive->verify_source_prefix(*state.registry,i,*source)))
+      return false;
+  }
   if (state.cumulative) {
     std::vector<const execution::ExecutionIngressJournal*> active;
     for (const auto* source:state.active_sources)
@@ -317,19 +330,6 @@ bool PositionDeltaProjectionV2::baseline_matches() const {
             state.reference.baseline_path,state.reference.baseline_cut,
             *proof,*archive,*state.registry,*state.manifest,
             execution_flow::RetiredWalAccessV1::MetadataOnly)) return false;
-  }
-  for (std::size_t i=0;i<state.active_sources.size();++i) {
-    const auto* source=state.active_sources[i];
-    if (state.retired_indices.contains(i)) {
-      if (source) return false;
-      continue;
-    }
-    if (!source || !source->healthy() || !source->path_identity_matches() ||
-        source->last_durable_sequence()!=source->last_classified_sequence() ||
-        source->validated_wal_cut()!=state.wal_cuts[i] ||
-        (i<archive->sources().size() &&
-         !archive->verify_source_prefix(*state.registry,i,*source)))
-      return false;
   }
   for (std::size_t i=0;i<state.active_sources.size();++i) {
     const auto* source=state.active_sources[i];
