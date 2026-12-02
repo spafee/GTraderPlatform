@@ -62,7 +62,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                                     bool grc1_write_case=false,
                                     bool grc1_ack_lost_case=false,
                                     bool ready_recover_case=false,
-                                    bool quiesce_inflight_case=false) {
+                                    bool quiesce_inflight_case=false,
+                                    bool quiesce_pending_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -308,6 +309,11 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
   assert(timed_tick().command==runtime::PartitionDrainStatusV1::Backpressure &&
          executor.pending()==2 && simulation.completed_commands()==1);
   assert(!simulation.last_verified_cut() && claims.pending()==0);
+  if (quiesce_pending_case) {
+    assert(!simulation.retire_route_ports());
+    assert(simulation.try_submit(command_event)==
+           runtime::PartitionSubmitStatusV1::InvalidConfig);
+  }
   if (grc1_stop_case) {
     journal->stop();
     assert(timed_tick().status==runtime::EventLoopTickStatusV1::Faulted &&
@@ -775,5 +781,6 @@ int main() {
       std::getenv("GTRADER_TEST_GRC1_WRITE")!=nullptr,
       std::getenv("GTRADER_TEST_GRC1_ACK_LOST")!=nullptr,
       std::getenv("GTRADER_TEST_READY_RECOVER")!=nullptr,
-      std::getenv("GTRADER_TEST_QUIESCE_INFLIGHT")!=nullptr));
+      std::getenv("GTRADER_TEST_QUIESCE_INFLIGHT")!=nullptr,
+      std::getenv("GTRADER_TEST_QUIESCE_PENDING")!=nullptr));
 }
