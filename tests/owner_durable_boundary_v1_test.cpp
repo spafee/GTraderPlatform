@@ -295,6 +295,7 @@ bool causal_path_reaches_projection() {
     assert(bridge.try_publish(resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
     ingress.stop();
+    {
     execution::AsyncIngressWorkerV1 restarted(
         ingress_path,stream,ingress_file,2,2,2);
     assert(restarted.start()==execution::AsyncIngressStartStatusV1::Ready);
@@ -309,31 +310,38 @@ bool causal_path_reaches_projection() {
     assert(replay && replay->status==
            execution::AsyncIngressCompletionStatusV1::Replay && !replay->cut);
     auto wrong_session=report;
-    wrong_session.envelope.event_id=702;
-    wrong_session.envelope.producer_sequence=2;
-    wrong_session.execution_id=602;
     wrong_session.venue_session_id=32;
     assert(restarted.try_submit_trade(wrong_session)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto wrong_completion=wait_for<execution::AsyncIngressCompletionV1>(
         [&] { return restarted.try_poll(); });
     assert(wrong_completion && wrong_completion->status==
-           execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+           execution::AsyncIngressCompletionStatusV1::Rejected &&
+           !wrong_completion->cut);
     assert(resolver.resolve(*wrong_completion).status==
-           execution_projection::ResolveStatusV1::Unavailable);
+           execution_projection::ResolveStatusV1::Rejected);
     assert(bridge.pending()==1);
-    auto reordered=report;
-    reordered.envelope.event_id=703;
-    reordered.envelope.producer_sequence=4;
-    reordered.execution_id=603;
-    assert(restarted.try_submit_trade(reordered)==
-           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
-    const auto gap=wait_for<execution::AsyncIngressCompletionV1>(
-        [&] { return restarted.try_poll(); });
-    assert(gap && gap->result.status==
-           execution::IngressAppendStatus::SequenceGap && !gap->cut);
     replay_seen.store(true,std::memory_order_release);
     restarted.stop();
+    }
+    execution::AsyncIngressWorkerV1 final_recovery(
+        ingress_path,stream,ingress_file,2,2,2);
+    assert(final_recovery.start()==execution::AsyncIngressStartStatusV1::Ready);
+    const auto final_events=final_recovery.recovered();
+    assert(final_events.size()==1 && final_events[0].economic &&
+           final_events[0].report.execution_id==report.execution_id);
+    assert(final_recovery.bind_owner());
+    auto reordered=report;
+    reordered.envelope.event_id=703;
+    reordered.envelope.producer_sequence=3;
+    reordered.execution_id=603;
+    assert(final_recovery.try_submit_trade(reordered)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto gap=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return final_recovery.try_poll(); });
+    assert(gap && gap->result.status==
+           execution::IngressAppendStatus::SequenceGap && !gap->cut);
+    final_recovery.stop();
   });
   assert(report_handoff.try_emplace(*fill)==runtime::QueueStatusV1::Ok);
   assert(report_handoff.try_emplace(*fill)==runtime::QueueStatusV1::Full);
