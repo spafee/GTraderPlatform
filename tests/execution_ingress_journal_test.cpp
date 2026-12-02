@@ -976,20 +976,28 @@ void test_unclassified_raw_blocks_fact_replay_until_marked() {
     assert(raw_cut && raw_cut->event_id==301 && raw_cut->sequence==1 &&
            raw_cut->byte_size==read_bytes(path).size() &&
            raw_cut->file.device && raw_cut->file.inode);
-    auto changed=read_bytes(path);
+    const auto original=read_bytes(path);
+    auto changed=original;
+    changed[32]^=1;
+    {
+      std::ofstream output(path,std::ios::binary|std::ios::trunc);
+      output.write(reinterpret_cast<const char*>(changed.data()),
+                   static_cast<std::streamsize>(changed.size()));
+    }
+    assert(!recovered.validated_unclassified_raw_cut());
+    {
+      std::ofstream output(path,std::ios::binary|std::ios::trunc);
+      output.write(reinterpret_cast<const char*>(original.data()),
+                   static_cast<std::streamsize>(original.size()));
+    }
+    assert(recovered.validated_unclassified_raw_cut());
     const auto replacement=temp.path/"replacement.gtw";
     {
       std::ofstream duplicate(replacement,std::ios::binary);
-      duplicate.write(reinterpret_cast<const char*>(changed.data()),
-                      static_cast<std::streamsize>(changed.size()));
+      duplicate.write(reinterpret_cast<const char*>(original.data()),
+                      static_cast<std::streamsize>(original.size()));
     }
     std::filesystem::rename(replacement,path);
-    assert(!recovered.validated_unclassified_raw_cut());
-    changed[32]^=1;
-    std::ofstream output(path,std::ios::binary|std::ios::trunc);
-    output.write(reinterpret_cast<const char*>(changed.data()),
-                 static_cast<std::streamsize>(changed.size()));
-    output.close();
     assert(!recovered.validated_unclassified_raw_cut());
   }
 }
