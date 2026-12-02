@@ -549,7 +549,8 @@ if(BUILD_TESTING)
   add_test(NAME async_grc1_outbox_gateway_v1
     COMMAND gtrader_async_grc1_outbox_gateway_v1_test)
   add_executable(gtrader_owner_durable_boundary_v1_test
-    tests/owner_durable_boundary_v1_test.cpp)
+    tests/owner_durable_boundary_v1_test.cpp
+    tests/owner_tick_allocation_probe.cpp)
   target_link_libraries(gtrader_owner_durable_boundary_v1_test PRIVATE
     gtrader_gateway_sim gtrader_execution_projection_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

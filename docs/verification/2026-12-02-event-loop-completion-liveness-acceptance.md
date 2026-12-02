@@ -17,20 +17,22 @@ The Runtime test includes deterministic A/B/C queue saturation: A's ACK is consu
 
 The Linux `strace -ff` owner and worker TID check is still gated in `.github/workflows/cpp.yml` for this fixture. Local macOS cannot provide that Linux result. The checked owner window includes the actual adapter `tick()` calls and excludes setup/recovery I/O. Exact-head CI and injected-open positive controls must be read from the new PR before integration.
 
-Local macOS Debug and Release full builds succeeded and each CTest completed 75/75 on the final source snapshot (116.72 s and 115.60 s respectively). The trace parser regression suite completed 11/11. An independent read-only review identified four Important boundary issues and one Gateway-stop/full-queue ordering issue; all were corrected and the reviewer found no remaining Critical/Important issue. The new Gateway-stop CTest passed in both build modes.
+Local macOS Debug and Release full builds each completed 75/75 CTest before the test-only allocation probe was moved to a separate translation unit (116.72 s and 115.60 s respectively). After that move, the affected owner/durable and Gateway-stop tests passed 2/2 in each mode. The trace parser regression suite completed 11/11. An independent read-only review identified four Important boundary issues and one Gateway-stop/full-queue ordering issue; all were corrected and the reviewer found no remaining Critical/Important issue.
+
+The first PR HEAD `f9304fd` failed Ubuntu Release Build under GCC `-Werror=mismatched-new-delete`: the test-only allocation probe defined `operator new/delete` in the large fixture translation unit. The probe was moved to its own test source file; local Debug/Release affected tests passed after the change. A fresh exact-head CI run is required. The first run's cancelled jobs and failed Build are retained as historical evidence, not counted as green.
 
 ## Repeatable Release sample
 
-Run `python3 tools/measure_owner_durable_event_loop.py --binary <Release fixture> --runs 100 --raw docs/verification/2026-12-02-event-loop-release-raw.csv.gz`. Environment: macOS 26.7.3 arm64, Darwin 25.6.0, Apple clang 21.0.0, CMake 4.4.3, Release, 100 fresh-process runs on 2026-12-02. [Compressed raw CSV](2026-12-02-event-loop-release-raw.csv.gz) includes 346,698 measured owner ticks. The fixture samples up to 4,096 early ticks per run; those ticks include the completion ports and one command attempt, predominantly while awaiting GRC1 ACK. No allocation was observed inside the instrumented `tick()` calls.
+Run `python3 tools/measure_owner_durable_event_loop.py --binary <Release fixture> --runs 100 --raw docs/verification/2026-12-02-event-loop-release-raw.csv.gz`. Environment: macOS 26.7.3 arm64, Darwin 25.6.0, Apple clang 21.0.0, CMake 4.4.3, Release, 100 fresh-process runs on 2026-12-02. [Compressed raw CSV](2026-12-02-event-loop-release-raw.csv.gz) includes 405,171 measured owner ticks. The fixture samples up to 4,096 early ticks per run; those ticks include the completion ports and one command attempt, predominantly while awaiting GRC1 ACK. No allocation was observed inside the instrumented `tick()` calls.
 
 | Metric | N | P50 | P99 | P99.9 |
 | --- | ---: | ---: | ---: | ---: |
-| Owner tick, ns | 346,698 | 83 | 209 | 5,333 |
-| GRC1 ACK wait from worker release, ns | 100 | 122,292 | 201,958 | 207,459 |
-| Gateway response observation after Outbox completion, ns | 100 | 708 | 75,000 | 85,375 |
-| Outbox release to fill handoff, ns | 100 | 1,299,042 | 3,545,500 | 4,186,708 |
+| Owner tick, ns | 405,171 | 83 | 167 | 3,542 |
+| GRC1 ACK wait from worker release, ns | 100 | 112,541 | 208,625 | 216,625 |
+| Gateway response observation after Outbox completion, ns | 100 | 292 | 25,333 | 62,917 |
+| Outbox release to fill handoff, ns | 100 | 1,205,792 | 2,686,959 | 2,693,500 |
 
-Median fixture tick calls per wall second: 958,225.3. Median process CPU time / wall time: 2.287, which includes spinning test workers. These are observations of a local offline fixture; wall metrics have only 100 samples, so P99.9 is the largest observed sample rather than a stable tail estimate. The tick-call rate includes storage and recovery wall time and is not a compute-only throughput claim. Neither these samples nor the source test explain historical EMS tail latency. One earlier 20-run attempt saw an Ingress completion assertion fail without captured completion status; a subsequent diagnostic build completed 100/100 runs. The isolated failure is unresolved, so this record does not claim absence of flakiness.
+Median fixture tick calls per wall second: 1,522,736.8. Median process CPU time / wall time: 2.564, which includes spinning test workers. These are observations of a local offline fixture; wall metrics have only 100 samples, so P99.9 is the largest observed sample rather than a stable tail estimate. The tick-call rate includes storage and recovery wall time and is not a compute-only throughput claim. Neither these samples nor the source test explain historical EMS tail latency. One earlier 20-run attempt saw an Ingress completion assertion fail without captured completion status; subsequent diagnostic builds completed 100/100 runs twice. The isolated failure is unresolved, so this record does not claim absence of flakiness.
 
 ## Remaining gates and scope
 
