@@ -304,7 +304,13 @@ std::optional<MaterializedBaselineV1> MaterializedBaselineV1::recover(
       path,expected_cut,proof,archive,current.registry,current.manifest);
   const auto rebuilt=payload(current);
   if (!format || !rebuilt || !same_payload(format->payload(),*rebuilt) ||
-      !readiness->matches_exact(current)) return std::nullopt;
+      !readiness->matches_exact(current) ||
+      archive.sources().size()>current.sources.size())
+    return std::nullopt;
+  for (std::size_t i=0;i<archive.sources().size();++i)
+    if (!current.sources[i] ||
+        !archive.verify_source_prefix(current.registry,i,*current.sources[i]))
+      return std::nullopt;
   MaterializedBaselineV1 result;
   result.format_=std::move(*format);
   return result;

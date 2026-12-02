@@ -515,6 +515,9 @@ int main() {
         publish(dir/"wrong-reservation.ghb",*wrong_proof,static_frame->payload,
                 *wrong_archive,registry,*latest);
     assert(wrong_format);
+    assert(!source_retirement::MaterializedBaselineV1::recover(
+        dir/"wrong-reservation.ghb",wrong_format->bound_cut(),*wrong_proof,
+        *wrong_archive,current));
     bad_reservation_baseline=wrong_format->reference();
     const auto old_identity_after_baseline=old.file_identity();
     assert(old.validated_wal_cut()==old_cut_before_baseline &&
