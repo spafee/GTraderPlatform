@@ -1,6 +1,6 @@
 # Event Loop fault matrix: offline acceptance record
 
-Status: local Debug and Release verification passed; exact-head and post-merge CI pending. Exact-head CI and post-merge CI pending. This fixture uses only simulated Gateway traffic and test-owned temporary journals.
+Status: PR #104 merged as main `7034c562267220d773e72a0f7035af3e94f78893`; exact-head push/PR and post-merge main CI passed Ubuntu/macOS Debug/Release 4/4 each. This fixture uses only simulated Gateway traffic and test-owned temporary journals.
 
 ## Change and fault contract
 
@@ -21,6 +21,6 @@ The data sync case deliberately treats a fully written but unacknowledged frame 
 
 ## Verification and limits
 
-Local macOS Debug and Release full builds and CTest passed 80/80 each (105.08 s and 93.43 s respectively). Trace parser regression passed 11/11. Exact-head Ubuntu/macOS Debug/Release, Linux syscall/TID controls, and post-merge main CI: pending. Independent read-only review found no clear Critical or Important defect; the GRO2 coverage boundary is recorded below.
+Local macOS Debug and Release full builds and CTest passed 80/80 each (105.08 s and 93.43 s respectively). Trace parser regression passed 11/11. [Exact-head push CI](https://github.com/spafee/GTraderPlatform/actions/runs/46841589974), [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/46841622169), and [post-merge main CI](https://github.com/spafee/GTraderPlatform/actions/runs/46843223445) passed Ubuntu/macOS Debug/Release 4/4 each. Linux PR Debug/Release owner/worker syscall and TID positive/negative controls passed. Independent read-only review found no clear Critical or Important defect; the GRO2 coverage boundary is recorded below.
 
 These deterministic process-local hooks cover selected worker and storage failures. The GRO2 stop case pauses before dequeue/write; it does not cover stop after Ready durability or claim recovery. They do not establish a physical-device failure outcome, a process-kill crash matrix, concurrent routed fills, venue ACK behavior, live trading safety, or completion of Issues #73/#4/#5. The earlier transient Ingress assertion during measurement remains unexplained; this slice does not claim to resolve it.

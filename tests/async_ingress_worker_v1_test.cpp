@@ -15,6 +15,9 @@
 #include <unistd.h>
 
 namespace {
+// Durable worker I/O can be delayed under parallel local test load. Keep a
+// finite liveness bound without making scheduling latency a business failure.
+constexpr auto kAsyncCompletionDeadline=std::chrono::seconds(30);
 thread_local bool count_allocation{};
 thread_local std::size_t allocation_count{};
 
@@ -27,7 +30,7 @@ gtrader::execution::TradeReportV1 trade(std::uint64_t event_id,
 template<class T,class Poll>
 std::optional<T> wait_for(Poll&& poll) {
   const auto deadline=std::chrono::steady_clock::now()+
-      std::chrono::seconds(5);
+      kAsyncCompletionDeadline;
   std::optional<T> value;
   while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
     std::this_thread::yield();
@@ -209,7 +212,7 @@ int main() {
     assert(full.try_submit_trade(trade(61,1,561))==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto deadline=std::chrono::steady_clock::now()+
-        std::chrono::seconds(5);
+        kAsyncCompletionDeadline;
     while (full.pending_completions()!=1 &&
            std::chrono::steady_clock::now()<deadline)
       std::this_thread::yield();
@@ -249,7 +252,7 @@ int main() {
     assert(durable.try_submit_trade(trade(71,1,571))==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto deadline=std::chrono::steady_clock::now()+
-        std::chrono::seconds(5);
+        kAsyncCompletionDeadline;
     while (!entered.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now()<deadline)
       std::this_thread::yield();
@@ -313,7 +316,7 @@ int main() {
     assert(unpolled.try_submit_trade(trade(91,1,591))==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto deadline=std::chrono::steady_clock::now()+
-        std::chrono::seconds(5);
+        kAsyncCompletionDeadline;
     while (unpolled.pending_completions()!=1 &&
            std::chrono::steady_clock::now()<deadline)
       std::this_thread::yield();

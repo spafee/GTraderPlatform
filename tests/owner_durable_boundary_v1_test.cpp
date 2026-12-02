@@ -60,7 +60,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                                     bool outbox_stop_case=false,
                                     bool grc1_sync_case=false,
                                     bool grc1_write_case=false,
-                                    bool grc1_ack_lost_case=false) {
+                                    bool grc1_ack_lost_case=false,
+                                    bool ready_recover_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -387,7 +388,86 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     return true;
   }
   const auto outbox_start=std::chrono::steady_clock::now();
+  if (ready_recover_case) gateway.stop();
   pause_outbox.store(false,std::memory_order_release);
+  if (ready_recover_case) {
+    const auto failed=wait_for<ems::AsyncOutboxCompletionV1>([&]
+        () -> std::optional<ems::AsyncOutboxCompletionV1> {
+      (void)timed_tick();
+      return simulation.last_outbox_completion();
+    });
+    assert(failed && failed->plan_id==70 &&
+           failed->ready==ems::Gro2ReadyStatusV1::Appended &&
+           failed->claim==ems::Gro2ClaimStatusV1::Unavailable &&
+           simulation.faulted() && !simulation.last_fill() &&
+           claims.pending()==0);
+    trace_marker("GTRADER_HOT_END:business_route\n");
+    outbox->stop();
+    journal->stop();
+    {
+      ems::Gro2WalV1 inspect(outbox_path,
+          ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(inspect.healthy() && inspect.ready(70) &&
+             inspect.unknown(70)==false);
+    }
+    auto replay_state=std::make_shared<trading_sim::PreallocatedRiskOmsV1>(
+        1,1,2,2,4,1,2,1);
+    assert(replay_state->preload_limit({1,10,99},10));
+    assert(replay_state->preload_order(
+        {1,901,1,10,7,99,8,contracts::Side::Buy}));
+    assert(replay_state->seal());
+    auto replay_journal=std::make_shared<
+        trading_sim::AsyncRiskOmsJournalWorkerV1>(
+            grc_path,trading_sim::Grc1IdentityV1{7,11,*fingerprint},2,2,4);
+    assert(replay_journal->start()==
+           trading_sim::Grc1WorkerStartStatusV1::Ready);
+    assert(replay_journal->bind_owner());
+    auto replay_gate=std::make_shared<trading_sim::CommitGateV1>(
+        replay_state,replay_journal,7,11);
+    assert(replay_gate->initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+    const auto receipt=replay_gate->replayed_receipt(2);
+    assert(receipt && replay_state->reserved_lots({1,10,99})==4);
+    auto replay_evidence=std::make_shared<ems::AsyncOutboxEvidenceV1>(
+        frozen,replay_gate);
+    ems::GatewayClaimQueueV1 replay_claims(1);
+    gateway_sim::AsyncSimulatedGatewayV1 replay_gateway(
+        replay_claims,1,nullptr,nullptr,nullptr,31);
+    assert(replay_gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+    assert(replay_gateway.bind_response_owner());
+    ems::AsyncGrc1OutboxWorkerV1 replay_outbox(
+        outbox_path,grc_path,replay_claims,1,1,{replay_evidence});
+    assert(replay_outbox.start()==ems::AsyncOutboxStartStatusV1::Ready);
+    assert(replay_outbox.bind_owner());
+    assert(replay_claims.pending()==0 && !replay_gateway.try_poll());
+    assert(replay_outbox.submit_recovered(70,*receipt,0,31)==
+           ems::AsyncOutboxSubmitStatusV1::Accepted);
+    const auto recovered=wait_for<ems::AsyncOutboxCompletionV1>(
+        [&] { return replay_outbox.try_poll(); });
+    assert(recovered && recovered->plan_id==70 &&
+           recovered->claim==ems::Gro2ClaimStatusV1::Claimed);
+    const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+        [&] { return replay_gateway.try_poll(); });
+    assert(response && response->plan.plan_id==70 &&
+           response->status==gateway_sim::AsyncGatewayResponseStatusV1::
+               HandoffObserved);
+    assert(replay_outbox.submit_recovered(70,*receipt,0,31)==
+           ems::AsyncOutboxSubmitStatusV1::Accepted);
+    const auto duplicate=wait_for<ems::AsyncOutboxCompletionV1>(
+        [&] { return replay_outbox.try_poll(); });
+    assert(duplicate && duplicate->plan_id==70 &&
+           duplicate->claim==ems::Gro2ClaimStatusV1::AlreadyUnknown &&
+           !replay_gateway.try_poll());
+    replay_outbox.stop();
+    replay_gateway.stop();
+    {
+      ems::Gro2WalV1 inspect(outbox_path,
+          ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(inspect.healthy() && inspect.unknown(70)==true);
+    }
+    replay_journal->stop();
+    std::filesystem::remove_all(root);
+    return true;
+  }
   const auto routed=wait_for<ems::AsyncOutboxCompletionV1>([&]
       () -> std::optional<ems::AsyncOutboxCompletionV1> {
     (void)timed_tick();
@@ -661,5 +741,6 @@ int main() {
       std::getenv("GTRADER_TEST_OUTBOX_STOP")!=nullptr,
       std::getenv("GTRADER_TEST_GRC1_SYNC")!=nullptr,
       std::getenv("GTRADER_TEST_GRC1_WRITE")!=nullptr,
-      std::getenv("GTRADER_TEST_GRC1_ACK_LOST")!=nullptr));
+      std::getenv("GTRADER_TEST_GRC1_ACK_LOST")!=nullptr,
+      std::getenv("GTRADER_TEST_READY_RECOVER")!=nullptr));
 }
