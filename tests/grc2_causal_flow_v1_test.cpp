@@ -4,7 +4,7 @@
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
-#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -81,14 +81,30 @@ int main() {
   assert(reference_cut);
   const strategy_sim::StrategyIntentConfigV1 decision_config{
       quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
-  strategy_sim::DurableQuoteDecisionV1 decisions(
-      dir/"decision.gqd",decision_config,dir/"reference.grf",
-      strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut);
   const strategy_sim::NormalizedTopOfBookV1 quote{
       quote_source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
-  assert(decisions.evaluate(quote,105).intent);
+  {
+    strategy_sim::StrategyQuoteEventLoopV1 strategy(
+        dir/"decision.gqd",decision_config,dir/"reference.grf",
+        strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
+    assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
+    assert(strategy.bind_producer() && strategy.bind_owner());
+    assert(strategy.try_submit(quote,105)==
+           runtime::PartitionSubmitStatusV1::Accepted);
+    const auto result=wait_for<strategy_sim::StrategyQuoteCompletionV1>([&] {
+      (void)strategy.tick();
+      return strategy.try_take();
+    });
+    assert(result &&
+           result->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
+           result->decision.intent && !strategy.stop());
+  }
+  strategy_sim::DurableQuoteDecisionV1 decisions(
+      dir/"decision.gqd",decision_config,dir/"reference.grf",
+      strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
   const auto candidate=decisions.candidate_receipt(0);
-  assert(candidate && candidate->intent.open_quantity_lots==4);
+  assert(candidate && decisions.verifies_candidate(*candidate) &&
+         candidate->intent.open_quantity_lots==4);
 
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
   assert(preload(state));

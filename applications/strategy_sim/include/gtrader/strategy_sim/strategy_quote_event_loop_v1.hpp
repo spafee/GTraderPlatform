@@ -1,0 +1,92 @@
+#pragma once
+
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <span>
+#include <thread>
+
+namespace gtrader::strategy_sim {
+
+enum class StrategyQuoteStartStatusV1 : std::uint8_t {
+  NotStarted,Starting,Ready,HistoryOnly,Unavailable,InvalidConfig
+};
+enum class StrategyQuoteDurabilityV1 : std::uint8_t {
+  Unresolved,Recorded,Replay
+};
+struct StrategyQuoteCompletionV1 {
+  std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
+  QuoteDecisionV1 decision;
+  StrategyQuoteDurabilityV1 durability{StrategyQuoteDurabilityV1::Unresolved};
+  std::chrono::nanoseconds worker_elapsed{};
+};
+struct StrategyQuoteUnresolvedV1 {
+  std::uint64_t first{},last{};
+};
+
+// One producer, one partition owner, one QD1 writer thread. Serialize
+// lifecycle calls. Start completes recovery before endpoint binding.
+// Quiesce both endpoints before stop or destruction. The immutable recovered
+// prefix is available after start.
+class StrategyQuoteEventLoopV1 {
+  struct Request {
+    std::uint64_t id{};
+    NormalizedTopOfBookV1 quote;
+    std::uint64_t evaluation_time_ns{};
+  };
+
+  std::filesystem::path path_,reference_path_;
+  StrategyIntentConfigV1 config_;
+  DecisionJournalOpenModeV1 mode_;
+  std::optional<market_reference::TrustedMarketReferenceCutV1> cut_;
+  std::function<int(int)> sync_;
+  runtime::BoundedSpscQueueV1<Request> input_,requests_;
+  runtime::BoundedSpscQueueV1<StrategyQuoteCompletionV1> results_;
+  runtime::InMemoryPartitionExecutorV1 executor_;
+  const std::array<runtime::CompletionPortV1,1> completions_;
+  runtime::InMemoryPartitionEventLoopV1 loop_;
+  std::thread worker_;
+  std::atomic<StrategyQuoteStartStatusV1> startup_{
+      StrategyQuoteStartStatusV1::NotStarted};
+  std::atomic<bool> accepting_{},stop_requested_{},faulted_{};
+  std::vector<DurableQuoteDecisionRecordV1> recovered_;
+  std::thread::id producer_,owner_;
+  std::uint64_t accepted_{},in_flight_{},observed_{};
+  std::optional<StrategyQuoteCompletionV1> output_;
+
+  static runtime::PartitionPrepareStatusV2 prepare(
+      void* context,const runtime::EventEnvelopeV1& event) noexcept;
+  static void commit(
+      void* context,const runtime::EventEnvelopeV1& event) noexcept;
+  static runtime::CompletionPollStatusV1 poll(void* context) noexcept;
+  void run_worker() noexcept;
+  void fault() noexcept;
+
+public:
+  StrategyQuoteEventLoopV1(std::filesystem::path path,
+      StrategyIntentConfigV1 config,std::filesystem::path reference_path,
+      DecisionJournalOpenModeV1 mode,
+      std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
+      std::size_t capacity,std::function<int(int)> sync={});
+  ~StrategyQuoteEventLoopV1();
+
+  [[nodiscard]] StrategyQuoteStartStatusV1 start();
+  [[nodiscard]] bool bind_producer() noexcept;
+  [[nodiscard]] bool bind_owner() noexcept;
+  [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
+      const NormalizedTopOfBookV1& quote,
+      std::uint64_t evaluation_time_ns) noexcept;
+  [[nodiscard]] runtime::EventLoopTickResultV1 tick() noexcept;
+  [[nodiscard]] std::optional<StrategyQuoteCompletionV1> try_take() noexcept;
+  // Owner-side observation of a completed decision waiting for output space.
+  [[nodiscard]] bool completion_backpressured() noexcept;
+  [[nodiscard]] std::optional<StrategyQuoteUnresolvedV1> stop();
+  [[nodiscard]] std::span<const DurableQuoteDecisionRecordV1>
+      recovered_prefix() const noexcept { return recovered_; }
+};
+
+} // namespace gtrader::strategy_sim

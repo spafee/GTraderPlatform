@@ -394,6 +394,13 @@ bool DurableQuoteDecisionV1::attach_current_cut(
   current_cut_=std::move(cut);
   return true;
 }
+std::optional<std::vector<DurableQuoteDecisionRecordV1>>
+DurableQuoteDecisionV1::verified_prefix() const {
+  if (!healthy() || !bytes_match() ||
+      !market_reference::DurableMarketReferenceV1::verify_historical(
+          historical_cut_)) return std::nullopt;
+  return records_;
+}
 std::optional<DurableQuoteDecisionRecordV1> DurableQuoteDecisionV1::record(
     std::size_t index) const {
   if (!healthy() || index>=records_.size() ||

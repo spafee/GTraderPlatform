@@ -1,0 +1,273 @@
+#include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
+
+#include <limits>
+#include <utility>
+
+namespace gtrader::strategy_sim {
+namespace {
+using runtime::QueueStatusV1;
+
+StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
+    std::uint64_t submission_id,const NormalizedTopOfBookV1& quote,
+    std::uint64_t evaluation_time_ns) {
+  const auto start=std::chrono::steady_clock::now();
+  const auto before=journal.size();
+  StrategyQuoteCompletionV1 result{submission_id,quote.sequence,
+      evaluation_time_ns,journal.evaluate(quote,evaluation_time_ns)};
+  const bool replay=result.decision.status==QuoteDecisionStatusV1::ReplayCandidate ||
+      result.decision.status==QuoteDecisionStatusV1::ReplayNoSignal;
+  if (replay && quote.sequence>0 && quote.sequence<=before) {
+    const auto saved=journal.record(static_cast<std::size_t>(quote.sequence-1));
+    const auto original=result.decision.intent ? QuoteDecisionStatusV1::Candidate
+                                              : QuoteDecisionStatusV1::NoSignal;
+    if (saved && saved->quote==quote && saved->decision.status==original) {
+      result.evaluation_time_ns=saved->evaluation_time_ns;
+      result.durability=StrategyQuoteDurabilityV1::Replay;
+    }
+  } else if (!replay && journal.size()==before+1) {
+    const auto saved=journal.record(before);
+    if (saved && saved->quote==quote &&
+        saved->evaluation_time_ns==evaluation_time_ns &&
+        saved->decision.status==result.decision.status &&
+        saved->decision.reason==result.decision.reason) {
+      result.durability=StrategyQuoteDurabilityV1::Recorded;
+    }
+  }
+  if (result.durability==StrategyQuoteDurabilityV1::Unresolved &&
+      result.decision.status!=QuoteDecisionStatusV1::Unavailable) {
+    result.decision={QuoteDecisionStatusV1::Unavailable,
+        QuoteDecisionReasonV1::JournalUnavailable,{}};
+  }
+  result.worker_elapsed=std::chrono::steady_clock::now()-start;
+  return result;
+}
+}
+
+StrategyQuoteEventLoopV1::StrategyQuoteEventLoopV1(
+    std::filesystem::path path,StrategyIntentConfigV1 config,
+    std::filesystem::path reference_path,DecisionJournalOpenModeV1 mode,
+    std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
+    std::size_t capacity,std::function<int(int)> sync)
+    :path_(std::move(path)),reference_path_(std::move(reference_path)),
+     config_(config),mode_(mode),cut_(std::move(cut)),sync_(std::move(sync)),
+     input_(capacity),requests_(1),results_(1),
+     executor_(config.source.tenant,config.source.partition,config.source.feed,
+               1,capacity),
+     completions_{{{this,poll}}},
+     loop_(executor_,{this,prepare,commit},completions_) {}
+
+StrategyQuoteEventLoopV1::~StrategyQuoteEventLoopV1() { (void)stop(); }
+
+StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
+  using Status=StrategyQuoteStartStatusV1;
+  if (stop_requested_.load(std::memory_order_acquire))
+    return Status::Unavailable;
+  auto status=startup_.load(std::memory_order_acquire);
+  if (status!=Status::NotStarted) return status;
+  if (!executor_.healthy() || !input_.valid()) return Status::InvalidConfig;
+  startup_.store(Status::Starting,std::memory_order_relaxed);
+  try {
+    worker_=std::thread(&StrategyQuoteEventLoopV1::run_worker,this);
+  } catch (...) {
+    startup_.store(Status::Unavailable,std::memory_order_release);
+    return Status::Unavailable;
+  }
+  startup_.wait(Status::Starting,std::memory_order_acquire);
+  return startup_.load(std::memory_order_acquire);
+}
+
+bool StrategyQuoteEventLoopV1::bind_producer() noexcept {
+  if (!accepting_.load(std::memory_order_acquire) ||
+      !executor_.bind_producer() || input_.bind_producer()!=QueueStatusV1::Ok)
+    return false;
+  producer_=std::this_thread::get_id();
+  return true;
+}
+
+bool StrategyQuoteEventLoopV1::bind_owner() noexcept {
+  if (!accepting_.load(std::memory_order_acquire) || !loop_.bind_owner() ||
+      input_.bind_consumer()!=QueueStatusV1::Ok ||
+      requests_.bind_producer()!=QueueStatusV1::Ok ||
+      results_.bind_consumer()!=QueueStatusV1::Ok)
+    return false;
+  owner_=std::this_thread::get_id();
+  return true;
+}
+
+runtime::PartitionSubmitStatusV1 StrategyQuoteEventLoopV1::try_submit(
+    const NormalizedTopOfBookV1& quote,std::uint64_t evaluation_time_ns) noexcept {
+  using Status=runtime::PartitionSubmitStatusV1;
+  if (!accepting_.load(std::memory_order_acquire)) return Status::Faulted;
+  if (producer_!=std::this_thread::get_id()) return Status::WrongThread;
+  if (accepted_==std::numeric_limits<std::uint64_t>::max())
+    return Status::SequenceExhausted;
+  const auto id=accepted_+1;
+  const auto reserved=input_.try_reserve(Request{id,quote,evaluation_time_ns});
+  if (reserved==QueueStatusV1::Full) return Status::Backpressure;
+  if (reserved==QueueStatusV1::SequenceExhausted) return Status::SequenceExhausted;
+  if (reserved!=QueueStatusV1::Ok) {
+    fault();
+    return Status::Faulted;
+  }
+  const auto& source=config_.source;
+  const auto status=executor_.try_submit({id,source.tenant,source.partition,
+                                         source.feed,id});
+  if (status!=Status::Accepted) {
+    if (input_.abort_reserved()!=QueueStatusV1::Ok) fault();
+    return status;
+  }
+  accepted_=id;
+  if (input_.publish_reserved()!=QueueStatusV1::Ok) fault();
+  return Status::Accepted;
+}
+
+runtime::EventLoopTickResultV1 StrategyQuoteEventLoopV1::tick() noexcept {
+  if (stop_requested_.load(std::memory_order_acquire))
+    return {runtime::EventLoopTickStatusV1::Faulted};
+  const auto result=loop_.tick();
+  if (result.status==runtime::EventLoopTickStatusV1::Faulted) fault();
+  return result;
+}
+
+std::optional<StrategyQuoteCompletionV1>
+StrategyQuoteEventLoopV1::try_take() noexcept {
+  if (owner_!=std::this_thread::get_id() ||
+      stop_requested_.load(std::memory_order_acquire)) return {};
+  auto result=std::exchange(output_,std::nullopt);
+  if (result && result->durability!=StrategyQuoteDurabilityV1::Unresolved)
+    observed_=result->submission_id;
+  return result;
+}
+
+bool StrategyQuoteEventLoopV1::completion_backpressured() noexcept {
+  return owner_==std::this_thread::get_id() && output_ &&
+      !stop_requested_.load(std::memory_order_acquire) &&
+      results_.front().status==QueueStatusV1::Ok;
+}
+
+std::optional<StrategyQuoteUnresolvedV1> StrategyQuoteEventLoopV1::stop() {
+  accepting_.store(false,std::memory_order_release);
+  stop_requested_.store(true,std::memory_order_release);
+  if (worker_.joinable()) worker_.join();
+  if (observed_==accepted_) return {};
+  return StrategyQuoteUnresolvedV1{observed_+1,accepted_};
+}
+
+void StrategyQuoteEventLoopV1::fault() noexcept {
+  accepting_.store(false,std::memory_order_release);
+  faulted_.store(true,std::memory_order_release);
+}
+
+runtime::PartitionPrepareStatusV2 StrategyQuoteEventLoopV1::prepare(
+    void* context,const runtime::EventEnvelopeV1& event) noexcept {
+  using Status=runtime::PartitionPrepareStatusV2;
+  auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
+  if (self.faulted_.load(std::memory_order_acquire)) return Status::Fatal;
+  if (self.in_flight_ || !self.accepting_.load(std::memory_order_acquire))
+    return Status::RetryLater;
+  const auto pending=self.input_.front();
+  if (pending.status==QueueStatusV1::Empty) return Status::RetryLater;
+  if (pending.status!=QueueStatusV1::Ok || pending.value->id!=event.event_id)
+    return Status::Fatal;
+  const auto reserved=self.requests_.try_reserve(*pending.value);
+  if (reserved==QueueStatusV1::Full) return Status::RetryLater;
+  return reserved==QueueStatusV1::Ok ? Status::Ready : Status::Fatal;
+}
+
+void StrategyQuoteEventLoopV1::commit(
+    void* context,const runtime::EventEnvelopeV1& event) noexcept {
+  auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
+  self.in_flight_=event.event_id;
+  if (self.input_.try_take().status!=QueueStatusV1::Ok ||
+      self.requests_.publish_reserved()!=QueueStatusV1::Ok) self.fault();
+}
+
+runtime::CompletionPollStatusV1 StrategyQuoteEventLoopV1::poll(
+    void* context) noexcept {
+  using Status=runtime::CompletionPollStatusV1;
+  auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
+  if (self.faulted_.load(std::memory_order_acquire)) return Status::Fatal;
+  const auto result=self.results_.front();
+  if (result.status==QueueStatusV1::Empty) return Status::Empty;
+  if (result.status!=QueueStatusV1::Ok ||
+      result.value->submission_id!=self.in_flight_) return Status::Fatal;
+  if (self.output_) return Status::RetryLater;
+  auto taken=self.results_.try_take();
+  if (taken.status!=QueueStatusV1::Ok) return Status::Fatal;
+  self.output_=std::move(taken.value);
+  self.in_flight_=0;
+  return Status::Consumed;
+}
+
+void StrategyQuoteEventLoopV1::run_worker() noexcept {
+  using Status=StrategyQuoteStartStatusV1;
+  const auto signal=[this](Status status) {
+    startup_.store(status,std::memory_order_release);
+    startup_.notify_one();
+  };
+  try {
+    DurableQuoteDecisionV1 journal(path_,config_,reference_path_,mode_,
+        mode_==DecisionJournalOpenModeV1::CreateNew ? cut_ : std::nullopt,sync_);
+    if (!journal.healthy()) {
+      signal(Status::Unavailable);
+      return;
+    }
+    auto prefix=journal.verified_prefix();
+    if (!prefix) {
+      signal(Status::Unavailable);
+      return;
+    }
+    recovered_=std::move(*prefix);
+    if ((!recovered_.empty() &&
+         recovered_.back().decision.status==QuoteDecisionStatusV1::Unavailable) ||
+        !cut_ || !journal.attach_current_cut(*cut_)) {
+      signal(Status::HistoryOnly);
+      return;
+    }
+    if (requests_.bind_consumer()!=QueueStatusV1::Ok ||
+        results_.bind_producer()!=QueueStatusV1::Ok) {
+      signal(Status::Unavailable);
+      return;
+    }
+    accepting_.store(true,std::memory_order_release);
+    signal(Status::Ready);
+    while (!stop_requested_.load(std::memory_order_acquire) &&
+           !faulted_.load(std::memory_order_acquire)) {
+      const auto request=requests_.front();
+      if (request.status==QueueStatusV1::Empty) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        continue;
+      }
+      const auto reserved=results_.try_reserve();
+      if (reserved==QueueStatusV1::Full) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        continue;
+      }
+      if (request.status!=QueueStatusV1::Ok || reserved!=QueueStatusV1::Ok) {
+        fault();
+        break;
+      }
+      auto pending=requests_.try_take();
+      if (pending.status!=QueueStatusV1::Ok) {
+        fault();
+        break;
+      }
+      const auto& command=*pending.value;
+      auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns);
+      const bool terminal=result.decision.status==QuoteDecisionStatusV1::Unavailable;
+      if (terminal) accepting_.store(false,std::memory_order_release);
+      if (results_.emplace_reserved(std::move(result))!=QueueStatusV1::Ok ||
+          results_.publish_reserved()!=QueueStatusV1::Ok) {
+        fault();
+        break;
+      }
+      if (terminal) break;
+    }
+  } catch (...) {
+    fault();
+    if (startup_.load(std::memory_order_relaxed)==Status::Starting)
+      signal(Status::Unavailable);
+  }
+}
+
+} // namespace gtrader::strategy_sim

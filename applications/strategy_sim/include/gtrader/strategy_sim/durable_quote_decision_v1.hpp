@@ -72,6 +72,8 @@ public:
   [[nodiscard]] bool attach_current_cut(
       market_reference::TrustedMarketReferenceCutV1 cut);
   [[nodiscard]] std::size_t size() const noexcept { return records_.size(); }
+  [[nodiscard]] std::optional<std::vector<DurableQuoteDecisionRecordV1>>
+      verified_prefix() const;
   [[nodiscard]] std::optional<DurableQuoteDecisionRecordV1> record(
       std::size_t index) const;
   [[nodiscard]] std::optional<DurableCandidateReceiptV1> candidate_receipt(
