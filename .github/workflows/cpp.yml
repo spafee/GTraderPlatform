@@ -22,6 +22,7 @@ jobs:
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
           python3 tests/spsc_hot_path_trace_parser_test.py
+          python3 tests/owner_durable_boundary_trace_parser_test.py
       - name: Offline GRC2 latency sampler tests
         env:
           GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test
@@ -62,5 +63,17 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window gateway_claim.*open(at|at2)?\(.*"/dev/null"' injected-gateway-trace.log
           python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_durable_grc1_route_outbox_v1_test --window gateway_claim
+      - name: Trace owner and durable worker boundary
+        if: runner.os == 'Linux'
+        run: |
+          for owner in business ingress; do
+            if python3 tools/check_owner_durable_boundary_trace.py --binary build/gtrader_owner_durable_boundary_v1_test --inject-owner "$owner" > "injected-${owner}-trace.log" 2>&1; then
+              cat "injected-${owner}-trace.log"
+              exit 1
+            fi
+            cat "injected-${owner}-trace.log"
+            grep -E "forbidden syscall in owner window .*/dev/null" "injected-${owner}-trace.log"
+          done
+          python3 tools/check_owner_durable_boundary_trace.py --binary build/gtrader_owner_durable_boundary_v1_test
       - name: Repeat durable outbox corruption test
         run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure
