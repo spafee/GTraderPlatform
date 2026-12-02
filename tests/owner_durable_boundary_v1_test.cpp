@@ -65,7 +65,9 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                                     bool quiesce_inflight_case=false,
                                     bool quiesce_pending_case=false,
                                     bool wrong_session_new_sequence_case=false,
-                                    bool recoverable_raw_case=false) {
+                                    bool recoverable_raw_case=false,
+                                    bool wrong_price_raw_case=false,
+                                    bool invalid_execution_raw_case=false) {
   char directory[]="/tmp/gtrader-owner-durable-XXXXXX";
   assert(::mkdtemp(directory));
   const std::filesystem::path root(directory);
@@ -705,7 +707,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     ingress.stop();
     auto restart_hooks=ingress_hooks;
     restart_hooks.before_sync={};
-    if (recoverable_raw_case) {
+    if (recoverable_raw_case || wrong_price_raw_case ||
+        invalid_execution_raw_case) {
       restart_hooks.admit_economic=[&](
           const execution::TradeReportV1& candidate) {
         return candidate.envelope.producer_sequence==3 ?
@@ -751,12 +754,22 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(bridge.try_publish(classified_resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
     assert(bridge.pending()==2);
-    if (wrong_session_new_sequence_case || recoverable_raw_case) {
+    if (wrong_session_new_sequence_case || recoverable_raw_case ||
+        wrong_price_raw_case || invalid_execution_raw_case) {
       auto novel_wrong_session=report;
       novel_wrong_session.envelope.event_id=703;
       novel_wrong_session.envelope.producer_sequence=3;
       novel_wrong_session.execution_id=603;
-      novel_wrong_session.venue_session_id=recoverable_raw_case ? 31 : 32;
+      if (invalid_execution_raw_case)
+        novel_wrong_session.execution_id=0;
+      novel_wrong_session.venue_session_id=
+          wrong_session_new_sequence_case ? 32 : 31;
+      if (wrong_price_raw_case) {
+        const auto plan=recovered_outbox.session_bound_unknown_plan(
+            report.envelope.correlation_id);
+        assert(plan && plan->side==contracts::Side::Buy);
+        novel_wrong_session.price_ticks=plan->limit_price_ticks+1;
+      }
       assert(restarted.try_submit_trade(novel_wrong_session)==
              execution::AsyncIngressSubmitStatusV1::TransportAccepted);
       const auto wrong_new=wait_for<execution::AsyncIngressCompletionV1>(
@@ -777,7 +790,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
              inspect.recovery_status()==
                  execution::JournalRecoveryStatus::UnclassifiedRaw &&
              inspect.unclassified_raw_report() &&
-             inspect.unclassified_raw_report()->execution_id==603 &&
+             inspect.unclassified_raw_report()->execution_id==
+                 (invalid_execution_raw_case ? 0U : 603U) &&
              inspect.ledger().snapshot().empty() &&
              !inspect.validated_complete_prefix_cut());
       const auto raw_plan=recovered_outbox.session_bound_unknown_plan_for_raw(
@@ -788,13 +802,20 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                raw_plan->expected_venue_session_id==31);
       if (recoverable_raw_case) {
         ems::DurableGrc1RouteOutboxV1 absent_outbox(
-            root/"absent-route.gro2",grc_path);
+            root/"absent-route.gro2",grc_path,
+            ems::Gro2WalOpenModeV1::RecoverExisting);
         assert(!absent_outbox.session_bound_unknown_plan_for_raw(
             inspect,*ingress_manifest,ingress_registry));
         execution_flow::DurableIngressSourceRegistry absent_registry(
-            root/"absent-sources.gts");
+            root/"absent-sources.gts",
+            execution_flow::SourceRegistryOpenMode::RecoverExisting);
         assert(!recovered_outbox.session_bound_unknown_plan_for_raw(
             inspect,*ingress_manifest,absent_registry));
+        const auto replacement=root/"replacement.gtw";
+        std::filesystem::copy_file(ingress_path,replacement);
+        std::filesystem::rename(replacement,ingress_path);
+        assert(!recovered_outbox.session_bound_unknown_plan_for_raw(
+            inspect,*ingress_manifest,ingress_registry));
       }
       return;
     }
@@ -824,7 +845,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
   assert(report_handoff.pending()==1);
   allow_report_take.store(true,std::memory_order_release);
   ingress_owner.join();
-  if (wrong_session_new_sequence_case || recoverable_raw_case) {
+  if (wrong_session_new_sequence_case || recoverable_raw_case ||
+      wrong_price_raw_case || invalid_execution_raw_case) {
     journal->stop();
     std::filesystem::remove_all(root);
     return true;
@@ -886,5 +908,7 @@ int main() {
       std::getenv("GTRADER_TEST_QUIESCE_INFLIGHT")!=nullptr,
       std::getenv("GTRADER_TEST_QUIESCE_PENDING")!=nullptr,
       std::getenv("GTRADER_TEST_WRONG_SESSION_NEW_SEQUENCE")!=nullptr,
-      std::getenv("GTRADER_TEST_RECOVERABLE_RAW")!=nullptr));
+      std::getenv("GTRADER_TEST_RECOVERABLE_RAW")!=nullptr,
+      std::getenv("GTRADER_TEST_WRONG_PRICE_RAW")!=nullptr,
+      std::getenv("GTRADER_TEST_INVALID_EXECUTION_RAW")!=nullptr));
 }

@@ -47,8 +47,13 @@ bool same_raw_cut(const execution::IngressUnclassifiedRawCutV1& a,
 }
 bool matches_raw_report_plan(const execution::TradeReportV1& report,
                              const RoutePlanV1& plan) noexcept {
-  return plan.plan_id && plan.expected_venue_session_id &&
+  return report.envelope.valid() && report.execution_id &&
+      report.order_id && report.order_revision && report.account_id &&
+      report.venue_session_id && report.venue_id &&
+      report.instrument_id && plan.plan_id &&
+      plan.expected_venue_session_id &&
       plan.risk_token && plan.reservation_id && plan.lots &&
+      plan.limit_price_ticks>0 &&
       report.envelope.correlation_id==plan.plan_id &&
       report.envelope.tenant_id==plan.tenant_id &&
       report.account_id==plan.account_id &&
@@ -58,7 +63,11 @@ bool matches_raw_report_plan(const execution::TradeReportV1& report,
       report.venue_session_id==plan.expected_venue_session_id &&
       report.instrument_id==plan.instrument_id &&
       report.side==plan.side && report.quantity_lots &&
-      report.quantity_lots<=plan.lots && report.price_ticks>0;
+      report.quantity_lots<=plan.lots && report.price_ticks>0 &&
+      ((plan.side==contracts::Side::Buy &&
+        report.price_ticks<=plan.limit_price_ticks) ||
+       (plan.side==contracts::Side::Sell &&
+        report.price_ticks>=plan.limit_price_ticks));
 }
 bool sources_ready(
     const execution_flow::DurableSourceManifestV1& manifest,
