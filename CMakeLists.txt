@@ -228,6 +228,7 @@ endif()
 
 add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/ingress_projection_bridge_v1.cpp
+  applications/execution_projection/src/owner_durable_simulation_loop_v1.cpp
   applications/execution_projection/src/owned_ingress_bridge_v1.cpp
   applications/execution_projection/src/grc2_commit_gate_v1.cpp
   applications/execution_projection/src/grc2_route_outbox_v1.cpp
