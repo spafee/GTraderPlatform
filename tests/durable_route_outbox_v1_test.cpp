@@ -5,6 +5,7 @@
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/strategy_sim/quote_intent_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -38,6 +39,11 @@ void flip_file_byte(const std::filesystem::path& path,
   assert(file.good() && observed==after);
   file.close();
   assert(!file.fail() && std::filesystem::file_size(path)==length);
+}
+std::string file_bytes(const std::filesystem::path& path) {
+  std::ifstream file(path,std::ios::binary);
+  assert(file.is_open());
+  return {std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
 }
 }
 
@@ -101,9 +107,24 @@ int main() {
     ems::DurableRouteOutboxV1 competing(
         outbox_path,ems::OutboxOpenModeV1::RecoverExisting);
     assert(competing.status()==ems::OutboxStatusV1::WriterBusy);
+    {
+      gtrader::runtime::HotPathIoScopeV1 owner_scope;
+      assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
+                            *sources,901,1,801)==
+             ems::OutboxEnqueueStatusV1::HotPathForbidden);
+    }
+    assert(!outbox.state(70));
     assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
                           *sources,901,1,801)==
            ems::OutboxEnqueueStatusV1::Ready);
+    assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
+    const auto before_claim=file_bytes(outbox_path);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(outbox.claim(70,risk,oms,*manifest,registry,*sources).status==
+             ems::OutboxClaimStatusV1::HotPathForbidden);
+    }
+    assert(file_bytes(outbox_path)==before_claim);
     assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
     assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
                           *sources,901,1,801)==
@@ -170,10 +191,27 @@ int main() {
     assert(bound.claim_decision_bound(75,risk,oms,*manifest,registry,*sources,
         *cut1,decisions,wrong).status==
         ems::OutboxClaimStatusV1::Unavailable);
+    const auto decision_path_outbox=dir/"decision-bound.gro";
+    const auto before_claim=file_bytes(decision_path_outbox);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(bound.claim_decision_bound(75,risk,oms,*manifest,registry,*sources,
+          *cut1,decisions,receipt).status==
+          ems::OutboxClaimStatusV1::HotPathForbidden);
+    }
+    assert(file_bytes(decision_path_outbox)==before_claim);
+    assert(bound.state(75)==ems::RouteHandoffStateV1::Ready);
     assert(bound.claim_decision_bound(75,risk,oms,*manifest,registry,*sources,
         *cut1,decisions,receipt).status==
         ems::OutboxClaimStatusV1::Claimed);
     ems::DurableRouteOutboxV1 pending(dir/"pending-decision.gro");
+    {
+      gtrader::runtime::HotPathIoScopeV1 owner_scope;
+      assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
+          *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
+          ems::OutboxEnqueueStatusV1::HotPathForbidden);
+    }
+    assert(!pending.state(76));
     assert(pending.enqueue_decision_bound(76,routed,*admission,risk,oms,
         *manifest,registry,*sources,901,1,801,*cut1,decisions,receipt)==
         ems::OutboxEnqueueStatusV1::Ready);
@@ -182,9 +220,24 @@ int main() {
   {
     ems::DurableRouteOutboxV1 bound(bound_path);
     assert(bound.healthy());
+    {
+      gtrader::runtime::HotPathIoScopeV1 owner_scope;
+      assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,
+          registry,*sources,901,1,801,*cut1)==
+          ems::OutboxEnqueueStatusV1::HotPathForbidden);
+    }
+    assert(!bound.state(80));
     assert(bound.enqueue_bound(80,routed,*admission,risk,oms,*manifest,registry,
                                *sources,901,1,801,*cut1)==
            ems::OutboxEnqueueStatusV1::Ready);
+    const auto before_claim=file_bytes(bound_path);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(bound.claim_bound(80,risk,oms,*manifest,registry,*sources,*cut1)
+                 .status==ems::OutboxClaimStatusV1::HotPathForbidden);
+    }
+    assert(file_bytes(bound_path)==before_claim);
+    assert(bound.state(80)==ems::RouteHandoffStateV1::Ready);
     assert(bound.claim(80,risk,oms,*manifest,registry,*sources).status==
            ems::OutboxClaimStatusV1::Unavailable);
   }
