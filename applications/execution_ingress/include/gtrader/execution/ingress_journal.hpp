@@ -195,6 +195,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   };
   std::map<SourceEventKeyV2,RawCorrectionDiskCut> raw_correction_cuts_;
   std::optional<RawCorrectionDiskCut> observed_wal_cut_;
+  std::uint64_t observed_wal_fingerprint_{};
   std::map<std::uint64_t,std::array<std::uint64_t,3>>
       classified_correction_cuts_;
   std::map<std::uint64_t,std::uint64_t> complete_prefix_offsets_;
@@ -209,7 +210,6 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   [[nodiscard]] bool recover_gap();
   [[nodiscard]] bool clear_gap();
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
-  [[nodiscard]] bool refresh_wal_cut();
   [[nodiscard]] bool wal_cut_matches() const;
   [[nodiscard]] bool reconciliation_authority_matches() const;
   [[nodiscard]] bool advance_wal_cut(

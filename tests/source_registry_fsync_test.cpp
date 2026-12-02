@@ -7,10 +7,12 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 std::atomic<bool> inject_failure{false};
@@ -296,6 +298,130 @@ int main() {
            observed.status==
                execution_flow::RegisteredSourceOpenStatusV1::CorruptJournal);
     assert(!execution_flow::open_registered_sources(registry));
+  }
+  {
+    const auto first_path=directory/"first-observed.wal";
+    execution_flow::DurableIngressSourceRegistry registry(
+        directory/"observed-sources.gts");
+    const execution::TradeReportV1 first_fill{
+        {800,1,13,97,1,100,70,1},501,901,1,10,4001,7,99,
+        contracts::Side::Buy,1,100};
+    auto second_fill=first_fill;
+    second_fill.envelope.producer_id=98;
+    second_fill.execution_id=502;
+    {
+      execution::ExecutionIngressJournal first(first_path,{1,97,13,49});
+      execution::ExecutionIngressJournal second(
+          directory/"second-observed.wal",{1,98,13,50});
+      assert(registry.register_source(first) && registry.register_source(second));
+      assert(first.append(first_fill).ack==execution::AckLevel::BusinessApplied);
+      assert(second.append(second_fill).ack==execution::AckLevel::BusinessApplied);
+    }
+
+    const int fd=::open(first_path.c_str(),O_RDWR);
+    assert(fd>=0);
+    char original{};
+    assert(::pread(fd,&original,1,20)==1);
+    const char changed=original^1;
+    bool changed_first=false;
+    const auto observed=execution_flow::open_registered_sources_observed(
+        registry,{},[&](const execution::TradeReportV1& report) {
+          if (report.execution_id==second_fill.execution_id) {
+            assert(::pwrite(fd,&changed,1,20)==1 && ::fsync(fd)==0);
+            changed_first=true;
+          }
+          return true;
+        });
+    assert(changed_first);
+    assert(!observed.sources && observed.source_index==0 &&
+           observed.status==execution_flow::RegisteredSourceOpenStatusV1::IoError);
+    assert(::pwrite(fd,&original,1,20)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+    {
+      const auto reopened=execution_flow::open_registered_sources_observed(registry);
+      assert(reopened.sources && reopened.sources->size()==2);
+    }
+
+    // A complete, valid replacement frame can have the same full-frame CRC
+    // residue as the original. The preceding parsed fact must still be pinned.
+    const auto replacement_path=directory/"valid-replacement.wal";
+    auto followup=first_fill;
+    followup.envelope.event_id=801;
+    followup.envelope.producer_sequence=2;
+    followup.execution_id=503;
+    {
+      execution::ExecutionIngressJournal first(first_path,{1,97,13,49});
+      assert(first.append(followup).ack==execution::AckLevel::BusinessApplied);
+      execution::ExecutionIngressJournal replacement(replacement_path,{1,97,13,49});
+      auto repriced=first_fill;
+      ++repriced.price_ticks;
+      assert(replacement.append(repriced).ack==execution::AckLevel::BusinessApplied);
+    }
+    std::vector<char> saved_frame(fs::file_size(replacement_path));
+    std::vector<char> replacement_frame(saved_frame.size());
+    const int replacement=::open(replacement_path.c_str(),O_RDONLY);
+    const int first=::open(first_path.c_str(),O_RDWR);
+    assert(replacement>=0 && first>=0);
+    const auto frame_size=static_cast<ssize_t>(saved_frame.size());
+    assert(::pread(first,saved_frame.data(),saved_frame.size(),0)==frame_size);
+    assert(::pread(replacement,replacement_frame.data(),replacement_frame.size(),0)==frame_size);
+    assert(::close(replacement)==0 && saved_frame!=replacement_frame);
+    for (const auto trigger:{followup.execution_id,second_fill.execution_id}) {
+      bool rewrote_parsed_frame=false;
+      const auto rewritten=execution_flow::open_registered_sources_observed(
+          registry,{},[&](const execution::TradeReportV1& report) {
+            if (report.execution_id==trigger) {
+              assert(::pwrite(first,replacement_frame.data(),
+                              replacement_frame.size(),0)==frame_size);
+              assert(::fsync(first)==0);
+              rewrote_parsed_frame=true;
+            }
+            return true;
+          });
+      assert(rewrote_parsed_frame);
+      assert(!rewritten.sources && rewritten.source_index==0 &&
+             rewritten.status==execution_flow::RegisteredSourceOpenStatusV1::IoError);
+      assert(::pwrite(first,saved_frame.data(),saved_frame.size(),0)==frame_size);
+      assert(::fsync(first)==0);
+    }
+    assert(::close(first)==0);
+
+    {
+      std::fstream file(first_path,std::ios::binary|std::ios::in|std::ios::out);
+      assert(file);
+      execution::ExecutionIngressJournal direct(first_path,{1,97,13,49},{},
+          execution::IngressOpenMode::RecoverExisting,{},
+          [&](const execution::TradeReportV1& report) {
+            if (report.execution_id==followup.execution_id) {
+              file.write(replacement_frame.data(),frame_size);
+              file.flush();
+              assert(file);
+            }
+            return true;
+          });
+      assert(!direct.healthy() && direct.ledger().snapshot().empty());
+      file.seekp(0);
+      file.write(saved_frame.data(),frame_size);
+      file.flush();
+      assert(file);
+    }
+
+    bool added_source=false;
+    const auto expanded=execution_flow::open_registered_sources_observed(
+        registry,{},[&](const execution::TradeReportV1& report) {
+          if (report.execution_id==second_fill.execution_id) {
+            execution::ExecutionIngressJournal third(
+                directory/"third-observed.wal",{1,99,13,51});
+            assert(registry.register_source(third));
+            added_source=true;
+          }
+          return true;
+        });
+    assert(added_source);
+    assert(!expanded.sources &&
+           expanded.status==execution_flow::RegisteredSourceOpenStatusV1::
+                                RegistryUnavailable);
+    const auto reopened=execution_flow::open_registered_sources_observed(registry);
+    assert(reopened.sources && reopened.sources->size()==3);
   }
   fs::remove_all(directory);
 }

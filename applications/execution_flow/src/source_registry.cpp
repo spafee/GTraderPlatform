@@ -408,10 +408,13 @@ RegisteredSourceOpenResultV1 open_registered_sources_observed(
     std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   if (!registry.path_identity_matches() || registry.sources().empty())
     return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
+  // Recovery callbacks can register another source. Hold our starting
+  // membership by value across recovery and verify it again before return.
+  const auto registrations=registry.sources();
   OpenedIngressSourcesV1 opened;
-  opened.reserve(registry.sources().size());
-  for (std::size_t i=0;i<registry.sources().size();++i) {
-    const auto& source=registry.sources()[i];
+  opened.reserve(registrations.size());
+  for (std::size_t i=0;i<registrations.size();++i) {
+    const auto& source=registrations[i];
     struct stat before{},after{};
     if (::lstat(source.path.c_str(),&before)!=0)
       return {errno==ENOENT ? RegisteredSourceOpenStatusV1::MissingSource :
@@ -453,11 +456,15 @@ RegisteredSourceOpenResultV1 open_registered_sources_observed(
       return {RegisteredSourceOpenStatusV1::IdentityMismatch,i,{}};
     opened.push_back(std::move(journal));
   }
-  if (!registry.path_identity_matches())
+  if (!registry.path_identity_matches() ||
+      !same_registrations(registrations,registry.sources()))
     return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
+  // Check the bytes observed during recovery after the last user callback.
   for (std::size_t i=0;i<opened.size();++i) {
     if (!opened[i]->path_identity_matches())
       return {RegisteredSourceOpenStatusV1::IdentityMismatch,i,{}};
+    if (!opened[i]->observed_wal_matches_disk())
+      return {RegisteredSourceOpenStatusV1::IoError,i,{}};
   }
   return {RegisteredSourceOpenStatusV1::OpenedAllRegistered,{},
           std::move(opened)};
