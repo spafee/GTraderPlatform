@@ -122,6 +122,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
 
   std::filesystem::path path_;
   std::function<int(int)> before_sync_;
+  std::function<bool(const TradeReportV1&)> recovery_admission_;
   IngressStreamV1 stream_;
   int descriptor_{-1};
   bool healthy_{};
@@ -166,7 +167,9 @@ public:
   ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
                           std::function<int(int)> before_sync = {},
                           IngressOpenMode mode=IngressOpenMode::CreateIfMissing,
-                          std::optional<IngressFileIdentityV1> expected_file={});
+                          std::optional<IngressFileIdentityV1> expected_file={},
+                          std::function<bool(const TradeReportV1&)>
+                              recovery_admission={});
   ~ExecutionIngressJournal();
 
   ExecutionIngressJournal(const ExecutionIngressJournal&) = delete;

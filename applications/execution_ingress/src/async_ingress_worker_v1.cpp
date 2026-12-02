@@ -24,7 +24,9 @@ AsyncIngressWorkerV1::AsyncIngressWorkerV1(
     AsyncIngressWorkerHooksV1 hooks)
     :path_(std::move(path)),stream_(stream),expected_file_(expected_file),
      hooks_(std::move(hooks)),
-     valid_(!path_.empty() && stream.tenant_id && stream.producer_id &&
+     valid_(!path_.empty() &&
+            (!hooks_.strict_economic_admission || hooks_.admit_economic) &&
+            stream.tenant_id && stream.producer_id &&
             stream.partition_key && stream.epoch && expected_file.device &&
             expected_file.inode && valid_capacity(request_capacity) &&
             valid_capacity(completion_capacity) &&
@@ -172,7 +174,13 @@ void AsyncIngressWorkerV1::stop() noexcept {
 void AsyncIngressWorkerV1::run() noexcept {
   try {
     ExecutionIngressJournal journal(path_,stream_,hooks_.before_sync,
-        IngressOpenMode::RecoverExisting,expected_file_);
+        IngressOpenMode::RecoverExisting,expected_file_,
+        hooks_.strict_economic_admission ?
+            std::function<bool(const TradeReportV1&)>(
+                [this](const TradeReportV1& report) {
+                  return hooks_.admit_economic(report)==
+                      EconomicAdmissionStatusV1::Authorized;
+                }) : std::function<bool(const TradeReportV1&)>{});
     if (!journal.healthy()) {
       const auto recovery=journal.recovery_status();
       start_status_.store(
@@ -204,6 +212,17 @@ void AsyncIngressWorkerV1::run() noexcept {
     }
     const auto facts=journal.ledger().snapshot();
     const auto informational=journal.non_economic_snapshot();
+    if (hooks_.strict_economic_admission) {
+      for (const auto& report:facts) {
+        if (hooks_.admit_economic(report)!=
+            EconomicAdmissionStatusV1::Authorized) {
+          start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                              std::memory_order_release);
+          startup_done_.store(true,std::memory_order_release);
+          return;
+        }
+      }
+    }
     if (facts.size()+informational.size()>recovered_.capacity()) {
       start_status_.store(AsyncIngressStartStatusV1::CapacityExceeded,
                           std::memory_order_release);
@@ -284,6 +303,21 @@ void AsyncIngressWorkerV1::run() noexcept {
       completion.report=request.report;
       completion.economic=request.economic;
       if (request.economic) {
+        if (hooks_.strict_economic_admission) {
+          const auto admission=hooks_.admit_economic(request.report);
+          if (admission!=EconomicAdmissionStatusV1::Authorized) {
+            completion.status=admission==EconomicAdmissionStatusV1::Rejected ?
+                AsyncIngressCompletionStatusV1::Rejected :
+                AsyncIngressCompletionStatusV1::Unavailable;
+            if (admission==EconomicAdmissionStatusV1::Unavailable)
+              faulted_.store(true,std::memory_order_release);
+            completions_[completion_tail%completions_.size()]=completion;
+            completion_tail_.store(completion_tail+1,std::memory_order_release);
+            inflight_event_id_.store(0,std::memory_order_release);
+            if (admission==EconomicAdmissionStatusV1::Unavailable) return;
+            continue;
+          }
+        }
         completion.result=journal.commit_durable(request.report);
         if (completion.result.status==IngressAppendStatus::DurableCommitted &&
             completion.result.ack==AckLevel::DurableCommitted) {
@@ -295,6 +329,16 @@ void AsyncIngressWorkerV1::run() noexcept {
                  !stop_requested_.load(std::memory_order_acquire))
             std::this_thread::yield();
           if (stop_requested_.load(std::memory_order_acquire)) return;
+          if (hooks_.strict_economic_admission &&
+              hooks_.admit_economic(request.report)!=
+                  EconomicAdmissionStatusV1::Authorized) {
+            completion.status=AsyncIngressCompletionStatusV1::DurableUnapplied;
+            faulted_.store(true,std::memory_order_release);
+            completions_[completion_tail%completions_.size()]=completion;
+            completion_tail_.store(completion_tail+1,std::memory_order_release);
+            inflight_event_id_.store(0,std::memory_order_release);
+            return;
+          }
           completion.result=journal.apply_committed();
         }
       } else {
