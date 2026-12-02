@@ -1,3 +1,6 @@
+#include <gtrader/crossing/crossing.hpp>
+#include <gtrader/ems/durable_route_outbox_v1.hpp>
+#include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
@@ -7,9 +10,12 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <barrier>
 #include <cassert>
 #include <filesystem>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 int main() {
@@ -21,15 +27,11 @@ int main() {
   const execution::IngressStreamV1 successor_stream{1,90,7,43};
   const contracts::ExecutionIntentV1 first{
       100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
-  const execution::TradeReportV1 partial{
-      {700,1,7,90,1,800,70,1},500,901,1,10,4001,7,99,
-      contracts::Side::Buy,2,90};
+  const runtime::EventIdentityV1 partial_event{1,90,7,700};
+  const runtime::EventIdentityV1 late_event{1,90,7,703};
   const contracts::ExternalCancelConfirmedV1 cancel{
       {702,1,7,90,2,801,700,1},7,4001,8001,95,
       10,901,1,801,99,contracts::Side::Buy,2};
-  const execution::TradeReportV1 late_fill{
-      {703,1,7,90,1,802,702,1},501,901,1,10,4001,7,99,
-      contracts::Side::Buy,1,90};
   execution::ExecutionCorrectionV2 reverse{
       701,1,7,90,43,2,900,700,{1,7,4001,500},0,1,
       execution::CorrectionKindV2::Reverse};
@@ -41,11 +43,13 @@ int main() {
   const auto manifest_path=dir/"sources.gtm";
   const auto risk_path=dir/"risk.grk";
   const auto oms_path=dir/"orders.omj";
+  const auto outbox_path=dir/"routes.gro";
   const auto correction_path=dir/"correction.gtc";
   const auto recovery_path=dir/"correction.gtr";
   const auto checkpoint_path=dir/"risk.grcp";
   const auto position_path=dir/"position.gpc2";
   execution::CorrectionFileIdentityV2 correction_file{};
+  bool internal_won=false;
   {
     execution::ExecutionIngressJournal original(original_path,original_stream);
     execution::ExecutionIngressJournal successor(successor_path,successor_stream);
@@ -64,30 +68,127 @@ int main() {
     assert(manifest);
     oms::DurableReservationLedger oms(oms_path);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
-    execution::ExecutionIngressJournal original(original_path,original_stream,
-        {},execution::IngressOpenMode::RecoverExisting);
-    execution::ExecutionIngressJournal successor(successor_path,successor_stream,
-        {},execution::IngressOpenMode::RecoverExisting);
-    assert(risk.healthy());
-    assert(oms.healthy());
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(sources && sources->size()==2);
+    auto& original=*(*sources)[0];
+    auto& successor=*(*sources)[1];
+    assert(original.path()==original_path && successor.path()==successor_path);
+    assert(risk.healthy() && oms.healthy());
     assert(risk.set_limit({1,10,99},5));
-    assert(risk.admit(1,first).admission);
-    assert(risk.bind_route(1,901,1,801));
+    const auto buy_admission=risk.admit(1,first).admission;
+    assert(buy_admission && buy_admission->token==1);
+    auto routed=first;
+    routed.risk_admission_token=buy_admission->token;
+    contracts::ExecutionIntentV1 seller{
+        104,1,20,301,7,99,contracts::Side::Sell,90,2,0};
+    assert(risk.set_limit({1,20,99},2));
+    const auto sell_admission=risk.admit(60,seller).admission;
+    assert(sell_admission);
+    seller.risk_admission_token=sell_admission->token;
+    const auto crossing=crossing::propose(routed,seller,
+        {1,{{1,10,20,7,99}}},{7,99,95,1,1},{601,1,99,80,1,0,0,1});
+    assert(crossing.decision==crossing::Decision::Candidate &&
+           crossing.proposal && crossing.proposal->quantity_lots==2);
+    const auto& candidate=*crossing.proposal;
+    assert(candidate.buy_intent_id==routed.intent_id &&
+           candidate.sell_intent_id==seller.intent_id);
+    const auto pair_lots=candidate.quantity_lots;
+
     assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
-    assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
-    assert(original.append(partial).ack==execution::AckLevel::BusinessApplied);
-    assert(risk.register_fill(1,92,partial,oms,original));
-    assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,2)==oms::Status::Ok);
-    assert(risk.consume_fill(1,partial,original)==risk::ConsumeStatusV1::Applied);
+    assert(oms.add({1,903,1,20,7,99,2,contracts::Side::Sell})==oms::Status::Ok);
+    ems::DurableRouteOutboxV1 outbox(outbox_path);
+    assert(outbox.healthy());
+    const auto enqueue=[&] {
+      return outbox.enqueue(70,routed,*buy_admission,risk,oms,*manifest,
+                            registry,*sources,901,1,801);
+    };
+    assert(enqueue()==ems::OutboxEnqueueStatusV1::Unavailable);
+    assert(!outbox.state(70) && original.ledger().snapshot().empty());
+    oms::Status external{},internal{};
+    std::barrier start(2);
+    std::thread external_route([&] {
+      start.arrive_and_wait();
+      external=oms.reserve_external(91,1,901,1,801,4);
+    });
+    std::thread internal_route([&] {
+      start.arrive_and_wait();
+      internal=oms.reserve_pair(110,candidate.tenant_id,901,1,903,1,811,812,pair_lots);
+    });
+    external_route.join();
+    internal_route.join();
+    const auto raced=oms.snapshot(1,901);
+    assert(raced && raced->executed==0 && original.ledger().snapshot().empty());
+    internal_won=internal==oms::Status::Ok;
+    if (internal_won) {
+      assert(external==oms::Status::NoCapacity &&
+             raced->internal==2 && raced->external==0 &&
+             oms.snapshot(1,903)->internal==2 && !oms.snapshot_hold(1,801));
+      assert(enqueue()==ems::OutboxEnqueueStatusV1::Unavailable && !outbox.state(70));
+      assert(oms.release_pair(111,1,811,812)==oms::Status::Ok);
+      assert(oms.snapshot(1,901)->available()==4);
+      assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::NoCapacity);
+      assert(oms.reserve_external(112,1,901,1,801,4)==oms::Status::Ok);
+    } else {
+      assert(external==oms::Status::Ok && internal==oms::Status::NoCapacity &&
+             raced->internal==0 && raced->external==4 &&
+             oms.snapshot(1,903)->internal==0 && !oms.snapshot_hold(1,811) &&
+             !oms.snapshot_hold(1,812));
+    }
+    assert(oms.snapshot(1,901)->external==4 && oms.snapshot(1,901)->internal==0 &&
+           oms.snapshot(1,903)->internal==0 && original.ledger().snapshot().empty());
+    assert(enqueue()==ems::OutboxEnqueueStatusV1::Ready);
+    assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
+    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(claim.status==ems::OutboxClaimStatusV1::Claimed && claim.plan);
+    assert(claim.plan->reservation_id==801 &&
+           risk.route_matches(buy_admission->token,901,1,801));
+    const auto second_claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(second_claim.status==ems::OutboxClaimStatusV1::Unknown && !second_claim.plan);
+
+    const auto offered=gateway_sim::SimulatedGatewayV1::fill(
+        *claim.plan,original_stream,1,partial_event.event_id,500,4001,2,90);
+    assert(offered && runtime::identity_of(offered->envelope)==partial_event &&
+           offered->envelope.causation_id==claim.plan->plan_id);
+    const auto& partial=*offered;
+    const auto oms_before_fill=oms.journal_position();
+    const auto risk_before_fill=risk.journal_position();
+    assert(oms_before_fill && risk_before_fill);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,original,1,801,92,partial)==risk::FillReconcileStatusV1::RiskRejected);
+    assert(oms.journal_position()==oms_before_fill &&
+           risk.journal_position()==risk_before_fill);
+    assert(original.commit_durable(partial).ack==execution::AckLevel::DurableCommitted);
+    assert(original.ledger().snapshot().empty());
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,original,1,801,92,partial)==risk::FillReconcileStatusV1::RiskRejected);
+    assert(oms.journal_position()==oms_before_fill &&
+           risk.journal_position()==risk_before_fill);
+    assert(original.apply_committed().ack==execution::AckLevel::BusinessApplied);
+    assert(original.append(partial).status==execution::IngressAppendStatus::Replay);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,original,1,801,92,partial)==risk::FillReconcileStatusV1::Applied);
+    assert(oms.snapshot(1,901)->executed==2 && oms.snapshot(1,901)->external==2);
     assert(oms.request_cancel_external(95,1,801)==oms::Status::Ok);
+    assert(oms.snapshot_hold(1,801)->cancel_pending &&
+           oms.snapshot_hold(1,801)->lots==2 && oms.snapshot(1,901)->available()==0);
+    assert(oms.reserve_pair(113,1,901,1,903,1,813,814,1)==oms::Status::NoCapacity);
+    const auto stale=gateway_sim::SimulatedGatewayV1::fill(
+        *claim.plan,original_stream,1,705,502,4001,1,90);
+    assert(stale && original.append(*stale).status==execution::IngressAppendStatus::OutOfOrder);
+    assert(original.ledger().snapshot().size()==1 && oms.snapshot(1,901)->executed==2);
     assert(original.append_cancel_confirmed(cancel).ack==
            execution::AckLevel::BusinessApplied);
     assert(risk.register_cancel(1,96,cancel,oms,original));
     assert(oms.confirm_cancel_external_v2(96,cancel)==oms::Status::Ok);
     assert(risk.transfer_cancel(1,cancel,original)==risk::CancelStatusV1::Applied);
-    assert(successor.append(late_fill).ack==execution::AckLevel::BusinessApplied);
+    const auto delayed=gateway_sim::SimulatedGatewayV1::fill(
+        *claim.plan,successor_stream,1,late_event.event_id,501,4001,1,90);
+    assert(delayed && runtime::identity_of(delayed->envelope)==late_event &&
+           delayed->envelope.causation_id==claim.plan->plan_id);
+    assert(successor.append(*delayed).ack==execution::AckLevel::BusinessApplied);
+    assert(successor.append(*delayed).status==execution::IngressAppendStatus::Replay);
     assert(risk::ExternalFillReconcilerV1::apply(
-        risk,oms,successor,1,801,97,late_fill)==
+        risk,oms,successor,1,801,97,*delayed)==
         risk::FillReconcileStatusV1::Applied);
     auto second=first;
     second.intent_id=101;
@@ -169,7 +270,9 @@ int main() {
            before_restart->lines()[0].effective_lots==0 &&
            before_restart->lines()[1].effective_lots==1);
   }
-  {
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
     execution_flow::DurableIngressSourceRegistry registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
     const auto manifest=execution_flow::DurableSourceManifestV1::recover(
@@ -183,13 +286,22 @@ int main() {
         nullptr,&corrections,&recovery,&oms};
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
         risk::RiskJournalOpenModeV1::RecoverExisting,{evidence});
-    execution::ExecutionIngressJournal original(original_path,original_stream,
-        {},execution::IngressOpenMode::RecoverExisting);
-    execution::ExecutionIngressJournal successor(successor_path,successor_stream,
-        {},execution::IngressOpenMode::RecoverExisting);
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(sources && sources->size()==2);
+    auto& original=*(*sources)[0];
+    auto& successor=*(*sources)[1];
+    assert(original.path()==original_path && successor.path()==successor_path);
     risk::DurableRiskConsumerCheckpointV1 checkpoint(checkpoint_path,77,
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
     assert(risk.healthy() && checkpoint.healthy());
+    ems::DurableRouteOutboxV1 outbox(outbox_path,ems::OutboxOpenModeV1::RecoverExisting);
+    assert(outbox.healthy() && outbox.state(70)==ems::RouteHandoffStateV1::HandoffUnknown);
+    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(claim.status==ems::OutboxClaimStatusV1::Unknown && !claim.plan);
+    const auto partial=original.ledger().find(partial_event);
+    const auto late_fill=successor.ledger().find(late_event);
+    assert(partial && late_fill && partial->envelope.causation_id==70 &&
+           late_fill->envelope.causation_id==70);
     assert(risk.reserved_lots({1,10,99})==6);
     assert(oms.snapshot(1,901)->executed==1 &&
            original.last_durable_sequence()==2 &&
@@ -229,10 +341,10 @@ int main() {
         *manifest,registry,oms,position,{wrong_location},
         {&original,&successor},opened_correction));
     assert(risk::ExternalFillReconcilerV1::apply(
-        risk,oms,successor,1,801,97,late_fill)==
+        risk,oms,successor,1,801,97,*late_fill)==
         risk::FillReconcileStatusV1::Replay);
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
-        risk,oms,original,successor,corrections,recovery,1,partial,reverse)==
+        risk,oms,original,successor,corrections,recovery,1,*partial,reverse)==
         risk::CorrectionReconcileStatusV1::Replay);
     assert(risk.reserved_lots({1,10,99})==6);
     assert(checkpoint.verify(*manifest,registry,risk,oms,
@@ -288,6 +400,29 @@ int main() {
     assert(!settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,position,{correction_location},
         {&original,&successor},opened_correction));
+    const auto recovered_buy_hold=oms.snapshot_hold(1,811);
+    const auto recovered_sell_hold=oms.snapshot_hold(1,812);
+    if (internal_won) {
+      assert(recovered_buy_hold && recovered_buy_hold->lots==0 &&
+             recovered_sell_hold && recovered_sell_hold->lots==0);
+      assert(oms.command_id_used(1,91)==true);
+      assert(oms.reserve_external(91,1,901,1,801,1)==oms::Status::IdempotencyConflict);
+      assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::NoCapacity);
+    } else {
+      assert(!recovered_buy_hold && !recovered_sell_hold);
+      assert(oms.command_id_used(1,110)==true);
+      assert(oms.reserve_pair(110,1,901,1,903,1,811,812,1)==
+             oms::Status::IdempotencyConflict);
+      assert(oms.reserve_pair(110,1,901,1,903,1,811,812,2)==
+             oms::Status::NoCapacity);
+    }
+    assert(oms.snapshot(1,901)->executed==1 &&
+           oms.snapshot(1,901)->external==0 && oms.snapshot(1,901)->internal==0 &&
+           oms.snapshot(1,903)->internal==0);
+    ::_exit(0);
   }
+  int child_status{};
+  assert(::waitpid(child,&child_status,0)==child &&
+         WIFEXITED(child_status) && WEXITSTATUS(child_status)==0);
   std::filesystem::remove_all(dir);
 }
