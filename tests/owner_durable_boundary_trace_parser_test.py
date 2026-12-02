@@ -45,6 +45,12 @@ class TraceParserTest(unittest.TestCase):
     def test_clean(self):
         self.assertEqual(check_trace_files(self.clean()), 3)
 
+    def test_strace_aligned_successful_sync(self):
+        paths = self.clean()
+        paths[-1].write_text(paths[-1].read_text().replace(
+            "fsync(3) = 0", "fsync(3)                                = 0"))
+        self.assertEqual(check_trace_files(paths), 3)
+
     def test_missing_trace(self):
         with self.assertRaises(TraceViolation):
             check_trace_files([])

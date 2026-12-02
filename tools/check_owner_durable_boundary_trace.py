@@ -18,7 +18,7 @@ class TraceViolation(RuntimeError):
 OWNER_LABELS = ("business_route", "business_projection", "ingress_owner")
 WORKER_LABELS = ("grc1_sync", "gro2_sync", "ingress_sync")
 MARKER = re.compile(r'^write\(2, "GTRADER_HOT_(BEGIN|END|WORKER):([a-z0-9_]+)\\n", (\d+)\) = (\d+)$')
-SYNC = re.compile(r'^(?:fsync|fdatasync)\([^\n]*\) = 0$')
+SYNC = re.compile(r'^(?:fsync|fdatasync)\([^\n]*\)\s+=\s+0$')
 
 
 def check_trace_files(paths: list[Path]) -> int:
