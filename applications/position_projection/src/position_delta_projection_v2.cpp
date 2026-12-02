@@ -334,8 +334,12 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const oms::DurableReservationLedger& oms,
-    const std::vector<CorrectionSourceLocationV2>& correction_locations) {
-  auto subscription=execution_flow::open_manifest_sources(manifest,registry);
+    const std::vector<CorrectionSourceLocationV2>& correction_locations,
+    execution::IngressReconciliationVerifierV1 verify_reconciliation,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  auto subscription=execution_flow::open_manifest_sources(
+      manifest,registry,std::move(verify_reconciliation),
+      std::move(recovery_admission));
   if (!subscription) return std::nullopt;
   std::vector<const execution::ExecutionIngressJournal*> sources;
   sources.reserve(subscription->sources.size());
@@ -607,10 +611,12 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
     const execution::DurableCorrectionJournalV2& corrections,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableCorrectionRecoveryV2* checkpoint) {
-  if (!original_ingress.healthy() || !correction_ingress.healthy() ||
+  const auto original_cut=original_ingress.validated_wal_cut();
+  const bool shared_source=&original_ingress==&correction_ingress;
+  const auto correction_cut=shared_source ? original_cut :
+      correction_ingress.validated_wal_cut();
+  if (!original_cut || !correction_cut ||
       !corrections.healthy() || !oms.healthy() ||
-      !original_ingress.path_identity_matches() ||
-      !correction_ingress.path_identity_matches() ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches())
     return std::nullopt;
@@ -739,8 +745,9 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
       return std::nullopt;
     current+=change;
   }
-  if (!original_ingress.path_identity_matches() ||
-      !correction_ingress.path_identity_matches() ||
+  if (original_ingress.validated_wal_cut()!=original_cut ||
+      (!shared_source &&
+       correction_ingress.validated_wal_cut()!=correction_cut) ||
       !corrections.path_identity_matches() ||
       !oms.path_identity_matches() ||
       correction_ingress.last_classified_sequence()!=classified ||

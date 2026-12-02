@@ -139,7 +139,9 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const oms::DurableReservationLedger& oms,
-      const std::vector<CorrectionSourceLocationV2>& corrections);
+      const std::vector<CorrectionSourceLocationV2>& corrections,
+      execution::IngressReconciliationVerifierV1 verify_reconciliation={},
+      std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
   [[nodiscard]] static std::optional<PositionDeltaProjectionV2> rebuild_opened(
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
