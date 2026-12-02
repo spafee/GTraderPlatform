@@ -476,13 +476,25 @@ std::optional<OpenedIngressSourcesV1> open_registered_sources(
 PairDirectoryScan reconcile_registered_pair_directory(
     const std::filesystem::path& pairs_directory,
     oms::DurableReservationLedger& oms,
-    const DurableIngressSourceRegistry& registry) {
-  auto opened=open_registered_sources(registry);
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  auto opened=open_registered_sources(registry,std::move(reconciliation_verifier),
+                                      std::move(recovery_admission));
   if (!opened) return {};
   std::vector<std::reference_wrapper<const execution::ExecutionIngressJournal>>
       references;
+  for (const auto& journal : *opened)
+    if (!journal->validated_wal_cut()) return {};
+  for (const auto& journal : *opened)
+    if (!journal->validates_recovery_admission()) return {};
   references.reserve(opened->size());
-  for (const auto& journal : *opened) references.push_back(*journal);
+  // A later source's policy can invalidate an earlier observed disk cut.
+  for (const auto& journal : *opened) {
+    if (!journal->observed_wal_matches_disk()) return {};
+    references.push_back(*journal);
+  }
+  if (!registry.path_identity_matches()) return {};
   return reconcile_pair_directory(pairs_directory,oms,references);
 }
 
