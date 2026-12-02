@@ -1134,6 +1134,66 @@ void test_historical_v7_requires_durable_reconciliation_witness() {
         gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
     assert(recovered.healthy() && recovered.ledger().snapshot().size()==1);
   }
+  const auto crash_path=temp.path/"crashed-after-v9-sync.gtw";
+  {
+    ExecutionIngressJournal raw(crash_path,stream,{},
+        gtrader::execution::IngressOpenMode::CreateIfMissing,{},
+        [](const TradeReportV1&) { return false; });
+    assert(raw.commit_raw_trade(first).status==IngressAppendStatus::RawDurable);
+  }
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    bool marker_written=false;
+    ExecutionIngressJournal pending(crash_path,stream,
+        [&](int) {
+          marker_written=true;
+          return 0;
+        },
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},
+        [&](const TradeReportV1& candidate,
+            const IngressReconciliationWitnessV1& evidence) {
+          if (!verifies(candidate,evidence)) return false;
+          // After the sync hook, this verifier runs only after the journal's
+          // fsync and WAL recheck have both succeeded.
+          if (marker_written) {
+            ::kill(::getpid(),SIGKILL);
+            ::_exit(2);
+          }
+          return true;
+        });
+    const auto cut=pending.validated_unclassified_raw_cut();
+    if (!cut) ::_exit(3);
+    const IngressReconciliationWitnessV1 crash_witness{1,*cut,
+        witness.authority_bytes};
+    (void)pending.reconcile_unclassified_raw(crash_witness);
+    ::_exit(4);
+  }
+  int child_status{};
+  assert(::waitpid(child,&child_status,0)==child &&
+         WIFSIGNALED(child_status) && WTERMSIG(child_status)==SIGKILL);
+  const auto crashed_bytes=read_bytes(crash_path);
+  assert(crashed_bytes.size()>raw_bytes.size());
+  {
+    ExecutionIngressJournal rejected(crash_path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting);
+    assert(!rejected.healthy() && rejected.ledger().snapshot().empty() &&
+           !rejected.validated_complete_prefix_cut() &&
+           read_bytes(crash_path)==crashed_bytes);
+  }
+  for (int restart=0;restart<2;++restart) {
+    ExecutionIngressJournal recovered(crash_path,stream,{},
+        gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},verifies);
+    assert(recovered.healthy());
+    const auto facts=recovered.ledger().snapshot();
+    const auto cut=recovered.validated_complete_prefix_cut();
+    assert(facts.size()==1 &&
+           facts.front().execution_id==first.execution_id &&
+           facts.front().envelope.event_id==first.envelope.event_id &&
+           cut && cut->sequence==first.envelope.producer_sequence &&
+           cut->byte_size==crashed_bytes.size() &&
+           read_bytes(crash_path)==crashed_bytes);
+  }
   {
     using namespace gtrader::execution;
     bool authority_valid=true;
