@@ -148,6 +148,7 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
       std::uint64_t session,std::uint64_t execution_id,
       std::uint64_t lots) const;
   [[nodiscard]] bool raw_corrections_caught_up() const;
+  [[nodiscard]] bool original_fill_source_available(const Fields& fill) const;
   [[nodiscard]] bool source_classified_or_corrected(
       const execution::ExecutionIngressJournal& source) const;
 

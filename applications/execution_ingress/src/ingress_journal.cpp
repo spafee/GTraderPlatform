@@ -1300,6 +1300,7 @@ void ExecutionIngressJournal::recover() {
         return;
       }
       const auto sequence=pending_->report.envelope.producer_sequence;
+      recovered_reconciliations_.emplace_back(pending_->report,*witness);
       recompute_classified_sequence();
       pending_.reset();
       pending_raw_end_=0;
@@ -1802,7 +1803,8 @@ ExecutionIngressJournal::classify_raw_correction(
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_raw_correction_cut(
     const ExecutionCorrectionV2& event) const {
-  if (!path_identity_matches()) return std::nullopt;
+  if (!path_identity_matches() || !reconciliation_authority_matches())
+    return std::nullopt;
   const auto found=raw_correction_cuts_.find(event.source_key);
   if (found==raw_correction_cuts_.end() ||
       std::none_of(raw_corrections_.begin(),raw_corrections_.end(),
@@ -1823,16 +1825,25 @@ ExecutionIngressJournal::validated_classification_cut(
     return std::nullopt;
   return found->second;
 }
+bool ExecutionIngressJournal::reconciliation_authority_matches() const {
+  for (const auto& [report,witness]:recovered_reconciliations_)
+    if (!reconciliation_verifier_ ||
+        !reconciliation_verifier_(report,witness)) return false;
+  return true;
+}
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_wal_cut() const {
   if (!wal_cut_matches()) return std::nullopt;
+  if (!recovered_reconciliations_.empty() &&
+      (!reconciliation_authority_matches() || !wal_cut_matches()))
+    return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }
 bool ExecutionIngressJournal::durable_report_matches(
     const TradeReportV1& report) const {
   if (!healthy_ || descriptor_<0 || !report.envelope.valid() ||
       !matches_stream(report,stream_) || !path_identity_matches() ||
-      !wal_cut_matches()) return false;
+      !validated_wal_cut()) return false;
   const auto expected=encode(report,stream_.epoch,true);
   if (pending_ && pending_->economic &&
       encode(pending_->report,stream_.epoch,true)==expected)
@@ -1926,6 +1937,7 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
     if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
   }
   if (~running!=observed_wal_cut_->checksum ||
+      !reconciliation_authority_matches() ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
       before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
@@ -1954,7 +1966,7 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
       found->second!=cut.byte_size || !wal_cut_matches())
     return false;
   const auto crc=checksum_prefix(descriptor_,cut.byte_size);
-  return crc && *crc==cut.crc32 && wal_cut_matches();
+  return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(

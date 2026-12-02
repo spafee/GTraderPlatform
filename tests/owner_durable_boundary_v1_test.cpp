@@ -909,6 +909,15 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
                  recovered.validated_complete_prefix_cut() &&
                  execution_flow::capture_active_source_prefix_v1(
                      ingress_registry,recovered));
+          const auto outbox_size=std::filesystem::file_size(outbox_path);
+          std::filesystem::resize_file(outbox_path,outbox_size+1);
+          assert(!recovered.validated_complete_prefix_cut() &&
+                 !recovered.validated_classified_prefix_cuts() &&
+                 !recovered.durable_report_matches(facts.back()) &&
+                 !execution_flow::capture_active_source_prefix_v1(
+                     ingress_registry,recovered));
+          std::filesystem::resize_file(outbox_path,outbox_size);
+          assert(recovered.validated_complete_prefix_cut());
           return;
         }
         ems::DurableGrc1RouteOutboxV1 absent_outbox(

@@ -132,7 +132,7 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
   std::set<ExecutionKey> executions;
   for (std::size_t i=0;i<ordered.size();++i) {
     const auto& ingress=*ordered[i];
-    if (!ingress.healthy() || !ingress.path_identity_matches())
+    if (!ingress.validated_wal_cut())
       return std::nullopt;
     const auto stream=ingress.stream();
     if (i && stream_key(ordered[i-1]->stream())==stream_key(stream))
@@ -167,7 +167,7 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
     projection.source_sequence_=projection.source_cursors_[0]
                                     .last_classified_sequence;
   for (const auto* ingress : ordered)
-    if (!ingress->path_identity_matches()) return std::nullopt;
+    if (!ingress->validated_wal_cut()) return std::nullopt;
   return projection;
 }
 
