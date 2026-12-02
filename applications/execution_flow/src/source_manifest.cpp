@@ -416,9 +416,12 @@ bool DurableSourceManifestV1::contains_ancestor(
 
 std::optional<ManifestSourceSubscriptionV1> open_manifest_sources(
     const DurableSourceManifestV1& manifest,
-    const DurableIngressSourceRegistry& registry) {
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   if (!manifest.matches(registry)) return std::nullopt;
-  auto sources=open_registered_sources(registry);
+  auto sources=open_registered_sources(registry,
+      std::move(reconciliation_verifier),std::move(recovery_admission));
   if (!sources || sources->size()!=manifest.required().size() ||
       !manifest.matches(registry)) return std::nullopt;
   return ManifestSourceSubscriptionV1{manifest.generation(),

@@ -951,7 +951,9 @@ bool ExecutionIngressJournal::recover_gap() {
 std::optional<std::vector<ExecutionCorrectionV2>>
 ExecutionIngressJournal::observed_raw_corrections(
     const std::filesystem::path& path,IngressStreamV1 stream,
-    IngressFileIdentityV1 identity) {
+    IngressFileIdentityV1 identity,
+    IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const TradeReportV1&)> recovery_admission) {
   const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
   if (fd<0) return std::nullopt;
   const auto close_fd=[&] { ::close(fd); };
@@ -964,7 +966,22 @@ ExecutionIngressJournal::observed_raw_corrections(
   }
   const auto size=static_cast<std::uint64_t>(before.st_size);
   std::vector<ExecutionCorrectionV2> corrections;
+  ExecutionFactLedger observed_facts;
   std::set<std::uint64_t> classifications;
+  std::set<std::uint64_t> event_ids;
+  std::uint64_t last_sequence{};
+  const auto accept_new=[&](std::uint64_t sequence,
+                            std::uint64_t event_id) {
+    if (!sequence || !event_id ||
+        (last_sequence && (sequence<=last_sequence ||
+                           sequence-last_sequence!=1)) ||
+        !event_ids.insert(event_id).second) return false;
+    last_sequence=sequence;
+    return true;
+  };
+  std::optional<TradeReportV1> pending_raw;
+  std::uint64_t pending_raw_end{};
+  std::uint32_t pending_raw_crc{};
   std::uint64_t cursor=0;
   while (cursor<size) {
     if (size-cursor<kHeaderSize) { close_fd(); return std::nullopt; }
@@ -983,8 +1000,12 @@ ExecutionIngressJournal::observed_raw_corrections(
     const auto expected=version==1?kV1FrameSize:
         version==2?kV2FrameSize:version==3?kV3FrameSize:
         version==4?kV4FrameSize:version==5?kV5FrameSize:
-        version==6?kV6FrameSize:0;
-    if (!expected || frame_size!=expected || frame_size>size-cursor) {
+        version==6?kV6FrameSize:version==7?kV7FrameSize:
+        version==8?kV8FrameSize:version==9?frame_size:0;
+    if (!expected || frame_size!=expected || frame_size>size-cursor ||
+        (version==9 && (frame_size<kV9FixedSize+1 ||
+                        frame_size>kV9FixedSize+
+                            kMaxReconciliationAuthorityBytes))) {
       close_fd(); return std::nullopt;
     }
     std::vector<std::uint8_t> frame(frame_size);
@@ -998,13 +1019,92 @@ ExecutionIngressJournal::observed_raw_corrections(
         stored!=checksum(frame.data(),frame_size-kTrailerSize)) {
       close_fd(); return std::nullopt;
     }
+    if (pending_raw && version!=8 && version!=9) {
+      close_fd(); return std::nullopt;
+    }
+    if (version==7) {
+      TradeReportV1 raw{};
+      std::uint64_t epoch{};
+      bool economic{},unclassified{};
+      if (!decode(frame,version,epoch,raw,economic,&unclassified) ||
+          !unclassified || epoch!=stream.epoch ||
+          !matches_stream(raw,stream) || !raw.envelope.valid() ||
+          !accept_new(raw.envelope.producer_sequence,
+              raw.envelope.event_id)) {
+        close_fd(); return std::nullopt;
+      }
+      pending_raw=raw;
+      pending_raw_end=cursor+frame_size;
+      pending_raw_crc=checksum(frame.data(),frame.size());
+    } else if (version==8) {
+      std::uint64_t epoch{},event_id{},sequence{},raw_end{};
+      std::uint32_t raw_crc{};
+      if (!pending_raw ||
+          !decode_economic_marker(frame,epoch,event_id,sequence,raw_end,
+              raw_crc) || epoch!=stream.epoch || raw_end!=cursor ||
+          raw_end!=pending_raw_end || raw_crc!=pending_raw_crc ||
+          event_id!=pending_raw->envelope.event_id ||
+          sequence!=pending_raw->envelope.producer_sequence ||
+          !recovery_admission || !recovery_admission(*pending_raw)) {
+        close_fd(); return std::nullopt;
+      }
+      if (observed_facts.append_internal(*pending_raw,false)!=
+          AppendStatus::Added) {
+        close_fd(); return std::nullopt;
+      }
+      pending_raw.reset();
+    } else if (version==9) {
+      const auto witness=decode_reconciliation_marker(frame);
+      if (!pending_raw || !witness || witness->raw.byte_size!=cursor ||
+          !reconciled_raw_matches_file(fd,path,stream,*pending_raw,
+              pending_raw_end,pending_raw_crc,*witness,false) ||
+          !reconciliation_verifier ||
+          !reconciliation_verifier(*pending_raw,*witness) ||
+          !reconciled_raw_matches_file(fd,path,stream,*pending_raw,
+              pending_raw_end,pending_raw_crc,*witness,false)) {
+        close_fd(); return std::nullopt;
+      }
+      if (observed_facts.append_internal(*pending_raw,false)!=
+          AppendStatus::Added) {
+        close_fd(); return std::nullopt;
+      }
+      pending_raw.reset();
+    } else if (version==1 || version==2) {
+      TradeReportV1 report{};
+      std::uint64_t epoch{};
+      bool economic{};
+      if (!decode(frame,version,epoch,report,economic) ||
+          epoch!=stream.epoch || !matches_stream(report,stream) ||
+          !report.envelope.valid() ||
+          !accept_new(report.envelope.producer_sequence,
+              report.envelope.event_id) ||
+          (economic && observed_facts.append_internal(report,false)!=
+              AppendStatus::Added)) {
+        close_fd(); return std::nullopt;
+      }
+    } else if (version==5) {
+      contracts::ExternalCancelConfirmedV1 cancel{};
+      std::uint64_t epoch{};
+      if (!decode_cancel(frame,epoch,cancel) || epoch!=stream.epoch ||
+          cancel.envelope.tenant_id!=stream.tenant_id ||
+          cancel.envelope.producer_id!=stream.producer_id ||
+          cancel.envelope.partition_key!=stream.partition_key ||
+          !accept_new(cancel.envelope.producer_sequence,
+              cancel.envelope.event_id) ||
+          observed_facts.append_cancel_internal(cancel)!=AppendStatus::Added) {
+        close_fd(); return std::nullopt;
+      }
+    }
     if (version==3 || version==4) {
       ExecutionCorrectionV2 correction;
       std::uint64_t epoch{};
       if (!decode_correction(frame,epoch,correction) || epoch!=stream.epoch ||
+          correction.source_epoch!=stream.epoch ||
           correction.tenant_id!=stream.tenant_id ||
           correction.producer_id!=stream.producer_id ||
-          correction.source_key.partition_key!=stream.partition_key) {
+          correction.source_key.partition_key!=stream.partition_key ||
+          !accept_new(correction.producer_sequence,
+              correction.source_event_id)) {
         close_fd(); return std::nullopt;
       }
       corrections.push_back(correction);
@@ -1042,7 +1142,8 @@ ExecutionIngressJournal::observed_raw_corrections(
       before.st_size==after.st_size &&
       timestamps_stable && same_file_at_path(fd,path);
   close_fd();
-  return stable ? std::optional{std::move(corrections)} : std::nullopt;
+  return stable && !pending_raw ?
+      std::optional{std::move(corrections)} : std::nullopt;
 }
 
 void ExecutionIngressJournal::recover() {
@@ -1646,7 +1747,8 @@ ExecutionIngressJournal::classify_raw_correction(
   }
   const auto wal_identity=file_identity();
   const auto observed=wal_identity ?
-      observed_raw_corrections(path_,stream_,*wal_identity) :
+      observed_raw_corrections(path_,stream_,*wal_identity,
+          reconciliation_verifier_,recovery_admission_) :
       std::nullopt;
   const bool same_raw=observed &&
       observed->size()==raw_corrections_.size() &&

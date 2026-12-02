@@ -819,6 +819,25 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
             changed_report,*witness,ingress_path,*ingress_manifest,
             ingress_registry));
         if (reconciled_raw_case) {
+          const auto reject_changed_authority=[&](
+              const std::filesystem::path& authority_path) {
+            const auto size=std::filesystem::file_size(authority_path);
+            const int fd=::open(authority_path.c_str(),O_WRONLY|O_APPEND);
+            assert(fd>=0);
+            const char changed=0x5a;
+            assert(::write(fd,&changed,1)==1);
+            ::close(fd);
+            assert(!recovered_outbox.verifies_reconciliation_witness(
+                *inspect.unclassified_raw_report(),*witness,ingress_path,
+                *ingress_manifest,ingress_registry));
+            std::filesystem::resize_file(authority_path,size);
+            assert(recovered_outbox.verifies_reconciliation_witness(
+                *inspect.unclassified_raw_report(),*witness,ingress_path,
+                *ingress_manifest,ingress_registry));
+          };
+          reject_changed_authority(outbox_path);
+          reject_changed_authority(manifest_path);
+          reject_changed_authority(registry_path);
           const auto verifier=[&](const execution::TradeReportV1& candidate,
                                   const execution::IngressReconciliationWitnessV1&
                                       evidence) {
@@ -837,6 +856,29 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
           assert(pending.reconcile_unclassified_raw(*witness).status==
               execution::IngressAppendStatus::ReconciliationCommitted &&
               pending.ledger().snapshot().empty());
+          const auto reject_changed_recovery=[&](
+              const std::filesystem::path& authority_path) {
+            const auto size=std::filesystem::file_size(authority_path);
+            const int fd=::open(authority_path.c_str(),O_WRONLY|O_APPEND);
+            assert(fd>=0);
+            const char changed=0x5a;
+            assert(::write(fd,&changed,1)==1);
+            ::close(fd);
+            execution::ExecutionIngressJournal denied(
+                ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+                ingress_file,[&](const execution::TradeReportV1& candidate) {
+                  return admit_report(candidate)==
+                      execution::EconomicAdmissionStatusV1::Authorized;
+                },verifier);
+            assert(!denied.healthy() &&
+                   denied.recovery_status()==
+                       execution::JournalRecoveryStatus::SourceMismatch &&
+                   denied.ledger().snapshot().empty());
+            std::filesystem::resize_file(authority_path,size);
+          };
+          reject_changed_recovery(outbox_path);
+          reject_changed_recovery(manifest_path);
+          reject_changed_recovery(registry_path);
           ems::DurableGrc1RouteOutboxV1 missing_outbox(
               root/"missing-reconcile.gro2",grc_path,
               ems::Gro2WalOpenModeV1::RecoverExisting);

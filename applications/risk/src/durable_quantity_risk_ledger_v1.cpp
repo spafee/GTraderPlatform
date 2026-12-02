@@ -536,9 +536,13 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     RiskJournalOpenModeV1 mode,
-    std::vector<RiskCorrectionEvidenceV1> correction_evidence)
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
-      correction_evidence_(std::move(correction_evidence)) {
+      correction_evidence_(std::move(correction_evidence)),
+      reconciliation_verifier_(std::move(reconciliation_verifier)),
+      recovery_admission_(std::move(recovery_admission)) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !manifest_.matches(registry_)) {
     status_=RiskJournalStatusV1::SourceUnavailable; return;
@@ -575,10 +579,14 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     int read_only_descriptor,
     std::vector<RiskCorrectionEvidenceV1> correction_evidence,
-    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
       descriptor_(read_only_descriptor),
-      correction_evidence_(std::move(correction_evidence)) {
+      correction_evidence_(std::move(correction_evidence)),
+      reconciliation_verifier_(std::move(reconciliation_verifier)),
+      recovery_admission_(std::move(recovery_admission)) {
   if (!same_file(descriptor_,path_)) {
     fail(RiskJournalStatusV1::SourceUnavailable);return;
   }
@@ -589,9 +597,13 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     BaselineState state,
-    std::vector<RiskCorrectionEvidenceV1> correction_evidence)
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
       correction_evidence_(std::move(correction_evidence)),
+      reconciliation_verifier_(std::move(reconciliation_verifier)),
+      recovery_admission_(std::move(recovery_admission)),
       baseline_(std::move(state)) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !manifest_.matches(registry_)) {
@@ -621,7 +633,9 @@ DurableQuantityRiskLedgerV1::recover_from_baseline(
     const execution_flow::RetiredLineageProofV1& proof,
     const std::vector<const execution::ExecutionIngressJournal*>&
         active_sources,
-    std::vector<RiskCorrectionEvidenceV1> correction_evidence) {
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (reference.archive_version!=archive.format_version() ||
       reference.archive_version!=2 || reference.baseline_version!=1 ||
@@ -687,7 +701,8 @@ DurableQuantityRiskLedgerV1::recover_from_baseline(
                       format->payload(),&oms,std::move(sources)};
   auto result=std::unique_ptr<DurableQuantityRiskLedgerV1>(
       new DurableQuantityRiskLedgerV1(std::move(path),manifest,registry,
-          std::move(state),std::move(correction_evidence)));
+          std::move(state),std::move(correction_evidence),
+          std::move(reconciliation_verifier),std::move(recovery_admission)));
   if (!result->healthy() || !result->oms_consistent(oms) ||
       !execution_flow::MaterializedBaselineFormatV1::recover(
           reference.baseline_path,reference.baseline_cut,*live,archive,
@@ -704,7 +719,9 @@ DurableQuantityRiskLedgerV1::recover_from_cumulative_baseline(
     const execution_flow::HistoricalBaselineReferenceV2& reference,
     const std::vector<const execution::ExecutionIngressJournal*>&
         active_sources,
-    std::vector<RiskCorrectionEvidenceV1> correction_evidence) {
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (!oms.healthy() || !oms.path_identity_matches() ||
       !manifest.matches(registry)) return {};
@@ -744,7 +761,8 @@ DurableQuantityRiskLedgerV1::recover_from_cumulative_baseline(
                       &oms,std::move(sources)};
   auto result=std::unique_ptr<DurableQuantityRiskLedgerV1>(
       new DurableQuantityRiskLedgerV1(std::move(path),manifest,registry,
-          std::move(state),std::move(correction_evidence)));
+          std::move(state),std::move(correction_evidence),
+          std::move(reconciliation_verifier),std::move(recovery_admission)));
   if (!result->healthy() || !result->oms_consistent(oms) ||
       !result->baseline_matches()) return {};
   return result;
@@ -799,7 +817,8 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
   if (borrowed_sources) {
     source_views=*borrowed_sources;
   } else {
-    subscription=execution_flow::open_manifest_sources(manifest_,registry_);
+    subscription=execution_flow::open_manifest_sources(
+        manifest_,registry_,reconciliation_verifier_,recovery_admission_);
     if (!subscription) {
       fail(RiskJournalStatusV1::SourceUnavailable); return;
     }
@@ -1513,7 +1532,8 @@ bool DurableQuantityRiskLedgerV1::raw_corrections_caught_up() const {
     const auto& source=registry_.sources()[index];
     const auto observed=execution::ExecutionIngressJournal::
         observed_raw_corrections(source.path,source.stream,
-            {source.device,source.inode});
+            {source.device,source.inode},reconciliation_verifier_,
+            recovery_admission_);
     if (!observed) return false;
     for (const auto& correction:*observed) {
       const auto key=correction_key(correction);
@@ -2292,7 +2312,9 @@ DurableQuantityRiskLedgerV1::replay_liabilities_snapshot(
   const int reader=::open(path_.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (reader<0) return std::nullopt;
   DurableQuantityRiskLedgerV1 replay(path_,manifest_,registry_,reader,
-                                     corrections,sources);
+                                     corrections,sources,
+                                     reconciliation_verifier_,
+                                     recovery_admission_);
   if (!replay.healthy() || !replay.oms_consistent(oms) ||
       replay.journal_position()!=saved_position ||
       journal_position()!=saved_position ||

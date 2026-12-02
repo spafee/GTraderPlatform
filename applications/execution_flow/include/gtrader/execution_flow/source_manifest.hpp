@@ -103,6 +103,10 @@ struct ManifestSourceSubscriptionV1 {
 
 [[nodiscard]] std::optional<ManifestSourceSubscriptionV1>
 open_manifest_sources(const DurableSourceManifestV1& manifest,
-                      const DurableIngressSourceRegistry& registry);
+                      const DurableIngressSourceRegistry& registry,
+                      execution::IngressReconciliationVerifierV1
+                          reconciliation_verifier={},
+                      std::function<bool(const execution::TradeReportV1&)>
+                          recovery_admission={});
 
 } // namespace gtrader::execution_flow

@@ -626,7 +626,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)
   target_link_libraries(gtrader_durable_risk_journal_v1_test PRIVATE
-    gtrader_risk_sim gtrader_execution_flow)
+    gtrader_risk_sim gtrader_execution_flow gtrader_settlement_handoff)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_risk_journal_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

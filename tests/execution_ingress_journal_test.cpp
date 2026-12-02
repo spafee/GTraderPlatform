@@ -1067,6 +1067,11 @@ void test_historical_v7_requires_durable_reconciliation_witness() {
            recovered.validated_complete_prefix_cut());
   }
   const auto marked_bytes=read_bytes(path);
+  assert(!gtrader::execution::ExecutionIngressJournal::
+      observed_raw_corrections(path,stream,witness.raw.file));
+  const auto observed=gtrader::execution::ExecutionIngressJournal::
+      observed_raw_corrections(path,stream,witness.raw.file,verifies);
+  assert(observed && observed->empty());
   {
     ExecutionIngressJournal denied(path,stream,{},
         gtrader::execution::IngressOpenMode::RecoverExisting,{}, {},

@@ -403,7 +403,9 @@ bool DurableIngressSourceRegistry::verify_cut(
 }
 
 RegisteredSourceOpenResultV1 open_registered_sources_observed(
-    const DurableIngressSourceRegistry& registry) {
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   if (!registry.path_identity_matches() || registry.sources().empty())
     return {RegisteredSourceOpenStatusV1::RegistryUnavailable,{},{}};
   OpenedIngressSourcesV1 opened;
@@ -421,7 +423,9 @@ RegisteredSourceOpenResultV1 open_registered_sources_observed(
     auto journal=std::make_unique<execution::ExecutionIngressJournal>(
         source.path,source.stream,std::function<int(int)>{},
         execution::IngressOpenMode::RecoverExisting,
-        execution::IngressFileIdentityV1{source.device,source.inode});
+        execution::IngressFileIdentityV1{source.device,source.inode},
+        recovery_admission,
+        reconciliation_verifier);
     if (!journal->healthy()) {
       RegisteredSourceOpenStatusV1 status=
           RegisteredSourceOpenStatusV1::IoError;
@@ -460,8 +464,12 @@ RegisteredSourceOpenResultV1 open_registered_sources_observed(
 }
 
 std::optional<OpenedIngressSourcesV1> open_registered_sources(
-    const DurableIngressSourceRegistry& registry) {
-  auto result=open_registered_sources_observed(registry);
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  auto result=open_registered_sources_observed(
+      registry,std::move(reconciliation_verifier),
+      std::move(recovery_admission));
   return std::move(result.sources);
 }
 

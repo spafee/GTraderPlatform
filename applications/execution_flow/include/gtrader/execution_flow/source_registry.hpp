@@ -2,6 +2,7 @@
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
 
 #include <cstdint>
 #include <cstddef>
@@ -96,11 +97,15 @@ struct RegisteredSourceOpenResultV1 {
 // partial collection. This is not external venue-partition completeness.
 [[nodiscard]] RegisteredSourceOpenResultV1
 open_registered_sources_observed(
-    const DurableIngressSourceRegistry& registry);
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
 
 // Own all recovered journal locks through the caller's snapshot or scan.
 [[nodiscard]] std::optional<OpenedIngressSourcesV1> open_registered_sources(
-    const DurableIngressSourceRegistry& registry);
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
 
 // Preflight every registered WAL before applying any pair. A missing,
 // replaced, corrupt or locked source fails the whole scan closed.

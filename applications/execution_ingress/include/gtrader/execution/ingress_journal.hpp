@@ -83,6 +83,8 @@ struct IngressReconciliationWitnessV1 {
   IngressUnclassifiedRawCutV1 raw{};
   std::vector<std::uint8_t> authority_bytes;
 };
+using IngressReconciliationVerifierV1=std::function<bool(
+    const TradeReportV1&,const IngressReconciliationWitnessV1&)>;
 
 // A fully classified raw-sequence boundary at a committed GTW6 frame end.
 // It is a WAL byte prefix, not a consumer checkpoint or a correction proof.
@@ -248,7 +250,9 @@ public:
   // concurrently changing snapshot is unavailable to admission callers.
   [[nodiscard]] static std::optional<std::vector<ExecutionCorrectionV2>>
   observed_raw_corrections(const std::filesystem::path& path,
-      IngressStreamV1 stream,IngressFileIdentityV1 identity);
+      IngressStreamV1 stream,IngressFileIdentityV1 identity,
+      IngressReconciliationVerifierV1 reconciliation_verifier={},
+      std::function<bool(const TradeReportV1&)> recovery_admission={});
   // The exact WAL prefix observed immediately after a raw correction commit
   // or after recovery. Returns unavailable if that prefix changed in place.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
