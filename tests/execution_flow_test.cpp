@@ -1,6 +1,7 @@
 #include <gtrader/crossing/crossing.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/execution_flow/confirmed_pair.hpp>
+#include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/oms/reservation_ledger.hpp>
 
 #include <cassert>
@@ -24,6 +25,25 @@ std::string wal_bytes(const std::filesystem::path& path) {
   return {std::istreambuf_iterator<char>(input),{}};
 }
 
+void write_v9_report(const std::filesystem::path& path,
+    execution::IngressStreamV1 stream,const execution::TradeReportV1& fill,
+    const execution::IngressReconciliationVerifierV1& verify) {
+  using namespace execution;
+  {
+    ExecutionIngressJournal journal(path,stream,{},
+        IngressOpenMode::CreateIfMissing,{},[](const TradeReportV1&) {
+          return false;
+        });
+    assert(journal.commit_raw_trade(fill).status==IngressAppendStatus::RawDurable);
+  }
+  ExecutionIngressJournal pending(path,stream,{},
+      IngressOpenMode::RecoverExisting,{},{},verify);
+  const auto cut=pending.validated_unclassified_raw_cut();
+  assert(cut);
+  assert(pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+         IngressAppendStatus::ReconciliationCommitted);
+}
+
 void test_confirmed_external_rechecks_v9_authority() {
   using namespace execution;
   char pattern[]="/tmp/gtrader-oms-witness-XXXXXX";
@@ -34,26 +54,13 @@ void test_confirmed_external_rechecks_v9_authority() {
   const IngressStreamV1 stream{1,90,7,42};
   const TradeReportV1 fill{{1,1,7,90,1,800,700,1},900,2001,1,10,
       4001,7,99,contracts::Side::Buy,10,100};
-  {
-    ExecutionIngressJournal journal(ingress_path,stream,{},
-        IngressOpenMode::CreateIfMissing,{},
-        [](const TradeReportV1&) { return false; });
-    assert(journal.commit_raw_trade(fill).status==IngressAppendStatus::RawDurable);
-  }
   bool authorized=true;
   const auto verify=[&](const TradeReportV1& report,
                         const IngressReconciliationWitnessV1& witness) {
     return authorized && report.execution_id==fill.execution_id &&
         witness.authority_bytes==std::vector<std::uint8_t>{1};
   };
-  {
-    ExecutionIngressJournal pending(ingress_path,stream,{},
-        IngressOpenMode::RecoverExisting,{},{},verify);
-    const auto cut=pending.validated_unclassified_raw_cut();
-    assert(cut);
-    assert(pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
-           IngressAppendStatus::ReconciliationCommitted);
-  }
+  write_v9_report(ingress_path,stream,fill,verify);
   {
     ExecutionIngressJournal ingress(ingress_path,stream,{},
         IngressOpenMode::RecoverExisting,{},{},verify);
@@ -88,10 +95,105 @@ void test_confirmed_external_rechecks_v9_authority() {
   std::filesystem::remove_all(dir);
 }
 
+void test_internal_pair_rejects_v9_external_evidence() {
+  using namespace execution;
+  using namespace execution_flow;
+  const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+      contracts::Side::Buy,110,80,3101};
+  const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+      contracts::Side::Sell,90,60,3102};
+  const auto proposal=crossing::propose(buy,sell,{5,{{1,10,20,7,99}}},
+      {7,99,100,11,5},{90,1,99,45,1,5,6,1});
+  assert(proposal.proposal);
+  const AdmittedPairV1 admitted{*proposal.proposal,1001,1,1002,1,5001,5002};
+  const IngressStreamV1 buy_stream{1,90,7,42},sell_stream{1,91,7,43};
+  const TradeReportV1 buy_fill{{1,1,7,90,1,800,700,1},501,1001,1,10,4001,7,99,
+      contracts::Side::Buy,10,100};
+  const TradeReportV1 sell_fill{{2,1,7,91,1,800,700,1},502,1002,1,20,4001,7,99,
+      contracts::Side::Sell,10,100};
+  const auto buy_event=runtime::identity_of(buy_fill.envelope);
+  const auto sell_event=runtime::identity_of(sell_fill.envelope);
+  const PairBindingV2 binding{{admitted,buy_event,sell_event,2},
+                              buy_stream.epoch,sell_stream.epoch};
+  for (const bool reconciled_buy : {true,false}) {
+    char pattern[]="/tmp/gtrader-pair-witness-XXXXXX";
+    assert(::mkdtemp(pattern));
+    const std::filesystem::path dir(pattern);
+    const auto reconciled_stream=reconciled_buy ? buy_stream : sell_stream;
+    const auto& reconciled_fill=reconciled_buy ? buy_fill : sell_fill;
+    const auto verify=[&](const TradeReportV1& report,
+                          const IngressReconciliationWitnessV1& witness) {
+      return report.execution_id==reconciled_fill.execution_id &&
+          witness.authority_bytes==std::vector<std::uint8_t>{1};
+    };
+    write_v9_report(dir/"v9.gtw",reconciled_stream,reconciled_fill,verify);
+    {
+      ExecutionIngressJournal reconciled(dir/"v9.gtw",reconciled_stream,{},
+          IngressOpenMode::RecoverExisting,{},{},verify);
+      ExecutionIngressJournal ordinary(dir/"ordinary.gtw",
+          reconciled_buy ? sell_stream : buy_stream);
+      assert(reconciled.recovered_via_reconciliation(1) &&
+             reconciled.durable_report_matches(reconciled_fill));
+      assert(ordinary.append(reconciled_buy ? sell_fill : buy_fill).ack==
+             AckLevel::BusinessApplied);
+      const auto& buy_ingress=reconciled_buy ? reconciled : ordinary;
+      const auto& sell_ingress=reconciled_buy ? ordinary : reconciled;
+      const auto oms_path=dir/"oms.wal",pair_path=dir/"pair.gtb";
+      oms::DurableReservationLedger orders(oms_path);
+      assert(orders.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+      assert(orders.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==oms::Status::Ok);
+      assert(orders.reserve_pair(1,1,1001,1,1002,1,5001,5002,60)==oms::Status::Ok);
+      DurablePairRecovery pair(pair_path,binding);
+      assert(pair.healthy() && !pair.checkpointed());
+      const auto oms_before=wal_bytes(oms_path);
+      const auto pair_before=wal_bytes(pair_path);
+      assert(pair.reconcile(orders,buy_ingress,sell_ingress)==FlowStatus::Mismatch);
+      assert(!pair.checkpointed() && wal_bytes(pair_path)==pair_before);
+      assert(wal_bytes(oms_path)==oms_before);
+      for (const auto order_id : {1001u,1002u}) {
+        const auto snapshot=orders.snapshot(1,order_id);
+        assert(snapshot && snapshot->internal==60 && snapshot->executed==0);
+      }
+
+      // Represent an OMS fill already written by the old confirmation path.
+      assert(orders.apply_pair_fill(2,1,5001,5002,501,502,10)==oms::Status::Ok);
+      const auto applied=wal_bytes(oms_path);
+      assert(verify_confirmed_pair(orders,buy_ingress,sell_ingress,admitted,
+          buy_event,sell_event,2)==FlowStatus::Mismatch);
+      assert(pair.reconcile(orders,buy_ingress,sell_ingress)==FlowStatus::Mismatch);
+      assert(!pair.checkpointed() && wal_bytes(pair_path)==pair_before);
+      assert(wal_bytes(oms_path)==applied);
+
+      // Checkpoint the same binding with ordinary evidence, then reopen it
+      // with the V9 leg. A prior OMS result cannot verify that substituted leg.
+      const auto historical_path=dir/"historical.gtb";
+      {
+        ExecutionIngressJournal legacy(dir/"legacy.gtw",reconciled_stream);
+        assert(legacy.append(reconciled_fill).ack==AckLevel::BusinessApplied);
+        DurablePairRecovery historical(historical_path,binding);
+        assert(historical.reconcile(orders,reconciled_buy ? legacy : ordinary,
+            reconciled_buy ? ordinary : legacy)==FlowStatus::Replay);
+        assert(historical.checkpointed());
+      }
+      const auto checkpoint=wal_bytes(historical_path);
+      const auto oms_after_ordinary_replay=wal_bytes(oms_path);
+      DurablePairRecovery historical(historical_path,std::nullopt,
+                                     PairOpenMode::RecoverExisting);
+      assert(historical.healthy() && historical.checkpointed());
+      assert(historical.reconcile(orders,buy_ingress,sell_ingress)==
+             FlowStatus::Mismatch);
+      assert(wal_bytes(historical_path)==checkpoint);
+      assert(wal_bytes(oms_path)==oms_after_ordinary_replay);
+    }
+    std::filesystem::remove_all(dir);
+  }
+}
+
 } // namespace
 
 int main() {
   test_confirmed_external_rechecks_v9_authority();
+  test_internal_pair_rejects_v9_external_evidence();
   const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
       contracts::Side::Buy,110,80,3101};
   const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,

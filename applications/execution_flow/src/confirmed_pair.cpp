@@ -17,6 +17,12 @@ FlowStatus apply_pair_impl(
   const auto sell = sell_ingress.ledger().find(sell_event);
   if (!buy || !sell) return FlowStatus::NotCommitted;
 
+  // V9 recovers an external route-plan fill. Matching order fields do not
+  // make that report evidence for either leg of an internal reservation.
+  if (buy_ingress.recovered_via_reconciliation(buy->envelope.producer_sequence) ||
+      sell_ingress.recovered_via_reconciliation(sell->envelope.producer_sequence))
+    return FlowStatus::Mismatch;
+
   const auto& proposal = admitted.proposal;
   const auto tenant = proposal.tenant_id;
   const auto buy_order = orders.snapshot(tenant, admitted.buy_order_id);
