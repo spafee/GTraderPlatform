@@ -38,7 +38,8 @@ The inventory is a direct source-call search, not a complete dynamic call graph 
 | Python parser `python3 -B tests/owner_durable_boundary_trace_parser_test.py` | 10/10 passed. |
 | Full local macOS Debug CTest | 73/73 passed after final review fix (`/tmp/gtrader-owner-boundary-debug-20261202`, `ctest --output-on-failure`, 105.87 s). |
 | Full local macOS Release CTest | 73/73 passed after final review fix (`/tmp/gtrader-owner-boundary-release-20261202`, `ctest --output-on-failure`, 109.01 s). |
-| Linux owner trace and injected positive controls | Pending exact-head Ubuntu CI; local macOS has no `strace`. |
-| Exact-head Ubuntu/macOS Debug/Release CI and post-merge main CI | Pending. |
+| Linux owner trace and injected positive controls | Initial PR/push CI at `3e641be` failed in Ubuntu Release at the new trace step; business injected `open` was correctly rejected, but the later ingress injection or clean run did not complete. Diagnostic rerun pending; local macOS has no `strace`. |
+| Exact-head Ubuntu/macOS Debug/Release CI | Initial [PR run](https://github.com/spafee/GTraderPlatform/actions/runs/46828282090) and [push run](https://github.com/spafee/GTraderPlatform/actions/runs/46828276227) failed at the new Ubuntu Release trace step, canceling the other matrix jobs. Corrected exact-head CI pending. |
+| Post-merge main CI | Pending. |
 
 An independent whole-branch review found four Important test-evidence issues. The parser, bounded handoff, failed GRO2 restart, and wrong-session economic-fact assertions were corrected; the reviewer found no remaining Critical/Important issues in the updated branch. These results do not close Issues #73, #4 or #5. Broader old synchronous caller ownership, market-data/strategy/settlement hot paths, cross-host fencing, live Gateway acknowledgements and production latency remain unverified.

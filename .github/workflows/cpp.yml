@@ -71,6 +71,7 @@ jobs:
               cat "injected-${owner}-trace.log"
               exit 1
             fi
+            cat "injected-${owner}-trace.log"
             grep -E "forbidden syscall in owner window .*/dev/null" "injected-${owner}-trace.log"
           done
           python3 tools/check_owner_durable_boundary_trace.py --binary build/gtrader_owner_durable_boundary_v1_test

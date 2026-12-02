@@ -83,6 +83,12 @@ def check_trace_files(paths: list[Path]) -> int:
         raise TraceViolation(f"missing worker syncs: {set(WORKER_LABELS)-set(workers)}")
     if any(path in owners.values() for path in workers.values()):
         raise TraceViolation("worker sync attributed to owner thread")
+    print("owner TIDs: " + ", ".join(
+        f"{label}={owners[label].name.rsplit('.', 1)[-1]}"
+        for label in OWNER_LABELS))
+    print("worker sync TIDs: " + ", ".join(
+        f"{label}={workers[label].name.rsplit('.', 1)[-1]}"
+        for label in WORKER_LABELS))
     return len(owners)
 
 
