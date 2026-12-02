@@ -472,8 +472,10 @@ ExecutionIngressJournal::ExecutionIngressJournal(std::filesystem::path path,
                                                  IngressStreamV1 stream,
                                                  std::function<int(int)> before_sync,
                                                  IngressOpenMode mode,
-                                                 std::optional<IngressFileIdentityV1> expected_file)
-    : path_(std::move(path)), before_sync_(std::move(before_sync)), stream_(stream) {
+                                                 std::optional<IngressFileIdentityV1> expected_file,
+                                                 std::function<bool(const TradeReportV1&)> recovery_admission)
+    : path_(std::move(path)), before_sync_(std::move(before_sync)),
+      recovery_admission_(std::move(recovery_admission)), stream_(stream) {
   if (stream_.tenant_id == 0 || stream_.producer_id == 0 ||
       stream_.partition_key == 0 || stream_.epoch == 0) {
     fail(JournalRecoveryStatus::CorruptJournal);
@@ -984,6 +986,10 @@ void ExecutionIngressJournal::recover() {
       return;
     }
     if (economic) {
+      if (recovery_admission_ && !recovery_admission_(report)) {
+        fail(JournalRecoveryStatus::SourceMismatch);
+        return;
+      }
       const auto applied = ledger_.append_internal(report, false);
       if (applied != AppendStatus::Added) {
         quarantined_report_ = report;

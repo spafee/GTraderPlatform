@@ -1,0 +1,7 @@
+# Ingress economic admission implementation plan
+
+1. Preserve the actual-adapter red case: new event ID, contiguous sequence and wrong venue session; confirm Resolver rejects while the old Fact Ledger grows.
+2. First PR: add a strict background worker admission hook with Authorized/Rejected/Unavailable, deny missing hook, check recovered economic reports, and recheck after durable write before Fact Ledger apply. Bind the actual simulated Ingress consumer to GRO2 Unknown plan and registered source identity. Verify the wrong-session case stays out of Fact Ledger, the source sequence does not advance, and valid report/replay/informational paths still work.
+3. First PR verification: focused strict worker tests, full Debug/Release CTest, parser, independent review, exact-head Ubuntu/macOS Debug/Release CI and Linux trace; merge after green gates, then check post-merge main CI. Report that callback authority is caller supplied and rejected raw reports are not durable in this PR.
+4. Later PR: define a distinct durable unclassified-raw state and reconciliation protocol. Extend GTW decode, journal identity maps, recovery, worker completions/recovered events, and downstream checkpoint policy together. Test duplicates/conflicts, torn tail, restart, source sequence, historical compatibility and Position/Settlement unavailability. Do not equate quarantine with benign informational sequence.
+5. Keep Issues #4/#73 open until wider recovery, raw retention, source authority and real venue boundaries are proven.
