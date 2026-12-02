@@ -234,6 +234,13 @@ bool QuantityRiskLedgerV1::oms_consistent(
 ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,
     const execution::ExecutionIngressJournal& ingress) {
+  return consume_confirmed_fill(token,report,ingress,nullptr);
+}
+
+ConsumeStatusV1 QuantityRiskLedgerV1::consume_confirmed_fill(
+    std::uint64_t token,const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& ingress,
+    const execution::IngressReconciliationVerifierV1* verifier) {
   if (!token || !report.venue_id || !report.venue_session_id ||
       !report.execution_id || !report.quantity_lots)
     return ConsumeStatusV1::Invalid;
@@ -278,7 +285,25 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_fill(
       fact->quantity_lots!=report.quantity_lots ||
       fact->price_ticks!=report.price_ticks)
     return ConsumeStatusV1::UnconfirmedFact;
+  const auto authority=verify_fill_reservation(token,report,ingress,verifier);
+  if (authority!=ConsumeStatusV1::Applied) return authority;
   return consume_verified_fill(token,report,ingress.stream());
+}
+
+ConsumeStatusV1 QuantityRiskLedgerV1::verify_fill_reservation(
+    std::uint64_t token,const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& ingress,
+    const execution::IngressReconciliationVerifierV1* verifier) const {
+  if (!ingress.recovered_via_reconciliation(report.envelope.producer_sequence))
+    return ConsumeStatusV1::Applied;
+  const auto reservation=verifier
+      ? ingress.reconciled_external_reservation(report,*verifier)
+      : ingress.reconciled_external_reservation(report);
+  if (!reservation) return ConsumeStatusV1::UnconfirmedFact;
+  const auto active=active_.find(token);
+  if (active==active_.end()) return ConsumeStatusV1::MissingAdmission;
+  return active->second.reservation_id==*reservation
+      ? ConsumeStatusV1::Applied : ConsumeStatusV1::ScopeMismatch;
 }
 
 ConsumeStatusV1 QuantityRiskLedgerV1::consume_verified_fill(
