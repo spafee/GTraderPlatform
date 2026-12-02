@@ -1874,6 +1874,17 @@ bool ExecutionIngressJournal::durable_report_matches(
 }
 std::optional<std::uint64_t> ExecutionIngressJournal::reconciled_external_reservation(
     const TradeReportV1& report) const {
+  return reconciled_external_reservation(report,nullptr);
+}
+std::optional<std::uint64_t> ExecutionIngressJournal::reconciled_external_reservation(
+    const TradeReportV1& report,
+    const IngressReconciliationVerifierV1& additional_verifier) const {
+  if (!additional_verifier) return std::nullopt;
+  return reconciled_external_reservation(report,&additional_verifier);
+}
+std::optional<std::uint64_t> ExecutionIngressJournal::reconciled_external_reservation(
+    const TradeReportV1& report,
+    const IngressReconciliationVerifierV1* additional_verifier) const {
   if (!reconciliation_verifier_ || !durable_report_matches(report))
     return std::nullopt;
   const auto sequence=report.envelope.producer_sequence;
@@ -1881,7 +1892,13 @@ std::optional<std::uint64_t> ExecutionIngressJournal::reconciled_external_reserv
     if (saved.envelope.producer_sequence!=sequence) continue;
     const auto verified=reconciliation_verifier_(saved,witness);
     const auto reservation_id=verified.external_reservation_id();
-    if (!verified || !reservation_id || !wal_cut_matches()) return std::nullopt;
+    if (!verified || !reservation_id) return std::nullopt;
+    if (additional_verifier) {
+      const auto additional=(*additional_verifier)(saved,witness);
+      if (!additional || additional.external_reservation_id()!=reservation_id)
+        return std::nullopt;
+    }
+    if (!wal_cut_matches()) return std::nullopt;
     return reservation_id;
   }
   return std::nullopt;

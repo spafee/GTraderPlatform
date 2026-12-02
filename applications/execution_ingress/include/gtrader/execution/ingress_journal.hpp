@@ -215,6 +215,9 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   [[nodiscard]] bool advance_wal_cut(
       const std::vector<std::uint8_t>& expected_frame);
   void recompute_classified_sequence();
+  [[nodiscard]] std::optional<std::uint64_t> reconciled_external_reservation(
+      const TradeReportV1& report,
+      const IngressReconciliationVerifierV1* additional_verifier) const;
 
 public:
   ExecutionIngressJournal(std::filesystem::path path, IngressStreamV1 stream,
@@ -303,6 +306,10 @@ public:
   // exact recovered report. Report-only verification yields no reservation.
   [[nodiscard]] std::optional<std::uint64_t> reconciled_external_reservation(
       const TradeReportV1& report) const;
+  // Require the caller's authority to certify the same exact reservation.
+  [[nodiscard]] std::optional<std::uint64_t> reconciled_external_reservation(
+      const TradeReportV1& report,
+      const IngressReconciliationVerifierV1& additional_verifier) const;
   // Capture the current complete boundary, or verify a prior boundary
   // through later appends. A numeric sequence cannot be paired with an
   // unrelated byte prefix.

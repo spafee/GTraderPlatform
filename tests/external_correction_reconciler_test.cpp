@@ -22,8 +22,11 @@ void test_external_correction(bool reconciled) {
   bool authority_valid=true;
   const auto verifier=[&](const execution::TradeReportV1& report,
       const execution::IngressReconciliationWitnessV1& witness) {
-    return authority_valid && report.execution_id==fill.execution_id &&
-           witness.authority_bytes==std::vector<std::uint8_t>{1,2,3};
+    using Verification=execution::IngressReconciliationVerificationV1;
+    if (!authority_valid || report.execution_id!=fill.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1,2,3})
+      return Verification(false);
+    return Verification::for_external_reservation(801);
   };
   execution::ExecutionCorrectionV2 reverse{
       701,1,7,90,43,1,900,700,{1,7,4001,500},0,1,

@@ -1068,7 +1068,8 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
         fail(RiskJournalStatusV1::SourceUnavailable);return;
       }
       const auto consume=[&](QuantityRiskLedgerV1& target) {
-        return source ? target.consume_fill(fields[0],report,*source) :
+        return source ? target.consume_confirmed_fill(
+            fields[0],report,*source,&reconciliation_verifier_) :
             target.consume_verified_fill(fields[0],report,
                                          registered->stream);
       };
@@ -1891,7 +1892,8 @@ bool DurableQuantityRiskLedgerV1::register_fill(
       identity->inode!=registered->inode ||
       !same_stream(stream,report,stream.epoch)) return false;
   auto preview=ledger_;
-  const auto status=preview.consume_fill(token,report,ingress);
+  const auto status=preview.consume_confirmed_fill(
+      token,report,ingress,&reconciliation_verifier_);
   if (status!=ConsumeStatusV1::Applied &&
       status!=ConsumeStatusV1::Replay) return false;
   Fields fields{};
@@ -1937,7 +1939,10 @@ bool DurableQuantityRiskLedgerV1::register_fill(
   const auto final_identity=ingress.file_identity();
   if (!final_identity || final_identity->device!=identity->device ||
       final_identity->inode!=identity->inode ||
-      !ingress.durable_report_matches(report)) {
+      !ingress.durable_report_matches(report) ||
+      ledger_.verify_fill_reservation(
+          token,report,ingress,&reconciliation_verifier_)!=
+          ConsumeStatusV1::Applied) {
     fail(RiskJournalStatusV1::SourceUnavailable); return false;
   }
   fill_bindings_.emplace(report_key(report),fields);
@@ -2093,6 +2098,13 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
               report.venue_id,report.venue_session_id,
               report.execution_id).second) return std::nullopt;
       const auto registered_fill=fill_bindings_.find(report_key(report));
+      std::optional<std::uint64_t> witnessed_reservation;
+      if (sources[i]->recovered_via_reconciliation(
+              report.envelope.producer_sequence)) {
+        witnessed_reservation=sources[i]->reconciled_external_reservation(
+            report,reconciliation_verifier_);
+        if (!witnessed_reservation) return std::nullopt;
+      }
       const BoundRiskAdmissionV1* matched=nullptr;
       for (const auto& binding : bindings) {
         const auto& intent=binding.admission.intent;
@@ -2102,7 +2114,9 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
             report.account_id!=intent.account_id ||
             report.venue_id!=intent.venue_id ||
             report.instrument_id!=intent.instrument_id ||
-            report.side!=intent.side) continue;
+            report.side!=intent.side ||
+            (witnessed_reservation &&
+             binding.reservation_id!=*witnessed_reservation)) continue;
         if (registered_fill!=fill_bindings_.end() &&
             registered_fill->second[0]!=binding.admission.token) continue;
         if (matched) return std::nullopt;
@@ -2281,7 +2295,8 @@ ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
       identity->inode!=registered->inode ||
       !same_stream(stream,report,stream.epoch))
     return ConsumeStatusV1::UnconfirmedFact;
-  const auto result=ledger_.consume_fill(token,report,ingress);
+  const auto result=ledger_.consume_confirmed_fill(
+      token,report,ingress,&reconciliation_verifier_);
   if (result!=ConsumeStatusV1::Applied) return result;
   const auto still_open=ingress.file_identity();
   if (!still_open || still_open->device!=identity->device ||
@@ -2297,7 +2312,10 @@ ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
   const auto final_identity=ingress.file_identity();
   if (!final_identity || final_identity->device!=identity->device ||
       final_identity->inode!=identity->inode ||
-      !ingress.durable_report_matches(report)) {
+      !ingress.durable_report_matches(report) ||
+      ledger_.verify_fill_reservation(
+          token,report,ingress,&reconciliation_verifier_)!=
+          ConsumeStatusV1::Applied) {
     fail(RiskJournalStatusV1::SourceUnavailable);
     return ConsumeStatusV1::DurabilityError;
   }

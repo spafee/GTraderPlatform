@@ -47,8 +47,11 @@ void test_v7_reconciliation_unblocks_risk_admission() {
   bool authority_valid=true;
   const auto verifier=[&](const execution::TradeReportV1& candidate,
       const execution::IngressReconciliationWitnessV1& witness) {
-    return authority_valid && candidate.execution_id==500 &&
-           witness.authority_bytes==std::vector<std::uint8_t>({1,2,3});
+    using Verification=execution::IngressReconciliationVerificationV1;
+    if (!authority_valid || candidate.execution_id!=500 ||
+        witness.authority_bytes!=std::vector<std::uint8_t>({1,2,3}))
+      return Verification(false);
+    return Verification::for_external_reservation(801);
   };
   auto risk=std::make_unique<risk::DurableQuantityRiskLedgerV1>(
       dir/"risk.grk",*manifest,registry,
@@ -373,7 +376,160 @@ void test_mixed_v8_v9_risk_restart_requires_both_authorities() {
   std::filesystem::remove_all(dir);
 }
 
+void test_v9_fill_requires_witness_reservation() {
+  using namespace gtrader;
+  using Verification=execution::IngressReconciliationVerificationV1;
+  std::string pattern="/tmp/gtrader-risk-v9-reservation-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const auto ingress_path=dir/"fills.gtw";
+  const auto registry_path=dir/"sources.gts";
+  const auto manifest_path=dir/"sources.gtm";
+  const auto risk_path=dir/"risk.grk";
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  const execution::TradeReportV1 fill{
+      {700,1,7,90,1,70,70,1},501,901,1,10,4001,7,99,
+      contracts::Side::Buy,2,90};
+  constexpr std::uint64_t witnessed=801,alternate=802;
+  std::uint64_t reservation=witnessed;
+  const auto verifier=[&](const execution::TradeReportV1& candidate,
+      const execution::IngressReconciliationWitnessV1& witness) {
+    if (candidate.execution_id!=fill.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1})
+      return Verification(false);
+    return reservation ? Verification::for_external_reservation(reservation)
+                       : Verification(true);
+  };
+  const auto original_authority=[](const execution::TradeReportV1&,
+      const execution::IngressReconciliationWitnessV1&) {
+    return Verification::for_external_reservation(witnessed);
+  };
+  execution_flow::DurableIngressSourceRegistry registry(registry_path);
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::CreateIfMissing,{},
+        [](const execution::TradeReportV1&) { return false; });
+    assert(ingress.healthy() && registry.register_source(ingress));
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        manifest_path,1,registry,{stream}));
+  }
+  const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+      manifest_path);
+  assert(manifest);
+  oms::DurableReservationLedger oms(dir/"orders.omj");
+  assert(oms.add({1,901,1,10,7,99,8,contracts::Side::Buy})==oms::Status::Ok);
+  assert(oms.reserve_external(11,1,901,1,witnessed,4)==oms::Status::Ok);
+  assert(oms.reserve_external(12,1,901,1,alternate,4)==oms::Status::Ok);
+  std::uint64_t expected_token=0;
+  {
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::CreateIfMissing,{},verifier);
+    assert(risk.healthy() && risk.set_limit({1,10,99},8));
+    contracts::ExecutionIntentV1 intent{
+        100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
+    const auto expected=risk.admit(1,intent).admission;
+    ++intent.intent_id;
+    const auto other=risk.admit(2,intent).admission;
+    assert(expected && other);
+    expected_token=expected->token;
+    assert(risk.bind_route(expected_token,901,1,witnessed));
+    assert(risk.bind_route(other->token,901,1,alternate));
+    {
+      execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},
+          [](const execution::TradeReportV1&) { return false; });
+      assert(ingress.commit_raw_trade(fill).status==
+             execution::IngressAppendStatus::RawDurable);
+    }
+    {
+      execution::ExecutionIngressJournal pending(ingress_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},{},verifier);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+             execution::IngressAppendStatus::ReconciliationCommitted);
+    }
+    {
+      const auto divergent=[](const execution::TradeReportV1&,
+          const execution::IngressReconciliationWitnessV1&) {
+        return Verification::for_external_reservation(alternate);
+      };
+      execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},{},divergent);
+      assert(ingress.reconciled_external_reservation(fill)==alternate);
+      const auto risk_cut=risk.journal_position();
+      const auto oms_cut=oms.journal_position();
+      assert(risk_cut && oms_cut);
+      assert(!risk.register_fill(other->token,13,fill,oms,ingress));
+      assert(risk.consume_fill(other->token,fill,ingress)==
+             risk::ConsumeStatusV1::UnconfirmedFact);
+      assert(risk.journal_position()==risk_cut &&
+             oms.journal_position()==oms_cut);
+    }
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},original_authority);
+    assert(ingress.reconciled_external_reservation(fill)==witnessed);
+    const auto risk_cut=risk.journal_position();
+    const auto oms_cut=oms.journal_position();
+    assert(risk_cut && oms_cut);
+    assert(!risk.register_fill(other->token,13,fill,oms,ingress));
+    assert(risk.consume_fill(other->token,fill,ingress)==
+           risk::ConsumeStatusV1::ScopeMismatch);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,ingress,other->token,alternate,13,fill)==
+           risk::FillReconcileStatusV1::RiskRejected);
+    reservation=0;
+    assert(ingress.durable_report_matches(fill));
+    assert(!risk.register_fill(expected_token,13,fill,oms,ingress));
+    assert(risk.consume_fill(expected_token,fill,ingress)==
+           risk::ConsumeStatusV1::UnconfirmedFact);
+    assert(risk.journal_position()==risk_cut &&
+           oms.journal_position()==oms_cut);
+    reservation=witnessed;
+    // OMS already has the fill. The V9 witness disambiguates the Risk token.
+    assert(oms.apply_external_fill_v2(13,1,7,4001,witnessed,fill.execution_id,
+                                  fill.quantity_lots)==oms::Status::Ok);
+    reservation=alternate;
+    assert(!risk.discover_unreconciled(oms,{&ingress}));
+    reservation=witnessed;
+    const auto pending=risk.discover_unreconciled(oms,{&ingress});
+    assert(pending && pending->size()==1 &&
+           pending->front().token==expected_token &&
+           pending->front().reservation_id==witnessed &&
+           pending->front().side==risk::PendingFillSideV1::OmsOnly);
+    assert(risk.consume_fill(expected_token,fill,ingress)==
+           risk::ConsumeStatusV1::Applied);
+    assert(risk.consume_fill(expected_token,fill,ingress)==
+           risk::ConsumeStatusV1::Replay);
+    assert(oms.snapshot_hold(1,witnessed)->lots==2 &&
+           oms.snapshot_hold(1,alternate)->lots==4);
+  }
+  {
+    risk::DurableQuantityRiskLedgerV1 reopened(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verifier);
+    assert(reopened.healthy() &&
+           reopened.fill_match(expected_token,1,7,4001,501,2)==true);
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},original_authority);
+    assert(reopened.replay_liabilities_snapshot(oms,{&ingress},{}));
+    reservation=alternate;
+    assert(!reopened.replay_liabilities_snapshot(oms,{&ingress},{}));
+    reservation=witnessed;
+  }
+  const auto journal_size=std::filesystem::file_size(risk_path);
+  const auto oms_cut=oms.journal_position();
+  {
+    reservation=alternate;
+    risk::DurableQuantityRiskLedgerV1 rejected(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verifier);
+    assert(!rejected.healthy());
+  }
+  assert(std::filesystem::file_size(risk_path)==journal_size &&
+         oms.journal_position()==oms_cut);
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
+  test_v9_fill_requires_witness_reservation();
   test_v7_reconciliation_unblocks_risk_admission();
   test_mixed_v8_v9_risk_restart_requires_both_authorities();
   using namespace gtrader;

@@ -83,6 +83,14 @@ public:
 // confirms its scope.
 class QuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1 {
   friend class DurableQuantityRiskLedgerV1;
+  [[nodiscard]] ConsumeStatusV1 consume_confirmed_fill(
+      std::uint64_t token,const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& ingress,
+      const execution::IngressReconciliationVerifierV1* verifier);
+  [[nodiscard]] ConsumeStatusV1 verify_fill_reservation(
+      std::uint64_t token,const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& ingress,
+      const execution::IngressReconciliationVerifierV1* verifier) const;
   struct Limit { std::uint64_t maximum{},reserved{}; };
   struct Attempt {
     contracts::ExecutionIntentV1 intent{};
