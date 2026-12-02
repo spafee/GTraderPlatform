@@ -328,13 +328,17 @@ std::optional<Bytes> snapshot(std::uint64_t consumer_id,
     const oms::DurableReservationLedger& oms,
     const std::vector<CorrectionSourceLocationV2>& corrections,
     const std::vector<const execution::ExecutionIngressJournal*>& opened_sources,
-    const std::vector<OpenedCorrectionSourceV2>& opened_corrections) {
+    const std::vector<OpenedCorrectionSourceV2>& opened_corrections,
+    const execution::IngressReconciliationVerifierV1& verify_reconciliation,
+    const std::function<bool(const execution::TradeReportV1&)>&
+        recovery_admission) {
   if (!consumer_id || !projection_version || !manifest.matches(registry) ||
       !oms.healthy() || corrections.size()>1024 ||
       (!opened_corrections.empty() && opened_sources.empty()))
     return std::nullopt;
   const auto projected=opened_sources.empty() ? PositionDeltaProjectionV2::rebuild(
-      manifest,registry,oms,corrections) :
+      manifest,registry,oms,corrections,verify_reconciliation,
+      recovery_admission) :
       PositionDeltaProjectionV2::rebuild_opened(
           manifest,registry,oms,corrections,opened_sources,
           opened_corrections);
@@ -608,9 +612,13 @@ void DurablePositionCheckpointV2::fail(
 }
 DurablePositionCheckpointV2::DurablePositionCheckpointV2(
     std::filesystem::path path,std::uint64_t consumer_id,
-    PositionCheckpointOpenModeV2 mode,std::function<int(int)> before_sync)
+    PositionCheckpointOpenModeV2 mode,std::function<int(int)> before_sync,
+    execution::IngressReconciliationVerifierV1 verify_reconciliation,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission)
     :path_(std::move(path)),consumer_id_(consumer_id),
-     before_sync_(std::move(before_sync)) {
+     before_sync_(std::move(before_sync)),
+     verify_reconciliation_(std::move(verify_reconciliation)),
+     recovery_admission_(std::move(recovery_admission)) {
   if (!consumer_id_ || !path_.is_absolute() ||
       path_.lexically_normal()!=path_) return;
   bool created=false;
@@ -744,7 +752,8 @@ bool DurablePositionCheckpointV2::capture(
       !history_valid(history_,2)) return false;
   const auto before=snapshot(consumer_id_,projection_version,manifest,
                              registry,oms,corrections,sources,
-                             opened_corrections);
+                             opened_corrections,verify_reconciliation_,
+                             recovery_admission_);
   if (!before) return false;
   const auto next_evidence=decode_evidence(*before);
   const auto previous_evidence=current_payload_ ?
@@ -756,7 +765,8 @@ bool DurablePositionCheckpointV2::capture(
   if (current_payload_==before) {
     const auto after=snapshot(consumer_id_,projection_version,manifest,
                               registry,oms,corrections,sources,
-                              opened_corrections);
+                              opened_corrections,verify_reconciliation_,
+                              recovery_admission_);
     return after && *after==*before && file_cut(path_)==current_file_cut_ &&
         history_valid(history_,2);
   }
@@ -783,7 +793,8 @@ bool DurablePositionCheckpointV2::capture(
   }
   const auto after=snapshot(consumer_id_,projection_version,manifest,
                             registry,oms,corrections,sources,
-                            opened_corrections);
+                            opened_corrections,verify_reconciliation_,
+                            recovery_admission_);
   if (!after || *after!=*before || !history_valid(history_,2) ||
       !evidence_prefixes_match(*next_evidence)) {
     fail(PositionCheckpointStatusV2::IoError); return false;
@@ -820,7 +831,8 @@ bool DurablePositionCheckpointV2::verify(
     return false;
   const auto current=snapshot(consumer_id_,get(*current_payload_,8,8),
                               manifest,registry,oms,corrections,sources,
-                              opened_corrections);
+                              opened_corrections,verify_reconciliation_,
+                              recovery_admission_);
   return current && *current==*current_payload_ &&
       file_cut(path_)==current_file_cut_ && history_valid(history_,2);
 }
