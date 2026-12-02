@@ -1535,12 +1535,24 @@ bool DurableQuantityRiskLedgerV1::original_fill_source_available(
         source.stream.producer_id!=fill[4] ||
         source.stream.epoch!=fill[19] ||
         source.device!=fill[20] || source.inode!=fill[21]) continue;
+    const auto original=decode_report(fill);
     if (baseline_ && baseline_->retired_indices.contains(index))
       return baseline_matches() &&
-          archived_report(baseline_->archive,index,decode_report(fill));
+          archived_report(baseline_->archive,index,original);
+    const auto verify=[&](const execution::TradeReportV1& report,
+        const execution::IngressReconciliationWitnessV1& witness) {
+      using Verification=execution::IngressReconciliationVerificationV1;
+      if (!reconciliation_verifier_) return Verification(false);
+      const auto verified=reconciliation_verifier_(report,witness);
+      if (same_report(report,original) &&
+          !ledger_.route_matches(fill[0],report.order_id,report.order_revision,
+                                verified.external_reservation_id()))
+        return Verification(false);
+      return verified;
+    };
     return execution::ExecutionIngressJournal::observed_raw_corrections(
         source.path,source.stream,{source.device,source.inode},
-        reconciliation_verifier_,recovery_admission_).has_value();
+        verify,recovery_admission_,&original).has_value();
   }
   return false;
 }

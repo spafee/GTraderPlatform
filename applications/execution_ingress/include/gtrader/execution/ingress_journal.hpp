@@ -274,11 +274,13 @@ public:
       const noexcept { return raw_corrections_; }
   // Read a registered WAL without acquiring its writer lock. A torn or
   // concurrently changing snapshot is unavailable to admission callers.
+  // A required trade must be an exact classified fact in the observed WAL.
   [[nodiscard]] static std::optional<std::vector<ExecutionCorrectionV2>>
   observed_raw_corrections(const std::filesystem::path& path,
       IngressStreamV1 stream,IngressFileIdentityV1 identity,
       IngressReconciliationVerifierV1 reconciliation_verifier={},
-      std::function<bool(const TradeReportV1&)> recovery_admission={});
+      std::function<bool(const TradeReportV1&)> recovery_admission={},
+      const TradeReportV1* required_trade=nullptr);
   // True for a report sequence replayed through a verified V9 marker.
   [[nodiscard]] bool recovered_via_reconciliation(
       std::uint64_t sequence) const noexcept;

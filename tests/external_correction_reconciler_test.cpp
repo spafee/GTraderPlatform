@@ -6,6 +6,8 @@
 #endif
 #include <cassert>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <unistd.h>
 
@@ -20,13 +22,16 @@ void test_external_correction(bool reconciled) {
       {700,1,7,90,10,800,700,1},500,901,1,10,4001,7,99,
       contracts::Side::Buy,4,90};
   bool authority_valid=true;
+  std::uint64_t authority_reservation=801;
   const auto verifier=[&](const execution::TradeReportV1& report,
       const execution::IngressReconciliationWitnessV1& witness) {
     using Verification=execution::IngressReconciliationVerificationV1;
     if (!authority_valid || report.execution_id!=fill.execution_id ||
         witness.authority_bytes!=std::vector<std::uint8_t>{1,2,3})
       return Verification(false);
-    return Verification::for_external_reservation(801);
+    return authority_reservation
+        ? Verification::for_external_reservation(authority_reservation)
+        : Verification(true);
   };
   execution::ExecutionCorrectionV2 reverse{
       701,1,7,90,43,1,900,700,{1,7,4001,500},0,1,
@@ -170,6 +175,37 @@ void test_external_correction(bool reconciled) {
           recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
       authority_valid=true;
       assert(risk.journal_position()==risk_cut);
+      const auto oms_cut=oms.journal_position();
+      {
+        std::ifstream stream(original_path,std::ios::binary);
+        assert(stream);
+        const std::string saved(std::istreambuf_iterator<char>{stream},{});
+        assert(!saved.empty());
+        stream.close();
+        std::filesystem::resize_file(original_path,0);
+        assert(!risk.correction_eligible(1,fill,reverse,93));
+        assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+            recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+        assert(risk.journal_position()==risk_cut &&
+               oms.journal_position()==oms_cut);
+        std::ofstream restored(original_path,std::ios::binary);
+        assert(restored.write(saved.data(),
+                              static_cast<std::streamsize>(saved.size())));
+        restored.close();
+        assert(restored && original.durable_report_matches(fill));
+      }
+      for (const std::uint64_t reservation : {0,802}) {
+        authority_reservation=reservation;
+        assert(original.durable_report_matches(fill));
+        assert(risk.apply_correction(1,fill,successor,reverse,corrections,
+            recovery,oms)==risk::RiskCorrectionStatusV1::EvidenceUnavailable);
+        assert(!risk.correction_eligible(1,fill,reverse,93));
+        assert(!risk.register_pending_correction(1,fill,successor,reverse,
+            corrections,recovery));
+        assert(risk.journal_position()==risk_cut &&
+               oms.journal_position()==oms_cut);
+      }
+      authority_reservation=801;
     }
     assert(recovery.reconcile(original,successor,corrections,oms)==
            execution_flow::CorrectionFlowStatusV2::Replay);
