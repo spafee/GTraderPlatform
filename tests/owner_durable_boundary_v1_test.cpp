@@ -696,9 +696,11 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(bridge.try_publish(resolved)==
            execution_projection::BridgePublishStatusV1::Accepted);
     ingress.stop();
+    auto restart_hooks=ingress_hooks;
+    restart_hooks.before_sync={};
     {
     execution::AsyncIngressWorkerV1 restarted(
-        ingress_path,stream,ingress_file,2,2,2,ingress_hooks);
+        ingress_path,stream,ingress_file,2,2,2,restart_hooks);
     assert(restarted.start()==execution::AsyncIngressStartStatusV1::Ready);
     const auto recovered=restarted.recovered();
     assert(recovered.size()==1 && recovered[0].economic &&
@@ -760,7 +762,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     restarted.stop();
     }
     execution::AsyncIngressWorkerV1 final_recovery(
-        ingress_path,stream,ingress_file,2,2,2,ingress_hooks);
+        ingress_path,stream,ingress_file,2,2,2,restart_hooks);
     assert(final_recovery.start()==execution::AsyncIngressStartStatusV1::Ready);
     const auto final_events=final_recovery.recovered();
     assert(final_events.size()==2 && final_events[0].economic &&
