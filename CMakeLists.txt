@@ -423,6 +423,8 @@ if(BUILD_TESTING)
     gtrader_source_retirement_sim ${CMAKE_DL_LIBS})
   add_test(NAME cumulative_baseline_format_v2
     COMMAND gtrader_cumulative_baseline_format_v2_test)
+  add_test(NAME cumulative_baseline_v9_reservation
+    COMMAND gtrader_cumulative_baseline_format_v2_test --v9)
 endif()
 
 if(BUILD_TESTING)

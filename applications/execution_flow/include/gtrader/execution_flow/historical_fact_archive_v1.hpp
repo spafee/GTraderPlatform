@@ -41,10 +41,13 @@ struct HistoricalArchiveFactV1 {
   std::array<std::uint64_t,3> correction_cut{};
   std::filesystem::path correction_path;
   std::uint32_t correction_crc32{};
+  // V3 attests the verified V9 reservation at publication.
+  std::uint64_t reconciled_reservation_id{};
 };
 
 // GHA1 copies complete classified Ingress source prefixes. Frame version 2
-// also binds each WAL's mtime and ctime for stat-only retired-source checks;
+// binds each WAL's mtime and ctime for stat-only retired-source checks.
+// Version 3 also records the verified reservation for V9 trades;
 // version 1 remains readable for origin verification only. It does not
 // declare a source retired: GHB1's verified lineage must bind that role and
 // terminal cut. It is not a Risk/Position baseline or authority for new events.
@@ -60,6 +63,10 @@ class HistoricalFactArchiveV1 {
   std::vector<HistoricalArchiveFactV1> facts_;
 
 public:
+  [[nodiscard]] static constexpr bool supports_retired_metadata(
+      std::uint16_t version) noexcept {
+    return version==2 || version==3;
+  }
   [[nodiscard]] static std::optional<HistoricalFactArchiveV1> publish(
       const std::filesystem::path& path,
       const DurableIngressSourceRegistry& registry,
@@ -97,11 +104,13 @@ public:
   [[nodiscard]] const std::vector<HistoricalArchiveFactV1>& facts()
       const noexcept { return facts_; }
   // Recheck one covered source. A caller uses verified lineage to decide
-  // which sources may be omitted from a current read.
+  // which sources may be omitted from a current read. New publication
+  // requires an archived reservation for every covered V9 fact.
   [[nodiscard]] bool verify_source_prefix(
       const DurableIngressSourceRegistry& registry,
       std::size_t source_index,
-      const execution::ExecutionIngressJournal& source) const;
+      const execution::ExecutionIngressJournal& source,
+      bool require_v9_attestations=false) const;
 };
 
 } // namespace gtrader::execution_flow

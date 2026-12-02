@@ -237,15 +237,16 @@ bool same_report(const execution::TradeReportV1& a,
       b.venue_session_id,b.venue_id,b.instrument_id,b.side,b.quantity_lots,
       b.price_ticks);
 }
-bool archived_report(const execution_flow::HistoricalFactArchiveV1& archive,
-                     std::size_t source_index,
-                     const execution::TradeReportV1& report) {
-  return std::any_of(archive.facts().begin(),archive.facts().end(),
+const execution_flow::HistoricalArchiveFactV1* archived_report(
+    const execution_flow::HistoricalFactArchiveV1& archive,
+    std::size_t source_index,const execution::TradeReportV1& report) {
+  const auto found=std::find_if(archive.facts().begin(),archive.facts().end(),
       [&](const auto& fact) {
         const auto* saved=std::get_if<execution::TradeReportV1>(&fact.value);
         return fact.source_index==source_index && saved &&
             same_report(*saved,report);
       });
+  return found==archive.facts().end() ? nullptr : &*found;
 }
 bool archived_cancel(const execution_flow::HistoricalFactArchiveV1& archive,
                      std::size_t source_index,
@@ -638,7 +639,8 @@ DurableQuantityRiskLedgerV1::recover_from_baseline(
     std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (reference.archive_version!=archive.format_version() ||
-      reference.archive_version!=2 || reference.baseline_version!=1 ||
+      !execution_flow::HistoricalFactArchiveV1::supports_retired_metadata(
+          reference.archive_version) || reference.baseline_version!=1 ||
       reference.archive_path!=archive.path() ||
       reference.archive_cut!=archive.bound_cut() ||
       !oms.healthy() || !oms.path_identity_matches() ||
@@ -1062,10 +1064,15 @@ void DurableQuantityRiskLedgerV1::recover(bool created,
       const auto source_index=static_cast<std::size_t>(
           std::distance(registry_.sources().begin(),registered));
       const auto* source=(*sources)[source_index];
-      if (!source && (!archive ||
-          !retired_indices.contains(source_index) ||
-          !archived_report(*archive,source_index,report))) {
-        fail(RiskJournalStatusV1::SourceUnavailable);return;
+      if (!source) {
+        const auto* saved=archive && retired_indices.contains(source_index)
+            ? archived_report(*archive,source_index,report) : nullptr;
+        if (!saved || !baseline_ || at+kFrame>baseline_->payload.risk.cut[2] ||
+            (saved->reconciled_reservation_id &&
+             !ledger_.route_matches(fields[0],report.order_id,
+                 report.order_revision,saved->reconciled_reservation_id))) {
+          fail(RiskJournalStatusV1::SourceUnavailable); return;
+        }
       }
       const auto consume=[&](QuantityRiskLedgerV1& target) {
         return source ? target.consume_confirmed_fill(
@@ -1536,9 +1543,14 @@ bool DurableQuantityRiskLedgerV1::original_fill_source_available(
         source.stream.epoch!=fill[19] ||
         source.device!=fill[20] || source.inode!=fill[21]) continue;
     const auto original=decode_report(fill);
-    if (baseline_ && baseline_->retired_indices.contains(index))
-      return baseline_matches() &&
-          archived_report(baseline_->archive,index,original);
+    if (baseline_ && baseline_->retired_indices.contains(index)) {
+      const auto* saved=archived_report(baseline_->archive,index,original);
+      return saved &&
+          (!saved->reconciled_reservation_id ||
+           ledger_.route_matches(fill[0],original.order_id,
+               original.order_revision,saved->reconciled_reservation_id)) &&
+          baseline_matches();
+    }
     const auto verify=[&](const execution::TradeReportV1& report,
         const execution::IngressReconciliationWitnessV1& witness) {
       using Verification=execution::IngressReconciliationVerificationV1;

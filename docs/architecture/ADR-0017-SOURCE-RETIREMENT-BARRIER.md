@@ -187,3 +187,25 @@ classified raw sequence, but it is invalidated by a later append and does not
 prove the producer has closed. It cannot satisfy the terminal adapter
 prerequisite. A simulated producer close must itself be durable and prevent
 later sends for that epoch before retirement is enabled.
+
+### Reservation evidence in the retired fact archive
+
+GHA1 frame V3 carries the verified reservation ID for each archived V9 trade
+and uses zero for other trades. The archive binds the reservation to the
+exact trade, registered source and bounded WAL prefix. Publication checks the
+live source's typed authority again before sealing. Materialized publication
+also replays the Risk journal from origin using Risk's configured verifier.
+A read-only confirmation of the report cannot supply the reservation.
+
+Metadata-only recovery checks the archived reservation against the Risk
+token when it replays the sealed GRK prefix. It keeps the original WAL as
+retained evidence and uses the verified archive without opening that WAL.
+Cumulative publication preserves existing typed bindings across extends and
+refreshes. The seal records the result of publication-time verification.
+Live authority is checked again whenever a new retirement baseline is built
+from origin.
+
+Existing GHA1 V1 remains readable for origin inspection. Existing V2
+retirement baselines remain readable under their original seal. A new
+publication requires a typed archive if its covered live source contains V9
+trades. V2 contains no reservation evidence for re-verifying such history.

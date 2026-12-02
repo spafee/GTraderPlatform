@@ -23,7 +23,10 @@ PositionDeltaProjectionV2::rebuild_from_baseline(
     const std::vector<OpenedCorrectionSourceV2>& opened_corrections) {
   if (!corrections.empty() || !opened_corrections.empty() ||
       !manifest.matches(registry) || !oms.healthy() ||
-      !oms.path_identity_matches() || reference.archive_version!=2 ||
+      !oms.path_identity_matches() ||
+      !execution_flow::HistoricalFactArchiveV1::supports_retired_metadata(
+          reference.archive_version) ||
+      reference.archive_version!=archive.format_version() ||
       reference.baseline_version!=1 ||
       reference.archive_path!=archive.path() ||
       reference.archive_cut!=archive.bound_cut() ||
@@ -287,7 +290,8 @@ bool PositionDeltaProjectionV2::baseline_matches() const {
     return false;
   const auto archive=execution_flow::HistoricalFactArchiveV1::recover(
       state.reference.archive_path,state.reference.archive_cut);
-  if (!archive || archive->format_version()!=2) return false;
+  if (!archive ||
+      archive->format_version()!=state.reference.archive_version) return false;
   if (state.cumulative) {
     std::vector<const execution::ExecutionIngressJournal*> active;
     for (const auto* source:state.active_sources)

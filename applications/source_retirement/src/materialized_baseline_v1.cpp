@@ -244,15 +244,19 @@ std::optional<MaterializedBaselineV1> MaterializedBaselineV1::publish(
       !current.manifest.matches(current.registry)) return std::nullopt;
   const auto readiness=RetirementReadinessV1::capture(current);
   if (!readiness) return std::nullopt;
-  for (std::size_t i=0;i<current.sources.size();++i) {
-    const auto* source=current.sources[i];
-    if (!source || source->last_durable_sequence()!=
-                       archive.sources()[i].prefix.classified_sequence ||
-        source->last_classified_sequence()!=
-                       archive.sources()[i].prefix.classified_sequence ||
-        !archive.verify_source_prefix(current.registry,i,*source))
-      return std::nullopt;
-  }
+  const auto sources_match=[&] {
+    for (std::size_t i=0;i<current.sources.size();++i) {
+      const auto* source=current.sources[i];
+      if (!source || source->last_durable_sequence()!=
+                         archive.sources()[i].prefix.classified_sequence ||
+          source->last_classified_sequence()!=
+                         archive.sources()[i].prefix.classified_sequence ||
+          !archive.verify_source_prefix(current.registry,i,*source,true))
+        return false;
+    }
+    return true;
+  };
+  if (!sources_match()) return std::nullopt;
   const auto proof=execution_flow::RetiredLineageProofV1::recover(
       transition.path(),retired.path(),anchor.path(),archive,
       current.registry,current.manifest,anchor.bound_cut());
@@ -262,16 +266,23 @@ std::optional<MaterializedBaselineV1> MaterializedBaselineV1::publish(
       anchor.retired_cut()!=retired.bound_cut()) return std::nullopt;
   const auto before=payload(current);
   if (!before || !readiness->matches_exact(current)) return std::nullopt;
+  unsigned phase{};
   auto format=execution_flow::MaterializedBaselineFormatV1::publish(
       path,*proof,*before,archive,current.registry,current.manifest,
-      std::move(before_sync));
+      [&](int fd) {
+        if (before_sync && before_sync(fd)!=0) return -1;
+        if (++phase==1) return 0;
+        const auto sealed=payload(current);
+        return sealed && same_payload(*before,*sealed) && sources_match()
+            ? 0 : -1;
+      });
   if (!format) return std::nullopt;
   const auto after=payload(current);
   const auto confirmed=execution_flow::RetiredLineageProofV1::recover(
       transition.path(),retired.path(),anchor.path(),archive,
       current.registry,current.manifest,anchor.bound_cut());
   if (!after || !same_payload(*before,*after) || !confirmed ||
-      !readiness->matches_exact(current) ||
+      !readiness->matches_exact(current) || !sources_match() ||
       !execution_flow::MaterializedBaselineFormatV1::recover(
           path,format->bound_cut(),*confirmed,archive,current.registry,
           current.manifest)) return std::nullopt;
@@ -289,11 +300,19 @@ std::optional<MaterializedBaselineV1> MaterializedBaselineV1::recover(
   runtime::RetirementPublicationFenceV1 publication_guard;
   const auto readiness=RetirementReadinessV1::capture(current);
   if (!readiness) return std::nullopt;
+  const auto rebuilt=payload(current);
+  if (!rebuilt || !readiness->matches_exact(current) ||
+      archive.sources().size()>current.sources.size())
+    return std::nullopt;
+  for (std::size_t i=0;i<archive.sources().size();++i)
+    if (!current.sources[i] ||
+        !archive.verify_source_prefix(current.registry,i,*current.sources[i]))
+      return std::nullopt;
+  // Verify the named baseline and its bound evidence after source callbacks.
   auto format=execution_flow::MaterializedBaselineFormatV1::recover(
       path,expected_cut,proof,archive,current.registry,current.manifest);
-  const auto rebuilt=payload(current);
-  if (!format || !rebuilt || !same_payload(format->payload(),*rebuilt) ||
-      !readiness->matches_exact(current)) return std::nullopt;
+  if (!format || !same_payload(format->payload(),*rebuilt))
+    return std::nullopt;
   MaterializedBaselineV1 result;
   result.format_=std::move(*format);
   return result;
