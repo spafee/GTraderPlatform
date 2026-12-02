@@ -52,6 +52,143 @@ int main() {
   char directory[]="/tmp/gtrader-async-ingress-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"reports.gtw";
+  {
+    const auto reconciled_path=std::filesystem::path(directory)/"reconciled.gtw";
+    const auto legacy=trade(61,1,561);
+    const auto historical=trade(62,2,562);
+    execution::IngressFileIdentityV1 reconciled_file{};
+    const auto admit=[&](const execution::TradeReportV1& report) {
+      return report.execution_id!=historical.execution_id;
+    };
+    {
+      execution::ExecutionIngressJournal writer(reconciled_path,stream,{},
+          execution::IngressOpenMode::CreateIfMissing,{},admit);
+      assert(writer.healthy());
+      reconciled_file=*writer.file_identity();
+      assert(writer.commit_raw_trade(legacy).status==
+          execution::IngressAppendStatus::RawDurable);
+      assert(writer.classify_raw_trade().status==
+          execution::IngressAppendStatus::BusinessApplied);
+      assert(writer.commit_raw_trade(historical).status==
+          execution::IngressAppendStatus::RawDurable);
+    }
+    std::atomic<bool> authority_valid{true};
+    const auto verifier=[&](const execution::TradeReportV1& report,
+        const execution::IngressReconciliationWitnessV1& witness) {
+      return authority_valid.load() && report.execution_id==562 &&
+             witness.authority_bytes==std::vector<std::uint8_t>{1,2,3};
+    };
+    {
+      execution::ExecutionIngressJournal pending(reconciled_path,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},admit,verifier);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1,2,3}})
+          .status==execution::IngressAppendStatus::ReconciliationCommitted);
+    }
+    execution::AsyncIngressWorkerHooksV1 hooks;
+    hooks.strict_economic_admission=true;
+    hooks.admit_economic=[&](const execution::TradeReportV1& report) {
+      return admit(report) ? execution::EconomicAdmissionStatusV1::Authorized
+                           : execution::EconomicAdmissionStatusV1::Rejected;
+    };
+    {
+      execution::AsyncIngressWorkerV1 missing(
+          reconciled_path,stream,reconciled_file,2,2,4,hooks);
+      assert(missing.start()==execution::AsyncIngressStartStatusV1::SourceMismatch);
+      assert(missing.recovered().empty() && !missing.recovered_cut());
+    }
+    hooks.verify_reconciliation=verifier;
+    {
+      authority_valid=false;
+      execution::AsyncIngressWorkerV1 denied(
+          reconciled_path,stream,reconciled_file,2,2,4,hooks);
+      assert(denied.start()==execution::AsyncIngressStartStatusV1::SourceMismatch);
+      assert(denied.recovered().empty() && !denied.recovered_cut());
+    }
+    authority_valid=true;
+    {
+      unsigned legacy_checks{};
+      auto changing_hooks=hooks;
+      changing_hooks.admit_economic=[&](const execution::TradeReportV1&) {
+        return ++legacy_checks==1
+            ? execution::EconomicAdmissionStatusV1::Authorized
+            : execution::EconomicAdmissionStatusV1::Rejected;
+      };
+      execution::AsyncIngressWorkerV1 stale(
+          reconciled_path,stream,reconciled_file,2,2,4,changing_hooks);
+      assert(stale.start()==
+             execution::AsyncIngressStartStatusV1::UnsupportedSource);
+      assert(stale.recovered().empty() && !stale.recovered_cut());
+    }
+    execution::AsyncIngressWorkerV1 worker(
+        reconciled_path,stream,reconciled_file,2,2,4,hooks);
+    assert(worker.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(worker.recovered().size()==2 &&
+           worker.recovered()[1].report.execution_id==562 &&
+           worker.recovered_cut() &&
+           worker.recovered_cut()->prefix.sequence==2);
+    assert(worker.bind_owner());
+    assert(worker.try_submit_trade(trade(63,3,563))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto next=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(next && next->status==
+           execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
+           next->cut && next->cut->prefix.sequence==3);
+    const auto before=std::filesystem::file_size(reconciled_path);
+    authority_valid=false;
+    assert(worker.try_submit_trade(historical)==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto denied=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return worker.try_poll(); });
+    assert(denied && denied->status==
+           execution::AsyncIngressCompletionStatusV1::Unavailable &&
+           denied->result.ack!=execution::AckLevel::BusinessApplied &&
+           !denied->cut && worker.faulted());
+    assert(worker.recovered().empty() && !worker.recovered_cut());
+    worker.stop();
+    assert(std::filesystem::file_size(reconciled_path)==before);
+    authority_valid=true;
+    execution::AsyncIngressWorkerV1 restarted(
+        reconciled_path,stream,reconciled_file,2,2,4,hooks);
+    assert(restarted.start()==execution::AsyncIngressStartStatusV1::Ready &&
+           restarted.bind_owner());
+    authority_valid=false;
+    assert(restarted.try_submit_non_economic({64,1,7,90,4,800,700,1})==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto blocked=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return restarted.try_poll(); });
+    assert(blocked && blocked->status==
+           execution::AsyncIngressCompletionStatusV1::Unavailable &&
+           blocked->result.ack==execution::AckLevel::TransportAccepted &&
+           !blocked->cut && restarted.faulted());
+    restarted.stop();
+    assert(std::filesystem::file_size(reconciled_path)==before);
+    authority_valid=true;
+    hooks.before_sync=[&](int) {
+      authority_valid=false;
+      return 0;
+    };
+    execution::AsyncIngressWorkerV1 interrupted(
+        reconciled_path,stream,reconciled_file,2,2,4,hooks);
+    assert(interrupted.start()==execution::AsyncIngressStartStatusV1::Ready &&
+           interrupted.bind_owner());
+    assert(interrupted.try_submit_trade(trade(65,4,565))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    const auto raw=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return interrupted.try_poll(); });
+    assert(raw && raw->status==
+           execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
+           raw->result.ack==execution::AckLevel::DurableCommitted &&
+           !raw->cut && interrupted.faulted());
+    interrupted.stop();
+    authority_valid=true;
+    execution::ExecutionIngressJournal pending(reconciled_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},admit,verifier);
+    assert(pending.recovery_status()==
+           execution::JournalRecoveryStatus::UnclassifiedRaw &&
+           pending.unclassified_raw_report()->execution_id==565);
+  }
   execution::IngressFileIdentityV1 identity{};
   {
     execution::ExecutionIngressJournal create(path,stream);

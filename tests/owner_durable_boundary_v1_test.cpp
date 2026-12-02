@@ -896,28 +896,60 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
           assert(!denied.healthy() && denied.recovery_status()==
               execution::JournalRecoveryStatus::SourceMismatch &&
               denied.ledger().snapshot().empty());
-          execution::ExecutionIngressJournal recovered(
-              ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
-              ingress_file,[&](const execution::TradeReportV1& candidate) {
-                return admit_report(candidate)==
-                    execution::EconomicAdmissionStatusV1::Authorized;
-              },verifier);
-          const auto facts=recovered.ledger().snapshot();
-          assert(recovered.healthy() && facts.size()==2 &&
-                 facts.front().execution_id==report.execution_id &&
-                 facts.back().execution_id==603 &&
-                 recovered.validated_complete_prefix_cut() &&
-                 execution_flow::capture_active_source_prefix_v1(
-                     ingress_registry,recovered));
           const auto outbox_size=std::filesystem::file_size(outbox_path);
+          {
+            execution::ExecutionIngressJournal recovered(
+                ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+                ingress_file,[&](const execution::TradeReportV1& candidate) {
+                  return admit_report(candidate)==
+                      execution::EconomicAdmissionStatusV1::Authorized;
+                },verifier);
+            const auto facts=recovered.ledger().snapshot();
+            assert(recovered.healthy() && facts.size()==2 &&
+                   facts.front().execution_id==report.execution_id &&
+                   facts.back().execution_id==603 &&
+                   recovered.validated_complete_prefix_cut() &&
+                   execution_flow::capture_active_source_prefix_v1(
+                       ingress_registry,recovered));
+            std::filesystem::resize_file(outbox_path,outbox_size+1);
+            assert(!recovered.validated_complete_prefix_cut() &&
+                   !recovered.validated_classified_prefix_cuts() &&
+                   !recovered.durable_report_matches(facts.back()) &&
+                   !execution_flow::capture_active_source_prefix_v1(
+                       ingress_registry,recovered));
+            std::filesystem::resize_file(outbox_path,outbox_size);
+            assert(recovered.validated_complete_prefix_cut());
+          }
+          auto reconciled_hooks=restart_hooks;
+          reconciled_hooks.verify_reconciliation=verifier;
+          execution::AsyncIngressWorkerV1 worker(
+              ingress_path,stream,ingress_file,2,2,4,reconciled_hooks);
+          assert(worker.start()==execution::AsyncIngressStartStatusV1::Ready &&
+                 worker.bind_owner());
+          const auto events=worker.recovered();
+          const auto cut=worker.recovered_cut();
+          assert(events.size()==3 && events.back().economic &&
+                 events.back().report.execution_id==603 && cut &&
+                 cut->prefix.sequence==3);
+          const auto retry=events.back().report;
+          assert(worker.try_submit_trade(retry)==
+                 execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+          const auto replayed=wait_for<execution::AsyncIngressCompletionV1>(
+              [&] { return worker.try_poll(); });
+          assert(replayed && replayed->status==
+                 execution::AsyncIngressCompletionStatusV1::Replay &&
+                 !replayed->cut);
           std::filesystem::resize_file(outbox_path,outbox_size+1);
-          assert(!recovered.validated_complete_prefix_cut() &&
-                 !recovered.validated_classified_prefix_cuts() &&
-                 !recovered.durable_report_matches(facts.back()) &&
-                 !execution_flow::capture_active_source_prefix_v1(
-                     ingress_registry,recovered));
+          assert(worker.try_submit_trade(retry)==
+                 execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+          const auto stopped=wait_for<execution::AsyncIngressCompletionV1>(
+              [&] { return worker.try_poll(); });
+          assert(stopped && stopped->status==
+                 execution::AsyncIngressCompletionStatusV1::Unavailable &&
+                 !stopped->cut && worker.faulted() &&
+                 !worker.recovered_cut());
+          worker.stop();
           std::filesystem::resize_file(outbox_path,outbox_size);
-          assert(recovered.validated_complete_prefix_cut());
           return;
         }
         ems::DurableGrc1RouteOutboxV1 absent_outbox(

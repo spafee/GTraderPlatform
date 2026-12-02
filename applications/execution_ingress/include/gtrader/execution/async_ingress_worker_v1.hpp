@@ -52,11 +52,12 @@ struct AsyncIngressWorkerHooksV1 {
   std::atomic<bool>* entered_after_durable{};
   std::function<int(int)> before_sync;
   // Runs on the worker, before any economic WAL or Fact Ledger write.
-  // Strict callers must provide an authority check for every recovered and
-  // newly submitted trade. Unavailable evidence stops this worker.
+  // Strict callers provide admission for ordinary and V8-classified trades.
+  // V9 recovery uses the separate witness verifier on this same worker.
   bool strict_economic_admission{};
   std::function<EconomicAdmissionStatusV1(const TradeReportV1&)>
       admit_economic;
+  IngressReconciliationVerifierV1 verify_reconciliation;
 };
 
 // One source writer on a background thread. TransportAccepted only transfers
