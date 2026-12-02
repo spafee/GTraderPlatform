@@ -10,7 +10,76 @@
 #include <string>
 #include <unistd.h>
 
+void test_v9_archive_requires_the_reservation() {
+  using namespace gtrader;
+  using namespace execution;
+  std::string pattern="/tmp/gtrader-v9-archive-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const auto path=dir/"source.gtw";
+  const IngressStreamV1 stream{1,90,7,42};
+  const TradeReportV1 report{
+      {700,1,7,90,1,800,700,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,4,100};
+  execution_flow::DurableIngressSourceRegistry registry(dir/"sources.gts");
+  {
+    ExecutionIngressJournal source(path,stream,{},
+        IngressOpenMode::CreateIfMissing,{},
+        [](const TradeReportV1&) { return false; });
+    assert(registry.register_source(source));
+    assert(source.commit_raw_trade(report).status==IngressAppendStatus::RawDurable);
+  }
+  const auto manifest=execution_flow::DurableSourceManifestV1::publish(
+      dir/"sources.gtm",1,registry,{stream});
+  assert(manifest);
+  std::uint64_t reservation=801;
+  const auto verifier=[&](const TradeReportV1& candidate,
+                          const IngressReconciliationWitnessV1& witness) {
+    using Verification=IngressReconciliationVerificationV1;
+    if (candidate.execution_id!=report.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1})
+      return Verification(false);
+    return reservation ? Verification::for_external_reservation(reservation)
+                       : Verification(true);
+  };
+  {
+    ExecutionIngressJournal pending(path,stream,{},
+        IngressOpenMode::RecoverExisting,{},{},verifier);
+    const auto cut=pending.validated_unclassified_raw_cut();
+    assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+           IngressAppendStatus::ReconciliationCommitted);
+  }
+  ExecutionIngressJournal source(path,stream,{},
+      IngressOpenMode::RecoverExisting,{},{},verifier);
+  assert(source.healthy() && source.reconciled_external_reservation(report)==801);
+  using Archive=execution_flow::HistoricalFactArchiveV1;
+  reservation=0;
+  assert(source.validated_complete_prefix_cut());
+  assert(!Archive::publish(dir/"report-only.gha",registry,*manifest,
+                           {{&source,nullptr}}));
+  reservation=801;
+  const auto archive=Archive::publish(dir/"bound.gha",registry,*manifest,
+                                      {{&source,nullptr}});
+  assert(archive && archive->format_version()==3 &&
+         archive->facts().size()==1 &&
+         archive->facts().front().reconciled_reservation_id==801);
+  int syncs{};
+  const auto stale_path=dir/"changed-before-seal.gha";
+  assert(!Archive::publish(stale_path,registry,*manifest,{{&source,nullptr}},
+      [&](int) {
+        if (++syncs==2) reservation=802;
+        return 0;
+      }));
+  assert(syncs==2 && !Archive::recover(stale_path));
+  reservation=802;
+  assert(!archive->verify_source_prefix(registry,0,source));
+  reservation=801;
+  assert(archive->verify_source_prefix(registry,0,source));
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
+  test_v9_archive_requires_the_reservation();
   namespace fs=std::filesystem;
   using namespace gtrader;
   std::string pattern="/tmp/gtrader-historical-facts-XXXXXX";

@@ -513,7 +513,8 @@ std::optional<RetiredLineageProofV1> RetiredLineageProofV1::recover(
       archive.manifest_path());
   if (!current_registry || !saved_archive || !archived_manifest ||
       (retired_wal_access==RetiredWalAccessV1::MetadataOnly &&
-       archive.format_version()!=2) ||
+       !HistoricalFactArchiveV1::supports_retired_metadata(
+           archive.format_version())) ||
       !registry.verify_cut(*current_registry,SourceCutMatchMode::Exact) ||
       !registry.verify_cut(archive.registry_cut(),
                            SourceCutMatchMode::Prefix) ||

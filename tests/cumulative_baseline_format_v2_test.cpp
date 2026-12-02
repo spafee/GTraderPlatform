@@ -68,7 +68,7 @@ auto wal_snapshot(const std::filesystem::path& path) {
   return std::tuple{info.st_dev,info.st_ino,bytes};
 }
 
-void run_case(int mutation) {
+void run_case(int mutation,bool v9=false) {
   using namespace gtrader;
   namespace fs=std::filesystem;
   std::string pattern="/tmp/gtrader-cumulative-baseline-XXXXXX";
@@ -83,6 +83,15 @@ void run_case(int mutation) {
   const execution::TradeReportV1 fill{
       {700,1,7,90,1,800,700,1},500,901,1,10,4001,7,99,
       contracts::Side::Buy,4,90};
+  std::uint64_t witnessed_reservation=801;
+  const auto verify_old=[&](const execution::TradeReportV1& report,
+      const execution::IngressReconciliationWitnessV1& witness) {
+    using Verification=execution::IngressReconciliationVerificationV1;
+    if (report.execution_id!=fill.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1})
+      return Verification(false);
+    return Verification::for_external_reservation(witnessed_reservation);
+  };
   const auto old_path=dir/"old.gtw";
   const auto next_path=dir/"next.gtw";
   const auto third_path=dir/"third.gtw";
@@ -128,10 +137,9 @@ void run_case(int mutation) {
     const auto base=execution_flow::DurableSourceManifestV1::recover_next(
         base_path,*first,registry);
     assert(base);
-    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*base,registry);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*base,registry,
+        risk::RiskJournalOpenModeV1::CreateIfMissing,{},verify_old);
     oms::DurableReservationLedger oms(oms_path);
-    execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     assert(risk.healthy() && oms.healthy());
@@ -143,7 +151,25 @@ void run_case(int mutation) {
     assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
            oms::Status::Ok);
     assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
-    assert(old.append(fill).ack==execution::AckLevel::BusinessApplied);
+    if (v9) {
+      {
+        execution::ExecutionIngressJournal writer(old_path,old_stream,{},
+            execution::IngressOpenMode::RecoverExisting,{},
+            [](const execution::TradeReportV1&) { return false; });
+        assert(writer.commit_raw_trade(fill).status==
+               execution::IngressAppendStatus::RawDurable);
+      }
+      execution::ExecutionIngressJournal pending(old_path,old_stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+             execution::IngressAppendStatus::ReconciliationCommitted);
+    }
+    execution::ExecutionIngressJournal old(old_path,old_stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
+    assert(old.healthy());
+    if (!v9)
+      assert(old.append(fill).ack==execution::AckLevel::BusinessApplied);
     assert(risk.register_fill(1,92,fill,oms,old));
     assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
            oms::Status::Ok);
@@ -156,7 +182,9 @@ void run_case(int mutation) {
     assert(terminal && producer.close(*terminal));
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"old.grcp",77);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"old.gpc2",78);
+        dir/"old.gpc2",78,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     const std::vector<const execution::ExecutionIngressJournal*> sources{
         &old,&next};
     assert(risk_checkpoint.capture(*base,registry,risk,oms,sources,{}));
@@ -188,7 +216,7 @@ void run_case(int mutation) {
         recover_next_prefix(base_path,*first,registry);
     assert(base);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream);
@@ -213,10 +241,10 @@ void run_case(int mutation) {
         latest_path,*base,registry);
     assert(latest);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*latest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting);
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
     oms::DurableReservationLedger oms(oms_path);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -234,7 +262,9 @@ void run_case(int mutation) {
         &old,&next,&third};
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"latest.grcp",79);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"latest.gpc2",80);
+        dir/"latest.gpc2",80,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     assert(risk_checkpoint.capture(*latest,registry,risk,oms,sources,{}));
     assert(position_checkpoint.capture(1,*latest,registry,oms,{},sources));
     const source_retirement::RetirementHistoryInputsV1 old_history{
@@ -321,10 +351,10 @@ void run_case(int mutation) {
         recover_next(fourth_manifest_path,*latest,registry);
     assert(fourth_manifest);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*fourth_manifest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting);
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
     oms::DurableReservationLedger oms(oms_path);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -345,7 +375,9 @@ void run_case(int mutation) {
         &old,&next,&third,&fourth};
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"fourth.grcp",81);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"fourth.gpc2",82);
+        dir/"fourth.gpc2",82,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     assert(risk_checkpoint.capture(*fourth_manifest,registry,risk,oms,
                                    sources,{}));
     assert(position_checkpoint.capture(1,*fourth_manifest,registry,oms,{},
@@ -407,6 +439,20 @@ void run_case(int mutation) {
            wal_snapshot(next_path)==next_before);
     second_reference=cumulative->latest_reference();
     second_cumulative_reference=cumulative->reference();
+    assert(second_cumulative_reference.archive_version==(v9 ? 3 : 2));
+    if (v9) {
+      unsigned changed_at_seal{};
+      const auto refused=execution_flow::CumulativeBaselineFormatV2::
+          publish_extend(dir/"changed-authorization.ghb2",first_reference,
+              second_reference,registry,*fourth_manifest,sources,[&](int) {
+                if (++changed_at_seal==2) witnessed_reservation=802;
+                return 0;
+              });
+      assert(!refused && changed_at_seal==2 &&
+             fs::file_size(dir/"changed-authorization.ghb2")<
+                 fs::file_size(dir/"cumulative.ghb2"));
+      witnessed_reservation=801;
+    }
     unsigned sync_calls{};
     const auto failed_seal=execution_flow::CumulativeBaselineFormatV2::
         publish_extend(dir/"failed-seal.ghb2",first_reference,
@@ -476,7 +522,7 @@ void run_case(int mutation) {
     std::optional<risk::RiskLiabilitySnapshotV1> full_liabilities;
     {
       risk::DurableQuantityRiskLedgerV1 full_risk(risk_path,*manifest,registry,
-          risk::RiskJournalOpenModeV1::RecoverExisting);
+          risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
       assert(full_risk.healthy());
       full_liabilities=full_risk.liabilities_snapshot();
       assert(full_liabilities);
@@ -491,7 +537,7 @@ void run_case(int mutation) {
     std::optional<positions::PositionDeltaProjectionV2> full_position;
     {
       execution::ExecutionIngressJournal old(old_path,old_stream,{},
-          execution::IngressOpenMode::RecoverExisting);
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
       execution::ExecutionIngressJournal next(next_path,next_stream,{},
           execution::IngressOpenMode::RecoverExisting);
       assert(old.healthy() && next.healthy());
@@ -641,10 +687,10 @@ void run_case(int mutation) {
         recover_next(fourth_manifest_path,*latest,registry);
     assert(fourth_manifest);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*fourth_manifest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting);
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
     oms::DurableReservationLedger oms(oms_path);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -662,7 +708,9 @@ void run_case(int mutation) {
         &old,&next,&third,&fourth};
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"third.grcp",83);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"third.gpc2",84);
+        dir/"third.gpc2",84,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     assert(risk_checkpoint.capture(*fourth_manifest,registry,risk,oms,
                                    sources,{}));
     assert(position_checkpoint.capture(1,*fourth_manifest,registry,oms,{},
@@ -728,10 +776,10 @@ void run_case(int mutation) {
         recover_next(fifth_manifest_path,*fourth_manifest,registry);
     assert(fifth_manifest);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*fifth_manifest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting);
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
     oms::DurableReservationLedger oms(oms_path);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -754,7 +802,9 @@ void run_case(int mutation) {
         &old,&next,&third,&fourth,&fifth};
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"fifth.grcp",85);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"fifth.gpc2",86);
+        dir/"fifth.gpc2",86,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     assert(risk_checkpoint.capture(*fifth_manifest,registry,risk,oms,
                                    sources,{}));
     assert(position_checkpoint.capture(1,*fifth_manifest,registry,oms,{},
@@ -1111,10 +1161,16 @@ void run_case(int mutation) {
         {&fourth,&fifth,&sixth});
     assert(recovered && recovered->retired_sources().size()==3 &&
            forbidden_opens.load()==0);
+    const auto refreshed_archive=execution_flow::HistoricalFactArchiveV1::
+        recover(refreshed_reference.archive.path,refreshed_reference.archive.cut);
+    assert(refreshed_archive &&
+           refreshed_archive->format_version()==(v9 ? 3 : 2) &&
+           refreshed_archive->facts().front().reconciled_reservation_id==
+               (v9 ? 801 : 0));
     auto compact_risk=risk::DurableQuantityRiskLedgerV1::
         recover_from_cumulative_baseline(risk_path,*sixth_manifest,registry,
             oms,refreshed_reference,{&fourth,&fifth,&sixth},
-            {{&fourth,&corrections,&recovery,&oms}});
+            {{&fourth,&corrections,&recovery,&oms}},verify_old);
     const auto compact_position=positions::PositionDeltaProjectionV2::
         rebuild_from_cumulative_baseline(*sixth_manifest,registry,oms,
             refreshed_reference,{&fourth,&fifth,&sixth});
@@ -1152,7 +1208,7 @@ void run_case(int mutation) {
       second_forbidden.store(nullptr);
       third_forbidden.store(nullptr);
       execution::ExecutionIngressJournal old(old_path,old_stream,{},
-          execution::IngressOpenMode::RecoverExisting);
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
       execution::ExecutionIngressJournal next(next_path,next_stream,{},
           execution::IngressOpenMode::RecoverExisting);
       execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -1177,7 +1233,9 @@ void run_case(int mutation) {
       risk::DurableRiskConsumerCheckpointV1 origin_risk_checkpoint(
           dir/"sixth-origin.grcp",91);
       positions::DurablePositionCheckpointV2 origin_position_checkpoint(
-          dir/"sixth-origin.gpc2",92);
+          dir/"sixth-origin.gpc2",92,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
       const positions::CorrectionSourceLocationV2 correction_location{
           fourth_stream,corrections.path(),recovery.path()};
       assert(origin_risk_checkpoint.capture(*sixth_manifest,registry,
@@ -1319,6 +1377,11 @@ void run_case(int mutation) {
   }
 }
 
-int main() {
+int main(int argc,char** argv) {
+  if (argc==2 && std::string(argv[1])=="--v9") {
+    run_case(4,true);
+    return 0;
+  }
+  assert(argc==1);
   for (int mutation=0;mutation<5;++mutation) run_case(mutation);
 }

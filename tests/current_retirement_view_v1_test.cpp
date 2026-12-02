@@ -94,6 +94,15 @@ int main() {
   const execution::TradeReportV1 fill{
       {700,1,7,90,1,800,700,1},500,901,1,10,4001,7,99,
       contracts::Side::Buy,4,90};
+  std::uint64_t witnessed_reservation=801;
+  const auto verify_old=[&](const execution::TradeReportV1& report,
+      const execution::IngressReconciliationWitnessV1& witness) {
+    using Verification=execution::IngressReconciliationVerificationV1;
+    if (report.execution_id!=fill.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1})
+      return Verification(false);
+    return Verification::for_external_reservation(witnessed_reservation);
+  };
   execution::ExecutionCorrectionV2 reverse{
       703,1,7,80,1,3,900,700,{1,7,4001,500},0,1,
       execution::CorrectionKindV2::Reverse};
@@ -105,7 +114,7 @@ int main() {
   std::array<std::uint64_t,4> transition_cut{};
   std::array<std::uint64_t,4> anchor_cut{};
   std::optional<execution_flow::HistoricalBaselineReferenceV1>
-      saved_baseline;
+      saved_baseline,bad_reservation_baseline;
   {
     execution::ExecutionIngressJournal old(old_path,old_stream);
     execution::ExecutionIngressJournal next(next_path,next_stream);
@@ -127,14 +136,12 @@ int main() {
     const auto base=execution_flow::DurableSourceManifestV1::recover_next(
         base_path,*first,registry);
     assert(base);
-    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*base,registry);
-    execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*base,registry,
+        risk::RiskJournalOpenModeV1::CreateIfMissing,{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     oms::DurableReservationLedger oms(oms_path);
-    assert(risk.healthy() && old.healthy() && next.healthy() &&
-           oms.healthy());
+    assert(risk.healthy() && next.healthy() && oms.healthy());
     assert(risk.set_limit({1,10,99},5));
     const contracts::ExecutionIntentV1 intent{
         100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
@@ -143,7 +150,23 @@ int main() {
     assert(oms.add({1,901,1,10,7,99,4,contracts::Side::Buy})==
            oms::Status::Ok);
     assert(oms.reserve_external(91,1,901,1,801,4)==oms::Status::Ok);
-    assert(old.append(fill).ack==execution::AckLevel::BusinessApplied);
+    {
+      execution::ExecutionIngressJournal writer(old_path,old_stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},
+          [](const execution::TradeReportV1&) { return false; });
+      assert(writer.commit_raw_trade(fill).status==
+             execution::IngressAppendStatus::RawDurable);
+    }
+    {
+      execution::ExecutionIngressJournal pending(old_path,old_stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+             execution::IngressAppendStatus::ReconciliationCommitted);
+    }
+    execution::ExecutionIngressJournal old(old_path,old_stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
+    assert(old.healthy());
     assert(risk.register_fill(1,92,fill,oms,old));
     assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
            oms::Status::Ok);
@@ -154,7 +177,9 @@ int main() {
     assert(terminal && producer.close(*terminal));
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"old.grcp",77);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"old.gpc2",78);
+        dir/"old.gpc2",78,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     assert(risk_checkpoint.capture(*base,registry,risk,oms,{&old,&next},{}));
     assert(position_checkpoint.capture(1,*base,registry,oms,{},
         {&old,&next}));
@@ -185,7 +210,7 @@ int main() {
         base_path,*first,registry);
     assert(base);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream);
@@ -210,9 +235,9 @@ int main() {
         latest_path,*base,registry);
     assert(latest && latest->contains_ancestor(*base));
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*latest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting);
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -228,7 +253,9 @@ int main() {
            next.healthy() && third.healthy() && terminal && transition);
     risk::DurableRiskConsumerCheckpointV1 risk_checkpoint(dir/"current.grcp",79);
     positions::DurablePositionCheckpointV2 position_checkpoint(
-        dir/"current.gpc2",80);
+        dir/"current.gpc2",80,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,{},
+        verify_old);
     const std::vector<const execution::ExecutionIngressJournal*> sources{
         &old,&next,&third};
     assert(risk_checkpoint.capture(*latest,registry,risk,oms,sources,{}));
@@ -440,7 +467,7 @@ int main() {
         *covered);
     assert(baseline && baseline->reference().archive_cut==
                            covered->bound_cut() &&
-           baseline->reference().archive_version==2 &&
+           baseline->reference().archive_version==3 &&
            baseline->reference().baseline_version==1);
     saved_baseline=baseline->reference();
     forbidden_retired_opens.store(0);
@@ -469,6 +496,26 @@ int main() {
            static_role->path==old_path &&
            forbidden_retired_opens.load()==0);
     forbidden_retired_wal.store(nullptr);
+    // Exercise the metadata-only Risk guard with a self-consistent seal
+    // deliberately prepared from a wrongly configured publication verifier.
+    witnessed_reservation=802;
+    const auto wrong_archive=execution_flow::HistoricalFactArchiveV1::publish(
+        dir/"wrong-reservation.gha",registry,*latest,
+        {{&old,nullptr},{&next,nullptr},{&third,nullptr}});
+    assert(wrong_archive);
+    assert(!source_retirement::MaterializedBaselineV1::publish(
+        dir/"wrong-origin.ghb",*retired,*anchor,*transition,history,current,
+        *wrong_archive));
+    witnessed_reservation=801;
+    const auto wrong_proof=execution_flow::RetiredLineageProofV1::recover(
+        transition->path(),retired->path(),anchor->path(),*wrong_archive,
+        registry,*latest,anchor_cut);
+    assert(wrong_proof);
+    const auto wrong_format=execution_flow::MaterializedBaselineFormatV1::
+        publish(dir/"wrong-reservation.ghb",*wrong_proof,static_frame->payload,
+                *wrong_archive,registry,*latest);
+    assert(wrong_format);
+    bad_reservation_baseline=wrong_format->reference();
     const auto old_identity_after_baseline=old.file_identity();
     assert(old.validated_wal_cut()==old_cut_before_baseline &&
            old_identity_after_baseline &&
@@ -692,6 +739,20 @@ int main() {
     assert(!risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
         risk_path,*latest,registry,oms,*archive,forged->reference(),*proof,
         {&next,&third}));
+    assert(bad_reservation_baseline);
+    const auto wrong_archive=execution_flow::HistoricalFactArchiveV1::recover(
+        bad_reservation_baseline->archive_path,
+        bad_reservation_baseline->archive_cut);
+    assert(wrong_archive &&
+           wrong_archive->facts().front().reconciled_reservation_id==802);
+    const auto wrong_proof=execution_flow::RetiredLineageProofV1::recover(
+        dir/"old.gtrt",dir/"old.gtm4",dir/"current.gtm5",*wrong_archive,
+        registry,*latest,anchor_cut,{},
+        execution_flow::RetiredWalAccessV1::MetadataOnly);
+    assert(wrong_proof);
+    assert(!risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
+        risk_path,*latest,registry,oms,*wrong_archive,*bad_reservation_baseline,
+        *wrong_proof,{&next,&third}));
     auto restored=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
         risk_path,*latest,registry,oms,*archive,*saved_baseline,*proof,
         {&next,&third});
@@ -823,9 +884,9 @@ int main() {
         latest_path,*base,registry);
     assert(latest);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*latest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting);
+        risk::RiskJournalOpenModeV1::RecoverExisting,{},verify_old);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -842,7 +903,8 @@ int main() {
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
     positions::DurablePositionCheckpointV2 position_checkpoint(
         dir/"current.gpc2",80,
-        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+        positions::PositionCheckpointOpenModeV2::RecoverExisting,{},
+        verify_old);
     assert(risk.healthy() && old.healthy() && next.healthy() &&
            third.healthy() && oms.healthy() && terminal && transition &&
            risk_checkpoint.healthy() && position_checkpoint.healthy());
@@ -934,9 +996,10 @@ int main() {
     const risk::RiskCorrectionEvidenceV1 correction_evidence{
         nullptr,&corrections,&recovery,&oms};
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*latest,registry,
-        risk::RiskJournalOpenModeV1::RecoverExisting,{correction_evidence});
+        risk::RiskJournalOpenModeV1::RecoverExisting,{correction_evidence},
+        verify_old);
     execution::ExecutionIngressJournal old(old_path,old_stream,{},
-        execution::IngressOpenMode::RecoverExisting);
+        execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
     execution::ExecutionIngressJournal next(next_path,next_stream,{},
         execution::IngressOpenMode::RecoverExisting);
     execution::ExecutionIngressJournal third(third_path,third_stream,{},
@@ -952,7 +1015,8 @@ int main() {
         risk::RiskConsumerCheckpointOpenModeV1::RecoverExisting);
     positions::DurablePositionCheckpointV2 position_checkpoint(
         dir/"current.gpc2",80,
-        positions::PositionCheckpointOpenModeV2::RecoverExisting);
+        positions::PositionCheckpointOpenModeV2::RecoverExisting,{},
+        verify_old);
     assert(oms.healthy() && corrections.healthy() && recovery.healthy() &&
            risk.healthy() && old.healthy() && next.healthy() &&
            third.healthy() && terminal && transition &&
@@ -1058,7 +1122,7 @@ int main() {
     forbidden_retired_opens.store(0);
     auto restored=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
         risk_path,*latest,registry,oms,*archive,format->reference(),*proof,
-        {&next,&third},{{&third,&corrections,&recovery,&oms}});
+        {&next,&third},{{&third,&corrections,&recovery,&oms}},verify_old);
     assert(restored && restored->healthy() &&
            restored->reserved_lots({1,10,99})==4);
     const auto projected=positions::PositionDeltaProjectionV2::
@@ -1256,7 +1320,7 @@ int main() {
     assert(::flock(old_blocker,LOCK_UN)==0);
     {
       execution::ExecutionIngressJournal old(old_path,old_stream,{},
-          execution::IngressOpenMode::RecoverExisting);
+          execution::IngressOpenMode::RecoverExisting,{},{},verify_old);
       assert(old.healthy());
       const auto origin_position=positions::PositionDeltaProjectionV2::
           rebuild_opened(*latest,registry,oms,

@@ -343,6 +343,31 @@ std::optional<Bytes> encode_frame(const Frame& frame) {
   body.insert(body.end(),seal.begin(),seal.end());
   return body;
 }
+bool verifies_publication_sources(const HistoricalFactArchiveV1& archive,
+    const DurableIngressSourceRegistry& registry,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources) {
+  for (std::size_t i=0;i<sources.size();++i)
+    if (!sources[i] || !archive.verify_source_prefix(registry,i,*sources[i],true))
+      return false;
+  return true;
+}
+bool preserves_retired_reservations(const HistoricalFactArchiveV1& previous,
+                                    const HistoricalFactArchiveV1& latest) {
+  const auto& facts=latest.facts();
+  for (const auto& old:previous.facts()) {
+    if (!old.reconciled_reservation_id) continue;
+    const auto key=std::tie(old.source_index,old.sequence);
+    const auto found=std::lower_bound(facts.begin(),facts.end(),key,
+        [](const auto& fact,const auto& expected) {
+          return std::tie(fact.source_index,fact.sequence)<expected;
+        });
+    if (found==facts.end() ||
+        std::tie(found->source_index,found->sequence)!=key ||
+        found->reconciled_reservation_id!=old.reconciled_reservation_id)
+      return false;
+  }
+  return true;
+}
 struct VerifiedPair {
   HistoricalFactArchiveV1 archive;
   MaterializedBaselineFrameV1 baseline;
@@ -357,7 +382,9 @@ std::optional<VerifiedPair> inspect_pair(
       archive_file.path,archive_file.cut);
   const auto baseline=MaterializedBaselineFormatV1::inspect_frame(
       baseline_file.path,baseline_file.cut);
-  if (!archive || !baseline || archive->format_version()!=2 ||
+  if (!archive || !baseline ||
+      !HistoricalFactArchiveV1::supports_retired_metadata(
+          archive->format_version()) ||
       archive->registry_path()!=registry.path() ||
       !registry.verify_cut(archive->registry_cut(),
                            SourceCutMatchMode::Prefix) ||
@@ -430,14 +457,18 @@ std::optional<VerifiedChain> inspect_chain(
     const auto predecessor=inspect_chain({frame->predecessor_archive,
         frame->predecessor_baseline,*frame->predecessor_cumulative},
         registry,manifest,seen,depth+1);
-    if (!predecessor) return std::nullopt;
+    if (!predecessor || !preserves_retired_reservations(
+            predecessor->latest.archive,latest->archive))
+      return std::nullopt;
     roles=predecessor->roles;
     predecessor_latest_role=predecessor->latest.role;
     predecessor_source_count=predecessor->latest.archive.sources().size();
   } else {
     const auto predecessor=inspect_pair(frame->predecessor_archive,
         frame->predecessor_baseline,registry,manifest);
-    if (!predecessor) return std::nullopt;
+    if (!predecessor || !preserves_retired_reservations(
+            predecessor->archive,latest->archive))
+      return std::nullopt;
     roles.push_back(predecessor->role);
     predecessor_latest_role=predecessor->role;
     predecessor_source_count=predecessor->archive.sources().size();
@@ -477,7 +508,10 @@ CumulativeBaselineFormatV2::publish_extend(
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (!valid_path(path) || !manifest.matches(registry) ||
       sources.size()!=registry.sources().size() ||
-      predecessor.archive_version!=2 || latest.archive_version!=2 ||
+      !HistoricalFactArchiveV1::supports_retired_metadata(
+          predecessor.archive_version) ||
+      !HistoricalFactArchiveV1::supports_retired_metadata(
+          latest.archive_version) ||
       predecessor.baseline_version!=1 || latest.baseline_version!=1)
     return std::nullopt;
   const auto old_archive=HistoricalFactArchiveV1::recover(
@@ -491,6 +525,8 @@ CumulativeBaselineFormatV2::publish_extend(
   const auto registry_cut=registry.capture_cut();
   const auto manifest_cut=exact_cut(manifest.path());
   if (!old_archive || !new_archive || !old_frame || !new_frame ||
+      old_archive->format_version()!=predecessor.archive_version ||
+      new_archive->format_version()!=latest.archive_version ||
       !registry_cut || !manifest_cut ||
       new_archive->registry_path()!=registry.path() ||
       !registry.verify_cut(new_archive->registry_cut(),
@@ -569,11 +605,12 @@ CumulativeBaselineFormatV2::publish_extend(
       (!before_sync || before_sync(fd)==0) && ::fsync(fd)==0 &&
       sync_parent(path);
   if (okay) okay=(!before_sync || before_sync(fd)==0) &&
+      verifies_publication_sources(*new_archive,registry,sources) &&
       write_all(fd,seal) && ::fsync(fd)==0 && sync_parent(path);
   const auto self=okay ? exact_cut(path) : std::nullopt;
   std::optional<CumulativeBaselineFormatV2> result;
   if (self) result=recover({frame.latest_archive,frame.latest_baseline,
-                           {path,*self}},registry,manifest,
+                           {path,*self},latest.archive_version},registry,manifest,
       [&]() {
         std::vector<const execution::ExecutionIngressJournal*> active;
         for (std::size_t i=0;i<sources.size();++i)
@@ -581,7 +618,8 @@ CumulativeBaselineFormatV2::publish_extend(
             active.push_back(sources[i]);
         return active;
       }());
-  okay=okay && result.has_value() && post_seal_passes(post_seal_check);
+  okay=okay && result.has_value() && post_seal_passes(post_seal_check) &&
+      verifies_publication_sources(*new_archive,registry,sources);
   if (!okay && ::ftruncate(fd,static_cast<off_t>(body_size))==0 &&
       ::fsync(fd)==0) (void)sync_parent(path);
   ::close(fd);
@@ -603,7 +641,8 @@ publish_chained(
   if (!valid_path(path) || !manifest.matches(registry) ||
       sources.size()!=registry.sources().size() ||
       (operation!=1 && operation!=2) ||
-      latest.archive_version!=2 || latest.baseline_version!=1)
+      !HistoricalFactArchiveV1::supports_retired_metadata(
+          latest.archive_version) || latest.baseline_version!=1)
     return std::nullopt;
   std::set<std::size_t> prior_indices;
   const auto prior_frame=read_frame(predecessor.cumulative);
@@ -622,6 +661,7 @@ publish_chained(
       latest.baseline_path,latest.baseline_cut);
   const auto manifest_cut=exact_cut(manifest.path());
   if (!verified_predecessor || !archive || !baseline || !manifest_cut ||
+      archive->format_version()!=latest.archive_version ||
       archive->sources().size()!=sources.size() ||
       !registry.verify_cut(archive->registry_cut(),SourceCutMatchMode::Exact))
     return std::nullopt;
@@ -688,6 +728,7 @@ publish_chained(
       (!before_sync || before_sync(fd)==0) && ::fsync(fd)==0 &&
       sync_parent(path);
   if (okay) okay=(!before_sync || before_sync(fd)==0) &&
+      verifies_publication_sources(*archive,registry,sources) &&
       write_all(fd,seal) && ::fsync(fd)==0 && sync_parent(path);
   const auto self=okay ? exact_cut(path) : std::nullopt;
   std::optional<CumulativeBaselineFormatV2> result;
@@ -698,10 +739,12 @@ publish_chained(
     for (std::size_t i=0;i<sources.size();++i)
       if (!retired.contains(i)) active.push_back(sources[i]);
     result=CumulativeBaselineFormatV2::recover(
-        {frame.latest_archive,frame.latest_baseline,{path,*self},2,1,3},
+        {frame.latest_archive,frame.latest_baseline,{path,*self},
+         latest.archive_version,1,3},
         registry,manifest,active);
   }
-  okay=okay && result.has_value() && post_seal_passes(post_seal_check);
+  okay=okay && result.has_value() && post_seal_passes(post_seal_check) &&
+      verifies_publication_sources(*archive,registry,sources);
   if (!okay && ::ftruncate(fd,static_cast<off_t>(body_size))==0 &&
       ::fsync(fd)==0) (void)sync_parent(path);
   ::close(fd);
@@ -746,7 +789,8 @@ CumulativeBaselineFormatV2::recover(
     const std::vector<const execution::ExecutionIngressJournal*>&
         active_sources) {
   runtime::RetirementPublicationFenceV1 publication_guard;
-  if (reference.archive_version!=2 || reference.baseline_version!=1 ||
+  if (!HistoricalFactArchiveV1::supports_retired_metadata(
+          reference.archive_version) || reference.baseline_version!=1 ||
       (reference.cumulative_version!=2 &&
        reference.cumulative_version!=3)) return std::nullopt;
   const auto top_frame=read_frame(reference.cumulative);
@@ -761,6 +805,8 @@ CumulativeBaselineFormatV2::recover(
         chain->roles.size()>registry_cut->sources.size())
       return std::nullopt;
     const auto& archive=chain->latest.archive;
+    if (archive.format_version()!=reference.archive_version)
+      return std::nullopt;
     for (std::size_t i=0;i<archive.sources().size();++i) {
       const auto& saved=archive.sources()[i].prefix;
       const auto& current=registry_cut->sources[i];
@@ -848,7 +894,10 @@ CumulativeBaselineFormatV2::recover(
   const auto new_baseline=MaterializedBaselineFormatV1::inspect_frame(
       frame->latest_baseline.path,frame->latest_baseline.cut);
   if (!old_archive || !new_archive || !old_baseline || !new_baseline ||
-      old_archive->format_version()!=2 || new_archive->format_version()!=2 ||
+      !HistoricalFactArchiveV1::supports_retired_metadata(
+          old_archive->format_version()) ||
+      new_archive->format_version()!=reference.archive_version ||
+      !preserves_retired_reservations(*old_archive,*new_archive) ||
       old_baseline->lineage[3].path!=old_archive->path() ||
       old_baseline->lineage[3].cut!=old_archive->bound_cut() ||
       new_baseline->lineage[3].path!=new_archive->path() ||

@@ -251,7 +251,8 @@ std::optional<std::uint32_t> named_prefix_crc(
   return okay ? std::optional<std::uint32_t>(~crc) : std::nullopt;
 }
 
-void encode_fact(Bytes& b,const HistoricalArchiveFactV1& fact) {
+void encode_fact(Bytes& b,const HistoricalArchiveFactV1& fact,
+                 std::uint16_t version) {
   u32(b,static_cast<std::uint32_t>(fact.source_index));
   u8(b,static_cast<std::uint8_t>(fact.value.index()));
   u64(b,fact.sequence);
@@ -263,6 +264,7 @@ void encode_fact(Bytes& b,const HistoricalArchiveFactV1& fact) {
     u64(b,trade->instrument_id);
     u8(b,static_cast<std::uint8_t>(trade->side));
     u64(b,trade->quantity_lots);i64(b,trade->price_ticks);
+    if (version==3) u64(b,fact.reconciled_reservation_id);
   } else if (const auto* cancel=
                  std::get_if<contracts::ExternalCancelConfirmedV1>(
                      &fact.value)) {
@@ -304,7 +306,8 @@ void encode_fact(Bytes& b,const HistoricalArchiveFactV1& fact) {
   }
 }
 
-std::optional<HistoricalArchiveFactV1> decode_fact(Reader& r) {
+std::optional<HistoricalArchiveFactV1> decode_fact(
+    Reader& r,std::uint16_t version) {
   HistoricalArchiveFactV1 fact;
   fact.source_index=r.u32();
   const auto kind=r.u8();
@@ -318,6 +321,7 @@ std::optional<HistoricalArchiveFactV1> decode_fact(Reader& r) {
     trade.instrument_id=r.u64();
     trade.side=static_cast<contracts::Side>(r.u8());
     trade.quantity_lots=r.u64();trade.price_ticks=r.i64();
+    if (version==3) fact.reconciled_reservation_id=r.u64();
     fact.value=trade;
   } else if (kind==1) {
     contracts::ExternalCancelConfirmedV1 cancel;
@@ -533,8 +537,17 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
       candidate.facts_.push_back({i,sequence,std::move(value),
                                   correction_cut,{},0});
     };
-    for (const auto& trade:input.ingress->ledger().snapshot())
-      add(trade.envelope.producer_sequence,trade);
+    for (const auto& trade:input.ingress->ledger().snapshot()) {
+      const auto sequence=trade.envelope.producer_sequence;
+      add(sequence,trade);
+      if (input.ingress->recovered_via_reconciliation(sequence)) {
+        const auto reservation=input.ingress->reconciled_external_reservation(
+            trade);
+        if (!reservation) return std::nullopt;
+        candidate.facts_.back().reconciled_reservation_id=*reservation;
+        candidate.format_version_=3;
+      }
+    }
     for (const auto& cancel:input.ingress->cancel_facts_snapshot())
       add(cancel.envelope.producer_sequence,cancel);
     for (const auto& event:input.ingress->non_economic_snapshot())
@@ -572,7 +585,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
 
   Bytes body{'G','H','A','1'};
   u32(body,0); // frame length
-  u16(body,2);
+  u16(body,candidate.format_version_);
   u32(body,static_cast<std::uint32_t>(candidate.sources_.size()));
   u32(body,static_cast<std::uint32_t>(candidate.facts_.size()));
   put_path(body,candidate.registry_path_);
@@ -592,7 +605,8 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
     u32(body,cut.crc32);u64(body,cut.classified_sequence);
     for (const auto value:source.wal_times) u64(body,value);
   }
-  for (const auto& fact:candidate.facts_) encode_fact(body,fact);
+  for (const auto& fact:candidate.facts_)
+    encode_fact(body,fact,candidate.format_version_);
   if (body.size()>kMaxFile-kSealSize-8 ||
       body.size()>std::numeric_limits<std::uint32_t>::max()-8)
     return std::nullopt;
@@ -611,9 +625,27 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
   write_all(fd,body,okay);
   okay=okay && (!before_sync || before_sync(fd)==0) &&
        ::fsync(fd)==0 && same_file(fd,file) && sync_parent(file);
-  if (okay) write_all(fd,seal,okay);
+  const auto sources_match=[&] {
+    if (!registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) ||
+        !manifest.matches(registry) ||
+        !correction_evidence_matches(candidate.facts_))
+      return false;
+    for (std::size_t i=0;i<inputs.size();++i)
+      if (!candidate.verify_source_prefix(registry,i,*inputs[i].ingress,true) ||
+          wal_times(candidate.sources_[i].prefix)!=
+              candidate.sources_[i].wal_times)
+        return false;
+    return std::all_of(candidate.sources_.begin(),candidate.sources_.end(),
+        [&](const auto& source) {
+          return wal_times(source.prefix)==source.wal_times;
+        }) && registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
+        manifest.matches(registry) && correction_evidence_matches(candidate.facts_);
+  };
   okay=okay && (!before_sync || before_sync(fd)==0) &&
-       ::fsync(fd)==0 && same_file(fd,file) && sync_parent(file);
+       sources_match() && same_file(fd,file);
+  const bool seal_attempted=okay;
+  if (seal_attempted) write_all(fd,seal,okay);
+  okay=okay && ::fsync(fd)==0 && same_file(fd,file) && sync_parent(file);
   struct stat info{};
   okay=okay && ::fstat(fd,&info)==0 && info.st_size>=0 &&
        static_cast<std::uint64_t>(info.st_size)==body.size()+seal.size();
@@ -621,23 +653,15 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::publish(
       static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino),
       static_cast<std::uint64_t>(body.size()+seal.size()),0};
+  const auto recovered=okay && sources_match() ? recover(file) : std::nullopt;
+  okay=recovered && recovered->self_[0]==expected[0] &&
+      recovered->self_[1]==expected[1] && recovered->self_[2]==expected[2] &&
+      recovered->format_version_==candidate.format_version_;
+  if (!okay && seal_attempted &&
+      ::ftruncate(fd,static_cast<off_t>(body.size()))==0 &&
+      ::fsync(fd)==0) (void)sync_parent(file);
   ::close(fd);
-  if (!okay || !registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) ||
-      !manifest.matches(registry) ||
-      !correction_evidence_matches(candidate.facts_))
-    return std::nullopt;
-  for (std::size_t i=0;i<inputs.size();++i)
-    if (!verify_active_source_prefix_v1(
-            registry,candidate.sources_[i].prefix,*inputs[i].ingress) ||
-        wal_times(candidate.sources_[i].prefix)!=
-            candidate.sources_[i].wal_times)
-      return std::nullopt;
-  auto recovered=recover(file);
-  if (!recovered || recovered->self_[0]!=expected[0] ||
-      recovered->self_[1]!=expected[1] ||
-      recovered->self_[2]!=expected[2])
-    return std::nullopt;
-  return recovered;
+  return okay ? recovered : std::nullopt;
 }
 
 std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
@@ -680,7 +704,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
   const auto version=header.u16();
   const auto source_count=header.u32();
   const auto fact_count=header.u32();
-  if (!header.okay || (version!=1 && version!=2) || !source_count ||
+  if (!header.okay || (version!=1 && !supports_retired_metadata(version)) || !source_count ||
       source_count>kMaxSources || !fact_count ||
       fact_count>kMaxFacts ||
       frame_size<26 || frame_size+kSealSize!=bytes.size())
@@ -720,7 +744,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
     source.prefix.device=r.u64();source.prefix.inode=r.u64();
     source.prefix.byte_size=r.u64();source.prefix.crc32=r.u32();
     source.prefix.classified_sequence=r.u64();
-    if (version==2) {
+    if (supports_retired_metadata(version)) {
       for (auto& value:source.wal_times) value=r.u64();
       if (source.wal_times[0]==0 || source.wal_times[2]==0 ||
           source.wal_times[1]>=1000000000ULL ||
@@ -733,7 +757,7 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
     result.sources_.push_back(std::move(source));
   }
   for (std::uint32_t i=0;i<fact_count;++i) {
-    const auto fact=decode_fact(r);
+    const auto fact=decode_fact(r,version);
     if (!fact) return std::nullopt;
     result.facts_.push_back(*fact);
   }
@@ -747,13 +771,35 @@ std::optional<HistoricalFactArchiveV1> HistoricalFactArchiveV1::recover(
 bool HistoricalFactArchiveV1::verify_source_prefix(
     const DurableIngressSourceRegistry& registry,
     std::size_t source_index,
-    const execution::ExecutionIngressJournal& source) const {
+    const execution::ExecutionIngressJournal& source,
+    bool require_v9_attestations) const {
   if (source_index>=sources_.size() ||
       registry.path()!=registry_path_ ||
       !registry.verify_cut(registry_cut_,SourceCutMatchMode::Prefix))
     return false;
-  return verify_active_source_prefix_v1(
-      registry,sources_[source_index].prefix,source);
+  if (format_version_!=3 && !require_v9_attestations)
+    return verify_active_source_prefix_v1(
+        registry,sources_[source_index].prefix,source);
+  const auto cut=source.validated_wal_cut();
+  if (!cut || !verify_active_source_prefix_v1(
+          registry,sources_[source_index].prefix,source))
+    return false;
+  const auto first=std::lower_bound(facts_.begin(),facts_.end(),source_index,
+      [](const auto& fact,std::size_t index) { return fact.source_index<index; });
+  for (auto it=first;it!=facts_.end() && it->source_index==source_index;++it) {
+    const auto& fact=*it;
+    const auto* trade=std::get_if<execution::TradeReportV1>(&fact.value);
+    if (!trade) continue;
+    if (source.recovered_via_reconciliation(fact.sequence)) {
+      const auto reservation=source.reconciled_external_reservation(*trade);
+      if (!reservation || *reservation!=fact.reconciled_reservation_id)
+        return false;
+    } else if (fact.reconciled_reservation_id) {
+      return false;
+    }
+  }
+  return source.observed_wal_matches_disk(*cut) &&
+         registry.verify_cut(registry_cut_,SourceCutMatchMode::Prefix);
 }
 
 } // namespace gtrader::execution_flow
