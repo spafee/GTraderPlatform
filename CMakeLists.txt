@@ -583,6 +583,10 @@ if(BUILD_TESTING)
     COMMAND gtrader_owner_durable_boundary_v1_test)
   set_tests_properties(owner_durable_grc1_ack_lost_v1 PROPERTIES
     ENVIRONMENT "GTRADER_TEST_GRC1_ACK_LOST=1")
+  add_test(NAME owner_durable_ready_recover_v1
+    COMMAND gtrader_owner_durable_boundary_v1_test)
+  set_tests_properties(owner_durable_ready_recover_v1 PROPERTIES
+    ENVIRONMENT "GTRADER_TEST_READY_RECOVER=1")
   target_link_libraries(gtrader_durable_route_outbox_v1_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
