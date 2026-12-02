@@ -331,7 +331,13 @@ bool PositionDeltaProjectionV2::baseline_matches() const {
          !archive->verify_source_prefix(*state.registry,i,*source)))
       return false;
   }
-  return state.oms->journal_position()==state.oms_cut;
+  for (std::size_t i=0;i<state.active_sources.size();++i) {
+    const auto* source=state.active_sources[i];
+    if (source && !source->observed_wal_matches_disk(state.wal_cuts[i]))
+      return false;
+  }
+  return state.manifest->matches(*state.registry) &&
+         state.oms->journal_position()==state.oms_cut;
 }
 
 std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild(
@@ -586,6 +592,13 @@ PositionDeltaProjectionV2::rebuild_opened(
         lock.journal->validated_durable_cut(
             lock.journal->records().front())!=lock.logical_cut)
       return std::nullopt;
+  // A later source verifier can advance an earlier source. Compare all
+  // original cuts again without invoking any verifier before publication.
+  for (const auto* source:sources)
+    if (!source->observed_wal_matches_disk(wal_cuts.at(key(source->stream()))))
+      return std::nullopt;
+  if (!manifest.matches(registry) ||
+      oms.journal_position()!=oms_position) return std::nullopt;
   std::sort(token.sources.begin(),token.sources.end(),[&](const auto& a,
       const auto& b) { return key(a.stream)<key(b.stream); });
   result.executions_.assign(executions.begin(),executions.end());
@@ -615,6 +628,12 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
     const execution::DurableCorrectionJournalV2& corrections,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableCorrectionRecoveryV2* checkpoint) {
+  const auto oms_position=oms.journal_position();
+  const auto logical_position=corrections.journal_position();
+  const auto recovery_position=checkpoint ? checkpoint->journal_position() :
+                                            std::nullopt;
+  if (!oms_position || !logical_position ||
+      (checkpoint && !recovery_position)) return std::nullopt;
   const auto original_cut=original_ingress.validated_wal_cut();
   const bool shared_source=&original_ingress==&correction_ingress;
   const auto correction_cut=shared_source ? original_cut :
@@ -669,7 +688,8 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
        !checkpoint->path_identity_matches() ||
        corrections.records().size()!=1)) return std::nullopt;
   std::optional<std::array<std::uint64_t,3>> logical_cut;
-  for (const auto& correction:corrections.records()) {
+  const auto records=corrections.records();
+  for (const auto& correction:records) {
     logical_cut=corrections.validated_durable_cut(correction);
     if (!logical_cut || !correction_ingress.validated_raw_correction_cut(
             correction)) return std::nullopt;
@@ -758,14 +778,25 @@ std::optional<PositionDeltaProjectionV2> PositionDeltaProjectionV2::rebuild_chec
       correction_ingress.last_durable_sequence()!=durable ||
       (checkpoint && !checkpoint->path_identity_matches()))
     return std::nullopt;
-  if (!corrections.records().empty()) {
-    const auto& correction=corrections.records().front();
-    if (corrections.validated_durable_cut(correction)!=logical_cut ||
-        !correction_ingress.validated_raw_correction_cut(correction) ||
+  if (!records.empty()) {
+    const auto& correction=records.front();
+    if (!correction_ingress.validated_raw_correction_cut(correction) ||
         (durably_classified &&
-         correction_ingress.validated_classification_cut(correction)!=logical_cut))
+         correction_ingress.validated_classification_cut(correction)!=logical_cut) ||
+        corrections.validated_durable_cut(correction)!=logical_cut)
       return std::nullopt;
   }
+  if (checkpoint) {
+    const auto current_recovery=records.empty() ? checkpoint->journal_position()
+                                                : checkpoint->validated_checkpoint_cut();
+    if (current_recovery!=recovery_position) return std::nullopt;
+  }
+  if (!original_ingress.observed_wal_matches_disk(*original_cut) ||
+      (!shared_source &&
+       !correction_ingress.observed_wal_matches_disk(*correction_cut)) ||
+      oms.journal_position()!=oms_position ||
+      corrections.journal_position()!=logical_position)
+    return std::nullopt;
   return result;
 }
 std::optional<std::int64_t> PositionDeltaProjectionV2::delta_lots(

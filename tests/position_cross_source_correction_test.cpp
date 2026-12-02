@@ -9,13 +9,154 @@
 #include <array>
 #include <cerrno>
 #include <filesystem>
+#include <functional>
 #include <fcntl.h>
 #include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
 
+void test_position_rejects_source_changes_during_final_verification() {
+  using namespace gtrader;
+  using namespace execution;
+  std::string pattern="/tmp/gtrader-position-source-cut-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const IngressStreamV1 original_stream{1,90,7,42};
+  const IngressStreamV1 reconciled_stream{1,91,7,43};
+  const TradeReportV1 trade{{800,1,7,91,1,80,81,1},501,902,1,10,4002,7,99,
+      contracts::Side::Buy,2,110};
+  const auto path=dir/"reconciled.gtw";
+  ExecutionIngressJournal original(dir/"original.gtw",original_stream);
+  execution_flow::DurableIngressSourceRegistry registry(dir/"registry.gts");
+  assert(registry.register_source(original));
+  assert(original.append_non_economic({700,1,7,90,1,70,71,1}).ack==
+         AckLevel::BusinessApplied);
+  {
+    ExecutionIngressJournal raw(path,reconciled_stream,{},
+        IngressOpenMode::CreateIfMissing,{},
+        [](const TradeReportV1&) { return false; });
+    assert(registry.register_source(raw));
+    assert(raw.commit_raw_trade(trade).status==IngressAppendStatus::RawDurable);
+  }
+  const auto manifest=execution_flow::DurableSourceManifestV1::publish(
+      dir/"manifest.gtm",1,registry,{original_stream,reconciled_stream});
+  assert(manifest);
+  oms::DurableReservationLedger oms(dir/"orders.omj");
+  unsigned calls=0;
+  unsigned invoke_at=0;
+  std::function<void()> change;
+  const auto verifier=[&](const TradeReportV1& candidate,
+                          const IngressReconciliationWitnessV1& witness) {
+    if (++calls==invoke_at && change) change();
+    using Verification=IngressReconciliationVerificationV1;
+    if (candidate.execution_id!=trade.execution_id ||
+        witness.authority_bytes!=std::vector<std::uint8_t>{1})
+      return Verification(false);
+    return Verification::for_external_reservation(801);
+  };
+  {
+    ExecutionIngressJournal pending(path,reconciled_stream,{},
+        IngressOpenMode::RecoverExisting,{},{},verifier);
+    const auto cut=pending.validated_unclassified_raw_cut();
+    assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+           IngressAppendStatus::ReconciliationCommitted);
+  }
+  ExecutionIngressJournal reconciled(path,reconciled_stream,{},
+      IngressOpenMode::RecoverExisting,{},{},verifier);
+  const auto project=[&] {
+    return positions::PositionDeltaProjectionV2::rebuild_opened(
+        *manifest,registry,oms,{}, {&original,&reconciled});
+  };
+  calls=0;
+  const auto before=project();
+  assert(before && before->snapshot_token() && calls>=2);
+  invoke_at=calls;
+  calls=0;
+  change=[&] {
+    assert(original.append_non_economic({701,1,7,90,2,71,72,1}).ack==
+           AckLevel::BusinessApplied);
+  };
+  assert(!project() && original.last_durable_sequence()==2);
+  calls=0;
+  change=[&] {
+    assert(oms.add({1,903,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  };
+  assert(!project() && oms.snapshot(1,903));
+  change={};
+  const auto after=project();
+  assert(after && after->snapshot_token() &&
+         after->snapshot_token()->sources.front().durable_sequence==2 &&
+         after->delta_lots(1,10,99)==2);
+
+  const auto gtc_path=dir/"correction.gtc";
+  const auto gtr_path=dir/"recovery.gtr";
+  auto corrections=std::make_unique<DurableCorrectionJournalV2>(gtc_path);
+  const auto project_one=[&] {
+    return positions::PositionDeltaProjectionV2::rebuild(
+        reconciled,*corrections,oms);
+  };
+  calls=0;
+  assert(project_one());
+  invoke_at=calls;
+  calls=0;
+  change=[&] {
+    assert(oms.add({1,904,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  };
+  assert(!project_one() && oms.snapshot(1,904));
+  change={};
+  const auto updated=project_one();
+  assert(updated && updated->delta_lots(1,10,99)==2);
+
+  assert(oms.add({1,902,1,10,7,99,2,contracts::Side::Buy})==oms::Status::Ok);
+  assert(oms.reserve_external(91,1,902,1,801,2)==oms::Status::Ok);
+  assert(oms.apply_external_fill_v2(92,1,7,4002,801,501,2)==oms::Status::Ok);
+  const ExecutionTargetKeyV2 target{1,7,4002,501};
+  const SourceEventKeyV2 original_key{1,91,7,43,800};
+  const SourceEventKeyV2 correction_key{1,91,7,43,801};
+  ExecutionCorrectionV2 reverse{
+      801,1,7,91,43,2,900,800,target,0,1,CorrectionKindV2::Reverse};
+  reverse.source_key=correction_key;
+  reverse.target_source_key=original_key;
+  const auto binding=execution_flow::bind_correction_file(
+      {target,original_key,correction_key,900,93},*corrections);
+  assert(binding);
+  execution_flow::DurableCorrectionRecoveryV2 checkpoint(gtr_path,*binding);
+  assert(reconciled.commit_raw_correction(reverse).ack==AckLevel::DurableCommitted);
+  assert(corrections->commit(reverse)==CorrectionStatusV2::DurableCommitted);
+  corrections.reset();
+  corrections=std::make_unique<DurableCorrectionJournalV2>(gtc_path,
+      CorrectionJournalOpenModeV2::RecoverExisting,binding->correction_file);
+  assert(checkpoint.reconcile(reconciled,*corrections,oms)==
+         execution_flow::CorrectionFlowStatusV2::Applied);
+  const auto project_correction=[&] {
+    return positions::PositionDeltaProjectionV2::rebuild(
+        reconciled,*corrections,oms,checkpoint);
+  };
+  calls=0;
+  const auto reversed=project_correction();
+  assert(reversed && reversed->delta_lots(1,10,99)==0);
+  invoke_at=calls;
+  const int fd=::open(gtr_path.c_str(),O_RDWR);
+  const auto marker_byte=static_cast<off_t>(std::filesystem::file_size(gtr_path)-1);
+  std::uint8_t saved{};
+  assert(fd>=0 && ::pread(fd,&saved,1,marker_byte)==1);
+  const auto damaged=static_cast<std::uint8_t>(saved^1U);
+  calls=0;
+  change=[&] {
+    assert(::pwrite(fd,&damaged,1,marker_byte)==1 && ::fsync(fd)==0);
+  };
+  assert(!project_correction());
+  assert(calls==invoke_at);
+  change={};
+  assert(::pwrite(fd,&saved,1,marker_byte)==1 && ::fsync(fd)==0 &&
+         ::close(fd)==0);
+  assert(project_correction());
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
+  test_position_rejects_source_changes_during_final_verification();
   using namespace gtrader;
   namespace fs=std::filesystem;
   std::string pattern="/tmp/gtrader-position-cross-source-XXXXXX";
