@@ -20,7 +20,7 @@ All values are unsigned integer lots with instrument-specific units; do not use 
 
 Idempotency is scoped to \`(tenant,command_id)\`. An exact retry of a successful command returns \`Replay\`; an exact retry of a rejected command returns its first rejection, even if order state has since changed. Different arguments with the same ID return \`IdempotencyConflict\`. Rejected commands with valid IDs are recorded, including \`NoCapacity\` and \`NotFound\` (client must use a *new* ID for a different admission attempt). In direct ReservationLedger use, this result cache is process-local; the durable wrapper journals results and rebuilds it after restart. OMS \`Side\` is the same strong type as \`contracts::Side\` used by Crossing and execution facts. Reservation IDs are tenant-scoped and tombstoned after release. Order revision mismatches are rejected. Internal pair allocation uses one local mutex; this is NOT a cross-node atomic commit. Distinct account/venue/instrument and buy/sell validation are minimal checks, NOT authorization.
 
-## Consequences / limitations
+## Boundaries of the first implementation
 - Not connected to risk tokens, compliance authorization, a real gateway or settlement. The offline flow validates normalized Ledger facts; it does not authenticate a venue feed.
 - The local OMS journal supports restart replay, but not fencing across failover, live cancel-replace across revisions or floating risk reservations.
 - In the simulator, external holds remain until explicit release, confirmed fill, or cancel confirmation. Do not infer a market acknowledgment from an OMS request.
@@ -46,4 +46,6 @@ The next simulator slice adds an external cancel-pending lifecycle. `request_can
 
 If a BusinessApplied fact was delayed in application until after a simulated cancel confirmation, its quantity is reclassified from that reservation's cancelled residual to executed. This preserves the order quantity invariant and avoids a Ledger/OMS mismatch; the correction is bounded by the reservation's remaining cancelled quantity and execution ID deduplication. A venue adapter must establish the authoritative event order before using cancel confirmation in production. The test does not establish that a real venue can report a fill after its cancel acknowledgment.
 
-The current writer emits V2 frames and recovery reads V1/V2 of the same explicitly encoded layout; this is a compatibility exercise, not evidence of arbitrary future schema migration. This local WAL is not a replicated OMS, real venue adapter or production authorization. It still needs stronger real-storage fault evidence, cross-host fencing, venue identity rules and operational compaction/retention policy.
+## Current contract references
+
+[OMJ1 compatibility](../interfaces/OMS_DURABLE_COMMANDS_V2.md) specifies the supported frame versions and current writer choices. [Simulated OMS and execution flow](../interfaces/EXECUTION_FLOW_V1.md) specifies identity scopes, linked authorities and the current local acceptance evidence.
