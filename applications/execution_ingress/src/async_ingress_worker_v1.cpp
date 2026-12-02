@@ -182,8 +182,11 @@ void AsyncIngressWorkerV1::run() noexcept {
                       EconomicAdmissionStatusV1::Authorized;
                 }) : std::function<bool(const TradeReportV1&)>{});
     if (!journal.healthy()) {
+      recovered_unclassified_=journal.unclassified_raw_report();
       const auto recovery=journal.recovery_status();
       start_status_.store(
+          recovery==JournalRecoveryStatus::UnclassifiedRaw ?
+              AsyncIngressStartStatusV1::UnclassifiedRaw :
           recovery==JournalRecoveryStatus::WriterBusy ?
               AsyncIngressStartStatusV1::WriterBusy :
           recovery==JournalRecoveryStatus::SourceMismatch ?
@@ -304,22 +307,12 @@ void AsyncIngressWorkerV1::run() noexcept {
       completion.economic=request.economic;
       if (request.economic) {
         if (hooks_.strict_economic_admission) {
-          const auto admission=hooks_.admit_economic(request.report);
-          if (admission!=EconomicAdmissionStatusV1::Authorized) {
-            completion.status=admission==EconomicAdmissionStatusV1::Rejected ?
-                AsyncIngressCompletionStatusV1::Rejected :
-                AsyncIngressCompletionStatusV1::Unavailable;
-            if (admission==EconomicAdmissionStatusV1::Unavailable)
-              faulted_.store(true,std::memory_order_release);
-            completions_[completion_tail%completions_.size()]=completion;
-            completion_tail_.store(completion_tail+1,std::memory_order_release);
-            inflight_event_id_.store(0,std::memory_order_release);
-            if (admission==EconomicAdmissionStatusV1::Unavailable) return;
-            continue;
-          }
+          completion.result=journal.commit_raw_trade(request.report);
+        } else {
+          completion.result=journal.commit_durable(request.report);
         }
-        completion.result=journal.commit_durable(request.report);
-        if (completion.result.status==IngressAppendStatus::DurableCommitted &&
+        if ((completion.result.status==IngressAppendStatus::RawDurable ||
+             completion.result.status==IngressAppendStatus::DurableCommitted) &&
             completion.result.ack==AckLevel::DurableCommitted) {
           if (hooks_.entered_after_durable)
             hooks_.entered_after_durable->store(true,
@@ -329,17 +322,8 @@ void AsyncIngressWorkerV1::run() noexcept {
                  !stop_requested_.load(std::memory_order_acquire))
             std::this_thread::yield();
           if (stop_requested_.load(std::memory_order_acquire)) return;
-          if (hooks_.strict_economic_admission &&
-              hooks_.admit_economic(request.report)!=
-                  EconomicAdmissionStatusV1::Authorized) {
-            completion.status=AsyncIngressCompletionStatusV1::DurableUnapplied;
-            faulted_.store(true,std::memory_order_release);
-            completions_[completion_tail%completions_.size()]=completion;
-            completion_tail_.store(completion_tail+1,std::memory_order_release);
-            inflight_event_id_.store(0,std::memory_order_release);
-            return;
-          }
-          completion.result=journal.apply_committed();
+          completion.result=hooks_.strict_economic_admission ?
+              journal.classify_raw_trade() : journal.apply_committed();
         }
       } else {
         completion.result=journal.append_non_economic(
@@ -371,6 +355,12 @@ void AsyncIngressWorkerV1::run() noexcept {
       } else if (result.status==IngressAppendStatus::Replay &&
                  result.ack==AckLevel::BusinessApplied) {
         completion.status=AsyncIngressCompletionStatusV1::Replay;
+      } else if (result.status==IngressAppendStatus::AdmissionUnavailable &&
+                 result.ack==AckLevel::DurableCommitted &&
+                 hooks_.strict_economic_admission) {
+        completion.status=
+            AsyncIngressCompletionStatusV1::RawDurableUnclassified;
+        faulted_.store(true,std::memory_order_release);
       } else if (result.ack==AckLevel::DurableCommitted) {
         completion.status=AsyncIngressCompletionStatusV1::DurableUnapplied;
         faulted_.store(true,std::memory_order_release);

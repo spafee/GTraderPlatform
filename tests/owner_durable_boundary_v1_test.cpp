@@ -749,13 +749,22 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
       assert(wrong_new && resolver.resolve(*wrong_new).status!=
              execution_projection::ResolveStatusV1::Resolved);
       assert(wrong_new->status==
-             execution::AsyncIngressCompletionStatusV1::Rejected &&
+             execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
              !wrong_new->cut);
       restarted.stop();
       execution::ExecutionIngressJournal inspect(
           ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
-          ingress_file);
-      assert(inspect.healthy() && inspect.ledger().snapshot().size()==1);
+          ingress_file,[&](const execution::TradeReportV1& candidate) {
+            return admit_report(candidate)==
+                execution::EconomicAdmissionStatusV1::Authorized;
+          });
+      assert(!inspect.healthy() &&
+             inspect.recovery_status()==
+                 execution::JournalRecoveryStatus::UnclassifiedRaw &&
+             inspect.unclassified_raw_report() &&
+             inspect.unclassified_raw_report()->execution_id==603 &&
+             inspect.ledger().snapshot().empty() &&
+             !inspect.validated_complete_prefix_cut());
       return;
     }
     replay_seen.store(true,std::memory_order_release);

@@ -180,11 +180,13 @@ int main() {
     assert(no_validator.start()==
            execution::AsyncIngressStartStatusV1::InvalidConfig);
     std::atomic<execution::EconomicAdmissionStatusV1> admission{
-        execution::EconomicAdmissionStatusV1::Rejected};
+        execution::EconomicAdmissionStatusV1::Authorized};
     std::atomic<bool> checked_on_worker{false};
+    std::atomic<bool> pause_before_pop{false};
     const auto owner=std::this_thread::get_id();
     execution::AsyncIngressWorkerHooksV1 hooks;
     hooks.strict_economic_admission=true;
+    hooks.pause_before_pop=&pause_before_pop;
     hooks.admit_economic=[&](const execution::TradeReportV1&) {
       checked_on_worker.store(std::this_thread::get_id()!=owner,
                               std::memory_order_release);
@@ -197,35 +199,47 @@ int main() {
     const auto first=trade(71,1,571);
     assert(strict.try_submit_trade(first)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
-    const auto denied=wait_for<execution::AsyncIngressCompletionV1>(
-        [&] { return strict.try_poll(); });
-    assert(denied && denied->status==
-           execution::AsyncIngressCompletionStatusV1::Rejected &&
-           !denied->cut && checked_on_worker.load());
-    admission.store(execution::EconomicAdmissionStatusV1::Authorized);
-    assert(strict.try_submit_trade(first)==
-           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto allowed=wait_for<execution::AsyncIngressCompletionV1>(
         [&] { return strict.try_poll(); });
     assert(allowed && allowed->status==
            execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
-           allowed->cut && allowed->cut->prefix.sequence==1);
-    strict.stop();
+           allowed->cut && allowed->cut->prefix.sequence==1 &&
+           checked_on_worker.load());
     admission.store(execution::EconomicAdmissionStatusV1::Rejected);
+    pause_before_pop.store(true,std::memory_order_release);
+    assert(strict.try_submit_trade(trade(72,2,572))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    assert(strict.try_submit_trade(trade(73,3,573))==
+           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+    pause_before_pop.store(false,std::memory_order_release);
+    const auto denied=wait_for<execution::AsyncIngressCompletionV1>(
+        [&] { return strict.try_poll(); });
+    assert(denied && denied->status==
+           execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
+           !denied->cut && strict.faulted());
+    strict.stop();
+    const auto unresolved=strict.unresolved_event_ids();
+    assert(unresolved.size()==1 && unresolved[0]==73);
+    admission.store(execution::EconomicAdmissionStatusV1::Authorized);
     execution::AsyncIngressWorkerV1 tainted(
         strict_path,stream,strict_identity,2,2,4,hooks);
     assert(tainted.start()==
-           execution::AsyncIngressStartStatusV1::SourceMismatch);
-    admission.store(execution::EconomicAdmissionStatusV1::Authorized);
+           execution::AsyncIngressStartStatusV1::UnclassifiedRaw);
+    assert(tainted.recovered_unclassified_raw() &&
+           tainted.recovered_unclassified_raw()->execution_id==572);
     execution::AsyncIngressWorkerV1 recovered_strict(
         strict_path,stream,strict_identity,2,2,4,hooks);
     assert(recovered_strict.start()==
-           execution::AsyncIngressStartStatusV1::Ready);
+           execution::AsyncIngressStartStatusV1::UnclassifiedRaw);
     recovered_strict.stop();
     execution::ExecutionIngressJournal inspect(
         strict_path,stream,{},execution::IngressOpenMode::RecoverExisting,
-        strict_identity);
-    assert(inspect.healthy() && inspect.ledger().snapshot().size()==1);
+        strict_identity,[](const execution::TradeReportV1&) {
+          return true;
+        });
+    assert(!inspect.healthy() && inspect.ledger().snapshot().empty() &&
+           inspect.last_classified_sequence()==0 &&
+           !inspect.validated_complete_prefix_cut());
   }
   {
     const auto changed_path=std::filesystem::path(directory)/"changed.gtw";
@@ -263,7 +277,7 @@ int main() {
     const auto withheld=wait_for<execution::AsyncIngressCompletionV1>(
         [&] { return changed.try_poll(); });
     assert(withheld && withheld->status==
-           execution::AsyncIngressCompletionStatusV1::DurableUnapplied &&
+           execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
            !withheld->cut && changed.faulted());
     changed.stop();
     execution::ExecutionIngressJournal inspect(
@@ -272,12 +286,12 @@ int main() {
           return false;
         });
     assert(!inspect.healthy() && inspect.recovery_status()==
-           execution::JournalRecoveryStatus::SourceMismatch &&
+           execution::JournalRecoveryStatus::UnclassifiedRaw &&
            inspect.ledger().snapshot().empty());
     execution::AsyncIngressWorkerV1 restart(
         changed_path,stream,changed_identity,2,2,4,hooks);
     assert(restart.start()==
-           execution::AsyncIngressStartStatusV1::SourceMismatch);
+           execution::AsyncIngressStartStatusV1::UnclassifiedRaw);
   }
   const auto paused_path=std::filesystem::path(directory)/"paused.gtw";
   execution::IngressFileIdentityV1 paused_identity{};

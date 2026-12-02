@@ -44,7 +44,9 @@ enum class IngressAppendStatus : std::uint8_t {
   IoError,
   CorruptJournal,
   UnsupportedVersion,
-  NotHealthy
+  NotHealthy,
+  RawDurable,
+  AdmissionUnavailable
 };
 
 enum class JournalRecoveryStatus : std::uint8_t {
@@ -55,7 +57,8 @@ enum class JournalRecoveryStatus : std::uint8_t {
   CorruptJournal,
   UnsupportedVersion,
   BusinessConflict,
-  SourceMismatch
+  SourceMismatch,
+  UnclassifiedRaw
 };
 
 struct IngressFileIdentityV1 {
@@ -118,6 +121,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   struct Record {
     TradeReportV1 report{};
     bool economic{true};
+    bool raw_unclassified{};
   };
 
   std::filesystem::path path_;
@@ -131,6 +135,8 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   JournalRecoveryStatus recovery_status_{JournalRecoveryStatus::IoError};
   ExecutionFactLedger ledger_;
   std::optional<Record> pending_;
+  std::uint64_t pending_raw_end_{};
+  std::uint32_t pending_raw_crc_{};
   std::optional<TradeReportV1> quarantined_report_;
   std::optional<AppendStatus> quarantine_reason_;
   std::uint64_t quarantined_offset_{};
@@ -178,6 +184,15 @@ public:
   ExecutionIngressJournal& operator=(ExecutionIngressJournal&&) = delete;
 
   [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
+  // Strict raw-first path. A durable raw report alone is never a fact or cut.
+  [[nodiscard]] IngressAppendResult commit_raw_trade(
+      const TradeReportV1& report);
+  [[nodiscard]] IngressAppendResult classify_raw_trade();
+  [[nodiscard]] std::optional<TradeReportV1> unclassified_raw_report()
+      const noexcept {
+    return pending_ && pending_->raw_unclassified ?
+        std::optional{pending_->report} : std::nullopt;
+  }
   [[nodiscard]] IngressAppendResult append_cancel_confirmed(
       const contracts::ExternalCancelConfirmedV1& fact);
   [[nodiscard]] std::vector<contracts::ExternalCancelConfirmedV1>
