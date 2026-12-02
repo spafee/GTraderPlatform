@@ -1,4 +1,5 @@
 #include <gtrader/ems/durable_route_outbox_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -353,6 +354,8 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue(
     const execution_flow::OpenedIngressSourcesV1& sources,
     std::uint64_t order_id,std::uint64_t order_revision,
     std::uint64_t reservation_id) {
+  if (runtime::HotPathIoScopeV1::active())
+    return OutboxEnqueueStatusV1::HotPathForbidden;
   if (!writable()) return OutboxEnqueueStatusV1::IoError;
   const RoutePlanV1 expected{plan_id,intent.intent_id,intent.tenant_id,
       intent.account_id,order_id,order_revision,reservation_id,
@@ -390,6 +393,8 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_bound(
     std::uint64_t order_id,std::uint64_t order_revision,
     std::uint64_t reservation_id,
     const market_reference::TrustedMarketReferenceCutV1& cut) {
+  if (runtime::HotPathIoScopeV1::active())
+    return OutboxEnqueueStatusV1::HotPathForbidden;
   if (!writable()) return OutboxEnqueueStatusV1::IoError;
   const auto binding=reference_fields(cut.evidence());
   const RoutePlanV1 expected{plan_id,intent.intent_id,intent.tenant_id,
@@ -436,6 +441,8 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_decision_bound(
     const market_reference::TrustedMarketReferenceCutV1& cut,
     const strategy_sim::DurableQuoteDecisionV1& decisions,
     const strategy_sim::DurableCandidateReceiptV1& receipt) {
+  if (runtime::HotPathIoScopeV1::active())
+    return OutboxEnqueueStatusV1::HotPathForbidden;
   if (!writable()) return OutboxEnqueueStatusV1::IoError;
   const auto binding=decision_fields(cut.evidence(),receipt);
   const RoutePlanV1 expected{plan_id,intent.intent_id,intent.tenant_id,
@@ -477,6 +484,8 @@ OutboxClaimV1 DurableRouteOutboxV1::claim(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
   if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
@@ -499,6 +508,8 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_bound(
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources,
     const market_reference::TrustedMarketReferenceCutV1& cut) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
   if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
@@ -525,6 +536,8 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_decision_bound(
     const market_reference::TrustedMarketReferenceCutV1& cut,
     const strategy_sim::DurableQuoteDecisionV1& decisions,
     const strategy_sim::DurableCandidateReceiptV1& receipt) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
   if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
