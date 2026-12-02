@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/positions/position_delta_projection_v2.hpp>
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 
@@ -88,6 +89,75 @@ void test_position_rejects_source_changes_during_final_verification() {
   assert(after && after->snapshot_token() &&
          after->snapshot_token()->sources.front().durable_sequence==2 &&
          after->delta_lots(1,10,99)==2);
+
+  const auto project_v1=[&] {
+    return positions::PositionDeltaProjectionV1::rebuild(
+        {std::cref(original),std::cref(reconciled)});
+  };
+  calls=0;
+  const auto before_v1=project_v1();
+  assert(before_v1 && before_v1->delta_lots(1,10,99)==2 && calls>0);
+  invoke_at=calls;
+  calls=0;
+  change=[&] {
+    const TradeReportV1 late{{702,1,7,90,3,72,73,1},502,903,1,10,4001,7,99,
+        contracts::Side::Buy,3,115};
+    assert(original.append(late).ack==AckLevel::BusinessApplied);
+  };
+  const auto stale_v1=project_v1();
+  assert(original.last_classified_sequence()==3 && !stale_v1);
+  change={};
+  const auto after_v1=project_v1();
+  assert(after_v1 && after_v1->delta_lots(1,10,99)==5 &&
+         after_v1->source_cursors().front().last_classified_sequence==3);
+
+  const TradeReportV1 pending_fill{{703,1,7,90,4,73,74,1},503,904,1,10,
+      4001,7,99,contracts::Side::Buy,4,120};
+  assert(original.commit_durable(pending_fill).ack==AckLevel::DurableCommitted);
+  const auto durable_cut=original.validated_wal_cut();
+  assert(durable_cut);
+  calls=0;
+  const auto partial_v1=project_v1();
+  assert(partial_v1 && partial_v1->delta_lots(1,10,99)==5 && calls>0);
+  invoke_at=calls;
+  calls=0;
+  change=[&] {
+    assert(original.apply_committed().ack==AckLevel::BusinessApplied);
+  };
+  const auto unclassified_v1=project_v1();
+  assert(original.last_classified_sequence()==4 && !unclassified_v1 &&
+         original.validated_wal_cut()==durable_cut);
+  change={};
+  const auto classified_v1=project_v1();
+  assert(classified_v1 && classified_v1->delta_lots(1,10,99)==9 &&
+         classified_v1->source_cursors().front().last_classified_sequence==4);
+
+  ExecutionCorrectionV2 gap{704,1,7,90,42,5,901,703,{1,7,4001,503},
+      0,1,CorrectionKindV2::Reverse};
+  gap.source_key={1,90,7,42,704};
+  gap.target_source_key={1,90,7,42,703};
+  assert(original.commit_raw_correction(gap).ack==AckLevel::DurableCommitted);
+  const TradeReportV1 later_fill{{705,1,7,90,6,75,76,1},504,905,1,10,
+      4001,7,99,contracts::Side::Buy,5,125};
+  assert(original.commit_durable(later_fill).ack==AckLevel::DurableCommitted);
+  const auto gap_cut=original.validated_wal_cut();
+  assert(gap_cut);
+  calls=0;
+  const auto before_gap_change=project_v1();
+  assert(before_gap_change && before_gap_change->delta_lots(1,10,99)==9 &&
+         calls>0);
+  invoke_at=calls;
+  calls=0;
+  change=[&] {
+    assert(original.apply_committed().ack==AckLevel::BusinessApplied);
+  };
+  const auto stale_after_gap=project_v1();
+  assert(original.last_classified_sequence()==4 &&
+         original.validated_wal_cut()==gap_cut && !stale_after_gap);
+  change={};
+  const auto after_gap_change=project_v1();
+  assert(after_gap_change && after_gap_change->delta_lots(1,10,99)==14 &&
+         after_gap_change->source_cursors().front().last_classified_sequence==4);
 
   const auto gtc_path=dir/"correction.gtc";
   const auto gtr_path=dir/"recovery.gtr";

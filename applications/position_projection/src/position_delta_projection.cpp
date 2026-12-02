@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <set>
+#include <utility>
 
 namespace gtrader::positions {
 
@@ -130,10 +131,13 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
   using ExecutionKey=std::tuple<std::uint64_t,std::uint64_t,
                                 std::uint64_t,std::uint64_t>;
   std::set<ExecutionKey> executions;
+  std::vector<std::pair<std::uint64_t,std::uint32_t>> wal_cuts;
+  wal_cuts.reserve(ordered.size());
   for (std::size_t i=0;i<ordered.size();++i) {
     const auto& ingress=*ordered[i];
-    if (!ingress.validated_wal_cut())
-      return std::nullopt;
+    const auto cut=ingress.validated_wal_cut();
+    if (!cut) return std::nullopt;
+    wal_cuts.push_back(*cut);
     const auto stream=ingress.stream();
     if (i && stream_key(ordered[i-1]->stream())==stream_key(stream))
       return std::nullopt;
@@ -166,8 +170,18 @@ std::optional<PositionDeltaProjectionV1> PositionDeltaProjectionV1::rebuild(
   if (ordered.size()==1)
     projection.source_sequence_=projection.source_cursors_[0]
                                     .last_classified_sequence;
-  for (const auto* ingress : ordered)
-    if (!ingress->validated_wal_cut()) return std::nullopt;
+  for (std::size_t i=0;i<ordered.size();++i)
+    if (ordered[i]->validated_wal_cut()!=wal_cuts[i]) return std::nullopt;
+  // A later verifier can advance an earlier source, including classification
+  // of an already durable fact without changing that source's WAL bytes.
+  for (std::size_t i=0;i<ordered.size();++i) {
+    const auto& ingress=*ordered[i];
+    const auto& cursor=projection.source_cursors_[i];
+    if (!ingress.observed_wal_matches_disk(wal_cuts[i]) ||
+        ingress.last_classified_sequence()!=cursor.last_classified_sequence ||
+        ingress.ledger().size()!=cursor.fact_count)
+      return std::nullopt;
+  }
   return projection;
 }
 
