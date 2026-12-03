@@ -49,3 +49,29 @@ decision. A rollback then takes effect at a future sequence. The storage
 owner must continue to verify the host's candidate receipt independently.
 Promotion is gated on tested replay, conflicting generations, missing
 artifacts and upgrade/restart recovery.
+
+The storage-only GPR1 ledger is a foundation for that later rollout. Its
+header binds one tenant, feed, partition, epoch, venue and instrument. The
+ledger uses an absolute, non-symlink file path and one exclusive writer. Each
+generation is contiguous from one and has a strictly increasing effective
+quote sequence, a fixed 32-byte expected SHA-256 identifier, a deterministic
+inclusive cohort, and
+one of shadow, offline canary (veto only), or built-in rollback. Transitions
+are shadow to canary to rollback; a new shadow cycle may follow rollback.
+Canary and rollback retain the preceding shadow artifact and cohort. Before
+the first effective sequence, the selected policy is built-in. The ledger
+does not hash plugin files or execute any strategy code.
+
+GPR1 writes a CRC-checked prepare and acknowledgment pair for each
+generation and fsyncs both. Recovery revalidates with native fsync and
+rejects a torn, invalid or dangling pair. A complete in-file acknowledgment
+cannot prove that the caller observed a successful final fsync. Therefore
+an external, separately durable confirmed generation is required to expose
+an authoritative policy. Missing confirmation opens history only; a
+generation mismatch is Unacknowledged and authorizes no policy. Successful
+append also remains history only until the caller attaches the separately
+confirmed generation. While attachment is pending in that process, quotes
+before the new effective sequence retain their previously confirmed policy;
+the new generation is never exposed early. The current Strategy worker and
+QD1 journal do not consume GPR1, and no plugin promotion or rollback is
+active yet.

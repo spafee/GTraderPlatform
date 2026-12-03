@@ -264,6 +264,16 @@ target_include_directories(gtrader_strategy_sim PUBLIC
 target_link_libraries(gtrader_strategy_sim PUBLIC
   gtrader_contracts gtrader_market_reference gtrader_partition_runtime
   PRIVATE ${CMAKE_DL_LIBS})
+add_library(gtrader_strategy_rollout_ledger STATIC
+  applications/strategy_sim/src/durable_rollout_policy_v1.cpp)
+target_include_directories(gtrader_strategy_rollout_ledger PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+target_link_libraries(gtrader_strategy_rollout_ledger PUBLIC
+  GTraderRuntime::runtime)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_strategy_rollout_ledger PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
 add_executable(gtrader_quote_plugin_helper_v1
   applications/strategy_sim/src/quote_signal_plugin_helper_v1.cpp)
 target_include_directories(gtrader_quote_plugin_helper_v1 PRIVATE
@@ -799,6 +809,16 @@ if(BUILD_TESTING)
       $<TARGET_FILE:gtrader_quote_plugin_eval_hang>
       $<TARGET_FILE:gtrader_quote_plugin_malformed_output>
       $<TARGET_FILE:gtrader_quote_plugin_early_close>)
+  add_executable(gtrader_strategy_rollout_ledger_v1_test
+    tests/strategy_rollout_ledger_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_rollout_ledger_v1_test PRIVATE
+    gtrader_strategy_rollout_ledger)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_rollout_ledger_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_rollout_ledger_v1
+    COMMAND gtrader_strategy_rollout_ledger_v1_test)
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
