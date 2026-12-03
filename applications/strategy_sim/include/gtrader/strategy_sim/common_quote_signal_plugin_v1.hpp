@@ -19,6 +19,11 @@ namespace gtrader::strategy_sim {
     std::array<std::uint8_t,32>& scope_digest,
     std::array<std::uint8_t,32>& configuration_digest) noexcept;
 
+struct CommonQuoteSignalEvidenceV1 {
+  bool signal{};
+  runtime::ApprovedPluginEvaluationV1 evaluation;
+};
+
 // Preview adapter for offline comparison only. It does not bind GPR1 approval
 // or grant any Strategy route authority.
 class CommonQuoteSignalPluginV1 {
@@ -43,6 +48,12 @@ public:
       const StrategyIntentConfigV1& config) noexcept;
   [[nodiscard]] std::optional<bool> evaluate(
       const NormalizedTopOfBookV1& quote,const StrategyIntentConfigV1& config,
+      std::uint64_t evaluation_time_ns) noexcept;
+  // Only an approved GPA2 session can return a witness. This remains a
+  // worker-side candidate and does not authorize an economic route.
+  [[nodiscard]] std::optional<CommonQuoteSignalEvidenceV1>
+  evaluate_approved_with_evidence(const NormalizedTopOfBookV1& quote,
+      const StrategyIntentConfigV1& config,
       std::uint64_t evaluation_time_ns) noexcept;
 };
 

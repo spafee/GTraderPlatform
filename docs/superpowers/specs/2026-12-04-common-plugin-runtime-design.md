@@ -129,6 +129,9 @@ generation and source sequence alongside the payload. This is input to a
 future Strategy-owned durable effect proof; the Runtime witness alone cannot
 authorize a route, and the domain must re-read the approval at each effect
 boundary.
+The Strategy comparison adapter exposes that witness only for an approved
+GPA2 session and only after its exact quote source and configuration match.
+Legacy GPR1/GPA1/GQP1 and the current economic route do not consume it yet.
 Strategy computes its scope digest from QuoteSource, venue and instrument,
 and its configuration digest from the complete intent configuration.
 MarketReference computes its scope digest from tenant, account, book, venue

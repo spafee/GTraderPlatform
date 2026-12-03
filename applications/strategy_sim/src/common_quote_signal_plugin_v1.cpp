@@ -135,22 +135,42 @@ CommonQuoteSignalPluginV1::load_approved(
 std::optional<bool> CommonQuoteSignalPluginV1::evaluate(
     const NormalizedTopOfBookV1& quote,const StrategyIntentConfigV1& config,
     std::uint64_t evaluation_time_ns) noexcept {
+  if (approved_) {
+    const auto evidence=evaluate_approved_with_evidence(
+        quote,config,evaluation_time_ns);
+    return evidence ? std::optional<bool>(evidence->signal) : std::nullopt;
+  }
   const gtrader_quote_signal_input_v1 input{
       sizeof(gtrader_quote_signal_input_v1),
       static_cast<std::uint32_t>(config.side),quote.sequence,evaluation_time_ns,
       quote.bid_ticks,quote.ask_ticks,config.threshold_ticks,
       quote.bid_lots,quote.ask_lots};
   const auto bytes=encode(input);
-  if (approved_ &&
-      (config!=*approved_config_ || quote.source!=config.source ||
-       quote.venue!=config.venue || quote.instrument!=config.instrument))
-    return {};
-  const auto output=approved_ ? approved_->evaluate(
-      quote.sequence,bytes,std::chrono::seconds(2)) :
-      process_.run_pinned(helper_.c_str(),module_.c_str(),kQuoteCapability,
-          helper_digest_,module_digest_,bytes,1,std::chrono::seconds(2));
+  const auto output=process_.run_pinned(helper_.c_str(),module_.c_str(),
+      kQuoteCapability,helper_digest_,module_digest_,bytes,1,
+      std::chrono::seconds(2));
   if (!output || output->size()!=1 || (*output)[0]>1) return {};
   return (*output)[0]!=0;
+}
+
+std::optional<CommonQuoteSignalEvidenceV1>
+CommonQuoteSignalPluginV1::evaluate_approved_with_evidence(
+    const NormalizedTopOfBookV1& quote,const StrategyIntentConfigV1& config,
+    std::uint64_t evaluation_time_ns) noexcept {
+  if (!approved_ || config!=*approved_config_ ||
+      quote.source!=config.source || quote.venue!=config.venue ||
+      quote.instrument!=config.instrument) return {};
+  const gtrader_quote_signal_input_v1 input{
+      sizeof(gtrader_quote_signal_input_v1),
+      static_cast<std::uint32_t>(config.side),quote.sequence,evaluation_time_ns,
+      quote.bid_ticks,quote.ask_ticks,config.threshold_ticks,
+      quote.bid_lots,quote.ask_lots};
+  auto evaluation=approved_->evaluate_with_evidence(
+      quote.sequence,encode(input),std::chrono::seconds(2));
+  if (!evaluation || evaluation->payload.size()!=1 ||
+      evaluation->payload[0]>1) return {};
+  return CommonQuoteSignalEvidenceV1{
+      evaluation->payload[0]!=0,std::move(*evaluation)};
 }
 
 } // namespace gtrader::strategy_sim

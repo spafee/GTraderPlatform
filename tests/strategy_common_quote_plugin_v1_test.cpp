@@ -104,10 +104,21 @@ int main(int argc,char** argv) {
       argv[3],argv[4],chain,approved_config);
   assert(approved && approved->evaluate(
       approved_quote,approved_config,105)==std::optional(true));
+  const auto approved_evidence=approved->evaluate_approved_with_evidence(
+      approved_quote,approved_config,105);
+  assert(approved_evidence && approved_evidence->signal &&
+      approved_evidence->evaluation.source_sequence==approved_quote.sequence &&
+      approved_evidence->evaluation.approval==
+          *runtime::DurablePluginApprovalV1::recover(
+              chain,scope_digest,manifest.capability));
+  assert(!common->evaluate_approved_with_evidence(
+      approved_quote,approved_config,105));
   auto other_config=approved_config;
   ++other_config.instrument;
   assert(!CommonQuoteSignalPluginV1::load_approved(
       argv[3],argv[4],chain,other_config));
+  assert(!approved->evaluate_approved_with_evidence(
+      approved_quote,other_config,105));
   assert(!approved->evaluate(approved_quote,other_config,105));
   auto other_quote=approved_quote;
   ++other_quote.source.epoch;
