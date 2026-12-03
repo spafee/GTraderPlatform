@@ -182,16 +182,42 @@ int main() {
   assert(live_receipt && !live_receipt->matches_candidate(1,intent) &&
       !DurablePluginDecisionV1::read_candidate_prefix(
           journal_path,binding,*live_receipt));
+  std::optional<RecoveredPluginDecisionHistoryProofV1> recovered_proof;
   {
     DurablePluginDecisionV1 recovered(journal_path,binding,
         PluginDecisionOpenModeV1::RecoverExisting);
     assert(recovered.status()==PluginDecisionStatusV1::Ready);
+    const auto prefix_size=fs::file_size(journal_path);
+    assert(!recovered.recovered_history_proof(prefix_size-1));
+    recovered_proof=recovered.recovered_history_proof(prefix_size);
+    assert(recovered_proof && recovered_proof->prefix_size()==prefix_size);
+    const auto view=DurablePluginDecisionV1::read_recovered_history_prefix(
+        journal_path,binding,*recovered_proof);
+    assert(view && view->path()==journal_path && view->device() &&
+           view->inode() && view->binding()==binding);
+    assert(view && view->outcome(1) && view->outcome(1)->signal &&
+           view->outcome(2) && !view->outcome(2)->signal &&
+           !view->outcome(3));
+    const auto displaced=dir/"recovery-original.gqp";
+    const auto replacement=dir/"recovery-replacement.gqp";
+    fs::copy_file(journal_path,replacement);
+    fs::rename(journal_path,displaced);
+    fs::rename(replacement,journal_path);
+    assert(!DurablePluginDecisionV1::read_recovered_history_prefix(
+        journal_path,binding,*recovered_proof));
+    fs::remove(journal_path);
+    fs::rename(displaced,journal_path);
+    assert(DurablePluginDecisionV1::read_recovered_history_prefix(
+        journal_path,binding,*recovered_proof));
     const auto saved=recovered.record(1);
     assert(saved && saved->quote_sequence==9 && saved->qd_frame_crc==qd_crc);
     assert(recovered.append(outcome)==PluginDecisionAppendV1::Replay);
     assert(recovered.append(no_signal)==PluginDecisionAppendV1::Replay);
     assert(!recovered.mint_candidate_receipt(1,1024*1024));
   }
+  assert(recovered_proof &&
+      !DurablePluginDecisionV1::read_recovered_history_prefix(
+          journal_path,binding,*recovered_proof));
   {
     auto wrong=binding;
     wrong.artifact[0]^=1;

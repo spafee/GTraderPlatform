@@ -220,6 +220,26 @@ struct TrustedPromotedDecisionReceiptV1::Proof {
   std::uint64_t fingerprint{};
 };
 
+struct RecoveredPluginDecisionHistoryProofV1::Proof {
+  std::filesystem::path path;
+  PluginDecisionBindingV1 binding;
+  std::uint64_t device{},inode{};
+  Bytes prefix;
+  int owner_pid{};
+  std::shared_ptr<std::atomic<bool>> writer_active;
+};
+
+std::size_t RecoveredPluginDecisionHistoryProofV1::prefix_size() const noexcept {
+  return proof_ ? proof_->prefix.size() : 0;
+}
+
+std::optional<PluginDecisionOutcomeV1>
+RecoveredPluginDecisionHistoryViewV1::outcome(std::uint64_t qd_index) const {
+  const auto found=outcomes_.find(qd_index);
+  return found==outcomes_.end() ? std::nullopt :
+      std::optional<PluginDecisionOutcomeV1>(found->second);
+}
+
 bool TrustedPromotedDecisionReceiptV1::matches_candidate(
     std::uint64_t index,const contracts::ExecutionIntentV1& intent) const noexcept {
   return proof_ && proof_->owner_pid==::getpid() &&
@@ -306,6 +326,8 @@ DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
   status_=(bytes_match() && source_matches(binding_)) ?
       PluginDecisionStatusV1::Ready :
       PluginDecisionStatusV1::Corrupt;
+  if (status_==PluginDecisionStatusV1::Ready)
+    recovered_bytes_=bytes_.size();
 }
 DurablePluginDecisionV1::~DurablePluginDecisionV1() {
   writer_active_->store(false,std::memory_order_release);
@@ -460,5 +482,87 @@ DurablePluginDecisionV1::read_candidate_prefix(
       source_matches(binding) && decision_matches(binding,proof->outcome);
   ::close(fd);
   return valid ? last : std::nullopt;
+}
+
+std::optional<RecoveredPluginDecisionHistoryProofV1>
+DurablePluginDecisionV1::recovered_history_proof(
+    std::size_t max_prefix_bytes) const {
+  if (status_!=PluginDecisionStatusV1::Ready || !recovered_bytes_ ||
+      recovered_bytes_>max_prefix_bytes ||
+      recovered_bytes_>bytes_.size() || !bytes_match() ||
+      !source_matches(binding_) ||
+      !writer_active_->load(std::memory_order_acquire)) return {};
+  auto proof=std::make_shared<RecoveredPluginDecisionHistoryProofV1::Proof>();
+  proof->path=path_; proof->binding=binding_;
+  proof->device=device_; proof->inode=inode_;
+  proof->prefix.assign(bytes_.begin(),bytes_.begin()+
+      static_cast<std::ptrdiff_t>(recovered_bytes_));
+  proof->owner_pid=owner_pid_;
+  proof->writer_active=writer_active_;
+  return RecoveredPluginDecisionHistoryProofV1(std::move(proof));
+}
+
+std::optional<RecoveredPluginDecisionHistoryViewV1>
+DurablePluginDecisionV1::read_recovered_history_prefix(
+    const std::filesystem::path& path,const PluginDecisionBindingV1& binding,
+    const RecoveredPluginDecisionHistoryProofV1& trusted) {
+  const auto& proof=trusted.proof_;
+  if (!proof || proof->owner_pid!=::getpid() ||
+      !proof->writer_active->load(std::memory_order_acquire) ||
+      proof->path!=path || !(proof->binding==binding) ||
+      proof->prefix.empty() ||
+      proof->prefix.size()>kMaxFrame+4096*kOutcomeSize ||
+      !source_matches(binding)) return {};
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  struct stat opened{},named{};
+  const auto identity=[&] {
+    return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+        S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+        opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+        static_cast<std::uint64_t>(opened.st_dev)==proof->device &&
+        static_cast<std::uint64_t>(opened.st_ino)==proof->inode &&
+        opened.st_size>=static_cast<off_t>(proof->prefix.size());
+  };
+  Bytes observed(proof->prefix.size());
+  bool valid=identity() && runtime::journal_read_exact_v1(fd,0,
+      observed.data(),observed.size()) && observed==proof->prefix;
+  std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes;
+  if (valid) {
+    std::uint64_t pos=0,index=0;
+    while (pos<observed.size()) {
+      const auto found=runtime::read_journal_frame_v1(fd,pos,
+          observed.size(),kLayout);
+      if (found.status!=runtime::JournalFrameStatusV1::Frame ||
+          found.bytes.size()>observed.size()-pos ||
+          !std::equal(found.bytes.begin(),found.bytes.end(),
+              observed.begin()+static_cast<std::ptrdiff_t>(pos))) {
+        valid=false; break;
+      }
+      if (pos==0) {
+        if (found.bytes!=frame(1,binding_bytes(binding))) valid=false;
+      } else {
+        auto decoded=decode(found.bytes);
+        if (!decoded || decoded->qd_index<=index ||
+            decoded->rollout_generation!=binding.approval.generation ||
+            !decision_matches(binding,*decoded) ||
+            !intent_matches(binding,*decoded)) valid=false;
+        else { index=decoded->qd_index;
+               outcomes.emplace(index,std::move(*decoded)); }
+      }
+      if (!valid) break;
+      pos+=found.bytes.size();
+    }
+    valid=valid && pos==observed.size();
+  }
+  Bytes rechecked(observed.size());
+  valid=valid && runtime::journal_read_exact_v1(fd,0,
+      rechecked.data(),rechecked.size()) && rechecked==observed && identity() &&
+      source_matches(binding) &&
+      proof->writer_active->load(std::memory_order_acquire);
+  ::close(fd);
+  return valid ? std::optional<RecoveredPluginDecisionHistoryViewV1>(
+      RecoveredPluginDecisionHistoryViewV1(binding,path,proof->device,
+          proof->inode,std::move(outcomes))) : std::nullopt;
 }
 } // namespace gtrader::strategy_sim

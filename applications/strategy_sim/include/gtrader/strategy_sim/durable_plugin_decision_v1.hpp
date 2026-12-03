@@ -60,6 +60,38 @@ public:
   [[nodiscard]] std::uint64_t fingerprint() const noexcept;
 };
 
+class RecoveredPluginDecisionHistoryProofV1 {
+  struct Proof;
+  std::shared_ptr<const Proof> proof_;
+  explicit RecoveredPluginDecisionHistoryProofV1(std::shared_ptr<const Proof> proof)
+      :proof_(std::move(proof)) {}
+  friend class DurablePluginDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept;
+};
+
+class RecoveredPluginDecisionHistoryViewV1 {
+  PluginDecisionBindingV1 binding_;
+  std::filesystem::path path_;
+  std::uint64_t device_{},inode_{};
+  std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes_;
+  RecoveredPluginDecisionHistoryViewV1(PluginDecisionBindingV1 binding,
+      std::filesystem::path path,std::uint64_t device,std::uint64_t inode,
+      std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes)
+      :binding_(std::move(binding)),path_(std::move(path)),device_(device),
+       inode_(inode),outcomes_(std::move(outcomes)) {}
+  friend class DurablePluginDecisionV1;
+public:
+  [[nodiscard]] const PluginDecisionBindingV1& binding() const noexcept {
+    return binding_;
+  }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+  [[nodiscard]] std::uint64_t device() const noexcept { return device_; }
+  [[nodiscard]] std::uint64_t inode() const noexcept { return inode_; }
+  [[nodiscard]] std::optional<PluginDecisionOutcomeV1> outcome(
+      std::uint64_t qd_index) const;
+};
+
 // Local, single-writer, offline outcome evidence. This does not grant route
 // authority or prove execution semantics.
 class DurablePluginDecisionV1 {
@@ -71,6 +103,7 @@ class DurablePluginDecisionV1 {
   std::vector<std::uint8_t> bytes_;
   std::map<std::uint64_t,PluginDecisionOutcomeV1> records_;
   std::set<std::uint64_t> live_indices_;
+  std::size_t recovered_bytes_{};
   std::shared_ptr<std::atomic<bool>> writer_active_{
       std::make_shared<std::atomic<bool>>(true)};
   PluginDecisionStatusV1 status_{PluginDecisionStatusV1::IoError};
@@ -91,6 +124,12 @@ public:
   read_candidate_prefix(const std::filesystem::path& path,
       const PluginDecisionBindingV1& binding,
       const TrustedPromotedDecisionReceiptV1& trusted);
+  [[nodiscard]] std::optional<RecoveredPluginDecisionHistoryProofV1>
+  recovered_history_proof(std::size_t max_prefix_bytes) const;
+  [[nodiscard]] static std::optional<RecoveredPluginDecisionHistoryViewV1>
+  read_recovered_history_prefix(const std::filesystem::path& path,
+      const PluginDecisionBindingV1& binding,
+      const RecoveredPluginDecisionHistoryProofV1& trusted);
 };
 
 // Verify both independently acknowledged prefixes and replay the built-in QD1
