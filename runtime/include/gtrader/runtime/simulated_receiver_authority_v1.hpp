@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
+#include <gtrader/runtime/simulated_receiver_prefix_file_v1.hpp>
 
 #include <cstdint>
 #include <algorithm>
@@ -8,17 +8,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace gtrader::runtime {
-
-struct SimulatedReceiverPrefixV1 {
-  SimulatedFenceScopeV1 scope;
-  std::uint64_t term{};
-  std::vector<std::pair<std::uint64_t,std::string>> effects;
-  bool operator==(const SimulatedReceiverPrefixV1&) const = default;
-};
 
 // Process-local protocol model. A real receiver authority must provide the
 // same atomic decision at the durable external-effect commit boundary.
@@ -46,11 +38,15 @@ public:
 
   [[nodiscard]] std::optional<std::uint64_t> promote(
       std::uint64_t expected_term,std::uint64_t receiver_id,
-      const SimulatedReceiverPrefixV1& candidate_prefix) {
+      const std::filesystem::path& candidate_prefix_path) {
     std::lock_guard lock(mutex_);
+    if (!available_) return std::nullopt;
+    const auto candidate_prefix=SimulatedReceiverPrefixFileV1::read(
+        candidate_prefix_path);
     if (!available_ || !receiver_id || term_!=expected_term ||
-        term_==UINT64_MAX || candidate_prefix.scope!=scope_ ||
-        candidate_prefix.term!=term_ || candidate_prefix.effects!=effects_)
+        term_==UINT64_MAX || !candidate_prefix ||
+        candidate_prefix->scope!=scope_ ||
+        candidate_prefix->term!=term_ || candidate_prefix->effects!=effects_)
       return std::nullopt;
     receiver_id_=receiver_id;
     return ++term_;

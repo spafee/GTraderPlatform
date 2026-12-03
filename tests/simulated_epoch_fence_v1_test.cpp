@@ -24,6 +24,10 @@ std::filesystem::path new_path() {
   return std::filesystem::path(directory)/"authority.log";
 }
 
+std::filesystem::path new_prefix_path() {
+  return std::filesystem::canonical(new_path().parent_path())/"candidate.grp";
+}
+
 void basic_recovery() {
   const auto path=new_path();
   const SimulatedFenceScopeV1 scope{17,23,31};
@@ -618,23 +622,57 @@ void separate_receivers_require_shared_authority() {
   SimulatedReceiverAuthorityV1 authority(scope);
   const auto empty_prefix=authority.prefix();
   assert(empty_prefix);
-  const auto first_term=authority.promote(0,201,*empty_prefix);
+  const auto empty_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(empty_file,*empty_prefix));
+  assert(SimulatedReceiverPrefixFileV1::read(empty_file)==empty_prefix);
+  assert(!SimulatedReceiverPrefixFileV1::publish(empty_file,*empty_prefix));
+  const auto first_term=authority.promote(0,201,empty_file);
   assert(first_term && *first_term==1);
   assert(authority.submit(201,*first_term,*old_writer,900,"old")==
          SimulatedFenceSubmitV1::Applied);
   assert(authority.submit(201,*first_term,*old_writer,899,"second")==
          SimulatedFenceSubmitV1::Applied);
-  assert(!authority.promote(0,202,*empty_prefix));
+  assert(!authority.promote(0,202,empty_file));
   const auto current_prefix=authority.prefix();
   assert(current_prefix && current_prefix->effects.size()==2);
-  assert(!authority.promote(*first_term,202,*empty_prefix));
+  assert(!authority.promote(*first_term,202,empty_file));
   auto wrong_payload=*current_prefix;
   wrong_payload.effects.front().second="different";
-  assert(!authority.promote(*first_term,202,wrong_payload));
+  const auto wrong_payload_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(wrong_payload_file,wrong_payload));
+  assert(!authority.promote(*first_term,202,wrong_payload_file));
   auto wrong_order=*current_prefix;
   std::swap(wrong_order.effects.front(),wrong_order.effects.back());
-  assert(!authority.promote(*first_term,202,wrong_order));
-  const auto second_term=authority.promote(*first_term,202,*current_prefix);
+  const auto wrong_order_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(wrong_order_file,wrong_order));
+  assert(!authority.promote(*first_term,202,wrong_order_file));
+  const auto current_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(current_file,*current_prefix));
+  assert(SimulatedReceiverPrefixFileV1::read(current_file)==current_prefix);
+  const auto corrupt_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(corrupt_file,*current_prefix));
+  assert(::chmod(corrupt_file.c_str(),0600)==0);
+  const int corrupt_fd=::open(corrupt_file.c_str(),O_RDWR|O_CLOEXEC);
+  assert(corrupt_fd>=0);
+  const char altered='X';
+  assert(::pwrite(corrupt_fd,&altered,1,48)==1);
+  assert(::fsync(corrupt_fd)==0 && ::close(corrupt_fd)==0);
+  assert(::chmod(corrupt_file.c_str(),0400)==0);
+  assert(!SimulatedReceiverPrefixFileV1::read(corrupt_file));
+  assert(!authority.promote(*first_term,202,corrupt_file));
+  const auto torn_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(torn_file,*current_prefix));
+  assert(::chmod(torn_file.c_str(),0600)==0);
+  const int torn_fd=::open(torn_file.c_str(),O_RDWR|O_CLOEXEC);
+  assert(torn_fd>=0);
+  struct stat torn_info{};
+  assert(::fstat(torn_fd,&torn_info)==0 && torn_info.st_size>3);
+  assert(::ftruncate(torn_fd,torn_info.st_size-3)==0);
+  assert(::fsync(torn_fd)==0 && ::close(torn_fd)==0);
+  assert(::chmod(torn_file.c_str(),0400)==0);
+  assert(!SimulatedReceiverPrefixFileV1::read(torn_file));
+  assert(!authority.promote(*first_term,202,torn_file));
+  const auto second_term=authority.promote(*first_term,202,current_file);
   assert(second_term && *second_term==2);
   assert(authority.submit(201,*first_term,*old_writer,901,"late")==
          SimulatedFenceSubmitV1::Fenced);
@@ -645,7 +683,7 @@ void separate_receivers_require_shared_authority() {
   authority.set_available(false);
   assert(authority.submit(202,*second_term,*new_writer,902,"offline")==
          SimulatedFenceSubmitV1::Unavailable);
-  assert(!authority.promote(*second_term,203,*current_prefix));
+  assert(!authority.promote(*second_term,203,current_file));
   authority.set_available(true);
   assert(authority.effect_count()==2);
 }
