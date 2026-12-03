@@ -27,6 +27,11 @@ struct SimulatedFenceTokenV1 {
   std::uint64_t term{},owner_id{};
 };
 
+struct SimulatedWriterFenceTokenV1 {
+  SimulatedFenceScopeV1 scope;
+  std::uint64_t term{},writer_id{};
+};
+
 struct SimulatedFenceSnapshotV1 {
   std::uint64_t term{},owner_id{};
   std::size_t effect_count{};
@@ -35,6 +40,7 @@ struct SimulatedFenceSnapshotV1 {
 struct SimulatedFenceExactSnapshotV1 {
   SimulatedFenceScopeV1 scope;
   std::uint64_t term{},owner_id{};
+  std::uint64_t writer_term{},writer_id{};
   std::vector<std::pair<std::uint64_t,std::string>> effects;
 };
 
@@ -55,6 +61,8 @@ enum class SimulatedFenceOpenV1 {
 enum class SimulatedFenceGrantFailureV1 { TermMismatch,Unavailable };
 using SimulatedFenceGrantResultV1 =
     std::variant<SimulatedFenceTokenV1, SimulatedFenceGrantFailureV1>;
+using SimulatedWriterGrantResultV1 =
+    std::variant<SimulatedWriterFenceTokenV1, SimulatedFenceGrantFailureV1>;
 enum class SimulatedFenceSubmitV1 {
   Applied,Replay,Fenced,Conflict,Unavailable
 };
@@ -99,10 +107,16 @@ public:
   [[nodiscard]] SimulatedFenceGrantResultV1 compare_and_grant_with_prefix(
       std::uint64_t expected_term,std::uint64_t owner_id,
       const std::filesystem::path& candidate_prefix_path);
+  [[nodiscard]] SimulatedWriterGrantResultV1 compare_and_grant_writer(
+      std::uint64_t expected_term,std::uint64_t writer_id);
   [[nodiscard]] bool bind_source(const SimulatedFenceSourceBindingV1& source);
   [[nodiscard]] SimulatedFenceSubmitV1
   submit(const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
          std::string_view payload);
+  [[nodiscard]] SimulatedFenceSubmitV1 submit_dual(
+      const SimulatedFenceTokenV1& receiver,
+      const SimulatedWriterFenceTokenV1& writer,
+      std::uint64_t operation_id,std::string_view payload);
   [[nodiscard]] SimulatedFenceSubmitV1 submit_durable(
       const SimulatedFenceSourceBindingV1& expected_source,
       const SimulatedFenceTokenV1& token,std::uint64_t operation_id,

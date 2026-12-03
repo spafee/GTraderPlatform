@@ -7,10 +7,12 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -27,6 +29,23 @@ std::filesystem::path new_path() {
 
 std::filesystem::path new_prefix_path() {
   return std::filesystem::canonical(new_path().parent_path())/"candidate.grp";
+}
+
+std::uint32_t test_crc(const std::uint8_t* data,std::size_t size) {
+  std::uint32_t value=0xffffffffU;
+  for (std::size_t i=0;i<size;++i) {
+    value^=data[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(value&1U);
+      value=(value>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return ~value;
+}
+
+void overwrite_u32(std::uint8_t* bytes,std::uint32_t value) {
+  for (int i=3;i>=0;--i) bytes[3-i]=
+      static_cast<std::uint8_t>(value>>(i*8));
 }
 
 void basic_recovery() {
@@ -479,6 +498,9 @@ void source_binding_and_serialized_effect() {
   const auto binding=source_binding(path.parent_path()/"ingress.wal",scope);
   SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNew);
   assert(first.bind_source(binding));
+  assert(std::get<SimulatedFenceGrantFailureV1>(
+      first.compare_and_grant_writer(0,91))==
+      SimulatedFenceGrantFailureV1::Unavailable);
   assert(first.bind_source(binding));
   auto wrong=binding; ++wrong.source_epoch;
   assert(!first.bind_source(wrong));
@@ -703,15 +725,19 @@ void durable_receiver_authority_rejects_stale_prefix_after_restart() {
   assert(SimulatedReceiverPrefixFileV1::publish(empty_file,*empty));
   const auto term1=first.promote(0,101,empty_file);
   assert(term1 && *term1==1);
-  const SimulatedFenceTokenV1 writer{scope,7,901};
-  assert(first.submit(101,*term1,writer,55,"first")==
+  const auto writer=first.grant_writer(0,901);
+  assert(writer && writer->term==1 && writer->writer_id==901);
+  const SimulatedWriterFenceTokenV1 guessed{scope,7,901};
+  assert(first.submit(101,*term1,guessed,55,"first")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(first.submit(101,*term1,*writer,55,"first")==
          SimulatedFenceSubmitV1::Applied);
   assert(!second.promote(1,102,empty_file));
   const auto stale=second.prefix();
   assert(stale && stale->term==1 && stale->effects.size()==1);
   const auto stale_file=new_prefix_path();
   assert(SimulatedReceiverPrefixFileV1::publish(stale_file,*stale));
-  assert(first.submit(101,*term1,writer,54,"second")==
+  assert(first.submit(101,*term1,*writer,54,"second")==
          SimulatedFenceSubmitV1::Applied);
   assert(!second.promote(1,102,stale_file));
   const auto current=second.prefix();
@@ -727,27 +753,33 @@ void durable_receiver_authority_rejects_stale_prefix_after_restart() {
   const auto term2=second.promote(1,102,current_file);
   assert(term2 && *term2==2);
   assert(!first.promote(1,103,current_file));
-  assert(first.submit(101,*term1,writer,56,"stale")==
+  assert(first.submit(101,*term1,*writer,56,"stale")==
          SimulatedFenceSubmitV1::Fenced);
   const auto child=::fork();
   assert(child>=0);
   if (child==0) {
     SimulatedDurableReceiverAuthorityV1 other_process(path,scope,
         SimulatedFenceOpenV1::RecoverExistingDurably);
-    const auto result=other_process.submit(101,*term1,writer,56,"stale");
+    const auto result=other_process.submit(101,*term1,*writer,56,"stale");
     ::_exit(other_process.healthy() &&
             result==SimulatedFenceSubmitV1::Fenced ? 0 : 1);
   }
   int child_status{};
   assert(::waitpid(child,&child_status,0)==child);
   assert(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0);
-  assert(second.submit(102,*term2,writer,55,"first")==
+  assert(second.submit(102,*term2,*writer,55,"first")==
          SimulatedFenceSubmitV1::Replay);
-  assert(second.submit(102,*term2,writer,55,"changed")==
+  assert(second.submit(102,*term2,*writer,55,"changed")==
          SimulatedFenceSubmitV1::Conflict);
-  const SimulatedFenceTokenV1 wrong_writer{{51,52,54},7,901};
+  const SimulatedWriterFenceTokenV1 wrong_writer{{51,52,54},1,901};
   assert(second.submit(102,*term2,wrong_writer,57,"wrong scope")==
          SimulatedFenceSubmitV1::Fenced);
+  const auto next_writer=second.grant_writer(1,902);
+  assert(next_writer && next_writer->term==2);
+  assert(second.submit(102,*term2,*writer,55,"first")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(second.submit(102,*term2,*next_writer,55,"first")==
+         SimulatedFenceSubmitV1::Replay);
   SimulatedDurableReceiverAuthorityV1 reopened(path,scope,
       SimulatedFenceOpenV1::RecoverExistingDurably);
   const auto recovered=reopened.prefix();
@@ -755,7 +787,7 @@ void durable_receiver_authority_rejects_stale_prefix_after_restart() {
          recovered->effects==current->effects);
   const auto moved=std::filesystem::path(path.string()+".moved");
   std::filesystem::rename(path,moved);
-  assert(reopened.submit(102,*term2,writer,58,"unavailable")==
+  assert(reopened.submit(102,*term2,*next_writer,58,"unavailable")==
          SimulatedFenceSubmitV1::Unavailable);
   assert(!reopened.healthy());
 }
@@ -769,7 +801,199 @@ void candidate_prefix_represents_more_than_1024_effects() {
   assert(SimulatedReceiverPrefixFileV1::read(file)==prefix);
 }
 
+void durable_dual_terms_fence_legacy_and_stale_writers() {
+  const SimulatedFenceScopeV1 scope{71,72,73};
+  const auto path=new_path();
+  SimulatedEpochFenceV1 authority(path,scope,SimulatedFenceOpenV1::CreateNew);
+  assert(authority.healthy());
+  const auto receiver=std::get<SimulatedFenceTokenV1>(
+      authority.compare_and_grant(0,101));
+  const auto writer=std::get<SimulatedWriterFenceTokenV1>(
+      authority.compare_and_grant_writer(0,201));
+  assert(writer.term==1 && writer.writer_id==201);
+  assert(std::get<SimulatedFenceGrantFailureV1>(
+      authority.compare_and_grant_writer(0,203))==
+      SimulatedFenceGrantFailureV1::TermMismatch);
+  assert(std::get<SimulatedFenceGrantFailureV1>(
+      authority.compare_and_grant_writer(1,0))==
+      SimulatedFenceGrantFailureV1::Unavailable);
+  const SimulatedWriterFenceTokenV1 wrong_scope{{71,72,74},1,201};
+  assert(authority.submit_dual(receiver,wrong_scope,1,"first")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(authority.submit_dual(receiver,writer,1,"first")==
+         SimulatedFenceSubmitV1::Applied);
+  assert(authority.submit(receiver,2,"legacy bypass")==
+         SimulatedFenceSubmitV1::Fenced);
+  const auto replacement=std::get<SimulatedWriterFenceTokenV1>(
+      authority.compare_and_grant_writer(1,202));
+  assert(replacement.term==2);
+  assert(authority.submit_dual(receiver,writer,1,"first")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(authority.submit_dual(receiver,replacement,1,"first")==
+         SimulatedFenceSubmitV1::Replay);
+  assert(authority.submit_dual(receiver,replacement,1,"changed")==
+         SimulatedFenceSubmitV1::Conflict);
+  const auto next_receiver=std::get<SimulatedFenceTokenV1>(
+      authority.compare_and_grant(1,102));
+  assert(authority.submit_dual(receiver,replacement,2,"late")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(authority.submit_dual(next_receiver,replacement,2,"next")==
+         SimulatedFenceSubmitV1::Applied);
+  const auto exact=authority.exact_snapshot();
+  assert(exact && exact->term==2 && exact->owner_id==102 &&
+         exact->writer_term==2 && exact->writer_id==202 &&
+         exact->effects.size()==2);
+  SimulatedEpochFenceV1 recovered(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  const auto restored=recovered.exact_snapshot();
+  assert(restored && restored->writer_term==2 && restored->writer_id==202 &&
+         restored->effects==exact->effects);
+  assert(recovered.submit_dual(next_receiver,writer,2,"next")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(recovered.submit_dual(next_receiver,replacement,2,"next")==
+         SimulatedFenceSubmitV1::Replay);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    SimulatedEpochFenceV1 in_child(path,scope,
+        SimulatedFenceOpenV1::RecoverExistingDurably);
+    ::_exit(in_child.healthy() &&
+        in_child.submit_dual(next_receiver,writer,2,"next")==
+            SimulatedFenceSubmitV1::Fenced ? 0 : 1);
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
+}
+
+void v1_effects_remain_readable_after_explicit_writer_upgrade() {
+  const SimulatedFenceScopeV1 scope{81,82,83};
+  const auto path=new_path();
+  SimulatedEpochFenceV1 legacy(path,scope,SimulatedFenceOpenV1::CreateNew);
+  const auto receiver=legacy.grant(101);
+  assert(receiver && legacy.submit(*receiver,9,"historical")==
+         SimulatedFenceSubmitV1::Applied);
+  SimulatedEpochFenceV1 upgraded(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  const auto writer=std::get<SimulatedWriterFenceTokenV1>(
+      upgraded.compare_and_grant_writer(0,201));
+  assert(upgraded.submit(*receiver,10,"legacy bypass")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(upgraded.submit_dual(*receiver,writer,9,"historical")==
+         SimulatedFenceSubmitV1::Replay);
+  const auto before=std::filesystem::file_size(path);
+  assert(upgraded.submit_dual(*receiver,writer,10,"new")==
+         SimulatedFenceSubmitV1::Applied);
+  const auto after=std::filesystem::file_size(path);
+  std::vector<char> duplicate(after-before);
+  const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+  assert(fd>=0);
+  assert(::pread(fd,duplicate.data(),duplicate.size(),
+                 static_cast<off_t>(before))==
+         static_cast<ssize_t>(duplicate.size()));
+  assert(::pwrite(fd,duplicate.data(),duplicate.size(),
+                  static_cast<off_t>(after))==
+         static_cast<ssize_t>(duplicate.size()));
+  assert(::fsync(fd)==0 && ::close(fd)==0);
+  SimulatedEpochFenceV1 duplicate_log(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  assert(!duplicate_log.healthy());
+}
+
+void valid_crc_invalid_v2_headers_fail_closed() {
+  const SimulatedFenceScopeV1 scope{84,85,86};
+  for (int mutation=0;mutation<2;++mutation) {
+    const auto path=new_path();
+    SimulatedEpochFenceV1 writer(path,scope,SimulatedFenceOpenV1::CreateNew);
+    assert(writer.grant(101));
+    assert(std::holds_alternative<SimulatedWriterFenceTokenV1>(
+        writer.compare_and_grant_writer(0,201)));
+    const auto size=std::filesystem::file_size(path);
+    constexpr std::size_t frame_size=40;
+    std::vector<std::uint8_t> bytes(frame_size);
+    const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(fd>=0);
+    const auto offset=static_cast<off_t>(size-frame_size);
+    assert(::pread(fd,bytes.data(),bytes.size(),offset)==
+           static_cast<ssize_t>(bytes.size()));
+    if (mutation==0) bytes[10]=6; // Kind 6 requires a larger payload.
+    else bytes[9]=1; // Version 1 cannot contain a writer grant.
+    overwrite_u32(bytes.data()+12,test_crc(bytes.data(),12));
+    overwrite_u32(bytes.data()+32,test_crc(bytes.data(),32));
+    assert(::pwrite(fd,bytes.data(),bytes.size(),offset)==
+           static_cast<ssize_t>(bytes.size()));
+    assert(::fsync(fd)==0 && ::close(fd)==0);
+    SimulatedEpochFenceV1 invalid(path,scope,
+        SimulatedFenceOpenV1::RecoverExistingDurably);
+    assert(!invalid.healthy());
+  }
+}
+
+void dual_term_fault_recovery() {
+  const SimulatedFenceScopeV1 scope{91,92,93};
+  const auto path=new_path();
+  SimulatedEpochFenceV1 initial(path,scope,SimulatedFenceOpenV1::CreateNew);
+  const auto receiver=initial.grant(101);
+  assert(receiver);
+  int syncs{};
+  SimulatedEpochFenceV1 uncertain(path,scope,
+      SimulatedFenceOpenV1::RecoverExisting,
+      [&](int) { ++syncs; errno=EIO; return -1; });
+  assert(std::get<SimulatedFenceGrantFailureV1>(
+      uncertain.compare_and_grant_writer(0,201))==
+      SimulatedFenceGrantFailureV1::Unavailable);
+  assert(syncs==1 && !uncertain.healthy());
+  SimulatedEpochFenceV1 recovered(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  const auto exact=recovered.exact_snapshot();
+  assert(exact && exact->writer_term==1 && exact->writer_id==201);
+  const SimulatedWriterFenceTokenV1 writer{scope,1,201};
+  int writes{};
+  SimulatedEpochFenceV1 partial(path,scope,
+      SimulatedFenceOpenV1::RecoverExisting,{},
+      [&](int fd,const void* data,std::size_t size,off_t offset) -> ssize_t {
+        if (++writes==1) return ::pwrite(fd,data,std::min(size,5UL),offset);
+        errno=ENOSPC; return -1;
+      });
+  assert(partial.submit_dual(*receiver,writer,1,"partial")==
+         SimulatedFenceSubmitV1::Unavailable);
+  assert(writes==2 && !partial.healthy());
+  SimulatedEpochFenceV1 retry(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  assert(retry.exact_snapshot()->effects.empty());
+  assert(retry.submit_dual(*receiver,writer,1,"complete")==
+         SimulatedFenceSubmitV1::Applied);
+  int effect_syncs{};
+  SimulatedEpochFenceV1 uncertain_effect(path,scope,
+      SimulatedFenceOpenV1::RecoverExisting,
+      [&](int) { ++effect_syncs; errno=EIO; return -1; });
+  assert(uncertain_effect.submit_dual(*receiver,writer,2,"uncertain")==
+         SimulatedFenceSubmitV1::Unavailable);
+  assert(effect_syncs==1 && !uncertain_effect.healthy());
+  SimulatedEpochFenceV1 confirmed(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  assert(confirmed.exact_snapshot()->effects.size()==2);
+  assert(confirmed.submit_dual(*receiver,writer,2,"uncertain")==
+         SimulatedFenceSubmitV1::Replay);
+  const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+  assert(fd>=0);
+  struct stat info{};
+  assert(::fstat(fd,&info)==0);
+  char byte{};
+  assert(::pread(fd,&byte,1,info.st_size-9)==1);
+  byte^=0x01;
+  assert(::pwrite(fd,&byte,1,info.st_size-9)==1);
+  assert(::fsync(fd)==0 && ::close(fd)==0);
+  SimulatedEpochFenceV1 corrupt(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  assert(!corrupt.healthy());
+}
+
 int main() {
+  valid_crc_invalid_v2_headers_fail_closed();
+  dual_term_fault_recovery();
+  durable_dual_terms_fence_legacy_and_stale_writers();
+  v1_effects_remain_readable_after_explicit_writer_upgrade();
   candidate_prefix_represents_more_than_1024_effects();
   durable_receiver_authority_rejects_stale_prefix_after_restart();
   separate_receivers_require_shared_authority();

@@ -12,7 +12,7 @@ namespace gtrader::runtime {
 
 // Single local GFE1 authority for offline receiver failover experiments. The
 // authority log is also the only simulated effect sink. It does not establish
-// a remote quorum, an external effect commit, or writer-token authenticity.
+// a remote quorum or a separate external effect commit.
 class SimulatedDurableReceiverAuthorityV1 {
   SimulatedEpochFenceV1 fence_;
   const SimulatedFenceScopeV1 scope_;
@@ -40,14 +40,20 @@ public:
     return std::nullopt;
   }
 
+  [[nodiscard]] std::optional<SimulatedWriterFenceTokenV1> grant_writer(
+      std::uint64_t expected_term,std::uint64_t writer_id) {
+    const auto result=fence_.compare_and_grant_writer(expected_term,writer_id);
+    if (const auto* token=std::get_if<SimulatedWriterFenceTokenV1>(&result))
+      return *token;
+    return std::nullopt;
+  }
+
   [[nodiscard]] SimulatedFenceSubmitV1 submit(
       std::uint64_t receiver_id,std::uint64_t receiver_term,
-      const SimulatedFenceTokenV1& writer,std::uint64_t operation_id,
+      const SimulatedWriterFenceTokenV1& writer,std::uint64_t operation_id,
       std::string_view payload) {
-    if (writer.scope!=scope_ || !writer.term || !writer.owner_id)
-      return SimulatedFenceSubmitV1::Fenced;
-    return fence_.submit({scope_,receiver_term,receiver_id},operation_id,
-                         payload);
+    return fence_.submit_dual({scope_,receiver_term,receiver_id},writer,
+                              operation_id,payload);
   }
 };
 
