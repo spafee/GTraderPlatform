@@ -9,6 +9,7 @@
 #include <optional>
 #include <string_view>
 #include <sys/types.h>
+#include <variant>
 
 namespace gtrader::runtime {
 
@@ -38,6 +39,9 @@ struct SimulatedFenceSourceBindingV1 {
 };
 
 enum class SimulatedFenceOpenV1 { CreateNew,RecoverExisting };
+enum class SimulatedFenceGrantFailureV1 { TermMismatch,Unavailable };
+using SimulatedFenceGrantResultV1 =
+    std::variant<SimulatedFenceTokenV1, SimulatedFenceGrantFailureV1>;
 enum class SimulatedFenceSubmitV1 {
   Applied,Replay,Fenced,Conflict,Unavailable
 };
@@ -51,6 +55,9 @@ class SimulatedEpochFenceV1 {
   pid_t owner_pid_{};
   std::mutex operation_mutex_;
   std::atomic<bool> healthy_{false};
+
+  [[nodiscard]] SimulatedFenceGrantResultV1 grant_impl(
+      std::uint64_t owner_id, std::optional<std::uint64_t> expected_term);
 
 public:
   // Test-only hooks run under the object mutex and must not reenter it.
@@ -66,6 +73,9 @@ public:
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] std::optional<SimulatedFenceTokenV1>
   grant(std::uint64_t owner_id);
+  // A new owner starts only if the durable term still matches the caller's cut.
+  [[nodiscard]] SimulatedFenceGrantResultV1 compare_and_grant(
+      std::uint64_t expected_term, std::uint64_t owner_id);
   [[nodiscard]] bool bind_source(const SimulatedFenceSourceBindingV1& source);
   [[nodiscard]] SimulatedFenceSubmitV1
   submit(const SimulatedFenceTokenV1& token,std::uint64_t operation_id,

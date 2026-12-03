@@ -28,6 +28,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_fencing_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
 endif()
+add_subdirectory(examples/remote_fencing_sim)
 
 set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
 add_subdirectory(runtime)

@@ -370,22 +370,36 @@ bool SimulatedEpochFenceV1::bind_source(
 
 std::optional<SimulatedFenceTokenV1>
 SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
-  if (owner_pid_!=::getpid()) return std::nullopt;
+  const auto result=grant_impl(owner_id,std::nullopt);
+  if (const auto* token=std::get_if<SimulatedFenceTokenV1>(&result)) return *token;
+  return std::nullopt;
+}
+
+SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::compare_and_grant(
+    std::uint64_t expected_term,std::uint64_t owner_id) {
+  return grant_impl(owner_id,expected_term);
+}
+
+SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::grant_impl(
+    std::uint64_t owner_id,std::optional<std::uint64_t> expected_term) {
+  using Failure=SimulatedFenceGrantFailureV1;
+  if (owner_pid_!=::getpid()) return Failure::Unavailable;
   const std::lock_guard lock(operation_mutex_);
-  if (!healthy() || !owner_id) return std::nullopt;
+  if (!healthy() || !owner_id) return Failure::Unavailable;
   File file;
   State state;
   if (!opened(file,path_) ||
       !load(file,path_,scope_,device_,inode_,sync_,state)) {
-    healthy_=false; return std::nullopt;
+    healthy_=false; return Failure::Unavailable;
   }
+  if (expected_term && *expected_term!=state.term) return Failure::TermMismatch;
   if (state.term==std::numeric_limits<std::uint64_t>::max()) {
-    healthy_=false; return std::nullopt;
+    healthy_=false; return Failure::Unavailable;
   }
   const auto term=state.term+1;
   if (!append(file,path_,grant_frame(term,owner_id),state.length,
               device_,inode_,sync_,write_)) {
-    healthy_=false; return std::nullopt;
+    healthy_=false; return Failure::Unavailable;
   }
   return SimulatedFenceTokenV1{scope_,term,owner_id};
 }
