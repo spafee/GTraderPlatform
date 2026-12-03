@@ -72,6 +72,8 @@ public:
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;
+  [[nodiscard]] bool admits_grc2_trade(
+      const execution::TradeReportV1& report) const;
 };
 
 // Observation of volatile state. It is not a durable checkpoint or a new

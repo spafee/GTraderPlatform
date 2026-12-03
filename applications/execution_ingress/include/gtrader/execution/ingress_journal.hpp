@@ -254,6 +254,10 @@ public:
   // Strict raw-first path. A durable raw report alone is never a fact or cut.
   [[nodiscard]] IngressAppendResult commit_raw_trade(
       const TradeReportV1& report);
+  // Retain a fresh trade whose caller could not establish economic authority.
+  // A successful raw write closes this writer for explicit reconciliation.
+  [[nodiscard]] IngressAppendResult quarantine_trade(
+      const TradeReportV1& report);
   [[nodiscard]] IngressAppendResult classify_raw_trade();
   [[nodiscard]] IngressAppendResult reconcile_unclassified_raw(
       const IngressReconciliationWitnessV1& witness);

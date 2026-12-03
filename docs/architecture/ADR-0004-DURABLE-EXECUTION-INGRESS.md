@@ -44,6 +44,17 @@ on an empty or informational-only source. Existing trades before V10 require
 ordinary recovery admission. A V1/V2 economic frame after V10 is invalid.
 A worker that cannot persist or verify the marker cannot publish readiness.
 
+Route-wired GRC2 storage checks the persisted Unknown route against the
+current classified Ingress prefix before writing a fresh economic trade.
+The candidate sequence must follow the route's admission cut, and the report
+must match the route's session and order identity. If authority cannot be
+established for the next report, the writer durably retains a V7 raw frame
+and stops with an unclassified source. Neither the GRC2 source witness nor
+the Fact Ledger advances. On restart that source exposes the raw report for
+reconciliation and withholds the recovered economic snapshot. Authorized
+reports retain the existing codec and post-commit source and route checks.
+Existing WAL files are left as written.
+
 ## Consequences and limits
 
 If a committed trade conflicts with the ledger during business application, the instance retains the report and rejection reason for inspection and fails closed. Recovery deterministically replays the committed WAL prefix and exposes the same offending report/reason on every restart; it never skips that economic input or acknowledges a later one. The original report is durable in the WAL. Other partitions must use separate journal instances/files to remain available.

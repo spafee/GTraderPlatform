@@ -907,7 +907,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                                execution::AckLevel::TransportAccepted,
                                execution::AppendStatus::Invalid};
         } else if (ingress_done.economic) {
-          ingress_done.result=ingress.commit_durable(request.report);
+          bool admitted=true;
+          if (route_outbox && request.report.envelope.producer_sequence>
+                  ingress.last_durable_sequence()) {
+            const BackgroundIngressResolverV1 resolver(
+                *route_outbox,manifest_,registry_);
+            admitted=resolver.admits_grc2_trade(request.report);
+          }
+          ingress_done.result=admitted ? ingress.commit_durable(request.report) :
+                                         ingress.quarantine_trade(request.report);
           if (ingress_done.result.status==
                   execution::IngressAppendStatus::DurableCommitted &&
               ingress_done.result.ack==execution::AckLevel::DurableCommitted)
@@ -962,7 +970,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                    result.status==execution::IngressAppendStatus::NotHealthy ||
                    result.status==execution::IngressAppendStatus::BusinessPending) {
           ingress_done.status=
-              execution::AsyncIngressCompletionStatusV1::Unavailable;
+              result.status==execution::IngressAppendStatus::RawDurable ?
+                  execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified :
+                  execution::AsyncIngressCompletionStatusV1::Unavailable;
           done.status=PartitionStorageCompletionStatusV1::Unavailable;
           faulted_.store(true,std::memory_order_release);
         } else {
