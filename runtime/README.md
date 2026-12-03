@@ -57,7 +57,13 @@ See [the sample consumer](tests/consumer/main.cpp) for a queue delivering an
 event to a partition event loop. A CTest case installs the SDK, moves the
 installation prefix, then builds and runs that consumer using the moved
 package. A second test verifies the archive checksum, unpacks the SDK and
-runs the same consumer against the extracted files. The queue is volatile. Keep its producer and consumer bound to their
+runs the same consumer against the extracted files. Both tests reject an
+incompatible version and a missing package. They also check that exported
+targets omit the source path and platform-internal fencing headers are absent.
+Platform CI builds and runs Strategy and execution owner tests against the
+installed SDK on Linux and macOS in Debug and Release.
+
+The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
 nonblocking. Plugins, persistent replay, cross-host fencing and ABI stability

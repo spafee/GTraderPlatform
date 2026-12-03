@@ -34,6 +34,19 @@ else()
   file(RENAME "${work}/stage" "${prefix}")
 endif()
 
+file(READ "${prefix}/${package_dir}/GTraderRuntimeTargets.cmake"
+  exported_targets)
+string(FIND "${exported_targets}" "${runtime_source}" source_path_at)
+if(NOT source_path_at EQUAL -1)
+  message(FATAL_ERROR "The installed Runtime target leaks the source path")
+endif()
+foreach(internal_header IN ITEMS retirement_publication_fence.hpp
+    simulated_epoch_fence_v1.hpp)
+  if(EXISTS "${prefix}/include/gtrader/runtime/${internal_header}")
+    message(FATAL_ERROR "The SDK installed a platform-internal header")
+  endif()
+endforeach()
+
 execute_process(COMMAND "${CMAKE_COMMAND}"
   -S "${prefix}/${consumer_dir}" -B "${work}/consumer-build" -G "${generator}"
   "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"
@@ -47,3 +60,31 @@ execute_process(COMMAND "${CMAKE_COMMAND}" --build "${work}/consumer-build"
 execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir
   "${work}/consumer-build" -C "${config}" --output-on-failure
   COMMAND_ERROR_IS_FATAL ANY)
+
+execute_process(COMMAND "${CMAKE_COMMAND}"
+  -S "${prefix}/${consumer_dir}" -B "${work}/wrong-version" -G "${generator}"
+  "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"
+  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
+  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+  "-DCMAKE_PREFIX_PATH=${prefix}"
+  -Drequested_runtime_version=0.1.1
+  RESULT_VARIABLE wrong_version_result
+  OUTPUT_QUIET ERROR_QUIET)
+if(wrong_version_result EQUAL 0)
+  message(FATAL_ERROR "The installed Runtime accepted an incompatible version")
+endif()
+
+file(MAKE_DIRECTORY "${work}/empty-prefix")
+execute_process(COMMAND "${CMAKE_COMMAND}"
+  -S "${prefix}/${consumer_dir}" -B "${work}/missing-package" -G "${generator}"
+  "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"
+  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
+  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+  "-DCMAKE_PREFIX_PATH=${work}/empty-prefix"
+  "-DCMAKE_FIND_ROOT_PATH=${work}/empty-prefix"
+  -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
+  RESULT_VARIABLE missing_package_result
+  OUTPUT_QUIET ERROR_QUIET)
+if(missing_package_result EQUAL 0)
+  message(FATAL_ERROR "The consumer configured without an installed Runtime")
+endif()

@@ -117,6 +117,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
       add_test(NAME "${name}" COMMAND "${CMAKE_COMMAND}"
         "-Dstage=${stage}"
         "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
+        "-Druntime_source=${CMAKE_CURRENT_SOURCE_DIR}"
         "-Dconsumer_dir=${CMAKE_INSTALL_DOCDIR}/tests/consumer"
         "-Dpackage_dir=${runtime_package_dir}"
         "-Dconfig=$<CONFIG>"
