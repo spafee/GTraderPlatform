@@ -1,5 +1,6 @@
 #include <gtrader/runtime/plugin_process_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/plugin_sha256_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -171,6 +172,31 @@ PluginProcessV1::~PluginProcessV1() noexcept {
     terminate(pending_child_);
     (void)reap(pending_child_);
   }
+}
+
+std::optional<std::vector<std::uint8_t>> PluginProcessV1::run_pinned(
+    const char* helper_path,const char* module_path,
+    PluginCapabilityV1 capability,
+    const std::array<std::uint8_t,32>& expected_helper_digest,
+    const std::array<std::uint8_t,32>& expected_module_digest,
+    std::span<const std::uint8_t> input,
+    std::uint32_t output_capacity,std::chrono::milliseconds timeout) noexcept {
+  if (HotPathIoScopeV1::active() || !trusted_file(helper_path,true) ||
+      std::all_of(expected_helper_digest.begin(),expected_helper_digest.end(),
+          [](std::uint8_t byte) { return byte==0; })) return {};
+  const int fd=::open(helper_path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  std::array<std::uint8_t,32> observed{};
+  struct stat opened{},named{};
+  const bool matches=plugin_sha256_fd_v1(fd,observed) &&
+      observed==expected_helper_digest && ::fstat(fd,&opened)==0 &&
+      ::lstat(helper_path,&named)==0 && S_ISREG(named.st_mode) &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+      trusted_file(helper_path,true);
+  ::close(fd);
+  if (!matches) return {};
+  return run(helper_path,module_path,capability,expected_module_digest,input,
+      output_capacity,timeout);
 }
 
 std::optional<std::vector<std::uint8_t>> PluginProcessV1::run(

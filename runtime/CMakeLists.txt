@@ -61,8 +61,10 @@ if(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
   endif()
 endif()
 add_library(gtrader_plugin_sha256_v1 STATIC src/plugin_sha256_v1.cpp)
+set_target_properties(gtrader_plugin_sha256_v1 PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
 target_compile_features(gtrader_plugin_sha256_v1 PRIVATE cxx_std_20)
-target_include_directories(gtrader_plugin_sha256_v1 PUBLIC
+target_include_directories(gtrader_plugin_sha256_v1 PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 if(runtime_plugin_sha256_available)
   target_compile_definitions(gtrader_plugin_sha256_v1 PRIVATE
@@ -71,6 +73,10 @@ if(runtime_plugin_sha256_available)
     target_link_libraries(gtrader_plugin_sha256_v1 PUBLIC OpenSSL::Crypto)
   endif()
 endif()
+target_link_libraries(gtrader_partition_runtime PRIVATE
+  gtrader_plugin_sha256_v1)
+target_include_directories(gtrader_partition_runtime PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 add_executable(gtrader_plugin_helper_v1 src/plugin_helper_v1.cpp)
 target_compile_features(gtrader_plugin_helper_v1 PRIVATE cxx_std_20)
 target_include_directories(gtrader_plugin_helper_v1 PRIVATE
@@ -86,7 +92,8 @@ endif()
 if(GTRADER_RUNTIME_INSTALL)
   include(CMakePackageConfigHelpers)
   set(runtime_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/GTraderRuntime")
-  install(TARGETS gtrader_partition_runtime EXPORT GTraderRuntimeTargets
+  install(TARGETS gtrader_partition_runtime gtrader_plugin_sha256_v1
+    EXPORT GTraderRuntimeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   install(FILES
     include/gtrader/runtime/bounded_spsc_queue_v1.hpp
@@ -176,7 +183,8 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   add_executable(gtrader_plugin_helper_v1_test tests/plugin_helper_v1_test.cpp)
   target_compile_features(gtrader_plugin_helper_v1_test PRIVATE cxx_std_20)
   target_include_directories(gtrader_plugin_helper_v1_test PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
   target_compile_options(gtrader_plugin_helper_v1_test PRIVATE -UNDEBUG)
   target_link_libraries(gtrader_plugin_helper_v1_test PRIVATE
     gtrader_plugin_sha256_v1)

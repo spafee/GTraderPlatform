@@ -73,6 +73,12 @@ increasing generation. A host must verify both executable bytes and module
 bytes before running a selected generation. A failed or missing verification
 leaves the generation unavailable.
 
+The current `PluginProcessV1::run_pinned` checks helper bytes before spawn,
+but `posix_spawn` resolves its path later. That check alone does not close a
+path replacement race. An authoritative approval route needs an immutable
+deployment location or a platform-specific execute-by-verified-handle
+mechanism with a demonstrated no-replacement test before activation.
+
 Publishing an approval is separate from activating it. Activation occurs only
 at a controlled restart against an exact durable approval cut. Later
 generations cannot rewrite earlier selections; rollback is a new generation

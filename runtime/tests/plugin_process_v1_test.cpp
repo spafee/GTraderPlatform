@@ -28,6 +28,7 @@ int main(int argc,char** argv) {
       0x434845434b5f5f31ULL};
   const std::array<std::uint8_t,2> input{1,2};
   const auto quote_digest=digest(argv[2]);
+  const auto helper_digest=digest(argv[1]);
   const auto second_digest=digest(argv[3]);
   const auto crash_digest=digest(argv[4]);
   const auto hang_digest=digest(argv[5]);
@@ -35,6 +36,13 @@ int main(int argc,char** argv) {
   const auto good=process.run(argv[1],argv[2],quote,quote_digest,input,1,
       std::chrono::seconds(3));
   assert(good && good->size()==1 && (*good)[0]==3);
+  const auto pinned=process.run_pinned(argv[1],argv[2],quote,helper_digest,
+      quote_digest,input,1,std::chrono::seconds(3));
+  assert(pinned && pinned->size()==1 && (*pinned)[0]==3);
+  auto wrong_helper_digest=helper_digest;
+  wrong_helper_digest[0]^=1;
+  assert(!process.run_pinned(argv[1],argv[2],quote,wrong_helper_digest,
+      quote_digest,input,1,std::chrono::seconds(3)));
   auto wrong_digest=quote_digest;
   wrong_digest[0]^=1;
   assert(!process.run(argv[1],argv[2],quote,wrong_digest,input,1,

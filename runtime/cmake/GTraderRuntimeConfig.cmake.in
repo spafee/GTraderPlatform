@@ -2,6 +2,9 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
+if(@runtime_plugin_sha256_available@ AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_dependency(OpenSSL COMPONENTS Crypto)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/GTraderRuntimeTargets.cmake")
 set(GTraderRuntime_PLUGIN_HELPER_V1
   "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@/gtrader_plugin_helper_v1")
