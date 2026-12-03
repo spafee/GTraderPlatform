@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/runtime/event_envelope.hpp>
+#include <gtrader/runtime/single_producer_admission_v1.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -13,7 +14,7 @@ namespace gtrader::runtime {
 enum class PartitionSubmitStatusV1 : std::uint8_t {
   Accepted,InvalidConfig,WrongThread,Faulted,InvalidEnvelope,
   WrongTenant,WrongPartition,WrongProducer,Duplicate,Gap,
-  Backpressure,SequenceExhausted
+  Backpressure,SequenceExhausted,Closed
 };
 enum class PartitionDrainStatusV1 : std::uint8_t {
   Drained,Empty,InvalidConfig,WrongThread,Faulted,InvalidCallback,
@@ -40,6 +41,9 @@ struct PartitionTransitionV2 {
 // Single producer, single owner, one tenant/partition/producer. The ring is
 // volatile and does not grant external-send authority.
 class InMemoryPartitionExecutorV1 {
+  friend class InMemoryPartitionEventLoopV1;
+  SingleProducerAdmissionV1 submission_;
+  void latch_fault() noexcept;
   std::uint64_t tenant_{},partition_{},producer_{};
   std::size_t capacity_{},mask_{};
   std::vector<EventEnvelopeV1> slots_;
@@ -61,6 +65,9 @@ public:
   [[nodiscard]] bool healthy() const noexcept { return valid_ && !faulted(); }
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;
+  [[nodiscard]] bool submissions_closed() const noexcept {
+    return submission_.closed();
+  }
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
   }

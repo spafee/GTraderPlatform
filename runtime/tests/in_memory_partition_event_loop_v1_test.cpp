@@ -27,7 +27,7 @@ struct State {
   bool ack_ready{};
   bool slot_busy{true};
   bool always_ready{};
-  bool fatal{};
+  bool fatal{},drained{};
   unsigned polls{};
   unsigned commits{};
 };
@@ -132,9 +132,12 @@ int main() {
   std::thread wrong([&] { outsider.store(loop.tick().status); });
   wrong.join();
   assert(outsider.load()==EventLoopTickStatusV1::WrongThread);
+  assert(!loop.request_stop());
   state.fatal=true;
   assert(loop.tick().status==EventLoopTickStatusV1::Faulted);
   assert(!loop.healthy());
+  assert(executor.try_submit(event(3))==PartitionSubmitStatusV1::Faulted);
+  assert(loop.state()==EventLoopStateV1::Faulted);
   assert(loop.tick().status==EventLoopTickStatusV1::Faulted);
 
   InMemoryPartitionExecutorV1 invalid(1,7,9,1,2);
@@ -191,4 +194,38 @@ int main() {
   assert(abc_loop.tick().command==PartitionDrainStatusV1::Drained);
   assert((abc.order==std::array<std::uint64_t,3>{1,2,3}) &&
          abc_executor.pending()==0);
+  State graceful;
+  graceful.slot_busy=false;
+  InMemoryPartitionExecutorV1 closing(1,7,9,1,2);
+  const std::array graceful_ports{CompletionPortV1{&graceful,&poll_ack,
+      [](void* context) noexcept {
+        assert(HotPathIoScopeV1::active());
+        return static_cast<State*>(context)->drained;
+      }}};
+  InMemoryPartitionEventLoopV1 shutdown(closing,transition(graceful),
+                                       graceful_ports);
+  assert(shutdown.state()==EventLoopStateV1::NotStarted);
+  assert(!shutdown.request_stop());
+  assert(closing.bind_producer() && shutdown.bind_owner());
+  assert(shutdown.state()==EventLoopStateV1::Running);
+  assert(closing.try_submit(event(1))==PartitionSubmitStatusV1::Accepted);
+  std::thread wrong_stop([&] { assert(!shutdown.request_stop()); });
+  wrong_stop.join();
+  assert(shutdown.request_stop());
+  assert(shutdown.state()==EventLoopStateV1::Quiescing);
+  assert(closing.try_submit(event(2))==PartitionSubmitStatusV1::Closed);
+  assert(shutdown.tick().command==PartitionDrainStatusV1::Drained);
+  assert(shutdown.state()==EventLoopStateV1::Draining);
+  graceful.slot_busy=false; // Empty poll while an asynchronous result can arrive.
+  assert(shutdown.tick().status==EventLoopTickStatusV1::Idle);
+  assert(shutdown.state()==EventLoopStateV1::Draining);
+  graceful.ack_ready=true;
+  graceful.drained=true;
+  assert(shutdown.tick().completions==1);
+  assert(shutdown.tick().status==EventLoopTickStatusV1::Stopped);
+  assert(shutdown.state()==EventLoopStateV1::Stopped && shutdown.request_stop());
+  const auto polls=graceful.polls;
+  assert(shutdown.tick().status==EventLoopTickStatusV1::Stopped &&
+         graceful.polls==polls && graceful.commits==1);
+
 }
