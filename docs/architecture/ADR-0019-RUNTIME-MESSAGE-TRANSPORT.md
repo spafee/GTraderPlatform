@@ -59,9 +59,17 @@ price as signed 64-bit ticks. The GRC2 storage owner checks the source epoch
 and requires route wiring before queuing a transport message. The worker
 verifies the route proof before economic admission. A failed proof leaves
 an unclassified raw report for recovery and investigation.
-The offline acceptance routes Gateway fills through the bus and checks valid
-recovery, wrong-epoch rejection, rejection without route wiring, and
-wrong-session raw quarantine across restart.
+For a connected stream, the execution projection adapter checks the peer's
+configured tenant, producer, partition and epoch and passes TRP1 frames to the
+owner through a bounded single-producer, single-consumer queue. The worker
+stops reading while the queue is full. The partition owner retains the queue
+front when storage is backpressured or temporarily unavailable. The caller
+supplies the connected descriptor and its authorized source scope.
+The offline acceptance routes Gateway fills through the bus, Unix streams
+and loopback TCP and checks valid recovery, wrong-epoch rejection, rejection
+without route wiring, and wrong-session raw quarantine across restart.
+The stream adapter sends no acknowledgements. Applications that need remote
+confirmation must relay the appropriate business completion separately.
 
 Network access
 outside local test processes requires a separately configured authenticated
