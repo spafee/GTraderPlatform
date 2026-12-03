@@ -114,6 +114,9 @@ int main() {
     assert(journal.append(outcome)==PluginDecisionAppendV1::Applied);
     live_receipt=journal.mint_candidate_receipt(1,1024*1024);
     assert(live_receipt && live_receipt->matches_candidate(1,intent));
+    assert(live_receipt->fingerprint()!=0 &&
+        live_receipt->fingerprint()==
+            journal.mint_candidate_receipt(1,1024*1024)->fingerprint());
     const auto verified=DurablePluginDecisionV1::read_candidate_prefix(
         journal_path,binding,*live_receipt);
     assert(verified && verified->qd_index==1 && verified->intent &&

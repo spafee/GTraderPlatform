@@ -66,6 +66,24 @@ int main() {
            Gro2UnknownStatusV1::AlreadyUnknown);
     assert(recovered.append_ready(ready)==Gro2ReadyStatusV1::AlreadyUnknown);
   }
+  const auto promoted_path=std::filesystem::path(directory)/"promoted.gro2";
+  auto promoted=ready;
+  promoted.version=kGro2PromotedProofVersion;
+  promoted.fields[26]=1;
+  promoted.fields[46]=31;
+  promoted.fields[47]=0x12345678;
+  {
+    Gro2WalV1 wal(promoted_path);
+    assert(wal.append_ready(promoted)==Gro2ReadyStatusV1::Appended);
+    assert(wal.ready(promoted.fields[0])->fields[47]==promoted.fields[47]);
+  }
+  {
+    Gro2WalV1 recovered(promoted_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() &&
+        recovered.ready(promoted.fields[0])->version==
+            kGro2PromotedProofVersion &&
+        recovered.ready(promoted.fields[0])->fields[47]==promoted.fields[47]);
+  }
   const auto corrupt_path=std::filesystem::path(directory)/"corrupt.gro2";
   std::filesystem::copy_file(path,corrupt_path);
   {
