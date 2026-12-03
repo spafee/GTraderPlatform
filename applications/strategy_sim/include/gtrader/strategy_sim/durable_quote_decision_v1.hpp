@@ -70,6 +70,36 @@ public:
       const RecoveredQuoteHistoryProofV1& history) const noexcept;
 };
 
+// Fresh QD1 record proof for a plugin overlay. A built-in NoSignal remains
+// NoSignal in QD1; this proof never turns it into a route candidate by itself.
+class TrustedDurableQuoteRecordReceiptV1 {
+  struct Proof {
+    std::filesystem::path path;
+    StrategyIntentConfigV1 config;
+    market_reference::MarketReferenceCutV1 reference;
+    std::uint64_t device{},inode{},record_index{};
+    std::uint32_t frame_crc{};
+    std::vector<std::uint8_t> prefix;
+    pid_t writer_pid{};
+    std::shared_ptr<const RecoveredQuoteWriterIdentityV1> writer;
+  };
+  std::shared_ptr<const Proof> proof_;
+  explicit TrustedDurableQuoteRecordReceiptV1(std::shared_ptr<const Proof> proof)
+      :proof_(std::move(proof)) {}
+  friend class DurableQuoteDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept {
+    return proof_ ? proof_->prefix.size() : 0;
+  }
+};
+
+struct VerifiedDurableQuoteRecordV1 {
+  std::uint64_t record_index{};
+  std::uint32_t frame_crc{};
+  DurableQuoteDecisionRecordV1 record;
+  market_reference::MarketReferenceCutV1 reference_cut;
+};
+
 struct RecoveredQuoteCandidateV1 {
   std::uint64_t record_index{};
   std::uint32_t frame_crc{};
@@ -197,6 +227,14 @@ public:
   [[nodiscard]] std::optional<TrustedDurableCandidateReceiptV1>
   trusted_candidate_receipt(std::size_t index,std::size_t max_prefix_bytes=
       std::numeric_limits<std::size_t>::max()) const;
+  [[nodiscard]] std::optional<TrustedDurableQuoteRecordReceiptV1>
+  trusted_quote_record_receipt(std::size_t index,std::size_t max_prefix_bytes=
+      std::numeric_limits<std::size_t>::max()) const;
+  [[nodiscard]] static std::optional<VerifiedDurableQuoteRecordV1>
+  read_quote_record_prefix(const std::filesystem::path& path,
+      const StrategyIntentConfigV1& config,
+      const std::filesystem::path& reference_path,
+      const TrustedDurableQuoteRecordReceiptV1& trusted);
   // Storage-side read of a fixed prefix while the writer can append. Requires
   // the expected paths and config. Routing still requires a verified current
   // reference and separate route authorization.
