@@ -21,7 +21,8 @@ struct RolloutCohortV1 {
 };
 using ArtifactSha256V1=std::array<std::uint8_t,32>;
 enum class RolloutStageV1 : std::uint64_t {
-  Builtin=0,Shadow=1,OfflineCanaryVetoOnly=2,BuiltinRollback=3
+  Builtin=0,Shadow=1,OfflineCanaryVetoOnly=2,BuiltinRollback=3,
+  OfflinePromoted=4
 };
 struct RolloutPolicyV1 {
   std::uint64_t generation{},effective_sequence{};
