@@ -54,8 +54,12 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
        initial_source_event->producer_id!=stream_.producer_id ||
        initial_source_event->producer_sequence!=1))
     return;
+  const bool live_candidates=storage_.requires_live_candidate();
   for (const auto& command:commands) {
     if (!valid_command(command,stream_) ||
+        command.live_candidate.has_value()!=live_candidates ||
+        (command.live_candidate && !storage_.matches_live_candidate(
+            *command.live_candidate,command.candidate_index,command.command.intent)) ||
         (initial_source_event &&
          command.fill_event_id==initial_source_event->event_id))
       return;
@@ -180,9 +184,16 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
       }
       return Poll::Consumed;
     }
-    case Phase::SubmitReady:
-      return submitted(storage_.try_submit_route_ready(active_->plan_id,*permit_,
-          active_->candidate_index,active_->venue_session_id),Phase::WaitReady);
+    case Phase::SubmitReady: {
+      const auto& command=*active_;
+      const auto status=command.live_candidate
+          ? storage_.try_submit_route_ready(command.plan_id,*permit_,
+                command.candidate_index,command.venue_session_id,
+                *command.live_candidate)
+          : storage_.try_submit_route_ready(command.plan_id,*permit_,
+                command.candidate_index,command.venue_session_id);
+      return submitted(status,Phase::WaitReady);
+    }
     case Phase::SubmitClaim:
       if (gateway_.stopping()) return Poll::Fatal;
       return submitted(storage_.try_submit_route_claim(active_->plan_id,*permit_,

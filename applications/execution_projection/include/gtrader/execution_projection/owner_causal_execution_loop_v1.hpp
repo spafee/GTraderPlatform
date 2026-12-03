@@ -19,6 +19,7 @@ struct CausalSimulationCommandV1 {
   std::size_t candidate_index{};
   std::uint64_t venue_session_id{},fill_event_id{},execution_id{},fill_lots{};
   std::int64_t fill_price_ticks{};
+  std::optional<strategy_sim::TrustedDurableCandidateReceiptV1> live_candidate{};
 };
 
 struct CausalSimulationCompletionV1 {
@@ -43,8 +44,8 @@ struct CausalSimulationUnresolvedV1 {
 // In a fresh offline partition the supplied source event establishes the
 // first non-economic cut. After CausalRecoveryV1 has restored an existing
 // source cut, pass std::nullopt to continue from the restored cut.
-// Commands reference a recorded QD1 candidate. Storage checks provenance and
-// owns durable writes. Bind worker endpoints and initialize or recover the
+// Commands reference a recorded QD1 candidate and carry its fresh proof with
+// live storage. Storage checks durable provenance and owns journal writes. Bind worker endpoints and initialize or recover the
 // gate before binding the loop. It exclusively consumes storage and Gateway
 // until Stopped or Faulted.
 class OwnerCausalExecutionLoopV1 {

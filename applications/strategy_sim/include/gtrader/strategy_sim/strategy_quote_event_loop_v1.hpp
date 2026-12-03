@@ -8,6 +8,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <optional>
 #include <span>
 #include <thread>
 
@@ -27,12 +29,18 @@ struct StrategyQuoteShadowConfigV1 {
   std::uint64_t first_sequence{1},last_sequence{},every_nth{1};
   std::filesystem::path trusted_helper_path;
 };
+struct StrategyQuoteCandidateV1 {
+  std::size_t candidate_index{};
+  TrustedDurableCandidateReceiptV1 receipt;
+};
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
   QuoteDecisionV1 decision;
   StrategyQuoteDurabilityV1 durability{StrategyQuoteDurabilityV1::Unresolved};
   std::chrono::nanoseconds worker_elapsed{};
   StrategyQuoteShadowStatusV1 shadow_status{StrategyQuoteShadowStatusV1::Disabled};
+  // Present for an original candidate with an opted-in native QD1 receipt.
+  std::optional<StrategyQuoteCandidateV1> fresh_candidate{};
 };
 struct StrategyQuoteUnresolvedV1 {
   std::uint64_t first{},last{};
@@ -55,6 +63,7 @@ class StrategyQuoteEventLoopV1 {
   std::optional<market_reference::TrustedMarketReferenceCutV1> cut_;
   std::function<int(int)> sync_;
   std::optional<StrategyQuoteShadowConfigV1> shadow_;
+  std::size_t max_candidate_prefix_bytes_{};
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
   runtime::BoundedSpscQueueV1<StrategyQuoteCompletionV1> results_;
   runtime::InMemoryPartitionExecutorV1 executor_;
@@ -87,6 +96,9 @@ public:
       std::optional<StrategyQuoteShadowConfigV1> shadow={});
   ~StrategyQuoteEventLoopV1();
 
+  // Before start, opt in to fresh proofs up to a positive byte limit. Quotes
+  // exceeding the limit still return their recorded decision.
+  [[nodiscard]] bool enable_fresh_candidates(std::size_t max_prefix_bytes) noexcept;
   [[nodiscard]] StrategyQuoteStartStatusV1 start();
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;

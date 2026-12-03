@@ -88,7 +88,8 @@ void traced_candidate(StrategyQuoteEventLoopV1& loop) {
   }
   const auto candidate=take(loop);
   assert(::write(STDERR_FILENO,end,sizeof(end)-1)==sizeof(end)-1);
-  assert(candidate.durability==Durability::Recorded && candidate.decision.intent);
+  assert(candidate.durability==Durability::Recorded && candidate.decision.intent &&
+         candidate.fresh_candidate);
 }
 }
 
@@ -132,10 +133,13 @@ int main() {
   third.receive_time_ns=104;
   auto fourth=third;
   fourth.sequence=4;
+  constexpr std::size_t proof_budget=4096;
+  constexpr std::size_t first_prefix_bytes=2*276;
   const auto trace=std::getenv("GTRADER_SPSC_TRACE_WINDOW");
   if (trace && std::string_view(trace)=="strategy_owner") {
     StrategyQuoteEventLoopV1 loop(decision_path,config,reference_path,
         Mode::CreateNew,cut,2);
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_producer() && loop.bind_owner());
     assert(loop.try_submit(first,105)==Submit::Accepted);
@@ -145,8 +149,40 @@ int main() {
     return 0;
   }
   {
+    StrategyQuoteEventLoopV1 loop(dir/"default.gqd",config,reference_path,
+        Mode::CreateNew,cut,2);
+    assert(!loop.enable_fresh_candidates(0));
+    assert(loop.start()==Start::Ready && !loop.enable_fresh_candidates(proof_budget));
+    assert(loop.bind_owner() && loop.bind_producer());
+    assert(loop.try_submit(first,105)==Submit::Accepted);
+    const auto result=take(loop);
+    assert(result.durability==Durability::Recorded && result.decision.intent &&
+           result.decision.intent->intent_id==1001 && !result.fresh_candidate);
+    assert(!loop.stop());
+  }
+  {
+    StrategyQuoteEventLoopV1 loop(dir/"bounded.gqd",config,reference_path,
+        Mode::CreateNew,cut,2);
+    assert(loop.enable_fresh_candidates(first_prefix_bytes));
+    assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
+    assert(loop.try_submit(first,105)==Submit::Accepted);
+    const auto first_candidate=take(loop);
+    assert(first_candidate.fresh_candidate &&
+           first_candidate.fresh_candidate->receipt.prefix_size()==first_prefix_bytes);
+    auto next=second;
+    next.ask_ticks=first.ask_ticks;
+    assert(loop.try_submit(next,106)==Submit::Accepted);
+    const auto later_candidate=take(loop);
+    assert(later_candidate.durability==Durability::Recorded &&
+           later_candidate.decision.intent &&
+           later_candidate.decision.intent->intent_id==1002 &&
+           !later_candidate.fresh_candidate);
+    assert(!loop.stop());
+  }
+  {
     StrategyQuoteEventLoopV1 loop(decision_path,config,reference_path,
         DecisionJournalOpenModeV1::CreateNew,cut,2);
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==StrategyQuoteStartStatusV1::Ready);
     assert(loop.bind_owner() && loop.bind_producer());
     assert(loop.try_submit(first,105)==runtime::PartitionSubmitStatusV1::Accepted);
@@ -154,27 +190,37 @@ int main() {
     assert(candidate.submission_id==1 && candidate.quote_sequence==1);
     assert(candidate.durability==StrategyQuoteDurabilityV1::Recorded);
     assert(candidate.decision.intent && candidate.decision.intent->intent_id==1001);
+    assert(candidate.fresh_candidate && candidate.fresh_candidate->candidate_index==0);
+    const auto verified=DurableQuoteDecisionV1::read_candidate_prefix(
+        decision_path,config,reference_path,candidate.fresh_candidate->receipt);
+    assert(verified && verified->record_index==1 && verified->intent.intent_id==1001);
     assert(loop.try_submit(first,999)==runtime::PartitionSubmitStatusV1::Accepted);
     const auto replay=take(loop);
     assert(replay.submission_id==2 && replay.quote_sequence==1);
     assert(replay.durability==StrategyQuoteDurabilityV1::Replay);
     assert(replay.evaluation_time_ns==105);
-    assert(replay.decision.status==QuoteDecisionStatusV1::ReplayCandidate);
+    assert(replay.decision.status==QuoteDecisionStatusV1::ReplayCandidate &&
+           !replay.fresh_candidate);
     assert(loop.try_submit(second,106)==Submit::Accepted);
     const auto no_signal=take(loop);
     assert(no_signal.submission_id==3 && no_signal.durability==Durability::Recorded);
     assert(no_signal.decision.status==QuoteDecisionStatusV1::NoSignal &&
-           !no_signal.decision.intent);
+           !no_signal.decision.intent && !no_signal.fresh_candidate);
     assert(!loop.stop());
   }
   const auto durable=bytes(decision_path);
   {
     StrategyQuoteEventLoopV1 loop(decision_path,config,reference_path,
         DecisionJournalOpenModeV1::RecoverExisting,cut,2);
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==StrategyQuoteStartStatusV1::Ready);
     const auto prefix=loop.recovered_prefix();
     assert(prefix.size()==2 && prefix.front().quote==first);
     assert(prefix.front().evaluation_time_ns==105);
+    assert(loop.bind_owner() && loop.bind_producer());
+    assert(loop.try_submit(first,999)==Submit::Accepted);
+    const auto replay=take(loop);
+    assert(replay.durability==Durability::Replay && !replay.fresh_candidate);
     assert(!loop.stop());
   }
   assert(durable==bytes(decision_path));
@@ -200,6 +246,7 @@ int main() {
           }
           return ::fsync(fd);
         });
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_owner() && loop.bind_producer());
     assert(loop.try_submit(first,105)==Submit::Accepted);
@@ -226,7 +273,8 @@ int main() {
     assert(loop.completion_backpressured());
     assert(sync_calls.load(std::memory_order_acquire)==3);
     const auto a=loop.try_take();
-    assert(a && a->submission_id==1 && a->durability==Durability::Recorded);
+    assert(a && a->submission_id==1 && a->durability==Durability::Recorded &&
+           a->decision.intent && !a->fresh_candidate);
     const auto b=take(loop);
     until([&] { return tick(loop).completions==1; });
     assert(loop.tick().status==runtime::EventLoopTickStatusV1::Idle);
@@ -243,6 +291,7 @@ int main() {
     concurrent_config.max_sequence=count;
     StrategyQuoteEventLoopV1 loop(path,concurrent_config,reference_path,
         Mode::CreateNew,cut,2);
+    assert(loop.enable_fresh_candidates((count+1)*276));
     const auto observation=[&](std::uint64_t id) {
       auto quote=first;
       quote.sequence=id;
@@ -270,6 +319,9 @@ int main() {
              result.evaluation_time_ns==105+id);
       assert(result.durability==Durability::Recorded);
       assert(result.decision.intent.has_value()==(id%2!=0));
+      assert(result.fresh_candidate.has_value()==(id%2!=0));
+      if (result.fresh_candidate)
+        assert(result.fresh_candidate->candidate_index==id-1);
     }
     producer.join();
     assert(!loop.stop());
@@ -287,6 +339,7 @@ int main() {
                            QuoteDecisionReasonV1::SourceMismatch}) {
     const auto path=dir/("terminal-"+std::to_string(static_cast<int>(reason)));
     StrategyQuoteEventLoopV1 loop(path,config,reference_path,Mode::CreateNew,cut,2);
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_owner() && loop.bind_producer());
     assert(loop.try_submit(first,105)==Submit::Accepted);
@@ -304,7 +357,8 @@ int main() {
     const auto terminal=take(loop);
     assert(terminal.durability==Durability::Recorded);
     assert(terminal.decision.reason==reason);
-    assert(terminal.decision.status==QuoteDecisionStatusV1::Unavailable);
+    assert(terminal.decision.status==QuoteDecisionStatusV1::Unavailable &&
+           !terminal.fresh_candidate);
     assert(loop.try_submit(second,106)==Submit::Faulted);
     const auto unresolved=loop.stop();
     assert(unresolved && unresolved->first==3 && unresolved->last==3);
@@ -324,6 +378,7 @@ int main() {
           if (++sync_calls==2) { errno=EIO; return -1; }
           return ::fsync(fd);
         });
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_owner() && loop.bind_producer());
     assert(loop.try_submit(first,105)==Submit::Accepted);
@@ -332,7 +387,8 @@ int main() {
     const auto error=take(loop);
     assert(error.durability==Durability::Unresolved);
     assert(error.decision.reason==QuoteDecisionReasonV1::JournalUnavailable);
-    assert(!error.decision.intent && loop.try_submit(second,106)==Submit::Faulted);
+    assert(!error.decision.intent && !error.fresh_candidate &&
+           loop.try_submit(second,106)==Submit::Faulted);
     assert(loop.tick().status==runtime::EventLoopTickStatusV1::Faulted);
     const auto unresolved=loop.stop();
     assert(unresolved && unresolved->first==1 && unresolved->last==2);
@@ -340,16 +396,20 @@ int main() {
     // resynchronizes it, after which its actual record resolves the first ID.
     StrategyQuoteEventLoopV1 reopened(path,config,reference_path,
         Mode::RecoverExisting,cut,2);
+    assert(reopened.enable_fresh_candidates(proof_budget));
     assert(reopened.start()==Start::Ready);
     const auto prefix=reopened.recovered_prefix();
     assert(prefix.size()==1 && prefix.front().quote==first &&
            prefix.front().evaluation_time_ns==105 && prefix.front().decision.intent &&
            prefix.front().decision.intent->intent_id==1001);
     assert(reopened.bind_owner() && reopened.bind_producer());
-    assert(reopened.try_submit(second,106)==Submit::Accepted);
+    auto fresh=second;
+    fresh.ask_ticks=first.ask_ticks;
+    assert(reopened.try_submit(fresh,106)==Submit::Accepted);
     const auto next=take(reopened);
     assert(next.quote_sequence==2 && next.evaluation_time_ns==106 &&
-           next.durability==Durability::Recorded);
+           next.durability==Durability::Recorded && next.fresh_candidate &&
+           next.fresh_candidate->candidate_index==1);
     assert(!reopened.stop());
   }
   {
@@ -376,6 +436,7 @@ int main() {
   {
     StrategyQuoteEventLoopV1 loop(dir/"stale.gqd",config,reference_path,
         Mode::CreateNew,cut,2);
+    assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_owner() && loop.bind_producer());
     auto revised=reference;
@@ -384,7 +445,7 @@ int main() {
            market_reference::ReferencePublishStatusV1::Published);
     assert(loop.try_submit(first,105)==Submit::Accepted);
     const auto stale=take(loop);
-    assert(stale.durability==Durability::Unresolved);
+    assert(stale.durability==Durability::Unresolved && !stale.fresh_candidate);
     assert(stale.decision.reason==QuoteDecisionReasonV1::StaleReference);
     const auto unresolved=loop.stop();
     assert(unresolved && unresolved->first==1 && unresolved->last==1);
