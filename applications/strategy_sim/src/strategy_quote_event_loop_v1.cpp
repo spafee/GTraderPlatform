@@ -1,5 +1,6 @@
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
+#include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
 
 #include <limits>
 #include <utility>
@@ -7,6 +8,25 @@
 namespace gtrader::strategy_sim {
 namespace {
 using runtime::QueueStatusV1;
+
+StrategyQuoteShadowStatusV1 compare_shadow(
+    const StrategyQuoteShadowConfigV1& cohort,const QuoteSignalPluginV1* plugin,
+    const StrategyIntentConfigV1& config,const NormalizedTopOfBookV1& quote,
+    const StrategyQuoteCompletionV1& result) {
+  using Status=StrategyQuoteShadowStatusV1;
+  const bool recorded_decision=result.durability==StrategyQuoteDurabilityV1::Recorded &&
+      (result.decision.status==QuoteDecisionStatusV1::Candidate ||
+       result.decision.status==QuoteDecisionStatusV1::NoSignal);
+  if (!recorded_decision || quote.sequence<cohort.first_sequence ||
+      quote.sequence>cohort.last_sequence ||
+      (quote.sequence-cohort.first_sequence)%cohort.every_nth!=0)
+    return Status::Skipped;
+  if (!plugin) return Status::Unavailable;
+  const auto shadow_signal=plugin->evaluate(quote,config,result.evaluation_time_ns);
+  if (!shadow_signal) return Status::Unavailable;
+  return *shadow_signal==result.decision.intent.has_value() ?
+      Status::Agreement : Status::Disagreement;
+}
 
 StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
     std::uint64_t submission_id,const NormalizedTopOfBookV1& quote,
@@ -48,9 +68,11 @@ StrategyQuoteEventLoopV1::StrategyQuoteEventLoopV1(
     std::filesystem::path path,StrategyIntentConfigV1 config,
     std::filesystem::path reference_path,DecisionJournalOpenModeV1 mode,
     std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
-    std::size_t capacity,std::function<int(int)> sync)
+    std::size_t capacity,std::function<int(int)> sync,
+    std::optional<StrategyQuoteShadowConfigV1> shadow)
     :path_(std::move(path)),reference_path_(std::move(reference_path)),
      config_(config),mode_(mode),cut_(std::move(cut)),sync_(std::move(sync)),
+     shadow_(std::move(shadow)),
      input_(capacity),requests_(1),results_(1),
      executor_(config.source.tenant,config.source.partition,config.source.feed,
                1,capacity),
@@ -66,6 +88,9 @@ StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   auto status=startup_.load(std::memory_order_acquire);
   if (status!=Status::NotStarted) return status;
   if (!executor_.healthy() || !input_.valid()) return Status::InvalidConfig;
+  if (shadow_ && (!shadow_->first_sequence || !shadow_->every_nth ||
+                  shadow_->last_sequence<shadow_->first_sequence))
+    return Status::InvalidConfig;
   startup_.store(Status::Starting,std::memory_order_relaxed);
   try {
     worker_=std::thread(&StrategyQuoteEventLoopV1::run_worker,this);
@@ -247,6 +272,7 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       signal(Status::HistoryOnly);
       return;
     }
+    auto plugin=shadow_ ? QuoteSignalPluginV1::load(shadow_->trusted_plugin_path) : nullptr;
     if (requests_.bind_consumer()!=QueueStatusV1::Ok ||
         results_.bind_producer()!=QueueStatusV1::Ok) {
       signal(Status::Unavailable);
@@ -277,6 +303,8 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       }
       const auto& command=*pending.value;
       auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns);
+      if (shadow_)
+        result.shadow_status=compare_shadow(*shadow_,plugin.get(),config_,command.quote,result);
       const bool terminal=result.decision.status==QuoteDecisionStatusV1::Unavailable;
       if (terminal) accepting_.store(false,std::memory_order_release);
       if (results_.emplace_reserved(std::move(result))!=QueueStatusV1::Ok ||

@@ -19,11 +19,19 @@ enum class StrategyQuoteStartStatusV1 : std::uint8_t {
 enum class StrategyQuoteDurabilityV1 : std::uint8_t {
   Unresolved,Recorded,Replay
 };
+enum class StrategyQuoteShadowStatusV1 : std::uint8_t {
+  Disabled,Skipped,Agreement,Disagreement,Unavailable
+};
+struct StrategyQuoteShadowConfigV1 {
+  std::filesystem::path trusted_plugin_path;
+  std::uint64_t first_sequence{1},last_sequence{},every_nth{1};
+};
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
   QuoteDecisionV1 decision;
   StrategyQuoteDurabilityV1 durability{StrategyQuoteDurabilityV1::Unresolved};
   std::chrono::nanoseconds worker_elapsed{};
+  StrategyQuoteShadowStatusV1 shadow_status{StrategyQuoteShadowStatusV1::Disabled};
 };
 struct StrategyQuoteUnresolvedV1 {
   std::uint64_t first{},last{};
@@ -45,6 +53,7 @@ class StrategyQuoteEventLoopV1 {
   DecisionJournalOpenModeV1 mode_;
   std::optional<market_reference::TrustedMarketReferenceCutV1> cut_;
   std::function<int(int)> sync_;
+  std::optional<StrategyQuoteShadowConfigV1> shadow_;
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
   runtime::BoundedSpscQueueV1<StrategyQuoteCompletionV1> results_;
   runtime::InMemoryPartitionExecutorV1 executor_;
@@ -73,7 +82,8 @@ public:
       StrategyIntentConfigV1 config,std::filesystem::path reference_path,
       DecisionJournalOpenModeV1 mode,
       std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
-      std::size_t capacity,std::function<int(int)> sync={});
+      std::size_t capacity,std::function<int(int)> sync={},
+      std::optional<StrategyQuoteShadowConfigV1> shadow={});
   ~StrategyQuoteEventLoopV1();
 
   [[nodiscard]] StrategyQuoteStartStatusV1 start();
