@@ -89,7 +89,16 @@ The first generation is Shadow; later generations may move through
 CanaryVetoOnly and PromotionCandidate, then Rollback. A new artifact cycle
 starts only after Rollback. Runtime's PromotionCandidate is a selection label,
 not permission to emit an economic effect; a domain proof remains required.
-The model is not yet serialized, published or recovered as an approval.
+The model now has a distinct GPA2 fixed record and one-time write-protected file
+publication. Recovery takes an explicit ordered list of approval paths at
+controlled restart, validates each record and transition, and binds each
+generation to the preceding file's SHA-256. A duplicate path, altered bytes,
+changed permissions, broken predecessor digest or wrong domain scope fails
+closed. This is a local offline approval chain only; no domain owner consumes
+it yet, and it does not close the helper path replacement window.
+The file owner can still change permissions or replace a path, so approval
+bytes must be reverified at use and deployment ownership must be constrained
+before any authoritative stage.
 
 Publishing an approval is separate from activating it. Activation occurs only
 at a controlled restart against an exact durable approval cut. Later

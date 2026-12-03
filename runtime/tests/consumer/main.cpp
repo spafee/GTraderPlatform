@@ -1,4 +1,5 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+#include <gtrader/runtime/durable_plugin_approval_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
@@ -14,6 +15,11 @@ int main() {
   using namespace gtrader::runtime;
 
   PluginProcessV1 plugin_process;
+  PluginApprovalRecordV1 approval{};
+  const auto approval_bytes=encode_plugin_approval_record_v1(approval);
+  if (decode_plugin_approval_record_v1(approval_bytes) ||
+      DurablePluginApprovalV1::recover({},approval.manifest.scope_digest,
+          approval.manifest.capability)) return 9;
   constexpr std::array<std::uint8_t,32> no_digest{};
   if (plugin_process.run("","",{},no_digest,{},0,
           std::chrono::milliseconds(0))) return 8;

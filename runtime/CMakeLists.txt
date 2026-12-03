@@ -12,6 +12,7 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 
 add_library(gtrader_partition_runtime STATIC
+  src/durable_plugin_approval_v1.cpp
   src/in_memory_partition_executor_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
   src/in_process_message_bus_v1.cpp
@@ -19,6 +20,7 @@ add_library(gtrader_partition_runtime STATIC
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
   src/message_wire_v1.cpp
+  src/plugin_approval_record_v1.cpp
   src/plugin_process_v1.cpp
   src/plugin_rollout_manifest_v1.cpp
   src/source_bound_unix_receiver_v1.cpp
@@ -97,6 +99,7 @@ if(GTRADER_RUNTIME_INSTALL)
     EXPORT GTraderRuntimeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   install(FILES
+    include/gtrader/runtime/durable_plugin_approval_v1.hpp
     include/gtrader/runtime/bounded_spsc_queue_v1.hpp
     include/gtrader/runtime/event_envelope.hpp
     include/gtrader/runtime/hot_path_io_guard_v1.hpp
@@ -109,6 +112,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/message_wire_v1.hpp
     include/gtrader/runtime/plugin_abi_v1.h
     include/gtrader/runtime/plugin_abi_v1.hpp
+    include/gtrader/runtime/plugin_approval_record_v1.hpp
     include/gtrader/runtime/plugin_process_v1.hpp
     include/gtrader/runtime/plugin_rollout_manifest_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
@@ -156,6 +160,13 @@ endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   if(runtime_plugin_sha256_available)
+  add_executable(gtrader_durable_plugin_approval_v1_test
+    tests/durable_plugin_approval_v1_test.cpp)
+  target_link_libraries(gtrader_durable_plugin_approval_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_durable_plugin_approval_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME durable_plugin_approval_v1
+    COMMAND gtrader_durable_plugin_approval_v1_test)
   add_library(gtrader_plugin_abi_quote_fixture MODULE
     tests/fixtures/plugin_abi_v1_fixture.cpp)
   add_library(gtrader_plugin_abi_second_fixture MODULE
@@ -220,6 +231,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              journal_replay_v1
                              message_wire_v1
                              plugin_abi_v1
+                             plugin_approval_record_v1
                              plugin_rollout_manifest_v1
                              in_process_message_bus_v1
                              stream_message_port_v1
