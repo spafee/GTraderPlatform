@@ -296,10 +296,19 @@ int main(int argc,char** argv) {
            promoted.decision.status==QuoteDecisionStatusV1::Candidate &&
            promoted.decision.intent &&
            promoted.promoted_candidate &&
+           promoted.promoted_candidate->raw_record &&
            promoted.promoted_candidate->receipt.matches_candidate(
                3,*promoted.decision.intent) &&
            !promoted.fresh_candidate);
+    const auto raw=strategy_sim::DurableQuoteDecisionV1::read_quote_record_prefix(
+        promoted_dir/"decision.gqd",kConfig,reference_path,
+        *promoted.promoted_candidate->raw_record);
+    assert(raw && raw->record_index==3 &&
+           raw->record.decision.status==QuoteDecisionStatusV1::Candidate);
     assert(!loop.stop() && fs::exists(promoted_journal));
+    assert(!strategy_sim::DurableQuoteDecisionV1::read_quote_record_prefix(
+        promoted_dir/"decision.gqd",kConfig,reference_path,
+        *promoted.promoted_candidate->raw_record));
   }
   {
     const auto promoted_dir=dir/"promoted-veto";
@@ -352,7 +361,13 @@ int main(int argc,char** argv) {
           created.decision.intent &&
           created.decision.intent->limit_price_ticks==103 &&
           created.promoted_candidate &&
+          created.promoted_candidate->raw_record &&
           !created.fresh_candidate);
+      const auto raw=strategy_sim::DurableQuoteDecisionV1::read_quote_record_prefix(
+          promoted_dir/"decision.gqd",no_builtin_signal,reference_path,
+          *created.promoted_candidate->raw_record);
+      assert(raw && raw->record_index==3 &&
+             raw->record.decision.status==QuoteDecisionStatusV1::NoSignal);
       assert(!loop.stop());
     }
     {

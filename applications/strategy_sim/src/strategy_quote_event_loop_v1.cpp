@@ -177,7 +177,7 @@ public:
           return false;
         }
         result.promoted_candidate.emplace(
-            StrategyPromotedCandidateV1{qd_index,std::move(*receipt)});
+            StrategyPromotedCandidateV1{qd_index,std::move(*receipt),{}});
       }
       result.decision=std::move(derived);
       result.rollout_status=Status::PromotedRecorded;
@@ -603,6 +603,14 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       const bool approved=!rollout_ ||
           rollout.allows_candidate(*rollout_,config_,command.quote,result,
               promotion.get(),qd_index,qd_crc,max_candidate_prefix_bytes_);
+      if (result.promoted_candidate) {
+        auto raw=journal.trusted_quote_record_receipt(
+            static_cast<std::size_t>(qd_index-1),max_candidate_prefix_bytes_);
+        if (raw)
+          result.promoted_candidate->raw_record=std::move(*raw);
+        else
+          result.promoted_candidate.reset();
+      }
       if (approved && max_candidate_prefix_bytes_ &&
           result.durability==StrategyQuoteDurabilityV1::Recorded &&
           result.decision.status==QuoteDecisionStatusV1::Candidate) {
