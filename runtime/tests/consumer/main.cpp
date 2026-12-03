@@ -1,4 +1,5 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+#include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/runtime/durable_plugin_approval_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>

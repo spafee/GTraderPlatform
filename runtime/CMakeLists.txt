@@ -12,6 +12,7 @@ find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 
 add_library(gtrader_partition_runtime STATIC
+  src/approved_plugin_session_v1.cpp
   src/durable_plugin_approval_v1.cpp
   src/in_memory_partition_executor_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
@@ -99,6 +100,7 @@ if(GTRADER_RUNTIME_INSTALL)
     EXPORT GTraderRuntimeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   install(FILES
+    include/gtrader/runtime/approved_plugin_session_v1.hpp
     include/gtrader/runtime/durable_plugin_approval_v1.hpp
     include/gtrader/runtime/bounded_spsc_queue_v1.hpp
     include/gtrader/runtime/event_envelope.hpp
@@ -160,6 +162,18 @@ endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   if(runtime_plugin_sha256_available)
+  add_executable(gtrader_approved_plugin_session_v1_test
+    tests/approved_plugin_session_v1_test.cpp)
+  target_include_directories(gtrader_approved_plugin_session_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_approved_plugin_session_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_approved_plugin_session_v1_test PRIVATE
+    -UNDEBUG)
+  add_test(NAME approved_plugin_session_v1
+    COMMAND gtrader_approved_plugin_session_v1_test
+    $<TARGET_FILE:gtrader_plugin_helper_v1>
+    $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>)
   add_executable(gtrader_durable_plugin_approval_v1_test
     tests/durable_plugin_approval_v1_test.cpp)
   target_link_libraries(gtrader_durable_plugin_approval_v1_test PRIVATE

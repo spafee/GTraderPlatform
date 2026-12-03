@@ -89,7 +89,19 @@ calls, starts the helper with an empty
 environment and closed inherited descriptors, bounds the read/wait phase by
 a monotonic deadline, and terminates an unsuccessful child. The POSIX spawn
 call itself is outside that deadline. It forwards the expected digest but
-does not authenticate its approval, so no business module uses it.
+does not authenticate its approval. Current business adapters use it only for
+offline comparison and advisory evaluation.
+The helper process is not an OS sandbox: native modules retain the host user's
+file and network permissions. Only operator-trusted modules should be loaded.
+`DurablePluginApprovalV1` provides an offline GPA2 approval chain, but no
+business owner activates its stages and it does not close the helper path
+replacement window.
+`ApprovedPluginSessionV1` activates an explicit GPA2 chain for an offline
+worker. It checks scope, capability, schemas and configuration at load,
+selects source sequences by cohort, and rechecks the exact chain before and
+after evaluation. A new approval generation requires a controlled restart;
+an already running session does not discover later rollback files on its own.
+The returned bytes are a candidate payload, not a business decision.
 
 `StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
 nonblocking. A worker owns the port, buffers one message in each direction

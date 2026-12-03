@@ -25,13 +25,16 @@ unknown status values fail closed. Domain adapters define their own payload
 schemas and semantic validation; a generic loader must never interpret a
 Strategy quote or an economic command.
 
-The host invokes untrusted native code only in a fresh helper process with a
+The host invokes operator-trusted native code only in a fresh helper process with a
 monotonic deadline, bounded response, closed inherited descriptors, and an
 empty environment. Artifact identity is pinned to an operator-approved
 SHA-256 digest and checked around loading and evaluation. A failed helper
 produces Unavailable, never an affirmative candidate. Runtime exposes the
 transport and lifecycle result; the domain owner decides whether an
 Unavailable result means shadow comparison, canary veto, or admission stop.
+This is crash and deadline isolation, not an OS sandbox. The module and its
+dependencies retain the host user's file and network permissions; deployment
+ownership and directory control are prerequisites for authoritative use.
 
 ## Compatibility and rollout
 
@@ -99,6 +102,13 @@ it yet, and it does not close the helper path replacement window.
 The file owner can still change permissions or replace a path, so approval
 bytes must be reverified at use and deployment ownership must be constrained
 before any authoritative stage.
+`ApprovedPluginSessionV1` uses a caller-supplied GPA2 path list for offline
+activation, verifies the current list before and after each evaluation, and
+enforces its stage's source-sequence cohort. A later approval is selected only
+by constructing a new session at controlled restart after the old worker has
+quiesced. A stale session cannot discover a later rollback by itself; this is
+another reason the session remains non-authoritative until domain lifecycle
+integration is complete.
 
 Publishing an approval is separate from activating it. Activation occurs only
 at a controlled restart against an exact durable approval cut. Later
