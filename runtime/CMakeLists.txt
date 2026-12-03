@@ -1,0 +1,85 @@
+cmake_minimum_required(VERSION 3.20)
+project(GTraderRuntime VERSION 0.1.0 LANGUAGES CXX)
+
+set(runtime_standalone OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(runtime_standalone ON)
+  include(CTest)
+endif()
+option(GTRADER_RUNTIME_INSTALL "Install the Runtime SDK" "${runtime_standalone}")
+option(GTRADER_RUNTIME_BUILD_TESTS "Build the Runtime SDK tests" "${runtime_standalone}")
+find_package(Threads REQUIRED)
+include(GNUInstallDirs)
+
+add_library(gtrader_partition_runtime STATIC
+  src/in_memory_partition_executor_v1.cpp
+  src/in_memory_partition_event_loop_v1.cpp
+  src/hot_path_io_guard_v1.cpp)
+add_library(GTraderRuntime::runtime ALIAS gtrader_partition_runtime)
+set_target_properties(gtrader_partition_runtime PROPERTIES
+  EXPORT_NAME runtime
+  CXX_EXTENSIONS OFF
+  POSITION_INDEPENDENT_CODE ON)
+target_compile_features(gtrader_partition_runtime PUBLIC cxx_std_20)
+target_include_directories(gtrader_partition_runtime PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_partition_runtime PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+if(GTRADER_RUNTIME_INSTALL)
+  include(CMakePackageConfigHelpers)
+  set(runtime_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/GTraderRuntime")
+  install(TARGETS gtrader_partition_runtime EXPORT GTraderRuntimeTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  install(FILES
+    include/gtrader/runtime/bounded_spsc_queue_v1.hpp
+    include/gtrader/runtime/event_envelope.hpp
+    include/gtrader/runtime/hot_path_io_guard_v1.hpp
+    include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
+    include/gtrader/runtime/in_memory_partition_executor_v1.hpp
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
+  install(EXPORT GTraderRuntimeTargets
+    NAMESPACE GTraderRuntime::
+    DESTINATION "${runtime_package_dir}")
+  configure_package_config_file(cmake/GTraderRuntimeConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfig.cmake"
+    INSTALL_DESTINATION "${runtime_package_dir}")
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}" COMPATIBILITY ExactVersion)
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfigVersion.cmake"
+    DESTINATION "${runtime_package_dir}")
+endif()
+
+if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
+  foreach(test_name IN ITEMS in_memory_partition_executor_v1
+                             in_memory_partition_event_loop_v1
+                             bounded_spsc_queue_v1)
+    add_executable(gtrader_${test_name}_test "tests/${test_name}_test.cpp")
+    target_link_libraries(gtrader_${test_name}_test PRIVATE GTraderRuntime::runtime)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_${test_name}_test PRIVATE -UNDEBUG)
+      if(NOT test_name STREQUAL "in_memory_partition_event_loop_v1")
+        target_compile_options(gtrader_${test_name}_test PRIVATE
+          -Wall -Wextra -Wpedantic -Werror)
+      endif()
+    endif()
+    add_test(NAME "${test_name}" COMMAND gtrader_${test_name}_test)
+  endforeach()
+  if(GTRADER_RUNTIME_INSTALL)
+    add_test(NAME trading_runtime_installed_consumer COMMAND "${CMAKE_COMMAND}"
+      "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
+      "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer"
+      "-Dpackage_dir=${runtime_package_dir}"
+      "-Dconfig=$<CONFIG>"
+      "-Dgenerator=${CMAKE_GENERATOR}"
+      "-Dcompiler=${CMAKE_CXX_COMPILER}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_installed_consumer.cmake")
+  endif()
+endif()

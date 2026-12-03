@@ -49,6 +49,12 @@ examples/           # 端到端模拟场景
 - 对代码、性能及高可用性只报告实际完成的构建与验证，禁止将 POC 视为生产就绪。
 - 通过分支、PR、CI 和 ADR 跟踪设计及代码变更。
 
+## 独立构建 Trading Runtime
+
+C++20 SDK 可直接从 `runtime/` 构建和安装。外部 CMake 项目使用
+`find_package(GTraderRuntime CONFIG REQUIRED)` 和 `GTraderRuntime::runtime`。
+构建、版本及支持范围见 [Trading Runtime SDK](runtime/README.md)。
+
 ## 资料基线
 
 之前已有 GTEP Runtime v0.2–v0.6 的离线原型资料，**尚未作为此仓库中的集成代码基线提交**。导入时需检查历史源码、构建方式、许可证及测试，再建立可复现基线。

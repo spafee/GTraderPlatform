@@ -29,17 +29,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
-add_library(gtrader_partition_runtime STATIC
-  runtime/src/in_memory_partition_executor_v1.cpp
-  runtime/src/in_memory_partition_event_loop_v1.cpp
-  runtime/src/hot_path_io_guard_v1.cpp)
-target_include_directories(gtrader_partition_runtime PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
-target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(gtrader_partition_runtime PRIVATE
-    -Wall -Wextra -Wpedantic -Werror)
-endif()
+set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
+add_subdirectory(runtime)
 
 add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
@@ -721,36 +712,6 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME strategy_quote_event_loop_v1
     COMMAND gtrader_strategy_quote_event_loop_v1_test)
-  add_executable(gtrader_in_memory_partition_executor_v1_test
-    tests/in_memory_partition_executor_v1_test.cpp)
-  target_link_libraries(gtrader_in_memory_partition_executor_v1_test PRIVATE
-    gtrader_partition_runtime gtrader_contracts)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_in_memory_partition_executor_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME in_memory_partition_executor_v1
-    COMMAND gtrader_in_memory_partition_executor_v1_test)
-  add_executable(gtrader_in_memory_partition_event_loop_v1_test
-    tests/in_memory_partition_event_loop_v1_test.cpp)
-  target_link_libraries(gtrader_in_memory_partition_event_loop_v1_test PRIVATE
-    gtrader_partition_runtime gtrader_contracts)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_in_memory_partition_event_loop_v1_test PRIVATE
-      -UNDEBUG)
-  endif()
-  add_test(NAME in_memory_partition_event_loop_v1
-    COMMAND gtrader_in_memory_partition_event_loop_v1_test)
-  add_executable(gtrader_bounded_spsc_queue_v1_test
-    tests/bounded_spsc_queue_v1_test.cpp)
-  target_link_libraries(gtrader_bounded_spsc_queue_v1_test PRIVATE
-    gtrader_contracts Threads::Threads)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_bounded_spsc_queue_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME bounded_spsc_queue_v1
-    COMMAND gtrader_bounded_spsc_queue_v1_test)
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

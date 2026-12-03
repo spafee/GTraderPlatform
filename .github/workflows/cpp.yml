@@ -18,6 +18,12 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Build and test standalone Trading Runtime
+        run: |
+          cp -R runtime "$RUNNER_TEMP/gtrader-runtime-src"
+          cmake -S "$RUNNER_TEMP/gtrader-runtime-src" -B build-runtime -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          cmake --build build-runtime --parallel 2
+          ctest --test-dir build-runtime --output-on-failure
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
