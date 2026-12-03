@@ -2,6 +2,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <csignal>
@@ -49,7 +50,7 @@ bool reap(pid_t pid,int* final_status=nullptr) noexcept {
 
 std::optional<bool> invoke(const std::filesystem::path& helper,
     const std::filesystem::path& plugin,const gtrader_quote_signal_input_v1& input,
-    pid_t& pending_child) {
+    const QuoteSignalArtifactRequirementV1& artifact,pid_t& pending_child) {
   const auto deadline=std::chrono::steady_clock::now()+kTimeout;
   std::array<std::string,8> numbers{
       std::to_string(input.side),std::to_string(input.sequence),
@@ -106,10 +107,19 @@ std::optional<bool> invoke(const std::filesystem::path& helper,
   setup=false;
 #endif
 #endif
-  std::array<char*,11> args{};
+  std::array<char,65> expected_hex{};
+  if (artifact.require_sha256) {
+    constexpr char digits[]="0123456789abcdef";
+    for (std::size_t i=0;i<32;++i) {
+      expected_hex[i*2]=digits[(*artifact.expected_sha256)[i]>>4];
+      expected_hex[i*2+1]=digits[(*artifact.expected_sha256)[i]&15];
+    }
+  }
+  std::array<char*,12> args{};
   args[0]=const_cast<char*>(helper.c_str());
   args[1]=const_cast<char*>(plugin.c_str());
   for (std::size_t i=0;i<numbers.size();++i) args[i+2]=numbers[i].data();
+  if (artifact.require_sha256) args[10]=expected_hex.data();
   pid_t pid{};
   char* empty_environment[]={nullptr};
   const int spawned=setup ? ::posix_spawn(&pid,helper.c_str(),&actions,&attr,
@@ -172,13 +182,26 @@ QuoteSignalPluginV1::~QuoteSignalPluginV1() {
 
 std::unique_ptr<QuoteSignalPluginV1> QuoteSignalPluginV1::load(
     const std::filesystem::path& trusted_path,
-    const std::filesystem::path& trusted_helper_path) noexcept {
+    const std::filesystem::path& trusted_helper_path,
+    QuoteSignalArtifactRequirementV1 artifact) noexcept {
   if (runtime::HotPathIoScopeV1::active() ||
       !trusted_file(trusted_path,false) || !trusted_file(trusted_helper_path,true))
     return {};
+  if (artifact.require_sha256) {
+#ifndef GTRADER_PLUGIN_SHA256_AVAILABLE
+    return {};
+#endif
+    if (!artifact.expected_sha256 ||
+        std::all_of(artifact.expected_sha256->begin(),
+            artifact.expected_sha256->end(),
+            [](std::uint8_t byte) { return byte==0; })) return {};
+  } else if (artifact.expected_sha256) {
+    return {};
+  }
   try {
     return std::unique_ptr<QuoteSignalPluginV1>(
-        new QuoteSignalPluginV1(trusted_path,trusted_helper_path));
+        new QuoteSignalPluginV1(trusted_path,trusted_helper_path,
+            std::move(artifact)));
   } catch (...) { return {}; }
 }
 
@@ -195,7 +218,7 @@ std::optional<bool> QuoteSignalPluginV1::evaluate(
       sizeof(gtrader_quote_signal_input_v1),static_cast<std::uint32_t>(config.side),
       quote.sequence,evaluation_time_ns,quote.bid_ticks,quote.ask_ticks,
       config.threshold_ticks,quote.bid_lots,quote.ask_lots};
-  try { return invoke(helper_path_,plugin_path_,input,pending_child_); }
+  try { return invoke(helper_path_,plugin_path_,input,artifact_,pending_child_); }
   catch (...) { return {}; }
 }
 
