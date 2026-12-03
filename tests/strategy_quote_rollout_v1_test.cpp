@@ -53,12 +53,26 @@ fs::path schedule(const fs::path& dir,const ArtifactSha256V1& digest,
   return approval;
 }
 
-StrategyQuoteCompletionV1 submit(StrategyQuoteEventLoopV1& loop,
-    std::uint64_t sequence,std::uint64_t observed_at) {
-  auto quote=kQuote;
-  quote.sequence=sequence;
-  quote.exchange_time_ns+=sequence-1;
-  quote.receive_time_ns+=sequence-1;
+fs::path promotion_schedule(const fs::path& dir,const ArtifactSha256V1& digest) {
+  assert(fs::create_directory(dir));
+  DurableRolloutPolicyV1 ledger(dir/"policy.gpr",kScope,
+      RolloutLedgerOpenModeV1::CreateNew);
+  const RolloutStageV1 stages[]{RolloutStageV1::Shadow,
+      RolloutStageV1::OfflineCanaryVetoOnly,RolloutStageV1::OfflinePromoted};
+  fs::path approval;
+  for (std::uint64_t generation=1;generation<=3;++generation) {
+    assert(ledger.append({generation,generation,stages[generation-1],
+        {1,3,1},digest}));
+    const auto proposed=ledger.confirmation_cut();
+    approval=dir/("approval-"+std::to_string(generation)+".gra");
+    assert(proposed && DurableRolloutApprovalV1::publish(approval,*proposed) &&
+        ledger.attach_confirmed_cut(*proposed));
+  }
+  return approval;
+}
+
+StrategyQuoteCompletionV1 submit_quote(StrategyQuoteEventLoopV1& loop,
+    const NormalizedTopOfBookV1& quote,std::uint64_t observed_at) {
   assert(loop.try_submit(quote,observed_at)==runtime::PartitionSubmitStatusV1::Accepted);
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
   do {
@@ -67,6 +81,15 @@ StrategyQuoteCompletionV1 submit(StrategyQuoteEventLoopV1& loop,
     std::this_thread::yield();
   } while (std::chrono::steady_clock::now()<deadline);
   std::abort();
+}
+
+StrategyQuoteCompletionV1 submit(StrategyQuoteEventLoopV1& loop,
+    std::uint64_t sequence,std::uint64_t observed_at) {
+  auto quote=kQuote;
+  quote.sequence=sequence;
+  quote.exchange_time_ns+=sequence-1;
+  quote.receive_time_ns+=sequence-1;
+  return submit_quote(loop,quote,observed_at);
 }
 
 void start(StrategyQuoteEventLoopV1& loop,const StrategyQuoteRolloutConfigV1& rollout) {
@@ -259,34 +282,144 @@ int main(int argc,char** argv) {
   }
   {
     const auto promoted_dir=dir/"promoted-stage";
-    assert(fs::create_directory(promoted_dir));
     const auto artifact=digest_of(matching);
-    fs::path approval;
-    {
-      DurableRolloutPolicyV1 ledger(promoted_dir/"policy.gpr",kScope,
-          RolloutLedgerOpenModeV1::CreateNew);
-      const RolloutStageV1 stages[]{RolloutStageV1::Shadow,
-          RolloutStageV1::OfflineCanaryVetoOnly,
-          RolloutStageV1::OfflinePromoted};
-      for (std::uint64_t generation=1;generation<=3;++generation) {
-        assert(ledger.append({generation,generation,stages[generation-1],
-            {1,3,1},artifact}));
-        const auto cut_to_publish=ledger.confirmation_cut();
-        approval=promoted_dir/("approval-"+std::to_string(generation)+".gra");
-        assert(cut_to_publish &&
-               DurableRolloutApprovalV1::publish(approval,*cut_to_publish) &&
-               ledger.attach_confirmed_cut(*cut_to_publish));
-      }
-    }
+    const auto approval=promotion_schedule(promoted_dir,artifact);
+    StrategyQuoteEventLoopV1 loop(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::CreateNew,cut,2);
+    const auto promoted_journal=promoted_dir/"plugin.gqp";
+    start(loop,{approval,matching,helper,promoted_journal});
+    assert(submit(loop,1,105).durability==Durability::Recorded);
+    assert(submit(loop,2,106).durability==Durability::Recorded);
+    const auto promoted=submit(loop,3,107);
+    assert(promoted.durability==Durability::Recorded &&
+           promoted.rollout_status==Status::PromotedRecorded &&
+           promoted.decision.status==QuoteDecisionStatusV1::Candidate &&
+           promoted.decision.intent &&
+           !promoted.fresh_candidate);
+    assert(!loop.stop() && fs::exists(promoted_journal));
+  }
+  {
+    const auto promoted_dir=dir/"promoted-veto";
+    const auto approval=promotion_schedule(promoted_dir,digest);
+    const auto gqp=promoted_dir/"plugin.gqp";
+    StrategyQuoteEventLoopV1 loop(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::CreateNew,cut,2);
+    start(loop,{approval,inverted,helper,gqp});
+    assert(submit(loop,1,105).durability==Durability::Recorded);
+    assert(submit(loop,2,106).durability==Durability::Recorded);
+    const auto veto=submit(loop,3,107);
+    assert(veto.durability==Durability::Recorded &&
+        veto.rollout_status==Status::PromotedRecorded &&
+        veto.decision.status==QuoteDecisionStatusV1::NoSignal &&
+        !veto.decision.intent && !veto.fresh_candidate);
+    assert(!loop.stop());
+  }
+  {
+    const auto promoted_dir=dir/"promoted-no-journal";
+    const auto artifact=digest_of(matching);
+    const auto approval=promotion_schedule(promoted_dir,artifact);
     StrategyQuoteEventLoopV1 loop(promoted_dir/"decision.gqd",kConfig,
         reference_path,Mode::CreateNew,cut,2);
     start(loop,{approval,matching,helper});
     assert(submit(loop,1,105).durability==Durability::Recorded);
     assert(submit(loop,2,106).durability==Durability::Recorded);
-    const auto promoted=submit(loop,3,107);
-    assert(promoted.durability==Durability::Recorded &&
-           promoted.rollout_status==Status::Unavailable &&
-           !promoted.fresh_candidate);
+    const auto refused=submit(loop,3,107);
+    assert(refused.durability==Durability::Recorded &&
+        refused.rollout_status==Status::Unavailable &&
+        !refused.fresh_candidate);
+    assert(!loop.stop());
+  }
+  {
+    const auto promoted_dir=dir/"promoted-create";
+    const auto approval=promotion_schedule(promoted_dir,digest);
+    const auto gqp=promoted_dir/"plugin.gqp";
+    auto no_builtin_signal=kConfig;
+    no_builtin_signal.threshold_ticks=103;
+    {
+      StrategyQuoteEventLoopV1 loop(promoted_dir/"decision.gqd",
+          no_builtin_signal,reference_path,Mode::CreateNew,cut,2);
+      start(loop,{approval,inverted,helper,gqp});
+      assert(submit(loop,1,105).durability==Durability::Recorded);
+      assert(submit(loop,2,106).durability==Durability::Recorded);
+      const auto created=submit(loop,3,107);
+      assert(created.durability==Durability::Recorded &&
+          created.rollout_status==Status::PromotedRecorded &&
+          created.decision.status==QuoteDecisionStatusV1::Candidate &&
+          created.decision.intent &&
+          created.decision.intent->limit_price_ticks==103 &&
+          !created.fresh_candidate);
+      assert(!loop.stop());
+    }
+    {
+      StrategyQuoteEventLoopV1 recovered(promoted_dir/"decision.gqd",
+          no_builtin_signal,reference_path,Mode::RecoverExisting,cut,2);
+      start(recovered,{approval,inverted,helper,gqp});
+      assert(recovered.recovered_prefix().size()==3 &&
+          !recovered.recovered_prefix()[2].decision.intent);
+      const auto replay=submit(recovered,3,250);
+      assert(replay.durability==Durability::Replay &&
+          replay.rollout_status==Status::PromotedReplay &&
+          replay.decision.status==QuoteDecisionStatusV1::ReplayCandidate &&
+          replay.decision.intent &&
+          !replay.fresh_candidate);
+      assert(!recovered.stop());
+    }
+  }
+  {
+    const auto promoted_dir=dir/"promoted-pending";
+    const auto artifact=digest_of(matching);
+    const auto approval=promotion_schedule(promoted_dir,artifact);
+    const auto gqp=promoted_dir/"plugin.gqp";
+    {
+      StrategyQuoteEventLoopV1 interrupted(promoted_dir/"decision.gqd",kConfig,
+          reference_path,Mode::CreateNew,cut,2);
+      start(interrupted,{approval,inverted,helper,gqp});
+      assert(submit(interrupted,1,105).durability==Durability::Recorded);
+      assert(submit(interrupted,2,106).durability==Durability::Recorded);
+      const auto pending=submit(interrupted,3,107);
+      assert(pending.durability==Durability::Recorded &&
+          pending.rollout_status==Status::Unavailable &&
+          !pending.fresh_candidate);
+      assert(!interrupted.stop());
+    }
+    {
+      StrategyQuoteEventLoopV1 unavailable(promoted_dir/"decision.gqd",kConfig,
+          reference_path,Mode::RecoverExisting,cut,2);
+      assert(unavailable.enable_fresh_candidates(kProofBudget) &&
+          unavailable.configure_rollout({approval,inverted,helper,gqp}) &&
+          unavailable.start()==StrategyQuoteStartStatusV1::HistoryOnly);
+      assert(!unavailable.stop());
+    }
+    {
+      StrategyQuoteEventLoopV1 recovered(promoted_dir/"decision.gqd",kConfig,
+          reference_path,Mode::RecoverExisting,cut,2);
+      start(recovered,{approval,matching,helper,gqp});
+      assert(recovered.recovered_prefix().size()==3);
+      const auto replay=submit(recovered,3,250);
+      assert(replay.durability==Durability::Replay &&
+          !replay.fresh_candidate);
+      assert(!recovered.stop());
+    }
+  }
+  {
+    const auto promoted_dir=dir/"promoted-invalid-book";
+    const auto approval=promotion_schedule(promoted_dir,digest);
+    const auto gqp=promoted_dir/"plugin.gqp";
+    StrategyQuoteEventLoopV1 loop(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::CreateNew,cut,2);
+    start(loop,{approval,inverted,helper,gqp});
+    assert(submit(loop,1,105).durability==Durability::Recorded);
+    assert(submit(loop,2,106).durability==Durability::Recorded);
+    auto bad=kQuote;
+    bad.sequence=3;
+    bad.exchange_time_ns=102;
+    bad.receive_time_ns=103;
+    bad.bid_ticks=0;
+    const auto invalid=submit_quote(loop,bad,107);
+    assert(invalid.decision.status==QuoteDecisionStatusV1::Unavailable &&
+        invalid.decision.reason==QuoteDecisionReasonV1::InvalidBook &&
+        invalid.rollout_status==Status::NotEvaluated &&
+        !invalid.fresh_candidate);
     assert(!loop.stop());
   }
 #else

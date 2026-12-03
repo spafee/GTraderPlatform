@@ -924,6 +924,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME strategy_plugin_decision_journal_v1
     COMMAND gtrader_strategy_plugin_decision_journal_v1_test)
+  add_executable(gtrader_strategy_plugin_decision_derivation_v1_test
+    tests/strategy_plugin_decision_derivation_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_plugin_decision_derivation_v1_test PRIVATE
+    gtrader_strategy_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_plugin_decision_derivation_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_plugin_decision_derivation_v1
+    COMMAND gtrader_strategy_plugin_decision_derivation_v1_test)
   add_executable(gtrader_strategy_rollout_approval_v1_test
     tests/strategy_rollout_approval_v1_test.cpp)
   target_link_libraries(gtrader_strategy_rollout_approval_v1_test PRIVATE

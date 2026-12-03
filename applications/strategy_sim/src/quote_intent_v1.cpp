@@ -26,6 +26,28 @@ QuoteDecisionV1 unavailable(QuoteDecisionReasonV1 reason) {
 }
 } // namespace
 
+QuoteDecisionV1 derive_promoted_quote_decision_v1(
+    const StrategyIntentConfigV1& config,const NormalizedTopOfBookV1& quote,
+    const QuoteDecisionV1& recorded_builtin,bool plugin_signal) noexcept {
+  const bool valid_baseline=recorded_builtin.reason==QuoteDecisionReasonV1::None &&
+      ((recorded_builtin.status==QuoteDecisionStatusV1::Candidate &&
+        recorded_builtin.intent.has_value()) ||
+       (recorded_builtin.status==QuoteDecisionStatusV1::NoSignal &&
+        !recorded_builtin.intent));
+  if (!valid_config(config) || !valid_baseline ||
+      !(quote.source==config.source) || quote.venue!=config.venue ||
+      quote.instrument!=config.instrument || !quote.sequence ||
+      quote.sequence>config.max_sequence)
+    return {QuoteDecisionStatusV1::Unavailable,
+        QuoteDecisionReasonV1::JournalUnavailable,{}};
+  if (!plugin_signal)
+    return {QuoteDecisionStatusV1::NoSignal,QuoteDecisionReasonV1::None,{}};
+  return {QuoteDecisionStatusV1::Candidate,QuoteDecisionReasonV1::None,
+      contracts::ExecutionIntentV1{config.intent_id_base+quote.sequence,
+          config.source.tenant,config.account,config.book,config.venue,
+          config.instrument,config.side,config.threshold_ticks,config.lots,0}};
+}
+
 QuoteIntentEvaluatorV1::QuoteIntentEvaluatorV1(
     StrategyIntentConfigV1 config,contracts::MarketReferenceV1 reference)
     :config_(std::move(config)),reference_(std::move(reference)) {
