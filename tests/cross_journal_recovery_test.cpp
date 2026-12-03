@@ -69,9 +69,14 @@ int main() {
   const crossing::ReferencePriceV1 price{7,99,100,11,5};
   const runtime::EventEnvelopeV1 audit{90,1,99,45,1,5,6,1};
   const auto proposal = crossing::propose(buy,sell,policy,price,audit);
-  assert(proposal.proposal.has_value());
+  assert(proposal.proposal && proposal.proposal->quantity_lots == 60);
   const execution_flow::AdmittedPairV1 admitted{
       *proposal.proposal,1001,1,1002,1,5001,5002};
+  constexpr std::uint64_t rejected_external_command=6;
+  constexpr std::uint64_t rejected_external_reservation=6001;
+  constexpr std::uint64_t residual_external_command=7;
+  constexpr std::uint64_t residual_external_reservation=6002;
+  constexpr std::uint64_t external_residual_lots=20;
   const execution::TradeReportV1 buy_report{
       {1,1,7,90,10,800,700,1},501,1001,1,10,4001,7,99,
       contracts::Side::Buy,30,100};
@@ -111,7 +116,11 @@ int main() {
     assert(oms.healthy());
     assert(oms.add({1,1001,1,10,7,99,80,contracts::Side::Buy}) == oms::Status::Ok);
     assert(oms.add({1,1002,1,20,7,99,60,contracts::Side::Sell}) == oms::Status::Ok);
-    assert(oms.reserve_pair(1,1,1001,1,1002,1,5001,5002,60) == oms::Status::Ok);
+    assert(oms.reserve_pair(1,1,1001,1,1002,1,5001,5002,
+                            admitted.proposal.quantity_lots) == oms::Status::Ok);
+    assert(oms.reserve_external(rejected_external_command,1,1001,1,
+        rejected_external_reservation,external_residual_lots+1) == oms::Status::NoCapacity);
+    assert(!oms.snapshot_hold(1,rejected_external_reservation));
     execution_flow::DurablePairRecovery registration(binding_path,binding);
     assert(registration.healthy() && !registration.checkpointed());
   }
@@ -133,7 +142,17 @@ int main() {
     assert(recovery.healthy() && !recovery.checkpointed());
     assert(recovery.reconcile(oms,ingress) ==
            execution_flow::FlowStatus::NotCommitted);
-    assert(oms.snapshot(1,1001)->executed == 0);
+    const auto buy_state=oms.snapshot(1,1001);
+    const auto sell_state=oms.snapshot(1,1002);
+    assert(buy_state && sell_state &&
+           buy_state->executed==0 && sell_state->executed==0 &&
+           buy_state->internal==60 && sell_state->internal==60 &&
+           buy_state->available()==external_residual_lots &&
+           !oms.snapshot_hold(1,rejected_external_reservation));
+    assert(oms.reserve_external(rejected_external_command,1,1001,1,
+        rejected_external_reservation,external_residual_lots+1) == oms::Status::NoCapacity);
+    assert(oms.reserve_external(rejected_external_command,1,1001,1,
+        rejected_external_reservation,external_residual_lots) == oms::Status::IdempotencyConflict);
   }
   const auto second_ingress_child = ::fork();
   assert(second_ingress_child >= 0);
@@ -265,10 +284,17 @@ int main() {
     assert(recovery.healthy() && recovery.checkpointed());
     assert(recovery.reconcile(oms,ingress) == execution_flow::FlowStatus::Replay);
     assert(recovery.checkpointed());
+    assert(oms.reserve_external(residual_external_command,1,1001,1,
+        residual_external_reservation,external_residual_lots) ==
+        (restart==0 ? oms::Status::Ok : oms::Status::Replay));
     const auto buy_state = oms.snapshot(1,1001);
     const auto sell_state = oms.snapshot(1,1002);
-    assert(buy_state->executed == 30 && buy_state->internal == 30);
-    assert(sell_state->executed == 30 && sell_state->internal == 30);
+    assert(buy_state && sell_state &&
+           buy_state->executed==30 && buy_state->internal==30 &&
+           buy_state->external==external_residual_lots && buy_state->available()==0 &&
+           sell_state->executed==30 && sell_state->internal==30 &&
+           sell_state->external==0 && sell_state->available()==0);
+    assert(!oms.snapshot_hold(1,rejected_external_reservation));
     const auto positions = positions::PositionDeltaProjectionV1::rebuild(ingress);
     assert(positions.has_value());
     assert(positions->source_fact_count() == 2);
