@@ -24,7 +24,8 @@ a payload. A complete frame decoder rejects trailing bytes.
 An adopted stream endpoint owns one fixed transmit slot and one fixed receive
 slot. It allows one nonblocking read or write per poll. It reads only through
 the end of the current frame and holds that frame until the caller releases it.
-EOF during it is a truncated frame. An invalid frame, truncation or I/O error
+EOF at a frame boundary closes the receive side and permits pending replies.
+EOF during a frame is a truncation. An invalid frame, truncation or I/O error
 ends the logical connection. Application code can correlate an uncertain send
 after reconnect with its original idempotency key. The transport does not
 replay it. A locally queued frame, bytes written to a socket, peer queueing and

@@ -21,6 +21,7 @@ struct StreamMessageReceiveV1 {
 // A worker owns this connected stream and its two fixed slots. Adoption,
 // polling and destruction belong on that worker. The descriptor is consumed
 // even if adoption fails. The port sets nonblocking and close-on-exec flags.
+// If the process can fork concurrently, set close-on-exec before adoption.
 class StreamMessagePortV1 {
 public:
   explicit StreamMessagePortV1(int connected_descriptor) noexcept;
@@ -33,6 +34,7 @@ public:
   // Sent confirms that the socket accepted every byte of the frame locally.
   [[nodiscard]] StreamMessageStatusV1 poll_send() noexcept;
   // The received payload remains borrowed until release or destruction.
+  // Clean receive EOF returns Closed. Pending sends can still be flushed.
   [[nodiscard]] StreamMessageReceiveV1 poll_receive() noexcept;
   [[nodiscard]] bool release_received() noexcept;
 
@@ -49,6 +51,7 @@ private:
   std::size_t send_offset_{};
   std::size_t received_size_{};
   std::size_t receive_target_{kRuntimeMessageHeaderSizeV1};
+  bool receive_closed_{};
   bool received_{};
   RuntimeMessageViewV1 received_message_{};
 };

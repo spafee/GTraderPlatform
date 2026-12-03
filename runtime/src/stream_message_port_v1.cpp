@@ -103,6 +103,7 @@ StreamMessageReceiveV1 StreamMessagePortV1::poll_receive() noexcept {
   if (HotPathIoScopeV1::active()) return {Status::Forbidden,{}};
   if (received_) return {Status::Message,received_message_};
   if (descriptor_<0) return {terminal_,{}};
+  if (receive_closed_) return {Status::Closed,{}};
 
   const auto count=::recv(descriptor_,receive_buffer_.data()+received_size_,
                           receive_target_-received_size_,0);
@@ -112,8 +113,11 @@ StreamMessageReceiveV1 StreamMessagePortV1::poll_receive() noexcept {
       return {status,{}};
     return {terminate(status),{}};
   }
-  if (count==0)
-    return {terminate(received_size_==0 ? Status::Closed : Status::Truncated),{}};
+  if (count==0) {
+    if (received_size_!=0) return {terminate(Status::Truncated),{}};
+    receive_closed_=true;
+    return {Status::Closed,{}};
+  }
   received_size_+=static_cast<std::size_t>(count);
   if (received_size_<receive_target_) return {Status::Pending,{}};
   if (receive_target_==kRuntimeMessageHeaderSizeV1) {

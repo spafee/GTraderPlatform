@@ -160,6 +160,29 @@ void invalid_descriptor() {
   assert(::fcntl(descriptor,F_GETFD)==-1 && errno==EBADF);
 }
 
+void reply_after_peer_half_close() {
+  const auto pair=unix_pair();
+  StreamMessagePortV1 request_port(pair[0]);
+  StreamMessagePortV1 response_port(pair[1]);
+  assert(request_port.queue_send(kMessage)==Status::Queued);
+  const auto send_request=[&] { return request_port.poll_send(); };
+  assert(wait_for<Status>(send_request,Status::Pending,Status::WouldBlock)==Status::Sent);
+  assert(::shutdown(pair[0],SHUT_WR)==0);
+  const auto receive_request=[&] { return response_port.poll_receive().status; };
+  assert(wait_for<Status>(receive_request,Status::Pending,Status::WouldBlock)==
+         Status::Message);
+  assert(response_port.release_received());
+  assert(response_port.queue_send({kEvent,52,kPayload})==Status::Queued);
+  assert(receive_request()==Status::Closed);
+  const auto send_response=[&] { return response_port.poll_send(); };
+  assert(wait_for<Status>(send_response,Status::Pending,Status::WouldBlock)==Status::Sent);
+  const auto receive_response=[&] { return request_port.poll_receive().status; };
+  assert(wait_for<Status>(receive_response,Status::Pending,Status::WouldBlock)==
+         Status::Message);
+  assert(request_port.poll_receive().message.kind==52);
+  assert(request_port.release_received() && receive_request()==Status::Closed);
+}
+
 void truncated_frame() {
   const auto pair=unix_pair();
   StreamMessagePortV1 receiver(pair[1]);
@@ -199,6 +222,7 @@ int main() {
   partial_writes_and_reads();
   unix_process_boundary();
   invalid_descriptor();
+  reply_after_peer_half_close();
   truncated_frame();
   peer_closed_or_malformed();
 }
