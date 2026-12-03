@@ -1,0 +1,313 @@
+#include <gtrader/execution_projection/owner_causal_execution_loop_v1.hpp>
+#include <gtrader/execution/trade_report_message_v1.hpp>
+#include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
+
+#include <limits>
+
+namespace gtrader::execution_projection {
+namespace {
+using Poll=runtime::CompletionPollStatusV1;
+using Submit=PartitionStorageSubmitStatusV1;
+using Done=PartitionStorageCompletionStatusV1;
+using Kind=PartitionStorageRequestKindV1;
+
+bool valid_command(const CausalSimulationCommandV1& command,
+                   const execution::IngressStreamV1& stream) noexcept {
+  const auto& intent=command.command.intent;
+  return command.event.valid() && command.event.tenant_id==stream.tenant_id &&
+      command.event.partition_key==stream.partition_key &&
+      intent.tenant_id==stream.tenant_id && command.plan_id &&
+      command.venue_session_id && command.fill_event_id && command.execution_id &&
+      command.fill_lots && command.fill_lots<=intent.open_quantity_lots &&
+      command.fill_price_ticks>0 &&
+      ((intent.side==contracts::Side::Buy &&
+        command.fill_price_ticks<=intent.limit_price_ticks) ||
+       (intent.side==contracts::Side::Sell &&
+        command.fill_price_ticks>=intent.limit_price_ticks));
+}
+}
+
+OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
+    runtime::InMemoryPartitionExecutorV1& executor,Grc2CommitGateV1& gate,
+    AsyncPartitionStorageOwnerV1& storage,
+    gateway_sim::AsyncSimulatedGatewayV1& gateway,
+    AppliedIngressProjectionV1& projection,
+    runtime::EventEnvelopeV1 initial_source_event,
+    std::span<const CausalSimulationCommandV1> commands)
+    :executor_(executor),gate_(gate),storage_(storage),gateway_(gateway),
+     projection_(projection),
+     stream_(storage.route_source(gateway.claim_queue()).value_or(
+         execution::IngressStreamV1{})),
+     initial_source_event_(initial_source_event),
+     trade_bus_(std::array{runtime::MessageBusSubscriptionV1{
+         stream_.tenant_id,execution::kTradeReportMessageKindV1,1}}),
+     loop_(executor,{this,&prepare,&commit},
+           std::array{runtime::CompletionPortV1{this,&advance,&drained},
+                      runtime::CompletionPortV1{this,&collect_storage,&drained}}) {
+  if (!stream_.epoch || !initial_source_event.valid() ||
+      initial_source_event.tenant_id!=stream_.tenant_id ||
+      initial_source_event.partition_key!=stream_.partition_key ||
+      initial_source_event.producer_id!=stream_.producer_id ||
+      initial_source_event.producer_sequence!=1 ||
+      commands.empty() || commands.size()>commands_.size())
+    return;
+  for (const auto& command:commands) {
+    if (!valid_command(command,stream_) ||
+        command.fill_event_id==initial_source_event.event_id)
+      return;
+    for (std::size_t i=0;i<command_count_;++i) {
+      const auto& other=commands_[i];
+      if (command.event.event_id==other.event.event_id ||
+          command.event.producer_sequence==other.event.producer_sequence ||
+          command.plan_id==other.plan_id ||
+          command.fill_event_id==other.fill_event_id ||
+          command.execution_id==other.execution_id)
+        return;
+    }
+    commands_[command_count_++]=command;
+  }
+  valid_=true;
+}
+
+const CausalSimulationCommandV1* OwnerCausalExecutionLoopV1::find(
+    const runtime::EventEnvelopeV1& event) const noexcept {
+  for (std::size_t i=0;i<command_count_;++i) {
+    const auto& candidate=commands_[i].event;
+    if (identity_of(candidate)==identity_of(event) &&
+        candidate.producer_sequence==event.producer_sequence &&
+        candidate.correlation_id==event.correlation_id &&
+        candidate.causation_id==event.causation_id &&
+        candidate.schema_version==event.schema_version)
+      return &commands_[i];
+  }
+  return nullptr;
+}
+
+bool OwnerCausalExecutionLoopV1::bind_owner() noexcept {
+  return valid_ && storage_.owner_ready() && !storage_.stopping() &&
+      gate_.ready_for(storage_,projection_) && gateway_.response_owner_ready() &&
+      !gateway_.stopping() && !projection_.applied_cut() &&
+      trade_bus_.bind_producer()==runtime::QueueStatusV1::Ok &&
+      trade_bus_.bind_consumer(0)==runtime::QueueStatusV1::Ok &&
+      loop_.bind_owner();
+}
+
+runtime::PartitionSubmitStatusV1 OwnerCausalExecutionLoopV1::try_submit(
+    const runtime::EventEnvelopeV1& event) noexcept {
+  using Status=runtime::PartitionSubmitStatusV1;
+  if (!valid_) return Status::InvalidConfig;
+  return find(event) ? executor_.try_submit(event) : Status::InvalidEnvelope;
+}
+
+runtime::PartitionPrepareStatusV2 OwnerCausalExecutionLoopV1::prepare(
+    void* context,const runtime::EventEnvelopeV1& event) noexcept {
+  using Status=runtime::PartitionPrepareStatusV2;
+  auto& self=*static_cast<OwnerCausalExecutionLoopV1*>(context);
+  if (self.phase_!=Phase::Idle) return Status::RetryLater;
+  self.active_=self.find(event);
+  return self.active_ ? Status::Ready : Status::Fatal;
+}
+
+void OwnerCausalExecutionLoopV1::commit(
+    void* context,const runtime::EventEnvelopeV1& event) noexcept {
+  auto& self=*static_cast<OwnerCausalExecutionLoopV1*>(context);
+  self.current_={};
+  self.current_.event_id=event.event_id;
+  self.phase_=Phase::SubmitRisk;
+}
+
+Poll OwnerCausalExecutionLoopV1::advance(void* context) noexcept {
+  return static_cast<OwnerCausalExecutionLoopV1*>(context)->advance();
+}
+
+Poll OwnerCausalExecutionLoopV1::collect_storage(void* context) noexcept {
+  return static_cast<OwnerCausalExecutionLoopV1*>(context)->collect_storage();
+}
+
+bool OwnerCausalExecutionLoopV1::drained(void* context) noexcept {
+  return static_cast<const OwnerCausalExecutionLoopV1*>(context)->phase_==
+      Phase::Idle;
+}
+
+Poll OwnerCausalExecutionLoopV1::submitted(Submit status,Phase next) noexcept {
+  if (status==Submit::Backpressure) return Poll::RetryLater;
+  if (status!=Submit::Accepted) return Poll::Fatal;
+  phase_=next;
+  return Poll::Consumed;
+}
+
+Poll OwnerCausalExecutionLoopV1::advance() noexcept {
+  switch (phase_) {
+    case Phase::SubmitSource:
+      return submitted(storage_.try_submit_non_economic(initial_source_event_),
+                       Phase::WaitSource);
+    case Phase::ApplySource:
+    case Phase::ApplyTrade: {
+      const bool trade=phase_==Phase::ApplyTrade;
+      const auto applied=projection_.apply(*resolved_);
+      if (applied.status==ApplyIngressStatusV1::RetryLater) return Poll::RetryLater;
+      const auto expected=trade ? ApplyIngressStatusV1::Applied :
+                                 ApplyIngressStatusV1::ClassifiedNoEconomic;
+      if (applied.status!=expected || !applied.cut) return Poll::Fatal;
+      resolved_.reset();
+      if (trade) {
+        current_.projection=applied;
+        finish();
+      } else {
+        phase_=Phase::Idle;
+      }
+      return Poll::Consumed;
+    }
+    case Phase::SubmitRisk: {
+      using Status=Grc2GateSubmitStatusV1;
+      const auto result=gate_.submit(active_->command,projection_.applied_cut());
+      if (result.status==Status::Backpressure) return Poll::RetryLater;
+      if (result.status==Status::Replay && result.business) {
+        current_.business=*result.business;
+        current_.replayed=true;
+        finish();
+      } else if (result.status==Status::TransportAccepted) {
+        phase_=Phase::WaitRisk;
+      } else {
+        return Poll::Fatal;
+      }
+      return Poll::Consumed;
+    }
+    case Phase::SubmitReady:
+      return submitted(storage_.try_submit_route_ready(active_->plan_id,*permit_,
+          active_->candidate_index,active_->venue_session_id),Phase::WaitReady);
+    case Phase::SubmitClaim:
+      if (gateway_.stopping()) return Poll::Fatal;
+      return submitted(storage_.try_submit_route_claim(active_->plan_id,*permit_,
+          active_->candidate_index,active_->venue_session_id),Phase::WaitClaim);
+    case Phase::WaitGateway:
+      return take_gateway();
+    case Phase::PublishTrade: {
+      std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+      const auto message=execution::encode_trade_report_message_v1(
+          *current_.fill,stream_.epoch,payload);
+      if (!message) return Poll::Fatal;
+      const auto status=trade_bus_.try_publish(*message);
+      if (status==runtime::MessageBusPublishStatusV1::Backpressure)
+        return Poll::RetryLater;
+      if (status!=runtime::MessageBusPublishStatusV1::Published) return Poll::Fatal;
+      phase_=Phase::SubmitTrade;
+      return Poll::Consumed;
+    }
+    case Phase::SubmitTrade: {
+      const auto next=trade_bus_.front(0);
+      if (next.status!=runtime::QueueStatusV1::Ok) return Poll::Fatal;
+      const auto result=submitted(storage_.try_submit_trade_message(next.message),
+                                  Phase::WaitTrade);
+      if (result==Poll::Consumed &&
+          trade_bus_.discard_front(0)!=runtime::QueueStatusV1::Ok)
+        return Poll::Fatal;
+      return result;
+    }
+    default:
+      return Poll::Empty;
+  }
+}
+
+Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
+  const auto completion=storage_.try_poll();
+  if (!completion) {
+    if (!storage_.owner_ready() || storage_.stopping()) return Poll::Fatal;
+    return Poll::Empty;
+  }
+  const auto& done=*completion;
+  switch (phase_) {
+    case Phase::WaitSource:
+    case Phase::WaitTrade: {
+      const bool trade=phase_==Phase::WaitTrade;
+      if (!done.resolved ||
+          done.request_id!=(trade ? active_->fill_event_id : initial_source_event_.event_id) ||
+          done.kind!=(trade ? Kind::EconomicIngress : Kind::NonEconomicIngress) ||
+          done.status!=(trade ? Done::IngressApplied : Done::IngressNoEconomic))
+        return Poll::Fatal;
+      resolved_=*done.resolved;
+      phase_=trade ? Phase::ApplyTrade : Phase::ApplySource;
+      break;
+    }
+    case Phase::WaitRisk: {
+      const auto result=gate_.on_completion(done);
+      if (result.status!=Grc2GateCompletionStatusV1::BusinessApplied ||
+          !result.business)
+        return Poll::Fatal;
+      current_.business=*result.business;
+      if (result.route_permit) {
+        permit_=*result.route_permit;
+        phase_=Phase::SubmitReady;
+      } else {
+        if (result.business->status==trading_sim::RiskOmsStatusV1::Applied)
+          return Poll::Fatal;
+        finish();
+      }
+      break;
+    }
+    case Phase::WaitReady:
+      if (done.kind!=Kind::RouteReady || done.request_id!=active_->plan_id ||
+          done.status!=Done::RouteReady) return Poll::Fatal;
+      phase_=Phase::SubmitClaim;
+      break;
+    case Phase::WaitClaim:
+      if (done.kind!=Kind::RouteClaim || done.request_id!=active_->plan_id)
+        return Poll::Fatal;
+      if (done.status==Done::RouteBackpressure) {
+        phase_=Phase::SubmitClaim;
+      } else if (done.status==Done::RouteClaimed) {
+        phase_=Phase::WaitGateway;
+      } else {
+        return Poll::Fatal;
+      }
+      break;
+    default:
+      return Poll::Fatal;
+  }
+  return Poll::Consumed;
+}
+
+Poll OwnerCausalExecutionLoopV1::take_gateway() noexcept {
+  if (gateway_.stopping() || !gateway_.response_owner_ready()) return Poll::Fatal;
+  const auto response=gateway_.try_poll();
+  if (!response) return Poll::Empty;
+  const auto& command=active_->command;
+  const auto& intent=command.intent;
+  const ems::RoutePlanV1 expected{
+      active_->plan_id,intent.intent_id,intent.tenant_id,intent.account_id,
+      command.order_id,command.order_revision,command.reservation_id,
+      intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
+      permit_->admission().token,intent.side,intent.limit_price_ticks,
+      active_->venue_session_id};
+  const auto cut=projection_.applied_cut();
+  if (response->status!=gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved ||
+      response->plan!=expected || !cut ||
+      cut->source.prefix.sequence==std::numeric_limits<std::uint64_t>::max())
+    return Poll::Fatal;
+  current_.fill=gateway_sim::SimulatedGatewayV1::fill(response->plan,stream_,
+      cut->source.prefix.sequence+1,active_->fill_event_id,active_->execution_id,
+      active_->venue_session_id,active_->fill_lots,active_->fill_price_ticks);
+  if (!current_.fill) return Poll::Fatal;
+  phase_=Phase::PublishTrade;
+  return Poll::Consumed;
+}
+
+std::optional<CausalSimulationUnresolvedV1>
+OwnerCausalExecutionLoopV1::unresolved_current() const noexcept {
+  if (loop_.state()!=runtime::EventLoopStateV1::Faulted) return std::nullopt;
+  if (active_) return CausalSimulationUnresolvedV1{active_->event,phase_};
+  if (phase_==Phase::SubmitSource || phase_==Phase::WaitSource ||
+      phase_==Phase::ApplySource)
+    return CausalSimulationUnresolvedV1{initial_source_event_,phase_};
+  return std::nullopt;
+}
+
+void OwnerCausalExecutionLoopV1::finish() noexcept {
+  last_completion_=current_;
+  ++completed_commands_;
+  active_=nullptr;
+  permit_.reset();
+  phase_=Phase::Idle;
+}
+
+} // namespace gtrader::execution_projection

@@ -222,6 +222,7 @@ endif()
 
 add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/ingress_projection_bridge_v1.cpp
+  applications/execution_projection/src/owner_causal_execution_loop_v1.cpp
   applications/execution_projection/src/owner_durable_simulation_loop_v1.cpp
   applications/execution_projection/src/owned_ingress_bridge_v1.cpp
   applications/execution_projection/src/grc2_commit_gate_v1.cpp
@@ -339,6 +340,12 @@ if(BUILD_TESTING)
     add_test(NAME "grc2_trade_stream_${transport}_v1"
       COMMAND gtrader_grc2_route_outbox_v1_test "${transport}")
   endforeach()
+  add_test(NAME owner_causal_execution_loop_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME owner_causal_execution_loop_wrong_candidate_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-candidate)
+  add_test(NAME owner_causal_execution_loop_wrong_binding_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-binding)
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE
