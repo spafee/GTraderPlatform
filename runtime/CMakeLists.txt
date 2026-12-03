@@ -20,6 +20,7 @@ add_library(gtrader_partition_runtime STATIC
   src/journal_replay_v1.cpp
   src/message_wire_v1.cpp
   src/plugin_process_v1.cpp
+  src/plugin_rollout_manifest_v1.cpp
   src/source_bound_unix_receiver_v1.cpp
   src/stream_message_port_v1.cpp)
 add_library(GTraderRuntime::runtime ALIAS gtrader_partition_runtime)
@@ -109,6 +110,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/plugin_abi_v1.h
     include/gtrader/runtime/plugin_abi_v1.hpp
     include/gtrader/runtime/plugin_process_v1.hpp
+    include/gtrader/runtime/plugin_rollout_manifest_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
     include/gtrader/runtime/stream_message_port_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
@@ -218,6 +220,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              journal_replay_v1
                              message_wire_v1
                              plugin_abi_v1
+                             plugin_rollout_manifest_v1
                              in_process_message_bus_v1
                              stream_message_port_v1
                              source_bound_unix_receiver_v1)

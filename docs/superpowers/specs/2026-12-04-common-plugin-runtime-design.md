@@ -82,6 +82,15 @@ path replacement race. An authoritative approval route needs an immutable
 deployment location or a platform-specific execute-by-verified-handle
 mechanism with a demonstrated no-replacement test before activation.
 
+The common Runtime now defines a `PluginRolloutManifestV1` transition model.
+It binds capability, ABI and payload schemas, byte bounds, domain scope,
+module/helper/configuration digests, cohort and effective source sequence.
+The first generation is Shadow; later generations may move through
+CanaryVetoOnly and PromotionCandidate, then Rollback. A new artifact cycle
+starts only after Rollback. Runtime's PromotionCandidate is a selection label,
+not permission to emit an economic effect; a domain proof remains required.
+The model is not yet serialized, published or recovered as an approval.
+
 Publishing an approval is separate from activating it. Activation occurs only
 at a controlled restart against an exact durable approval cut. Later
 generations cannot rewrite earlier selections; rollback is a new generation

@@ -9,6 +9,7 @@ namespace gtrader::runtime {
 struct PluginCapabilityV1 {
   std::uint64_t high{};
   std::uint64_t low{};
+  bool operator==(const PluginCapabilityV1&) const = default;
 };
 
 enum class PluginDescriptorStatusV1 {

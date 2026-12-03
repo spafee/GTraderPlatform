@@ -32,7 +32,9 @@ complete cross-domain evidence exists. Do not run live orders.
    controlled restart, tamper/replacement rejection and future-only rollback.
    Keep GPR1/GPA1/GQP1 interpretation and historical replay unchanged. Add
    domain-owned promotion proof binding before any common ABI result can
-   become authoritative.
+   become authoritative. The pure transition model and selection rules are
+   implemented in `PluginRolloutManifestV1`; durable publication and recovery
+   remain open.
 7. Run full local Debug/Release and exact-head hosted Linux/macOS matrices.
    Review, then merge the PR and verify the merge commit's main CI. Independent
    physical-host validation is deferred at the user's direction.
