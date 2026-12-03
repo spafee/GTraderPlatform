@@ -252,7 +252,8 @@ bool TrustedDurableCandidateReceiptV1::matches_candidate(std::size_t index,
 bool TrustedDurableCandidateReceiptV1::matches_source(
     const std::filesystem::path& path,const StrategyIntentConfigV1& config,
     const market_reference::MarketReferenceCutV1& reference) const noexcept {
-  return proof_ && proof_->receipt.path==path && proof_->config==config &&
+  return proof_ && proof_->writer_pid==::getpid() &&
+      proof_->receipt.path==path && proof_->config==config &&
       same_reference_cut(proof_->receipt.reference_cut,reference);
 }
 

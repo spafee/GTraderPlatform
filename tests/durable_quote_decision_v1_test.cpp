@@ -90,11 +90,14 @@ void read_while_writer_appends(
       path,config,reference_path,*next);
   assert(appended && appended->record_index==3 &&
          appended->intent.intent_id==1003);
+  assert(next->matches_source(path,config,cut.evidence()));
   const auto child=::fork();
   assert(child>=0);
-  if (!child)
+  if (!child) {
+    if (next->matches_source(path,config,cut.evidence())) ::_exit(1);
     ::_exit(DurableQuoteDecisionV1::read_candidate_prefix(
-        path,config,reference_path,*next) ? 1 : 0);
+        path,config,reference_path,*next) ? 2 : 0);
+  }
   int child_status{};
   assert(::waitpid(child,&child_status,0)==child && WIFEXITED(child_status) &&
          WEXITSTATUS(child_status)==0);
@@ -102,6 +105,11 @@ void read_while_writer_appends(
   ++wrong_config.lots;
   const auto alias=path.parent_path()/"alias.gqd";
   fs::create_hard_link(path,alias);
+  auto wrong_reference=cut.evidence();
+  ++wrong_reference.publication_sequence;
+  assert(!next->matches_source(alias,config,cut.evidence()) &&
+         !next->matches_source(path,wrong_config,cut.evidence()) &&
+         !next->matches_source(path,config,wrong_reference));
   assert(!DurableQuoteDecisionV1::read_candidate_prefix(
       alias,config,reference_path,*next));
   assert(!DurableQuoteDecisionV1::read_candidate_prefix(
