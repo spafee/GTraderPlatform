@@ -3,7 +3,8 @@
 GTraderRuntime 0.1.0 is a source and static-library preview of the C++20
 Trading Runtime for Linux and macOS. The SDK can be built using just this
 directory. It depends on the C++ standard library and the system thread
-library.
+library. Authenticated TCP additionally uses CommonCrypto and Security.framework
+on macOS or OpenSSL Crypto and `getrandom` on Linux.
 
 The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
@@ -73,7 +74,19 @@ remain outside the 0.1.0 SDK contract.
 nonblocking. A worker owns the port, buffers one message in each direction
 and polls it outside the trading owner tick. Send completion confirms local
 socket acceptance. The application supplies peer authentication and its own
-business acknowledgement.
+business acknowledgement. The raw TCP port is for explicit offline fixtures.
+
+`authenticate_tcp_client_v1` and `authenticate_tcp_server_v1` consume a
+connected IPv4 or IPv6 TCP descriptor and require the same configured
+tenant, partition, producer, kind, epoch and 32-byte source key. They perform
+a bounded three-frame challenge/response on a worker before returning a
+session. `AuthenticatedTcpSenderV1` and `AuthenticatedTcpReceiverV1` bind
+each application frame to that session with an ordinal and HMAC-SHA-256.
+The receiver rejects a wrong source, altered MAC or replay before exposing
+the original borrowed message. The key is provisioned by the caller; this
+SDK does not dial, listen, distribute keys or encrypt traffic. Local send
+completion is not a business acknowledgement or cross-host fencing proof.
+If the crypto backend is disabled, authentication fails closed.
 
 `InProcessMessageBusV1` publishes the same message frame to fixed subscriptions
 by tenant and message kind. Each subscription has one bound consumer and a
@@ -88,7 +101,7 @@ authorize a business fact. `SourceBoundUnixReceiverV1` owns an AF_UNIX
 connection and checks its peer UID/GID and configured envelope source before
 returning a borrowed frame. A wrong source closes the connection. Shared
 UID/GID processes can impersonate one another's source IDs, so independent
-local authorities need distinct OS identities. TCP remains an unbound test
-transport until a separately authenticated peer identity is integrated.
+local authorities need distinct OS identities. The opt-in authenticated TCP
+gate binds one configured source to a shared key; raw TCP remains unbound.
 The sender must keep the connection open through receiver adoption; a peer
 that disconnects before credentials can be verified is rejected.

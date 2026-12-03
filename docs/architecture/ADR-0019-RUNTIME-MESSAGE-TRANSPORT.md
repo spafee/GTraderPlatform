@@ -86,7 +86,18 @@ available for offline tests; callers must explicitly choose the bound gate.
 The GRC2 Execution stream adapter accepts either port type. Its offline Unix
 route uses the bound gate; a wrong source is rejected before handoff and the
 closed connection cannot later queue a valid frame. Its TCP loopback route
-continues through the raw port pending authenticated peer binding.
+continues through the raw port as an explicit offline fixture.
+
+An opt-in authenticated TCP route now uses a 32-byte per-source key and
+AF_INET/AF_INET6 connected streams. A three-frame ATC1/ATR1/ATF1 challenge
+binds tenant, partition, producer, kind and source epoch to a fresh session
+key. Business frames retain the GTRM envelope and append an ordinal and
+HMAC-SHA-256 inside the payload capacity. The receiver verifies source,
+ordinal and MAC before returning the original TRP1 payload. GRC2 still
+checks its configured source epoch, route proof and durable ingress before
+economic admission. The authenticated route remains offline and simulated;
+it does not encrypt frames, attest host ownership or enforce a fencing term.
+Independent physical-host acceptance remains deferred.
 
 Network access
 outside local test processes requires a separately configured authenticated

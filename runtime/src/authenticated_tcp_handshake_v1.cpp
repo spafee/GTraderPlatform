@@ -7,11 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <new>
+#include <poll.h>
 #include <string_view>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
 
 namespace gtrader::runtime {
@@ -46,7 +47,16 @@ bool transfer(int descriptor, std::span<std::uint8_t> buffer, bool writing,
     if (count == 0) return false;
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      std::this_thread::yield();
+      const auto remaining = deadline - Clock::now();
+      if (remaining <= Clock::duration::zero()) return false;
+      const auto milliseconds = std::chrono::duration_cast<
+          std::chrono::milliseconds>(remaining).count();
+      const int timeout = static_cast<int>(std::min<std::int64_t>(
+          milliseconds > 0 ? milliseconds : 1, INT_MAX));
+      pollfd interest{descriptor, static_cast<short>(writing ? POLLOUT : POLLIN), 0};
+      const int ready = ::poll(&interest, 1, timeout);
+      if (ready == 0) return false;
+      if (ready < 0 && errno != EINTR) return false;
       continue;
     }
     return false;
