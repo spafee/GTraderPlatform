@@ -1,0 +1,35 @@
+#pragma once
+
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/runtime/plugin_process_v1.hpp>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace gtrader::market_reference {
+
+// Offline worker-side observation only. A plugin result cannot publish,
+// replace or approve a MarketReference cut and carries no trading authority.
+class ReferenceAdvisoryPluginV1 {
+  std::filesystem::path module_,helper_;
+  std::array<std::uint8_t,32> digest_{};
+  runtime::PluginProcessV1 process_;
+  ReferenceAdvisoryPluginV1(std::filesystem::path module,
+      std::filesystem::path helper,std::array<std::uint8_t,32> digest)
+      :module_(std::move(module)),helper_(std::move(helper)),digest_(digest) {}
+public:
+  [[nodiscard]] static std::unique_ptr<ReferenceAdvisoryPluginV1> load(
+      const std::filesystem::path& module,const std::filesystem::path& helper,
+      std::array<std::uint8_t,32> digest) noexcept;
+  // true requests operator review when the module judges the verified cut
+  // against a configured maximum tick scale. Unavailable never means false.
+  [[nodiscard]] std::optional<bool> evaluate(
+      const TrustedMarketReferenceCutV1& cut,
+      std::uint32_t max_tick_scale) noexcept;
+};
+
+} // namespace gtrader::market_reference

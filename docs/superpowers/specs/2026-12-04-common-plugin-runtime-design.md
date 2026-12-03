@@ -50,6 +50,15 @@ cannot be loaded for another, and that crash, timeout, digest mismatch, and
 rollback cannot silently grant authority. Neither adapter may execute plugin
 code in an owner hot path.
 
+The first two adapters are deliberately non-authoritative. Strategy compares
+the common ABI quote result with the existing quote ABI but keeps the old
+GPR1/GPA1/GQP1 rollout route intact. MarketReference evaluates only a verified
+current GRF1 cut for an operator review flag. It checks the cut before and
+after helper evaluation and never publishes or replaces a reference. These
+adapters prove the shared process and capability boundary; a future approval
+format must bind the ABI and capability before either result can enter an
+authoritative Canary or Promotion stage.
+
 ## Acceptance evidence
 
 1. Standalone installed Runtime consumer loads two distinct capabilities on

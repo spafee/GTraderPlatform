@@ -88,7 +88,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_market_reference STATIC
-  applications/market_reference/src/durable_market_reference_v1.cpp)
+  applications/market_reference/src/durable_market_reference_v1.cpp
+  applications/market_reference/src/advisory_plugin_v1.cpp)
 target_include_directories(gtrader_market_reference PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/market_reference/include")
 target_link_libraries(gtrader_market_reference PUBLIC gtrader_contracts)
@@ -917,6 +918,25 @@ if(BUILD_TESTING)
         $<TARGET_FILE:gtrader_common_quote_plugin_fixture>
         "${common_plugin_helper_path}"
         $<TARGET_FILE:gtrader_common_quote_bad_signal_fixture>)
+    add_library(gtrader_reference_advisory_fixture MODULE
+      tests/fixtures/reference_advisory_plugin_v1.cpp)
+    target_include_directories(gtrader_reference_advisory_fixture PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/applications/market_reference/include")
+    target_link_libraries(gtrader_reference_advisory_fixture PRIVATE
+      GTraderRuntime::runtime)
+    add_executable(gtrader_market_reference_advisory_plugin_v1_test
+      tests/market_reference_advisory_plugin_v1_test.cpp)
+    target_link_libraries(gtrader_market_reference_advisory_plugin_v1_test PRIVATE
+      gtrader_market_reference gtrader_quote_plugin_sha256)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_market_reference_advisory_plugin_v1_test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
+    add_test(NAME market_reference_advisory_plugin_v1
+      COMMAND gtrader_market_reference_advisory_plugin_v1_test
+        $<TARGET_FILE:gtrader_reference_advisory_fixture>
+        "${common_plugin_helper_path}"
+        $<TARGET_FILE:gtrader_common_quote_plugin_fixture>)
   endif()
   add_executable(gtrader_strategy_quote_plugin_v1_test tests/strategy_quote_plugin_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_plugin_v1_test PRIVATE
