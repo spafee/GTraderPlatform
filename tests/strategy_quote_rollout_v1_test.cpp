@@ -257,6 +257,38 @@ int main(int argc,char** argv) {
     assert(later && later->record_count()==2 && !later->candidate(2));
     assert(!resumed.stop() && !proof->writer_active());
   }
+  {
+    const auto promoted_dir=dir/"promoted-stage";
+    assert(fs::create_directory(promoted_dir));
+    const auto artifact=digest_of(matching);
+    fs::path approval;
+    {
+      DurableRolloutPolicyV1 ledger(promoted_dir/"policy.gpr",kScope,
+          RolloutLedgerOpenModeV1::CreateNew);
+      const RolloutStageV1 stages[]{RolloutStageV1::Shadow,
+          RolloutStageV1::OfflineCanaryVetoOnly,
+          RolloutStageV1::OfflinePromoted};
+      for (std::uint64_t generation=1;generation<=3;++generation) {
+        assert(ledger.append({generation,generation,stages[generation-1],
+            {1,3,1},artifact}));
+        const auto cut_to_publish=ledger.confirmation_cut();
+        approval=promoted_dir/("approval-"+std::to_string(generation)+".gra");
+        assert(cut_to_publish &&
+               DurableRolloutApprovalV1::publish(approval,*cut_to_publish) &&
+               ledger.attach_confirmed_cut(*cut_to_publish));
+      }
+    }
+    StrategyQuoteEventLoopV1 loop(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::CreateNew,cut,2);
+    start(loop,{approval,matching,helper});
+    assert(submit(loop,1,105).durability==Durability::Recorded);
+    assert(submit(loop,2,106).durability==Durability::Recorded);
+    const auto promoted=submit(loop,3,107);
+    assert(promoted.durability==Durability::Recorded &&
+           promoted.rollout_status==Status::Unavailable &&
+           !promoted.fresh_candidate);
+    assert(!loop.stop());
+  }
 #else
   ArtifactSha256V1 unavailable{};
   unavailable.fill(1);

@@ -34,10 +34,10 @@ std::uint64_t get(const Bytes& bytes,std::size_t offset,int width) {
     value=(value<<8U)|bytes[offset+static_cast<std::size_t>(index)];
   return value;
 }
-Bytes encode(std::uint16_t type,const Fields& fields) {
+Bytes encode(std::uint16_t type,const Fields& fields,std::uint16_t version=1) {
   Bytes frame{'G','P','R','1'};
   put(frame,kFrameSize,4);
-  put(frame,1,2);
+  put(frame,version,2);
   put(frame,type,2);
   for (const auto field:fields) put(frame,field,8);
   put(frame,runtime::journal_crc32_v1(frame),4);
@@ -51,7 +51,7 @@ Fields fields_of(const Bytes& frame) {
   return fields;
 }
 FrameStatus validate_frame(std::uint16_t version,std::uint32_t size) noexcept {
-  if (version!=1) return FrameStatus::UnsupportedVersion;
+  if (version!=1 && version!=2) return FrameStatus::UnsupportedVersion;
   return size==kFrameSize ? FrameStatus::Frame : FrameStatus::Corrupt;
 }
 constexpr runtime::JournalReplayLayoutV1 kLayout{{'G','P','R','1'},8,12,
@@ -93,6 +93,11 @@ bool valid_policy(const RolloutPolicyV1& candidate,
           candidate.cohort==previous.cohort &&
           candidate.expected_artifact_sha256==previous.expected_artifact_sha256;
     case RolloutStageV1::OfflineCanaryVetoOnly:
+      return (candidate.stage==RolloutStageV1::BuiltinRollback ||
+              candidate.stage==RolloutStageV1::OfflinePromoted) &&
+          candidate.cohort==previous.cohort &&
+          candidate.expected_artifact_sha256==previous.expected_artifact_sha256;
+    case RolloutStageV1::OfflinePromoted:
       return candidate.stage==RolloutStageV1::BuiltinRollback &&
           candidate.cohort==previous.cohort &&
           candidate.expected_artifact_sha256==previous.expected_artifact_sha256;
@@ -102,6 +107,12 @@ bool valid_policy(const RolloutPolicyV1& candidate,
       return false;
   }
   return false;
+}
+std::uint16_t policy_version(const RolloutPolicyV1& policy,
+    const std::vector<RolloutPolicyV1>& history) noexcept {
+  return policy.stage==RolloutStageV1::OfflinePromoted ||
+      (policy.stage==RolloutStageV1::BuiltinRollback && !history.empty() &&
+       history.back().stage==RolloutStageV1::OfflinePromoted) ? 2 : 1;
 }
 Fields policy_fields(const RolloutPolicyV1& policy) {
   Fields fields{};
@@ -152,7 +163,8 @@ bool sync_parent(const std::filesystem::path& path) {
 bool cohort_selects(const RolloutPolicyV1& policy,
     std::uint64_t quote_sequence) noexcept {
   if (policy.stage!=RolloutStageV1::Shadow &&
-      policy.stage!=RolloutStageV1::OfflineCanaryVetoOnly) return false;
+      policy.stage!=RolloutStageV1::OfflineCanaryVetoOnly &&
+      policy.stage!=RolloutStageV1::OfflinePromoted) return false;
   const auto& cohort=policy.cohort;
   return cohort.first_sequence && cohort.every_nth &&
       quote_sequence>=cohort.first_sequence &&
@@ -256,7 +268,8 @@ void DurableRolloutPolicyV1::recover(
     const auto type=static_cast<std::uint16_t>(get(result.bytes,10,2));
     const auto fields=fields_of(result.bytes);
     if (offset==0) {
-      if (type!=kHeader || fields!=header_fields(scope_)) {
+      if (type!=kHeader || result.version!=1 ||
+          fields!=header_fields(scope_)) {
         status_=RolloutLedgerStatusV1::Corrupt; return;
       }
     } else if (!prepared) {
@@ -264,13 +277,15 @@ void DurableRolloutPolicyV1::recover(
         status_=RolloutLedgerStatusV1::Corrupt; return;
       }
       auto candidate=policy_of(fields);
-      if (!valid_policy(candidate,history_)) {
+      if (!valid_policy(candidate,history_) ||
+          result.version!=policy_version(candidate,history_)) {
         status_=RolloutLedgerStatusV1::Corrupt; return;
       }
       prepared=candidate;
       prepare_frame=std::move(result.bytes);
     } else {
-      if (type!=kAck || fields!=ack_fields(prepared->generation,prepare_frame)) {
+      if (type!=kAck || result.version!=get(prepare_frame,8,2) ||
+          fields!=ack_fields(prepared->generation,prepare_frame)) {
         status_=RolloutLedgerStatusV1::Corrupt; return;
       }
       history_.push_back(*prepared);
@@ -307,8 +322,9 @@ bool DurableRolloutPolicyV1::append(const RolloutPolicyV1& policy) {
           static_cast<off_t>(bytes_.size())) {
     status_=RolloutLedgerStatusV1::Corrupt; return false;
   }
-  const auto prepare=encode(kPrepare,policy_fields(policy));
-  const auto ack=encode(kAck,ack_fields(policy.generation,prepare));
+  const auto version=policy_version(policy,history_);
+  const auto prepare=encode(kPrepare,policy_fields(policy),version);
+  const auto ack=encode(kAck,ack_fields(policy.generation,prepare),version);
   if (!runtime::journal_write_exact_v1(descriptor_,prepare.data(),prepare.size()) ||
       sync_(descriptor_)!=0 || !path_identity_matches() ||
       !runtime::journal_write_exact_v1(descriptor_,ack.data(),ack.size()) ||

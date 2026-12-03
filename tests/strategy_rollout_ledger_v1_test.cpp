@@ -1,4 +1,6 @@
 #include <gtrader/strategy_sim/durable_rollout_policy_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <cassert>
 #include <cstdlib>
@@ -206,6 +208,48 @@ int main() {
     DurableRolloutPolicyV1 torn_recovery(path,kScope,Recover,latest_cut);
     assert(torn_recovery.status()==RolloutLedgerStatusV1::Corrupt);
     assert(!torn_recovery.policy_for(12));
+  }
+  {
+    const auto promoted_path=dir/"promoted.gpr";
+    std::optional<RolloutConfirmationCutV1> promoted_cut;
+    {
+      DurableRolloutPolicyV1 promoted(promoted_path,kScope,Create);
+      assert(promoted.status()==Ready);
+      assert(promoted.append(policy(1,3,Shadow)));
+      confirm(promoted,1);
+      assert(!promoted.append(policy(2,7,RolloutStageV1::OfflinePromoted)));
+      assert(promoted.append(policy(2,7,Canary)));
+      confirm(promoted,2);
+      assert(promoted.append(policy(3,9,RolloutStageV1::OfflinePromoted)));
+      promoted_cut=confirm(promoted,3);
+      assert(promoted.policy_for(9)->stage==RolloutStageV1::OfflinePromoted);
+      assert(cohort_selects(*promoted.policy_for(9),9));
+      assert(!cohort_selects(*promoted.policy_for(10),10));
+      assert(promoted.append(policy(4,11,Rollback)));
+      promoted_cut=confirm(promoted,4);
+      assert(promoted.policy_for(11)->stage==Rollback);
+    }
+    assert(promoted_cut && DurableRolloutPolicyV1::verifies_cut(*promoted_cut));
+    const auto approval_path=dir/"promoted.gpa";
+    assert(DurableRolloutApprovalV1::publish(approval_path,*promoted_cut));
+    assert(DurableRolloutApprovalV1::read(approval_path)==promoted_cut);
+    DurableRolloutPolicyV1 restarted(promoted_path,kScope,Recover,promoted_cut);
+    assert(restarted.status()==Ready);
+    assert(restarted.policy_for(9)->stage==RolloutStageV1::OfflinePromoted);
+    assert(restarted.policy_for(11)->stage==Rollback);
+    const int fd=::open(promoted_path.c_str(),O_RDONLY|O_CLOEXEC);
+    assert(fd>=0);
+    const gtrader::runtime::JournalReplayLayoutV1 legacy{{'G','P','R','1'},8,12,
+        116,[](std::uint16_t version,std::uint32_t size) noexcept {
+          return version==1 && size==116 ?
+              gtrader::runtime::JournalFrameStatusV1::Frame :
+              gtrader::runtime::JournalFrameStatusV1::UnsupportedVersion;
+        }};
+    const auto old_reader=gtrader::runtime::read_journal_frame_v1(
+        fd,5*116,promoted_cut->prefix.size(),legacy);
+    assert(old_reader.status==
+           gtrader::runtime::JournalFrameStatusV1::UnsupportedVersion);
+    assert(::close(fd)==0);
   }
   std::filesystem::remove_all(dir);
 }

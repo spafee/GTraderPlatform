@@ -87,7 +87,7 @@ bool verify_source(const RolloutConfirmationCutV1& cut) {
       !sync_parent(cut.path)) return false;
   const runtime::JournalReplayLayoutV1 gpr_layout{{'G','P','R','1'},8,12,
       kGprFrameSize,[](std::uint16_t version,std::uint32_t size) noexcept {
-        return version==1 && size==kGprFrameSize ?
+        return (version==1 || version==2) && size==kGprFrameSize ?
             FrameStatus::Frame : FrameStatus::Corrupt;
       }};
   for (std::size_t index=0;index<cut.prefix.size()/kGprFrameSize;++index) {
