@@ -45,7 +45,8 @@ disabled, required verification fails closed while existing shadow mode
 continues to work. The supplied expected value is not authenticated by
 this helper. Dependent DSOs and the helper executable have separate trust
 boundaries, and the operator must keep artifact directories immutable
-during evaluation. GPR1 is not yet connected to this input.
+during evaluation. Selected, approved GPR1 policies pass their expected
+artifact SHA-256 to this helper in the offline Strategy worker.
 
 The initial rollout runs a shadow cohort on newly recorded decisions only.
 Its inclusion rule starts at a configured inclusive source sequence, ends at
@@ -56,15 +57,15 @@ completion. A load or evaluation failure is visible in that comparison.
 Replays and unresolved decisions do not call the plugin. The existing QD1
 decision, candidate receipt and downstream intents remain authoritative.
 
-Promotion requires a durable rollout generation that binds the exact
+Offline promotion uses a durable rollout generation that binds the exact
 artifact and configuration to the source and first selected sequence.
 Recovery must verify and replay the policy for each previously recorded
 decision. A rollback then takes effect at a future sequence. The storage
 owner must continue to verify the host's candidate receipt independently.
-Promotion is gated on tested replay, conflicting generations, missing
-artifacts and upgrade/restart recovery.
+The implemented tests cover replay, conflicting generations, missing
+artifacts and restart recovery in the simulated route.
 
-The storage-only GPR1 ledger is a foundation for that later rollout. Its
+The GPR1 ledger records the rollout schedule. Its
 header binds one tenant, feed, partition, epoch, venue and instrument. The
 ledger uses an absolute, non-symlink file path and one exclusive writer. Each
 generation is contiguous from one and has a strictly increasing effective
@@ -107,3 +108,22 @@ the binding before submitting a new command. The storage worker compares
 the approved bytes and current ledger identity before Ready, Claim and
 economic admission. This integration uses trusted local artifacts and
 simulated routes.
+
+GQP1 binds a promoted decision to its QD1 record and approved GPR1 cut.
+GRO2 V5 Ready and Claim retain this pair; Gateway results become economic
+facts only after the pair is revalidated. Recovery uses the same proof
+before restoring the simulated settlement inbox. A future-sequence built-in
+rollback stops new promoted appends. An earlier promoted decision remains
+readable only when its original immutable approval and GQP1 header match an
+exact historical prefix of the current approved rollback schedule. This
+preserves old economic facts without allowing a retired plugin generation
+to govern new quotes.
+
+The historical prefix remains valid if the approved schedule later enters a
+new Shadow or Canary stage. A second OfflinePromoted generation in the same
+QD1 epoch cannot append to the first generation's GQP1 file. In that case
+Strategy starts in `RecoveryOnly`: it keeps the old QD1/GQP1 history proofs
+available for outstanding economic recovery and refuses new quotes. Starting
+the next promotion requires a separate QD1 epoch and GQP1 journal after the
+old route has been settled. A single QD1 epoch does not support concurrent
+promotion generations.

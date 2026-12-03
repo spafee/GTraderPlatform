@@ -979,6 +979,14 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ready
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_ingress_tamper_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ingress-tamper
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_wrong_session_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-wrong-session
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
   endif()
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
