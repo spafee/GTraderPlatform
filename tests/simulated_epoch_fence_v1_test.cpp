@@ -760,7 +760,17 @@ void durable_receiver_authority_rejects_stale_prefix_after_restart() {
   assert(!reopened.healthy());
 }
 
+void candidate_prefix_represents_more_than_1024_effects() {
+  SimulatedReceiverPrefixV1 prefix{{61,62,63},4,{}};
+  for (std::uint64_t id=1;id<=1025;++id)
+    prefix.effects.emplace_back(id,"effect");
+  const auto file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(file,prefix));
+  assert(SimulatedReceiverPrefixFileV1::read(file)==prefix);
+}
+
 int main() {
+  candidate_prefix_represents_more_than_1024_effects();
   durable_receiver_authority_rejects_stale_prefix_after_restart();
   separate_receivers_require_shared_authority();
   basic_recovery();

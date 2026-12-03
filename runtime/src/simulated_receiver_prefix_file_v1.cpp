@@ -14,7 +14,11 @@
 namespace gtrader::runtime {
 namespace {
 using Bytes=std::vector<std::uint8_t>;
-constexpr std::size_t kHeader=48,kTrailer=8,kMaximum=1024*1024;
+constexpr std::size_t kHeader=48,kTrailer=8,kMaximum=16U*1024U*1024U;
+// A GFE1 effect frame needs at least 51 bytes. This permits every effect
+// count that fits in its 16 MiB authority log without allowing unbounded
+// candidate allocation.
+constexpr std::size_t kMaximumEffects=kMaximum/51U;
 
 class Descriptor {
   int value_{-1};
@@ -67,7 +71,8 @@ std::uint64_t get(const Bytes& bytes,std::size_t at,int width) {
 }
 bool valid_prefix(const SimulatedReceiverPrefixV1& prefix) {
   if (!prefix.scope.tenant_id || !prefix.scope.producer_id ||
-      !prefix.scope.partition_key || prefix.effects.size()>1024) return false;
+      !prefix.scope.partition_key ||
+      prefix.effects.size()>kMaximumEffects) return false;
   std::set<std::uint64_t> ids;
   std::size_t size=kHeader+kTrailer;
   for (const auto& [id,payload]:prefix.effects) {
@@ -112,7 +117,7 @@ std::optional<SimulatedReceiverPrefixV1> decode(const Bytes& bytes) {
   prefix.scope={get(bytes,12,8),get(bytes,20,8),get(bytes,28,8)};
   prefix.term=get(bytes,36,8);
   const auto count=static_cast<std::size_t>(get(bytes,44,4));
-  if (count>1024) return {};
+  if (count>kMaximumEffects) return {};
   std::size_t at=48;
   for (std::size_t i=0;i<count;++i) {
     if (at+10>bytes.size()-kTrailer) return {};
