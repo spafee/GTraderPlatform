@@ -72,6 +72,11 @@ Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
   return poll_worker_port(port);
 }
 
+Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
+    runtime::AuthenticatedTcpReceiverV1& port) noexcept {
+  return poll_worker_port(port);
+}
+
 Grc2TradeTransferStatusV1 Grc2TradeStreamIngressV1::transfer_one(
     AsyncPartitionStorageOwnerV1& owner) noexcept {
   using Transfer=Grc2TradeTransferStatusV1;

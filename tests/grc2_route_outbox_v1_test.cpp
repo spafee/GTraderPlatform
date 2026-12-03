@@ -727,6 +727,139 @@ void reject_wrong_source_bound_unix(
          execution_projection::Grc2TradeTransferStatusV1::Idle);
 }
 
+runtime::TcpAuthSourceV1 tcp_trade_source(
+    const execution::IngressStreamV1& scope) {
+  runtime::TcpAuthSourceV1 source{
+      scope.tenant_id,scope.partition_key,scope.producer_id,scope.epoch,
+      execution::kTradeReportMessageKindV1,{}};
+  source.key.fill(0x69);
+  return source;
+}
+
+void reject_wrong_authenticated_tcp(
+    execution_projection::AsyncPartitionStorageOwnerV1& owner,
+    const execution::IngressStreamV1& scope) {
+  const auto source=tcp_trade_source(scope);
+  for (int mismatch=0;mismatch<3;++mismatch) {
+    const auto sockets=connected_trade_sockets("tcp");
+    auto wrong=source;
+    if (mismatch==0) wrong.key[0]^=1;
+    else if (mismatch==1) ++wrong.producer_id;
+    else ++wrong.source_epoch;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    std::unique_ptr<runtime::TcpAuthSessionV1> server;
+    std::thread worker([&] {
+      server=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+    });
+    const auto client=runtime::authenticate_tcp_client_v1(
+        sockets[0],wrong,deadline);
+    worker.join();
+    assert(!client && !server);
+  }
+  execution_projection::Grc2TradeStreamIngressV1 receiver(scope,1);
+  assert(receiver.bind_worker()==runtime::QueueStatusV1::Ok &&
+         receiver.bind_owner()==runtime::QueueStatusV1::Ok);
+  assert(receiver.transfer_one(owner)==
+         execution_projection::Grc2TradeTransferStatusV1::Idle);
+
+  const auto tampered_sockets=connected_trade_sockets("tcp");
+  const int raw_descriptor=::dup(tampered_sockets[0]);
+  assert(raw_descriptor>=0);
+  std::unique_ptr<runtime::TcpAuthSessionV1> authenticated_server;
+  const auto second_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(3);
+  std::thread second_worker([&] {
+    authenticated_server=runtime::authenticate_tcp_server_v1(
+        tampered_sockets[1],source,second_deadline);
+  });
+  auto authenticated_client=runtime::authenticate_tcp_client_v1(
+      tampered_sockets[0],source,second_deadline);
+  second_worker.join();
+  assert(authenticated_client && authenticated_server);
+  runtime::StreamMessagePortV1 raw(raw_descriptor);
+  runtime::AuthenticatedTcpReceiverV1 checked(
+      std::move(authenticated_server));
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1+40>
+      forged{};
+  const runtime::EventEnvelopeV1 event{
+      73,scope.tenant_id,scope.partition_key,scope.producer_id,1,0,0,1};
+  assert(raw.queue_send(
+      {event,execution::kTradeReportMessageKindV1,forged})==
+      runtime::StreamMessageStatusV1::Queued);
+  const auto sent=wait_for<runtime::StreamMessageStatusV1>(
+      [&]() -> std::optional<runtime::StreamMessageStatusV1> {
+        const auto status=raw.poll_send();
+        if (status==runtime::StreamMessageStatusV1::Pending ||
+            status==runtime::StreamMessageStatusV1::WouldBlock) return {};
+        return status;
+      });
+  assert(sent==runtime::StreamMessageStatusV1::Sent);
+  const auto rejected=wait_for<execution_projection::Grc2TradeStreamPollStatusV1>(
+      [&]() -> std::optional<execution_projection::Grc2TradeStreamPollStatusV1> {
+        const auto status=receiver.poll_worker(checked);
+        if (status==execution_projection::Grc2TradeStreamPollStatusV1::Pending)
+          return {};
+        return status;
+      });
+  assert(rejected==execution_projection::Grc2TradeStreamPollStatusV1::StreamError);
+  assert(receiver.transfer_one(owner)==
+         execution_projection::Grc2TradeTransferStatusV1::Idle);
+}
+
+template<class Submit>
+void transfer_authenticated_trade(const execution::IngressStreamV1& scope,
+    const execution::TradeReportV1& report,Submit submit) {
+  using Poll=execution_projection::Grc2TradeStreamPollStatusV1;
+  using Stream=runtime::StreamMessageStatusV1;
+  const auto sockets=connected_trade_sockets("tcp");
+  const auto source=tcp_trade_source(scope);
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  execution_projection::Grc2TradeStreamIngressV1 receiver(scope,1);
+  assert(receiver.bind_owner()==runtime::QueueStatusV1::Ok);
+  std::atomic<bool> queued{};
+  std::thread worker([&] {
+    auto session=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+    assert(session);
+    runtime::AuthenticatedTcpReceiverV1 port(std::move(session));
+    assert(receiver.bind_worker()==runtime::QueueStatusV1::Ok);
+    const auto poll=[&] {
+      return wait_for<Poll>([&]() -> std::optional<Poll> {
+        const auto status=receiver.poll_worker(port);
+        if (status==Poll::Pending || status==Poll::Backpressure) return {};
+        return status;
+      });
+    };
+    assert(poll()==Poll::Rejected);
+    assert(poll()==Poll::Queued);
+    assert(receiver.poll_worker(port)==Poll::Backpressure);
+    queued.store(true,std::memory_order_release);
+    assert(poll()==Poll::Closed);
+  });
+  {
+    auto session=runtime::authenticate_tcp_client_v1(sockets[0],source,deadline);
+    assert(session);
+    runtime::AuthenticatedTcpSenderV1 sender(std::move(session));
+    for (const auto epoch : {scope.epoch+1,scope.epoch}) {
+      std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+      const auto message=execution::encode_trade_report_message_v1(
+          report,epoch,payload);
+      assert(message && sender.queue_send(*message)==Stream::Queued);
+      const auto sent=wait_for<Stream>([&]() -> std::optional<Stream> {
+        const auto status=sender.poll_send();
+        if (status==Stream::Pending || status==Stream::WouldBlock) return {};
+        return status;
+      });
+      assert(sent==Stream::Sent);
+    }
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (queued.load(std::memory_order_acquire)) return true;
+      return {};
+    }));
+    submit(receiver);
+  }
+  worker.join();
+}
+
 template<class Submit>
 void transfer_stream_trade(const execution::IngressStreamV1& scope,
     const execution::TradeReportV1& report,std::string_view transport,Submit submit) {
@@ -1924,7 +2057,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       using Submit=execution_projection::PartitionStorageSubmitStatusV1;
       using Completion=execution_projection::PartitionStorageCompletionV1;
       if (transport=="unix") reject_wrong_source_bound_unix(owner,stream,report);
-      transfer_stream_trade(stream,report,transport,[&](auto& receiver) {
+      if (transport=="authenticated-tcp")
+        reject_wrong_authenticated_tcp(owner,stream);
+      const auto submit_stream=[&](auto& receiver) {
         pause_observed.store(false,std::memory_order_release);
         pause_worker.store(true,std::memory_order_release);
         assert(wait_for<bool>([&]() -> std::optional<bool> {
@@ -1947,7 +2082,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         runtime::HotPathIoScopeV1 owner_scope;
         assert(receiver.transfer_one(owner)==Transfer::Submitted);
         assert(receiver.transfer_one(owner)==Transfer::Idle);
-      });
+      };
+      if (transport=="authenticated-tcp")
+        transfer_authenticated_trade(stream,report,submit_stream);
+      else transfer_stream_trade(stream,report,transport,submit_stream);
       return;
     }
     std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
@@ -2315,7 +2453,8 @@ int main(int argc,char** argv) {
       return 0;
     }
     const std::string_view scenario=argv[1];
-    if (scenario=="unix" || scenario=="tcp") {
+    if (scenario=="unix" || scenario=="tcp" ||
+        scenario=="authenticated-tcp") {
       worker_economic_route_flow(WorkerFlow::Manual,scenario);
     } else if (scenario=="causal-settlement-wrong-session") {
       worker_economic_route_flow(WorkerFlow::Manual,{},CandidateMode::Historical,true);

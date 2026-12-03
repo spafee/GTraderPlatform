@@ -2,5 +2,8 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
+if(@GTRADER_RUNTIME_TCP_AUTH_CRYPTO@ AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_dependency(OpenSSL COMPONENTS Crypto)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/GTraderRuntimeTargets.cmake")
 check_required_components(GTraderRuntime)

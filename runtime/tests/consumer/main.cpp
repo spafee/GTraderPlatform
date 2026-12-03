@@ -5,8 +5,10 @@
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
 #include <gtrader/runtime/stream_message_port_v1.hpp>
+#include <gtrader/runtime/authenticated_tcp_port_v1.hpp>
 
 #include <array>
+#include <chrono>
 
 int main() {
   using namespace gtrader::runtime;
@@ -20,9 +22,13 @@ int main() {
   std::array<std::uint8_t,kRuntimeMessageHeaderSizeV1> frame{};
   const auto encoded=encode_runtime_message_v1({event,1,{}},frame);
   StreamMessagePortV1 invalid_port(-1);
+  TcpAuthSourceV1 tcp_source{1,7,9,1,1,{}};
+  tcp_source.key.fill(1);
   if (encoded.status!=MessageWireStatusV1::Ok ||
       decode_runtime_message_v1(frame).status!=MessageWireStatusV1::Ok ||
-      invalid_port.poll_send()!=StreamMessageStatusV1::InvalidSocket)
+      invalid_port.poll_send()!=StreamMessageStatusV1::InvalidSocket ||
+      authenticate_tcp_client_v1(-1,tcp_source,
+          std::chrono::steady_clock::now()+std::chrono::seconds(1)))
     return 6;
   const std::array subscriptions{MessageBusSubscriptionV1{1,1,1}};
   InProcessMessageBusV1 bus(subscriptions);
