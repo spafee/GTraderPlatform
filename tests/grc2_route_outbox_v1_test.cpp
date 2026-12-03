@@ -177,7 +177,12 @@ void trade_report_wire_bytes() {
   assert(!execution::decode_trade_report_message_v1(*encoded));
 }
 
-void worker_economic_route_flow() {
+enum class CandidateMode {
+  Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress
+};
+
+void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Historical) {
+  const bool live=candidate_mode!=CandidateMode::Historical;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -225,11 +230,13 @@ void worker_economic_route_flow() {
   assert(reference_cut);
   const strategy_sim::StrategyIntentConfigV1 decision_config{
       quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
+  auto writer_config=decision_config;
+  if (candidate_mode==CandidateMode::WrongEpoch) ++writer_config.source.epoch;
   auto decisions=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
-      dir/"decision.gqd",decision_config,dir/"reference.grf",
+      dir/"decision.gqd",writer_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut);
   const strategy_sim::NormalizedTopOfBookV1 quote{
-      quote_source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
+      writer_config.source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
   assert(decisions->evaluate(quote,105).intent);
   const auto candidate=decisions->candidate_receipt(0);
   assert(candidate);
@@ -260,7 +267,7 @@ void worker_economic_route_flow() {
   const auto predecessor=old_gate.freeze_for_causal();
   assert(predecessor && predecessor->sequence==0);
   grc1.stop();
-  decisions.reset();
+  if (!live) decisions.reset();
   reference.reset();
 
   const trading_sim::Grc2JournalBindingV1 binding{
@@ -280,6 +287,11 @@ void worker_economic_route_flow() {
   config.route=execution_projection::PartitionRouteWiringV1{
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
+  if (live) {
+    const auto proof=decisions->trusted_candidate_receipt(1);
+    assert(proof);
+    config.route->live_candidate_bytes=proof->prefix_size();
+  }
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
   assert(storage.start()==
@@ -333,6 +345,153 @@ void worker_economic_route_flow() {
   assert(admitted.status==
          execution_projection::Grc2GateCompletionStatusV1::BusinessApplied &&
          admitted.route_permit && state.reserved_lots({1,10,99})==4);
+  if (live) {
+    using Submit=execution_projection::PartitionStorageSubmitStatusV1;
+    using Completion=execution_projection::PartitionStorageCompletionV1;
+    using Status=execution_projection::PartitionStorageCompletionStatusV1;
+    const auto proof=decisions->trusted_candidate_receipt(0);
+    assert(proof && decisions->healthy());
+    assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
+           Submit::Invalid);
+    {
+      runtime::HotPathIoScopeV1 scope;
+      owner_allocations=0;
+      count_owner_allocations=true;
+      assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31,*proof)==
+             Submit::Accepted);
+      count_owner_allocations=false;
+      assert(owner_allocations==0);
+    }
+    const auto ready=wait_for<Completion>([&] { return storage.try_poll(); });
+    assert(ready);
+    if (candidate_mode==CandidateMode::WrongEpoch) {
+      assert(ready->status==Status::RouteUnavailable);
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
+             Submit::Accepted);
+      const auto unclaimed=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(unclaimed && unclaimed->status==Status::RouteUnavailable &&
+             claims.pending()==0 && !gateway.try_poll());
+      storage.stop();
+      gateway.stop();
+      const ems::Gro2WalV1 wal(config.route->gro2_path,
+                              ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy() && !wal.ready(86) && !wal.unknown(86));
+      std::filesystem::remove_all(dir);
+      return;
+    }
+    assert(ready->status==Status::RouteReady);
+    assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31,*proof)==
+           Submit::Accepted);
+    const auto repeated=wait_for<Completion>([&] { return storage.try_poll(); });
+    assert(repeated && repeated->status==Status::RouteReady);
+    const auto replace_decisions=[&] {
+      const auto replacement=dir/"replacement.gqd";
+      assert(std::filesystem::copy_file(config.route->decision_path,replacement));
+      std::filesystem::rename(replacement,config.route->decision_path);
+    };
+    auto third_quote=second_quote;
+    ++third_quote.sequence;
+    ++third_quote.exchange_time_ns;
+    ++third_quote.receive_time_ns;
+    assert(decisions->evaluate(third_quote,107).intent);
+    const auto too_large=decisions->trusted_candidate_receipt(2);
+    assert(too_large && too_large->prefix_size()>config.route->live_candidate_bytes &&
+           storage.try_submit_route_ready(86,*admitted.route_permit,2,31,
+                                          *too_large)==Submit::Invalid);
+    if (candidate_mode==CandidateMode::ReplacedBeforeClaim) replace_decisions();
+    assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
+           Submit::Accepted);
+    const auto claimed=wait_for<Completion>([&] { return storage.try_poll(); });
+    if (candidate_mode==CandidateMode::ReplacedBeforeClaim) {
+      assert(claimed && claimed->status==Status::RouteUnavailable &&
+             claims.pending()==0 && !gateway.try_poll());
+      storage.stop();
+      gateway.stop();
+      const ems::Gro2WalV1 wal(config.route->gro2_path,
+                              ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy() && wal.ready(86) && wal.unknown(86)==false);
+      std::filesystem::remove_all(dir);
+      return;
+    }
+    assert(claimed && claimed->status==Status::RouteClaimed);
+    const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+        [&] { return gateway.try_poll(); });
+    assert(response && response->plan.plan_id==86);
+    const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+        response->plan,stream,2,702,602,31,4,100);
+    assert(fill);
+    std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+    const auto stale=execution::encode_trade_report_message_v1(
+        *fill,stream.epoch+1,payload);
+    assert(stale && storage.try_submit_trade_message(*stale)==Submit::Invalid);
+    const auto message=execution::encode_trade_report_message_v1(
+        *fill,stream.epoch,payload);
+    if (candidate_mode==CandidateMode::ReplacedBeforeIngress) replace_decisions();
+    assert(message && storage.try_submit_trade_message(*message)==Submit::Accepted);
+    const auto classified_fill=wait_for<Completion>(
+        [&] { return storage.try_poll(); });
+    if (candidate_mode==CandidateMode::ReplacedBeforeIngress) {
+      assert(classified_fill && classified_fill->status==Status::Unavailable &&
+             classified_fill->ingress && !classified_fill->resolved &&
+             classified_fill->ingress->status==
+                 execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
+             classified_fill->ingress->result.ack==execution::AckLevel::DurableCommitted &&
+             projection.applied_cut()->source.prefix.sequence==1 &&
+             state.position_lots(1,10,99)==0 && state.reserved_lots({1,10,99})==4);
+      storage.stop();
+      gateway.stop();
+      std::filesystem::remove_all(dir);
+      return;
+    }
+    assert(classified_fill && classified_fill->status==Status::IngressApplied &&
+           classified_fill->resolved);
+    const auto applied=projection.apply(*classified_fill->resolved);
+    assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied &&
+           applied.cut && applied.cut->source.prefix.sequence==2 &&
+           state.position_lots(1,10,99)==4 && state.reserved_lots({1,10,99})==0);
+
+    const trading_sim::RiskOmsCommandV1 second_command{
+        2,12,candidate_c->intent,903,1,803};
+    assert(gate.submit(second_command,*applied.cut).status==
+           execution_projection::Grc2GateSubmitStatusV1::TransportAccepted);
+    const auto second_durable=wait_for<Completion>([&] { return storage.try_poll(); });
+    assert(second_durable && second_durable->status==Status::CausalDurable);
+    const auto second_admitted=gate.on_completion(*second_durable);
+    assert(second_admitted.route_permit);
+    const auto second_proof=decisions->trusted_candidate_receipt(1);
+    const auto route_bytes=std::filesystem::file_size(config.route->gro2_path);
+    assert(second_proof &&
+           second_proof->prefix_size()==config.route->live_candidate_bytes &&
+           storage.try_submit_route_ready(87,*second_admitted.route_permit,1,31,
+                                          *second_proof)==Submit::Accepted);
+    const auto over_budget=wait_for<Completion>([&] { return storage.try_poll(); });
+    assert(over_budget && over_budget->status==Status::RouteUnavailable &&
+           std::filesystem::file_size(config.route->gro2_path)==route_bytes &&
+           claims.pending()==0 && !gateway.try_poll());
+
+    storage.stop();
+    gateway.stop();
+    assert(storage.unresolved().empty());
+    const ems::Gro2WalV1 occupied(config.route->gro2_path,
+                                 ems::Gro2WalOpenModeV1::CreateNew);
+    assert(!occupied.healthy());
+    config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+    execution_projection::AsyncPartitionStorageOwnerV1 invalid(config,registry,
+                                                               *manifest);
+    assert(invalid.start()==
+           execution_projection::PartitionStorageStartStatusV1::InvalidConfig);
+    decisions.reset();
+    config.route->live_candidate_bytes=0;
+    execution_projection::AsyncPartitionStorageOwnerV1 recovered(config,registry,
+                                                                 *manifest);
+    assert(recovered.start()==
+           execution_projection::PartitionStorageStartStatusV1::RecoveryRequired);
+    assert(recovered.recovered_grc2().size()==2 &&
+           recovered.recovered_resolved().size()==2);
+    recovered.stop();
+    std::filesystem::remove_all(dir);
+    return;
+  }
   std::atomic<execution_projection::PartitionStorageSubmitStatusV1>
       wrong_producer{};
   std::thread another_producer([&] {
@@ -681,7 +840,20 @@ void worker_economic_route_flow() {
 }
 }
 
-int main() {
+int main(int argc,char** argv) {
+  if (argc==2) {
+    const std::array<std::pair<std::string_view,CandidateMode>,4> modes{{
+        {"live-candidate",CandidateMode::Live},
+        {"live-candidate-wrong-epoch",CandidateMode::WrongEpoch},
+        {"live-candidate-replaced-before-claim",CandidateMode::ReplacedBeforeClaim},
+        {"live-candidate-replaced-before-ingress",CandidateMode::ReplacedBeforeIngress}}};
+    for (const auto& [name,mode]:modes) {
+      if (name!=argv[1]) continue;
+      worker_economic_route_flow(mode);
+      return 0;
+    }
+  }
+  assert(argc==1);
   trade_report_wire_bytes();
   char name[]="/tmp/gtrader-grc2-route-XXXXXX";
   assert(::mkdtemp(name));

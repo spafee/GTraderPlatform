@@ -12,7 +12,7 @@
 namespace gtrader::ems {
 
 enum class Gro2WalOpenModeV1 : std::uint8_t {
-  CreateIfMissing,RecoverExisting
+  CreateIfMissing,RecoverExisting,CreateNew
 };
 enum class Gro2WalStatusV1 : std::uint8_t {
   Ready,Missing,WriterBusy,Corrupt,UncertainTail,IoError

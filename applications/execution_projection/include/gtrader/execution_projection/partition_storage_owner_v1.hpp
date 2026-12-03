@@ -70,6 +70,9 @@ struct PartitionRouteWiringV1 {
   std::filesystem::path reference_path;
   market_reference::TrustedMarketReferenceCutV1 reference_cut{};
   ems::GatewayClaimQueueV1* gateway_queue{};
+  // A positive byte budget selects live QD1 proofs for a fresh partition.
+  // Proofs are retained through the lifetime of the storage owner.
+  std::size_t live_candidate_bytes{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -94,6 +97,7 @@ class AsyncPartitionStorageOwnerV1 {
     execution::TradeReportV1 report{};
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
+    std::optional<strategy_sim::TrustedDurableCandidateReceiptV1> live_candidate;
     std::size_t candidate_index{};
     std::uint64_t expected_session{};
   };
@@ -157,7 +161,9 @@ public:
       const trading_sim::Grc2RecordV1& record) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
-      std::size_t candidate_index,std::uint64_t expected_session) noexcept;
+      std::size_t candidate_index,std::uint64_t expected_session,
+      std::optional<strategy_sim::TrustedDurableCandidateReceiptV1>
+          live_candidate={}) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;

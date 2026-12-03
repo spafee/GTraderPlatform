@@ -46,6 +46,10 @@ class TrustedDurableCandidateReceiptV1 {
   explicit TrustedDurableCandidateReceiptV1(std::shared_ptr<const Proof> proof)
       :proof_(std::move(proof)) {}
   friend class DurableQuoteDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept {
+    return proof_ ? proof_->prefix.size() : 0;
+  }
 };
 
 // One local, single-writer strategy history for one config and GRF1 cut.

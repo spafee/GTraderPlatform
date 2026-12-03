@@ -332,6 +332,14 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
+  add_test(NAME live_qd1_grc2_route_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate)
+  add_test(NAME live_qd1_wrong_quote_epoch_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-wrong-epoch)
+  add_test(NAME live_qd1_replaced_before_claim_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-replaced-before-claim)
+  add_test(NAME live_qd1_replaced_before_ingress_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-replaced-before-ingress)
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE
