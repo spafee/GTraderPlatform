@@ -1912,6 +1912,13 @@ bool DurableQuantityRiskLedgerV1::register_fill(
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !oms_command_id ||
       !ingress.durable_report_matches(report)) return false;
+  for (const auto& entry : cancel_bindings_) {
+    const auto& cancel=entry.second;
+    if (cancel[0]==token &&
+        (!ledger_.cancel_transferred(token) ||
+         !oms.command_matches_external_cancel(cancel[23],decode_cancel(cancel))))
+      return false;
+  }
   const auto identity=ingress.file_identity();
   const auto stream=ingress.stream();
   const auto registered=std::find_if(registry_.sources().begin(),

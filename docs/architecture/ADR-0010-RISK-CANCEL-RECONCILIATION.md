@@ -28,6 +28,13 @@ The confirmed cancellation moves at most the admission's active reserved residua
 
 ## Acceptance before executable cancellation
 
+The offline fill reconciler waits until a registered cancellation for its
+Risk admission has committed in both OMS and Risk. This preserves the
+residual expected by the cancel fact when a new fill arrives after recovery
+from a binding-only, OMS-only or Risk-only commit. Ingress retains the
+BusinessApplied fill while reconciliation waits. After the cancel converges,
+the same fill can consume the cancelled quantity and replay once applied.
+
 - A cancel request, timeout, disconnect, or local OMS confirmation without a matching durable Ingress fact does not release Risk capacity.
 - An identical cancel acknowledgment and command replay after restart changes neither OMS nor Risk quantity twice. A reused acknowledgment ID with different scope or lots fails closed.
 - Inject crashes after Ingress classification, Risk binding, OMS confirmation and Risk active-to-liability transfer. Each restart either recovers a complete prior result or exposes a gap; route planning remains closed until the two journals and source fact reconcile.
