@@ -32,7 +32,7 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
     AsyncPartitionStorageOwnerV1& storage,
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
     AppliedIngressProjectionV1& projection,
-    runtime::EventEnvelopeV1 initial_source_event,
+    std::optional<runtime::EventEnvelopeV1> initial_source_event,
     std::span<const CausalSimulationCommandV1> commands)
     :executor_(executor),gate_(gate),storage_(storage),gateway_(gateway),
      projection_(projection),
@@ -43,17 +43,21 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
          stream_.tenant_id,execution::kTradeReportMessageKindV1,1}}),
      loop_(executor,{this,&prepare,&commit},
            std::array{runtime::CompletionPortV1{this,&advance,&drained},
-                      runtime::CompletionPortV1{this,&collect_storage,&drained}}) {
-  if (!stream_.epoch || !initial_source_event.valid() ||
-      initial_source_event.tenant_id!=stream_.tenant_id ||
-      initial_source_event.partition_key!=stream_.partition_key ||
-      initial_source_event.producer_id!=stream_.producer_id ||
-      initial_source_event.producer_sequence!=1 ||
-      commands.empty() || commands.size()>commands_.size())
+                      runtime::CompletionPortV1{this,&collect_storage,&drained}}),
+     phase_(initial_source_event ? Phase::SubmitSource : Phase::Idle) {
+  if (!stream_.epoch || commands.empty() || commands.size()>commands_.size())
+    return;
+  if (initial_source_event &&
+      (!initial_source_event->valid() ||
+       initial_source_event->tenant_id!=stream_.tenant_id ||
+       initial_source_event->partition_key!=stream_.partition_key ||
+       initial_source_event->producer_id!=stream_.producer_id ||
+       initial_source_event->producer_sequence!=1))
     return;
   for (const auto& command:commands) {
     if (!valid_command(command,stream_) ||
-        command.fill_event_id==initial_source_event.event_id)
+        (initial_source_event &&
+         command.fill_event_id==initial_source_event->event_id))
       return;
     for (std::size_t i=0;i<command_count_;++i) {
       const auto& other=commands_[i];
@@ -84,10 +88,13 @@ const CausalSimulationCommandV1* OwnerCausalExecutionLoopV1::find(
 }
 
 bool OwnerCausalExecutionLoopV1::bind_owner() noexcept {
-  return valid_ && storage_.owner_ready() && !storage_.stopping() &&
-      gate_.ready_for(storage_,projection_) && gateway_.response_owner_ready() &&
-      !gateway_.stopping() && !projection_.applied_cut() &&
-      trade_bus_.bind_producer()==runtime::QueueStatusV1::Ok &&
+  if (!valid_ || !storage_.owner_ready() || storage_.stopping() ||
+      !gateway_.response_owner_ready() || gateway_.stopping())
+    return false;
+  const bool ready=initial_source_event_
+      ? gate_.ready_for(storage_,projection_) && !projection_.applied_cut()
+      : gate_.ready_from_recovered_source(storage_,projection_);
+  return ready && trade_bus_.bind_producer()==runtime::QueueStatusV1::Ok &&
       trade_bus_.bind_consumer(0)==runtime::QueueStatusV1::Ok &&
       loop_.bind_owner();
 }
@@ -139,7 +146,7 @@ Poll OwnerCausalExecutionLoopV1::submitted(Submit status,Phase next) noexcept {
 Poll OwnerCausalExecutionLoopV1::advance() noexcept {
   switch (phase_) {
     case Phase::SubmitSource:
-      return submitted(storage_.try_submit_non_economic(initial_source_event_),
+      return submitted(storage_.try_submit_non_economic(*initial_source_event_),
                        Phase::WaitSource);
     case Phase::ApplySource:
     case Phase::ApplyTrade: {
@@ -221,7 +228,7 @@ Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
     case Phase::WaitTrade: {
       const bool trade=phase_==Phase::WaitTrade;
       if (!done.resolved ||
-          done.request_id!=(trade ? active_->fill_event_id : initial_source_event_.event_id) ||
+          done.request_id!=(trade ? active_->fill_event_id : initial_source_event_->event_id) ||
           done.kind!=(trade ? Kind::EconomicIngress : Kind::NonEconomicIngress) ||
           done.status!=(trade ? Done::IngressApplied : Done::IngressNoEconomic))
         return Poll::Fatal;
@@ -298,7 +305,7 @@ OwnerCausalExecutionLoopV1::unresolved_current() const noexcept {
   if (active_) return CausalSimulationUnresolvedV1{active_->event,phase_};
   if (phase_==Phase::SubmitSource || phase_==Phase::WaitSource ||
       phase_==Phase::ApplySource)
-    return CausalSimulationUnresolvedV1{initial_source_event_,phase_};
+    return CausalSimulationUnresolvedV1{*initial_source_event_,phase_};
   return std::nullopt;
 }
 

@@ -76,6 +76,9 @@ public:
            !faulted_ && !pending_ && &storage_==&storage &&
            &projection_==&projection;
   }
+  [[nodiscard]] bool ready_from_recovered_source(
+      const AsyncPartitionStorageOwnerV1& storage,
+      const AppliedIngressProjectionV1& projection) const noexcept;
   [[nodiscard]] Grc2GateSubmitResultV1 submit(
       const trading_sim::RiskOmsCommandV1& command,
       std::optional<AppliedIngressCutV1> cut) noexcept;
