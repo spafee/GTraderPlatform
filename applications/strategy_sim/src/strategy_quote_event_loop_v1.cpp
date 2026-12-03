@@ -100,7 +100,8 @@ public:
   bool allows_candidate(const StrategyQuoteRolloutConfigV1& config,
       const StrategyIntentConfigV1& strategy,const NormalizedTopOfBookV1& quote,
       StrategyQuoteCompletionV1& result,DurablePluginDecisionV1* promotion,
-      std::uint64_t qd_index,std::optional<std::uint32_t> qd_crc) {
+      std::uint64_t qd_index,std::optional<std::uint32_t> qd_crc,
+      std::size_t promotion_budget) {
     using Status=StrategyQuoteRolloutStatusV1;
     if (result.durability==StrategyQuoteDurabilityV1::Replay && promotion) {
       const auto replay_policy=ledger_->policy_for(quote.sequence);
@@ -167,6 +168,16 @@ public:
       if (promotion->append(outcome)!=PluginDecisionAppendV1::Applied) {
         result.rollout_status=Status::Unavailable;
         return false;
+      }
+      if (derived.intent && promotion_budget) {
+        auto receipt=promotion->mint_candidate_receipt(qd_index,
+            promotion_budget);
+        if (!receipt) {
+          result.rollout_status=Status::Unavailable;
+          return false;
+        }
+        result.promoted_candidate.emplace(
+            StrategyPromotedCandidateV1{qd_index,std::move(*receipt)});
       }
       result.decision=std::move(derived);
       result.rollout_status=Status::PromotedRecorded;
@@ -536,7 +547,7 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
           pending.durability=StrategyQuoteDurabilityV1::Recorded;
           if (!crc || !rollout_ ||
               rollout.allows_candidate(*rollout_,config_,record.quote,
-                  pending,promotion.get(),index+1,crc) ||
+                  pending,promotion.get(),index+1,crc,0) ||
               pending.rollout_status!=
                   StrategyQuoteRolloutStatusV1::PromotedRecorded) {
             signal(Status::HistoryOnly); return;
@@ -591,7 +602,7 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
           std::optional<std::uint32_t>{};
       const bool approved=!rollout_ ||
           rollout.allows_candidate(*rollout_,config_,command.quote,result,
-              promotion.get(),qd_index,qd_crc);
+              promotion.get(),qd_index,qd_crc,max_candidate_prefix_bytes_);
       if (approved && max_candidate_prefix_bytes_ &&
           result.durability==StrategyQuoteDurabilityV1::Recorded &&
           result.decision.status==QuoteDecisionStatusV1::Candidate) {

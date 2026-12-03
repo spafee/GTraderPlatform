@@ -4,6 +4,7 @@
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
 
 #include <array>
@@ -43,6 +44,10 @@ struct StrategyQuoteCandidateV1 {
   std::size_t candidate_index{};
   TrustedDurableCandidateReceiptV1 receipt;
 };
+struct StrategyPromotedCandidateV1 {
+  std::uint64_t qd_index{};
+  TrustedPromotedDecisionReceiptV1 receipt;
+};
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
   QuoteDecisionV1 decision;
@@ -51,6 +56,7 @@ struct StrategyQuoteCompletionV1 {
   StrategyQuoteShadowStatusV1 shadow_status{StrategyQuoteShadowStatusV1::Disabled};
   // Present for an original candidate with an opted-in native QD1 receipt.
   std::optional<StrategyQuoteCandidateV1> fresh_candidate{};
+  std::optional<StrategyPromotedCandidateV1> promoted_candidate{};
   StrategyQuoteRolloutStatusV1 rollout_status{StrategyQuoteRolloutStatusV1::NotEvaluated};
   std::uint64_t rollout_generation{};
 };
