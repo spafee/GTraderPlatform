@@ -346,6 +346,18 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-candidate)
   add_test(NAME owner_causal_execution_loop_wrong_binding_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-binding)
+  add_test(NAME live_qd1_grc2_route_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate)
+  add_test(NAME live_qd1_wrong_quote_epoch_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-wrong-epoch)
+  add_test(NAME live_qd1_replaced_before_claim_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-replaced-before-claim)
+  add_test(NAME live_qd1_replaced_before_ingress_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-replaced-before-ingress)
+  add_test(NAME live_qd1_restart_before_claim_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-restart-before-claim)
+  add_test(NAME live_qd1_restart_after_claim_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-restart-after-claim)
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE

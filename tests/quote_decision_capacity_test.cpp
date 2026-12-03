@@ -32,12 +32,18 @@ int main() {
   auto second=first;
   second.sequence=2; second.exchange_time_ns=102;
   second.receive_time_ns=103;
-  strategy_sim::DurableQuoteDecisionV1 journal(dir/"decisions.gqd",config,
+  const auto decision_path=dir/"decisions.gqd";
+  strategy_sim::DurableQuoteDecisionV1 journal(decision_path,config,
       reference_path,strategy_sim::DecisionJournalOpenModeV1::CreateNew,cut);
   assert(journal.healthy());
   assert(journal.evaluate(first,105).intent);
+  const auto proof=journal.trusted_candidate_receipt(0);
+  assert(proof);
   assert(journal.evaluate(second,106).reason==
          strategy_sim::QuoteDecisionReasonV1::JournalUnavailable);
   assert(journal.status()==strategy_sim::DecisionJournalStatusV1::Capacity);
+  const auto verified=strategy_sim::DurableQuoteDecisionV1::read_candidate_prefix(
+      decision_path,config,reference_path,*proof);
+  assert(verified && verified->record_index==1 && verified->intent.intent_id==1001);
   fs::remove_all(dir);
 }

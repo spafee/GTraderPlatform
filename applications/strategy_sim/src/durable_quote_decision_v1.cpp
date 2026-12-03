@@ -95,6 +95,18 @@ bool read_all(int fd,Bytes& bytes) {
   }
   return true;
 }
+struct ReadOnlyDescriptor {
+  int fd;
+  ~ReadOnlyDescriptor() { if (fd>=0) ::close(fd); }
+};
+bool matches_candidate_file(int fd,const DurableCandidateReceiptV1& receipt,
+                            std::size_t prefix_size) noexcept {
+  struct stat info{};
+  return same_file(fd,receipt.path) && ::fstat(fd,&info)==0 &&
+      static_cast<std::uint64_t>(info.st_dev)==receipt.device &&
+      static_cast<std::uint64_t>(info.st_ino)==receipt.inode &&
+      info.st_size>=static_cast<off_t>(prefix_size);
+}
 std::uint64_t path_hash(const std::filesystem::path& path) {
   std::uint64_t hash=14695981039346656037ULL;
   for (const unsigned char byte:path.string()) {
@@ -257,6 +269,7 @@ DurableQuoteDecisionV1::DurableQuoteDecisionV1(
     std::function<ssize_t(int,const void*,std::size_t)> write)
     :path_(std::move(path)),reference_path_(std::move(reference_path)),
      config_(std::move(config)),owner_pid_(::getpid()),
+     uses_native_io_(!sync && !parent_sync && !write),
      sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
      parent_sync_(parent_sync ? std::move(parent_sync) : sync_parent),
      write_(write ? std::move(write) :
@@ -382,6 +395,7 @@ void DurableQuoteDecisionV1::recover() {
     records_.push_back(*saved);
   }
   bytes_=std::move(before);
+  recovered_records_=records_.size();
   status_=DecisionJournalStatusV1::Ready;
 }
 bool DurableQuoteDecisionV1::attach_current_cut(
@@ -444,6 +458,59 @@ bool DurableQuoteDecisionV1::verifies_candidate(
       same_reference(a.reference,b.reference) &&
       same_intent(actual->intent,receipt.intent);
 }
+std::optional<TrustedDurableCandidateReceiptV1>
+DurableQuoteDecisionV1::trusted_candidate_receipt(std::size_t index) const {
+  if (!uses_native_io_ || index<recovered_records_) return std::nullopt;
+  auto receipt=candidate_receipt(index);
+  if (!receipt) return std::nullopt;
+  const auto cut=bytes_.begin()+static_cast<std::ptrdiff_t>((index+2)*kFrameSize);
+  using Proof=TrustedDurableCandidateReceiptV1::Proof;
+  return TrustedDurableCandidateReceiptV1(std::make_shared<const Proof>(
+      Proof{std::move(*receipt),Bytes(bytes_.begin(),cut),::getpid()}));
+}
+
+std::optional<DurableCandidateReceiptV1>
+DurableQuoteDecisionV1::read_candidate_prefix(const std::filesystem::path& path,
+    const StrategyIntentConfigV1& config,
+    const std::filesystem::path& reference_path,
+    const TrustedDurableCandidateReceiptV1& trusted) {
+  if (!trusted.proof_ || trusted.proof_->writer_pid!=::getpid()) return std::nullopt;
+  const auto& proof=*trusted.proof_;
+  const auto& receipt=proof.receipt;
+  if (receipt.path!=path || receipt.reference_cut.path!=reference_path ||
+      !receipt.record_index || receipt.record_index>=kMaxBytes/kFrameSize ||
+      proof.prefix.size()!=(receipt.record_index+1)*kFrameSize)
+    return std::nullopt;
+  const ReadOnlyDescriptor descriptor{
+      ::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)};
+  if (!matches_candidate_file(descriptor.fd,receipt,proof.prefix.size()))
+    return std::nullopt;
+  Bytes observed(proof.prefix.size());
+  if (!read_all(descriptor.fd,observed) || observed!=proof.prefix)
+    return std::nullopt;
+
+  std::uint16_t type{};
+  Fields header{},fields{};
+  const auto record_at=observed.size()-kFrameSize;
+  if (!decode(observed,0,type,header) || type!=1 ||
+      header!=header_fields(config,receipt.reference_cut,receipt.device,
+                            receipt.inode) ||
+      !decode(observed,record_at,type,fields) || type!=2 ||
+      fields[0]!=receipt.record_index ||
+      get(observed,observed.size()-8,4)!=receipt.frame_crc)
+    return std::nullopt;
+  const auto record=decode_record(fields);
+  if (!record || record->decision.status!=QuoteDecisionStatusV1::Candidate ||
+      !record->decision.intent ||
+      !same_intent(*record->decision.intent,receipt.intent) ||
+      !market_reference::DurableMarketReferenceV1::verify_historical(
+          receipt.reference_cut) ||
+      !read_all(descriptor.fd,observed) || observed!=proof.prefix ||
+      !matches_candidate_file(descriptor.fd,receipt,proof.prefix.size()))
+    return std::nullopt;
+  return receipt;
+}
+
 QuoteDecisionV1 DurableQuoteDecisionV1::evaluate(
     const NormalizedTopOfBookV1& quote,std::uint64_t evaluation_time_ns) {
   if (!healthy() || !evaluator_) return journal_unavailable();

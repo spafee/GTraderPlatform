@@ -237,7 +237,7 @@ std::optional<std::vector<MarketReferenceCutV1>> read_cuts_fd(
 }
 std::optional<std::vector<MarketReferenceCutV1>> read_cuts(
     const std::filesystem::path& path) {
-  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
   if (fd<0) return std::nullopt;
   auto cuts=read_cuts_fd(fd,path);
   ::close(fd);
