@@ -36,7 +36,8 @@ target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
 add_library(gtrader_fencing_sim STATIC
-  runtime/src/simulated_epoch_fence_v1.cpp)
+  runtime/src/simulated_epoch_fence_v1.cpp
+  runtime/src/simulated_receiver_prefix_file_v1.cpp)
 target_include_directories(gtrader_fencing_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
@@ -48,6 +49,7 @@ add_subdirectory(examples/remote_fencing_sim)
 
 set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
 add_subdirectory(runtime)
+target_link_libraries(gtrader_fencing_sim PUBLIC gtrader_partition_runtime)
 
 add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
