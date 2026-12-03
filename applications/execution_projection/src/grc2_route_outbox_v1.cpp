@@ -346,7 +346,18 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_promoted_ready(
   const auto after=read();
   if (!record || !after || !same_promoted_evidence(*after,*evidence))
     return Status::Unavailable;
-  return wal_.append_ready(*record);
+  const auto bytes=promotion.prefix_size()+raw.prefix_size();
+  if (!promoted_proofs_.contains(plan_id) &&
+      bytes>live_candidates_->max_retained_bytes-live_proof_bytes_)
+    return Status::Unavailable;
+  const auto [entry,inserted]=promoted_proofs_.try_emplace(
+      plan_id,PromotedProofPair{promotion,raw});
+  const auto status=wal_.append_ready(*record);
+  if (inserted && (status==Status::Appended || status==Status::Replay))
+    live_proof_bytes_+=bytes;
+  else if (inserted)
+    promoted_proofs_.erase(entry);
+  return status;
 }
 
 ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_ready(
@@ -377,22 +388,43 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     std::size_t candidate_index,std::uint64_t expected_session,
     ems::GatewayClaimQueueV1& gateway_queue) {
   if (!wal_.healthy()) return ems::Gro2ClaimStatusV1::IoError;
+  if (!healthy()) return ems::Gro2ClaimStatusV1::Unavailable;
   const auto state=wal_.unknown(plan_id);
   if (!state) return ems::Gro2ClaimStatusV1::Missing;
   if (*state) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
-  const auto matches_ready=[&] {
+  const auto matches_ready=[&](bool expected_unknown=false) {
     const auto persisted=wal_.ready(plan_id);
     if (!persisted ||
-        persisted->version==ems::kGro2PromotedProofVersion ||
         (persisted->version==ems::kGro2LiveProofVersion &&
          !live_proofs_.contains(plan_id)))
       return false;
-    const auto expected=validated_record(
-        plan_id,permit,candidate_index,expected_session);
+    std::optional<ems::Gro2RecordV1> expected;
+    if (persisted->version==ems::kGro2PromotedProofVersion) {
+      const auto retained=promoted_proofs_.find(plan_id);
+      if (retained==promoted_proofs_.end() || !live_candidates_ ||
+          !live_candidates_->promotion_binding) return false;
+      const auto& pair=retained->second;
+      const auto read=[&] {
+        return strategy_sim::read_promoted_route_evidence_v1(
+            live_candidates_->promotion_path,
+            *live_candidates_->promotion_binding,live_candidates_->config,
+            live_candidates_->reference_path,pair.promotion,pair.raw);
+      };
+      const auto evidence=read();
+      if (!evidence || evidence->decision.record_index!=candidate_index+1)
+        return false;
+      expected=validated_record(plan_id,permit,candidate_index,
+          expected_session,nullptr,&*evidence);
+      const auto after=read();
+      if (!after || !same_promoted_evidence(*after,*evidence)) return false;
+    } else {
+      expected=validated_record(plan_id,permit,candidate_index,
+          expected_session);
+    }
     return expected &&
         expected->version==persisted->version &&
         expected->fields==persisted->fields &&
-        wal_.unknown(plan_id)==false;
+        wal_.unknown(plan_id)==expected_unknown;
   };
   if (!matches_ready()) return ems::Gro2ClaimStatusV1::Unavailable;
   if (!gateway_queue.active_session_matches(expected_session))
@@ -417,12 +449,9 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     return written==ems::Gro2UnknownStatusV1::IoError ?
         ems::Gro2ClaimStatusV1::IoError :
         ems::Gro2ClaimStatusV1::Unavailable;
-  const auto expected=validated_record(
-      plan_id,permit,candidate_index,expected_session);
+  if (!matches_ready(true)) return ems::Gro2ClaimStatusV1::Unavailable;
   const auto persisted=wal_.ready(plan_id);
-  if (!expected || !persisted ||
-      expected->version!=persisted->version ||
-      expected->fields!=persisted->fields ||
+  if (!persisted ||
       wal_.unknown(plan_id)!=true)
     return ems::Gro2ClaimStatusV1::Unavailable;
   if (entered_before_gateway_publish_)
@@ -430,8 +459,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   while (pause_before_gateway_publish_ &&
          pause_before_gateway_publish_->load(std::memory_order_acquire))
     std::this_thread::yield();
-  if (!validated_record(plan_id,permit,candidate_index,expected_session) ||
-      wal_.unknown(plan_id)!=true)
+  if (!matches_ready(true) || wal_.unknown(plan_id)!=true)
     return ems::Gro2ClaimStatusV1::Unavailable;
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;

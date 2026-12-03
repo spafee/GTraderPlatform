@@ -1232,11 +1232,25 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(submitted==Submit::Accepted && owner_allocations==0);
       const auto ready=wait_for<Completion>([&] { return storage.try_poll(); });
       assert(ready && ready->status==Status::RouteReady);
+      const auto original_promotion=config.route->promotion_path.string()+".saved";
+      std::filesystem::rename(config.route->promotion_path,original_promotion);
+      assert(std::filesystem::copy_file(original_promotion,
+                                        config.route->promotion_path));
       assert(storage.try_submit_route_claim(86,*admitted.route_permit,
           promoted.qd_index-1,31)==Submit::Accepted);
-      const auto unclaimed=wait_for<Completion>([&] { return storage.try_poll(); });
-      assert(unclaimed && unclaimed->status==Status::RouteUnavailable &&
+      const auto replaced=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(replaced && replaced->status==Status::RouteUnavailable &&
              claims.pending()==0 && !gateway.try_poll());
+      std::filesystem::remove(config.route->promotion_path);
+      std::filesystem::rename(original_promotion,config.route->promotion_path);
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,
+          promoted.qd_index-1,31)==Submit::Accepted);
+      const auto claimed=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(claimed && claimed->status==Status::RouteClaimed);
+      const auto routed=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+          [&] { return gateway.try_poll(); });
+      assert(routed && routed->plan.plan_id==86 &&
+             routed->plan.expected_venue_session_id==31);
       storage.stop();
       gateway.stop();
       assert(!strategy.stop());
@@ -1246,7 +1260,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(wal.healthy() && wal.ready(86) &&
                wal.ready(86)->version==ems::kGro2PromotedProofVersion &&
                wal.ready(86)->fields[47]==promoted.receipt.fingerprint() &&
-               wal.unknown(86)==false);
+               wal.unknown(86)==true);
       }
       strategy_sim::StrategyQuoteEventLoopV1 restarted(
           config.route->decision_path,decision_config,

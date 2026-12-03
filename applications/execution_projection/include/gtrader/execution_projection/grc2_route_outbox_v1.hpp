@@ -47,6 +47,11 @@ class Grc2RouteOutboxV1 {
   std::optional<strategy_sim::RecoveredPluginDecisionHistoryViewV1>
       promotion_recovery_history_;
   std::map<std::uint64_t,strategy_sim::TrustedDurableCandidateReceiptV1> live_proofs_;
+  struct PromotedProofPair {
+    strategy_sim::TrustedPromotedDecisionReceiptV1 promotion;
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1 raw;
+  };
+  std::map<std::uint64_t,PromotedProofPair> promoted_proofs_;
   std::size_t live_proof_bytes_{};
   std::atomic<bool>* pause_before_gateway_publish_{};
   std::atomic<bool>* entered_before_gateway_publish_{};
@@ -101,8 +106,8 @@ public:
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr);
-  // Persists a proof-bound V5 Ready only. Claim and economic admission remain
-  // closed until their independent QD1/GQP1 verification paths are installed.
+  // Persists a proof-bound V5 Ready and retains a bounded live proof pair for
+  // Claim. Economic admission still requires its separate QD1/GQP1 path.
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_promoted_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
