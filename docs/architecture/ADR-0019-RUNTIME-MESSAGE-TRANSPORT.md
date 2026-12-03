@@ -30,7 +30,12 @@ after reconnect with its original idempotency key. The transport does not
 replay it. A locally queued frame, bytes written to a socket, peer queueing and
 the business acknowledgements in `CONTRACTS.md` are distinct observations.
 
-The in-process bus matches fixed subscriptions by tenant and message kind.
+The V1 in-process bus subscription matches tenant and message kind. The
+additive V2 subscription may also select exact partition and producer IDs;
+zero in either selector is a wildcard. V1 subscriptions retain wildcard
+semantics and their existing aggregate layout. Source selectors are delivery
+filters, not business authorization. A message with no matching subscriber
+returns `NoSubscriber`.
 A producer reserves every matching slot before publishing. If any slot is
 full, it releases those reservations and can retry without duplicate delivery.
 Each subscriber becomes able to read as its own slot is published. A consumer
@@ -70,6 +75,14 @@ and loopback TCP and checks valid recovery, wrong-epoch rejection, rejection
 without route wiring, and wrong-session raw quarantine across restart.
 The stream adapter sends no acknowledgements. Applications that need remote
 confirmation must relay the appropriate business completion separately.
+
+The optional `SourceBoundUnixReceiverV1` worker gate consumes a connected
+AF_UNIX stream only when its peer UID and GID match configured numeric values.
+It checks tenant, partition, producer and kind before exposing a borrowed
+frame. A mismatch closes that connection. This does not separate processes
+that share UID/GID, and it does not replace the Execution adapter's source
+epoch and business validation. The existing connected stream adapter remains
+available for offline tests; callers must explicitly choose the bound gate.
 
 Network access
 outside local test processes requires a separately configured authenticated

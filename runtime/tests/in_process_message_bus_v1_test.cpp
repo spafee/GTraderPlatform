@@ -105,11 +105,47 @@ void overlapping_subscribers() {
   slow.join();
 }
 
+void exact_source_isolation() {
+  const std::array config{
+      MessageBusSubscriptionV2{1,42,1,7,9},
+      MessageBusSubscriptionV2{1,42,1,8,10},
+      MessageBusSubscriptionV2{1,42,2,0,0}};
+  InProcessMessageBusV1 bus(config);
+  assert(bus.valid());
+  assert(bus.bind_producer()==QueueStatusV1::Ok);
+  for (std::size_t i=0;i<config.size();++i)
+    assert(bus.bind_consumer(i)==QueueStatusV1::Ok);
+  assert(bus.try_publish(kFirst)==Status::Published);
+  auto other=kFirst;
+  other.envelope.partition_key=8;
+  other.envelope.producer_id=10;
+  assert(bus.try_publish(other)==Status::Published);
+  assert(bus.front(0).status==QueueStatusV1::Ok);
+  assert(bus.front(1).status==QueueStatusV1::Ok);
+  assert(bus.front(2).status==QueueStatusV1::Ok);
+  assert(bus.discard_front(1)==QueueStatusV1::Ok);
+  assert(bus.try_publish(other)==Status::Backpressure);
+  assert(bus.front(1).status==QueueStatusV1::Empty);
+  assert(bus.discard_front(2)==QueueStatusV1::Ok);
+  assert(bus.try_publish(other)==Status::Published);
+  other.envelope.partition_key=11;
+  assert(bus.try_publish(other)==Status::Backpressure);
+  assert(bus.discard_front(2)==QueueStatusV1::Ok);
+  assert(bus.try_publish(other)==Status::Published);
+  assert(bus.front(0).status==QueueStatusV1::Ok);
+  const std::array exact_only{MessageBusSubscriptionV2{1,42,1,7,9}};
+  InProcessMessageBusV1 exact_bus(exact_only);
+  assert(exact_bus.bind_producer()==QueueStatusV1::Ok);
+  assert(exact_bus.bind_consumer(0)==QueueStatusV1::Ok);
+  assert(exact_bus.try_publish(other)==Status::NoSubscriber);
+}
+
 } // namespace
 
 int main() {
   bounded_fanout();
   overlapping_subscribers();
+  exact_source_isolation();
   const std::array invalid{MessageBusSubscriptionV1{1,42,0}};
   InProcessMessageBusV1 bus(invalid);
   assert(!bus.valid() && bus.bind_producer()==QueueStatusV1::InvalidConfig);

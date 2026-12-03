@@ -19,6 +19,15 @@ struct MessageBusSubscriptionV1 {
   std::size_t capacity{};
 };
 
+// Zero partition or producer selects any value in that dimension.
+struct MessageBusSubscriptionV2 {
+  std::uint64_t tenant{};
+  std::uint32_t kind{};
+  std::size_t capacity{};
+  std::uint64_t partition_key{};
+  std::uint64_t producer_id{};
+};
+
 enum class MessageBusPublishStatusV1 : std::uint8_t {
   Published,Backpressure,NoSubscriber,InvalidFrame,WrongThread,Unavailable
 };
@@ -33,6 +42,7 @@ struct MessageBusFrontV1 {
 class InProcessMessageBusV1 {
 public:
   explicit InProcessMessageBusV1(std::span<const MessageBusSubscriptionV1> config);
+  explicit InProcessMessageBusV1(std::span<const MessageBusSubscriptionV2> config);
   ~InProcessMessageBusV1();
   InProcessMessageBusV1(const InProcessMessageBusV1&)=delete;
   InProcessMessageBusV1& operator=(const InProcessMessageBusV1&)=delete;

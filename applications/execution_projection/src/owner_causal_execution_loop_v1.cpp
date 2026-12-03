@@ -39,8 +39,9 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
      stream_(storage.route_source(gateway.claim_queue()).value_or(
          execution::IngressStreamV1{})),
      initial_source_event_(initial_source_event),
-     trade_bus_(std::array{runtime::MessageBusSubscriptionV1{
-         stream_.tenant_id,execution::kTradeReportMessageKindV1,1}}),
+     trade_bus_(std::array{runtime::MessageBusSubscriptionV2{
+         stream_.tenant_id,execution::kTradeReportMessageKindV1,1,
+         stream_.partition_key,stream_.producer_id}}),
      loop_(executor,{this,&prepare,&commit},
            std::array{runtime::CompletionPortV1{this,&advance,&drained},
                       runtime::CompletionPortV1{this,&collect_storage,&drained}}),
