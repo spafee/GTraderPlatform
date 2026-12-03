@@ -66,8 +66,16 @@ installed SDK on Linux and macOS in Debug and Release.
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
-nonblocking. Plugins, persistent replay, cross-host fencing and ABI stability
-remain outside the 0.1.0 SDK contract.
+nonblocking. Plugin execution, persistent replay, cross-host fencing and ABI
+stability remain outside the 0.1.0 SDK contract.
+
+`plugin_abi_v1.h` is a preview, process-native C descriptor for a plugin
+capability, byte bounds and one synchronous evaluation function. The C++
+validator checks the exact version, table layout, capability and minimum
+host-required bounds. This header alone does not load or isolate a module,
+approve an artifact, or grant any business authority. Query and evaluation
+must run in a supervised helper; domain owners still validate payloads and
+decide what a result can authorize.
 
 `StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
 nonblocking. A worker owns the port, buffers one message in each direction

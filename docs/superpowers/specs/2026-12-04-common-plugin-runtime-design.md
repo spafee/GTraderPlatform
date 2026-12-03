@@ -1,0 +1,63 @@
+# Common plugin Runtime and staged upgrade design
+
+Status: implementation design, offline and simulated routes only.
+
+## Existing contract and gap
+
+ADR-0020 provides a versioned C ABI for one Strategy quote signal, a fresh
+helper process per evaluation, exact artifact checks, and a durable Strategy
+rollout ledger. The host retains the economic decision. These are valuable
+domain implementations, but the exported symbol, helper wire reply, artifact
+validation, and staged policy are all tied to Strategy. A second domain cannot
+reuse a Runtime plugin contract without copying that code and its failure
+rules. The Runtime SDK currently exports no plugin ABI or rollout interface.
+
+## Runtime boundary
+
+Introduce a versioned C descriptor ABI with a fixed header: ABI major/minor,
+table byte size, capability identifier, input/output byte bounds, and a
+function pointer that evaluates one immutable input into caller-owned output.
+The query symbol and descriptor validation are shared by the Runtime SDK.
+No C++ object, allocator, exception, callback, or file descriptor crosses the
+ABI. Unknown capabilities, shortened tables, unexpected output length, and
+unknown status values fail closed. Domain adapters define their own payload
+schemas and semantic validation; a generic loader must never interpret a
+Strategy quote or an economic command.
+
+The host invokes untrusted native code only in a fresh helper process with a
+monotonic deadline, bounded response, closed inherited descriptors, and an
+empty environment. Artifact identity is pinned to an operator-approved
+SHA-256 digest and checked around loading and evaluation. A failed helper
+produces Unavailable, never an affirmative candidate. Runtime exposes the
+transport and lifecycle result; the domain owner decides whether an
+Unavailable result means shadow comparison, canary veto, or admission stop.
+
+## Compatibility and rollout
+
+Keep `gtrader_quote_signal_query_v1` and existing GPR1/GPA1/GQP1 records
+readable. Add a Strategy adapter to the common ABI and verify equivalent
+signal results and failure behavior against the existing fixture matrix.
+Do not reinterpret old ledger bytes as a new ABI. A new approval record must
+bind capability, ABI version, helper and module digests, configuration, cohort,
+and effective source sequence. Updates are immutable generations selected at
+controlled restart. Shadow observes; canary can only veto; promotion requires
+domain-owned durable proof at each effect boundary. Rollback affects future
+sequences, while historical proofs remain verifiable.
+
+Demonstrate Runtime reuse with a second offline domain adapter and its own
+payload schema. Its tests must prove that a valid plugin for one capability
+cannot be loaded for another, and that crash, timeout, digest mismatch, and
+rollback cannot silently grant authority. Neither adapter may execute plugin
+code in an owner hot path.
+
+## Acceptance evidence
+
+1. Standalone installed Runtime consumer loads two distinct capabilities on
+   Linux and macOS; ABI mismatch and wrong-capability fixtures fail closed.
+2. Strategy adapter matches its current offline fixture outcomes, including
+   restart, shadow, canary veto, promotion proof, and rollback.
+3. A second domain adapter exercises the same helper and artifact lifecycle
+   without inheriting Strategy's payload or authority policy.
+4. Exact-head Debug/Release CI passes on hosted Linux and macOS. Independent
+   physical-host validation remains deferred until the operator supplies the
+   hosts.
