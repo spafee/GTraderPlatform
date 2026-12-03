@@ -28,7 +28,9 @@ int main() {
   qd_header[0]='G'; qd_header[1]='Q'; qd_header[2]='D'; qd_header[3]='1';
   put(4,276,4); put(8,1,2); put(10,3,2);
   put(12,1,8); put(20,20,8); put(28,3,8); put(36,7,8);
+  put(44,10,8); put(52,300,8);
   put(60,7,8); put(68,99,8);
+  put(76,1,8); put(84,104,8); put(92,2,8); put(100,994,8);
   put(268,gtrader::runtime::journal_crc32_v1(
       std::span<const std::uint8_t>(qd_header.data(),268)),4);
   put(272,gtrader::runtime::kJournalCommitMarkerV1,4);
@@ -47,11 +49,24 @@ int main() {
   const auto qd_crc=gtrader::runtime::journal_crc32_v1(
       std::span<const std::uint8_t>(decision.data(),268));
   put_decision(268,qd_crc,4);
+  auto no_signal_decision=decision;
+  auto put_no_signal=[&](std::size_t at,std::uint64_t value,int width) {
+    for (int index=width-1;index>=0;--index)
+      no_signal_decision[at+static_cast<std::size_t>(width-1-index)]=
+          static_cast<std::uint8_t>(value>>(index*8));
+  };
+  put_no_signal(12,2,8); put_no_signal(52,11,8);
+  put_no_signal(148,108,8);
+  const auto no_signal_crc=gtrader::runtime::journal_crc32_v1(
+      std::span<const std::uint8_t>(no_signal_decision.data(),268));
+  put_no_signal(268,no_signal_crc,4);
   const int qd=::open(qd_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
   assert(qd>=0 && ::write(qd,qd_header.data(),qd_header.size())==
       static_cast<ssize_t>(qd_header.size()) &&
       ::write(qd,decision.data(),decision.size())==
-      static_cast<ssize_t>(decision.size()) && ::fsync(qd)==0);
+      static_cast<ssize_t>(decision.size()) &&
+      ::write(qd,no_signal_decision.data(),no_signal_decision.size())==
+      static_cast<ssize_t>(no_signal_decision.size()) && ::fsync(qd)==0);
   struct stat qd_info{};
   assert(::fstat(qd,&qd_info)==0 && ::close(qd)==0);
   put(172,static_cast<std::uint64_t>(qd_info.st_dev),8);
@@ -90,19 +105,27 @@ int main() {
   const gtrader::contracts::ExecutionIntentV1 intent{1003,1,10,300,7,99,
       gtrader::contracts::Side::Buy,104,2,0};
   const PluginDecisionOutcomeV1 outcome{1,qd_crc,9,107,3,true,intent};
+  const PluginDecisionOutcomeV1 no_signal{2,no_signal_crc,11,108,3,false,{}};
   {
     DurablePluginDecisionV1 journal(journal_path,binding,
         PluginDecisionOpenModeV1::CreateNew);
     assert(journal.status()==PluginDecisionStatusV1::Ready);
     assert(journal.append(outcome)==PluginDecisionAppendV1::Applied);
+    assert(journal.append(no_signal)==PluginDecisionAppendV1::Applied);
     assert(journal.append(outcome)==PluginDecisionAppendV1::Replay);
     auto changed=outcome;
     changed.signal=false;
     changed.intent.reset();
     assert(journal.append(changed)==PluginDecisionAppendV1::Conflict);
+    changed=outcome;
+    changed.intent->book_id=301;
+    assert(journal.append(changed)==PluginDecisionAppendV1::Unavailable);
     const auto saved=journal.record(1);
     assert(saved && saved->signal && saved->intent &&
            saved->intent->intent_id==1003);
+    const auto saved_no_signal=journal.record(2);
+    assert(saved_no_signal && !saved_no_signal->signal &&
+           !saved_no_signal->intent);
   }
   {
     DurablePluginDecisionV1 recovered(journal_path,binding,
@@ -111,6 +134,7 @@ int main() {
     const auto saved=recovered.record(1);
     assert(saved && saved->quote_sequence==9 && saved->qd_frame_crc==qd_crc);
     assert(recovered.append(outcome)==PluginDecisionAppendV1::Replay);
+    assert(recovered.append(no_signal)==PluginDecisionAppendV1::Replay);
   }
   {
     auto wrong=binding;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <fcntl.h>
+#include <limits>
 #include <span>
 #include <string>
 #include <sys/file.h>
@@ -163,6 +164,26 @@ bool decision_matches(const PluginDecisionBindingV1& binding,
   ::close(fd);
   return ok;
 }
+bool intent_matches(const PluginDecisionBindingV1& binding,
+    const PluginDecisionOutcomeV1& outcome) {
+  if (outcome.signal!=outcome.intent.has_value()) return false;
+  if (!outcome.intent) return true;
+  const Bytes header(binding.qd_header.begin(),binding.qd_header.end());
+  const auto base=get(header,100,8);
+  if (base>std::numeric_limits<std::uint64_t>::max()-outcome.quote_sequence)
+    return false;
+  const auto& intent=*outcome.intent;
+  return intent.intent_id==base+outcome.quote_sequence &&
+      intent.tenant_id==binding.scope.tenant &&
+      intent.account_id==get(header,44,8) &&
+      intent.book_id==get(header,52,8) &&
+      intent.venue_id==binding.scope.venue &&
+      intent.instrument_id==binding.scope.instrument &&
+      static_cast<std::uint64_t>(intent.side)==get(header,76,8) &&
+      static_cast<std::uint64_t>(intent.limit_price_ticks)==get(header,84,8) &&
+      intent.open_quantity_lots==get(header,92,8) &&
+      intent.risk_admission_token==0;
+}
 bool sync_parent(const std::filesystem::path& path) {
   const int fd=::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
   if (fd<0) return false;
@@ -236,12 +257,10 @@ DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
     } else {
       auto x=decode(found.bytes);
       if (!x || !decision_matches(binding_,*x) ||
+          !intent_matches(binding_,*x) ||
           x->rollout_generation!=binding_.approval.generation ||
-          (x->intent && (!x->signal ||
-              x->intent->tenant_id!=binding_.scope.tenant ||
-              x->intent->venue_id!=binding_.scope.venue ||
-              x->intent->instrument_id!=binding_.scope.instrument)) ||
-          records_.count(x->qd_index)) {
+          records_.count(x->qd_index) ||
+          (!records_.empty() && x->qd_index<=records_.rbegin()->first)) {
         status_=PluginDecisionStatusV1::Corrupt; return;
       }
       records_.emplace(x->qd_index,*x);
@@ -260,15 +279,15 @@ PluginDecisionAppendV1 DurablePluginDecisionV1::append(
     const PluginDecisionOutcomeV1& x) {
   if (status_!=PluginDecisionStatusV1::Ready || !source_matches(binding_) ||
       !bytes_match() || !decision_matches(binding_,x) ||
-      x.rollout_generation!=binding_.approval.generation ||
-      (x.intent && (!x.signal || x.intent->tenant_id!=binding_.scope.tenant ||
-          x.intent->venue_id!=binding_.scope.venue ||
-          x.intent->instrument_id!=binding_.scope.instrument)))
+      !intent_matches(binding_,x) ||
+      x.rollout_generation!=binding_.approval.generation)
     return PluginDecisionAppendV1::Unavailable;
   const auto body=outcome_bytes(x);
   const auto existing=records_.find(x.qd_index);
   if (existing!=records_.end()) return outcome_bytes(existing->second)==body ?
       PluginDecisionAppendV1::Replay : PluginDecisionAppendV1::Conflict;
+  if (!records_.empty() && x.qd_index<=records_.rbegin()->first)
+    return PluginDecisionAppendV1::Conflict;
   if (records_.size()>=4096) return PluginDecisionAppendV1::Unavailable;
   const auto encoded=frame(2,body);
   if (::lseek(descriptor_,0,SEEK_END)!=static_cast<off_t>(bytes_.size()) ||
