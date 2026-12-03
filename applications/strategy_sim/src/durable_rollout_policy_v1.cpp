@@ -433,6 +433,21 @@ std::optional<RolloutPolicyV1> DurableRolloutPolicyV1::approved_policy_for(
   return it==history.begin() ? std::optional<RolloutPolicyV1>(RolloutPolicyV1{}) :
       std::optional<RolloutPolicyV1>(*(it-1));
 }
+bool DurableRolloutPolicyV1::verifies_historical_cut(
+    const RolloutScopeV1& scope,const RolloutConfirmationCutV1& historical,
+    const RolloutConfirmationCutV1& current) {
+  if (historical.path!=current.path || historical.device!=current.device ||
+      historical.inode!=current.inode ||
+      !historical.generation || historical.generation>=current.generation ||
+      historical.prefix.size()!=
+          (1+2*historical.generation)*kFrameSize ||
+      historical.prefix.size()>=current.prefix.size() ||
+      !std::equal(historical.prefix.begin(),historical.prefix.end(),
+          current.prefix.begin()) ||
+      !approved_policy_for(scope,current,
+          std::numeric_limits<std::uint64_t>::max())) return false;
+  return true;
+}
 
 std::optional<RolloutPolicyV1> DurableRolloutPolicyV1::policy_for(
     std::uint64_t quote_sequence) const {

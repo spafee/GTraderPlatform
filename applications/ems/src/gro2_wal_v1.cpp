@@ -262,4 +262,12 @@ std::optional<Gro2RecordV1> Gro2WalV1::ready(
   return found->second.ready;
 }
 
+std::optional<bool> Gro2WalV1::has_ready_version(
+    std::uint16_t version) const {
+  if (!healthy()) return std::nullopt;
+  return std::any_of(entries_.begin(),entries_.end(),[version](const auto& item) {
+    return item.second.ready.version==version;
+  });
+}
+
 } // namespace gtrader::ems

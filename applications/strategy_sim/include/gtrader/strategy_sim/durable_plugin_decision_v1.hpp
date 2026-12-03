@@ -29,6 +29,10 @@ struct PluginDecisionBindingV1 {
   ArtifactSha256V1 artifact{};
   bool operator==(const PluginDecisionBindingV1&) const = default;
 };
+struct PluginDecisionRecoveryApprovalV1 {
+  std::filesystem::path approval_path;
+  RolloutConfirmationCutV1 cut;
+};
 struct PluginDecisionOutcomeV1 {
   std::uint64_t qd_index{};
   std::uint32_t qd_frame_crc{};
@@ -69,6 +73,7 @@ class RecoveredPluginDecisionHistoryProofV1 {
   friend class DurablePluginDecisionV1;
 public:
   [[nodiscard]] std::size_t prefix_size() const noexcept;
+  [[nodiscard]] bool writer_active() const noexcept;
 };
 
 class RecoveredPluginDecisionHistoryViewV1 {
@@ -103,6 +108,7 @@ public:
 class DurablePluginDecisionV1 {
   std::filesystem::path path_;
   PluginDecisionBindingV1 binding_;
+  std::optional<PluginDecisionRecoveryApprovalV1> recovery_approval_;
   int descriptor_{-1};
   int owner_pid_{};
   std::uint64_t device_{},inode_{};
@@ -117,7 +123,12 @@ class DurablePluginDecisionV1 {
   [[nodiscard]] bool bytes_match() const;
 public:
   DurablePluginDecisionV1(std::filesystem::path path,
-      PluginDecisionBindingV1 binding,PluginDecisionOpenModeV1 mode);
+      PluginDecisionBindingV1 binding,PluginDecisionOpenModeV1 mode,
+      std::optional<PluginDecisionRecoveryApprovalV1> recovery_approval={});
+  [[nodiscard]] static std::optional<PluginDecisionBindingV1>
+  recover_historical_binding(const std::filesystem::path& path,
+      const RolloutScopeV1& scope,const std::filesystem::path& qd_path,
+      const PluginDecisionRecoveryApprovalV1& current);
   ~DurablePluginDecisionV1();
   DurablePluginDecisionV1(const DurablePluginDecisionV1&)=delete;
   DurablePluginDecisionV1& operator=(const DurablePluginDecisionV1&)=delete;

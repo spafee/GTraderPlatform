@@ -25,6 +25,8 @@ struct Grc2LiveCandidateSourceV1 {
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
   std::filesystem::path promotion_path{};
   std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
+  std::optional<strategy_sim::RecoveredPluginDecisionHistoryProofV1>
+      promotion_recovered_history{};
 };
 
 // Background-thread adapter for one classified Ingress source and strategy
@@ -42,7 +44,14 @@ class Grc2RouteOutboxV1 {
   ems::Gro2WalV1 wal_;
   std::uint64_t recovery_source_sequence_{};
   std::optional<strategy_sim::RecoveredQuoteHistoryViewV1> recovery_history_;
+  std::optional<strategy_sim::RecoveredPluginDecisionHistoryViewV1>
+      promotion_recovery_history_;
   std::map<std::uint64_t,strategy_sim::TrustedDurableCandidateReceiptV1> live_proofs_;
+  struct PromotedProofPair {
+    strategy_sim::TrustedPromotedDecisionReceiptV1 promotion;
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1 raw;
+  };
+  std::map<std::uint64_t,PromotedProofPair> promoted_proofs_;
   std::size_t live_proof_bytes_{};
   std::atomic<bool>* pause_before_gateway_publish_{};
   std::atomic<bool>* entered_before_gateway_publish_{};
@@ -60,7 +69,10 @@ class Grc2RouteOutboxV1 {
       std::uint64_t report_sequence,
       std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr) const;
   [[nodiscard]] bool read_recovery_history();
-  void discard_recovery_history() noexcept { recovery_history_.reset(); }
+  void discard_recovery_history() noexcept {
+    recovery_history_.reset();
+    promotion_recovery_history_.reset();
+  }
 public:
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -94,8 +106,8 @@ public:
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr);
-  // Persists a proof-bound V5 Ready only. Claim and economic admission remain
-  // closed until their independent QD1/GQP1 verification paths are installed.
+  // Persists a proof-bound V5 Ready and retains a bounded live proof pair for
+  // Claim. Economic admission still requires its separate QD1/GQP1 path.
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_promoted_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
@@ -115,7 +127,7 @@ public:
   session_bound_unknown_plan_for_source(
       std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;
-  // Captures durable V3 or V4 route evidence for an already classified fill
+  // Captures durable V3, V4, or V5 route evidence for an already classified fill
   // during recovery. It cannot authorize a new Gateway claim or ingress fact.
   [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
   settlement_evidence_for_source(std::uint64_t plan_id,

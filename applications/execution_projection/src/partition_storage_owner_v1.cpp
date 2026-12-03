@@ -314,9 +314,28 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
   if (request.kind==PartitionStorageRequestKindV1::RouteReady && config_.route) {
     const auto budget=config_.route->live_candidate_bytes;
     const auto bytes=live_candidate ? live_candidate->prefix_size() : 0;
-    if ((budget!=0)!=(live_candidate!=nullptr) ||
-        (budget && (!bytes || bytes>budget)))
+    const bool promoted=request.promoted_candidate.has_value() ||
+                        request.raw_candidate.has_value();
+    if (promoted) {
+      const auto& wiring=*config_.route;
+      if (live_candidate || !request.route_permit ||
+          request.candidate_index==std::numeric_limits<std::size_t>::max() ||
+          !request.promoted_candidate ||
+          !request.raw_candidate || !budget ||
+          wiring.promotion_path.empty() || !wiring.promotion_binding ||
+          !request.promoted_candidate->matches_candidate(
+              request.candidate_index+1,
+              request.route_permit->ack().record.command.intent) ||
+          !request.promoted_candidate->prefix_size() ||
+          !request.raw_candidate->prefix_size() ||
+          request.promoted_candidate->prefix_size()>budget ||
+          request.raw_candidate->prefix_size()>
+              budget-request.promoted_candidate->prefix_size())
+        return finish(PartitionStorageSubmitStatusV1::Invalid);
+    } else if ((budget!=0)!=(live_candidate!=nullptr) ||
+               (budget && (!bytes || bytes>budget))) {
       return finish(PartitionStorageSubmitStatusV1::Invalid);
+    }
   }
   if (!request.id ||
       (request.kind==PartitionStorageRequestKindV1::CausalCommand ?
@@ -398,6 +417,22 @@ AsyncPartitionStorageOwnerV1::try_submit_route_ready(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session) noexcept {
   return submit_route_ready(plan_id,permit,candidate_index,expected_session,nullptr);
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_promoted_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session,
+    const TrustedPromotion& promoted,const TrustedRaw& raw) noexcept {
+  Request request{};
+  request.kind=PartitionStorageRequestKindV1::RouteReady;
+  request.id=plan_id;
+  request.route_permit=permit;
+  request.promoted_candidate=promoted;
+  request.raw_candidate=raw;
+  request.candidate_index=candidate_index;
+  request.expected_session=expected_session;
+  return enqueue(std::move(request));
 }
 
 PartitionStorageSubmitStatusV1
@@ -744,7 +779,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
             Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
                 wiring.decision_config,wiring.live_candidate_bytes,
-                wiring.approved_rollout,wiring.recovered_history},
+                wiring.approved_rollout,wiring.recovered_history,
+                wiring.promotion_path,wiring.promotion_binding,
+                wiring.promotion_recovered_history},
             manifest_,registry_);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(
@@ -957,10 +994,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!route_outbox || !request.route_permit || !config_.route) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
-          const auto result=route_outbox->enqueue_ready(
-              request.id,*request.route_permit,request.candidate_index,
-              request.expected_session,
-              request.live_candidate ? &*request.live_candidate : nullptr);
+          const auto result=request.promoted_candidate && request.raw_candidate ?
+              route_outbox->enqueue_promoted_ready(request.id,
+                  *request.route_permit,request.candidate_index,
+                  request.expected_session,*request.promoted_candidate,
+                  *request.raw_candidate) :
+              route_outbox->enqueue_ready(request.id,*request.route_permit,
+                  request.candidate_index,request.expected_session,
+                  request.live_candidate ? &*request.live_candidate : nullptr);
           done.status=result==ems::Gro2ReadyStatusV1::Appended ||
                               result==ems::Gro2ReadyStatusV1::Replay ?
               PartitionStorageCompletionStatusV1::RouteReady :

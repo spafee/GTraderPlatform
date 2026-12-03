@@ -207,4 +207,40 @@ std::optional<RolloutConfirmationCutV1> DurableRolloutApprovalV1::read(
   } catch (...) { return {}; }
 }
 
+std::optional<RolloutConfirmationCutV1>
+DurableRolloutApprovalV1::read_historical(
+    const std::filesystem::path& approval_path,const RolloutScopeV1& scope,
+    const std::filesystem::path& current_approval_path,
+    const RolloutConfirmationCutV1& current) {
+  try {
+    if (!valid_path(approval_path) ||
+        read(current_approval_path)!=current) return {};
+    const Descriptor input(::open(approval_path.c_str(),
+        O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+    struct stat info{};
+    if (input.get()<0 || ::fstat(input.get(),&info)!=0 ||
+        info.st_size<static_cast<off_t>(kHeaderSize+kTrailerSize+2) ||
+        info.st_size>static_cast<off_t>(kMaxFrame) ||
+        !same_file(input.get(),approval_path,
+            static_cast<std::size_t>(info.st_size)) ||
+        !immutable_approval(input.get())) return {};
+    const auto size=static_cast<std::size_t>(info.st_size);
+    Bytes snapshot(size);
+    if (!runtime::journal_read_exact_v1(input.get(),0,snapshot.data(),size))
+      return {};
+    const auto replay=runtime::read_journal_frame_v1(input.get(),0,size,kLayout);
+    if (replay.status!=FrameStatus::Frame || replay.bytes!=snapshot) return {};
+    auto cut=decode(snapshot);
+    Bytes rechecked(size);
+    if (!cut || !DurableRolloutPolicyV1::verifies_historical_cut(
+            scope,*cut,current) ||
+        !runtime::journal_read_exact_v1(input.get(),0,
+            rechecked.data(),size) || rechecked!=snapshot ||
+        !same_file(input.get(),approval_path,size) ||
+        !immutable_approval(input.get()) ||
+        read(current_approval_path)!=current) return {};
+    return cut;
+  } catch (...) { return {}; }
+}
+
 } // namespace gtrader::strategy_sim

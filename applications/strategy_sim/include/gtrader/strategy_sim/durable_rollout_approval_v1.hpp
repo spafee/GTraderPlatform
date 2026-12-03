@@ -18,6 +18,11 @@ public:
       const RolloutConfirmationCutV1& cut);
   [[nodiscard]] static std::optional<RolloutConfirmationCutV1> read(
       const std::filesystem::path& approval_path);
+  [[nodiscard]] static std::optional<RolloutConfirmationCutV1> read_historical(
+      const std::filesystem::path& approval_path,
+      const RolloutScopeV1& scope,
+      const std::filesystem::path& current_approval_path,
+      const RolloutConfirmationCutV1& current);
 };
 
 } // namespace gtrader::strategy_sim
