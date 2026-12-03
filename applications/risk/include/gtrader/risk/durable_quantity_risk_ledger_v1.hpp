@@ -70,6 +70,7 @@ struct RiskAppliedCorrectionCheckpointV1 {
 // rechecked against the registered Ingress fact before capacity is exposed.
 class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
                                     private runtime::ForkBoundOwnerV1 {
+  friend class ExternalCancelReconcilerV1;
   friend class ExternalFillReconcilerV1;
   using Fields=std::array<std::uint64_t,24>;
   using CorrectionFields=std::array<std::uint64_t,52>;

@@ -8,6 +8,7 @@ CancelBatchResultV1 ExternalCancelReconcilerV1::apply_all_discovered(
     DurableQuantityRiskLedgerV1& risk,
     oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   const auto pending=risk.discover_unreconciled_cancels(oms,sources);
   if (!pending) return {CancelBatchStatusV1::ScanUnavailable,0};
   std::size_t completed{};

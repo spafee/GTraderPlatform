@@ -79,6 +79,7 @@ FillBatchResultV1 ExternalFillReconcilerV1::apply_all_discovered(
     DurableQuantityRiskLedgerV1& risk,
     oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   const auto pending=risk.discover_unreconciled(oms,sources);
   if (!pending) return {FillBatchStatusV1::ScanUnavailable,0};
   if (std::any_of(pending->begin(),pending->end(),

@@ -34,6 +34,8 @@ residual expected by the cancel fact when a new fill arrives after recovery
 from a binding-only, OMS-only or Risk-only commit. Ingress retains the
 BusinessApplied fill while reconciliation waits. After the cancel converges,
 the same fill can consume the cancelled quantity and replay once applied.
+The offline fill and cancel reconcilers serialize their scans and updates
+through the existing local publication fence.
 
 - A cancel request, timeout, disconnect, or local OMS confirmation without a matching durable Ingress fact does not release Risk capacity.
 - An identical cancel acknowledgment and command replay after restart changes neither OMS nor Risk quantity twice. A reused acknowledgment ID with different scope or lots fails closed.

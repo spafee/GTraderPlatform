@@ -3,9 +3,13 @@
 #include <gtrader/risk/external_cancel_reconciler_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
 
+#include <barrier>
 #include <cassert>
+#include <csignal>
 #include <filesystem>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 void scenario(int gap, bool late_fill_during_recovery=false) {
@@ -43,7 +47,9 @@ void scenario(int gap, bool late_fill_during_recovery=false) {
   const auto manifest=execution_flow::DurableSourceManifestV1::recover(
       manifest_path);
   assert(registry.healthy() && manifest);
-  {
+  const auto writer=late_fill_during_recovery ? ::fork() : 0;
+  assert(writer>=0);
+  if (writer==0) {
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry);
     oms::DurableReservationLedger oms(oms_path);
     auto sources=execution_flow::open_registered_sources(registry);
@@ -140,6 +146,15 @@ void scenario(int gap, bool late_fill_during_recovery=false) {
             registry,*sources,702,1,712));
       }
     }
+    if (late_fill_during_recovery) {
+      ::raise(SIGKILL);
+      ::_exit(1);
+    }
+  }
+  if (late_fill_during_recovery) {
+    int status{};
+    assert(::waitpid(writer,&status,0)==writer);
+    assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
   }
   {
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
@@ -167,11 +182,22 @@ void scenario(int gap, bool late_fill_during_recovery=false) {
       const auto waiting=apply_fill();
       assert(oms.journal_position()==oms_cut && risk.journal_position()==risk_cut);
       assert(waiting==risk::FillReconcileStatusV1::RiskRejected);
+      std::barrier ready(2);
+      auto raced_fill=risk::FillReconcileStatusV1::Invalid;
+      std::thread fill_worker([&] {
+        ready.arrive_and_wait();
+        raced_fill=apply_fill();
+      });
+      ready.arrive_and_wait();
       const auto result=risk::ExternalCancelReconcilerV1::apply_all_discovered(
           risk,oms,*sources);
+      fill_worker.join();
       assert(result.status==risk::CancelBatchStatusV1::Converged &&
              result.completed==1);
-      assert(apply_fill()==risk::FillReconcileStatusV1::Applied);
+      if (raced_fill==risk::FillReconcileStatusV1::RiskRejected)
+        assert(apply_fill()==risk::FillReconcileStatusV1::Applied);
+      else
+        assert(raced_fill==risk::FillReconcileStatusV1::Applied);
       assert(apply_fill()==risk::FillReconcileStatusV1::Replay);
       assert((*sources)[1]->validated_wal_cut()==ingress_cut);
       assert(oms.snapshot(1,701)->executed==2);
@@ -194,6 +220,23 @@ void scenario(int gap, bool late_fill_during_recovery=false) {
       assert(risk::ExternalCancelReconcilerV1::apply_all_discovered(
           risk,oms,*sources).status==risk::CancelBatchStatusV1::Converged);
     }
+  }
+  if (late_fill_during_recovery) {
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(risk.healthy() && oms.healthy() && sources && sources->size()==2);
+    const auto oms_cut=oms.journal_position();
+    const auto risk_cut=risk.journal_position();
+    assert(oms_cut && risk_cut);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,*(*sources)[1],1,711,14,late_fill)==
+        risk::FillReconcileStatusV1::Replay);
+    assert(oms.journal_position()==oms_cut && risk.journal_position()==risk_cut);
+    assert(oms.snapshot(1,701)->executed==2 &&
+           oms.snapshot_hold(1,711)->cancelled_lots==2);
+    assert(risk.reserved_lots({1,10,99})==3 && risk.oms_consistent(oms));
   }
   std::filesystem::remove_all(dir);
 }
