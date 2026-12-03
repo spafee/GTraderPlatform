@@ -1,5 +1,6 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/single_producer_admission_v1.hpp>
 
 #include <array>
 
@@ -29,9 +30,16 @@ int main() {
   const std::array ports{CompletionPortV1{
       nullptr,[](void*) noexcept { return CompletionPollStatusV1::Empty; }}};
   InMemoryPartitionEventLoopV1 loop(executor,transition,ports);
-  if (!executor.bind_producer() || !loop.bind_owner() ||
-      executor.try_submit(*next.value)!=PartitionSubmitStatusV1::Accepted)
-    return 3;
+  if (!executor.bind_producer() || !loop.bind_owner()) return 3;
+  SingleProducerAdmissionV1 admission;
+  {
+    const auto ticket=admission.try_enter();
+    if (!ticket ||
+        executor.try_submit(*next.value)!=PartitionSubmitStatusV1::Accepted)
+      return 3;
+  }
+  admission.close();
   const auto result=loop.tick();
-  return result.status==EventLoopTickStatusV1::Progress && committed==1 ? 0 : 4;
+  return admission.close_complete() &&
+      result.status==EventLoopTickStatusV1::Progress && committed==1 ? 0 : 4;
 }
