@@ -8,6 +8,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <optional>
 #include <span>
 #include <thread>
 
@@ -19,11 +21,17 @@ enum class StrategyQuoteStartStatusV1 : std::uint8_t {
 enum class StrategyQuoteDurabilityV1 : std::uint8_t {
   Unresolved,Recorded,Replay
 };
+struct StrategyQuoteCandidateV1 {
+  std::size_t candidate_index{};
+  TrustedDurableCandidateReceiptV1 receipt;
+};
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
   QuoteDecisionV1 decision;
   StrategyQuoteDurabilityV1 durability{StrategyQuoteDurabilityV1::Unresolved};
   std::chrono::nanoseconds worker_elapsed{};
+  // Present for an original candidate with a native QD1 append receipt.
+  std::optional<StrategyQuoteCandidateV1> fresh_candidate{};
 };
 struct StrategyQuoteUnresolvedV1 {
   std::uint64_t first{},last{};
