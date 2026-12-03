@@ -1,6 +1,9 @@
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
+#include <algorithm>
 #include <limits>
+#include <map>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -51,7 +54,58 @@ bool result_matches(const trading_sim::Grc2RecordV1& record,
 }
 } // namespace
 
-CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
+bool CausalRecoveryV1::seal_settlement_evidence(
+    const trading_sim::Grc2IngressCutV1& cut) {
+  if (!storage_.settlement_source_ || *storage_.settlement_source_!=cut)
+    return false;
+
+  using Scope=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>;
+  constexpr auto maximum=std::numeric_limits<std::int64_t>::max();
+  constexpr auto minimum=std::numeric_limits<std::int64_t>::min();
+  std::map<Scope,std::int64_t> totals;
+  for (const auto& fill:storage_.settlement_fills_) {
+    const auto& report=fill.report;
+    if (report.quantity_lots>static_cast<std::uint64_t>(maximum)) return false;
+    const auto lots=static_cast<std::int64_t>(report.quantity_lots);
+    const auto delta=report.side==contracts::Side::Buy ? lots : -lots;
+    auto& total=totals[{report.envelope.tenant_id,report.account_id,report.instrument_id}];
+    if ((delta>0 && total>maximum-delta) || (delta<0 && total<minimum-delta))
+      return false;
+    total+=delta;
+  }
+
+  CausalSettlementEvidenceBatchV1 batch;
+  batch.positions_.reserve(totals.size());
+  for (const auto& restored:state_.positions_) {
+    if (!restored.used) continue;
+    const auto observed=totals.find({restored.tenant,restored.account,restored.instrument});
+    if (observed==totals.end() || observed->second!=restored.lots) return false;
+    batch.positions_.push_back({restored.tenant,restored.account,restored.instrument,
+                                restored.lots});
+    totals.erase(observed);
+  }
+  if (!totals.empty()) return false;
+  std::ranges::sort(batch.positions_,{},[](const auto& position) {
+    return std::tie(position.tenant_id,position.account_id,position.instrument_id);
+  });
+  batch.binding_=binding_;
+  batch.source_cut_=cut;
+  batch.ingress_path_=storage_.config_.ingress_path;
+  batch.grc2_path_=storage_.config_.grc2_path;
+  batch.source_witness_path_=trading_sim::grc2_source_witness_path_v1(
+      storage_.config_.grc1_path);
+  batch.manifest_path_=manifest_.path();
+  batch.registry_path_=registry_.path();
+  batch.prefixes_.reserve(storage_.recovered_source_cuts_.size());
+  for (const auto& source:storage_.recovered_source_cuts_)
+    batch.prefixes_.push_back(source.prefix);
+  batch.fills_=std::move(storage_.settlement_fills_);
+  settlement_evidence_=std::move(batch);
+  return true;
+}
+
+CausalRecoveryStatusV1 CausalRecoveryV1::recover(
+    CausalRecoveryCaptureV1 capture) noexcept {
   if (owner_!=std::this_thread::get_id())
     return CausalRecoveryStatusV1::WrongThread;
   if (attempted_) return CausalRecoveryStatusV1::AlreadyRun;
@@ -63,6 +117,9 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
     return status;
   };
   try {
+    const bool capture_settlement=capture==CausalRecoveryCaptureV1::SettlementEvidence;
+    if (capture_settlement && !storage_.config_.route)
+      return abort(CausalRecoveryStatusV1::RouteUnavailable);
     const auto& storage_binding=storage_.config_.binding;
     const auto& gate_binding=grc2_gate_.binding_;
     if (!trading_sim::valid_grc2_journal_binding(binding_) ||
@@ -209,11 +266,13 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover() noexcept {
       final_cut={source.stream,source.file,source.prefix.sequence,
                  source.prefix.byte_size,source.prefix.crc32};
     }
-    if (!storage_.activate_recovered(final_cut) ||
+    if (!storage_.activate_recovered(final_cut,capture_settlement) ||
         !storage_.bind_owner() ||
         !grc2_gate_.resume_recovered(causal) ||
         !projection_.finish_recovery(final_cut))
       return abort(CausalRecoveryStatusV1::ActivationFailed);
+    if (capture_settlement && !seal_settlement_evidence(final_cut))
+      return abort(CausalRecoveryStatusV1::ReplayMismatch);
     recovered_permits_=std::move(recovered_permits);
     completed_=true;
     return CausalRecoveryStatusV1::Ready;

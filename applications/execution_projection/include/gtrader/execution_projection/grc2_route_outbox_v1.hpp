@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
@@ -19,11 +20,14 @@ struct Grc2LiveCandidateSourceV1 {
   std::filesystem::path decision_path,reference_path;
   strategy_sim::StrategyIntentConfigV1 config{};
   std::size_t max_retained_bytes{};
+  std::optional<strategy_sim::RolloutConfirmationCutV1> approved_rollout{};
+  std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
 };
 
 // Background-thread adapter for one classified Ingress source and strategy
 // journal. Its Ready/Unknown records are simulated routes.
 class Grc2RouteOutboxV1 {
+  friend class AsyncPartitionStorageOwnerV1;
   std::filesystem::path grc2_path_;
   execution::ExecutionIngressJournal& ingress_;
   trading_sim::Grc2TransitionAnchorV1& anchor_;
@@ -33,6 +37,8 @@ class Grc2RouteOutboxV1 {
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   ems::Gro2WalV1 wal_;
+  std::uint64_t recovery_source_sequence_{};
+  std::optional<strategy_sim::RecoveredQuoteHistoryViewV1> recovery_history_;
   std::map<std::uint64_t,strategy_sim::TrustedDurableCandidateReceiptV1> live_proofs_;
   std::size_t live_proof_bytes_{};
   std::atomic<bool>* pause_before_gateway_publish_{};
@@ -47,7 +53,10 @@ class Grc2RouteOutboxV1 {
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr) const;
   [[nodiscard]] std::optional<ems::RoutePlanV1> session_bound_unknown_plan(
       std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
-      std::uint64_t report_sequence) const;
+      std::uint64_t report_sequence,
+      std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr) const;
+  [[nodiscard]] bool read_recovery_history();
+  void discard_recovery_history() noexcept { recovery_history_.reset(); }
 public:
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -61,7 +70,7 @@ public:
       std::function<int(int)> sync={},
       std::atomic<bool>* pause_before_gateway_publish=nullptr,
       std::atomic<bool>* entered_before_gateway_publish=nullptr);
-  // Fresh GRO2 with candidate proofs supplied by the active QD1 writer.
+  // GRO2 with candidate proofs supplied by the active QD1 writer.
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
       execution::ExecutionIngressJournal& ingress,
@@ -71,7 +80,10 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept {
-    return (!live_candidates_ || live_candidates_->max_retained_bytes) &&
+    return (!live_candidates_ ||
+            (live_candidates_->max_retained_bytes &&
+             (!live_candidates_->recovered_history ||
+              live_candidates_->recovered_history->writer_active()))) &&
            wal_.healthy();
   }
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_ready(
@@ -91,6 +103,11 @@ public:
   [[nodiscard]] std::optional<ems::RoutePlanV1>
   session_bound_unknown_plan_for_source(
       std::uint64_t plan_id,
+      const execution::AsyncIngressSourceCutV1& source) const;
+  // Captures durable V3 or V4 route evidence for an already classified fill
+  // during recovery. It cannot authorize a new Gateway claim or ingress fact.
+  [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
+  settlement_evidence_for_source(std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;
   // Check route evidence against the current classified cut before the
   // candidate itself has a cut or any economic state.

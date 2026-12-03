@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/ems/gateway_claim_queue_v1.hpp>
@@ -70,9 +71,11 @@ struct PartitionRouteWiringV1 {
   std::filesystem::path reference_path;
   market_reference::TrustedMarketReferenceCutV1 reference_cut{};
   ems::GatewayClaimQueueV1* gateway_queue{};
-  // A positive byte budget selects live QD1 proofs for a fresh partition.
+  // A positive byte budget selects live QD1 proofs.
   // Proofs are retained through the lifetime of the storage owner.
   std::size_t live_candidate_bytes{};
+  std::optional<strategy_sim::RolloutConfirmationCutV1> approved_rollout{};
+  std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -85,8 +88,8 @@ struct PartitionStorageConfigV1 {
 
 // A single background writer owns the active Ingress WAL, immutable GRC1
 // predecessor lock, GRC2 WAL and its independent witness. The business
-// owner only copies values through preallocated SPSC rings. A prior durable
-// event keeps startup in RecoveryRequired until interleaved replay is added.
+// owner only copies values through preallocated SPSC rings. A recovered
+// partition stays in RecoveryRequired until interleaved replay validates it.
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
@@ -122,6 +125,9 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
+  bool recovery_capture_settlement_{};
+  std::optional<trading_sim::Grc2IngressCutV1> settlement_source_;
+  std::vector<CausalSettlementFillEvidenceV1> settlement_fills_;
   std::atomic<PartitionStorageStartStatusV1> start_status_{
       PartitionStorageStartStatusV1::InvalidConfig};
   std::thread worker_;
@@ -129,6 +135,7 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
+  bool rollout_history_only_{};
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
       Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(
@@ -137,7 +144,7 @@ class AsyncPartitionStorageOwnerV1 {
       const TrustedCandidate* live_candidate) noexcept;
   void run() noexcept;
   [[nodiscard]] bool activate_recovered(
-      const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
+      const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept;
   [[nodiscard]] bool consume_polled_causal(
       const PartitionStorageCompletionV1& completion) noexcept;
 public:
@@ -168,7 +175,11 @@ public:
     return requires_live_candidate() &&
         proof.prefix_size()<=config_.route->live_candidate_bytes &&
         config_.route->reference_path==config_.route->reference_cut.evidence().path &&
+        (!config_.route->recovered_history ||
+         proof.matches_recovered_writer(*config_.route->recovered_history)) &&
         proof.matches_candidate(index,intent) &&
+        proof.matches_rollout(config_.route->approved_rollout
+            ? &*config_.route->approved_rollout : nullptr) &&
         proof.matches_source(config_.route->decision_path,
                              config_.route->decision_config,
                              config_.route->reference_cut.evidence());

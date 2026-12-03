@@ -2,6 +2,7 @@
 
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -22,6 +23,12 @@ enum class Gro2ReadyStatusV1 : std::uint8_t {
 };
 enum class Gro2UnknownStatusV1 : std::uint8_t {
   Appended,AlreadyUnknown,Missing,Unavailable,IoError
+};
+
+struct Gro2UnknownEvidenceV1 {
+  std::filesystem::path path;
+  std::uint64_t device{},inode{},ready_offset{},unknown_offset{};
+  Gro2RecordV1 ready{},unknown{};
 };
 
 // Storage mechanism only. Raw GRO2 records and state() carry no send
@@ -59,6 +66,9 @@ public:
       const Gro2RecordV1& record);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown(std::uint64_t plan_id);
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const;
+  // Confirm the exact records and their offsets on the locked descriptor.
+  [[nodiscard]] std::optional<Gro2UnknownEvidenceV1> capture_unknown(
+      std::uint64_t plan_id) const;
   [[nodiscard]] std::optional<Gro2RecordV1> ready(
       std::uint64_t plan_id) const;
 };

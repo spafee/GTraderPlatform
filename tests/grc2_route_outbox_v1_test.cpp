@@ -1,3 +1,4 @@
+#include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/execution_projection/grc2_trade_stream_ingress_v1.hpp>
@@ -8,7 +9,9 @@
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
@@ -29,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
 #include <netinet/in.h>
 #include <new>
@@ -191,8 +195,8 @@ void trade_report_wire_bytes() {
 }
 
 enum class WorkerFlow {
-  Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerWrongLiveScope,
-  OwnerWrongCandidate,OwnerWrongBinding
+  Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
+  OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding
 };
 
 void owner_causal_execution_flow(
@@ -219,7 +223,8 @@ void owner_causal_execution_flow(
   if (scenario==WorkerFlow::OwnerWrongCandidate) commands[0].candidate_index=1;
   runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
   assert(executor.bind_producer());
-  if (scenario==WorkerFlow::OwnerLive ||
+  if (scenario==WorkerFlow::OwnerLive || scenario==WorkerFlow::OwnerLiveRecovery ||
+      scenario==WorkerFlow::OwnerLiveRecoveryReplaced ||
       scenario==WorkerFlow::OwnerWrongLiveScope) {
     OwnerCausalExecutionLoopV1 missing_proof(executor,gate,storage,gateway,
         projection,classified,commands);
@@ -326,13 +331,121 @@ void owner_causal_execution_flow(
          state.order_view(1,903)->executed==0);
 }
 
-void resume_causal_execution_flow(
+std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
+recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest) {
+  using namespace execution_projection;
+  const auto& binding=config.binding;
+  const auto& genesis=binding.ingress_genesis;
+  ems::GatewayClaimQueueV1 claims(1);
+  config.mode=PartitionStorageOpenModeV1::RecoverExisting;
+  config.hooks={};
+  config.route->gateway_queue=&claims;
+  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
+  assert(state.preload_limit({1,10,99},4));
+  assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.seal());
+  trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
+      config.grc1_path,{binding.identity.partition,binding.identity.epoch,
+                        binding.identity.preload_fingerprint},2,2,4);
+  trading_sim::CommitGateV1 old_gate(state,trading_sim::make_grc1_worker_port(grc1),
+      binding.identity.partition,binding.identity.epoch);
+  AsyncPartitionStorageOwnerV1 storage(config,registry,manifest);
+  AppliedIngressProjectionV1 projection(state,genesis.stream,genesis.file);
+  Grc2CommitGateV1 gate(state,projection,storage,binding,binding.predecessor);
+  CausalRecoveryV1 recovery(state,old_gate,grc1,storage,projection,gate,
+      binding,config.route->gro2_path,registry,manifest);
+  assert(recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)==
+         CausalRecoveryStatusV1::Ready);
+  const auto* evidence=recovery.settlement_evidence();
+  assert(evidence);
+  return *evidence;
+}
+
+void causal_settlement_delivery(const std::filesystem::path& dir,
+    const execution_projection::CausalSettlementEvidenceBatchV1& first,
+    const execution_projection::CausalSettlementEvidenceBatchV1& second) {
+  using namespace settlement;
+  using Mode=SettlementInboxOpenModeV1;
+  using Result=SettlementInboxStatusV1;
+  const CausalSettlementInboxSourceV1 source{first.source_cut().stream,
+                                             first.source_cut().file};
+  const auto inbox_path=dir/"causal.gsi";
+  {
+    DurableSettlementInboxV1 inbox(inbox_path,18,source,Mode::CreateNew);
+    const auto committed=inbox.deliver(first);
+    assert(committed.status==Result::Committed &&
+           committed.source_cut==first.source_cut());
+    assert(inbox.deliver(first).status==Result::Replay);
+    auto conflicting=second;
+    // Inject a mismatch into the first (non-economic) classified prefix.
+    auto& old_prefix=const_cast<execution::IngressClassifiedPrefixCutV1&>(
+        conflicting.prefixes().front());
+    old_prefix.crc32^=1;
+    const auto conflict=inbox.deliver(conflicting);
+    assert(conflict.status==Result::Conflict && !conflict.source_cut &&
+           inbox.latest_lines()->size()==1);
+    auto rebound=second;
+    // Alter a structurally valid path in the immutable provenance section.
+    auto& witness_path=const_cast<std::filesystem::path&>(rebound.source_witness_path());
+    witness_path+=".replacement";
+    assert(inbox.deliver(rebound).status==Result::Conflict &&
+           inbox.latest_lines()->size()==1);
+    const auto advanced=inbox.deliver(second);
+    assert(advanced.status==Result::Committed &&
+           advanced.source_cut==second.source_cut());
+    assert(inbox.deliver(first).status==Result::Replay &&
+           inbox.latest_lines()->size()==2);
+  }
+  {
+    DurableSettlementInboxV1 inbox(inbox_path,18,source);
+    const auto replay=inbox.deliver(second);
+    assert(replay.status==Result::Replay && replay.source_cut==second.source_cut() &&
+           inbox.latest_lines()->size()==2 &&
+           inbox.latest_lines()->back().original.execution_id==604);
+  }
+  auto wrong_scope=source;
+  ++wrong_scope.stream.epoch;
+  DurableSettlementInboxV1 foreign(inbox_path,18,wrong_scope);
+  assert(!foreign.latest_lines());
+  DurableSettlementInboxV1 legacy(inbox_path,18,
+      std::array<std::uint64_t,2>{source.file.device,source.file.inode});
+  assert(!legacy.latest_lines());
+
+  for (const auto failing_sync:{1,2}) {
+    const auto path=dir/(failing_sync==1 ? "causal-prepared.gsi" : "causal-marker.gsi");
+    int armed=0;
+    {
+      DurableSettlementInboxV1 inbox(path,18,source,Mode::CreateNew,[&](int) {
+        return armed>0 && --armed==0 ? EIO : 0;
+      });
+      assert(inbox.deliver(first).status==Result::Committed);
+      armed=failing_sync;
+      const auto unavailable=inbox.deliver(second);
+      assert(armed==0 && unavailable.status==Result::Unavailable &&
+             !unavailable.source_cut);
+    }
+    DurableSettlementInboxV1 reopened(path,18,source);
+    assert(reopened.latest_lines()->size()==(failing_sync==1 ? 1U : 2U));
+    const auto retried=reopened.deliver(second);
+    assert(retried.status==(failing_sync==1 ? Result::Committed : Result::Replay) &&
+           retried.source_cut==second.source_cut() &&
+           reopened.latest_lines()->size()==2);
+  }
+}
+
+std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
+resume_causal_execution_flow(
     execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::DurableSourceManifestV1& manifest,
-    const contracts::ExecutionIntentV1& first_candidate,
+    const strategy_sim::StrategyQuoteCompletionV1& first_candidate,
     const contracts::ExecutionIntentV1& second_candidate,
-    const contracts::ExecutionIntentV1& third_candidate) {
+    const std::function<strategy_sim::StrategyQuoteCompletionV1()>& next_candidate,
+    bool replace_qd_at_activation=false,
+    settlement::DurableSettlementInboxV1* inbox=nullptr) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
   using Tick=runtime::EventLoopTickStatusV1;
@@ -347,6 +460,11 @@ void resume_causal_execution_flow(
   config.mode=PartitionStorageOpenModeV1::RecoverExisting;
   config.hooks={};
   config.route->gateway_queue=&claims;
+  std::atomic<bool> pause_activation{replace_qd_at_activation},validating_activation{};
+  if (replace_qd_at_activation) {
+    config.hooks.pause_before_recovery_validation=&pause_activation;
+    config.hooks.recovery_validation_entered=&validating_activation;
+  }
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
   assert(state.preload_limit({1,10,99},4));
   assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
@@ -363,53 +481,138 @@ void resume_causal_execution_flow(
   Grc2CommitGateV1 gate(state,projection,storage,binding,binding.predecessor);
   CausalRecoveryV1 recovery(state,old_gate,grc1,storage,projection,gate,
       binding,config.route->gro2_path,registry,manifest);
-  assert(recovery.recover()==CausalRecoveryStatusV1::Ready);
+  if (replace_qd_at_activation) {
+    const auto& decision_path=config.route->decision_path;
+    const auto original=decision_path.string()+".original";
+    const auto replacement=decision_path.string()+".replacement";
+    std::thread replace([&] {
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        if (validating_activation.load(std::memory_order_acquire)) return true;
+        return std::nullopt;
+      }));
+      assert(std::filesystem::copy_file(decision_path,replacement));
+      std::filesystem::rename(decision_path,original);
+      std::filesystem::rename(replacement,decision_path);
+      pause_activation.store(false,std::memory_order_release);
+    });
+    assert(recovery.recover()==CausalRecoveryStatusV1::ActivationFailed);
+    replace.join();
+    std::filesystem::rename(original,decision_path);
+    assert(storage.faulted() && !storage.owner_ready() &&
+           claims.pending()==0 && !gateway.try_poll());
+    gateway.stop();
+    return std::nullopt;
+  }
+  assert(!recovery.settlement_evidence());
+  const bool live=storage.requires_live_candidate();
+  const auto capture=!live || inbox ? CausalRecoveryCaptureV1::SettlementEvidence :
+                                     CausalRecoveryCaptureV1::Disabled;
+  assert(recovery.recover(capture)==CausalRecoveryStatusV1::Ready);
   const auto restored=projection.applied_cut();
   assert(restored && restored->source.prefix.sequence==2 &&
          state.position_lots(1,10,99)==4 && storage.recovered_grc2().size()==2);
+  const auto* evidence=recovery.settlement_evidence();
+  assert((evidence!=nullptr)==(capture==CausalRecoveryCaptureV1::SettlementEvidence));
+  if (evidence) {
+    assert(evidence->binding()==binding &&
+           evidence->ingress_path()==config.ingress_path &&
+           evidence->grc2_path()==config.grc2_path &&
+           evidence->source_witness_path()==
+               trading_sim::grc2_source_witness_path_v1(config.grc1_path) &&
+           evidence->source_cut().file.inode==genesis.file.inode &&
+           evidence->source_cut().sequence==2 &&
+           evidence->source_cut().byte_size==restored->source.prefix.byte_size &&
+           evidence->source_cut().prefix_crc32==restored->source.prefix.crc32 &&
+           evidence->fills().size()==1 && evidence->positions().size()==1);
+    const auto& fill=evidence->fills().front();
+    assert(fill.report.envelope.event_id==702 &&
+           fill.report.venue_session_id==31 && fill.report.execution_id==602 &&
+           fill.report.quantity_lots==4 && fill.report.price_ticks==100 &&
+           fill.source.prefix.sequence==2 &&
+           fill.route.causal.record.sequence==1 &&
+           fill.route.causal.record.prepared_status==trading_sim::RiskOmsStatusV1::Ready &&
+           fill.route.gro2.path==config.route->gro2_path && fill.route.gro2.inode &&
+           fill.route.gro2.ready_offset==0 &&
+           fill.route.gro2.unknown_offset==ems::Gro2FrameV1{}.size() &&
+           fill.route.gro2.ready.fields[0]==86 &&
+           fill.route.gro2.unknown.kind==ems::Gro2KindV1::Unknown &&
+           fill.route.gro2.unknown.fields[0]==86 &&
+           fill.route.decision.intent.intent_id==first_candidate.decision.intent->intent_id &&
+           fill.route.decision.record_index==1 &&
+           fill.route.decision.frame_crc==fill.route.gro2.ready.fields[27] &&
+           fill.route.decision.reference_cut.inode==config.route->reference_cut.evidence().inode);
+    assert((evidence->positions().front()==CausalSettlementPositionV1{1,10,99,4}));
+  }
+  assert(claims.pending()==0 && !gateway.try_poll() &&
+         state.order_view(1,902)->executed==4);
+  if (inbox) {
+    assert(evidence->fills().front().route.gro2.ready.version==ems::kGro2LiveProofVersion);
+    const auto replay=inbox->deliver(*evidence);
+    assert(replay.status==settlement::SettlementInboxStatusV1::Replay &&
+           replay.source_cut==evidence->source_cut() && inbox->latest_lines()->size()==1);
+  }
 
   const runtime::EventEnvelopeV1 replay_event{301,1,7,20,1,301,201,1};
   const runtime::EventEnvelopeV1 rejected_event{302,1,7,20,2,302,202,1};
   const runtime::EventEnvelopeV1 new_event{303,1,7,20,3,303,203,1};
-  const std::array commands{
+  const auto third_candidate=next_candidate();
+  std::array commands{
       CausalSimulationCommandV1{replay_event,
-          {1,11,first_candidate,902,1,802},86,0,31,702,602,4,100},
+          {1,11,*first_candidate.decision.intent,902,1,802},86,0,31,702,602,4,100},
       CausalSimulationCommandV1{rejected_event,
           {2,12,second_candidate,903,2,803},87,1,31,703,603,4,100},
       CausalSimulationCommandV1{new_event,
-          {3,13,third_candidate,903,1,804},88,2,31,704,604,4,100}};
-  runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
+          {3,13,*third_candidate.decision.intent,903,1,804},88,2,31,704,604,4,100}};
+  if (live) {
+    assert(first_candidate.fresh_candidate && third_candidate.fresh_candidate);
+    const auto& previous=first_candidate.fresh_candidate->receipt;
+    const auto& fresh=*third_candidate.fresh_candidate;
+    assert(!storage.matches_live_candidate(previous,0,*first_candidate.decision.intent) &&
+           fresh.candidate_index==2 &&
+           storage.matches_live_candidate(fresh.receipt,2,*third_candidate.decision.intent));
+    assert(gate.submit(commands[0].command,restored).status==Grc2GateSubmitStatusV1::Replay &&
+           gate.submit(commands[1].command,restored).status==Grc2GateSubmitStatusV1::Replay);
+    assert(claims.pending()==0 && !gateway.try_poll() &&
+           state.position_lots(1,10,99)==4 && !storage.try_poll());
+    commands[2].live_candidate=fresh.receipt;
+  }
+  runtime::InMemoryPartitionExecutorV1 executor(
+      1,7,20,live ? new_event.producer_sequence : replay_event.producer_sequence,2);
   assert(executor.bind_producer());
   const runtime::EventEnvelopeV1 classified{701,1,7,90,1,86,0,1};
+  const auto pending_commands=std::span<const CausalSimulationCommandV1>(commands)
+      .subspan(live ? 2 : 0);
   OwnerCausalExecutionLoopV1 wrong_bootstrap(executor,gate,storage,gateway,
-      projection,classified,commands);
+      projection,classified,pending_commands);
   assert(!wrong_bootstrap.bind_owner());
   OwnerCausalExecutionLoopV1 loop(executor,gate,storage,gateway,projection,
-      std::nullopt,commands);
+      std::nullopt,pending_commands);
   assert(loop.bind_owner());
-  assert(loop.try_submit(replay_event)==Submit::Accepted);
-  const auto replayed=wait_for<bool>([&]() -> std::optional<bool> {
-    assert(loop.tick().status!=Tick::Faulted);
-    if (loop.completed_commands()==1) return true;
-    return std::nullopt;
-  });
-  assert(replayed && loop.last_completion()->replayed &&
-         loop.last_completion()->event_id==replay_event.event_id &&
-         loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::Applied &&
-         !loop.last_completion()->fill && !loop.last_completion()->projection &&
-         state.position_lots(1,10,99)==4 && claims.pending()==0 &&
-         projection.applied_cut()->source.prefix.sequence==2);
-  assert(loop.try_submit(rejected_event)==Submit::Accepted);
-  assert(wait_for<bool>([&]() -> std::optional<bool> {
-    assert(loop.tick().status!=Tick::Faulted);
-    if (loop.completed_commands()==2) return true;
-    return std::nullopt;
-  }));
-  assert(loop.last_completion()->replayed &&
-         loop.last_completion()->event_id==rejected_event.event_id &&
-         loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
-         !loop.last_completion()->fill && !loop.last_completion()->projection &&
-         projection.applied_cut()->source.prefix.sequence==2);
+  if (!live) {
+    assert(loop.try_submit(replay_event)==Submit::Accepted);
+    const auto replayed=wait_for<bool>([&]() -> std::optional<bool> {
+      assert(loop.tick().status!=Tick::Faulted);
+      if (loop.completed_commands()==1) return true;
+      return std::nullopt;
+    });
+    assert(replayed && loop.last_completion()->replayed &&
+           loop.last_completion()->event_id==replay_event.event_id &&
+           loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::Applied &&
+           !loop.last_completion()->fill && !loop.last_completion()->projection &&
+           state.position_lots(1,10,99)==4 && claims.pending()==0 &&
+           projection.applied_cut()->source.prefix.sequence==2);
+    assert(loop.try_submit(rejected_event)==Submit::Accepted);
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      assert(loop.tick().status!=Tick::Faulted);
+      if (loop.completed_commands()==2) return true;
+      return std::nullopt;
+    }));
+    assert(loop.last_completion()->replayed &&
+           loop.last_completion()->event_id==rejected_event.event_id &&
+           loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
+           !loop.last_completion()->fill && !loop.last_completion()->projection &&
+           projection.applied_cut()->source.prefix.sequence==2);
+  }
   assert(loop.try_submit(new_event)==Submit::Accepted);
   assert(loop.request_stop());
   assert(wait_for<bool>([&]() -> std::optional<bool> {
@@ -419,16 +622,21 @@ void resume_causal_execution_flow(
     return std::nullopt;
   }));
   const auto& completion=loop.last_completion();
-  assert(loop.completed_commands()==3 && completion &&
+  assert(loop.completed_commands()==(live ? 1 : 3) && completion &&
          !completion->replayed && completion->event_id==new_event.event_id &&
          completion->fill && completion->fill->execution_id==604 &&
          completion->fill->envelope.producer_sequence==3 &&
          completion->projection && state.position_lots(1,10,99)==8 &&
          state.order_view(1,902)->executed==4 &&
          state.order_view(1,903)->executed==4);
+  if (evidence)
+    assert(evidence->source_cut().sequence==2 && evidence->fills().size()==1 &&
+           evidence->positions().front().lots==4);
   storage.stop();
   gateway.stop();
   assert(storage.unresolved().empty());
+  if (evidence) return *evidence;
+  return std::nullopt;
 }
 
 std::array<int,2> connected_trade_sockets(std::string_view transport) {
@@ -523,12 +731,31 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
 
 enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
-  RestartBeforeClaim,RestartAfterClaim
+  RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim
 };
+
+struct RolloutArtifacts {
+  std::filesystem::path plugin,helper;
+};
+
+strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
+    strategy_sim::DurableRolloutPolicyV1& ledger,
+    const std::filesystem::path& approval,
+    const strategy_sim::RolloutPolicyV1& policy) {
+  using strategy_sim::DurableRolloutApprovalV1;
+  assert(ledger.append(policy));
+  const auto proposed=ledger.confirmation_cut();
+  assert(proposed && DurableRolloutApprovalV1::publish(approval,*proposed));
+  const auto confirmed=DurableRolloutApprovalV1::read(approval);
+  assert(confirmed && ledger.attach_confirmed_cut(*confirmed));
+  return *confirmed;
+}
 
 void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::string_view transport={},
-                                CandidateMode candidate_mode=CandidateMode::Historical) {
+                                CandidateMode candidate_mode=CandidateMode::Historical,
+                                bool verify_settlement=false,
+                                std::optional<RolloutArtifacts> rollout_artifacts={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
@@ -579,10 +806,31 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
   auto writer_config=decision_config;
   if (candidate_mode==CandidateMode::WrongEpoch) ++writer_config.source.epoch;
+  const strategy_sim::RolloutScopeV1 rollout_scope{1,20,3,7,7,99};
+  const strategy_sim::RolloutCohortV1 rollout_cohort{1,3,1};
+  strategy_sim::ArtifactSha256V1 rollout_digest{};
+  std::optional<strategy_sim::RolloutConfirmationCutV1> initial_approval;
+  const auto canary_approval_path=dir/"approved-canary.gra";
+  if (rollout_artifacts) {
+    const int plugin_fd=::open(rollout_artifacts->plugin.c_str(),O_RDONLY|O_CLOEXEC);
+    assert(plugin_fd>=0 &&
+           strategy_sim::detail::quote_signal_sha256_fd_v1(plugin_fd,rollout_digest));
+    assert(::close(plugin_fd)==0);
+    strategy_sim::DurableRolloutPolicyV1 ledger(dir/"rollout.gpr",rollout_scope,
+        strategy_sim::RolloutLedgerOpenModeV1::CreateNew);
+    (void)approve_rollout_stage(ledger,dir/"approved-shadow.gra",
+        {1,1,strategy_sim::RolloutStageV1::Shadow,rollout_cohort,rollout_digest});
+    initial_approval=approve_rollout_stage(ledger,canary_approval_path,
+        {2,2,strategy_sim::RolloutStageV1::OfflineCanaryVetoOnly,
+         rollout_cohort,rollout_digest});
+  }
   strategy_sim::StrategyQuoteEventLoopV1 strategy(
       dir/"decision.gqd",writer_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
   if (live) assert(strategy.enable_fresh_candidates(4096));
+  if (rollout_artifacts)
+    assert(strategy.configure_rollout(
+        {canary_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper}));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
   const std::array quote_subscriptions{runtime::MessageBusSubscriptionV1{
@@ -591,7 +839,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   using Queue=runtime::QueueStatusV1;
   assert(quote_bus.bind_producer()==Queue::Ok &&
          quote_bus.bind_consumer(0)==Queue::Ok);
-  const auto record_candidate=[&](const strategy_sim::NormalizedTopOfBookV1& top,
+  const auto record_candidate=[&](strategy_sim::StrategyQuoteEventLoopV1& worker,
+                                  const strategy_sim::NormalizedTopOfBookV1& top,
                                   std::uint64_t observed_at) {
     std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> payload{};
     const auto message=strategy_sim::encode_quote_message_v1(
@@ -600,12 +849,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
            runtime::MessageBusPublishStatusV1::Published);
     const auto delivery=quote_bus.front(0);
     assert(delivery.status==Queue::Ok &&
-           strategy.try_submit_message(delivery.message)==
+           worker.try_submit_message(delivery.message)==
                runtime::PartitionSubmitStatusV1::Accepted &&
            quote_bus.discard_front(0)==Queue::Ok);
     const auto decision=wait_for<strategy_sim::StrategyQuoteCompletionV1>([&] {
-      assert(strategy.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
-      return strategy.try_take();
+      assert(worker.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+      return worker.try_take();
     });
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
@@ -614,20 +863,22 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   };
   const strategy_sim::NormalizedTopOfBookV1 quote{
       writer_config.source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
-  const auto candidate=record_candidate(quote,105);
+  const auto candidate=record_candidate(strategy,quote,105);
   auto second_quote=quote;
   second_quote.sequence=2;
   second_quote.exchange_time_ns=101;
   second_quote.receive_time_ns=102;
-  const auto candidate_c=record_candidate(second_quote,106);
-  std::optional<contracts::ExecutionIntentV1> candidate_after_restart;
+  const auto candidate_c=record_candidate(strategy,second_quote,106);
+  if (initial_approval)
+    assert(candidate_c.rollout_status==strategy_sim::StrategyQuoteRolloutStatusV1::CanaryAllowed &&
+           candidate_c.fresh_candidate->receipt.matches_rollout(&*initial_approval));
+  auto third_quote=second_quote;
+  third_quote.sequence=3;
+  ++third_quote.exchange_time_ns;
+  ++third_quote.receive_time_ns;
+  std::optional<strategy_sim::StrategyQuoteCompletionV1> candidate_after_restart;
   if (scenario==WorkerFlow::OwnerRecovery) {
-    auto third_quote=second_quote;
-    third_quote.sequence=3;
-    ++third_quote.exchange_time_ns;
-    ++third_quote.receive_time_ns;
-    candidate_after_restart=record_candidate(third_quote,107).decision.intent;
-    assert(candidate_after_restart);
+    candidate_after_restart=record_candidate(strategy,third_quote,107);
   }
 
   const auto preload=[](trading_sim::PreallocatedRiskOmsV1& state) {
@@ -672,8 +923,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   config.route=execution_projection::PartitionRouteWiringV1{
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
+  config.route->approved_rollout=initial_approval;
+  const bool replace_at_activation=scenario==WorkerFlow::OwnerLiveRecoveryReplaced;
+  const bool resume_live=scenario==WorkerFlow::OwnerLiveRecovery || replace_at_activation;
   if (live)
-    config.route->live_candidate_bytes=candidate_c.fresh_candidate->receipt.prefix_size();
+    config.route->live_candidate_bytes=resume_live ? 4096 :
+        candidate_c.fresh_candidate->receipt.prefix_size();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
   assert(storage.start()==
@@ -707,14 +962,149 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     storage.stop();
     gateway.stop();
     assert(storage.unresolved().empty());
-    const bool recovered=scenario==WorkerFlow::OwnerRecovery;
-    if (recovered)
-      resume_causal_execution_flow(config,registry,*manifest,*candidate.decision.intent,
-                                   *candidate_c.decision.intent,*candidate_after_restart);
+    const bool recovered=scenario==WorkerFlow::OwnerRecovery ||
+                         scenario==WorkerFlow::OwnerLiveRecovery;
+    if (resume_live) {
+      using strategy_sim::DecisionJournalOpenModeV1;
+      using strategy_sim::StrategyQuoteStartStatusV1;
+      using settlement::CausalSettlementInboxSourceV1;
+      using settlement::DurableSettlementInboxV1;
+      using settlement::SettlementInboxOpenModeV1;
+      using settlement::SettlementInboxStatusV1;
+      const CausalSettlementInboxSourceV1 inbox_source{stream,source_file};
+      const auto inbox_path=dir/"causal-live-restart.gsi";
+      if (verify_settlement) {
+        auto historical=config;
+        historical.route->live_candidate_bytes=0;
+        historical.route->approved_rollout.reset();
+        const auto original=recover_settlement_snapshot(historical,registry,*manifest);
+        assert(original && original->source_cut().sequence==2 && original->fills().size()==1);
+        DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source,
+            SettlementInboxOpenModeV1::CreateNew);
+        const auto committed=inbox.deliver(*original);
+        assert(committed.status==SettlementInboxStatusV1::Committed &&
+               committed.source_cut==original->source_cut());
+      }
+      strategy_sim::StrategyQuoteEventLoopV1 restarted(
+          config.route->decision_path,decision_config,config.route->reference_path,
+          DecisionJournalOpenModeV1::RecoverExisting,reference_cut,2);
+      const auto rollback_approval_path=dir/"approved-rollback.gra";
+      if (initial_approval) {
+        {
+          strategy_sim::DurableRolloutPolicyV1 ledger(initial_approval->path,rollout_scope,
+              strategy_sim::RolloutLedgerOpenModeV1::RecoverExisting,initial_approval);
+          config.route->approved_rollout=approve_rollout_stage(ledger,rollback_approval_path,
+              {3,3,strategy_sim::RolloutStageV1::BuiltinRollback,
+               rollout_cohort,rollout_digest});
+        }
+        assert(restarted.configure_rollout(
+            {rollback_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper}));
+      }
+      assert(restarted.enable_recovered_history(4096));
+      assert(restarted.enable_fresh_candidates(4096));
+      assert(restarted.start()==StrategyQuoteStartStatusV1::Ready &&
+             restarted.bind_owner() && restarted.bind_producer());
+      config.route->recovered_history=restarted.recovered_history_proof();
+      assert(config.route->recovered_history && restarted.recovered_prefix().size()==2);
+      if (initial_approval) {
+        auto stale=config;
+        stale.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+        stale.route->approved_rollout=initial_approval;
+        const auto causal_bytes=std::filesystem::file_size(config.grc2_path);
+        execution_projection::AsyncPartitionStorageOwnerV1 rejected(stale,registry,*manifest);
+        assert(rejected.start()==execution_projection::PartitionStorageStartStatusV1::InvalidConfig &&
+               rejected.recovered_grc2().empty() &&
+               std::filesystem::file_size(config.grc2_path)==causal_bytes);
+      }
+      const strategy_sim::DurableQuoteDecisionV1 locked_writer(
+          config.route->decision_path,decision_config,config.route->reference_path,
+          DecisionJournalOpenModeV1::RecoverExisting);
+      assert(locked_writer.status()==strategy_sim::DecisionJournalStatusV1::WriterBusy);
+      std::optional<DurableSettlementInboxV1> reopened;
+      if (verify_settlement) reopened.emplace(inbox_path,18,inbox_source);
+      const auto restored=resume_causal_execution_flow(config,registry,*manifest,candidate,
+          *candidate_c.decision.intent,[&] {
+            const auto fresh=record_candidate(restarted,third_quote,107);
+            if (initial_approval)
+              assert(fresh.rollout_status==strategy_sim::StrategyQuoteRolloutStatusV1::Builtin &&
+                     fresh.rollout_generation==3 &&
+                     fresh.fresh_candidate->receipt.matches_rollout(&*config.route->approved_rollout) &&
+                     !fresh.fresh_candidate->receipt.matches_rollout(&*initial_approval));
+            return fresh;
+          },replace_at_activation,reopened ? &*reopened : nullptr);
+      assert(!restarted.stop());
+      assert(!config.route->recovered_history->writer_active());
+      if (verify_settlement) {
+        assert(restored && reopened->latest_lines()->size()==1);
+        strategy_sim::StrategyQuoteEventLoopV1 recapturing(
+            config.route->decision_path,decision_config,config.route->reference_path,
+            DecisionJournalOpenModeV1::RecoverExisting,reference_cut,2);
+        if (rollout_artifacts) {
+          assert(recapturing.enable_fresh_candidates(4096));
+          assert(recapturing.configure_rollout(
+              {rollback_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper}));
+        }
+        assert(recapturing.enable_recovered_history(4096) &&
+               recapturing.start()==StrategyQuoteStartStatusV1::Ready);
+        config.route->recovered_history=recapturing.recovered_history_proof();
+        assert(config.route->recovered_history && recapturing.recovered_prefix().size()==3);
+        const auto next=recover_settlement_snapshot(config,registry,*manifest);
+        assert(next && next->source_cut().sequence==3 && next->fills().size()==2 &&
+               next->fills()[1].route.gro2.ready.version==ems::kGro2LiveProofVersion &&
+               next->positions().size()==1 && next->positions().front().lots==8);
+        const auto advanced=reopened->deliver(*next);
+        assert(advanced.status==SettlementInboxStatusV1::Committed &&
+               advanced.source_cut==next->source_cut());
+        const auto lines=reopened->latest_lines();
+        assert(lines && lines->size()==2 && lines->front().original.execution_id==602 &&
+               lines->back().original.execution_id==604);
+        assert(!recapturing.stop());
+        reopened.reset();
+        DurableSettlementInboxV1 final_inbox(inbox_path,18,inbox_source);
+        const auto replay=final_inbox.deliver(*next);
+        assert(replay.status==SettlementInboxStatusV1::Replay &&
+               replay.source_cut==next->source_cut() && final_inbox.latest_lines()->size()==2);
+      }
+    } else if (recovered) {
+      const auto first=resume_causal_execution_flow(config,registry,*manifest,candidate,
+          *candidate_c.decision.intent,[&] { return *candidate_after_restart; });
+      const auto second=recover_settlement_snapshot(config,registry,*manifest);
+      assert(first && second && second->fills().size()==2 && second->source_cut().sequence==3);
+      causal_settlement_delivery(dir,*first,*second);
+    }
+    if (scenario==WorkerFlow::OwnerLive && verify_settlement) {
+      config.route->live_candidate_bytes=0;
+      const auto batch=recover_settlement_snapshot(config,registry,*manifest);
+      assert(batch && batch->fills().size()==1 && batch->source_cut().sequence==2 &&
+             batch->positions().size()==1 && batch->positions().front().lots==4);
+      const auto& fill=batch->fills().front();
+      assert(fill.route.gro2.ready.version==ems::kGro2LiveProofVersion &&
+             fill.route.gro2.unknown.version==ems::kGro2LiveProofVersion &&
+             fill.route.decision.intent.intent_id==candidate.decision.intent->intent_id);
+      using namespace settlement;
+      const CausalSettlementInboxSourceV1 source{stream,source_file};
+      const auto inbox_path=dir/"causal-live.gsi";
+      {
+        DurableSettlementInboxV1 inbox(inbox_path,18,source,
+            SettlementInboxOpenModeV1::CreateNew);
+        const auto committed=inbox.deliver(*batch);
+        assert(committed.status==SettlementInboxStatusV1::Committed &&
+               committed.source_cut==batch->source_cut());
+        assert(inbox.deliver(*batch).status==SettlementInboxStatusV1::Replay);
+      }
+      const auto recaptured=recover_settlement_snapshot(config,registry,*manifest);
+      assert(recaptured && recaptured->source_cut()==batch->source_cut());
+      DurableSettlementInboxV1 reopened(inbox_path,18,source);
+      const auto replay=reopened.deliver(*recaptured);
+      assert(replay.status==SettlementInboxStatusV1::Replay &&
+             replay.source_cut==batch->source_cut() &&
+             reopened.latest_lines()->size()==1 &&
+             reopened.latest_lines()->front().original.execution_id==602);
+    }
     const execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool success=scenario==WorkerFlow::OwnerSuccess ||
-                       scenario==WorkerFlow::OwnerLive || recovered;
+                       scenario==WorkerFlow::OwnerLive || resume_live || recovered;
     const bool never_started=scenario==WorkerFlow::OwnerWrongBinding ||
                              scenario==WorkerFlow::OwnerWrongLiveScope;
     const auto expected_sequence=never_started ? 0U :
@@ -726,8 +1116,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                               ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(routes.healthy() && routes.ready(86).has_value()==success &&
            (routes.unknown(86)==true)==success);
-    if (scenario==WorkerFlow::OwnerLive)
+    if (scenario==WorkerFlow::OwnerLive || resume_live)
       assert(routes.ready(86)->version==ems::kGro2LiveProofVersion);
+    if (resume_live && recovered) assert(routes.ready(88)->version==ems::kGro2LiveProofVersion);
     assert(!routes.ready(87) && routes.ready(88).has_value()==recovered &&
            (routes.unknown(88)==true)==recovered);
     std::filesystem::remove_all(dir);
@@ -818,7 +1209,20 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       const auto ready_bytes=std::filesystem::file_size(route_path);
       ems::GatewayClaimQueueV1 recovered_claims(1);
       config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
-      config.route->live_candidate_bytes=0;
+      const bool live_restart=candidate_mode==CandidateMode::LiveRestartBeforeClaim ||
+                              candidate_mode==CandidateMode::LiveRestartAfterClaim;
+      std::optional<strategy_sim::StrategyQuoteEventLoopV1> restarted;
+      if (live_restart) {
+        restarted.emplace(config.route->decision_path,decision_config,
+            config.route->reference_path,
+            strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,reference_cut,2);
+        assert(restarted->enable_recovered_history(4096) &&
+               restarted->start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
+        config.route->recovered_history=restarted->recovered_history_proof();
+        assert(config.route->recovered_history);
+      } else {
+        config.route->live_candidate_bytes=0;
+      }
       config.route->gateway_queue=&recovered_claims;
       trading_sim::PreallocatedRiskOmsV1 recovered_state(1,2,3,3,5,1,2,1);
       preload(recovered_state);
@@ -859,14 +1263,17 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(rejected_claim && rejected_claim->status==Status::RouteUnavailable &&
                recovered_claims.pending()==0 && !recovered_gateway.try_poll() &&
                std::filesystem::file_size(route_path)==ready_bytes);
-        assert(recovered.try_submit_route_ready(86,*recovered_permit,0,31)==
-               Submit::Accepted);
+        const auto retried=live_restart ?
+            recovered.try_submit_route_ready(86,*recovered_permit,0,31,proof.receipt) :
+            recovered.try_submit_route_ready(86,*recovered_permit,0,31);
+        assert(retried==Submit::Accepted);
         const auto rejected_ready=wait_for<Completion>([&] { return recovered.try_poll(); });
         assert(rejected_ready && rejected_ready->status==Status::RouteUnavailable &&
                std::filesystem::file_size(route_path)==ready_bytes);
       }
       recovered.stop();
       recovered_gateway.stop();
+      if (restarted) assert(!restarted->stop());
       const ems::Gro2WalV1 inspected(route_path,ems::Gro2WalOpenModeV1::RecoverExisting);
       const auto audited=inspected.ready(86);
       assert(inspected.healthy() && audited &&
@@ -874,7 +1281,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              inspected.unknown(86)==(late_trade!=nullptr));
       std::filesystem::remove_all(dir);
     };
-    if (candidate_mode==CandidateMode::RestartBeforeClaim) {
+    if (candidate_mode==CandidateMode::RestartBeforeClaim ||
+        candidate_mode==CandidateMode::LiveRestartBeforeClaim) {
       verify_restart(nullptr);
       return;
     }
@@ -904,7 +1312,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     ++third_quote.sequence;
     ++third_quote.exchange_time_ns;
     ++third_quote.receive_time_ns;
-    const auto third_candidate=record_candidate(third_quote,107);
+    const auto third_candidate=record_candidate(strategy,third_quote,107);
     const auto& too_large=*third_candidate.fresh_candidate;
     assert(too_large.receipt.prefix_size()>config.route->live_candidate_bytes &&
            storage.try_submit_route_ready(86,*admitted.route_permit,
@@ -932,7 +1340,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const auto fill=gateway_sim::SimulatedGatewayV1::fill(
         response->plan,stream,2,702,602,31,4,100);
     assert(fill);
-    if (candidate_mode==CandidateMode::RestartAfterClaim) {
+    if (candidate_mode==CandidateMode::RestartAfterClaim ||
+        candidate_mode==CandidateMode::LiveRestartAfterClaim) {
       verify_restart(&*fill);
       return;
     }
@@ -1269,8 +1678,23 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       replay_state,replay_old_gate,replay_grc1,replay_storage,
       replay_projection,replay_gate,binding,dir/"routes.gro2",registry,
       *manifest);
-  assert(recovery.recover()==
+  using Capture=execution_projection::CausalRecoveryCaptureV1;
+  assert(recovery.recover(verify_settlement ? Capture::SettlementEvidence : Capture::Disabled)==
          execution_projection::CausalRecoveryStatusV1::Ready);
+  const auto* good_batch=recovery.settlement_evidence();
+  assert((good_batch!=nullptr)==verify_settlement);
+  const settlement::CausalSettlementInboxSourceV1 inbox_source{stream,source_file};
+  const auto inbox_path=dir/"before-quarantine.gsi";
+  if (good_batch) {
+    settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source,
+        settlement::SettlementInboxOpenModeV1::CreateNew);
+    assert(inbox.deliver(*good_batch).status==settlement::SettlementInboxStatusV1::Committed);
+  }
+  const auto read_inbox=[&] {
+    std::ifstream input(inbox_path,std::ios::binary);
+    return std::vector<char>(std::istreambuf_iterator<char>(input),{});
+  };
+  const auto prior_inbox=verify_settlement ? read_inbox() : std::vector<char>{};
   assert(replay_state.reserved_lots({1,10,99})==4 &&
          replay_state.position_lots(1,10,99)==4 &&
          replay_state.order_view(1,902)->executed==4 &&
@@ -1369,8 +1793,36 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
          rejected->ingress->result.ack==execution::AckLevel::DurableCommitted);
   execution_projection::AsyncPartitionStorageOwnerV1 quarantined(
       replay_config,registry,*manifest);
-  assert(quarantined.start()==
-         execution_projection::PartitionStorageStartStatusV1::SourceUnavailable);
+  trading_sim::PreallocatedRiskOmsV1 quarantined_state(1,2,3,3,5,1,2,1);
+  assert(quarantined_state.preload_limit({1,10,99},4));
+  assert(quarantined_state.preload_order(
+      {1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(quarantined_state.preload_order(
+      {1,903,1,10,7,99,8,contracts::Side::Buy}));
+  assert(quarantined_state.seal());
+  trading_sim::AsyncRiskOmsJournalWorkerV1 quarantined_grc1(
+      grc1_path,{7,11,*fingerprint},2,2,4);
+  trading_sim::CommitGateV1 quarantined_old_gate(
+      quarantined_state,trading_sim::make_grc1_worker_port(quarantined_grc1),7,11);
+  execution_projection::AppliedIngressProjectionV1 quarantined_projection(
+      quarantined_state,stream,source_file);
+  execution_projection::Grc2CommitGateV1 quarantined_gate(
+      quarantined_state,quarantined_projection,quarantined,binding,*predecessor);
+  execution_projection::CausalRecoveryV1 quarantined_recovery(
+      quarantined_state,quarantined_old_gate,quarantined_grc1,quarantined,
+      quarantined_projection,quarantined_gate,binding,route_path,registry,*manifest);
+  assert(quarantined_recovery.recover(
+             execution_projection::CausalRecoveryCaptureV1::SettlementEvidence)==
+         execution_projection::CausalRecoveryStatusV1::SourceUnavailable &&
+         !quarantined_recovery.settlement_evidence());
+  if (verify_settlement) {
+    assert(!prior_inbox.empty() && read_inbox()==prior_inbox);
+    settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source);
+    const auto lines=inbox.latest_lines();
+    assert(lines && lines->size()==1 && lines->front().original.execution_id==602);
+    assert(inbox.deliver(*good_batch).status==settlement::SettlementInboxStatusV1::Replay &&
+           read_inbox()==prior_inbox);
+  }
   assert(quarantined.recovered_ingress().empty() &&
          quarantined.recovered_resolved().empty() &&
          quarantined.recovered_source_cuts().empty());
@@ -1387,14 +1839,22 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 }
 
 int main(int argc,char** argv) {
+  if (argc==4) {
+    assert(std::string_view(argv[1])=="owner-loop-governed-recovery");
+    worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,true,
+        RolloutArtifacts{argv[2],argv[3]});
+    return 0;
+  }
   if (argc==2) {
-    const std::array<std::pair<std::string_view,CandidateMode>,6> modes{{
+    const std::array<std::pair<std::string_view,CandidateMode>,8> modes{{
         {"live-candidate",CandidateMode::Live},
         {"live-candidate-wrong-epoch",CandidateMode::WrongEpoch},
         {"live-candidate-replaced-before-claim",CandidateMode::ReplacedBeforeClaim},
         {"live-candidate-replaced-before-ingress",CandidateMode::ReplacedBeforeIngress},
         {"live-candidate-restart-before-claim",CandidateMode::RestartBeforeClaim},
-        {"live-candidate-restart-after-claim",CandidateMode::RestartAfterClaim}}};
+        {"live-candidate-restart-after-claim",CandidateMode::RestartAfterClaim},
+        {"live-candidate-resume-before-claim",CandidateMode::LiveRestartBeforeClaim},
+        {"live-candidate-resume-after-claim",CandidateMode::LiveRestartAfterClaim}}};
     for (const auto& [name,mode]:modes) {
       if (name!=argv[1]) continue;
       worker_economic_route_flow(WorkerFlow::Manual,{},mode);
@@ -1403,12 +1863,23 @@ int main(int argc,char** argv) {
     const std::string_view scenario=argv[1];
     if (scenario=="unix" || scenario=="tcp") {
       worker_economic_route_flow(WorkerFlow::Manual,scenario);
+    } else if (scenario=="causal-settlement-wrong-session") {
+      worker_economic_route_flow(WorkerFlow::Manual,{},CandidateMode::Historical,true);
+    } else if (scenario=="causal-settlement-live") {
+      worker_economic_route_flow(WorkerFlow::OwnerLive,{},CandidateMode::Live,true);
+    } else if (scenario=="causal-settlement-live-restart") {
+      worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,true);
     } else if (scenario=="owner-loop") {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
     } else if (scenario=="owner-loop-recovery") {
       worker_economic_route_flow(WorkerFlow::OwnerRecovery);
     } else if (scenario=="owner-loop-live") {
       worker_economic_route_flow(WorkerFlow::OwnerLive,{},CandidateMode::Live);
+    } else if (scenario=="owner-loop-live-recovery") {
+      worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live);
+    } else if (scenario=="owner-loop-live-recovery-replaced") {
+      worker_economic_route_flow(
+          WorkerFlow::OwnerLiveRecoveryReplaced,{},CandidateMode::Live);
     } else if (scenario=="owner-loop-wrong-live-scope") {
       worker_economic_route_flow(WorkerFlow::OwnerWrongLiveScope,{},CandidateMode::WrongEpoch);
     } else if (scenario=="owner-loop-wrong-candidate") {
@@ -1839,6 +2310,26 @@ int main(int argc,char** argv) {
       strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
   assert(recovered_decisions.healthy() &&
          recovered_decisions.verifies_candidate(*candidate));
+  {
+    const auto governed_path=dir/"rollout-audit.gqd";
+    using Mode=strategy_sim::DecisionJournalOpenModeV1;
+    {
+      strategy_sim::DurableQuoteDecisionV1 recorded(governed_path,decision_config,
+          dir/"reference.grf",Mode::CreateNew,*recovered_reference,{},{},{},true);
+      assert(recorded.healthy() && recorded.evaluate(quote,105).intent &&
+             recorded.evaluate(next_quote,106).intent);
+    }
+    strategy_sim::DurableQuoteDecisionV1 governed(governed_path,decision_config,
+        dir/"reference.grf",Mode::RecoverExisting);
+    assert(governed.healthy() && governed.requires_rollout() &&
+           governed.candidate_receipt(1));
+    execution_projection::Grc2RouteOutboxV1 historical_outbox(
+        dir/"rollout-audit.gro2",grc2_path,active_ingress,anchor,*recovered_reference,
+        governed,*manifest,registry,ems::Gro2WalOpenModeV1::CreateIfMissing);
+    assert(historical_outbox.healthy() && historical_outbox.enqueue_ready(
+        86,*admitted.route_permit,1,31)==ems::Gro2ReadyStatusV1::Unavailable &&
+        !historical_outbox.ready(86) && !historical_outbox.unknown(86));
+  }
   execution_projection::Grc2RouteOutboxV1 wrong_path(
       dir/"wrong.gro2",dir/"wrong.grc2",active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,

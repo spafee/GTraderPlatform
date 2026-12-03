@@ -1,5 +1,11 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <gtrader/strategy_sim/quote_signal_plugin.h>
+#include <dlfcn.h>
+#include <limits.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -8,8 +14,22 @@ int gtrader_unrelated_fixture(void) {
   return 0;
 }
 #else
+#ifdef FIXTURE_replace_self
+static int fixture_anchor;
+#endif
 static int32_t evaluate_quote(const gtrader_quote_signal_input_v1* input,
                               uint32_t* signal) {
+#ifdef FIXTURE_replace_self
+  Dl_info location;
+  char next_path[PATH_MAX];
+  if (!dladdr(&fixture_anchor,&location) || !location.dli_fname)
+    return GTRADER_QUOTE_SIGNAL_ERROR;
+  const int written=snprintf(next_path,sizeof(next_path),"%s.next",
+                             location.dli_fname);
+  if (written<0 || (size_t)written>=sizeof(next_path) ||
+      rename(next_path,location.dli_fname)!=0)
+    return GTRADER_QUOTE_SIGNAL_ERROR;
+#endif
 #ifdef FIXTURE_eval_crash
   abort();
 #endif
@@ -37,12 +57,10 @@ static int32_t evaluate_quote(const gtrader_quote_signal_input_v1* input,
 int32_t gtrader_quote_signal_query_v1(uint32_t version,uint32_t capacity,
                                       gtrader_quote_signal_api_v1* api) {
 #ifdef FIXTURE_malformed_output
-  if (write(STDOUT_FILENO,"Q1Yx",4)!=4)
-    return GTRADER_QUOTE_SIGNAL_ERROR;
+  if (write(STDOUT_FILENO,"Q1Yx",4)!=4) return GTRADER_QUOTE_SIGNAL_ERROR;
 #endif
 #ifdef FIXTURE_early_close
-  if (close(STDOUT_FILENO)!=0)
-    return GTRADER_QUOTE_SIGNAL_ERROR;
+  if (close(STDOUT_FILENO)!=0) return GTRADER_QUOTE_SIGNAL_ERROR;
 #endif
 #ifdef FIXTURE_query_crash
   abort();
