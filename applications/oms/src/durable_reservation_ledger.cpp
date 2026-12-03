@@ -23,12 +23,15 @@ using runtime::JournalFrameStatusV1;
 constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
 constexpr std::uint32_t kFrameSize = 100;
 constexpr std::uint16_t kVersion = 5;
+constexpr std::uint16_t kScopedFillVersion = 8;
+constexpr std::uint8_t kScopedFillType = 18;
 constexpr std::uint32_t kReplaceFrameSize=140;
 constexpr std::uint32_t kCancelFrameSize=180;
 constexpr std::uint32_t kCommitMarker=runtime::kJournalCommitMarkerV1;
 JournalFrameStatusV1 validate_frame(std::uint16_t version,
                                     std::uint32_t size) noexcept {
-  if (version<1 || version>7) return JournalFrameStatusV1::UnsupportedVersion;
+  if (version<1 || version>kScopedFillVersion)
+    return JournalFrameStatusV1::UnsupportedVersion;
   const auto expected=version==7 ? kCancelFrameSize :
                        version==6 ? kReplaceFrameSize : kFrameSize;
   return size==expected ? JournalFrameStatusV1::Frame :
@@ -88,7 +91,8 @@ std::vector<std::uint8_t> encode(std::uint8_t type,
   bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
   put_u32(bytes,cancelling ? kCancelFrameSize :
                 (replacing ? kReplaceFrameSize : kFrameSize));
-  put_u16(bytes,cancelling ? 7 : (replacing ? 6 : kVersion));
+  put_u16(bytes,cancelling ? 7 :
+      replacing ? 6 : type==kScopedFillType ? kScopedFillVersion : kVersion);
   bytes.push_back(type);
   bytes.push_back(static_cast<std::uint8_t>(result));
   for (std::size_t i=0;i<(cancelling ? 20U :
@@ -175,7 +179,8 @@ void DurableReservationLedger::recover() {
     const auto& frame=saved.bytes;
     const auto version=saved.version;
     if (frame[10] < 1 ||
-        (version==7 ? frame[10]!=17 :
+        (version==kScopedFillVersion ? frame[10]!=kScopedFillType :
+         version==7 ? frame[10]!=17 :
          version==6 ? frame[10]!=16 :
          frame[10] > (version==5 ? 15 : version==4 ? 13 :
                       version==3 ? 12 : 9)) ||
@@ -225,10 +230,14 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
   case 12: return ledger_.confirm_cancel_external(a[0],a[1],a[2]);
   case 13: return ledger_.reverse_external_fill(a[0],a[1],a[2],a[3],a[4]);
   case 14: return a[2] && a[3] ?
-      ledger_.apply_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
+      ledger_.apply_external_fill_legacy_replay(
+          a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
       Status::Invalid;
   case 15: return a[2] && a[3] ?
       ledger_.reverse_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
+      Status::Invalid;
+  case kScopedFillType: return a[2] && a[3] ?
+      ledger_.apply_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
       Status::Invalid;
   case 16: return ledger_.replace_external_fill_v2(
       a[0],a[1],a[2],a[3],a[4],a[5],a[6],
@@ -325,7 +334,7 @@ Status DurableReservationLedger::apply_external_fill_v2(
     std::uint64_t command_id,std::uint64_t tenant,std::uint64_t venue,
     std::uint64_t session,std::uint64_t reservation,
     std::uint64_t execution_id,std::uint64_t lots) {
-  return execute_and_log(14,{command_id,tenant,venue,session,reservation,
+  return execute_and_log(kScopedFillType,{command_id,tenant,venue,session,reservation,
                              execution_id,lots});
 }
 Status DurableReservationLedger::reverse_external_fill_v2(

@@ -36,6 +36,7 @@ struct ReservationView {
   std::uint64_t cancelled_lots{},cancel_request_id{};
 };
 class ReservationLedger {
+  friend class DurableReservationLedger;
   using Key=std::pair<std::uint64_t,std::uint64_t>;
   using ScopedKey=std::tuple<std::uint64_t,std::uint64_t,
                              std::uint64_t,std::uint64_t>;
@@ -136,6 +137,40 @@ class ReservationLedger {
       cancel_dedup_.emplace(Key{cmd[2],cmd[0]},
                             CancelCommandRecord{cmd,result});
     return result;
+  }
+  Status apply_external_fill_impl(std::uint64_t command_id,std::uint64_t tenant,
+      std::uint64_t reservation,std::uint64_t execution_id,std::uint64_t lots,
+      std::uint64_t venue,std::uint64_t session,bool legacy_collision) {
+    std::lock_guard lock(mutex_);
+    const Command cmd{command_id,tenant,10,venue,session,execution_id,0,reservation,0,lots};
+    if(auto old=replay(cmd)) return *old;
+    if(!command_id||!tenant||!reservation||!execution_id||!lots||
+       (venue==0)!=(session==0))
+      return done(cmd,Status::Invalid);
+    auto prior=external_fills_.find({tenant,venue,session,execution_id});
+    if(prior!=external_fills_.end())
+      return done(cmd,prior->second==std::pair{reservation,lots}?
+          Status::Replay:Status::IdempotencyConflict);
+    if((legacy_collision || !venue) && fills_.contains({tenant,execution_id}))
+      return done(cmd,Status::IdempotencyConflict);
+    auto it=holds_.find({tenant,reservation});
+    if(it==holds_.end()||it->second.route!=Route::External||
+       (lots>it->second.lots &&
+        lots-it->second.lots>it->second.cancelled_lots))
+      return done(cmd,Status::ReservationNotFound);
+    auto& view=orders_.at({tenant,it->second.order});
+    if (venue && view.order.venue!=venue)
+      return done(cmd,Status::IdempotencyConflict);
+    const auto from_active=std::min(lots,it->second.lots);
+    const auto from_cancelled=lots-from_active;
+    it->second.lots-=from_active;
+    it->second.cancelled_lots-=from_cancelled;
+    view.external-=from_active;
+    view.cancelled-=from_cancelled;
+    view.executed+=lots;
+    external_fills_.emplace(ScopedKey{tenant,venue,session,execution_id},
+                            std::pair{reservation,lots});
+    return done(cmd,Status::Ok);
   }
 public:
   Status add(const Order& o) {
@@ -240,37 +275,19 @@ public:
   Status apply_external_fill(std::uint64_t command_id,std::uint64_t tenant,
       std::uint64_t reservation,std::uint64_t execution_id,std::uint64_t lots,
       std::uint64_t venue=0,std::uint64_t session=0) {
-    std::lock_guard lock(mutex_);
-    const Command cmd{command_id,tenant,10,venue,session,execution_id,0,reservation,0,lots};
-    if(auto old=replay(cmd)) return *old;
-    if(!command_id||!tenant||!reservation||!execution_id||!lots||
-       (venue==0)!=(session==0))
-      return done(cmd,Status::Invalid);
-    auto prior=external_fills_.find({tenant,venue,session,execution_id});
-    if(prior!=external_fills_.end())
-      return done(cmd,prior->second==std::pair{reservation,lots}?
-          Status::Replay:Status::IdempotencyConflict);
-    if(fills_.contains({tenant,execution_id}))
-      return done(cmd,Status::IdempotencyConflict);
-    auto it=holds_.find({tenant,reservation});
-    if(it==holds_.end()||it->second.route!=Route::External||
-       (lots>it->second.lots &&
-        lots-it->second.lots>it->second.cancelled_lots))
-      return done(cmd,Status::ReservationNotFound);
-    auto& view=orders_.at({tenant,it->second.order});
-    if (venue && view.order.venue!=venue)
-      return done(cmd,Status::IdempotencyConflict);
-    const auto from_active=std::min(lots,it->second.lots);
-    const auto from_cancelled=lots-from_active;
-    it->second.lots-=from_active;
-    it->second.cancelled_lots-=from_cancelled;
-    view.external-=from_active;
-    view.cancelled-=from_cancelled;
-    view.executed+=lots;
-    external_fills_.emplace(ScopedKey{tenant,venue,session,execution_id},
-                            std::pair{reservation,lots});
-    return done(cmd,Status::Ok);
+    return apply_external_fill_impl(command_id,tenant,reservation,execution_id,
+                                    lots,venue,session,false);
   }
+private:
+  // Preserve the old type-14 first result when replaying an OMJ1 journal.
+  Status apply_external_fill_legacy_replay(std::uint64_t command_id,
+      std::uint64_t tenant,std::uint64_t reservation,std::uint64_t execution_id,
+      std::uint64_t lots,
+      std::uint64_t venue,std::uint64_t session) {
+    return apply_external_fill_impl(command_id,tenant,reservation,execution_id,
+                                    lots,venue,session,true);
+  }
+public:
   Status reverse_external_fill(std::uint64_t command_id,std::uint64_t tenant,
       std::uint64_t execution_id,std::uint64_t correction_id,std::uint64_t lots,
       std::uint64_t venue=0,std::uint64_t session=0) {
