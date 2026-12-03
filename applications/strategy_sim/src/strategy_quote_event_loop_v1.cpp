@@ -32,6 +32,12 @@ StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
         saved->decision.status==result.decision.status &&
         saved->decision.reason==result.decision.reason) {
       result.durability=StrategyQuoteDurabilityV1::Recorded;
+      if (result.decision.status==QuoteDecisionStatusV1::Candidate) {
+        auto receipt=journal.trusted_candidate_receipt(before);
+        if (receipt)
+          result.fresh_candidate.emplace(
+              StrategyQuoteCandidateV1{before,std::move(*receipt)});
+      }
     }
   }
   if (result.durability==StrategyQuoteDurabilityV1::Unresolved &&
