@@ -51,6 +51,7 @@ class DurableCommonPluginDecisionV1 {
   std::set<std::uint64_t> live_indices_;
   std::shared_ptr<std::atomic<bool>> writer_active_{
       std::make_shared<std::atomic<bool>>(true)};
+  const bool uses_native_io_;
   std::function<int(int)> sync_;
   std::function<bool(const std::filesystem::path&)> parent_sync_;
   std::function<bool(int,const std::uint8_t*,std::size_t)> write_;

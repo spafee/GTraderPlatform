@@ -229,6 +229,7 @@ DurableCommonPluginDecisionV1::DurableCommonPluginDecisionV1(
     :path_(std::move(path)),reference_path_(std::move(reference_path)),
      header_(std::move(header)),config_(config),
      approval_paths_(std::move(approval_paths)),owner_pid_(::getpid()),
+     uses_native_io_(!sync && !parent_sync && !write),
      sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
      parent_sync_(parent_sync ? std::move(parent_sync) :
          std::function<bool(const std::filesystem::path&)>(sync_parent)),
@@ -311,6 +312,7 @@ CommonPluginDecisionAppendV1 DurableCommonPluginDecisionV1::append(
   if (status_!=CommonPluginDecisionStatusV1::Ready ||
       !bytes_match() || !sources_match()) {
     status_=CommonPluginDecisionStatusV1::Corrupt;
+    writer_active_->store(false,std::memory_order_release);
     return CommonPluginDecisionAppendV1::Unavailable;
   }
   const auto decision=DurableQuoteDecisionV1::read_quote_record_prefix(
@@ -360,6 +362,7 @@ CommonPluginDecisionAppendV1 DurableCommonPluginDecisionV1::append(
       !DurableQuoteDecisionV1::read_quote_record_prefix(
           header_.qd_path,config_,reference_path_,raw)) {
     status_=CommonPluginDecisionStatusV1::Corrupt;
+    writer_active_->store(false,std::memory_order_release);
     return CommonPluginDecisionAppendV1::Unavailable;
   }
   records_.emplace(outcome.qd_index,outcome);
@@ -380,7 +383,8 @@ std::optional<TrustedCommonPluginDecisionReceiptV1>
 DurableCommonPluginDecisionV1::mint_candidate_receipt(
     std::uint64_t qd_index,std::size_t max_prefix_bytes) const {
   const auto it=records_.find(qd_index);
-  if (status_!=CommonPluginDecisionStatusV1::Ready ||
+  if (!uses_native_io_ ||
+      status_!=CommonPluginDecisionStatusV1::Ready ||
       it==records_.end() || !live_indices_.count(qd_index) ||
       !it->second.signal || !it->second.intent ||
       !writer_active_->load(std::memory_order_acquire) ||
