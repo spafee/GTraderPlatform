@@ -10,7 +10,7 @@ namespace {
 using runtime::QueueStatusV1;
 
 StrategyQuoteShadowStatusV1 compare_shadow(
-    const StrategyQuoteShadowConfigV1& cohort,const QuoteSignalPluginV1* plugin,
+    const StrategyQuoteShadowConfigV1& cohort,QuoteSignalPluginV1* plugin,
     const StrategyIntentConfigV1& config,const NormalizedTopOfBookV1& quote,
     const StrategyQuoteCompletionV1& result) {
   using Status=StrategyQuoteShadowStatusV1;
@@ -291,7 +291,8 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       signal(Status::HistoryOnly);
       return;
     }
-    auto plugin=shadow_ ? QuoteSignalPluginV1::load(shadow_->trusted_plugin_path) : nullptr;
+    auto plugin=shadow_ ? QuoteSignalPluginV1::load(
+        shadow_->trusted_plugin_path,shadow_->trusted_helper_path) : nullptr;
     if (requests_.bind_consumer()!=QueueStatusV1::Ok ||
         results_.bind_producer()!=QueueStatusV1::Ok) {
       signal(Status::Unavailable);

@@ -12,11 +12,26 @@ its requested ABI version, table capacity and the output table. The module
 fills a versioned table with one synchronous evaluation function. The
 function receives a fixed-width input and writes one integer signal. Error
 codes, an unknown signal and invalid table layouts fail validation. The
-configured module must own the query symbol. Modules run inside the Strategy
-worker process and require a trusted, immutable artifact at an absolute path.
-Loading and unloading happen on the worker. A hung or crashing module can
-delay or stop that process, so the shadow stage is limited to offline testing.
-Version 1 targets the process-native ABI on Linux and macOS.
+configured module must own the query symbol. Shadow mode requires configured
+absolute paths for both the helper executable and plugin module. The host
+checks that each is a regular, owner- or root-owned file without group or
+world write permission; it checks the module again for each invocation.
+The helper loads, queries, evaluates and unloads the module in a fresh
+subprocess. The host accepts only an exact three-byte result and successful
+exit before a two-second monotonic deadline. On crash, timeout, invalid
+result or missing file, the shadow comparison is Unavailable. The host
+passes an empty environment, redirects helper stdin and stderr to /dev/null,
+and closes unrelated inherited descriptors (macOS close-on-exec default or
+Linux glibc 2.34+ closefrom). Other POSIX runtimes fail closed. The host
+terminates the child process group on timeout and waits a bounded interval
+to reap the direct child. If the kernel has not released it, that one child
+is retained by the evaluator; further shadow spawns are suppressed until a
+later call reaps it. Worker shutdown also makes a bounded reap attempt.
+The Strategy owner and host startup never run module code.
+This is failure isolation, not a sandbox: a trusted native module and its
+dependencies still have the host user's OS permissions. Keep the files and
+their parent directories controlled by the operator. Version 1 targets the
+process-native ABI on Linux and macOS.
 
 The initial rollout runs a shadow cohort on newly recorded decisions only.
 Its inclusion rule starts at a configured inclusive source sequence, ends at
@@ -34,3 +49,26 @@ decision. A rollback then takes effect at a future sequence. The storage
 owner must continue to verify the host's candidate receipt independently.
 Promotion is gated on tested replay, conflicting generations, missing
 artifacts and upgrade/restart recovery.
+
+The storage-only GPR1 ledger is a foundation for that later rollout. Its
+header binds one tenant, feed, partition, epoch, venue and instrument. The
+ledger uses an absolute, non-symlink file path and one exclusive writer. Each
+generation is contiguous from one and has a strictly increasing effective
+quote sequence, a fixed 32-byte expected SHA-256 identifier, a deterministic
+inclusive cohort, and
+one of shadow, offline canary (veto only), or built-in rollback. Transitions
+are shadow to canary to rollback; a new shadow cycle may follow rollback.
+Canary and rollback retain the preceding shadow artifact and cohort. Before
+the first effective sequence, the selected policy is built-in. The ledger
+does not hash plugin files or execute any strategy code.
+
+GPR1 writes a CRC-checked prepare and acknowledgment pair for each
+generation and fsyncs both. Recovery verifies that each decoded frame
+matches the captured prefix and rejects a torn, invalid or dangling pair.
+The caller approves an exact path, device, inode, generation and bounded
+prefix in a separately durable record. A generation whose approval is
+absent opens as history only. A cut mismatch is Unacknowledged and prevents
+policy selection, including when a same-generation file holds a different
+artifact identity. Successful append also remains history only until the
+caller supplies its confirmed cut. Earlier quote sequences retain their
+previously confirmed policy while attachment is pending in that process.

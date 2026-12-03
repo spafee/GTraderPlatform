@@ -1,4 +1,7 @@
 #include <gtrader/strategy_sim/quote_signal_plugin.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #ifdef FIXTURE_no_symbol
 int gtrader_unrelated_fixture(void) {
@@ -7,6 +10,12 @@ int gtrader_unrelated_fixture(void) {
 #else
 static int32_t evaluate_quote(const gtrader_quote_signal_input_v1* input,
                               uint32_t* signal) {
+#ifdef FIXTURE_eval_crash
+  abort();
+#endif
+#ifdef FIXTURE_eval_hang
+  for (;;) pause();
+#endif
   if (!input || !signal || input->struct_size!=sizeof(*input) ||
       !input->sequence || !input->evaluation_time_ns ||
       (input->side!=GTRADER_QUOTE_SIGNAL_BUY &&
@@ -27,6 +36,18 @@ static int32_t evaluate_quote(const gtrader_quote_signal_input_v1* input,
 
 int32_t gtrader_quote_signal_query_v1(uint32_t version,uint32_t capacity,
                                       gtrader_quote_signal_api_v1* api) {
+#ifdef FIXTURE_malformed_output
+  (void)write(STDOUT_FILENO,"Q1Yx",4);
+#endif
+#ifdef FIXTURE_early_close
+  (void)close(STDOUT_FILENO);
+#endif
+#ifdef FIXTURE_query_crash
+  abort();
+#endif
+#ifdef FIXTURE_query_hang
+  for (;;) pause();
+#endif
   if (!api || capacity<sizeof(*api) || version!=GTRADER_QUOTE_SIGNAL_ABI_V1)
     return GTRADER_QUOTE_SIGNAL_ERROR;
   api->abi_version=GTRADER_QUOTE_SIGNAL_ABI_V1;

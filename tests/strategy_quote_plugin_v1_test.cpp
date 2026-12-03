@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <thread>
 #include <unistd.h>
 
@@ -36,30 +37,53 @@ StrategyQuoteCompletionV1 submit(StrategyQuoteEventLoopV1& loop,
 }
 
 void verify_abi(char** argv) {
-  auto matching=QuoteSignalPluginV1::load(argv[1]);
-  auto inverted=QuoteSignalPluginV1::load(argv[2]);
-  auto bad_signal=QuoteSignalPluginV1::load(argv[5]);
+  auto matching=QuoteSignalPluginV1::load(argv[1],argv[8]);
+  auto inverted=QuoteSignalPluginV1::load(argv[2],argv[8]);
+  auto bad_signal=QuoteSignalPluginV1::load(argv[5],argv[8]);
   assert(matching && inverted && bad_signal);
-  assert(!QuoteSignalPluginV1::load(argv[3]));
-  assert(!QuoteSignalPluginV1::load(argv[4]));
-  assert(!QuoteSignalPluginV1::load(argv[6]));
-  assert(!QuoteSignalPluginV1::load(argv[7]));
-  assert(!QuoteSignalPluginV1::load("relative/strategy-module"));
+  assert(!QuoteSignalPluginV1::load("relative/strategy-module",argv[8]));
+  assert(!QuoteSignalPluginV1::load(argv[1],"relative/helper"));
   assert(matching->evaluate(kQuote,kConfig,105)==std::optional(true));
   assert(inverted->evaluate(kQuote,kConfig,105)==std::optional(false));
   assert(!bad_signal->evaluate(kQuote,kConfig,105));
+  const int saved_stdin=::dup(STDIN_FILENO),saved_stdout=::dup(STDOUT_FILENO);
+  assert(saved_stdin>=0 && saved_stdout>=0);
+  assert(::close(STDIN_FILENO)==0 && ::close(STDOUT_FILENO)==0);
+  const auto closed_stdio_result=matching->evaluate(kQuote,kConfig,105);
+  assert(::dup2(saved_stdin,STDIN_FILENO)==STDIN_FILENO);
+  assert(::dup2(saved_stdout,STDOUT_FILENO)==STDOUT_FILENO);
+  ::close(saved_stdin);
+  ::close(saved_stdout);
+  assert(closed_stdio_result==std::optional(true));
+  for (int index : {3,4,6,7,9,10,11,12,13,14}) {
+    auto candidate=QuoteSignalPluginV1::load(argv[index],argv[8]);
+    assert(candidate);
+    const auto started=std::chrono::steady_clock::now();
+    assert(!candidate->evaluate(kQuote,kConfig,105));
+    assert(std::chrono::steady_clock::now()-started<std::chrono::seconds(4));
+  }
   const runtime::HotPathIoScopeV1 owner_tick;
-  assert(!QuoteSignalPluginV1::load(argv[1]));
+  assert(!QuoteSignalPluginV1::load(argv[1],argv[8]));
   assert(!matching->evaluate(kQuote,kConfig,105));
 }
 }
 
 int main(int argc,char** argv) {
-  assert(argc==8);
+  assert(argc==15);
   verify_abi(argv);
   char pattern[]="/tmp/gtrader-strategy-plugin-XXXXXX";
   assert(::mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
+  const auto writable_helper=dir/"writable-helper";
+  const auto writable_module=dir/"writable-module";
+  std::filesystem::copy_file(argv[8],writable_helper);
+  std::filesystem::copy_file(argv[1],writable_module);
+  std::filesystem::permissions(writable_helper,
+      std::filesystem::perms::group_write,std::filesystem::perm_options::add);
+  std::filesystem::permissions(writable_module,
+      std::filesystem::perms::group_write,std::filesystem::perm_options::add);
+  assert(!QuoteSignalPluginV1::load(argv[1],writable_helper));
+  assert(!QuoteSignalPluginV1::load(writable_module,argv[8]));
   const auto reference_path=dir/"reference.grf";
   const auto decision_path=dir/"decision.gqd";
   const contracts::MarketReferenceV1 reference{
@@ -70,7 +94,7 @@ int main(int argc,char** argv) {
   const auto cut=catalog.current();
   assert(cut);
   {
-    const StrategyQuoteShadowConfigV1 shadow{argv[2],1,3,2};
+    const StrategyQuoteShadowConfigV1 shadow{argv[2],1,3,2,argv[8]};
     StrategyQuoteEventLoopV1 loop(decision_path,kConfig,reference_path,
         Mode::CreateNew,cut,2,{},shadow);
     assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
@@ -92,7 +116,7 @@ int main(int argc,char** argv) {
     assert(!loop.stop());
   }
   {
-    const StrategyQuoteShadowConfigV1 shadow{argv[1],1,10,1};
+    const StrategyQuoteShadowConfigV1 shadow{argv[1],1,10,1,argv[8]};
     StrategyQuoteEventLoopV1 loop(decision_path,kConfig,reference_path,
         Mode::RecoverExisting,cut,2,{},shadow);
     assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
@@ -112,7 +136,7 @@ int main(int argc,char** argv) {
   }
   for (const auto& broken : {dir/"missing-library",std::filesystem::path(argv[5])}) {
     const auto suffix=broken==dir/"missing-library" ? "missing.gqd" : "bad.gqd";
-    const StrategyQuoteShadowConfigV1 shadow{broken,1,1,1};
+    const StrategyQuoteShadowConfigV1 shadow{broken,1,1,1,argv[8]};
     StrategyQuoteEventLoopV1 loop(dir/suffix,kConfig,reference_path,
         Mode::CreateNew,cut,2,{},shadow);
     assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
@@ -121,8 +145,20 @@ int main(int argc,char** argv) {
            recorded.decision.intent && recorded.shadow_status==Shadow::Unavailable);
     assert(!loop.stop());
   }
+  for (int index : {9,10,11,12,13,14}) {
+    const StrategyQuoteShadowConfigV1 shadow{argv[index],1,1,1,argv[8]};
+    StrategyQuoteEventLoopV1 loop(dir/("fault-"+std::to_string(index)+".gqd"),
+        kConfig,reference_path,Mode::CreateNew,cut,2,{},shadow);
+    assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
+    const auto started=std::chrono::steady_clock::now();
+    const auto recorded=submit(loop,kQuote,105);
+    assert(std::chrono::steady_clock::now()-started<std::chrono::seconds(4));
+    assert(recorded.durability==StrategyQuoteDurabilityV1::Recorded &&
+           recorded.decision.intent && recorded.shadow_status==Shadow::Unavailable);
+    assert(!loop.stop());
+  }
   {
-    const StrategyQuoteShadowConfigV1 shadow{argv[2],1,1,1};
+    const StrategyQuoteShadowConfigV1 shadow{argv[2],1,1,1,argv[8]};
     StrategyQuoteEventLoopV1 loop(dir/"unavailable.gqd",kConfig,reference_path,
         Mode::CreateNew,cut,2,{},shadow);
     assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
@@ -133,7 +169,7 @@ int main(int argc,char** argv) {
   }
   {
     const auto path=dir/"empty-sample.gqd";
-    const StrategyQuoteShadowConfigV1 shadow{argv[1],1,1,0};
+    const StrategyQuoteShadowConfigV1 shadow{argv[1],1,1,0,argv[8]};
     StrategyQuoteEventLoopV1 loop(path,kConfig,reference_path,Mode::CreateNew,
         cut,2,{},shadow);
     assert(loop.start()==Start::InvalidConfig && !std::filesystem::exists(path));
