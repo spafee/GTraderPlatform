@@ -270,13 +270,14 @@ bool AsyncPartitionStorageOwnerV1::bind_owner() noexcept {
 }
 
 bool AsyncPartitionStorageOwnerV1::activate_recovered(
-    const trading_sim::Grc2IngressCutV1& final_cut) noexcept {
+    const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept {
   if (start_thread_!=std::this_thread::get_id() ||
       start_status_.load(std::memory_order_acquire)!=
           PartitionStorageStartStatusV1::RecoveryRequired ||
       recovery_activation_requested_.load(std::memory_order_acquire) ||
       stop_requested_.load(std::memory_order_acquire)) return false;
   recovery_activation_cut_=final_cut;
+  recovery_capture_settlement_=capture_settlement;
   recovery_activation_requested_.store(true,std::memory_order_release);
   while (!ready_.load(std::memory_order_acquire) &&
          !faulted_.load(std::memory_order_acquire) &&
@@ -767,6 +768,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (route_evidence_ready) {
           BackgroundIngressResolverV1 resolver(
               *route_outbox,manifest_,registry_);
+          if (recovery_capture_settlement_)
+            settlement_fills_.reserve(recovered_ingress_.size());
           for (std::size_t i=0;i<recovered_ingress_.size();++i) {
             const auto fresh=resolver.resolve(recovered_completion(
                 recovered_ingress_[i],recovered_source_cuts_[i]));
@@ -774,6 +777,17 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                 !fresh.event->same_authority(recovered_resolved_[i])) {
               route_evidence_ready=false;
               break;
+            }
+            const auto& recovered=recovered_ingress_[i];
+            if (recovery_capture_settlement_ && recovered.economic) {
+              const auto& source=recovered_source_cuts_[i];
+              auto evidence=route_outbox->settlement_evidence_for_source(
+                  recovered.report.envelope.correlation_id,source);
+              if (!evidence) {
+                route_evidence_ready=false;
+                break;
+              }
+              settlement_fills_.push_back({recovered.report,source,std::move(*evidence)});
             }
           }
         }
@@ -796,6 +810,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               SourceCutState::Exact) {
         faulted_.store(true,std::memory_order_release);
         return;
+      }
+      if (recovery_capture_settlement_) {
+        settlement_source_=source_witness.high_water();
+        if (!route_outbox || !settlement_source_ ||
+            *settlement_source_!=recovery_activation_cut_) {
+          faulted_.store(true,std::memory_order_release);
+          return;
+        }
       }
       if (config_.route &&
           !config_.route->gateway_queue->bind_producer()) {

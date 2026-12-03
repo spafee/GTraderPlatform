@@ -1,5 +1,6 @@
 #include <gtrader/ems/gro2_wal_v1.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <fcntl.h>
@@ -228,6 +229,30 @@ std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
   if (found==entries_.end()) return std::nullopt;
   return found->second.unknown;
 }
+std::optional<Gro2UnknownEvidenceV1> Gro2WalV1::capture_unknown(
+    std::uint64_t plan_id) const {
+  if (!healthy()) return std::nullopt;
+  const auto entry=entries_.find(plan_id);
+  if (entry==entries_.end() || !entry->second.unknown) return std::nullopt;
+
+  constexpr auto frame_size=Gro2FrameV1{}.size();
+  const auto ready=std::find_if(journal_.begin(),journal_.end(),[plan_id](const auto& r) {
+    return r.kind==Gro2KindV1::Ready && r.fields[0]==plan_id;
+  });
+  if (ready==journal_.end()) return std::nullopt;
+  const auto unknown=std::find_if(ready+1,journal_.end(),[plan_id](const auto& r) {
+    return r.kind==Gro2KindV1::Unknown && r.fields[0]==plan_id;
+  });
+  struct stat info{};
+  if (unknown==journal_.end() || sync_(descriptor_)!=0 ||
+      !healthy() || ::fstat(descriptor_,&info)!=0) return std::nullopt;
+  return Gro2UnknownEvidenceV1{path_,static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),
+      static_cast<std::uint64_t>(ready-journal_.begin())*frame_size,
+      static_cast<std::uint64_t>(unknown-journal_.begin())*frame_size,
+      *ready,*unknown};
+}
+
 std::optional<Gro2RecordV1> Gro2WalV1::ready(
     std::uint64_t plan_id) const {
   if (!healthy()) return std::nullopt;

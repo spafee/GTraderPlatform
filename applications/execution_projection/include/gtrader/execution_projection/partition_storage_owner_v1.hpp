@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/ems/gateway_claim_queue_v1.hpp>
@@ -117,6 +118,9 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
+  bool recovery_capture_settlement_{};
+  std::optional<trading_sim::Grc2IngressCutV1> settlement_source_;
+  std::vector<CausalSettlementFillEvidenceV1> settlement_fills_;
   std::atomic<PartitionStorageStartStatusV1> start_status_{
       PartitionStorageStartStatusV1::InvalidConfig};
   std::thread worker_;
@@ -128,7 +132,7 @@ class AsyncPartitionStorageOwnerV1 {
       noexcept;
   void run() noexcept;
   [[nodiscard]] bool activate_recovered(
-      const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
+      const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept;
   [[nodiscard]] bool consume_polled_causal(
       const PartitionStorageCompletionV1& completion) noexcept;
 public:

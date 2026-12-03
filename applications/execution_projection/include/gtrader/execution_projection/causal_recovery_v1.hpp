@@ -16,6 +16,10 @@ enum class CausalRecoveryStatusV1 : std::uint8_t {
   SourceUnavailable,RouteUnavailable,ReplayMismatch,ActivationFailed
 };
 
+enum class CausalRecoveryCaptureV1 : std::uint8_t {
+  Disabled,SettlementEvidence
+};
+
 // Startup-only coordinator. A fresh preloaded state is rebuilt from GRC1,
 // then recovered Ingress and GRC2 are interleaved on the business owner.
 // Durable source validation and GRO2 route lookup stay on background threads.
@@ -34,6 +38,9 @@ class CausalRecoveryV1 {
   bool attempted_{};
   bool completed_{};
   std::vector<std::optional<Grc2RoutePermitV1>> recovered_permits_;
+  std::optional<CausalSettlementEvidenceBatchV1> settlement_evidence_;
+  [[nodiscard]] bool seal_settlement_evidence(
+      const trading_sim::Grc2IngressCutV1& cut);
 public:
   CausalRecoveryV1(trading_sim::PreallocatedRiskOmsV1& state,
       trading_sim::CommitGateV1& grc1_gate,
@@ -50,7 +57,14 @@ public:
        binding_(binding),outbox_path_(std::move(outbox_path)),
        registry_(registry),manifest_(manifest),
        owner_(std::this_thread::get_id()) {}
-  [[nodiscard]] CausalRecoveryStatusV1 recover() noexcept;
+  [[nodiscard]] CausalRecoveryStatusV1 recover(
+      CausalRecoveryCaptureV1 capture=CausalRecoveryCaptureV1::Disabled) noexcept;
+  // Owner-thread observation valid as of this completed recovery.
+  [[nodiscard]] const CausalSettlementEvidenceBatchV1* settlement_evidence()
+      const noexcept {
+    return owner_==std::this_thread::get_id() && completed_ && settlement_evidence_
+        ? &*settlement_evidence_ : nullptr;
+  }
   [[nodiscard]] std::optional<Grc2RoutePermitV1> recovered_route_permit(
       std::uint64_t grc2_sequence) const noexcept {
     if (owner_!=std::this_thread::get_id() || !completed_ || !grc2_sequence ||

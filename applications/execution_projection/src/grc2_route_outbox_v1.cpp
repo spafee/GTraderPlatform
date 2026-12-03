@@ -277,6 +277,16 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_source(
   return session_bound_unknown_plan(plan_id,source,source.prefix.sequence);
 }
 
+std::optional<Grc2SettlementRouteEvidenceV1>
+Grc2RouteOutboxV1::settlement_evidence_for_source(std::uint64_t plan_id,
+    const execution::AsyncIngressSourceCutV1& source) const {
+  std::optional<Grc2SettlementRouteEvidenceV1> evidence;
+  if (!source.prefix.sequence ||
+      !session_bound_unknown_plan(plan_id,source,source.prefix.sequence,&evidence))
+    return std::nullopt;
+  return evidence;
+}
+
 std::optional<ems::RoutePlanV1>
 Grc2RouteOutboxV1::session_bound_unknown_plan_for_candidate(
     const runtime::EventEnvelopeV1& candidate) const {
@@ -297,12 +307,14 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_candidate(
 
 std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
-    std::uint64_t report_sequence) const {
+    std::uint64_t report_sequence,
+    std::optional<Grc2SettlementRouteEvidenceV1>* evidence) const {
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
   const auto& f=ready->fields;
   if (ready->version==2) {
+    if (evidence) return std::nullopt;
     const auto file=ingress_.file_identity();
     const auto manifest_file=manifest_.file_identity();
     const auto cut=registry_.capture_cut();
@@ -450,6 +462,16 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   const auto current=wal_.ready(plan_id);
   if (!current || current->version!=ready->version ||
       current->fields!=ready->fields) return std::nullopt;
+  if (evidence) {
+    auto gro2=wal_.capture_unknown(plan_id);
+    if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready->version ||
+        !ingress_.validates_complete_prefix_cut(source.prefix) ||
+        !anchor_.verifies_witnessed_ack(ack) ||
+        !decisions_.verifies_candidate(*candidate) ||
+        !market_reference::DurableMarketReferenceV1::verify_current(reference_))
+      return std::nullopt;
+    evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});
+  }
   return ems::RoutePlanV1{f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],
       f[9],f[10],static_cast<contracts::Side>(f[11]),
       std::bit_cast<std::int64_t>(f[12]),f[46]};

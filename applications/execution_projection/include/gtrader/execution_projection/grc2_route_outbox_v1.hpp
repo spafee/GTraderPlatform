@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
@@ -33,7 +34,8 @@ class Grc2RouteOutboxV1 {
       std::uint64_t expected_session) const;
   [[nodiscard]] std::optional<ems::RoutePlanV1> session_bound_unknown_plan(
       std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
-      std::uint64_t report_sequence) const;
+      std::uint64_t report_sequence,
+      std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr) const;
 public:
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -64,6 +66,10 @@ public:
   [[nodiscard]] std::optional<ems::RoutePlanV1>
   session_bound_unknown_plan_for_source(
       std::uint64_t plan_id,
+      const execution::AsyncIngressSourceCutV1& source) const;
+  // Captures V3 authority for a previously classified fill on this worker.
+  [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
+  settlement_evidence_for_source(std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;
   // Check route evidence against the current classified cut before the
   // candidate itself has a cut or any economic state.

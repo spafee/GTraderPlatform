@@ -329,10 +329,40 @@ void resume_causal_execution_flow(
   Grc2CommitGateV1 gate(state,projection,storage,binding,binding.predecessor);
   CausalRecoveryV1 recovery(state,old_gate,grc1,storage,projection,gate,
       binding,config.route->gro2_path,registry,manifest);
-  assert(recovery.recover()==CausalRecoveryStatusV1::Ready);
+  assert(!recovery.settlement_evidence());
+  assert(recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)==
+         CausalRecoveryStatusV1::Ready);
   const auto restored=projection.applied_cut();
   assert(restored && restored->source.prefix.sequence==2 &&
          state.position_lots(1,10,99)==4 && storage.recovered_grc2().size()==2);
+  const auto* evidence=recovery.settlement_evidence();
+  assert(evidence && evidence->binding()==binding &&
+         evidence->ingress_path()==config.ingress_path &&
+         evidence->grc2_path()==config.grc2_path &&
+         evidence->source_witness_path()==
+             trading_sim::grc2_source_witness_path_v1(config.grc1_path) &&
+         evidence->source_cut().file.inode==genesis.file.inode &&
+         evidence->source_cut().sequence==2 &&
+         evidence->source_cut().byte_size==restored->source.prefix.byte_size &&
+         evidence->source_cut().prefix_crc32==restored->source.prefix.crc32 &&
+         evidence->fills().size()==1 && evidence->positions().size()==1);
+  const auto& fill=evidence->fills().front();
+  assert(fill.report.envelope.event_id==702 &&
+         fill.report.venue_session_id==31 && fill.report.execution_id==602 &&
+         fill.report.quantity_lots==4 && fill.report.price_ticks==100 &&
+         fill.source.prefix.sequence==2 &&
+         fill.route.causal.record.sequence==1 &&
+         fill.route.causal.record.prepared_status==trading_sim::RiskOmsStatusV1::Ready &&
+         fill.route.gro2.path==config.route->gro2_path && fill.route.gro2.inode &&
+         fill.route.gro2.ready_offset==0 &&
+         fill.route.gro2.unknown_offset==ems::Gro2FrameV1{}.size() &&
+         fill.route.gro2.ready.fields[0]==86 &&
+         fill.route.gro2.unknown.kind==ems::Gro2KindV1::Unknown &&
+         fill.route.gro2.unknown.fields[0]==86 &&
+         fill.route.decision.record_index==first_candidate.record_index &&
+         fill.route.decision.frame_crc==first_candidate.frame_crc &&
+         fill.route.decision.reference_cut.inode==first_candidate.reference_cut.inode);
+  assert((evidence->positions().front()==CausalSettlementPositionV1{1,10,99,4}));
 
   const runtime::EventEnvelopeV1 replay_event{301,1,7,20,1,301,201,1};
   const runtime::EventEnvelopeV1 rejected_event{302,1,7,20,2,302,202,1};
@@ -392,6 +422,8 @@ void resume_causal_execution_flow(
          completion->projection && state.position_lots(1,10,99)==8 &&
          state.order_view(1,902)->executed==4 &&
          state.order_view(1,903)->executed==4);
+  assert(evidence->source_cut().sequence==2 && evidence->fills().size()==1 &&
+         evidence->positions().front().lots==4);
   storage.stop();
   gateway.stop();
   assert(storage.unresolved().empty());
@@ -953,6 +985,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       *manifest);
   assert(recovery.recover()==
          execution_projection::CausalRecoveryStatusV1::Ready);
+  assert(!recovery.settlement_evidence());
   assert(replay_state.reserved_lots({1,10,99})==4 &&
          replay_state.position_lots(1,10,99)==4 &&
          replay_state.order_view(1,902)->executed==4 &&
@@ -1051,8 +1084,28 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
          rejected->ingress->result.ack==execution::AckLevel::DurableCommitted);
   execution_projection::AsyncPartitionStorageOwnerV1 quarantined(
       replay_config,registry,*manifest);
-  assert(quarantined.start()==
-         execution_projection::PartitionStorageStartStatusV1::SourceUnavailable);
+  trading_sim::PreallocatedRiskOmsV1 quarantined_state(1,2,3,3,5,1,2,1);
+  assert(quarantined_state.preload_limit({1,10,99},4));
+  assert(quarantined_state.preload_order(
+      {1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(quarantined_state.preload_order(
+      {1,903,1,10,7,99,8,contracts::Side::Buy}));
+  assert(quarantined_state.seal());
+  trading_sim::AsyncRiskOmsJournalWorkerV1 quarantined_grc1(
+      grc1_path,{7,11,*fingerprint},2,2,4);
+  trading_sim::CommitGateV1 quarantined_old_gate(
+      quarantined_state,trading_sim::make_grc1_worker_port(quarantined_grc1),7,11);
+  execution_projection::AppliedIngressProjectionV1 quarantined_projection(
+      quarantined_state,stream,source_file);
+  execution_projection::Grc2CommitGateV1 quarantined_gate(
+      quarantined_state,quarantined_projection,quarantined,binding,*predecessor);
+  execution_projection::CausalRecoveryV1 quarantined_recovery(
+      quarantined_state,quarantined_old_gate,quarantined_grc1,quarantined,
+      quarantined_projection,quarantined_gate,binding,route_path,registry,*manifest);
+  assert(quarantined_recovery.recover(
+             execution_projection::CausalRecoveryCaptureV1::SettlementEvidence)==
+         execution_projection::CausalRecoveryStatusV1::SourceUnavailable &&
+         !quarantined_recovery.settlement_evidence());
   assert(quarantined.recovered_ingress().empty() &&
          quarantined.recovered_resolved().empty() &&
          quarantined.recovered_source_cuts().empty());
