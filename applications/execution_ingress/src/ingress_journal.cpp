@@ -1,5 +1,6 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 
@@ -23,6 +24,7 @@ namespace {
 
 using runtime::journal_read_exact_v1;
 using runtime::journal_write_exact_v1;
+using runtime::JournalFrameStatusV1;
 
 constexpr std::array<std::uint8_t, 4> kMagic{'G', 'T', 'W', '1'};
 constexpr std::uint16_t kCurrentFormatVersion = 2;
@@ -35,7 +37,7 @@ constexpr std::uint8_t kRawUnclassifiedKind = 6;
 constexpr std::uint8_t kEconomicAuthorizedKind = 7;
 constexpr std::uint8_t kReconciledEconomicKind = 8;
 constexpr std::uint8_t kStrictTradePolicyKind = 9;
-constexpr std::uint32_t kCommitMarker = 0x434f4d54;
+constexpr std::uint32_t kCommitMarker=runtime::kJournalCommitMarkerV1;
 constexpr std::size_t kHeaderSize = 18;
 constexpr std::size_t kPayloadSize = 133;
 constexpr std::size_t kTrailerSize = 8;
@@ -53,6 +55,22 @@ constexpr std::size_t kV8FrameSize=kHeaderSize+1+4*8+kTrailerSize;
 constexpr std::size_t kMaxReconciliationAuthorityBytes=4096;
 constexpr std::size_t kV9FixedSize=kHeaderSize+1+2+9*8+2*4+4+kTrailerSize;
 constexpr std::size_t kV10FrameSize=kHeaderSize+1+3*8+kTrailerSize;
+JournalFrameStatusV1 validate_frame(std::uint16_t version,
+                                    std::uint32_t size) noexcept {
+  constexpr std::array sizes{std::size_t{},kV1FrameSize,kV2FrameSize,
+      kV3FrameSize,kV4FrameSize,kV5FrameSize,kV6FrameSize,kV7FrameSize,
+      kV8FrameSize,std::size_t{},kV10FrameSize};
+  if (version==0 || version>=sizes.size())
+    return JournalFrameStatusV1::UnsupportedVersion;
+  const bool valid=version==9 ?
+      size>kV9FixedSize && size<=kV9FixedSize+kMaxReconciliationAuthorityBytes :
+      size==sizes[version];
+  return valid ? JournalFrameStatusV1::Frame : JournalFrameStatusV1::Corrupt;
+}
+constexpr runtime::JournalReplayLayoutV1 kJournalLayout{
+    kMagic,8,kHeaderSize,kV9FixedSize+kMaxReconciliationAuthorityBytes,
+    validate_frame};
+
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -123,20 +141,8 @@ bool get_i64(const std::vector<std::uint8_t>& bytes, std::size_t& cursor,
   return true;
 }
 
-void update_checksum(std::uint32_t& crc,const std::uint8_t* bytes,
-                     std::size_t size) noexcept {
-  for (std::size_t i = 0; i < size; ++i) {
-    crc ^= bytes[i];
-    for (int bit = 0; bit < 8; ++bit) {
-      const std::uint32_t mask = 0U - (crc & 1U);
-      crc = (crc >> 1U) ^ (0xedb88320U & mask);
-    }
-  }
-}
-std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
-  std::uint32_t crc = 0xffffffffU;
-  update_checksum(crc,bytes,size);
-  return ~crc;
+std::uint32_t checksum(const std::uint8_t* bytes,std::size_t size) noexcept {
+  return runtime::journal_crc32_v1({bytes,size});
 }
 // The framed CRC has a fixed residue for equal-length valid frames.
 // Keep an independent in-memory fingerprint alongside the protocol CRC.
@@ -154,7 +160,7 @@ std::optional<std::uint32_t> checksum_prefix(int descriptor,
   struct stat info{};
   if (::fstat(descriptor,&info)!=0 || info.st_size<0 ||
       static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
-  std::uint32_t crc=0xffffffffU;
+  runtime::JournalCrc32V1 crc;
   if (fingerprint) *fingerprint=kFingerprintSeed;
   std::array<std::uint8_t,4096> bytes{};
   std::uint64_t at{};
@@ -166,13 +172,13 @@ std::optional<std::uint32_t> checksum_prefix(int descriptor,
     if (count<0 && errno==EINTR) continue;
     if (count<=0) return std::nullopt;
     const auto read=static_cast<std::size_t>(count);
-    update_checksum(crc,bytes.data(),read);
+    crc.update({bytes.data(),read});
     if (fingerprint) update_fingerprint(*fingerprint,bytes.data(),read);
     at+=static_cast<std::uint64_t>(count);
   }
   if (::fstat(descriptor,&info)!=0 || info.st_size<0 ||
       static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
-  return ~crc;
+  return crc.value();
 }
 
 std::vector<std::uint8_t> encode(const TradeReportV1& report,
@@ -999,42 +1005,13 @@ ExecutionIngressJournal::observed_raw_corrections(
   bool strict_policy=false;
   bool legacy_trade_without_admission=false;
   while (cursor<size) {
-    if (size-cursor<kHeaderSize) { close_fd(); return std::nullopt; }
-    std::array<std::uint8_t,kHeaderSize> header{};
-    if (!journal_read_exact_v1(fd,cursor,header.data(),header.size()) ||
-        !std::equal(kMagic.begin(),kMagic.end(),header.begin())) {
+    const auto saved=runtime::read_journal_frame_v1(fd,cursor,size,kJournalLayout);
+    if (saved.status!=JournalFrameStatusV1::Frame) {
       close_fd(); return std::nullopt;
     }
-    const std::vector<std::uint8_t> h(header.begin(),header.end());
-    std::size_t at=4;
-    std::uint32_t frame_size{};
-    std::uint16_t version{};
-    if (!get_u32(h,at,frame_size) || !get_u16(h,at,version)) {
-      close_fd(); return std::nullopt;
-    }
-    const auto expected=version==1?kV1FrameSize:
-        version==2?kV2FrameSize:version==3?kV3FrameSize:
-        version==4?kV4FrameSize:version==5?kV5FrameSize:
-        version==6?kV6FrameSize:version==7?kV7FrameSize:
-        version==8?kV8FrameSize:version==9?frame_size:
-        version==10?kV10FrameSize:0;
-    if (!expected || frame_size!=expected || frame_size>size-cursor ||
-        (version==9 && (frame_size<kV9FixedSize+1 ||
-                        frame_size>kV9FixedSize+
-                            kMaxReconciliationAuthorityBytes))) {
-      close_fd(); return std::nullopt;
-    }
-    std::vector<std::uint8_t> frame(frame_size);
-    if (!journal_read_exact_v1(fd,cursor,frame.data(),frame.size())) {
-      close_fd(); return std::nullopt;
-    }
-    at=frame_size-kTrailerSize;
-    std::uint32_t stored{},marker{};
-    if (!get_u32(frame,at,stored) || !get_u32(frame,at,marker) ||
-        marker!=kCommitMarker ||
-        stored!=checksum(frame.data(),frame_size-kTrailerSize)) {
-      close_fd(); return std::nullopt;
-    }
+    const auto& frame=saved.bytes;
+    const auto version=saved.version;
+    const auto frame_size=static_cast<std::uint32_t>(frame.size());
     if (pending_raw && version!=8 && version!=9) {
       close_fd(); return std::nullopt;
     }
@@ -1193,93 +1170,30 @@ void ExecutionIngressJournal::recover() {
   }
   const auto file_size = static_cast<std::uint64_t>(info.st_size);
   std::uint64_t cursor = 0;
-  std::uint32_t parsed_crc=0xffffffffU;
+  runtime::JournalCrc32V1 parsed_crc;
   auto parsed_fingerprint=kFingerprintSeed;
   bool truncated_tail = false;
   bool legacy_trade_without_admission=false;
 
   while (cursor < file_size) {
-    const std::uint64_t remaining = file_size - cursor;
-    if (remaining < 8) {
-      truncated_tail = true;
+    const auto saved=runtime::read_journal_frame_v1(
+        descriptor_,cursor,file_size,kJournalLayout);
+    if (saved.status==JournalFrameStatusV1::TornTail) {
+      truncated_tail=true;
       break;
     }
-
-    std::array<std::uint8_t, 8> prefix{};
-    if (!journal_read_exact_v1(descriptor_, cursor, prefix.data(), prefix.size())) {
-      fail(JournalRecoveryStatus::IoError);
+    if (saved.status!=JournalFrameStatusV1::Frame) {
+      fail(saved.status==JournalFrameStatusV1::IoError ?
+          JournalRecoveryStatus::IoError :
+          saved.status==JournalFrameStatusV1::UnsupportedVersion ?
+              JournalRecoveryStatus::UnsupportedVersion :
+              JournalRecoveryStatus::CorruptJournal);
       return;
     }
-    if (!std::equal(kMagic.begin(), kMagic.end(), prefix.begin())) {
-      fail(JournalRecoveryStatus::CorruptJournal);
-      return;
-    }
-    std::size_t prefix_cursor = 4;
-    std::uint32_t frame_size{};
-    if (!get_u32(std::vector<std::uint8_t>(prefix.begin(), prefix.end()),
-                 prefix_cursor, frame_size)) {
-      fail(JournalRecoveryStatus::CorruptJournal);
-      return;
-    }
-    if (remaining < kHeaderSize) {
-      truncated_tail = true;
-      break;
-    }
-
-    std::array<std::uint8_t, kHeaderSize> header{};
-    if (!journal_read_exact_v1(descriptor_, cursor, header.data(), header.size())) {
-      fail(JournalRecoveryStatus::IoError);
-      return;
-    }
-    std::size_t header_cursor = 8;
-    std::uint16_t version{};
-    const std::vector<std::uint8_t> header_bytes(header.begin(), header.end());
-    if (!get_u16(header_bytes, header_cursor, version)) {
-      fail(JournalRecoveryStatus::CorruptJournal);
-      return;
-    }
-    if (version != 1 && version != 2 && version != 3 && version != 4 &&
-        version != 5 && version != 6 && version != 7 && version != 8 &&
-        version != 9 && version != 10) {
-      fail(JournalRecoveryStatus::UnsupportedVersion);
-      return;
-    }
-    const auto expected_size = version == 1 ? kV1FrameSize :
-                               version == 2 ? kV2FrameSize :
-                               version == 3 ? kV3FrameSize :
-                               version == 4 ? kV4FrameSize :
-                               version == 5 ? kV5FrameSize :
-                               version == 6 ? kV6FrameSize :
-                               version == 7 ? kV7FrameSize :
-                               version == 8 ? kV8FrameSize :
-                               version == 10 ? kV10FrameSize : frame_size;
-    if (frame_size != expected_size ||
-        (version==9 && (frame_size<kV9FixedSize+1 ||
-                        frame_size>kV9FixedSize+
-                            kMaxReconciliationAuthorityBytes))) {
-      fail(JournalRecoveryStatus::CorruptJournal);
-      return;
-    }
-    if (remaining < frame_size) {
-      truncated_tail = true;
-      break;
-    }
-
-    std::vector<std::uint8_t> frame(frame_size);
-    if (!journal_read_exact_v1(descriptor_, cursor, frame.data(), frame.size())) {
-      fail(JournalRecoveryStatus::IoError);
-      return;
-    }
-    std::size_t trailer_cursor = frame_size - kTrailerSize;
-    std::uint32_t stored_checksum{};
-    std::uint32_t marker{};
-    if (!get_u32(frame, trailer_cursor, stored_checksum) ||
-        !get_u32(frame, trailer_cursor, marker) || marker != kCommitMarker ||
-        stored_checksum != checksum(frame.data(), frame_size - kTrailerSize)) {
-      fail(JournalRecoveryStatus::CorruptJournal);
-      return;
-    }
-    update_checksum(parsed_crc,frame.data(),frame.size());
+    const auto& frame=saved.bytes;
+    const auto version=saved.version;
+    const auto frame_size=static_cast<std::uint32_t>(frame.size());
+    parsed_crc.update(frame);
     update_fingerprint(parsed_fingerprint,frame.data(),frame.size());
 
     if (pending_ && pending_->raw_unclassified &&
@@ -1530,7 +1444,7 @@ void ExecutionIngressJournal::recover() {
     std::uint64_t retained_fingerprint{};
     const auto retained=checksum_prefix(descriptor_,cursor,&retained_fingerprint);
     struct stat current{};
-    if (!retained || *retained!=~parsed_crc ||
+    if (!retained || *retained!=parsed_crc.value() ||
         retained_fingerprint!=parsed_fingerprint ||
         !same_file_at_path(descriptor_,path_) ||
         ::fstat(descriptor_,&current)!=0 || current.st_size!=info.st_size ||
@@ -1553,7 +1467,7 @@ void ExecutionIngressJournal::recover() {
     fail(JournalRecoveryStatus::CorruptJournal);
     return;
   }
-  observed_wal_cut_=RawCorrectionDiskCut{cursor,~parsed_crc};
+  observed_wal_cut_=RawCorrectionDiskCut{cursor,parsed_crc.value()};
   observed_wal_fingerprint_=parsed_fingerprint;
   if (!wal_cut_matches()) {
     fail(JournalRecoveryStatus::IoError); return;
@@ -2107,7 +2021,7 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
   cuts.reserve(complete_prefix_offsets_.size());
   std::array<std::uint8_t,4096> bytes{};
   std::uint64_t at{};
-  std::uint32_t running=0xffffffffU;
+  runtime::JournalCrc32V1 running;
   auto fingerprint=kFingerprintSeed;
   std::uint64_t prior_offset{};
   for (const auto& [sequence,offset]:complete_prefix_offsets_) {
@@ -2122,12 +2036,12 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
       if (count<0 && errno==EINTR) continue;
       if (count<=0) return std::nullopt;
       const auto read=static_cast<std::size_t>(count);
-      update_checksum(running,bytes.data(),read);
+      running.update({bytes.data(),read});
       update_fingerprint(fingerprint,bytes.data(),read);
       at+=static_cast<std::uint64_t>(count);
       if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
     }
-    cuts.push_back({sequence,offset,~running});
+    cuts.push_back({sequence,offset,running.value()});
     prior_offset=offset;
   }
   while (at<observed_wal_cut_->size) {
@@ -2138,12 +2052,12 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
     if (count<0 && errno==EINTR) continue;
     if (count<=0) return std::nullopt;
     const auto read=static_cast<std::size_t>(count);
-    update_checksum(running,bytes.data(),read);
+    running.update({bytes.data(),read});
     update_fingerprint(fingerprint,bytes.data(),read);
     at+=static_cast<std::uint64_t>(count);
     if (bytes_scanned) *bytes_scanned+=static_cast<std::uint64_t>(count);
   }
-  if (~running!=observed_wal_cut_->checksum ||
+  if (running.value()!=observed_wal_cut_->checksum ||
       fingerprint!=observed_wal_fingerprint_ ||
       !reconciliation_authority_matches() ||
       !same_file_at_path(descriptor_,path_) ||

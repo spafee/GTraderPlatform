@@ -1,5 +1,6 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
@@ -16,15 +17,26 @@
 namespace gtrader::oms {
 namespace {
 
-using runtime::journal_read_exact_v1;
 using runtime::journal_write_exact_v1;
+using runtime::JournalFrameStatusV1;
 
 constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
 constexpr std::uint32_t kFrameSize = 100;
 constexpr std::uint16_t kVersion = 5;
 constexpr std::uint32_t kReplaceFrameSize=140;
 constexpr std::uint32_t kCancelFrameSize=180;
-constexpr std::uint32_t kCommitMarker = 0x434f4d54;
+constexpr std::uint32_t kCommitMarker=runtime::kJournalCommitMarkerV1;
+JournalFrameStatusV1 validate_frame(std::uint16_t version,
+                                    std::uint32_t size) noexcept {
+  if (version<1 || version>7) return JournalFrameStatusV1::UnsupportedVersion;
+  const auto expected=version==7 ? kCancelFrameSize :
+                       version==6 ? kReplaceFrameSize : kFrameSize;
+  return size==expected ? JournalFrameStatusV1::Frame :
+                          JournalFrameStatusV1::Corrupt;
+}
+constexpr runtime::JournalReplayLayoutV1 kJournalLayout{
+    kMagic,12,12,kCancelFrameSize,validate_frame};
+
 
 void put_u16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
   bytes.push_back(static_cast<std::uint8_t>(value >> 8U));
@@ -41,32 +53,10 @@ void put_u64(std::vector<std::uint8_t>& bytes, std::uint64_t value) {
     bytes.push_back(static_cast<std::uint8_t>(value >> shift));
 }
 
-std::uint16_t u16_at(const std::vector<std::uint8_t>& bytes, std::size_t at) {
-  return static_cast<std::uint16_t>((bytes[at] << 8U) | bytes[at + 1]);
-}
-
-std::uint32_t u32_at(const std::vector<std::uint8_t>& bytes, std::size_t at) {
-  std::uint32_t value = 0;
-  for (std::size_t i = 0; i < 4; ++i) value = (value << 8U) | bytes[at + i];
-  return value;
-}
-
 std::uint64_t u64_at(const std::vector<std::uint8_t>& bytes, std::size_t at) {
   std::uint64_t value = 0;
   for (std::size_t i = 0; i < 8; ++i) value = (value << 8U) | bytes[at + i];
   return value;
-}
-
-std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
-  std::uint32_t crc = 0xffffffffU;
-  for (std::size_t i = 0; i < size; ++i) {
-    crc ^= bytes[i];
-    for (int bit = 0; bit < 8; ++bit) {
-      const std::uint32_t mask = 0U - (crc & 1U);
-      crc = (crc >> 1U) ^ (0xedb88320U & mask);
-    }
-  }
-  return ~crc;
 }
 
 bool sync_parent(const std::filesystem::path& path) noexcept {
@@ -104,7 +94,7 @@ std::vector<std::uint8_t> encode(std::uint8_t type,
   for (std::size_t i=0;i<(cancelling ? 20U :
                           (replacing ? 15U : 10U));++i)
     put_u64(bytes,args[i]);
-  put_u32(bytes, checksum(bytes.data(), bytes.size()));
+  put_u32(bytes, runtime::journal_crc32_v1(bytes));
   put_u32(bytes, kCommitMarker);
   return bytes;
 }
@@ -170,36 +160,21 @@ void DurableReservationLedger::recover() {
   }
   const auto file_size = static_cast<std::uint64_t>(info.st_size);
   std::uint64_t offset = 0;
-  while (file_size - offset >= 12) {
-    std::vector<std::uint8_t> header(12);
-    if (!journal_read_exact_v1(descriptor_,offset,header.data(),header.size())) {
-      fail(OmsRecoveryStatus::IoError);
+  while (offset<file_size) {
+    const auto saved=runtime::read_journal_frame_v1(
+        descriptor_,offset,file_size,kJournalLayout);
+    if (saved.status==JournalFrameStatusV1::TornTail) break;
+    if (saved.status!=JournalFrameStatusV1::Frame) {
+      fail(saved.status==JournalFrameStatusV1::IoError ?
+          OmsRecoveryStatus::IoError :
+          saved.status==JournalFrameStatusV1::UnsupportedVersion ?
+              OmsRecoveryStatus::UnsupportedVersion :
+              OmsRecoveryStatus::CorruptJournal);
       return;
     }
-    if (!std::equal(kMagic.begin(),kMagic.end(),header.begin())) {
-      fail(OmsRecoveryStatus::CorruptJournal);
-      return;
-    }
-    const auto version=u16_at(header,8);
-    if (version<1 || version>7) {
-      fail(OmsRecoveryStatus::UnsupportedVersion);
-      return;
-    }
-    const auto frame_size=version==7 ? kCancelFrameSize :
-                          (version==6 ? kReplaceFrameSize : kFrameSize);
-    if (u32_at(header,4)!=frame_size) {
-      fail(OmsRecoveryStatus::CorruptJournal);
-      return;
-    }
-    if (file_size-offset<frame_size) break;
-    std::vector<std::uint8_t> frame(frame_size);
-    if (!journal_read_exact_v1(descriptor_, offset, frame.data(), frame.size())) {
-      fail(OmsRecoveryStatus::IoError);
-      return;
-    }
-    if (u32_at(frame,frame_size-8) !=
-            checksum(frame.data(),frame_size-8) ||
-        u32_at(frame,frame_size-4) != kCommitMarker || frame[10] < 1 ||
+    const auto& frame=saved.bytes;
+    const auto version=saved.version;
+    if (frame[10] < 1 ||
         (version==7 ? frame[10]!=17 :
          version==6 ? frame[10]!=16 :
          frame[10] > (version==5 ? 15 : version==4 ? 13 :
@@ -217,7 +192,7 @@ void DurableReservationLedger::recover() {
       fail(OmsRecoveryStatus::ReplayConflict);
       return;
     }
-    offset += frame_size;
+    offset += frame.size();
   }
   if (offset < file_size) {
     if (::ftruncate(descriptor_, static_cast<off_t>(offset)) != 0 ||

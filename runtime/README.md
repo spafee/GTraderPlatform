@@ -8,7 +8,7 @@ library.
 The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
 `HotPathIoScopeV1`, `SingleProducerAdmissionV1` and the Journal File I/O
-functions. The runtime leaves event meanings, business state and
+and framed replay functions. The runtime leaves event meanings, business state and
 durability to its caller. POSIX retirement fencing and the simulated epoch
 fence are internal to the platform build.
 
