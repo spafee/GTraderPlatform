@@ -1,5 +1,6 @@
 #include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
 #include <gtrader/runtime/simulated_receiver_authority_v1.hpp>
+#include <gtrader/runtime/simulated_durable_receiver_authority_v1.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -688,7 +689,89 @@ void separate_receivers_require_shared_authority() {
   assert(authority.effect_count()==2);
 }
 
+void durable_receiver_authority_rejects_stale_prefix_after_restart() {
+  const SimulatedFenceScopeV1 scope{51,52,53};
+  const auto path=new_path();
+  SimulatedDurableReceiverAuthorityV1 first(path,scope,
+      SimulatedFenceOpenV1::CreateNew);
+  SimulatedDurableReceiverAuthorityV1 second(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  assert(first.healthy() && second.healthy());
+  const auto empty=first.prefix();
+  assert(empty && empty->term==0 && empty->effects.empty());
+  const auto empty_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(empty_file,*empty));
+  const auto term1=first.promote(0,101,empty_file);
+  assert(term1 && *term1==1);
+  const SimulatedFenceTokenV1 writer{scope,7,901};
+  assert(first.submit(101,*term1,writer,55,"first")==
+         SimulatedFenceSubmitV1::Applied);
+  assert(!second.promote(1,102,empty_file));
+  const auto stale=second.prefix();
+  assert(stale && stale->term==1 && stale->effects.size()==1);
+  const auto stale_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(stale_file,*stale));
+  assert(first.submit(101,*term1,writer,54,"second")==
+         SimulatedFenceSubmitV1::Applied);
+  assert(!second.promote(1,102,stale_file));
+  const auto current=second.prefix();
+  assert(current && current->term==1 && current->effects.size()==2 &&
+         current->effects[0].first==55 && current->effects[1].first==54);
+  auto reordered=*current;
+  std::swap(reordered.effects[0],reordered.effects[1]);
+  const auto reordered_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(reordered_file,reordered));
+  assert(!second.promote(1,102,reordered_file));
+  const auto current_file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(current_file,*current));
+  const auto term2=second.promote(1,102,current_file);
+  assert(term2 && *term2==2);
+  assert(!first.promote(1,103,current_file));
+  assert(first.submit(101,*term1,writer,56,"stale")==
+         SimulatedFenceSubmitV1::Fenced);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    SimulatedDurableReceiverAuthorityV1 other_process(path,scope,
+        SimulatedFenceOpenV1::RecoverExistingDurably);
+    const auto result=other_process.submit(101,*term1,writer,56,"stale");
+    ::_exit(other_process.healthy() &&
+            result==SimulatedFenceSubmitV1::Fenced ? 0 : 1);
+  }
+  int child_status{};
+  assert(::waitpid(child,&child_status,0)==child);
+  assert(WIFEXITED(child_status) && WEXITSTATUS(child_status)==0);
+  assert(second.submit(102,*term2,writer,55,"first")==
+         SimulatedFenceSubmitV1::Replay);
+  assert(second.submit(102,*term2,writer,55,"changed")==
+         SimulatedFenceSubmitV1::Conflict);
+  const SimulatedFenceTokenV1 wrong_writer{{51,52,54},7,901};
+  assert(second.submit(102,*term2,wrong_writer,57,"wrong scope")==
+         SimulatedFenceSubmitV1::Fenced);
+  SimulatedDurableReceiverAuthorityV1 reopened(path,scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
+  const auto recovered=reopened.prefix();
+  assert(reopened.healthy() && recovered && recovered->term==2 &&
+         recovered->effects==current->effects);
+  const auto moved=std::filesystem::path(path.string()+".moved");
+  std::filesystem::rename(path,moved);
+  assert(reopened.submit(102,*term2,writer,58,"unavailable")==
+         SimulatedFenceSubmitV1::Unavailable);
+  assert(!reopened.healthy());
+}
+
+void candidate_prefix_represents_more_than_1024_effects() {
+  SimulatedReceiverPrefixV1 prefix{{61,62,63},4,{}};
+  for (std::uint64_t id=1;id<=1025;++id)
+    prefix.effects.emplace_back(id,"effect");
+  const auto file=new_prefix_path();
+  assert(SimulatedReceiverPrefixFileV1::publish(file,prefix));
+  assert(SimulatedReceiverPrefixFileV1::read(file)==prefix);
+}
+
 int main() {
+  candidate_prefix_represents_more_than_1024_effects();
+  durable_receiver_authority_rejects_stale_prefix_after_restart();
   separate_receivers_require_shared_authority();
   basic_recovery();
   living_old_owner_is_fenced();
