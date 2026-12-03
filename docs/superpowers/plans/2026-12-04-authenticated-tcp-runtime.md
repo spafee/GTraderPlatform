@@ -38,9 +38,9 @@
 
 ## Task 1: Crypto and connected-socket preflight
 
-- [ ] Add a failing Runtime test for known HMAC, wrong-key comparison, OS nonce generation and absence of a crypto backend.
-- [ ] Implement the internal crypto functions and AF_INET/AF_INET6 SOCK_STREAM preflight; never accept AF_UNIX as the TCP peer.
-- [ ] Build and run the focused test on local macOS and compile the no-backend branch. Commit the reviewed change.
+- [x] Add a failing Runtime test for known HMAC, wrong-key comparison, OS nonce generation and absence of a crypto backend.
+- [x] Implement the internal crypto functions and AF_INET/AF_INET6 SOCK_STREAM preflight; never accept AF_UNIX as the TCP peer.
+- [x] Build and run the focused test on local macOS and compile the no-backend branch. Commit the reviewed change.
 
 ## Task 2: Mutual handshake
 

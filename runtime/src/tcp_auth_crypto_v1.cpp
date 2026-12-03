@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #if defined(GTRADER_TCP_AUTH_CRYPTO_AVAILABLE) && defined(__APPLE__)
 #include <CommonCrypto/CommonHMAC.h>
@@ -69,6 +72,34 @@ bool tcp_auth_equal_v1(std::span<const std::uint8_t> left,
 void tcp_auth_clear_v1(void* data, std::size_t size) noexcept {
   volatile auto* bytes = static_cast<volatile std::uint8_t*>(data);
   while (size-- != 0) *bytes++ = 0;
+}
+
+bool tcp_auth_prepare_socket_v1(int descriptor) noexcept {
+  int type = 0;
+  socklen_t type_size = sizeof(type);
+  sockaddr_storage local{};
+  sockaddr_storage peer{};
+  socklen_t local_size = sizeof(local);
+  socklen_t peer_size = sizeof(peer);
+  if (descriptor < 0 ||
+      ::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &type_size) != 0 ||
+      type != SOCK_STREAM ||
+      ::getsockname(descriptor, reinterpret_cast<sockaddr*>(&local), &local_size) != 0 ||
+      ::getpeername(descriptor, reinterpret_cast<sockaddr*>(&peer), &peer_size) != 0 ||
+      (local.ss_family != AF_INET && local.ss_family != AF_INET6) ||
+      peer.ss_family != local.ss_family) return false;
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+  const int enabled = 1;
+  if (::setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+                   sizeof(enabled)) != 0) return false;
+#elif !defined(MSG_NOSIGNAL)
+#error Authenticated TCP requires a per-socket or per-send SIGPIPE guard
+#endif
+  const int file_flags = ::fcntl(descriptor, F_GETFL);
+  const int descriptor_flags = ::fcntl(descriptor, F_GETFD);
+  return file_flags >= 0 && descriptor_flags >= 0 &&
+         ::fcntl(descriptor, F_SETFL, file_flags | O_NONBLOCK) == 0 &&
+         ::fcntl(descriptor, F_SETFD, descriptor_flags | FD_CLOEXEC) == 0;
 }
 
 }  // namespace gtrader::runtime::detail

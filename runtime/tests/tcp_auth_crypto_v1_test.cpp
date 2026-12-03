@@ -4,8 +4,47 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace {
+void test_tcp_preflight() {
+  using gtrader::runtime::detail::tcp_auth_prepare_socket_v1;
+  int unix_pair[2]{};
+  assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, unix_pair) == 0);
+  assert(!tcp_auth_prepare_socket_v1(unix_pair[0]));
+  ::close(unix_pair[0]);
+  ::close(unix_pair[1]);
+
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(listener >= 0 && client >= 0);
+  assert(!tcp_auth_prepare_socket_v1(listener));
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  assert(::listen(listener, 1) == 0);
+  socklen_t size = sizeof(address);
+  assert(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+  assert(::connect(client, reinterpret_cast<sockaddr*>(&address), size) == 0);
+  const int accepted = ::accept(listener, nullptr, nullptr);
+  assert(accepted >= 0);
+  assert(tcp_auth_prepare_socket_v1(client));
+  assert(tcp_auth_prepare_socket_v1(accepted));
+  assert((::fcntl(client, F_GETFL) & O_NONBLOCK) != 0);
+  assert((::fcntl(client, F_GETFD) & FD_CLOEXEC) != 0);
+  ::close(accepted);
+  ::close(client);
+  ::close(listener);
+}
+}  // namespace
 
 int main() {
+  test_tcp_preflight();
   using namespace gtrader::runtime::detail;
   std::array<std::uint8_t,20> key{};
   key.fill(0x0b);
