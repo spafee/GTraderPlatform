@@ -244,6 +244,7 @@ void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Hist
   strategy_sim::StrategyQuoteEventLoopV1 strategy(
       dir/"decision.gqd",writer_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
+  if (live) assert(strategy.enable_fresh_candidates(4096));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
   const auto record_candidate=[&](const strategy_sim::NormalizedTopOfBookV1& top,
@@ -256,7 +257,7 @@ void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Hist
     });
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
-           decision->decision.intent && decision->fresh_candidate);
+           decision->decision.intent && decision->fresh_candidate.has_value()==live);
     return *decision;
   };
   const strategy_sim::NormalizedTopOfBookV1 quote{

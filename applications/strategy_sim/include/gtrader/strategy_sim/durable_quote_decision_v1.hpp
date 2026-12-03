@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sys/types.h>
@@ -101,11 +102,12 @@ public:
       std::size_t index) const;
   [[nodiscard]] bool verifies_candidate(
       const DurableCandidateReceiptV1& receipt) const;
-  // Call on the journal owner. Only appends acknowledged by this owner using
-  // native writes and syncs qualify. Inspect recovered records via
-  // candidate_receipt().
+  // Call on the journal owner. Only native appends acknowledged by this owner
+  // qualify. max_prefix_bytes bounds the exact copied prefix. Inspect recovered
+  // records via candidate_receipt().
   [[nodiscard]] std::optional<TrustedDurableCandidateReceiptV1>
-  trusted_candidate_receipt(std::size_t index) const;
+  trusted_candidate_receipt(std::size_t index,std::size_t max_prefix_bytes=
+      std::numeric_limits<std::size_t>::max()) const;
   // Storage-side read of a fixed prefix while the writer can append. Requires
   // the expected paths and config. Routing still requires a verified current
   // reference and separate route authorization.
