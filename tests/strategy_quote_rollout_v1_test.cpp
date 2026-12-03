@@ -1,5 +1,6 @@
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/durable_rollout_policy_v1.hpp>
+#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #ifdef GTRADER_PLUGIN_SHA256_AVAILABLE
 #include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -114,6 +116,22 @@ ArtifactSha256V1 digest_of(const fs::path& path) {
   assert(detail::quote_signal_sha256_fd_v1(fd,digest));
   assert(::close(fd)==0);
   return digest;
+}
+
+PluginDecisionBindingV1 promotion_binding_for(const fs::path& decision_path,
+    const fs::path& approval_path,const ArtifactSha256V1& artifact) {
+  const int fd=::open(decision_path.c_str(),O_RDONLY|O_CLOEXEC);
+  assert(fd>=0);
+  struct stat info{};
+  std::array<std::uint8_t,276> header{};
+  assert(::fstat(fd,&info)==0 &&
+         ::pread(fd,header.data(),header.size(),0)==
+             static_cast<ssize_t>(header.size()) && ::close(fd)==0);
+  const auto approval=DurableRolloutApprovalV1::read(approval_path);
+  assert(approval);
+  return {kScope,decision_path,static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),header,approval_path,*approval,
+      artifact};
 }
 
 std::string bytes(const fs::path& path) {
@@ -305,6 +323,18 @@ int main(int argc,char** argv) {
         *promoted.promoted_candidate->raw_record);
     assert(raw && raw->record_index==3 &&
            raw->record.decision.status==QuoteDecisionStatusV1::Candidate);
+    const auto binding=promotion_binding_for(promoted_dir/"decision.gqd",
+        approval,artifact);
+    const auto pair=read_promoted_candidate_pair_v1(promoted_journal,binding,
+        kConfig,reference_path,promoted.promoted_candidate->receipt,
+        *promoted.promoted_candidate->raw_record);
+    assert(pair && pair->qd_index==3 && pair->intent &&
+           pair->intent->intent_id==promoted.decision.intent->intent_id);
+    auto wrong_config=kConfig;
+    ++wrong_config.lots;
+    assert(!read_promoted_candidate_pair_v1(promoted_journal,binding,
+        wrong_config,reference_path,promoted.promoted_candidate->receipt,
+        *promoted.promoted_candidate->raw_record));
     assert(!loop.stop() && fs::exists(promoted_journal));
     assert(!strategy_sim::DurableQuoteDecisionV1::read_quote_record_prefix(
         promoted_dir/"decision.gqd",kConfig,reference_path,
@@ -368,6 +398,13 @@ int main(int argc,char** argv) {
           *created.promoted_candidate->raw_record);
       assert(raw && raw->record_index==3 &&
              raw->record.decision.status==QuoteDecisionStatusV1::NoSignal);
+      const auto binding=promotion_binding_for(promoted_dir/"decision.gqd",
+          approval,digest);
+      const auto pair=read_promoted_candidate_pair_v1(gqp,binding,
+          no_builtin_signal,reference_path,created.promoted_candidate->receipt,
+          *created.promoted_candidate->raw_record);
+      assert(pair && pair->qd_index==3 && pair->intent &&
+             pair->intent->intent_id==created.decision.intent->intent_id);
       assert(!loop.stop());
     }
     {

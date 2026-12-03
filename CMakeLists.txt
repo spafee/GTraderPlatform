@@ -279,6 +279,7 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
+  applications/strategy_sim/src/promoted_decision_pair_v1.cpp
   applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
