@@ -304,7 +304,9 @@ bool StrategyQuoteEventLoopV1::enable_recovered_history(
 
 std::optional<RecoveredQuoteHistoryProofV1>
 StrategyQuoteEventLoopV1::recovered_history_proof() const noexcept {
-  if (startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::Ready ||
+  const auto status=startup_.load(std::memory_order_acquire);
+  if ((status!=StrategyQuoteStartStatusV1::Ready &&
+       status!=StrategyQuoteStartStatusV1::RecoveryOnly) ||
       !recovered_history_ || !recovered_history_->writer_active())
     return std::nullopt;
   return recovered_history_;
@@ -312,7 +314,9 @@ StrategyQuoteEventLoopV1::recovered_history_proof() const noexcept {
 
 std::optional<RecoveredPluginDecisionHistoryProofV1>
 StrategyQuoteEventLoopV1::recovered_promotion_history_proof() const noexcept {
-  if (startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::Ready ||
+  const auto status=startup_.load(std::memory_order_acquire);
+  if ((status!=StrategyQuoteStartStatusV1::Ready &&
+       status!=StrategyQuoteStartStatusV1::RecoveryOnly) ||
       !promotion_history_ || !promotion_history_->writer_active())
     return std::nullopt;
   return promotion_history_;
@@ -523,25 +527,32 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       return;
     }
     std::unique_ptr<DurablePluginDecisionV1> promotion;
+    bool recovery_only=false;
     if (rollout_ && !rollout_->promotion_journal_path.empty()) {
       const auto latest=rollout.policy_for(
           std::numeric_limits<std::uint64_t>::max());
       if (!latest || !rollout.confirmation()) {
         signal(Status::Unavailable); return;
       }
-      const bool historical=latest->stage==RolloutStageV1::BuiltinRollback &&
-          mode_==DecisionJournalOpenModeV1::RecoverExisting;
-      if (latest->stage!=RolloutStageV1::OfflinePromoted && !historical) {
-        signal(Status::Unavailable); return;
-      }
       const PluginDecisionRecoveryApprovalV1 current{
           rollout_->approval_path,*rollout.confirmation()};
-      const auto binding=historical ?
+      const auto historical_binding=
+          mode_==DecisionJournalOpenModeV1::RecoverExisting ?
           DurablePluginDecisionV1::recover_historical_binding(
               rollout_->promotion_journal_path,
               {config_.source.tenant,config_.source.feed,
                config_.source.partition,config_.source.epoch,
                config_.venue,config_.instrument},path_,current) :
+          std::nullopt;
+      const bool historical=historical_binding &&
+          historical_binding->approval!=current.cut;
+      if (latest->stage!=RolloutStageV1::OfflinePromoted && !historical) {
+        signal(Status::Unavailable); return;
+      }
+      recovery_only=historical &&
+          latest->stage==RolloutStageV1::OfflinePromoted;
+      const auto binding=historical ?
+          historical_binding :
           promotion_binding(path_,config_,*rollout_,
               *rollout.confirmation(),latest->expected_artifact_sha256);
       if (!binding) { signal(Status::Unavailable); return; }
@@ -591,6 +602,12 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
           return;
         }
       }
+    }
+    if (recovery_only) {
+      signal(Status::RecoveryOnly);
+      while (!stop_requested_.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      return;
     }
     auto plugin=shadow_ ? QuoteSignalPluginV1::load(
         shadow_->trusted_plugin_path,shadow_->trusted_helper_path,

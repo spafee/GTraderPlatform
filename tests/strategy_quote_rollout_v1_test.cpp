@@ -424,6 +424,45 @@ int main(int argc,char** argv) {
            post_rollback.rollout_status==Status::Builtin &&
            !post_rollback.promoted_candidate);
     assert(!after_rollback.stop());
+    std::optional<RolloutConfirmationCutV1> next_promotion_cut;
+    {
+      DurableRolloutPolicyV1 ledger(binding.approval.path,kScope,
+          RolloutLedgerOpenModeV1::RecoverExisting,*rollback_cut);
+      assert(ledger.status()==RolloutLedgerStatusV1::Ready);
+      for (const auto [generation,stage] :
+          {std::pair{5ULL,RolloutStageV1::Shadow},
+           std::pair{6ULL,RolloutStageV1::OfflineCanaryVetoOnly},
+           std::pair{7ULL,RolloutStageV1::OfflinePromoted}}) {
+        assert(ledger.append({generation,generation,stage,{1,3,1},artifact}));
+        const auto proposed=ledger.confirmation_cut();
+        const auto approval_path=promoted_dir/
+            ("next-approval-"+std::to_string(generation)+".gra");
+        assert(proposed && DurableRolloutApprovalV1::publish(
+            approval_path,*proposed) && ledger.attach_confirmed_cut(*proposed));
+        next_promotion_cut=*proposed;
+      }
+    }
+    StrategyQuoteEventLoopV1 recovery_only(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::RecoverExisting,cut,2);
+    assert(recovery_only.enable_recovered_history(kProofBudget) &&
+           recovery_only.enable_fresh_candidates(kProofBudget) &&
+           recovery_only.configure_rollout(
+               {promoted_dir/"next-approval-7.gra",matching,helper,
+                promoted_journal}) &&
+           recovery_only.start()==StrategyQuoteStartStatusV1::RecoveryOnly &&
+           recovery_only.recovered_history_proof() &&
+           recovery_only.recovered_promotion_history_proof() &&
+           !recovery_only.bind_owner() && !recovery_only.bind_producer());
+    const auto recovered_qd=DurableQuoteDecisionV1::read_recovered_history_prefix(
+        promoted_dir/"decision.gqd",kConfig,cut->evidence(),
+        *recovery_only.recovered_history_proof());
+    const auto recovered_gqp=DurablePluginDecisionV1::read_recovered_history_prefix(
+        promoted_journal,binding,
+        *recovery_only.recovered_promotion_history_proof());
+    assert(recovered_qd && recovered_gqp &&
+           read_recovered_route_evidence_v1(
+               *recovered_qd,*recovered_gqp,kConfig,3));
+    assert(!recovery_only.stop() && next_promotion_cut);
   }
   {
     const auto promoted_dir=dir/"promoted-veto";

@@ -17,8 +17,9 @@
 
 namespace gtrader::strategy_sim {
 
+// RecoveryOnly keeps verified old proofs alive while refusing new quotes.
 enum class StrategyQuoteStartStatusV1 : std::uint8_t {
-  NotStarted,Starting,Ready,HistoryOnly,Unavailable,InvalidConfig
+  NotStarted,Starting,Ready,HistoryOnly,Unavailable,InvalidConfig,RecoveryOnly
 };
 enum class StrategyQuoteDurabilityV1 : std::uint8_t {
   Unresolved,Recorded,Replay
@@ -124,8 +125,8 @@ public:
   [[nodiscard]] bool enable_fresh_candidates(std::size_t max_prefix_bytes) noexcept;
   // The worker reads the independently published approval at startup.
   [[nodiscard]] bool configure_rollout(StrategyQuoteRolloutConfigV1 config);
-  // Before native RecoverExisting start. A Ready writer publishes the frozen
-  // prefix under this cap and keeps its QD1 lock for the worker's lifetime.
+  // Before native RecoverExisting start. A Ready or RecoveryOnly writer
+  // publishes the frozen prefix and keeps its QD1 lock for its lifetime.
   [[nodiscard]] bool enable_recovered_history(std::size_t max_prefix_bytes) noexcept;
   [[nodiscard]] std::optional<RecoveredQuoteHistoryProofV1>
       recovered_history_proof() const noexcept;

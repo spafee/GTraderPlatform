@@ -118,3 +118,12 @@ readable only when its original immutable approval and GQP1 header match an
 exact historical prefix of the current approved rollback schedule. This
 preserves old economic facts without allowing a retired plugin generation
 to govern new quotes.
+
+The historical prefix remains valid if the approved schedule later enters a
+new Shadow or Canary stage. A second OfflinePromoted generation in the same
+QD1 epoch cannot append to the first generation's GQP1 file. In that case
+Strategy starts in `RecoveryOnly`: it keeps the old QD1/GQP1 history proofs
+available for outstanding economic recovery and refuses new quotes. Starting
+the next promotion requires a separate QD1 epoch and GQP1 journal after the
+old route has been settled. A single QD1 epoch does not support concurrent
+promotion generations.
