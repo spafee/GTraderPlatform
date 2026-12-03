@@ -9,8 +9,10 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
+#include <cstdio>
 #include <filesystem>
 #include <new>
+#include <source_location>
 #include <thread>
 #include <unistd.h>
 
@@ -28,12 +30,19 @@ gtrader::execution::TradeReportV1 trade(std::uint64_t event_id,
 }
 
 template<class T,class Poll>
-std::optional<T> wait_for(Poll&& poll) {
-  const auto deadline=std::chrono::steady_clock::now()+
-      kAsyncCompletionDeadline;
+std::optional<T> wait_for(Poll&& poll,
+    std::source_location caller=std::source_location::current()) {
+  const auto started=std::chrono::steady_clock::now();
+  const auto deadline=started+kAsyncCompletionDeadline;
   std::optional<T> value;
   while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
     std::this_thread::yield();
+  const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now()-started).count();
+  if (!value || elapsed>=5000)
+    std::fprintf(stderr,"ingress completion %s at %s:%u after %lld ms\n",
+        value ? "slow" : "timed out",caller.file_name(),caller.line(),
+        static_cast<long long>(elapsed));
   return value;
 }
 }
@@ -597,6 +606,19 @@ int main() {
     for (std::uint64_t sequence=1;sequence<=3;++sequence) {
       const auto completion=wait_for<execution::AsyncIngressCompletionV1>(
           [&] { return full.try_poll(); });
+      if (!completion || completion->status!=
+              execution::AsyncIngressCompletionStatusV1::BusinessApplied ||
+          !completion->cut || completion->cut->prefix.sequence!=sequence)
+        std::fprintf(stderr,
+            "ingress full-ring expected=%llu observed_event=%llu status=%d "
+            "cut_sequence=%llu pending=%zu faulted=%d\n",
+            static_cast<unsigned long long>(sequence),
+            static_cast<unsigned long long>(completion ?
+                completion->report.envelope.event_id : 0),
+            completion ? static_cast<int>(completion->status) : -1,
+            static_cast<unsigned long long>(completion && completion->cut ?
+                completion->cut->prefix.sequence : 0),
+            full.pending_completions(),static_cast<int>(full.faulted()));
       assert(completion && completion->status==
              execution::AsyncIngressCompletionStatusV1::BusinessApplied &&
              completion->cut && completion->cut->prefix.sequence==sequence);
