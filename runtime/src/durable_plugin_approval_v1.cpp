@@ -62,7 +62,8 @@ std::optional<Snapshot> read_file(const std::filesystem::path& path) {
       !same_file(fd.get(),path)) return {};
   Bytes again(result.bytes.size());
   if (!journal_read_exact_v1(fd.get(),0,again.data(),again.size()) ||
-      again!=result.bytes || !sync_parent(path)) return {};
+      again!=result.bytes || ::fsync(fd.get())!=0 ||
+      !sync_parent(path)) return {};
   return result;
 }
 bool still_current(const Snapshot& snapshot) {
