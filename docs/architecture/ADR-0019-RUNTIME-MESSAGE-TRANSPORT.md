@@ -44,8 +44,10 @@ Next are the trading day as `u32`, bid and ask ticks as signed 64-bit values,
 bid and ask lots as `u64`, and the simulation evaluation time as `u64`.
 The Strategy subscriber checks tenant, partition, feed and epoch before it
 submits the quote. The owner allocates its own local submission ID. Tests
-send the same quote via the bus and publisher processes over Unix and TCP,
-then exercise QD1 recovery and the simulated downstream route. The timestamp
+submit the same quote to a receiver thread via the bus and publisher
+processes over Unix and TCP. The owner ticks separately. Tests retain a
+message during Strategy backpressure and retry it, then exercise QD1 recovery
+and the simulated downstream route. The timestamp
 is the shared simulation clock. A live integration needs a trusted freshness
 clock and transport authorization.
 

@@ -12,6 +12,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
@@ -20,11 +21,13 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <latch>
 #include <netinet/in.h>
 #include <optional>
 #include <poll.h>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -56,27 +59,48 @@ std::optional<strategy_sim::StrategyQuoteCompletionV1> wait_for_quote(
   });
 }
 
-template<class Receive,class Release>
+template<class RunReceiver>
 strategy_sim::StrategyQuoteCompletionV1 deliver_quote_and_retries(
-    strategy_sim::StrategyQuoteEventLoopV1& strategy,Receive receive,Release release) {
+    strategy_sim::StrategyQuoteEventLoopV1& strategy,
+    const runtime::RuntimeMessageViewV1& sample,RunReceiver run_receiver) {
   using Submit=runtime::PartitionSubmitStatusV1;
   using Durability=strategy_sim::StrategyQuoteDurabilityV1;
-  const auto first=receive();
-  assert(strategy.try_submit_message(first)==Submit::Accepted);
-  release();
-  const auto queued_replay=receive();
-  assert(strategy.try_submit_message(queued_replay)==Submit::Accepted);
-  release();
-  const auto duplicate=receive();
-  assert(duplicate.envelope.event_id==333 &&
-         strategy.try_submit_message(duplicate)==Submit::Backpressure);
+  assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
+  assert(strategy.bind_owner());
+  std::latch full(1),space_available(1);
+  std::thread receiver([&] {
+    assert(strategy.bind_producer());
+    auto foreign=sample;
+    foreign.envelope.producer_id+=1;
+    assert(strategy.try_submit_message(foreign)==Submit::WrongProducer);
+    auto malformed=sample;
+    malformed.payload=malformed.payload.first(malformed.payload.size()-1);
+    assert(strategy.try_submit_message(malformed)==Submit::InvalidEnvelope);
+    run_receiver([&](auto receive,auto release) {
+      for (int i=0;i<2;++i) {
+        const auto next=receive();
+        assert(next.envelope.event_id==sample.envelope.event_id &&
+               strategy.try_submit_message(next)==Submit::Accepted);
+        release();
+      }
+      const auto duplicate=receive();
+      assert(duplicate.envelope.event_id==sample.envelope.event_id &&
+             strategy.try_submit_message(duplicate)==Submit::Backpressure);
+      full.count_down();
+      space_available.wait();
+      assert(strategy.try_submit_message(duplicate)==Submit::Accepted);
+      release();
+    });
+  });
+
+  full.wait();
   const auto recorded=wait_for_quote(strategy);
   assert(recorded && recorded->durability==Durability::Recorded);
   const auto first_replay=wait_for_quote(strategy);
   assert(first_replay && first_replay->submission_id==2 &&
          first_replay->durability==Durability::Replay);
-  assert(strategy.try_submit_message(duplicate)==Submit::Accepted);
-  release();
+  space_available.count_down();
+  receiver.join();
   const auto replay=wait_for_quote(strategy);
   assert(replay && replay->submission_id==3 &&
          replay->quote_sequence==recorded->quote_sequence &&
@@ -86,37 +110,48 @@ strategy_sim::StrategyQuoteCompletionV1 deliver_quote_and_retries(
   return *recorded;
 }
 
-std::array<int,2> quote_stream(bool tcp) {
-  std::array<int,2> descriptors{};
-  if (!tcp) {
-    assert(::socketpair(AF_UNIX,SOCK_STREAM,0,descriptors.data())==0);
-    return descriptors;
+struct QuoteListener {
+  int descriptor{-1};
+  sockaddr_storage address{};
+  socklen_t address_size{sizeof(address)};
+};
+
+QuoteListener listen_for_quotes(bool tcp,const std::filesystem::path& path) {
+  QuoteListener listener;
+  listener.descriptor=::socket(tcp ? AF_INET : AF_UNIX,SOCK_STREAM,0);
+  assert(listener.descriptor>=0);
+  if (tcp) {
+    sockaddr_in address{};
+    address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    assert(::bind(listener.descriptor,reinterpret_cast<sockaddr*>(&address),
+                  sizeof(address))==0);
+  } else {
+    sockaddr_un address{};
+    address.sun_family=AF_UNIX;
+    const auto name=path.string();
+    assert(name.size()<sizeof(address.sun_path));
+    std::copy(name.begin(),name.end(),address.sun_path);
+    assert(::bind(listener.descriptor,reinterpret_cast<sockaddr*>(&address),
+                  sizeof(address))==0);
   }
-  const int listener=::socket(AF_INET,SOCK_STREAM,0);
-  const int client=::socket(AF_INET,SOCK_STREAM,0);
-  assert(listener>=0 && client>=0);
-  sockaddr_in address{};
-  address.sin_family=AF_INET;
-  address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-  auto* socket_address=reinterpret_cast<sockaddr*>(&address);
-  assert(::bind(listener,socket_address,sizeof(address))==0);
-  assert(::listen(listener,1)==0);
-  socklen_t size=sizeof(address);
-  assert(::getsockname(listener,socket_address,&size)==0);
-  assert(::connect(client,socket_address,size)==0);
-  const int accepted=::accept(listener,nullptr,nullptr);
-  assert(accepted>=0 && ::close(listener)==0);
-  return {client,accepted};
+  assert(::listen(listener.descriptor,1)==0);
+  assert(::getsockname(listener.descriptor,reinterpret_cast<sockaddr*>(&listener.address),
+                       &listener.address_size)==0);
+  return listener;
 }
 
-pid_t fork_quote_publisher(std::array<int,2> descriptors,
+pid_t fork_quote_publisher(const QuoteListener& listener,
                            const runtime::RuntimeMessageViewV1& message) {
   const auto pid=::fork();
   assert(pid>=0);
   if (pid!=0) return pid;
   using Status=runtime::StreamMessageStatusV1;
-  assert(::close(descriptors[1])==0);
-  runtime::StreamMessagePortV1 peer(descriptors[0]);
+  assert(::close(listener.descriptor)==0);
+  const int client=::socket(listener.address.ss_family,SOCK_STREAM,0);
+  assert(client>=0 && ::connect(client,reinterpret_cast<const sockaddr*>(&listener.address),
+                                listener.address_size)==0);
+  runtime::StreamMessagePortV1 peer(client);
   for (int i=0;i<3;++i) {
     assert(peer.queue_send(message)==Status::Queued);
     const auto sent=wait_for<Status>([&]() -> std::optional<Status> {
@@ -126,61 +161,74 @@ pid_t fork_quote_publisher(std::array<int,2> descriptors,
     });
     assert(sent==Status::Sent);
   }
+  // Finish the send side while keeping the connected endpoint available
+  // until its receiver has consumed the frames and closes its side.
+  assert(::shutdown(client,SHUT_WR)==0);
+  const auto closed=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=peer.poll_receive().status;
+    if (status==Status::Pending || status==Status::WouldBlock) return {};
+    return status;
+  });
+  assert(closed==Status::Closed);
   ::_exit(0);
 }
 
 strategy_sim::StrategyQuoteCompletionV1 submit_transported_quote(
     strategy_sim::StrategyQuoteEventLoopV1& strategy,
-    const strategy_sim::NormalizedTopOfBookV1& quote,std::string_view delivery) {
-  using Submit=runtime::PartitionSubmitStatusV1;
+    const strategy_sim::NormalizedTopOfBookV1& quote,std::string_view delivery,
+    const std::filesystem::path& socket_path) {
   using Queue=runtime::QueueStatusV1;
-  using StrategyStart=strategy_sim::StrategyQuoteStartStatusV1;
   std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> payload{};
   const auto publishable=strategy_sim::encode_quote_message_v1(333,quote,105,payload);
   assert(publishable);
-  const auto start=[&] {
-    assert(strategy.start()==StrategyStart::Ready);
-    assert(strategy.bind_producer() && strategy.bind_owner());
-    auto foreign=*publishable;
-    foreign.envelope.producer_id+=1;
-    assert(strategy.try_submit_message(foreign)==Submit::WrongProducer);
-    auto malformed=*publishable;
-    malformed.payload=malformed.payload.first(malformed.payload.size()-1);
-    assert(strategy.try_submit_message(malformed)==Submit::InvalidEnvelope);
-  };
   if (delivery=="bus") {
     const std::array subscriptions{runtime::MessageBusSubscriptionV1{
         quote.source.tenant,strategy_sim::kQuoteMessageKindV1,3}};
     runtime::InProcessMessageBusV1 bus(subscriptions);
-    assert(bus.bind_producer()==Queue::Ok && bus.bind_consumer(0)==Queue::Ok);
+    assert(bus.bind_producer()==Queue::Ok);
     assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
     assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
     assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
-    start();
-    return deliver_quote_and_retries(strategy,[&] {
-      const auto next=bus.front(0);
-      assert(next.status==Queue::Ok);
-      return next.message;
-    },[&] { assert(bus.discard_front(0)==Queue::Ok); });
+    return deliver_quote_and_retries(strategy,*publishable,[&](auto pump) {
+      assert(bus.bind_consumer(0)==Queue::Ok);
+      pump([&] {
+        const auto next=bus.front(0);
+        assert(next.status==Queue::Ok);
+        return next.message;
+      },[&] { assert(bus.discard_front(0)==Queue::Ok); });
+    });
   }
 
   using Stream=runtime::StreamMessageStatusV1;
-  const auto descriptors=quote_stream(delivery=="tcp");
-  const auto producer=fork_quote_publisher(descriptors,*publishable);
-  assert(::close(descriptors[0])==0);
-  runtime::StreamMessagePortV1 incoming(descriptors[1]);
-  start();
-  const auto completion=deliver_quote_and_retries(strategy,[&] {
-    const auto observed=wait_for<runtime::RuntimeMessageViewV1>(
-        [&]() -> std::optional<runtime::RuntimeMessageViewV1> {
-      const auto next=incoming.poll_receive();
-      if (next.status==Stream::Pending || next.status==Stream::WouldBlock) return {};
-      assert(next.status==Stream::Message);
-      return next.message;
+  const auto listener=listen_for_quotes(delivery=="tcp",socket_path);
+  const auto producer=fork_quote_publisher(listener,*publishable);
+  pollfd pending{listener.descriptor,POLLIN,0};
+  assert(::poll(&pending,1,5000)==1 && (pending.revents&POLLIN));
+  const int accepted=::accept(listener.descriptor,nullptr,nullptr);
+  assert(accepted>=0 && ::close(listener.descriptor)==0);
+  const auto completion=deliver_quote_and_retries(strategy,*publishable,[&](auto pump) {
+    runtime::StreamMessagePortV1 incoming(accepted);
+    pump([&] {
+      const auto observed=wait_for<runtime::RuntimeMessageViewV1>(
+          [&]() -> std::optional<runtime::RuntimeMessageViewV1> {
+        const auto next=incoming.poll_receive();
+        if (next.status==Stream::Pending || next.status==Stream::WouldBlock) return {};
+        if (next.status!=Stream::Message)
+          std::fprintf(stderr,"quote stream stopped with status %d\n",
+                       static_cast<int>(next.status));
+        assert(next.status==Stream::Message);
+        return next.message;
+      });
+      assert(observed);
+      return *observed;
+    },[&] { assert(incoming.release_received()); });
+    const auto closed=wait_for<Stream>([&]() -> std::optional<Stream> {
+      const auto status=incoming.poll_receive().status;
+      if (status==Stream::Pending || status==Stream::WouldBlock) return {};
+      return status;
     });
-    assert(observed && observed->envelope.event_id==333);
-    return *observed;
-  },[&] { assert(incoming.release_received()); });
+    assert(closed==Stream::Closed);
+  });
   int status{};
   assert(::waitpid(producer,&status,0)==producer &&
          WIFEXITED(status) && WEXITSTATUS(status)==0);
@@ -244,7 +292,7 @@ int main(int argc,char** argv) {
              runtime::PartitionSubmitStatusV1::Accepted);
       result=wait_for_quote(strategy);
     } else {
-      result=submit_transported_quote(strategy,quote,delivery);
+      result=submit_transported_quote(strategy,quote,delivery,dir/"quotes.sock");
     }
     assert(result &&
            result->submission_id==1 && result->quote_sequence==quote.sequence &&

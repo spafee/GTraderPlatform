@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <latch>
 #include <thread>
 
 using namespace gtrader::runtime;
@@ -61,26 +62,54 @@ void bounded_fanout() {
   assert(bus.discard_front(0)==QueueStatusV1::Empty);
 }
 
-void separate_consumer_thread() {
-  const std::array config{MessageBusSubscriptionV1{1,42,1}};
+void overlapping_subscribers() {
+  const std::array config{
+      MessageBusSubscriptionV1{1,42,1},MessageBusSubscriptionV1{1,42,1}};
   InProcessMessageBusV1 bus(config);
   assert(bus.bind_producer()==QueueStatusV1::Ok);
+  std::latch published(1),observed(2),pressure_checked(1),
+      released(2),retry_published(1);
+  const auto subscribe=[&](std::size_t index,bool early_release) {
+    assert(bus.bind_consumer(index)==QueueStatusV1::Ok);
+    published.wait();
+    const auto first=bus.front(index);
+    assert(first.status==QueueStatusV1::Ok &&
+           std::ranges::equal(first.message.payload,kPayload));
+    if (early_release) assert(bus.discard_front(index)==QueueStatusV1::Ok);
+    observed.count_down();
+    pressure_checked.wait();
+    if (early_release) {
+      assert(bus.front(index).status==QueueStatusV1::Empty);
+    } else {
+      assert(std::ranges::equal(first.message.payload,kPayload));
+      assert(bus.discard_front(index)==QueueStatusV1::Ok);
+    }
+    released.count_down();
+    retry_published.wait();
+    const auto second=bus.front(index);
+    assert(second.status==QueueStatusV1::Ok &&
+           identity_of(second.message.envelope)==identity_of(kSecond.envelope));
+    assert(bus.discard_front(index)==QueueStatusV1::Ok);
+  };
+  std::thread fast(subscribe,0,true);
+  std::thread slow(subscribe,1,false);
   assert(bus.try_publish(kFirst)==Status::Published);
-  std::thread consumer([&] {
-    assert(bus.bind_consumer(0)==QueueStatusV1::Ok);
-    assert(bus.front(0).status==QueueStatusV1::Ok);
-    assert(std::ranges::equal(bus.front(0).message.payload,kPayload));
-    assert(bus.discard_front(0)==QueueStatusV1::Ok);
-  });
-  consumer.join();
+  published.count_down();
+  observed.wait();
+  assert(bus.try_publish(kSecond)==Status::Backpressure);
+  pressure_checked.count_down();
+  released.wait();
   assert(bus.try_publish(kSecond)==Status::Published);
+  retry_published.count_down();
+  fast.join();
+  slow.join();
 }
 
 } // namespace
 
 int main() {
   bounded_fanout();
-  separate_consumer_thread();
+  overlapping_subscribers();
   const std::array invalid{MessageBusSubscriptionV1{1,42,0}};
   InProcessMessageBusV1 bus(invalid);
   assert(!bus.valid() && bus.bind_producer()==QueueStatusV1::InvalidConfig);
