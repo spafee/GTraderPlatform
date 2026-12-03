@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <fcntl.h>
+#include <span>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -87,6 +88,19 @@ bool source_matches(const PluginDecisionBindingV1& x) {
   if (!x.qd_path.is_absolute() || !x.approval.path.is_absolute() ||
       !x.approval_path.is_absolute() ||
       DurableRolloutApprovalV1::read(x.approval_path)!=x.approval) return false;
+  const Bytes qd_header(x.qd_header.begin(),x.qd_header.end());
+  if (qd_header[0]!='G' || qd_header[1]!='Q' || qd_header[2]!='D' ||
+      qd_header[3]!='1' || get(qd_header,4,4)!=276 ||
+      get(qd_header,8,2)!=1 || get(qd_header,10,2)!=1 ||
+      get(qd_header,272,4)!=runtime::kJournalCommitMarkerV1 ||
+      get(qd_header,268,4)!=runtime::journal_crc32_v1(
+          std::span<const std::uint8_t>(qd_header.data(),268)) ||
+      get(qd_header,12,8)!=x.scope.tenant ||
+      get(qd_header,20,8)!=x.scope.feed ||
+      get(qd_header,28,8)!=x.scope.partition ||
+      get(qd_header,36,8)!=x.scope.epoch ||
+      get(qd_header,60,8)!=x.scope.venue ||
+      get(qd_header,68,8)!=x.scope.instrument) return false;
   const auto& prefix=x.approval.prefix;
   if (prefix.size()<3*116 ||
       get(prefix,prefix.size()-2*116+8,2)!=2 ||

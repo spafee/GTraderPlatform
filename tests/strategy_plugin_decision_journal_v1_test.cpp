@@ -1,9 +1,11 @@
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
+#include <span>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,7 +19,18 @@ int main() {
   const auto dir=fs::canonical(pattern);
   const auto qd_path=dir/"baseline.gqd";
   std::array<std::uint8_t,276> qd_header{};
-  qd_header.fill(0x51);
+  auto put=[&](std::size_t at,std::uint64_t value,int width) {
+    for (int index=width-1;index>=0;--index)
+      qd_header[at+static_cast<std::size_t>(width-1-index)]=
+          static_cast<std::uint8_t>(value>>(index*8));
+  };
+  qd_header[0]='G'; qd_header[1]='Q'; qd_header[2]='D'; qd_header[3]='1';
+  put(4,276,4); put(8,1,2); put(10,1,2);
+  put(12,1,8); put(20,20,8); put(28,3,8); put(36,7,8);
+  put(60,7,8); put(68,99,8);
+  put(268,gtrader::runtime::journal_crc32_v1(
+      std::span<const std::uint8_t>(qd_header.data(),268)),4);
+  put(272,gtrader::runtime::kJournalCommitMarkerV1,4);
   const int qd=::open(qd_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
   assert(qd>=0 && ::write(qd,qd_header.data(),qd_header.size())==
       static_cast<ssize_t>(qd_header.size()) && ::fsync(qd)==0);
