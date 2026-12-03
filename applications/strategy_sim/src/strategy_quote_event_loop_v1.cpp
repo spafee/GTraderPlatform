@@ -526,18 +526,31 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
     if (rollout_ && !rollout_->promotion_journal_path.empty()) {
       const auto latest=rollout.policy_for(
           std::numeric_limits<std::uint64_t>::max());
-      if (!latest || latest->stage!=RolloutStageV1::OfflinePromoted ||
-          !rollout.confirmation()) {
+      if (!latest || !rollout.confirmation()) {
         signal(Status::Unavailable); return;
       }
-      const auto binding=promotion_binding(path_,config_,*rollout_,
-          *rollout.confirmation(),latest->expected_artifact_sha256);
+      const bool historical=latest->stage==RolloutStageV1::BuiltinRollback &&
+          mode_==DecisionJournalOpenModeV1::RecoverExisting;
+      if (latest->stage!=RolloutStageV1::OfflinePromoted && !historical) {
+        signal(Status::Unavailable); return;
+      }
+      const PluginDecisionRecoveryApprovalV1 current{
+          rollout_->approval_path,*rollout.confirmation()};
+      const auto binding=historical ?
+          DurablePluginDecisionV1::recover_historical_binding(
+              rollout_->promotion_journal_path,
+              {config_.source.tenant,config_.source.feed,
+               config_.source.partition,config_.source.epoch,
+               config_.venue,config_.instrument},path_,current) :
+          promotion_binding(path_,config_,*rollout_,
+              *rollout.confirmation(),latest->expected_artifact_sha256);
       if (!binding) { signal(Status::Unavailable); return; }
       promotion=std::make_unique<DurablePluginDecisionV1>(
           rollout_->promotion_journal_path,*binding,
           mode_==DecisionJournalOpenModeV1::CreateNew ?
               PluginDecisionOpenModeV1::CreateNew :
-              PluginDecisionOpenModeV1::RecoverExisting);
+              PluginDecisionOpenModeV1::RecoverExisting,
+          historical ? std::optional(current) : std::nullopt);
       if (promotion->status()!=PluginDecisionStatusV1::Ready) {
         signal(Status::Unavailable); return;
       }

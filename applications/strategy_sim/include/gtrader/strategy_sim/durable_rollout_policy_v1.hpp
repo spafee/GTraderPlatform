@@ -79,6 +79,10 @@ public:
   [[nodiscard]] bool attach_confirmed_cut(const RolloutConfirmationCutV1& confirmed);
   // Workers can verify retained approval bytes while Strategy holds the lock.
   [[nodiscard]] static bool verifies_cut(const RolloutConfirmationCutV1& confirmed);
+  // An earlier approved prefix retained inside a currently approved history.
+  [[nodiscard]] static bool verifies_historical_cut(
+      const RolloutScopeV1& scope,const RolloutConfirmationCutV1& historical,
+      const RolloutConfirmationCutV1& current);
   // Read an exact, currently published approved cut without taking the
   // active writer's lock. A later rollback invalidates the old cut.
   [[nodiscard]] static std::optional<RolloutPolicyV1> approved_policy_for(

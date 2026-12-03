@@ -139,10 +139,16 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
   if (!promotion_configured) return true;
   if (!*promoted_ready && !source.promotion_recovered_history)
     return true;
+  const bool historical_promotion=approved && source.promotion_binding &&
+      source.promotion_binding->approval!=*approved &&
+      strategy_sim::DurableRolloutPolicyV1::verifies_historical_cut(
+          source.promotion_binding->scope,
+          source.promotion_binding->approval,*approved);
   if (source.promotion_path.empty() || !source.promotion_binding ||
       !source.promotion_recovered_history ||
       source.promotion_binding->qd_path!=source.decision_path ||
-      !approved || source.promotion_binding->approval!=*approved)
+      !approved || (source.promotion_binding->approval!=*approved &&
+                     !historical_promotion))
     return false;
   promotion_recovery_history_=
       strategy_sim::DurablePluginDecisionV1::read_recovered_history_prefix(

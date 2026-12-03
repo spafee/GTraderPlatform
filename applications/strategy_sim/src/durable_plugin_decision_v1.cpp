@@ -95,10 +95,15 @@ std::optional<PluginDecisionOutcomeV1> decode(const Bytes& f) {
       [](std::uint8_t v){ return v!=0; })) return {};
   return x;
 }
-bool source_matches(const PluginDecisionBindingV1& x) {
+bool source_matches(const PluginDecisionBindingV1& x,
+    const PluginDecisionRecoveryApprovalV1* current=nullptr) {
   if (!x.qd_path.is_absolute() || !x.approval.path.is_absolute() ||
       !x.approval_path.is_absolute() ||
-      DurableRolloutApprovalV1::read(x.approval_path)!=x.approval) return false;
+      (current && current->cut!=x.approval ?
+        DurableRolloutApprovalV1::read_historical(x.approval_path,x.scope,
+            current->approval_path,current->cut) :
+        DurableRolloutApprovalV1::read(x.approval_path))!=x.approval)
+    return false;
   const Bytes qd_header(x.qd_header.begin(),x.qd_header.end());
   if (qd_header[0]!='G' || qd_header[1]!='Q' || qd_header[2]!='D' ||
       qd_header[3]!='1' || get(qd_header,4,4)!=276 ||
@@ -258,6 +263,7 @@ struct TrustedPromotedDecisionReceiptV1::Proof {
 struct RecoveredPluginDecisionHistoryProofV1::Proof {
   std::filesystem::path path;
   PluginDecisionBindingV1 binding;
+  std::optional<PluginDecisionRecoveryApprovalV1> recovery_approval;
   std::uint64_t device{},inode{};
   Bytes prefix;
   int owner_pid{};
@@ -316,9 +322,13 @@ bool DurablePluginDecisionV1::bytes_match() const {
       observed.data(),observed.size()) && observed==bytes_ && file_matches();
 }
 DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
-    PluginDecisionBindingV1 binding,PluginDecisionOpenModeV1 mode)
-    :path_(std::move(path)),binding_(std::move(binding)),owner_pid_(::getpid()) {
-  if (!path_.is_absolute() || !source_matches(binding_)) {
+    PluginDecisionBindingV1 binding,PluginDecisionOpenModeV1 mode,
+    std::optional<PluginDecisionRecoveryApprovalV1> recovery_approval)
+    :path_(std::move(path)),binding_(std::move(binding)),
+     recovery_approval_(std::move(recovery_approval)),owner_pid_(::getpid()) {
+  if (!path_.is_absolute() ||
+      (mode==PluginDecisionOpenModeV1::CreateNew && recovery_approval_) ||
+      !source_matches(binding_,recovery_approval_ ? &*recovery_approval_ : nullptr)) {
     status_=PluginDecisionStatusV1::Corrupt; return;
   }
   const int flags=O_RDWR|O_NOFOLLOW|O_CLOEXEC|
@@ -369,11 +379,87 @@ DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
     pos+=found.bytes.size();
     bytes_.insert(bytes_.end(),found.bytes.begin(),found.bytes.end());
   }
-  status_=(bytes_match() && source_matches(binding_)) ?
+  status_=(bytes_match() && source_matches(binding_,
+      recovery_approval_ ? &*recovery_approval_ : nullptr)) ?
       PluginDecisionStatusV1::Ready :
       PluginDecisionStatusV1::Corrupt;
   if (status_==PluginDecisionStatusV1::Ready)
     recovered_bytes_=bytes_.size();
+}
+std::optional<PluginDecisionBindingV1>
+DurablePluginDecisionV1::recover_historical_binding(
+    const std::filesystem::path& path,const RolloutScopeV1& scope,
+    const std::filesystem::path& qd_path,
+    const PluginDecisionRecoveryApprovalV1& current) {
+  if (!path.is_absolute() || !qd_path.is_absolute() ||
+      !DurableRolloutApprovalV1::read(current.approval_path) ||
+      DurableRolloutApprovalV1::read(current.approval_path)!=current.cut)
+    return {};
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  struct stat opened{},named{};
+  const auto identity=[&] {
+    return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+        S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+        opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
+  };
+  if (!identity()) { ::close(fd); return {}; }
+  const auto found=runtime::read_journal_frame_v1(
+      fd,0,static_cast<std::uint64_t>(opened.st_size),kLayout);
+  if (found.status!=runtime::JournalFrameStatusV1::Frame ||
+      found.bytes.size()<12+8+8*8+276+4*4+8*3+32) {
+    ::close(fd); return {};
+  }
+  const auto& bytes=found.bytes;
+  std::size_t at=12;
+  const auto end=bytes.size()-8;
+  const auto word=[&](int size,std::uint64_t& out) {
+    if (size<0 || static_cast<std::size_t>(size)>end-at) return false;
+    out=get(bytes,at,size); at+=static_cast<std::size_t>(size); return true;
+  };
+  const auto path_field=[&](std::filesystem::path& out) {
+    std::uint64_t size{};
+    if (!word(4,size) || !size || size>4096 || size>end-at) return false;
+    const std::string raw(bytes.begin()+static_cast<std::ptrdiff_t>(at),
+        bytes.begin()+static_cast<std::ptrdiff_t>(at+size));
+    at+=static_cast<std::size_t>(size);
+    if (raw.find('\0')!=std::string::npos) return false;
+    out=raw; return out.is_absolute();
+  };
+  PluginDecisionBindingV1 binding{};
+  std::uint64_t values[8]{};
+  bool okay=true;
+  for (auto& value:values) okay=okay && word(8,value);
+  if (okay && end-at>=binding.qd_header.size()) {
+    std::copy_n(bytes.begin()+static_cast<std::ptrdiff_t>(at),
+        binding.qd_header.size(),binding.qd_header.begin());
+    at+=binding.qd_header.size();
+  } else okay=false;
+  binding.scope={values[0],values[1],values[2],values[3],values[4],values[5]};
+  binding.qd_device=values[6]; binding.qd_inode=values[7];
+  okay=okay && path_field(binding.qd_path) &&
+      path_field(binding.approval_path) &&
+      word(8,binding.approval.device) && word(8,binding.approval.inode) &&
+      word(8,binding.approval.generation) &&
+      path_field(binding.approval.path);
+  std::uint64_t prefix_size{};
+  okay=okay && word(4,prefix_size) && prefix_size &&
+      prefix_size<=end-at && end-at-prefix_size==binding.artifact.size();
+  if (okay) {
+    binding.approval.prefix.assign(
+        bytes.begin()+static_cast<std::ptrdiff_t>(at),
+        bytes.begin()+static_cast<std::ptrdiff_t>(at+prefix_size));
+    at+=static_cast<std::size_t>(prefix_size);
+    std::copy_n(bytes.begin()+static_cast<std::ptrdiff_t>(at),
+        binding.artifact.size(),binding.artifact.begin());
+    at+=binding.artifact.size();
+  }
+  okay=okay && at==end && binding.scope==scope &&
+      binding.qd_path==qd_path && identity() &&
+      source_matches(binding,&current) &&
+      frame(1,binding_bytes(binding))==bytes;
+  ::close(fd);
+  return okay ? std::optional(binding) : std::nullopt;
 }
 DurablePluginDecisionV1::~DurablePluginDecisionV1() {
   writer_active_->store(false,std::memory_order_release);
@@ -382,6 +468,8 @@ DurablePluginDecisionV1::~DurablePluginDecisionV1() {
 PluginDecisionAppendV1 DurablePluginDecisionV1::append(
     const PluginDecisionOutcomeV1& x) {
   if (status_!=PluginDecisionStatusV1::Ready)
+    return PluginDecisionAppendV1::Unavailable;
+  if (recovery_approval_ && recovery_approval_->cut!=binding_.approval)
     return PluginDecisionAppendV1::Unavailable;
   if (!source_matches(binding_) || !bytes_match()) {
     status_=PluginDecisionStatusV1::Corrupt;
@@ -421,7 +509,8 @@ PluginDecisionAppendV1 DurablePluginDecisionV1::append(
 std::optional<PluginDecisionOutcomeV1> DurablePluginDecisionV1::record(
     std::uint64_t index) const {
   if (status_!=PluginDecisionStatusV1::Ready || !bytes_match() ||
-      !source_matches(binding_)) return {};
+      !source_matches(binding_,
+          recovery_approval_ ? &*recovery_approval_ : nullptr)) return {};
   const auto it=records_.find(index);
   if (it!=records_.end() && !decision_matches(binding_,it->second)) return {};
   return it==records_.end() ? std::nullopt :
@@ -523,10 +612,12 @@ DurablePluginDecisionV1::recovered_history_proof(
   if (status_!=PluginDecisionStatusV1::Ready || !recovered_bytes_ ||
       recovered_bytes_>max_prefix_bytes ||
       recovered_bytes_>bytes_.size() || !bytes_match() ||
-      !source_matches(binding_) ||
+      !source_matches(binding_,
+          recovery_approval_ ? &*recovery_approval_ : nullptr) ||
       !writer_active_->load(std::memory_order_acquire)) return {};
   auto proof=std::make_shared<RecoveredPluginDecisionHistoryProofV1::Proof>();
   proof->path=path_; proof->binding=binding_;
+  proof->recovery_approval=recovery_approval_;
   proof->device=device_; proof->inode=inode_;
   proof->prefix.assign(bytes_.begin(),bytes_.begin()+
       static_cast<std::ptrdiff_t>(recovered_bytes_));
@@ -545,7 +636,8 @@ DurablePluginDecisionV1::read_recovered_history_prefix(
       proof->path!=path || !(proof->binding==binding) ||
       proof->prefix.empty() ||
       proof->prefix.size()>kMaxFrame+4096*kOutcomeSize ||
-      !source_matches(binding)) return {};
+      !source_matches(binding,proof->recovery_approval ?
+          &*proof->recovery_approval : nullptr)) return {};
   const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (fd<0) return {};
   struct stat opened{},named{};
@@ -600,7 +692,8 @@ DurablePluginDecisionV1::read_recovered_history_prefix(
   Bytes rechecked(observed.size());
   valid=valid && runtime::journal_read_exact_v1(fd,0,
       rechecked.data(),rechecked.size()) && rechecked==observed && identity() &&
-      source_matches(binding) &&
+      source_matches(binding,proof->recovery_approval ?
+          &*proof->recovery_approval : nullptr) &&
       proof->writer_active->load(std::memory_order_acquire);
   ::close(fd);
   return valid ? std::optional<RecoveredPluginDecisionHistoryViewV1>(

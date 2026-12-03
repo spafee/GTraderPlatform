@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <thread>
 #include <sys/stat.h>
@@ -359,19 +360,20 @@ int main(int argc,char** argv) {
     assert(!strategy_sim::DurableQuoteDecisionV1::read_quote_record_prefix(
         promoted_dir/"decision.gqd",kConfig,reference_path,
         *promoted.promoted_candidate->raw_record));
-    DurableQuoteDecisionV1 recovered_raw(promoted_dir/"decision.gqd",kConfig,
-        reference_path,Mode::RecoverExisting,cut,{}, {}, {},true);
-    assert(recovered_raw.healthy());
-    const auto raw_history_proof=recovered_raw.recovered_history_proof(
+    auto recovered_raw=std::unique_ptr<DurableQuoteDecisionV1>(new DurableQuoteDecisionV1(
+        promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::RecoverExisting,cut,{}, {}, {},true));
+    assert(recovered_raw->healthy());
+    const auto raw_history_proof=recovered_raw->recovered_history_proof(
         fs::file_size(promoted_dir/"decision.gqd"));
     assert(raw_history_proof);
     const auto raw_history=DurableQuoteDecisionV1::read_recovered_history_prefix(
         promoted_dir/"decision.gqd",kConfig,cut->evidence(),*raw_history_proof);
     assert(raw_history);
-    DurablePluginDecisionV1 recovered_plugin(promoted_journal,binding,
-        PluginDecisionOpenModeV1::RecoverExisting);
-    assert(recovered_plugin.status()==PluginDecisionStatusV1::Ready);
-    const auto plugin_history_proof=recovered_plugin.recovered_history_proof(
+    auto recovered_plugin=std::make_unique<DurablePluginDecisionV1>(
+        promoted_journal,binding,PluginDecisionOpenModeV1::RecoverExisting);
+    assert(recovered_plugin->status()==PluginDecisionStatusV1::Ready);
+    const auto plugin_history_proof=recovered_plugin->recovered_history_proof(
         fs::file_size(promoted_journal));
     assert(plugin_history_proof);
     const auto plugin_history=DurablePluginDecisionV1::read_recovered_history_prefix(
@@ -388,21 +390,40 @@ int main(int argc,char** argv) {
            historical_route->decision.record_index==3 &&
            !read_recovered_promoted_pair_v1(
                *raw_history,*plugin_history,kConfig,4));
+    std::optional<RolloutConfirmationCutV1> rollback_cut;
     {
       DurableRolloutPolicyV1 ledger(binding.approval.path,kScope,
           RolloutLedgerOpenModeV1::RecoverExisting,binding.approval);
       assert(ledger.status()==RolloutLedgerStatusV1::Ready &&
              ledger.append({4,4,RolloutStageV1::BuiltinRollback,
                  {1,3,1},artifact}));
-      const auto rollback=ledger.confirmation_cut();
-      assert(rollback && DurableRolloutApprovalV1::publish(
-          promoted_dir/"rollback.gra",*rollback));
+      rollback_cut=ledger.confirmation_cut();
+      assert(rollback_cut && DurableRolloutApprovalV1::publish(
+          promoted_dir/"rollback.gra",*rollback_cut));
     }
     assert(!DurableRolloutPolicyV1::verifies_cut(binding.approval) &&
            !DurableRolloutPolicyV1::approved_policy_for(
                kScope,binding.approval,3) &&
            read_recovered_promoted_pair_v1(
                *raw_history,*plugin_history,kConfig,3));
+    recovered_plugin.reset();
+    recovered_raw.reset();
+    assert(rollback_cut);
+    StrategyQuoteEventLoopV1 after_rollback(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::RecoverExisting,cut,2);
+    assert(after_rollback.enable_recovered_history(kProofBudget) &&
+           after_rollback.enable_fresh_candidates(kProofBudget) &&
+           after_rollback.configure_rollout(
+               {promoted_dir/"rollback.gra",matching,helper,promoted_journal}));
+    const auto rollback_start=after_rollback.start();
+    assert(rollback_start==StrategyQuoteStartStatusV1::Ready &&
+           after_rollback.recovered_promotion_history_proof() &&
+           after_rollback.bind_owner() && after_rollback.bind_producer());
+    const auto post_rollback=submit(after_rollback,4,108);
+    assert(post_rollback.durability==Durability::Recorded &&
+           post_rollback.rollout_status==Status::Builtin &&
+           !post_rollback.promoted_candidate);
+    assert(!after_rollback.stop());
   }
   {
     const auto promoted_dir=dir/"promoted-veto";
