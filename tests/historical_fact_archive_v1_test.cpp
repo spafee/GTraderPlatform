@@ -9,6 +9,79 @@
 #include <fcntl.h>
 #include <string>
 #include <unistd.h>
+#include <vector>
+
+void test_reopened_archive_compares_source_records() {
+  using namespace gtrader;
+  using namespace execution;
+  namespace fs=std::filesystem;
+  std::string pattern="/tmp/gtrader-archive-replay-proof-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const fs::path dir(pattern);
+  const auto wal=dir/"source.gtw";
+  const auto alternate=dir/"alternate.gtw";
+  const auto archive_path=dir/"history.gha";
+  const IngressStreamV1 stream{1,90,7,42};
+  const TradeReportV1 trade{
+      {700,1,7,90,1,800,700,1},500,901,1,10,4001,7,99,
+      contracts::Side::Buy,4,100};
+  using Archive=execution_flow::HistoricalFactArchiveV1;
+  execution_flow::HistoricalFactArchiveCutV1 cut{};
+  {
+    ExecutionIngressJournal source(wal,stream);
+    execution_flow::DurableIngressSourceRegistry registry(dir/"sources.gts");
+    assert(registry.register_source(source));
+    assert(source.append(trade).ack==AckLevel::BusinessApplied);
+    const auto manifest=execution_flow::DurableSourceManifestV1::publish(
+        dir/"sources.gtm",1,registry,{stream});
+    assert(manifest);
+    const auto archive=Archive::publish(archive_path,registry,*manifest,
+                                        {{&source,nullptr}});
+    assert(archive && archive->format_version()==2);
+    cut=archive->bound_cut();
+  }
+  {
+    ExecutionIngressJournal replacement(alternate,stream);
+    auto repriced=trade;
+    ++repriced.price_ticks;
+    // This fixture also changes correlation so both valid GTW frames
+    // have the same checksum, despite describing different facts.
+    repriced.envelope.correlation_id=3791093194ULL;
+    assert(replacement.append(repriced).ack==AckLevel::BusinessApplied);
+  }
+  const auto size=fs::file_size(alternate);
+  assert(size==fs::file_size(wal));
+  std::vector<std::uint8_t> original(size),replacement(size);
+  const auto length=static_cast<ssize_t>(size);
+  const int old_fd=::open(wal.c_str(),O_RDWR);
+  const int new_fd=::open(alternate.c_str(),O_RDONLY);
+  assert(old_fd>=0 && new_fd>=0);
+  assert(::pread(old_fd,original.data(),original.size(),0)==length);
+  assert(::pread(new_fd,replacement.data(),replacement.size(),0)==length &&
+         original!=replacement && ::close(new_fd)==0);
+  assert(::pwrite(old_fd,replacement.data(),replacement.size(),0)==length &&
+         ::fsync(old_fd)==0);
+  const auto archive=Archive::recover(archive_path,cut);
+  execution_flow::DurableIngressSourceRegistry registry(
+      dir/"sources.gts",execution_flow::SourceRegistryOpenMode::RecoverExisting);
+  assert(archive && registry.healthy());
+  {
+    ExecutionIngressJournal rewritten(wal,stream,{},IngressOpenMode::RecoverExisting);
+    const auto rewritten_cut=rewritten.validated_wal_cut();
+    assert(rewritten.healthy() && rewritten_cut &&
+           rewritten_cut->second==archive->sources()[0].prefix.crc32);
+    assert(!archive->verify_source_prefix(registry,0,rewritten));
+  }
+  assert(::pwrite(old_fd,original.data(),original.size(),0)==length &&
+         ::fsync(old_fd)==0 && ::close(old_fd)==0);
+  {
+    ExecutionIngressJournal restored(wal,stream,{},IngressOpenMode::RecoverExisting);
+    assert(restored.append_non_economic({701,1,7,90,2,800,700,1}).ack==
+           AckLevel::BusinessApplied);
+    assert(archive->verify_source_prefix(registry,0,restored));
+  }
+  fs::remove_all(dir);
+}
 
 void test_v9_archive_requires_the_reservation() {
   using namespace gtrader;
@@ -79,6 +152,7 @@ void test_v9_archive_requires_the_reservation() {
 }
 
 int main() {
+  test_reopened_archive_compares_source_records();
   test_v9_archive_requires_the_reservation();
   namespace fs=std::filesystem;
   using namespace gtrader;

@@ -1859,6 +1859,14 @@ ExecutionIngressJournal::validated_classification_cut(
     return std::nullopt;
   return found->second;
 }
+std::optional<std::array<std::uint64_t,3>>
+ExecutionIngressJournal::observed_classification_cut(
+    std::uint64_t sequence) const noexcept {
+  const auto found=classified_correction_cuts_.find(sequence);
+  if (!healthy_ || found==classified_correction_cuts_.end())
+    return std::nullopt;
+  return found->second;
+}
 bool ExecutionIngressJournal::recovered_via_reconciliation(
     std::uint64_t sequence) const noexcept {
   const auto found=std::lower_bound(

@@ -291,6 +291,10 @@ public:
   // Confirm the observed GTW6 marker and return its bound GTC2 cut.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
   validated_classification_cut(const ExecutionCorrectionV2& event) const;
+  // Decoded GTW classification evidence. Pair this callback-free lookup
+  // with a held-WAL check before publishing the evidence.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
+  observed_classification_cut(std::uint64_t sequence) const noexcept;
   // Confirm that the complete recovered or appended WAL still matches its
   // observed byte cut, including ordinary facts before a correction.
   [[nodiscard]] std::optional<std::pair<std::uint64_t,std::uint32_t>>
