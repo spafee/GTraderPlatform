@@ -207,6 +207,41 @@ runtime::JournalFrameStatusV1 validate(std::uint16_t version,
 }
 constexpr runtime::JournalReplayLayoutV1 kLayout{{'G','Q','P','1'},8,12,
     kMaxFrame,validate};
+
+std::uint64_t hash_bytes(std::uint64_t hash,std::span<const std::uint8_t> bytes) {
+  for (const auto byte:bytes) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  return hash;
+}
+std::uint64_t hash_u64(std::uint64_t hash,std::uint64_t value) {
+  for (int shift=56;shift>=0;shift-=8) {
+    hash^=static_cast<std::uint8_t>(value>>shift);
+    hash*=1099511628211ULL;
+  }
+  return hash;
+}
+std::uint64_t fingerprint_seed(const std::filesystem::path& path,
+                               const PluginDecisionBindingV1& binding) {
+  auto hash=14695981039346656037ULL;
+  const auto path_bytes=path.string();
+  hash=hash_u64(hash,path_bytes.size());
+  for (const unsigned char byte:path_bytes) {
+    hash^=byte;
+    hash*=1099511628211ULL;
+  }
+  const auto binding_blob=binding_bytes(binding);
+  return hash_bytes(hash,binding_blob);
+}
+std::uint64_t finish_fingerprint(std::uint64_t prefix_hash,
+    const PluginDecisionOutcomeV1& outcome,
+    std::uint64_t device,std::uint64_t inode) {
+  const auto body=outcome_bytes(outcome);
+  auto hash=hash_bytes(prefix_hash,body);
+  hash=hash_u64(hash,device);
+  return hash_u64(hash,inode);
+}
 }
 
 struct TrustedPromotedDecisionReceiptV1::Proof {
@@ -238,6 +273,13 @@ RecoveredPluginDecisionHistoryViewV1::outcome(std::uint64_t qd_index) const {
   const auto found=outcomes_.find(qd_index);
   return found==outcomes_.end() ? std::nullopt :
       std::optional<PluginDecisionOutcomeV1>(found->second);
+}
+std::optional<std::uint64_t>
+RecoveredPluginDecisionHistoryViewV1::fingerprint(
+    std::uint64_t qd_index) const {
+  const auto found=fingerprints_.find(qd_index);
+  return found==fingerprints_.end() ? std::nullopt :
+      std::optional<std::uint64_t>(found->second);
 }
 
 bool TrustedPromotedDecisionReceiptV1::matches_candidate(
@@ -402,22 +444,9 @@ DurablePluginDecisionV1::mint_candidate_receipt(
   proof->writer_active=writer_active_;
   proof->prefix.assign(bytes_.begin(),bytes_.begin()+
       static_cast<std::ptrdiff_t>(length));
-  std::uint64_t hash=14695981039346656037ULL;
-  const auto add=[&](std::uint8_t byte) {
-    hash^=byte; hash*=1099511628211ULL;
-  };
-  const auto path_bytes=proof->path.string();
-  for (int shift=56;shift>=0;shift-=8)
-    add(static_cast<std::uint8_t>(path_bytes.size()>>shift));
-  for (const auto byte:path_bytes)
-    add(static_cast<std::uint8_t>(byte));
-  for (const auto byte:binding_bytes(binding_)) add(byte);
-  for (const auto byte:proof->prefix) add(byte);
-  for (const auto byte:outcome_bytes(it->second)) add(byte);
-  for (int shift=56;shift>=0;shift-=8) {
-    add(static_cast<std::uint8_t>(device_>>shift));
-    add(static_cast<std::uint8_t>(inode_>>shift));
-  }
+  const auto hash=finish_fingerprint(
+      hash_bytes(fingerprint_seed(proof->path,binding_),proof->prefix),
+      it->second,device_,inode_);
   if (!hash) return {};
   proof->fingerprint=hash;
   return TrustedPromotedDecisionReceiptV1(std::move(proof));
@@ -528,8 +557,10 @@ DurablePluginDecisionV1::read_recovered_history_prefix(
   bool valid=identity() && runtime::journal_read_exact_v1(fd,0,
       observed.data(),observed.size()) && observed==proof->prefix;
   std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes;
+  std::map<std::uint64_t,std::uint64_t> fingerprints;
   if (valid) {
     std::uint64_t pos=0,index=0;
+    auto prefix_hash=fingerprint_seed(path,binding);
     while (pos<observed.size()) {
       const auto found=runtime::read_journal_frame_v1(fd,pos,
           observed.size(),kLayout);
@@ -539,6 +570,7 @@ DurablePluginDecisionV1::read_recovered_history_prefix(
               observed.begin()+static_cast<std::ptrdiff_t>(pos))) {
         valid=false; break;
       }
+      prefix_hash=hash_bytes(prefix_hash,found.bytes);
       if (pos==0) {
         if (found.bytes!=frame(1,binding_bytes(binding))) valid=false;
       } else {
@@ -547,8 +579,14 @@ DurablePluginDecisionV1::read_recovered_history_prefix(
             decoded->rollout_generation!=binding.approval.generation ||
             !decision_matches(binding,*decoded) ||
             !intent_matches(binding,*decoded)) valid=false;
-        else { index=decoded->qd_index;
-               outcomes.emplace(index,std::move(*decoded)); }
+        else {
+          index=decoded->qd_index;
+          const auto fingerprint=finish_fingerprint(prefix_hash,*decoded,
+              proof->device,proof->inode);
+          if (!fingerprint) { valid=false; break; }
+          fingerprints.emplace(index,fingerprint);
+          outcomes.emplace(index,std::move(*decoded));
+        }
       }
       if (!valid) break;
       pos+=found.bytes.size();
@@ -563,6 +601,6 @@ DurablePluginDecisionV1::read_recovered_history_prefix(
   ::close(fd);
   return valid ? std::optional<RecoveredPluginDecisionHistoryViewV1>(
       RecoveredPluginDecisionHistoryViewV1(binding,path,proof->device,
-          proof->inode,std::move(outcomes))) : std::nullopt;
+          proof->inode,std::move(outcomes),std::move(fingerprints))) : std::nullopt;
 }
 } // namespace gtrader::strategy_sim

@@ -197,7 +197,10 @@ int main() {
            view->inode() && view->binding()==binding);
     assert(view && view->outcome(1) && view->outcome(1)->signal &&
            view->outcome(2) && !view->outcome(2)->signal &&
-           !view->outcome(3));
+           !view->outcome(3) && view->fingerprint(1) &&
+           *view->fingerprint(1)==live_receipt->fingerprint() &&
+           view->fingerprint(2) && *view->fingerprint(2) &&
+           !view->fingerprint(3));
     const auto displaced=dir/"recovery-original.gqp";
     const auto replacement=dir/"recovery-replacement.gqp";
     fs::copy_file(journal_path,replacement);

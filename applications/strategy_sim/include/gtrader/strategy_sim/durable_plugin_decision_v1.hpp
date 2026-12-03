@@ -76,11 +76,14 @@ class RecoveredPluginDecisionHistoryViewV1 {
   std::filesystem::path path_;
   std::uint64_t device_{},inode_{};
   std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes_;
+  std::map<std::uint64_t,std::uint64_t> fingerprints_;
   RecoveredPluginDecisionHistoryViewV1(PluginDecisionBindingV1 binding,
       std::filesystem::path path,std::uint64_t device,std::uint64_t inode,
-      std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes)
+      std::map<std::uint64_t,PluginDecisionOutcomeV1> outcomes,
+      std::map<std::uint64_t,std::uint64_t> fingerprints)
       :binding_(std::move(binding)),path_(std::move(path)),device_(device),
-       inode_(inode),outcomes_(std::move(outcomes)) {}
+       inode_(inode),outcomes_(std::move(outcomes)),
+       fingerprints_(std::move(fingerprints)) {}
   friend class DurablePluginDecisionV1;
 public:
   [[nodiscard]] const PluginDecisionBindingV1& binding() const noexcept {
@@ -90,6 +93,8 @@ public:
   [[nodiscard]] std::uint64_t device() const noexcept { return device_; }
   [[nodiscard]] std::uint64_t inode() const noexcept { return inode_; }
   [[nodiscard]] std::optional<PluginDecisionOutcomeV1> outcome(
+      std::uint64_t qd_index) const;
+  [[nodiscard]] std::optional<std::uint64_t> fingerprint(
       std::uint64_t qd_index) const;
 };
 
