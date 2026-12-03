@@ -295,6 +295,9 @@ int main(int argc,char** argv) {
            promoted.rollout_status==Status::PromotedRecorded &&
            promoted.decision.status==QuoteDecisionStatusV1::Candidate &&
            promoted.decision.intent &&
+           promoted.promoted_candidate &&
+           promoted.promoted_candidate->receipt.matches_candidate(
+               3,*promoted.decision.intent) &&
            !promoted.fresh_candidate);
     assert(!loop.stop() && fs::exists(promoted_journal));
   }
@@ -311,7 +314,8 @@ int main(int argc,char** argv) {
     assert(veto.durability==Durability::Recorded &&
         veto.rollout_status==Status::PromotedRecorded &&
         veto.decision.status==QuoteDecisionStatusV1::NoSignal &&
-        !veto.decision.intent && !veto.fresh_candidate);
+        !veto.decision.intent && !veto.fresh_candidate &&
+        !veto.promoted_candidate);
     assert(!loop.stop());
   }
   {
@@ -347,6 +351,7 @@ int main(int argc,char** argv) {
           created.decision.status==QuoteDecisionStatusV1::Candidate &&
           created.decision.intent &&
           created.decision.intent->limit_price_ticks==103 &&
+          created.promoted_candidate &&
           !created.fresh_candidate);
       assert(!loop.stop());
     }
@@ -361,7 +366,7 @@ int main(int argc,char** argv) {
           replay.rollout_status==Status::PromotedReplay &&
           replay.decision.status==QuoteDecisionStatusV1::ReplayCandidate &&
           replay.decision.intent &&
-          !replay.fresh_candidate);
+          !replay.fresh_candidate && !replay.promoted_candidate);
       assert(!recovered.stop());
     }
   }

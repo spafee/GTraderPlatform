@@ -4,10 +4,13 @@
 #include <gtrader/contracts/execution_v1.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace gtrader::strategy_sim {
@@ -20,6 +23,7 @@ struct PluginDecisionBindingV1 {
   std::filesystem::path approval_path;
   RolloutConfirmationCutV1 approval;
   ArtifactSha256V1 artifact{};
+  bool operator==(const PluginDecisionBindingV1&) const = default;
 };
 struct PluginDecisionOutcomeV1 {
   std::uint64_t qd_index{};
@@ -36,6 +40,20 @@ enum class PluginDecisionAppendV1 : std::uint8_t {
   Applied,Replay,Conflict,Unavailable
 };
 
+// Live GQP1 prefix observation only. Downstream route authority also requires
+// independent QD1 semantic replay, approval and economic-admission checks.
+class TrustedPromotedDecisionReceiptV1 {
+  struct Proof;
+  std::shared_ptr<const Proof> proof_;
+  explicit TrustedPromotedDecisionReceiptV1(std::shared_ptr<const Proof> proof)
+      :proof_(std::move(proof)) {}
+  friend class DurablePluginDecisionV1;
+public:
+  [[nodiscard]] bool matches_candidate(std::uint64_t index,
+      const contracts::ExecutionIntentV1& intent) const noexcept;
+  [[nodiscard]] std::size_t prefix_size() const noexcept;
+};
+
 // Local, single-writer, offline outcome evidence. This does not grant route
 // authority or prove execution semantics.
 class DurablePluginDecisionV1 {
@@ -46,6 +64,9 @@ class DurablePluginDecisionV1 {
   std::uint64_t device_{},inode_{};
   std::vector<std::uint8_t> bytes_;
   std::map<std::uint64_t,PluginDecisionOutcomeV1> records_;
+  std::set<std::uint64_t> live_indices_;
+  std::shared_ptr<std::atomic<bool>> writer_active_{
+      std::make_shared<std::atomic<bool>>(true)};
   PluginDecisionStatusV1 status_{PluginDecisionStatusV1::IoError};
   [[nodiscard]] bool file_matches() const;
   [[nodiscard]] bool bytes_match() const;
@@ -58,6 +79,12 @@ public:
   [[nodiscard]] PluginDecisionStatusV1 status() const noexcept { return status_; }
   [[nodiscard]] PluginDecisionAppendV1 append(const PluginDecisionOutcomeV1& outcome);
   [[nodiscard]] std::optional<PluginDecisionOutcomeV1> record(std::uint64_t index) const;
+  [[nodiscard]] std::optional<TrustedPromotedDecisionReceiptV1>
+  mint_candidate_receipt(std::uint64_t index,std::size_t max_prefix_bytes) const;
+  [[nodiscard]] static std::optional<PluginDecisionOutcomeV1>
+  read_candidate_prefix(const std::filesystem::path& path,
+      const PluginDecisionBindingV1& binding,
+      const TrustedPromotedDecisionReceiptV1& trusted);
 };
 
 } // namespace gtrader::strategy_sim

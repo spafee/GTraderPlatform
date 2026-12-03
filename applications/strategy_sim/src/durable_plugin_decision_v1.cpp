@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <fcntl.h>
+#include <iterator>
 #include <limits>
 #include <span>
 #include <string>
@@ -62,6 +63,15 @@ Bytes outcome_bytes(const PluginDecisionOutcomeV1& x) {
        static_cast<std::uint64_t>(i.limit_price_ticks),i.open_quantity_lots,
        i.risk_admission_token}) put(b,v,8);
   return b;
+}
+bool same_intent(const contracts::ExecutionIntentV1& a,
+    const contracts::ExecutionIntentV1& b) noexcept {
+  return a.intent_id==b.intent_id && a.tenant_id==b.tenant_id &&
+      a.account_id==b.account_id && a.book_id==b.book_id &&
+      a.venue_id==b.venue_id && a.instrument_id==b.instrument_id &&
+      a.side==b.side && a.limit_price_ticks==b.limit_price_ticks &&
+      a.open_quantity_lots==b.open_quantity_lots &&
+      a.risk_admission_token==b.risk_admission_token;
 }
 std::optional<PluginDecisionOutcomeV1> decode(const Bytes& f) {
   if (f.size()!=kOutcomeSize || get(f,10,2)!=2) return {};
@@ -199,6 +209,27 @@ constexpr runtime::JournalReplayLayoutV1 kLayout{{'G','Q','P','1'},8,12,
     kMaxFrame,validate};
 }
 
+struct TrustedPromotedDecisionReceiptV1::Proof {
+  std::filesystem::path path;
+  PluginDecisionBindingV1 binding;
+  std::uint64_t device{},inode{};
+  PluginDecisionOutcomeV1 outcome;
+  Bytes prefix;
+  int owner_pid{};
+  std::shared_ptr<std::atomic<bool>> writer_active;
+};
+
+bool TrustedPromotedDecisionReceiptV1::matches_candidate(
+    std::uint64_t index,const contracts::ExecutionIntentV1& intent) const noexcept {
+  return proof_ && proof_->owner_pid==::getpid() &&
+      proof_->writer_active->load(std::memory_order_acquire) &&
+      proof_->outcome.qd_index==index && proof_->outcome.signal &&
+      proof_->outcome.intent && same_intent(*proof_->outcome.intent,intent);
+}
+std::size_t TrustedPromotedDecisionReceiptV1::prefix_size() const noexcept {
+  return proof_ ? proof_->prefix.size() : 0;
+}
+
 bool DurablePluginDecisionV1::file_matches() const {
   struct stat a{},b{};
   return owner_pid_==::getpid() && descriptor_>=0 &&
@@ -273,12 +304,19 @@ DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
       PluginDecisionStatusV1::Corrupt;
 }
 DurablePluginDecisionV1::~DurablePluginDecisionV1() {
+  writer_active_->store(false,std::memory_order_release);
   if (descriptor_>=0) ::close(descriptor_);
 }
 PluginDecisionAppendV1 DurablePluginDecisionV1::append(
     const PluginDecisionOutcomeV1& x) {
-  if (status_!=PluginDecisionStatusV1::Ready || !source_matches(binding_) ||
-      !bytes_match() || !decision_matches(binding_,x) ||
+  if (status_!=PluginDecisionStatusV1::Ready)
+    return PluginDecisionAppendV1::Unavailable;
+  if (!source_matches(binding_) || !bytes_match()) {
+    status_=PluginDecisionStatusV1::Corrupt;
+    writer_active_->store(false,std::memory_order_release);
+    return PluginDecisionAppendV1::Unavailable;
+  }
+  if (!decision_matches(binding_,x) ||
       !intent_matches(binding_,x) ||
       x.rollout_generation!=binding_.approval.generation)
     return PluginDecisionAppendV1::Unavailable;
@@ -293,14 +331,19 @@ PluginDecisionAppendV1 DurablePluginDecisionV1::append(
   if (::lseek(descriptor_,0,SEEK_END)!=static_cast<off_t>(bytes_.size()) ||
       !runtime::journal_write_exact_v1(descriptor_,encoded.data(),encoded.size()) ||
       ::fsync(descriptor_)!=0 || !sync_parent(path_)) {
-    status_=PluginDecisionStatusV1::IoError; return PluginDecisionAppendV1::Unavailable;
+    status_=PluginDecisionStatusV1::IoError;
+    writer_active_->store(false,std::memory_order_release);
+    return PluginDecisionAppendV1::Unavailable;
   }
   bytes_.insert(bytes_.end(),encoded.begin(),encoded.end());
   if (!bytes_match() || !source_matches(binding_) ||
       !decision_matches(binding_,x)) {
-    status_=PluginDecisionStatusV1::Corrupt; return PluginDecisionAppendV1::Unavailable;
+    status_=PluginDecisionStatusV1::Corrupt;
+    writer_active_->store(false,std::memory_order_release);
+    return PluginDecisionAppendV1::Unavailable;
   }
   records_.emplace(x.qd_index,x);
+  live_indices_.insert(x.qd_index);
   return PluginDecisionAppendV1::Applied;
 }
 std::optional<PluginDecisionOutcomeV1> DurablePluginDecisionV1::record(
@@ -311,5 +354,89 @@ std::optional<PluginDecisionOutcomeV1> DurablePluginDecisionV1::record(
   if (it!=records_.end() && !decision_matches(binding_,it->second)) return {};
   return it==records_.end() ? std::nullopt :
       std::optional<PluginDecisionOutcomeV1>(it->second);
+}
+std::optional<TrustedPromotedDecisionReceiptV1>
+DurablePluginDecisionV1::mint_candidate_receipt(
+    std::uint64_t index,std::size_t max_prefix_bytes) const {
+  const auto it=records_.find(index);
+  if (status_!=PluginDecisionStatusV1::Ready || !max_prefix_bytes ||
+      it==records_.end() || !live_indices_.count(index) ||
+      !it->second.signal || !it->second.intent || !bytes_match() ||
+      !source_matches(binding_) || !decision_matches(binding_,it->second) ||
+      !writer_active_->load(std::memory_order_acquire)) return {};
+  const auto header_size=bytes_.size()-records_.size()*kOutcomeSize;
+  const auto ordinal=static_cast<std::size_t>(
+      std::distance(records_.begin(),it))+1;
+  const auto length=header_size+ordinal*kOutcomeSize;
+  if (length>max_prefix_bytes || length>bytes_.size()) return {};
+  auto proof=std::make_shared<TrustedPromotedDecisionReceiptV1::Proof>();
+  proof->path=path_; proof->binding=binding_;
+  proof->device=device_; proof->inode=inode_;
+  proof->outcome=it->second; proof->owner_pid=owner_pid_;
+  proof->writer_active=writer_active_;
+  proof->prefix.assign(bytes_.begin(),bytes_.begin()+
+      static_cast<std::ptrdiff_t>(length));
+  return TrustedPromotedDecisionReceiptV1(std::move(proof));
+}
+std::optional<PluginDecisionOutcomeV1>
+DurablePluginDecisionV1::read_candidate_prefix(
+    const std::filesystem::path& path,const PluginDecisionBindingV1& binding,
+    const TrustedPromotedDecisionReceiptV1& trusted) {
+  const auto& proof=trusted.proof_;
+  if (!proof || proof->owner_pid!=::getpid() ||
+      !proof->writer_active->load(std::memory_order_acquire) ||
+      proof->path!=path || !(proof->binding==binding) ||
+      proof->prefix.empty() || proof->prefix.size()>2*1024*1024 ||
+      !source_matches(binding) ||
+      !decision_matches(binding,proof->outcome) ||
+      !intent_matches(binding,proof->outcome)) return {};
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  struct stat opened{},named{};
+  const bool identity=::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+      S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+      static_cast<std::uint64_t>(opened.st_dev)==proof->device &&
+      static_cast<std::uint64_t>(opened.st_ino)==proof->inode &&
+      opened.st_size>=static_cast<off_t>(proof->prefix.size());
+  Bytes observed(proof->prefix.size());
+  bool valid=identity && runtime::journal_read_exact_v1(fd,0,
+      observed.data(),observed.size()) && observed==proof->prefix;
+  std::optional<PluginDecisionOutcomeV1> last;
+  if (valid) {
+    std::uint64_t pos=0,index=0;
+    while (pos<observed.size()) {
+      const auto found=runtime::read_journal_frame_v1(fd,pos,
+          observed.size(),kLayout);
+      if (found.status!=runtime::JournalFrameStatusV1::Frame) {
+        valid=false; break;
+      }
+      if (pos==0) {
+        if (found.bytes!=frame(1,binding_bytes(binding))) valid=false;
+      } else {
+        auto decoded=decode(found.bytes);
+        if (!decoded || decoded->qd_index<=index ||
+            decoded->rollout_generation!=binding.approval.generation ||
+            !decision_matches(binding,*decoded) ||
+            !intent_matches(binding,*decoded)) valid=false;
+        else { index=decoded->qd_index; last=std::move(*decoded); }
+      }
+      if (!valid) break;
+      pos+=found.bytes.size();
+    }
+    valid=valid && last && pos==observed.size() &&
+        last->qd_index==proof->outcome.qd_index &&
+        outcome_bytes(*last)==outcome_bytes(proof->outcome);
+  }
+  Bytes rechecked(observed.size());
+  valid=valid && runtime::journal_read_exact_v1(fd,0,
+      rechecked.data(),rechecked.size()) && rechecked==observed &&
+      ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+      static_cast<std::uint64_t>(opened.st_dev)==proof->device &&
+      static_cast<std::uint64_t>(opened.st_ino)==proof->inode &&
+      source_matches(binding) && decision_matches(binding,proof->outcome);
+  ::close(fd);
+  return valid ? last : std::nullopt;
 }
 } // namespace gtrader::strategy_sim

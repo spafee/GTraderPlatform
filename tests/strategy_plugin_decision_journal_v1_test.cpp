@@ -106,11 +106,52 @@ int main() {
       gtrader::contracts::Side::Buy,104,2,0};
   const PluginDecisionOutcomeV1 outcome{1,qd_crc,9,107,3,true,intent};
   const PluginDecisionOutcomeV1 no_signal{2,no_signal_crc,11,108,3,false,{}};
+  std::optional<TrustedPromotedDecisionReceiptV1> live_receipt;
   {
     DurablePluginDecisionV1 journal(journal_path,binding,
         PluginDecisionOpenModeV1::CreateNew);
     assert(journal.status()==PluginDecisionStatusV1::Ready);
     assert(journal.append(outcome)==PluginDecisionAppendV1::Applied);
+    live_receipt=journal.mint_candidate_receipt(1,1024*1024);
+    assert(live_receipt && live_receipt->matches_candidate(1,intent));
+    const auto verified=DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt);
+    assert(verified && verified->qd_index==1 && verified->intent &&
+        verified->intent->intent_id==1003);
+    assert(!journal.mint_candidate_receipt(1,live_receipt->prefix_size()-1));
+    const int tamper=::open(journal_path.c_str(),O_RDWR|O_CLOEXEC);
+    const unsigned char corrupt=0x55;
+    const unsigned char original=0x54;
+    const auto last=static_cast<off_t>(live_receipt->prefix_size()-1);
+    assert(tamper>=0 && ::pwrite(tamper,&corrupt,1,last)==1 &&
+        ::fsync(tamper)==0);
+    assert(!DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt));
+    assert(::pwrite(tamper,&original,1,last)==1 && ::fsync(tamper)==0 &&
+        ::close(tamper)==0);
+    assert(DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt));
+    const auto alternate=dir/"alternate.gqp";
+    const auto original_path=dir/"original.gqp";
+    fs::copy_file(journal_path,alternate);
+    fs::rename(journal_path,original_path);
+    fs::rename(alternate,journal_path);
+    assert(!DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt));
+    fs::remove(journal_path);
+    fs::rename(original_path,journal_path);
+    assert(DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt));
+    const int qd_tamper=::open(qd_path.c_str(),O_RDWR|O_CLOEXEC);
+    const unsigned char wrong_quote=0xff;
+    assert(qd_tamper>=0 && ::pwrite(qd_tamper,&wrong_quote,1,276+52)==1 &&
+        ::fsync(qd_tamper)==0);
+    assert(!DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt));
+    assert(::pwrite(qd_tamper,decision.data()+52,1,276+52)==1 &&
+        ::fsync(qd_tamper)==0 && ::close(qd_tamper)==0);
+    assert(DurablePluginDecisionV1::read_candidate_prefix(
+        journal_path,binding,*live_receipt));
     assert(journal.append(no_signal)==PluginDecisionAppendV1::Applied);
     assert(journal.append(outcome)==PluginDecisionAppendV1::Replay);
     auto changed=outcome;
@@ -126,7 +167,18 @@ int main() {
     const auto saved_no_signal=journal.record(2);
     assert(saved_no_signal && !saved_no_signal->signal &&
            !saved_no_signal->intent);
+    const int fault=::open(journal_path.c_str(),O_RDWR|O_CLOEXEC);
+    const auto tail=static_cast<off_t>(fs::file_size(journal_path)-1);
+    assert(fault>=0 && ::pwrite(fault,&corrupt,1,tail)==1 &&
+        ::fsync(fault)==0);
+    assert(journal.append(outcome)==PluginDecisionAppendV1::Unavailable &&
+        !live_receipt->matches_candidate(1,intent));
+    assert(::pwrite(fault,&original,1,tail)==1 && ::fsync(fault)==0 &&
+        ::close(fault)==0);
   }
+  assert(live_receipt && !live_receipt->matches_candidate(1,intent) &&
+      !DurablePluginDecisionV1::read_candidate_prefix(
+          journal_path,binding,*live_receipt));
   {
     DurablePluginDecisionV1 recovered(journal_path,binding,
         PluginDecisionOpenModeV1::RecoverExisting);
@@ -135,6 +187,7 @@ int main() {
     assert(saved && saved->quote_sequence==9 && saved->qd_frame_crc==qd_crc);
     assert(recovered.append(outcome)==PluginDecisionAppendV1::Replay);
     assert(recovered.append(no_signal)==PluginDecisionAppendV1::Replay);
+    assert(!recovered.mint_candidate_receipt(1,1024*1024));
   }
   {
     auto wrong=binding;
