@@ -185,6 +185,8 @@ public:
       verified_prefix() const;
   [[nodiscard]] std::optional<DurableQuoteDecisionRecordV1> record(
       std::size_t index) const;
+  [[nodiscard]] std::optional<std::uint32_t> record_frame_crc(
+      std::size_t index) const;
   [[nodiscard]] std::optional<DurableCandidateReceiptV1> candidate_receipt(
       std::size_t index) const;
   [[nodiscard]] bool verifies_candidate(

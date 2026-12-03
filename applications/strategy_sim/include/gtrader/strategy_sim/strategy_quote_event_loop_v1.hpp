@@ -32,10 +32,12 @@ struct StrategyQuoteShadowConfigV1 {
   QuoteSignalArtifactRequirementV1 artifact{};
 };
 enum class StrategyQuoteRolloutStatusV1 : std::uint8_t {
-  NotEvaluated,Builtin,Shadow,CanaryAllowed,CanaryVetoed,Unavailable
+  NotEvaluated,Builtin,Shadow,CanaryAllowed,CanaryVetoed,Unavailable,
+  PromotedRecorded,PromotedReplay
 };
 struct StrategyQuoteRolloutConfigV1 {
   std::filesystem::path approval_path,trusted_plugin_path,trusted_helper_path;
+  std::filesystem::path promotion_journal_path{};
 };
 struct StrategyQuoteCandidateV1 {
   std::size_t candidate_index{};

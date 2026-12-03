@@ -504,6 +504,12 @@ std::optional<DurableQuoteDecisionRecordV1> DurableQuoteDecisionV1::record(
           historical_cut_)) return std::nullopt;
   return records_[index];
 }
+std::optional<std::uint32_t> DurableQuoteDecisionV1::record_frame_crc(
+    std::size_t index) const {
+  if (!record(index) || index>=records_.size()) return {};
+  return static_cast<std::uint32_t>(
+      get(bytes_,(index+2)*kFrameSize-8,4));
+}
 std::optional<DurableCandidateReceiptV1>
 DurableQuoteDecisionV1::candidate_receipt(std::size_t index) const {
   const auto saved=record(index);

@@ -76,4 +76,10 @@ public:
       std::uint64_t evaluation_time_ns);
 };
 
+// Only call after QD1 has durably recorded a valid built-in Candidate or
+// NoSignal. This derives a logical decision; it carries no route authority.
+[[nodiscard]] QuoteDecisionV1 derive_promoted_quote_decision_v1(
+    const StrategyIntentConfigV1& config,const NormalizedTopOfBookV1& quote,
+    const QuoteDecisionV1& recorded_builtin,bool plugin_signal) noexcept;
+
 } // namespace gtrader::strategy_sim
