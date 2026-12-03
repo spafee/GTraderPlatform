@@ -86,4 +86,4 @@ FENCE_SIM_V1 <tenant> <producer> <partition> <term> <operation-id>\n
 <exact payload bytes>
 ```
 
-writer ID 由接收端命令绑定，协议不接收 writer 自报的 ID。当前 term 正确但 SSH 身份不匹配时仍返回 `FENCED`。非法版本、首行、整数或载荷长度返回 `INVALID_REQUEST`（6）。日志缺失、损坏或同步不确定时返回 `UNAVAILABLE`（5）。 接收端在日志锁内重新同步恢复出的状态。完整记录也需要通过同步，才可用于重放或状态确认。`APPLIED` 的唯一效果是该实验日志中的持久记录。
+writer ID 由接收端命令绑定，协议不接收 writer 自报的 ID。当前 term 正确但 SSH 身份不匹配时仍返回 `FENCED`。非法版本、首行、整数或载荷长度返回 `INVALID_REQUEST`（6）。日志缺失、损坏或同步不确定时返回 `UNAVAILABLE`（5）。 接收端在持有日志锁时重新同步日志文件和父目录，确认内容及文件名均已持久化后才返回重放结果或状态。`APPLIED` 的唯一效果是该实验日志中的持久记录。

@@ -142,11 +142,12 @@ bool source_file_matches(const SimulatedFenceSourceBindingV1& source) {
   return file.fd>=0 &&
       same_file(file.fd,source.wal_path,source.wal_device,source.wal_inode);
 }
-bool sync_parent(const std::filesystem::path& path) {
+bool sync_parent(const std::filesystem::path& path,
+                 const std::function<int(int)>& sync={}) {
   File parent;
   parent.fd=::open(path.parent_path().c_str(),
                    O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-  return parent.fd>=0 && ::fsync(parent.fd)==0;
+  return parent.fd>=0 && (sync ? sync(parent.fd) : ::fsync(parent.fd))==0;
 }
 bool lock(File& file) {
   while (::flock(file.fd,LOCK_EX)!=0) {
@@ -285,6 +286,7 @@ bool load(File& file,const std::filesystem::path& path,
   if (repair_tail && ::ftruncate(file.fd,static_cast<off_t>(at))!=0) return false;
   if ((repair_tail || confirm_recovered_state) &&
       ((sync ? sync(file.fd) : ::fsync(file.fd))!=0 ||
+       (confirm_recovered_state && !sync_parent(path,sync)) ||
        !same_file(file.fd,path,state.device,state.inode))) return false;
   state.length=at;
   return true;

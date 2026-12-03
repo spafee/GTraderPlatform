@@ -40,7 +40,7 @@ struct SimulatedFenceSourceBindingV1 {
 
 enum class SimulatedFenceOpenV1 {
   CreateNew,RecoverExisting,
-  // Require successful synchronization of recovered state before operations use it.
+  // Synchronize the recovered log and its directory before using the state.
   RecoverExistingDurably
 };
 enum class SimulatedFenceGrantFailureV1 { TermMismatch,Unavailable };
@@ -65,7 +65,8 @@ class SimulatedEpochFenceV1 {
       std::uint64_t owner_id, std::optional<std::uint64_t> expected_term);
 
 public:
-  // Test-only hooks run under the object mutex and must not reenter it.
+  // Test-only hooks must not reenter this object. Durable recovery operations
+  // call the sync hook for the log and then for its directory.
   SimulatedEpochFenceV1(std::filesystem::path path,
                         SimulatedFenceScopeV1 scope,
                         SimulatedFenceOpenV1 mode,
@@ -75,6 +76,8 @@ public:
   SimulatedEpochFenceV1(const SimulatedEpochFenceV1&)=delete;
   SimulatedEpochFenceV1& operator=(const SimulatedEpochFenceV1&)=delete;
 
+  // Object readiness only. RecoverExistingDurably confirms durability under
+  // the log lock when an operation reads or changes the recovered state.
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] std::optional<SimulatedFenceTokenV1>
   grant(std::uint64_t owner_id);
