@@ -147,8 +147,80 @@ and chosen generation in any promotion proof. Restart and replay reject a
 proof whose approval cut, capability, ABI, schemas, helper or module digest
 does not match. MarketReference may use the same approval lifecycle for
 advisory evaluation, but its approval cannot confer Strategy or execution
-authority. Until this format and proof check are implemented, both common
-ABI adapters remain offline comparison/advisory paths.
+authority. Until GQP2 and its effect-boundary proof check are implemented,
+both common ABI adapters remain offline comparison/advisory paths.
+
+## Strategy effect proof for common ABI promotion
+
+Use a new `GQP2` Strategy journal and proof type. Preserve every GQP1 byte and
+reader rule. A GQP2 header binds the exact QD1 file identity and header,
+Strategy scope and complete configuration digest, common ABI capability and
+schema, helper and module digests, and the selected GPA2 generation and tip
+digest. Each committed outcome binds the QD1 index and frame CRC, quote
+sequence and evaluation time, the plugin signal, and the exact derived intent
+or no-signal result. GQP2 is appended and synced only after QD1 has a verified
+durable record and the approved plugin evaluation witness matches that quote.
+An uncertain GQP2 append leaves the candidate unavailable until recovery;
+neither a helper reply nor a Runtime witness alone is a route proof.
+
+The Strategy worker selects a GPA2 cut only at a controlled restart. It
+quiesces its quote producer and owner loop, accounts for every accepted quote,
+joins the durable worker, and recovers QD1 and GQP2 before enabling a new
+generation. Shadow observes and CanaryVetoOnly only vetoes. On
+PromotionCandidate, the worker derives a candidate from the verified QD1
+record and approved common ABI signal, appends GQP2, and returns a typed
+receipt only after its exact committed prefix has been reread. A rollback is
+a later GPA2 generation for future source sequences. Existing GQP2 outcomes
+remain historical evidence, but cannot authorize a new sequence after the
+rollback boundary.
+An accepted QD1 quote without a committed GQP2 outcome after a crash is
+Unresolved. Recovery does not rerun native plugin code automatically: it
+leaves that quote unavailable for a new route until an explicit recovery
+operation can prove the same GPA2 cut and deterministic output. This prevents
+an unrecorded helper result from being invented on restart.
+
+Rollback publication must follow a quiesced GQP2 writer and a durable
+`GQF2` rollback fence that binds the prior and rollback GPA2 tip digests to
+the exact GQP2 device, inode, byte length and prefix SHA-256. The rollback
+fence is installed at an operator-owned, read-only path under the same
+deployment rule as GPA2. The rollback generation is not activated without
+this fence. A GQP2 candidate committed
+inside the fenced prefix and selected by the prior PromotionCandidate cut
+may reach Ready or Claim after rollback; no GQP2 record outside that prefix
+may do so. Historical inspection can still read later files but cannot
+create an economic route from them.
+Runtime can recover the full operator-owned GPA2 chain and return the exact
+historical PromotionCandidate and current tip for a source sequence. This
+selection witness does not check GQP2 or GQF2 and cannot authorize a route
+by itself.
+
+At each Ready and Claim economic admission boundary, the domain route rereads
+the QD1 and GQP2 prefixes and the current GPA2 chain. It checks the exact
+selected generation for the quote sequence, all header digests and ABI/schema
+fields, frame CRCs, source/configuration scope, derived intent semantics, and
+that the receipt names the same stable candidate. A later rollback may retain
+historical proof only when the selected historical GPA2 prefix is still an
+exact predecessor of the currently verified chain. A changed or unavailable
+approval, QD1, GQP2, helper, or module fails closed. Common ABI results never
+enter the legacy GQP1 gate by type conversion.
+The GRC2/GRO2 economic route uses a new V6 persisted Ready/Claim binding.
+Its fixed layout keeps the existing proof fingerprint slot, but V6 assigns it
+to the GQP2 proof and cannot decode it as a GQP1 fingerprint. Ready and Claim
+must reread the exact same QD1/GQP2 candidate pair and compare the persisted
+V6 fingerprint, candidate identity and rollback fence if present. Older V5
+records and their GQP1 interpretation remain unchanged.
+V6 must have its own branch in the GRO2 codec, WAL recovery, GRC2 Ready and
+Claim paths; field 47 must never flow through the V5 promoted proof type.
+After rollback, every Ready and Claim revalidates the exact GQF2 fence, and
+a missing or mismatched fence rejects the route.
+
+Acceptance includes fault injection for lost GQP2 sync, truncated or replaced
+journal paths, duplicated/conflicting quote sequences, changed GPA2 predecessor
+bytes, restart with an unresolved accepted quote, rollback before Ready and
+between Ready and Claim, and a wrong-capability plugin. The offline GRC2
+route must repeat its exact pair check at Ready and Claim. Debug/Release CI on
+hosted Linux/macOS and local macOS are required; physical independent hosts
+remain deferred.
 
 ## Acceptance evidence
 

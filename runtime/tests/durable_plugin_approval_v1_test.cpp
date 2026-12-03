@@ -92,6 +92,9 @@ int main() {
       first_path,second_path,third_path,fourth_path};
   assert(DurablePluginApprovalV1::recover(
       rollback_chain,m.scope_digest,m.capability)->manifest==rollback.manifest);
+  // User-owned approval paths never become authoritative promotion history.
+  assert(!DurablePluginApprovalV1::select_promotion_history(
+      rollback_chain,m.scope_digest,m.capability,140));
   assert(!DurablePluginApprovalV1::recover(
       std::vector<fs::path>{second_path,first_path},m.scope_digest,m.capability));
   assert(::chmod(second_path.c_str(),0600)==0);

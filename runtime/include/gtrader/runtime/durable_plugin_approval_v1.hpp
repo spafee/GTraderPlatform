@@ -15,6 +15,12 @@ struct PluginApprovalTipV1 {
   bool operator==(const PluginApprovalTipV1&) const = default;
 };
 
+struct PluginPromotionSelectionV1 {
+  PluginApprovalTipV1 selected{};
+  PluginApprovalTipV1 current{};
+  bool operator==(const PluginPromotionSelectionV1&) const = default;
+};
+
 // Paths are supplied in generation order at controlled restart. This store
 // does not activate a stage or grant domain authority by itself.
 class DurablePluginApprovalV1 {
@@ -27,6 +33,14 @@ public:
       std::span<const std::filesystem::path> ordered_paths,
       const std::array<std::uint8_t,32>& expected_scope,
       PluginCapabilityV1 expected_capability);
+  // A historical selection witness, not route authority. Requires the whole
+  // current chain at operator-owned paths. The domain also checks GQP2/GQF2.
+  [[nodiscard]] static std::optional<PluginPromotionSelectionV1>
+  select_promotion_history(
+      std::span<const std::filesystem::path> ordered_paths,
+      const std::array<std::uint8_t,32>& expected_scope,
+      PluginCapabilityV1 expected_capability,
+      std::uint64_t source_sequence);
 };
 
 } // namespace gtrader::runtime

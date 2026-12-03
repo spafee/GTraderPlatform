@@ -2,6 +2,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
+#include <gtrader/runtime/plugin_operator_owned_path_v1.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -77,6 +78,35 @@ bool still_current(const Snapshot& snapshot) {
   return journal_read_exact_v1(fd.get(),0,observed.data(),observed.size()) &&
       observed==snapshot.bytes && same_file(fd.get(),snapshot.path);
 }
+std::optional<std::vector<PluginApprovalTipV1>> recover_chain(
+    std::span<const std::filesystem::path> ordered_paths,
+    const std::array<std::uint8_t,32>& expected_scope,
+    PluginCapabilityV1 expected_capability) {
+  if (HotPathIoScopeV1::active() || ordered_paths.empty() ||
+      ordered_paths.size()>4096) return {};
+  std::vector<Snapshot> snapshots;
+  snapshots.reserve(ordered_paths.size());
+  std::vector<PluginApprovalTipV1> history;
+  history.reserve(ordered_paths.size());
+  std::optional<PluginRolloutManifestV1> previous;
+  std::array<std::uint8_t,32> prior_digest{};
+  for (const auto& path:ordered_paths) {
+    auto snapshot=read_file(path);
+    if (!snapshot) return {};
+    const auto record=decode_plugin_approval_record_v1(snapshot->bytes);
+    if (!record || record->prior_approval_digest!=prior_digest ||
+        record->manifest.scope_digest!=expected_scope ||
+        !(record->manifest.capability==expected_capability) ||
+        !valid_plugin_rollout_next_v1(record->manifest,previous)) return {};
+    previous=record->manifest;
+    prior_digest=snapshot->digest;
+    history.push_back({*previous,prior_digest});
+    snapshots.push_back(std::move(*snapshot));
+  }
+  for (const auto& snapshot:snapshots)
+    if (!still_current(snapshot)) return {};
+  return history;
+}
 }
 
 std::optional<PluginApprovalTipV1> DurablePluginApprovalV1::recover(
@@ -84,27 +114,34 @@ std::optional<PluginApprovalTipV1> DurablePluginApprovalV1::recover(
     const std::array<std::uint8_t,32>& expected_scope,
     PluginCapabilityV1 expected_capability) {
   try {
-    if (HotPathIoScopeV1::active() || ordered_paths.empty() ||
-        ordered_paths.size()>4096) return {};
-    std::vector<Snapshot> snapshots;
-    snapshots.reserve(ordered_paths.size());
-    std::optional<PluginRolloutManifestV1> previous;
-    std::array<std::uint8_t,32> prior_digest{};
-    for (const auto& path:ordered_paths) {
-      auto snapshot=read_file(path);
-      if (!snapshot) return {};
-      const auto record=decode_plugin_approval_record_v1(snapshot->bytes);
-      if (!record || record->prior_approval_digest!=prior_digest ||
-          record->manifest.scope_digest!=expected_scope ||
-          !(record->manifest.capability==expected_capability) ||
-          !valid_plugin_rollout_next_v1(record->manifest,previous)) return {};
-      previous=record->manifest;
-      prior_digest=snapshot->digest;
-      snapshots.push_back(std::move(*snapshot));
+    const auto history=recover_chain(
+        ordered_paths,expected_scope,expected_capability);
+    return history ? std::optional(history->back()) : std::nullopt;
+  } catch (...) { return {}; }
+}
+
+std::optional<PluginPromotionSelectionV1>
+DurablePluginApprovalV1::select_promotion_history(
+    std::span<const std::filesystem::path> ordered_paths,
+    const std::array<std::uint8_t,32>& expected_scope,
+    PluginCapabilityV1 expected_capability,
+    std::uint64_t source_sequence) {
+  try {
+    if (!source_sequence) return {};
+    for (const auto& path:ordered_paths)
+      if (!detail::plugin_operator_owned_path_v1(path)) return {};
+    const auto history=recover_chain(
+        ordered_paths,expected_scope,expected_capability);
+    if (!history) return {};
+    for (const auto& path:ordered_paths)
+      if (!detail::plugin_operator_owned_path_v1(path)) return {};
+    for (auto it=history->rbegin();it!=history->rend();++it) {
+      if (source_sequence<it->manifest.effective_sequence) continue;
+      if (it->manifest.stage!=PluginRolloutStageV1::PromotionCandidate ||
+          !plugin_rollout_selects_v1(it->manifest,source_sequence)) return {};
+      return PluginPromotionSelectionV1{*it,history->back()};
     }
-    for (const auto& snapshot:snapshots)
-      if (!still_current(snapshot)) return {};
-    return PluginApprovalTipV1{*previous,prior_digest};
+    return {};
   } catch (...) { return {}; }
 }
 

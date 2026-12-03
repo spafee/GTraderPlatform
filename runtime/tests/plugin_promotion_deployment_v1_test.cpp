@@ -102,6 +102,48 @@ bool evaluate_as(uid_t user,gid_t group,const fs::path& dir,
       evidence->source_sequence==140 &&
       evidence->payload==std::vector<std::uint8_t>{3};
 }
+
+bool publish_rollback(const fs::path& dir) {
+  const std::vector<fs::path> chain{
+      dir/"one.gpa2",dir/"two.gpa2",dir/"three.gpa2"};
+  std::array<std::uint8_t,32> scope{};
+  scope[0]=1;
+  const PluginCapabilityV1 capability{
+      0x51554f54455f5631ULL,0x5349474e414c5f31ULL};
+  const auto tip=DurablePluginApprovalV1::recover(chain,scope,capability);
+  if (!tip) return false;
+  PluginApprovalRecordV1 rollback{};
+  rollback.manifest=tip->manifest;
+  rollback.manifest.generation=4;
+  rollback.manifest.effective_sequence=160;
+  rollback.manifest.stage=PluginRolloutStageV1::Rollback;
+  rollback.prior_approval_digest=tip->approval_digest;
+  const auto path=dir/"four.gpa2";
+  return DurablePluginApprovalV1::publish(path,rollback,chain) &&
+      ::chmod(path.c_str(),0444)==0;
+}
+
+bool history_as(uid_t user,gid_t group,const fs::path& dir) {
+  if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
+      ::setuid(user)!=0 || ::geteuid()!=user || user==0) return false;
+  const std::vector<fs::path> promoted{
+      dir/"one.gpa2",dir/"two.gpa2",dir/"three.gpa2"};
+  auto current=promoted;
+  current.push_back(dir/"four.gpa2");
+  std::array<std::uint8_t,32> scope{};
+  scope[0]=1;
+  const PluginCapabilityV1 capability{
+      0x51554f54455f5631ULL,0x5349474e414c5f31ULL};
+  const auto tip=DurablePluginApprovalV1::recover(promoted,scope,capability);
+  const auto selected=DurablePluginApprovalV1::select_promotion_history(
+      current,scope,capability,140);
+  return tip && selected && selected->selected==*tip &&
+      selected->current.manifest.stage==PluginRolloutStageV1::Rollback &&
+      !DurablePluginApprovalV1::select_promotion_history(
+          current,scope,capability,160) &&
+      !DurablePluginApprovalV1::select_promotion_history(
+          current,scope,{capability.high,capability.low^1},140);
+}
 }
 
 int main(int argc,char** argv) {
@@ -129,8 +171,13 @@ int main(int argc,char** argv) {
     const pid_t child=::fork();
     if (child==0) _exit(evaluate_as(user,group,dir,helper,module) ? 0 : 5);
     int status{};
-    bool waited=child>0 && ::waitpid(child,&status,0)==child;
+    bool waited=child>0 && ::waitpid(child,&status,0)==child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
+    if (!waited || !publish_rollback(dir)) { cleanup(); return 6; }
+    const pid_t history_child=::fork();
+    if (history_child==0) _exit(history_as(user,group,dir) ? 0 : 8);
+    waited=history_child>0 && ::waitpid(history_child,&status,0)==history_child;
     cleanup();
-    return waited && WIFEXITED(status) && WEXITSTATUS(status)==0 ? 0 : 6;
+    return waited && WIFEXITED(status) && WEXITSTATUS(status)==0 ? 0 : 9;
   } catch (...) { return 7; }
 }
