@@ -261,9 +261,15 @@ void AsyncIngressWorkerV1::run() noexcept {
         return;
       }
     }
-    const auto wal=journal.validated_wal_cut();
-    if (!wal || (recovered_.empty() ?
-          (journal.last_durable_sequence()!=0 || wal->first!=0) :
+    if (hooks_.strict_economic_admission &&
+        !journal.enable_strict_trade_admission()) {
+      start_status_.store(AsyncIngressStartStatusV1::Unavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    if (!journal.validated_wal_cut() || (recovered_.empty() ?
+          !journal.validated_empty_source_cut() :
           recovered_.back().report.envelope.producer_sequence!=
               journal.last_classified_sequence())) {
       start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,

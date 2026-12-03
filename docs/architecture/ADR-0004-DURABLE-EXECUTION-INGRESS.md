@@ -35,6 +35,15 @@ trade enters through the strict raw and classification path. A legacy-only
 journal remains readable under the legacy contract. Read-only recovery scans
 apply the same admission rules as a full journal open.
 
+A strict worker syncs a GTW V10 policy frame before it becomes ready when
+the WAL has no prior V7 history. V10 contains the complete stream identity.
+It consumes no producer sequence. New source cuts cover the synced marker
+and earlier classified prefix cuts remain valid. A policy-only source has a
+nonzero byte cut with sequence zero. Recovery preserves the policy
+on an empty or informational-only source. Existing trades before V10 require
+ordinary recovery admission. A V1/V2 economic frame after V10 is invalid.
+A worker that cannot persist or verify the marker cannot publish readiness.
+
 ## Consequences and limits
 
 If a committed trade conflicts with the ledger during business application, the instance retains the report and rejection reason for inspection and fails closed. Recovery deterministically replays the committed WAL prefix and exposes the same offending report/reason on every restart; it never skips that economic input or acknowledges a later one. The original report is durable in the WAL. Other partitions must use separate journal instances/files to remain available.

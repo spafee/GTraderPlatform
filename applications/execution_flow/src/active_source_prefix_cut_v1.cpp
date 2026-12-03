@@ -105,28 +105,19 @@ std::optional<ActiveSourcePrefixCutV1> capture_active_source_prefix_v1(
   if (!registry_cut) return std::nullopt;
   const auto* source=registered(registry,*registry_cut,ingress);
   if (!source) return std::nullopt;
-  const auto boundary=ingress.validated_complete_prefix_cut();
-  const auto empty=ingress.last_durable_sequence()==0 &&
-                   ingress.last_classified_sequence()==0 &&
-                   ingress.validated_wal_cut()==
-                       std::optional(std::pair<std::uint64_t,
-                                               std::uint32_t>{0,0});
-  if (!boundary && !empty) return std::nullopt;
+  auto boundary=ingress.validated_complete_prefix_cut();
+  if (!boundary) boundary=ingress.validated_empty_source_cut();
+  if (!boundary) return std::nullopt;
   ActiveSourcePrefixCutV1 cut{
       source->stream,source->path,source->device,source->inode,
-      boundary ? boundary->byte_size : 0,
-      boundary ? boundary->crc32 : 0,
-      boundary ? boundary->sequence : 0};
+      boundary->byte_size,boundary->crc32,boundary->sequence};
   const auto actual=prefix_crc(cut);
-  const auto after=ingress.validated_complete_prefix_cut();
+  const auto after=boundary->sequence ? ingress.validated_complete_prefix_cut()
+                                      : ingress.validated_empty_source_cut();
   return actual && *actual==cut.crc32 &&
          registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
-         (empty ? ingress.validated_wal_cut()==
-                      std::optional(std::pair<std::uint64_t,
-                                              std::uint32_t>{0,0}) :
-                  after && after->sequence==boundary->sequence &&
-                  after->byte_size==boundary->byte_size &&
-                  after->crc32==boundary->crc32)
+         after && after->sequence==cut.classified_sequence &&
+         after->byte_size==cut.byte_size && after->crc32==cut.crc32
       ? std::optional<ActiveSourcePrefixCutV1>(std::move(cut))
       : std::nullopt;
 }
@@ -138,22 +129,21 @@ bool verify_active_source_prefix_v1(
   const auto registry_cut=registry.capture_cut();
   if (!registry_cut) return false;
   const auto* source=registered(registry,*registry_cut,ingress);
+  const execution::IngressClassifiedPrefixCutV1 prefix{
+      cut.classified_sequence,cut.byte_size,cut.crc32};
+  const auto valid_prefix=[&] {
+    return cut.classified_sequence ?
+        ingress.validates_complete_prefix_cut(prefix) :
+        ingress.validates_source_genesis_cut(prefix);
+  };
   if (!source || !same_stream(cut.stream,source->stream) ||
       cut.path!=source->path || cut.device!=source->device ||
-      cut.inode!=source->inode ||
-      (cut.classified_sequence==0 ?
-          cut.byte_size!=0 || cut.crc32!=0 ||
-          !ingress.validated_wal_cut() :
-          !ingress.validates_complete_prefix_cut(
-              {cut.classified_sequence,cut.byte_size,cut.crc32})))
+      cut.inode!=source->inode || !valid_prefix())
     return false;
   const auto actual=prefix_crc(cut);
   return actual && *actual==cut.crc32 &&
          registry.verify_cut(*registry_cut,SourceCutMatchMode::Exact) &&
-         (cut.classified_sequence==0 ?
-              ingress.validated_wal_cut().has_value() :
-              ingress.validates_complete_prefix_cut(
-                  {cut.classified_sequence,cut.byte_size,cut.crc32}));
+         valid_prefix();
 }
 
 } // namespace gtrader::execution_flow
