@@ -267,6 +267,10 @@ struct RecoveredPluginDecisionHistoryProofV1::Proof {
 std::size_t RecoveredPluginDecisionHistoryProofV1::prefix_size() const noexcept {
   return proof_ ? proof_->prefix.size() : 0;
 }
+bool RecoveredPluginDecisionHistoryProofV1::writer_active() const noexcept {
+  return proof_ && proof_->owner_pid==::getpid() &&
+      proof_->writer_active->load(std::memory_order_acquire);
+}
 
 std::optional<PluginDecisionOutcomeV1>
 RecoveredPluginDecisionHistoryViewV1::outcome(std::uint64_t qd_index) const {

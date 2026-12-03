@@ -25,6 +25,8 @@ struct Grc2LiveCandidateSourceV1 {
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
   std::filesystem::path promotion_path{};
   std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
+  std::optional<strategy_sim::RecoveredPluginDecisionHistoryProofV1>
+      promotion_recovered_history{};
 };
 
 // Background-thread adapter for one classified Ingress source and strategy
@@ -42,6 +44,8 @@ class Grc2RouteOutboxV1 {
   ems::Gro2WalV1 wal_;
   std::uint64_t recovery_source_sequence_{};
   std::optional<strategy_sim::RecoveredQuoteHistoryViewV1> recovery_history_;
+  std::optional<strategy_sim::RecoveredPluginDecisionHistoryViewV1>
+      promotion_recovery_history_;
   std::map<std::uint64_t,strategy_sim::TrustedDurableCandidateReceiptV1> live_proofs_;
   std::size_t live_proof_bytes_{};
   std::atomic<bool>* pause_before_gateway_publish_{};
@@ -60,7 +64,10 @@ class Grc2RouteOutboxV1 {
       std::uint64_t report_sequence,
       std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr) const;
   [[nodiscard]] bool read_recovery_history();
-  void discard_recovery_history() noexcept { recovery_history_.reset(); }
+  void discard_recovery_history() noexcept {
+    recovery_history_.reset();
+    promotion_recovery_history_.reset();
+  }
 public:
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,

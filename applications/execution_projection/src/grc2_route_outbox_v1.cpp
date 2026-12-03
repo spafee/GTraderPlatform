@@ -127,8 +127,29 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
   if (!proof.matches_active_rollout(approved)) return false;
   recovery_history_=strategy_sim::DurableQuoteDecisionV1::read_recovered_history_prefix(
       source.decision_path,source.config,reference_.evidence(),proof);
-  return recovery_history_.has_value() && proof.writer_active() &&
-      (!approved || strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved));
+  if (!recovery_history_ || !proof.writer_active() ||
+      (approved && !strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved)))
+    return false;
+  const bool promotion_configured=!source.promotion_path.empty() ||
+      source.promotion_binding || source.promotion_recovered_history;
+  const auto promoted_ready=wal_.has_ready_version(
+      ems::kGro2PromotedProofVersion);
+  if (!promoted_ready || (*promoted_ready && !promotion_configured))
+    return false;
+  if (!promotion_configured) return true;
+  if (!*promoted_ready && !source.promotion_recovered_history)
+    return true;
+  if (source.promotion_path.empty() || !source.promotion_binding ||
+      !source.promotion_recovered_history ||
+      source.promotion_binding->qd_path!=source.decision_path ||
+      !approved || source.promotion_binding->approval!=*approved)
+    return false;
+  promotion_recovery_history_=
+      strategy_sim::DurablePluginDecisionV1::read_recovered_history_prefix(
+          source.promotion_path,*source.promotion_binding,
+          *source.promotion_recovered_history);
+  return promotion_recovery_history_.has_value() &&
+      source.promotion_recovered_history->writer_active();
 }
 
 std::optional<strategy_sim::DurableCandidateReceiptV1>

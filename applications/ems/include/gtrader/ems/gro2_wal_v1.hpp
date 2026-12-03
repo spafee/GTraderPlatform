@@ -71,6 +71,8 @@ public:
       std::uint64_t plan_id) const;
   [[nodiscard]] std::optional<Gro2RecordV1> ready(
       std::uint64_t plan_id) const;
+  [[nodiscard]] std::optional<bool> has_ready_version(
+      std::uint16_t version) const;
 };
 
 } // namespace gtrader::ems

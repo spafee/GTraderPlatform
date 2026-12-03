@@ -1240,12 +1240,61 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       storage.stop();
       gateway.stop();
       assert(!strategy.stop());
-      const ems::Gro2WalV1 wal(config.route->gro2_path,
-                              ems::Gro2WalOpenModeV1::RecoverExisting);
-      assert(wal.healthy() && wal.ready(86) &&
-             wal.ready(86)->version==ems::kGro2PromotedProofVersion &&
-             wal.ready(86)->fields[47]==promoted.receipt.fingerprint() &&
-             wal.unknown(86)==false);
+      {
+        const ems::Gro2WalV1 wal(config.route->gro2_path,
+                                ems::Gro2WalOpenModeV1::RecoverExisting);
+        assert(wal.healthy() && wal.ready(86) &&
+               wal.ready(86)->version==ems::kGro2PromotedProofVersion &&
+               wal.ready(86)->fields[47]==promoted.receipt.fingerprint() &&
+               wal.unknown(86)==false);
+      }
+      strategy_sim::StrategyQuoteEventLoopV1 restarted(
+          config.route->decision_path,decision_config,
+          config.route->reference_path,
+          strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,
+          reference_cut,2);
+      assert(restarted.enable_recovered_history(8192) &&
+             restarted.enable_fresh_candidates(8192) &&
+             restarted.configure_rollout({active_approval_path,
+                 rollout_artifacts->plugin,rollout_artifacts->helper,
+                 config.route->promotion_path}) &&
+             restarted.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
+      config.route->recovered_history=restarted.recovered_history_proof();
+      config.route->promotion_recovered_history=
+          restarted.recovered_promotion_history_proof();
+      assert(config.route->recovered_history &&
+             config.route->promotion_recovered_history);
+      config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+      execution_projection::AsyncPartitionStorageOwnerV1 recovered(
+          config,registry,*manifest);
+      assert(recovered.start()==
+          execution_projection::PartitionStorageStartStatusV1::RecoveryRequired);
+      recovered.stop();
+      auto legacy=config;
+      legacy.route->gro2_path=dir/"legacy-only.gro2";
+      {
+        ems::Gro2WalV1 legacy_wal(legacy.route->gro2_path);
+        auto legacy_ready=*ems::Gro2WalV1(config.route->gro2_path,
+            ems::Gro2WalOpenModeV1::RecoverExisting).ready(86);
+        legacy_ready.version=ems::kGro2LiveProofVersion;
+        legacy_ready.fields[47]=0;
+        assert(legacy_wal.append_ready(legacy_ready)==
+               ems::Gro2ReadyStatusV1::Appended);
+        assert(legacy_wal.has_ready_version(ems::kGro2PromotedProofVersion)==false);
+      }
+      legacy.route->promotion_recovered_history.reset();
+      execution_projection::AsyncPartitionStorageOwnerV1 legacy_owner(
+          legacy,registry,*manifest);
+      assert(legacy_owner.start()==
+          execution_projection::PartitionStorageStartStatusV1::RecoveryRequired);
+      legacy_owner.stop();
+      auto missing_gqp=config;
+      missing_gqp.route->promotion_recovered_history.reset();
+      execution_projection::AsyncPartitionStorageOwnerV1 rejected(
+          missing_gqp,registry,*manifest);
+      assert(rejected.start()==
+          execution_projection::PartitionStorageStartStatusV1::RouteUnavailable);
+      assert(!restarted.stop());
       std::filesystem::remove_all(dir);
       return;
     }
