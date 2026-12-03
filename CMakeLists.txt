@@ -291,6 +291,7 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp
   applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
+  applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
   applications/strategy_sim/src/promoted_decision_pair_v1.cpp
   applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
@@ -881,6 +882,42 @@ if(BUILD_TESTING)
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
   target_compile_features(gtrader_quote_plugin_inherited PRIVATE c_std_99)
   target_link_libraries(gtrader_quote_plugin_inherited PRIVATE gtrader_quote_plugin_matching)
+  if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+    add_library(gtrader_common_quote_plugin_fixture MODULE
+      tests/fixtures/common_quote_signal_plugin_v1.cpp)
+    add_library(gtrader_common_quote_bad_signal_fixture MODULE
+      tests/fixtures/common_quote_signal_plugin_v1.cpp)
+    target_compile_definitions(gtrader_common_quote_bad_signal_fixture PRIVATE
+      COMMON_QUOTE_BAD_SIGNAL)
+    target_include_directories(gtrader_common_quote_plugin_fixture PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+    target_include_directories(gtrader_common_quote_bad_signal_fixture PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+    target_link_libraries(gtrader_common_quote_plugin_fixture PRIVATE
+      GTraderRuntime::runtime)
+    target_link_libraries(gtrader_common_quote_bad_signal_fixture PRIVATE
+      GTraderRuntime::runtime)
+    if(TARGET gtrader_plugin_helper_v1)
+      set(common_plugin_helper_path "$<TARGET_FILE:gtrader_plugin_helper_v1>")
+    else()
+      set(common_plugin_helper_path "${GTraderRuntime_PLUGIN_HELPER_V1}")
+    endif()
+    add_executable(gtrader_strategy_common_quote_plugin_v1_test
+      tests/strategy_common_quote_plugin_v1_test.cpp)
+    target_link_libraries(gtrader_strategy_common_quote_plugin_v1_test PRIVATE
+      gtrader_strategy_sim gtrader_quote_plugin_sha256)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_strategy_common_quote_plugin_v1_test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
+    add_test(NAME strategy_common_quote_plugin_v1
+      COMMAND gtrader_strategy_common_quote_plugin_v1_test
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
+        $<TARGET_FILE:gtrader_common_quote_plugin_fixture>
+        "${common_plugin_helper_path}"
+        $<TARGET_FILE:gtrader_common_quote_bad_signal_fixture>)
+  endif()
   add_executable(gtrader_strategy_quote_plugin_v1_test tests/strategy_quote_plugin_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_plugin_v1_test PRIVATE
     gtrader_strategy_sim gtrader_quote_plugin_sha256)
