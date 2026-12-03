@@ -8,8 +8,11 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <string>
 #include <sys/types.h>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace gtrader::runtime {
 
@@ -27,6 +30,12 @@ struct SimulatedFenceTokenV1 {
 struct SimulatedFenceSnapshotV1 {
   std::uint64_t term{},owner_id{};
   std::size_t effect_count{};
+};
+
+struct SimulatedFenceExactSnapshotV1 {
+  SimulatedFenceScopeV1 scope;
+  std::uint64_t term{},owner_id{};
+  std::vector<std::pair<std::uint64_t,std::string>> effects;
 };
 
 // Fixed offline source identity; never authorizes a production Gateway action.
@@ -62,7 +71,8 @@ class SimulatedEpochFenceV1 {
   std::atomic<bool> healthy_{false};
 
   [[nodiscard]] SimulatedFenceGrantResultV1 grant_impl(
-      std::uint64_t owner_id, std::optional<std::uint64_t> expected_term);
+      std::uint64_t owner_id, std::optional<std::uint64_t> expected_term,
+      const std::filesystem::path* candidate_prefix_path=nullptr);
 
 public:
   // Test-only hooks must not reenter this object. Durable recovery operations
@@ -84,6 +94,11 @@ public:
   // A new owner starts only if the durable term still matches the caller's cut.
   [[nodiscard]] SimulatedFenceGrantResultV1 compare_and_grant(
       std::uint64_t expected_term, std::uint64_t owner_id);
+  // Candidate GRP1 content is checked under the same durable log lock as the
+  // term change. The candidate is local immutable offline evidence only.
+  [[nodiscard]] SimulatedFenceGrantResultV1 compare_and_grant_with_prefix(
+      std::uint64_t expected_term,std::uint64_t owner_id,
+      const std::filesystem::path& candidate_prefix_path);
   [[nodiscard]] bool bind_source(const SimulatedFenceSourceBindingV1& source);
   [[nodiscard]] SimulatedFenceSubmitV1
   submit(const SimulatedFenceTokenV1& token,std::uint64_t operation_id,
@@ -94,6 +109,7 @@ public:
       std::string_view payload,const std::function<bool()>& durable_effect,
       const std::function<void()>& after_effect_hook={});
   [[nodiscard]] std::optional<SimulatedFenceSnapshotV1> snapshot();
+  [[nodiscard]] std::optional<SimulatedFenceExactSnapshotV1> exact_snapshot();
 };
 
 } // namespace gtrader::runtime

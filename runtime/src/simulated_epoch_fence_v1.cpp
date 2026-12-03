@@ -1,4 +1,5 @@
 #include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
+#include <gtrader/runtime/simulated_receiver_prefix_file_v1.hpp>
 
 #include <cerrno>
 #include <cstdint>
@@ -31,6 +32,7 @@ struct File {
 struct State {
   std::uint64_t term{},owner{};
   std::map<std::uint64_t,std::string> effects;
+  std::vector<std::pair<std::uint64_t,std::string>> effect_order;
   std::size_t length{};
   std::uint64_t device{},inode{};
   std::optional<SimulatedFenceSourceBindingV1> binding;
@@ -246,9 +248,11 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
     if (!state.term || term!=state.term || owner!=state.owner || !operation ||
         size<1 || size>1024 || at+size!=end ||
         state.effects.count(operation)) return false;
-    state.effects.emplace(operation,std::string(
+    auto value=std::string(
         reinterpret_cast<const char*>(bytes.data()+at),
-        static_cast<std::size_t>(size)));
+        static_cast<std::size_t>(size));
+    state.effects.emplace(operation,value);
+    state.effect_order.emplace_back(operation,std::move(value));
     return true;
   }
   return false;
@@ -382,8 +386,15 @@ SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::compare_and_grant(
   return grant_impl(owner_id,expected_term);
 }
 
+SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::compare_and_grant_with_prefix(
+    std::uint64_t expected_term,std::uint64_t owner_id,
+    const std::filesystem::path& candidate_prefix_path) {
+  return grant_impl(owner_id,expected_term,&candidate_prefix_path);
+}
+
 SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::grant_impl(
-    std::uint64_t owner_id,std::optional<std::uint64_t> expected_term) {
+    std::uint64_t owner_id,std::optional<std::uint64_t> expected_term,
+    const std::filesystem::path* candidate_prefix_path) {
   using Failure=SimulatedFenceGrantFailureV1;
   if (owner_pid_!=::getpid()) return Failure::Unavailable;
   const std::lock_guard lock(operation_mutex_);
@@ -395,6 +406,12 @@ SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::grant_impl(
     healthy_=false; return Failure::Unavailable;
   }
   if (expected_term && *expected_term!=state.term) return Failure::TermMismatch;
+  if (candidate_prefix_path) {
+    const auto prefix=SimulatedReceiverPrefixFileV1::read(
+        *candidate_prefix_path);
+    if (!prefix || prefix->scope!=scope_ || prefix->term!=state.term ||
+        prefix->effects!=state.effect_order) return Failure::TermMismatch;
+  }
   if (state.term==std::numeric_limits<std::uint64_t>::max()) {
     healthy_=false; return Failure::Unavailable;
   }
@@ -488,6 +505,22 @@ std::optional<SimulatedFenceSnapshotV1> SimulatedEpochFenceV1::snapshot() {
   }
   return SimulatedFenceSnapshotV1{state.term,state.owner,
                                   state.effects.size()};
+}
+
+std::optional<SimulatedFenceExactSnapshotV1>
+SimulatedEpochFenceV1::exact_snapshot() {
+  if (owner_pid_!=::getpid()) return std::nullopt;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy()) return std::nullopt;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state,
+            confirm_recovered_state_)) {
+    healthy_=false; return std::nullopt;
+  }
+  return SimulatedFenceExactSnapshotV1{scope_,state.term,state.owner,
+                                       std::move(state.effect_order)};
 }
 
 } // namespace gtrader::runtime
