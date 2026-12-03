@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace gtrader::runtime {
 
@@ -26,20 +27,18 @@ class TcpAuthSessionV1 {
   TcpAuthSessionV1(const TcpAuthSessionV1&) = delete;
   TcpAuthSessionV1& operator=(const TcpAuthSessionV1&) = delete;
 
-  StreamMessagePortV1& port() noexcept { return port_; }
-  const std::array<std::uint8_t, 32>& session_key() const noexcept {
-    return session_key_;
-  }
-  const TcpAuthSourceV1& source() const noexcept { return source_; }
-  bool server_role() const noexcept { return server_role_; }
-
  private:
+  friend class AuthenticatedTcpSenderV1;
+  friend class AuthenticatedTcpReceiverV1;
   friend std::unique_ptr<TcpAuthSessionV1> authenticate_tcp_v1_impl(
       int, const TcpAuthSourceV1&,
       std::chrono::steady_clock::time_point, bool) noexcept;
   TcpAuthSessionV1(int descriptor,
                    const std::array<std::uint8_t, 32>& session_key,
                    const TcpAuthSourceV1& source, bool server_role) noexcept;
+  bool frame_mac(const RuntimeMessageViewV1& original,
+                 std::uint64_t ordinal,
+                 std::span<std::uint8_t, 32> output) const noexcept;
   StreamMessagePortV1 port_;
   std::array<std::uint8_t, 32> session_key_;
   TcpAuthSourceV1 source_;

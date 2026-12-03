@@ -1,18 +1,20 @@
 #include <gtrader/runtime/authenticated_tcp_port_v1.hpp>
-#include <gtrader/runtime/detail/message_byte_order_v1.hpp>
-#include <gtrader/runtime/detail/tcp_auth_crypto_v1.hpp>
+#include <gtrader/runtime/detail/tcp_auth_ordinal_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cassert>
 #include <chrono>
-#include <cstring>
+#include <cerrno>
 #include <netinet/in.h>
+#include <limits>
 #include <ranges>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 using namespace gtrader::runtime;
 using Status = StreamMessageStatusV1;
@@ -47,11 +49,41 @@ TcpAuthSourceV1 source() {
 struct Sessions {
   std::unique_ptr<TcpAuthSessionV1> client;
   std::unique_ptr<TcpAuthSessionV1> server;
+  struct OwnedFd {
+    int descriptor{-1};
+    OwnedFd() = default;
+    explicit OwnedFd(int fd) : descriptor(fd) {}
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+    OwnedFd(OwnedFd&& other) noexcept
+        : descriptor(std::exchange(other.descriptor, -1)) {}
+    OwnedFd& operator=(OwnedFd&& other) noexcept {
+      if (descriptor >= 0) ::close(descriptor);
+      descriptor = std::exchange(other.descriptor, -1);
+      return *this;
+    }
+    ~OwnedFd() { if (descriptor >= 0) ::close(descriptor); }
+    int release() noexcept { return std::exchange(descriptor, -1); }
+  } raw_client, sniff_server;
 };
-Sessions authenticate(const TcpAuthSourceV1& config) {
+Sessions authenticate(const TcpAuthSourceV1& config, bool retain_raw = false,
+                      bool small_buffers = false) {
   const auto pair = loopback_pair();
+  if (small_buffers) {
+    const int limit = 1024;
+    assert(::setsockopt(pair.client, SOL_SOCKET, SO_SNDBUF, &limit,
+                        sizeof(limit)) == 0);
+    assert(::setsockopt(pair.server, SOL_SOCKET, SO_RCVBUF, &limit,
+                        sizeof(limit)) == 0);
+  }
   const auto deadline = Clock::now() + std::chrono::seconds(3);
   Sessions sessions;
+  if (retain_raw) {
+    sessions.raw_client = Sessions::OwnedFd(::dup(pair.client));
+    sessions.sniff_server = Sessions::OwnedFd(::dup(pair.server));
+    assert(sessions.raw_client.descriptor >= 0 &&
+           sessions.sniff_server.descriptor >= 0);
+  }
   std::thread worker([&] {
     sessions.server = authenticate_tcp_server_v1(pair.server, config, deadline);
   });
@@ -83,30 +115,16 @@ Status receive_status(AuthenticatedTcpReceiverV1& receiver) {
   return status;
 }
 
-std::array<std::uint8_t, 41> authenticated_payload(
-    const TcpAuthSessionV1& session, const RuntimeMessageViewV1& message,
-    std::uint64_t ordinal) {
-  constexpr char label[] = "GTR-FRAME-C2S-V1";
-  std::array<std::uint8_t, 41> payload{};
-  payload[0] = message.payload[0];
-  std::span<std::uint8_t> trailer{payload.data() + 1, 8};
-  detail::put_be(trailer, ordinal);
-  std::array<std::uint8_t, sizeof(label) - 1 + 8 +
-      kRuntimeMessageHeaderSizeV1 + 1> transcript{};
-  std::memcpy(transcript.data(), label, sizeof(label) - 1);
-  std::span<std::uint8_t> cursor{transcript};
-  cursor = cursor.subspan(sizeof(label) - 1);
-  detail::put_be(cursor, ordinal);
-  const auto encoded = encode_runtime_message_v1(message, cursor);
-  assert(encoded.status == MessageWireStatusV1::Ok);
-  std::span<std::uint8_t, 32> mac{payload.data() + 9, 32};
-  assert(detail::tcp_auth_hmac_sha256_v1(session.session_key(), transcript,
-                                         mac));
-  return payload;
-}
 }  // namespace
 
 int main() {
+  {
+    std::uint64_t ordinal = std::numeric_limits<std::uint64_t>::max() - 1;
+    assert(detail::advance_tcp_auth_ordinal_v1(ordinal));
+    assert(ordinal == std::numeric_limits<std::uint64_t>::max());
+    assert(!detail::advance_tcp_auth_ordinal_v1(ordinal));
+    assert(ordinal == std::numeric_limits<std::uint64_t>::max());
+  }
 #ifndef GTRADER_TCP_AUTH_CRYPTO_AVAILABLE
   const auto pair = loopback_pair();
   assert(!authenticate_tcp_client_v1(pair.client, source(),
@@ -158,31 +176,32 @@ int main() {
   assert(receiver.release_received());
 
   {
-    auto tampered = authenticate(config);
+    auto tampered = authenticate(config, true);
+    StreamMessagePortV1 raw(tampered.raw_client.release());
     AuthenticatedTcpReceiverV1 checked(std::move(tampered.server));
     std::array<std::uint8_t, 41> forged{};
     forged[0] = 0x7f;
     forged[8] = 1;
-    assert(send_raw(tampered.client->port(),
+    assert(send_raw(raw,
                     {event, config.kind, forged}) == Status::Sent);
     assert(receive_status(checked) == Status::InvalidFrame);
     assert(checked.poll_receive().status == Status::InvalidFrame);
   }
   {
-    auto wrong_source = authenticate(config);
+    auto wrong_source = authenticate(config, true);
+    StreamMessagePortV1 raw(wrong_source.raw_client.release());
     AuthenticatedTcpReceiverV1 checked(std::move(wrong_source.server));
     std::array<std::uint8_t, 40> forged{};
-    assert(send_raw(wrong_source.client->port(),
+    assert(send_raw(raw,
                     {{13, 3, 5, 99, 9, 0, 0, 1},
                      config.kind, forged}) == Status::Sent);
     assert(receive_status(checked) == Status::WrongSource);
   }
   {
-    auto replay = authenticate(config);
-    auto* raw_client = &replay.client->port();
+    auto replay = authenticate(config, true);
+    StreamMessagePortV1 raw(replay.raw_client.release());
     constexpr std::array<std::uint8_t, 1> one{0x45};
     const RuntimeMessageViewV1 original{event, config.kind, one};
-    const auto duplicate = authenticated_payload(*replay.client, original, 1);
     AuthenticatedTcpSenderV1 trusted(std::move(replay.client));
     AuthenticatedTcpReceiverV1 checked(std::move(replay.server));
     assert(trusted.queue_send(original) == Status::Queued);
@@ -194,9 +213,25 @@ int main() {
       assert(status == Status::Sent || status == Status::Pending ||
              status == Status::WouldBlock);
     }
+    std::array<std::uint8_t, kRuntimeMessageHeaderSizeV1 + 41> captured{};
+    while (true) {
+      assert(Clock::now() < deadline);
+      const auto count = ::recv(replay.sniff_server.descriptor, captured.data(),
+                                captured.size(), MSG_PEEK);
+      if (count == static_cast<ssize_t>(captured.size())) break;
+      assert(count >= 0 || errno == EAGAIN || errno == EWOULDBLOCK ||
+             errno == EINTR);
+      std::this_thread::yield();
+    }
+    const auto decoded = decode_runtime_message_v1(captured);
+    assert(decoded.status == MessageWireStatusV1::Ok &&
+           decoded.message.payload.size() == 41);
+    std::array<std::uint8_t, 41> duplicate{};
+    std::copy(decoded.message.payload.begin(), decoded.message.payload.end(),
+              duplicate.begin());
     assert(receive_status(checked) == Status::Message);
     assert(checked.release_received());
-    assert(send_raw(*raw_client, {event, config.kind, duplicate}) == Status::Sent);
+    assert(send_raw(raw, {event, config.kind, duplicate}) == Status::Sent);
     assert(receive_status(checked) == Status::InvalidFrame);
   }
   {
@@ -205,5 +240,50 @@ int main() {
     AuthenticatedTcpReceiverV1 wrong_receiver(std::move(roles.client));
     assert(wrong_sender.queue_send({event, config.kind, payload}) == Status::Closed);
     assert(wrong_receiver.poll_receive().status == Status::Closed);
+  }
+  {
+    auto bounded = authenticate(config, false, true);
+    AuthenticatedTcpSenderV1 large_sender(std::move(bounded.client));
+    AuthenticatedTcpReceiverV1 large_receiver(std::move(bounded.server));
+    std::array<std::uint8_t, kRuntimeMessageMaxPayloadV1 - 40> maximum{};
+    maximum.fill(0xa5);
+    assert(large_sender.queue_send({event, config.kind, maximum}) == Status::Queued);
+    assert(large_sender.queue_send({event, config.kind, payload}) ==
+           Status::Backpressure);
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    Status sent = Status::Pending;
+    StreamMessageReceiveV1 received{Status::Pending, {}};
+    bool saw_partial = false;
+    while (sent != Status::Sent || received.status != Status::Message) {
+      assert(Clock::now() < deadline);
+      if (sent != Status::Sent) {
+        sent = large_sender.poll_send();
+        saw_partial |= sent == Status::Pending || sent == Status::WouldBlock;
+        assert(sent == Status::Sent || sent == Status::Pending ||
+               sent == Status::WouldBlock);
+      }
+      if (received.status != Status::Message) {
+        received = large_receiver.poll_receive();
+        assert(received.status == Status::Message ||
+               received.status == Status::Pending ||
+               received.status == Status::WouldBlock);
+      }
+    }
+    assert(saw_partial);
+    assert(received.message.payload.size() == maximum.size() &&
+           std::ranges::equal(received.message.payload, maximum));
+    const auto held = received.message.payload.data();
+    assert(large_sender.queue_send({{14, 3, 5, 7, 10, 0, 0, 1},
+                                    config.kind, payload}) == Status::Queued);
+    while ((sent = large_sender.poll_send()) != Status::Sent) {
+      assert(Clock::now() < deadline);
+      assert(sent == Status::Pending || sent == Status::WouldBlock);
+    }
+    assert(large_receiver.poll_receive().message.payload.data() == held);
+    assert(large_receiver.release_received());
+    assert(receive_status(large_receiver) == Status::Message);
+    assert(std::ranges::equal(large_receiver.poll_receive().message.payload,
+                              payload));
+    assert(large_receiver.release_received());
   }
 }

@@ -60,7 +60,6 @@ int main() {
     auto client = authenticate_tcp_client_v1(pair.client, config, deadline);
     worker.join();
     assert(client && server);
-    assert(client->session_key() == server->session_key());
   }
   {
     const auto pair = loopback_pair();

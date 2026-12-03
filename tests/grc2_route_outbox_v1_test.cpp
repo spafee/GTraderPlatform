@@ -739,18 +739,23 @@ runtime::TcpAuthSourceV1 tcp_trade_source(
 void reject_wrong_authenticated_tcp(
     execution_projection::AsyncPartitionStorageOwnerV1& owner,
     const execution::IngressStreamV1& scope) {
-  const auto sockets=connected_trade_sockets("tcp");
   const auto source=tcp_trade_source(scope);
-  auto wrong=source;
-  wrong.key[0]^=1;
-  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
-  std::unique_ptr<runtime::TcpAuthSessionV1> server;
-  std::thread worker([&] {
-    server=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
-  });
-  const auto client=runtime::authenticate_tcp_client_v1(sockets[0],wrong,deadline);
-  worker.join();
-  assert(!client && !server);
+  for (int mismatch=0;mismatch<3;++mismatch) {
+    const auto sockets=connected_trade_sockets("tcp");
+    auto wrong=source;
+    if (mismatch==0) wrong.key[0]^=1;
+    else if (mismatch==1) ++wrong.producer_id;
+    else ++wrong.source_epoch;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    std::unique_ptr<runtime::TcpAuthSessionV1> server;
+    std::thread worker([&] {
+      server=runtime::authenticate_tcp_server_v1(sockets[1],source,deadline);
+    });
+    const auto client=runtime::authenticate_tcp_client_v1(
+        sockets[0],wrong,deadline);
+    worker.join();
+    assert(!client && !server);
+  }
   execution_projection::Grc2TradeStreamIngressV1 receiver(scope,1);
   assert(receiver.bind_worker()==runtime::QueueStatusV1::Ok &&
          receiver.bind_owner()==runtime::QueueStatusV1::Ok);
@@ -758,6 +763,8 @@ void reject_wrong_authenticated_tcp(
          execution_projection::Grc2TradeTransferStatusV1::Idle);
 
   const auto tampered_sockets=connected_trade_sockets("tcp");
+  const int raw_descriptor=::dup(tampered_sockets[0]);
+  assert(raw_descriptor>=0);
   std::unique_ptr<runtime::TcpAuthSessionV1> authenticated_server;
   const auto second_deadline=std::chrono::steady_clock::now()+
       std::chrono::seconds(3);
@@ -769,18 +776,19 @@ void reject_wrong_authenticated_tcp(
       tampered_sockets[0],source,second_deadline);
   second_worker.join();
   assert(authenticated_client && authenticated_server);
+  runtime::StreamMessagePortV1 raw(raw_descriptor);
   runtime::AuthenticatedTcpReceiverV1 checked(
       std::move(authenticated_server));
   std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1+40>
       forged{};
   const runtime::EventEnvelopeV1 event{
       73,scope.tenant_id,scope.partition_key,scope.producer_id,1,0,0,1};
-  assert(authenticated_client->port().queue_send(
+  assert(raw.queue_send(
       {event,execution::kTradeReportMessageKindV1,forged})==
       runtime::StreamMessageStatusV1::Queued);
   const auto sent=wait_for<runtime::StreamMessageStatusV1>(
       [&]() -> std::optional<runtime::StreamMessageStatusV1> {
-        const auto status=authenticated_client->port().poll_send();
+        const auto status=raw.poll_send();
         if (status==runtime::StreamMessageStatusV1::Pending ||
             status==runtime::StreamMessageStatusV1::WouldBlock) return {};
         return status;
