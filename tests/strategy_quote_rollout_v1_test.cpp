@@ -1,6 +1,7 @@
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/durable_rollout_policy_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/promoted_route_evidence_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #ifdef GTRADER_PLUGIN_SHA256_AVAILABLE
 #include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
@@ -325,11 +326,30 @@ int main(int argc,char** argv) {
            raw->record.decision.status==QuoteDecisionStatusV1::Candidate);
     const auto binding=promotion_binding_for(promoted_dir/"decision.gqd",
         approval,artifact);
+    const auto prior_policy=DurableRolloutPolicyV1::approved_policy_for(
+        kScope,binding.approval,2);
+    const auto promoted_policy=DurableRolloutPolicyV1::approved_policy_for(
+        kScope,binding.approval,3);
+    assert(prior_policy &&
+           prior_policy->stage==RolloutStageV1::OfflineCanaryVetoOnly &&
+           promoted_policy &&
+           promoted_policy->stage==RolloutStageV1::OfflinePromoted &&
+           !DurableRolloutPolicyV1::approved_policy_for(
+               RolloutScopeV1{2,20,3,7,7,99},binding.approval,3));
     const auto pair=read_promoted_candidate_pair_v1(promoted_journal,binding,
         kConfig,reference_path,promoted.promoted_candidate->receipt,
         *promoted.promoted_candidate->raw_record);
     assert(pair && pair->qd_index==3 && pair->intent &&
            pair->intent->intent_id==promoted.decision.intent->intent_id);
+    const auto route_evidence=read_promoted_route_evidence_v1(
+        promoted_journal,binding,kConfig,reference_path,
+        promoted.promoted_candidate->receipt,
+        *promoted.promoted_candidate->raw_record);
+    assert(route_evidence && route_evidence->decision.record_index==3 &&
+           route_evidence->decision.intent.intent_id==
+               promoted.decision.intent->intent_id &&
+           route_evidence->promotion_fingerprint==
+               promoted.promoted_candidate->receipt.fingerprint());
     auto wrong_config=kConfig;
     ++wrong_config.lots;
     assert(!read_promoted_candidate_pair_v1(promoted_journal,binding,
@@ -359,10 +379,30 @@ int main(int argc,char** argv) {
     assert(plugin_history);
     const auto historical=read_recovered_promoted_pair_v1(
         *raw_history,*plugin_history,kConfig,3);
+    const auto historical_route=read_recovered_route_evidence_v1(
+        *raw_history,*plugin_history,kConfig,3);
     assert(historical && historical->intent &&
            historical->intent->intent_id==promoted.decision.intent->intent_id &&
+           historical_route && historical_route->promotion_fingerprint==
+               route_evidence->promotion_fingerprint &&
+           historical_route->decision.record_index==3 &&
            !read_recovered_promoted_pair_v1(
                *raw_history,*plugin_history,kConfig,4));
+    {
+      DurableRolloutPolicyV1 ledger(binding.approval.path,kScope,
+          RolloutLedgerOpenModeV1::RecoverExisting,binding.approval);
+      assert(ledger.status()==RolloutLedgerStatusV1::Ready &&
+             ledger.append({4,4,RolloutStageV1::BuiltinRollback,
+                 {1,3,1},artifact}));
+      const auto rollback=ledger.confirmation_cut();
+      assert(rollback && DurableRolloutApprovalV1::publish(
+          promoted_dir/"rollback.gra",*rollback));
+    }
+    assert(!DurableRolloutPolicyV1::verifies_cut(binding.approval) &&
+           !DurableRolloutPolicyV1::approved_policy_for(
+               kScope,binding.approval,3) &&
+           read_recovered_promoted_pair_v1(
+               *raw_history,*plugin_history,kConfig,3));
   }
   {
     const auto promoted_dir=dir/"promoted-veto";
@@ -429,6 +469,11 @@ int main(int argc,char** argv) {
           *created.promoted_candidate->raw_record);
       assert(pair && pair->qd_index==3 && pair->intent &&
              pair->intent->intent_id==created.decision.intent->intent_id);
+      const auto route_evidence=read_promoted_route_evidence_v1(gqp,binding,
+          no_builtin_signal,reference_path,created.promoted_candidate->receipt,
+          *created.promoted_candidate->raw_record);
+      assert(route_evidence && route_evidence->decision.record_index==3 &&
+             route_evidence->promotion_fingerprint);
       assert(!loop.stop());
       DurableQuoteDecisionV1 recovered_raw(promoted_dir/"decision.gqd",
           no_builtin_signal,reference_path,Mode::RecoverExisting,cut,
@@ -453,6 +498,12 @@ int main(int argc,char** argv) {
           gqp,binding,*plugin_proof);
       assert(plugin_history && read_recovered_promoted_pair_v1(
           *raw_history,*plugin_history,no_builtin_signal,3));
+      const auto historical_route=read_recovered_route_evidence_v1(
+          *raw_history,*plugin_history,no_builtin_signal,3);
+      assert(historical_route && historical_route->promotion_fingerprint==
+          route_evidence->promotion_fingerprint &&
+          historical_route->decision.intent.intent_id==
+              created.decision.intent->intent_id);
     }
     {
       StrategyQuoteEventLoopV1 recovered(promoted_dir/"decision.gqd",

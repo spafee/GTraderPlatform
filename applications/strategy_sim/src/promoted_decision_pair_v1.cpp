@@ -1,5 +1,4 @@
-#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
-#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/promoted_route_evidence_v1.hpp>
 
 namespace gtrader::strategy_sim {
 namespace {
@@ -34,7 +33,14 @@ std::optional<PluginDecisionOutcomeV1> read_promoted_candidate_pair_v1(
       binding.qd_path,config,reference_path,raw);
   const auto outcome=DurablePluginDecisionV1::read_candidate_prefix(
       promotion_path,binding,promoted);
+  const auto policy=outcome ? DurableRolloutPolicyV1::approved_policy_for(
+      binding.scope,binding.approval,outcome->quote_sequence) :
+      std::optional<RolloutPolicyV1>{};
   if (!original || !outcome ||
+      !policy || policy->stage!=RolloutStageV1::OfflinePromoted ||
+      policy->generation!=outcome->rollout_generation ||
+      policy->expected_artifact_sha256!=binding.artifact ||
+      !cohort_selects(*policy,outcome->quote_sequence) ||
       original->device!=binding.qd_device ||
       original->inode!=binding.qd_inode ||
       original->record_index!=outcome->qd_index ||
@@ -87,5 +93,45 @@ std::optional<PluginDecisionOutcomeV1> read_recovered_promoted_pair_v1(
       !derived.intent || !outcome->intent ||
       !same_intent(*derived.intent,*outcome->intent)) return {};
   return outcome;
+}
+
+std::optional<PromotedRouteEvidenceV1> read_promoted_route_evidence_v1(
+    const std::filesystem::path& promotion_path,
+    const PluginDecisionBindingV1& binding,
+    const StrategyIntentConfigV1& config,
+    const std::filesystem::path& reference_path,
+    const TrustedPromotedDecisionReceiptV1& promoted,
+    const TrustedDurableQuoteRecordReceiptV1& raw) {
+  const auto outcome=read_promoted_candidate_pair_v1(promotion_path,binding,
+      config,reference_path,promoted,raw);
+  const auto original=DurableQuoteDecisionV1::read_quote_record_prefix(
+      binding.qd_path,config,reference_path,raw);
+  if (!outcome || !outcome->intent || !original ||
+      original->record_index!=outcome->qd_index ||
+      original->frame_crc!=outcome->qd_frame_crc ||
+      !promoted.fingerprint()) return {};
+  return PromotedRouteEvidenceV1{
+      {binding.qd_path,original->device,original->inode,
+       original->record_index,original->frame_crc,
+       original->reference_cut,*outcome->intent},
+      promoted.fingerprint()};
+}
+
+std::optional<PromotedRouteEvidenceV1> read_recovered_route_evidence_v1(
+    const RecoveredQuoteHistoryViewV1& raw,
+    const RecoveredPluginDecisionHistoryViewV1& promoted,
+    const StrategyIntentConfigV1& config,std::uint64_t qd_index) {
+  const auto outcome=read_recovered_promoted_pair_v1(raw,promoted,config,qd_index);
+  const auto original=qd_index ? raw.decision(static_cast<std::size_t>(qd_index-1)) :
+      std::optional<RecoveredQuoteDecisionV1>{};
+  const auto fingerprint=promoted.fingerprint(qd_index);
+  if (!outcome || !outcome->intent || !original || !fingerprint ||
+      !*fingerprint || original->record_index!=outcome->qd_index ||
+      original->frame_crc!=outcome->qd_frame_crc) return {};
+  const auto& source=raw.source();
+  return PromotedRouteEvidenceV1{
+      {source.path,source.device,source.inode,original->record_index,
+       original->frame_crc,source.reference_cut,*outcome->intent},
+      *fingerprint};
 }
 } // namespace gtrader::strategy_sim
