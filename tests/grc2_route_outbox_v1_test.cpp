@@ -8,7 +8,9 @@
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
@@ -578,9 +580,27 @@ enum class CandidateMode {
   RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim
 };
 
+struct RolloutArtifacts {
+  std::filesystem::path plugin,helper;
+};
+
+strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
+    strategy_sim::DurableRolloutPolicyV1& ledger,
+    const std::filesystem::path& approval,
+    const strategy_sim::RolloutPolicyV1& policy) {
+  using strategy_sim::DurableRolloutApprovalV1;
+  assert(ledger.append(policy));
+  const auto proposed=ledger.confirmation_cut();
+  assert(proposed && DurableRolloutApprovalV1::publish(approval,*proposed));
+  const auto confirmed=DurableRolloutApprovalV1::read(approval);
+  assert(confirmed && ledger.attach_confirmed_cut(*confirmed));
+  return *confirmed;
+}
+
 void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::string_view transport={},
-                                CandidateMode candidate_mode=CandidateMode::Historical) {
+                                CandidateMode candidate_mode=CandidateMode::Historical,
+                                std::optional<RolloutArtifacts> rollout_artifacts={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
@@ -631,10 +651,31 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
   auto writer_config=decision_config;
   if (candidate_mode==CandidateMode::WrongEpoch) ++writer_config.source.epoch;
+  const strategy_sim::RolloutScopeV1 rollout_scope{1,20,3,7,7,99};
+  const strategy_sim::RolloutCohortV1 rollout_cohort{1,3,1};
+  strategy_sim::ArtifactSha256V1 rollout_digest{};
+  std::optional<strategy_sim::RolloutConfirmationCutV1> initial_approval;
+  const auto canary_approval_path=dir/"approved-canary.gra";
+  if (rollout_artifacts) {
+    const int plugin_fd=::open(rollout_artifacts->plugin.c_str(),O_RDONLY|O_CLOEXEC);
+    assert(plugin_fd>=0 &&
+           strategy_sim::detail::quote_signal_sha256_fd_v1(plugin_fd,rollout_digest));
+    assert(::close(plugin_fd)==0);
+    strategy_sim::DurableRolloutPolicyV1 ledger(dir/"rollout.gpr",rollout_scope,
+        strategy_sim::RolloutLedgerOpenModeV1::CreateNew);
+    (void)approve_rollout_stage(ledger,dir/"approved-shadow.gra",
+        {1,1,strategy_sim::RolloutStageV1::Shadow,rollout_cohort,rollout_digest});
+    initial_approval=approve_rollout_stage(ledger,canary_approval_path,
+        {2,2,strategy_sim::RolloutStageV1::OfflineCanaryVetoOnly,
+         rollout_cohort,rollout_digest});
+  }
   strategy_sim::StrategyQuoteEventLoopV1 strategy(
       dir/"decision.gqd",writer_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
   if (live) assert(strategy.enable_fresh_candidates(4096));
+  if (rollout_artifacts)
+    assert(strategy.configure_rollout(
+        {canary_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper}));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
   const std::array quote_subscriptions{runtime::MessageBusSubscriptionV1{
@@ -673,6 +714,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   second_quote.exchange_time_ns=101;
   second_quote.receive_time_ns=102;
   const auto candidate_c=record_candidate(strategy,second_quote,106);
+  if (initial_approval)
+    assert(candidate_c.rollout_status==strategy_sim::StrategyQuoteRolloutStatusV1::CanaryAllowed &&
+           candidate_c.fresh_candidate->receipt.matches_rollout(&*initial_approval));
   auto third_quote=second_quote;
   third_quote.sequence=3;
   ++third_quote.exchange_time_ns;
@@ -724,6 +768,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   config.route=execution_projection::PartitionRouteWiringV1{
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
+  config.route->approved_rollout=initial_approval;
   const bool replace_at_activation=scenario==WorkerFlow::OwnerLiveRecoveryReplaced;
   const bool resume_live=scenario==WorkerFlow::OwnerLiveRecovery || replace_at_activation;
   if (live)
@@ -770,19 +815,47 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       strategy_sim::StrategyQuoteEventLoopV1 restarted(
           config.route->decision_path,decision_config,config.route->reference_path,
           DecisionJournalOpenModeV1::RecoverExisting,reference_cut,2);
+      if (initial_approval) {
+        const auto rollback_approval_path=dir/"approved-rollback.gra";
+        {
+          strategy_sim::DurableRolloutPolicyV1 ledger(initial_approval->path,rollout_scope,
+              strategy_sim::RolloutLedgerOpenModeV1::RecoverExisting,initial_approval);
+          config.route->approved_rollout=approve_rollout_stage(ledger,rollback_approval_path,
+              {3,3,strategy_sim::RolloutStageV1::BuiltinRollback,
+               rollout_cohort,rollout_digest});
+        }
+        assert(restarted.configure_rollout(
+            {rollback_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper}));
+      }
       assert(restarted.enable_recovered_history(4096));
       assert(restarted.enable_fresh_candidates(4096));
       assert(restarted.start()==StrategyQuoteStartStatusV1::Ready &&
              restarted.bind_owner() && restarted.bind_producer());
       config.route->recovered_history=restarted.recovered_history_proof();
       assert(config.route->recovered_history && restarted.recovered_prefix().size()==2);
+      if (initial_approval) {
+        auto stale=config;
+        stale.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+        stale.route->approved_rollout=initial_approval;
+        const auto causal_bytes=std::filesystem::file_size(config.grc2_path);
+        execution_projection::AsyncPartitionStorageOwnerV1 rejected(stale,registry,*manifest);
+        assert(rejected.start()==execution_projection::PartitionStorageStartStatusV1::InvalidConfig &&
+               rejected.recovered_grc2().empty() &&
+               std::filesystem::file_size(config.grc2_path)==causal_bytes);
+      }
       const strategy_sim::DurableQuoteDecisionV1 locked_writer(
           config.route->decision_path,decision_config,config.route->reference_path,
           DecisionJournalOpenModeV1::RecoverExisting);
       assert(locked_writer.status()==strategy_sim::DecisionJournalStatusV1::WriterBusy);
       resume_causal_execution_flow(config,registry,*manifest,candidate,
           *candidate_c.decision.intent,[&] {
-            return record_candidate(restarted,third_quote,107);
+            const auto fresh=record_candidate(restarted,third_quote,107);
+            if (initial_approval)
+              assert(fresh.rollout_status==strategy_sim::StrategyQuoteRolloutStatusV1::Builtin &&
+                     fresh.rollout_generation==3 &&
+                     fresh.fresh_candidate->receipt.matches_rollout(&*config.route->approved_rollout) &&
+                     !fresh.fresh_candidate->receipt.matches_rollout(&*initial_approval));
+            return fresh;
           },replace_at_activation);
       assert(!restarted.stop());
       assert(!config.route->recovered_history->writer_active());
@@ -1485,6 +1558,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 }
 
 int main(int argc,char** argv) {
+  if (argc==4) {
+    assert(std::string_view(argv[1])=="owner-loop-governed-recovery");
+    worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,
+        RolloutArtifacts{argv[2],argv[3]});
+    return 0;
+  }
   if (argc==2) {
     const std::array<std::pair<std::string_view,CandidateMode>,8> modes{{
         {"live-candidate",CandidateMode::Live},

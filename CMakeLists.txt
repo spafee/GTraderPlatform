@@ -934,6 +934,16 @@ if(BUILD_TESTING)
       $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
       $<TARGET_FILE:gtrader_quote_plugin_matching>
       $<TARGET_FILE:gtrader_quote_plugin_bad_signal>)
+  target_link_libraries(gtrader_grc2_route_outbox_v1_test PRIVATE
+    gtrader_quote_plugin_sha256)
+  if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+    add_dependencies(gtrader_grc2_route_outbox_v1_test
+      gtrader_quote_plugin_matching gtrader_quote_plugin_helper_v1)
+    add_test(NAME owner_causal_execution_loop_governed_qd1_recovery_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-governed-recovery
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+  endif()
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
