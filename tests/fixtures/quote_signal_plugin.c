@@ -1,0 +1,43 @@
+#include <gtrader/strategy_sim/quote_signal_plugin.h>
+
+#ifdef FIXTURE_no_symbol
+int gtrader_unrelated_fixture(void) {
+  return 0;
+}
+#else
+static int32_t evaluate_quote(const gtrader_quote_signal_input_v1* input,
+                              uint32_t* signal) {
+  if (!input || !signal || input->struct_size!=sizeof(*input) ||
+      !input->sequence || !input->evaluation_time_ns ||
+      (input->side!=GTRADER_QUOTE_SIGNAL_BUY &&
+       input->side!=GTRADER_QUOTE_SIGNAL_SELL))
+    return GTRADER_QUOTE_SIGNAL_ERROR;
+  const uint32_t builtin=input->side==GTRADER_QUOTE_SIGNAL_BUY
+      ? input->ask_ticks<=input->threshold_ticks
+      : input->bid_ticks>=input->threshold_ticks;
+#if defined(FIXTURE_inverted)
+  *signal=!builtin;
+#elif defined(FIXTURE_bad_signal)
+  *signal=builtin+2;
+#else
+  *signal=builtin;
+#endif
+  return GTRADER_QUOTE_SIGNAL_OK;
+}
+
+int32_t gtrader_quote_signal_query_v1(uint32_t version,uint32_t capacity,
+                                      gtrader_quote_signal_api_v1* api) {
+  if (!api || capacity<sizeof(*api) || version!=GTRADER_QUOTE_SIGNAL_ABI_V1)
+    return GTRADER_QUOTE_SIGNAL_ERROR;
+  api->abi_version=GTRADER_QUOTE_SIGNAL_ABI_V1;
+  api->struct_size=sizeof(*api);
+  api->evaluate=evaluate_quote;
+#ifdef FIXTURE_wrong_abi
+  api->abi_version+=1;
+#endif
+#ifdef FIXTURE_short_table
+  api->struct_size=sizeof(uint32_t);
+#endif
+  return GTRADER_QUOTE_SIGNAL_OK;
+}
+#endif
