@@ -156,6 +156,7 @@ void invalid_descriptor() {
   const int descriptor=::socket(AF_UNIX,SOCK_DGRAM,0);
   assert(descriptor>=0);
   StreamMessagePortV1 port(descriptor);
+  assert(!port.valid());
   assert(port.poll_receive().status==Status::InvalidSocket);
   assert(port.queue_send(kMessage)==Status::InvalidSocket);
   assert(::fcntl(descriptor,F_GETFD)==-1 && errno==EBADF);

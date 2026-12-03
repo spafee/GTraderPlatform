@@ -10,7 +10,7 @@ namespace gtrader::runtime {
 
 enum class StreamMessageStatusV1 : std::uint8_t {
   InvalidSocket, Idle, Queued, Pending, WouldBlock, Backpressure, Sent,
-  Message, InvalidFrame, Truncated, Closed, IoError, Forbidden
+  Message, InvalidFrame, Truncated, Closed, IoError, Forbidden, WrongSource
 };
 
 struct StreamMessageReceiveV1 {
@@ -28,6 +28,8 @@ public:
   ~StreamMessagePortV1();
   StreamMessagePortV1(const StreamMessagePortV1&)=delete;
   StreamMessagePortV1& operator=(const StreamMessagePortV1&)=delete;
+
+  [[nodiscard]] bool valid() const noexcept { return descriptor_>=0; }
 
   [[nodiscard]] StreamMessageStatusV1 queue_send(
       const RuntimeMessageViewV1& message) noexcept;

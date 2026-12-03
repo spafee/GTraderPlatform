@@ -133,6 +133,11 @@ void exact_source_isolation() {
   assert(bus.discard_front(2)==QueueStatusV1::Ok);
   assert(bus.try_publish(other)==Status::Published);
   assert(bus.front(0).status==QueueStatusV1::Ok);
+  const std::array exact_only{MessageBusSubscriptionV2{1,42,1,7,9}};
+  InProcessMessageBusV1 exact_bus(exact_only);
+  assert(exact_bus.bind_producer()==QueueStatusV1::Ok);
+  assert(exact_bus.bind_consumer(0)==QueueStatusV1::Ok);
+  assert(exact_bus.try_publish(other)==Status::NoSubscriber);
 }
 
 } // namespace

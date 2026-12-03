@@ -76,6 +76,14 @@ without route wiring, and wrong-session raw quarantine across restart.
 The stream adapter sends no acknowledgements. Applications that need remote
 confirmation must relay the appropriate business completion separately.
 
+The optional `SourceBoundUnixReceiverV1` worker gate consumes a connected
+AF_UNIX stream only when its peer UID and GID match configured numeric values.
+It checks tenant, partition, producer and kind before exposing a borrowed
+frame. A mismatch closes that connection. This does not separate processes
+that share UID/GID, and it does not replace the Execution adapter's source
+epoch and business validation. The existing connected stream adapter remains
+available for offline tests; callers must explicitly choose the bound gate.
+
 Network access
 outside local test processes requires a separately configured authenticated
 connection and scope authorization. Rolling deployment starts with consumers

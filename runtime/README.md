@@ -80,3 +80,13 @@ by tenant and message kind. Each subscription has one bound consumer and a
 configured number of slots. If one matching subscription is full, the producer
 can retry the whole publication after consumers free space. Consumers hold a
 borrowed view until they discard the message.
+
+`MessageBusSubscriptionV2` adds optional exact partition and producer selectors;
+zero in either field means wildcard. V1 subscriptions retain their existing
+layout and wildcard behavior. These selectors filter delivery but do not
+authorize a business fact. `SourceBoundUnixReceiverV1` owns an AF_UNIX
+connection and checks its peer UID/GID and configured envelope source before
+returning a borrowed frame. A wrong source closes the connection. Shared
+UID/GID processes can impersonate one another's source IDs, so independent
+local authorities need distinct OS identities. TCP remains an unbound test
+transport until a separately authenticated peer identity is integrated.
