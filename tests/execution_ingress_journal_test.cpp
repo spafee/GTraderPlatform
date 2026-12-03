@@ -1129,9 +1129,17 @@ void test_strict_policy_recovery_rechecks_reconciliation_after_sync() {
     assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
                       IngressAppendStatus::ReconciliationCommitted);
   }
+  {
+    ExecutionIngressJournal recovered(path,stream,{},
+        IngressOpenMode::RecoverExisting,{},deny,verifier);
+    assert(recovered.healthy() && recovered.recovered_via_reconciliation(1));
+    const auto first=report(1,1,1);
+    assert(ExecutionIngressJournal::observed_raw_corrections(
+        path,stream,*recovered.file_identity(),verifier,deny,&first));
+  }
   ExecutionIngressJournal reopened(path,stream,
       [&](int) { eligible=false; return 0; },
-      IngressOpenMode::RecoverExisting,{},{},verifier);
+      IngressOpenMode::RecoverExisting,{},deny,verifier);
   assert(reopened.recovery_status()==JournalRecoveryStatus::SourceMismatch &&
          reopened.ledger().snapshot().empty() &&
          !reopened.validated_complete_prefix_cut());

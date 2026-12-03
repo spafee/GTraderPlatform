@@ -213,6 +213,8 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   [[nodiscard]] bool clear_gap();
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
   [[nodiscard]] bool wal_cut_matches() const;
+  [[nodiscard]] bool has_recovered_reconciliation(
+      std::uint64_t sequence) const noexcept;
   [[nodiscard]] bool reconciliation_authority_matches() const;
   [[nodiscard]] bool recovery_admission_matches() const;
   [[nodiscard]] bool advance_wal_cut(

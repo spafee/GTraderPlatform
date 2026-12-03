@@ -1994,12 +1994,16 @@ ExecutionIngressJournal::observed_classification_cut(
 }
 bool ExecutionIngressJournal::recovered_via_reconciliation(
     std::uint64_t sequence) const noexcept {
+  return healthy_ && has_recovered_reconciliation(sequence);
+}
+bool ExecutionIngressJournal::has_recovered_reconciliation(
+    std::uint64_t sequence) const noexcept {
   const auto found=std::lower_bound(
       recovered_reconciliations_.begin(),recovered_reconciliations_.end(),
       sequence,[](const auto& entry,std::uint64_t target) {
         return entry.second.raw.sequence<target;
       });
-  return healthy_ && found!=recovered_reconciliations_.end() &&
+  return found!=recovered_reconciliations_.end() &&
          found->second.raw.sequence==sequence;
 }
 bool ExecutionIngressJournal::reconciliation_authority_matches() const {
@@ -2022,7 +2026,7 @@ bool ExecutionIngressJournal::validates_recovery_admission() const {
 bool ExecutionIngressJournal::recovery_admission_matches() const {
   if (!recovery_admission_) return true;
   for (const auto& report:ledger_.snapshot()) {
-    if (!recovered_via_reconciliation(report.envelope.producer_sequence) &&
+    if (!has_recovered_reconciliation(report.envelope.producer_sequence) &&
         !recovery_admission_(report)) return false;
   }
   return true;
