@@ -69,9 +69,14 @@ execute_process(COMMAND "${CMAKE_COMMAND}"
   "-DCMAKE_PREFIX_PATH=${prefix}"
   -Drequested_runtime_version=0.1.1
   RESULT_VARIABLE wrong_version_result
-  OUTPUT_QUIET ERROR_QUIET)
-if(wrong_version_result EQUAL 0)
-  message(FATAL_ERROR "The installed Runtime accepted an incompatible version")
+  OUTPUT_VARIABLE wrong_version_stdout ERROR_VARIABLE wrong_version_stderr)
+set(wrong_version_output "${wrong_version_stdout}\n${wrong_version_stderr}")
+if(wrong_version_result EQUAL 0 OR
+    NOT wrong_version_output MATCHES "GTraderRuntime" OR
+    NOT wrong_version_output MATCHES "0[.]1[.]1" OR
+    NOT wrong_version_output MATCHES "not accepted|not compatible|exactly matches")
+  message(FATAL_ERROR
+    "The installed Runtime did not reject the incompatible version as expected:\n${wrong_version_output}")
 endif()
 
 file(MAKE_DIRECTORY "${work}/empty-prefix")
@@ -84,7 +89,11 @@ execute_process(COMMAND "${CMAKE_COMMAND}"
   "-DCMAKE_FIND_ROOT_PATH=${work}/empty-prefix"
   -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY
   RESULT_VARIABLE missing_package_result
-  OUTPUT_QUIET ERROR_QUIET)
-if(missing_package_result EQUAL 0)
-  message(FATAL_ERROR "The consumer configured without an installed Runtime")
+  OUTPUT_VARIABLE missing_package_stdout ERROR_VARIABLE missing_package_stderr)
+set(missing_package_output "${missing_package_stdout}\n${missing_package_stderr}")
+if(missing_package_result EQUAL 0 OR
+    NOT missing_package_output MATCHES "GTraderRuntime" OR
+    NOT missing_package_output MATCHES "Could not find a package configuration file|Could not find a configuration file for package")
+  message(FATAL_ERROR
+    "The missing Runtime package did not produce the expected diagnostic:\n${missing_package_output}")
 endif()
