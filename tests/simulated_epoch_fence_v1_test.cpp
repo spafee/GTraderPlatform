@@ -1,4 +1,5 @@
 #include <gtrader/runtime/simulated_epoch_fence_v1.hpp>
+#include <gtrader/runtime/simulated_receiver_authority_v1.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -602,7 +603,42 @@ void callback_precedes_new_term_under_file_lock() {
 }
 } // namespace
 
+void separate_receivers_require_shared_authority() {
+  const SimulatedFenceScopeV1 scope{41,42,43};
+  SimulatedEpochFenceV1 old_receiver(new_path(),scope,SimulatedFenceOpenV1::CreateNew);
+  SimulatedEpochFenceV1 new_receiver(new_path(),scope,SimulatedFenceOpenV1::CreateNew);
+  assert(old_receiver.healthy() && new_receiver.healthy());
+  const auto old_writer=old_receiver.grant(101);
+  const auto new_writer=new_receiver.grant(102);
+  assert(old_writer && new_writer && old_writer->term==new_writer->term);
+  assert(old_receiver.submit(*old_writer,900,"old") == SimulatedFenceSubmitV1::Applied);
+  // Separate logs have no common decision point: both accept the effect.
+  assert(new_receiver.submit(*new_writer,900,"new") == SimulatedFenceSubmitV1::Applied);
+
+  SimulatedReceiverAuthorityV1 authority(scope);
+  const auto first_term=authority.promote(0,201);
+  assert(first_term && *first_term==1);
+  assert(authority.submit(201,*first_term,*old_writer,900,"old")==
+         SimulatedFenceSubmitV1::Applied);
+  assert(!authority.promote(0,202));
+  const auto second_term=authority.promote(*first_term,202);
+  assert(second_term && *second_term==2);
+  assert(authority.submit(201,*first_term,*old_writer,901,"late")==
+         SimulatedFenceSubmitV1::Fenced);
+  assert(authority.submit(202,*second_term,*new_writer,900,"old")==
+         SimulatedFenceSubmitV1::Replay);
+  assert(authority.submit(202,*second_term,*new_writer,900,"new")==
+         SimulatedFenceSubmitV1::Conflict);
+  authority.set_available(false);
+  assert(authority.submit(202,*second_term,*new_writer,902,"offline")==
+         SimulatedFenceSubmitV1::Unavailable);
+  assert(!authority.promote(*second_term,203));
+  authority.set_available(true);
+  assert(authority.effect_count()==1);
+}
+
 int main() {
+  separate_receivers_require_shared_authority();
   basic_recovery();
   living_old_owner_is_fenced();
   competing_effect_and_reassignment_follow_log_order();
