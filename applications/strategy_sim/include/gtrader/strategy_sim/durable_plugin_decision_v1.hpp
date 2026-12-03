@@ -17,6 +17,7 @@ namespace gtrader::strategy_sim {
 
 struct StrategyIntentConfigV1;
 class TrustedDurableQuoteRecordReceiptV1;
+class RecoveredQuoteHistoryViewV1;
 
 struct PluginDecisionBindingV1 {
   RolloutScopeV1 scope;
@@ -143,5 +144,14 @@ read_promoted_candidate_pair_v1(
     const std::filesystem::path& reference_path,
     const TrustedPromotedDecisionReceiptV1& promoted,
     const TrustedDurableQuoteRecordReceiptV1& raw);
+
+// Correlate two already verified, frozen recovery views. This is historical
+// evidence only; the caller must freshly reread both prefixes at an economic
+// admission boundary and cannot use this result to claim a new route.
+[[nodiscard]] std::optional<PluginDecisionOutcomeV1>
+read_recovered_promoted_pair_v1(
+    const RecoveredQuoteHistoryViewV1& raw,
+    const RecoveredPluginDecisionHistoryViewV1& promoted,
+    const StrategyIntentConfigV1& config,std::uint64_t qd_index);
 
 } // namespace gtrader::strategy_sim

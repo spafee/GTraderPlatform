@@ -339,6 +339,30 @@ int main(int argc,char** argv) {
     assert(!strategy_sim::DurableQuoteDecisionV1::read_quote_record_prefix(
         promoted_dir/"decision.gqd",kConfig,reference_path,
         *promoted.promoted_candidate->raw_record));
+    DurableQuoteDecisionV1 recovered_raw(promoted_dir/"decision.gqd",kConfig,
+        reference_path,Mode::RecoverExisting,cut,{}, {}, {},true);
+    assert(recovered_raw.healthy());
+    const auto raw_history_proof=recovered_raw.recovered_history_proof(
+        fs::file_size(promoted_dir/"decision.gqd"));
+    assert(raw_history_proof);
+    const auto raw_history=DurableQuoteDecisionV1::read_recovered_history_prefix(
+        promoted_dir/"decision.gqd",kConfig,cut->evidence(),*raw_history_proof);
+    assert(raw_history);
+    DurablePluginDecisionV1 recovered_plugin(promoted_journal,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(recovered_plugin.status()==PluginDecisionStatusV1::Ready);
+    const auto plugin_history_proof=recovered_plugin.recovered_history_proof(
+        fs::file_size(promoted_journal));
+    assert(plugin_history_proof);
+    const auto plugin_history=DurablePluginDecisionV1::read_recovered_history_prefix(
+        promoted_journal,binding,*plugin_history_proof);
+    assert(plugin_history);
+    const auto historical=read_recovered_promoted_pair_v1(
+        *raw_history,*plugin_history,kConfig,3);
+    assert(historical && historical->intent &&
+           historical->intent->intent_id==promoted.decision.intent->intent_id &&
+           !read_recovered_promoted_pair_v1(
+               *raw_history,*plugin_history,kConfig,4));
   }
   {
     const auto promoted_dir=dir/"promoted-veto";
@@ -406,6 +430,29 @@ int main(int argc,char** argv) {
       assert(pair && pair->qd_index==3 && pair->intent &&
              pair->intent->intent_id==created.decision.intent->intent_id);
       assert(!loop.stop());
+      DurableQuoteDecisionV1 recovered_raw(promoted_dir/"decision.gqd",
+          no_builtin_signal,reference_path,Mode::RecoverExisting,cut,
+          {}, {}, {},true);
+      assert(recovered_raw.healthy());
+      const auto raw_proof=recovered_raw.recovered_history_proof(
+          fs::file_size(promoted_dir/"decision.gqd"));
+      assert(raw_proof);
+      const auto raw_history=DurableQuoteDecisionV1::read_recovered_history_prefix(
+          promoted_dir/"decision.gqd",no_builtin_signal,cut->evidence(),
+          *raw_proof);
+      assert(raw_history && raw_history->decision(2) &&
+             raw_history->decision(2)->record.decision.status==
+                 QuoteDecisionStatusV1::NoSignal);
+      DurablePluginDecisionV1 recovered_plugin(gqp,binding,
+          PluginDecisionOpenModeV1::RecoverExisting);
+      assert(recovered_plugin.status()==PluginDecisionStatusV1::Ready);
+      const auto plugin_proof=recovered_plugin.recovered_history_proof(
+          fs::file_size(gqp));
+      assert(plugin_proof);
+      const auto plugin_history=DurablePluginDecisionV1::read_recovered_history_prefix(
+          gqp,binding,*plugin_proof);
+      assert(plugin_history && read_recovered_promoted_pair_v1(
+          *raw_history,*plugin_history,no_builtin_signal,3));
     }
     {
       StrategyQuoteEventLoopV1 recovered(promoted_dir/"decision.gqd",
