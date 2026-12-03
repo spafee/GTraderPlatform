@@ -118,6 +118,12 @@ inaccessible for writing by the process user. This blocks user-owned
 deployment and approval paths at the activation and evaluation boundaries;
 it does not supply a domain effect proof or protect against a privileged
 operator replacing an artifact after the check.
+The publisher creates GPA2 files with mode `0400`. An operator deployment
+must install the exact verified bytes under the root-owned path and grant
+the non-root runtime read access without write access, for example mode
+`0444`. Hosted CI exercises this with a temporary root-owned helper, module
+and three-generation GPA2 chain, then drops privileges for activation and
+evaluation. Local non-privileged CTest does not exercise that positive path.
 Strategy computes its scope digest from QuoteSource, venue and instrument,
 and its configuration digest from the complete intent configuration.
 MarketReference computes its scope digest from tenant, account, book, venue

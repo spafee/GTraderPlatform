@@ -207,6 +207,12 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     COMMAND gtrader_approved_plugin_session_v1_test
     $<TARGET_FILE:gtrader_plugin_helper_v1>
     $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>)
+  add_executable(gtrader_plugin_promotion_deployment_v1_test
+    tests/plugin_promotion_deployment_v1_test.cpp)
+  target_include_directories(gtrader_plugin_promotion_deployment_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_plugin_promotion_deployment_v1_test PRIVATE
+    GTraderRuntime::runtime)
   add_executable(gtrader_durable_plugin_approval_v1_test
     tests/durable_plugin_approval_v1_test.cpp)
   target_link_libraries(gtrader_durable_plugin_approval_v1_test PRIVATE

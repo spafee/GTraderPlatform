@@ -23,6 +23,12 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Verify operator owned plugin promotion fixture
+        run: |
+          sudo -n build/runtime/gtrader_plugin_promotion_deployment_v1_test \
+            "$(id -u)" "$(id -g)" \
+            build/runtime/gtrader_plugin_helper_v1 \
+            build/runtime/libgtrader_plugin_abi_quote_fixture.so
       - name: Build and test standalone Trading Runtime
         run: |
           cp -R runtime "$RUNNER_TEMP/gtrader-runtime-src"
