@@ -18,12 +18,21 @@ complete cross-domain evidence exists. Do not run live orders.
    two independently compiled capabilities and deliberate mismatch.
 4. Add a Strategy adapter that maps the existing quote input/output to the
    common ABI without changing QD1/GPR1/GPA1/GQP1 recovery bytes. Compare the
-   existing fixture matrix and staged rollout outcomes against the old route.
-   Preserve the legacy ABI for historical artifacts until migration is proven.
+   existing fixture matrix against the old route. Preserve the legacy ABI for
+   historical artifacts. This offline comparison adapter is implemented by
+   `135c450`; staged rollout parity remains open.
 5. Add an independent offline domain adapter with distinct schema and
    authority rules. Exercise the same Runtime helper, digest pin, failure
    isolation and restart/rollback sequence. A result alone must not authorize
-   economic admission.
-6. Run full local Debug/Release and exact-head hosted Linux/macOS matrices.
+   economic admission. The GRF1 advisory adapter is implemented by `4b8370c`;
+   its durable staged activation and rollback remain open.
+6. Implement a new durable approval family for the common ABI, with the exact
+   capability, ABI, schemas, helper/module/configuration digests, cohort,
+   effective sequence and immutable generation. Test approval publication,
+   controlled restart, tamper/replacement rejection and future-only rollback.
+   Keep GPR1/GPA1/GQP1 interpretation and historical replay unchanged. Add
+   domain-owned promotion proof binding before any common ABI result can
+   become authoritative.
+7. Run full local Debug/Release and exact-head hosted Linux/macOS matrices.
    Review, then merge the PR and verify the merge commit's main CI. Independent
    physical-host validation is deferred at the user's direction.

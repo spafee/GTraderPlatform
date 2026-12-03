@@ -10,7 +10,8 @@ rollout ledger. The host retains the economic decision. These are valuable
 domain implementations, but the exported symbol, helper wire reply, artifact
 validation, and staged policy are all tied to Strategy. A second domain cannot
 reuse a Runtime plugin contract without copying that code and its failure
-rules. The Runtime SDK currently exports no plugin ABI or rollout interface.
+rules. The initial implementation now exports a common plugin ABI and process
+runner, but no common durable rollout approval or promotion interface.
 
 ## Runtime boundary
 
@@ -58,6 +59,30 @@ after helper evaluation and never publishes or replaces a reference. These
 adapters prove the shared process and capability boundary; a future approval
 format must bind the ABI and capability before either result can enter an
 authoritative Canary or Promotion stage.
+
+## Approval version boundary
+
+GPR1/GPA1 approvals and GQP1 promotion proofs name the legacy Strategy quote
+ABI. Their bytes and interpretation stay fixed. The common ABI needs a new
+versioned approval family; a GPR1 approval must never select a common ABI
+module merely because its module digest happens to match. The new approval
+must bind a domain-specific scope, capability, ABI major/minor, complete
+input/output schema versions and bounds, module and helper SHA-256 digests,
+configuration digest, cohort, effective source sequence, and monotonically
+increasing generation. A host must verify both executable bytes and module
+bytes before running a selected generation. A failed or missing verification
+leaves the generation unavailable.
+
+Publishing an approval is separate from activating it. Activation occurs only
+at a controlled restart against an exact durable approval cut. Later
+generations cannot rewrite earlier selections; rollback is a new generation
+for future source sequences. The domain owner records the exact approval cut
+and chosen generation in any promotion proof. Restart and replay reject a
+proof whose approval cut, capability, ABI, schemas, helper or module digest
+does not match. MarketReference may use the same approval lifecycle for
+advisory evaluation, but its approval cannot confer Strategy or execution
+authority. Until this format and proof check are implemented, both common
+ABI adapters remain offline comparison/advisory paths.
 
 ## Acceptance evidence
 
