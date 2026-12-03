@@ -4,6 +4,7 @@
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,14 @@ enum class StrategyQuoteShadowStatusV1 : std::uint8_t {
 struct StrategyQuoteShadowConfigV1 {
   std::filesystem::path trusted_plugin_path;
   std::uint64_t first_sequence{1},last_sequence{},every_nth{1};
+  std::filesystem::path trusted_helper_path;
+  QuoteSignalArtifactRequirementV1 artifact{};
+};
+enum class StrategyQuoteRolloutStatusV1 : std::uint8_t {
+  NotEvaluated,Builtin,Shadow,CanaryAllowed,CanaryVetoed,Unavailable
+};
+struct StrategyQuoteRolloutConfigV1 {
+  std::filesystem::path approval_path,trusted_plugin_path,trusted_helper_path;
 };
 struct StrategyQuoteCandidateV1 {
   std::size_t candidate_index{};
@@ -40,6 +49,8 @@ struct StrategyQuoteCompletionV1 {
   StrategyQuoteShadowStatusV1 shadow_status{StrategyQuoteShadowStatusV1::Disabled};
   // Present for an original candidate with an opted-in native QD1 receipt.
   std::optional<StrategyQuoteCandidateV1> fresh_candidate{};
+  StrategyQuoteRolloutStatusV1 rollout_status{StrategyQuoteRolloutStatusV1::NotEvaluated};
+  std::uint64_t rollout_generation{};
 };
 struct StrategyQuoteUnresolvedV1 {
   std::uint64_t first{},last{};
@@ -62,6 +73,7 @@ class StrategyQuoteEventLoopV1 {
   std::optional<market_reference::TrustedMarketReferenceCutV1> cut_;
   std::function<int(int)> sync_;
   std::optional<StrategyQuoteShadowConfigV1> shadow_;
+  std::optional<StrategyQuoteRolloutConfigV1> rollout_;
   std::size_t max_candidate_prefix_bytes_{};
   std::size_t max_recovered_prefix_bytes_{};
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
@@ -100,6 +112,8 @@ public:
   // Before start, opt in to fresh proofs up to a positive byte limit. Quotes
   // exceeding the limit still return their recorded decision.
   [[nodiscard]] bool enable_fresh_candidates(std::size_t max_prefix_bytes) noexcept;
+  // The worker reads the independently published approval at startup.
+  [[nodiscard]] bool configure_rollout(StrategyQuoteRolloutConfigV1 config);
   // Before native RecoverExisting start. A Ready writer publishes the frozen
   // prefix under this cap and keeps its QD1 lock for the worker's lifetime.
   [[nodiscard]] bool enable_recovered_history(std::size_t max_prefix_bytes) noexcept;

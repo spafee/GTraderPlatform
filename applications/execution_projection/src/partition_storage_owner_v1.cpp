@@ -219,11 +219,14 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
             valid_capacity(config_.recovery_capacity) &&
             (!config_.route ||
              (config_.route->gateway_queue &&
+              (!config_.route->approved_rollout || config_.route->live_candidate_bytes) &&
               (config_.route->recovered_history.has_value()==
                (config_.route->live_candidate_bytes &&
                 config_.mode==PartitionStorageOpenModeV1::RecoverExisting)) &&
               (!config_.route->recovered_history ||
-               config_.route->recovered_history->writer_active()) &&
+               config_.route->recovered_history->matches_active_rollout(
+                   config_.route->approved_rollout ? &*config_.route->approved_rollout :
+                                                     nullptr)) &&
               config_.route->reference_cut.evidence().path==
                   config_.route->reference_path &&
               config_.route->gro2_path!=manifest_.path() &&
@@ -334,6 +337,9 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     return finish(PartitionStorageSubmitStatusV1::Backpressure);
   if (!ready_.load(std::memory_order_acquire) ||
       stop_requested_.load(std::memory_order_acquire) || faulted())
+    return finish(PartitionStorageSubmitStatusV1::NotReady);
+  if (rollout_history_only_ &&
+      (route_request || request.kind==PartitionStorageRequestKindV1::CausalCommand))
     return finish(PartitionStorageSubmitStatusV1::NotReady);
   const auto tail=request_tail_.load(std::memory_order_relaxed);
   const auto head=request_head_.load(std::memory_order_acquire);
@@ -662,6 +668,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         route_decisions=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
             wiring.decision_path,wiring.decision_config,wiring.reference_path,
             strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
+      rollout_history_only_=route_decisions && route_decisions->requires_rollout();
       if (!route_reference || (route_decisions && !route_decisions->healthy())) {
         start_status_.store(
             route_decisions && route_decisions->status()==
@@ -737,7 +744,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
             Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
                 wiring.decision_config,wiring.live_candidate_bytes,
-                wiring.recovered_history},
+                wiring.approved_rollout,wiring.recovered_history},
             manifest_,registry_);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(

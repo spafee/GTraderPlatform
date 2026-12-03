@@ -6,6 +6,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 find_package(Threads REQUIRED)
+option(GTRADER_ENABLE_PLUGIN_SHA256 "Enable system SHA-256 for native plugin verification" ON)
+set(GTRADER_PLUGIN_SHA256_AVAILABLE OFF)
+if(GTRADER_ENABLE_PLUGIN_SHA256)
+  if(APPLE)
+    include(CheckIncludeFileCXX)
+    check_include_file_cxx("CommonCrypto/CommonDigest.h" GTRADER_HAVE_COMMONCRYPTO)
+    if(GTRADER_HAVE_COMMONCRYPTO)
+      set(GTRADER_PLUGIN_SHA256_AVAILABLE ON)
+    endif()
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_Crypto_FOUND)
+      set(GTRADER_PLUGIN_SHA256_AVAILABLE ON)
+    endif()
+  endif()
+endif()
 
 add_library(gtrader_contracts INTERFACE)
 target_include_directories(gtrader_contracts INTERFACE
@@ -266,6 +282,50 @@ target_include_directories(gtrader_strategy_sim PUBLIC
 target_link_libraries(gtrader_strategy_sim PUBLIC
   gtrader_contracts gtrader_market_reference gtrader_partition_runtime
   PRIVATE ${CMAKE_DL_LIBS})
+if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+  target_compile_definitions(gtrader_strategy_sim PRIVATE
+    GTRADER_PLUGIN_SHA256_AVAILABLE)
+endif()
+add_library(gtrader_strategy_rollout_ledger STATIC
+  applications/strategy_sim/src/durable_rollout_policy_v1.cpp
+  applications/strategy_sim/src/durable_rollout_approval_v1.cpp)
+target_include_directories(gtrader_strategy_rollout_ledger PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+target_link_libraries(gtrader_strategy_rollout_ledger PUBLIC
+  GTraderRuntime::runtime)
+target_link_libraries(gtrader_strategy_sim PRIVATE gtrader_strategy_rollout_ledger)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_strategy_rollout_ledger PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_executable(gtrader_quote_plugin_helper_v1
+  applications/strategy_sim/src/quote_signal_plugin_helper_v1.cpp)
+add_library(gtrader_quote_plugin_sha256 STATIC
+  applications/strategy_sim/src/quote_signal_sha256_v1.cpp)
+target_include_directories(gtrader_quote_plugin_sha256 PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+  target_compile_definitions(gtrader_quote_plugin_sha256 PRIVATE
+    GTRADER_PLUGIN_SHA256_AVAILABLE)
+  target_compile_definitions(gtrader_quote_plugin_helper_v1 PRIVATE
+    GTRADER_PLUGIN_SHA256_AVAILABLE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(gtrader_quote_plugin_sha256 PRIVATE OpenSSL::Crypto)
+  endif()
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_quote_plugin_sha256 PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+target_include_directories(gtrader_quote_plugin_helper_v1 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+target_compile_features(gtrader_quote_plugin_helper_v1 PRIVATE cxx_std_20)
+target_link_libraries(gtrader_quote_plugin_helper_v1 PRIVATE
+  gtrader_quote_plugin_sha256 ${CMAKE_DL_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_quote_plugin_helper_v1 PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_strategy_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -776,7 +836,9 @@ if(BUILD_TESTING)
   add_test(NAME strategy_quote_event_loop_v1
     COMMAND gtrader_strategy_quote_event_loop_v1_test)
   enable_language(C)
-  foreach(variant IN ITEMS matching inverted wrong_abi short_table bad_signal no_symbol)
+  foreach(variant IN ITEMS matching inverted wrong_abi short_table bad_signal no_symbol
+      query_crash query_hang eval_crash eval_hang malformed_output early_close
+      replace_self)
     if(variant STREQUAL "matching")
       set(plugin_library_type SHARED)
     else()
@@ -788,6 +850,9 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
     target_compile_features(gtrader_quote_plugin_${variant} PRIVATE c_std_99)
     target_compile_definitions(gtrader_quote_plugin_${variant} PRIVATE "FIXTURE_${variant}")
+    if(variant STREQUAL "replace_self")
+      target_link_libraries(gtrader_quote_plugin_${variant} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_quote_plugin_${variant} PRIVATE
         -Wall -Wextra -Wpedantic -Werror)
@@ -799,7 +864,12 @@ if(BUILD_TESTING)
   target_compile_features(gtrader_quote_plugin_inherited PRIVATE c_std_99)
   target_link_libraries(gtrader_quote_plugin_inherited PRIVATE gtrader_quote_plugin_matching)
   add_executable(gtrader_strategy_quote_plugin_v1_test tests/strategy_quote_plugin_v1_test.cpp)
-  target_link_libraries(gtrader_strategy_quote_plugin_v1_test PRIVATE gtrader_strategy_sim)
+  target_link_libraries(gtrader_strategy_quote_plugin_v1_test PRIVATE
+    gtrader_strategy_sim gtrader_quote_plugin_sha256)
+  if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+    target_compile_definitions(gtrader_strategy_quote_plugin_v1_test PRIVATE
+      GTRADER_PLUGIN_SHA256_AVAILABLE)
+  endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_strategy_quote_plugin_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -808,7 +878,11 @@ if(BUILD_TESTING)
     gtrader_quote_plugin_matching gtrader_quote_plugin_inverted
     gtrader_quote_plugin_wrong_abi gtrader_quote_plugin_short_table
     gtrader_quote_plugin_bad_signal gtrader_quote_plugin_no_symbol
-    gtrader_quote_plugin_inherited)
+    gtrader_quote_plugin_inherited gtrader_quote_plugin_helper_v1
+    gtrader_quote_plugin_query_crash gtrader_quote_plugin_query_hang
+    gtrader_quote_plugin_eval_crash gtrader_quote_plugin_eval_hang
+    gtrader_quote_plugin_malformed_output gtrader_quote_plugin_early_close
+    gtrader_quote_plugin_replace_self)
   add_test(NAME strategy_quote_plugin_v1
     COMMAND gtrader_strategy_quote_plugin_v1_test
       $<TARGET_FILE:gtrader_quote_plugin_matching>
@@ -817,7 +891,56 @@ if(BUILD_TESTING)
       $<TARGET_FILE:gtrader_quote_plugin_short_table>
       $<TARGET_FILE:gtrader_quote_plugin_bad_signal>
       $<TARGET_FILE:gtrader_quote_plugin_no_symbol>
-      $<TARGET_FILE:gtrader_quote_plugin_inherited>)
+      $<TARGET_FILE:gtrader_quote_plugin_inherited>
+      $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
+      $<TARGET_FILE:gtrader_quote_plugin_query_crash>
+      $<TARGET_FILE:gtrader_quote_plugin_query_hang>
+      $<TARGET_FILE:gtrader_quote_plugin_eval_crash>
+      $<TARGET_FILE:gtrader_quote_plugin_eval_hang>
+      $<TARGET_FILE:gtrader_quote_plugin_malformed_output>
+      $<TARGET_FILE:gtrader_quote_plugin_early_close>
+      $<TARGET_FILE:gtrader_quote_plugin_replace_self>)
+  add_executable(gtrader_strategy_rollout_ledger_v1_test
+    tests/strategy_rollout_ledger_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_rollout_ledger_v1_test PRIVATE
+    gtrader_strategy_rollout_ledger)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_rollout_ledger_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_rollout_ledger_v1
+    COMMAND gtrader_strategy_rollout_ledger_v1_test)
+  add_executable(gtrader_strategy_rollout_approval_v1_test
+    tests/strategy_rollout_approval_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_rollout_approval_v1_test PRIVATE
+    gtrader_strategy_rollout_ledger)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_rollout_approval_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_rollout_approval_v1
+    COMMAND gtrader_strategy_rollout_approval_v1_test)
+  add_executable(gtrader_strategy_quote_rollout_v1_test
+    tests/strategy_quote_rollout_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_quote_rollout_v1_test PRIVATE
+    gtrader_strategy_sim gtrader_strategy_rollout_ledger gtrader_quote_plugin_sha256)
+  if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+    target_compile_definitions(gtrader_strategy_quote_rollout_v1_test PRIVATE
+      GTRADER_PLUGIN_SHA256_AVAILABLE)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_quote_rollout_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_dependencies(gtrader_strategy_quote_rollout_v1_test
+    gtrader_quote_plugin_inverted gtrader_quote_plugin_helper_v1
+    gtrader_quote_plugin_matching gtrader_quote_plugin_bad_signal)
+  add_test(NAME strategy_quote_rollout_v1
+    COMMAND gtrader_strategy_quote_rollout_v1_test
+      $<TARGET_FILE:gtrader_quote_plugin_inverted>
+      $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
+      $<TARGET_FILE:gtrader_quote_plugin_matching>
+      $<TARGET_FILE:gtrader_quote_plugin_bad_signal>)
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

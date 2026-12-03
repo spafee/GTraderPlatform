@@ -20,6 +20,7 @@ struct Grc2LiveCandidateSourceV1 {
   std::filesystem::path decision_path,reference_path;
   strategy_sim::StrategyIntentConfigV1 config{};
   std::size_t max_retained_bytes{};
+  std::optional<strategy_sim::RolloutConfirmationCutV1> approved_rollout{};
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
 };
 

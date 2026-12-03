@@ -28,6 +28,7 @@ constexpr std::size_t kFrameSize=4+4+2+2+32*8+4+4;
 constexpr std::size_t kMaxBytes=GTRADER_GQD_MAX_BYTES;
 static_assert(kMaxBytes>=kFrameSize);
 constexpr std::uint32_t kCommit=0x434f4d54;
+constexpr std::uint16_t kHeader=1,kDecision=2,kRolloutHeader=3;
 
 void put(Bytes& out,std::uint64_t value,int width) {
   for (int i=width-1;i>=0;--i)
@@ -69,7 +70,7 @@ bool decode(const Bytes& bytes,std::size_t offset,std::uint16_t& type,
       get(frame,kFrameSize-8,4)!=crc(frame.data(),kFrameSize-8))
     return false;
   type=static_cast<std::uint16_t>(get(frame,10,2));
-  if (type!=1 && type!=2) return false;
+  if (type!=kHeader && type!=kDecision && type!=kRolloutHeader) return false;
   for (std::size_t i=0;i<fields.size();++i)
     fields[i]=get(frame,12+i*8,8);
   return true;
@@ -199,7 +200,7 @@ std::optional<DurableQuoteDecisionRecordV1> replay_record(
     QuoteIntentEvaluatorV1& evaluator) {
   std::uint16_t type{};
   Fields fields{};
-  if (!decode(bytes,offset,type,fields) || type!=2 || fields[0]!=record_index)
+  if (!decode(bytes,offset,type,fields) || type!=kDecision || fields[0]!=record_index)
     return std::nullopt;
   auto saved=decode_record(fields);
   if (!saved) return std::nullopt;
@@ -283,9 +284,24 @@ bool TrustedDurableCandidateReceiptV1::matches_source(
       same_reference_cut(proof_->receipt.reference_cut,reference);
 }
 
+bool TrustedDurableCandidateReceiptV1::matches_rollout(
+    const RolloutConfirmationCutV1* approved) const noexcept {
+  if (!proof_) return false;
+  const auto& recorded=proof_->approved_rollout;
+  return approved ? recorded && *recorded==*approved : !recorded;
+}
+
 bool RecoveredQuoteHistoryProofV1::writer_active() const noexcept {
   return proof_ && proof_->writer_pid==::getpid() &&
       proof_->writer->active.load(std::memory_order_acquire);
+}
+
+bool RecoveredQuoteHistoryProofV1::matches_active_rollout(
+    const RolloutConfirmationCutV1* approved) const noexcept {
+  if (!writer_active() || proof_->rollout_required!=(approved!=nullptr))
+    return false;
+  const auto& active=proof_->active_rollout;
+  return approved ? active && *active==*approved : !active;
 }
 
 bool TrustedDurableCandidateReceiptV1::matches_recovered_writer(
@@ -337,10 +353,11 @@ DurableQuoteDecisionV1::DurableQuoteDecisionV1(
     std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
     std::function<int(int)> sync,
     std::function<bool(const std::filesystem::path&)> parent_sync,
-    std::function<ssize_t(int,const void*,std::size_t)> write)
+    std::function<ssize_t(int,const void*,std::size_t)> write,bool require_rollout)
     :path_(std::move(path)),reference_path_(std::move(reference_path)),
      config_(std::move(config)),owner_pid_(::getpid()),
      uses_native_io_(!sync && !parent_sync && !write),
+     rollout_required_(require_rollout),
      sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
      parent_sync_(parent_sync ? std::move(parent_sync) : sync_parent),
      write_(write ? std::move(write) :
@@ -376,7 +393,8 @@ DurableQuoteDecisionV1::DurableQuoteDecisionV1(
   }
   struct stat info{};
   if (::fstat(descriptor_,&info)!=0) return;
-  const auto frame=encode(1,header_fields(config_,historical_cut_,
+  const auto frame=encode(rollout_required_ ? kRolloutHeader : kHeader,
+      header_fields(config_,historical_cut_,
       static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino)));
   const auto count=write_(descriptor_,frame.data(),frame.size());
@@ -434,7 +452,8 @@ void DurableQuoteDecisionV1::recover() {
   }
   std::uint16_t type{};
   Fields header{};
-  if (!decode(before,0,type,header) || type!=1 || !header[14]) {
+  if (!decode(before,0,type,header) ||
+      (type!=kHeader && type!=kRolloutHeader) || !header[14]) {
     fail(DecisionJournalStatusV1::Corrupt); return;
   }
   const auto cut=market_reference::DurableMarketReferenceV1::recover_historical(
@@ -444,6 +463,7 @@ void DurableQuoteDecisionV1::recover() {
           static_cast<std::uint64_t>(info.st_ino))) {
     fail(DecisionJournalStatusV1::Corrupt); return;
   }
+  rollout_required_=type==kRolloutHeader;
   historical_cut_=*cut;
   evaluator_=std::make_unique<QuoteIntentEvaluatorV1>(config_,cut->reference);
   if (!evaluator_->healthy()) {
@@ -517,9 +537,16 @@ bool DurableQuoteDecisionV1::verifies_candidate(
 std::optional<TrustedDurableCandidateReceiptV1>
 DurableQuoteDecisionV1::trusted_candidate_receipt(
     std::size_t index,std::size_t max_prefix_bytes) const {
+  return mint_candidate_receipt(index,max_prefix_bytes,{});
+}
+
+std::optional<TrustedDurableCandidateReceiptV1>
+DurableQuoteDecisionV1::mint_candidate_receipt(
+    std::size_t index,std::size_t max_prefix_bytes,
+    const std::shared_ptr<const RolloutConfirmationCutV1>& approved_rollout) const {
   const auto max_frames=max_prefix_bytes/kFrameSize;
-  if (!uses_native_io_ || index<recovered_records_ ||
-      max_frames<2 || index>max_frames-2)
+  if (!uses_native_io_ || rollout_required_!=static_cast<bool>(approved_rollout) ||
+      index<recovered_records_ || max_frames<2 || index>max_frames-2)
     return std::nullopt;
   auto receipt=candidate_receipt(index);
   if (!receipt) return std::nullopt;
@@ -527,7 +554,7 @@ DurableQuoteDecisionV1::trusted_candidate_receipt(
   using Proof=TrustedDurableCandidateReceiptV1::Proof;
   return TrustedDurableCandidateReceiptV1(std::make_shared<const Proof>(
       Proof{std::move(*receipt),config_,Bytes(bytes_.begin(),cut),owner_pid_,
-            recovery_writer_}));
+            approved_rollout,recovery_writer_}));
 }
 
 std::optional<DurableCandidateReceiptV1>
@@ -555,10 +582,11 @@ DurableQuoteDecisionV1::read_candidate_prefix(const std::filesystem::path& path,
   std::uint16_t type{};
   Fields header{},fields{};
   const auto record_at=observed.size()-kFrameSize;
-  if (!decode(observed,0,type,header) || type!=1 ||
+  const auto expected_header=proof.approved_rollout ? kRolloutHeader : kHeader;
+  if (!decode(observed,0,type,header) || type!=expected_header ||
       header!=header_fields(config,receipt.reference_cut,receipt.device,
                             receipt.inode) ||
-      !decode(observed,record_at,type,fields) || type!=2 ||
+      !decode(observed,record_at,type,fields) || type!=kDecision ||
       fields[0]!=receipt.record_index ||
       get(observed,observed.size()-8,4)!=receipt.frame_crc)
     return std::nullopt;
@@ -578,6 +606,13 @@ DurableQuoteDecisionV1::read_candidate_prefix(const std::filesystem::path& path,
 std::optional<RecoveredQuoteHistoryProofV1>
 DurableQuoteDecisionV1::recovered_history_proof(
     std::size_t max_prefix_bytes) const {
+  return mint_recovered_history_proof(max_prefix_bytes,{});
+}
+
+std::optional<RecoveredQuoteHistoryProofV1>
+DurableQuoteDecisionV1::mint_recovered_history_proof(
+    std::size_t max_prefix_bytes,
+    const std::shared_ptr<const RolloutConfirmationCutV1>& active_rollout) const {
   const auto prefix_size=(recovered_records_+1)*kFrameSize;
   if (!recovered_ || !uses_native_io_ || prefix_size>max_prefix_bytes ||
       !healthy())
@@ -598,7 +633,7 @@ DurableQuoteDecisionV1::recovered_history_proof(
   using Proof=RecoveredQuoteHistoryProofV1::Proof;
   return RecoveredQuoteHistoryProofV1(std::make_shared<const Proof>(
       Proof{{path_,device,inode,historical_cut_},config_,std::move(prefix),
-            owner_pid_,recovery_writer_}));
+            owner_pid_,recovery_writer_,rollout_required_,active_rollout}));
 }
 
 std::optional<RecoveredQuoteHistoryViewV1>
@@ -622,8 +657,9 @@ DurableQuoteDecisionV1::read_recovered_history_prefix(
   Bytes observed(prefix_size);
   std::uint16_t type{};
   Fields header{};
+  const auto expected_header=proof.rollout_required ? kRolloutHeader : kHeader;
   if (!read_all(descriptor.fd,observed) || observed!=proof.prefix ||
-      !decode(observed,0,type,header) || type!=1 ||
+      !decode(observed,0,type,header) || type!=expected_header ||
       header!=header_fields(config,reference,source.device,source.inode))
     return std::nullopt;
   QuoteIntentEvaluatorV1 evaluator(config,reference.reference);
@@ -685,7 +721,7 @@ QuoteDecisionV1 DurableQuoteDecisionV1::evaluate(
       decision.status==QuoteDecisionStatusV1::ReplayNoSignal)
     return decision;
   const DurableQuoteDecisionRecordV1 record{quote,evaluation_time_ns,decision};
-  const auto frame=encode(2,record_fields(records_.size()+1,record));
+  const auto frame=encode(kDecision,record_fields(records_.size()+1,record));
   if (::lseek(descriptor_,0,SEEK_END)<0 ||
       write_(descriptor_,frame.data(),frame.size())!=
           static_cast<ssize_t>(frame.size()) ||

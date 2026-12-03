@@ -106,10 +106,12 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
   if (!live_candidates_ || !live_candidates_->recovered_history) return true;
   const auto& source=*live_candidates_;
   const auto& proof=*source.recovered_history;
-  if (!proof.writer_active()) return false;
+  const auto* approved=source.approved_rollout ? &*source.approved_rollout : nullptr;
+  if (!proof.matches_active_rollout(approved)) return false;
   recovery_history_=strategy_sim::DurableQuoteDecisionV1::read_recovered_history_prefix(
       source.decision_path,source.config,reference_.evidence(),proof);
-  return recovery_history_.has_value() && proof.writer_active();
+  return recovery_history_.has_value() && proof.writer_active() &&
+      (!approved || strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved));
 }
 
 std::optional<strategy_sim::DurableCandidateReceiptV1>
@@ -126,6 +128,10 @@ Grc2RouteOutboxV1::candidate_receipt(
     if (found==live_proofs_.end()) return std::nullopt;
     proof=&found->second;
   }
+  const auto& approved=live_candidates_->approved_rollout;
+  if (!proof->matches_rollout(approved ? &*approved : nullptr) ||
+      (approved && !strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved)))
+    return std::nullopt;
   if (live_candidates_->recovered_history &&
       !proof->matches_recovered_writer(*live_candidates_->recovered_history))
     return std::nullopt;
@@ -141,6 +147,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session,
     const strategy_sim::TrustedDurableCandidateReceiptV1* proof) const {
+  if (decisions_ && decisions_->requires_rollout()) return std::nullopt;
   const auto& ack=permit.ack();
   const auto& record=ack.record;
   const auto& command=record.command;
@@ -380,6 +387,9 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
+  if (decisions_ && decisions_->requires_rollout() &&
+      ready->version!=ems::kGro2LiveProofVersion)
+    return std::nullopt;
   const auto& f=ready->fields;
   if (ready->version==2) {
     if (evidence || live_candidates_) return std::nullopt;

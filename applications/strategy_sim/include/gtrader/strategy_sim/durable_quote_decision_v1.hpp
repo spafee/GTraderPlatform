@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/strategy_sim/quote_intent_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_policy_v1.hpp>
 
 #include <filesystem>
 #include <functional>
@@ -46,6 +47,7 @@ class TrustedDurableCandidateReceiptV1 {
     StrategyIntentConfigV1 config;
     std::vector<std::uint8_t> prefix;
     pid_t writer_pid;
+    std::shared_ptr<const RolloutConfirmationCutV1> approved_rollout;
     std::shared_ptr<const RecoveredQuoteWriterIdentityV1> recovery_writer;
   };
   std::shared_ptr<const Proof> proof_;
@@ -62,6 +64,8 @@ public:
   [[nodiscard]] bool matches_source(const std::filesystem::path& path,
       const StrategyIntentConfigV1& config,
       const market_reference::MarketReferenceCutV1& reference) const noexcept;
+  [[nodiscard]] bool matches_rollout(
+      const RolloutConfirmationCutV1* approved) const noexcept;
   [[nodiscard]] bool matches_recovered_writer(
       const RecoveredQuoteHistoryProofV1& history) const noexcept;
 };
@@ -106,6 +110,8 @@ class RecoveredQuoteHistoryProofV1 {
     std::vector<std::uint8_t> prefix;
     pid_t writer_pid;
     std::shared_ptr<const RecoveredQuoteWriterIdentityV1> writer;
+    bool rollout_required;
+    std::shared_ptr<const RolloutConfirmationCutV1> active_rollout;
   };
   std::shared_ptr<const Proof> proof_;
   explicit RecoveredQuoteHistoryProofV1(std::shared_ptr<const Proof> proof)
@@ -117,12 +123,16 @@ public:
     return proof_ ? proof_->prefix.size() : 0;
   }
   [[nodiscard]] bool writer_active() const noexcept;
+  // Startup binds the active writer's approval separately from audited history.
+  [[nodiscard]] bool matches_active_rollout(
+      const RolloutConfirmationCutV1* approved) const noexcept;
 };
 
 // One local, single-writer strategy history for one config and GRF1 cut.
 // Recovery permits historical inspection; append needs a matching current
 // trusted cut. No feed, route, or venue authority is inferred.
 class DurableQuoteDecisionV1 {
+  friend class StrategyQuoteEventLoopV1;
   std::filesystem::path path_,reference_path_;
   StrategyIntentConfigV1 config_;
   market_reference::MarketReferenceCutV1 historical_cut_;
@@ -137,6 +147,7 @@ class DurableQuoteDecisionV1 {
   std::vector<std::uint8_t> bytes_;
   std::unique_ptr<QuoteIntentEvaluatorV1> evaluator_;
   const bool uses_native_io_;
+  bool rollout_required_{};
   std::function<int(int)> sync_;
   std::function<bool(const std::filesystem::path&)> parent_sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
@@ -144,6 +155,12 @@ class DurableQuoteDecisionV1 {
   void fail(DecisionJournalStatusV1 status) noexcept;
   [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] bool bytes_match() const;
+  [[nodiscard]] std::optional<TrustedDurableCandidateReceiptV1> mint_candidate_receipt(
+      std::size_t index,std::size_t max_prefix_bytes,
+      const std::shared_ptr<const RolloutConfirmationCutV1>& approved_rollout) const;
+  [[nodiscard]] std::optional<RecoveredQuoteHistoryProofV1> mint_recovered_history_proof(
+      std::size_t max_prefix_bytes,
+      const std::shared_ptr<const RolloutConfirmationCutV1>& active_rollout) const;
 public:
   DurableQuoteDecisionV1(std::filesystem::path path,
       StrategyIntentConfigV1 config,std::filesystem::path reference_path,
@@ -151,7 +168,8 @@ public:
       std::optional<market_reference::TrustedMarketReferenceCutV1> cut={},
       std::function<int(int)> sync={},
       std::function<bool(const std::filesystem::path&)> parent_sync={},
-      std::function<ssize_t(int,const void*,std::size_t)> write={});
+      std::function<ssize_t(int,const void*,std::size_t)> write={},
+      bool require_rollout=false);
   ~DurableQuoteDecisionV1();
   DurableQuoteDecisionV1(const DurableQuoteDecisionV1&)=delete;
   DurableQuoteDecisionV1& operator=(const DurableQuoteDecisionV1&)=delete;
@@ -159,6 +177,7 @@ public:
     return status_;
   }
   [[nodiscard]] bool healthy() const noexcept;
+  [[nodiscard]] bool requires_rollout() const noexcept { return rollout_required_; }
   [[nodiscard]] bool attach_current_cut(
       market_reference::TrustedMarketReferenceCutV1 cut);
   [[nodiscard]] std::size_t size() const noexcept { return records_.size(); }

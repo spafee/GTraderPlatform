@@ -74,6 +74,7 @@ struct PartitionRouteWiringV1 {
   // A positive byte budget selects live QD1 proofs.
   // Proofs are retained through the lifetime of the storage owner.
   std::size_t live_candidate_bytes{};
+  std::optional<strategy_sim::RolloutConfirmationCutV1> approved_rollout{};
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
 };
 struct PartitionStorageConfigV1 {
@@ -134,6 +135,7 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
+  bool rollout_history_only_{};
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
       Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(
@@ -176,6 +178,8 @@ public:
         (!config_.route->recovered_history ||
          proof.matches_recovered_writer(*config_.route->recovered_history)) &&
         proof.matches_candidate(index,intent) &&
+        proof.matches_rollout(config_.route->approved_rollout
+            ? &*config_.route->approved_rollout : nullptr) &&
         proof.matches_source(config_.route->decision_path,
                              config_.route->decision_config,
                              config_.route->reference_cut.evidence());
