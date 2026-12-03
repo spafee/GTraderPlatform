@@ -93,9 +93,11 @@ does not authenticate its approval. Current business adapters use it only for
 offline comparison and advisory evaluation.
 The helper process is not an OS sandbox: native modules retain the host user's
 file and network permissions. Only operator-trusted modules should be loaded.
-`DurablePluginApprovalV1` provides an offline GPA2 approval chain, but no
-business owner activates its stages and it does not close the helper path
-replacement window.
+`DurablePluginApprovalV1` provides an offline GPA2 approval chain. Strategy and
+MarketReference adapters can load Shadow, CanaryVetoOnly or Rollback for
+offline evaluation; neither adapter activates PromotionCandidate or grants
+business authority. The chain does not close the helper path replacement
+window.
 `ApprovedPluginSessionV1` activates an explicit GPA2 chain for an offline
 worker. It checks scope, capability, schemas and configuration at load,
 selects source sequences by cohort, and rechecks the exact chain before and

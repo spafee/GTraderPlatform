@@ -97,8 +97,9 @@ publication. Recovery takes an explicit ordered list of approval paths at
 controlled restart, validates each record and transition, and binds each
 generation to the preceding file's SHA-256. A duplicate path, altered bytes,
 changed permissions, broken predecessor digest or wrong domain scope fails
-closed. This is a local offline approval chain only; no domain owner consumes
-it yet, and it does not close the helper path replacement window.
+closed. This is a local offline approval chain only. Strategy and
+MarketReference adapters consume it for bounded offline evaluation but reject
+PromotionCandidate, and it does not close the helper path replacement window.
 The file owner can still change permissions or replace a path, so approval
 bytes must be reverified at use and deployment ownership must be constrained
 before any authoritative stage.
@@ -109,6 +110,12 @@ by constructing a new session at controlled restart after the old worker has
 quiesced. A stale session cannot discover a later rollback by itself; this is
 another reason the session remains non-authoritative until domain lifecycle
 integration is complete.
+Strategy computes its scope digest from QuoteSource, venue and instrument,
+and its configuration digest from the complete intent configuration.
+MarketReference computes its scope digest from tenant, account, book, venue
+and instrument, and its configuration digest also includes the review scale.
+Each encoding has its own domain/version prefix. Both adapters require the
+computed digests to match GPA2 before an offline session loads.
 
 Publishing an approval is separate from activating it. Activation occurs only
 at a controlled restart against an exact durable approval cut. Later

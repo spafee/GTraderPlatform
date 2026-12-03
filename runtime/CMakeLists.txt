@@ -68,6 +68,9 @@ add_library(gtrader_plugin_sha256_v1 STATIC src/plugin_sha256_v1.cpp)
 set_target_properties(gtrader_plugin_sha256_v1 PROPERTIES
   POSITION_INDEPENDENT_CODE ON)
 target_compile_features(gtrader_plugin_sha256_v1 PRIVATE cxx_std_20)
+target_include_directories(gtrader_plugin_sha256_v1 PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_include_directories(gtrader_plugin_sha256_v1 PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 if(runtime_plugin_sha256_available)
@@ -115,6 +118,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/plugin_abi_v1.h
     include/gtrader/runtime/plugin_abi_v1.hpp
     include/gtrader/runtime/plugin_approval_record_v1.hpp
+    include/gtrader/runtime/plugin_digest_v1.hpp
     include/gtrader/runtime/plugin_process_v1.hpp
     include/gtrader/runtime/plugin_rollout_manifest_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
@@ -161,6 +165,15 @@ if(runtime_standalone AND GTRADER_RUNTIME_INSTALL)
 endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
+  add_executable(gtrader_plugin_digest_v1_test tests/plugin_digest_v1_test.cpp)
+  target_link_libraries(gtrader_plugin_digest_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_plugin_digest_v1_test PRIVATE -UNDEBUG)
+  if(runtime_plugin_sha256_available)
+    target_compile_definitions(gtrader_plugin_digest_v1_test PRIVATE
+      GTRADER_EXPECT_PLUGIN_SHA256)
+  endif()
+  add_test(NAME plugin_digest_v1 COMMAND gtrader_plugin_digest_v1_test)
   if(runtime_plugin_sha256_available)
   add_executable(gtrader_approved_plugin_session_v1_test
     tests/approved_plugin_session_v1_test.cpp)

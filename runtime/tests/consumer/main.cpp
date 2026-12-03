@@ -6,6 +6,7 @@
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/plugin_process_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
 #include <gtrader/runtime/stream_message_port_v1.hpp>
 
@@ -16,6 +17,10 @@ int main() {
   using namespace gtrader::runtime;
 
   PluginProcessV1 plugin_process;
+  std::array<std::uint8_t,32> sample_digest{};
+  const std::array<std::uint8_t,1> sample{1};
+  if (!plugin_sha256_bytes_v1(sample,sample_digest) &&
+      sample_digest!=std::array<std::uint8_t,32>{}) return 10;
   PluginApprovalRecordV1 approval{};
   const auto approval_bytes=encode_plugin_approval_record_v1(approval);
   if (decode_plugin_approval_record_v1(approval_bytes) ||

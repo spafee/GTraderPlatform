@@ -1,9 +1,11 @@
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,6 +18,27 @@
 #endif
 
 namespace gtrader::runtime {
+
+bool plugin_sha256_bytes_v1(std::span<const std::uint8_t> bytes,
+    std::array<std::uint8_t,32>& digest) noexcept {
+  digest.fill(0);
+  if (bytes.empty()) return false;
+#ifndef GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE
+  return false;
+#elif defined(__APPLE__)
+  if (bytes.size()>std::numeric_limits<CC_LONG>::max()) return false;
+  const bool okay=CC_SHA256(bytes.data(),static_cast<CC_LONG>(bytes.size()),
+      digest.data())!=nullptr;
+  if (!okay) digest.fill(0);
+  return okay;
+#else
+  unsigned int size{};
+  const bool okay=EVP_Digest(bytes.data(),bytes.size(),digest.data(),&size,
+      EVP_sha256(),nullptr)==1 && size==digest.size();
+  if (!okay) digest.fill(0);
+  return okay;
+#endif
+}
 
 bool plugin_sha256_fd_v1(
     int descriptor,std::array<std::uint8_t,32>& digest) noexcept {

@@ -36,7 +36,8 @@ complete cross-domain evidence exists. Do not run live orders.
    implemented in `PluginRolloutManifestV1`. GPA2 one-time publication and
    ordered recovery are implemented by `DurablePluginApprovalV1`; domain
    activation is available for an offline worker through
-   `ApprovedPluginSessionV1`; domain lifecycle integration, effect-boundary
+   `ApprovedPluginSessionV1`, and both adapters bind their own canonical
+   scope/configuration digests. Domain lifecycle integration, effect-boundary
    proof and helper execution identity remain open.
 7. Run full local Debug/Release and exact-head hosted Linux/macOS matrices.
    Review, then merge the PR and verify the merge commit's main CI. Independent

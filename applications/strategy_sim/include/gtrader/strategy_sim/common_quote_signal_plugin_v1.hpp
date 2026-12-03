@@ -1,21 +1,31 @@
 #pragma once
 
 #include <gtrader/runtime/plugin_process_v1.hpp>
+#include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/strategy_sim/quote_intent_v1.hpp>
 
 #include <array>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace gtrader::strategy_sim {
+
+[[nodiscard]] bool common_quote_plugin_digests_v1(
+    const StrategyIntentConfigV1& config,
+    std::array<std::uint8_t,32>& scope_digest,
+    std::array<std::uint8_t,32>& configuration_digest) noexcept;
 
 // Preview adapter for offline comparison only. It does not bind GPR1 approval
 // or grant any Strategy route authority.
 class CommonQuoteSignalPluginV1 {
   std::filesystem::path module_,helper_;
   std::array<std::uint8_t,32> module_digest_{},helper_digest_{};
+  std::optional<StrategyIntentConfigV1> approved_config_;
+  std::unique_ptr<runtime::ApprovedPluginSessionV1> approved_;
   runtime::PluginProcessV1 process_;
   CommonQuoteSignalPluginV1(std::filesystem::path module,
       std::filesystem::path helper,std::array<std::uint8_t,32> module_digest,
@@ -27,6 +37,10 @@ public:
       const std::filesystem::path& module,const std::filesystem::path& helper,
       std::array<std::uint8_t,32> module_digest,
       std::array<std::uint8_t,32> helper_digest) noexcept;
+  [[nodiscard]] static std::unique_ptr<CommonQuoteSignalPluginV1> load_approved(
+      const std::filesystem::path& module,const std::filesystem::path& helper,
+      std::span<const std::filesystem::path> approval_paths,
+      const StrategyIntentConfigV1& config) noexcept;
   [[nodiscard]] std::optional<bool> evaluate(
       const NormalizedTopOfBookV1& quote,const StrategyIntentConfigV1& config,
       std::uint64_t evaluation_time_ns) noexcept;
