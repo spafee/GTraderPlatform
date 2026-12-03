@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 find_package(Threads REQUIRED)
+find_package(CURL REQUIRED)
 option(GTRADER_ENABLE_PLUGIN_SHA256 "Enable system SHA-256 for native plugin verification" ON)
 set(GTRADER_PLUGIN_SHA256_AVAILABLE OFF)
 if(GTRADER_ENABLE_PLUGIN_SHA256)
@@ -46,10 +47,16 @@ target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
 add_library(gtrader_fencing_sim STATIC
   runtime/src/simulated_epoch_fence_v1.cpp
-  runtime/src/simulated_receiver_prefix_file_v1.cpp)
+  runtime/src/simulated_receiver_prefix_file_v1.cpp
+  runtime/src/simulated_quorum_fence_v1.cpp
+  runtime/src/simulated_quorum_identity_file_v1.cpp
+  runtime/src/simulated_etcd_gateway_txn_v1.cpp)
 target_include_directories(gtrader_fencing_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
+target_include_directories(gtrader_fencing_sim PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
+target_link_libraries(gtrader_fencing_sim PRIVATE CURL::libcurl)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_fencing_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -1337,6 +1344,34 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME simulated_epoch_fence_v1
     COMMAND gtrader_simulated_epoch_fence_v1_test)
+  add_executable(gtrader_simulated_quorum_fence_v1_test
+    tests/simulated_quorum_fence_v1_test.cpp)
+  target_link_libraries(gtrader_simulated_quorum_fence_v1_test PRIVATE
+    gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_simulated_quorum_fence_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME simulated_quorum_fence_v1
+    COMMAND gtrader_simulated_quorum_fence_v1_test)
+  add_executable(gtrader_simulated_etcd_gateway_txn_v1_test
+    tests/simulated_etcd_gateway_txn_v1_test.cpp)
+  target_link_libraries(gtrader_simulated_etcd_gateway_txn_v1_test PRIVATE
+    gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_simulated_etcd_gateway_txn_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME simulated_etcd_gateway_txn_v1
+    COMMAND gtrader_simulated_etcd_gateway_txn_v1_test)
+  add_executable(gtrader_manual_etcd_quorum_fence_v1
+    tests/manual_etcd_quorum_fence_v1.cpp)
+  target_link_libraries(gtrader_manual_etcd_quorum_fence_v1 PRIVATE
+    gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_manual_etcd_quorum_fence_v1 PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
 
   add_executable(gtrader_fenced_ingress_simulation_v1_test
     tests/fenced_ingress_simulation_v1_test.cpp)
