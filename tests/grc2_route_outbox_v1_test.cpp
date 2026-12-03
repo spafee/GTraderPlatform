@@ -11,6 +11,7 @@
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
@@ -40,6 +41,7 @@
 #include <signal.h>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -2310,6 +2312,80 @@ int main(int argc,char** argv) {
       strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
   assert(recovered_decisions.healthy() &&
          recovered_decisions.verifies_candidate(*candidate));
+  {
+    const auto promoted_qd_path=dir/"promoted-route.gqd";
+    const auto promoted_gqp_path=dir/"promoted-route.gqp";
+    const auto promoted_approval_path=dir/"promoted-route.gpa";
+    const strategy_sim::RolloutScopeV1 scope{1,20,3,7,7,99};
+    const strategy_sim::RolloutCohortV1 cohort{1,3,1};
+    strategy_sim::ArtifactSha256V1 artifact{};
+    artifact.fill(0x5a);
+    strategy_sim::DurableRolloutPolicyV1 policy(dir/"promoted-route.gpr",scope,
+        strategy_sim::RolloutLedgerOpenModeV1::CreateNew);
+    (void)approve_rollout_stage(policy,dir/"promoted-shadow.gpa",
+        {1,1,strategy_sim::RolloutStageV1::Shadow,cohort,artifact});
+    (void)approve_rollout_stage(policy,dir/"promoted-canary.gpa",
+        {2,2,strategy_sim::RolloutStageV1::OfflineCanaryVetoOnly,cohort,artifact});
+    const auto approved=approve_rollout_stage(policy,promoted_approval_path,
+        {3,3,strategy_sim::RolloutStageV1::OfflinePromoted,cohort,artifact});
+    strategy_sim::DurableQuoteDecisionV1 promoted_qd(promoted_qd_path,
+        decision_config,dir/"reference.grf",
+        strategy_sim::DecisionJournalOpenModeV1::CreateNew,
+        recovered_reference,{},{},{},true);
+    assert(promoted_qd.healthy() && promoted_qd.evaluate(quote,105).intent &&
+           promoted_qd.evaluate(next_quote,106).intent &&
+           promoted_qd.evaluate(third_quote,107).intent);
+    const auto raw=promoted_qd.trusted_quote_record_receipt(2,4096);
+    const auto qd_crc=promoted_qd.record_frame_crc(2);
+    assert(raw && qd_crc);
+    std::array<std::uint8_t,276> qd_header{};
+    const int qd_fd=::open(promoted_qd_path.c_str(),O_RDONLY|O_CLOEXEC);
+    struct stat qd_info{};
+    assert(qd_fd>=0 && ::fstat(qd_fd,&qd_info)==0 &&
+           ::pread(qd_fd,qd_header.data(),qd_header.size(),0)==
+               static_cast<ssize_t>(qd_header.size()) && ::close(qd_fd)==0);
+    const strategy_sim::PluginDecisionBindingV1 promotion_binding{
+        scope,promoted_qd_path,static_cast<std::uint64_t>(qd_info.st_dev),
+        static_cast<std::uint64_t>(qd_info.st_ino),qd_header,
+        promoted_approval_path,approved,artifact};
+    strategy_sim::DurablePluginDecisionV1 promoted_gqp(promoted_gqp_path,
+        promotion_binding,strategy_sim::PluginDecisionOpenModeV1::CreateNew);
+    assert(promoted_gqp.status()==strategy_sim::PluginDecisionStatusV1::Ready);
+    assert(promoted_gqp.append({3,*qd_crc,3,107,3,true,candidate_c->intent})==
+           strategy_sim::PluginDecisionAppendV1::Applied);
+    const auto promotion=promoted_gqp.mint_candidate_receipt(3,4096);
+    assert(promotion);
+    execution_projection::Grc2LiveCandidateSourceV1 promoted_source{
+        promoted_qd_path,dir/"reference.grf",decision_config,8192,
+        approved,{}};
+    promoted_source.promotion_path=promoted_gqp_path;
+    promoted_source.promotion_binding=promotion_binding;
+    execution_projection::Grc2RouteOutboxV1 promoted_outbox(
+        dir/"promoted-routes.gro2",grc2_path,active_ingress,anchor,
+        *recovered_reference,promoted_source,*manifest,registry);
+    assert(promoted_outbox.healthy());
+    assert(promoted_outbox.enqueue_promoted_ready(87,*admitted_c.route_permit,
+        2,31,*promotion,*raw)==ems::Gro2ReadyStatusV1::Appended);
+    const auto ready=promoted_outbox.ready(87);
+    assert(ready && ready->version==ems::kGro2PromotedProofVersion &&
+           ready->fields[47]==promotion->fingerprint() &&
+           promoted_outbox.unknown(87)==false);
+    ems::GatewayClaimQueueV1 no_claims(1);
+    assert(promoted_outbox.claim_fresh(87,*admitted_c.route_permit,2,31,
+        no_claims)==ems::Gro2ClaimStatusV1::Unavailable &&
+        no_claims.pending()==0);
+    const int tamper=::open(promoted_gqp_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(tamper>=0);
+    const auto tail=::lseek(tamper,-8,SEEK_END);
+    std::uint8_t changed{};
+    assert(tail>0 && ::pread(tamper,&changed,1,tail)==1);
+    changed^=1;
+    assert(::pwrite(tamper,&changed,1,tail)==1 &&
+           ::fsync(tamper)==0 && ::close(tamper)==0);
+    assert(promoted_outbox.enqueue_promoted_ready(88,*admitted_c.route_permit,
+        2,31,*promotion,*raw)==ems::Gro2ReadyStatusV1::Unavailable &&
+        !promoted_outbox.ready(88) && !promoted_outbox.unknown(88));
+  }
   {
     const auto governed_path=dir/"rollout-audit.gqd";
     using Mode=strategy_sim::DecisionJournalOpenModeV1;

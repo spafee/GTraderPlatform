@@ -7,6 +7,7 @@
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/promoted_route_evidence_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
 #include <atomic>
@@ -22,6 +23,8 @@ struct Grc2LiveCandidateSourceV1 {
   std::size_t max_retained_bytes{};
   std::optional<strategy_sim::RolloutConfirmationCutV1> approved_rollout{};
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
+  std::filesystem::path promotion_path{};
+  std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
 };
 
 // Background-thread adapter for one classified Ingress source and strategy
@@ -47,7 +50,8 @@ class Grc2RouteOutboxV1 {
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,
       std::uint64_t expected_session,
-      const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr) const;
+      const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr,
+      const strategy_sim::PromotedRouteEvidenceV1* promoted=nullptr) const;
   [[nodiscard]] std::optional<strategy_sim::DurableCandidateReceiptV1>
   candidate_receipt(std::uint64_t plan_id,std::size_t candidate_index,
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr) const;
@@ -90,6 +94,13 @@ public:
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr);
+  // Persists a proof-bound V5 Ready only. Claim and economic admission remain
+  // closed until their independent QD1/GQP1 verification paths are installed.
+  [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_promoted_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const strategy_sim::TrustedPromotedDecisionReceiptV1& promotion,
+      const strategy_sim::TrustedDurableQuoteRecordReceiptV1& raw);
   [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
