@@ -265,6 +265,16 @@ target_include_directories(gtrader_strategy_sim PUBLIC
 target_link_libraries(gtrader_strategy_sim PUBLIC
   gtrader_contracts gtrader_market_reference gtrader_partition_runtime
   PRIVATE ${CMAKE_DL_LIBS})
+add_executable(gtrader_quote_plugin_helper_v1
+  applications/strategy_sim/src/quote_signal_plugin_helper_v1.cpp)
+target_include_directories(gtrader_quote_plugin_helper_v1 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+target_compile_features(gtrader_quote_plugin_helper_v1 PRIVATE cxx_std_20)
+target_link_libraries(gtrader_quote_plugin_helper_v1 PRIVATE ${CMAKE_DL_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_quote_plugin_helper_v1 PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_strategy_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -745,7 +755,8 @@ if(BUILD_TESTING)
   add_test(NAME strategy_quote_event_loop_v1
     COMMAND gtrader_strategy_quote_event_loop_v1_test)
   enable_language(C)
-  foreach(variant IN ITEMS matching inverted wrong_abi short_table bad_signal no_symbol)
+  foreach(variant IN ITEMS matching inverted wrong_abi short_table bad_signal no_symbol
+      query_crash query_hang eval_crash eval_hang malformed_output early_close)
     if(variant STREQUAL "matching")
       set(plugin_library_type SHARED)
     else()
@@ -777,7 +788,10 @@ if(BUILD_TESTING)
     gtrader_quote_plugin_matching gtrader_quote_plugin_inverted
     gtrader_quote_plugin_wrong_abi gtrader_quote_plugin_short_table
     gtrader_quote_plugin_bad_signal gtrader_quote_plugin_no_symbol
-    gtrader_quote_plugin_inherited)
+    gtrader_quote_plugin_inherited gtrader_quote_plugin_helper_v1
+    gtrader_quote_plugin_query_crash gtrader_quote_plugin_query_hang
+    gtrader_quote_plugin_eval_crash gtrader_quote_plugin_eval_hang
+    gtrader_quote_plugin_malformed_output gtrader_quote_plugin_early_close)
   add_test(NAME strategy_quote_plugin_v1
     COMMAND gtrader_strategy_quote_plugin_v1_test
       $<TARGET_FILE:gtrader_quote_plugin_matching>
@@ -786,7 +800,14 @@ if(BUILD_TESTING)
       $<TARGET_FILE:gtrader_quote_plugin_short_table>
       $<TARGET_FILE:gtrader_quote_plugin_bad_signal>
       $<TARGET_FILE:gtrader_quote_plugin_no_symbol>
-      $<TARGET_FILE:gtrader_quote_plugin_inherited>)
+      $<TARGET_FILE:gtrader_quote_plugin_inherited>
+      $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
+      $<TARGET_FILE:gtrader_quote_plugin_query_crash>
+      $<TARGET_FILE:gtrader_quote_plugin_query_hang>
+      $<TARGET_FILE:gtrader_quote_plugin_eval_crash>
+      $<TARGET_FILE:gtrader_quote_plugin_eval_hang>
+      $<TARGET_FILE:gtrader_quote_plugin_malformed_output>
+      $<TARGET_FILE:gtrader_quote_plugin_early_close>)
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

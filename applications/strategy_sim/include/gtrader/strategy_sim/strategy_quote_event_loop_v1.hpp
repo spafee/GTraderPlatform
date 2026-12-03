@@ -25,6 +25,7 @@ enum class StrategyQuoteShadowStatusV1 : std::uint8_t {
 struct StrategyQuoteShadowConfigV1 {
   std::filesystem::path trusted_plugin_path;
   std::uint64_t first_sequence{1},last_sequence{},every_nth{1};
+  std::filesystem::path trusted_helper_path;
 };
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
