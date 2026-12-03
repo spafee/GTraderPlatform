@@ -188,6 +188,15 @@ void read_recovered_history_while_writer_appends(
   const auto initial=read_history();
   assert(initial && initial->record_count()==2 &&
          !initial->candidate(1) && !initial->candidate(2));
+  const auto first_record=initial->decision(0);
+  const auto second_record=initial->decision(1);
+  assert(first_record && first_record->record_index==1 &&
+         first_record->record.decision.status==
+             strategy_sim::QuoteDecisionStatusV1::Candidate &&
+         second_record && second_record->record_index==2 &&
+         second_record->record.decision.status==
+             strategy_sim::QuoteDecisionStatusV1::NoSignal &&
+         second_record->frame_crc && !initial->decision(2));
   const auto candidate=initial->candidate(0);
   assert(candidate && candidate->record_index==1 &&
          candidate->intent.intent_id==1001 &&
@@ -207,6 +216,7 @@ void read_recovered_history_while_writer_appends(
   const auto appended_size=fs::file_size(path);
   const auto prior=read_history();
   assert(prior && prior->record_count()==2 && !prior->candidate(2) &&
+         !prior->decision(2) &&
          fs::file_size(path)==appended_size && appended_size>prefix_size);
   const auto issued_after_append=writer.recovered_history_proof(prefix_size);
   assert(issued_after_append && issued_after_append->prefix_size()==prefix_size);
