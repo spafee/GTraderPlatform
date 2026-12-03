@@ -45,6 +45,10 @@ PartitionSubmitStatusV1 InMemoryPartitionExecutorV1::try_submit(
   if (!producer_bound_ || producer_thread_!=std::this_thread::get_id())
     return PartitionSubmitStatusV1::WrongThread;
   if (faulted()) return PartitionSubmitStatusV1::Faulted;
+  const auto ticket=submission_.try_enter();
+  if (!ticket)
+    return faulted() ? PartitionSubmitStatusV1::Faulted
+                     : PartitionSubmitStatusV1::Closed;
   if (!event.valid()) return PartitionSubmitStatusV1::InvalidEnvelope;
   if (event.tenant_id!=tenant_) return PartitionSubmitStatusV1::WrongTenant;
   if (event.partition_key!=partition_)
@@ -66,6 +70,10 @@ PartitionSubmitStatusV1 InMemoryPartitionExecutorV1::try_submit(
   else ++next_sequence_;
   return PartitionSubmitStatusV1::Accepted;
 }
+void InMemoryPartitionExecutorV1::latch_fault() noexcept {
+  faulted_.store(true,std::memory_order_release);
+  submission_.close();
+}
 PartitionDrainStatusV1 InMemoryPartitionExecutorV1::drain_one(
     PartitionTransitionV1 transition) noexcept {
   if (!valid_) return PartitionDrainStatusV1::InvalidConfig;
@@ -80,7 +88,7 @@ PartitionDrainStatusV1 InMemoryPartitionExecutorV1::drain_one(
   const auto& event=slots_[static_cast<std::size_t>(head)&mask_];
   HotPathIoScopeV1 scope;
   if (!transition.prepare(transition.context,event)) {
-    faulted_.store(true,std::memory_order_release);
+    latch_fault();
     return PartitionDrainStatusV1::PrepareFailed;
   }
   transition.commit(transition.context,event);
@@ -104,7 +112,7 @@ PartitionDrainStatusV1 InMemoryPartitionExecutorV1::drain_one_v2(
   if (prepared==PartitionPrepareStatusV2::RetryLater)
     return PartitionDrainStatusV1::Backpressure;
   if (prepared!=PartitionPrepareStatusV2::Ready) {
-    faulted_.store(true,std::memory_order_release);
+    latch_fault();
     return PartitionDrainStatusV1::PrepareFailed;
   }
   transition.commit(transition.context,event);

@@ -53,7 +53,7 @@ StrategyQuoteEventLoopV1::StrategyQuoteEventLoopV1(
      input_(capacity),requests_(1),results_(1),
      executor_(config.source.tenant,config.source.partition,config.source.feed,
                1,capacity),
-     completions_{{{this,poll}}},
+     completions_{{{this,poll,drained}}},
      loop_(executor_,{this,prepare,commit},completions_) {}
 
 StrategyQuoteEventLoopV1::~StrategyQuoteEventLoopV1() { (void)stop(); }
@@ -99,6 +99,7 @@ runtime::PartitionSubmitStatusV1 StrategyQuoteEventLoopV1::try_submit(
   using Status=runtime::PartitionSubmitStatusV1;
   if (!accepting_.load(std::memory_order_acquire)) return Status::Faulted;
   if (producer_!=std::this_thread::get_id()) return Status::WrongThread;
+  if (executor_.submissions_closed()) return Status::Closed;
   if (accepted_==std::numeric_limits<std::uint64_t>::max())
     return Status::SequenceExhausted;
   const auto id=accepted_+1;
@@ -134,8 +135,10 @@ StrategyQuoteEventLoopV1::try_take() noexcept {
   if (owner_!=std::this_thread::get_id() ||
       stop_requested_.load(std::memory_order_acquire)) return {};
   auto result=std::exchange(output_,std::nullopt);
-  if (result && result->durability!=StrategyQuoteDurabilityV1::Unresolved)
-    observed_=result->submission_id;
+  if (result) {
+    if (result->durability==StrategyQuoteDurabilityV1::Unresolved) fault();
+    else observed_=result->submission_id;
+  }
   return result;
 }
 
@@ -197,6 +200,12 @@ runtime::CompletionPollStatusV1 StrategyQuoteEventLoopV1::poll(
   self.output_=std::move(taken.value);
   self.in_flight_=0;
   return Status::Consumed;
+}
+
+bool StrategyQuoteEventLoopV1::drained(void* context) noexcept {
+  const auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
+  return !self.faulted_.load(std::memory_order_acquire) &&
+      self.in_flight_==0 && !self.output_;
 }
 
 void StrategyQuoteEventLoopV1::run_worker() noexcept {

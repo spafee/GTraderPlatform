@@ -208,6 +208,8 @@ int main() {
     assert(loop.try_submit(second,106)==Submit::Accepted);
     assert(loop.try_submit(third,107)==Submit::Accepted);
     assert(loop.try_submit(fourth,108)==Submit::Backpressure);
+    assert(loop.request_stop());
+    assert(loop.try_submit(fourth,108)==Submit::Closed);
     assert(tick(loop).command==Drain::Backpressure);
     release.store(true,std::memory_order_release);
     release.notify_one();
@@ -226,9 +228,12 @@ int main() {
     const auto a=loop.try_take();
     assert(a && a->submission_id==1 && a->durability==Durability::Recorded);
     const auto b=take(loop);
-    const auto c=take(loop);
-    assert(b.submission_id==2 && c.submission_id==3);
-    assert(b.durability==Durability::Recorded && c.durability==Durability::Recorded);
+    until([&] { return tick(loop).completions==1; });
+    assert(loop.tick().status==runtime::EventLoopTickStatusV1::Idle);
+    const auto c=loop.try_take();
+    assert(b.submission_id==2 && c && c->submission_id==3);
+    assert(b.durability==Durability::Recorded && c->durability==Durability::Recorded);
+    assert(loop.tick().status==runtime::EventLoopTickStatusV1::Stopped);
     assert(!loop.stop());
   }
   {
@@ -323,10 +328,12 @@ int main() {
     assert(loop.bind_owner() && loop.bind_producer());
     assert(loop.try_submit(first,105)==Submit::Accepted);
     assert(loop.try_submit(second,106)==Submit::Accepted);
+    assert(loop.request_stop());
     const auto error=take(loop);
     assert(error.durability==Durability::Unresolved);
     assert(error.decision.reason==QuoteDecisionReasonV1::JournalUnavailable);
     assert(!error.decision.intent && loop.try_submit(second,106)==Submit::Faulted);
+    assert(loop.tick().status==runtime::EventLoopTickStatusV1::Faulted);
     const auto unresolved=loop.stop();
     assert(unresolved && unresolved->first==1 && unresolved->last==2);
     // The full frame was written before the injected sync failure. Recovery

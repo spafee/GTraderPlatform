@@ -18,10 +18,18 @@ enum class CompletionPollStatusV1 : std::uint8_t {
 struct CompletionPortV1 {
   void* context{};
   CompletionPollStatusV1 (*poll)(void*) noexcept{};
+  // Called only after submissions have closed, commands are drained and all
+  // polls report Empty. True certifies that no work or result remains in this
+  // port and no future completion can arrive from already dispatched work.
+  bool (*drained)(void*) noexcept{};
 };
 
 enum class EventLoopTickStatusV1 : std::uint8_t {
-  Progress,Idle,Backpressure,Faulted,WrongThread,InvalidConfig
+  Progress,Idle,Backpressure,Faulted,WrongThread,InvalidConfig,Stopped
+};
+
+enum class EventLoopStateV1 : std::uint8_t {
+  NotStarted,Running,Quiescing,Draining,Stopped,Faulted
 };
 
 struct EventLoopTickResultV1 {
@@ -39,12 +47,18 @@ class InMemoryPartitionEventLoopV1 {
   std::array<CompletionPortV1,kMaxPorts> ports_{};
   std::size_t port_count_{},next_first_{};
   std::thread::id owner_{};
-  bool valid_{},bound_{},faulted_{};
+  bool valid_{};
+  EventLoopStateV1 state_{EventLoopStateV1::NotStarted};
+  [[nodiscard]] bool ports_drained() const noexcept;
 public:
   InMemoryPartitionEventLoopV1(InMemoryPartitionExecutorV1& executor,
       PartitionTransitionV2 command,
       std::span<const CompletionPortV1> ports) noexcept;
   [[nodiscard]] bool bind_owner() noexcept;
+  // After binding, lifecycle observation and stop requests belong to the owner.
+  [[nodiscard]] EventLoopStateV1 state() const noexcept;
+  // Graceful stop requires a drain predicate on every completion port.
+  [[nodiscard]] bool request_stop() noexcept;
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] EventLoopTickResultV1 tick() noexcept;
 };

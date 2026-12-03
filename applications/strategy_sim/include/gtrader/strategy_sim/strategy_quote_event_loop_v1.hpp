@@ -63,6 +63,7 @@ class StrategyQuoteEventLoopV1 {
   static void commit(
       void* context,const runtime::EventEnvelopeV1& event) noexcept;
   static runtime::CompletionPollStatusV1 poll(void* context) noexcept;
+  static bool drained(void* context) noexcept;
   void run_worker() noexcept;
   void fault() noexcept;
 
@@ -80,6 +81,9 @@ public:
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns) noexcept;
+  // Owner-side request. Continue ticking and taking results through Stopped.
+  // stop() joins the worker after both endpoints have quiesced.
+  [[nodiscard]] bool request_stop() noexcept { return loop_.request_stop(); }
   [[nodiscard]] runtime::EventLoopTickResultV1 tick() noexcept;
   [[nodiscard]] std::optional<StrategyQuoteCompletionV1> try_take() noexcept;
   // Owner-side observation of a completed decision waiting for output space.
