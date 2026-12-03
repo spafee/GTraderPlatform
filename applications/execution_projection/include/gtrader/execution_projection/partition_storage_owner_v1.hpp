@@ -79,6 +79,8 @@ struct PartitionRouteWiringV1 {
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
   std::filesystem::path promotion_path{};
   std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
+  std::optional<strategy_sim::RecoveredPluginDecisionHistoryProofV1>
+      promotion_recovered_history{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;

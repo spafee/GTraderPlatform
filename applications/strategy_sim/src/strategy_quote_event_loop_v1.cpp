@@ -310,6 +310,14 @@ StrategyQuoteEventLoopV1::recovered_history_proof() const noexcept {
   return recovered_history_;
 }
 
+std::optional<RecoveredPluginDecisionHistoryProofV1>
+StrategyQuoteEventLoopV1::recovered_promotion_history_proof() const noexcept {
+  if (startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::Ready ||
+      !promotion_history_ || !promotion_history_->writer_active())
+    return std::nullopt;
+  return promotion_history_;
+}
+
 StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   using Status=StrategyQuoteStartStatusV1;
   if (stop_requested_.load(std::memory_order_acquire))
@@ -561,6 +569,14 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       if (!recovered_history_) {
         signal(Status::Unavailable);
         return;
+      }
+      if (promotion) {
+        promotion_history_=promotion->recovered_history_proof(
+            max_recovered_prefix_bytes_);
+        if (!promotion_history_) {
+          signal(Status::Unavailable);
+          return;
+        }
       }
     }
     auto plugin=shadow_ ? QuoteSignalPluginV1::load(

@@ -508,9 +508,25 @@ int main(int argc,char** argv) {
     {
       StrategyQuoteEventLoopV1 recovered(promoted_dir/"decision.gqd",
           no_builtin_signal,reference_path,Mode::RecoverExisting,cut,2);
+      assert(recovered.enable_recovered_history(kProofBudget));
       start(recovered,{approval,inverted,helper,gqp});
       assert(recovered.recovered_prefix().size()==3 &&
           !recovered.recovered_prefix()[2].decision.intent);
+      const auto raw_proof=recovered.recovered_history_proof();
+      const auto plugin_proof=recovered.recovered_promotion_history_proof();
+      assert(plugin_proof && plugin_proof->writer_active());
+      const auto binding=promotion_binding_for(promoted_dir/"decision.gqd",
+          approval,digest);
+      const auto raw_history=raw_proof ?
+          DurableQuoteDecisionV1::read_recovered_history_prefix(
+              promoted_dir/"decision.gqd",no_builtin_signal,cut->evidence(),
+              *raw_proof) : std::nullopt;
+      const auto plugin_history=plugin_proof ?
+          DurablePluginDecisionV1::read_recovered_history_prefix(
+              gqp,binding,*plugin_proof) : std::nullopt;
+      assert(raw_history && plugin_history &&
+             read_recovered_route_evidence_v1(*raw_history,*plugin_history,
+                 no_builtin_signal,3));
       const auto replay=submit(recovered,3,250);
       assert(replay.durability==Durability::Replay &&
           replay.rollout_status==Status::PromotedReplay &&
@@ -518,6 +534,10 @@ int main(int argc,char** argv) {
           replay.decision.intent &&
           !replay.fresh_candidate && !replay.promoted_candidate);
       assert(!recovered.stop());
+      assert(!plugin_proof->writer_active() &&
+             !recovered.recovered_promotion_history_proof());
+      assert(!DurablePluginDecisionV1::read_recovered_history_prefix(
+          gqp,binding,*plugin_proof));
     }
   }
   {

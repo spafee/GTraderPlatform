@@ -780,7 +780,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
                 wiring.decision_config,wiring.live_candidate_bytes,
                 wiring.approved_rollout,wiring.recovered_history,
-                wiring.promotion_path,wiring.promotion_binding},
+                wiring.promotion_path,wiring.promotion_binding,
+                wiring.promotion_recovered_history},
             manifest_,registry_);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(

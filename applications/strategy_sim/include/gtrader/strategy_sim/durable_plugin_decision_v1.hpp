@@ -69,6 +69,7 @@ class RecoveredPluginDecisionHistoryProofV1 {
   friend class DurablePluginDecisionV1;
 public:
   [[nodiscard]] std::size_t prefix_size() const noexcept;
+  [[nodiscard]] bool writer_active() const noexcept;
 };
 
 class RecoveredPluginDecisionHistoryViewV1 {
