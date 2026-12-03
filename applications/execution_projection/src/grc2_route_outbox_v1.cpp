@@ -190,7 +190,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
 
   const auto& ref=reference_.evidence();
   ems::Gro2RecordV1 ready{};
-  ready.version=3;
+  ready.version=live_candidates_ ? ems::kGro2LiveProofVersion : 3;
   auto& f=ready.fields;
   f[0]=plan_id; f[1]=intent.intent_id; f[2]=intent.tenant_id;
   f[3]=intent.account_id; f[4]=command.order_id;
@@ -219,7 +219,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
   f[44]=authority.manifest_path_hash;
   f[45]=authority.registry_path_hash;
   f[46]=expected_session;
-  // f[47] remains zero for V3, preserving the fixed 404-byte frame.
+  // Both versions retain the fixed 404-byte layout.
   const auto after=ingress_.validated_complete_prefix_cut();
   if (!ems::encode_gro2(ready) ||
       !anchor_.verifies_witnessed_ack(ack) ||
@@ -267,10 +267,14 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   if (!state) return ems::Gro2ClaimStatusV1::Missing;
   if (*state) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
   const auto matches_ready=[&] {
+    const auto persisted=wal_.ready(plan_id);
+    if (!persisted ||
+        (persisted->version==ems::kGro2LiveProofVersion &&
+         !live_proofs_.contains(plan_id)))
+      return false;
     const auto expected=validated_record(
         plan_id,permit,candidate_index,expected_session);
-    const auto persisted=wal_.ready(plan_id);
-    return expected && persisted &&
+    return expected &&
         expected->version==persisted->version &&
         expected->fields==persisted->fields &&
         wal_.unknown(plan_id)==false;
@@ -392,7 +396,12 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
         f[9],f[10],static_cast<contracts::Side>(f[11]),
         std::bit_cast<std::int64_t>(f[12]),f[46]};
   }
-  if (ready->version!=3) return std::nullopt;
+  const bool requires_live=ready->version==ems::kGro2LiveProofVersion;
+  if (ready->version!=3 && !requires_live) return std::nullopt;
+  // Historical V4 Unknown evidence can validate facts within the durable
+  // source prefix. New economic reports require the active proof.
+  if (requires_live && !live_candidates_ && report_sequence>source.prefix.sequence)
+    return std::nullopt;
   const auto file=ingress_.file_identity();
   const auto cut=registry_.capture_cut();
   const auto manifest_file=manifest_.file_identity();

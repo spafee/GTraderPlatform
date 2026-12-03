@@ -39,6 +39,13 @@
 using namespace gtrader;
 static_assert(std::is_trivially_copyable_v<
     execution_projection::Grc2RoutePermitV1>);
+template<class Proof>
+concept CanSubmitProof=requires(execution_projection::AsyncPartitionStorageOwnerV1& storage,
+    const execution_projection::Grc2RoutePermitV1& permit,Proof&& proof) {
+  storage.try_submit_route_ready(1,permit,0,31,std::forward<Proof>(proof));
+};
+static_assert(CanSubmitProof<const strategy_sim::TrustedDurableCandidateReceiptV1&>);
+static_assert(!CanSubmitProof<strategy_sim::TrustedDurableCandidateReceiptV1>);
 namespace {
 thread_local bool count_owner_allocations{};
 thread_local std::size_t owner_allocations{};
@@ -178,7 +185,8 @@ void trade_report_wire_bytes() {
 }
 
 enum class CandidateMode {
-  Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress
+  Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
+  RestartBeforeClaim,RestartAfterClaim
 };
 
 void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Historical) {
@@ -248,13 +256,16 @@ void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Hist
   const auto candidate_c=decisions->candidate_receipt(1);
   assert(candidate_c);
 
+  const auto preload=[](trading_sim::PreallocatedRiskOmsV1& state) {
+    assert(state.preload_limit({1,10,99},4));
+    assert(state.preload_order(
+        {1,902,1,10,7,99,8,contracts::Side::Buy}));
+    assert(state.preload_order(
+        {1,903,1,10,7,99,8,contracts::Side::Buy}));
+    assert(state.seal());
+  };
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
-  assert(state.preload_limit({1,10,99},4));
-  assert(state.preload_order(
-      {1,902,1,10,7,99,8,contracts::Side::Buy}));
-  assert(state.preload_order(
-      {1,903,1,10,7,99,8,contracts::Side::Buy}));
-  assert(state.seal());
+  preload(state);
   const auto fingerprint=state.preload_fingerprint(7,11);
   assert(fingerprint);
   trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
@@ -380,10 +391,90 @@ void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Hist
       return;
     }
     assert(ready->status==Status::RouteReady);
+    const auto verify_restart=[&](const execution::TradeReportV1* late_trade) {
+      storage.stop();
+      gateway.stop();
+      decisions.reset();
+      const auto route_path=config.route->gro2_path;
+      const auto ready_bytes=std::filesystem::file_size(route_path);
+      ems::GatewayClaimQueueV1 recovered_claims(1);
+      config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+      config.route->live_candidate_bytes=0;
+      config.route->gateway_queue=&recovered_claims;
+      trading_sim::PreallocatedRiskOmsV1 recovered_state(1,2,3,3,5,1,2,1);
+      preload(recovered_state);
+      trading_sim::AsyncRiskOmsJournalWorkerV1 recovered_grc1(
+          grc1_path,{7,11,*fingerprint},2,2,4);
+      trading_sim::CommitGateV1 recovered_old_gate(
+          recovered_state,trading_sim::make_grc1_worker_port(recovered_grc1),7,11);
+      execution_projection::AsyncPartitionStorageOwnerV1 recovered(
+          config,registry,*manifest);
+      execution_projection::AppliedIngressProjectionV1 recovered_projection(
+          recovered_state,stream,source_file);
+      execution_projection::Grc2CommitGateV1 recovered_gate(
+          recovered_state,recovered_projection,recovered,binding,*predecessor);
+      execution_projection::CausalRecoveryV1 recovery(
+          recovered_state,recovered_old_gate,recovered_grc1,recovered,
+          recovered_projection,recovered_gate,binding,route_path,registry,*manifest);
+      assert(recovery.recover()==execution_projection::CausalRecoveryStatusV1::Ready);
+      const auto recovered_permit=recovery.recovered_route_permit(1);
+      assert(recovered_permit && recovered_state.reserved_lots({1,10,99})==4 &&
+             recovered_projection.applied_cut()->source.prefix.sequence==1);
+      gateway_sim::AsyncSimulatedGatewayV1 recovered_gateway(
+          recovered_claims,1,nullptr,nullptr,nullptr,31);
+      assert(recovered_gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+             recovered_gateway.bind_response_owner());
+      if (late_trade) {
+        assert(recovered.try_submit_trade(*late_trade)==Submit::Accepted);
+        const auto retained=wait_for<Completion>([&] { return recovered.try_poll(); });
+        assert(retained && retained->status==Status::Unavailable &&
+               retained->ingress && !retained->resolved &&
+               retained->ingress->status==
+                   execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
+               retained->ingress->result.ack==execution::AckLevel::DurableCommitted &&
+               recovered_projection.applied_cut()->source.prefix.sequence==1);
+      } else {
+        assert(recovered.try_submit_route_claim(86,*recovered_permit,0,31)==
+               Submit::Accepted);
+        const auto rejected_claim=wait_for<Completion>([&] { return recovered.try_poll(); });
+        assert(rejected_claim && rejected_claim->status==Status::RouteUnavailable &&
+               recovered_claims.pending()==0 && !recovered_gateway.try_poll() &&
+               std::filesystem::file_size(route_path)==ready_bytes);
+        assert(recovered.try_submit_route_ready(86,*recovered_permit,0,31)==
+               Submit::Accepted);
+        const auto rejected_ready=wait_for<Completion>([&] { return recovered.try_poll(); });
+        assert(rejected_ready && rejected_ready->status==Status::RouteUnavailable &&
+               std::filesystem::file_size(route_path)==ready_bytes);
+      }
+      recovered.stop();
+      recovered_gateway.stop();
+      const ems::Gro2WalV1 inspected(route_path,ems::Gro2WalOpenModeV1::RecoverExisting);
+      const auto audited=inspected.ready(86);
+      assert(inspected.healthy() && audited &&
+             audited->version==ems::kGro2LiveProofVersion &&
+             inspected.unknown(86)==(late_trade!=nullptr));
+      std::filesystem::remove_all(dir);
+    };
+    if (candidate_mode==CandidateMode::RestartBeforeClaim) {
+      verify_restart(nullptr);
+      return;
+    }
+    pause_worker.store(true,std::memory_order_release);
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (pause_observed.load(std::memory_order_acquire)) return true;
+      return std::nullopt;
+    }));
+    for (std::size_t i=0;i<config.request_capacity;++i) {
+      assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31,*proof)==
+             Submit::Accepted);
+    }
     assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31,*proof)==
-           Submit::Accepted);
-    const auto repeated=wait_for<Completion>([&] { return storage.try_poll(); });
-    assert(repeated && repeated->status==Status::RouteReady);
+           Submit::Backpressure && proof->prefix_size());
+    pause_worker.store(false,std::memory_order_release);
+    for (std::size_t i=0;i<config.request_capacity;++i) {
+      const auto repeated=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(repeated && repeated->status==Status::RouteReady);
+    }
     const auto replace_decisions=[&] {
       const auto replacement=dir/"replacement.gqd";
       assert(std::filesystem::copy_file(config.route->decision_path,replacement));
@@ -420,6 +511,10 @@ void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Hist
     const auto fill=gateway_sim::SimulatedGatewayV1::fill(
         response->plan,stream,2,702,602,31,4,100);
     assert(fill);
+    if (candidate_mode==CandidateMode::RestartAfterClaim) {
+      verify_restart(&*fill);
+      return;
+    }
     std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
     const auto stale=execution::encode_trade_report_message_v1(
         *fill,stream.epoch+1,payload);
@@ -842,11 +937,13 @@ void worker_economic_route_flow(CandidateMode candidate_mode=CandidateMode::Hist
 
 int main(int argc,char** argv) {
   if (argc==2) {
-    const std::array<std::pair<std::string_view,CandidateMode>,4> modes{{
+    const std::array<std::pair<std::string_view,CandidateMode>,6> modes{{
         {"live-candidate",CandidateMode::Live},
         {"live-candidate-wrong-epoch",CandidateMode::WrongEpoch},
         {"live-candidate-replaced-before-claim",CandidateMode::ReplacedBeforeClaim},
-        {"live-candidate-replaced-before-ingress",CandidateMode::ReplacedBeforeIngress}}};
+        {"live-candidate-replaced-before-ingress",CandidateMode::ReplacedBeforeIngress},
+        {"live-candidate-restart-before-claim",CandidateMode::RestartBeforeClaim},
+        {"live-candidate-restart-after-claim",CandidateMode::RestartAfterClaim}}};
     for (const auto& [name,mode]:modes) {
       if (name!=argv[1]) continue;
       worker_economic_route_flow(mode);

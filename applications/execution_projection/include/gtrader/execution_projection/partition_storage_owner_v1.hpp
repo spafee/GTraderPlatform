@@ -90,6 +90,7 @@ struct PartitionStorageConfigV1 {
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
+  using TrustedCandidate=strategy_sim::TrustedDurableCandidateReceiptV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
@@ -97,7 +98,7 @@ class AsyncPartitionStorageOwnerV1 {
     execution::TradeReportV1 report{};
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
-    std::optional<strategy_sim::TrustedDurableCandidateReceiptV1> live_candidate;
+    std::optional<TrustedCandidate> live_candidate;
     std::size_t candidate_index{};
     std::uint64_t expected_session{};
   };
@@ -128,8 +129,12 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
-  [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(Request request)
-      noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
+      Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const TrustedCandidate* live_candidate) noexcept;
   void run() noexcept;
   [[nodiscard]] bool activate_recovered(
       const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
@@ -161,9 +166,16 @@ public:
       const trading_sim::Grc2RecordV1& record) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session) noexcept;
+  // The owner keeps its proof while a retry is possible. Acceptance copies
+  // a reference into the queue for the storage worker.
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
-      std::optional<strategy_sim::TrustedDurableCandidateReceiptV1>
-          live_candidate={}) noexcept;
+      const TrustedCandidate& live_candidate) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
+      std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
+      const TrustedCandidate&&) noexcept=delete;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;

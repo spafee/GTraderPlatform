@@ -288,7 +288,7 @@ bool AsyncPartitionStorageOwnerV1::activate_recovered(
 }
 
 PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
-    Request request) noexcept {
+    Request request,const TrustedCandidate* live_candidate) noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id())
     return PartitionStorageSubmitStatusV1::WrongThread;
   std::uint32_t state=submit_state_.load(std::memory_order_acquire);
@@ -306,9 +306,8 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
       request.kind==PartitionStorageRequestKindV1::RouteClaim;
   if (request.kind==PartitionStorageRequestKindV1::RouteReady && config_.route) {
     const auto budget=config_.route->live_candidate_bytes;
-    const auto bytes=request.live_candidate ?
-        request.live_candidate->prefix_size() : 0;
-    if ((budget!=0)!=request.live_candidate.has_value() ||
+    const auto bytes=live_candidate ? live_candidate->prefix_size() : 0;
+    if ((budget!=0)!=(live_candidate!=nullptr) ||
         (budget && (!bytes || bytes>budget)))
       return finish(PartitionStorageSubmitStatusV1::Invalid);
   }
@@ -337,7 +336,9 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
   if (tail==std::numeric_limits<std::uint64_t>::max() ||
       tail-head>=requests_.size())
     return finish(PartitionStorageSubmitStatusV1::Backpressure);
-  requests_[tail%requests_.size()]=std::move(request);
+  auto& slot=requests_[tail%requests_.size()];
+  slot=std::move(request);
+  if (live_candidate) slot.live_candidate.emplace(*live_candidate);
   request_tail_.store(tail+1,std::memory_order_release);
   if (request.kind==PartitionStorageRequestKindV1::CausalCommand)
     causal_pending_=true;
@@ -385,17 +386,31 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::try_submit_grc2(
 PartitionStorageSubmitStatusV1
 AsyncPartitionStorageOwnerV1::try_submit_route_ready(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session) noexcept {
+  return submit_route_ready(plan_id,permit,candidate_index,expected_session,nullptr);
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session,
-    std::optional<strategy_sim::TrustedDurableCandidateReceiptV1>
-        live_candidate) noexcept {
+    const TrustedCandidate& live_candidate) noexcept {
+  return submit_route_ready(plan_id,permit,candidate_index,expected_session,
+                            &live_candidate);
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::submit_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session,
+    const TrustedCandidate* live_candidate) noexcept {
   Request request{};
   request.kind=PartitionStorageRequestKindV1::RouteReady;
   request.id=plan_id;
   request.route_permit=permit;
-  request.live_candidate=std::move(live_candidate);
   request.candidate_index=candidate_index;
   request.expected_session=expected_session;
-  return enqueue(std::move(request));
+  return enqueue(std::move(request),live_candidate);
 }
 
 PartitionStorageSubmitStatusV1

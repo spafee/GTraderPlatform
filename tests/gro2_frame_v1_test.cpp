@@ -38,7 +38,17 @@ int main() {
   bound.fields[46]=0;
   assert(!encode_gro2(bound));
   bound.fields[46]=31;
-  bound.version=4;
+  bound.version=kGro2LiveProofVersion;
+  const auto live_frame=encode_gro2(bound);
+  assert(live_frame && (*live_frame)[8]==0 && (*live_frame)[9]==4);
+  const auto live_recovered=decode_gro2(*live_frame);
+  assert(live_recovered && live_recovered->version==kGro2LiveProofVersion &&
+         live_recovered->fields==bound.fields);
+  const auto index=bound.fields[26];
+  bound.fields[26]=0;
+  assert(!encode_gro2(bound));
+  bound.fields[26]=index;
+  bound.version=5;
   assert(!encode_gro2(bound));
   auto corrupt=*encoded;
   corrupt[80]^=1;
@@ -75,6 +85,10 @@ int main() {
   unknown.version=3;
   const auto causal_unknown=encode_gro2(unknown);
   assert(causal_unknown && decode_gro2(*causal_unknown)->version==3);
+  unknown.version=kGro2LiveProofVersion;
+  const auto live_unknown=encode_gro2(unknown);
+  assert(live_unknown &&
+         decode_gro2(*live_unknown)->version==kGro2LiveProofVersion);
   unknown.fields[1]=1;
   assert(!encode_gro2(unknown));
   unknown.fields[1]=0;
