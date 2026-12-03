@@ -60,6 +60,56 @@ public:
       const market_reference::MarketReferenceCutV1& reference) const noexcept;
 };
 
+struct RecoveredQuoteCandidateV1 {
+  std::uint64_t record_index{};
+  std::uint32_t frame_crc{};
+  std::uint64_t receipt_fingerprint{};
+  contracts::ExecutionIntentV1 intent;
+};
+
+// Independently verified historical candidates for reconciling persisted facts.
+class RecoveredQuoteHistoryViewV1 {
+public:
+  struct Source {
+    std::filesystem::path path;
+    std::uint64_t device{},inode{};
+    market_reference::MarketReferenceCutV1 reference_cut;
+  };
+private:
+  Source source_;
+  std::size_t record_count_;
+  std::vector<RecoveredQuoteCandidateV1> candidates_;
+  RecoveredQuoteHistoryViewV1(Source source,std::size_t record_count,
+      std::vector<RecoveredQuoteCandidateV1> candidates)
+      :source_(std::move(source)),record_count_(record_count),
+       candidates_(std::move(candidates)) {}
+  friend class DurableQuoteDecisionV1;
+public:
+  [[nodiscard]] const Source& source() const noexcept { return source_; }
+  [[nodiscard]] std::size_t record_count() const noexcept { return record_count_; }
+  // The lookup index is zero-based. The result preserves QD1's one-based index.
+  [[nodiscard]] std::optional<RecoveredQuoteCandidateV1> candidate(
+      std::size_t index) const;
+};
+
+// Process-local proof of the exact prefix accepted by native recovery.
+class RecoveredQuoteHistoryProofV1 {
+  struct Proof {
+    RecoveredQuoteHistoryViewV1::Source source;
+    StrategyIntentConfigV1 config;
+    std::vector<std::uint8_t> prefix;
+    pid_t writer_pid;
+  };
+  std::shared_ptr<const Proof> proof_;
+  explicit RecoveredQuoteHistoryProofV1(std::shared_ptr<const Proof> proof)
+      :proof_(std::move(proof)) {}
+  friend class DurableQuoteDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept {
+    return proof_ ? proof_->prefix.size() : 0;
+  }
+};
+
 // One local, single-writer strategy history for one config and GRF1 cut.
 // Recovery permits historical inspection; append needs a matching current
 // trusted cut. No feed, route, or venue authority is inferred.
@@ -73,6 +123,7 @@ class DurableQuoteDecisionV1 {
   DecisionJournalStatusV1 status_{DecisionJournalStatusV1::IoError};
   std::vector<DurableQuoteDecisionRecordV1> records_;
   std::size_t recovered_records_{};
+  bool recovered_{};
   std::vector<std::uint8_t> bytes_;
   std::unique_ptr<QuoteIntentEvaluatorV1> evaluator_;
   const bool uses_native_io_;
@@ -123,6 +174,16 @@ public:
       const StrategyIntentConfigV1& config,
       const std::filesystem::path& reference_path,
       const TrustedDurableCandidateReceiptV1& trusted);
+  // Journal owner only. The cap applies to the header and all recovered frames.
+  // Later appends are outside this historical cut.
+  [[nodiscard]] std::optional<RecoveredQuoteHistoryProofV1>
+  recovered_history_proof(std::size_t max_prefix_bytes) const;
+  // Storage-side read of the frozen recovery prefix. Acquires no writer lock.
+  [[nodiscard]] static std::optional<RecoveredQuoteHistoryViewV1>
+  read_recovered_history_prefix(const std::filesystem::path& path,
+      const StrategyIntentConfigV1& config,
+      const market_reference::MarketReferenceCutV1& reference,
+      const RecoveredQuoteHistoryProofV1& trusted);
   [[nodiscard]] QuoteDecisionV1 evaluate(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns);

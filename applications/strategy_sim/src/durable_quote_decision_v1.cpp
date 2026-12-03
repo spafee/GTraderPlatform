@@ -99,12 +99,13 @@ struct ReadOnlyDescriptor {
   int fd;
   ~ReadOnlyDescriptor() { if (fd>=0) ::close(fd); }
 };
-bool matches_candidate_file(int fd,const DurableCandidateReceiptV1& receipt,
-                            std::size_t prefix_size) noexcept {
+bool matches_prefix_file(int fd,const std::filesystem::path& path,
+                         std::uint64_t device,std::uint64_t inode,
+                         std::size_t prefix_size) noexcept {
   struct stat info{};
-  return same_file(fd,receipt.path) && ::fstat(fd,&info)==0 &&
-      static_cast<std::uint64_t>(info.st_dev)==receipt.device &&
-      static_cast<std::uint64_t>(info.st_ino)==receipt.inode &&
+  return same_file(fd,path) && ::fstat(fd,&info)==0 &&
+      static_cast<std::uint64_t>(info.st_dev)==device &&
+      static_cast<std::uint64_t>(info.st_ino)==inode &&
       info.st_size>=static_cast<off_t>(prefix_size);
 }
 std::uint64_t path_hash(const std::filesystem::path& path) {
@@ -187,6 +188,25 @@ std::optional<DurableQuoteDecisionRecordV1> decode_record(const Fields& f) {
   }
   return r;
 }
+std::optional<DurableQuoteDecisionRecordV1> replay_record(
+    const Bytes& bytes,std::size_t offset,std::uint64_t record_index,
+    QuoteIntentEvaluatorV1& evaluator) {
+  std::uint16_t type{};
+  Fields fields{};
+  if (!decode(bytes,offset,type,fields) || type!=2 || fields[0]!=record_index)
+    return std::nullopt;
+  auto saved=decode_record(fields);
+  if (!saved) return std::nullopt;
+  const auto calculated=evaluator.evaluate(saved->quote,saved->evaluation_time_ns);
+  const DurableQuoteDecisionRecordV1 replay{
+      saved->quote,saved->evaluation_time_ns,calculated};
+  if (record_fields(record_index,replay)!=fields ||
+      calculated.status==QuoteDecisionStatusV1::ReplayCandidate ||
+      calculated.status==QuoteDecisionStatusV1::ReplayNoSignal ||
+      calculated.reason==QuoteDecisionReasonV1::Locked)
+    return std::nullopt;
+  return saved;
+}
 QuoteDecisionV1 journal_unavailable() {
   return {QuoteDecisionStatusV1::Unavailable,
           QuoteDecisionReasonV1::JournalUnavailable,{}};
@@ -255,6 +275,17 @@ bool TrustedDurableCandidateReceiptV1::matches_source(
   return proof_ && proof_->writer_pid==::getpid() &&
       proof_->receipt.path==path && proof_->config==config &&
       same_reference_cut(proof_->receipt.reference_cut,reference);
+}
+
+std::optional<RecoveredQuoteCandidateV1> RecoveredQuoteHistoryViewV1::candidate(
+    std::size_t index) const {
+  if (index>=record_count_) return std::nullopt;
+  const auto it=std::lower_bound(candidates_.begin(),candidates_.end(),index+1,
+      [](const auto& candidate,std::size_t record_index) {
+        return candidate.record_index<record_index;
+      });
+  if (it==candidates_.end() || it->record_index!=index+1) return std::nullopt;
+  return *it;
 }
 
 std::uint64_t candidate_receipt_fingerprint(
@@ -397,27 +428,13 @@ void DurableQuoteDecisionV1::recover() {
     fail(DecisionJournalStatusV1::Corrupt); return;
   }
   for (std::size_t at=kFrameSize;at<before.size();at+=kFrameSize) {
-    Fields fields{};
-    if (!decode(before,at,type,fields) || type!=2 ||
-        fields[0]!=records_.size()+1) {
-      fail(DecisionJournalStatusV1::Corrupt); return;
-    }
-    const auto saved=decode_record(fields);
+    const auto saved=replay_record(before,at,records_.size()+1,*evaluator_);
     if (!saved) { fail(DecisionJournalStatusV1::Corrupt); return; }
-    const auto calculated=evaluator_->evaluate(saved->quote,
-                                                saved->evaluation_time_ns);
-    const DurableQuoteDecisionRecordV1 replay{
-        saved->quote,saved->evaluation_time_ns,calculated};
-    if (record_fields(fields[0],replay)!=fields ||
-        calculated.status==QuoteDecisionStatusV1::ReplayCandidate ||
-        calculated.status==QuoteDecisionStatusV1::ReplayNoSignal ||
-        calculated.reason==QuoteDecisionReasonV1::Locked) {
-      fail(DecisionJournalStatusV1::Corrupt); return;
-    }
     records_.push_back(*saved);
   }
   bytes_=std::move(before);
   recovered_records_=records_.size();
+  recovered_=true;
   status_=DecisionJournalStatusV1::Ready;
 }
 bool DurableQuoteDecisionV1::attach_current_cut(
@@ -505,7 +522,8 @@ DurableQuoteDecisionV1::read_candidate_prefix(const std::filesystem::path& path,
     return std::nullopt;
   const ReadOnlyDescriptor descriptor{
       ::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)};
-  if (!matches_candidate_file(descriptor.fd,receipt,proof.prefix.size()))
+  if (!matches_prefix_file(descriptor.fd,path,receipt.device,receipt.inode,
+                           proof.prefix.size()))
     return std::nullopt;
   Bytes observed(proof.prefix.size());
   if (!read_all(descriptor.fd,observed) || observed!=proof.prefix)
@@ -528,9 +546,84 @@ DurableQuoteDecisionV1::read_candidate_prefix(const std::filesystem::path& path,
       !market_reference::DurableMarketReferenceV1::verify_historical(
           receipt.reference_cut) ||
       !read_all(descriptor.fd,observed) || observed!=proof.prefix ||
-      !matches_candidate_file(descriptor.fd,receipt,proof.prefix.size()))
+      !matches_prefix_file(descriptor.fd,path,receipt.device,receipt.inode,
+                           proof.prefix.size()))
     return std::nullopt;
   return receipt;
+}
+
+std::optional<RecoveredQuoteHistoryProofV1>
+DurableQuoteDecisionV1::recovered_history_proof(
+    std::size_t max_prefix_bytes) const {
+  const auto prefix_size=(recovered_records_+1)*kFrameSize;
+  if (!recovered_ || !uses_native_io_ || prefix_size>max_prefix_bytes ||
+      !healthy())
+    return std::nullopt;
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0) return std::nullopt;
+  const auto device=static_cast<std::uint64_t>(info.st_dev);
+  const auto inode=static_cast<std::uint64_t>(info.st_ino);
+  if (!matches_prefix_file(descriptor_,path_,device,inode,prefix_size))
+    return std::nullopt;
+  Bytes prefix(prefix_size);
+  if (!read_all(descriptor_,prefix) ||
+      !std::equal(prefix.begin(),prefix.end(),bytes_.begin()) ||
+      !matches_prefix_file(descriptor_,path_,device,inode,prefix_size))
+    return std::nullopt;
+  using Proof=RecoveredQuoteHistoryProofV1::Proof;
+  return RecoveredQuoteHistoryProofV1(std::make_shared<const Proof>(
+      Proof{{path_,device,inode,historical_cut_},config_,std::move(prefix),
+            owner_pid_}));
+}
+
+std::optional<RecoveredQuoteHistoryViewV1>
+DurableQuoteDecisionV1::read_recovered_history_prefix(
+    const std::filesystem::path& path,const StrategyIntentConfigV1& config,
+    const market_reference::MarketReferenceCutV1& reference,
+    const RecoveredQuoteHistoryProofV1& trusted) {
+  if (!trusted.proof_ || trusted.proof_->writer_pid!=::getpid()) return std::nullopt;
+  const auto& proof=*trusted.proof_;
+  const auto& source=proof.source;
+  const auto prefix_size=proof.prefix.size();
+  if (source.path!=path || proof.config!=config ||
+      !same_reference_cut(source.reference_cut,reference) ||
+      prefix_size<kFrameSize || prefix_size>kMaxBytes || prefix_size%kFrameSize)
+    return std::nullopt;
+
+  const ReadOnlyDescriptor descriptor{
+      ::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)};
+  if (!matches_prefix_file(descriptor.fd,path,source.device,source.inode,prefix_size))
+    return std::nullopt;
+  Bytes observed(prefix_size);
+  std::uint16_t type{};
+  Fields header{};
+  if (!read_all(descriptor.fd,observed) || observed!=proof.prefix ||
+      !decode(observed,0,type,header) || type!=1 ||
+      header!=header_fields(config,reference,source.device,source.inode))
+    return std::nullopt;
+  QuoteIntentEvaluatorV1 evaluator(config,reference.reference);
+  if (!evaluator.healthy()) return std::nullopt;
+  std::vector<RecoveredQuoteCandidateV1> candidates;
+  DurableCandidateReceiptV1 receipt{
+      path,source.device,source.inode,0,0,reference,{}};
+  for (std::size_t at=kFrameSize;at<prefix_size;at+=kFrameSize) {
+    const auto index=at/kFrameSize;
+    const auto record=replay_record(observed,at,index,evaluator);
+    if (!record) return std::nullopt;
+    if (record->decision.status!=QuoteDecisionStatusV1::Candidate) continue;
+    if (!record->decision.intent) return std::nullopt;
+    receipt.record_index=index;
+    receipt.frame_crc=static_cast<std::uint32_t>(get(observed,at+kFrameSize-8,4));
+    receipt.intent=*record->decision.intent;
+    candidates.push_back({receipt.record_index,receipt.frame_crc,
+                          candidate_receipt_fingerprint(receipt),receipt.intent});
+  }
+  if (!market_reference::DurableMarketReferenceV1::verify_historical(reference) ||
+      !read_all(descriptor.fd,observed) || observed!=proof.prefix ||
+      !matches_prefix_file(descriptor.fd,path,source.device,source.inode,prefix_size))
+    return std::nullopt;
+  return RecoveredQuoteHistoryViewV1(
+      source,prefix_size/kFrameSize-1,std::move(candidates));
 }
 
 QuoteDecisionV1 DurableQuoteDecisionV1::evaluate(

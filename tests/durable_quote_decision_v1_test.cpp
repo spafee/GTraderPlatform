@@ -20,12 +20,16 @@ namespace {
 using namespace gtrader;
 using strategy_sim::DurableCandidateReceiptV1;
 using strategy_sim::DurableQuoteDecisionV1;
+using strategy_sim::RecoveredQuoteHistoryProofV1;
 using strategy_sim::TrustedDurableCandidateReceiptV1;
 namespace fs=std::filesystem;
 
 static_assert(!std::is_default_constructible_v<TrustedDurableCandidateReceiptV1>);
 static_assert(!std::is_constructible_v<TrustedDurableCandidateReceiptV1,
                                        DurableCandidateReceiptV1>);
+static_assert(!std::is_default_constructible_v<RecoveredQuoteHistoryProofV1>);
+static_assert(!std::is_convertible_v<RecoveredQuoteHistoryProofV1,
+                                     TrustedDurableCandidateReceiptV1>);
 
 void read_while_writer_appends(
     const fs::path& path,const strategy_sim::StrategyIntentConfigV1& config,
@@ -139,6 +143,118 @@ void read_while_writer_appends(
   assert(!DurableQuoteDecisionV1::read_candidate_prefix(
       path,config,reference_path,*initial));
 }
+
+void read_recovered_history_while_writer_appends(
+    const fs::path& path,const strategy_sim::StrategyIntentConfigV1& config,
+    const market_reference::TrustedMarketReferenceCutV1& cut,
+    const strategy_sim::NormalizedTopOfBookV1& first,
+    const strategy_sim::NormalizedTopOfBookV1& second) {
+  using strategy_sim::DecisionJournalOpenModeV1;
+  using strategy_sim::DecisionJournalStatusV1;
+  const auto& reference=cut.evidence();
+  {
+    DurableQuoteDecisionV1 writer(path,config,reference.path,
+        DecisionJournalOpenModeV1::CreateNew,cut);
+    assert(writer.evaluate(first,105).intent);
+    assert(writer.evaluate(second,106).status==
+           strategy_sim::QuoteDecisionStatusV1::NoSignal);
+    assert(!writer.recovered_history_proof(fs::file_size(path)));
+  }
+  const auto prefix_size=fs::file_size(path);
+  {
+    DurableQuoteDecisionV1 injected(path,config,reference.path,
+        DecisionJournalOpenModeV1::RecoverExisting,cut,
+        [](int fd) { return ::fsync(fd); });
+    assert(injected.healthy() && !injected.recovered_history_proof(prefix_size));
+  }
+
+  DurableQuoteDecisionV1 writer(path,config,reference.path,
+      DecisionJournalOpenModeV1::RecoverExisting,cut);
+  assert(writer.healthy() && !writer.recovered_history_proof(prefix_size-1));
+  const auto proof=writer.recovered_history_proof(prefix_size);
+  assert(proof && proof->prefix_size()==prefix_size);
+  assert(!writer.trusted_candidate_receipt(0));
+  const auto receipt=writer.candidate_receipt(0);
+  assert(receipt);
+  DurableQuoteDecisionV1 competing(path,config,reference.path,
+      DecisionJournalOpenModeV1::RecoverExisting);
+  assert(competing.status()==DecisionJournalStatusV1::WriterBusy);
+  const auto read_history=[&] {
+    return DurableQuoteDecisionV1::read_recovered_history_prefix(
+        path,config,reference,*proof);
+  };
+  const auto initial=read_history();
+  assert(initial && initial->record_count()==2 &&
+         !initial->candidate(1) && !initial->candidate(2));
+  const auto candidate=initial->candidate(0);
+  assert(candidate && candidate->record_index==1 &&
+         candidate->intent.intent_id==1001 &&
+         candidate->frame_crc==receipt->frame_crc &&
+         candidate->receipt_fingerprint==
+             strategy_sim::candidate_receipt_fingerprint(*receipt) &&
+         initial->source().path==path &&
+         initial->source().device==receipt->device &&
+         initial->source().inode==receipt->inode);
+
+  auto third=second;
+  ++third.sequence;
+  ++third.exchange_time_ns;
+  ++third.receive_time_ns;
+  third.ask_ticks=first.ask_ticks;
+  assert(writer.evaluate(third,107).intent && writer.trusted_candidate_receipt(2));
+  const auto appended_size=fs::file_size(path);
+  const auto prior=read_history();
+  assert(prior && prior->record_count()==2 && !prior->candidate(2) &&
+         fs::file_size(path)==appended_size && appended_size>prefix_size);
+  const auto issued_after_append=writer.recovered_history_proof(prefix_size);
+  assert(issued_after_append && issued_after_append->prefix_size()==prefix_size);
+
+  auto wrong_config=config;
+  ++wrong_config.lots;
+  auto wrong_reference=reference;
+  ++wrong_reference.publication_sequence;
+  assert(!DurableQuoteDecisionV1::read_recovered_history_prefix(
+      path,wrong_config,reference,*proof));
+  assert(!DurableQuoteDecisionV1::read_recovered_history_prefix(
+      path,config,wrong_reference,*proof));
+  const auto alias=path.string()+".alias";
+  fs::create_hard_link(path,alias);
+  assert(!DurableQuoteDecisionV1::read_recovered_history_prefix(
+      alias,config,reference,*proof));
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) {
+    ::_exit(read_history() || writer.recovered_history_proof(prefix_size) ? 1 : 0);
+  }
+  int child_status{};
+  assert(::waitpid(child,&child_status,0)==child && WIFEXITED(child_status) &&
+         WEXITSTATUS(child_status)==0);
+
+  const auto saved_reference=reference.path.string()+".history-original";
+  fs::rename(reference.path,saved_reference);
+  assert(fs::copy_file(saved_reference,reference.path));
+  assert(!read_history());
+  fs::rename(saved_reference,reference.path);
+  assert(read_history());
+
+  const auto replacement=path.string()+".copy";
+  assert(fs::copy_file(path,replacement));
+  const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+  assert(fd>=0);
+  const auto offset=static_cast<off_t>(prefix_size/2);
+  std::uint8_t byte{};
+  assert(::pread(fd,&byte,1,offset)==1);
+  const auto changed=static_cast<std::uint8_t>(byte^1);
+  assert(::pwrite(fd,&changed,1,offset)==1 && !read_history());
+  assert(!writer.recovered_history_proof(prefix_size));
+  assert(::pwrite(fd,&byte,1,offset)==1);
+  assert(::ftruncate(fd,static_cast<off_t>(appended_size-1))==0 && read_history());
+  assert(::ftruncate(fd,static_cast<off_t>(prefix_size-1))==0 && !read_history());
+  assert(!writer.recovered_history_proof(prefix_size));
+  assert(::close(fd)==0);
+  fs::rename(replacement,path);
+  assert(!read_history() && !writer.recovered_history_proof(prefix_size));
+}
 }
 
 int main() {
@@ -167,6 +283,8 @@ int main() {
   second.sequence=2; second.exchange_time_ns=102;
   second.receive_time_ns=103; second.ask_ticks=106;
   read_while_writer_appends(dir/"concurrent.gqd",config,*cut,first,second);
+  read_recovered_history_while_writer_appends(
+      dir/"recovered-history.gqd",config,*cut,first,second);
   std::optional<TrustedDurableCandidateReceiptV1> historical_proof;
   {
     strategy_sim::DurableQuoteDecisionV1 journal(decision_path,config,
