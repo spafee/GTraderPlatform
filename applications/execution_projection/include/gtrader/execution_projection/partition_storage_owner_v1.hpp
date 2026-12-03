@@ -160,6 +160,9 @@ public:
       return std::nullopt;
     return config_.binding.ingress_genesis.stream;
   }
+  [[nodiscard]] bool requires_live_candidate() const noexcept {
+    return config_.route && config_.route->live_candidate_bytes!=0;
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
   // Requires configured GRC2 route proof. The caller owns peer authentication

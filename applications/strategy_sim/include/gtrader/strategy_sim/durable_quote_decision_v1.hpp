@@ -50,6 +50,9 @@ public:
   [[nodiscard]] std::size_t prefix_size() const noexcept {
     return proof_ ? proof_->prefix.size() : 0;
   }
+  // In-memory command binding. Storage also verifies the durable prefix.
+  [[nodiscard]] bool matches_candidate(std::size_t index,
+      const contracts::ExecutionIntentV1& intent) const noexcept;
 };
 
 // One local, single-writer strategy history for one config and GRF1 cut.

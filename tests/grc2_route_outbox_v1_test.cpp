@@ -189,7 +189,7 @@ void trade_report_wire_bytes() {
 }
 
 enum class WorkerFlow {
-  Manual,OwnerSuccess,OwnerRecovery,OwnerWrongCandidate,OwnerWrongBinding
+  Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerWrongCandidate,OwnerWrongBinding
 };
 
 void owner_causal_execution_flow(
@@ -201,7 +201,8 @@ void owner_causal_execution_flow(
     const strategy_sim::DurableCandidateReceiptV1& candidate,
     const strategy_sim::DurableCandidateReceiptV1& second_candidate,
     std::atomic<bool>& pause_worker,std::atomic<bool>& pause_observed,
-    WorkerFlow scenario) {
+    WorkerFlow scenario,
+    const strategy_sim::DurableQuoteDecisionV1* live_writer) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
   using Tick=runtime::EventLoopTickStatusV1;
@@ -216,6 +217,23 @@ void owner_causal_execution_flow(
   if (scenario==WorkerFlow::OwnerWrongCandidate) commands[0].candidate_index=1;
   runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
   assert(executor.bind_producer());
+  if (scenario==WorkerFlow::OwnerLive) {
+    assert(live_writer && live_writer->healthy());
+    OwnerCausalExecutionLoopV1 missing_proof(executor,gate,storage,gateway,
+        projection,classified,commands);
+    assert(!missing_proof.bind_owner() && !storage.try_poll() &&
+           !projection.applied_cut());
+    const auto first_proof=live_writer->trusted_candidate_receipt(0);
+    const auto second_proof=live_writer->trusted_candidate_receipt(1);
+    assert(first_proof && second_proof);
+    commands[0].live_candidate=second_proof;
+    commands[1].live_candidate=second_proof;
+    OwnerCausalExecutionLoopV1 wrong_proof(executor,gate,storage,gateway,
+        projection,classified,commands);
+    assert(!wrong_proof.bind_owner() && !storage.try_poll() &&
+           state.reserved_lots({1,10,99})==0);
+    commands[0].live_candidate=first_proof;
+  }
   OwnerCausalExecutionLoopV1 loop(executor,gate,storage,gateway,projection,
       classified,commands);
   if (scenario==WorkerFlow::OwnerWrongBinding) {
@@ -647,7 +665,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   assert(gate.initialize()==expected_gate_status);
   if (scenario!=WorkerFlow::Manual) {
     owner_causal_execution_flow(gate,storage,projection,gateway,state,
-        *candidate,*candidate_c,pause_worker,pause_observed,scenario);
+        *candidate,*candidate_c,pause_worker,pause_observed,scenario,
+        decisions.get());
+    if (scenario==WorkerFlow::OwnerLive) assert(decisions->healthy());
     storage.stop();
     gateway.stop();
     assert(storage.unresolved().empty());
@@ -657,7 +677,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                    *candidate_c,*candidate_after_restart);
     const execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
         execution::IngressOpenMode::RecoverExisting,source_file);
-    const bool success=scenario==WorkerFlow::OwnerSuccess || recovered;
+    const bool success=scenario==WorkerFlow::OwnerSuccess ||
+                       scenario==WorkerFlow::OwnerLive || recovered;
     const auto expected_sequence=scenario==WorkerFlow::OwnerWrongBinding ? 0U :
                                  recovered ? 3U : success ? 2U : 1U;
     assert(reopened.healthy() &&
@@ -667,6 +688,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                               ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(routes.healthy() && routes.ready(86).has_value()==success &&
            (routes.unknown(86)==true)==success);
+    if (scenario==WorkerFlow::OwnerLive)
+      assert(routes.ready(86)->version==ems::kGro2LiveProofVersion);
     assert(!routes.ready(87) && routes.ready(88).has_value()==recovered &&
            (routes.unknown(88)==true)==recovered);
     std::filesystem::remove_all(dir);
@@ -1344,6 +1367,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
     } else if (scenario=="owner-loop-recovery") {
       worker_economic_route_flow(WorkerFlow::OwnerRecovery);
+    } else if (scenario=="owner-loop-live") {
+      worker_economic_route_flow(WorkerFlow::OwnerLive,{},CandidateMode::Live);
     } else if (scenario=="owner-loop-wrong-candidate") {
       worker_economic_route_flow(WorkerFlow::OwnerWrongCandidate);
     } else {

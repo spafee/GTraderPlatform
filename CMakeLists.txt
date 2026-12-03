@@ -342,6 +342,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
   add_test(NAME owner_causal_execution_loop_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
+  add_test(NAME owner_causal_execution_loop_live_qd1_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-live)
   add_test(NAME owner_causal_execution_loop_wrong_candidate_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-candidate)
   add_test(NAME owner_causal_execution_loop_wrong_binding_v1

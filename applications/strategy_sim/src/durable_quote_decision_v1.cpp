@@ -235,6 +235,13 @@ bool same_reference(const contracts::MarketReferenceV1& a,
 }
 } // namespace
 
+bool TrustedDurableCandidateReceiptV1::matches_candidate(std::size_t index,
+    const contracts::ExecutionIntentV1& intent) const noexcept {
+  return proof_ && proof_->receipt.record_index &&
+      proof_->receipt.record_index-1==index &&
+      same_intent(proof_->receipt.intent,intent);
+}
+
 std::uint64_t candidate_receipt_fingerprint(
     const DurableCandidateReceiptV1& receipt) {
   std::uint64_t hash=14695981039346656037ULL;
