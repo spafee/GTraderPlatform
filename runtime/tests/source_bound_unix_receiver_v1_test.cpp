@@ -8,6 +8,7 @@
 #include <chrono>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -77,12 +78,17 @@ void authorized_forked_publisher() {
                      sizeof(address))==0);
     StreamMessagePortV1 sender(connector);
     assert(send(sender,kMessage)==Status::Sent);
+    pollfd release_ready{keepalive[0],POLLIN,0};
+    assert(::poll(&release_ready,1,5000)==1 && (release_ready.revents&POLLIN));
     char release{};
     assert(::read(keepalive[0],&release,1)==1 && release=='R');
     assert(::close(keepalive[0])==0);
     ::_exit(0);
   }
   assert(::close(keepalive[0])==0);
+  pollfd connection_ready{listener,POLLIN,0};
+  assert(::poll(&connection_ready,1,5000)==1 &&
+         (connection_ready.revents&POLLIN));
   const int accepted=::accept(listener,nullptr,nullptr);
   assert(accepted>=0 && ::close(listener)==0 && ::unlink(path.c_str())==0);
   SourceBoundUnixReceiverV1 receiver(accepted,
