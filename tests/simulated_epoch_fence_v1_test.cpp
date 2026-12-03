@@ -616,12 +616,25 @@ void separate_receivers_require_shared_authority() {
   assert(new_receiver.submit(*new_writer,900,"new") == SimulatedFenceSubmitV1::Applied);
 
   SimulatedReceiverAuthorityV1 authority(scope);
-  const auto first_term=authority.promote(0,201);
+  const auto empty_prefix=authority.prefix();
+  assert(empty_prefix);
+  const auto first_term=authority.promote(0,201,*empty_prefix);
   assert(first_term && *first_term==1);
   assert(authority.submit(201,*first_term,*old_writer,900,"old")==
          SimulatedFenceSubmitV1::Applied);
-  assert(!authority.promote(0,202));
-  const auto second_term=authority.promote(*first_term,202);
+  assert(authority.submit(201,*first_term,*old_writer,899,"second")==
+         SimulatedFenceSubmitV1::Applied);
+  assert(!authority.promote(0,202,*empty_prefix));
+  const auto current_prefix=authority.prefix();
+  assert(current_prefix && current_prefix->effects.size()==2);
+  assert(!authority.promote(*first_term,202,*empty_prefix));
+  auto wrong_payload=*current_prefix;
+  wrong_payload.effects.front().second="different";
+  assert(!authority.promote(*first_term,202,wrong_payload));
+  auto wrong_order=*current_prefix;
+  std::swap(wrong_order.effects.front(),wrong_order.effects.back());
+  assert(!authority.promote(*first_term,202,wrong_order));
+  const auto second_term=authority.promote(*first_term,202,*current_prefix);
   assert(second_term && *second_term==2);
   assert(authority.submit(201,*first_term,*old_writer,901,"late")==
          SimulatedFenceSubmitV1::Fenced);
@@ -632,9 +645,9 @@ void separate_receivers_require_shared_authority() {
   authority.set_available(false);
   assert(authority.submit(202,*second_term,*new_writer,902,"offline")==
          SimulatedFenceSubmitV1::Unavailable);
-  assert(!authority.promote(*second_term,203));
+  assert(!authority.promote(*second_term,203,*current_prefix));
   authority.set_available(true);
-  assert(authority.effect_count()==1);
+  assert(authority.effect_count()==2);
 }
 
 int main() {
