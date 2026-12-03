@@ -143,10 +143,19 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
   {
     DurableCommonPluginDecisionV1 journal(gqp_path,header,kConfig,
         reference_path,paths,CommonPluginDecisionOpenModeV1::CreateNew);
-    if (journal.status()!=CommonPluginDecisionStatusV1::Ready ||
-        journal.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Applied ||
-        journal.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Replay)
+    const auto initial=journal.status();
+    const auto first=initial==CommonPluginDecisionStatusV1::Ready ?
+        journal.append(*raw,*evidence) : CommonPluginDecisionAppendV1::Unavailable;
+    const auto replay=first==CommonPluginDecisionAppendV1::Applied ?
+        journal.append(*raw,*evidence) : CommonPluginDecisionAppendV1::Unavailable;
+    if (initial!=CommonPluginDecisionStatusV1::Ready ||
+        first!=CommonPluginDecisionAppendV1::Applied ||
+        replay!=CommonPluginDecisionAppendV1::Replay) {
+      std::fprintf(stderr,"GQP2 create=%u append=%u replay=%u final=%u\n",
+          static_cast<unsigned>(initial),static_cast<unsigned>(first),
+          static_cast<unsigned>(replay),static_cast<unsigned>(journal.status()));
       return fail(__LINE__);
+    }
     const auto record=journal.record(3);
     if (!record || !record->signal || !record->intent ||
         record->intent->intent_id!=1003) return fail(__LINE__);
