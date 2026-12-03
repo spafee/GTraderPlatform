@@ -1,6 +1,7 @@
 #include <gtrader/runtime/plugin_abi_v1.h>
 
 #include <cstdint>
+#include <unistd.h>
 
 namespace {
 std::int32_t evaluate(const std::uint8_t* input,std::uint32_t input_size,
@@ -10,6 +11,9 @@ std::int32_t evaluate(const std::uint8_t* input,std::uint32_t input_size,
     return -1;
 #ifdef GTRADER_PLUGIN_FIXTURE_CRASH
   *static_cast<volatile int*>(nullptr)=1;
+#endif
+#ifdef GTRADER_PLUGIN_FIXTURE_HANG
+  for (;;) ::pause();
 #endif
   output[0]=static_cast<std::uint8_t>(input[0]+input[1]);
   *output_size=1;

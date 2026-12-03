@@ -19,6 +19,7 @@ add_library(gtrader_partition_runtime STATIC
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
   src/message_wire_v1.cpp
+  src/plugin_process_v1.cpp
   src/source_bound_unix_receiver_v1.cpp
   src/stream_message_port_v1.cpp)
 add_library(GTraderRuntime::runtime ALIAS gtrader_partition_runtime)
@@ -30,6 +31,8 @@ target_compile_features(gtrader_partition_runtime PUBLIC cxx_std_20)
 target_include_directories(gtrader_partition_runtime PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_include_directories(gtrader_partition_runtime PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_partition_runtime PRIVATE
@@ -113,16 +116,21 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     tests/fixtures/plugin_abi_v1_fixture.cpp)
   add_library(gtrader_plugin_abi_wrong_abi_fixture MODULE
     tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_hang_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
   target_compile_definitions(gtrader_plugin_abi_second_fixture PRIVATE
     GTRADER_PLUGIN_FIXTURE_SECOND_DOMAIN)
   target_compile_definitions(gtrader_plugin_abi_crash_fixture PRIVATE
     GTRADER_PLUGIN_FIXTURE_CRASH)
   target_compile_definitions(gtrader_plugin_abi_wrong_abi_fixture PRIVATE
     GTRADER_PLUGIN_FIXTURE_WRONG_ABI)
+  target_compile_definitions(gtrader_plugin_abi_hang_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_HANG)
   foreach(fixture IN ITEMS gtrader_plugin_abi_quote_fixture
                            gtrader_plugin_abi_second_fixture
                            gtrader_plugin_abi_crash_fixture
-                           gtrader_plugin_abi_wrong_abi_fixture)
+                           gtrader_plugin_abi_wrong_abi_fixture
+                           gtrader_plugin_abi_hang_fixture)
     target_compile_features(${fixture} PRIVATE cxx_std_20)
     target_include_directories(${fixture} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   endforeach()
@@ -138,6 +146,20 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     $<TARGET_FILE:gtrader_plugin_abi_crash_fixture>
     $<TARGET_FILE:gtrader_plugin_abi_wrong_abi_fixture>)
   set_tests_properties(plugin_helper_v1 PROPERTIES TIMEOUT 30)
+  add_executable(gtrader_plugin_process_v1_test tests/plugin_process_v1_test.cpp)
+  target_compile_features(gtrader_plugin_process_v1_test PRIVATE cxx_std_20)
+  target_compile_options(gtrader_plugin_process_v1_test PRIVATE -UNDEBUG)
+  target_include_directories(gtrader_plugin_process_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_plugin_process_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  add_test(NAME plugin_process_v1 COMMAND gtrader_plugin_process_v1_test
+    $<TARGET_FILE:gtrader_plugin_helper_v1>
+    $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_second_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_crash_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_hang_fixture>)
+  set_tests_properties(plugin_process_v1 PROPERTIES TIMEOUT 30)
   foreach(test_name IN ITEMS in_memory_partition_executor_v1
                              in_memory_partition_event_loop_v1
                              bounded_spsc_queue_v1
