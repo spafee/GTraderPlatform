@@ -21,6 +21,13 @@ enum class StrategyQuoteStartStatusV1 : std::uint8_t {
 enum class StrategyQuoteDurabilityV1 : std::uint8_t {
   Unresolved,Recorded,Replay
 };
+enum class StrategyQuoteShadowStatusV1 : std::uint8_t {
+  Disabled,Skipped,Agreement,Disagreement,Unavailable
+};
+struct StrategyQuoteShadowConfigV1 {
+  std::filesystem::path trusted_plugin_path;
+  std::uint64_t first_sequence{1},last_sequence{},every_nth{1};
+};
 struct StrategyQuoteCandidateV1 {
   std::size_t candidate_index{};
   TrustedDurableCandidateReceiptV1 receipt;
@@ -30,7 +37,8 @@ struct StrategyQuoteCompletionV1 {
   QuoteDecisionV1 decision;
   StrategyQuoteDurabilityV1 durability{StrategyQuoteDurabilityV1::Unresolved};
   std::chrono::nanoseconds worker_elapsed{};
-  // Present for an original candidate with a native QD1 append receipt.
+  StrategyQuoteShadowStatusV1 shadow_status{StrategyQuoteShadowStatusV1::Disabled};
+  // Present for an original candidate with an opted-in native QD1 receipt.
   std::optional<StrategyQuoteCandidateV1> fresh_candidate{};
 };
 struct StrategyQuoteUnresolvedV1 {
@@ -53,6 +61,7 @@ class StrategyQuoteEventLoopV1 {
   DecisionJournalOpenModeV1 mode_;
   std::optional<market_reference::TrustedMarketReferenceCutV1> cut_;
   std::function<int(int)> sync_;
+  std::optional<StrategyQuoteShadowConfigV1> shadow_;
   std::size_t max_candidate_prefix_bytes_{};
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
   runtime::BoundedSpscQueueV1<StrategyQuoteCompletionV1> results_;
@@ -82,7 +91,8 @@ public:
       StrategyIntentConfigV1 config,std::filesystem::path reference_path,
       DecisionJournalOpenModeV1 mode,
       std::optional<market_reference::TrustedMarketReferenceCutV1> cut,
-      std::size_t capacity,std::function<int(int)> sync={});
+      std::size_t capacity,std::function<int(int)> sync={},
+      std::optional<StrategyQuoteShadowConfigV1> shadow={});
   ~StrategyQuoteEventLoopV1();
 
   // Before start, opt in to fresh proofs up to a positive byte limit. Quotes
