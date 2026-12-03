@@ -57,7 +57,8 @@ stays the source event identity and sequence. The payload is eight big-endian
 venue session, venue and instrument), a side byte, quantity as `u64` and
 price as signed 64-bit ticks. The GRC2 storage owner checks the source epoch
 and requires route wiring before queuing a transport message. The worker
-records the raw report and verifies the route proof before economic admission.
+verifies the route proof before economic admission. A failed proof leaves
+an unclassified raw report for recovery and investigation.
 The offline acceptance routes Gateway fills through the bus and checks valid
 recovery, wrong-epoch rejection, rejection without route wiring, and
 wrong-session raw quarantine across restart.
