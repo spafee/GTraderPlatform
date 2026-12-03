@@ -4,11 +4,16 @@
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/runtime/in_process_message_bus_v1.hpp>
+#include <gtrader/runtime/stream_message_port_v1.hpp>
+#include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
+#include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -16,8 +21,13 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <latch>
+#include <netinet/in.h>
 #include <optional>
 #include <poll.h>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -40,9 +50,196 @@ bool preload(trading_sim::PreallocatedRiskOmsV1& state) {
       state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}) &&
       state.seal();
 }
+
+std::optional<strategy_sim::StrategyQuoteCompletionV1> wait_for_quote(
+    strategy_sim::StrategyQuoteEventLoopV1& strategy) {
+  return wait_for<strategy_sim::StrategyQuoteCompletionV1>([&] {
+    (void)strategy.tick();
+    return strategy.try_take();
+  });
 }
 
-int main() {
+template<class RunReceiver>
+strategy_sim::StrategyQuoteCompletionV1 deliver_quote_and_retries(
+    strategy_sim::StrategyQuoteEventLoopV1& strategy,
+    const runtime::RuntimeMessageViewV1& sample,RunReceiver run_receiver) {
+  using Submit=runtime::PartitionSubmitStatusV1;
+  using Durability=strategy_sim::StrategyQuoteDurabilityV1;
+  assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
+  assert(strategy.bind_owner());
+  std::latch full(1),space_available(1);
+  std::thread receiver([&] {
+    assert(strategy.bind_producer());
+    auto foreign=sample;
+    foreign.envelope.producer_id+=1;
+    assert(strategy.try_submit_message(foreign)==Submit::WrongProducer);
+    auto malformed=sample;
+    malformed.payload=malformed.payload.first(malformed.payload.size()-1);
+    assert(strategy.try_submit_message(malformed)==Submit::InvalidEnvelope);
+    run_receiver([&](auto receive,auto release) {
+      for (int i=0;i<2;++i) {
+        const auto next=receive();
+        assert(next.envelope.event_id==sample.envelope.event_id &&
+               strategy.try_submit_message(next)==Submit::Accepted);
+        release();
+      }
+      const auto duplicate=receive();
+      assert(duplicate.envelope.event_id==sample.envelope.event_id &&
+             strategy.try_submit_message(duplicate)==Submit::Backpressure);
+      full.count_down();
+      space_available.wait();
+      assert(strategy.try_submit_message(duplicate)==Submit::Accepted);
+      release();
+    });
+  });
+
+  full.wait();
+  const auto recorded=wait_for_quote(strategy);
+  assert(recorded && recorded->durability==Durability::Recorded);
+  const auto first_replay=wait_for_quote(strategy);
+  assert(first_replay && first_replay->submission_id==2 &&
+         first_replay->durability==Durability::Replay);
+  space_available.count_down();
+  receiver.join();
+  const auto replay=wait_for_quote(strategy);
+  assert(replay && replay->submission_id==3 &&
+         replay->quote_sequence==recorded->quote_sequence &&
+         replay->evaluation_time_ns==recorded->evaluation_time_ns &&
+         replay->durability==Durability::Replay &&
+         replay->decision.status==strategy_sim::QuoteDecisionStatusV1::ReplayCandidate);
+  return *recorded;
+}
+
+struct QuoteListener {
+  int descriptor{-1};
+  sockaddr_storage address{};
+  socklen_t address_size{sizeof(address)};
+};
+
+QuoteListener listen_for_quotes(bool tcp,const std::filesystem::path& path) {
+  QuoteListener listener;
+  listener.descriptor=::socket(tcp ? AF_INET : AF_UNIX,SOCK_STREAM,0);
+  assert(listener.descriptor>=0);
+  if (tcp) {
+    sockaddr_in address{};
+    address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    assert(::bind(listener.descriptor,reinterpret_cast<sockaddr*>(&address),
+                  sizeof(address))==0);
+  } else {
+    sockaddr_un address{};
+    address.sun_family=AF_UNIX;
+    const auto name=path.string();
+    assert(name.size()<sizeof(address.sun_path));
+    std::copy(name.begin(),name.end(),address.sun_path);
+    assert(::bind(listener.descriptor,reinterpret_cast<sockaddr*>(&address),
+                  sizeof(address))==0);
+  }
+  assert(::listen(listener.descriptor,1)==0);
+  assert(::getsockname(listener.descriptor,reinterpret_cast<sockaddr*>(&listener.address),
+                       &listener.address_size)==0);
+  return listener;
+}
+
+pid_t fork_quote_publisher(const QuoteListener& listener,
+                           const runtime::RuntimeMessageViewV1& message) {
+  const auto pid=::fork();
+  assert(pid>=0);
+  if (pid!=0) return pid;
+  using Status=runtime::StreamMessageStatusV1;
+  assert(::close(listener.descriptor)==0);
+  const int client=::socket(listener.address.ss_family,SOCK_STREAM,0);
+  assert(client>=0 && ::connect(client,reinterpret_cast<const sockaddr*>(&listener.address),
+                                listener.address_size)==0);
+  runtime::StreamMessagePortV1 peer(client);
+  for (int i=0;i<3;++i) {
+    assert(peer.queue_send(message)==Status::Queued);
+    const auto sent=wait_for<Status>([&]() -> std::optional<Status> {
+      const auto status=peer.poll_send();
+      if (status==Status::Pending || status==Status::WouldBlock) return {};
+      return status;
+    });
+    assert(sent==Status::Sent);
+  }
+  // Finish the send side while keeping the connected endpoint available
+  // until its receiver has consumed the frames and closes its side.
+  assert(::shutdown(client,SHUT_WR)==0);
+  const auto closed=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=peer.poll_receive().status;
+    if (status==Status::Pending || status==Status::WouldBlock) return {};
+    return status;
+  });
+  assert(closed==Status::Closed);
+  ::_exit(0);
+}
+
+strategy_sim::StrategyQuoteCompletionV1 submit_transported_quote(
+    strategy_sim::StrategyQuoteEventLoopV1& strategy,
+    const strategy_sim::NormalizedTopOfBookV1& quote,std::string_view delivery,
+    const std::filesystem::path& socket_path) {
+  using Queue=runtime::QueueStatusV1;
+  std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> payload{};
+  const auto publishable=strategy_sim::encode_quote_message_v1(333,quote,105,payload);
+  assert(publishable);
+  if (delivery=="bus") {
+    const std::array subscriptions{runtime::MessageBusSubscriptionV1{
+        quote.source.tenant,strategy_sim::kQuoteMessageKindV1,3}};
+    runtime::InProcessMessageBusV1 bus(subscriptions);
+    assert(bus.bind_producer()==Queue::Ok);
+    assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
+    assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
+    assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
+    return deliver_quote_and_retries(strategy,*publishable,[&](auto pump) {
+      assert(bus.bind_consumer(0)==Queue::Ok);
+      pump([&] {
+        const auto next=bus.front(0);
+        assert(next.status==Queue::Ok);
+        return next.message;
+      },[&] { assert(bus.discard_front(0)==Queue::Ok); });
+    });
+  }
+
+  using Stream=runtime::StreamMessageStatusV1;
+  const auto listener=listen_for_quotes(delivery=="tcp",socket_path);
+  const auto producer=fork_quote_publisher(listener,*publishable);
+  pollfd pending{listener.descriptor,POLLIN,0};
+  assert(::poll(&pending,1,5000)==1 && (pending.revents&POLLIN));
+  const int accepted=::accept(listener.descriptor,nullptr,nullptr);
+  assert(accepted>=0 && ::close(listener.descriptor)==0);
+  const auto completion=deliver_quote_and_retries(strategy,*publishable,[&](auto pump) {
+    runtime::StreamMessagePortV1 incoming(accepted);
+    pump([&] {
+      const auto observed=wait_for<runtime::RuntimeMessageViewV1>(
+          [&]() -> std::optional<runtime::RuntimeMessageViewV1> {
+        const auto next=incoming.poll_receive();
+        if (next.status==Stream::Pending || next.status==Stream::WouldBlock) return {};
+        if (next.status!=Stream::Message)
+          std::fprintf(stderr,"quote stream stopped with status %d\n",
+                       static_cast<int>(next.status));
+        assert(next.status==Stream::Message);
+        return next.message;
+      });
+      assert(observed);
+      return *observed;
+    },[&] { assert(incoming.release_received()); });
+    const auto closed=wait_for<Stream>([&]() -> std::optional<Stream> {
+      const auto status=incoming.poll_receive().status;
+      if (status==Stream::Pending || status==Stream::WouldBlock) return {};
+      return status;
+    });
+    assert(closed==Stream::Closed);
+  });
+  int status{};
+  assert(::waitpid(producer,&status,0)==producer &&
+         WIFEXITED(status) && WEXITSTATUS(status)==0);
+  return completion;
+}
+}
+
+int main(int argc,char** argv) {
+  assert(argc<=2);
+  const std::string_view delivery=argc==2 ? argv[1] : "";
+  assert(delivery.empty() || delivery=="bus" || delivery=="unix" || delivery=="tcp");
   char name[]="/tmp/gtrader-causal-flow-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -87,21 +284,28 @@ int main() {
     strategy_sim::StrategyQuoteEventLoopV1 strategy(
         dir/"decision.gqd",decision_config,dir/"reference.grf",
         strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
-    assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
-    assert(strategy.bind_producer() && strategy.bind_owner());
-    assert(strategy.try_submit(quote,105)==
-           runtime::PartitionSubmitStatusV1::Accepted);
-    const auto result=wait_for<strategy_sim::StrategyQuoteCompletionV1>([&] {
-      (void)strategy.tick();
-      return strategy.try_take();
-    });
+    std::optional<strategy_sim::StrategyQuoteCompletionV1> result;
+    if (delivery.empty()) {
+      assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
+      assert(strategy.bind_producer() && strategy.bind_owner());
+      assert(strategy.try_submit(quote,105)==
+             runtime::PartitionSubmitStatusV1::Accepted);
+      result=wait_for_quote(strategy);
+    } else {
+      result=submit_transported_quote(strategy,quote,delivery,dir/"quotes.sock");
+    }
     assert(result &&
+           result->submission_id==1 && result->quote_sequence==quote.sequence &&
+           result->evaluation_time_ns==105 &&
            result->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
            result->decision.intent && !strategy.stop());
   }
   strategy_sim::DurableQuoteDecisionV1 decisions(
       dir/"decision.gqd",decision_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
+  const auto recovered_quote=decisions.record(0);
+  assert(decisions.size()==1 && recovered_quote && recovered_quote->quote==quote &&
+         recovered_quote->evaluation_time_ns==105);
   const auto candidate=decisions.candidate_receipt(0);
   assert(candidate && decisions.verifies_candidate(*candidate) &&
          candidate->intent.open_quantity_lots==4);

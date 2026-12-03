@@ -3,8 +3,7 @@
 Status: Accepted for offline development.
 
 Use the same versioned frame for in-process delivery and connected Unix and
-TCP streams. This slice provides the frame codec and the connected stream
-port. Business modules own payload schemas, idempotency,
+TCP streams. Business modules own payload schemas, idempotency,
 source sequencing and the decision to commit. Network workers own connection
 setup, peer authentication, socket I/O and limits. Owner ticks exchange bounded
 slots with workers. They may retain a message under backpressure and continue
@@ -31,10 +30,29 @@ after reconnect with its original idempotency key. The transport does not
 replay it. A locally queued frame, bytes written to a socket, peer queueing and
 the business acknowledgements in `CONTRACTS.md` are distinct observations.
 
-The next integration is normalized quotes through the existing Strategy owner
-and QD1. Use the same quote from a queue, a separate process over Unix and TCP,
-and verify the durable candidate and simulated downstream route. A second
-consumer uses the same Bus for an existing Ingress interaction. Network access
+The in-process bus matches fixed subscriptions by tenant and message kind.
+A producer reserves every matching slot before publishing. If any slot is
+full, it releases those reservations and can retry without duplicate delivery.
+Each subscriber becomes able to read as its own slot is published. A consumer
+holds its frame until it discards it.
+
+The Strategy quote adapter uses kind `0x51424f31` (`QBO1`). The envelope
+carries tenant, feed, partition, source sequence and the transport event ID.
+Its big-endian payload carries epoch, venue, instrument, exchange time,
+receive time, calendar ID and calendar revision as seven `u64` fields.
+Next are the trading day as `u32`, bid and ask ticks as signed 64-bit values,
+bid and ask lots as `u64`, and the simulation evaluation time as `u64`.
+The Strategy subscriber checks tenant, partition, feed and epoch before it
+submits the quote. The owner allocates its own local submission ID. Tests
+submit the same quote to a receiver thread via the bus and publisher
+processes over Unix and TCP. The owner ticks separately. Tests retain a
+message during Strategy backpressure and retry it, then exercise QD1 recovery
+and the simulated downstream route. The timestamp
+is the shared simulation clock. A live integration needs a trusted freshness
+clock and transport authorization.
+
+A second business consumer will use the same Bus for an Ingress interaction.
+Network access
 outside local test processes requires a separately configured authenticated
 connection and scope authorization. Rolling deployment starts with consumers
 configured to recognize the new payload kind and leaves existing journal

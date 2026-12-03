@@ -1,4 +1,5 @@
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
+#include <gtrader/strategy_sim/quote_message_v1.hpp>
 
 #include <limits>
 #include <utility>
@@ -120,6 +121,19 @@ runtime::PartitionSubmitStatusV1 StrategyQuoteEventLoopV1::try_submit(
   accepted_=id;
   if (input_.publish_reserved()!=QueueStatusV1::Ok) fault();
   return Status::Accepted;
+}
+
+runtime::PartitionSubmitStatusV1 StrategyQuoteEventLoopV1::try_submit_message(
+    const runtime::RuntimeMessageViewV1& message) noexcept {
+  using Status=runtime::PartitionSubmitStatusV1;
+  const auto decoded=decode_quote_message_v1(message);
+  if (!decoded) return Status::InvalidEnvelope;
+  const auto& source=decoded->quote.source;
+  if (source.tenant!=config_.source.tenant) return Status::WrongTenant;
+  if (source.partition!=config_.source.partition) return Status::WrongPartition;
+  if (source.feed!=config_.source.feed || source.epoch!=config_.source.epoch)
+    return Status::WrongProducer;
+  return try_submit(decoded->quote,decoded->evaluation_time_ns);
 }
 
 runtime::EventLoopTickResultV1 StrategyQuoteEventLoopV1::tick() noexcept {
