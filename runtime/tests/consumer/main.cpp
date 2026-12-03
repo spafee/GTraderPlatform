@@ -3,13 +3,20 @@
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
+#include <gtrader/runtime/plugin_process_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
 #include <gtrader/runtime/stream_message_port_v1.hpp>
 
 #include <array>
+#include <chrono>
 
 int main() {
   using namespace gtrader::runtime;
+
+  PluginProcessV1 plugin_process;
+  constexpr std::array<std::uint8_t,32> no_digest{};
+  if (plugin_process.run("","",{},no_digest,{},0,
+          std::chrono::milliseconds(0))) return 8;
 
   if (!journal_read_exact_v1(-1,0,nullptr,0) ||
       !journal_write_exact_v1(-1,nullptr,0) || journal_crc32_v1({})!=0)

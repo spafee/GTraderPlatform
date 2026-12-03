@@ -66,8 +66,8 @@ installed SDK on Linux and macOS in Debug and Release.
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
-nonblocking. Plugin execution, persistent replay, cross-host fencing and ABI
-stability remain outside the 0.1.0 SDK contract.
+nonblocking. Business-authoritative plugin rollout, persistent replay,
+cross-host fencing and ABI stability remain outside the 0.1.0 SDK contract.
 
 `plugin_abi_v1.h` is a preview, process-native C descriptor for a plugin
 capability, byte bounds and one synchronous evaluation function. The C++
@@ -76,14 +76,16 @@ host-required bounds. This header alone does not load or isolate a module,
 approve an artifact, or grant any business authority. Query and evaluation
 must run in a supervised helper; domain owners still validate payloads and
 decide what a result can authorize.
-The test-only `gtrader_plugin_helper_v1` exercises dynamic query ownership,
+The installed `gtrader_plugin_helper_v1` exercises dynamic query ownership,
 capability negotiation, bounded input/output and one evaluation in a child
 process. It hashes the opened module before loading and after evaluation,
 checking the caller's expected SHA-256 and the path's file identity. It is
-not installed or wired to a business owner: the expected digest still needs
-an independent durable approval and rollout binding.
-An internal `PluginProcessV1` preview now supplies bounded host supervision
-for tests: it rejects owner hot-path calls, starts the helper with an empty
+not wired to a business owner: the expected digest still needs an independent
+durable approval and rollout binding. The relocatable CMake package exposes
+its path as `GTraderRuntime_PLUGIN_HELPER_V1`. If the system SHA-256 backend is
+unavailable or disabled, evaluation fails closed.
+`PluginProcessV1` supplies bounded host supervision: it rejects owner hot-path
+calls, starts the helper with an empty
 environment and closed inherited descriptors, bounds the read/wait phase by
 a monotonic deadline, and terminates an unsuccessful child. The POSIX spawn
 call itself is outside that deadline. It forwards the expected digest but

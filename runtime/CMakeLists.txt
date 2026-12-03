@@ -31,11 +31,55 @@ target_compile_features(gtrader_partition_runtime PUBLIC cxx_std_20)
 target_include_directories(gtrader_partition_runtime PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_include_directories(gtrader_partition_runtime PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
 target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_partition_runtime PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+set(runtime_plugin_sha256_available OFF)
+if(NOT DEFINED GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
+  if(DEFINED GTRADER_ENABLE_PLUGIN_SHA256)
+    set(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256 "${GTRADER_ENABLE_PLUGIN_SHA256}")
+  else()
+    set(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256 ON)
+  endif()
+endif()
+if(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
+  if(APPLE)
+    include(CheckIncludeFileCXX)
+    check_include_file_cxx("CommonCrypto/CommonDigest.h"
+      GTRADER_RUNTIME_HAVE_COMMONCRYPTO)
+    if(GTRADER_RUNTIME_HAVE_COMMONCRYPTO)
+      set(runtime_plugin_sha256_available ON)
+    endif()
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_Crypto_FOUND)
+      set(runtime_plugin_sha256_available ON)
+    endif()
+  endif()
+endif()
+add_library(gtrader_plugin_sha256_v1 STATIC src/plugin_sha256_v1.cpp)
+target_compile_features(gtrader_plugin_sha256_v1 PRIVATE cxx_std_20)
+target_include_directories(gtrader_plugin_sha256_v1 PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+if(runtime_plugin_sha256_available)
+  target_compile_definitions(gtrader_plugin_sha256_v1 PRIVATE
+    GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(gtrader_plugin_sha256_v1 PUBLIC OpenSSL::Crypto)
+  endif()
+endif()
+add_executable(gtrader_plugin_helper_v1 src/plugin_helper_v1.cpp)
+target_compile_features(gtrader_plugin_helper_v1 PRIVATE cxx_std_20)
+target_include_directories(gtrader_plugin_helper_v1 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+target_link_libraries(gtrader_plugin_helper_v1 PRIVATE
+  gtrader_plugin_sha256_v1 ${CMAKE_DL_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_plugin_helper_v1 PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
@@ -57,9 +101,12 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/message_wire_v1.hpp
     include/gtrader/runtime/plugin_abi_v1.h
     include/gtrader/runtime/plugin_abi_v1.hpp
+    include/gtrader/runtime/plugin_process_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
     include/gtrader/runtime/stream_message_port_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
+  install(TARGETS gtrader_plugin_helper_v1
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
   install(FILES include/gtrader/runtime/detail/message_byte_order_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime/detail")
   install(FILES README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
@@ -99,52 +146,6 @@ if(runtime_standalone AND GTRADER_RUNTIME_INSTALL)
 endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
-  set(runtime_plugin_sha256_available OFF)
-  if(NOT DEFINED GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
-    if(DEFINED GTRADER_ENABLE_PLUGIN_SHA256)
-      set(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256 "${GTRADER_ENABLE_PLUGIN_SHA256}")
-    else()
-      set(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256 ON)
-    endif()
-  endif()
-  if(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
-    if(APPLE)
-      include(CheckIncludeFileCXX)
-      check_include_file_cxx("CommonCrypto/CommonDigest.h"
-        GTRADER_RUNTIME_HAVE_COMMONCRYPTO)
-      if(GTRADER_RUNTIME_HAVE_COMMONCRYPTO)
-        set(runtime_plugin_sha256_available ON)
-      endif()
-    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      find_package(OpenSSL QUIET COMPONENTS Crypto)
-      if(OpenSSL_Crypto_FOUND)
-        set(runtime_plugin_sha256_available ON)
-      endif()
-    endif()
-  endif()
-  add_library(gtrader_plugin_sha256_v1 STATIC src/plugin_sha256_v1.cpp)
-  target_compile_features(gtrader_plugin_sha256_v1 PRIVATE cxx_std_20)
-  target_include_directories(gtrader_plugin_sha256_v1 PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
-  if(runtime_plugin_sha256_available)
-    target_compile_definitions(gtrader_plugin_sha256_v1 PRIVATE
-      GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-      target_link_libraries(gtrader_plugin_sha256_v1 PUBLIC OpenSSL::Crypto)
-    endif()
-  endif()
-  add_executable(gtrader_plugin_helper_v1 src/plugin_helper_v1.cpp)
-  target_compile_features(gtrader_plugin_helper_v1 PRIVATE cxx_std_20)
-  target_include_directories(gtrader_plugin_helper_v1 PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include")
-  target_link_libraries(gtrader_plugin_helper_v1 PRIVATE
-    gtrader_plugin_sha256_v1 ${CMAKE_DL_LIBS})
-  target_include_directories(gtrader_plugin_helper_v1 PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_plugin_helper_v1 PRIVATE
-      -Wall -Wextra -Wpedantic -Werror)
-  endif()
   if(runtime_plugin_sha256_available)
   add_library(gtrader_plugin_abi_quote_fixture MODULE
     tests/fixtures/plugin_abi_v1_fixture.cpp)
@@ -230,6 +231,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
         "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
         "-Druntime_source=${CMAKE_CURRENT_SOURCE_DIR}"
         "-Dconsumer_dir=${CMAKE_INSTALL_DOCDIR}/tests/consumer"
+        "-Druntime_bindir=${CMAKE_INSTALL_BINDIR}"
         "-Dpackage_dir=${runtime_package_dir}"
         "-Dconfig=$<CONFIG>"
         "-Dgenerator=${CMAKE_GENERATOR}"
