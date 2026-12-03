@@ -183,10 +183,15 @@ strategy_sim::StrategyQuoteCompletionV1 submit_transported_quote(
   const auto publishable=strategy_sim::encode_quote_message_v1(333,quote,105,payload);
   assert(publishable);
   if (delivery=="bus") {
-    const std::array subscriptions{runtime::MessageBusSubscriptionV1{
-        quote.source.tenant,strategy_sim::kQuoteMessageKindV1,3}};
+    const std::array subscriptions{runtime::MessageBusSubscriptionV2{
+        quote.source.tenant,strategy_sim::kQuoteMessageKindV1,3,
+        quote.source.partition,quote.source.feed}};
     runtime::InProcessMessageBusV1 bus(subscriptions);
     assert(bus.bind_producer()==Queue::Ok);
+    auto wrong_source=*publishable;
+    ++wrong_source.envelope.producer_id;
+    assert(bus.try_publish(wrong_source)==
+           runtime::MessageBusPublishStatusV1::NoSubscriber);
     assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
     assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);
     assert(bus.try_publish(*publishable)==runtime::MessageBusPublishStatusV1::Published);

@@ -862,8 +862,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              dir/"plugin.gqp" : std::filesystem::path{}}));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
-  const std::array quote_subscriptions{runtime::MessageBusSubscriptionV1{
-      quote_source.tenant,strategy_sim::kQuoteMessageKindV1,1}};
+  const std::array quote_subscriptions{runtime::MessageBusSubscriptionV2{
+      quote_source.tenant,strategy_sim::kQuoteMessageKindV1,1,
+      quote_source.partition,quote_source.feed}};
   runtime::InProcessMessageBusV1 quote_bus(quote_subscriptions);
   using Queue=runtime::QueueStatusV1;
   assert(quote_bus.bind_producer()==Queue::Ok &&
@@ -896,6 +897,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   };
   const strategy_sim::NormalizedTopOfBookV1 quote{
       writer_config.source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
+  {
+    std::array<std::uint8_t,strategy_sim::kQuoteMessagePayloadSizeV1> payload{};
+    const auto valid=strategy_sim::encode_quote_message_v1(199,quote,105,payload);
+    assert(valid);
+    auto wrong_source=*valid;
+    ++wrong_source.envelope.partition_key;
+    assert(quote_bus.try_publish(wrong_source)==
+           runtime::MessageBusPublishStatusV1::NoSubscriber);
+    assert(quote_bus.front(0).status==Queue::Empty);
+  }
   auto candidate=record_candidate(strategy,quote,105);
   auto second_quote=quote;
   second_quote.sequence=2;
@@ -1831,11 +1842,22 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const auto fill=gateway_sim::SimulatedGatewayV1::fill(
       handoff->plan,stream,2,702,602,31,4,100);
   assert(fill);
-  const std::array subscriptions{runtime::MessageBusSubscriptionV1{
-      stream.tenant_id,execution::kTradeReportMessageKindV1,1}};
+  const std::array subscriptions{runtime::MessageBusSubscriptionV2{
+      stream.tenant_id,execution::kTradeReportMessageKindV1,1,
+      stream.partition_key,stream.producer_id}};
   runtime::InProcessMessageBusV1 trade_bus(subscriptions);
   assert(trade_bus.bind_producer()==runtime::QueueStatusV1::Ok &&
          trade_bus.bind_consumer(0)==runtime::QueueStatusV1::Ok);
+  {
+    std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+    const auto valid=execution::encode_trade_report_message_v1(*fill,stream.epoch,payload);
+    assert(valid);
+    auto wrong_source=*valid;
+    ++wrong_source.envelope.producer_id;
+    assert(trade_bus.try_publish(wrong_source)==
+           runtime::MessageBusPublishStatusV1::NoSubscriber);
+    assert(trade_bus.front(0).status==runtime::QueueStatusV1::Empty);
+  }
   const auto transfer_trade=[&](execution_projection::AsyncPartitionStorageOwnerV1& owner,
                                 const execution::TradeReportV1& report) {
     if (!transport.empty()) {
