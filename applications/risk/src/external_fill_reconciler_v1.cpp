@@ -14,6 +14,7 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
     std::uint64_t token,std::uint64_t reservation_id,
     std::uint64_t oms_command_id,
     const execution::TradeReportV1& report) {
+  runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   if (!token || !reservation_id || !oms_command_id ||
       !risk.reconciliation_route_matches(token,report.order_id,
                           report.order_revision,
@@ -78,6 +79,7 @@ FillBatchResultV1 ExternalFillReconcilerV1::apply_all_discovered(
     DurableQuantityRiskLedgerV1& risk,
     oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   const auto pending=risk.discover_unreconciled(oms,sources);
   if (!pending) return {FillBatchStatusV1::ScanUnavailable,0};
   if (std::any_of(pending->begin(),pending->end(),

@@ -26,6 +26,7 @@ struct FillBatchResultV1 {
 
 // Explicit offline recovery of one caller-supplied, Ingress-confirmed fill.
 // Idempotent journal commands allow retry after either write/ACK gap.
+// A registered cancel must converge in both journals before the fill applies.
 class ExternalFillReconcilerV1 {
 public:
   [[nodiscard]] static FillReconcileStatusV1 apply(
