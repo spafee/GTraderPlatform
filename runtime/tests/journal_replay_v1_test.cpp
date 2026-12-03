@@ -1,0 +1,75 @@
+#include <gtrader/runtime/journal_replay_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <array>
+#include <cassert>
+#include <cstdlib>
+#include <unistd.h>
+
+using namespace gtrader::runtime;
+
+namespace {
+JournalFrameStatusV1 dialect(std::uint16_t version,std::uint32_t size) noexcept {
+  if (version!=1) return JournalFrameStatusV1::UnsupportedVersion;
+  return size==20 ? JournalFrameStatusV1::Frame : JournalFrameStatusV1::Corrupt;
+}
+}
+
+int main() {
+  constexpr JournalReplayLayoutV1 ingress_like{{'T','E','S','T'},8,12,20,dialect};
+  constexpr JournalReplayLayoutV1 oms_like{{'T','E','S','T'},12,12,20,dialect};
+  std::array<std::uint8_t,20> record{
+      'T','E','S','T',0,0,0,20,0,1,9,7,0x45,0x2e,0x4a,0x1f,'C','O','M','T'};
+  const std::array<std::uint8_t,9> known{'1','2','3','4','5','6','7','8','9'};
+  assert(journal_crc32_v1(known)==0xcbf43926U);
+  JournalCrc32V1 incremental;
+  incremental.update(std::span{known}.first(4));
+  incremental.update(std::span{known}.subspan(4));
+  assert(incremental.value()==0xcbf43926U);
+
+  char name[]="/tmp/gtrader-runtime-journal-replay-XXXXXX";
+  const int fd=::mkstemp(name);
+  assert(fd>=0 && ::unlink(name)==0);
+  assert(journal_write_exact_v1(fd,record.data(),record.size()));
+  record[0]='?';
+  assert(journal_write_exact_v1(fd,record.data(),8));
+  const auto frame=read_journal_frame_v1(fd,0,28,ingress_like);
+  assert(frame.status==JournalFrameStatusV1::Frame &&
+         frame.version==1 && frame.bytes.size()==20 && frame.bytes[10]==9);
+  assert(read_journal_frame_v1(fd,20,28,ingress_like).status==
+         JournalFrameStatusV1::Corrupt);
+  assert(read_journal_frame_v1(fd,20,28,oms_like).status==
+         JournalFrameStatusV1::TornTail);
+  assert(read_journal_frame_v1(fd,20,20,oms_like).status==
+         JournalFrameStatusV1::End);
+  assert(read_journal_frame_v1(fd,0,19,oms_like).status==
+         JournalFrameStatusV1::TornTail);
+  assert(read_journal_frame_v1(-1,0,20,oms_like).status==
+         JournalFrameStatusV1::IoError);
+  const std::uint8_t unknown=2;
+  assert(::pwrite(fd,&unknown,1,9)==1);
+  assert(read_journal_frame_v1(fd,0,19,oms_like).status==
+         JournalFrameStatusV1::UnsupportedVersion);
+  const std::uint8_t supported=1;
+  assert(::pwrite(fd,&supported,1,9)==1);
+  const std::uint8_t wrong_size=21;
+  assert(::pwrite(fd,&wrong_size,1,7)==1);
+  assert(read_journal_frame_v1(fd,0,19,oms_like).status==
+         JournalFrameStatusV1::Corrupt);
+  const std::uint8_t size=20;
+  assert(::pwrite(fd,&size,1,7)==1);
+  const std::uint8_t corrupt_payload=8;
+  assert(::pwrite(fd,&corrupt_payload,1,11)==1);
+  assert(read_journal_frame_v1(fd,0,20,oms_like).status==
+         JournalFrameStatusV1::Corrupt);
+  const std::uint8_t payload=7;
+  assert(::pwrite(fd,&payload,1,11)==1);
+  const std::uint8_t bad_marker='?';
+  assert(::pwrite(fd,&bad_marker,1,19)==1);
+  assert(read_journal_frame_v1(fd,0,20,oms_like).status==
+         JournalFrameStatusV1::Corrupt);
+  assert(::close(fd)==0);
+}

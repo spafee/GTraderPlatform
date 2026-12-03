@@ -15,7 +15,8 @@ add_library(gtrader_partition_runtime STATIC
   src/in_memory_partition_executor_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
   src/hot_path_io_guard_v1.cpp
-  src/journal_file_io_v1.cpp)
+  src/journal_file_io_v1.cpp
+  src/journal_replay_v1.cpp)
 add_library(GTraderRuntime::runtime ALIAS gtrader_partition_runtime)
 set_target_properties(gtrader_partition_runtime PROPERTIES
   EXPORT_NAME runtime
@@ -43,6 +44,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
     include/gtrader/runtime/in_memory_partition_executor_v1.hpp
     include/gtrader/runtime/journal_file_io_v1.hpp
+    include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
   install(EXPORT GTraderRuntimeTargets
@@ -65,7 +67,8 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              in_memory_partition_event_loop_v1
                              bounded_spsc_queue_v1
                              single_producer_admission_v1
-                             journal_file_io_v1)
+                             journal_file_io_v1
+                             journal_replay_v1)
     add_executable(gtrader_${test_name}_test "tests/${test_name}_test.cpp")
     target_link_libraries(gtrader_${test_name}_test PRIVATE GTraderRuntime::runtime)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

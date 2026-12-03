@@ -13,6 +13,7 @@ Runtime 提供进程内、可复用的运行机制。业务应用定义事件含
 | HotPathIoScopeV1 | 标记 owner 回调的 I/O 约束 | Linux 线程级存储调用检测，覆盖阴性与阳性对照 |
 | SingleProducerAdmissionV1 | 原子关闭接收并确认已进入的提交退出 | 关闭前后确定性交错，Ingress 与 EMS 按各自现有契约接入 |
 | Journal File I/O V1 | 明确 POSIX 描述符上的完整读取和写入 | 短传输、EOF、偏移越界和故障注入，Ingress 与 OMS 共用 |
+| Journal Replay V1 | 读取带长度、版本和 CRC32 提交尾部的 WAL 帧 | 区分完整帧、未完成尾部、版本不支持、损坏和 I/O 错误，Ingress 恢复、只读扫描与 OMS 共用 |
 
 ## 停机和恢复边界
 
@@ -25,4 +26,4 @@ Runtime 提供进程内、可复用的运行机制。业务应用定义事件含
 
 准入原语允许一个在途提交，并要求调用方保持组件和租约的有效期。关闭不可逆。退出屏障只覆盖生产者提交区，不表示队列已排空、worker 已退出或外部业务已完成。
 
-基础架构验收使用现有 Runtime 单测、至少两个业务适配器的接入测试、确定性的停机/故障回归，以及 Linux 和 macOS 的 Debug 和 Release 构建。公共 Journal 与回放接口按独立设计验收，保持 OMS、Risk、Ingress 等业务状态各自拥有权威。
+基础架构验收使用现有 Runtime 单测、至少两个业务适配器的接入测试、确定性的停机/故障回归，以及 Linux 和 macOS 的 Debug 和 Release 构建。公共回放组件验证帧的物理结构。业务日志负责文件身份、版本和载荷规则、尾部修复及状态发布，OMS、Risk 和 Ingress 分别拥有各自的业务权威。
