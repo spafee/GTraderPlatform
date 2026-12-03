@@ -111,6 +111,12 @@ by constructing a new session at controlled restart after the old worker has
 quiesced. A stale session cannot discover a later rollback by itself; this is
 another reason the session remains non-authoritative until domain lifecycle
 integration is complete.
+For PromotionCandidate, activation also requires a non-root process and
+root-owned, non-symlink helper and module paths, with every ancestor free of
+group/world write permission and inaccessible for writing by the process
+user. This blocks user-owned deployment paths at the activation boundary;
+it does not supply a domain effect proof or protect against a privileged
+operator replacing an artifact after the check.
 Strategy computes its scope digest from QuoteSource, venue and instrument,
 and its configuration digest from the complete intent configuration.
 MarketReference computes its scope digest from tenant, account, book, venue

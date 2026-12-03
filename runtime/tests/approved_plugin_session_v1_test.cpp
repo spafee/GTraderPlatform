@@ -36,6 +36,7 @@ int main(int argc,char** argv) {
   const fs::path first_path=dir/"generation-1.gpa2";
   const fs::path second_path=dir/"generation-2.gpa2";
   const fs::path third_path=dir/"generation-3.gpa2";
+  const fs::path promotion_path=dir/"promotion-3.gpa2";
   PluginApprovalRecordV1 first{};
   auto& m=first.manifest;
   m.generation=1;
@@ -90,6 +91,51 @@ int main(int argc,char** argv) {
   assert(!canary->evaluate(118,input,std::chrono::seconds(2)));
   assert(canary->evaluate(120,input,std::chrono::seconds(2))==
       std::optional(std::vector<std::uint8_t>{3}));
+  auto promotion=second;
+  promotion.manifest.generation=3;
+  promotion.manifest.effective_sequence=140;
+  promotion.manifest.stage=PluginRolloutStageV1::PromotionCandidate;
+  promotion.prior_approval_digest=DurablePluginApprovalV1::recover(
+      second_chain,m.scope_digest,m.capability)->approval_digest;
+  assert(DurablePluginApprovalV1::publish(
+      promotion_path,promotion,second_chain));
+  const std::vector<fs::path> promotion_chain{
+      first_path,second_path,promotion_path};
+  assert(!ApprovedPluginSessionV1::load(
+      argv[2],argv[1],promotion_chain,expected));
+  // The path gate itself accepts a root-owned system deployment. The system
+  // binary is deliberately not a plugin, so no evaluation is attempted.
+  const char* system_binary="/usr/bin/true";
+  auto system_first=first;
+  system_first.manifest.module_digest=digest(system_binary);
+  system_first.manifest.helper_digest=system_first.manifest.module_digest;
+  const fs::path system_first_path=dir/"system-1.gpa2";
+  const fs::path system_second_path=dir/"system-2.gpa2";
+  const fs::path system_third_path=dir/"system-3.gpa2";
+  assert(DurablePluginApprovalV1::publish(system_first_path,system_first,{}));
+  const std::vector<fs::path> system_first_chain{system_first_path};
+  auto system_second=system_first;
+  system_second.manifest.generation=2;
+  system_second.manifest.effective_sequence=120;
+  system_second.manifest.stage=PluginRolloutStageV1::CanaryVetoOnly;
+  system_second.prior_approval_digest=DurablePluginApprovalV1::recover(
+      system_first_chain,m.scope_digest,m.capability)->approval_digest;
+  assert(DurablePluginApprovalV1::publish(
+      system_second_path,system_second,system_first_chain));
+  const std::vector<fs::path> system_second_chain{
+      system_first_path,system_second_path};
+  auto system_third=system_second;
+  system_third.manifest.generation=3;
+  system_third.manifest.effective_sequence=140;
+  system_third.manifest.stage=PluginRolloutStageV1::PromotionCandidate;
+  system_third.prior_approval_digest=DurablePluginApprovalV1::recover(
+      system_second_chain,m.scope_digest,m.capability)->approval_digest;
+  assert(DurablePluginApprovalV1::publish(
+      system_third_path,system_third,system_second_chain));
+  const std::vector<fs::path> system_chain{
+      system_first_path,system_second_path,system_third_path};
+  assert(ApprovedPluginSessionV1::load(
+      system_binary,system_binary,system_chain,expected));
   auto rollback=second;
   rollback.manifest.generation=3;
   rollback.manifest.effective_sequence=140;
