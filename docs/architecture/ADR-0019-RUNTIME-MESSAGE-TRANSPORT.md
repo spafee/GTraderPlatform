@@ -83,6 +83,10 @@ frame. A mismatch closes that connection. This does not separate processes
 that share UID/GID, and it does not replace the Execution adapter's source
 epoch and business validation. The existing connected stream adapter remains
 available for offline tests; callers must explicitly choose the bound gate.
+The GRC2 Execution stream adapter accepts either port type. Its offline Unix
+route uses the bound gate; a wrong source is rejected before handoff and the
+closed connection cannot later queue a valid frame. Its TCP loopback route
+continues through the raw port pending authenticated peer binding.
 
 Network access
 outside local test processes requires a separately configured authenticated
