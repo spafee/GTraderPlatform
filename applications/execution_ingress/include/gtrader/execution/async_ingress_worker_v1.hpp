@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/runtime/single_producer_admission_v1.hpp>
+
 #include <gtrader/execution/ingress_journal.hpp>
 
 #include <atomic>
@@ -83,8 +85,7 @@ class AsyncIngressWorkerV1 {
   alignas(64) std::atomic<std::uint64_t> completion_head_{};
   alignas(64) std::atomic<std::uint64_t> completion_tail_{};
   std::atomic<std::uint64_t> inflight_event_id_{};
-  // Bit 0 closes admission; bit 1 counts the one in-flight owner submit.
-  std::atomic<std::uint32_t> submit_state_{};
+  runtime::SingleProducerAdmissionV1 submission_;
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<AsyncIngressStartStatusV1> start_status_{
       AsyncIngressStartStatusV1::Unavailable};

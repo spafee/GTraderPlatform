@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/runtime/single_producer_admission_v1.hpp>
+
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 
 #include <atomic>
@@ -134,8 +136,7 @@ class AsyncGrc1OutboxWorkerV1 {
   alignas(64) std::atomic<std::uint64_t> completion_head_{};
   alignas(64) std::atomic<std::uint64_t> completion_tail_{};
   std::atomic<std::uint64_t> inflight_plan_id_{};
-  // Bit 0 closes submission; bit 1 covers the one owner submission.
-  std::atomic<std::uint32_t> submit_state_{};
+  runtime::SingleProducerAdmissionV1 submission_;
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::thread worker_;
   std::thread::id owner_{};
@@ -170,7 +171,7 @@ public:
     return faulted_.load(std::memory_order_acquire);
   }
   [[nodiscard]] bool stopping() const noexcept {
-    return (submit_state_.load(std::memory_order_acquire)&1U)!=0;
+    return submission_.closed();
   }
   // After stop(), each ID here had Accepted without a completion. Inspect
   // GRO2 on recovery before any retry; its durable state may be Unknown.

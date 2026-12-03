@@ -43,7 +43,7 @@ AsyncIngressWorkerV1::~AsyncIngressWorkerV1() { stop(); }
 
 AsyncIngressStartStatusV1 AsyncIngressWorkerV1::start() noexcept {
   if (!valid_) return AsyncIngressStartStatusV1::InvalidConfig;
-  if (ever_started_ || submit_state_.load(std::memory_order_acquire)&1U)
+  if (ever_started_ || submission_.closed())
     return AsyncIngressStartStatusV1::AlreadyStarted;
   ever_started_=true;
   try {
@@ -84,30 +84,22 @@ AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::enqueue(
     Request request) noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id())
     return AsyncIngressSubmitStatusV1::WrongThread;
-  std::uint32_t state=submit_state_.load(std::memory_order_acquire);
-  for (;;) {
-    if (state&1U) return AsyncIngressSubmitStatusV1::NotReady;
-    if (submit_state_.compare_exchange_weak(state,state+2U,
-            std::memory_order_acq_rel)) break;
-  }
-  const auto finish=[&](AsyncIngressSubmitStatusV1 result) noexcept {
-    submit_state_.fetch_sub(2U,std::memory_order_release);
-    return result;
-  };
+  const auto ticket=submission_.try_enter();
+  if (!ticket) return AsyncIngressSubmitStatusV1::NotReady;
   if (!matches(request.report.envelope,stream_))
-    return finish(AsyncIngressSubmitStatusV1::Invalid);
+    return AsyncIngressSubmitStatusV1::Invalid;
   if (!ready_.load(std::memory_order_acquire) ||
       stop_requested_.load(std::memory_order_acquire) || faulted())
-    return finish(AsyncIngressSubmitStatusV1::NotReady);
+    return AsyncIngressSubmitStatusV1::NotReady;
   const auto tail=request_tail_.load(std::memory_order_relaxed);
   if (tail==std::numeric_limits<std::uint64_t>::max())
-    return finish(AsyncIngressSubmitStatusV1::Backpressure);
+    return AsyncIngressSubmitStatusV1::Backpressure;
   const auto head=request_head_.load(std::memory_order_acquire);
   if (tail-head>=requests_.size())
-    return finish(AsyncIngressSubmitStatusV1::Backpressure);
+    return AsyncIngressSubmitStatusV1::Backpressure;
   requests_[tail%requests_.size()].emplace(request);
   request_tail_.store(tail+1,std::memory_order_release);
-  return finish(AsyncIngressSubmitStatusV1::TransportAccepted);
+  return AsyncIngressSubmitStatusV1::TransportAccepted;
 }
 
 std::optional<AsyncIngressCompletionV1>
@@ -153,8 +145,8 @@ AsyncIngressWorkerV1::unresolved_event_ids() const noexcept {
 
 void AsyncIngressWorkerV1::stop() noexcept {
   if (stop_joined_) return;
-  submit_state_.fetch_or(1U,std::memory_order_acq_rel);
-  while (submit_state_.load(std::memory_order_acquire)!=1U)
+  submission_.close();
+  while (!submission_.close_complete())
     std::this_thread::yield();
   stop_requested_.store(true,std::memory_order_release);
   if (worker_.joinable()) worker_.join();

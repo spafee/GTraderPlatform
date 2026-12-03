@@ -106,7 +106,7 @@ void AsyncGrc1OutboxWorkerV1::run() noexcept {
 
 AsyncOutboxStartStatusV1 AsyncGrc1OutboxWorkerV1::start() noexcept {
   if (!valid_) return AsyncOutboxStartStatusV1::InvalidConfig;
-  if (submit_state_.load(std::memory_order_acquire)&1U)
+  if (submission_.closed())
     return AsyncOutboxStartStatusV1::Stopped;
   if (ever_started_) return AsyncOutboxStartStatusV1::AlreadyStarted;
   ever_started_=true;
@@ -151,29 +151,21 @@ AsyncOutboxSubmitStatusV1 AsyncGrc1OutboxWorkerV1::enqueue(
     Request request) noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id())
     return AsyncOutboxSubmitStatusV1::WrongThread;
-  std::uint32_t state=submit_state_.load(std::memory_order_acquire);
-  for (;;) {
-    if (state&1U) return AsyncOutboxSubmitStatusV1::NotReady;
-    if (submit_state_.compare_exchange_weak(state,state+2U,
-            std::memory_order_acq_rel)) break;
-  }
-  const auto finish=[&](AsyncOutboxSubmitStatusV1 status) {
-    submit_state_.fetch_sub(2U,std::memory_order_release);
-    return status;
-  };
+  const auto ticket=submission_.try_enter();
+  if (!ticket) return AsyncOutboxSubmitStatusV1::NotReady;
   if (!request.plan_id)
-    return finish(AsyncOutboxSubmitStatusV1::InvalidPlan);
+    return AsyncOutboxSubmitStatusV1::InvalidPlan;
   if (request.evidence_index>=evidence_.size())
-    return finish(AsyncOutboxSubmitStatusV1::InvalidEvidence);
+    return AsyncOutboxSubmitStatusV1::InvalidEvidence;
   if (!ready_.load(std::memory_order_acquire) ||
       stop_requested_.load(std::memory_order_acquire) || faulted())
-    return finish(AsyncOutboxSubmitStatusV1::NotReady);
+    return AsyncOutboxSubmitStatusV1::NotReady;
   const auto tail=request_tail_.load(std::memory_order_relaxed);
   if (tail==std::numeric_limits<std::uint64_t>::max())
-    return finish(AsyncOutboxSubmitStatusV1::Backpressure);
+    return AsyncOutboxSubmitStatusV1::Backpressure;
   const auto head=request_head_.load(std::memory_order_acquire);
   if (tail-head>=requests_.size())
-    return finish(AsyncOutboxSubmitStatusV1::Backpressure);
+    return AsyncOutboxSubmitStatusV1::Backpressure;
   requests_[tail%requests_.size()].emplace(std::move(request));
   if (hooks_.entered_before_publish)
     hooks_.entered_before_publish->store(true,std::memory_order_release);
@@ -181,7 +173,7 @@ AsyncOutboxSubmitStatusV1 AsyncGrc1OutboxWorkerV1::enqueue(
          hooks_.pause_before_publish->load(std::memory_order_acquire))
     std::this_thread::yield();
   request_tail_.store(tail+1,std::memory_order_release);
-  return finish(AsyncOutboxSubmitStatusV1::Accepted);
+  return AsyncOutboxSubmitStatusV1::Accepted;
 }
 
 std::optional<AsyncOutboxCompletionV1>
@@ -198,8 +190,8 @@ AsyncGrc1OutboxWorkerV1::try_poll() noexcept {
 
 void AsyncGrc1OutboxWorkerV1::stop() noexcept {
   if (stop_joined_) return;
-  submit_state_.fetch_or(1U,std::memory_order_acq_rel);
-  while (submit_state_.load(std::memory_order_acquire)!=1U)
+  submission_.close();
+  while (!submission_.close_complete())
     std::this_thread::yield();
   stop_requested_.store(true,std::memory_order_release);
   if (worker_.joinable()) worker_.join();

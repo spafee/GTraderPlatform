@@ -6,8 +6,8 @@ directory. It depends on the C++ standard library and the system thread
 library.
 
 The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
-`InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1` and
-`HotPathIoScopeV1`. The runtime leaves event meanings, business state and
+`InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
+`HotPathIoScopeV1` and `SingleProducerAdmissionV1`. The runtime leaves event meanings, business state and
 durability to its caller. POSIX retirement fencing and the simulated epoch
 fence are internal to the platform build.
 

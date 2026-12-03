@@ -54,6 +54,7 @@ examples/           # 端到端模拟场景
 C++20 SDK 可直接从 `runtime/` 构建和安装。外部 CMake 项目使用
 `find_package(GTraderRuntime CONFIG REQUIRED)` 和 `GTraderRuntime::runtime`。
 构建、版本及支持范围见 [Trading Runtime SDK](runtime/README.md)。
+组件职责和验证标准见 [Runtime 基础架构](docs/architecture/TRADING_RUNTIME_FOUNDATION.md)。
 
 ## 资料基线
 

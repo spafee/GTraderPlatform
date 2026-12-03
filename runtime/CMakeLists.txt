@@ -41,6 +41,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/hot_path_io_guard_v1.hpp
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
     include/gtrader/runtime/in_memory_partition_executor_v1.hpp
+    include/gtrader/runtime/single_producer_admission_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
   install(EXPORT GTraderRuntimeTargets
     NAMESPACE GTraderRuntime::
@@ -60,7 +61,8 @@ endif()
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   foreach(test_name IN ITEMS in_memory_partition_executor_v1
                              in_memory_partition_event_loop_v1
-                             bounded_spsc_queue_v1)
+                             bounded_spsc_queue_v1
+                             single_producer_admission_v1)
     add_executable(gtrader_${test_name}_test "tests/${test_name}_test.cpp")
     target_link_libraries(gtrader_${test_name}_test PRIVATE GTraderRuntime::runtime)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
