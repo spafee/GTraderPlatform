@@ -53,6 +53,8 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/single_producer_admission_v1.hpp
     include/gtrader/runtime/stream_message_port_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
+  install(FILES include/gtrader/runtime/detail/message_byte_order_v1.hpp
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime/detail")
   install(EXPORT GTraderRuntimeTargets
     NAMESPACE GTraderRuntime::
     DESTINATION "${runtime_package_dir}")

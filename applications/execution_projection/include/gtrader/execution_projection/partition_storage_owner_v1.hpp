@@ -6,6 +6,7 @@
 #include <gtrader/ems/gateway_claim_queue_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
@@ -146,6 +147,10 @@ public:
   }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
+  // Requires configured GRC2 route proof. The caller owns peer authentication
+  // and retaining a frame under backpressure.
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade_message(
+      const runtime::RuntimeMessageViewV1& message) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
       const runtime::EventEnvelopeV1& envelope) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_grc2(

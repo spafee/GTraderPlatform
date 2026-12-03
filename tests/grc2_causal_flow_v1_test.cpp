@@ -1,3 +1,4 @@
+#include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
@@ -397,6 +398,11 @@ int main(int argc,char** argv) {
   execution_projection::Grc2CommitGateV1 gate(
       state,projection,storage,binding,*predecessor);
   assert(gate.initialize()==execution_projection::Grc2GateInitStatusV1::Ready);
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> fill_payload{};
+  const auto transported=execution::encode_trade_report_message_v1(
+      *fill,stream.epoch,fill_payload);
+  assert(transported && storage.try_submit_trade_message(*transported)==
+         execution_projection::PartitionStorageSubmitStatusV1::Invalid);
   const auto ingress_start=std::chrono::steady_clock::now();
   assert(storage.try_submit_trade(*fill)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);

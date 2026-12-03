@@ -1,3 +1,4 @@
+#include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
@@ -340,6 +341,16 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::try_submit_trade(
   request.id=report.envelope.event_id;
   request.report=report;
   return enqueue(request);
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_trade_message(
+    const runtime::RuntimeMessageViewV1& message) noexcept {
+  if (!config_.route) return PartitionStorageSubmitStatusV1::Invalid;
+  const auto trade=execution::decode_trade_report_message_v1(message);
+  if (!trade || trade->source_epoch!=config_.binding.ingress_genesis.stream.epoch)
+    return PartitionStorageSubmitStatusV1::Invalid;
+  return try_submit_trade(trade->report);
 }
 
 PartitionStorageSubmitStatusV1

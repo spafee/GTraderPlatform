@@ -1,3 +1,4 @@
+#include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
@@ -9,6 +10,7 @@
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/in_process_message_bus_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -139,6 +141,41 @@ void operator delete(void* value,std::size_t) noexcept {
   std::free(value);
 }
 namespace {
+
+void trade_report_wire_bytes() {
+  const execution::TradeReportV1 original{
+      {10,20,30,40,50,60,70},2,3,4,5,6,7,8,contracts::Side::Sell,9,-17};
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> bytes{};
+  constexpr std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> golden{
+      0,0,0,0,0,0,0,1,
+      0,0,0,0,0,0,0,2,
+      0,0,0,0,0,0,0,3,
+      0,0,0,0,0,0,0,4,
+      0,0,0,0,0,0,0,5,
+      0,0,0,0,0,0,0,6,
+      0,0,0,0,0,0,0,7,
+      0,0,0,0,0,0,0,8,
+      2,
+      0,0,0,0,0,0,0,9,
+      0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xef};
+  const auto encoded=execution::encode_trade_report_message_v1(original,1,bytes);
+  assert(encoded && bytes==golden);
+  const auto decoded=execution::decode_trade_report_message_v1(
+      {original.envelope,execution::kTradeReportMessageKindV1,golden});
+  assert(decoded && decoded->source_epoch==1 &&
+         decoded->report.venue_session_id==6 && decoded->report.price_ticks==-17 &&
+         decoded->report.side==contracts::Side::Sell && decoded->report.quantity_lots==9 &&
+         decoded->report.envelope.causation_id==70);
+  auto invalid=*encoded;
+  ++invalid.kind;
+  assert(!execution::decode_trade_report_message_v1(invalid));
+  invalid=*encoded;
+  invalid.payload=invalid.payload.first(bytes.size()-1);
+  assert(!execution::decode_trade_report_message_v1(invalid));
+  assert(!execution::encode_trade_report_message_v1(original,0,bytes) && bytes==golden);
+  bytes[7]=0;
+  assert(!execution::decode_trade_report_message_v1(*encoded));
+}
 
 void worker_economic_route_flow() {
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
@@ -350,8 +387,24 @@ void worker_economic_route_flow() {
   const auto fill=gateway_sim::SimulatedGatewayV1::fill(
       handoff->plan,stream,2,702,602,31,4,100);
   assert(fill);
-  assert(storage.try_submit_trade(*fill)==
-         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  const std::array subscriptions{runtime::MessageBusSubscriptionV1{
+      stream.tenant_id,execution::kTradeReportMessageKindV1,1}};
+  runtime::InProcessMessageBusV1 trade_bus(subscriptions);
+  assert(trade_bus.bind_producer()==runtime::QueueStatusV1::Ok &&
+         trade_bus.bind_consumer(0)==runtime::QueueStatusV1::Ok);
+  const auto transfer_trade=[&](execution_projection::AsyncPartitionStorageOwnerV1& owner,
+                                const execution::TradeReportV1& report) {
+    std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+    const auto message=execution::encode_trade_report_message_v1(report,stream.epoch,payload);
+    assert(message &&
+           trade_bus.try_publish(*message)==runtime::MessageBusPublishStatusV1::Published);
+    const auto received=trade_bus.front(0);
+    assert(received.status==runtime::QueueStatusV1::Ok &&
+           owner.try_submit_trade_message(received.message)==
+               execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    assert(trade_bus.discard_front(0)==runtime::QueueStatusV1::Ok);
+  };
+  transfer_trade(storage,*fill);
   const auto fill_done=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return storage.try_poll(); });
@@ -575,8 +628,12 @@ void worker_economic_route_flow() {
       replay_handoff->plan,stream,3,703,603,31,1,100);
   assert(wrong_session);
   wrong_session->venue_session_id=32;
-  assert(replay_storage.try_submit_trade(*wrong_session)==
-         execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> wire{};
+  const auto wrong_epoch=execution::encode_trade_report_message_v1(
+      *wrong_session,stream.epoch+1,wire);
+  assert(wrong_epoch && replay_storage.try_submit_trade_message(*wrong_epoch)==
+         execution_projection::PartitionStorageSubmitStatusV1::Invalid);
+  transfer_trade(replay_storage,*wrong_session);
   const auto rejected=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return replay_storage.try_poll(); });
@@ -625,6 +682,7 @@ void worker_economic_route_flow() {
 }
 
 int main() {
+  trade_report_wire_bytes();
   char name[]="/tmp/gtrader-grc2-route-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
