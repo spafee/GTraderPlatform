@@ -69,6 +69,10 @@ template<class T,class Index=std::uint64_t> class BoundedSpscQueueV1 {
       return QueueStatusV1::Full;
     return QueueStatusV1::Ok;
   }
+  void retire_front(Index head) noexcept {
+    slots_[static_cast<std::size_t>(head)%slots_.size()].reset();
+    head_.store(static_cast<Index>(head+1),std::memory_order_release);
+  }
 
 public:
   explicit BoundedSpscQueueV1(std::size_t capacity)
@@ -181,7 +185,7 @@ public:
     return QueueStatusV1::Ok;
   }
 
-  // Consumer-only view; the pointer expires on this consumer's next take.
+  // Consumer-only view. Take or discard invalidates the pointer.
   [[nodiscard]] QueueFrontResultV1<T> front() noexcept {
     if (!valid_) return {QueueStatusV1::InvalidConfig,nullptr};
     if (!on_consumer()) return {QueueStatusV1::WrongThread,nullptr};
@@ -199,9 +203,15 @@ public:
     const auto head=head_.load(std::memory_order_relaxed);
     auto& slot=slots_[static_cast<std::size_t>(head)%slots_.size()];
     std::optional<T> value(std::in_place,std::move(*slot));
-    slot.reset();
-    head_.store(static_cast<Index>(head+1),std::memory_order_release);
+    retire_front(head);
     return {QueueStatusV1::Ok,std::move(value)};
+  }
+
+  [[nodiscard]] QueueStatusV1 discard_front() noexcept {
+    const auto status=front().status;
+    if (status==QueueStatusV1::Ok)
+      retire_front(head_.load(std::memory_order_relaxed));
+    return status;
   }
 
   [[nodiscard]] std::size_t pending() const noexcept {

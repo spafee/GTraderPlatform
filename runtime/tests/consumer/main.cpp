@@ -1,5 +1,6 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
@@ -23,6 +24,14 @@ int main() {
       decode_runtime_message_v1(frame).status!=MessageWireStatusV1::Ok ||
       invalid_port.poll_send()!=StreamMessageStatusV1::InvalidSocket)
     return 6;
+  const std::array subscriptions{MessageBusSubscriptionV1{1,1,1}};
+  InProcessMessageBusV1 bus(subscriptions);
+  if (bus.bind_producer()!=QueueStatusV1::Ok ||
+      bus.bind_consumer(0)!=QueueStatusV1::Ok ||
+      bus.try_publish({event,1,{}})!=MessageBusPublishStatusV1::Published ||
+      bus.front(0).status!=QueueStatusV1::Ok ||
+      bus.discard_front(0)!=QueueStatusV1::Ok)
+    return 7;
   if (queue.bind_producer()!=QueueStatusV1::Ok ||
       queue.bind_consumer()!=QueueStatusV1::Ok ||
       queue.try_emplace(event)!=QueueStatusV1::Ok)

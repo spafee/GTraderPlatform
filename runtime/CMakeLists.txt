@@ -14,6 +14,7 @@ include(GNUInstallDirs)
 add_library(gtrader_partition_runtime STATIC
   src/in_memory_partition_executor_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
+  src/in_process_message_bus_v1.cpp
   src/hot_path_io_guard_v1.cpp
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
@@ -45,6 +46,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/hot_path_io_guard_v1.hpp
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
     include/gtrader/runtime/in_memory_partition_executor_v1.hpp
+    include/gtrader/runtime/in_process_message_bus_v1.hpp
     include/gtrader/runtime/journal_file_io_v1.hpp
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
@@ -74,6 +76,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              journal_file_io_v1
                              journal_replay_v1
                              message_wire_v1
+                             in_process_message_bus_v1
                              stream_message_port_v1)
     add_executable(gtrader_${test_name}_test "tests/${test_name}_test.cpp")
     target_link_libraries(gtrader_${test_name}_test PRIVATE GTraderRuntime::runtime)

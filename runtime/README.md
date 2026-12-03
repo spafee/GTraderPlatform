@@ -55,3 +55,9 @@ nonblocking. A worker owns the port, buffers one message in each direction
 and polls it outside the trading owner tick. Send completion confirms local
 socket acceptance. The application supplies peer authentication and its own
 business acknowledgement.
+
+`InProcessMessageBusV1` publishes the same message frame to fixed subscriptions
+by tenant and message kind. Each subscription has one bound consumer and a
+configured number of slots. If one matching subscription is full, the producer
+can retry the whole publication after consumers free space. Consumers hold a
+borrowed view until they discard the message.

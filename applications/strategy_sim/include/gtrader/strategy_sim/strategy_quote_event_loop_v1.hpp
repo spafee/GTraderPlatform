@@ -2,6 +2,7 @@
 
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 
 #include <array>
@@ -81,6 +82,10 @@ public:
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns) noexcept;
+  // A transport producer calls this with a message from its authorized source.
+  // The message is copied on acceptance and can be retried on backpressure.
+  [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit_message(
+      const runtime::RuntimeMessageViewV1& message) noexcept;
   // Owner-side request. Continue ticking and taking results through Stopped.
   // stop() joins the worker after both endpoints have quiesced.
   [[nodiscard]] bool request_stop() noexcept { return loop_.request_stop(); }

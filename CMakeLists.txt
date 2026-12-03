@@ -253,6 +253,7 @@ target_link_libraries(gtrader_source_retirement_sim PUBLIC
   gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
 add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp
+  applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
   applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
 target_include_directories(gtrader_strategy_sim PUBLIC
@@ -350,6 +351,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME grc2_causal_flow_v1
     COMMAND gtrader_grc2_causal_flow_v1_test)
+  foreach(delivery IN ITEMS bus unix tcp)
+    add_test(NAME "grc2_causal_flow_quote_${delivery}_v1"
+      COMMAND gtrader_grc2_causal_flow_v1_test "${delivery}")
+  endforeach()
   add_executable(gtrader_ingress_projection_bridge_v1_test
     tests/ingress_projection_bridge_v1_test.cpp)
   target_link_libraries(gtrader_ingress_projection_bridge_v1_test PRIVATE
@@ -687,6 +692,15 @@ if(BUILD_TESTING)
     gtrader_strategy_sim)
   add_test(NAME strategy_intent_v1
     COMMAND gtrader_strategy_intent_v1_test)
+  add_executable(gtrader_strategy_quote_message_v1_test
+    tests/strategy_quote_message_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_quote_message_v1_test PRIVATE
+    gtrader_strategy_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_quote_message_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_quote_message_v1 COMMAND gtrader_strategy_quote_message_v1_test)
   add_executable(gtrader_market_reference_v1_test
     tests/market_reference_v1_test.cpp)
   target_link_libraries(gtrader_market_reference_v1_test PRIVATE
