@@ -56,10 +56,11 @@ stays the source event identity and sequence. The payload is eight big-endian
 `u64` fields (source epoch, execution ID, order ID and revision, account,
 venue session, venue and instrument), a side byte, quantity as `u64` and
 price as signed 64-bit ticks. The GRC2 storage owner checks the source epoch
-and submits to its existing Ingress path. The journal and route proof still
-control economic admission and the durable acknowledgement. The offline
-acceptance routes Gateway fills through the bus and checks valid recovery,
-wrong-epoch rejection and wrong-session raw quarantine across restart.
+and requires route wiring before queuing a transport message. The worker
+records the raw report and verifies the route proof before economic admission.
+The offline acceptance routes Gateway fills through the bus and checks valid
+recovery, wrong-epoch rejection, rejection without route wiring, and
+wrong-session raw quarantine across restart.
 
 Network access
 outside local test processes requires a separately configured authenticated

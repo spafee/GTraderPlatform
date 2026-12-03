@@ -346,6 +346,7 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::try_submit_trade(
 PartitionStorageSubmitStatusV1
 AsyncPartitionStorageOwnerV1::try_submit_trade_message(
     const runtime::RuntimeMessageViewV1& message) noexcept {
+  if (!config_.route) return PartitionStorageSubmitStatusV1::Invalid;
   const auto trade=execution::decode_trade_report_message_v1(message);
   if (!trade || trade->source_epoch!=config_.binding.ingress_genesis.stream.epoch)
     return PartitionStorageSubmitStatusV1::Invalid;

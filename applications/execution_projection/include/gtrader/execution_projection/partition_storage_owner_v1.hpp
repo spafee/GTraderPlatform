@@ -147,7 +147,8 @@ public:
   }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
-  // The caller owns authentication and retaining a frame under backpressure.
+  // Requires configured GRC2 route proof. The caller owns peer authentication
+  // and retaining a frame under backpressure.
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade_message(
       const runtime::RuntimeMessageViewV1& message) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
