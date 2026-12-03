@@ -748,7 +748,7 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
 enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
   RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim,
-  PromotedReady
+  PromotedReady,PromotedIngressTamper,PromotedWrongSession
 };
 
 struct RolloutArtifacts {
@@ -774,6 +774,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 bool verify_settlement=false,
                                 std::optional<RolloutArtifacts> rollout_artifacts={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
+  const bool promoted_mode=candidate_mode==CandidateMode::PromotedReady ||
+      candidate_mode==CandidateMode::PromotedIngressTamper ||
+      candidate_mode==CandidateMode::PromotedWrongSession;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -841,7 +844,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     initial_approval=approve_rollout_stage(ledger,canary_approval_path,
         {2,2,strategy_sim::RolloutStageV1::OfflineCanaryVetoOnly,
          rollout_cohort,rollout_digest});
-    if (candidate_mode==CandidateMode::PromotedReady) {
+    if (promoted_mode) {
       active_approval_path=dir/"approved-promoted.gra";
       initial_approval=approve_rollout_stage(ledger,active_approval_path,
           {3,3,strategy_sim::RolloutStageV1::OfflinePromoted,
@@ -855,7 +858,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (rollout_artifacts)
     assert(strategy.configure_rollout(
         {active_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper,
-         candidate_mode==CandidateMode::PromotedReady ?
+         promoted_mode ?
              dir/"plugin.gqp" : std::filesystem::path{}}));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
@@ -882,7 +885,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(worker.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
       return worker.try_take();
     });
-    const bool promoted=candidate_mode==CandidateMode::PromotedReady &&
+    const bool promoted=promoted_mode &&
                         top.sequence==3;
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
@@ -910,7 +913,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (scenario==WorkerFlow::OwnerRecovery) {
     candidate_after_restart=record_candidate(strategy,third_quote,107);
   }
-  if (candidate_mode==CandidateMode::PromotedReady)
+  if (promoted_mode)
     candidate=record_candidate(strategy,third_quote,107);
 
   const auto preload=[](trading_sim::PreallocatedRiskOmsV1& state) {
@@ -956,7 +959,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
-  if (candidate_mode==CandidateMode::PromotedReady) {
+  if (promoted_mode) {
     std::array<std::uint8_t,276> qd_header{};
     const int qd_fd=::open(config.route->decision_path.c_str(),O_RDONLY|O_CLOEXEC);
     struct stat qd_info{};
@@ -973,7 +976,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool replace_at_activation=scenario==WorkerFlow::OwnerLiveRecoveryReplaced;
   const bool resume_live=scenario==WorkerFlow::OwnerLiveRecovery || replace_at_activation;
   if (live)
-    config.route->live_candidate_bytes=candidate_mode==CandidateMode::PromotedReady ?
+    config.route->live_candidate_bytes=promoted_mode ?
         8192 : resume_live ? 4096 :
         candidate_c.fresh_candidate->receipt.prefix_size();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
@@ -1217,7 +1220,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     using Submit=execution_projection::PartitionStorageSubmitStatusV1;
     using Completion=execution_projection::PartitionStorageCompletionV1;
     using Status=execution_projection::PartitionStorageCompletionStatusV1;
-    if (candidate_mode==CandidateMode::PromotedReady) {
+    if (promoted_mode) {
       const auto& promoted=*candidate.promoted_candidate;
       assert(promoted.raw_record);
       assert(storage.try_submit_promoted_route_ready(86,
@@ -1251,6 +1254,41 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           [&] { return gateway.try_poll(); });
       assert(routed && routed->plan.plan_id==86 &&
              routed->plan.expected_venue_session_id==31);
+      const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+          routed->plan,stream,2,702,602,31,4,100);
+      if (candidate_mode==CandidateMode::PromotedIngressTamper ||
+          candidate_mode==CandidateMode::PromotedWrongSession) {
+        if (candidate_mode==CandidateMode::PromotedIngressTamper) {
+          const auto replacement=dir/"replaced-promotion.gqp";
+          assert(std::filesystem::copy_file(config.route->promotion_path,replacement));
+          std::filesystem::rename(replacement,config.route->promotion_path);
+        }
+        assert(fill);
+        auto rejected_fill=*fill;
+        if (candidate_mode==CandidateMode::PromotedWrongSession)
+          ++rejected_fill.venue_session_id;
+        assert(storage.try_submit_trade(rejected_fill)==Submit::Accepted);
+        const auto rejected=wait_for<Completion>([&] { return storage.try_poll(); });
+        assert(rejected && rejected->status==Status::Unavailable &&
+               rejected->ingress && !rejected->resolved &&
+               rejected->ingress->status==
+                   execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
+               state.position_lots(1,10,99)==0 &&
+               state.reserved_lots({1,10,99})==4);
+        storage.stop();
+        gateway.stop();
+        assert(!strategy.stop());
+        std::filesystem::remove_all(dir);
+        return;
+      }
+      assert(fill && storage.try_submit_trade(*fill)==Submit::Accepted);
+      const auto classified=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(classified && classified->status==Status::IngressApplied &&
+             classified->resolved);
+      const auto applied=projection.apply(*classified->resolved);
+      assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied &&
+             state.position_lots(1,10,99)==4 &&
+             state.reserved_lots({1,10,99})==0);
       storage.stop();
       gateway.stop();
       assert(!strategy.stop());
@@ -1279,11 +1317,48 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(config.route->recovered_history &&
              config.route->promotion_recovered_history);
       config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+      ems::GatewayClaimQueueV1 recovered_claims(1);
+      config.route->gateway_queue=&recovered_claims;
+      trading_sim::PreallocatedRiskOmsV1 recovered_state(1,2,3,3,5,1,2,1);
+      preload(recovered_state);
+      trading_sim::AsyncRiskOmsJournalWorkerV1 recovered_grc1(
+          grc1_path,{7,11,*fingerprint},2,2,4);
+      trading_sim::CommitGateV1 recovered_old_gate(
+          recovered_state,trading_sim::make_grc1_worker_port(recovered_grc1),7,11);
       execution_projection::AsyncPartitionStorageOwnerV1 recovered(
           config,registry,*manifest);
-      assert(recovered.start()==
-          execution_projection::PartitionStorageStartStatusV1::RecoveryRequired);
+      execution_projection::AppliedIngressProjectionV1 recovered_projection(
+          recovered_state,stream,source_file);
+      execution_projection::Grc2CommitGateV1 recovered_gate(
+          recovered_state,recovered_projection,recovered,binding,*predecessor);
+      execution_projection::CausalRecoveryV1 recovery(
+          recovered_state,recovered_old_gate,recovered_grc1,recovered,
+          recovered_projection,recovered_gate,binding,config.route->gro2_path,
+          registry,*manifest);
+      assert(recovery.recover(
+          execution_projection::CausalRecoveryCaptureV1::SettlementEvidence)==
+          execution_projection::CausalRecoveryStatusV1::Ready);
+      assert(recovered_state.position_lots(1,10,99)==4 &&
+             recovered_state.reserved_lots({1,10,99})==0);
+      const auto* settlement_evidence=recovery.settlement_evidence();
+      assert(settlement_evidence && settlement_evidence->fills().size()==1);
+      settlement::DurableSettlementInboxV1 inbox(
+          dir/"promoted.gsi",18,{stream,source_file},
+          settlement::SettlementInboxOpenModeV1::CreateNew);
+      assert(inbox.deliver(*settlement_evidence).status==
+             settlement::SettlementInboxStatusV1::Committed);
       recovered.stop();
+      const auto saved_promotion=config.route->promotion_path.string()+".recovery";
+      std::filesystem::rename(config.route->promotion_path,saved_promotion);
+      assert(std::filesystem::copy_file(saved_promotion,
+                                        config.route->promotion_path));
+      execution_projection::AsyncPartitionStorageOwnerV1 replaced_history(
+          config,registry,*manifest);
+      assert(replaced_history.start()==
+          execution_projection::PartitionStorageStartStatusV1::RouteUnavailable);
+      replaced_history.stop();
+      std::filesystem::remove(config.route->promotion_path);
+      std::filesystem::rename(saved_promotion,config.route->promotion_path);
       auto legacy=config;
       legacy.route->gro2_path=dir/"legacy-only.gro2";
       {
@@ -1300,7 +1375,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       execution_projection::AsyncPartitionStorageOwnerV1 legacy_owner(
           legacy,registry,*manifest);
       assert(legacy_owner.start()==
-          execution_projection::PartitionStorageStartStatusV1::RecoveryRequired);
+          execution_projection::PartitionStorageStartStatusV1::RouteUnavailable);
       legacy_owner.stop();
       auto missing_gqp=config;
       missing_gqp.route->promotion_recovered_history.reset();
@@ -1987,9 +2062,14 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
           CandidateMode::Live,true,RolloutArtifacts{argv[2],argv[3]});
     else {
-      assert(mode=="owner-promoted-ready");
+      assert(mode=="owner-promoted-ready" ||
+             mode=="owner-promoted-ingress-tamper" ||
+             mode=="owner-promoted-wrong-session");
       worker_economic_route_flow(WorkerFlow::Manual,{},
-          CandidateMode::PromotedReady,false,
+          mode=="owner-promoted-ready" ? CandidateMode::PromotedReady :
+          mode=="owner-promoted-ingress-tamper" ?
+              CandidateMode::PromotedIngressTamper :
+              CandidateMode::PromotedWrongSession,false,
           RolloutArtifacts{argv[2],argv[3]});
     }
     return 0;

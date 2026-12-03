@@ -127,7 +127,7 @@ public:
   session_bound_unknown_plan_for_source(
       std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;
-  // Captures durable V3 or V4 route evidence for an already classified fill
+  // Captures durable V3, V4, or V5 route evidence for an already classified fill
   // during recovery. It cannot authorize a new Gateway claim or ingress fact.
   [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
   settlement_evidence_for_source(std::uint64_t plan_id,
