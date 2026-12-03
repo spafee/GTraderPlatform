@@ -397,7 +397,7 @@ int main() {
   const auto unknown_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
   bytes.resize(100);
-  bytes[9]=8;
+  bytes[9]=9;
   {
     std::ofstream output(unknown_path,std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()),100);
