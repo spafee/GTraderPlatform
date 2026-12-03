@@ -162,7 +162,8 @@ add_library(gtrader_settlement_handoff STATIC
 target_include_directories(gtrader_settlement_handoff PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/settlement_handoff/include")
 target_link_libraries(gtrader_settlement_handoff PUBLIC
-  gtrader_position_projection)
+  gtrader_position_projection gtrader_trading_sim PRIVATE
+  gtrader_execution_projection_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_settlement_handoff PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -327,7 +328,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_grc2_route_outbox_v1_test
     tests/grc2_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_grc2_route_outbox_v1_test PRIVATE
-    gtrader_execution_projection_sim gtrader_gateway_sim)
+    gtrader_execution_projection_sim gtrader_gateway_sim gtrader_settlement_handoff)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_grc2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -342,6 +343,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
   add_test(NAME owner_causal_execution_loop_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
+  add_test(NAME causal_settlement_wrong_session_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME owner_causal_execution_loop_wrong_candidate_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-candidate)
   add_test(NAME owner_causal_execution_loop_wrong_binding_v1

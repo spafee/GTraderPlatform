@@ -96,6 +96,9 @@ bool CausalRecoveryV1::seal_settlement_evidence(
       storage_.config_.grc1_path);
   batch.manifest_path_=manifest_.path();
   batch.registry_path_=registry_.path();
+  batch.prefixes_.reserve(storage_.recovered_source_cuts_.size());
+  for (const auto& source:storage_.recovered_source_cuts_)
+    batch.prefixes_.push_back(source.prefix);
   batch.fills_=std::move(storage_.settlement_fills_);
   settlement_evidence_=std::move(batch);
   return true;

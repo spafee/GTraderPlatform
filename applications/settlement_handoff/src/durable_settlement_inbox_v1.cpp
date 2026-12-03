@@ -1,4 +1,5 @@
 #include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
+#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -21,10 +22,10 @@ using Fields=std::span<const std::uint8_t>;
 using Source=positions::PositionSnapshotSourceV2;
 using Token=positions::PositionSnapshotTokenV2;
 constexpr std::uint64_t kFileMagic=0x31495347; // GSI1
+constexpr std::uint64_t kCausalFileMagic=0x32495347; // GSI2
 constexpr std::uint64_t kFrameMagic=0x31565347; // GSV1
 constexpr std::uint64_t kCommit=0x31524347; // GCR1
 constexpr std::size_t kWord=8;
-constexpr std::size_t kHeaderSize=8*kWord;
 constexpr std::size_t kFrameHeaderSize=3*kWord;
 constexpr std::size_t kFrameTailSize=2*kWord;
 constexpr std::size_t kMaxPayload=4*1024*1024;
@@ -329,6 +330,242 @@ std::optional<View> parse_payload(Fields bytes) {
   return view;
 }
 
+// The causal payload preserves source prefixes in producer order and the exact
+// verified route frames. Paths and the partition/source binding stay fixed.
+constexpr auto kCausalPrefixSize=2*kWord;
+constexpr auto kCausalFillSize=22*kWord+2*ems::Gro2FrameV1{}.size()+
+                               trading_sim::Grc2FrameV1{}.size();
+constexpr auto kMaxCausalBinding=32*1024;
+
+struct CausalParts {
+  Cut cut{};
+  std::uint64_t sequence{};
+  Fields binding,prefixes,fills;
+};
+
+Fields take(Reader& reader,std::size_t count) {
+  if (reader.remaining.size()<count) return {};
+  const auto value=reader.remaining.first(count);
+  reader.remaining=reader.remaining.subspan(count);
+  return value;
+}
+
+std::optional<CausalParts> causal_parts(Fields body) {
+  Reader reader{body};
+  CausalParts parts;
+  for (auto& word:parts.cut)
+    if (!reader.read(word)) return std::nullopt;
+  std::uint64_t binding_size{},count{};
+  if (!parts.cut[1] || !parts.cut[2] || parts.cut[3]>UINT32_MAX ||
+      !reader.read(parts.sequence) || !parts.sequence ||
+      parts.sequence>kMaxPayload/kCausalPrefixSize ||
+      !reader.read(binding_size) || !binding_size || binding_size>kMaxCausalBinding)
+    return std::nullopt;
+  parts.binding=take(reader,static_cast<std::size_t>(binding_size));
+  parts.prefixes=take(reader,static_cast<std::size_t>(parts.sequence)*kCausalPrefixSize);
+  if (parts.binding.empty() || parts.prefixes.empty() ||
+      !reader.read(count) || !count || count>kMaxLines ||
+      count>kMaxPayload/kCausalFillSize ||
+      reader.remaining.size()!=count*kCausalFillSize) return std::nullopt;
+  parts.fills=reader.remaining;
+  return parts;
+}
+
+bool put_path(Bytes& out,const std::filesystem::path& path) {
+  const auto& name=path.native();
+  if (name.empty() || name.size()>4096 || name.find('\0')!=std::string::npos)
+    return false;
+  put(out,name.size());
+  out.insert(out.end(),name.begin(),name.end());
+  return true;
+}
+
+std::optional<Bytes> causal_payload(
+    const execution_projection::CausalSettlementEvidenceBatchV1& evidence) {
+  const auto& cut=evidence.source_cut();
+  const auto fills=evidence.fills();
+  const auto prefixes=evidence.prefixes();
+  if (prefixes.size()!=cut.sequence || !cut.sequence ||
+      prefixes.size()>kMaxPayload/kCausalPrefixSize ||
+      fills.empty() || fills.size()>kMaxLines ||
+      fills.size()>kMaxPayload/kCausalFillSize)
+    return std::nullopt;
+
+  const auto& binding=evidence.binding();
+  const auto& predecessor=binding.predecessor;
+  const auto& authority=binding.source_authority;
+  const auto& first=fills.front().route;
+  Bytes bound;
+  encode(bound,std::tuple{binding.identity.partition,binding.identity.epoch,
+      binding.identity.preload_fingerprint,predecessor.file.device,
+      predecessor.file.inode,predecessor.sequence,predecessor.byte_size,
+      predecessor.prefix_crc32,authority.manifest_generation,authority.manifest_device,
+      authority.manifest_inode,authority.manifest_checksum,authority.registry_device,
+      authority.registry_inode,authority.registry_byte_size,authority.registry_prefix_crc32,
+      authority.manifest_path_hash,authority.registry_path_hash});
+  for (const auto* path:{&evidence.ingress_path(),&evidence.grc2_path(),
+                        &evidence.source_witness_path(),&evidence.manifest_path(),
+                        &evidence.registry_path(),&first.gro2.path,&first.decision.path,
+                        &first.decision.reference_cut.path}) {
+    if (!put_path(bound,*path)) return std::nullopt;
+  }
+  if (bound.size()>kMaxCausalBinding || 7*kWord+bound.size()+
+      prefixes.size()*kCausalPrefixSize+fills.size()*kCausalFillSize>kMaxPayload)
+    return std::nullopt;
+
+  Bytes out;
+  encode(out,std::tuple{cut.file.device,cut.file.inode,cut.byte_size,cut.prefix_crc32,
+                       cut.sequence,bound.size()});
+  out.insert(out.end(),bound.begin(),bound.end());
+  for (std::size_t i=0;i<prefixes.size();++i) {
+    const auto& prefix=prefixes[i];
+    if (prefix.sequence!=i+1) return std::nullopt;
+    encode(out,std::tuple{prefix.byte_size,prefix.crc32});
+  }
+  put(out,fills.size());
+  for (const auto& fill:fills) {
+    const auto& route=fill.route;
+    const auto& receipt=route.decision;
+    const auto& fields=route.gro2.ready.fields;
+    const auto sequence=fill.report.envelope.producer_sequence;
+    if (!sequence || sequence>prefixes.size() ||
+        fill.source.prefix.sequence!=sequence ||
+        fill.source.prefix.byte_size!=prefixes[sequence-1].byte_size ||
+        fill.source.prefix.crc32!=prefixes[sequence-1].crc32 ||
+        route.gro2.path!=first.gro2.path || receipt.path!=first.decision.path ||
+        receipt.reference_cut.path!=first.decision.reference_cut.path ||
+        fields[17]!=route.causal.byte_cut || fields[18]!=route.causal.device ||
+        fields[19]!=route.causal.inode || fields[20]!=route.causal.frame_crc ||
+        fields[21]!=route.causal.prefix_crc || fields[24]!=receipt.device ||
+        fields[25]!=receipt.inode || fields[26]!=receipt.record_index ||
+        fields[27]!=receipt.frame_crc ||
+        fields[28]!=strategy_sim::candidate_receipt_fingerprint(receipt))
+      return std::nullopt;
+    const auto grc2=trading_sim::encode_grc2(route.causal.record);
+    const auto ready=ems::encode_gro2(route.gro2.ready);
+    const auto unknown=ems::encode_gro2(route.gro2.unknown);
+    if (!grc2 || !ready || !unknown) return std::nullopt;
+    encode(out,trade_fields(fill.report));
+    encode(out,std::tuple{route.gro2.device,route.gro2.inode,
+                          route.gro2.ready_offset,route.gro2.unknown_offset});
+    out.insert(out.end(),grc2->begin(),grc2->end());
+    out.insert(out.end(),ready->begin(),ready->end());
+    out.insert(out.end(),unknown->begin(),unknown->end());
+  }
+  return out;
+}
+
+bool valid_causal_route(Reader& fill,const execution::TradeReportV1& report,
+    const CausalSettlementInboxSourceV1& source,Fields prefixes) {
+  std::array<std::uint64_t,4> gro2{};
+  for (auto& word:gro2)
+    if (!fill.read(word)) return false;
+  constexpr auto kGro2Size=ems::Gro2FrameV1{}.size();
+  const auto grc2=take(fill,trading_sim::Grc2FrameV1{}.size());
+  const auto ready=ems::decode_gro2(take(fill,kGro2Size));
+  const auto unknown=ems::decode_gro2(take(fill,kGro2Size));
+  if (!gro2[1] || gro2[2]>=gro2[3] || gro2[2]%kGro2Size || gro2[3]%kGro2Size ||
+      !ready || !unknown || ready->kind!=ems::Gro2KindV1::Ready ||
+      unknown->kind!=ems::Gro2KindV1::Unknown ||
+      ready->version!=3 || unknown->version!=3 ||
+      ready->fields[0]!=unknown->fields[0]) return false;
+  const auto& f=ready->fields;
+  const auto record=trading_sim::decode_grc2(grc2,{f[13],f[14],f[15]},f[16]);
+  const auto& event=report.envelope;
+  if (!record || record->prepared_status!=trading_sim::RiskOmsStatusV1::Ready ||
+      record->prospective_token!=f[10] ||
+      stream_key(record->ingress.stream)!=stream_key(source.stream) ||
+      record->ingress.file.device!=source.file.device ||
+      record->ingress.file.inode!=source.file.inode ||
+      !record->ingress.sequence || record->ingress.sequence>=event.producer_sequence ||
+      f[0]!=event.correlation_id || f[2]!=event.tenant_id ||
+      f[3]!=report.account_id || f[4]!=report.order_id ||
+      f[5]!=report.order_revision || f[7]!=report.venue_id ||
+      f[8]!=report.instrument_id || f[9]<report.quantity_lots ||
+      f[11]!=static_cast<std::uint8_t>(report.side) ||
+      f[46]!=report.venue_session_id) return false;
+  const auto& command=record->command;
+  const auto& intent=command.intent;
+  const auto price=std::bit_cast<std::int64_t>(f[12]);
+  if (f[1]!=intent.intent_id || f[2]!=intent.tenant_id || f[3]!=intent.account_id ||
+      f[4]!=command.order_id || f[5]!=command.order_revision ||
+      f[6]!=command.reservation_id || f[7]!=intent.venue_id ||
+      f[8]!=intent.instrument_id || f[9]!=intent.open_quantity_lots ||
+      f[11]!=static_cast<std::uint8_t>(intent.side) || price!=intent.limit_price_ticks ||
+      f[22]!=command.risk_command_id || f[23]!=command.oms_command_id ||
+      (report.side==contracts::Side::Buy ? report.price_ticks>price
+                                        : report.price_ticks<price))
+    return false;
+  const auto admission_prefix=prefixes.subspan(
+      static_cast<std::size_t>(record->ingress.sequence-1)*kCausalPrefixSize);
+  return get(admission_prefix)==record->ingress.byte_size &&
+         get(admission_prefix.subspan(kWord))==record->ingress.prefix_crc32;
+}
+
+std::optional<View> parse_causal_view(Fields body,
+    const CausalSettlementInboxSourceV1& source) {
+  const auto parts=causal_parts(body);
+  if (!parts || parts->cut[0]!=source.file.device || parts->cut[1]!=source.file.inode)
+    return std::nullopt;
+  std::uint64_t offset{};
+  auto prefixes=parts->prefixes;
+  while (!prefixes.empty()) {
+    const auto size=get(prefixes);
+    const auto checksum=get(prefixes.subspan(kWord));
+    if (size<=offset || checksum>UINT32_MAX) return std::nullopt;
+    offset=size;
+    prefixes=prefixes.subspan(kCausalPrefixSize);
+    if (prefixes.empty() && (size!=parts->cut[2] || checksum!=parts->cut[3]))
+      return std::nullopt;
+  }
+
+  View view{parts->cut,{}};
+  view.lines.reserve(parts->fills.size()/kCausalFillSize);
+  Reader fills{parts->fills};
+  std::uint64_t last_sequence{};
+  while (!fills.remaining.empty()) {
+    Reader row{take(fills,kCausalFillSize)};
+    execution::TradeReportV1 report;
+    if (!decode(row,trade_fields(report))) return std::nullopt;
+    const auto& e=report.envelope;
+    if (!e.valid() || e.tenant_id!=source.stream.tenant_id ||
+        e.producer_id!=source.stream.producer_id ||
+        e.partition_key!=source.stream.partition_key ||
+        e.producer_sequence<=last_sequence || e.producer_sequence>parts->sequence ||
+        !report.execution_id || !report.quantity_lots || report.price_ticks<=0 ||
+        (report.side!=contracts::Side::Buy && report.side!=contracts::Side::Sell) ||
+        !valid_causal_route(row,report,source,parts->prefixes)) return std::nullopt;
+    last_sequence=e.producer_sequence;
+    view.lines.push_back({report,source.stream.epoch,report.quantity_lots,
+                          report.price_ticks,{}});
+  }
+
+  const auto key=[](const SettlementExecutionLineV1& line) {
+    return target(line.original);
+  };
+  std::ranges::sort(view.lines,std::less<>{},key);
+  if (std::ranges::adjacent_find(view.lines,[](const auto& left,const auto& right) {
+        return left.tie()==right.tie();
+      },key)!=view.lines.end()) return std::nullopt;
+  return view;
+}
+
+bool causal_follows(Fields before,Fields after) {
+  const auto old=causal_parts(before);
+  const auto next=causal_parts(after);
+  if (!old || !next || old->sequence>=next->sequence ||
+      !std::ranges::equal(old->binding,next->binding) ||
+      !std::ranges::equal(old->prefixes,next->prefixes.first(old->prefixes.size())) ||
+      old->fills.size()>next->fills.size() ||
+      !std::ranges::equal(old->fills,next->fills.first(old->fills.size())))
+    return false;
+  if (old->fills.size()==next->fills.size()) return true;
+  Reader first_new{next->fills.subspan(old->fills.size(),kCausalFillSize)};
+  execution::TradeReportV1 report;
+  return decode(first_new,trade_fields(report)) &&
+         report.envelope.producer_sequence>old->sequence;
+}
+
 bool follows(const std::vector<SettlementExecutionLineV1>& older,
              const std::vector<SettlementExecutionLineV1>& newer) {
   auto next=newer.begin();
@@ -349,10 +586,13 @@ bool follows(const std::vector<SettlementExecutionLineV1>& older,
 
 Bytes file_header(std::uint64_t consumer,
                   const std::array<std::uint64_t,2>& checkpoint,
-                  const std::array<std::uint64_t,2>& inbox) {
+                  const std::array<std::uint64_t,2>& inbox,
+                  const std::optional<CausalSettlementInboxSourceV1>& causal) {
   Bytes header;
-  encode(header,std::tuple{kFileMagic,std::uint64_t{1},consumer,
+  encode(header,std::tuple{causal ? kCausalFileMagic : kFileMagic,
+                          causal ? std::uint64_t{2} : std::uint64_t{1},consumer,
                           checkpoint[0],checkpoint[1],inbox[0],inbox[1]});
+  if (causal) encode(header,stream_key(causal->stream));
   put(header,crc(header));
   return header;
 }
@@ -452,6 +692,22 @@ DurableSettlementInboxV1::DurableSettlementInboxV1(
     std::function<int(int)> before_sync)
     : path_(std::move(path)),checkpoint_identity_(checkpoint_identity),
       before_sync_(std::move(before_sync)) {
+  open_inbox(consumer_id,mode);
+}
+
+DurableSettlementInboxV1::DurableSettlementInboxV1(
+    std::filesystem::path path,std::uint64_t consumer_id,
+    CausalSettlementInboxSourceV1 source,SettlementInboxOpenModeV1 mode,
+    std::function<int(int)> before_sync)
+    :path_(std::move(path)),checkpoint_identity_{source.file.device,source.file.inode},
+     causal_source_(source),before_sync_(std::move(before_sync)) {
+  const auto& stream=source.stream;
+  if (stream.tenant_id && stream.producer_id && stream.partition_key && stream.epoch)
+    open_inbox(consumer_id,mode);
+}
+
+void DurableSettlementInboxV1::open_inbox(std::uint64_t consumer_id,
+    SettlementInboxOpenModeV1 mode) {
   if (path_.empty() || !consumer_id || !checkpoint_identity_[1]) return;
   runtime::RetirementPublicationFenceV1 fence(owner_pid_);
   const bool create=mode==SettlementInboxOpenModeV1::CreateNew;
@@ -495,7 +751,8 @@ bool DurableSettlementInboxV1::open_file(std::uint64_t consumer_id,bool created)
   if (!size || ::fstat(descriptor_,&held)!=0) return false;
   const auto expected_header=file_header(consumer_id,checkpoint_identity_,
       {static_cast<std::uint64_t>(held.st_dev),
-       static_cast<std::uint64_t>(held.st_ino)});
+       static_cast<std::uint64_t>(held.st_ino)},causal_source_);
+  const auto header_size=expected_header.size();
   if (created) {
     if (*size!=0 || !write_all(descriptor_,expected_header) ||
         !sync(descriptor_))
@@ -503,12 +760,12 @@ bool DurableSettlementInboxV1::open_file(std::uint64_t consumer_id,bool created)
     committed_=expected_header;
     return matches_disk();
   }
-  if (*size<kHeaderSize) return false;
+  if (*size<header_size) return false;
   committed_.resize(*size);
   if (!read_at(descriptor_,0,committed_) || !matches_disk() ||
-      !std::ranges::equal(Fields(committed_).first(kHeaderSize),expected_header))
+      !std::ranges::equal(Fields(committed_).first(header_size),expected_header))
     return false;
-  std::size_t offset=kHeaderSize;
+  std::size_t offset=header_size;
   while (offset<committed_.size()) {
     const auto remaining=Fields(committed_).subspan(offset);
     if (remaining.size()<kFrameHeaderSize) {
@@ -528,11 +785,11 @@ bool DurableSettlementInboxV1::open_file(std::uint64_t consumer_id,bool created)
     const auto tail=remaining.subspan(kFrameHeaderSize+length);
     if (crc(body)!=get(tail) || get(tail.subspan(kWord))!=kCommit)
       return false;
-    auto view=parse_payload(body);
+    auto view=causal_source_ ? parse_causal_view(body,*causal_source_) : parse_payload(body);
     if (!view || view->cut[0]!=checkpoint_identity_[0] ||
         view->cut[1]!=checkpoint_identity_[1] ||
         (!receipts_.empty() && view->cut[2]<=receipts_.rbegin()->first) ||
-        !follows(latest_lines_,view->lines)) return false;
+        !follows(latest_lines_,view->lines) || !preserves_causal_prefix(body)) return false;
     receipts_.emplace(view->cut[2],std::pair{offset+kFrameHeaderSize,length});
     latest_lines_=std::move(view->lines);
     offset+=frame_size;
@@ -547,7 +804,7 @@ bool DurableSettlementInboxV1::open_file(std::uint64_t consumer_id,bool created)
 
 SettlementInboxResultV1 DurableSettlementInboxV1::deliver(
     const SettlementFactHandoffV1& handoff) {
-  if (owner_pid_!=::getpid()) return {};
+  if (causal_source_ || owner_pid_!=::getpid()) return {};
   runtime::RetirementPublicationFenceV1 fence(owner_pid_);
   if (!ready_ || !matches_disk()) {
     ready_=false;
@@ -560,19 +817,53 @@ SettlementInboxResultV1 DurableSettlementInboxV1::deliver(
   if (cut[0]!=checkpoint_identity_[0] || cut[1]!=checkpoint_identity_[1] ||
       !valid_view(cut,token,lines))
     return {SettlementInboxStatusV1::Conflict,{}};
-  const auto body=payload(cut,token,lines);
-  if (const auto previous=receipts_.find(cut[2]); previous!=receipts_.end()) {
+  const auto status=commit_view(cut[2],payload(cut,token,lines),lines);
+  return {status,status==SettlementInboxStatusV1::Committed ||
+                 status==SettlementInboxStatusV1::Replay ? std::optional{cut} : std::nullopt};
+}
+
+CausalSettlementInboxResultV1 DurableSettlementInboxV1::deliver(
+    const execution_projection::CausalSettlementEvidenceBatchV1& evidence) {
+  if (!causal_source_ || owner_pid_!=::getpid()) return {};
+  runtime::RetirementPublicationFenceV1 fence(owner_pid_);
+  if (!ready_ || !matches_disk()) {
+    ready_=false;
+    return {};
+  }
+  const auto& cut=evidence.source_cut();
+  if (stream_key(cut.stream)!=stream_key(causal_source_->stream) ||
+      cut.file.device!=causal_source_->file.device ||
+      cut.file.inode!=causal_source_->file.inode)
+    return {SettlementInboxStatusV1::Conflict,{}};
+  auto body=causal_payload(evidence);
+  if (!body || body->size()>kMaxPayload) return {};
+  auto view=parse_causal_view(*body,*causal_source_);
+  if (!view) return {SettlementInboxStatusV1::Conflict,{}};
+  const auto status=commit_view(cut.byte_size,*body,view->lines);
+  return {status,status==SettlementInboxStatusV1::Committed ||
+                 status==SettlementInboxStatusV1::Replay ? std::optional{cut} : std::nullopt};
+}
+
+bool DurableSettlementInboxV1::preserves_causal_prefix(Fields next) const {
+  if (!causal_source_ || receipts_.empty()) return true;
+  const auto [offset,size]=receipts_.rbegin()->second;
+  return causal_follows(Fields(committed_).subspan(offset,size),next);
+}
+
+SettlementInboxStatusV1 DurableSettlementInboxV1::commit_view(std::uint64_t cut_offset,
+    const Bytes& body,const std::vector<SettlementExecutionLineV1>& lines) {
+  using Status=SettlementInboxStatusV1;
+  if (const auto previous=receipts_.find(cut_offset); previous!=receipts_.end()) {
     const auto [offset,size]=previous->second;
     return std::ranges::equal(Fields(committed_).subspan(offset,size),body)
-        ? SettlementInboxResultV1{SettlementInboxStatusV1::Replay,cut}
-        : SettlementInboxResultV1{SettlementInboxStatusV1::Conflict,{}};
+        ? Status::Replay : Status::Conflict;
   }
-  if ((!receipts_.empty() && cut[2]<=receipts_.rbegin()->first) ||
-      !follows(latest_lines_,lines))
-    return {SettlementInboxStatusV1::Conflict,{}};
+  if ((!receipts_.empty() && cut_offset<=receipts_.rbegin()->first) ||
+      !follows(latest_lines_,lines) || !preserves_causal_prefix(body))
+    return Status::Conflict;
   if (body.size()>kMaxPayload ||
       committed_.size()+kFrameHeaderSize+body.size()+kFrameTailSize>kMaxInbox)
-    return {};
+    return Status::Unavailable;
 
   auto applied_lines=lines;
   Bytes frame;
@@ -588,13 +879,13 @@ SettlementInboxResultV1 DurableSettlementInboxV1::deliver(
   if (!write_all(descriptor_,prepared) || !sync(descriptor_) ||
       !matches_bytes(descriptor_,path_,committed_,prepared) ||
       !write_all(descriptor_,marker) || !sync(descriptor_) ||
-      !matches_bytes(descriptor_,path_,committed_,frame)) return {};
-  receipts_.emplace(cut[2],
+      !matches_bytes(descriptor_,path_,committed_,frame)) return Status::Unavailable;
+  receipts_.emplace(cut_offset,
       std::pair{committed_.size()+kFrameHeaderSize,body.size()});
   committed_.insert(committed_.end(),frame.begin(),frame.end());
   latest_lines_=std::move(applied_lines);
   ready_=true;
-  return {SettlementInboxStatusV1::Committed,cut};
+  return Status::Committed;
 }
 
 std::optional<std::vector<SettlementExecutionLineV1>>

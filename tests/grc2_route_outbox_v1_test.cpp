@@ -1,3 +1,4 @@
+#include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/execution_projection/grc2_trade_stream_ingress_v1.hpp>
@@ -292,7 +293,112 @@ void owner_causal_execution_flow(
          state.order_view(1,903)->executed==0);
 }
 
-void resume_causal_execution_flow(
+std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
+recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest) {
+  using namespace execution_projection;
+  const auto& binding=config.binding;
+  const auto& genesis=binding.ingress_genesis;
+  ems::GatewayClaimQueueV1 claims(1);
+  config.mode=PartitionStorageOpenModeV1::RecoverExisting;
+  config.hooks={};
+  config.route->gateway_queue=&claims;
+  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
+  assert(state.preload_limit({1,10,99},4));
+  assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.seal());
+  trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
+      config.grc1_path,{binding.identity.partition,binding.identity.epoch,
+                        binding.identity.preload_fingerprint},2,2,4);
+  trading_sim::CommitGateV1 old_gate(state,trading_sim::make_grc1_worker_port(grc1),
+      binding.identity.partition,binding.identity.epoch);
+  AsyncPartitionStorageOwnerV1 storage(config,registry,manifest);
+  AppliedIngressProjectionV1 projection(state,genesis.stream,genesis.file);
+  Grc2CommitGateV1 gate(state,projection,storage,binding,binding.predecessor);
+  CausalRecoveryV1 recovery(state,old_gate,grc1,storage,projection,gate,
+      binding,config.route->gro2_path,registry,manifest);
+  assert(recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)==
+         CausalRecoveryStatusV1::Ready);
+  const auto* evidence=recovery.settlement_evidence();
+  assert(evidence);
+  return *evidence;
+}
+
+void causal_settlement_delivery(const std::filesystem::path& dir,
+    const execution_projection::CausalSettlementEvidenceBatchV1& first,
+    const execution_projection::CausalSettlementEvidenceBatchV1& second) {
+  using namespace settlement;
+  using Mode=SettlementInboxOpenModeV1;
+  using Result=SettlementInboxStatusV1;
+  const CausalSettlementInboxSourceV1 source{first.source_cut().stream,
+                                             first.source_cut().file};
+  const auto inbox_path=dir/"causal.gsi";
+  {
+    DurableSettlementInboxV1 inbox(inbox_path,18,source,Mode::CreateNew);
+    const auto committed=inbox.deliver(first);
+    assert(committed.status==Result::Committed &&
+           committed.source_cut==first.source_cut());
+    assert(inbox.deliver(first).status==Result::Replay);
+    auto conflicting=second;
+    // Inject a mismatch into the first (non-economic) classified prefix.
+    auto& old_prefix=const_cast<execution::IngressClassifiedPrefixCutV1&>(
+        conflicting.prefixes().front());
+    old_prefix.crc32^=1;
+    const auto conflict=inbox.deliver(conflicting);
+    assert(conflict.status==Result::Conflict && !conflict.source_cut &&
+           inbox.latest_lines()->size()==1);
+    auto rebound=second;
+    // Alter a structurally valid path in the immutable provenance section.
+    auto& witness_path=const_cast<std::filesystem::path&>(rebound.source_witness_path());
+    witness_path+=".replacement";
+    assert(inbox.deliver(rebound).status==Result::Conflict &&
+           inbox.latest_lines()->size()==1);
+    const auto advanced=inbox.deliver(second);
+    assert(advanced.status==Result::Committed &&
+           advanced.source_cut==second.source_cut());
+    assert(inbox.deliver(first).status==Result::Replay &&
+           inbox.latest_lines()->size()==2);
+  }
+  {
+    DurableSettlementInboxV1 inbox(inbox_path,18,source);
+    const auto replay=inbox.deliver(second);
+    assert(replay.status==Result::Replay && replay.source_cut==second.source_cut() &&
+           inbox.latest_lines()->size()==2 &&
+           inbox.latest_lines()->back().original.execution_id==604);
+  }
+  auto wrong_scope=source;
+  ++wrong_scope.stream.epoch;
+  DurableSettlementInboxV1 foreign(inbox_path,18,wrong_scope);
+  assert(!foreign.latest_lines());
+  DurableSettlementInboxV1 legacy(inbox_path,18,
+      std::array<std::uint64_t,2>{source.file.device,source.file.inode});
+  assert(!legacy.latest_lines());
+
+  for (const auto failing_sync:{1,2}) {
+    const auto path=dir/(failing_sync==1 ? "causal-prepared.gsi" : "causal-marker.gsi");
+    int armed=0;
+    {
+      DurableSettlementInboxV1 inbox(path,18,source,Mode::CreateNew,[&](int) {
+        return armed>0 && --armed==0 ? EIO : 0;
+      });
+      assert(inbox.deliver(first).status==Result::Committed);
+      armed=failing_sync;
+      const auto unavailable=inbox.deliver(second);
+      assert(armed==0 && unavailable.status==Result::Unavailable &&
+             !unavailable.source_cut);
+    }
+    DurableSettlementInboxV1 reopened(path,18,source);
+    assert(reopened.latest_lines()->size()==(failing_sync==1 ? 1U : 2U));
+    const auto retried=reopened.deliver(second);
+    assert(retried.status==(failing_sync==1 ? Result::Committed : Result::Replay) &&
+           retried.source_cut==second.source_cut() &&
+           reopened.latest_lines()->size()==2);
+  }
+}
+
+execution_projection::CausalSettlementEvidenceBatchV1 resume_causal_execution_flow(
     execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::DurableSourceManifestV1& manifest,
@@ -427,6 +533,7 @@ void resume_causal_execution_flow(
   storage.stop();
   gateway.stop();
   assert(storage.unresolved().empty());
+  return *evidence;
 }
 
 std::array<int,2> connected_trade_sockets(std::string_view transport) {
@@ -520,7 +627,8 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
 }
 
 void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
-                                std::string_view transport={}) {
+                                std::string_view transport={},
+                                bool verify_settlement=false) {
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -660,9 +768,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     gateway.stop();
     assert(storage.unresolved().empty());
     const bool recovered=scenario==WorkerFlow::OwnerRecovery;
-    if (recovered)
-      resume_causal_execution_flow(config,registry,*manifest,*candidate,
-                                   *candidate_c,*candidate_after_restart);
+    if (recovered) {
+      const auto first=resume_causal_execution_flow(config,registry,*manifest,*candidate,
+                                                   *candidate_c,*candidate_after_restart);
+      const auto second=recover_settlement_snapshot(config,registry,*manifest);
+      assert(second && second->fills().size()==2 && second->source_cut().sequence==3);
+      causal_settlement_delivery(dir,first,*second);
+    }
     const execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool success=scenario==WorkerFlow::OwnerSuccess || recovered;
@@ -983,9 +1095,23 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       replay_state,replay_old_gate,replay_grc1,replay_storage,
       replay_projection,replay_gate,binding,dir/"routes.gro2",registry,
       *manifest);
-  assert(recovery.recover()==
+  using Capture=execution_projection::CausalRecoveryCaptureV1;
+  assert(recovery.recover(verify_settlement ? Capture::SettlementEvidence : Capture::Disabled)==
          execution_projection::CausalRecoveryStatusV1::Ready);
-  assert(!recovery.settlement_evidence());
+  const auto* good_batch=recovery.settlement_evidence();
+  assert((good_batch!=nullptr)==verify_settlement);
+  const settlement::CausalSettlementInboxSourceV1 inbox_source{stream,source_file};
+  const auto inbox_path=dir/"before-quarantine.gsi";
+  if (good_batch) {
+    settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source,
+        settlement::SettlementInboxOpenModeV1::CreateNew);
+    assert(inbox.deliver(*good_batch).status==settlement::SettlementInboxStatusV1::Committed);
+  }
+  const auto read_inbox=[&] {
+    std::ifstream input(inbox_path,std::ios::binary);
+    return std::vector<char>(std::istreambuf_iterator<char>(input),{});
+  };
+  const auto prior_inbox=verify_settlement ? read_inbox() : std::vector<char>{};
   assert(replay_state.reserved_lots({1,10,99})==4 &&
          replay_state.position_lots(1,10,99)==4 &&
          replay_state.order_view(1,902)->executed==4 &&
@@ -1106,6 +1232,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              execution_projection::CausalRecoveryCaptureV1::SettlementEvidence)==
          execution_projection::CausalRecoveryStatusV1::SourceUnavailable &&
          !quarantined_recovery.settlement_evidence());
+  if (verify_settlement) {
+    assert(!prior_inbox.empty() && read_inbox()==prior_inbox);
+    settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source);
+    const auto lines=inbox.latest_lines();
+    assert(lines && lines->size()==1 && lines->front().original.execution_id==602);
+    assert(inbox.deliver(*good_batch).status==settlement::SettlementInboxStatusV1::Replay &&
+           read_inbox()==prior_inbox);
+  }
   assert(quarantined.recovered_ingress().empty() &&
          quarantined.recovered_resolved().empty() &&
          quarantined.recovered_source_cuts().empty());
@@ -1126,6 +1260,8 @@ int main(int argc,char** argv) {
     const std::string_view scenario=argv[1];
     if (scenario=="unix" || scenario=="tcp") {
       worker_economic_route_flow(WorkerFlow::Manual,scenario);
+    } else if (scenario=="causal-settlement-wrong-session") {
+      worker_economic_route_flow(WorkerFlow::Manual,{},true);
     } else if (scenario=="owner-loop") {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
     } else if (scenario=="owner-loop-recovery") {

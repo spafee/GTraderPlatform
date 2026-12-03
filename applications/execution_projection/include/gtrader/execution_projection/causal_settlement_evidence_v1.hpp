@@ -38,6 +38,7 @@ class CausalSettlementEvidenceBatchV1 {
   trading_sim::Grc2IngressCutV1 source_cut_{};
   std::filesystem::path ingress_path_,grc2_path_,source_witness_path_;
   std::filesystem::path manifest_path_,registry_path_;
+  std::vector<execution::IngressClassifiedPrefixCutV1> prefixes_;
   std::vector<CausalSettlementFillEvidenceV1> fills_;
   std::vector<CausalSettlementPositionV1> positions_;
   CausalSettlementEvidenceBatchV1()=default;
@@ -52,6 +53,9 @@ public:
   }
   [[nodiscard]] const auto& manifest_path() const noexcept { return manifest_path_; }
   [[nodiscard]] const auto& registry_path() const noexcept { return registry_path_; }
+  // Exact classified cuts in producer sequence order, including non-economic events.
+  [[nodiscard]] std::span<const execution::IngressClassifiedPrefixCutV1>
+      prefixes() const noexcept { return prefixes_; }
   [[nodiscard]] std::span<const CausalSettlementFillEvidenceV1> fills() const noexcept {
     return fills_;
   }
