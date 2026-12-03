@@ -1,6 +1,7 @@
 #include <gtrader/runtime/plugin_process_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <csignal>
@@ -50,6 +51,7 @@ void terminate(pid_t child) noexcept {
 
 std::optional<std::vector<std::uint8_t>> invoke(
     const char* helper,const char* module,PluginCapabilityV1 capability,
+    const std::array<std::uint8_t,32>& expected_digest,
     std::span<const std::uint8_t> input,std::uint32_t output_capacity,
     std::chrono::milliseconds timeout,pid_t& pending_child) {
   const auto deadline=std::chrono::steady_clock::now()+timeout;
@@ -62,6 +64,11 @@ std::optional<std::vector<std::uint8_t>> invoke(
   std::string high=std::to_string(capability.high);
   std::string low=std::to_string(capability.low);
   std::string limit=std::to_string(output_capacity);
+  std::array<char,65> digest_hex{};
+  for (std::size_t i=0;i<expected_digest.size();++i) {
+    digest_hex[i*2]=digits[expected_digest[i]>>4];
+    digest_hex[i*2+1]=digits[expected_digest[i]&15];
+  }
   int pipe_fds[2]{};
 #ifdef __linux__
   if (::pipe2(pipe_fds,O_CLOEXEC)!=0) return {};
@@ -113,8 +120,8 @@ std::optional<std::vector<std::uint8_t>> invoke(
   setup=false;
 #endif
 #endif
-  std::array<char*,7> args{const_cast<char*>(helper),const_cast<char*>(module),
-      high.data(),low.data(),hex.data(),limit.data(),nullptr};
+  std::array<char*,8> args{const_cast<char*>(helper),const_cast<char*>(module),
+      high.data(),low.data(),hex.data(),limit.data(),digest_hex.data(),nullptr};
   char* empty_environment[]={nullptr};
   pid_t child{};
   const auto spawned=setup ? ::posix_spawn(&child,helper,&actions,&attr,
@@ -168,20 +175,24 @@ PluginProcessV1::~PluginProcessV1() noexcept {
 
 std::optional<std::vector<std::uint8_t>> PluginProcessV1::run(
     const char* helper_path,const char* module_path,
-    PluginCapabilityV1 capability,std::span<const std::uint8_t> input,
+    PluginCapabilityV1 capability,
+    const std::array<std::uint8_t,32>& expected_digest,
+    std::span<const std::uint8_t> input,
     std::uint32_t output_capacity,std::chrono::milliseconds timeout) noexcept {
   if (HotPathIoScopeV1::active() || !trusted_file(helper_path,true) ||
       !trusted_file(module_path,false) || input.empty() ||
       input.size()>kMaxPayload || !output_capacity ||
       output_capacity>kMaxPayload || timeout<=std::chrono::milliseconds(0) ||
       timeout>std::chrono::seconds(5)) return {};
+  if (std::all_of(expected_digest.begin(),expected_digest.end(),
+      [](std::uint8_t byte) { return byte==0; })) return {};
   if (pending_child_) {
     if (!reap(pending_child_)) return {};
     pending_child_=0;
   }
   try {
-    return invoke(helper_path,module_path,capability,input,output_capacity,
-        timeout,pending_child_);
+    return invoke(helper_path,module_path,capability,expected_digest,input,
+        output_capacity,timeout,pending_child_);
   } catch (...) { return {}; }
 }
 

@@ -1,10 +1,12 @@
 #include <gtrader/runtime/plugin_abi_v1.h>
+#include <gtrader/runtime/plugin_sha256_v1.hpp>
 
 #include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <fcntl.h>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -14,6 +16,17 @@ struct Reply { int status{}; std::string bytes; };
 
 Reply run(const char* helper,const char* module,const char* high,
     const char* low) {
+  const int artifact_fd=::open(module,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  assert(artifact_fd>=0);
+  std::array<std::uint8_t,32> digest{};
+  assert(gtrader::runtime::plugin_sha256_fd_v1(artifact_fd,digest));
+  ::close(artifact_fd);
+  constexpr char digits[]="0123456789abcdef";
+  std::array<char,65> digest_hex{};
+  for (std::size_t i=0;i<digest.size();++i) {
+    digest_hex[i*2]=digits[digest[i]>>4];
+    digest_hex[i*2+1]=digits[digest[i]&15];
+  }
   int fds[2]{};
   assert(::pipe(fds)==0);
   const pid_t child=::fork();
@@ -22,7 +35,7 @@ Reply run(const char* helper,const char* module,const char* high,
     ::close(fds[0]);
     assert(::dup2(fds[1],STDOUT_FILENO)>=0);
     ::close(fds[1]);
-    ::execl(helper,helper,module,high,low,"0102","1",nullptr);
+    ::execl(helper,helper,module,high,low,"0102","1",digest_hex.data(),nullptr);
     _exit(127);
   }
   ::close(fds[1]);

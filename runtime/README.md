@@ -78,14 +78,16 @@ must run in a supervised helper; domain owners still validate payloads and
 decide what a result can authorize.
 The test-only `gtrader_plugin_helper_v1` exercises dynamic query ownership,
 capability negotiation, bounded input/output and one evaluation in a child
-process. It is not installed or wired to a business owner: artifact digest
-pinning and durable rollout are still required.
+process. It hashes the opened module before loading and after evaluation,
+checking the caller's expected SHA-256 and the path's file identity. It is
+not installed or wired to a business owner: the expected digest still needs
+an independent durable approval and rollout binding.
 An internal `PluginProcessV1` preview now supplies bounded host supervision
 for tests: it rejects owner hot-path calls, starts the helper with an empty
 environment and closed inherited descriptors, bounds the read/wait phase by
 a monotonic deadline, and terminates an unsuccessful child. The POSIX spawn
-call itself is outside that deadline. It does not yet authenticate the module
-digest or bind a rollout approval, so no business module uses it.
+call itself is outside that deadline. It forwards the expected digest but
+does not authenticate its approval, so no business module uses it.
 
 `StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
 nonblocking. A worker owns the port, buffers one message in each direction

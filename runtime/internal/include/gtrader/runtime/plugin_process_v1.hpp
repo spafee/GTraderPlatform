@@ -3,6 +3,7 @@
 #include <gtrader/runtime/plugin_abi_v1.hpp>
 
 #include <chrono>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -23,7 +24,9 @@ public:
 
   [[nodiscard]] std::optional<std::vector<std::uint8_t>> run(
       const char* helper_path,const char* module_path,
-      PluginCapabilityV1 capability,std::span<const std::uint8_t> input,
+      PluginCapabilityV1 capability,
+      const std::array<std::uint8_t,32>& expected_digest,
+      std::span<const std::uint8_t> input,
       std::uint32_t output_capacity,std::chrono::milliseconds timeout) noexcept;
 };
 

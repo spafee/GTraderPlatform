@@ -1,4 +1,5 @@
 #include <gtrader/runtime/plugin_abi_v1.hpp>
+#include <gtrader/runtime/plugin_sha256_v1.hpp>
 
 #include <array>
 #include <bit>
@@ -31,6 +32,33 @@ bool owns_query(void* symbol,const struct stat& requested) noexcept {
       requested.st_dev==owner.st_dev && requested.st_ino==owner.st_ino;
 }
 
+bool same_snapshot(const struct stat& value,const struct stat& initial) noexcept {
+  if (!S_ISREG(value.st_mode) || value.st_mode!=initial.st_mode ||
+      value.st_dev!=initial.st_dev || value.st_ino!=initial.st_ino ||
+      value.st_size!=initial.st_size) return false;
+#ifdef __APPLE__
+  return value.st_mtimespec.tv_sec==initial.st_mtimespec.tv_sec &&
+      value.st_mtimespec.tv_nsec==initial.st_mtimespec.tv_nsec &&
+      value.st_ctimespec.tv_sec==initial.st_ctimespec.tv_sec &&
+      value.st_ctimespec.tv_nsec==initial.st_ctimespec.tv_nsec;
+#else
+  return value.st_mtim.tv_sec==initial.st_mtim.tv_sec &&
+      value.st_mtim.tv_nsec==initial.st_mtim.tv_nsec &&
+      value.st_ctim.tv_sec==initial.st_ctim.tv_sec &&
+      value.st_ctim.tv_nsec==initial.st_ctim.tv_nsec;
+#endif
+}
+
+bool same_artifact(int fd,const char* path,const struct stat& initial,
+    const std::array<std::uint8_t,32>& expected) noexcept {
+  struct stat opened{},named{};
+  std::array<std::uint8_t,32> observed{};
+  return ::fstat(fd,&opened)==0 && same_snapshot(opened,initial) &&
+      gtrader::runtime::plugin_sha256_fd_v1(fd,observed) &&
+      observed==expected && ::lstat(path,&named)==0 &&
+      same_snapshot(named,initial);
+}
+
 template<class T> bool parse_number(const char* text,T& out) noexcept {
   if (!text || !*text) return false;
   const auto value=std::string_view(text);
@@ -58,6 +86,20 @@ bool decode_hex(const char* text,std::array<std::uint8_t,kMaxPayload>& bytes,
   return true;
 }
 
+bool parse_digest(const char* text,std::array<std::uint8_t,32>& digest) noexcept {
+  if (!text) return false;
+  const auto value=std::string_view(text);
+  if (value.size()!=64) return false;
+  bool nonzero=false;
+  for (std::size_t index=0;index<digest.size();++index) {
+    const auto high=nibble(value[index*2]),low=nibble(value[index*2+1]);
+    if (high<0 || low<0) return false;
+    digest[index]=static_cast<std::uint8_t>((high<<4)|low);
+    nonzero|=digest[index]!=0;
+  }
+  return nonzero;
+}
+
 bool write_all(const std::uint8_t* bytes,std::uint32_t size) noexcept {
   while (size) {
     const auto written=::write(STDOUT_FILENO,bytes,size);
@@ -71,9 +113,16 @@ bool write_all(const std::uint8_t* bytes,std::uint32_t size) noexcept {
 }
 
 int main(int argc,char** argv) {
-  if (argc!=6) return 2;
+  if (argc!=7) return 2;
   struct stat requested{};
   if (!trusted_module(argv[1],requested)) return 2;
+  std::array<std::uint8_t,32> expected_digest{};
+  if (!parse_digest(argv[6],expected_digest)) return 2;
+  const int artifact_fd=::open(argv[1],O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  struct stat opened{};
+  if (artifact_fd<0 || ::fstat(artifact_fd,&opened)!=0 ||
+      !same_snapshot(opened,requested) ||
+      !same_artifact(artifact_fd,argv[1],requested,expected_digest)) return 2;
   gtrader::runtime::PluginCapabilityV1 capability{};
   std::uint32_t output_capacity{};
   std::uint32_t input_size{};
@@ -97,5 +146,6 @@ int main(int argc,char** argv) {
   if (api.evaluate(input.data(),input_size,output.data(),output_capacity,
           &output_size)!=GTRADER_PLUGIN_OK || output_size>output_capacity)
     return 2;
+  if (!same_artifact(artifact_fd,argv[1],requested,expected_digest)) return 2;
   return write_all(output.data(),output_size) ? 0 : 2;
 }
