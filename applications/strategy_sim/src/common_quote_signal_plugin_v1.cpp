@@ -120,9 +120,7 @@ CommonQuoteSignalPluginV1::load_approved(
         module,helper,approval_paths,expected);
     if (!approved) return {};
     const auto manifest=approved->manifest();
-    if (manifest.last_sequence>config.max_sequence ||
-        manifest.stage==runtime::PluginRolloutStageV1::PromotionCandidate)
-      return {};
+    if (manifest.last_sequence>config.max_sequence) return {};
     auto result=std::unique_ptr<CommonQuoteSignalPluginV1>(
         new CommonQuoteSignalPluginV1(module,helper,
             manifest.module_digest,manifest.helper_digest));

@@ -19,9 +19,25 @@ namespace gtrader::strategy_sim {
     std::array<std::uint8_t,32>& scope_digest,
     std::array<std::uint8_t,32>& configuration_digest) noexcept;
 
-struct CommonQuoteSignalEvidenceV1 {
+class DurableCommonPluginDecisionV1;
+class CommonQuoteSignalPluginV1;
+
+class CommonQuoteSignalEvidenceV1 {
   bool signal{};
   runtime::ApprovedPluginEvaluationV1 evaluation;
+  CommonQuoteSignalEvidenceV1(bool value,
+      runtime::ApprovedPluginEvaluationV1 approved)
+      :signal(value),evaluation(std::move(approved)) {}
+  friend class CommonQuoteSignalPluginV1;
+  friend class DurableCommonPluginDecisionV1;
+public:
+  [[nodiscard]] bool signal_value() const noexcept { return signal; }
+  [[nodiscard]] const runtime::ApprovedPluginEvaluationV1&
+  approved_evaluation() const noexcept { return evaluation; }
+  CommonQuoteSignalEvidenceV1(const CommonQuoteSignalEvidenceV1&)=default;
+  CommonQuoteSignalEvidenceV1(CommonQuoteSignalEvidenceV1&&)=default;
+  CommonQuoteSignalEvidenceV1& operator=(const CommonQuoteSignalEvidenceV1&)=default;
+  CommonQuoteSignalEvidenceV1& operator=(CommonQuoteSignalEvidenceV1&&)=default;
 };
 
 // Preview adapter for offline comparison only. It does not bind GPR1 approval

@@ -1,0 +1,192 @@
+#include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/quote_signal_plugin.h>
+#include <gtrader/runtime/plugin_sha256_v1.hpp>
+
+#include <array>
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fcntl.h>
+#include <grp.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+#include <string>
+
+namespace {
+namespace fs=std::filesystem;
+using namespace gtrader;
+using namespace gtrader::strategy_sim;
+using namespace gtrader::runtime;
+constexpr QuoteSourceV1 kSource{1,20,3,7};
+constexpr StrategyIntentConfigV1 kConfig{
+    kSource,10,300,7,99,contracts::Side::Buy,105,4,1000,10,10};
+constexpr PluginCapabilityV1 kCapability{
+    0x51554f54455f5631ULL,0x5349474e414c5f31ULL};
+
+std::array<std::uint8_t,32> digest(const fs::path& path) {
+  std::array<std::uint8_t,32> result{};
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  const bool okay=fd>=0 && plugin_sha256_fd_v1(fd,result);
+  if (fd>=0) ::close(fd);
+  if (!okay) throw 1;
+  return result;
+}
+
+std::vector<fs::path> approval_paths(const fs::path& dir) {
+  return {dir/"one.gpa2",dir/"two.gpa2",dir/"three.gpa2"};
+}
+
+bool publish(const fs::path& dir,const fs::path& helper,
+             const fs::path& module) {
+  PluginApprovalRecordV1 record;
+  auto& m=record.manifest;
+  m.generation=1;
+  m.effective_sequence=1;
+  m.stage=PluginRolloutStageV1::Shadow;
+  m.capability=kCapability;
+  m.abi_version=GTRADER_PLUGIN_ABI_V1;
+  m.input_schema_version=1;
+  m.output_schema_version=1;
+  m.input_bytes=sizeof(gtrader_quote_signal_input_v1);
+  m.output_bytes=1;
+  if (!common_quote_plugin_digests_v1(kConfig,m.scope_digest,
+          m.configuration_digest)) return false;
+  m.module_digest=digest(module);
+  m.helper_digest=digest(helper);
+  m.first_sequence=1;
+  m.last_sequence=10;
+  m.every_nth=1;
+  const auto paths=approval_paths(dir);
+  for (std::size_t i=0;i<paths.size();++i) {
+    if (i) {
+      const auto prior=DurablePluginApprovalV1::recover(
+          std::span(paths.data(),i),m.scope_digest,kCapability);
+      if (!prior) return false;
+      record.prior_approval_digest=prior->approval_digest;
+      m.generation=i+1;
+      m.effective_sequence=i+1;
+      m.stage=i==1 ? PluginRolloutStageV1::CanaryVetoOnly :
+          PluginRolloutStageV1::PromotionCandidate;
+    }
+    if (!DurablePluginApprovalV1::publish(paths[i],record,
+            std::span(paths.data(),i)) || ::chmod(paths[i].c_str(),0444)!=0)
+      return false;
+  }
+  return true;
+}
+
+bool exercise(uid_t user,gid_t group,const fs::path& dir,
+              const fs::path& helper,const fs::path& module) {
+  if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
+      ::setuid(user)!=0 || ::geteuid()!=user || !user) return false;
+  const auto paths=approval_paths(dir);
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
+    return false;
+  const auto tip=DurablePluginApprovalV1::recover(paths,scope,kCapability);
+  auto plugin=CommonQuoteSignalPluginV1::load_approved(
+      module,helper,paths,kConfig);
+  if (!tip || !plugin) return false;
+  const auto data=dir/"data";
+  const auto reference_path=data/"reference.grf";
+  const contracts::MarketReferenceV1 reference{
+      {1,1,"USD",2},{2,1,"America/New_York"},
+      {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
+  market_reference::DurableMarketReferenceV1 catalog(reference_path);
+  if (catalog.publish(1,reference)!=
+      market_reference::ReferencePublishStatusV1::Published) return false;
+  const auto cut=catalog.current();
+  if (!cut) return false;
+  const auto qd_path=data/"quote.gqd";
+  DurableQuoteDecisionV1 qd(qd_path,kConfig,reference_path,
+      DecisionJournalOpenModeV1::CreateNew,cut);
+  if (!qd.healthy()) return false;
+  NormalizedTopOfBookV1 quote{
+      kSource,1,7,99,100,101,{2,1,20241128},100,104,2,3};
+  for (std::uint64_t sequence=1;sequence<=3;++sequence) {
+    quote.sequence=sequence;
+    quote.exchange_time_ns=100+sequence;
+    quote.receive_time_ns=101+sequence;
+    const auto decision=qd.evaluate(quote,104+sequence);
+    if (decision.status!=QuoteDecisionStatusV1::Candidate) return false;
+  }
+  const auto raw=qd.trusted_quote_record_receipt(2,4096);
+  const auto evidence=plugin->evaluate_approved_with_evidence(
+      quote,kConfig,107);
+  if (!raw || !evidence) return false;
+  const int fd=::open(qd_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  struct stat info{};
+  CommonPluginDecisionHeaderV1 header;
+  header.qd_path=qd_path;
+  const bool read=fd>=0 && ::fstat(fd,&info)==0 &&
+      ::pread(fd,header.qd_header.data(),header.qd_header.size(),0)==
+          static_cast<ssize_t>(header.qd_header.size());
+  if (fd>=0) ::close(fd);
+  if (!read) return false;
+  header.qd_device=static_cast<std::uint64_t>(info.st_dev);
+  header.qd_inode=static_cast<std::uint64_t>(info.st_ino);
+  header.scope_digest=scope;
+  header.configuration_digest=configuration;
+  header.selected=*tip;
+  const auto prior=DurablePluginApprovalV1::recover(
+      std::span(paths.data(),2),scope,kCapability);
+  if (!prior) return false;
+  header.prior_approval_digest=prior->approval_digest;
+  const auto gqp_path=data/"decision.gqp2";
+  {
+    DurableCommonPluginDecisionV1 journal(gqp_path,header,kConfig,
+        reference_path,paths,CommonPluginDecisionOpenModeV1::CreateNew);
+    if (journal.status()!=CommonPluginDecisionStatusV1::Ready ||
+        journal.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Applied ||
+        journal.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Replay)
+      return false;
+    const auto record=journal.record(3);
+    if (!record || !record->signal || !record->intent ||
+        record->intent->intent_id!=1003) return false;
+  }
+  {
+    DurableCommonPluginDecisionV1 recovered(gqp_path,header,kConfig,
+        reference_path,paths,CommonPluginDecisionOpenModeV1::RecoverExisting);
+    const auto record=recovered.record(3);
+    if (recovered.status()!=CommonPluginDecisionStatusV1::Ready ||
+        !record || !record->intent || record->intent->intent_id!=1003)
+      return false;
+  }
+  return true;
+}
+}
+
+int main(int argc,char** argv) {
+  if (argc!=5 || ::geteuid()!=0) return 2;
+  try {
+    const auto user=static_cast<uid_t>(std::stoul(argv[1]));
+    const auto group=static_cast<gid_t>(std::stoul(argv[2]));
+#ifdef __APPLE__
+    constexpr char pattern[]="/private/var/db/gtrader-gqp2-XXXXXX";
+#else
+    constexpr char pattern[]="/var/lib/gtrader-gqp2-XXXXXX";
+#endif
+    std::array<char,sizeof(pattern)> folder{};
+    std::copy_n(pattern,sizeof(pattern),folder.begin());
+    if (!::mkdtemp(folder.data())) return 3;
+    const fs::path dir(folder.data());
+    const auto cleanup=[&] { std::error_code error; fs::remove_all(dir,error); };
+    const auto helper=dir/"helper",module=dir/"module";
+    const auto data=dir/"data";
+    const bool ready=::chmod(dir.c_str(),0755)==0 &&
+        fs::create_directory(data) && ::chmod(data.c_str(),0777)==0 &&
+        fs::copy_file(argv[3],helper) && fs::copy_file(argv[4],module) &&
+        ::chmod(helper.c_str(),0555)==0 && ::chmod(module.c_str(),0444)==0 &&
+        publish(dir,helper,module);
+    if (!ready) { cleanup(); return 4; }
+    const pid_t child=::fork();
+    if (child==0) _exit(exercise(user,group,dir,helper,module) ? 0 : 5);
+    int status{};
+    const bool okay=child>0 && ::waitpid(child,&status,0)==child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
+    cleanup();
+    return okay ? 0 : 6;
+  } catch (...) { return 7; }
+}

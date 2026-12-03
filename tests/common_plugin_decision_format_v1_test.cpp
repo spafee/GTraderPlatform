@@ -1,6 +1,7 @@
 #include <gtrader/strategy_sim/common_plugin_decision_format_v1.hpp>
 
-#include <cassert>
+#include <cstdlib>
+#define CHECK(condition) do { if (!(condition)) std::abort(); } while (false)
 
 using namespace gtrader::strategy_sim;
 
@@ -21,13 +22,13 @@ int main() {
   header.selected.approval_digest[0]=4;
   header.prior_approval_digest[0]=5;
   auto bytes=encode_common_plugin_header_v1(header);
-  assert(!bytes.empty());
-  assert(decode_common_plugin_header_v1(bytes)==header);
+  CHECK(!bytes.empty());
+  CHECK(decode_common_plugin_header_v1(bytes)==header);
   bytes[3]='1';
-  assert(!decode_common_plugin_header_v1(bytes));
+  CHECK(!decode_common_plugin_header_v1(bytes));
   bytes=encode_common_plugin_header_v1(header);
   bytes.back()^=1;
-  assert(!decode_common_plugin_header_v1(bytes));
+  CHECK(!decode_common_plugin_header_v1(bytes));
 
   CommonPluginDecisionOutcomeV1 outcome;
   outcome.qd_index=1;
@@ -35,21 +36,21 @@ int main() {
   outcome.quote_sequence=8;
   outcome.evaluation_time_ns=456;
   auto no_signal=encode_common_plugin_outcome_v1(outcome);
-  assert(!no_signal.empty());
+  CHECK(!no_signal.empty());
   const auto decoded=decode_common_plugin_outcome_v1(no_signal);
-  assert(decoded && !decoded->signal && !decoded->intent &&
+  CHECK(decoded && !decoded->signal && !decoded->intent &&
       decoded->qd_frame_crc==123);
   no_signal[40]=1;
-  assert(!decode_common_plugin_outcome_v1(no_signal));
+  CHECK(!decode_common_plugin_outcome_v1(no_signal));
 
   outcome.signal=true;
   outcome.intent=gtrader::contracts::ExecutionIntentV1{};
   outcome.intent->intent_id=8;
   auto signal=encode_common_plugin_outcome_v1(outcome);
-  assert(!signal.empty());
+  CHECK(!signal.empty());
   const auto derived=decode_common_plugin_outcome_v1(signal);
-  assert(derived && derived->signal && derived->intent &&
+  CHECK(derived && derived->signal && derived->intent &&
       derived->intent->intent_id==8);
   signal[3]='1';
-  assert(!decode_common_plugin_outcome_v1(signal));
+  CHECK(!decode_common_plugin_outcome_v1(signal));
 }

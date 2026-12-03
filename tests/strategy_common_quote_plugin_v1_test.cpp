@@ -106,9 +106,9 @@ int main(int argc,char** argv) {
       approved_quote,approved_config,105)==std::optional(true));
   const auto approved_evidence=approved->evaluate_approved_with_evidence(
       approved_quote,approved_config,105);
-  assert(approved_evidence && approved_evidence->signal &&
-      approved_evidence->evaluation.source_sequence==approved_quote.sequence &&
-      approved_evidence->evaluation.approval==
+  assert(approved_evidence && approved_evidence->signal_value() &&
+      approved_evidence->approved_evaluation().source_sequence==approved_quote.sequence &&
+      approved_evidence->approved_evaluation().approval==
           *runtime::DurablePluginApprovalV1::recover(
               chain,scope_digest,manifest.capability));
   assert(!common->evaluate_approved_with_evidence(

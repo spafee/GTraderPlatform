@@ -293,6 +293,7 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
+  applications/strategy_sim/src/durable_common_plugin_decision_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
   applications/strategy_sim/src/promoted_decision_pair_v1.cpp
   applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
@@ -889,6 +890,14 @@ if(BUILD_TESTING)
       tests/fixtures/common_quote_signal_plugin_v1.cpp)
     add_library(gtrader_common_quote_bad_signal_fixture MODULE
       tests/fixtures/common_quote_signal_plugin_v1.cpp)
+    add_executable(gtrader_durable_common_plugin_deployment_v1_test
+      tests/durable_common_plugin_deployment_v1_test.cpp)
+    target_link_libraries(gtrader_durable_common_plugin_deployment_v1_test
+      PRIVATE gtrader_strategy_sim gtrader_quote_plugin_sha256)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_durable_common_plugin_deployment_v1_test
+        PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
     target_compile_definitions(gtrader_common_quote_bad_signal_fixture PRIVATE
       COMMON_QUOTE_BAD_SIGNAL)
     target_include_directories(gtrader_common_quote_plugin_fixture PRIVATE
@@ -1002,6 +1011,12 @@ if(BUILD_TESTING)
     gtrader_strategy_rollout_ledger)
   add_test(NAME common_plugin_decision_format_v1
     COMMAND gtrader_common_plugin_decision_format_v1_test)
+  add_executable(gtrader_durable_common_plugin_decision_v1_test
+    tests/durable_common_plugin_decision_v1_test.cpp)
+  target_link_libraries(gtrader_durable_common_plugin_decision_v1_test PRIVATE
+    gtrader_strategy_sim)
+  add_test(NAME durable_common_plugin_decision_v1
+    COMMAND gtrader_durable_common_plugin_decision_v1_test)
   add_executable(gtrader_strategy_plugin_decision_derivation_v1_test
     tests/strategy_plugin_decision_derivation_v1_test.cpp)
   target_link_libraries(gtrader_strategy_plugin_decision_derivation_v1_test PRIVATE
