@@ -19,6 +19,7 @@
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
+#include <gtrader/runtime/source_bound_unix_receiver_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -679,6 +680,53 @@ std::array<int,2> connected_trade_sockets(std::string_view transport) {
   return endpoints;
 }
 
+void reject_wrong_source_bound_unix(
+    execution_projection::AsyncPartitionStorageOwnerV1& owner,
+    const execution::IngressStreamV1& scope,
+    const execution::TradeReportV1& report) {
+  using Poll=execution_projection::Grc2TradeStreamPollStatusV1;
+  using Stream=runtime::StreamMessageStatusV1;
+  std::array<int,2> sockets{};
+  assert(::socketpair(AF_UNIX,SOCK_STREAM,0,sockets.data())==0);
+  runtime::StreamMessagePortV1 sender(sockets[0]);
+  runtime::SourceBoundUnixReceiverV1 port(sockets[1],
+      {scope.tenant_id,scope.partition_key,scope.producer_id,
+       execution::kTradeReportMessageKindV1,::geteuid(),::getegid()});
+  assert(port.valid());
+  execution_projection::Grc2TradeStreamIngressV1 receiver(scope,1);
+  assert(receiver.bind_worker()==runtime::QueueStatusV1::Ok &&
+         receiver.bind_owner()==runtime::QueueStatusV1::Ok);
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+  const auto encoded=execution::encode_trade_report_message_v1(
+      report,scope.epoch,payload);
+  assert(encoded);
+  auto wrong=*encoded;
+  ++wrong.envelope.producer_id;
+  assert(sender.queue_send(wrong)==Stream::Queued);
+  const auto sent=wait_for<Stream>([&]() -> std::optional<Stream> {
+    const auto status=sender.poll_send();
+    if (status==Stream::Pending || status==Stream::WouldBlock) return {};
+    return status;
+  });
+  assert(sent==Stream::Sent);
+  assert(sender.queue_send(*encoded)==Stream::Queued);
+  const auto valid_behind_wrong=wait_for<Stream>([&]() -> std::optional<Stream> {
+    const auto status=sender.poll_send();
+    if (status==Stream::Pending || status==Stream::WouldBlock) return {};
+    return status;
+  });
+  assert(valid_behind_wrong==Stream::Sent);
+  const auto rejected=wait_for<Poll>([&]() -> std::optional<Poll> {
+    const auto status=receiver.poll_worker(port);
+    if (status==Poll::Pending) return {};
+    return status;
+  });
+  assert(rejected==Poll::Rejected && !port.valid());
+  assert(receiver.poll_worker(port)==Poll::Rejected);
+  assert(receiver.transfer_one(owner)==
+         execution_projection::Grc2TradeTransferStatusV1::Idle);
+}
+
 template<class Submit>
 void transfer_stream_trade(const execution::IngressStreamV1& scope,
     const execution::TradeReportV1& report,std::string_view transport,Submit submit) {
@@ -719,20 +767,31 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
   assert(receiver.bind_owner()==Queue::Ok);
   std::atomic<bool> queued{};
   std::thread worker([&] {
-    runtime::StreamMessagePortV1 port(endpoints[1]);
-    assert(receiver.bind_worker()==Queue::Ok);
-    const auto poll=[&] {
-      return wait_for<Poll>([&]() -> std::optional<Poll> {
-        const auto status=receiver.poll_worker(port);
-        if (status==Poll::Pending || status==Poll::Backpressure) return {};
-        return status;
-      });
+    const auto drive=[&](auto& port) {
+      assert(receiver.bind_worker()==Queue::Ok);
+      const auto poll=[&] {
+        return wait_for<Poll>([&]() -> std::optional<Poll> {
+          const auto status=receiver.poll_worker(port);
+          if (status==Poll::Pending || status==Poll::Backpressure) return {};
+          return status;
+        });
+      };
+      assert(poll()==Poll::Rejected);
+      assert(poll()==Poll::Queued);
+      assert(receiver.poll_worker(port)==Poll::Backpressure);
+      queued.store(true,std::memory_order_release);
+      assert(poll()==Poll::Closed);
     };
-    assert(poll()==Poll::Rejected);
-    assert(poll()==Poll::Queued);
-    assert(receiver.poll_worker(port)==Poll::Backpressure);
-    queued.store(true,std::memory_order_release);
-    assert(poll()==Poll::Closed);
+    if (transport=="unix") {
+      runtime::SourceBoundUnixReceiverV1 port(endpoints[1],
+          {scope.tenant_id,scope.partition_key,scope.producer_id,
+           execution::kTradeReportMessageKindV1,::geteuid(),::getegid()});
+      assert(port.valid());
+      drive(port);
+    } else {
+      runtime::StreamMessagePortV1 port(endpoints[1]);
+      drive(port);
+    }
   });
   assert(wait_for<bool>([&]() -> std::optional<bool> {
     if (queued.load(std::memory_order_acquire)) return true;
@@ -1864,6 +1923,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       using Transfer=execution_projection::Grc2TradeTransferStatusV1;
       using Submit=execution_projection::PartitionStorageSubmitStatusV1;
       using Completion=execution_projection::PartitionStorageCompletionV1;
+      if (transport=="unix") reject_wrong_source_bound_unix(owner,stream,report);
       transfer_stream_trade(stream,report,transport,[&](auto& receiver) {
         pause_observed.store(false,std::memory_order_release);
         pause_worker.store(true,std::memory_order_release);

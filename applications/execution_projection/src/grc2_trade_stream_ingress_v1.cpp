@@ -18,8 +18,9 @@ runtime::QueueStatusV1 Grc2TradeStreamIngressV1::bind_owner() noexcept {
   return queue_.bind_consumer();
 }
 
-Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
-    runtime::StreamMessagePortV1& port) noexcept {
+template<class Port>
+Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker_port(
+    Port& port) noexcept {
   using Poll=Grc2TradeStreamPollStatusV1;
   using Queue=runtime::QueueStatusV1;
   using Stream=runtime::StreamMessageStatusV1;
@@ -34,6 +35,7 @@ Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
     if (incoming.status==Stream::Pending || incoming.status==Stream::WouldBlock)
       return Poll::Pending;
     if (incoming.status==Stream::Closed) return Poll::Closed;
+    if (incoming.status==Stream::WrongSource) return Poll::Rejected;
     if (incoming.status==Stream::Forbidden) return Poll::Unavailable;
     return Poll::StreamError;
   }
@@ -58,6 +60,16 @@ Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
     return Poll::Unavailable;
   }
   return Poll::Queued;
+}
+
+Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
+    runtime::StreamMessagePortV1& port) noexcept {
+  return poll_worker_port(port);
+}
+
+Grc2TradeStreamPollStatusV1 Grc2TradeStreamIngressV1::poll_worker(
+    runtime::SourceBoundUnixReceiverV1& port) noexcept {
+  return poll_worker_port(port);
 }
 
 Grc2TradeTransferStatusV1 Grc2TradeStreamIngressV1::transfer_one(
