@@ -79,6 +79,12 @@ public:
       return false;
     }
     result.rollout_generation=policy->generation;
+    // The versioned policy can be recovered before GQP1 outcome and route
+    // proofs exist. Do not interpret promotion as the older veto-only canary.
+    if (policy->stage==RolloutStageV1::OfflinePromoted) {
+      result.rollout_status=Status::Unavailable;
+      return false;
+    }
     const bool candidate=result.decision.intent.has_value();
     const bool shadow=policy->stage==RolloutStageV1::Shadow;
     if (!cohort_selects(*policy,quote.sequence) || (!candidate && !shadow)) {
