@@ -33,6 +33,20 @@ dependencies still have the host user's OS permissions. Keep the files and
 their parent directories controlled by the operator. Version 1 targets the
 process-native ABI on Linux and macOS.
 
+An optional shadow configuration can require an expected 32-byte plugin
+SHA-256 value. With that requirement, the helper hashes a trusted regular
+module through an open descriptor before loading it and again before sending
+the result. It checks the module path and loaded query symbol against the
+same device and inode, and rechecks file metadata around the hashes. A
+missing, zero, mismatched or changed digest returns Unavailable without
+altering the built-in decision. macOS uses system CommonCrypto; supported
+Linux builds use OpenSSL EVP. If this build feature is unavailable or
+disabled, required verification fails closed while existing shadow mode
+continues to work. The supplied expected value is not authenticated by
+this helper. Dependent DSOs and the helper executable have separate trust
+boundaries, and the operator must keep artifact directories immutable
+during evaluation. GPR1 is not yet connected to this input.
+
 The initial rollout runs a shadow cohort on newly recorded decisions only.
 Its inclusion rule starts at a configured inclusive source sequence, ends at
 a configured inclusive source sequence, and samples every configured Nth

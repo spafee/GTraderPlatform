@@ -273,7 +273,8 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       return;
     }
     auto plugin=shadow_ ? QuoteSignalPluginV1::load(
-        shadow_->trusted_plugin_path,shadow_->trusted_helper_path) : nullptr;
+        shadow_->trusted_plugin_path,shadow_->trusted_helper_path,
+        shadow_->artifact) : nullptr;
     if (requests_.bind_consumer()!=QueueStatusV1::Ok ||
         results_.bind_producer()!=QueueStatusV1::Ok) {
       signal(Status::Unavailable);

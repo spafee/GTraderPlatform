@@ -4,6 +4,7 @@
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
 
 #include <array>
 #include <atomic>
@@ -26,6 +27,7 @@ struct StrategyQuoteShadowConfigV1 {
   std::filesystem::path trusted_plugin_path;
   std::uint64_t first_sequence{1},last_sequence{},every_nth{1};
   std::filesystem::path trusted_helper_path;
+  QuoteSignalArtifactRequirementV1 artifact{};
 };
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
