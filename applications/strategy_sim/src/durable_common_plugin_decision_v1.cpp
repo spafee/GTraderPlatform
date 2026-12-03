@@ -14,6 +14,32 @@ using Bytes=std::vector<std::uint8_t>;
 constexpr std::size_t kMaxHeader=8192,kOutcomeSize=129,kMaxRecords=4096;
 constexpr runtime::PluginCapabilityV1 kQuoteCapability{
     0x51554f54455f5631ULL,0x5349474e414c5f31ULL};
+std::uint64_t hash_bytes(std::uint64_t seed,std::span<const std::uint8_t> data) {
+  for (auto byte:data) {
+    seed^=byte;
+    seed*=1099511628211ULL;
+  }
+  return seed;
+}
+std::uint64_t hash_word(std::uint64_t seed,std::uint64_t word) {
+  for (int shift=56;shift>=0;shift-=8) {
+    seed^=static_cast<std::uint8_t>(word>>shift);
+    seed*=1099511628211ULL;
+  }
+  return seed;
+}
+std::uint64_t proof_fingerprint(const std::filesystem::path& path,
+    std::span<const std::uint8_t> prefix,std::uint64_t device,
+    std::uint64_t inode) {
+  auto seed=14695981039346656037ULL;
+  const auto name=path.string();
+  seed=hash_word(seed,name.size());
+  seed=hash_bytes(seed,std::span(
+      reinterpret_cast<const std::uint8_t*>(name.data()),name.size()));
+  seed=hash_bytes(seed,prefix);
+  seed=hash_word(seed,device);
+  return hash_word(seed,inode);
+}
 std::uint64_t get(std::span<const std::uint8_t> bytes,std::size_t at,int width) {
   std::uint64_t result=0;
   for (int i=0;i<width;++i) result=(result<<8U)|bytes[at+static_cast<std::size_t>(i)];
@@ -88,6 +114,42 @@ constexpr runtime::JournalReplayLayoutV1 kLayout{{'G','Q','P','2'},8,12,
     kMaxHeader,validate};
 }
 
+struct TrustedCommonPluginDecisionReceiptV1::Proof {
+  std::filesystem::path path;
+  CommonPluginDecisionHeaderV1 header;
+  CommonPluginDecisionOutcomeV1 outcome;
+  std::uint64_t device{},inode{},fingerprint{};
+  Bytes prefix;
+  int owner_pid{};
+  std::shared_ptr<std::atomic<bool>> writer_active;
+};
+
+std::size_t TrustedCommonPluginDecisionReceiptV1::prefix_size() const noexcept {
+  return proof_ ? proof_->prefix.size() : 0;
+}
+std::uint64_t TrustedCommonPluginDecisionReceiptV1::fingerprint() const noexcept {
+  return proof_ ? proof_->fingerprint : 0;
+}
+bool TrustedCommonPluginDecisionReceiptV1::matches_candidate(
+    std::uint64_t qd_index,
+    const contracts::ExecutionIntentV1& intent) const noexcept {
+  if (!proof_ || proof_->owner_pid!=::getpid() ||
+      !proof_->writer_active->load(std::memory_order_acquire) ||
+      proof_->outcome.qd_index!=qd_index || !proof_->outcome.signal ||
+      !proof_->outcome.intent) return false;
+  const auto& observed=*proof_->outcome.intent;
+  return observed.intent_id==intent.intent_id &&
+      observed.tenant_id==intent.tenant_id &&
+      observed.account_id==intent.account_id &&
+      observed.book_id==intent.book_id &&
+      observed.venue_id==intent.venue_id &&
+      observed.instrument_id==intent.instrument_id &&
+      observed.side==intent.side &&
+      observed.limit_price_ticks==intent.limit_price_ticks &&
+      observed.open_quantity_lots==intent.open_quantity_lots &&
+      observed.risk_admission_token==intent.risk_admission_token;
+}
+
 bool DurableCommonPluginDecisionV1::sources_match() const {
   std::array<std::uint8_t,32> scope{},configuration{};
   const auto current=runtime::DurablePluginApprovalV1::recover(
@@ -160,10 +222,19 @@ DurableCommonPluginDecisionV1::DurableCommonPluginDecisionV1(
     std::filesystem::path path,CommonPluginDecisionHeaderV1 header,
     StrategyIntentConfigV1 config,std::filesystem::path reference_path,
     std::vector<std::filesystem::path> approval_paths,
-    CommonPluginDecisionOpenModeV1 mode)
+    CommonPluginDecisionOpenModeV1 mode,
+    std::function<int(int)> sync,
+    std::function<bool(const std::filesystem::path&)> parent_sync,
+    std::function<bool(int,const std::uint8_t*,std::size_t)> write)
     :path_(std::move(path)),reference_path_(std::move(reference_path)),
      header_(std::move(header)),config_(config),
-     approval_paths_(std::move(approval_paths)),owner_pid_(::getpid()) {
+     approval_paths_(std::move(approval_paths)),owner_pid_(::getpid()),
+     sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
+     parent_sync_(parent_sync ? std::move(parent_sync) :
+         std::function<bool(const std::filesystem::path&)>(sync_parent)),
+     write_(write ? std::move(write) :
+         std::function<bool(int,const std::uint8_t*,std::size_t)>(
+             runtime::journal_write_exact_v1)) {
   const auto encoded=encode_common_plugin_header_v1(header_);
   if (encoded.empty() || encoded.size()>kMaxHeader || !sources_match()) {
     status_=CommonPluginDecisionStatusV1::Corrupt; return;
@@ -185,9 +256,8 @@ DurableCommonPluginDecisionV1::DurableCommonPluginDecisionV1(
   device_=static_cast<std::uint64_t>(info.st_dev);
   inode_=static_cast<std::uint64_t>(info.st_ino);
   if (mode==CommonPluginDecisionOpenModeV1::CreateNew) {
-    if (!runtime::journal_write_exact_v1(descriptor_,encoded.data(),
-            encoded.size()) || ::fsync(descriptor_)!=0 ||
-        !sync_parent(path_)) return;
+    if (!write_(descriptor_,encoded.data(),encoded.size()) ||
+        sync_(descriptor_)!=0 || !parent_sync_(path_)) return;
     bytes_=encoded;
     status_=bytes_match() ? CommonPluginDecisionStatusV1::Ready :
         CommonPluginDecisionStatusV1::Corrupt;
@@ -231,6 +301,7 @@ DurableCommonPluginDecisionV1::DurableCommonPluginDecisionV1(
 }
 
 DurableCommonPluginDecisionV1::~DurableCommonPluginDecisionV1() {
+  writer_active_->store(false,std::memory_order_release);
   if (descriptor_>=0) ::close(descriptor_);
 }
 
@@ -278,10 +349,10 @@ CommonPluginDecisionAppendV1 DurableCommonPluginDecisionV1::append(
         outcome.quote_sequence<=records_.rbegin()->second.quote_sequence)))
     return CommonPluginDecisionAppendV1::Conflict;
   if (::lseek(descriptor_,0,SEEK_END)!=static_cast<off_t>(bytes_.size()) ||
-      !runtime::journal_write_exact_v1(descriptor_,encoded.data(),
-          encoded.size()) || ::fsync(descriptor_)!=0 ||
-      !sync_parent(path_)) {
+      !write_(descriptor_,encoded.data(),encoded.size()) ||
+      sync_(descriptor_)!=0 || !parent_sync_(path_)) {
     status_=CommonPluginDecisionStatusV1::IoError;
+    writer_active_->store(false,std::memory_order_release);
     return CommonPluginDecisionAppendV1::Unavailable;
   }
   bytes_.insert(bytes_.end(),encoded.begin(),encoded.end());
@@ -292,6 +363,7 @@ CommonPluginDecisionAppendV1 DurableCommonPluginDecisionV1::append(
     return CommonPluginDecisionAppendV1::Unavailable;
   }
   records_.emplace(outcome.qd_index,outcome);
+  live_indices_.insert(outcome.qd_index);
   return CommonPluginDecisionAppendV1::Applied;
 }
 
@@ -302,5 +374,128 @@ DurableCommonPluginDecisionV1::record(std::uint64_t qd_index) const {
   const auto it=records_.find(qd_index);
   if (it==records_.end() || !qd_frame_matches(header_,it->second)) return {};
   return it->second;
+}
+
+std::optional<TrustedCommonPluginDecisionReceiptV1>
+DurableCommonPluginDecisionV1::mint_candidate_receipt(
+    std::uint64_t qd_index,std::size_t max_prefix_bytes) const {
+  const auto it=records_.find(qd_index);
+  if (status_!=CommonPluginDecisionStatusV1::Ready ||
+      it==records_.end() || !live_indices_.count(qd_index) ||
+      !it->second.signal || !it->second.intent ||
+      !writer_active_->load(std::memory_order_acquire) ||
+      !bytes_match() || !sources_match() ||
+      !qd_frame_matches(header_,it->second)) return {};
+  const auto header_size=encode_common_plugin_header_v1(header_).size();
+  const auto ordinal=static_cast<std::size_t>(
+      std::distance(records_.begin(),it))+1;
+  const auto length=header_size+ordinal*kOutcomeSize;
+  if (!header_size || length>max_prefix_bytes || length>bytes_.size())
+    return {};
+  auto proof=std::make_shared<TrustedCommonPluginDecisionReceiptV1::Proof>();
+  proof->path=path_;
+  proof->header=header_;
+  proof->outcome=it->second;
+  proof->device=device_;
+  proof->inode=inode_;
+  proof->prefix.assign(bytes_.begin(),bytes_.begin()+
+      static_cast<std::ptrdiff_t>(length));
+  proof->owner_pid=owner_pid_;
+  proof->writer_active=writer_active_;
+  proof->fingerprint=proof_fingerprint(path_,proof->prefix,device_,inode_);
+  if (!proof->fingerprint) return {};
+  return TrustedCommonPluginDecisionReceiptV1(std::move(proof));
+}
+
+std::optional<CommonPluginDecisionOutcomeV1>
+DurableCommonPluginDecisionV1::read_candidate_prefix(
+    const std::filesystem::path& path,
+    const CommonPluginDecisionHeaderV1& header,
+    const StrategyIntentConfigV1& config,
+    const std::filesystem::path& reference_path,
+    std::span<const std::filesystem::path> approval_paths,
+    const TrustedCommonPluginDecisionReceiptV1& trusted,
+    const TrustedDurableQuoteRecordReceiptV1& raw) {
+  const auto& proof=trusted.proof_;
+  if (!proof || proof->owner_pid!=::getpid() ||
+      !proof->writer_active->load(std::memory_order_acquire) ||
+      proof->path!=path || proof->header!=header ||
+      proof->prefix.empty() ||
+      proof->prefix.size()>kMaxHeader+kMaxRecords*kOutcomeSize ||
+      proof->fingerprint!=proof_fingerprint(path,proof->prefix,
+          proof->device,proof->inode)) return {};
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(config,scope,configuration) ||
+      scope!=header.scope_digest ||
+      configuration!=header.configuration_digest ||
+      runtime::DurablePluginApprovalV1::recover(approval_paths,scope,
+          kQuoteCapability)!=header.selected) return {};
+  const auto original=DurableQuoteDecisionV1::read_quote_record_prefix(
+      header.qd_path,config,reference_path,raw);
+  if (!original || original->device!=header.qd_device ||
+      original->inode!=header.qd_inode ||
+      original->record_index!=proof->outcome.qd_index ||
+      original->frame_crc!=proof->outcome.qd_frame_crc) return {};
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  struct stat opened{},named{};
+  const auto identity=[&] {
+    return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+        S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+        opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+        static_cast<std::uint64_t>(opened.st_dev)==proof->device &&
+        static_cast<std::uint64_t>(opened.st_ino)==proof->inode &&
+        opened.st_size>=static_cast<off_t>(proof->prefix.size());
+  };
+  Bytes observed(proof->prefix.size());
+  bool valid=identity() && runtime::journal_read_exact_v1(fd,0,
+      observed.data(),observed.size()) && observed==proof->prefix;
+  std::optional<CommonPluginDecisionOutcomeV1> last;
+  std::uint64_t at=0,index=0,sequence=0;
+  while (valid && at<observed.size()) {
+    const auto found=runtime::read_journal_frame_v1(fd,at,
+        observed.size(),kLayout);
+    if (found.status!=runtime::JournalFrameStatusV1::Frame ||
+        found.bytes.size()>observed.size()-at ||
+        !std::equal(found.bytes.begin(),found.bytes.end(),
+            observed.begin()+static_cast<std::ptrdiff_t>(at))) {
+      valid=false; break;
+    }
+    if (at==0) valid=found.bytes==encode_common_plugin_header_v1(header);
+    else {
+      auto outcome=decode_common_plugin_outcome_v1(found.bytes);
+      valid=outcome && outcome->qd_index>index &&
+          outcome->quote_sequence>sequence &&
+          runtime::plugin_rollout_selects_v1(header.selected.manifest,
+              outcome->quote_sequence) &&
+          qd_frame_matches(header,*outcome) &&
+          intent_matches(header,*outcome);
+      if (valid) {
+        index=outcome->qd_index;
+        sequence=outcome->quote_sequence;
+        last=std::move(*outcome);
+      }
+    }
+    at+=found.bytes.size();
+  }
+  Bytes rechecked(observed.size());
+  valid=valid && at==observed.size() && last &&
+      encode_common_plugin_outcome_v1(*last)==
+          encode_common_plugin_outcome_v1(proof->outcome) &&
+      original->record.quote.sequence==last->quote_sequence &&
+      original->record.evaluation_time_ns==last->evaluation_time_ns &&
+      runtime::journal_read_exact_v1(fd,0,rechecked.data(),rechecked.size()) &&
+      rechecked==observed && identity();
+  ::close(fd);
+  if (!valid || !DurableQuoteDecisionV1::read_quote_record_prefix(
+          header.qd_path,config,reference_path,raw) ||
+      runtime::DurablePluginApprovalV1::recover(approval_paths,scope,
+          kQuoteCapability)!=header.selected) return {};
+  const auto derived=derive_promoted_quote_decision_v1(config,
+      original->record.quote,original->record.decision,last->signal);
+  if (derived.status!=QuoteDecisionStatusV1::Candidate ||
+      !derived.intent || !last->intent ||
+      !trusted.matches_candidate(last->qd_index,*derived.intent)) return {};
+  return last;
 }
 } // namespace gtrader::strategy_sim

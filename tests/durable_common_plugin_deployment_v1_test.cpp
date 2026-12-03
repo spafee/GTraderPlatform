@@ -5,6 +5,7 @@
 #include <array>
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <filesystem>
 #include <fcntl.h>
 #include <grp.h>
@@ -79,16 +80,20 @@ bool publish(const fs::path& dir,const fs::path& helper,
 
 bool exercise(uid_t user,gid_t group,const fs::path& dir,
               const fs::path& helper,const fs::path& module) {
+  const auto fail=[](int line) {
+    std::fprintf(stderr,"GQP2 deployment child failed at line %d\n",line);
+    return false;
+  };
   if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
-      ::setuid(user)!=0 || ::geteuid()!=user || !user) return false;
+      ::setuid(user)!=0 || ::geteuid()!=user || !user) return fail(__LINE__);
   const auto paths=approval_paths(dir);
   std::array<std::uint8_t,32> scope{},configuration{};
   if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
-    return false;
+    return fail(__LINE__);
   const auto tip=DurablePluginApprovalV1::recover(paths,scope,kCapability);
   auto plugin=CommonQuoteSignalPluginV1::load_approved(
       module,helper,paths,kConfig);
-  if (!tip || !plugin) return false;
+  if (!tip || !plugin) return fail(__LINE__);
   const auto data=dir/"data";
   const auto reference_path=data/"reference.grf";
   const contracts::MarketReferenceV1 reference{
@@ -96,13 +101,13 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
       {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
   market_reference::DurableMarketReferenceV1 catalog(reference_path);
   if (catalog.publish(1,reference)!=
-      market_reference::ReferencePublishStatusV1::Published) return false;
+      market_reference::ReferencePublishStatusV1::Published) return fail(__LINE__);
   const auto cut=catalog.current();
-  if (!cut) return false;
+  if (!cut) return fail(__LINE__);
   const auto qd_path=data/"quote.gqd";
   DurableQuoteDecisionV1 qd(qd_path,kConfig,reference_path,
       DecisionJournalOpenModeV1::CreateNew,cut);
-  if (!qd.healthy()) return false;
+  if (!qd.healthy()) return fail(__LINE__);
   NormalizedTopOfBookV1 quote{
       kSource,1,7,99,100,101,{2,1,20241128},100,104,2,3};
   for (std::uint64_t sequence=1;sequence<=3;++sequence) {
@@ -110,12 +115,12 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     quote.exchange_time_ns=100+sequence;
     quote.receive_time_ns=101+sequence;
     const auto decision=qd.evaluate(quote,104+sequence);
-    if (decision.status!=QuoteDecisionStatusV1::Candidate) return false;
+    if (decision.status!=QuoteDecisionStatusV1::Candidate) return fail(__LINE__);
   }
   const auto raw=qd.trusted_quote_record_receipt(2,4096);
   const auto evidence=plugin->evaluate_approved_with_evidence(
       quote,kConfig,107);
-  if (!raw || !evidence) return false;
+  if (!raw || !evidence) return fail(__LINE__);
   const int fd=::open(qd_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   struct stat info{};
   CommonPluginDecisionHeaderV1 header;
@@ -124,7 +129,7 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
       ::pread(fd,header.qd_header.data(),header.qd_header.size(),0)==
           static_cast<ssize_t>(header.qd_header.size());
   if (fd>=0) ::close(fd);
-  if (!read) return false;
+  if (!read) return fail(__LINE__);
   header.qd_device=static_cast<std::uint64_t>(info.st_dev);
   header.qd_inode=static_cast<std::uint64_t>(info.st_ino);
   header.scope_digest=scope;
@@ -132,7 +137,7 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
   header.selected=*tip;
   const auto prior=DurablePluginApprovalV1::recover(
       std::span(paths.data(),2),scope,kCapability);
-  if (!prior) return false;
+  if (!prior) return fail(__LINE__);
   header.prior_approval_digest=prior->approval_digest;
   const auto gqp_path=data/"decision.gqp2";
   {
@@ -141,10 +146,17 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     if (journal.status()!=CommonPluginDecisionStatusV1::Ready ||
         journal.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Applied ||
         journal.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Replay)
-      return false;
+      return fail(__LINE__);
     const auto record=journal.record(3);
     if (!record || !record->signal || !record->intent ||
-        record->intent->intent_id!=1003) return false;
+        record->intent->intent_id!=1003) return fail(__LINE__);
+    const auto receipt=journal.mint_candidate_receipt(3,4096);
+    if (!receipt || !receipt->fingerprint() ||
+        !receipt->matches_candidate(3,*record->intent)) return fail(__LINE__);
+    const auto reread=DurableCommonPluginDecisionV1::read_candidate_prefix(
+        gqp_path,header,kConfig,reference_path,paths,*receipt,*raw);
+    if (!reread || !reread->intent ||
+        reread->intent->intent_id!=1003) return fail(__LINE__);
   }
   {
     DurableCommonPluginDecisionV1 recovered(gqp_path,header,kConfig,
@@ -152,7 +164,32 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     const auto record=recovered.record(3);
     if (recovered.status()!=CommonPluginDecisionStatusV1::Ready ||
         !record || !record->intent || record->intent->intent_id!=1003)
-      return false;
+      return fail(__LINE__);
+  }
+  {
+    int sync_calls=0;
+    const auto fault_sync=[&](int descriptor) {
+      return ++sync_calls==1 ? ::fsync(descriptor) : -1;
+    };
+    DurableCommonPluginDecisionV1 fault(data/"sync-fault.gqp2",header,
+        kConfig,reference_path,paths,
+        CommonPluginDecisionOpenModeV1::CreateNew,fault_sync);
+    if (fault.status()!=CommonPluginDecisionStatusV1::Ready ||
+        fault.append(*raw,*evidence)!=CommonPluginDecisionAppendV1::Unavailable ||
+        fault.status()!=CommonPluginDecisionStatusV1::IoError ||
+        fault.mint_candidate_receipt(3,4096)) return fail(__LINE__);
+  }
+  quote.sequence=4;
+  quote.exchange_time_ns=104;
+  quote.receive_time_ns=105;
+  if (qd.evaluate(quote,108).status!=QuoteDecisionStatusV1::Candidate)
+    return fail(__LINE__);
+  {
+    DurableCommonPluginDecisionV1 recovered(gqp_path,header,kConfig,
+        reference_path,paths,CommonPluginDecisionOpenModeV1::RecoverExisting);
+    if (recovered.status()!=CommonPluginDecisionStatusV1::Ready ||
+        recovered.record(4) || recovered.mint_candidate_receipt(3,4096))
+      return fail(__LINE__);
   }
   return true;
 }

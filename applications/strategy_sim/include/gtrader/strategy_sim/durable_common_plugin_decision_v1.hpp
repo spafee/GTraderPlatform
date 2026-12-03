@@ -5,7 +5,10 @@
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 
 #include <map>
+#include <atomic>
+#include <functional>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace gtrader::strategy_sim {
@@ -20,6 +23,19 @@ enum class CommonPluginDecisionAppendV1 : std::uint8_t {
   Applied,Replay,Conflict,Unavailable
 };
 
+class TrustedCommonPluginDecisionReceiptV1 {
+  struct Proof;
+  std::shared_ptr<const Proof> proof_;
+  explicit TrustedCommonPluginDecisionReceiptV1(std::shared_ptr<const Proof> proof)
+      :proof_(std::move(proof)) {}
+  friend class DurableCommonPluginDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept;
+  [[nodiscard]] std::uint64_t fingerprint() const noexcept;
+  [[nodiscard]] bool matches_candidate(std::uint64_t qd_index,
+      const contracts::ExecutionIntentV1& intent) const noexcept;
+};
+
 // A local Strategy-owned GQP2 writer. A record alone is historical evidence;
 // economic admission must reread the exact QD1/GQP2 pair and GPA2 chain.
 class DurableCommonPluginDecisionV1 {
@@ -32,6 +48,12 @@ class DurableCommonPluginDecisionV1 {
   std::uint64_t device_{},inode_{};
   std::vector<std::uint8_t> bytes_;
   std::map<std::uint64_t,CommonPluginDecisionOutcomeV1> records_;
+  std::set<std::uint64_t> live_indices_;
+  std::shared_ptr<std::atomic<bool>> writer_active_{
+      std::make_shared<std::atomic<bool>>(true)};
+  std::function<int(int)> sync_;
+  std::function<bool(const std::filesystem::path&)> parent_sync_;
+  std::function<bool(int,const std::uint8_t*,std::size_t)> write_;
   CommonPluginDecisionStatusV1 status_{CommonPluginDecisionStatusV1::IoError};
   [[nodiscard]] bool sources_match() const;
   [[nodiscard]] bool bytes_match() const;
@@ -40,7 +62,10 @@ public:
       CommonPluginDecisionHeaderV1 header,StrategyIntentConfigV1 config,
       std::filesystem::path reference_path,
       std::vector<std::filesystem::path> approval_paths,
-      CommonPluginDecisionOpenModeV1 mode);
+      CommonPluginDecisionOpenModeV1 mode,
+      std::function<int(int)> sync={},
+      std::function<bool(const std::filesystem::path&)> parent_sync={},
+      std::function<bool(int,const std::uint8_t*,std::size_t)> write={});
   ~DurableCommonPluginDecisionV1();
   DurableCommonPluginDecisionV1(const DurableCommonPluginDecisionV1&)=delete;
   DurableCommonPluginDecisionV1& operator=(
@@ -53,6 +78,17 @@ public:
       const CommonQuoteSignalEvidenceV1& evidence);
   [[nodiscard]] std::optional<CommonPluginDecisionOutcomeV1> record(
       std::uint64_t qd_index) const;
+  [[nodiscard]] std::optional<TrustedCommonPluginDecisionReceiptV1>
+  mint_candidate_receipt(std::uint64_t qd_index,
+      std::size_t max_prefix_bytes) const;
+  [[nodiscard]] static std::optional<CommonPluginDecisionOutcomeV1>
+  read_candidate_prefix(const std::filesystem::path& path,
+      const CommonPluginDecisionHeaderV1& header,
+      const StrategyIntentConfigV1& config,
+      const std::filesystem::path& reference_path,
+      std::span<const std::filesystem::path> approval_paths,
+      const TrustedCommonPluginDecisionReceiptV1& trusted,
+      const TrustedDurableQuoteRecordReceiptV1& raw);
 };
 
 } // namespace gtrader::strategy_sim
