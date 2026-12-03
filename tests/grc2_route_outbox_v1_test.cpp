@@ -58,6 +58,20 @@ concept CanSubmitProof=requires(execution_projection::AsyncPartitionStorageOwner
 };
 static_assert(CanSubmitProof<const strategy_sim::TrustedDurableCandidateReceiptV1&>);
 static_assert(!CanSubmitProof<strategy_sim::TrustedDurableCandidateReceiptV1>);
+template<class Promoted,class Raw>
+concept CanSubmitPromotedProof=requires(
+    execution_projection::AsyncPartitionStorageOwnerV1& storage,
+    const execution_projection::Grc2RoutePermitV1& permit,
+    Promoted&& promoted,Raw&& raw) {
+  storage.try_submit_promoted_route_ready(1,permit,0,31,
+      std::forward<Promoted>(promoted),std::forward<Raw>(raw));
+};
+static_assert(CanSubmitPromotedProof<
+    const strategy_sim::TrustedPromotedDecisionReceiptV1&,
+    const strategy_sim::TrustedDurableQuoteRecordReceiptV1&>);
+static_assert(!CanSubmitPromotedProof<
+    strategy_sim::TrustedPromotedDecisionReceiptV1,
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1>);
 namespace {
 thread_local bool count_owner_allocations{};
 thread_local std::size_t owner_allocations{};
@@ -733,7 +747,8 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
 
 enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
-  RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim
+  RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim,
+  PromotedReady
 };
 
 struct RolloutArtifacts {
@@ -813,6 +828,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   strategy_sim::ArtifactSha256V1 rollout_digest{};
   std::optional<strategy_sim::RolloutConfirmationCutV1> initial_approval;
   const auto canary_approval_path=dir/"approved-canary.gra";
+  auto active_approval_path=canary_approval_path;
   if (rollout_artifacts) {
     const int plugin_fd=::open(rollout_artifacts->plugin.c_str(),O_RDONLY|O_CLOEXEC);
     assert(plugin_fd>=0 &&
@@ -825,6 +841,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     initial_approval=approve_rollout_stage(ledger,canary_approval_path,
         {2,2,strategy_sim::RolloutStageV1::OfflineCanaryVetoOnly,
          rollout_cohort,rollout_digest});
+    if (candidate_mode==CandidateMode::PromotedReady) {
+      active_approval_path=dir/"approved-promoted.gra";
+      initial_approval=approve_rollout_stage(ledger,active_approval_path,
+          {3,3,strategy_sim::RolloutStageV1::OfflinePromoted,
+           rollout_cohort,rollout_digest});
+    }
   }
   strategy_sim::StrategyQuoteEventLoopV1 strategy(
       dir/"decision.gqd",writer_config,dir/"reference.grf",
@@ -832,7 +854,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (live) assert(strategy.enable_fresh_candidates(4096));
   if (rollout_artifacts)
     assert(strategy.configure_rollout(
-        {canary_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper}));
+        {active_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper,
+         candidate_mode==CandidateMode::PromotedReady ?
+             dir/"plugin.gqp" : std::filesystem::path{}}));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
   const std::array quote_subscriptions{runtime::MessageBusSubscriptionV1{
@@ -858,14 +882,18 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(worker.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
       return worker.try_take();
     });
+    const bool promoted=candidate_mode==CandidateMode::PromotedReady &&
+                        top.sequence==3;
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
-           decision->decision.intent && decision->fresh_candidate.has_value()==live);
+           decision->decision.intent &&
+           decision->fresh_candidate.has_value()==(live && !promoted) &&
+           decision->promoted_candidate.has_value()==promoted);
     return *decision;
   };
   const strategy_sim::NormalizedTopOfBookV1 quote{
       writer_config.source,1,7,99,100,101,{2,1,20241128},98,99,2,4};
-  const auto candidate=record_candidate(strategy,quote,105);
+  auto candidate=record_candidate(strategy,quote,105);
   auto second_quote=quote;
   second_quote.sequence=2;
   second_quote.exchange_time_ns=101;
@@ -882,6 +910,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (scenario==WorkerFlow::OwnerRecovery) {
     candidate_after_restart=record_candidate(strategy,third_quote,107);
   }
+  if (candidate_mode==CandidateMode::PromotedReady)
+    candidate=record_candidate(strategy,third_quote,107);
 
   const auto preload=[](trading_sim::PreallocatedRiskOmsV1& state) {
     assert(state.preload_limit({1,10,99},4));
@@ -926,10 +956,25 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
+  if (candidate_mode==CandidateMode::PromotedReady) {
+    std::array<std::uint8_t,276> qd_header{};
+    const int qd_fd=::open(config.route->decision_path.c_str(),O_RDONLY|O_CLOEXEC);
+    struct stat qd_info{};
+    assert(qd_fd>=0 && ::fstat(qd_fd,&qd_info)==0 &&
+           ::pread(qd_fd,qd_header.data(),qd_header.size(),0)==
+               static_cast<ssize_t>(qd_header.size()) && ::close(qd_fd)==0);
+    config.route->promotion_path=dir/"plugin.gqp";
+    config.route->promotion_binding=strategy_sim::PluginDecisionBindingV1{
+        rollout_scope,config.route->decision_path,
+        static_cast<std::uint64_t>(qd_info.st_dev),
+        static_cast<std::uint64_t>(qd_info.st_ino),qd_header,
+        active_approval_path,*initial_approval,rollout_digest};
+  }
   const bool replace_at_activation=scenario==WorkerFlow::OwnerLiveRecoveryReplaced;
   const bool resume_live=scenario==WorkerFlow::OwnerLiveRecovery || replace_at_activation;
   if (live)
-    config.route->live_candidate_bytes=resume_live ? 4096 :
+    config.route->live_candidate_bytes=candidate_mode==CandidateMode::PromotedReady ?
+        8192 : resume_live ? 4096 :
         candidate_c.fresh_candidate->receipt.prefix_size();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
@@ -1172,6 +1217,38 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     using Submit=execution_projection::PartitionStorageSubmitStatusV1;
     using Completion=execution_projection::PartitionStorageCompletionV1;
     using Status=execution_projection::PartitionStorageCompletionStatusV1;
+    if (candidate_mode==CandidateMode::PromotedReady) {
+      const auto& promoted=*candidate.promoted_candidate;
+      assert(promoted.raw_record);
+      assert(storage.try_submit_promoted_route_ready(86,
+          *admitted.route_permit,0,31,promoted.receipt,
+          *promoted.raw_record)==Submit::Invalid);
+      owner_allocations=0;
+      count_owner_allocations=true;
+      const auto submitted=storage.try_submit_promoted_route_ready(86,
+          *admitted.route_permit,promoted.qd_index-1,31,
+          promoted.receipt,*promoted.raw_record);
+      count_owner_allocations=false;
+      assert(submitted==Submit::Accepted && owner_allocations==0);
+      const auto ready=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(ready && ready->status==Status::RouteReady);
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,
+          promoted.qd_index-1,31)==Submit::Accepted);
+      const auto unclaimed=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(unclaimed && unclaimed->status==Status::RouteUnavailable &&
+             claims.pending()==0 && !gateway.try_poll());
+      storage.stop();
+      gateway.stop();
+      assert(!strategy.stop());
+      const ems::Gro2WalV1 wal(config.route->gro2_path,
+                              ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy() && wal.ready(86) &&
+             wal.ready(86)->version==ems::kGro2PromotedProofVersion &&
+             wal.ready(86)->fields[47]==promoted.receipt.fingerprint() &&
+             wal.unknown(86)==false);
+      std::filesystem::remove_all(dir);
+      return;
+    }
     const auto& proof=*candidate.fresh_candidate;
     assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
            Submit::Invalid);
@@ -1842,9 +1919,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 
 int main(int argc,char** argv) {
   if (argc==4) {
-    assert(std::string_view(argv[1])=="owner-loop-governed-recovery");
-    worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,true,
-        RolloutArtifacts{argv[2],argv[3]});
+    const std::string_view mode(argv[1]);
+    if (mode=="owner-loop-governed-recovery")
+      worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
+          CandidateMode::Live,true,RolloutArtifacts{argv[2],argv[3]});
+    else {
+      assert(mode=="owner-promoted-ready");
+      worker_economic_route_flow(WorkerFlow::Manual,{},
+          CandidateMode::PromotedReady,false,
+          RolloutArtifacts{argv[2],argv[3]});
+    }
     return 0;
   }
   if (argc==2) {

@@ -9,6 +9,7 @@
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
 #include <atomic>
@@ -76,6 +77,8 @@ struct PartitionRouteWiringV1 {
   std::size_t live_candidate_bytes{};
   std::optional<strategy_sim::RolloutConfirmationCutV1> approved_rollout{};
   std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
+  std::filesystem::path promotion_path{};
+  std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -94,6 +97,8 @@ class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
   using TrustedCandidate=strategy_sim::TrustedDurableCandidateReceiptV1;
+  using TrustedPromotion=strategy_sim::TrustedPromotedDecisionReceiptV1;
+  using TrustedRaw=strategy_sim::TrustedDurableQuoteRecordReceiptV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
@@ -102,6 +107,8 @@ class AsyncPartitionStorageOwnerV1 {
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
     std::optional<TrustedCandidate> live_candidate;
+    std::optional<TrustedPromotion> promoted_candidate;
+    std::optional<TrustedRaw> raw_candidate;
     std::size_t candidate_index{};
     std::uint64_t expected_session{};
   };
@@ -206,6 +213,15 @@ public:
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
       std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
       const TrustedCandidate&&) noexcept=delete;
+  [[nodiscard]] PartitionStorageSubmitStatusV1
+  try_submit_promoted_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const TrustedPromotion& promoted,const TrustedRaw& raw) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1
+  try_submit_promoted_route_ready(
+      std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
+      const TrustedPromotion&&,const TrustedRaw&&) noexcept=delete;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;
