@@ -56,6 +56,8 @@ if(GTRADER_RUNTIME_INSTALL)
   install(FILES include/gtrader/runtime/detail/message_byte_order_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime/detail")
   install(FILES README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+  install(FILES tests/consumer/CMakeLists.txt tests/consumer/main.cpp
+    DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests/consumer")
   install(EXPORT GTraderRuntimeTargets
     NAMESPACE GTraderRuntime::
     DESTINATION "${runtime_package_dir}")
@@ -115,7 +117,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
       add_test(NAME "${name}" COMMAND "${CMAKE_COMMAND}"
         "-Dstage=${stage}"
         "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
-        "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer"
+        "-Dconsumer_dir=${CMAKE_INSTALL_DOCDIR}/tests/consumer"
         "-Dpackage_dir=${runtime_package_dir}"
         "-Dconfig=$<CONFIG>"
         "-Dgenerator=${CMAKE_GENERATOR}"

@@ -35,7 +35,7 @@ else()
 endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}"
-  -S "${consumer_source}" -B "${work}/consumer-build" -G "${generator}"
+  -S "${prefix}/${consumer_dir}" -B "${work}/consumer-build" -G "${generator}"
   "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"
   -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
   -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
