@@ -118,6 +118,26 @@ int main() {
   }
   {
     const auto pair = loopback_pair();
+    const auto config = source();
+    std::unique_ptr<TcpAuthSessionV1> server;
+    std::thread worker([&] {
+      server = authenticate_tcp_server_v1(pair.server, config,
+          Clock::now() + std::chrono::seconds(2));
+    });
+    std::array<std::uint8_t, kRuntimeMessageHeaderSizeV1 + 1> frame{};
+    constexpr std::array<std::uint8_t, 1> payload{0x7f};
+    const auto encoded = encode_runtime_message_v1(
+        {{2, config.tenant_id, config.partition_key, config.producer_id,
+          2, 0, 0, 1}, config.kind, payload}, frame);
+    assert(encoded.status == MessageWireStatusV1::Ok);
+    assert(::send(pair.client, frame.data(), frame.size(), 0) ==
+           static_cast<ssize_t>(frame.size()));
+    worker.join();
+    assert(!server);
+    ::close(pair.client);
+  }
+  {
+    const auto pair = loopback_pair();
     auto config = source();
     const HotPathIoScopeV1 scope;
     assert(!authenticate_tcp_client_v1(pair.client, config,
