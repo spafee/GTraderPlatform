@@ -116,6 +116,21 @@ int main() {
         ::close(fd)==0);
   }
   {
+    const auto replacement=dir/"replacement.gqd";
+    const auto original=dir/"original.gqd";
+    const int fd=::open(replacement.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(fd>=0 && ::write(fd,qd_header.data(),qd_header.size())==
+        static_cast<ssize_t>(qd_header.size()) && ::fsync(fd)==0 &&
+        ::close(fd)==0);
+    fs::rename(qd_path,original);
+    fs::rename(replacement,qd_path);
+    DurablePluginDecisionV1 rejected(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(rejected.status()==PluginDecisionStatusV1::Corrupt);
+    fs::remove(qd_path);
+    fs::rename(original,qd_path);
+  }
+  {
     const int fd=::open(journal_path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC);
     const unsigned char torn=0x47;
     assert(fd>=0 && ::write(fd,&torn,1)==1 && ::fsync(fd)==0 &&
