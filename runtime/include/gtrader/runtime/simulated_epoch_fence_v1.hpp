@@ -38,7 +38,11 @@ struct SimulatedFenceSourceBindingV1 {
   bool operator==(const SimulatedFenceSourceBindingV1&) const=default;
 };
 
-enum class SimulatedFenceOpenV1 { CreateNew,RecoverExisting };
+enum class SimulatedFenceOpenV1 {
+  CreateNew,RecoverExisting,
+  // Require successful synchronization of recovered state before operations use it.
+  RecoverExistingDurably
+};
 enum class SimulatedFenceGrantFailureV1 { TermMismatch,Unavailable };
 using SimulatedFenceGrantResultV1 =
     std::variant<SimulatedFenceTokenV1, SimulatedFenceGrantFailureV1>;
@@ -53,6 +57,7 @@ class SimulatedEpochFenceV1 {
   std::function<ssize_t(int,const void*,std::size_t,off_t)> write_;
   std::uint64_t device_{},inode_{};
   pid_t owner_pid_{};
+  const bool confirm_recovered_state_;
   std::mutex operation_mutex_;
   std::atomic<bool> healthy_{false};
 

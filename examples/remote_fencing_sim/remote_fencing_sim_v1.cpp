@@ -114,7 +114,8 @@ int receive(const char* path, SimulatedFenceScopeV1 scope,
   const auto payload = read_payload();
   if (!payload) return reply("INVALID_REQUEST", invalid_request);
 
-  SimulatedEpochFenceV1 authority(path, scope, SimulatedFenceOpenV1::RecoverExisting);
+  SimulatedEpochFenceV1 authority(path, scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
   const SimulatedFenceTokenV1 token{request->scope, request->term, bound_owner};
   switch (authority.submit(token, request->operation_id, *payload)) {
     case SimulatedFenceSubmitV1::Applied: return reply("APPLIED");
@@ -128,7 +129,8 @@ int receive(const char* path, SimulatedFenceScopeV1 scope,
 
 int promote(const char* path, SimulatedFenceScopeV1 scope,
             std::uint64_t expected_term, std::uint64_t new_owner) {
-  SimulatedEpochFenceV1 authority(path, scope, SimulatedFenceOpenV1::RecoverExisting);
+  SimulatedEpochFenceV1 authority(path, scope,
+      SimulatedFenceOpenV1::RecoverExistingDurably);
   const auto result = authority.compare_and_grant(expected_term, new_owner);
   if (const auto* token = std::get_if<SimulatedFenceTokenV1>(&result)) {
     return reply("GRANTED " + std::to_string(token->term) + ' ' +
@@ -179,7 +181,8 @@ int main(int argc, char* argv[]) {
     return authority.healthy() ? reply("READY") : reply("UNAVAILABLE", unavailable);
   }
   if (command == "state" && argc == 6) {
-    SimulatedEpochFenceV1 authority(path, scope, SimulatedFenceOpenV1::RecoverExisting);
+    SimulatedEpochFenceV1 authority(path, scope,
+        SimulatedFenceOpenV1::RecoverExistingDurably);
     if (const auto state = authority.snapshot()) {
       return reply("STATE " + std::to_string(state->term) + ' ' +
                    std::to_string(state->owner_id) + ' ' +

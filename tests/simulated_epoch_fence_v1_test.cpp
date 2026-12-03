@@ -151,6 +151,49 @@ void uncertain_effect_replays() {
          SimulatedFenceSubmitV1::Replay);
 }
 
+void receiver_confirms_complete_effect_before_replying() {
+  const auto path=new_path();
+  const SimulatedFenceScopeV1 scope{4,5,7};
+  SimulatedEpochFenceV1 first(path,scope,SimulatedFenceOpenV1::CreateNew);
+  const auto owner=first.grant(13);
+  assert(owner);
+  int calls{};
+  const auto failed_sync=[&](int) { ++calls; errno=EIO; return -1; };
+  {
+    SimulatedEpochFenceV1 writer(path,scope,SimulatedFenceOpenV1::RecoverExisting,
+                                failed_sync);
+    assert(writer.submit(*owner,20,"uncertain")==SimulatedFenceSubmitV1::Unavailable);
+    assert(!writer.healthy() && calls==1);
+  }
+  constexpr auto receiver_mode=SimulatedFenceOpenV1::RecoverExistingDurably;
+  {
+    SimulatedEpochFenceV1 reader(path,scope,receiver_mode,failed_sync);
+    assert(reader.healthy() && !reader.snapshot() && !reader.healthy() && calls==2);
+  }
+  {
+    SimulatedEpochFenceV1 reader(path,scope,receiver_mode,failed_sync);
+    assert(reader.healthy() && reader.submit(*owner,20,"uncertain")==
+           SimulatedFenceSubmitV1::Unavailable && !reader.healthy() && calls==3);
+  }
+  {
+    SimulatedEpochFenceV1 admin(path,scope,receiver_mode,failed_sync);
+    const auto promoted=admin.compare_and_grant(0,14);
+    assert(std::get<gtrader::runtime::SimulatedFenceGrantFailureV1>(promoted)==
+           gtrader::runtime::SimulatedFenceGrantFailureV1::Unavailable && !admin.healthy() && calls==4);
+  }
+  {
+    SimulatedEpochFenceV1 reader(path,scope,receiver_mode,
+        [&](int fd) { ++calls; return ::fsync(fd); });
+    const auto snapshot=reader.snapshot();
+    assert(snapshot && snapshot->term==1 && snapshot->owner_id==13 &&
+           snapshot->effect_count==1 && calls==5);
+    assert(reader.submit(*owner,20,"uncertain")==SimulatedFenceSubmitV1::Replay && calls==6);
+    const auto promoted=reader.compare_and_grant(0,14);
+    assert(std::get<gtrader::runtime::SimulatedFenceGrantFailureV1>(promoted)==
+           gtrader::runtime::SimulatedFenceGrantFailureV1::TermMismatch && calls==7);
+  }
+}
+
 void uncertain_reassignment_reloads() {
   const auto path=new_path();
   const SimulatedFenceScopeV1 scope{14,15,16};
@@ -515,6 +558,7 @@ int main() {
   living_old_owner_is_fenced();
   competing_effect_and_reassignment_follow_log_order();
   uncertain_effect_replays();
+  receiver_confirms_complete_effect_before_replying();
   uncertain_reassignment_reloads();
   partial_write_recovery();
   process_exit_after_sync_recovers();
