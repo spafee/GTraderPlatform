@@ -946,6 +946,19 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME oms_durable_commands_v1 COMMAND gtrader_oms_durable_test)
 
+  add_executable(gtrader_oms_scoped_identity_compat_test
+    tests/oms_scoped_identity_compat_test.cpp)
+  target_link_libraries(gtrader_oms_scoped_identity_compat_test PRIVATE
+    gtrader_oms_durable)
+  target_compile_definitions(gtrader_oms_scoped_identity_compat_test PRIVATE
+    "GTRADER_OMJ_OLD_CONFLICT_FIXTURE=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/omj1_scoped_internal_collision_v5.wal\"")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_oms_scoped_identity_compat_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME oms_scoped_identity_compat_v1
+    COMMAND gtrader_oms_scoped_identity_compat_test)
+
   add_executable(gtrader_cross_journal_recovery_test
     tests/cross_journal_recovery_test.cpp)
   target_link_libraries(gtrader_cross_journal_recovery_test PRIVATE
