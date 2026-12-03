@@ -1,12 +1,34 @@
 #include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/plugin_sha256_v1.hpp>
 
+#include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace gtrader::runtime {
 namespace {
 bool valid_path(const std::filesystem::path& path) {
   return path.is_absolute() && path.native().find('\0')==std::string::npos;
+}
+
+bool matches_artifact(const std::filesystem::path& path,
+    const std::array<std::uint8_t,32>& expected,bool executable) noexcept {
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  struct stat opened{},named{};
+  std::array<std::uint8_t,32> observed{};
+  const bool matches=::fstat(fd,&opened)==0 &&
+      ::lstat(path.c_str(),&named)==0 && S_ISREG(opened.st_mode) &&
+      S_ISREG(named.st_mode) && opened.st_dev==named.st_dev &&
+      opened.st_ino==named.st_ino &&
+      (opened.st_uid==::geteuid() || opened.st_uid==0) &&
+      (opened.st_mode&022)==0 &&
+      (!executable || (opened.st_mode&S_IXUSR)!=0) &&
+      plugin_sha256_fd_v1(fd,observed) && observed==expected;
+  ::close(fd);
+  return matches;
 }
 }
 
@@ -27,6 +49,8 @@ std::unique_ptr<ApprovedPluginSessionV1> ApprovedPluginSessionV1::load(
         m.output_schema_version!=expected.output_schema_version ||
         m.input_bytes!=expected.input_bytes ||
         m.output_bytes!=expected.output_bytes) return {};
+    if (!matches_artifact(helper,m.helper_digest,true) ||
+        !matches_artifact(module,m.module_digest,false)) return {};
     return std::unique_ptr<ApprovedPluginSessionV1>(
         new ApprovedPluginSessionV1(module,helper,
             {approval_paths.begin(),approval_paths.end()},std::move(*tip)));

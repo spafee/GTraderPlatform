@@ -104,7 +104,8 @@ The file owner can still change permissions or replace a path, so approval
 bytes must be reverified at use and deployment ownership must be constrained
 before any authoritative stage.
 `ApprovedPluginSessionV1` uses a caller-supplied GPA2 path list for offline
-activation, verifies the current list before and after each evaluation, and
+activation, verifies the selected helper and module digests at load, verifies
+the current approval list before and after each evaluation, and
 enforces its stage's source-sequence cohort. A later approval is selected only
 by constructing a new session at controlled restart after the old worker has
 quiesced. A stale session cannot discover a later rollback by itself; this is

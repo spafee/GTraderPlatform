@@ -60,6 +60,10 @@ int main(int argc,char** argv) {
   auto session=ApprovedPluginSessionV1::load(
       argv[2],argv[1],first_chain,expected);
   assert(session && session->manifest()==m);
+  assert(!ApprovedPluginSessionV1::load(
+      argv[1],argv[1],first_chain,expected));
+  assert(!ApprovedPluginSessionV1::load(
+      argv[2],argv[2],first_chain,expected));
   const std::array<std::uint8_t,2> input{1,2};
   assert(session->evaluate(100,input,std::chrono::seconds(2))==
       std::optional(std::vector<std::uint8_t>{3}));
