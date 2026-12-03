@@ -37,10 +37,12 @@ static int32_t evaluate_quote(const gtrader_quote_signal_input_v1* input,
 int32_t gtrader_quote_signal_query_v1(uint32_t version,uint32_t capacity,
                                       gtrader_quote_signal_api_v1* api) {
 #ifdef FIXTURE_malformed_output
-  (void)write(STDOUT_FILENO,"Q1Yx",4);
+  if (write(STDOUT_FILENO,"Q1Yx",4)!=4)
+    return GTRADER_QUOTE_SIGNAL_ERROR;
 #endif
 #ifdef FIXTURE_early_close
-  (void)close(STDOUT_FILENO);
+  if (close(STDOUT_FILENO)!=0)
+    return GTRADER_QUOTE_SIGNAL_ERROR;
 #endif
 #ifdef FIXTURE_query_crash
   abort();
