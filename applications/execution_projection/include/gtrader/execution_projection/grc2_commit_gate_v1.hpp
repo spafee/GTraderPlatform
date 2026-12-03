@@ -70,6 +70,12 @@ public:
       :state_(state),projection_(projection),storage_(storage),
        binding_(binding),frozen_predecessor_(frozen_predecessor) {}
   [[nodiscard]] Grc2GateInitStatusV1 initialize() noexcept;
+  [[nodiscard]] bool ready_for(const AsyncPartitionStorageOwnerV1& storage,
+      const AppliedIngressProjectionV1& projection) const noexcept {
+    return initialized_ && owner_==std::this_thread::get_id() &&
+           !faulted_ && !pending_ && &storage_==&storage &&
+           &projection_==&projection;
+  }
   [[nodiscard]] Grc2GateSubmitResultV1 submit(
       const trading_sim::RiskOmsCommandV1& command,
       std::optional<AppliedIngressCutV1> cut) noexcept;

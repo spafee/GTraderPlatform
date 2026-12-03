@@ -64,6 +64,9 @@ public:
     return ready_.load(std::memory_order_acquire) &&
         response_owner_bound_ && response_owner_==std::this_thread::get_id();
   }
+  [[nodiscard]] const ems::GatewayClaimQueueV1& claim_queue() const noexcept {
+    return claims_;
+  }
   [[nodiscard]] bool stopping() const noexcept {
     return stop_requested_.load(std::memory_order_acquire);
   }

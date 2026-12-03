@@ -1,0 +1,107 @@
+#pragma once
+
+#include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
+#include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/in_process_message_bus_v1.hpp>
+
+#include <array>
+#include <optional>
+#include <span>
+
+namespace gtrader::execution_projection {
+
+struct CausalSimulationCommandV1 {
+  runtime::EventEnvelopeV1 event{};
+  trading_sim::RiskOmsCommandV1 command{};
+  std::uint64_t plan_id{};
+  std::size_t candidate_index{};
+  std::uint64_t venue_session_id{},fill_event_id{},execution_id{},fill_lots{};
+  std::int64_t fill_price_ticks{};
+};
+
+struct CausalSimulationCompletionV1 {
+  std::uint64_t event_id{};
+  trading_sim::RiskOmsResultV1 business{};
+  std::optional<execution::TradeReportV1> fill;
+  std::optional<ApplyIngressResultV1> projection;
+  bool replayed{};
+};
+
+// Fresh offline partition. The supplied source event establishes the first
+// non-economic cut. Commands reference an already recorded QD1 candidate;
+// storage checks that provenance and owns all durable writes.
+// Bind worker endpoints and initialize the gate before binding the loop. The
+// loop exclusively consumes storage and Gateway until Stopped or Faulted.
+class OwnerCausalExecutionLoopV1 {
+  enum class Phase {
+    SubmitSource,WaitSource,ApplySource,Idle,SubmitRisk,WaitRisk,SubmitReady,
+    WaitReady,SubmitClaim,WaitClaim,WaitGateway,PublishTrade,SubmitTrade,
+    WaitTrade,ApplyTrade
+  };
+
+  static constexpr std::size_t kMaxCommands=8;
+  runtime::InMemoryPartitionExecutorV1& executor_;
+  Grc2CommitGateV1& gate_;
+  AsyncPartitionStorageOwnerV1& storage_;
+  gateway_sim::AsyncSimulatedGatewayV1& gateway_;
+  AppliedIngressProjectionV1& projection_;
+  execution::IngressStreamV1 stream_;
+  runtime::EventEnvelopeV1 initial_source_event_;
+  std::array<CausalSimulationCommandV1,kMaxCommands> commands_{};
+  std::size_t command_count_{};
+  bool valid_{};
+  runtime::InProcessMessageBusV1 trade_bus_;
+  runtime::InMemoryPartitionEventLoopV1 loop_;
+  Phase phase_{Phase::SubmitSource};
+  const CausalSimulationCommandV1* active_{};
+  std::optional<Grc2RoutePermitV1> permit_;
+  std::optional<ResolvedIngressEventV1> resolved_;
+  CausalSimulationCompletionV1 current_{};
+  std::optional<CausalSimulationCompletionV1> last_completion_;
+  std::size_t completed_commands_{};
+
+  [[nodiscard]] const CausalSimulationCommandV1* find(
+      const runtime::EventEnvelopeV1& event) const noexcept;
+  static runtime::PartitionPrepareStatusV2 prepare(
+      void* context,const runtime::EventEnvelopeV1& event) noexcept;
+  static void commit(void* context,const runtime::EventEnvelopeV1&) noexcept;
+  static runtime::CompletionPollStatusV1 advance(void* context) noexcept;
+  static runtime::CompletionPollStatusV1 collect_storage(void* context) noexcept;
+  static bool drained(void* context) noexcept;
+  [[nodiscard]] runtime::CompletionPollStatusV1 submitted(
+      PartitionStorageSubmitStatusV1 status,Phase next) noexcept;
+  [[nodiscard]] runtime::CompletionPollStatusV1 advance() noexcept;
+  [[nodiscard]] runtime::CompletionPollStatusV1 collect_storage() noexcept;
+  [[nodiscard]] runtime::CompletionPollStatusV1 take_gateway() noexcept;
+  void finish() noexcept;
+
+public:
+  OwnerCausalExecutionLoopV1(runtime::InMemoryPartitionExecutorV1& executor,
+      Grc2CommitGateV1& gate,AsyncPartitionStorageOwnerV1& storage,
+      gateway_sim::AsyncSimulatedGatewayV1& gateway,
+      AppliedIngressProjectionV1& projection,
+      runtime::EventEnvelopeV1 initial_source_event,
+      std::span<const CausalSimulationCommandV1> commands);
+  [[nodiscard]] bool bind_owner() noexcept;
+  [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
+      const runtime::EventEnvelopeV1& event) noexcept;
+  // Keep ticking through Stopped before joining borrowed workers.
+  [[nodiscard]] bool request_stop() noexcept { return loop_.request_stop(); }
+  [[nodiscard]] runtime::EventLoopTickResultV1 tick() noexcept {
+    if (!valid_)
+      return {runtime::EventLoopTickStatusV1::InvalidConfig,
+              runtime::PartitionDrainStatusV1::Empty,0};
+    return loop_.tick();
+  }
+  // Owner-thread observations. Completion covers projected fills, recorded
+  // Risk/OMS rejections and command replay without another route attempt.
+  [[nodiscard]] const auto& last_completion() const noexcept {
+    return last_completion_;
+  }
+  [[nodiscard]] std::size_t completed_commands() const noexcept {
+    return completed_commands_;
+  }
+};
+
+} // namespace gtrader::execution_projection

@@ -145,6 +145,12 @@ public:
     return owner_bound_ && owner_==std::this_thread::get_id() &&
            ready_.load(std::memory_order_acquire) && !faulted();
   }
+  [[nodiscard]] std::optional<execution::IngressStreamV1> route_source(
+      const ems::GatewayClaimQueueV1& queue) const noexcept {
+    if (!config_.route || config_.route->gateway_queue!=&queue)
+      return std::nullopt;
+    return config_.binding.ingress_genesis.stream;
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
   // Requires configured GRC2 route proof. The caller owns peer authentication
@@ -175,6 +181,9 @@ public:
   unresolved() const noexcept;
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool stopping() const noexcept {
+    return stop_requested_.load(std::memory_order_acquire);
   }
   void stop() noexcept;
 };
