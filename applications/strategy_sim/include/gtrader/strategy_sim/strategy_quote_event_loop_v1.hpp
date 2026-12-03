@@ -75,6 +75,7 @@ class StrategyQuoteEventLoopV1 {
   std::optional<StrategyQuoteShadowConfigV1> shadow_;
   std::optional<StrategyQuoteRolloutConfigV1> rollout_;
   std::size_t max_candidate_prefix_bytes_{};
+  std::size_t max_recovered_prefix_bytes_{};
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
   runtime::BoundedSpscQueueV1<StrategyQuoteCompletionV1> results_;
   runtime::InMemoryPartitionExecutorV1 executor_;
@@ -85,6 +86,7 @@ class StrategyQuoteEventLoopV1 {
       StrategyQuoteStartStatusV1::NotStarted};
   std::atomic<bool> accepting_{},stop_requested_{},faulted_{};
   std::vector<DurableQuoteDecisionRecordV1> recovered_;
+  std::optional<RecoveredQuoteHistoryProofV1> recovered_history_;
   std::thread::id producer_,owner_;
   std::uint64_t accepted_{},in_flight_{},observed_{};
   std::optional<StrategyQuoteCompletionV1> output_;
@@ -112,6 +114,11 @@ public:
   [[nodiscard]] bool enable_fresh_candidates(std::size_t max_prefix_bytes) noexcept;
   // The worker reads the independently published approval at startup.
   [[nodiscard]] bool configure_rollout(StrategyQuoteRolloutConfigV1 config);
+  // Before native RecoverExisting start. A Ready writer publishes the frozen
+  // prefix under this cap and keeps its QD1 lock for the worker's lifetime.
+  [[nodiscard]] bool enable_recovered_history(std::size_t max_prefix_bytes) noexcept;
+  [[nodiscard]] std::optional<RecoveredQuoteHistoryProofV1>
+      recovered_history_proof() const noexcept;
   [[nodiscard]] StrategyQuoteStartStatusV1 start();
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;

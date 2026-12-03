@@ -98,7 +98,21 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),live_candidates_(std::move(live_candidates)),
      manifest_(manifest),registry_(registry),
-     wal_(std::move(gro2_path),ems::Gro2WalOpenModeV1::CreateNew) {}
+     wal_(std::move(gro2_path),live_candidates_->recovered_history ?
+         ems::Gro2WalOpenModeV1::RecoverExisting : ems::Gro2WalOpenModeV1::CreateNew),
+     recovery_source_sequence_(ingress.last_classified_sequence()) {}
+
+bool Grc2RouteOutboxV1::read_recovery_history() {
+  if (!live_candidates_ || !live_candidates_->recovered_history) return true;
+  const auto& source=*live_candidates_;
+  const auto& proof=*source.recovered_history;
+  const auto* approved=source.approved_rollout ? &*source.approved_rollout : nullptr;
+  if (!proof.matches_active_rollout(approved)) return false;
+  recovery_history_=strategy_sim::DurableQuoteDecisionV1::read_recovered_history_prefix(
+      source.decision_path,source.config,reference_.evidence(),proof);
+  return recovery_history_.has_value() && proof.writer_active() &&
+      (!approved || strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved));
+}
 
 std::optional<strategy_sim::DurableCandidateReceiptV1>
 Grc2RouteOutboxV1::candidate_receipt(
@@ -117,6 +131,9 @@ Grc2RouteOutboxV1::candidate_receipt(
   const auto& approved=live_candidates_->approved_rollout;
   if (!proof->matches_rollout(approved ? &*approved : nullptr) ||
       (approved && !strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved)))
+    return std::nullopt;
+  if (live_candidates_->recovered_history &&
+      !proof->matches_recovered_writer(*live_candidates_->recovered_history))
     return std::nullopt;
   auto receipt=strategy_sim::DurableQuoteDecisionV1::read_candidate_prefix(
       live_candidates_->decision_path,live_candidates_->config,
@@ -359,6 +376,9 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
+  if (decisions_ && decisions_->requires_rollout() &&
+      ready->version!=ems::kGro2LiveProofVersion)
+    return std::nullopt;
   const auto& f=ready->fields;
   if (ready->version==2) {
     if (live_candidates_) return std::nullopt;
@@ -489,7 +509,20 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       intent.risk_admission_token!=0)
     return std::nullopt;
 
-  const auto candidate=candidate_receipt(plan_id,static_cast<std::size_t>(f[26]-1));
+  const auto index=static_cast<std::size_t>(f[26]-1);
+  std::optional<strategy_sim::DurableCandidateReceiptV1> candidate;
+  if (requires_live && recovery_history_ &&
+      report_sequence==source.prefix.sequence &&
+      report_sequence<=recovery_source_sequence_) {
+    const auto saved=recovery_history_->candidate(index);
+    if (!saved || f[28]!=saved->receipt_fingerprint) return std::nullopt;
+    const auto& history_source=recovery_history_->source();
+    candidate=strategy_sim::DurableCandidateReceiptV1{
+        history_source.path,history_source.device,history_source.inode,
+        saved->record_index,saved->frame_crc,history_source.reference_cut,saved->intent};
+  } else {
+    candidate=candidate_receipt(plan_id,index);
+  }
   const auto& reference=reference_.evidence();
   if (!candidate ||
       !same_intent(candidate->intent,intent) ||

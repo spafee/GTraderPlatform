@@ -174,6 +174,24 @@ bool StrategyQuoteEventLoopV1::configure_rollout(StrategyQuoteRolloutConfigV1 co
   return true;
 }
 
+bool StrategyQuoteEventLoopV1::enable_recovered_history(
+    std::size_t max_prefix_bytes) noexcept {
+  if (!max_prefix_bytes || mode_!=DecisionJournalOpenModeV1::RecoverExisting ||
+      sync_ || stop_requested_.load(std::memory_order_acquire) ||
+      startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::NotStarted)
+    return false;
+  max_recovered_prefix_bytes_=max_prefix_bytes;
+  return true;
+}
+
+std::optional<RecoveredQuoteHistoryProofV1>
+StrategyQuoteEventLoopV1::recovered_history_proof() const noexcept {
+  if (startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::Ready ||
+      !recovered_history_ || !recovered_history_->writer_active())
+    return std::nullopt;
+  return recovered_history_;
+}
+
 StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   using Status=StrategyQuoteStartStatusV1;
   if (stop_requested_.load(std::memory_order_acquire))
@@ -377,6 +395,14 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
         !cut_ || !journal.attach_current_cut(*cut_)) {
       signal(Status::HistoryOnly);
       return;
+    }
+    if (max_recovered_prefix_bytes_) {
+      recovered_history_=journal.mint_recovered_history_proof(
+          max_recovered_prefix_bytes_,rollout.confirmation());
+      if (!recovered_history_) {
+        signal(Status::Unavailable);
+        return;
+      }
     }
     auto plugin=shadow_ ? QuoteSignalPluginV1::load(
         shadow_->trusted_plugin_path,shadow_->trusted_helper_path,

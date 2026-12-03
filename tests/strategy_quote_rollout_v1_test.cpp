@@ -161,8 +161,10 @@ int main(int argc,char** argv) {
     StrategyQuoteEventLoopV1 historical(decision_path,kConfig,reference_path,
         Mode::RecoverExisting,cut,2);
     assert(historical.enable_fresh_candidates(kProofBudget));
+    assert(historical.enable_recovered_history(kProofBudget));
     assert(historical.start()==StrategyQuoteStartStatusV1::HistoryOnly &&
            historical.recovered_prefix().size()==3 &&
+           !historical.recovered_history_proof() &&
            !historical.bind_owner());
     assert(!historical.stop() && bytes(decision_path)==committed);
   }
@@ -172,6 +174,12 @@ int main(int argc,char** argv) {
     assert(historical.healthy() && historical.requires_rollout() &&
            historical.candidate_receipt(1) &&
            !historical.trusted_candidate_receipt(1));
+    const auto audit=historical.recovered_history_proof(kProofBudget);
+    assert(audit && !audit->matches_active_rollout(nullptr) &&
+           !audit->matches_active_rollout(&*approved));
+    const auto history=DurableQuoteDecisionV1::read_recovered_history_prefix(
+        decision_path,kConfig,cut->evidence(),*audit);
+    assert(history && history->record_count()==3);
   }
   {
     StrategyQuoteEventLoopV1 loop(decision_path,kConfig,reference_path,
@@ -192,13 +200,62 @@ int main(int argc,char** argv) {
   verify_unavailable(dir/"wrong-digest",inverted,mismatched);
   verify_unavailable(dir/"invalid-plugin-result",bad_signal,digest_of(bad_signal));
   {
+    const auto artifact=digest_of(matching);
     const StrategyQuoteRolloutConfigV1 allowed{
-        schedule(dir/"allow",digest_of(matching),false),matching,helper};
-    StrategyQuoteEventLoopV1 loop(dir/"allow.gqd",kConfig,reference_path,Mode::CreateNew,cut,2);
-    start(loop,allowed);
-    assert(submit(loop,1,105).durability==Durability::Recorded);
-    check_candidate(submit(loop,2,106),2,Status::CanaryAllowed,true);
-    assert(!loop.stop());
+        schedule(dir/"allow",artifact,false),matching,helper};
+    const auto approved=DurableRolloutApprovalV1::read(allowed.approval_path);
+    const auto canary_journal=dir/"allow.gqd";
+    assert(approved && approved->generation==2);
+    std::optional<TrustedDurableCandidateReceiptV1> original;
+    {
+      StrategyQuoteEventLoopV1 loop(canary_journal,kConfig,reference_path,
+          Mode::CreateNew,cut,2);
+      start(loop,allowed);
+      assert(submit(loop,1,105).durability==Durability::Recorded);
+      const auto canary=submit(loop,2,106);
+      check_candidate(canary,2,Status::CanaryAllowed,true);
+      original=canary.fresh_candidate->receipt;
+      assert(original->matches_rollout(&*approved) && !loop.stop());
+    }
+    const auto rollback_path=dir/"allow"/"approved-rollback.gra";
+    {
+      DurableRolloutPolicyV1 ledger(approved->path,kScope,
+          RolloutLedgerOpenModeV1::RecoverExisting,approved);
+      assert(ledger.status()==RolloutLedgerStatusV1::Ready &&
+             ledger.append({3,3,RolloutStageV1::BuiltinRollback,{1,3,1},artifact}));
+      const auto proposed=ledger.confirmation_cut();
+      assert(proposed && DurableRolloutApprovalV1::publish(rollback_path,*proposed));
+    }
+    const auto rollback=DurableRolloutApprovalV1::read(rollback_path);
+    assert(rollback && rollback->generation==3 &&
+           !DurableRolloutPolicyV1::verifies_cut(*approved));
+    StrategyQuoteEventLoopV1 resumed(canary_journal,kConfig,reference_path,
+        Mode::RecoverExisting,cut,2);
+    assert(resumed.enable_recovered_history(kProofBudget));
+    start(resumed,{rollback_path,matching,helper});
+    const auto proof=resumed.recovered_history_proof();
+    assert(proof && proof->writer_active() &&
+           proof->matches_active_rollout(&*rollback) &&
+           !proof->matches_active_rollout(&*approved) &&
+           !proof->matches_active_rollout(nullptr));
+    const auto observer=[&] {
+      return DurableQuoteDecisionV1::read_recovered_history_prefix(
+          canary_journal,kConfig,cut->evidence(),*proof);
+    };
+    const auto view=observer();
+    assert(view && view->record_count()==2 && view->candidate(1) &&
+           view->candidate(1)->intent.intent_id==1002 &&
+           !original->matches_recovered_writer(*proof));
+    const auto replay=submit(resumed,2,250);
+    assert(replay.durability==Durability::Replay && !replay.fresh_candidate);
+    const auto fresh=submit(resumed,3,107);
+    check_candidate(fresh,3,Status::Builtin,true);
+    const auto& receipt=fresh.fresh_candidate->receipt;
+    assert(receipt.matches_recovered_writer(*proof) &&
+           receipt.matches_rollout(&*rollback) && !receipt.matches_rollout(&*approved));
+    const auto later=observer();
+    assert(later && later->record_count()==2 && !later->candidate(2));
+    assert(!resumed.stop() && !proof->writer_active());
   }
 #else
   ArtifactSha256V1 unavailable{};
