@@ -546,6 +546,81 @@ DurableQuoteDecisionV1::trusted_candidate_receipt(
   return mint_candidate_receipt(index,max_prefix_bytes,{});
 }
 
+std::optional<TrustedDurableQuoteRecordReceiptV1>
+DurableQuoteDecisionV1::trusted_quote_record_receipt(
+    std::size_t index,std::size_t max_prefix_bytes) const {
+  const auto max_frames=max_prefix_bytes/kFrameSize;
+  if (!uses_native_io_ || !healthy() || index<recovered_records_ ||
+      max_frames<2 || index>max_frames-2 || index>=records_.size() ||
+      !bytes_match() || !market_reference::DurableMarketReferenceV1::
+          verify_historical(historical_cut_))
+    return std::nullopt;
+  const auto& decision=records_[index].decision;
+  if (decision.status!=QuoteDecisionStatusV1::Candidate &&
+      decision.status!=QuoteDecisionStatusV1::NoSignal)
+    return std::nullopt;
+  struct stat info{};
+  if (::fstat(descriptor_,&info)!=0 || !path_identity_matches())
+    return std::nullopt;
+  const auto prefix_size=(index+2)*kFrameSize;
+  const auto device=static_cast<std::uint64_t>(info.st_dev);
+  const auto inode=static_cast<std::uint64_t>(info.st_ino);
+  if (!recovery_writer_)
+    recovery_writer_=std::make_shared<RecoveredQuoteWriterIdentityV1>();
+  using Proof=TrustedDurableQuoteRecordReceiptV1::Proof;
+  return TrustedDurableQuoteRecordReceiptV1(std::make_shared<const Proof>(Proof{
+      path_,config_,historical_cut_,device,inode,index+1,
+      static_cast<std::uint32_t>(get(bytes_,prefix_size-8,4)),
+      Bytes(bytes_.begin(),bytes_.begin()+static_cast<std::ptrdiff_t>(prefix_size)),
+      owner_pid_,recovery_writer_}));
+}
+
+std::optional<VerifiedDurableQuoteRecordV1>
+DurableQuoteDecisionV1::read_quote_record_prefix(
+    const std::filesystem::path& path,const StrategyIntentConfigV1& config,
+    const std::filesystem::path& reference_path,
+    const TrustedDurableQuoteRecordReceiptV1& trusted) {
+  if (!trusted.proof_ || trusted.proof_->writer_pid!=::getpid() ||
+      !trusted.proof_->writer->active.load(std::memory_order_acquire))
+    return std::nullopt;
+  const auto& proof=*trusted.proof_;
+  const auto prefix_size=proof.prefix.size();
+  if (proof.path!=path || proof.config!=config ||
+      proof.reference.path!=reference_path || !proof.record_index ||
+      prefix_size!=(proof.record_index+1)*kFrameSize || prefix_size>kMaxBytes)
+    return std::nullopt;
+  const ReadOnlyDescriptor descriptor{
+      ::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)};
+  if (!matches_prefix_file(descriptor.fd,path,proof.device,proof.inode,prefix_size))
+    return std::nullopt;
+  Bytes observed(prefix_size);
+  std::uint16_t type{};
+  Fields header{};
+  if (!read_all(descriptor.fd,observed) || observed!=proof.prefix ||
+      !decode(observed,0,type,header) ||
+      (type!=kHeader && type!=kRolloutHeader) ||
+      header!=header_fields(config,proof.reference,proof.device,proof.inode))
+    return std::nullopt;
+  QuoteIntentEvaluatorV1 evaluator(config,proof.reference.reference);
+  if (!evaluator.healthy()) return std::nullopt;
+  std::optional<DurableQuoteDecisionRecordV1> selected;
+  for (std::size_t at=kFrameSize;at<prefix_size;at+=kFrameSize) {
+    selected=replay_record(observed,at,at/kFrameSize,evaluator);
+    if (!selected) return std::nullopt;
+  }
+  if (!selected || (selected->decision.status!=QuoteDecisionStatusV1::Candidate &&
+                    selected->decision.status!=QuoteDecisionStatusV1::NoSignal) ||
+      get(observed,prefix_size-8,4)!=proof.frame_crc ||
+      !market_reference::DurableMarketReferenceV1::verify_historical(
+          proof.reference) ||
+      !read_all(descriptor.fd,observed) || observed!=proof.prefix ||
+      !matches_prefix_file(descriptor.fd,path,proof.device,proof.inode,prefix_size) ||
+      !proof.writer->active.load(std::memory_order_acquire))
+    return std::nullopt;
+  return VerifiedDurableQuoteRecordV1{
+      proof.record_index,proof.frame_crc,*selected,proof.reference};
+}
+
 std::optional<TrustedDurableCandidateReceiptV1>
 DurableQuoteDecisionV1::mint_candidate_receipt(
     std::size_t index,std::size_t max_prefix_bytes,

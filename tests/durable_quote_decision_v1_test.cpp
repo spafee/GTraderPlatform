@@ -28,6 +28,8 @@ static_assert(!std::is_default_constructible_v<TrustedDurableCandidateReceiptV1>
 static_assert(!std::is_constructible_v<TrustedDurableCandidateReceiptV1,
                                        DurableCandidateReceiptV1>);
 static_assert(!std::is_default_constructible_v<RecoveredQuoteHistoryProofV1>);
+static_assert(!std::is_default_constructible_v<
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1>);
 static_assert(!std::is_convertible_v<RecoveredQuoteHistoryProofV1,
                                      TrustedDurableCandidateReceiptV1>);
 
@@ -286,6 +288,8 @@ int main() {
   read_recovered_history_while_writer_appends(
       dir/"recovered-history.gqd",config,*cut,first,second);
   std::optional<TrustedDurableCandidateReceiptV1> historical_proof;
+  std::optional<strategy_sim::TrustedDurableQuoteRecordReceiptV1>
+      expired_raw_proof;
   {
     strategy_sim::DurableQuoteDecisionV1 journal(decision_path,config,
         reference_path,strategy_sim::DecisionJournalOpenModeV1::CreateNew,cut);
@@ -295,6 +299,34 @@ int main() {
     assert(candidate.intent && candidate.intent->intent_id==1001);
     assert(journal.evaluate(second,106).status==
            strategy_sim::QuoteDecisionStatusV1::NoSignal);
+    const auto raw_candidate=journal.trusted_quote_record_receipt(0);
+    const auto raw_no_signal=journal.trusted_quote_record_receipt(1);
+    assert(raw_candidate && raw_no_signal &&
+           raw_candidate->prefix_size()<raw_no_signal->prefix_size());
+    const auto read_raw=[&](const auto& proof) {
+      return DurableQuoteDecisionV1::read_quote_record_prefix(
+          decision_path,config,reference_path,proof);
+    };
+    const auto verified_candidate=read_raw(*raw_candidate);
+    const auto verified_no_signal=read_raw(*raw_no_signal);
+    assert(verified_candidate && verified_candidate->record_index==1 &&
+           verified_candidate->record.decision.status==
+               strategy_sim::QuoteDecisionStatusV1::Candidate);
+    assert(verified_no_signal && verified_no_signal->record_index==2 &&
+           verified_no_signal->record.decision.status==
+               strategy_sim::QuoteDecisionStatusV1::NoSignal);
+    expired_raw_proof=raw_no_signal;
+    auto wrong_config=config;
+    ++wrong_config.lots;
+    assert(!DurableQuoteDecisionV1::read_quote_record_prefix(
+        decision_path,wrong_config,reference_path,*raw_no_signal));
+    const auto child=::fork();
+    assert(child>=0);
+    if (!child)
+      ::_exit(read_raw(*raw_no_signal) ? 1 : 0);
+    int child_status{};
+    assert(::waitpid(child,&child_status,0)==child && WIFEXITED(child_status) &&
+           WEXITSTATUS(child_status)==0);
     const auto receipt=journal.candidate_receipt(0);
     assert(receipt && journal.verifies_candidate(*receipt));
     historical_proof=journal.trusted_candidate_receipt(0);
@@ -314,11 +346,16 @@ int main() {
            strategy_sim::QuoteDecisionStatusV1::ReplayCandidate);
     assert(journal.size()==2);
   }
+  assert(expired_raw_proof &&
+         !DurableQuoteDecisionV1::read_quote_record_prefix(
+             decision_path,config,reference_path,*expired_raw_proof));
   {
     strategy_sim::DurableQuoteDecisionV1 journal(decision_path,config,
         reference_path,
         strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
     assert(journal.healthy() && journal.size()==2);
+    assert(!journal.trusted_quote_record_receipt(0) &&
+           !journal.trusted_quote_record_receipt(1));
     assert(journal.record(0)->quote==first);
     assert(journal.record(0)->evaluation_time_ns==105);
     assert(journal.record(0)->decision.intent->intent_id==1001);
