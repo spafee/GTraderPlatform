@@ -417,7 +417,7 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
-  foreach(transport IN ITEMS unix tcp)
+  foreach(transport IN ITEMS unix tcp authenticated-tcp)
     add_test(NAME "grc2_trade_stream_${transport}_v1"
       COMMAND gtrader_grc2_route_outbox_v1_test "${transport}")
   endforeach()

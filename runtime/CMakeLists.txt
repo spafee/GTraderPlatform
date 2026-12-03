@@ -8,13 +8,19 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 option(GTRADER_RUNTIME_INSTALL "Install the Runtime SDK" "${runtime_standalone}")
 option(GTRADER_RUNTIME_BUILD_TESTS "Build the Runtime SDK tests" "${runtime_standalone}")
+option(GTRADER_RUNTIME_TCP_AUTH_CRYPTO "Enable authenticated TCP crypto backend" ON)
 find_package(Threads REQUIRED)
+if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+endif()
 include(GNUInstallDirs)
 
 add_library(gtrader_partition_runtime STATIC
   src/approved_plugin_session_v1.cpp
   src/durable_plugin_approval_v1.cpp
   src/in_memory_partition_executor_v1.cpp
+  src/authenticated_tcp_handshake_v1.cpp
+  src/authenticated_tcp_port_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
   src/in_process_message_bus_v1.cpp
   src/hot_path_io_guard_v1.cpp
@@ -25,7 +31,8 @@ add_library(gtrader_partition_runtime STATIC
   src/plugin_process_v1.cpp
   src/plugin_rollout_manifest_v1.cpp
   src/source_bound_unix_receiver_v1.cpp
-  src/stream_message_port_v1.cpp)
+  src/stream_message_port_v1.cpp
+  src/tcp_auth_crypto_v1.cpp)
 add_library(GTraderRuntime::runtime ALIAS gtrader_partition_runtime)
 set_target_properties(gtrader_partition_runtime PROPERTIES
   EXPORT_NAME runtime
@@ -36,6 +43,18 @@ target_include_directories(gtrader_partition_runtime PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_link_libraries(gtrader_partition_runtime PUBLIC Threads::Threads)
+target_include_directories(gtrader_partition_runtime PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+  target_compile_definitions(gtrader_partition_runtime PRIVATE
+    GTRADER_TCP_AUTH_CRYPTO_AVAILABLE=1)
+  if(APPLE)
+    target_link_libraries(gtrader_partition_runtime PUBLIC
+      "-framework Security" "-framework CoreFoundation")
+  else()
+    target_link_libraries(gtrader_partition_runtime PUBLIC OpenSSL::Crypto)
+  endif()
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_partition_runtime PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -106,6 +125,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/approved_plugin_session_v1.hpp
     include/gtrader/runtime/durable_plugin_approval_v1.hpp
     include/gtrader/runtime/bounded_spsc_queue_v1.hpp
+    include/gtrader/runtime/authenticated_tcp_port_v1.hpp
     include/gtrader/runtime/event_envelope.hpp
     include/gtrader/runtime/hot_path_io_guard_v1.hpp
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
@@ -250,6 +270,42 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     $<TARGET_FILE:gtrader_plugin_abi_hang_fixture>)
   set_tests_properties(plugin_process_v1 PROPERTIES TIMEOUT 30)
   endif()
+  add_executable(gtrader_authenticated_tcp_handshake_v1_test
+    tests/authenticated_tcp_handshake_v1_test.cpp)
+  target_link_libraries(gtrader_authenticated_tcp_handshake_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_compile_definitions(gtrader_authenticated_tcp_handshake_v1_test PRIVATE
+      GTRADER_TCP_AUTH_CRYPTO_AVAILABLE=1)
+  endif()
+  target_compile_options(gtrader_authenticated_tcp_handshake_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME authenticated_tcp_handshake_v1
+    COMMAND gtrader_authenticated_tcp_handshake_v1_test)
+  add_executable(gtrader_authenticated_tcp_port_v1_test
+    tests/authenticated_tcp_port_v1_test.cpp)
+  target_link_libraries(gtrader_authenticated_tcp_port_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_include_directories(gtrader_authenticated_tcp_port_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_compile_definitions(gtrader_authenticated_tcp_port_v1_test PRIVATE
+      GTRADER_TCP_AUTH_CRYPTO_AVAILABLE=1)
+  endif()
+  target_compile_options(gtrader_authenticated_tcp_port_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME authenticated_tcp_port_v1
+    COMMAND gtrader_authenticated_tcp_port_v1_test)
+  add_executable(gtrader_tcp_auth_crypto_v1_test
+    tests/tcp_auth_crypto_v1_test.cpp)
+  target_include_directories(gtrader_tcp_auth_crypto_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_tcp_auth_crypto_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_compile_definitions(gtrader_tcp_auth_crypto_v1_test PRIVATE
+      GTRADER_TCP_AUTH_CRYPTO_AVAILABLE=1)
+  endif()
+  target_compile_options(gtrader_tcp_auth_crypto_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME tcp_auth_crypto_v1 COMMAND gtrader_tcp_auth_crypto_v1_test)
   foreach(test_name IN ITEMS in_memory_partition_executor_v1
                              in_memory_partition_event_loop_v1
                              bounded_spsc_queue_v1

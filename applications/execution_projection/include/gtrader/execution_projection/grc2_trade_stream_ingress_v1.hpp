@@ -3,6 +3,7 @@
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+#include <gtrader/runtime/authenticated_tcp_port_v1.hpp>
 #include <gtrader/runtime/source_bound_unix_receiver_v1.hpp>
 #include <gtrader/runtime/stream_message_port_v1.hpp>
 
@@ -40,6 +41,10 @@ public:
   // WrongSource closes the Unix connection before any frame is handed off.
   [[nodiscard]] Grc2TradeStreamPollStatusV1 poll_worker(
       runtime::SourceBoundUnixReceiverV1& port) noexcept;
+  // The TCP receiver verifies handshake-bound source identity, ordinal and MAC
+  // before the existing TRP1 epoch and payload checks run.
+  [[nodiscard]] Grc2TradeStreamPollStatusV1 poll_worker(
+      runtime::AuthenticatedTcpReceiverV1& port) noexcept;
 
   // The bound GRC2 owner can call this in its tick. Backpressure and NotReady
   // retain the frame. Submitted only means the storage queue accepted it.
