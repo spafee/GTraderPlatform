@@ -10,11 +10,22 @@ namespace gtrader::strategy_sim {
 namespace {
 using runtime::QueueStatusV1;
 
+enum class PluginSignal { Unavailable,NoSignal,Signal };
+
+PluginSignal evaluate_signal(QuoteSignalPluginV1* plugin,
+    const StrategyIntentConfigV1& config,const NormalizedTopOfBookV1& quote,
+    std::uint64_t evaluation_time_ns) {
+  if (!plugin) return PluginSignal::Unavailable;
+  const auto answer=plugin->evaluate(quote,config,evaluation_time_ns);
+  if (!answer.has_value()) return PluginSignal::Unavailable;
+  return answer.value() ? PluginSignal::Signal : PluginSignal::NoSignal;
+}
+
 StrategyQuoteShadowStatusV1 shadow_comparison(
-    std::optional<bool> signal,bool candidate) noexcept {
+    PluginSignal signal,bool candidate) noexcept {
   using Status=StrategyQuoteShadowStatusV1;
-  if (!signal) return Status::Unavailable;
-  return *signal==candidate ? Status::Agreement : Status::Disagreement;
+  if (signal==PluginSignal::Unavailable) return Status::Unavailable;
+  return (signal==PluginSignal::Signal)==candidate ? Status::Agreement : Status::Disagreement;
 }
 
 StrategyQuoteShadowStatusV1 compare_shadow(
@@ -29,9 +40,8 @@ StrategyQuoteShadowStatusV1 compare_shadow(
       quote.sequence>cohort.last_sequence ||
       (quote.sequence-cohort.first_sequence)%cohort.every_nth!=0)
     return Status::Skipped;
-  const auto shadow_signal=plugin
-      ? plugin->evaluate(quote,config,result.evaluation_time_ns) : std::nullopt;
-  return shadow_comparison(shadow_signal,result.decision.intent.has_value());
+  const auto signal=evaluate_signal(plugin,config,quote,result.evaluation_time_ns);
+  return shadow_comparison(signal,result.decision.intent.has_value());
 }
 
 class ApprovedQuoteRollout {
@@ -81,8 +91,8 @@ public:
           config.trusted_helper_path,{true,digest});
       artifact_=digest;
     }
-    const auto selected=plugin_ ? plugin_->evaluate(
-        quote,strategy,result.evaluation_time_ns) : std::nullopt;
+    const auto selected=evaluate_signal(
+        plugin_.get(),strategy,quote,result.evaluation_time_ns);
     if (ledger_->policy_for(quote.sequence)!=policy) {
       result.rollout_status=Status::Unavailable;
       return false;
@@ -92,12 +102,13 @@ public:
       result.shadow_status=shadow_comparison(selected,candidate);
       return candidate;
     }
-    if (!selected) {
+    if (selected==PluginSignal::Unavailable) {
       result.rollout_status=Status::Unavailable;
       return false;
     }
-    result.rollout_status=*selected ? Status::CanaryAllowed : Status::CanaryVetoed;
-    return *selected;
+    const bool allowed=selected==PluginSignal::Signal;
+    result.rollout_status=allowed ? Status::CanaryAllowed : Status::CanaryVetoed;
+    return allowed;
   }
 };
 
