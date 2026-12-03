@@ -40,14 +40,17 @@ std::array<std::uint8_t,sizeof(gtrader_reference_advisory_input_v1)> encode(
 
 std::unique_ptr<ReferenceAdvisoryPluginV1> ReferenceAdvisoryPluginV1::load(
     const std::filesystem::path& module,const std::filesystem::path& helper,
-    std::array<std::uint8_t,32> digest) noexcept {
+    std::array<std::uint8_t,32> module_digest,
+    std::array<std::uint8_t,32> helper_digest) noexcept {
   if (runtime::HotPathIoScopeV1::active() || !module.is_absolute() ||
       !helper.is_absolute() ||
-      std::all_of(digest.begin(),digest.end(),
+      std::all_of(module_digest.begin(),module_digest.end(),
+          [](std::uint8_t byte) { return byte==0; }) ||
+      std::all_of(helper_digest.begin(),helper_digest.end(),
           [](std::uint8_t byte) { return byte==0; })) return {};
   try {
     return std::unique_ptr<ReferenceAdvisoryPluginV1>(
-        new ReferenceAdvisoryPluginV1(module,helper,digest));
+        new ReferenceAdvisoryPluginV1(module,helper,module_digest,helper_digest));
   } catch (...) { return {}; }
 }
 
@@ -67,8 +70,9 @@ std::optional<bool> ReferenceAdvisoryPluginV1::evaluate(
         reference.instrument.price_tick.coefficient,
         reference.instrument.price_tick.scale,0};
     const auto bytes=encode(input);
-    const auto result=process_.run(helper_.c_str(),module_.c_str(),kCapability,
-        digest_,bytes,1,std::chrono::seconds(2));
+    const auto result=process_.run_pinned(helper_.c_str(),module_.c_str(),
+        kCapability,helper_digest_,module_digest_,bytes,1,
+        std::chrono::seconds(2));
     if (!result || result->size()!=1 || (*result)[0]>1 ||
         !DurableMarketReferenceV1::verify_current(cut)) return {};
     return (*result)[0]!=0;

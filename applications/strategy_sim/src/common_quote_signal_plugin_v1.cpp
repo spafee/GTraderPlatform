@@ -41,14 +41,17 @@ std::array<std::uint8_t,sizeof(gtrader_quote_signal_input_v1)> encode(
 
 std::unique_ptr<CommonQuoteSignalPluginV1> CommonQuoteSignalPluginV1::load(
     const std::filesystem::path& module,const std::filesystem::path& helper,
-    std::array<std::uint8_t,32> digest) noexcept {
+    std::array<std::uint8_t,32> module_digest,
+    std::array<std::uint8_t,32> helper_digest) noexcept {
   if (runtime::HotPathIoScopeV1::active() || !module.is_absolute() ||
       !helper.is_absolute() ||
-      std::all_of(digest.begin(),digest.end(),
+      std::all_of(module_digest.begin(),module_digest.end(),
+          [](std::uint8_t byte) { return byte==0; }) ||
+      std::all_of(helper_digest.begin(),helper_digest.end(),
           [](std::uint8_t byte) { return byte==0; })) return {};
   try {
     return std::unique_ptr<CommonQuoteSignalPluginV1>(
-        new CommonQuoteSignalPluginV1(module,helper,digest));
+        new CommonQuoteSignalPluginV1(module,helper,module_digest,helper_digest));
   } catch (...) { return {}; }
 }
 
@@ -61,8 +64,9 @@ std::optional<bool> CommonQuoteSignalPluginV1::evaluate(
       quote.bid_ticks,quote.ask_ticks,config.threshold_ticks,
       quote.bid_lots,quote.ask_lots};
   const auto bytes=encode(input);
-  const auto output=process_.run(helper_.c_str(),module_.c_str(),
-      kQuoteCapability,digest_,bytes,1,std::chrono::seconds(2));
+  const auto output=process_.run_pinned(helper_.c_str(),module_.c_str(),
+      kQuoteCapability,helper_digest_,module_digest_,bytes,1,
+      std::chrono::seconds(2));
   if (!output || output->size()!=1 || (*output)[0]>1) return {};
   return (*output)[0]!=0;
 }

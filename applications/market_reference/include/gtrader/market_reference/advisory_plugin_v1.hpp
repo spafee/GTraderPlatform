@@ -16,15 +16,18 @@ namespace gtrader::market_reference {
 // replace or approve a MarketReference cut and carries no trading authority.
 class ReferenceAdvisoryPluginV1 {
   std::filesystem::path module_,helper_;
-  std::array<std::uint8_t,32> digest_{};
+  std::array<std::uint8_t,32> module_digest_{},helper_digest_{};
   runtime::PluginProcessV1 process_;
   ReferenceAdvisoryPluginV1(std::filesystem::path module,
-      std::filesystem::path helper,std::array<std::uint8_t,32> digest)
-      :module_(std::move(module)),helper_(std::move(helper)),digest_(digest) {}
+      std::filesystem::path helper,std::array<std::uint8_t,32> module_digest,
+      std::array<std::uint8_t,32> helper_digest)
+      :module_(std::move(module)),helper_(std::move(helper)),
+       module_digest_(module_digest),helper_digest_(helper_digest) {}
 public:
   [[nodiscard]] static std::unique_ptr<ReferenceAdvisoryPluginV1> load(
       const std::filesystem::path& module,const std::filesystem::path& helper,
-      std::array<std::uint8_t,32> digest) noexcept;
+      std::array<std::uint8_t,32> module_digest,
+      std::array<std::uint8_t,32> helper_digest) noexcept;
   // true requests operator review when the module judges the verified cut
   // against a configured maximum tick scale. Unavailable never means false.
   [[nodiscard]] std::optional<bool> evaluate(

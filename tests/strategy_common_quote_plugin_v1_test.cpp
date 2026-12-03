@@ -23,8 +23,14 @@ int main(int argc,char** argv) {
   std::array<std::uint8_t,32> digest{};
   assert(detail::quote_signal_sha256_fd_v1(fd,digest));
   ::close(fd);
+  const int helper_fd=::open(argv[4],O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  assert(helper_fd>=0);
+  std::array<std::uint8_t,32> helper_digest{};
+  assert(detail::quote_signal_sha256_fd_v1(helper_fd,helper_digest));
+  ::close(helper_fd);
   auto old=QuoteSignalPluginV1::load(argv[1],argv[2]);
-  auto common=CommonQuoteSignalPluginV1::load(argv[3],argv[4],digest);
+  auto common=CommonQuoteSignalPluginV1::load(
+      argv[3],argv[4],digest,helper_digest);
   assert(old && common);
   assert(old->evaluate(quote,config,105)==std::optional(true));
   assert(common->evaluate(quote,config,105)==std::optional(true));
@@ -40,14 +46,21 @@ int main(int argc,char** argv) {
   assert(common->evaluate(quote,config,105)==std::optional(false));
   auto wrong_digest=digest;
   wrong_digest[0]^=1;
-  auto wrong=CommonQuoteSignalPluginV1::load(argv[3],argv[4],wrong_digest);
+  auto wrong=CommonQuoteSignalPluginV1::load(
+      argv[3],argv[4],wrong_digest,helper_digest);
   assert(wrong && !wrong->evaluate(quote,config,105));
+  auto wrong_helper_digest=helper_digest;
+  wrong_helper_digest[0]^=1;
+  auto wrong_helper=CommonQuoteSignalPluginV1::load(
+      argv[3],argv[4],digest,wrong_helper_digest);
+  assert(wrong_helper && !wrong_helper->evaluate(quote,config,105));
   const int bad_fd=::open(argv[5],O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   assert(bad_fd>=0);
   std::array<std::uint8_t,32> bad_digest{};
   assert(detail::quote_signal_sha256_fd_v1(bad_fd,bad_digest));
   ::close(bad_fd);
-  auto bad=CommonQuoteSignalPluginV1::load(argv[5],argv[4],bad_digest);
+  auto bad=CommonQuoteSignalPluginV1::load(
+      argv[5],argv[4],bad_digest,helper_digest);
   assert(bad && !bad->evaluate(quote,config,105));
   {
     runtime::HotPathIoScopeV1 owner_scope;

@@ -59,6 +59,9 @@ after helper evaluation and never publishes or replaces a reference. These
 adapters prove the shared process and capability boundary; a future approval
 format must bind the ABI and capability before either result can enter an
 authoritative Canary or Promotion stage.
+Both offline adapters now require module and helper digests and reject a
+mismatch. Their helper check remains a pre-spawn path check with the race
+described below.
 
 ## Approval version boundary
 
