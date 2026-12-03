@@ -43,6 +43,7 @@ void verify_abi(char** argv) {
   assert(!QuoteSignalPluginV1::load(argv[3]));
   assert(!QuoteSignalPluginV1::load(argv[4]));
   assert(!QuoteSignalPluginV1::load(argv[6]));
+  assert(!QuoteSignalPluginV1::load(argv[7]));
   assert(!QuoteSignalPluginV1::load("relative/strategy-module"));
   assert(matching->evaluate(kQuote,kConfig,105)==std::optional(true));
   assert(inverted->evaluate(kQuote,kConfig,105)==std::optional(false));
@@ -54,7 +55,7 @@ void verify_abi(char** argv) {
 }
 
 int main(int argc,char** argv) {
-  assert(argc==7);
+  assert(argc==8);
   verify_abi(argv);
   char pattern[]="/tmp/gtrader-strategy-plugin-XXXXXX";
   assert(::mkdtemp(pattern));

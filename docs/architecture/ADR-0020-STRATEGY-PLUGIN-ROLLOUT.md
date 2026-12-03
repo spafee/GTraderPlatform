@@ -11,10 +11,12 @@ Version 1 uses the C symbol `gtrader_quote_signal_query_v1`. The host supplies
 its requested ABI version, table capacity and the output table. The module
 fills a versioned table with one synchronous evaluation function. The
 function receives a fixed-width input and writes one integer signal. Error
-codes, an unknown signal and invalid table layouts fail validation. Modules
-run inside the Strategy worker process and require a trusted absolute
-artifact path from device configuration. Loading and unloading happen on the
-worker. Version 1 targets the process-native ABI on Linux and macOS.
+codes, an unknown signal and invalid table layouts fail validation. The
+configured module must own the query symbol. Modules run inside the Strategy
+worker process and require a trusted, immutable artifact at an absolute path.
+Loading and unloading happen on the worker. A hung or crashing module can
+delay or stop that process, so the shadow stage is limited to offline testing.
+Version 1 targets the process-native ABI on Linux and macOS.
 
 The initial rollout runs a shadow cohort on newly recorded decisions only.
 Its inclusion rule starts at a configured inclusive source sequence, ends at
