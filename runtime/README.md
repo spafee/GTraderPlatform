@@ -76,6 +76,10 @@ host-required bounds. This header alone does not load or isolate a module,
 approve an artifact, or grant any business authority. Query and evaluation
 must run in a supervised helper; domain owners still validate payloads and
 decide what a result can authorize.
+The test-only `gtrader_plugin_helper_v1` exercises dynamic query ownership,
+capability negotiation, bounded input/output and one evaluation in a child
+process. It is not installed or wired to a business owner: artifact digest
+pinning, host supervision and durable rollout are still required.
 
 `StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
 nonblocking. A worker owns the port, buffers one message in each direction

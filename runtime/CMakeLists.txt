@@ -96,6 +96,48 @@ if(runtime_standalone AND GTRADER_RUNTIME_INSTALL)
 endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
+  add_executable(gtrader_plugin_helper_v1 src/plugin_helper_v1.cpp)
+  target_compile_features(gtrader_plugin_helper_v1 PRIVATE cxx_std_20)
+  target_include_directories(gtrader_plugin_helper_v1 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(gtrader_plugin_helper_v1 PRIVATE ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_plugin_helper_v1 PRIVATE
+      -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  add_library(gtrader_plugin_abi_quote_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_second_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_crash_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_wrong_abi_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  target_compile_definitions(gtrader_plugin_abi_second_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_SECOND_DOMAIN)
+  target_compile_definitions(gtrader_plugin_abi_crash_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_CRASH)
+  target_compile_definitions(gtrader_plugin_abi_wrong_abi_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_WRONG_ABI)
+  foreach(fixture IN ITEMS gtrader_plugin_abi_quote_fixture
+                           gtrader_plugin_abi_second_fixture
+                           gtrader_plugin_abi_crash_fixture
+                           gtrader_plugin_abi_wrong_abi_fixture)
+    target_compile_features(${fixture} PRIVATE cxx_std_20)
+    target_include_directories(${fixture} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  endforeach()
+  add_executable(gtrader_plugin_helper_v1_test tests/plugin_helper_v1_test.cpp)
+  target_compile_features(gtrader_plugin_helper_v1_test PRIVATE cxx_std_20)
+  target_include_directories(gtrader_plugin_helper_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_options(gtrader_plugin_helper_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME plugin_helper_v1 COMMAND gtrader_plugin_helper_v1_test
+    $<TARGET_FILE:gtrader_plugin_helper_v1>
+    $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_second_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_crash_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_wrong_abi_fixture>)
+  set_tests_properties(plugin_helper_v1 PROPERTIES TIMEOUT 30)
   foreach(test_name IN ITEMS in_memory_partition_executor_v1
                              in_memory_partition_event_loop_v1
                              bounded_spsc_queue_v1
