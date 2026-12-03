@@ -308,7 +308,8 @@ endif()
 add_library(gtrader_strategy_rollout_ledger STATIC
   applications/strategy_sim/src/durable_rollout_policy_v1.cpp
   applications/strategy_sim/src/durable_rollout_approval_v1.cpp
-  applications/strategy_sim/src/durable_plugin_decision_v1.cpp)
+  applications/strategy_sim/src/durable_plugin_decision_v1.cpp
+  applications/strategy_sim/src/common_plugin_decision_format_v1.cpp)
 target_include_directories(gtrader_strategy_rollout_ledger PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_rollout_ledger PUBLIC
@@ -995,6 +996,12 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME strategy_plugin_decision_journal_v1
     COMMAND gtrader_strategy_plugin_decision_journal_v1_test)
+  add_executable(gtrader_common_plugin_decision_format_v1_test
+    tests/common_plugin_decision_format_v1_test.cpp)
+  target_link_libraries(gtrader_common_plugin_decision_format_v1_test PRIVATE
+    gtrader_strategy_rollout_ledger)
+  add_test(NAME common_plugin_decision_format_v1
+    COMMAND gtrader_common_plugin_decision_format_v1_test)
   add_executable(gtrader_strategy_plugin_decision_derivation_v1_test
     tests/strategy_plugin_decision_derivation_v1_test.cpp)
   target_link_libraries(gtrader_strategy_plugin_decision_derivation_v1_test PRIVATE
