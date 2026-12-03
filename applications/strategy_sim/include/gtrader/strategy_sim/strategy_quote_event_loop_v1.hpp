@@ -47,6 +47,7 @@ struct StrategyQuoteCandidateV1 {
 struct StrategyPromotedCandidateV1 {
   std::uint64_t qd_index{};
   TrustedPromotedDecisionReceiptV1 receipt;
+  std::optional<TrustedDurableQuoteRecordReceiptV1> raw_record;
 };
 struct StrategyQuoteCompletionV1 {
   std::uint64_t submission_id{},quote_sequence{},evaluation_time_ns{};
