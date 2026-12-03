@@ -53,6 +53,7 @@ class StrategyQuoteEventLoopV1 {
   DecisionJournalOpenModeV1 mode_;
   std::optional<market_reference::TrustedMarketReferenceCutV1> cut_;
   std::function<int(int)> sync_;
+  std::size_t max_candidate_prefix_bytes_{};
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
   runtime::BoundedSpscQueueV1<StrategyQuoteCompletionV1> results_;
   runtime::InMemoryPartitionExecutorV1 executor_;
@@ -84,6 +85,9 @@ public:
       std::size_t capacity,std::function<int(int)> sync={});
   ~StrategyQuoteEventLoopV1();
 
+  // Before start, opt in to fresh proofs up to a positive byte limit. Quotes
+  // exceeding the limit still return their recorded decision.
+  [[nodiscard]] bool enable_fresh_candidates(std::size_t max_prefix_bytes) noexcept;
   [[nodiscard]] StrategyQuoteStartStatusV1 start();
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;

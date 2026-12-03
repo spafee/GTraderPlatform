@@ -37,6 +37,9 @@ int main() {
       reference_path,strategy_sim::DecisionJournalOpenModeV1::CreateNew,cut);
   assert(journal.healthy());
   assert(journal.evaluate(first,105).intent);
+  const auto prefix_bytes=fs::file_size(decision_path);
+  assert(prefix_bytes && !journal.trusted_candidate_receipt(0,prefix_bytes-1));
+  assert(journal.trusted_candidate_receipt(0,prefix_bytes));
   const auto proof=journal.trusted_candidate_receipt(0);
   assert(proof);
   assert(journal.evaluate(second,106).reason==

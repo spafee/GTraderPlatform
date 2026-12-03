@@ -475,8 +475,12 @@ bool DurableQuoteDecisionV1::verifies_candidate(
       same_intent(actual->intent,receipt.intent);
 }
 std::optional<TrustedDurableCandidateReceiptV1>
-DurableQuoteDecisionV1::trusted_candidate_receipt(std::size_t index) const {
-  if (!uses_native_io_ || index<recovered_records_) return std::nullopt;
+DurableQuoteDecisionV1::trusted_candidate_receipt(
+    std::size_t index,std::size_t max_prefix_bytes) const {
+  const auto max_frames=max_prefix_bytes/kFrameSize;
+  if (!uses_native_io_ || index<recovered_records_ ||
+      max_frames<2 || index>max_frames-2)
+    return std::nullopt;
   auto receipt=candidate_receipt(index);
   if (!receipt) return std::nullopt;
   const auto cut=bytes_.begin()+static_cast<std::ptrdiff_t>((index+2)*kFrameSize);

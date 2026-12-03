@@ -10,7 +10,7 @@ using runtime::QueueStatusV1;
 
 StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
     std::uint64_t submission_id,const NormalizedTopOfBookV1& quote,
-    std::uint64_t evaluation_time_ns) {
+    std::uint64_t evaluation_time_ns,std::size_t max_candidate_prefix_bytes) {
   const auto start=std::chrono::steady_clock::now();
   const auto before=journal.size();
   StrategyQuoteCompletionV1 result{submission_id,quote.sequence,
@@ -32,8 +32,9 @@ StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
         saved->decision.status==result.decision.status &&
         saved->decision.reason==result.decision.reason) {
       result.durability=StrategyQuoteDurabilityV1::Recorded;
-      if (result.decision.status==QuoteDecisionStatusV1::Candidate) {
-        auto receipt=journal.trusted_candidate_receipt(before);
+      if (max_candidate_prefix_bytes &&
+          result.decision.status==QuoteDecisionStatusV1::Candidate) {
+        auto receipt=journal.trusted_candidate_receipt(before,max_candidate_prefix_bytes);
         if (receipt)
           result.fresh_candidate.emplace(
               StrategyQuoteCandidateV1{before,std::move(*receipt)});
@@ -64,6 +65,16 @@ StrategyQuoteEventLoopV1::StrategyQuoteEventLoopV1(
      loop_(executor_,{this,prepare,commit},completions_) {}
 
 StrategyQuoteEventLoopV1::~StrategyQuoteEventLoopV1() { (void)stop(); }
+
+bool StrategyQuoteEventLoopV1::enable_fresh_candidates(
+    std::size_t max_prefix_bytes) noexcept {
+  if (!max_prefix_bytes ||
+      startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::NotStarted ||
+      stop_requested_.load(std::memory_order_acquire))
+    return false;
+  max_candidate_prefix_bytes_=max_prefix_bytes;
+  return true;
+}
 
 StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   using Status=StrategyQuoteStartStatusV1;
@@ -282,7 +293,8 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
         break;
       }
       const auto& command=*pending.value;
-      auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns);
+      auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns,
+                         max_candidate_prefix_bytes_);
       const bool terminal=result.decision.status==QuoteDecisionStatusV1::Unavailable;
       if (terminal) accepting_.store(false,std::memory_order_release);
       if (results_.emplace_reserved(std::move(result))!=QueueStatusV1::Ok ||

@@ -582,6 +582,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   strategy_sim::StrategyQuoteEventLoopV1 strategy(
       dir/"decision.gqd",writer_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
+  if (live) assert(strategy.enable_fresh_candidates(4096));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
   const std::array quote_subscriptions{runtime::MessageBusSubscriptionV1{
@@ -608,7 +609,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     });
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
-           decision->decision.intent && decision->fresh_candidate);
+           decision->decision.intent && decision->fresh_candidate.has_value()==live);
     return *decision;
   };
   const strategy_sim::NormalizedTopOfBookV1 quote{
