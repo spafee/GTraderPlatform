@@ -51,6 +51,8 @@ There is no process-name or PID authorization claim. Processes sharing the
 same UID/GID can impersonate each other's source IDs; use distinct dedicated
 OS identities where this separation is required. Linux and macOS may capture
 peer credentials at different points in a connection's life.
+The connector stays open until adoption checks finish. A peer that closes
+before those checks finish is rejected, even if it has queued frame bytes.
 
 The new receiver is a separate route from `Grc2TradeStreamIngressV1` initially.
 That adapter's `poll_worker(StreamMessagePortV1&)` remains source-validating,

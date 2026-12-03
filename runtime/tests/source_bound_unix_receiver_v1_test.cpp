@@ -64,23 +64,31 @@ void authorized_forked_publisher() {
   assert(removed==0 || errno==ENOENT);
   assert(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0);
   assert(::listen(listener,1)==0);
+  std::array<int,2> keepalive{};
+  assert(::pipe(keepalive.data())==0);
   const auto child=::fork();
   assert(child>=0);
   if (child==0) {
     assert(::close(listener)==0);
+    assert(::close(keepalive[1])==0);
     const int connector=::socket(AF_UNIX,SOCK_STREAM,0);
     assert(connector>=0);
     assert(::connect(connector,reinterpret_cast<sockaddr*>(&address),
                      sizeof(address))==0);
     StreamMessagePortV1 sender(connector);
     assert(send(sender,kMessage)==Status::Sent);
+    char release{};
+    assert(::read(keepalive[0],&release,1)==1 && release=='R');
+    assert(::close(keepalive[0])==0);
     ::_exit(0);
   }
+  assert(::close(keepalive[0])==0);
   const int accepted=::accept(listener,nullptr,nullptr);
   assert(accepted>=0 && ::close(listener)==0 && ::unlink(path.c_str())==0);
   SourceBoundUnixReceiverV1 receiver(accepted,
-      {1,7,9,42,::getuid(),::getgid()});
+      {1,7,9,42,::geteuid(),::getegid()});
   assert(receiver.valid());
+  assert(::write(keepalive[1],"R",1)==1 && ::close(keepalive[1])==0);
   const auto observed=receive(receiver);
   assert(observed.status==Status::Message && observed.message.kind==42 &&
          observed.message.envelope.partition_key==7 &&
@@ -96,20 +104,20 @@ void authorized_forked_publisher() {
 void wrong_peer_is_closed() {
   const auto sockets=pair();
   SourceBoundUnixReceiverV1 receiver(sockets[1],
-      {1,7,9,42,static_cast<uid_t>(::getuid()+1),::getgid()});
+      {1,7,9,42,static_cast<uid_t>(::geteuid()+1),::getegid()});
   assert(!receiver.valid());
   assert(receiver.poll_receive().status==Status::InvalidSocket);
   assert(::fcntl(sockets[1],F_GETFD)==-1 && errno==EBADF);
   assert(::close(sockets[0])==0);
   const auto wrong_group=pair();
   SourceBoundUnixReceiverV1 group_receiver(wrong_group[1],
-      {1,7,9,42,::getuid(),static_cast<gid_t>(::getgid()+1)});
+      {1,7,9,42,::geteuid(),static_cast<gid_t>(::getegid()+1)});
   assert(!group_receiver.valid());
   assert(::fcntl(wrong_group[1],F_GETFD)==-1 && errno==EBADF);
   assert(::close(wrong_group[0])==0);
   const auto invalid_scope=pair();
   SourceBoundUnixReceiverV1 invalid_receiver(invalid_scope[1],
-      {1,0,9,42,::getuid(),::getgid()});
+      {1,0,9,42,::geteuid(),::getegid()});
   assert(!invalid_receiver.valid());
   assert(::fcntl(invalid_scope[1],F_GETFD)==-1 && errno==EBADF);
   assert(::close(invalid_scope[0])==0);
@@ -130,7 +138,7 @@ void tcp_is_rejected() {
   const int accepted=::accept(listener,nullptr,nullptr);
   assert(accepted>=0 && ::close(listener)==0);
   SourceBoundUnixReceiverV1 receiver(accepted,
-      {1,7,9,42,::getuid(),::getgid()});
+      {1,7,9,42,::geteuid(),::getegid()});
   assert(!receiver.valid());
   assert(::fcntl(accepted,F_GETFD)==-1 && errno==EBADF);
   assert(::close(client)==0);
@@ -139,7 +147,7 @@ void tcp_is_rejected() {
 void wrong_source_is_closed() {
   const auto sockets=pair();
   SourceBoundUnixReceiverV1 receiver(sockets[1],
-      {1,7,9,42,::getuid(),::getgid()});
+      {1,7,9,42,::geteuid(),::getegid()});
   StreamMessagePortV1 sender(sockets[0]);
   auto wrong=kMessage;
   ++wrong.envelope.producer_id;
@@ -155,7 +163,7 @@ void wrong_source_is_closed() {
 void hot_path_forbidden() {
   const auto sockets=pair();
   SourceBoundUnixReceiverV1 receiver(sockets[1],
-      {1,7,9,42,::getuid(),::getgid()});
+      {1,7,9,42,::geteuid(),::getegid()});
   assert(::close(sockets[0])==0);
   const HotPathIoScopeV1 scope;
   assert(receiver.poll_receive().status==Status::Forbidden);

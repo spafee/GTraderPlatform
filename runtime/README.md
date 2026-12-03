@@ -90,3 +90,5 @@ returning a borrowed frame. A wrong source closes the connection. Shared
 UID/GID processes can impersonate one another's source IDs, so independent
 local authorities need distinct OS identities. TCP remains an unbound test
 transport until a separately authenticated peer identity is integrated.
+The sender must keep the connection open through receiver adoption; a peer
+that disconnects before credentials can be verified is rejected.
