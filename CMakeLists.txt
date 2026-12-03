@@ -349,8 +349,14 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME causal_settlement_live_qd1_v1
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-live)
+  add_test(NAME causal_settlement_live_qd1_restart_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-live-restart)
   add_test(NAME owner_causal_execution_loop_live_qd1_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-live)
+  add_test(NAME owner_causal_execution_loop_live_qd1_recovery_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-live-recovery)
+  add_test(NAME owner_causal_execution_loop_live_qd1_recovery_replaced_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-live-recovery-replaced)
   add_test(NAME owner_causal_execution_loop_wrong_live_scope_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-live-scope)
   add_test(NAME owner_causal_execution_loop_wrong_candidate_v1
@@ -369,6 +375,10 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-restart-before-claim)
   add_test(NAME live_qd1_restart_after_claim_v1
     COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-restart-after-claim)
+  add_test(NAME live_qd1_resume_before_claim_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-resume-before-claim)
+  add_test(NAME live_qd1_resume_after_claim_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test live-candidate-resume-after-claim)
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE

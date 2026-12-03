@@ -219,8 +219,11 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
             valid_capacity(config_.recovery_capacity) &&
             (!config_.route ||
              (config_.route->gateway_queue &&
-              (!config_.route->live_candidate_bytes ||
-               config_.mode==PartitionStorageOpenModeV1::CreateNew) &&
+              (config_.route->recovered_history.has_value()==
+               (config_.route->live_candidate_bytes &&
+                config_.mode==PartitionStorageOpenModeV1::RecoverExisting)) &&
+              (!config_.route->recovered_history ||
+               config_.route->recovered_history->writer_active()) &&
               config_.route->reference_cut.evidence().path==
                   config_.route->reference_path &&
               config_.route->gro2_path!=manifest_.path() &&
@@ -733,7 +736,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(
             wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
             Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
-                wiring.decision_config,wiring.live_candidate_bytes},
+                wiring.decision_config,wiring.live_candidate_bytes,
+                wiring.recovered_history},
             manifest_,registry_);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(
@@ -743,7 +747,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                 ems::Gro2WalOpenModeV1::CreateIfMissing :
                 ems::Gro2WalOpenModeV1::RecoverExisting);
       }
-      if (!route_outbox->healthy()) {
+      if (!route_outbox->healthy() || !route_outbox->read_recovery_history()) {
         start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
@@ -761,6 +765,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         }
         recovered_resolved_.push_back(*result.event);
       }
+      route_outbox->discard_recovery_history();
     }
     // Even an empty recovered log needs the partition's preload and frozen
     // GRC1 state reconstructed before fresh owner work can be admitted.
@@ -797,10 +802,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       bool route_evidence_ready=true;
       if (route_outbox) {
         route_evidence_ready=
-            route_outbox->healthy() && route_decisions && route_decisions->healthy() &&
+            route_outbox->healthy() && (!route_decisions || route_decisions->healthy()) &&
             market_reference::DurableMarketReferenceV1::verify_current(
                 *route_reference) &&
-            recovered_resolved_.size()==recovered_ingress_.size();
+            recovered_resolved_.size()==recovered_ingress_.size() &&
+            route_outbox->read_recovery_history();
         if (route_evidence_ready) {
           BackgroundIngressResolverV1 resolver(
               *route_outbox,manifest_,registry_);
@@ -827,11 +833,16 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             }
           }
         }
+        // Confirm the exact frozen QD1 prefix after capturing its route frames.
+        if (route_evidence_ready && recovery_capture_settlement_)
+          route_evidence_ready=route_outbox->read_recovery_history();
+        route_outbox->discard_recovery_history();
+        route_evidence_ready=route_evidence_ready && route_outbox->healthy();
       }
       const bool source_exact=source_cut_state(
           ingress,recovery_activation_cut_,genesis)==SourceCutState::Exact;
       const auto witnessed=source_witness.high_water();
-      const bool witness_ready=source_exact && witnessed &&
+      const bool witness_ready=route_evidence_ready && source_exact && witnessed &&
           (witnessed->sequence==recovery_activation_cut_.sequence ?
               *witnessed==recovery_activation_cut_ :
               witnessed->sequence<recovery_activation_cut_.sequence &&
