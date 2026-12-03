@@ -142,11 +142,12 @@ bool source_file_matches(const SimulatedFenceSourceBindingV1& source) {
   return file.fd>=0 &&
       same_file(file.fd,source.wal_path,source.wal_device,source.wal_inode);
 }
-bool sync_parent(const std::filesystem::path& path) {
+bool sync_parent(const std::filesystem::path& path,
+                 const std::function<int(int)>& sync={}) {
   File parent;
   parent.fd=::open(path.parent_path().c_str(),
                    O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-  return parent.fd>=0 && ::fsync(parent.fd)==0;
+  return parent.fd>=0 && (sync ? sync(parent.fd) : ::fsync(parent.fd))==0;
 }
 bool lock(File& file) {
   while (::flock(file.fd,LOCK_EX)!=0) {
@@ -255,7 +256,7 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
 bool load(File& file,const std::filesystem::path& path,
           SimulatedFenceScopeV1 scope,std::uint64_t expected_device,
           std::uint64_t expected_inode,const std::function<int(int)>& sync,
-          State& state) {
+          State& state,bool confirm_recovered_state=false) {
   if (!same_file(file.fd,path,expected_device,expected_inode)) return false;
   Bytes bytes;
   if (!read_all(file.fd,bytes)) return false;
@@ -281,11 +282,12 @@ bool load(File& file,const std::filesystem::path& path,
   if (first || (expected_device && state.device!=expected_device) ||
       (expected_inode && state.inode!=expected_inode) ||
       !same_file(file.fd,path,state.device,state.inode)) return false;
-  if (at<bytes.size()) {
-    if (::ftruncate(file.fd,static_cast<off_t>(at))!=0 ||
-        (sync ? sync(file.fd) : ::fsync(file.fd))!=0 ||
-        !same_file(file.fd,path,state.device,state.inode)) return false;
-  }
+  const bool repair_tail=at<bytes.size();
+  if (repair_tail && ::ftruncate(file.fd,static_cast<off_t>(at))!=0) return false;
+  if ((repair_tail || confirm_recovered_state) &&
+      ((sync ? sync(file.fd) : ::fsync(file.fd))!=0 ||
+       (confirm_recovered_state && !sync_parent(path,sync)) ||
+       !same_file(file.fd,path,state.device,state.inode))) return false;
   state.length=at;
   return true;
 }
@@ -314,8 +316,8 @@ SimulatedEpochFenceV1::SimulatedEpochFenceV1(
     SimulatedFenceOpenV1 mode,std::function<int(int)> sync_hook,
     std::function<ssize_t(int,const void*,std::size_t,off_t)> write_hook)
     :path_(std::move(path)),scope_(scope),sync_(std::move(sync_hook)),
-     write_(std::move(write_hook)),
-     owner_pid_(::getpid()) {
+     write_(std::move(write_hook)),owner_pid_(::getpid()),
+     confirm_recovered_state_(mode==SimulatedFenceOpenV1::RecoverExistingDurably) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !scope_.tenant_id || !scope_.producer_id || !scope_.partition_key)
     return;
@@ -355,7 +357,7 @@ bool SimulatedEpochFenceV1::bind_source(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
     healthy_=false; return false;
   }
   if (state.binding) return *state.binding==source &&
@@ -370,22 +372,36 @@ bool SimulatedEpochFenceV1::bind_source(
 
 std::optional<SimulatedFenceTokenV1>
 SimulatedEpochFenceV1::grant(std::uint64_t owner_id) {
-  if (owner_pid_!=::getpid()) return std::nullopt;
+  const auto result=grant_impl(owner_id,std::nullopt);
+  if (const auto* token=std::get_if<SimulatedFenceTokenV1>(&result)) return *token;
+  return std::nullopt;
+}
+
+SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::compare_and_grant(
+    std::uint64_t expected_term,std::uint64_t owner_id) {
+  return grant_impl(owner_id,expected_term);
+}
+
+SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::grant_impl(
+    std::uint64_t owner_id,std::optional<std::uint64_t> expected_term) {
+  using Failure=SimulatedFenceGrantFailureV1;
+  if (owner_pid_!=::getpid()) return Failure::Unavailable;
   const std::lock_guard lock(operation_mutex_);
-  if (!healthy() || !owner_id) return std::nullopt;
+  if (!healthy() || !owner_id) return Failure::Unavailable;
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state)) {
-    healthy_=false; return std::nullopt;
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
+    healthy_=false; return Failure::Unavailable;
   }
+  if (expected_term && *expected_term!=state.term) return Failure::TermMismatch;
   if (state.term==std::numeric_limits<std::uint64_t>::max()) {
-    healthy_=false; return std::nullopt;
+    healthy_=false; return Failure::Unavailable;
   }
   const auto term=state.term+1;
   if (!append(file,path_,grant_frame(term,owner_id),state.length,
               device_,inode_,sync_,write_)) {
-    healthy_=false; return std::nullopt;
+    healthy_=false; return Failure::Unavailable;
   }
   return SimulatedFenceTokenV1{scope_,term,owner_id};
 }
@@ -401,7 +417,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   if (token.scope!=scope_ || token.term!=state.term ||
@@ -431,7 +447,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_durable(
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   if (!state.binding || *state.binding!=expected_source ||
@@ -467,7 +483,7 @@ std::optional<SimulatedFenceSnapshotV1> SimulatedEpochFenceV1::snapshot() {
   File file;
   State state;
   if (!opened(file,path_) ||
-      !load(file,path_,scope_,device_,inode_,sync_,state)) {
+      !load(file,path_,scope_,device_,inode_,sync_,state,confirm_recovered_state_)) {
     healthy_=false; return std::nullopt;
   }
   return SimulatedFenceSnapshotV1{state.term,state.owner,
