@@ -163,6 +163,16 @@ public:
   [[nodiscard]] bool requires_live_candidate() const noexcept {
     return config_.route && config_.route->live_candidate_bytes!=0;
   }
+  [[nodiscard]] bool matches_live_candidate(const TrustedCandidate& proof,
+      std::size_t index,const contracts::ExecutionIntentV1& intent) const noexcept {
+    return requires_live_candidate() &&
+        proof.prefix_size()<=config_.route->live_candidate_bytes &&
+        config_.route->reference_path==config_.route->reference_cut.evidence().path &&
+        proof.matches_candidate(index,intent) &&
+        proof.matches_source(config_.route->decision_path,
+                             config_.route->decision_config,
+                             config_.route->reference_cut.evidence());
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
   // Requires configured GRC2 route proof. The caller owns peer authentication

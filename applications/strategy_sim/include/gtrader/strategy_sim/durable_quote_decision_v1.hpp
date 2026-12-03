@@ -39,6 +39,7 @@ struct DurableCandidateReceiptV1 {
 class TrustedDurableCandidateReceiptV1 {
   struct Proof {
     DurableCandidateReceiptV1 receipt;
+    StrategyIntentConfigV1 config;
     std::vector<std::uint8_t> prefix;
     pid_t writer_pid;
   };
@@ -53,6 +54,9 @@ public:
   // In-memory command binding. Storage also verifies the durable prefix.
   [[nodiscard]] bool matches_candidate(std::size_t index,
       const contracts::ExecutionIntentV1& intent) const noexcept;
+  [[nodiscard]] bool matches_source(const std::filesystem::path& path,
+      const StrategyIntentConfigV1& config,
+      const market_reference::MarketReferenceCutV1& reference) const noexcept;
 };
 
 // One local, single-writer strategy history for one config and GRF1 cut.

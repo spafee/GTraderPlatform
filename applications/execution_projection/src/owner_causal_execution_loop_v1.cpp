@@ -54,11 +54,12 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
        initial_source_event->producer_id!=stream_.producer_id ||
        initial_source_event->producer_sequence!=1))
     return;
+  const bool live_candidates=storage_.requires_live_candidate();
   for (const auto& command:commands) {
     if (!valid_command(command,stream_) ||
-        command.live_candidate.has_value()!=storage_.requires_live_candidate() ||
-        (command.live_candidate && !command.live_candidate->matches_candidate(
-            command.candidate_index,command.command.intent)) ||
+        command.live_candidate.has_value()!=live_candidates ||
+        (command.live_candidate && !storage_.matches_live_candidate(
+            *command.live_candidate,command.candidate_index,command.command.intent)) ||
         (initial_source_event &&
          command.fill_event_id==initial_source_event->event_id))
       return;

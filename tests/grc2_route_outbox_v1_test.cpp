@@ -191,7 +191,8 @@ void trade_report_wire_bytes() {
 }
 
 enum class WorkerFlow {
-  Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerWrongCandidate,OwnerWrongBinding
+  Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerWrongLiveScope,
+  OwnerWrongCandidate,OwnerWrongBinding
 };
 
 void owner_causal_execution_flow(
@@ -218,7 +219,8 @@ void owner_causal_execution_flow(
   if (scenario==WorkerFlow::OwnerWrongCandidate) commands[0].candidate_index=1;
   runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
   assert(executor.bind_producer());
-  if (scenario==WorkerFlow::OwnerLive) {
+  if (scenario==WorkerFlow::OwnerLive ||
+      scenario==WorkerFlow::OwnerWrongLiveScope) {
     OwnerCausalExecutionLoopV1 missing_proof(executor,gate,storage,gateway,
         projection,classified,commands);
     assert(!missing_proof.bind_owner() && !storage.try_poll() &&
@@ -237,6 +239,12 @@ void owner_causal_execution_flow(
   }
   OwnerCausalExecutionLoopV1 loop(executor,gate,storage,gateway,projection,
       classified,commands);
+  if (scenario==WorkerFlow::OwnerWrongLiveScope) {
+    assert(!loop.bind_owner() && loop.tick().status==Tick::InvalidConfig &&
+           !storage.try_poll() && !projection.applied_cut() &&
+           state.reserved_lots({1,10,99})==0 && !gateway.try_poll());
+    return;
+  }
   if (scenario==WorkerFlow::OwnerWrongBinding) {
     assert(!loop.bind_owner() && loop.tick().status==Tick::WrongThread);
     assert(!storage.try_poll() && !projection.applied_cut() && !gateway.try_poll());
@@ -688,7 +696,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (scenario!=WorkerFlow::Manual) {
     owner_causal_execution_flow(gate,storage,projection,gateway,state,
         candidate,candidate_c,pause_worker,pause_observed,scenario);
-    if (scenario==WorkerFlow::OwnerLive) {
+    if (live) {
       const strategy_sim::DurableQuoteDecisionV1 locked_writer(
           config.route->decision_path,decision_config,config.route->reference_path,
           strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
@@ -706,7 +714,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool success=scenario==WorkerFlow::OwnerSuccess ||
                        scenario==WorkerFlow::OwnerLive || recovered;
-    const auto expected_sequence=scenario==WorkerFlow::OwnerWrongBinding ? 0U :
+    const bool never_started=scenario==WorkerFlow::OwnerWrongBinding ||
+                             scenario==WorkerFlow::OwnerWrongLiveScope;
+    const auto expected_sequence=never_started ? 0U :
                                  recovered ? 3U : success ? 2U : 1U;
     assert(reopened.healthy() &&
            reopened.last_durable_sequence()==expected_sequence &&
@@ -1398,6 +1408,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerRecovery);
     } else if (scenario=="owner-loop-live") {
       worker_economic_route_flow(WorkerFlow::OwnerLive,{},CandidateMode::Live);
+    } else if (scenario=="owner-loop-wrong-live-scope") {
+      worker_economic_route_flow(WorkerFlow::OwnerWrongLiveScope,{},CandidateMode::WrongEpoch);
     } else if (scenario=="owner-loop-wrong-candidate") {
       worker_economic_route_flow(WorkerFlow::OwnerWrongCandidate);
     } else {

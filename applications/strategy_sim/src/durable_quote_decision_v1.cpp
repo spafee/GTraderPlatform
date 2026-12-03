@@ -233,6 +233,13 @@ bool same_reference(const contracts::MarketReferenceV1& a,
       a.instrument.contract_multiplier.scale==
           b.instrument.contract_multiplier.scale;
 }
+bool same_reference_cut(const market_reference::MarketReferenceCutV1& a,
+                        const market_reference::MarketReferenceCutV1& b) {
+  return a.path==b.path && a.device==b.device && a.inode==b.inode &&
+      a.byte_length==b.byte_length && a.prefix_crc==b.prefix_crc &&
+      a.publication_sequence==b.publication_sequence &&
+      same_reference(a.reference,b.reference);
+}
 } // namespace
 
 bool TrustedDurableCandidateReceiptV1::matches_candidate(std::size_t index,
@@ -240,6 +247,13 @@ bool TrustedDurableCandidateReceiptV1::matches_candidate(std::size_t index,
   return proof_ && proof_->receipt.record_index &&
       proof_->receipt.record_index-1==index &&
       same_intent(proof_->receipt.intent,intent);
+}
+
+bool TrustedDurableCandidateReceiptV1::matches_source(
+    const std::filesystem::path& path,const StrategyIntentConfigV1& config,
+    const market_reference::MarketReferenceCutV1& reference) const noexcept {
+  return proof_ && proof_->receipt.path==path && proof_->config==config &&
+      same_reference_cut(proof_->receipt.reference_cut,reference);
 }
 
 std::uint64_t candidate_receipt_fingerprint(
@@ -453,16 +467,11 @@ bool DurableQuoteDecisionV1::verifies_candidate(
   const auto actual=candidate_receipt(
       static_cast<std::size_t>(receipt.record_index-1));
   if (!actual) return false;
-  const auto& a=actual->reference_cut;
-  const auto& b=receipt.reference_cut;
   return actual->path==receipt.path &&
       actual->device==receipt.device && actual->inode==receipt.inode &&
       actual->record_index==receipt.record_index &&
       actual->frame_crc==receipt.frame_crc &&
-      a.path==b.path && a.device==b.device && a.inode==b.inode &&
-      a.byte_length==b.byte_length && a.prefix_crc==b.prefix_crc &&
-      a.publication_sequence==b.publication_sequence &&
-      same_reference(a.reference,b.reference) &&
+      same_reference_cut(actual->reference_cut,receipt.reference_cut) &&
       same_intent(actual->intent,receipt.intent);
 }
 std::optional<TrustedDurableCandidateReceiptV1>
@@ -473,7 +482,7 @@ DurableQuoteDecisionV1::trusted_candidate_receipt(std::size_t index) const {
   const auto cut=bytes_.begin()+static_cast<std::ptrdiff_t>((index+2)*kFrameSize);
   using Proof=TrustedDurableCandidateReceiptV1::Proof;
   return TrustedDurableCandidateReceiptV1(std::make_shared<const Proof>(
-      Proof{std::move(*receipt),Bytes(bytes_.begin(),cut),::getpid()}));
+      Proof{std::move(*receipt),config_,Bytes(bytes_.begin(),cut),::getpid()}));
 }
 
 std::optional<DurableCandidateReceiptV1>
@@ -484,8 +493,9 @@ DurableQuoteDecisionV1::read_candidate_prefix(const std::filesystem::path& path,
   if (!trusted.proof_ || trusted.proof_->writer_pid!=::getpid()) return std::nullopt;
   const auto& proof=*trusted.proof_;
   const auto& receipt=proof.receipt;
-  if (receipt.path!=path || receipt.reference_cut.path!=reference_path ||
-      !receipt.record_index || receipt.record_index>=kMaxBytes/kFrameSize ||
+  if (receipt.path!=path || proof.config!=config ||
+      receipt.reference_cut.path!=reference_path || !receipt.record_index ||
+      receipt.record_index>=kMaxBytes/kFrameSize ||
       proof.prefix.size()!=(receipt.record_index+1)*kFrameSize)
     return std::nullopt;
   const ReadOnlyDescriptor descriptor{
