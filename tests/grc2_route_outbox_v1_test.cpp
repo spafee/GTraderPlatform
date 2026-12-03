@@ -181,7 +181,9 @@ void trade_report_wire_bytes() {
   assert(!execution::decode_trade_report_message_v1(*encoded));
 }
 
-enum class WorkerFlow { Manual,OwnerSuccess,OwnerWrongCandidate,OwnerWrongBinding };
+enum class WorkerFlow {
+  Manual,OwnerSuccess,OwnerRecovery,OwnerWrongCandidate,OwnerWrongBinding
+};
 
 void owner_causal_execution_flow(
     execution_projection::Grc2CommitGateV1& gate,
@@ -213,6 +215,11 @@ void owner_causal_execution_flow(
     assert(!loop.bind_owner() && loop.tick().status==Tick::WrongThread);
     assert(!storage.try_poll() && !projection.applied_cut() && !gateway.try_poll());
     return;
+  }
+  if (scenario==WorkerFlow::OwnerRecovery) {
+    OwnerCausalExecutionLoopV1 premature(executor,gate,storage,gateway,
+        projection,std::nullopt,commands);
+    assert(!premature.bind_owner() && !storage.try_poll());
   }
   assert(loop.bind_owner());
   auto altered=first;
@@ -283,6 +290,111 @@ void owner_causal_execution_flow(
          state.position_lots(1,10,99)==4 && state.reserved_lots({1,10,99})==0 &&
          state.order_view(1,902)->executed==4 &&
          state.order_view(1,903)->executed==0);
+}
+
+void resume_causal_execution_flow(
+    execution_projection::PartitionStorageConfigV1 config,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const strategy_sim::DurableCandidateReceiptV1& first_candidate,
+    const strategy_sim::DurableCandidateReceiptV1& second_candidate,
+    const strategy_sim::DurableCandidateReceiptV1& third_candidate) {
+  using namespace execution_projection;
+  using Submit=runtime::PartitionSubmitStatusV1;
+  using Tick=runtime::EventLoopTickStatusV1;
+  const auto& binding=config.binding;
+  const auto& genesis=binding.ingress_genesis;
+  ems::GatewayClaimQueueV1 claims(1);
+  gateway_sim::AsyncSimulatedGatewayV1 gateway(
+      claims,1,nullptr,nullptr,nullptr,31);
+  assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+  assert(gateway.bind_response_owner());
+
+  config.mode=PartitionStorageOpenModeV1::RecoverExisting;
+  config.hooks={};
+  config.route->gateway_queue=&claims;
+  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
+  assert(state.preload_limit({1,10,99},4));
+  assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.seal());
+  trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
+      config.grc1_path,{binding.identity.partition,binding.identity.epoch,
+                        binding.identity.preload_fingerprint},2,2,4);
+  trading_sim::CommitGateV1 old_gate(
+      state,trading_sim::make_grc1_worker_port(grc1),
+      binding.identity.partition,binding.identity.epoch);
+  AsyncPartitionStorageOwnerV1 storage(config,registry,manifest);
+  AppliedIngressProjectionV1 projection(state,genesis.stream,genesis.file);
+  Grc2CommitGateV1 gate(state,projection,storage,binding,binding.predecessor);
+  CausalRecoveryV1 recovery(state,old_gate,grc1,storage,projection,gate,
+      binding,config.route->gro2_path,registry,manifest);
+  assert(recovery.recover()==CausalRecoveryStatusV1::Ready);
+  const auto restored=projection.applied_cut();
+  assert(restored && restored->source.prefix.sequence==2 &&
+         state.position_lots(1,10,99)==4 && storage.recovered_grc2().size()==2);
+
+  const runtime::EventEnvelopeV1 replay_event{301,1,7,20,1,301,201,1};
+  const runtime::EventEnvelopeV1 rejected_event{302,1,7,20,2,302,202,1};
+  const runtime::EventEnvelopeV1 new_event{303,1,7,20,3,303,203,1};
+  const std::array commands{
+      CausalSimulationCommandV1{replay_event,
+          {1,11,first_candidate.intent,902,1,802},86,0,31,702,602,4,100},
+      CausalSimulationCommandV1{rejected_event,
+          {2,12,second_candidate.intent,903,2,803},87,1,31,703,603,4,100},
+      CausalSimulationCommandV1{new_event,
+          {3,13,third_candidate.intent,903,1,804},88,2,31,704,604,4,100}};
+  runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
+  assert(executor.bind_producer());
+  const runtime::EventEnvelopeV1 classified{701,1,7,90,1,86,0,1};
+  OwnerCausalExecutionLoopV1 wrong_bootstrap(executor,gate,storage,gateway,
+      projection,classified,commands);
+  assert(!wrong_bootstrap.bind_owner());
+  OwnerCausalExecutionLoopV1 loop(executor,gate,storage,gateway,projection,
+      std::nullopt,commands);
+  assert(loop.bind_owner());
+  assert(loop.try_submit(replay_event)==Submit::Accepted);
+  const auto replayed=wait_for<bool>([&]() -> std::optional<bool> {
+    assert(loop.tick().status!=Tick::Faulted);
+    if (loop.completed_commands()==1) return true;
+    return std::nullopt;
+  });
+  assert(replayed && loop.last_completion()->replayed &&
+         loop.last_completion()->event_id==replay_event.event_id &&
+         loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::Applied &&
+         !loop.last_completion()->fill && !loop.last_completion()->projection &&
+         state.position_lots(1,10,99)==4 && claims.pending()==0 &&
+         projection.applied_cut()->source.prefix.sequence==2);
+  assert(loop.try_submit(rejected_event)==Submit::Accepted);
+  assert(wait_for<bool>([&]() -> std::optional<bool> {
+    assert(loop.tick().status!=Tick::Faulted);
+    if (loop.completed_commands()==2) return true;
+    return std::nullopt;
+  }));
+  assert(loop.last_completion()->replayed &&
+         loop.last_completion()->event_id==rejected_event.event_id &&
+         loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
+         !loop.last_completion()->fill && !loop.last_completion()->projection &&
+         projection.applied_cut()->source.prefix.sequence==2);
+  assert(loop.try_submit(new_event)==Submit::Accepted);
+  assert(loop.request_stop());
+  assert(wait_for<bool>([&]() -> std::optional<bool> {
+    const auto result=loop.tick().status;
+    assert(result!=Tick::Faulted);
+    if (result==Tick::Stopped) return true;
+    return std::nullopt;
+  }));
+  const auto& completion=loop.last_completion();
+  assert(loop.completed_commands()==3 && completion &&
+         !completion->replayed && completion->event_id==new_event.event_id &&
+         completion->fill && completion->fill->execution_id==604 &&
+         completion->fill->envelope.producer_sequence==3 &&
+         completion->projection && state.position_lots(1,10,99)==8 &&
+         state.order_view(1,902)->executed==4 &&
+         state.order_view(1,903)->executed==4);
+  storage.stop();
+  gateway.stop();
+  assert(storage.unresolved().empty());
 }
 
 std::array<int,2> connected_trade_sockets(std::string_view transport) {
@@ -439,6 +551,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   assert(decisions->evaluate(second_quote,106).intent);
   const auto candidate_c=decisions->candidate_receipt(1);
   assert(candidate_c);
+  std::optional<strategy_sim::DurableCandidateReceiptV1> candidate_after_restart;
+  if (scenario==WorkerFlow::OwnerRecovery) {
+    auto third_quote=second_quote;
+    third_quote.sequence=3;
+    ++third_quote.exchange_time_ns;
+    ++third_quote.receive_time_ns;
+    assert(decisions->evaluate(third_quote,107).intent);
+    candidate_after_restart=decisions->candidate_receipt(2);
+    assert(candidate_after_restart);
+  }
 
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
   assert(state.preload_limit({1,10,99},4));
@@ -505,18 +627,24 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     storage.stop();
     gateway.stop();
     assert(storage.unresolved().empty());
+    const bool recovered=scenario==WorkerFlow::OwnerRecovery;
+    if (recovered)
+      resume_causal_execution_flow(config,registry,*manifest,*candidate,
+                                   *candidate_c,*candidate_after_restart);
     const execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
         execution::IngressOpenMode::RecoverExisting,source_file);
-    const bool success=scenario==WorkerFlow::OwnerSuccess;
+    const bool success=scenario==WorkerFlow::OwnerSuccess || recovered;
     const auto expected_sequence=scenario==WorkerFlow::OwnerWrongBinding ? 0U :
-                                 success ? 2U : 1U;
+                                 recovered ? 3U : success ? 2U : 1U;
     assert(reopened.healthy() &&
            reopened.last_durable_sequence()==expected_sequence &&
-           reopened.ledger().snapshot().size()==(success ? 1U : 0U));
+           reopened.ledger().snapshot().size()==(recovered ? 2U : success ? 1U : 0U));
     const ems::Gro2WalV1 routes(config.route->gro2_path,
                               ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(routes.healthy() && routes.ready(86).has_value()==success &&
-           (routes.unknown(86)==true)==success && !routes.ready(87));
+           (routes.unknown(86)==true)==success);
+    assert(!routes.ready(87) && routes.ready(88).has_value()==recovered &&
+           (routes.unknown(88)==true)==recovered);
     std::filesystem::remove_all(dir);
     return;
   }
@@ -947,6 +1075,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::Manual,scenario);
     } else if (scenario=="owner-loop") {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
+    } else if (scenario=="owner-loop-recovery") {
+      worker_economic_route_flow(WorkerFlow::OwnerRecovery);
     } else if (scenario=="owner-loop-wrong-candidate") {
       worker_economic_route_flow(WorkerFlow::OwnerWrongCandidate);
     } else {

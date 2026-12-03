@@ -122,6 +122,15 @@ bool Grc2CommitGateV1::resume_recovered(
   return true;
 }
 
+bool Grc2CommitGateV1::ready_from_recovered_source(
+    const AsyncPartitionStorageOwnerV1& storage,
+    const AppliedIngressProjectionV1& projection) const noexcept {
+  if (!ready_for(storage,projection)) return false;
+  const auto cuts=storage.recovered_source_cuts();
+  const auto applied=projection.applied_cut();
+  return !cuts.empty() && applied && same_source(cuts.back(),applied->source);
+}
+
 bool Grc2CommitGateV1::matches_current_cut(
     const std::optional<AppliedIngressCutV1>& cut,
     trading_sim::Grc2IngressCutV1& ingress) const noexcept {

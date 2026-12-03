@@ -340,6 +340,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME owner_causal_execution_loop_recovery_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
   add_test(NAME owner_causal_execution_loop_wrong_candidate_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-candidate)
   add_test(NAME owner_causal_execution_loop_wrong_binding_v1

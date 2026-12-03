@@ -40,11 +40,13 @@ struct CausalSimulationUnresolvedV1 {
   CausalSimulationStageV1 stage;
 };
 
-// Fresh offline partition. The supplied source event establishes the first
-// non-economic cut. Commands reference an already recorded QD1 candidate;
-// storage checks that provenance and owns all durable writes.
-// Bind worker endpoints and initialize the gate before binding the loop. The
-// loop exclusively consumes storage and Gateway until Stopped or Faulted.
+// In a fresh offline partition the supplied source event establishes the
+// first non-economic cut. After CausalRecoveryV1 has restored an existing
+// source cut, pass std::nullopt to continue from the restored cut.
+// Commands reference a recorded QD1 candidate. Storage checks provenance and
+// owns durable writes. Bind worker endpoints and initialize or recover the
+// gate before binding the loop. It exclusively consumes storage and Gateway
+// until Stopped or Faulted.
 class OwnerCausalExecutionLoopV1 {
   using Phase=CausalSimulationStageV1;
 
@@ -55,13 +57,13 @@ class OwnerCausalExecutionLoopV1 {
   gateway_sim::AsyncSimulatedGatewayV1& gateway_;
   AppliedIngressProjectionV1& projection_;
   execution::IngressStreamV1 stream_;
-  runtime::EventEnvelopeV1 initial_source_event_;
+  std::optional<runtime::EventEnvelopeV1> initial_source_event_;
   std::array<CausalSimulationCommandV1,kMaxCommands> commands_{};
   std::size_t command_count_{};
   bool valid_{};
   runtime::InProcessMessageBusV1 trade_bus_;
   runtime::InMemoryPartitionEventLoopV1 loop_;
-  Phase phase_{Phase::SubmitSource};
+  Phase phase_;
   const CausalSimulationCommandV1* active_{};
   std::optional<Grc2RoutePermitV1> permit_;
   std::optional<ResolvedIngressEventV1> resolved_;
@@ -89,7 +91,7 @@ public:
       Grc2CommitGateV1& gate,AsyncPartitionStorageOwnerV1& storage,
       gateway_sim::AsyncSimulatedGatewayV1& gateway,
       AppliedIngressProjectionV1& projection,
-      runtime::EventEnvelopeV1 initial_source_event,
+      std::optional<runtime::EventEnvelopeV1> initial_source_event,
       std::span<const CausalSimulationCommandV1> commands);
   [[nodiscard]] bool bind_owner() noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
