@@ -1,6 +1,7 @@
 #include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
+#include <gtrader/runtime/plugin_operator_owned_path_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -103,8 +104,9 @@ int main(int argc,char** argv) {
       first_path,second_path,promotion_path};
   assert(!ApprovedPluginSessionV1::load(
       argv[2],argv[1],promotion_chain,expected));
-  // The path gate itself accepts a root-owned system deployment. The system
-  // binary is deliberately not a plugin, so no evaluation is attempted.
+  assert(detail::plugin_operator_owned_path_v1("/usr/bin/true"));
+  assert(!detail::plugin_operator_owned_path_v1(promotion_path));
+  // Root-owned binaries alone cannot activate a user-owned GPA2 chain.
   const char* system_binary="/usr/bin/true";
   auto system_first=first;
   system_first.manifest.module_digest=digest(system_binary);
@@ -134,7 +136,7 @@ int main(int argc,char** argv) {
       system_third_path,system_third,system_second_chain));
   const std::vector<fs::path> system_chain{
       system_first_path,system_second_path,system_third_path};
-  assert(ApprovedPluginSessionV1::load(
+  assert(!ApprovedPluginSessionV1::load(
       system_binary,system_binary,system_chain,expected));
   auto rollback=second;
   rollback.manifest.generation=3;

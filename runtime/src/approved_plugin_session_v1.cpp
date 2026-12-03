@@ -1,6 +1,7 @@
 #include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
+#include <gtrader/runtime/plugin_operator_owned_path_v1.hpp>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -12,27 +13,6 @@ namespace gtrader::runtime {
 namespace {
 bool valid_path(const std::filesystem::path& path) {
   return path.is_absolute() && path.native().find('\0')==std::string::npos;
-}
-
-// Promotion requires an operator-owned path whose components cannot be
-// replaced by the process user between digest verification and spawn.
-bool operator_owned_path(const std::filesystem::path& path) {
-  if (::geteuid()==0 || ::getuid()!=::geteuid() ||
-      path.lexically_normal()!=path) return false;
-  std::filesystem::path prefix;
-  for (const auto& part : path) {
-    if (part=="/") { prefix=part; continue; }
-    if (part.empty() || part=="." || part=="..") return false;
-    prefix/=part;
-    struct stat info{};
-    if (::lstat(prefix.c_str(),&info)!=0 || info.st_uid!=0 ||
-        (info.st_mode&022)!=0 ||
-        (!S_ISDIR(info.st_mode) && prefix!=path) ||
-        (prefix==path && !S_ISREG(info.st_mode)) ||
-        ::access(prefix.c_str(),W_OK)==0 ||
-        (errno!=EACCES && errno!=EPERM && errno!=EROFS)) return false;
-  }
-  return prefix==path;
 }
 
 bool matches_artifact(const std::filesystem::path& path,
@@ -52,7 +32,30 @@ bool matches_artifact(const std::filesystem::path& path,
   ::close(fd);
   return matches;
 }
+} // namespace
+
+namespace detail {
+bool plugin_operator_owned_path_v1(const std::filesystem::path& path) noexcept {
+  try {
+    if (::geteuid()==0 || ::getuid()!=::geteuid() ||
+        path.lexically_normal()!=path) return false;
+    std::filesystem::path prefix;
+    for (const auto& part : path) {
+      if (part=="/") { prefix=part; continue; }
+      if (part.empty() || part=="." || part=="..") return false;
+      prefix/=part;
+      struct stat info{};
+      if (::lstat(prefix.c_str(),&info)!=0 || info.st_uid!=0 ||
+          (info.st_mode&022)!=0 ||
+          (!S_ISDIR(info.st_mode) && prefix!=path) ||
+          (prefix==path && !S_ISREG(info.st_mode)) ||
+          ::access(prefix.c_str(),W_OK)==0 ||
+          (errno!=EACCES && errno!=EPERM && errno!=EROFS)) return false;
+    }
+    return prefix==path;
+  } catch (...) { return false; }
 }
+} // namespace detail
 
 std::unique_ptr<ApprovedPluginSessionV1> ApprovedPluginSessionV1::load(
     const std::filesystem::path& module,const std::filesystem::path& helper,
@@ -73,8 +76,12 @@ std::unique_ptr<ApprovedPluginSessionV1> ApprovedPluginSessionV1::load(
         m.output_bytes!=expected.output_bytes) return {};
     if (!matches_artifact(helper,m.helper_digest,true) ||
         !matches_artifact(module,m.module_digest,false)) return {};
-    if (m.stage==PluginRolloutStageV1::PromotionCandidate &&
-        (!operator_owned_path(helper) || !operator_owned_path(module))) return {};
+    if (m.stage==PluginRolloutStageV1::PromotionCandidate) {
+      if (!detail::plugin_operator_owned_path_v1(helper) ||
+          !detail::plugin_operator_owned_path_v1(module)) return {};
+      for (const auto& path : approval_paths)
+        if (!detail::plugin_operator_owned_path_v1(path)) return {};
+    }
     return std::unique_ptr<ApprovedPluginSessionV1>(
         new ApprovedPluginSessionV1(module,helper,
             {approval_paths.begin(),approval_paths.end()},std::move(*tip)));
@@ -88,6 +95,12 @@ std::optional<std::vector<std::uint8_t>> ApprovedPluginSessionV1::evaluate(
       !plugin_rollout_selects_v1(tip_.manifest,source_sequence) ||
       input.size()!=tip_.manifest.input_bytes) return {};
   const auto check=[&] {
+    if (tip_.manifest.stage==PluginRolloutStageV1::PromotionCandidate) {
+      if (!detail::plugin_operator_owned_path_v1(helper_) ||
+          !detail::plugin_operator_owned_path_v1(module_)) return false;
+      for (const auto& path : approval_paths_)
+        if (!detail::plugin_operator_owned_path_v1(path)) return false;
+    }
     return DurablePluginApprovalV1::recover(approval_paths_,
         tip_.manifest.scope_digest,tip_.manifest.capability)==
         std::optional<PluginApprovalTipV1>(tip_);
