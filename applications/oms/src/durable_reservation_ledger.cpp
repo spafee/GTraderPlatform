@@ -194,20 +194,16 @@ void DurableReservationLedger::recover() {
     }
     offset += frame.size();
   }
-  if (offset < file_size) {
-    if (::ftruncate(descriptor_, static_cast<off_t>(offset)) != 0 ||
-        ::fsync(descriptor_) != 0) {
-      fail(OmsRecoveryStatus::IoError);
-      return;
-    }
-    recovery_status_ = OmsRecoveryStatus::RecoveredTornTail;
-  } else {
-    recovery_status_ = OmsRecoveryStatus::Ready;
-  }
-  if (!same_file(descriptor_,path_)) {
+  // A complete frame can survive a failed append sync. Confirm it before exposing state.
+  const bool torn_tail = offset < file_size;
+  if (!same_file(descriptor_,path_) ||
+      (torn_tail && ::ftruncate(descriptor_, static_cast<off_t>(offset)) != 0) ||
+      ::fsync(descriptor_) != 0 || !same_file(descriptor_,path_)) {
     fail(OmsRecoveryStatus::IoError);
     return;
   }
+  recovery_status_ = torn_tail ? OmsRecoveryStatus::RecoveredTornTail
+                               : OmsRecoveryStatus::Ready;
   healthy_ = true;
 }
 
