@@ -12,26 +12,40 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <map>
 
 namespace gtrader::execution_projection {
 
-// Background-thread adapter for one classified Ingress source and one frozen
-// strategy decision journal. Its Ready/Unknown records are simulated routes.
+struct Grc2LiveCandidateSourceV1 {
+  std::filesystem::path decision_path,reference_path;
+  strategy_sim::StrategyIntentConfigV1 config{};
+  std::size_t max_retained_bytes{};
+};
+
+// Background-thread adapter for one classified Ingress source and strategy
+// journal. Its Ready/Unknown records are simulated routes.
 class Grc2RouteOutboxV1 {
   std::filesystem::path grc2_path_;
   execution::ExecutionIngressJournal& ingress_;
   trading_sim::Grc2TransitionAnchorV1& anchor_;
   const market_reference::TrustedMarketReferenceCutV1& reference_;
-  const strategy_sim::DurableQuoteDecisionV1& decisions_;
+  const strategy_sim::DurableQuoteDecisionV1* decisions_{};
+  std::optional<Grc2LiveCandidateSourceV1> live_candidates_;
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   ems::Gro2WalV1 wal_;
+  std::map<std::uint64_t,strategy_sim::TrustedDurableCandidateReceiptV1> live_proofs_;
+  std::size_t live_proof_bytes_{};
   std::atomic<bool>* pause_before_gateway_publish_{};
   std::atomic<bool>* entered_before_gateway_publish_{};
   [[nodiscard]] std::optional<ems::Gro2RecordV1> validated_record(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,
-      std::uint64_t expected_session) const;
+      std::uint64_t expected_session,
+      const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr) const;
+  [[nodiscard]] std::optional<strategy_sim::DurableCandidateReceiptV1>
+  candidate_receipt(std::uint64_t plan_id,std::size_t candidate_index,
+      const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr) const;
   [[nodiscard]] std::optional<ems::RoutePlanV1> session_bound_unknown_plan(
       std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
       std::uint64_t report_sequence,
@@ -49,10 +63,23 @@ public:
       std::function<int(int)> sync={},
       std::atomic<bool>* pause_before_gateway_publish=nullptr,
       std::atomic<bool>* entered_before_gateway_publish=nullptr);
-  [[nodiscard]] bool healthy() const noexcept { return wal_.healthy(); }
+  // Fresh GRO2 with candidate proofs supplied by the active QD1 writer.
+  Grc2RouteOutboxV1(std::filesystem::path gro2_path,
+      std::filesystem::path grc2_path,
+      execution::ExecutionIngressJournal& ingress,
+      trading_sim::Grc2TransitionAnchorV1& anchor,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      Grc2LiveCandidateSourceV1 live_candidates,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry);
+  [[nodiscard]] bool healthy() const noexcept {
+    return (!live_candidates_ || live_candidates_->max_retained_bytes) &&
+           wal_.healthy();
+  }
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
-      std::size_t candidate_index,std::uint64_t expected_session);
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr);
   [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
@@ -67,7 +94,8 @@ public:
   session_bound_unknown_plan_for_source(
       std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;
-  // Captures V3 authority for a previously classified fill on this worker.
+  // Captures durable V3 or V4 route evidence for an already classified fill
+  // during recovery. It cannot authorize a new Gateway claim or ingress fact.
   [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
   settlement_evidence_for_source(std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;

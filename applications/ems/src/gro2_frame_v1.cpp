@@ -31,13 +31,15 @@ std::uint32_t crc32(std::span<const std::uint8_t> bytes) noexcept {
 }
 bool valid(const Gro2RecordV1& record) noexcept {
   const auto& f=record.fields;
-  if (!f[0] || record.version<1 || record.version>3) return false;
+  if (!f[0] || record.version<1 || record.version>kGro2LiveProofVersion)
+    return false;
   if (record.kind==Gro2KindV1::Unknown) {
     for (std::size_t i=1;i<f.size();++i) if (f[i]) return false;
     return true;
   }
   if (record.kind!=Gro2KindV1::Ready || f[47] ||
       (record.version==1 ? f[46]!=0 : f[46]==0) ||
+      (record.version==kGro2LiveProofVersion && !f[26]) ||
       (f[11]!=1 && f[11]!=2)) return false;
   // IDs, quantities, cuts and file identities must be present. CRC values
   // are permitted to be zero, which is a valid CRC-32 output.
@@ -74,7 +76,7 @@ std::optional<Gro2RecordV1> decode_gro2(
   if (get(frame,at,4)!=frame.size())
     return std::nullopt;
   const auto version=get(frame,at,2);
-  if (version<1 || version>3) return std::nullopt;
+  if (version<1 || version>kGro2LiveProofVersion) return std::nullopt;
   const auto kind=get(frame,at,2);
   if (kind!=1 && kind!=2) return std::nullopt;
   Gro2RecordV1 record;

@@ -82,14 +82,50 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     std::atomic<bool>* pause_before_gateway_publish,
     std::atomic<bool>* entered_before_gateway_publish)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
-     reference_(reference),decisions_(decisions),manifest_(manifest),
+     reference_(reference),decisions_(&decisions),manifest_(manifest),
      registry_(registry),wal_(std::move(gro2_path),mode,std::move(sync)),
      pause_before_gateway_publish_(pause_before_gateway_publish),
      entered_before_gateway_publish_(entered_before_gateway_publish) {}
 
+Grc2RouteOutboxV1::Grc2RouteOutboxV1(
+    std::filesystem::path gro2_path,std::filesystem::path grc2_path,
+    execution::ExecutionIngressJournal& ingress,
+    trading_sim::Grc2TransitionAnchorV1& anchor,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    Grc2LiveCandidateSourceV1 live_candidates,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry)
+    :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
+     reference_(reference),live_candidates_(std::move(live_candidates)),
+     manifest_(manifest),registry_(registry),
+     wal_(std::move(gro2_path),ems::Gro2WalOpenModeV1::CreateNew) {}
+
+std::optional<strategy_sim::DurableCandidateReceiptV1>
+Grc2RouteOutboxV1::candidate_receipt(
+    std::uint64_t plan_id,std::size_t candidate_index,
+    const strategy_sim::TrustedDurableCandidateReceiptV1* proof) const {
+  if (decisions_) {
+    auto receipt=decisions_->candidate_receipt(candidate_index);
+    if (receipt && decisions_->verifies_candidate(*receipt)) return receipt;
+    return std::nullopt;
+  }
+  if (!proof) {
+    const auto found=live_proofs_.find(plan_id);
+    if (found==live_proofs_.end()) return std::nullopt;
+    proof=&found->second;
+  }
+  auto receipt=strategy_sim::DurableQuoteDecisionV1::read_candidate_prefix(
+      live_candidates_->decision_path,live_candidates_->config,
+      live_candidates_->reference_path,*proof);
+  if (receipt && receipt->record_index && receipt->record_index-1==candidate_index)
+    return receipt;
+  return std::nullopt;
+}
+
 std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
-    std::size_t candidate_index,std::uint64_t expected_session) const {
+    std::size_t candidate_index,std::uint64_t expected_session,
+    const strategy_sim::TrustedDurableCandidateReceiptV1* proof) const {
   const auto& ack=permit.ack();
   const auto& record=ack.record;
   const auto& command=record.command;
@@ -98,7 +134,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
   const auto& hold=permit.hold();
   const auto& source=record.ingress;
   const auto& authority=record.source_authority;
-  const auto candidate=decisions_.candidate_receipt(candidate_index);
+  const auto candidate=candidate_receipt(plan_id,candidate_index,proof);
   const auto current=ingress_.validated_complete_prefix_cut();
   const auto file=ingress_.file_identity();
   const auto registry_cut=registry_.capture_cut();
@@ -107,7 +143,6 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
       record.prepared_status!=trading_sim::RiskOmsStatusV1::Ready ||
       !record.sequence || !record.prospective_token ||
       !source.sequence || !source.byte_size || !candidate ||
-      !decisions_.verifies_candidate(*candidate) ||
       !same_intent(candidate->intent,intent) ||
       !reference_matches(reference_.evidence(),*candidate,intent) ||
       !market_reference::DurableMarketReferenceV1::verify_current(reference_) ||
@@ -155,7 +190,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
 
   const auto& ref=reference_.evidence();
   ems::Gro2RecordV1 ready{};
-  ready.version=3;
+  ready.version=live_candidates_ ? ems::kGro2LiveProofVersion : 3;
   auto& f=ready.fields;
   f[0]=plan_id; f[1]=intent.intent_id; f[2]=intent.tenant_id;
   f[3]=intent.account_id; f[4]=command.order_id;
@@ -184,11 +219,12 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
   f[44]=authority.manifest_path_hash;
   f[45]=authority.registry_path_hash;
   f[46]=expected_session;
-  // f[47] remains zero for V3, preserving the fixed 404-byte frame.
+  // Both versions retain the fixed 404-byte layout.
   const auto after=ingress_.validated_complete_prefix_cut();
   if (!ems::encode_gro2(ready) ||
       !anchor_.verifies_witnessed_ack(ack) ||
-      !decisions_.verifies_candidate(*candidate) ||
+      (decisions_ ? !decisions_->verifies_candidate(*candidate) :
+                    !candidate_receipt(plan_id,candidate_index,proof)) ||
       !market_reference::DurableMarketReferenceV1::verify_current(reference_) ||
       !registry_.verify_cut(*registry_cut,
           execution_flow::SourceCutMatchMode::Exact) ||
@@ -201,12 +237,25 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
 
 ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_ready(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
-    std::size_t candidate_index,std::uint64_t expected_session) {
-  if (!wal_.healthy()) return ems::Gro2ReadyStatusV1::Unavailable;
+    std::size_t candidate_index,std::uint64_t expected_session,
+    const strategy_sim::TrustedDurableCandidateReceiptV1* proof) {
+  using Status=ems::Gro2ReadyStatusV1;
+  if (!healthy() || live_candidates_.has_value()!=(proof!=nullptr))
+    return Status::Unavailable;
   const auto record=validated_record(
-      plan_id,permit,candidate_index,expected_session);
-  return record ? wal_.append_ready(*record) :
-                  ems::Gro2ReadyStatusV1::Unavailable;
+      plan_id,permit,candidate_index,expected_session,proof);
+  if (!record) return Status::Unavailable;
+  if (!proof || live_proofs_.contains(plan_id)) return wal_.append_ready(*record);
+  const auto bytes=proof->prefix_size();
+  if (!bytes || bytes>live_candidates_->max_retained_bytes-live_proof_bytes_)
+    return Status::Unavailable;
+  const auto entry=live_proofs_.emplace(plan_id,*proof).first;
+  const auto status=wal_.append_ready(*record);
+  if (status==Status::Appended || status==Status::Replay)
+    live_proof_bytes_+=bytes;
+  else
+    live_proofs_.erase(entry);
+  return status;
 }
 
 ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
@@ -218,10 +267,14 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   if (!state) return ems::Gro2ClaimStatusV1::Missing;
   if (*state) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
   const auto matches_ready=[&] {
+    const auto persisted=wal_.ready(plan_id);
+    if (!persisted ||
+        (persisted->version==ems::kGro2LiveProofVersion &&
+         !live_proofs_.contains(plan_id)))
+      return false;
     const auto expected=validated_record(
         plan_id,permit,candidate_index,expected_session);
-    const auto persisted=wal_.ready(plan_id);
-    return expected && persisted &&
+    return expected &&
         expected->version==persisted->version &&
         expected->fields==persisted->fields &&
         wal_.unknown(plan_id)==false;
@@ -314,7 +367,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (!ready) return std::nullopt;
   const auto& f=ready->fields;
   if (ready->version==2) {
-    if (evidence) return std::nullopt;
+    if (evidence || live_candidates_) return std::nullopt;
     const auto file=ingress_.file_identity();
     const auto manifest_file=manifest_.file_identity();
     const auto cut=registry_.capture_cut();
@@ -354,7 +407,12 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
         f[9],f[10],static_cast<contracts::Side>(f[11]),
         std::bit_cast<std::int64_t>(f[12]),f[46]};
   }
-  if (ready->version!=3) return std::nullopt;
+  const bool requires_live=ready->version==ems::kGro2LiveProofVersion;
+  if (ready->version!=3 && !requires_live) return std::nullopt;
+  // Historical V4 Unknown evidence can validate facts within the durable
+  // source prefix. New economic reports require the active proof.
+  if (requires_live && !live_candidates_ && report_sequence>source.prefix.sequence)
+    return std::nullopt;
   const auto file=ingress_.file_identity();
   const auto cut=registry_.capture_cut();
   const auto manifest_file=manifest_.file_identity();
@@ -437,10 +495,9 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       intent.risk_admission_token!=0)
     return std::nullopt;
 
-  const auto candidate=decisions_.candidate_receipt(
-      static_cast<std::size_t>(f[26]-1));
+  const auto candidate=candidate_receipt(plan_id,static_cast<std::size_t>(f[26]-1));
   const auto& reference=reference_.evidence();
-  if (!candidate || !decisions_.verifies_candidate(*candidate) ||
+  if (!candidate ||
       !same_intent(candidate->intent,intent) ||
       !reference_matches(reference,*candidate,intent) ||
       !market_reference::DurableMarketReferenceV1::verify_current(reference_))
@@ -463,11 +520,12 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (!current || current->version!=ready->version ||
       current->fields!=ready->fields) return std::nullopt;
   if (evidence) {
+    if (!decisions_) return std::nullopt;
     auto gro2=wal_.capture_unknown(plan_id);
     if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready->version ||
         !ingress_.validates_complete_prefix_cut(source.prefix) ||
         !anchor_.verifies_witnessed_ack(ack) ||
-        !decisions_.verifies_candidate(*candidate) ||
+        !decisions_->verifies_candidate(*candidate) ||
         !market_reference::DurableMarketReferenceV1::verify_current(reference_))
       return std::nullopt;
     evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});

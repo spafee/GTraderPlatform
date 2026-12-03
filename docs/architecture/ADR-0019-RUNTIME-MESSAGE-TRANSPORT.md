@@ -77,3 +77,24 @@ connection and scope authorization. Rolling deployment starts with consumers
 configured to recognize the new payload kind and leaves existing journal
 formats and endpoints usable during migration. Rollback selects the previous
 configured route and lets already queued messages settle before teardown.
+
+## Live QD1 routing in the offline partition
+
+Strategy can opt in before startup to emit process-local QD1 candidate
+receipts with a per-prefix byte limit. It issues them only after a new
+candidate is written and synced using native journal I/O. A stored decision
+can still be delivered when its prefix exceeds the receipt limit.
+
+A fresh GRC2 partition can retain these proofs within a configured byte
+budget. Before bootstrap, the execution owner binds the command to the
+receipt's candidate index, intent, Strategy configuration, QD1 path and
+GRF cut. Before Ready, Claim and economic admission, the storage worker
+reads and verifies the exact historical prefix while Strategy holds its
+write lock. The queue copies references to the bounded proof.
+
+GRO2 V4 marks plans that require a live proof for new claims and economic
+admission. The frame size remains 404 bytes. The legacy V1–V3 recovery paths
+remain available. After restart, V4 Unknown and historical QD1 evidence
+can validate a previously classified fill. A V4 Ready alone provides no
+authority for a new Claim. Late reports that lack the live evidence stay
+raw. A recovered partition currently uses the historical routing mode.

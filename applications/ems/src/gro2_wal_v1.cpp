@@ -72,11 +72,12 @@ Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
      write_(write ? std::move(write) :
             std::function<ssize_t(int,const void*,std::size_t)>(::write)) {
   bool created=false;
-  if (mode==Gro2WalOpenModeV1::CreateIfMissing) {
+  if (mode==Gro2WalOpenModeV1::CreateIfMissing ||
+      mode==Gro2WalOpenModeV1::CreateNew) {
     descriptor_=::open(path_.c_str(),
                        O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if (descriptor_>=0) created=true;
-    else if (errno!=EEXIST) return;
+    else if (errno!=EEXIST || mode==Gro2WalOpenModeV1::CreateNew) return;
   }
   if (descriptor_<0)
     descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);

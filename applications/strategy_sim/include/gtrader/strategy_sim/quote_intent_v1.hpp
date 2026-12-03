@@ -32,6 +32,7 @@ struct StrategyIntentConfigV1 {
   contracts::Side side{};
   std::int64_t threshold_ticks{};
   std::uint64_t lots{},intent_id_base{},max_sequence{},max_age_ns{};
+  bool operator==(const StrategyIntentConfigV1&) const = default;
 };
 
 enum class QuoteDecisionStatusV1 {

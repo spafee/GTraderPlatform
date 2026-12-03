@@ -71,6 +71,9 @@ struct PartitionRouteWiringV1 {
   std::filesystem::path reference_path;
   market_reference::TrustedMarketReferenceCutV1 reference_cut{};
   ems::GatewayClaimQueueV1* gateway_queue{};
+  // A positive byte budget selects live QD1 proofs for a fresh partition.
+  // Proofs are retained through the lifetime of the storage owner.
+  std::size_t live_candidate_bytes{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -88,6 +91,7 @@ struct PartitionStorageConfigV1 {
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
+  using TrustedCandidate=strategy_sim::TrustedDurableCandidateReceiptV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
@@ -95,6 +99,7 @@ class AsyncPartitionStorageOwnerV1 {
     execution::TradeReportV1 report{};
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
+    std::optional<TrustedCandidate> live_candidate;
     std::size_t candidate_index{};
     std::uint64_t expected_session{};
   };
@@ -128,8 +133,12 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
-  [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(Request request)
-      noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
+      Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const TrustedCandidate* live_candidate) noexcept;
   void run() noexcept;
   [[nodiscard]] bool activate_recovered(
       const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept;
@@ -155,6 +164,19 @@ public:
       return std::nullopt;
     return config_.binding.ingress_genesis.stream;
   }
+  [[nodiscard]] bool requires_live_candidate() const noexcept {
+    return config_.route && config_.route->live_candidate_bytes!=0;
+  }
+  [[nodiscard]] bool matches_live_candidate(const TrustedCandidate& proof,
+      std::size_t index,const contracts::ExecutionIntentV1& intent) const noexcept {
+    return requires_live_candidate() &&
+        proof.prefix_size()<=config_.route->live_candidate_bytes &&
+        config_.route->reference_path==config_.route->reference_cut.evidence().path &&
+        proof.matches_candidate(index,intent) &&
+        proof.matches_source(config_.route->decision_path,
+                             config_.route->decision_config,
+                             config_.route->reference_cut.evidence());
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report) noexcept;
   // Requires configured GRC2 route proof. The caller owns peer authentication
@@ -168,6 +190,15 @@ public:
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;
+  // The owner keeps its proof while a retry is possible. Acceptance copies
+  // a reference into the queue for the storage worker.
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const TrustedCandidate& live_candidate) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(
+      std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
+      const TrustedCandidate&&) noexcept=delete;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;

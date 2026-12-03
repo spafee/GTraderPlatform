@@ -4,9 +4,11 @@
 
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sys/types.h>
+#include <utility>
 #include <vector>
 
 namespace gtrader::strategy_sim {
@@ -33,6 +35,31 @@ struct DurableCandidateReceiptV1 {
 [[nodiscard]] std::uint64_t candidate_receipt_fingerprint(
     const DurableCandidateReceiptV1& receipt);
 
+// Process-local observation of a successful writer append. Copies share the
+// immutable bytes of the acknowledged prefix through the candidate.
+class TrustedDurableCandidateReceiptV1 {
+  struct Proof {
+    DurableCandidateReceiptV1 receipt;
+    StrategyIntentConfigV1 config;
+    std::vector<std::uint8_t> prefix;
+    pid_t writer_pid;
+  };
+  std::shared_ptr<const Proof> proof_;
+  explicit TrustedDurableCandidateReceiptV1(std::shared_ptr<const Proof> proof)
+      :proof_(std::move(proof)) {}
+  friend class DurableQuoteDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept {
+    return proof_ ? proof_->prefix.size() : 0;
+  }
+  // In-memory command binding. Storage also verifies the durable prefix.
+  [[nodiscard]] bool matches_candidate(std::size_t index,
+      const contracts::ExecutionIntentV1& intent) const noexcept;
+  [[nodiscard]] bool matches_source(const std::filesystem::path& path,
+      const StrategyIntentConfigV1& config,
+      const market_reference::MarketReferenceCutV1& reference) const noexcept;
+};
+
 // One local, single-writer strategy history for one config and GRF1 cut.
 // Recovery permits historical inspection; append needs a matching current
 // trusted cut. No feed, route, or venue authority is inferred.
@@ -45,8 +72,10 @@ class DurableQuoteDecisionV1 {
   int owner_pid_{};
   DecisionJournalStatusV1 status_{DecisionJournalStatusV1::IoError};
   std::vector<DurableQuoteDecisionRecordV1> records_;
+  std::size_t recovered_records_{};
   std::vector<std::uint8_t> bytes_;
   std::unique_ptr<QuoteIntentEvaluatorV1> evaluator_;
+  const bool uses_native_io_;
   std::function<int(int)> sync_;
   std::function<bool(const std::filesystem::path&)> parent_sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
@@ -80,6 +109,20 @@ public:
       std::size_t index) const;
   [[nodiscard]] bool verifies_candidate(
       const DurableCandidateReceiptV1& receipt) const;
+  // Call on the journal owner. Only native appends acknowledged by this owner
+  // qualify. max_prefix_bytes bounds the exact copied prefix. Inspect recovered
+  // records via candidate_receipt().
+  [[nodiscard]] std::optional<TrustedDurableCandidateReceiptV1>
+  trusted_candidate_receipt(std::size_t index,std::size_t max_prefix_bytes=
+      std::numeric_limits<std::size_t>::max()) const;
+  // Storage-side read of a fixed prefix while the writer can append. Requires
+  // the expected paths and config. Routing still requires a verified current
+  // reference and separate route authorization.
+  [[nodiscard]] static std::optional<DurableCandidateReceiptV1>
+  read_candidate_prefix(const std::filesystem::path& path,
+      const StrategyIntentConfigV1& config,
+      const std::filesystem::path& reference_path,
+      const TrustedDurableCandidateReceiptV1& trusted);
   [[nodiscard]] QuoteDecisionV1 evaluate(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns);

@@ -467,7 +467,8 @@ bool valid_causal_route(Reader& fill,const execution::TradeReportV1& report,
   if (!gro2[1] || gro2[2]>=gro2[3] || gro2[2]%kGro2Size || gro2[3]%kGro2Size ||
       !ready || !unknown || ready->kind!=ems::Gro2KindV1::Ready ||
       unknown->kind!=ems::Gro2KindV1::Unknown ||
-      ready->version!=3 || unknown->version!=3 ||
+      (ready->version!=3 && ready->version!=ems::kGro2LiveProofVersion) ||
+      unknown->version!=ready->version ||
       ready->fields[0]!=unknown->fields[0]) return false;
   const auto& f=ready->fields;
   const auto record=trading_sim::decode_grc2(grc2,{f[13],f[14],f[15]},f[16]);
