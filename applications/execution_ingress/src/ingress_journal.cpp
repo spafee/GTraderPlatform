@@ -2159,7 +2159,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
     if (informational != non_economic_.end()) {
       TradeReportV1 stored{};
       stored.envelope = informational->second;
-      if (!record.economic &&
+      if (!record.economic && !record.raw_unclassified &&
           encode(stored, stream_.epoch, false) ==
               encode(report, stream_.epoch, false)) {
         return {IngressAppendStatus::Replay, AckLevel::BusinessApplied,
