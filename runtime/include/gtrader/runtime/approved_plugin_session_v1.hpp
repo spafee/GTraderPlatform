@@ -20,6 +20,12 @@ struct PluginApprovalExpectationV1 {
   std::uint32_t input_bytes{},output_bytes{};
 };
 
+struct ApprovedPluginEvaluationV1 {
+  PluginApprovalTipV1 approval{};
+  std::uint64_t source_sequence{};
+  std::vector<std::uint8_t> payload;
+};
+
 // Offline worker-side activation of an exact approval chain. The result is a
 // candidate payload only; the domain owner validates it and retains authority.
 class ApprovedPluginSessionV1 {
@@ -44,6 +50,13 @@ public:
   }
   [[nodiscard]] std::optional<std::vector<std::uint8_t>> evaluate(
       std::uint64_t source_sequence,std::span<const std::uint8_t> input,
+      std::chrono::milliseconds timeout) noexcept;
+  // The exact approved generation observed before and after one evaluation.
+  // The domain must bind this witness to its durable effect proof and recheck
+  // the current approval at each effect boundary.
+  [[nodiscard]] std::optional<ApprovedPluginEvaluationV1>
+  evaluate_with_evidence(std::uint64_t source_sequence,
+      std::span<const std::uint8_t> input,
       std::chrono::milliseconds timeout) noexcept;
 };
 

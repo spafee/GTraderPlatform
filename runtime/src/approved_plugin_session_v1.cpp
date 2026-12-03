@@ -91,6 +91,15 @@ std::unique_ptr<ApprovedPluginSessionV1> ApprovedPluginSessionV1::load(
 std::optional<std::vector<std::uint8_t>> ApprovedPluginSessionV1::evaluate(
     std::uint64_t source_sequence,std::span<const std::uint8_t> input,
     std::chrono::milliseconds timeout) noexcept {
+  auto evidence=evaluate_with_evidence(source_sequence,input,timeout);
+  if (!evidence) return {};
+  return std::move(evidence->payload);
+}
+
+std::optional<ApprovedPluginEvaluationV1>
+ApprovedPluginSessionV1::evaluate_with_evidence(
+    std::uint64_t source_sequence,std::span<const std::uint8_t> input,
+    std::chrono::milliseconds timeout) noexcept {
   if (HotPathIoScopeV1::active() ||
       !plugin_rollout_selects_v1(tip_.manifest,source_sequence) ||
       input.size()!=tip_.manifest.input_bytes) return {};
@@ -109,7 +118,8 @@ std::optional<std::vector<std::uint8_t>> ApprovedPluginSessionV1::evaluate(
   const auto result=process_.run_pinned(helper_.c_str(),module_.c_str(),
       tip_.manifest.capability,tip_.manifest.helper_digest,
       tip_.manifest.module_digest,input,tip_.manifest.output_bytes,timeout);
-  return check() ? result : std::nullopt;
+  if (!result || !check()) return {};
+  return ApprovedPluginEvaluationV1{tip_,source_sequence,std::move(*result)};
 }
 
 } // namespace gtrader::runtime

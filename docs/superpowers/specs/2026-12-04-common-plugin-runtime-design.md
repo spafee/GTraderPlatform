@@ -124,6 +124,11 @@ the non-root runtime read access without write access, for example mode
 `0444`. Hosted CI exercises this with a temporary root-owned helper, module
 and three-generation GPA2 chain, then drops privileges for activation and
 evaluation. Local non-privileged CTest does not exercise that positive path.
+An approved evaluation can now return its exact GPA2 tip digest, selected
+generation and source sequence alongside the payload. This is input to a
+future Strategy-owned durable effect proof; the Runtime witness alone cannot
+authorize a route, and the domain must re-read the approval at each effect
+boundary.
 Strategy computes its scope digest from QuoteSource, venue and instrument,
 and its configuration digest from the complete intent configuration.
 MarketReference computes its scope digest from tenant, account, book, venue

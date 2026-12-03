@@ -67,6 +67,12 @@ int main(int argc,char** argv) {
   assert(!ApprovedPluginSessionV1::load(
       argv[2],argv[2],first_chain,expected));
   const std::array<std::uint8_t,2> input{1,2};
+  const auto evidence=session->evaluate_with_evidence(
+      100,input,std::chrono::seconds(2));
+  assert(evidence && evidence->source_sequence==100 &&
+      evidence->payload==std::vector<std::uint8_t>{3} &&
+      evidence->approval==*DurablePluginApprovalV1::recover(
+          first_chain,m.scope_digest,m.capability));
   assert(session->evaluate(100,input,std::chrono::seconds(2))==
       std::optional(std::vector<std::uint8_t>{3}));
   assert(!session->evaluate(101,input,std::chrono::seconds(2)));

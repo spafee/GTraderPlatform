@@ -94,8 +94,13 @@ bool evaluate_as(uid_t user,gid_t group,const fs::path& dir,
       session->manifest().stage!=PluginRolloutStageV1::PromotionCandidate)
     return false;
   const std::array<std::uint8_t,2> input{1,2};
-  return session->evaluate(140,input,std::chrono::seconds(5))==
-      std::optional(std::vector<std::uint8_t>{3});
+  const auto evidence=session->evaluate_with_evidence(
+      140,input,std::chrono::seconds(5));
+  const auto approval=DurablePluginApprovalV1::recover(
+      chain,expected.scope_digest,expected.capability);
+  return evidence && approval && evidence->approval==*approval &&
+      evidence->source_sequence==140 &&
+      evidence->payload==std::vector<std::uint8_t>{3};
 }
 }
 
