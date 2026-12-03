@@ -99,6 +99,15 @@ bool ResolvedIngressEventV1::same_authority(
          (!trade_ || same_trade(*trade_,*other.trade_));
 }
 
+bool BackgroundIngressResolverV1::admits_grc2_trade(
+    const execution::TradeReportV1& report) const {
+  if (!grc2_outbox_ || thread_!=std::this_thread::get_id() ||
+      runtime::HotPathIoScopeV1::active()) return false;
+  const auto plan=grc2_outbox_->session_bound_unknown_plan_for_candidate(
+      report.envelope);
+  return plan && matches_plan(report,*plan);
+}
+
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
     const execution::AsyncIngressCompletionV1& completion) const {
   if (thread_!=std::this_thread::get_id() ||

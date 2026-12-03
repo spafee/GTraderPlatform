@@ -2112,6 +2112,18 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_trade(
   return commit_record({report,false,true});
 }
 
+IngressAppendResult ExecutionIngressJournal::quarantine_trade(
+    const TradeReportV1& report) {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (report.envelope.producer_sequence<=last_durable_sequence_)
+    return {IngressAppendStatus::OutOfOrder,AckLevel::TransportAccepted,
+            AppendStatus::OutOfOrder};
+  const auto result=commit_record({report,false,true});
+  if (result.status==IngressAppendStatus::RawDurable)
+    fail(JournalRecoveryStatus::UnclassifiedRaw);
+  return result;
+}
+
 IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record) {
   const auto& report = record.report;
   if (!healthy_ || descriptor_ < 0) {

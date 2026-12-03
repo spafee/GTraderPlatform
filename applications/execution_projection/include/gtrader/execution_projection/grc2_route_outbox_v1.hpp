@@ -31,6 +31,9 @@ class Grc2RouteOutboxV1 {
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,
       std::uint64_t expected_session) const;
+  [[nodiscard]] std::optional<ems::RoutePlanV1> session_bound_unknown_plan(
+      std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
+      std::uint64_t report_sequence) const;
 public:
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -62,6 +65,11 @@ public:
   session_bound_unknown_plan_for_source(
       std::uint64_t plan_id,
       const execution::AsyncIngressSourceCutV1& source) const;
+  // Check route evidence against the current classified cut before the
+  // candidate itself has a cut or any economic state.
+  [[nodiscard]] std::optional<ems::RoutePlanV1>
+  session_bound_unknown_plan_for_candidate(
+      const runtime::EventEnvelopeV1& candidate) const;
 };
 
 } // namespace gtrader::execution_projection

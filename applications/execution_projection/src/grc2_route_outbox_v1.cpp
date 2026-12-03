@@ -273,6 +273,31 @@ std::optional<ems::RoutePlanV1>
 Grc2RouteOutboxV1::session_bound_unknown_plan_for_source(
     std::uint64_t plan_id,
     const execution::AsyncIngressSourceCutV1& source) const {
+  if (!source.prefix.sequence) return std::nullopt;
+  return session_bound_unknown_plan(plan_id,source,source.prefix.sequence);
+}
+
+std::optional<ems::RoutePlanV1>
+Grc2RouteOutboxV1::session_bound_unknown_plan_for_candidate(
+    const runtime::EventEnvelopeV1& candidate) const {
+  const auto stream=ingress_.stream();
+  if (!candidate.valid() || candidate.tenant_id!=stream.tenant_id ||
+      candidate.producer_id!=stream.producer_id ||
+      candidate.partition_key!=stream.partition_key ||
+      candidate.producer_sequence<=ingress_.last_durable_sequence())
+    return std::nullopt;
+  const auto file=ingress_.file_identity();
+  const auto prefix=ingress_.last_durable_sequence() ?
+      ingress_.validated_complete_prefix_cut() :
+      ingress_.validated_empty_source_cut();
+  if (!file || !prefix) return std::nullopt;
+  return session_bound_unknown_plan(candidate.correlation_id,
+      {stream,*file,*prefix},candidate.producer_sequence);
+}
+
+std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
+    std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
+    std::uint64_t report_sequence) const {
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
@@ -282,12 +307,13 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_source(
     const auto manifest_file=manifest_.file_identity();
     const auto cut=registry_.capture_cut();
     if (!plan_id || f[0]!=plan_id || !f[46] ||
-        !source.prefix.sequence || !source.prefix.byte_size ||
         !ingress_.healthy() || !ingress_.path_identity_matches() ||
         !file || !same_stream(source.stream,ingress_.stream()) ||
         source.file.device!=file->device ||
         source.file.inode!=file->inode ||
-        !ingress_.validates_complete_prefix_cut(source.prefix) ||
+        !(source.prefix.sequence ?
+          ingress_.validates_complete_prefix_cut(source.prefix) :
+          ingress_.validates_source_genesis_cut(source.prefix)) ||
         !manifest_.healthy() || !registry_.healthy() ||
         !registry_.path_identity_matches() ||
         manifest_.required().size()!=1 ||
@@ -371,7 +397,8 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_source(
       admission_cut.file.device!=file->device ||
       admission_cut.file.inode!=file->inode ||
       !admission_cut.sequence || !admission_cut.byte_size ||
-      source.prefix.sequence<=admission_cut.sequence ||
+      report_sequence<=admission_cut.sequence ||
+      source.prefix.sequence<admission_cut.sequence ||
       !ingress_.validates_complete_prefix_cut(
           {admission_cut.sequence,admission_cut.byte_size,
            admission_cut.prefix_crc32}) ||

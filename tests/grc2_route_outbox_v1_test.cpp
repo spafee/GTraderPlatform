@@ -7,6 +7,7 @@
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #ifdef NDEBUG
@@ -588,6 +589,37 @@ void worker_economic_route_flow() {
          replay_state.order_view(1,903)->executed==0);
   replay_storage.stop();
   replay_gateway.stop();
+  execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
+      execution::IngressOpenMode::RecoverExisting,source_file);
+  const auto raw=reopened.unclassified_raw_report();
+  const auto raw_cut=reopened.validated_unclassified_raw_cut();
+  assert(!reopened.healthy() && reopened.recovery_status()==
+         execution::JournalRecoveryStatus::UnclassifiedRaw &&
+         reopened.ledger().snapshot().empty() &&
+         !reopened.validated_complete_prefix_cut());
+  assert(raw && raw->execution_id==wrong_session->execution_id &&
+         raw->venue_session_id==wrong_session->venue_session_id &&
+         raw->envelope.correlation_id==wrong_session->envelope.correlation_id &&
+         raw_cut && raw_cut->sequence==3 && raw_cut->event_id==703);
+  assert(rejected->ingress && !rejected->ingress->cut &&
+         rejected->ingress->status==
+             execution::AsyncIngressCompletionStatusV1::RawDurableUnclassified &&
+         rejected->ingress->result.ack==execution::AckLevel::DurableCommitted);
+  execution_projection::AsyncPartitionStorageOwnerV1 quarantined(
+      replay_config,registry,*manifest);
+  assert(quarantined.start()==
+         execution_projection::PartitionStorageStartStatusV1::SourceUnavailable);
+  assert(quarantined.recovered_ingress().empty() &&
+         quarantined.recovered_resolved().empty() &&
+         quarantined.recovered_source_cuts().empty());
+  trading_sim::Grc2SourceWitnessV1 source_witness(
+      trading_sim::grc2_source_witness_path_v1(grc1_path),binding,
+      trading_sim::Grc2SourceWitnessOpenModeV1::RecoverExisting);
+  const auto last_witness=source_witness.high_water();
+  const auto& classified_prefix=fill_done->ingress->cut->prefix;
+  assert(last_witness && last_witness->sequence==2 &&
+         last_witness->byte_size==classified_prefix.byte_size &&
+         last_witness->prefix_crc32==classified_prefix.crc32);
   std::filesystem::remove_all(dir);
 }
 }
