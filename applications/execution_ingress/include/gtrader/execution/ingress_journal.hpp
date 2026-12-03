@@ -173,6 +173,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   IngressStreamV1 stream_;
   int descriptor_{-1};
   bool healthy_{};
+  bool strict_trade_history_{};
   std::uint64_t last_durable_sequence_{};
   std::uint64_t last_classified_sequence_{};
   JournalRecoveryStatus recovery_status_{JournalRecoveryStatus::IoError};

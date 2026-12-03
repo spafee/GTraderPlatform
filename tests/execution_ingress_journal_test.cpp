@@ -1053,6 +1053,77 @@ void test_pending_reconciliation_rechecks_wal_after_each_locked_verifier() {
   }
 }
 
+void test_reopened_strict_source_cannot_fall_back_to_legacy_admission() {
+  TempDirectory temp;
+  using gtrader::execution::IngressOpenMode;
+  for (const bool mixed:{false,true}) {
+    const auto path=temp.path/(mixed ? "mixed.gtw" : "strict.gtw");
+    const auto legacy=report(361,1,961);
+    const auto historical=report(362,mixed ? 2 : 1,962);
+    const auto next=report(363,mixed ? 3 : 2,963);
+    if (mixed) {
+      ExecutionIngressJournal writer(path,stream);
+      assert(writer.append(legacy).ack==AckLevel::BusinessApplied);
+    }
+    const auto admit=[&](const TradeReportV1& item) {
+      return item.execution_id==legacy.execution_id ||
+             item.execution_id==next.execution_id;
+    };
+    const auto verify=[&](const TradeReportV1& item,
+                          const IngressReconciliationWitnessV1& witness) {
+      return item.execution_id==historical.execution_id &&
+             witness.authority_bytes==std::vector<std::uint8_t>{1};
+    };
+    gtrader::execution::IngressFileIdentityV1 identity{};
+    {
+      ExecutionIngressJournal writer(path,stream,{},IngressOpenMode::CreateIfMissing,
+                                      {},admit);
+      assert(writer.healthy() &&
+             writer.commit_raw_trade(historical).status==IngressAppendStatus::RawDurable);
+      identity=*writer.file_identity();
+    }
+    {
+      ExecutionIngressJournal pending(path,stream,{},IngressOpenMode::RecoverExisting,
+                                       {},{},verify);
+      const auto cut=pending.validated_unclassified_raw_cut();
+      assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+                    IngressAppendStatus::ReconciliationCommitted);
+    }
+    const auto committed=read_bytes(path);
+    assert(ExecutionIngressJournal::observed_raw_corrections(
+        path,stream,identity,verify,{},&historical).has_value()==!mixed);
+    assert(ExecutionIngressJournal::observed_raw_corrections(
+        path,stream,identity,verify,admit,&historical));
+    const auto deny=[](const TradeReportV1&) { return false; };
+    assert(ExecutionIngressJournal::observed_raw_corrections(
+        path,stream,identity,verify,deny,&historical).has_value()==!mixed);
+    {
+      ExecutionIngressJournal witness_only(path,stream,{},
+          IngressOpenMode::RecoverExisting,{}, {},verify);
+      if (mixed) {
+        assert(!witness_only.healthy() &&
+               witness_only.recovery_status()==JournalRecoveryStatus::SourceMismatch &&
+               witness_only.ledger().snapshot().empty() &&
+               !witness_only.validated_complete_prefix_cut());
+      } else {
+        assert(witness_only.healthy() && witness_only.ledger().size()==1);
+        const auto result=witness_only.append(next);
+        assert(result.status==IngressAppendStatus::AdmissionUnavailable &&
+               result.ack==AckLevel::TransportAccepted);
+      }
+      assert(read_bytes(path)==committed);
+    }
+    {
+      ExecutionIngressJournal authorized(path,stream,{},
+          IngressOpenMode::RecoverExisting,{},admit,verify);
+      assert(authorized.healthy() &&
+             authorized.ledger().size()==(mixed ? 2U : 1U));
+      assert(authorized.commit_raw_trade(next).status==IngressAppendStatus::RawDurable &&
+             authorized.classify_raw_trade().ack==AckLevel::BusinessApplied);
+    }
+  }
+}
+
 void test_historical_v7_requires_durable_reconciliation_witness() {
   TempDirectory temp;
   const auto path=temp.path/"reconciled.gtw";
@@ -1600,6 +1671,7 @@ void test_complete_raw_and_marker_corruption_fail_closed() {
 } // namespace
 
 int main() {
+  test_reopened_strict_source_cannot_fall_back_to_legacy_admission();
   test_pending_reconciliation_rechecks_wal_after_each_locked_verifier();
   test_historical_v7_requires_durable_reconciliation_witness();
   test_unclassified_raw_blocks_fact_replay_until_marked();
