@@ -429,7 +429,7 @@ int main(int argc,char** argv) {
       DurableRolloutPolicyV1 ledger(binding.approval.path,kScope,
           RolloutLedgerOpenModeV1::RecoverExisting,*rollback_cut);
       assert(ledger.status()==RolloutLedgerStatusV1::Ready);
-      for (const auto [generation,stage] :
+      for (const auto& [generation,stage] :
           {std::pair{5ULL,RolloutStageV1::Shadow},
            std::pair{6ULL,RolloutStageV1::OfflineCanaryVetoOnly},
            std::pair{7ULL,RolloutStageV1::OfflinePromoted}}) {

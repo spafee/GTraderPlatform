@@ -1433,7 +1433,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             strategy_sim::RolloutLedgerOpenModeV1::RecoverExisting,
             rollback_cut);
         assert(rollout_ledger.status()==strategy_sim::RolloutLedgerStatusV1::Ready);
-        for (const auto [generation,stage] :
+        for (const auto& [generation,stage] :
             {std::pair{6ULL,strategy_sim::RolloutStageV1::OfflineCanaryVetoOnly},
              std::pair{7ULL,strategy_sim::RolloutStageV1::OfflinePromoted}}) {
           assert(rollout_ledger.append({generation,generation,stage,
