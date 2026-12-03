@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(RuntimeConsumer LANGUAGES CXX)
+
+enable_testing()
+find_package(GTraderRuntime 0.1.0 EXACT CONFIG REQUIRED)
+if(DEFINED expected_package_dir AND NOT GTraderRuntime_DIR STREQUAL expected_package_dir)
+  message(FATAL_ERROR "Runtime package resolved outside the relocated prefix: ${GTraderRuntime_DIR}")
+endif()
+add_executable(runtime_consumer main.cpp)
+target_link_libraries(runtime_consumer PRIVATE GTraderRuntime::runtime)
+add_test(NAME runtime_consumer COMMAND runtime_consumer)

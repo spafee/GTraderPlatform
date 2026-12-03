@@ -1,0 +1,49 @@
+# GTraderRuntime SDK
+
+GTraderRuntime 0.1.0 is a source and static-library preview of the C++20
+Trading Runtime for Linux and macOS. The SDK can be built using just this
+directory. It depends on the C++ standard library and the system thread
+library.
+
+The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
+`InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1` and
+`HotPathIoScopeV1`. The runtime leaves event meanings, business state and
+durability to its caller. POSIX retirement fencing and the simulated epoch
+fence are internal to the platform build.
+
+## Build and install
+
+Use CMake 3.20 or later and a compiler with C++20 support. From this directory,
+use a dedicated installation prefix for each configuration.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix /absolute/path/to/gtrader-runtime
+```
+
+A consumer can link the installed target using its package prefix via
+`-DCMAKE_PREFIX_PATH=/absolute/path/to/gtrader-runtime`.
+
+```cmake
+find_package(GTraderRuntime 0.1.0 EXACT CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE GTraderRuntime::runtime)
+```
+
+The SDK also exposes the same target when included with `add_subdirectory`.
+Embedded builds skip SDK testing and installation by default. Parent projects
+can opt in with `GTRADER_RUNTIME_BUILD_TESTS` and `GTRADER_RUNTIME_INSTALL`.
+Build the application and the package for compatible architectures and with
+compatible compiler and C++ standard-library settings. Rebuild consumers when
+changing SDK versions. The preview version check requires an exact version
+when the caller specifies one.
+
+See [the sample consumer](tests/consumer/main.cpp) for a queue delivering an
+event to a partition event loop. A CTest case installs the SDK, moves the
+installation prefix, then builds and runs that consumer using the moved
+package. The queue is volatile. Keep its producer and consumer bound to their
+respective threads and stop both before destroying it. The partition owner
+calls the event loop, whose completion and transition callbacks must be
+nonblocking. Plugins, persistent replay, cross-host fencing and ABI stability
+remain outside the 0.1.0 SDK contract.
