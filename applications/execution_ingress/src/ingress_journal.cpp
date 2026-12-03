@@ -754,7 +754,8 @@ ExecutionIngressJournal::validated_unclassified_raw_cut() const {
 }
 
 void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
-  if ((!healthy_ && status==JournalRecoveryStatus::IoError) ||
+  if ((!healthy_ && (status==JournalRecoveryStatus::IoError ||
+                     status==JournalRecoveryStatus::SourceMismatch)) ||
       (pending_ && pending_->raw_unclassified)) {
     {
       std::lock_guard lock(ledger_.mutex_);
@@ -997,6 +998,8 @@ ExecutionIngressJournal::observed_raw_corrections(
   std::uint64_t pending_raw_end{};
   std::uint32_t pending_raw_crc{};
   std::uint64_t cursor=0;
+  bool strict_trade_history=false;
+  bool legacy_trade_without_admission=false;
   while (cursor<size) {
     if (size-cursor<kHeaderSize) { close_fd(); return std::nullopt; }
     std::array<std::uint8_t,kHeaderSize> header{};
@@ -1047,6 +1050,7 @@ ExecutionIngressJournal::observed_raw_corrections(
               raw.envelope.event_id)) {
         close_fd(); return std::nullopt;
       }
+      strict_trade_history=true;
       pending_raw=raw;
       pending_raw_end=cursor+frame_size;
       pending_raw_crc=checksum(frame.data(),frame.size());
@@ -1092,9 +1096,14 @@ ExecutionIngressJournal::observed_raw_corrections(
           !report.envelope.valid() ||
           !accept_new(report.envelope.producer_sequence,
               report.envelope.event_id) ||
-          (economic && observed_facts.append_internal(report,false)!=
-              AppendStatus::Added)) {
+          (economic && recovery_admission && !recovery_admission(report))) {
         close_fd(); return std::nullopt;
+      }
+      if (economic) {
+        legacy_trade_without_admission|=!recovery_admission;
+        if (observed_facts.append_internal(report,false)!=AppendStatus::Added) {
+          close_fd(); return std::nullopt;
+        }
       }
     } else if (version==5) {
       contracts::ExternalCancelConfirmedV1 cancel{};
@@ -1156,7 +1165,9 @@ ExecutionIngressJournal::observed_raw_corrections(
       before.st_size==after.st_size &&
       timestamps_stable && same_file_at_path(fd,path);
   close_fd();
-  if (!stable || pending_raw) return std::nullopt;
+  if (!stable || pending_raw ||
+      (strict_trade_history && legacy_trade_without_admission))
+    return std::nullopt;
   if (required_trade) {
     const auto report=observed_facts.find(
         runtime::identity_of(required_trade->envelope));
@@ -1178,6 +1189,7 @@ void ExecutionIngressJournal::recover() {
   std::uint32_t parsed_crc=0xffffffffU;
   auto parsed_fingerprint=kFingerprintSeed;
   bool truncated_tail = false;
+  bool legacy_trade_without_admission=false;
 
   while (cursor < file_size) {
     const std::uint64_t remaining = file_size - cursor;
@@ -1430,6 +1442,7 @@ void ExecutionIngressJournal::recover() {
       return;
     }
     if (raw_unclassified) {
+      strict_trade_history_=true;
       pending_=Record{report,false,true};
       pending_raw_end_=cursor+frame_size;
       pending_raw_crc_=checksum(frame.data(),frame.size());
@@ -1445,6 +1458,7 @@ void ExecutionIngressJournal::recover() {
         fail(JournalRecoveryStatus::SourceMismatch);
         return;
       }
+      legacy_trade_without_admission|=!recovery_admission_;
       const auto applied = ledger_.append_internal(report, false);
       if (applied != AppendStatus::Added) {
         quarantined_report_ = report;
@@ -1468,6 +1482,12 @@ void ExecutionIngressJournal::recover() {
     cursor += frame_size;
     if (last_classified_sequence_==last_durable_sequence_)
       complete_prefix_offsets_[last_durable_sequence_]=cursor;
+  }
+
+  if (strict_trade_history_ && legacy_trade_without_admission &&
+      !(pending_ && pending_->raw_unclassified)) {
+    fail(JournalRecoveryStatus::SourceMismatch);
+    return;
   }
 
   auto quarantine_path = path_;
@@ -2068,7 +2088,7 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
-  if (recovery_admission_)
+  if (recovery_admission_ || strict_trade_history_)
     return {IngressAppendStatus::AdmissionUnavailable,
             AckLevel::TransportAccepted,AppendStatus::Invalid};
   return commit_record({report, true});

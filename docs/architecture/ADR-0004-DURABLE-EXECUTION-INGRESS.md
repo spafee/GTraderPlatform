@@ -26,6 +26,15 @@ On a raw sequence gap, the journal writes a checksummed `GTG1` sidecar for the c
 
 On recovery, complete V1/V2 frames are checksum- and marker-checked in order and replayed into a fresh ledger or non-economic classification map. An incomplete final frame is an uncommitted tail: truncate to the last complete committed frame and sync the truncation before accepting more input. A complete bad marker, bad checksum, unknown format version or kind, stream/epoch mismatch, sequence violation, or business-ledger conflict fails closed. No later input is accepted by an unhealthy instance.
 
+Once a WAL contains V7 trade history, later opens preserve that trade
+admission policy. A V9 verifier can authorize replay of the individual
+witnessed fact. A mixed journal also needs a recovery admission decision for
+each legacy economic trade before publishing a complete snapshot. Economic
+appends through the legacy entry point are rejected for this source. A fresh
+trade enters through the strict raw and classification path. A legacy-only
+journal remains readable under the legacy contract. Read-only recovery scans
+apply the same admission rules as a full journal open.
+
 ## Consequences and limits
 
 If a committed trade conflicts with the ledger during business application, the instance retains the report and rejection reason for inspection and fails closed. Recovery deterministically replays the committed WAL prefix and exposes the same offending report/reason on every restart; it never skips that economic input or acknowledges a later one. The original report is durable in the WAL. Other partitions must use separate journal instances/files to remain available.
