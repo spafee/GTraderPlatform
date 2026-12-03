@@ -28,13 +28,19 @@ std::optional<PluginDecisionOutcomeV1> read_promoted_candidate_pair_v1(
     const std::filesystem::path& reference_path,
     const TrustedPromotedDecisionReceiptV1& promoted,
     const TrustedDurableQuoteRecordReceiptV1& raw) {
-  if (!promoted.fingerprint() || binding.qd_path.empty() ||
-      !DurableRolloutPolicyV1::verifies_cut(binding.approval)) return {};
+  if (!promoted.fingerprint() || binding.qd_path.empty()) return {};
   const auto original=DurableQuoteDecisionV1::read_quote_record_prefix(
       binding.qd_path,config,reference_path,raw);
   const auto outcome=DurablePluginDecisionV1::read_candidate_prefix(
       promotion_path,binding,promoted);
+  const auto policy=outcome ? DurableRolloutPolicyV1::approved_policy_for(
+      binding.scope,binding.approval,outcome->quote_sequence) :
+      std::optional<RolloutPolicyV1>{};
   if (!original || !outcome ||
+      !policy || policy->stage!=RolloutStageV1::OfflinePromoted ||
+      policy->generation!=outcome->rollout_generation ||
+      policy->expected_artifact_sha256!=binding.artifact ||
+      !cohort_selects(*policy,outcome->quote_sequence) ||
       original->device!=binding.qd_device ||
       original->inode!=binding.qd_inode ||
       original->record_index!=outcome->qd_index ||

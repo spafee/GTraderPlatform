@@ -326,6 +326,16 @@ int main(int argc,char** argv) {
            raw->record.decision.status==QuoteDecisionStatusV1::Candidate);
     const auto binding=promotion_binding_for(promoted_dir/"decision.gqd",
         approval,artifact);
+    const auto prior_policy=DurableRolloutPolicyV1::approved_policy_for(
+        kScope,binding.approval,2);
+    const auto promoted_policy=DurableRolloutPolicyV1::approved_policy_for(
+        kScope,binding.approval,3);
+    assert(prior_policy &&
+           prior_policy->stage==RolloutStageV1::OfflineCanaryVetoOnly &&
+           promoted_policy &&
+           promoted_policy->stage==RolloutStageV1::OfflinePromoted &&
+           !DurableRolloutPolicyV1::approved_policy_for(
+               RolloutScopeV1{2,20,3,7,7,99},binding.approval,3));
     const auto pair=read_promoted_candidate_pair_v1(promoted_journal,binding,
         kConfig,reference_path,promoted.promoted_candidate->receipt,
         *promoted.promoted_candidate->raw_record);
@@ -389,6 +399,8 @@ int main(int argc,char** argv) {
           promoted_dir/"rollback.gra",*rollback));
     }
     assert(!DurableRolloutPolicyV1::verifies_cut(binding.approval) &&
+           !DurableRolloutPolicyV1::approved_policy_for(
+               kScope,binding.approval,3) &&
            read_recovered_promoted_pair_v1(
                *raw_history,*plugin_history,kConfig,3));
   }

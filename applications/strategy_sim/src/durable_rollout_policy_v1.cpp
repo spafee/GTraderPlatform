@@ -384,6 +384,56 @@ bool DurableRolloutPolicyV1::verifies_cut(const RolloutConfirmationCutV1& confir
       observed==confirmed.prefix && matches_file();
 }
 
+std::optional<RolloutPolicyV1> DurableRolloutPolicyV1::approved_policy_for(
+    const RolloutScopeV1& scope,const RolloutConfirmationCutV1& confirmed,
+    std::uint64_t quote_sequence) {
+  if (!quote_sequence || !verifies_cut(confirmed)) return {};
+  const int fd=::open(confirmed.path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  if (fd<0) return {};
+  struct HeldFile {
+    int fd;
+    ~HeldFile() { ::close(fd); }
+  } held{fd};
+  const auto size=confirmed.prefix.size();
+  std::vector<RolloutPolicyV1> history;
+  std::optional<RolloutPolicyV1> prepared;
+  Bytes prepare_frame;
+  for (std::size_t offset=0;offset<size;offset+=kFrameSize) {
+    const auto found=runtime::read_journal_frame_v1(fd,offset,size,kLayout);
+    if (found.status!=FrameStatus::Frame ||
+        !std::ranges::equal(found.bytes,
+            std::span<const std::uint8_t>(confirmed.prefix)
+                .subspan(offset,kFrameSize))) return {};
+    const auto type=static_cast<std::uint16_t>(get(found.bytes,10,2));
+    const auto fields=fields_of(found.bytes);
+    if (offset==0) {
+      if (type!=kHeader || found.version!=1 ||
+          fields!=header_fields(scope)) return {};
+    } else if (!prepared) {
+      if (type!=kPrepare || !all_zero_from(fields,10)) return {};
+      auto candidate=policy_of(fields);
+      if (!valid_policy(candidate,history) ||
+          found.version!=policy_version(candidate,history)) return {};
+      prepared=candidate;
+      prepare_frame=found.bytes;
+    } else {
+      if (type!=kAck || found.version!=get(prepare_frame,8,2) ||
+          fields!=ack_fields(prepared->generation,prepare_frame)) return {};
+      history.push_back(*prepared);
+      prepared.reset();
+    }
+  }
+  if (prepared || history.empty() ||
+      history.back().generation!=confirmed.generation ||
+      !verifies_cut(confirmed)) return {};
+  const auto it=std::upper_bound(history.begin(),history.end(),quote_sequence,
+      [](std::uint64_t sequence,const RolloutPolicyV1& policy) {
+        return sequence<policy.effective_sequence;
+      });
+  return it==history.begin() ? std::optional<RolloutPolicyV1>(RolloutPolicyV1{}) :
+      std::optional<RolloutPolicyV1>(*(it-1));
+}
+
 std::optional<RolloutPolicyV1> DurableRolloutPolicyV1::policy_for(
     std::uint64_t quote_sequence) const {
   if (!quote_sequence || !bytes_match())
