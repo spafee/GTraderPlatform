@@ -31,6 +31,7 @@ struct File {
 };
 struct State {
   std::uint64_t term{},owner{};
+  std::uint64_t writer_term{},writer_id{};
   std::map<std::uint64_t,std::string> effects;
   std::vector<std::pair<std::uint64_t,std::string>> effect_order;
   std::size_t length{};
@@ -58,10 +59,10 @@ std::uint32_t crc(const std::uint8_t* data,std::size_t length) {
   }
   return ~value;
 }
-Bytes frame(std::uint8_t kind,const Bytes& payload) {
+Bytes frame(std::uint8_t kind,const Bytes& payload,std::uint16_t version=1) {
   Bytes out{'G','F','E','1'};
   put(out,kHeader+payload.size()+kTrailer,4);
-  put(out,1,2); put(out,kind,1); put(out,0,1);
+  put(out,version,2); put(out,kind,1); put(out,0,1);
   put(out,crc(out.data(),out.size()),4);
   out.insert(out.end(),payload.begin(),payload.end());
   put(out,crc(out.data(),out.size()),4);
@@ -89,6 +90,24 @@ Bytes effect_frame(std::uint64_t term,std::uint64_t owner,
   put(payload,operation_id,8); put(payload,value.size(),2);
   payload.insert(payload.end(),value.begin(),value.end());
   return frame(3,payload);
+}
+Bytes writer_grant_frame(std::uint64_t term,std::uint64_t writer_id) {
+  Bytes payload;
+  put(payload,term,8); put(payload,writer_id,8);
+  return frame(5,payload,2);
+}
+Bytes dual_effect_frame(std::uint64_t receiver_term,
+                        std::uint64_t receiver_id,
+                        std::uint64_t writer_term,
+                        std::uint64_t writer_id,
+                        std::uint64_t operation_id,
+                        std::string_view value) {
+  Bytes payload;
+  put(payload,receiver_term,8); put(payload,receiver_id,8);
+  put(payload,writer_term,8); put(payload,writer_id,8);
+  put(payload,operation_id,8); put(payload,value.size(),2);
+  payload.insert(payload.end(),value.begin(),value.end());
+  return frame(6,payload,2);
 }
 Bytes binding_frame(const SimulatedFenceSourceBindingV1& source) {
   Bytes payload;
@@ -193,8 +212,11 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
       bytes[start]!='G' || bytes[start+1]!='F' ||
       bytes[start+2]!='E' || bytes[start+3]!='1') return false;
   std::size_t at=start+4;
-  if (get(bytes,at,4)!=length || get(bytes,at,2)!=1) return false;
+  if (get(bytes,at,4)!=length) return false;
+  const auto version=get(bytes,at,2);
   const auto kind=get(bytes,at,1);
+  if ((version!=1 || kind<1 || kind>4) &&
+      (version!=2 || (kind!=5 && kind!=6))) return false;
   if (get(bytes,at,1)!=0) return false;
   if (get(bytes,at,4)!=crc(bytes.data()+start,kHeader-4)) return false;
   const auto end=start+length-kTrailer;
@@ -211,7 +233,8 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
     return state.device && state.inode && at==end;
   }
   if (kind==4) {
-    if (state.term || state.binding || end-at<82) return false;
+    if (state.term || state.writer_term || state.binding || end-at<82)
+      return false;
     SimulatedFenceSourceBindingV1 source;
     source.scope={get(bytes,at,8),get(bytes,at,8),get(bytes,at,8)};
     source.tenant_id=get(bytes,at,8);
@@ -245,8 +268,38 @@ bool apply(const Bytes& bytes,std::size_t start,std::size_t length,
     const auto term=get(bytes,at,8),owner=get(bytes,at,8);
     const auto operation=get(bytes,at,8);
     const auto size=get(bytes,at,2);
-    if (!state.term || term!=state.term || owner!=state.owner || !operation ||
+    if (!state.term || state.writer_term || term!=state.term ||
+        owner!=state.owner || !operation ||
         size<1 || size>1024 || at+size!=end ||
+        state.effects.count(operation)) return false;
+    auto value=std::string(
+        reinterpret_cast<const char*>(bytes.data()+at),
+        static_cast<std::size_t>(size));
+    state.effects.emplace(operation,value);
+    state.effect_order.emplace_back(operation,std::move(value));
+    return true;
+  }
+  if (kind==5) {
+    if (end-at!=16 || state.binding ||
+        state.writer_term==std::numeric_limits<std::uint64_t>::max())
+      return false;
+    const auto term=get(bytes,at,8),writer_id=get(bytes,at,8);
+    if (term!=state.writer_term+1 || !writer_id) return false;
+    state.writer_term=term; state.writer_id=writer_id;
+    return at==end;
+  }
+  if (kind==6) {
+    if (end-at<42) return false;
+    const auto receiver_term=get(bytes,at,8);
+    const auto receiver_id=get(bytes,at,8);
+    const auto writer_term=get(bytes,at,8);
+    const auto writer_id=get(bytes,at,8);
+    const auto operation=get(bytes,at,8);
+    const auto size=get(bytes,at,2);
+    if (!state.term || !state.writer_term ||
+        receiver_term!=state.term || receiver_id!=state.owner ||
+        writer_term!=state.writer_term || writer_id!=state.writer_id ||
+        !operation || size<1 || size>1024 || at+size!=end ||
         state.effects.count(operation)) return false;
     auto value=std::string(
         reinterpret_cast<const char*>(bytes.data()+at),
@@ -366,7 +419,7 @@ bool SimulatedEpochFenceV1::bind_source(
   }
   if (state.binding) return *state.binding==source &&
                             source_file_matches(source);
-  if (state.term || !state.effects.empty()) return false;
+  if (state.term || state.writer_term || !state.effects.empty()) return false;
   if (!append(file,path_,binding_frame(source),state.length,
               device_,inode_,sync_,write_)) {
     healthy_=false; return false;
@@ -390,6 +443,32 @@ SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::compare_and_grant_with_prefix
     std::uint64_t expected_term,std::uint64_t owner_id,
     const std::filesystem::path& candidate_prefix_path) {
   return grant_impl(owner_id,expected_term,&candidate_prefix_path);
+}
+
+SimulatedWriterGrantResultV1 SimulatedEpochFenceV1::compare_and_grant_writer(
+    std::uint64_t expected_term,std::uint64_t writer_id) {
+  using Failure=SimulatedFenceGrantFailureV1;
+  if (owner_pid_!=::getpid()) return Failure::Unavailable;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy() || !writer_id) return Failure::Unavailable;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state,
+            confirm_recovered_state_)) {
+    healthy_=false; return Failure::Unavailable;
+  }
+  if (state.binding) return Failure::Unavailable;
+  if (expected_term!=state.writer_term) return Failure::TermMismatch;
+  if (state.writer_term==std::numeric_limits<std::uint64_t>::max()) {
+    healthy_=false; return Failure::Unavailable;
+  }
+  const auto term=state.writer_term+1;
+  if (!append(file,path_,writer_grant_frame(term,writer_id),state.length,
+              device_,inode_,sync_,write_)) {
+    healthy_=false; return Failure::Unavailable;
+  }
+  return SimulatedWriterFenceTokenV1{scope_,term,writer_id};
 }
 
 SimulatedFenceGrantResultV1 SimulatedEpochFenceV1::grant_impl(
@@ -440,6 +519,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
   if (token.scope!=scope_ || token.term!=state.term ||
       token.owner_id!=state.owner ||
       !state.term) return SimulatedFenceSubmitV1::Fenced;
+  if (state.writer_term) return SimulatedFenceSubmitV1::Fenced;
   const auto prior=state.effects.find(operation_id);
   if (prior!=state.effects.end())
     return prior->second==payload ? SimulatedFenceSubmitV1::Replay
@@ -447,6 +527,39 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit(
   if (!append(file,path_,effect_frame(state.term,state.owner,operation_id,
                                       payload),state.length,device_,inode_,
               sync_,write_)) {
+    healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
+  }
+  return SimulatedFenceSubmitV1::Applied;
+}
+
+SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_dual(
+    const SimulatedFenceTokenV1& receiver,
+    const SimulatedWriterFenceTokenV1& writer,
+    std::uint64_t operation_id,std::string_view payload) {
+  if (owner_pid_!=::getpid()) return SimulatedFenceSubmitV1::Unavailable;
+  const std::lock_guard lock(operation_mutex_);
+  if (!healthy() || !operation_id || payload.empty() || payload.size()>1024)
+    return SimulatedFenceSubmitV1::Unavailable;
+  File file;
+  State state;
+  if (!opened(file,path_) ||
+      !load(file,path_,scope_,device_,inode_,sync_,state,
+            confirm_recovered_state_)) {
+    healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
+  }
+  if (state.binding) return SimulatedFenceSubmitV1::Unavailable;
+  if (receiver.scope!=scope_ || receiver.term!=state.term ||
+      receiver.owner_id!=state.owner || !state.term ||
+      writer.scope!=scope_ || writer.term!=state.writer_term ||
+      writer.writer_id!=state.writer_id || !state.writer_term)
+    return SimulatedFenceSubmitV1::Fenced;
+  const auto prior=state.effects.find(operation_id);
+  if (prior!=state.effects.end())
+    return prior->second==payload ? SimulatedFenceSubmitV1::Replay
+                                  : SimulatedFenceSubmitV1::Conflict;
+  if (!append(file,path_,dual_effect_frame(state.term,state.owner,
+              state.writer_term,state.writer_id,operation_id,payload),
+              state.length,device_,inode_,sync_,write_)) {
     healthy_=false; return SimulatedFenceSubmitV1::Unavailable;
   }
   return SimulatedFenceSubmitV1::Applied;
@@ -473,6 +586,7 @@ SimulatedFenceSubmitV1 SimulatedEpochFenceV1::submit_durable(
   if (token.scope!=scope_ || token.term!=state.term ||
       token.owner_id!=state.owner || !state.term)
     return SimulatedFenceSubmitV1::Fenced;
+  if (state.writer_term) return SimulatedFenceSubmitV1::Fenced;
   const auto prior=state.effects.find(operation_id);
   if (prior!=state.effects.end())
     return prior->second==payload ? SimulatedFenceSubmitV1::Replay
@@ -520,6 +634,7 @@ SimulatedEpochFenceV1::exact_snapshot() {
     healthy_=false; return std::nullopt;
   }
   return SimulatedFenceExactSnapshotV1{scope_,state.term,state.owner,
+                                       state.writer_term,state.writer_id,
                                        std::move(state.effect_order)};
 }
 
