@@ -235,6 +235,42 @@ void test_non_economic_message_consumes_raw_sequence_and_replays() {
   assert(recovered.ledger().size() == 2);
 }
 
+void test_strict_raw_trade_cannot_replay_informational_record() {
+  TempDirectory temp;
+  const auto path=temp.path/"strict-informational.wal";
+  const EventEnvelopeV1 informational{2,1,7,90,11,801,701,1};
+  const auto admit=[](const TradeReportV1&) { return true; };
+  const auto assert_conflict=[&](ExecutionIngressJournal& journal) {
+    assert(journal.healthy());
+    const auto original=read_bytes(path);
+    TradeReportV1 raw{};
+    raw.envelope=informational;
+    const auto result=journal.commit_raw_trade(raw);
+    assert(result.status==IngressAppendStatus::IdentityConflict &&
+           result.ack==AckLevel::TransportAccepted);
+    ++raw.envelope.event_id;
+    const auto different_id=journal.commit_raw_trade(raw);
+    assert(different_id.status==IngressAppendStatus::OutOfOrder &&
+           different_id.ack==AckLevel::TransportAccepted);
+    assert(journal.append_non_economic(informational).status==
+           IngressAppendStatus::Replay);
+    assert(read_bytes(path)==original && journal.ledger().size()==0 &&
+           journal.last_durable_sequence()==11 &&
+           journal.last_classified_sequence()==11);
+  };
+  {
+    ExecutionIngressJournal journal(path,stream,{},
+        gtrader::execution::IngressOpenMode::CreateIfMissing,{},admit);
+    assert(journal.enable_strict_trade_admission());
+    assert(journal.append_non_economic(informational).status==
+           IngressAppendStatus::ClassifiedNonEconomic);
+    assert_conflict(journal);
+  }
+  ExecutionIngressJournal recovered(path,stream,{},
+      gtrader::execution::IngressOpenMode::RecoverExisting,{},admit);
+  assert_conflict(recovered);
+}
+
 void test_v1_trade_frame_remains_readable() {
   TempDirectory temp;
   const auto path = temp.path / "legacy.wal";
@@ -1781,6 +1817,7 @@ int main() {
   test_durable_ack_before_business_apply_is_replayed_after_restart();
   test_process_crash_after_durable_ack_replays_once();
   test_non_economic_message_consumes_raw_sequence_and_replays();
+  test_strict_raw_trade_cannot_replay_informational_record();
   test_v1_trade_frame_remains_readable();
   test_business_apply_is_a_separate_acknowledgment_stage();
   test_gap_does_not_change_durable_journal();
