@@ -52,6 +52,9 @@ public:
   [[nodiscard]] bool matches_candidate(std::uint64_t index,
       const contracts::ExecutionIntentV1& intent) const noexcept;
   [[nodiscard]] std::size_t prefix_size() const noexcept;
+  // Compact equality witness. It is not a cryptographic signature and cannot
+  // replace exact QD1/GQP1 byte verification at route admission.
+  [[nodiscard]] std::uint64_t fingerprint() const noexcept;
 };
 
 // Local, single-writer, offline outcome evidence. This does not grant route

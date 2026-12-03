@@ -48,8 +48,24 @@ int main() {
   bound.fields[26]=0;
   assert(!encode_gro2(bound));
   bound.fields[26]=index;
-  bound.version=5;
+  bound.version=kGro2PromotedProofVersion;
   assert(!encode_gro2(bound));
+  bound.fields[47]=0x9876;
+  const auto promoted_frame=encode_gro2(bound);
+  assert(promoted_frame && (*promoted_frame)[8]==0 &&
+      (*promoted_frame)[9]==5);
+  const auto promoted_recovered=decode_gro2(*promoted_frame);
+  assert(promoted_recovered &&
+      promoted_recovered->version==kGro2PromotedProofVersion &&
+      promoted_recovered->fields==bound.fields);
+  bound.fields[26]=0;
+  assert(!encode_gro2(bound));
+  bound.fields[26]=index;
+  bound.version=6;
+  assert(!encode_gro2(bound));
+  bound.version=kGro2LiveProofVersion;
+  assert(!encode_gro2(bound));
+  bound.fields[47]=0;
   auto corrupt=*encoded;
   corrupt[80]^=1;
   assert(!decode_gro2(corrupt));
@@ -89,6 +105,10 @@ int main() {
   const auto live_unknown=encode_gro2(unknown);
   assert(live_unknown &&
          decode_gro2(*live_unknown)->version==kGro2LiveProofVersion);
+  unknown.version=kGro2PromotedProofVersion;
+  const auto promoted_unknown=encode_gro2(unknown);
+  assert(promoted_unknown &&
+         decode_gro2(*promoted_unknown)->version==kGro2PromotedProofVersion);
   unknown.fields[1]=1;
   assert(!encode_gro2(unknown));
   unknown.fields[1]=0;

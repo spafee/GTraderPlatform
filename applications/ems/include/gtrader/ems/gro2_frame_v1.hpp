@@ -9,6 +9,7 @@ namespace gtrader::ems {
 
 enum class Gro2KindV1 : std::uint16_t { Ready=1,Unknown=2 };
 inline constexpr std::uint16_t kGro2LiveProofVersion=4;
+inline constexpr std::uint16_t kGro2PromotedProofVersion=5;
 struct Gro2RecordV1 {
   Gro2KindV1 kind{Gro2KindV1::Ready};
   // V1: GRC1 empty-source route; V2: GRC1 plus expected Gateway session;
@@ -16,6 +17,8 @@ struct Gro2RecordV1 {
   // field 41 hashes its journal path, and fields 34..40 and 44..45 retain
   // manifest/registry identity. The GRC2 record carries its source cut.
   // V4 retains the V3 payload and requires a process-local QD1 proof at Claim.
+  // V5 retains the 404-byte layout and commits a GQP1 proof fingerprint in
+  // field 47. It does not itself authorize a fresh route or Gateway claim.
   // Decoding any version grants no Gateway claim authority.
   std::uint16_t version{1};
   std::array<std::uint64_t,48> fields{};

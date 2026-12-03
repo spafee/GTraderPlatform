@@ -291,6 +291,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   const auto matches_ready=[&] {
     const auto persisted=wal_.ready(plan_id);
     if (!persisted ||
+        persisted->version==ems::kGro2PromotedProofVersion ||
         (persisted->version==ems::kGro2LiveProofVersion &&
          !live_proofs_.contains(plan_id)))
       return false;
@@ -387,6 +388,9 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
+  // V5 needs the separate GQP1 and QD1 proof path; the V4 reader cannot
+  // interpret its new commitment as a built-in candidate.
+  if (ready->version==ems::kGro2PromotedProofVersion) return std::nullopt;
   if (decisions_ && decisions_->requires_rollout() &&
       ready->version!=ems::kGro2LiveProofVersion)
     return std::nullopt;

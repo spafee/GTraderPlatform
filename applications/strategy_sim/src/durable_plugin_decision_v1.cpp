@@ -217,6 +217,7 @@ struct TrustedPromotedDecisionReceiptV1::Proof {
   Bytes prefix;
   int owner_pid{};
   std::shared_ptr<std::atomic<bool>> writer_active;
+  std::uint64_t fingerprint{};
 };
 
 bool TrustedPromotedDecisionReceiptV1::matches_candidate(
@@ -228,6 +229,9 @@ bool TrustedPromotedDecisionReceiptV1::matches_candidate(
 }
 std::size_t TrustedPromotedDecisionReceiptV1::prefix_size() const noexcept {
   return proof_ ? proof_->prefix.size() : 0;
+}
+std::uint64_t TrustedPromotedDecisionReceiptV1::fingerprint() const noexcept {
+  return proof_ ? proof_->fingerprint : 0;
 }
 
 bool DurablePluginDecisionV1::file_matches() const {
@@ -376,6 +380,24 @@ DurablePluginDecisionV1::mint_candidate_receipt(
   proof->writer_active=writer_active_;
   proof->prefix.assign(bytes_.begin(),bytes_.begin()+
       static_cast<std::ptrdiff_t>(length));
+  std::uint64_t hash=14695981039346656037ULL;
+  const auto add=[&](std::uint8_t byte) {
+    hash^=byte; hash*=1099511628211ULL;
+  };
+  const auto path_bytes=proof->path.string();
+  for (int shift=56;shift>=0;shift-=8)
+    add(static_cast<std::uint8_t>(path_bytes.size()>>shift));
+  for (const auto byte:path_bytes)
+    add(static_cast<std::uint8_t>(byte));
+  for (const auto byte:binding_bytes(binding_)) add(byte);
+  for (const auto byte:proof->prefix) add(byte);
+  for (const auto byte:outcome_bytes(it->second)) add(byte);
+  for (int shift=56;shift>=0;shift-=8) {
+    add(static_cast<std::uint8_t>(device_>>shift));
+    add(static_cast<std::uint8_t>(inode_>>shift));
+  }
+  if (!hash) return {};
+  proof->fingerprint=hash;
   return TrustedPromotedDecisionReceiptV1(std::move(proof));
 }
 std::optional<PluginDecisionOutcomeV1>
