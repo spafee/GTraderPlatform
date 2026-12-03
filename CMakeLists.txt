@@ -23,15 +23,24 @@ if(GTRADER_ENABLE_PLUGIN_SHA256)
   endif()
 endif()
 
+option(GTRADER_USE_INSTALLED_RUNTIME
+  "Build the platform against an installed Trading Runtime SDK" OFF)
+if(GTRADER_USE_INSTALLED_RUNTIME)
+  find_package(GTraderRuntime 0.1.0 EXACT CONFIG REQUIRED)
+else()
+  set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
+  add_subdirectory(runtime)
+endif()
+
 add_library(gtrader_contracts INTERFACE)
 target_include_directories(gtrader_contracts INTERFACE
-  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
+target_link_libraries(gtrader_contracts INTERFACE GTraderRuntime::runtime)
 
 add_library(gtrader_runtime_fence STATIC
   runtime/src/retirement_publication_fence.cpp)
 target_include_directories(gtrader_runtime_fence PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
 target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
 target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
 
@@ -39,7 +48,7 @@ add_library(gtrader_fencing_sim STATIC
   runtime/src/simulated_epoch_fence_v1.cpp
   runtime/src/simulated_receiver_prefix_file_v1.cpp)
 target_include_directories(gtrader_fencing_sim PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
 target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_fencing_sim PRIVATE
@@ -47,10 +56,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_subdirectory(examples/remote_fencing_sim)
 
-set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
-add_subdirectory(runtime)
-target_link_libraries(gtrader_fencing_sim PUBLIC gtrader_partition_runtime)
-
+target_link_libraries(gtrader_fencing_sim PUBLIC GTraderRuntime::runtime)
 add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
@@ -68,7 +74,7 @@ target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include")
 target_link_libraries(gtrader_trading_sim PUBLIC
-  gtrader_contracts gtrader_partition_runtime Threads::Threads)
+  gtrader_contracts Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_trading_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -284,7 +290,7 @@ add_library(gtrader_strategy_sim STATIC
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_sim PUBLIC
-  gtrader_contracts gtrader_market_reference gtrader_partition_runtime
+  gtrader_contracts gtrader_market_reference
   PRIVATE ${CMAKE_DL_LIBS})
 if(GTRADER_PLUGIN_SHA256_AVAILABLE)
   target_compile_definitions(gtrader_strategy_sim PRIVATE
@@ -1281,7 +1287,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_async_ingress_worker_v1_test
     tests/async_ingress_worker_v1_test.cpp)
   target_link_libraries(gtrader_async_ingress_worker_v1_test PRIVATE
-    gtrader_execution_ingress gtrader_partition_runtime)
+    gtrader_execution_ingress)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_async_ingress_worker_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1292,7 +1298,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_preallocated_risk_oms_v1_test
     tests/preallocated_risk_oms_v1_test.cpp)
   target_link_libraries(gtrader_preallocated_risk_oms_v1_test PRIVATE
-    gtrader_trading_sim gtrader_partition_runtime)
+    gtrader_trading_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_preallocated_risk_oms_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1314,7 +1320,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_commit_gate_v1_test
     tests/commit_gate_v1_test.cpp)
   target_link_libraries(gtrader_commit_gate_v1_test PRIVATE
-    gtrader_trading_sim gtrader_partition_runtime)
+    gtrader_trading_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_commit_gate_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

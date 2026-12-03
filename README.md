@@ -56,6 +56,10 @@ C++20 SDK 可直接从 `runtime/` 构建和安装。外部 CMake 项目使用
 构建、版本及支持范围见 [Trading Runtime SDK](runtime/README.md)。
 组件职责和验证标准见 [Runtime 基础架构](docs/architecture/TRADING_RUNTIME_FOUNDATION.md)。
 
+平台也可使用独立安装的 SDK。配置平台时加上
+`-DGTRADER_USE_INSTALLED_RUNTIME=ON`，并通过 `CMAKE_PREFIX_PATH`
+指定 SDK 安装目录。常规平台构建直接使用仓库内的 Runtime 源码。
+
 ## 资料基线
 
 之前已有 GTEP Runtime v0.2–v0.6 的离线原型资料，**尚未作为此仓库中的集成代码基线提交**。导入时需检查历史源码、构建方式、许可证及测试，再建立可复现基线。
