@@ -56,4 +56,36 @@ std::optional<PluginDecisionOutcomeV1> read_promoted_candidate_pair_v1(
     return {};
   return outcome;
 }
+
+std::optional<PluginDecisionOutcomeV1> read_recovered_promoted_pair_v1(
+    const RecoveredQuoteHistoryViewV1& raw,
+    const RecoveredPluginDecisionHistoryViewV1& promoted,
+    const StrategyIntentConfigV1& config,std::uint64_t qd_index) {
+  if (!qd_index || qd_index>raw.record_count()) return {};
+  const auto& binding=promoted.binding();
+  const auto& source=raw.source();
+  if (binding.qd_path!=source.path || binding.qd_device!=source.device ||
+      binding.qd_inode!=source.inode ||
+      binding.scope.tenant!=config.source.tenant ||
+      binding.scope.feed!=config.source.feed ||
+      binding.scope.partition!=config.source.partition ||
+      binding.scope.epoch!=config.source.epoch ||
+      binding.scope.venue!=config.venue ||
+      binding.scope.instrument!=config.instrument)
+    return {};
+  const auto decision=raw.decision(static_cast<std::size_t>(qd_index-1));
+  const auto outcome=promoted.outcome(qd_index);
+  if (!decision || !outcome ||
+      decision->record_index!=outcome->qd_index ||
+      decision->frame_crc!=outcome->qd_frame_crc ||
+      decision->record.quote.sequence!=outcome->quote_sequence ||
+      decision->record.evaluation_time_ns!=outcome->evaluation_time_ns)
+    return {};
+  const auto derived=derive_promoted_quote_decision_v1(config,
+      decision->record.quote,decision->record.decision,outcome->signal);
+  if (derived.status!=QuoteDecisionStatusV1::Candidate ||
+      !derived.intent || !outcome->intent ||
+      !same_intent(*derived.intent,*outcome->intent)) return {};
+  return outcome;
+}
 } // namespace gtrader::strategy_sim
