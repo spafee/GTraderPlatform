@@ -180,7 +180,8 @@ bool DurableCommonPluginDecisionV1::sources_match() const {
       runtime::journal_read_exact_v1(fd,0,bytes.data(),bytes.size()) &&
       bytes==header_.qd_header &&
       std::equal(bytes.begin(),bytes.begin()+4,"GQD1") &&
-      get(bytes,4,4)==276 && get(bytes,8,2)==1 && get(bytes,10,2)==3 &&
+      get(bytes,4,4)==276 && get(bytes,8,2)==1 &&
+      (get(bytes,10,2)==1 || get(bytes,10,2)==3) &&
       get(bytes,12,8)==config_.source.tenant &&
       get(bytes,20,8)==config_.source.feed &&
       get(bytes,28,8)==config_.source.partition &&
