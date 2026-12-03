@@ -226,6 +226,7 @@ add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/owned_ingress_bridge_v1.cpp
   applications/execution_projection/src/grc2_commit_gate_v1.cpp
   applications/execution_projection/src/grc2_route_outbox_v1.cpp
+  applications/execution_projection/src/grc2_trade_stream_ingress_v1.cpp
   applications/execution_projection/src/causal_recovery_v1.cpp
   applications/execution_projection/src/partition_storage_owner_v1.cpp)
 target_include_directories(gtrader_execution_projection_sim PUBLIC
@@ -332,6 +333,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
+  foreach(transport IN ITEMS unix tcp)
+    add_test(NAME "grc2_trade_stream_${transport}_v1"
+      COMMAND gtrader_grc2_route_outbox_v1_test "${transport}")
+  endforeach()
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE

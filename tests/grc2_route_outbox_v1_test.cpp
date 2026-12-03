@@ -1,5 +1,6 @@
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
+#include <gtrader/execution_projection/grc2_trade_stream_ingress_v1.hpp>
 #include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
@@ -15,8 +16,8 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include <cassert>
 #include <array>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -26,10 +27,12 @@
 #include <fstream>
 #include <fcntl.h>
 #include <memory>
+#include <netinet/in.h>
 #include <new>
 #include <poll.h>
 #include <signal.h>
 #include <string_view>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -177,7 +180,97 @@ void trade_report_wire_bytes() {
   assert(!execution::decode_trade_report_message_v1(*encoded));
 }
 
-void worker_economic_route_flow() {
+std::array<int,2> connected_trade_sockets(std::string_view transport) {
+  std::array<int,2> endpoints{};
+  if (transport=="unix") {
+    assert(::socketpair(AF_UNIX,SOCK_STREAM,0,endpoints.data())==0);
+    return endpoints;
+  }
+  assert(transport=="tcp");
+  const int listener=::socket(AF_INET,SOCK_STREAM,0);
+  assert(listener>=0);
+  sockaddr_in address{};
+  address.sin_family=AF_INET;
+  address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+  assert(::bind(listener,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0);
+  socklen_t length=sizeof(address);
+  assert(::getsockname(listener,reinterpret_cast<sockaddr*>(&address),&length)==0);
+  assert(::listen(listener,1)==0);
+  endpoints[0]=::socket(AF_INET,SOCK_STREAM,0);
+  assert(endpoints[0]>=0 && ::connect(endpoints[0],
+      reinterpret_cast<const sockaddr*>(&address),length)==0);
+  endpoints[1]=::accept(listener,nullptr,nullptr);
+  assert(endpoints[1]>=0 && ::close(listener)==0);
+  return endpoints;
+}
+
+template<class Submit>
+void transfer_stream_trade(const execution::IngressStreamV1& scope,
+    const execution::TradeReportV1& report,std::string_view transport,Submit submit) {
+  using Poll=execution_projection::Grc2TradeStreamPollStatusV1;
+  using Queue=runtime::QueueStatusV1;
+  constexpr auto frame_size=runtime::kRuntimeMessageHeaderSizeV1+
+                            execution::kTradeReportMessagePayloadSizeV1;
+  std::array<std::uint8_t,2*frame_size> wire{};
+  const auto encode=[&](std::uint64_t epoch,std::span<std::uint8_t> output) {
+    std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+    const auto message=execution::encode_trade_report_message_v1(report,epoch,payload);
+    assert(message && runtime::encode_runtime_message_v1(*message,output).status==
+                          runtime::MessageWireStatusV1::Ok);
+  };
+  encode(scope.epoch+1,std::span{wire}.first(frame_size));
+  encode(scope.epoch,std::span{wire}.last(frame_size));
+  const auto endpoints=connected_trade_sockets(transport);
+  const auto publisher=::fork();
+  assert(publisher>=0);
+  if (publisher==0) {
+    // Only async-signal-safe calls between fork and _exit.
+    ::alarm(8);
+    if (::close(endpoints[1])!=0) ::_exit(1);
+    std::size_t sent=0;
+    while (sent<wire.size()) {
+      const auto written=::write(endpoints[0],wire.data()+sent,wire.size()-sent);
+      if (written<0 && errno==EINTR) continue;
+      if (written<=0) ::_exit(2);
+      sent+=static_cast<std::size_t>(written);
+    }
+    if (::shutdown(endpoints[0],SHUT_WR)!=0) ::_exit(3);
+    std::uint8_t reply{};
+    ::_exit(::read(endpoints[0],&reply,1)==0 ? 0 : 4);
+  }
+  assert(::close(endpoints[0])==0);
+
+  execution_projection::Grc2TradeStreamIngressV1 receiver(scope,1);
+  assert(receiver.bind_owner()==Queue::Ok);
+  std::atomic<bool> queued{};
+  std::thread worker([&] {
+    runtime::StreamMessagePortV1 port(endpoints[1]);
+    assert(receiver.bind_worker()==Queue::Ok);
+    const auto poll=[&] {
+      return wait_for<Poll>([&]() -> std::optional<Poll> {
+        const auto status=receiver.poll_worker(port);
+        if (status==Poll::Pending || status==Poll::Backpressure) return {};
+        return status;
+      });
+    };
+    assert(poll()==Poll::Rejected);
+    assert(poll()==Poll::Queued);
+    assert(receiver.poll_worker(port)==Poll::Backpressure);
+    queued.store(true,std::memory_order_release);
+    assert(poll()==Poll::Closed);
+  });
+  assert(wait_for<bool>([&]() -> std::optional<bool> {
+    if (queued.load(std::memory_order_acquire)) return true;
+    return {};
+  }));
+  submit(receiver);
+  worker.join();
+  int status{};
+  assert(::waitpid(publisher,&status,0)==publisher && WIFEXITED(status) &&
+         WEXITSTATUS(status)==0);
+}
+
+void worker_economic_route_flow(std::string_view transport={}) {
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -394,6 +487,36 @@ void worker_economic_route_flow() {
          trade_bus.bind_consumer(0)==runtime::QueueStatusV1::Ok);
   const auto transfer_trade=[&](execution_projection::AsyncPartitionStorageOwnerV1& owner,
                                 const execution::TradeReportV1& report) {
+    if (!transport.empty()) {
+      using Transfer=execution_projection::Grc2TradeTransferStatusV1;
+      using Submit=execution_projection::PartitionStorageSubmitStatusV1;
+      using Completion=execution_projection::PartitionStorageCompletionV1;
+      transfer_stream_trade(stream,report,transport,[&](auto& receiver) {
+        pause_observed.store(false,std::memory_order_release);
+        pause_worker.store(true,std::memory_order_release);
+        assert(wait_for<bool>([&]() -> std::optional<bool> {
+          if (pause_observed.load(std::memory_order_acquire)) return true;
+          return {};
+        }));
+        for (int i=0;i<2;++i)
+          assert(owner.try_submit_non_economic(classified)==Submit::Accepted);
+        {
+          runtime::HotPathIoScopeV1 owner_scope;
+          assert(receiver.transfer_one(owner)==Transfer::Backpressure);
+        }
+        pause_worker.store(false,std::memory_order_release);
+        for (int i=0;i<2;++i) {
+          const auto replayed=wait_for<Completion>([&] { return owner.try_poll(); });
+          assert(replayed && replayed->request_id==classified.event_id &&
+                 replayed->status==
+                     execution_projection::PartitionStorageCompletionStatusV1::IngressReplay);
+        }
+        runtime::HotPathIoScopeV1 owner_scope;
+        assert(receiver.transfer_one(owner)==Transfer::Submitted);
+        assert(receiver.transfer_one(owner)==Transfer::Idle);
+      });
+      return;
+    }
     std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
     const auto message=execution::encode_trade_report_message_v1(report,stream.epoch,payload);
     assert(message &&
@@ -681,7 +804,12 @@ void worker_economic_route_flow() {
 }
 }
 
-int main() {
+int main(int argc,char** argv) {
+  assert(argc<=2);
+  if (argc==2) {
+    worker_economic_route_flow(argv[1]);
+    return 0;
+  }
   trade_report_wire_bytes();
   char name[]="/tmp/gtrader-grc2-route-XXXXXX";
   assert(::mkdtemp(name));
