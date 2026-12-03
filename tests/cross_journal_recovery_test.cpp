@@ -252,6 +252,27 @@ int main() {
   {
     execution::ExecutionIngressJournal ingress(ingress_path,stream);
     oms::DurableReservationLedger oms(oms_path);
+    struct stat info {};
+    assert(::stat(binding_path.c_str(),&info)==0);
+    checkpoint_device=info.st_dev;
+    checkpoint_inode=info.st_ino;
+    assert(std::filesystem::file_size(binding_path)==2*binding_size);
+    failed_syncs=0;
+    fail_sync_call=1;
+    fail_checkpoint_sync=true;
+    execution_flow::DurablePairRecovery uncertain(
+        binding_path,std::nullopt,execution_flow::PairOpenMode::RecoverExisting);
+    const auto result=uncertain.reconcile(oms,ingress);
+    fail_checkpoint_sync=false;
+    assert(result==execution_flow::FlowStatus::CheckpointIoError &&
+           !uncertain.healthy() && !uncertain.checkpointed() && failed_syncs==1);
+    assert(uncertain.recovery_status()==execution_flow::PairRecoveryStatus::IoError &&
+           oms.snapshot(1,1001)->executed==30 &&
+           std::filesystem::file_size(binding_path)==2*binding_size);
+  }
+  {
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    oms::DurableReservationLedger oms(oms_path);
     execution_flow::DurablePairRecovery survived(binding_path);
     assert(survived.healthy() && survived.checkpointed());
     assert(survived.reconcile(oms,ingress) ==

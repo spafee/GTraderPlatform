@@ -297,15 +297,27 @@ void DurablePairRecovery::recover(
       fail(PairRecoveryStatus::BindingMismatch); return;
     }
     if (size==2*record_size) {
+      std::vector<std::uint8_t> checkpoint(record_size);
       fields={};
-      if (!read_exact(descriptor_,record_size,frame) ||
-          !decode(frame,decoded_version,kind,fields) || kind!=2 ||
+      if (!read_exact(descriptor_,record_size,checkpoint) ||
+          !decode(checkpoint,decoded_version,kind,fields) || kind!=2 ||
           decoded_version!=version_ ||
           fields[0]!=binding_.command_id) {
         fail(PairRecoveryStatus::CorruptJournal); return;
       }
       for (std::size_t i=1;i<fields.size();++i)
         if (fields[i]!=0) { fail(PairRecoveryStatus::CorruptJournal); return; }
+      // A complete checkpoint can survive a failed sync. Confirm both frames
+      // under the writer lock before acknowledging recovery.
+      std::vector<std::uint8_t> confirmed(record_size);
+      struct stat after{};
+      if (!same_file(descriptor_,path_) || ::fsync(descriptor_)!=0 ||
+          !read_exact(descriptor_,0,confirmed) || confirmed!=frame ||
+          !read_exact(descriptor_,record_size,confirmed) || confirmed!=checkpoint ||
+          ::fstat(descriptor_,&after)!=0 || after.st_size!=info.st_size ||
+          !same_file(descriptor_,path_)) {
+        fail(PairRecoveryStatus::IoError); return;
+      }
       checkpointed_=true;
     } else if (size>record_size) {
       if (::ftruncate(descriptor_,static_cast<off_t>(record_size))!=0 ||
