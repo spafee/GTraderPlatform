@@ -404,8 +404,10 @@ bool valid_facts(const std::vector<HistoricalArchiveSourceV1>& sources,
     if (!p.stream.tenant_id || !p.stream.producer_id ||
         !p.stream.partition_key || !p.stream.epoch ||
         !valid_path(p.path) || !p.device || !p.inode ||
-        ((p.classified_sequence==0) != (p.byte_size==0)) ||
-        (p.classified_sequence==0 && p.crc32!=0) ||
+        (p.classified_sequence ?
+             !p.byte_size :
+             !execution::ExecutionIngressJournal::valid_source_genesis_cut(
+                 p.stream,{0,p.byte_size,p.crc32})) ||
         !streams.emplace(p.stream.tenant_id,p.stream.producer_id,
                          p.stream.partition_key,p.stream.epoch).second)
       return false;

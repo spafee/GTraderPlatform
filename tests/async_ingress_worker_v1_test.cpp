@@ -329,11 +329,28 @@ int main() {
                               std::memory_order_release);
       return admission.load(std::memory_order_acquire);
     };
+    const auto first=trade(71,1,571);
+    {
+      execution::AsyncIngressWorkerV1 provision(
+          strict_path,stream,strict_identity,2,2,4,hooks);
+      assert(provision.start()==execution::AsyncIngressStartStatusV1::Ready);
+      assert(provision.recovered().empty() && !provision.recovered_cut());
+      provision.stop();
+    }
+    {
+      execution::ExecutionIngressJournal legacy(
+          strict_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+          strict_identity);
+      const auto cut=legacy.validated_wal_cut();
+      assert(cut);
+      assert(legacy.append(first).status==
+             execution::IngressAppendStatus::AdmissionUnavailable);
+      assert(legacy.validated_wal_cut()==cut);
+    }
     execution::AsyncIngressWorkerV1 strict(
         strict_path,stream,strict_identity,2,2,4,hooks);
     assert(strict.start()==execution::AsyncIngressStartStatusV1::Ready);
     assert(strict.bind_owner());
-    const auto first=trade(71,1,571);
     assert(strict.try_submit_trade(first)==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     const auto allowed=wait_for<execution::AsyncIngressCompletionV1>(
@@ -429,6 +446,95 @@ int main() {
         changed_path,stream,changed_identity,2,2,4,hooks);
     assert(restart.start()==
            execution::AsyncIngressStartStatusV1::UnclassifiedRaw);
+  }
+  {
+    const auto migration_path=std::filesystem::path(directory)/"migration.gtw";
+    execution::IngressFileIdentityV1 file{};
+    execution::IngressClassifiedPrefixCutV1 prior{};
+    const auto historical=trade(101,1,601);
+    {
+      execution::ExecutionIngressJournal writer(migration_path,stream);
+      assert(writer.append(historical).ack==execution::AckLevel::BusinessApplied);
+      assert(writer.append_non_economic({102,1,7,90,2,800,700,1}).ack==
+             execution::AckLevel::BusinessApplied);
+      file=*writer.file_identity();
+      prior=*writer.validated_complete_prefix_cut();
+    }
+    execution::AsyncIngressWorkerHooksV1 hooks;
+    hooks.strict_economic_admission=true;
+    hooks.admit_economic=[](const execution::TradeReportV1&) {
+      return execution::EconomicAdmissionStatusV1::Rejected;
+    };
+    {
+      execution::AsyncIngressWorkerV1 rejected(
+          migration_path,stream,file,2,2,4,hooks);
+      assert(rejected.start()==execution::AsyncIngressStartStatusV1::SourceMismatch);
+      assert(std::filesystem::file_size(migration_path)==prior.byte_size);
+    }
+    const auto admit=[](const execution::TradeReportV1&) { return true; };
+    hooks.admit_economic=[](const execution::TradeReportV1&) {
+      return execution::EconomicAdmissionStatusV1::Authorized;
+    };
+    {
+      auto revoked=hooks;
+      bool authorized=true;
+      revoked.admit_economic=[&](const execution::TradeReportV1&) {
+        return authorized ? execution::EconomicAdmissionStatusV1::Authorized
+                          : execution::EconomicAdmissionStatusV1::Rejected;
+      };
+      revoked.before_sync=[&](int) {
+        authorized=false;
+        return 0;
+      };
+      execution::AsyncIngressWorkerV1 raced(
+          migration_path,stream,file,2,2,4,revoked);
+      assert(raced.start()==execution::AsyncIngressStartStatusV1::Unavailable);
+      assert(raced.recovered().empty() && !raced.recovered_cut());
+    }
+    const auto policy_size=std::filesystem::file_size(migration_path);
+    assert(policy_size>prior.byte_size);
+    {
+      bool authorized=true;
+      execution::ExecutionIngressJournal reopened(migration_path,stream,
+          [&](int) { authorized=false; return 0; },
+          execution::IngressOpenMode::RecoverExisting,file,
+          [&](const execution::TradeReportV1&) { return authorized; });
+      assert(reopened.recovery_status()==
+                 execution::JournalRecoveryStatus::SourceMismatch &&
+             reopened.ledger().snapshot().empty() &&
+             !reopened.validated_complete_prefix_cut());
+    }
+    for (int attempt=0;attempt<2;++attempt) {
+      execution::AsyncIngressWorkerV1 migrated(
+          migration_path,stream,file,2,2,4,hooks);
+      assert(migrated.start()==execution::AsyncIngressStartStatusV1::Ready);
+      const auto cut=migrated.recovered_cut();
+      assert(cut && cut->prefix.sequence==prior.sequence &&
+             cut->prefix.byte_size>prior.byte_size);
+      migrated.stop();
+      assert(std::filesystem::file_size(migration_path)==policy_size);
+      assert(!execution::ExecutionIngressJournal::observed_raw_corrections(
+          migration_path,stream,file));
+      assert(execution::ExecutionIngressJournal::observed_raw_corrections(
+          migration_path,stream,file,{},admit,&historical));
+    }
+    {
+      execution::ExecutionIngressJournal reopened(
+          migration_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+          file,admit);
+      const auto current=reopened.validated_complete_prefix_cut();
+      assert(current && current->byte_size==policy_size &&
+             reopened.validates_complete_prefix_cut(prior) &&
+             reopened.validates_complete_prefix_cut(*current));
+      assert(reopened.append_non_economic({103,1,7,90,3,800,700,1}).ack==
+             execution::AckLevel::BusinessApplied);
+      assert(reopened.validates_complete_prefix_cut(prior) &&
+             reopened.validates_complete_prefix_cut(*current));
+    }
+    execution::ExecutionIngressJournal omitted(
+        migration_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        file);
+    assert(!omitted.healthy() && omitted.ledger().snapshot().empty());
   }
   const auto paused_path=std::filesystem::path(directory)/"paused.gtw";
   execution::IngressFileIdentityV1 paused_identity{};

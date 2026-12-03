@@ -326,10 +326,13 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
     const auto latest=execution_flow::DurableSourceManifestV1::
         recover_next_prefix(latest_path,*base,registry);
     assert(latest);
-    execution::ExecutionIngressJournal fourth(fourth_path,fourth_stream);
+    execution::ExecutionIngressJournal fourth(
+        fourth_path,fourth_stream,{},execution::IngressOpenMode::CreateIfMissing,
+        {},[](const execution::TradeReportV1&) { return true; });
     assert(fourth.healthy() && registry.register_source(fourth));
     assert(fourth.append_non_economic({104,1,7,70,1,504,104,1}).ack==
            execution::AckLevel::BusinessApplied);
+    assert(fourth.enable_strict_trade_admission());
     const auto fourth_manifest=execution_flow::DurableSourceManifestV1::
         publish_next(fourth_manifest_path,4,registry,
                      {old_stream,next_stream,third_stream,fourth_stream},
@@ -1176,10 +1179,11 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
     const auto fifth_manifest=execution_flow::DurableSourceManifestV1::
         recover_next_prefix(fifth_manifest_path,*fourth_manifest,registry);
     assert(fifth_manifest);
-    execution::ExecutionIngressJournal sixth(sixth_path,sixth_stream);
+    execution::ExecutionIngressJournal sixth(
+        sixth_path,sixth_stream,{},execution::IngressOpenMode::CreateIfMissing,
+        {},[](const execution::TradeReportV1&) { return true; });
     assert(sixth.healthy() && registry.register_source(sixth));
-    assert(sixth.append_non_economic({106,1,7,50,1,506,106,1}).ack==
-           execution::AckLevel::BusinessApplied);
+    assert(sixth.enable_strict_trade_admission());
     const auto sixth_manifest=execution_flow::DurableSourceManifestV1::
         publish_next(sixth_manifest_path,6,registry,
             {old_stream,next_stream,third_stream,fourth_stream,

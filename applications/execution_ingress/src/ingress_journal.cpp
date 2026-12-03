@@ -30,6 +30,7 @@ constexpr std::uint8_t kCorrectionClassificationKind = 5;
 constexpr std::uint8_t kRawUnclassifiedKind = 6;
 constexpr std::uint8_t kEconomicAuthorizedKind = 7;
 constexpr std::uint8_t kReconciledEconomicKind = 8;
+constexpr std::uint8_t kStrictTradePolicyKind = 9;
 constexpr std::uint32_t kCommitMarker = 0x434f4d54;
 constexpr std::size_t kHeaderSize = 18;
 constexpr std::size_t kPayloadSize = 133;
@@ -47,6 +48,7 @@ constexpr std::size_t kV7FrameSize=kV2FrameSize;
 constexpr std::size_t kV8FrameSize=kHeaderSize+1+4*8+kTrailerSize;
 constexpr std::size_t kMaxReconciliationAuthorityBytes=4096;
 constexpr std::size_t kV9FixedSize=kHeaderSize+1+2+9*8+2*4+4+kTrailerSize;
+constexpr std::size_t kV10FrameSize=kHeaderSize+1+3*8+kTrailerSize;
 
 void put_u8(std::vector<std::uint8_t>& bytes, std::uint8_t value) {
   bytes.push_back(value);
@@ -265,6 +267,22 @@ bool same_raw_cut(const IngressUnclassifiedRawCutV1& a,
       a.byte_size==b.byte_size &&
       a.prefix_crc32==b.prefix_crc32 &&
       a.frame_crc32==b.frame_crc32;
+}
+
+std::vector<std::uint8_t> encode_strict_trade_policy(IngressStreamV1 stream) {
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(kV10FrameSize);
+  bytes.insert(bytes.end(),kMagic.begin(),kMagic.end());
+  put_u32(bytes,kV10FrameSize);
+  put_u16(bytes,10);
+  put_u64(bytes,stream.epoch);
+  put_u8(bytes,kStrictTradePolicyKind);
+  put_u64(bytes,stream.tenant_id);
+  put_u64(bytes,stream.producer_id);
+  put_u64(bytes,stream.partition_key);
+  put_u32(bytes,checksum(bytes.data(),bytes.size()));
+  put_u32(bytes,kCommitMarker);
+  return bytes;
 }
 
 bool valid_witness_shape(const IngressReconciliationWitnessV1& witness) {
@@ -999,6 +1017,7 @@ ExecutionIngressJournal::observed_raw_corrections(
   std::uint32_t pending_raw_crc{};
   std::uint64_t cursor=0;
   bool strict_trade_history=false;
+  bool strict_policy=false;
   bool legacy_trade_without_admission=false;
   while (cursor<size) {
     if (size-cursor<kHeaderSize) { close_fd(); return std::nullopt; }
@@ -1018,7 +1037,8 @@ ExecutionIngressJournal::observed_raw_corrections(
         version==2?kV2FrameSize:version==3?kV3FrameSize:
         version==4?kV4FrameSize:version==5?kV5FrameSize:
         version==6?kV6FrameSize:version==7?kV7FrameSize:
-        version==8?kV8FrameSize:version==9?frame_size:0;
+        version==8?kV8FrameSize:version==9?frame_size:
+        version==10?kV10FrameSize:0;
     if (!expected || frame_size!=expected || frame_size>size-cursor ||
         (version==9 && (frame_size<kV9FixedSize+1 ||
                         frame_size>kV9FixedSize+
@@ -1039,7 +1059,14 @@ ExecutionIngressJournal::observed_raw_corrections(
     if (pending_raw && version!=8 && version!=9) {
       close_fd(); return std::nullopt;
     }
-    if (version==7) {
+    if (version==10) {
+      if (strict_trade_history || corrections.size()!=classifications.size() ||
+          frame!=encode_strict_trade_policy(stream)) {
+        close_fd(); return std::nullopt;
+      }
+      strict_policy=true;
+      strict_trade_history=true;
+    } else if (version==7) {
       TradeReportV1 raw{};
       std::uint64_t epoch{};
       bool economic{},unclassified{};
@@ -1096,7 +1123,8 @@ ExecutionIngressJournal::observed_raw_corrections(
           !report.envelope.valid() ||
           !accept_new(report.envelope.producer_sequence,
               report.envelope.event_id) ||
-          (economic && recovery_admission && !recovery_admission(report))) {
+          (economic && (strict_policy ||
+              (recovery_admission && !recovery_admission(report))))) {
         close_fd(); return std::nullopt;
       }
       if (economic) {
@@ -1233,7 +1261,7 @@ void ExecutionIngressJournal::recover() {
     }
     if (version != 1 && version != 2 && version != 3 && version != 4 &&
         version != 5 && version != 6 && version != 7 && version != 8 &&
-        version != 9) {
+        version != 9 && version != 10) {
       fail(JournalRecoveryStatus::UnsupportedVersion);
       return;
     }
@@ -1244,7 +1272,8 @@ void ExecutionIngressJournal::recover() {
                                version == 5 ? kV5FrameSize :
                                version == 6 ? kV6FrameSize :
                                version == 7 ? kV7FrameSize :
-                               version == 8 ? kV8FrameSize : frame_size;
+                               version == 8 ? kV8FrameSize :
+                               version == 10 ? kV10FrameSize : frame_size;
     if (frame_size != expected_size ||
         (version==9 && (frame_size<kV9FixedSize+1 ||
                         frame_size>kV9FixedSize+
@@ -1278,6 +1307,18 @@ void ExecutionIngressJournal::recover() {
         version!=8 && version!=9) {
       fail(JournalRecoveryStatus::CorruptJournal);
       return;
+    }
+    if (version==10) {
+      if (strict_trade_history_ ||
+          last_classified_sequence_!=last_durable_sequence_ ||
+          frame!=encode_strict_trade_policy(stream_)) {
+        fail(JournalRecoveryStatus::CorruptJournal);
+        return;
+      }
+      strict_policy_offset_=cursor;
+      strict_trade_history_=true;
+      cursor+=frame_size;
+      continue;
     }
     if (version==8) {
       std::uint64_t epoch{},event_id{},sequence{},raw_end{};
@@ -1454,6 +1495,10 @@ void ExecutionIngressJournal::recover() {
           static_cast<std::uint64_t>(raw_file.st_dev),
           static_cast<std::uint64_t>(raw_file.st_ino)};
     } else if (economic) {
+      if (strict_policy_offset_) {
+        fail(JournalRecoveryStatus::CorruptJournal);
+        return;
+      }
       if (recovery_admission_ && !recovery_admission_(report)) {
         fail(JournalRecoveryStatus::SourceMismatch);
         return;
@@ -1519,7 +1564,7 @@ void ExecutionIngressJournal::recover() {
   } else {
     recovery_status_ = JournalRecoveryStatus::Ready;
   }
-  if (!classified_correction_cuts_.empty() &&
+  if ((strict_policy_offset_ || !classified_correction_cuts_.empty()) &&
       ((before_sync_ && before_sync_(descriptor_)!=0) ||
        ::fsync(descriptor_)!=0 || !same_file_at_path(descriptor_,path_))) {
     fail(JournalRecoveryStatus::IoError); return;
@@ -1540,7 +1585,67 @@ void ExecutionIngressJournal::recover() {
     fail(JournalRecoveryStatus::UnclassifiedRaw);
     return;
   }
+  if (strict_policy_offset_ &&
+      (!recovery_admission_matches() || !reconciliation_authority_matches() ||
+       !wal_cut_matches())) {
+    fail(JournalRecoveryStatus::SourceMismatch);
+    return;
+  }
   healthy_ = true;
+}
+
+bool ExecutionIngressJournal::enable_strict_trade_admission() {
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (!healthy() || !recovery_admission_ || pending_ || gap_state_ ||
+      last_classified_sequence_!=last_durable_sequence_ ||
+      !validated_wal_cut()) return false;
+  if (strict_trade_history_) return true;
+  // A journal with records must already have a complete cut at its end.
+  if (last_durable_sequence_ && !validated_complete_prefix_cut()) return false;
+  const auto offset=observed_wal_cut_->size;
+  const auto frame=encode_strict_trade_policy(stream_);
+  if (!write_all(descriptor_,frame.data(),frame.size()) ||
+      (before_sync_ && before_sync_(descriptor_)!=0) ||
+      ::fsync(descriptor_)!=0 ||
+      !advance_wal_cut(frame)) {
+    fail(JournalRecoveryStatus::IoError);
+    return false;
+  }
+  strict_policy_offset_=offset;
+  strict_trade_history_=true;
+  if (!recovery_admission_matches() || !wal_cut_matches()) {
+    healthy_=false;
+    fail(JournalRecoveryStatus::SourceMismatch);
+    return false;
+  }
+  return true;
+}
+
+std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_empty_source_cut() const {
+  if (!healthy() || last_durable_sequence_ || last_classified_sequence_)
+    return std::nullopt;
+  const auto wal=validated_wal_cut();
+  if (!wal || (wal->first &&
+               (strict_policy_offset_!=0 || wal->first!=kV10FrameSize)))
+    return std::nullopt;
+  return IngressClassifiedPrefixCutV1{0,wal->first,wal->second};
+}
+
+bool ExecutionIngressJournal::valid_source_genesis_cut(
+    IngressStreamV1 stream,const IngressClassifiedPrefixCutV1& cut) {
+  if (cut.sequence) return false;
+  if (!cut.byte_size) return !cut.crc32;
+  if (cut.byte_size!=kV10FrameSize) return false;
+  const auto frame=encode_strict_trade_policy(stream);
+  return cut.crc32==checksum(frame.data(),frame.size());
+}
+
+bool ExecutionIngressJournal::validates_source_genesis_cut(
+    const IngressClassifiedPrefixCutV1& cut) const {
+  return healthy() && valid_source_genesis_cut(stream_,cut) &&
+         (!cut.byte_size || strict_policy_offset_==0) &&
+         validated_wal_cut().has_value();
 }
 
 IngressAppendResult ExecutionIngressJournal::append(
@@ -1912,7 +2017,9 @@ ExecutionIngressJournal::validated_wal_cut() const {
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }
 bool ExecutionIngressJournal::validates_recovery_admission() const {
-  if (!healthy()) return false;
+  return healthy() && recovery_admission_matches();
+}
+bool ExecutionIngressJournal::recovery_admission_matches() const {
   if (!recovery_admission_) return true;
   for (const auto& report:ledger_.snapshot()) {
     if (!recovered_via_reconciliation(report.envelope.producer_sequence) &&
@@ -1979,9 +2086,11 @@ ExecutionIngressJournal::validated_complete_prefix_cut() const {
   const auto found=complete_prefix_offsets_.find(last_durable_sequence_);
   if (!wal || last_durable_sequence_==0 ||
       last_classified_sequence_!=last_durable_sequence_ ||
-      found==complete_prefix_offsets_.end() ||
-      found->second!=wal->first)
+      found==complete_prefix_offsets_.end())
     return std::nullopt;
+  if (found->second!=wal->first &&
+      (strict_policy_offset_!=found->second || found->second>wal->first ||
+       wal->first-found->second!=kV10FrameSize)) return std::nullopt;
   return IngressClassifiedPrefixCutV1{
       last_durable_sequence_,wal->first,wal->second};
 }
@@ -2079,7 +2188,10 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
   if ((pending_ && pending_->raw_unclassified) ||
       cut.sequence==0 || cut.byte_size==0 ||
       found==complete_prefix_offsets_.end() ||
-      found->second!=cut.byte_size || !wal_cut_matches())
+      (found->second!=cut.byte_size &&
+       (strict_policy_offset_!=found->second || cut.byte_size<found->second ||
+        cut.byte_size-found->second!=kV10FrameSize)) ||
+      !wal_cut_matches())
     return false;
   const auto crc=checksum_prefix(descriptor_,cut.byte_size);
   return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
@@ -2251,6 +2363,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
   }
   pending_ = record;
   if (record.raw_unclassified) {
+    strict_trade_history_=true;
     pending_raw_end_=observed_wal_cut_->size;
     pending_raw_crc_=checksum(frame.data(),frame.size());
     pending_raw_file_=file_identity();

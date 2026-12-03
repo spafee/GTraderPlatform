@@ -174,6 +174,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   int descriptor_{-1};
   bool healthy_{};
   bool strict_trade_history_{};
+  std::optional<std::uint64_t> strict_policy_offset_;
   std::uint64_t last_durable_sequence_{};
   std::uint64_t last_classified_sequence_{};
   JournalRecoveryStatus recovery_status_{JournalRecoveryStatus::IoError};
@@ -213,6 +214,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
   [[nodiscard]] bool wal_cut_matches() const;
   [[nodiscard]] bool reconciliation_authority_matches() const;
+  [[nodiscard]] bool recovery_admission_matches() const;
   [[nodiscard]] bool advance_wal_cut(
       const std::vector<std::uint8_t>& expected_frame);
   void recompute_classified_sequence();
@@ -237,6 +239,16 @@ public:
   ExecutionIngressJournal& operator=(ExecutionIngressJournal&&) = delete;
 
   [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
+  // Persist the source's strict trade policy before accepting any requests.
+  [[nodiscard]] bool enable_strict_trade_admission();
+  // The source may have a durable policy frame without any sequenced records.
+  [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
+  validated_empty_source_cut() const;
+  // Check the canonical zero-sequence cut encoding without opening the WAL.
+  [[nodiscard]] static bool valid_source_genesis_cut(
+      IngressStreamV1 stream,const IngressClassifiedPrefixCutV1& cut);
+  [[nodiscard]] bool validates_source_genesis_cut(
+      const IngressClassifiedPrefixCutV1& cut) const;
   // Strict raw-first path. A durable raw report alone is never a fact or cut.
   [[nodiscard]] IngressAppendResult commit_raw_trade(
       const TradeReportV1& report);

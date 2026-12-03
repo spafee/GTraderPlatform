@@ -544,7 +544,7 @@ void test_unknown_record_version_fails_closed() {
   {
     std::fstream wal(path, std::ios::binary | std::ios::in | std::ios::out);
     wal.seekp(8, std::ios::beg);
-    const char version[] = {0, 10};
+    const char version[] = {0, 127};
     wal.write(version, sizeof(version));
   }
 
@@ -1051,6 +1051,90 @@ void test_pending_reconciliation_rechecks_wal_after_each_locked_verifier() {
     const auto final_size=std::filesystem::file_size(path);
     assert(rewrite_at==2 ? final_size==initial_size : final_size>initial_size);
   }
+}
+
+void test_strict_policy_wal_validation() {
+  TempDirectory temp;
+  using gtrader::execution::IngressOpenMode;
+  const auto path=temp.path/"policy.gtw";
+  const auto admit=[](const TradeReportV1&) { return true; };
+  gtrader::execution::IngressFileIdentityV1 identity{};
+  {
+    ExecutionIngressJournal interrupted(path,stream,[](int) {
+      errno=EIO;
+      return -1;
+    },IngressOpenMode::CreateIfMissing,{},admit);
+    assert(interrupted.validated_empty_source_cut());
+    identity=*interrupted.file_identity();
+    assert(!interrupted.enable_strict_trade_admission());
+    assert(!interrupted.healthy() && !interrupted.validated_empty_source_cut());
+  }
+  const auto policy=read_bytes(path);
+  assert(!policy.empty());
+  {
+    ExecutionIngressJournal reopened(path,stream);
+    assert(reopened.validated_empty_source_cut());
+    assert(reopened.append(report(1,1,1)).status==
+           IngressAppendStatus::AdmissionUnavailable);
+    assert(read_bytes(path)==policy);
+  }
+  {
+    auto wrong=stream;
+    ++wrong.producer_id;
+    ExecutionIngressJournal reopened(path,wrong);
+    assert(!reopened.healthy());
+    assert(!ExecutionIngressJournal::observed_raw_corrections(
+        path,wrong,identity));
+    assert(read_bytes(path)==policy);
+  }
+  const auto legacy_path=temp.path/"legacy.gtw";
+  const auto first=report(1,1,1);
+  {
+    ExecutionIngressJournal legacy(legacy_path,stream);
+    assert(legacy.append(first).ack==AckLevel::BusinessApplied);
+  }
+  const auto legacy=read_bytes(legacy_path);
+  {
+    std::ofstream output(path,std::ios::binary|std::ios::app);
+    output.write(reinterpret_cast<const char*>(legacy.data()),legacy.size());
+  }
+  ExecutionIngressJournal forged(path,stream,{},IngressOpenMode::RecoverExisting,
+                                 identity,admit);
+  assert(!forged.healthy() && forged.ledger().snapshot().empty());
+  assert(!ExecutionIngressJournal::observed_raw_corrections(
+      path,stream,identity,{},admit,&first));
+}
+
+void test_strict_policy_recovery_rechecks_reconciliation_after_sync() {
+  TempDirectory temp;
+  using gtrader::execution::IngressOpenMode;
+  const auto path=temp.path/"reconciled-policy.gtw";
+  const auto deny=[](const TradeReportV1&) { return false; };
+  bool eligible=true;
+  const auto verifier=[&](const TradeReportV1&,
+                          const IngressReconciliationWitnessV1&) {
+    return eligible;
+  };
+  {
+    ExecutionIngressJournal writer(path,stream,{},IngressOpenMode::CreateIfMissing,
+                                    {},deny,verifier);
+    assert(writer.enable_strict_trade_admission() &&
+           writer.commit_raw_trade(report(1,1,1)).status==
+               IngressAppendStatus::RawDurable);
+  }
+  {
+    ExecutionIngressJournal pending(path,stream,{},
+        IngressOpenMode::RecoverExisting,{},{},verifier);
+    const auto cut=pending.validated_unclassified_raw_cut();
+    assert(cut && pending.reconcile_unclassified_raw({1,*cut,{1}}).status==
+                      IngressAppendStatus::ReconciliationCommitted);
+  }
+  ExecutionIngressJournal reopened(path,stream,
+      [&](int) { eligible=false; return 0; },
+      IngressOpenMode::RecoverExisting,{},{},verifier);
+  assert(reopened.recovery_status()==JournalRecoveryStatus::SourceMismatch &&
+         reopened.ledger().snapshot().empty() &&
+         !reopened.validated_complete_prefix_cut());
 }
 
 void test_reopened_strict_source_cannot_fall_back_to_legacy_admission() {
@@ -1671,6 +1755,8 @@ void test_complete_raw_and_marker_corruption_fail_closed() {
 } // namespace
 
 int main() {
+  test_strict_policy_wal_validation();
+  test_strict_policy_recovery_rechecks_reconciliation_after_sync();
   test_reopened_strict_source_cannot_fall_back_to_legacy_admission();
   test_pending_reconciliation_rechecks_wal_after_each_locked_verifier();
   test_historical_v7_requires_durable_reconciliation_witness();

@@ -141,21 +141,19 @@ SourceCutState source_cut_state(
     const auto wal=journal.validated_wal_cut();
     if (!wal || cut.byte_size || cut.prefix_crc32)
       return SourceCutState::Unavailable;
-    if (!journal.last_durable_sequence() &&
-        !journal.last_classified_sequence() && !wal->first)
+    if (journal.validated_empty_source_cut())
       return SourceCutState::Exact;
     return journal.validated_complete_prefix_cut() ?
         SourceCutState::Stale:SourceCutState::Unavailable;
   }
   const auto actual=journal.validated_complete_prefix_cut();
   if (!actual) return SourceCutState::Unavailable;
-  if (actual->sequence==cut.sequence &&
-      actual->byte_size==cut.byte_size &&
-      actual->crc32==cut.prefix_crc32) return SourceCutState::Exact;
-  return actual->sequence>cut.sequence &&
-      journal.validates_complete_prefix_cut(
-          {cut.sequence,cut.byte_size,cut.prefix_crc32}) ?
-      SourceCutState::Stale:SourceCutState::Unavailable;
+  if (actual->sequence<cut.sequence ||
+      !journal.validates_complete_prefix_cut(
+          {cut.sequence,cut.byte_size,cut.prefix_crc32}))
+    return SourceCutState::Unavailable;
+  return actual->sequence==cut.sequence ?
+      SourceCutState::Exact:SourceCutState::Stale;
 }
 bool valid_capacity(std::size_t value) noexcept {
   return value>=1 && value<=65536;

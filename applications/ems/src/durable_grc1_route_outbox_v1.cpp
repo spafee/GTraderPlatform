@@ -120,12 +120,7 @@ bool sources_ready(
   std::set<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>> seen;
   for (const auto& source:sources) {
-    if (!source || !source->healthy() ||
-        !source->path_identity_matches() ||
-        source->last_durable_sequence()!=0 ||
-        source->last_classified_sequence()!=0) return false;
-    const auto wal_cut=source->validated_wal_cut();
-    if (!wal_cut || wal_cut->first!=0) return false;
+    if (!source || !source->validated_empty_source_cut()) return false;
     const auto stream=source->stream();
     if (!seen.emplace(stream.tenant_id,stream.producer_id,
                       stream.partition_key,stream.epoch).second)
