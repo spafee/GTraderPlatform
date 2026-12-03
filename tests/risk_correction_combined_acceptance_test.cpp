@@ -13,6 +13,7 @@
 #include <barrier>
 #include <cassert>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
@@ -50,6 +51,7 @@ int main() {
   const auto position_path=dir/"position.gpc2";
   execution::CorrectionFileIdentityV2 correction_file{};
   bool internal_won=false;
+  std::optional<execution::TradeReportV1> delayed;
   {
     execution::ExecutionIngressJournal original(original_path,original_stream);
     execution::ExecutionIngressJournal successor(successor_path,successor_stream);
@@ -172,19 +174,73 @@ int main() {
     assert(oms.snapshot_hold(1,801)->cancel_pending &&
            oms.snapshot_hold(1,801)->lots==2 && oms.snapshot(1,901)->available()==0);
     assert(oms.reserve_pair(113,1,901,1,903,1,813,814,1)==oms::Status::NoCapacity);
-    const auto stale=gateway_sim::SimulatedGatewayV1::fill(
-        *claim.plan,original_stream,1,705,502,4001,1,90);
-    assert(stale && original.append(*stale).status==execution::IngressAppendStatus::OutOfOrder);
+    delayed=gateway_sim::SimulatedGatewayV1::fill(
+        *claim.plan,successor_stream,1,late_event.event_id,501,4001,1,90);
+    assert(delayed && runtime::identity_of(delayed->envelope)==late_event &&
+           delayed->envelope.causation_id==claim.plan->plan_id);
+  }
+  {
+    // Reopen the durable participants while the venue cancel is still pending.
+    execution_flow::DurableIngressSourceRegistry registry(
+        registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=execution_flow::DurableSourceManifestV1::recover(
+        manifest_path);
+    assert(manifest);
+    oms::DurableReservationLedger oms(oms_path);
+    risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
+        risk::RiskJournalOpenModeV1::RecoverExisting);
+    auto sources=execution_flow::open_registered_sources(registry);
+    assert(oms.healthy() && risk.healthy() && sources && sources->size()==2);
+    auto& original=*(*sources)[0];
+    auto& successor=*(*sources)[1];
+    assert(original.path()==original_path && successor.path()==successor_path);
+    ems::DurableRouteOutboxV1 outbox(outbox_path,
+        ems::OutboxOpenModeV1::RecoverExisting);
+    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(outbox.healthy() && claim.status==ems::OutboxClaimStatusV1::Unknown &&
+           !claim.plan);
+
+    const auto order=oms.snapshot(1,901);
+    const auto hold=oms.snapshot_hold(1,801);
+    assert(order && order->executed==2 && order->external==2 &&
+           order->internal==0 && order->cancelled==0 && order->available()==0 &&
+           hold && hold->cancel_pending && !hold->cancel_confirmed &&
+           hold->lots==2 && hold->cancelled_lots==0 && risk.oms_consistent(oms));
+    const auto partial=original.ledger().find(partial_event);
+    assert(partial && original.ledger().cancel_snapshot().empty() &&
+           successor.last_durable_sequence()==0);
+    const auto oms_cut=oms.journal_position();
+    const auto risk_cut=risk.journal_position();
+    const auto source_cut=original.validated_wal_cut();
+    assert(oms_cut && risk_cut && source_cut);
+    // The OMS records command attempts, including retries, for audit.
+    assert(oms.request_cancel_external(95,1,801)==oms::Status::Replay);
+    const auto after_cancel_retry=oms.journal_position();
+    assert(after_cancel_retry && (*after_cancel_retry)[2]>(*oms_cut)[2]);
+    assert(oms.reserve_pair(113,1,901,1,903,1,813,814,1)==oms::Status::NoCapacity);
+    const auto after_pair_retry=oms.journal_position();
+    assert(after_pair_retry && (*after_pair_retry)[2]>(*after_cancel_retry)[2]);
+    assert(original.append(*partial).status==execution::IngressAppendStatus::Replay);
+    assert(original.validated_wal_cut()==source_cut);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,original,1,801,92,*partial)==risk::FillReconcileStatusV1::Replay);
+    assert(oms.journal_position()==after_pair_retry &&
+           risk.journal_position()==risk_cut);
+    auto stale=*partial;
+    stale.envelope.event_id=705;
+    stale.execution_id=502;
+    stale.quantity_lots=1;
+    assert(original.append(stale).status==execution::IngressAppendStatus::OutOfOrder);
+    assert(original.validated_wal_cut()==source_cut);
+    assert(oms.reserve_pair(114,1,901,1,903,1,813,814,1)==oms::Status::NoCapacity);
+    assert(!oms.snapshot_hold(1,813) && !oms.snapshot_hold(1,814) &&
+           oms.snapshot(1,903)->internal==0);
     assert(original.ledger().snapshot().size()==1 && oms.snapshot(1,901)->executed==2);
     assert(original.append_cancel_confirmed(cancel).ack==
            execution::AckLevel::BusinessApplied);
     assert(risk.register_cancel(1,96,cancel,oms,original));
     assert(oms.confirm_cancel_external_v2(96,cancel)==oms::Status::Ok);
     assert(risk.transfer_cancel(1,cancel,original)==risk::CancelStatusV1::Applied);
-    const auto delayed=gateway_sim::SimulatedGatewayV1::fill(
-        *claim.plan,successor_stream,1,late_event.event_id,501,4001,1,90);
-    assert(delayed && runtime::identity_of(delayed->envelope)==late_event &&
-           delayed->envelope.causation_id==claim.plan->plan_id);
     assert(successor.append(*delayed).ack==execution::AckLevel::BusinessApplied);
     assert(successor.append(*delayed).status==execution::IngressAppendStatus::Replay);
     assert(risk::ExternalFillReconcilerV1::apply(
@@ -234,7 +290,7 @@ int main() {
     next.open_quantity_lots=1;
     assert(risk.admit(3,next).status==risk::AdmissionStatusV1::CorrectionPending);
     assert(risk::ExternalCorrectionReconcilerV1::reconcile(
-        risk,oms,original,successor,corrections,recovery,1,partial,reverse)==
+        risk,oms,original,successor,corrections,recovery,1,*partial,reverse)==
         risk::CorrectionReconcileStatusV1::Applied);
     assert(!settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,early_position,{correction_location},
