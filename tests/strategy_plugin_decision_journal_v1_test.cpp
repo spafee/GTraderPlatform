@@ -1,0 +1,115 @@
+#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
+
+#include <cassert>
+#include <cstdlib>
+#include <filesystem>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace gtrader::strategy_sim;
+namespace fs=std::filesystem;
+
+int main() {
+  char pattern[]="/tmp/gtrader-plugin-decision-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const auto dir=fs::canonical(pattern);
+  const auto qd_path=dir/"baseline.gqd";
+  std::array<std::uint8_t,276> qd_header{};
+  qd_header.fill(0x51);
+  const int qd=::open(qd_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+  assert(qd>=0 && ::write(qd,qd_header.data(),qd_header.size())==
+      static_cast<ssize_t>(qd_header.size()) && ::fsync(qd)==0);
+  struct stat qd_info{};
+  assert(::fstat(qd,&qd_info)==0 && ::close(qd)==0);
+
+  const RolloutScopeV1 scope{1,20,3,7,7,99};
+  ArtifactSha256V1 artifact{};
+  artifact.fill(0x5a);
+  std::optional<RolloutConfirmationCutV1> approval;
+  {
+    DurableRolloutPolicyV1 policy(dir/"policy.gpr",scope,
+        RolloutLedgerOpenModeV1::CreateNew);
+    const RolloutStageV1 stages[]{RolloutStageV1::Shadow,
+        RolloutStageV1::OfflineCanaryVetoOnly,
+        RolloutStageV1::OfflinePromoted};
+    for (std::uint64_t generation=1;generation<=3;++generation) {
+      assert(policy.append({generation,2*generation+1,stages[generation-1],
+          {3,15,2},artifact}));
+      approval=policy.confirmation_cut();
+      assert(approval && policy.attach_confirmed_cut(*approval));
+    }
+  }
+  const auto approval_path=dir/"promotion.gpa";
+  assert(DurableRolloutApprovalV1::publish(approval_path,*approval));
+  const PluginDecisionBindingV1 binding{scope,qd_path,
+      static_cast<std::uint64_t>(qd_info.st_dev),
+      static_cast<std::uint64_t>(qd_info.st_ino),qd_header,approval_path,
+      *approval,artifact};
+  const auto journal_path=dir/"plugin.gqp";
+  const gtrader::contracts::ExecutionIntentV1 intent{1003,1,10,300,7,99,
+      gtrader::contracts::Side::Buy,104,2,0};
+  const PluginDecisionOutcomeV1 outcome{1,12345,9,107,3,true,intent};
+  {
+    DurablePluginDecisionV1 journal(journal_path,binding,
+        PluginDecisionOpenModeV1::CreateNew);
+    assert(journal.status()==PluginDecisionStatusV1::Ready);
+    assert(journal.append(outcome)==PluginDecisionAppendV1::Applied);
+    assert(journal.append(outcome)==PluginDecisionAppendV1::Replay);
+    auto changed=outcome;
+    changed.signal=false;
+    changed.intent.reset();
+    assert(journal.append(changed)==PluginDecisionAppendV1::Conflict);
+    const auto saved=journal.record(1);
+    assert(saved && saved->signal && saved->intent &&
+           saved->intent->intent_id==1003);
+  }
+  {
+    DurablePluginDecisionV1 recovered(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(recovered.status()==PluginDecisionStatusV1::Ready);
+    const auto saved=recovered.record(1);
+    assert(saved && saved->quote_sequence==9 && saved->qd_frame_crc==12345);
+    assert(recovered.append(outcome)==PluginDecisionAppendV1::Replay);
+  }
+  {
+    auto wrong=binding;
+    wrong.artifact[0]^=1;
+    DurablePluginDecisionV1 rejected(journal_path,wrong,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(rejected.status()==PluginDecisionStatusV1::Corrupt);
+  }
+  {
+    DurablePluginDecisionV1 active(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(active.status()==PluginDecisionStatusV1::Ready);
+    const int fd=::open(journal_path.c_str(),O_RDWR|O_CLOEXEC);
+    const unsigned char changed=0x50;
+    assert(fd>=0 && ::pwrite(fd,&changed,1,0)==1 && ::fsync(fd)==0 &&
+        ::close(fd)==0);
+    assert(!active.record(1));
+    assert(active.append(outcome)==PluginDecisionAppendV1::Unavailable);
+  }
+  {
+    DurablePluginDecisionV1 rejected(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(rejected.status()==PluginDecisionStatusV1::Corrupt);
+  }
+  {
+    const int fd=::open(journal_path.c_str(),O_RDWR|O_CLOEXEC);
+    const unsigned char restored=0x47;
+    assert(fd>=0 && ::pwrite(fd,&restored,1,0)==1 && ::fsync(fd)==0 &&
+        ::close(fd)==0);
+  }
+  {
+    const int fd=::open(journal_path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC);
+    const unsigned char torn=0x47;
+    assert(fd>=0 && ::write(fd,&torn,1)==1 && ::fsync(fd)==0 &&
+        ::close(fd)==0);
+    DurablePluginDecisionV1 rejected(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(rejected.status()==PluginDecisionStatusV1::Corrupt);
+  }
+  fs::remove_all(dir);
+}
