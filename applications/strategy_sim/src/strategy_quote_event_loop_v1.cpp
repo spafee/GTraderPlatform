@@ -251,9 +251,11 @@ runtime::CompletionPollStatusV1 StrategyQuoteEventLoopV1::poll(
   if (result.status!=QueueStatusV1::Ok ||
       result.value->submission_id!=self.in_flight_) return Status::Fatal;
   if (self.output_) return Status::RetryLater;
-  auto taken=self.results_.try_take();
-  if (taken.status!=QueueStatusV1::Ok) return Status::Fatal;
-  self.output_=std::move(taken.value);
+  self.output_.emplace(*result.value);
+  if (self.results_.discard_front()!=QueueStatusV1::Ok) {
+    self.output_.reset();
+    return Status::Fatal;
+  }
   self.in_flight_=0;
   return Status::Consumed;
 }
