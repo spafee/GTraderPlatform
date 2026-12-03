@@ -70,9 +70,10 @@ struct PartitionRouteWiringV1 {
   std::filesystem::path reference_path;
   market_reference::TrustedMarketReferenceCutV1 reference_cut{};
   ems::GatewayClaimQueueV1* gateway_queue{};
-  // A positive byte budget selects live QD1 proofs for a fresh partition.
+  // A positive byte budget selects live QD1 proofs.
   // Proofs are retained through the lifetime of the storage owner.
   std::size_t live_candidate_bytes{};
+  std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> recovered_history{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -85,8 +86,8 @@ struct PartitionStorageConfigV1 {
 
 // A single background writer owns the active Ingress WAL, immutable GRC1
 // predecessor lock, GRC2 WAL and its independent witness. The business
-// owner only copies values through preallocated SPSC rings. A prior durable
-// event keeps startup in RecoveryRequired until interleaved replay is added.
+// owner only copies values through preallocated SPSC rings. A recovered
+// partition stays in RecoveryRequired until interleaved replay validates it.
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
@@ -168,6 +169,8 @@ public:
     return requires_live_candidate() &&
         proof.prefix_size()<=config_.route->live_candidate_bytes &&
         config_.route->reference_path==config_.route->reference_cut.evidence().path &&
+        (!config_.route->recovered_history ||
+         proof.matches_recovered_writer(*config_.route->recovered_history)) &&
         proof.matches_candidate(index,intent) &&
         proof.matches_source(config_.route->decision_path,
                              config_.route->decision_config,

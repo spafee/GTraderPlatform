@@ -13,6 +13,9 @@
 
 namespace gtrader::strategy_sim {
 
+class RecoveredQuoteHistoryProofV1;
+struct RecoveredQuoteWriterIdentityV1;
+
 enum class DecisionJournalOpenModeV1 : std::uint8_t {
   CreateNew,RecoverExisting
 };
@@ -43,6 +46,7 @@ class TrustedDurableCandidateReceiptV1 {
     StrategyIntentConfigV1 config;
     std::vector<std::uint8_t> prefix;
     pid_t writer_pid;
+    std::shared_ptr<const RecoveredQuoteWriterIdentityV1> recovery_writer;
   };
   std::shared_ptr<const Proof> proof_;
   explicit TrustedDurableCandidateReceiptV1(std::shared_ptr<const Proof> proof)
@@ -58,6 +62,8 @@ public:
   [[nodiscard]] bool matches_source(const std::filesystem::path& path,
       const StrategyIntentConfigV1& config,
       const market_reference::MarketReferenceCutV1& reference) const noexcept;
+  [[nodiscard]] bool matches_recovered_writer(
+      const RecoveredQuoteHistoryProofV1& history) const noexcept;
 };
 
 struct RecoveredQuoteCandidateV1 {
@@ -99,15 +105,18 @@ class RecoveredQuoteHistoryProofV1 {
     StrategyIntentConfigV1 config;
     std::vector<std::uint8_t> prefix;
     pid_t writer_pid;
+    std::shared_ptr<const RecoveredQuoteWriterIdentityV1> writer;
   };
   std::shared_ptr<const Proof> proof_;
   explicit RecoveredQuoteHistoryProofV1(std::shared_ptr<const Proof> proof)
       :proof_(std::move(proof)) {}
   friend class DurableQuoteDecisionV1;
+  friend class TrustedDurableCandidateReceiptV1;
 public:
   [[nodiscard]] std::size_t prefix_size() const noexcept {
     return proof_ ? proof_->prefix.size() : 0;
   }
+  [[nodiscard]] bool writer_active() const noexcept;
 };
 
 // One local, single-writer strategy history for one config and GRF1 cut.
@@ -124,6 +133,7 @@ class DurableQuoteDecisionV1 {
   std::vector<DurableQuoteDecisionRecordV1> records_;
   std::size_t recovered_records_{};
   bool recovered_{};
+  mutable std::shared_ptr<RecoveredQuoteWriterIdentityV1> recovery_writer_;
   std::vector<std::uint8_t> bytes_;
   std::unique_ptr<QuoteIntentEvaluatorV1> evaluator_;
   const bool uses_native_io_;

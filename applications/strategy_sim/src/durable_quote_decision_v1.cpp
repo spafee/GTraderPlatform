@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -12,6 +13,11 @@
 #include <unistd.h>
 
 namespace gtrader::strategy_sim {
+
+struct RecoveredQuoteWriterIdentityV1 {
+  std::atomic<bool> active{true};
+};
+
 namespace {
 using Fields=std::array<std::uint64_t,32>;
 using Bytes=std::vector<std::uint8_t>;
@@ -277,6 +283,18 @@ bool TrustedDurableCandidateReceiptV1::matches_source(
       same_reference_cut(proof_->receipt.reference_cut,reference);
 }
 
+bool RecoveredQuoteHistoryProofV1::writer_active() const noexcept {
+  return proof_ && proof_->writer_pid==::getpid() &&
+      proof_->writer->active.load(std::memory_order_acquire);
+}
+
+bool TrustedDurableCandidateReceiptV1::matches_recovered_writer(
+    const RecoveredQuoteHistoryProofV1& history) const noexcept {
+  return proof_ && history.writer_active() && proof_->writer_pid==::getpid() &&
+      proof_->recovery_writer==history.proof_->writer &&
+      proof_->prefix.size()>history.prefix_size();
+}
+
 std::optional<RecoveredQuoteCandidateV1> RecoveredQuoteHistoryViewV1::candidate(
     std::size_t index) const {
   if (index>=record_count_) return std::nullopt;
@@ -370,9 +388,13 @@ DurableQuoteDecisionV1::DurableQuoteDecisionV1(
   status_=DecisionJournalStatusV1::Ready;
 }
 DurableQuoteDecisionV1::~DurableQuoteDecisionV1() {
+  if (recovery_writer_)
+    recovery_writer_->active.store(false,std::memory_order_release);
   if (descriptor_>=0) ::close(descriptor_);
 }
 void DurableQuoteDecisionV1::fail(DecisionJournalStatusV1 status) noexcept {
+  if (recovery_writer_)
+    recovery_writer_->active.store(false,std::memory_order_release);
   status_=status;
   current_cut_.reset();
 }
@@ -504,7 +526,8 @@ DurableQuoteDecisionV1::trusted_candidate_receipt(
   const auto cut=bytes_.begin()+static_cast<std::ptrdiff_t>((index+2)*kFrameSize);
   using Proof=TrustedDurableCandidateReceiptV1::Proof;
   return TrustedDurableCandidateReceiptV1(std::make_shared<const Proof>(
-      Proof{std::move(*receipt),config_,Bytes(bytes_.begin(),cut),::getpid()}));
+      Proof{std::move(*receipt),config_,Bytes(bytes_.begin(),cut),owner_pid_,
+            recovery_writer_}));
 }
 
 std::optional<DurableCandidateReceiptV1>
@@ -570,10 +593,12 @@ DurableQuoteDecisionV1::recovered_history_proof(
       !std::equal(prefix.begin(),prefix.end(),bytes_.begin()) ||
       !matches_prefix_file(descriptor_,path_,device,inode,prefix_size))
     return std::nullopt;
+  if (!recovery_writer_)
+    recovery_writer_=std::make_shared<RecoveredQuoteWriterIdentityV1>();
   using Proof=RecoveredQuoteHistoryProofV1::Proof;
   return RecoveredQuoteHistoryProofV1(std::make_shared<const Proof>(
       Proof{{path_,device,inode,historical_cut_},config_,std::move(prefix),
-            owner_pid_}));
+            owner_pid_,recovery_writer_}));
 }
 
 std::optional<RecoveredQuoteHistoryViewV1>
