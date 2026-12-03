@@ -7,8 +7,9 @@ library.
 
 The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
-`HotPathIoScopeV1`, `SingleProducerAdmissionV1` and the Journal File I/O
-and framed replay functions. The runtime leaves event meanings, business state and
+`HotPathIoScopeV1`, `SingleProducerAdmissionV1`, Journal File I/O and
+framed replay, and the Runtime message framing and stream port. The runtime
+leaves event meanings, business state and
 durability to its caller. POSIX retirement fencing and the simulated epoch
 fence are internal to the platform build.
 
@@ -48,3 +49,9 @@ respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
 nonblocking. Plugins, persistent replay, cross-host fencing and ABI stability
 remain outside the 0.1.0 SDK contract.
+
+`StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
+nonblocking. A worker owns the port, buffers one message in each direction
+and polls it outside the trading owner tick. Send completion confirms local
+socket acceptance. The application supplies peer authentication and its own
+business acknowledgement.

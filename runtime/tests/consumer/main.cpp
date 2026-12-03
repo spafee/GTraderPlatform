@@ -3,6 +3,7 @@
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
+#include <gtrader/runtime/stream_message_port_v1.hpp>
 
 #include <array>
 
@@ -15,6 +16,13 @@ int main() {
 
   BoundedSpscQueueV1<EventEnvelopeV1> queue(1);
   const EventEnvelopeV1 event{1,1,7,9,1};
+  std::array<std::uint8_t,kRuntimeMessageHeaderSizeV1> frame{};
+  const auto encoded=encode_runtime_message_v1({event,1,{}},frame);
+  StreamMessagePortV1 invalid_port(-1);
+  if (encoded.status!=MessageWireStatusV1::Ok ||
+      decode_runtime_message_v1(frame).status!=MessageWireStatusV1::Ok ||
+      invalid_port.poll_send()!=StreamMessageStatusV1::InvalidSocket)
+    return 6;
   if (queue.bind_producer()!=QueueStatusV1::Ok ||
       queue.bind_consumer()!=QueueStatusV1::Ok ||
       queue.try_emplace(event)!=QueueStatusV1::Ok)
