@@ -1,11 +1,16 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
 
 #include <array>
 
 int main() {
   using namespace gtrader::runtime;
+
+  if (!journal_read_exact_v1(-1,0,nullptr,0) ||
+      !journal_write_exact_v1(-1,nullptr,0))
+    return 5;
 
   BoundedSpscQueueV1<EventEnvelopeV1> queue(1);
   const EventEnvelopeV1 event{1,1,7,9,1};

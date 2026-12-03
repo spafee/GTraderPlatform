@@ -91,7 +91,7 @@ add_library(gtrader_execution_ingress STATIC
 target_include_directories(gtrader_execution_ingress PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include")
 target_link_libraries(gtrader_execution_ingress PUBLIC
-  gtrader_execution_fact_ledger)
+  gtrader_execution_fact_ledger PRIVATE GTraderRuntime::runtime)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_execution_ingress PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -137,7 +137,8 @@ add_library(gtrader_oms_durable STATIC
   applications/oms/src/durable_reservation_ledger.cpp)
 target_include_directories(gtrader_oms_durable PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
-target_link_libraries(gtrader_oms_durable PUBLIC gtrader_contracts)
+target_link_libraries(gtrader_oms_durable PUBLIC gtrader_contracts
+  PRIVATE GTraderRuntime::runtime)
 target_link_libraries(gtrader_execution_flow PUBLIC gtrader_oms_durable)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_oms_durable PRIVATE

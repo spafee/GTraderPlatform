@@ -1,4 +1,5 @@
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 
@@ -19,6 +20,9 @@
 
 namespace gtrader::execution {
 namespace {
+
+using runtime::journal_read_exact_v1;
+using runtime::journal_write_exact_v1;
 
 constexpr std::array<std::uint8_t, 4> kMagic{'G', 'T', 'W', '1'};
 constexpr std::uint16_t kCurrentFormatVersion = 2;
@@ -567,31 +571,6 @@ bool decode(const std::vector<std::uint8_t>& bytes, std::uint16_t version,
           report.quantity_lots == 0 && report.price_ticks == 0);
 }
 
-bool read_exact(int descriptor, std::uint64_t offset, std::uint8_t* target,
-                std::size_t size) noexcept {
-  std::size_t total = 0;
-  while (total < size) {
-    const auto result = ::pread(descriptor, target + total, size - total,
-                                static_cast<off_t>(offset + total));
-    if (result < 0 && errno == EINTR) continue;
-    if (result <= 0) return false;
-    total += static_cast<std::size_t>(result);
-  }
-  return true;
-}
-
-bool write_all(int descriptor, const std::uint8_t* source,
-               std::size_t size) noexcept {
-  std::size_t total = 0;
-  while (total < size) {
-    const auto result = ::write(descriptor, source + total, size - total);
-    if (result < 0 && errno == EINTR) continue;
-    if (result <= 0) return false;
-    total += static_cast<std::size_t>(result);
-  }
-  return true;
-}
-
 bool sync_parent_directory(const std::filesystem::path& path) noexcept {
   const auto parent = path.has_parent_path() ? path.parent_path()
                                              : std::filesystem::path(".");
@@ -637,7 +616,7 @@ bool reconciled_raw_matches_file(
   const auto encoded=encode_raw_trade(report,stream.epoch);
   std::vector<std::uint8_t> stored(encoded.size());
   if (checksum(encoded.data(),encoded.size())!=raw_frame_crc ||
-      !read_exact(descriptor,raw_end-kV7FrameSize,stored.data(),stored.size()) ||
+      !journal_read_exact_v1(descriptor,raw_end-kV7FrameSize,stored.data(),stored.size()) ||
       stored!=encoded) return false;
   const auto prefix=checksum_prefix(descriptor,raw_end);
   return prefix && *prefix==witness.raw.prefix_crc32 &&
@@ -750,7 +729,7 @@ ExecutionIngressJournal::validated_unclassified_raw_cut() const {
       static_cast<std::uint64_t>(before.st_dev)==pending_raw_file_->device &&
       static_cast<std::uint64_t>(before.st_ino)==pending_raw_file_->inode &&
       static_cast<std::uint64_t>(before.st_size)==pending_raw_end_ &&
-      read_exact(fd,pending_raw_end_-kV7FrameSize,frame.data(),frame.size()) &&
+      journal_read_exact_v1(fd,pending_raw_end_-kV7FrameSize,frame.data(),frame.size()) &&
       frame==encode_raw_trade(pending_->report,stream_.epoch) &&
       checksum(frame.data(),frame.size())==pending_raw_crc_;
   std::uint64_t fingerprint{};
@@ -822,7 +801,7 @@ bool ExecutionIngressJournal::advance_wal_cut(
       descriptor_,observed_wal_cut_->size,&prior_fingerprint);
   if (!prior || *prior!=observed_wal_cut_->checksum ||
       prior_fingerprint!=observed_wal_fingerprint_ ||
-      !read_exact(descriptor_,observed_wal_cut_->size,
+      !journal_read_exact_v1(descriptor_,observed_wal_cut_->size,
                   written.data(),written.size()) ||
       written!=expected_frame) return false;
   std::uint64_t full_fingerprint{},prior_after_fingerprint{};
@@ -836,7 +815,7 @@ bool ExecutionIngressJournal::advance_wal_cut(
   if (!full || !prior_after || *prior_after!=*prior ||
       full_fingerprint!=expected_fingerprint ||
       prior_after_fingerprint!=prior_fingerprint ||
-      !read_exact(descriptor_,observed_wal_cut_->size,
+      !journal_read_exact_v1(descriptor_,observed_wal_cut_->size,
                   written.data(),written.size()) ||
       written!=expected_frame || !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
@@ -865,7 +844,7 @@ bool ExecutionIngressJournal::persist_quarantine(const TradeReportV1& report,
     std::vector<std::uint8_t> stored(marker.size());
     const bool matches = ::fstat(existing, &info) == 0 &&
                          info.st_size == static_cast<off_t>(marker.size()) &&
-                         read_exact(existing, 0, stored.data(), stored.size()) &&
+                         journal_read_exact_v1(existing, 0, stored.data(), stored.size()) &&
                          stored == marker;
     ::close(existing);
     return matches && sync_parent_directory(quarantine_path);
@@ -878,7 +857,7 @@ bool ExecutionIngressJournal::persist_quarantine(const TradeReportV1& report,
                                                 O_CLOEXEC | O_NOFOLLOW,
                             S_IRUSR | S_IWUSR);
   if (output < 0) return false;
-  const bool written = write_all(output, marker.data(), marker.size()) &&
+  const bool written = journal_write_exact_v1(output, marker.data(), marker.size()) &&
                        ::fsync(output) == 0;
   ::close(output);
   if (!written) {
@@ -913,7 +892,7 @@ bool ExecutionIngressJournal::persist_gap() {
                                                 O_CLOEXEC | O_NOFOLLOW,
                             S_IRUSR | S_IWUSR);
   if (output < 0) return false;
-  const bool written = write_all(output, bytes.data(), bytes.size()) &&
+  const bool written = journal_write_exact_v1(output, bytes.data(), bytes.size()) &&
                        ::fsync(output) == 0;
   ::close(output);
   if (!written) {
@@ -945,7 +924,7 @@ bool ExecutionIngressJournal::recover_gap() {
   std::vector<std::uint8_t> bytes(76);
   const bool readable = ::fstat(input, &info) == 0 &&
                         info.st_size == static_cast<off_t>(bytes.size()) &&
-                        read_exact(input, 0, bytes.data(), bytes.size());
+                        journal_read_exact_v1(input, 0, bytes.data(), bytes.size());
   ::close(input);
   if (!readable || bytes[0] != 'G' || bytes[1] != 'T' ||
       bytes[2] != 'G' || bytes[3] != '1') return false;
@@ -1022,7 +1001,7 @@ ExecutionIngressJournal::observed_raw_corrections(
   while (cursor<size) {
     if (size-cursor<kHeaderSize) { close_fd(); return std::nullopt; }
     std::array<std::uint8_t,kHeaderSize> header{};
-    if (!read_exact(fd,cursor,header.data(),header.size()) ||
+    if (!journal_read_exact_v1(fd,cursor,header.data(),header.size()) ||
         !std::equal(kMagic.begin(),kMagic.end(),header.begin())) {
       close_fd(); return std::nullopt;
     }
@@ -1046,7 +1025,7 @@ ExecutionIngressJournal::observed_raw_corrections(
       close_fd(); return std::nullopt;
     }
     std::vector<std::uint8_t> frame(frame_size);
-    if (!read_exact(fd,cursor,frame.data(),frame.size())) {
+    if (!journal_read_exact_v1(fd,cursor,frame.data(),frame.size())) {
       close_fd(); return std::nullopt;
     }
     at=frame_size-kTrailerSize;
@@ -1227,7 +1206,7 @@ void ExecutionIngressJournal::recover() {
     }
 
     std::array<std::uint8_t, 8> prefix{};
-    if (!read_exact(descriptor_, cursor, prefix.data(), prefix.size())) {
+    if (!journal_read_exact_v1(descriptor_, cursor, prefix.data(), prefix.size())) {
       fail(JournalRecoveryStatus::IoError);
       return;
     }
@@ -1248,7 +1227,7 @@ void ExecutionIngressJournal::recover() {
     }
 
     std::array<std::uint8_t, kHeaderSize> header{};
-    if (!read_exact(descriptor_, cursor, header.data(), header.size())) {
+    if (!journal_read_exact_v1(descriptor_, cursor, header.data(), header.size())) {
       fail(JournalRecoveryStatus::IoError);
       return;
     }
@@ -1287,7 +1266,7 @@ void ExecutionIngressJournal::recover() {
     }
 
     std::vector<std::uint8_t> frame(frame_size);
-    if (!read_exact(descriptor_, cursor, frame.data(), frame.size())) {
+    if (!journal_read_exact_v1(descriptor_, cursor, frame.data(), frame.size())) {
       fail(JournalRecoveryStatus::IoError);
       return;
     }
@@ -1604,7 +1583,7 @@ bool ExecutionIngressJournal::enable_strict_trade_admission() {
   if (last_durable_sequence_ && !validated_complete_prefix_cut()) return false;
   const auto offset=observed_wal_cut_->size;
   const auto frame=encode_strict_trade_policy(stream_);
-  if (!write_all(descriptor_,frame.data(),frame.size()) ||
+  if (!journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||
       ::fsync(descriptor_)!=0 ||
       !advance_wal_cut(frame)) {
@@ -1721,7 +1700,7 @@ IngressAppendResult ExecutionIngressJournal::append_cancel_confirmed(
   const auto frame=encode_cancel(fact,stream_.epoch);
   if (frame.size()!=kV5FrameSize ||
       !same_file_at_path(descriptor_,path_) ||
-      !write_all(descriptor_,frame.data(),frame.size()) ||
+      !journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||
       ::fsync(descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_)) {
@@ -1823,7 +1802,7 @@ IngressAppendResult ExecutionIngressJournal::commit_raw_correction(
   const auto frame=encode_correction(correction);
   if ((frame.size()!=kV3FrameSize && frame.size()!=kV4FrameSize) ||
       !same_file_at_path(descriptor_,path_) ||
-      !write_all(descriptor_,frame.data(),frame.size()) ||
+      !journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||
       ::fsync(descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_)) {
@@ -1923,7 +1902,7 @@ ExecutionIngressJournal::classify_raw_correction(
   if (observed_wal_cut_->size!=static_cast<std::uint64_t>(before.st_size) ||
       observed_wal_cut_->checksum!=*prefix_crc)
     return Status::EvidenceUnavailable;
-  if (!write_all(descriptor_,frame.data(),frame.size()) ||
+  if (!journal_write_exact_v1(descriptor_,frame.data(),frame.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||
       ::fsync(descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_) ||
@@ -1939,7 +1918,7 @@ ExecutionIngressJournal::classify_raw_correction(
   const auto logical_after=logical.validated_durable_cut(event);
   const auto prefix_after=checksum_prefix(
       descriptor_,static_cast<std::uint64_t>(before.st_size));
-  if (!read_exact(descriptor_,static_cast<std::uint64_t>(before.st_size),
+  if (!journal_read_exact_v1(descriptor_,static_cast<std::uint64_t>(before.st_size),
           written.data(),written.size()) || written!=frame ||
       !raw_after || *raw_after!=*raw_cut || !logical_after ||
       *logical_after!=*logical_cut || !prefix_after ||
@@ -2337,7 +2316,7 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
-  if (!write_all(descriptor_, frame.data(), frame.size())) {
+  if (!journal_write_exact_v1(descriptor_, frame.data(), frame.size())) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
@@ -2399,7 +2378,7 @@ IngressAppendResult ExecutionIngressJournal::classify_raw_trade() {
   const auto& envelope=pending_->report.envelope;
   const auto marker=encode_economic_marker(stream_.epoch,envelope.event_id,
       envelope.producer_sequence,pending_raw_end_,pending_raw_crc_);
-  if (!write_all(descriptor_,marker.data(),marker.size()) ||
+  if (!journal_write_exact_v1(descriptor_,marker.data(),marker.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||
       ::fsync(descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_) || !advance_wal_cut(marker)) {
@@ -2449,7 +2428,7 @@ IngressAppendResult ExecutionIngressJournal::reconcile_unclassified_raw(
     return rejected();
   }
   const auto marker=encode_reconciliation_marker(witness);
-  if (!write_all(descriptor_,marker.data(),marker.size()) ||
+  if (!journal_write_exact_v1(descriptor_,marker.data(),marker.size()) ||
       (before_sync_ && before_sync_(descriptor_)!=0) ||
       ::fsync(descriptor_)!=0 ||
       !same_file_at_path(descriptor_,path_) ||
@@ -2685,7 +2664,7 @@ RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
   std::uint32_t frame_size{};
   std::uint16_t version{};
   const bool valid_prefix =
-      read_exact(source, quarantined_offset_, prefix.data(), prefix.size()) &&
+      journal_read_exact_v1(source, quarantined_offset_, prefix.data(), prefix.size()) &&
       std::equal(kMagic.begin(), kMagic.end(), prefix.begin()) &&
       get_u32(prefix, prefix_cursor, frame_size) &&
       get_u16(prefix, prefix_cursor, version) &&
@@ -2705,7 +2684,7 @@ RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
   std::uint64_t original_epoch{};
   TradeReportV1 original_report{};
   bool economic{};
-  if (!read_exact(source, quarantined_offset_, original.data(), original.size()) ||
+  if (!journal_read_exact_v1(source, quarantined_offset_, original.data(), original.size()) ||
       !get_u32(original, trailer_cursor, stored_crc) ||
       !get_u32(original, trailer_cursor, marker) ||
       marker != kCommitMarker ||
@@ -2729,8 +2708,8 @@ RepairStatus ExecutionIngressJournal::prepare_repair_candidate(
   while (offset < quarantined_offset_) {
     const auto size = static_cast<std::size_t>(
         std::min<std::uint64_t>(buffer.size(), quarantined_offset_ - offset));
-    if (!read_exact(source, offset, buffer.data(), size) ||
-        !write_all(output, buffer.data(), size)) {
+    if (!journal_read_exact_v1(source, offset, buffer.data(), size) ||
+        !journal_write_exact_v1(output, buffer.data(), size)) {
       copied = false;
       break;
     }

@@ -12,6 +12,7 @@ Runtime 提供进程内、可复用的运行机制。业务应用定义事件含
 | InMemoryPartitionEventLoopV1 | 每个 tick 有界轮询完成端口并推进分区命令 | 命令与完成公平推进、背压、回调故障传播 |
 | HotPathIoScopeV1 | 标记 owner 回调的 I/O 约束 | Linux 线程级存储调用检测，覆盖阴性与阳性对照 |
 | SingleProducerAdmissionV1 | 原子关闭接收并确认已进入的提交退出 | 关闭前后确定性交错，Ingress 与 EMS 按各自现有契约接入 |
+| Journal File I/O V1 | 明确 POSIX 描述符上的完整读取和写入 | 短传输、EOF、偏移越界和故障注入，Ingress 与 OMS 共用 |
 
 ## 停机和恢复边界
 

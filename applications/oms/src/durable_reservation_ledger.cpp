@@ -1,4 +1,5 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
@@ -14,6 +15,9 @@
 
 namespace gtrader::oms {
 namespace {
+
+using runtime::journal_read_exact_v1;
+using runtime::journal_write_exact_v1;
 
 constexpr std::array<std::uint8_t, 4> kMagic{'O', 'M', 'J', '1'};
 constexpr std::uint32_t kFrameSize = 100;
@@ -63,31 +67,6 @@ std::uint32_t checksum(const std::uint8_t* bytes, std::size_t size) noexcept {
     }
   }
   return ~crc;
-}
-
-bool read_exact(int descriptor, std::uint64_t offset, std::uint8_t* target,
-                std::size_t size) noexcept {
-  std::size_t total = 0;
-  while (total < size) {
-    const auto count = ::pread(descriptor, target + total, size - total,
-                               static_cast<off_t>(offset + total));
-    if (count < 0 && errno == EINTR) continue;
-    if (count <= 0) return false;
-    total += static_cast<std::size_t>(count);
-  }
-  return true;
-}
-
-bool write_all(int descriptor, const std::uint8_t* source,
-               std::size_t size) noexcept {
-  std::size_t total = 0;
-  while (total < size) {
-    const auto count = ::write(descriptor, source + total, size - total);
-    if (count < 0 && errno == EINTR) continue;
-    if (count <= 0) return false;
-    total += static_cast<std::size_t>(count);
-  }
-  return true;
 }
 
 bool sync_parent(const std::filesystem::path& path) noexcept {
@@ -193,7 +172,7 @@ void DurableReservationLedger::recover() {
   std::uint64_t offset = 0;
   while (file_size - offset >= 12) {
     std::vector<std::uint8_t> header(12);
-    if (!read_exact(descriptor_,offset,header.data(),header.size())) {
+    if (!journal_read_exact_v1(descriptor_,offset,header.data(),header.size())) {
       fail(OmsRecoveryStatus::IoError);
       return;
     }
@@ -214,7 +193,7 @@ void DurableReservationLedger::recover() {
     }
     if (file_size-offset<frame_size) break;
     std::vector<std::uint8_t> frame(frame_size);
-    if (!read_exact(descriptor_, offset, frame.data(), frame.size())) {
+    if (!journal_read_exact_v1(descriptor_, offset, frame.data(), frame.size())) {
       fail(OmsRecoveryStatus::IoError);
       return;
     }
@@ -305,7 +284,7 @@ Status DurableReservationLedger::execute_and_log(std::uint8_t type,
   }
   const auto result = dispatch(type, args);
   const auto frame = encode(type, args, result);
-  if (!write_all(descriptor_, frame.data(), frame.size()) ||
+  if (!journal_write_exact_v1(descriptor_, frame.data(), frame.size()) ||
       ::fsync(descriptor_) != 0 || !same_file(descriptor_,path_)) {
     fail(OmsRecoveryStatus::IoError);
     return Status::IoError;
