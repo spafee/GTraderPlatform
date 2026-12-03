@@ -112,6 +112,35 @@ int main() {
   }
 
   {
+    const auto path=directory/"uncertain-registration.gtb";
+    assert(std::ofstream(path));
+    struct stat info {};
+    assert(::stat(path.c_str(),&info)==0);
+    checkpoint_device=info.st_dev;
+    checkpoint_inode=info.st_ino;
+    failed_syncs=0;
+    fail_checkpoint_sync=true;
+    execution_flow::DurablePairRecovery registration(path,binding);
+    assert(!registration.healthy() && failed_syncs==1 &&
+           registration.recovery_status()==execution_flow::PairRecoveryStatus::IoError);
+    const auto binding_bytes=std::filesystem::file_size(path);
+    assert(binding_bytes>0);
+
+    failed_syncs=0;
+    execution_flow::DurablePairRecovery uncertain(
+        path,std::nullopt,execution_flow::PairOpenMode::RecoverExisting);
+    fail_checkpoint_sync=false;
+    assert(!uncertain.healthy() && !uncertain.checkpointed() && failed_syncs==1 &&
+           uncertain.recovery_status()==execution_flow::PairRecoveryStatus::IoError &&
+           std::filesystem::file_size(path)==binding_bytes);
+
+    execution_flow::DurablePairRecovery confirmed(
+        path,binding,execution_flow::PairOpenMode::RecoverExisting);
+    assert(confirmed.healthy() && !confirmed.checkpointed() &&
+           std::filesystem::file_size(path)==binding_bytes);
+  }
+
+  {
     oms::DurableReservationLedger oms(oms_path);
     assert(oms.healthy());
     assert(oms.add({1,1001,1,10,7,99,80,contracts::Side::Buy}) == oms::Status::Ok);
