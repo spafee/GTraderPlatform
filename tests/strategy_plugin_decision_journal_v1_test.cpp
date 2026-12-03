@@ -2,6 +2,7 @@
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
@@ -25,17 +26,42 @@ int main() {
           static_cast<std::uint8_t>(value>>(index*8));
   };
   qd_header[0]='G'; qd_header[1]='Q'; qd_header[2]='D'; qd_header[3]='1';
-  put(4,276,4); put(8,1,2); put(10,1,2);
+  put(4,276,4); put(8,1,2); put(10,3,2);
   put(12,1,8); put(20,20,8); put(28,3,8); put(36,7,8);
   put(60,7,8); put(68,99,8);
   put(268,gtrader::runtime::journal_crc32_v1(
       std::span<const std::uint8_t>(qd_header.data(),268)),4);
   put(272,gtrader::runtime::kJournalCommitMarkerV1,4);
+  auto decision=qd_header;
+  std::fill(decision.begin()+12,decision.begin()+268,0);
+  auto put_decision=[&](std::size_t at,std::uint64_t value,int width) {
+    for (int index=width-1;index>=0;--index)
+      decision[at+static_cast<std::size_t>(width-1-index)]=
+          static_cast<std::uint8_t>(value>>(index*8));
+  };
+  put_decision(10,2,2); put_decision(12,1,8);
+  put_decision(20,1,8); put_decision(28,20,8);
+  put_decision(36,3,8); put_decision(44,7,8);
+  put_decision(52,9,8); put_decision(60,7,8);
+  put_decision(68,99,8); put_decision(148,107,8);
+  const auto qd_crc=gtrader::runtime::journal_crc32_v1(
+      std::span<const std::uint8_t>(decision.data(),268));
+  put_decision(268,qd_crc,4);
   const int qd=::open(qd_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
   assert(qd>=0 && ::write(qd,qd_header.data(),qd_header.size())==
-      static_cast<ssize_t>(qd_header.size()) && ::fsync(qd)==0);
+      static_cast<ssize_t>(qd_header.size()) &&
+      ::write(qd,decision.data(),decision.size())==
+      static_cast<ssize_t>(decision.size()) && ::fsync(qd)==0);
   struct stat qd_info{};
   assert(::fstat(qd,&qd_info)==0 && ::close(qd)==0);
+  put(172,static_cast<std::uint64_t>(qd_info.st_dev),8);
+  put(180,static_cast<std::uint64_t>(qd_info.st_ino),8);
+  put(268,gtrader::runtime::journal_crc32_v1(
+      std::span<const std::uint8_t>(qd_header.data(),268)),4);
+  const int qd_update=::open(qd_path.c_str(),O_RDWR|O_CLOEXEC);
+  assert(qd_update>=0 && ::pwrite(qd_update,qd_header.data(),qd_header.size(),0)==
+      static_cast<ssize_t>(qd_header.size()) && ::fsync(qd_update)==0 &&
+      ::close(qd_update)==0);
 
   const RolloutScopeV1 scope{1,20,3,7,7,99};
   ArtifactSha256V1 artifact{};
@@ -63,7 +89,7 @@ int main() {
   const auto journal_path=dir/"plugin.gqp";
   const gtrader::contracts::ExecutionIntentV1 intent{1003,1,10,300,7,99,
       gtrader::contracts::Side::Buy,104,2,0};
-  const PluginDecisionOutcomeV1 outcome{1,12345,9,107,3,true,intent};
+  const PluginDecisionOutcomeV1 outcome{1,qd_crc,9,107,3,true,intent};
   {
     DurablePluginDecisionV1 journal(journal_path,binding,
         PluginDecisionOpenModeV1::CreateNew);
@@ -83,7 +109,7 @@ int main() {
         PluginDecisionOpenModeV1::RecoverExisting);
     assert(recovered.status()==PluginDecisionStatusV1::Ready);
     const auto saved=recovered.record(1);
-    assert(saved && saved->quote_sequence==9 && saved->qd_frame_crc==12345);
+    assert(saved && saved->quote_sequence==9 && saved->qd_frame_crc==qd_crc);
     assert(recovered.append(outcome)==PluginDecisionAppendV1::Replay);
   }
   {
@@ -92,6 +118,27 @@ int main() {
     DurablePluginDecisionV1 rejected(journal_path,wrong,
         PluginDecisionOpenModeV1::RecoverExisting);
     assert(rejected.status()==PluginDecisionStatusV1::Corrupt);
+  }
+  {
+    DurablePluginDecisionV1 active(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(active.status()==PluginDecisionStatusV1::Ready);
+    auto wrong=outcome;
+    wrong.qd_frame_crc^=1;
+    assert(active.append(wrong)==PluginDecisionAppendV1::Unavailable);
+    wrong=outcome;
+    ++wrong.quote_sequence;
+    assert(active.append(wrong)==PluginDecisionAppendV1::Unavailable);
+  }
+  {
+    const int fd=::open(qd_path.c_str(),O_RDWR|O_CLOEXEC);
+    const unsigned char changed=0xff;
+    assert(fd>=0 && ::pwrite(fd,&changed,1,276+52)==1 && ::fsync(fd)==0);
+    DurablePluginDecisionV1 rejected(journal_path,binding,
+        PluginDecisionOpenModeV1::RecoverExisting);
+    assert(rejected.status()==PluginDecisionStatusV1::Corrupt);
+    assert(::pwrite(fd,decision.data()+52,1,276+52)==1 &&
+        ::fsync(fd)==0 && ::close(fd)==0);
   }
   {
     DurablePluginDecisionV1 active(journal_path,binding,

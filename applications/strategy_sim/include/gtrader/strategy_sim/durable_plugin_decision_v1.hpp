@@ -42,6 +42,7 @@ class DurablePluginDecisionV1 {
   std::filesystem::path path_;
   PluginDecisionBindingV1 binding_;
   int descriptor_{-1};
+  int owner_pid_{};
   std::uint64_t device_{},inode_{};
   std::vector<std::uint8_t> bytes_;
   std::map<std::uint64_t,PluginDecisionOutcomeV1> records_;

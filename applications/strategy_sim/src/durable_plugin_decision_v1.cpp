@@ -91,7 +91,7 @@ bool source_matches(const PluginDecisionBindingV1& x) {
   const Bytes qd_header(x.qd_header.begin(),x.qd_header.end());
   if (qd_header[0]!='G' || qd_header[1]!='Q' || qd_header[2]!='D' ||
       qd_header[3]!='1' || get(qd_header,4,4)!=276 ||
-      get(qd_header,8,2)!=1 || get(qd_header,10,2)!=1 ||
+      get(qd_header,8,2)!=1 || get(qd_header,10,2)!=3 ||
       get(qd_header,272,4)!=runtime::kJournalCommitMarkerV1 ||
       get(qd_header,268,4)!=runtime::journal_crc32_v1(
           std::span<const std::uint8_t>(qd_header.data(),268)) ||
@@ -100,7 +100,9 @@ bool source_matches(const PluginDecisionBindingV1& x) {
       get(qd_header,28,8)!=x.scope.partition ||
       get(qd_header,36,8)!=x.scope.epoch ||
       get(qd_header,60,8)!=x.scope.venue ||
-      get(qd_header,68,8)!=x.scope.instrument) return false;
+      get(qd_header,68,8)!=x.scope.instrument ||
+      get(qd_header,172,8)!=x.qd_device ||
+      get(qd_header,180,8)!=x.qd_inode) return false;
   const auto& prefix=x.approval.prefix;
   if (prefix.size()<3*116 ||
       get(prefix,prefix.size()-2*116+8,2)!=2 ||
@@ -126,6 +128,41 @@ bool source_matches(const PluginDecisionBindingV1& x) {
   ::close(fd);
   return ok;
 }
+bool decision_matches(const PluginDecisionBindingV1& binding,
+    const PluginDecisionOutcomeV1& outcome) {
+  if (!outcome.qd_index || outcome.qd_index>=16*1024*1024/276) return false;
+  const int fd=::open(binding.qd_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  struct stat opened{},named{};
+  const bool identity=::fstat(fd,&opened)==0 &&
+      ::lstat(binding.qd_path.c_str(),&named)==0 &&
+      S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+      static_cast<std::uint64_t>(opened.st_dev)==binding.qd_device &&
+      static_cast<std::uint64_t>(opened.st_ino)==binding.qd_inode;
+  const auto offset=outcome.qd_index*276;
+  Bytes frame_bytes(276);
+  const bool ok=identity && opened.st_size>=static_cast<off_t>(offset+276) &&
+      runtime::journal_read_exact_v1(fd,offset,frame_bytes.data(),276) &&
+      frame_bytes[0]=='G' && frame_bytes[1]=='Q' && frame_bytes[2]=='D' &&
+      frame_bytes[3]=='1' && get(frame_bytes,4,4)==276 &&
+      get(frame_bytes,8,2)==1 && get(frame_bytes,10,2)==2 &&
+      get(frame_bytes,272,4)==runtime::kJournalCommitMarkerV1 &&
+      get(frame_bytes,268,4)==runtime::journal_crc32_v1(
+          std::span<const std::uint8_t>(frame_bytes.data(),268)) &&
+      get(frame_bytes,268,4)==outcome.qd_frame_crc &&
+      get(frame_bytes,12,8)==outcome.qd_index &&
+      get(frame_bytes,20,8)==binding.scope.tenant &&
+      get(frame_bytes,28,8)==binding.scope.feed &&
+      get(frame_bytes,36,8)==binding.scope.partition &&
+      get(frame_bytes,44,8)==binding.scope.epoch &&
+      get(frame_bytes,52,8)==outcome.quote_sequence &&
+      get(frame_bytes,60,8)==binding.scope.venue &&
+      get(frame_bytes,68,8)==binding.scope.instrument &&
+      get(frame_bytes,148,8)==outcome.evaluation_time_ns;
+  ::close(fd);
+  return ok;
+}
 bool sync_parent(const std::filesystem::path& path) {
   const int fd=::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
   if (fd<0) return false;
@@ -143,7 +180,8 @@ constexpr runtime::JournalReplayLayoutV1 kLayout{{'G','Q','P','1'},8,12,
 
 bool DurablePluginDecisionV1::file_matches() const {
   struct stat a{},b{};
-  return descriptor_>=0 && ::fstat(descriptor_,&a)==0 &&
+  return owner_pid_==::getpid() && descriptor_>=0 &&
+      ::fstat(descriptor_,&a)==0 &&
       ::lstat(path_.c_str(),&b)==0 && S_ISREG(a.st_mode) &&
       S_ISREG(b.st_mode) && a.st_dev==b.st_dev && a.st_ino==b.st_ino &&
       static_cast<std::uint64_t>(a.st_dev)==device_ &&
@@ -157,7 +195,7 @@ bool DurablePluginDecisionV1::bytes_match() const {
 }
 DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
     PluginDecisionBindingV1 binding,PluginDecisionOpenModeV1 mode)
-    :path_(std::move(path)),binding_(std::move(binding)) {
+    :path_(std::move(path)),binding_(std::move(binding)),owner_pid_(::getpid()) {
   if (!path_.is_absolute() || !source_matches(binding_)) {
     status_=PluginDecisionStatusV1::Corrupt; return;
   }
@@ -197,7 +235,7 @@ DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
       if (found.bytes!=header) { status_=PluginDecisionStatusV1::Corrupt; return; }
     } else {
       auto x=decode(found.bytes);
-      if (!x || x->qd_index==0 ||
+      if (!x || !decision_matches(binding_,*x) ||
           x->rollout_generation!=binding_.approval.generation ||
           (x->intent && (!x->signal ||
               x->intent->tenant_id!=binding_.scope.tenant ||
@@ -211,7 +249,8 @@ DurablePluginDecisionV1::DurablePluginDecisionV1(std::filesystem::path path,
     pos+=found.bytes.size();
     bytes_.insert(bytes_.end(),found.bytes.begin(),found.bytes.end());
   }
-  status_=bytes_match() ? PluginDecisionStatusV1::Ready :
+  status_=(bytes_match() && source_matches(binding_)) ?
+      PluginDecisionStatusV1::Ready :
       PluginDecisionStatusV1::Corrupt;
 }
 DurablePluginDecisionV1::~DurablePluginDecisionV1() {
@@ -220,7 +259,7 @@ DurablePluginDecisionV1::~DurablePluginDecisionV1() {
 PluginDecisionAppendV1 DurablePluginDecisionV1::append(
     const PluginDecisionOutcomeV1& x) {
   if (status_!=PluginDecisionStatusV1::Ready || !source_matches(binding_) ||
-      !bytes_match() || x.qd_index==0 ||
+      !bytes_match() || !decision_matches(binding_,x) ||
       x.rollout_generation!=binding_.approval.generation ||
       (x.intent && (!x.signal || x.intent->tenant_id!=binding_.scope.tenant ||
           x.intent->venue_id!=binding_.scope.venue ||
@@ -234,11 +273,12 @@ PluginDecisionAppendV1 DurablePluginDecisionV1::append(
   const auto encoded=frame(2,body);
   if (::lseek(descriptor_,0,SEEK_END)!=static_cast<off_t>(bytes_.size()) ||
       !runtime::journal_write_exact_v1(descriptor_,encoded.data(),encoded.size()) ||
-      ::fsync(descriptor_)!=0) {
+      ::fsync(descriptor_)!=0 || !sync_parent(path_)) {
     status_=PluginDecisionStatusV1::IoError; return PluginDecisionAppendV1::Unavailable;
   }
   bytes_.insert(bytes_.end(),encoded.begin(),encoded.end());
-  if (!bytes_match()) {
+  if (!bytes_match() || !source_matches(binding_) ||
+      !decision_matches(binding_,x)) {
     status_=PluginDecisionStatusV1::Corrupt; return PluginDecisionAppendV1::Unavailable;
   }
   records_.emplace(x.qd_index,x);
@@ -246,8 +286,10 @@ PluginDecisionAppendV1 DurablePluginDecisionV1::append(
 }
 std::optional<PluginDecisionOutcomeV1> DurablePluginDecisionV1::record(
     std::uint64_t index) const {
-  if (status_!=PluginDecisionStatusV1::Ready || !bytes_match()) return {};
+  if (status_!=PluginDecisionStatusV1::Ready || !bytes_match() ||
+      !source_matches(binding_)) return {};
   const auto it=records_.find(index);
+  if (it!=records_.end() && !decision_matches(binding_,it->second)) return {};
   return it==records_.end() ? std::nullopt :
       std::optional<PluginDecisionOutcomeV1>(it->second);
 }
