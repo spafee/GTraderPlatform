@@ -30,7 +30,12 @@ after reconnect with its original idempotency key. The transport does not
 replay it. A locally queued frame, bytes written to a socket, peer queueing and
 the business acknowledgements in `CONTRACTS.md` are distinct observations.
 
-The in-process bus matches fixed subscriptions by tenant and message kind.
+The V1 in-process bus subscription matches tenant and message kind. The
+additive V2 subscription may also select exact partition and producer IDs;
+zero in either selector is a wildcard. V1 subscriptions retain wildcard
+semantics and their existing aggregate layout. Source selectors are delivery
+filters, not business authorization. A message with no matching subscriber
+returns `NoSubscriber`.
 A producer reserves every matching slot before publishing. If any slot is
 full, it releases those reservations and can retry without duplicate delivery.
 Each subscriber becomes able to read as its own slot is published. A consumer

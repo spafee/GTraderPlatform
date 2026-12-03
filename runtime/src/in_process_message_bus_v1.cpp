@@ -22,22 +22,38 @@ struct Frame {
   std::array<std::uint8_t,kMaxFrameSize> bytes;
 };
 
-bool matches(const MessageBusSubscriptionV1& config,
+bool matches(const MessageBusSubscriptionV2& config,
              const RuntimeMessageViewV1& message) noexcept {
-  return config.tenant==message.envelope.tenant_id && config.kind==message.kind;
+  return config.tenant==message.envelope.tenant_id &&
+         config.kind==message.kind &&
+         (config.partition_key==0 ||
+          config.partition_key==message.envelope.partition_key) &&
+         (config.producer_id==0 ||
+          config.producer_id==message.envelope.producer_id);
 }
 } // namespace
 
 struct InProcessMessageBusV1::Subscription {
-  explicit Subscription(MessageBusSubscriptionV1 entry)
+  explicit Subscription(MessageBusSubscriptionV2 entry)
       :config(entry),queue(entry.capacity) {}
 
-  MessageBusSubscriptionV1 config;
+  MessageBusSubscriptionV2 config;
   BoundedSpscQueueV1<Frame> queue;
 };
 
 InProcessMessageBusV1::InProcessMessageBusV1(
     std::span<const MessageBusSubscriptionV1> config) {
+  if (!std::ranges::all_of(config,[](const auto& entry) {
+        return entry.tenant!=0 && entry.kind!=0 && entry.capacity!=0;
+      })) return;
+  subscriptions_.reserve(config.size());
+  for (const auto& entry : config)
+    subscriptions_.push_back(std::make_unique<Subscription>(
+        MessageBusSubscriptionV2{entry.tenant,entry.kind,entry.capacity,0,0}));
+}
+
+InProcessMessageBusV1::InProcessMessageBusV1(
+    std::span<const MessageBusSubscriptionV2> config) {
   if (!std::ranges::all_of(config,[](const auto& entry) {
         return entry.tenant!=0 && entry.kind!=0 && entry.capacity!=0;
       })) return;
