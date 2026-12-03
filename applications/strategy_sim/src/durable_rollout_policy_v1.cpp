@@ -129,7 +129,7 @@ RolloutPolicyV1 policy_of(const Fields& fields) {
 Fields ack_fields(std::uint64_t generation,const Bytes& prepare) {
   Fields fields{};
   fields[0]=generation;
-  fields[1]=runtime::journal_crc32_v1(prepare);
+  fields[1]=get(prepare,kFrameSize-8,4);
   return fields;
 }
 bool same_file(int fd,const std::filesystem::path& path) noexcept {
@@ -162,7 +162,7 @@ bool cohort_selects(const RolloutPolicyV1& policy,
 
 DurableRolloutPolicyV1::DurableRolloutPolicyV1(
     std::filesystem::path path,RolloutScopeV1 scope,RolloutLedgerOpenModeV1 mode,
-    std::optional<std::uint64_t> confirmed_generation,std::size_t max_frames,
+    std::optional<RolloutConfirmationCutV1> confirmed,std::size_t max_frames,
     std::function<int(int)> sync)
     :path_(std::move(path)),scope_(scope),owner_pid_(::getpid()),
      max_frames_(max_frames),
@@ -173,13 +173,13 @@ DurableRolloutPolicyV1::DurableRolloutPolicyV1(
     return;
   }
   if (mode==RolloutLedgerOpenModeV1::CreateNew) {
-    if (!confirmed_generation || *confirmed_generation!=0) {
+    if (confirmed) {
       status_=RolloutLedgerStatusV1::Unacknowledged;
       return;
     }
-    descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
   } else {
-    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
   }
   if (descriptor_<0) {
     status_=errno==ENOENT ? RolloutLedgerStatusV1::Missing
@@ -193,7 +193,7 @@ DurableRolloutPolicyV1::DurableRolloutPolicyV1(
   }
   if (!path_identity_matches()) return;
   if (mode==RolloutLedgerOpenModeV1::RecoverExisting) {
-    recover(confirmed_generation);
+    recover(confirmed);
     return;
   }
   bytes_=encode(kHeader,header_fields(scope_));
@@ -217,8 +217,19 @@ bool DurableRolloutPolicyV1::bytes_match() const {
       runtime::journal_read_exact_v1(descriptor_,0,current.data(),current.size()) &&
       current==bytes_ && path_identity_matches();
 }
+bool DurableRolloutPolicyV1::matches_confirmation(
+    const RolloutConfirmationCutV1& confirmed) const {
+  struct stat info{};
+  const auto latest=history_.empty() ? 0 : history_.back().generation;
+  return confirmed.path==path_ && confirmed.generation==latest &&
+      confirmed.prefix==bytes_ && path_identity_matches() &&
+      ::fstat(descriptor_,&info)==0 &&
+      confirmed.device==static_cast<std::uint64_t>(info.st_dev) &&
+      confirmed.inode==static_cast<std::uint64_t>(info.st_ino);
+}
+
 void DurableRolloutPolicyV1::recover(
-    std::optional<std::uint64_t> confirmed_generation) {
+    const std::optional<RolloutConfirmationCutV1>& confirmed) {
   struct stat info{};
   if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
       info.st_size<static_cast<off_t>(kFrameSize) ||
@@ -237,7 +248,9 @@ void DurableRolloutPolicyV1::recover(
   Bytes prepare_frame;
   while (offset<total) {
     auto result=runtime::read_journal_frame_v1(descriptor_,offset,total,kLayout);
-    if (result.status!=FrameStatus::Frame) {
+    if (result.status!=FrameStatus::Frame ||
+        !std::ranges::equal(result.bytes,std::span<const std::uint8_t>(snapshot)
+            .subspan(static_cast<std::size_t>(offset),kFrameSize))) {
       status_=RolloutLedgerStatusV1::Corrupt; return;
     }
     const auto type=static_cast<std::uint16_t>(get(result.bytes,10,2));
@@ -274,12 +287,14 @@ void DurableRolloutPolicyV1::recover(
     status_=RolloutLedgerStatusV1::Corrupt; return;
   }
   bytes_=std::move(snapshot);
-  const auto latest=history_.empty() ? 0 : history_.back().generation;
-  status_=!confirmed_generation ? RolloutLedgerStatusV1::HistoryOnly :
-      *confirmed_generation==latest ? RolloutLedgerStatusV1::Ready :
-      RolloutLedgerStatusV1::Unacknowledged;
-  if (status_==RolloutLedgerStatusV1::Ready)
-    confirmed_generation_=confirmed_generation;
+  if (!confirmed) {
+    status_=RolloutLedgerStatusV1::HistoryOnly;
+  } else if (matches_confirmation(*confirmed) && bytes_match()) {
+    status_=RolloutLedgerStatusV1::Ready;
+    confirmed_generation_=confirmed->generation;
+  } else {
+    status_=RolloutLedgerStatusV1::Unacknowledged;
+  }
 }
 bool DurableRolloutPolicyV1::append(const RolloutPolicyV1& policy) {
   if (status_!=RolloutLedgerStatusV1::Ready) return false;
@@ -306,15 +321,26 @@ bool DurableRolloutPolicyV1::append(const RolloutPolicyV1& policy) {
   status_=RolloutLedgerStatusV1::HistoryOnly;
   return true;
 }
-bool DurableRolloutPolicyV1::attach_confirmed_generation(
-    std::uint64_t generation) {
-  const auto latest=history_.empty() ? 0 : history_.back().generation;
+std::optional<RolloutConfirmationCutV1>
+DurableRolloutPolicyV1::confirmation_cut() const {
+  struct stat info{};
   if ((status_!=RolloutLedgerStatusV1::Ready &&
        status_!=RolloutLedgerStatusV1::HistoryOnly) ||
-      generation!=latest || !bytes_match() ||
-      ::fsync(descriptor_)!=0 || !sync_parent(path_)) return false;
+      !bytes_match() || ::fstat(descriptor_,&info)!=0) return {};
+  return RolloutConfirmationCutV1{
+      path_,static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),
+      history_.empty() ? 0 : history_.back().generation,bytes_};
+}
+
+bool DurableRolloutPolicyV1::attach_confirmed_cut(
+    const RolloutConfirmationCutV1& confirmed) {
+  if ((status_!=RolloutLedgerStatusV1::Ready &&
+       status_!=RolloutLedgerStatusV1::HistoryOnly) ||
+      !matches_confirmation(confirmed) || !bytes_match() ||
+      ::fsync(descriptor_)!=0 || !sync_parent(path_) || !bytes_match()) return false;
   status_=RolloutLedgerStatusV1::Ready;
-  confirmed_generation_=generation;
+  confirmed_generation_=confirmed.generation;
   return true;
 }
 std::optional<RolloutPolicyV1> DurableRolloutPolicyV1::policy_for(

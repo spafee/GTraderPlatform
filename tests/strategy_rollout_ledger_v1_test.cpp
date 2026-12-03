@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
+#include <fstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace gtrader::strategy_sim;
@@ -26,6 +28,13 @@ RolloutPolicyV1 policy(std::uint64_t generation,std::uint64_t effective,
     RolloutStageV1 stage,ArtifactSha256V1 digest=artifact(0x5a)) {
   return {generation,effective,stage,kCohort,digest};
 }
+RolloutConfirmationCutV1 confirm(DurableRolloutPolicyV1& ledger,
+    std::uint64_t generation) {
+  auto cut=ledger.confirmation_cut();
+  assert(cut && cut->generation==generation &&
+         ledger.attach_confirmed_cut(*cut));
+  return std::move(*cut);
+}
 }
 
 int main() {
@@ -33,20 +42,22 @@ int main() {
   assert(::mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
   const auto path=dir/"policy.gpr";
+  std::optional<RolloutConfirmationCutV1> prior_cut,latest_cut;
   {
-    DurableRolloutPolicyV1 relative("relative.gpr",kScope,Create,0);
+    DurableRolloutPolicyV1 relative("relative.gpr",kScope,Create);
     assert(relative.status()==RolloutLedgerStatusV1::Corrupt);
     assert(!std::filesystem::exists("relative.gpr"));
   }
   {
-    DurableRolloutPolicyV1 ledger(path,kScope,Create,0);
+    DurableRolloutPolicyV1 ledger(path,kScope,Create);
     assert(ledger.status()==Ready);
     assert(ledger.policy_for(1)->stage==RolloutStageV1::Builtin);
     assert(ledger.append(policy(1,3,Shadow)));
     assert(ledger.status()==RolloutLedgerStatusV1::HistoryOnly);
     assert(ledger.policy_for(2)->stage==RolloutStageV1::Builtin);
     assert(!ledger.policy_for(3));
-    assert(ledger.attach_confirmed_generation(1) && ledger.status()==Ready);
+    confirm(ledger,1);
+    assert(ledger.status()==Ready);
     assert(ledger.policy_for(2)->stage==RolloutStageV1::Builtin);
     assert(ledger.policy_for(3)->stage==Shadow);
     assert(cohort_selects(*ledger.policy_for(3),3));
@@ -58,16 +69,16 @@ int main() {
     assert(ledger.append(policy(2,7,Canary)));
     assert(ledger.policy_for(6)->stage==Shadow);
     assert(!ledger.policy_for(7));
-    assert(ledger.attach_confirmed_generation(2));
+    confirm(ledger,2);
     assert(ledger.policy_for(6)->stage==Shadow);
     assert(ledger.policy_for(7)->stage==Canary);
     assert(ledger.append(policy(3,9,Rollback)));
-    assert(ledger.attach_confirmed_generation(3));
+    prior_cut=confirm(ledger,3);
     assert(ledger.policy_for(8)->stage==Canary);
     assert(ledger.policy_for(9)->stage==Rollback);
     assert(!cohort_selects(*ledger.policy_for(9),9));
     assert(ledger.append(policy(4,11,Shadow,artifact(0x6b))));
-    assert(ledger.attach_confirmed_generation(4));
+    latest_cut=confirm(ledger,4);
   }
   {
     DurableRolloutPolicyV1 no_witness(path,kScope,Recover);
@@ -75,16 +86,16 @@ int main() {
     assert(!no_witness.policy_for(12));
   }
   {
-    DurableRolloutPolicyV1 stale(path,kScope,Recover,3);
+    DurableRolloutPolicyV1 stale(path,kScope,Recover,prior_cut);
     assert(stale.status()==RolloutLedgerStatusV1::Unacknowledged);
     assert(!stale.policy_for(12));
   }
   {
-    DurableRolloutPolicyV1 wrong(path,{1,20,3,7,7,100},Recover,4);
+    DurableRolloutPolicyV1 wrong(path,{1,20,3,7,7,100},Recover,latest_cut);
     assert(wrong.status()==RolloutLedgerStatusV1::Corrupt);
   }
   {
-    DurableRolloutPolicyV1 recovered(path,kScope,Recover,4);
+    DurableRolloutPolicyV1 recovered(path,kScope,Recover,latest_cut);
     assert(recovered.status()==Ready);
     const RolloutStageV1 expected[]={
         RolloutStageV1::Builtin,RolloutStageV1::Builtin,Shadow,Shadow,
@@ -94,10 +105,10 @@ int main() {
   }
   {
     const auto short_path=dir/"full.gpr";
-    DurableRolloutPolicyV1 full(short_path,kScope,Create,0,3);
+    DurableRolloutPolicyV1 full(short_path,kScope,Create,{},3);
     assert(full.status()==Ready);
     assert(full.append(policy(1,3,Shadow)));
-    assert(full.attach_confirmed_generation(1));
+    confirm(full,1);
     assert(!full.append(policy(2,7,Canary)));
     assert(full.status()==RolloutLedgerStatusV1::Capacity);
     assert(!full.policy_for(7));
@@ -106,29 +117,69 @@ int main() {
     const auto unacked_path=dir/"unacked.gpr";
     int sync_calls=0;
     {
-      DurableRolloutPolicyV1 ledger(unacked_path,kScope,Create,0,16,
+      DurableRolloutPolicyV1 ledger(unacked_path,kScope,Create,{},16,
           [&](int fd) { return ++sync_calls==2 ? -1 : ::fsync(fd); });
       assert(ledger.status()==Ready);
       assert(!ledger.append(policy(1,3,Shadow)));
       assert(ledger.status()==RolloutLedgerStatusV1::IoError);
       assert(!ledger.policy_for(3));
     }
-    DurableRolloutPolicyV1 restarted(unacked_path,kScope,Recover,0);
+    DurableRolloutPolicyV1 restarted(unacked_path,kScope,Recover);
     assert(restarted.status()==RolloutLedgerStatusV1::Corrupt);
   }
   {
     const auto ack_path=dir/"ack-uncertain.gpr";
     int sync_calls=0;
+    std::optional<RolloutConfirmationCutV1> original_cut;
     {
-      DurableRolloutPolicyV1 ledger(ack_path,kScope,Create,0,16,
+      DurableRolloutPolicyV1 ledger(ack_path,kScope,Create,{},16,
           [&](int fd) { return ++sync_calls==3 ? -1 : ::fsync(fd); });
       assert(ledger.status()==Ready);
+      original_cut=ledger.confirmation_cut();
+      assert(original_cut && original_cut->generation==0);
       assert(!ledger.append(policy(1,3,Shadow)));
       assert(ledger.status()==RolloutLedgerStatusV1::IoError);
     }
-    DurableRolloutPolicyV1 restarted(ack_path,kScope,Recover,0);
+    DurableRolloutPolicyV1 restarted(ack_path,kScope,Recover,original_cut);
     assert(restarted.status()==RolloutLedgerStatusV1::Unacknowledged);
     assert(!restarted.policy_for(3));
+  }
+  {
+    const auto intended_path=dir/"intended.gpr";
+    const auto alternate_path=dir/"alternate.gpr";
+    std::optional<RolloutConfirmationCutV1> intended_cut;
+    {
+      DurableRolloutPolicyV1 intended(intended_path,kScope,Create);
+      assert(intended.append(policy(1,3,Shadow)));
+      intended_cut=confirm(intended,1);
+      DurableRolloutPolicyV1 alternate(alternate_path,kScope,Create);
+      assert(alternate.append(policy(1,3,Shadow,artifact(0x6b))));
+      const auto alternate_cut=confirm(alternate,1);
+      assert(alternate_cut.generation==intended_cut->generation &&
+             alternate_cut.prefix!=intended_cut->prefix);
+      assert(!alternate.attach_confirmed_cut(*intended_cut));
+    }
+    struct stat before{},after{};
+    assert(::stat(intended_path.c_str(),&before)==0);
+    std::ifstream alternate(alternate_path,std::ios::binary);
+    std::ofstream intended(intended_path,std::ios::binary|std::ios::trunc);
+    intended << alternate.rdbuf();
+    intended.close();
+    assert(intended && ::stat(intended_path.c_str(),&after)==0 &&
+           before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
+           before.st_size==after.st_size);
+    DurableRolloutPolicyV1 rebound(intended_path,kScope,Recover,intended_cut);
+    assert(rebound.status()==RolloutLedgerStatusV1::Unacknowledged);
+    assert(!rebound.policy_for(3));
+  }
+  {
+    const auto replacement=dir/"same-policy.gpr";
+    assert(std::filesystem::copy_file(path,replacement));
+    auto proposed=*latest_cut;
+    proposed.path=replacement;
+    DurableRolloutPolicyV1 copied(replacement,kScope,Recover,proposed);
+    assert(copied.status()==RolloutLedgerStatusV1::Unacknowledged);
+    assert(!copied.policy_for(8));
   }
   {
     const auto corrupt_path=dir/"corrupt.gpr";
@@ -139,7 +190,7 @@ int main() {
     const auto offset=static_cast<off_t>(std::filesystem::file_size(corrupt_path)-10);
     assert(::pwrite(fd,&changed,1,offset)==1 && ::fsync(fd)==0);
     ::close(fd);
-    DurableRolloutPolicyV1 corrupt(corrupt_path,kScope,Recover,4);
+    DurableRolloutPolicyV1 corrupt(corrupt_path,kScope,Recover,latest_cut);
     assert(corrupt.status()==RolloutLedgerStatusV1::Corrupt);
     assert(!corrupt.policy_for(12));
   }
@@ -149,7 +200,7 @@ int main() {
     const char torn='x';
     assert(::write(fd,&torn,1)==1 && ::fsync(fd)==0);
     ::close(fd);
-    DurableRolloutPolicyV1 torn_recovery(path,kScope,Recover,4);
+    DurableRolloutPolicyV1 torn_recovery(path,kScope,Recover,latest_cut);
     assert(torn_recovery.status()==RolloutLedgerStatusV1::Corrupt);
     assert(!torn_recovery.policy_for(12));
   }

@@ -38,9 +38,15 @@ enum class RolloutLedgerStatusV1 : std::uint8_t {
   Ready,HistoryOnly,Unacknowledged,Missing,WriterBusy,Corrupt,Capacity,IoError
 };
 
-// Storage-only policy history. The caller must separately persist and supply
-// confirmed_generation; this file cannot certify its own external ACK.
-// Single writer, not a hot-path interface. No plugin is loaded here.
+// Exact local evidence the caller persists in its separate approval record.
+struct RolloutConfirmationCutV1 {
+  std::filesystem::path path;
+  std::uint64_t device{},inode{},generation{};
+  std::vector<std::uint8_t> prefix;
+};
+
+// Storage-only policy history. A separate caller approval binds a verified
+// cut. Single writer. Every operation runs outside the owner hot path.
 class DurableRolloutPolicyV1 {
   std::filesystem::path path_;
   RolloutScopeV1 scope_;
@@ -53,19 +59,22 @@ class DurableRolloutPolicyV1 {
   std::function<int(int)> sync_;
   [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] bool bytes_match() const;
-  void recover(std::optional<std::uint64_t> confirmed_generation);
+  [[nodiscard]] bool matches_confirmation(
+      const RolloutConfirmationCutV1& confirmed) const;
+  void recover(const std::optional<RolloutConfirmationCutV1>& confirmed);
 public:
   DurableRolloutPolicyV1(std::filesystem::path path,RolloutScopeV1 scope,
       RolloutLedgerOpenModeV1 mode,
-      std::optional<std::uint64_t> confirmed_generation=std::nullopt,
+      std::optional<RolloutConfirmationCutV1> confirmed=std::nullopt,
       std::size_t max_frames=4096,std::function<int(int)> sync={});
   ~DurableRolloutPolicyV1();
   DurableRolloutPolicyV1(const DurableRolloutPolicyV1&)=delete;
   DurableRolloutPolicyV1& operator=(const DurableRolloutPolicyV1&)=delete;
   [[nodiscard]] RolloutLedgerStatusV1 status() const noexcept { return status_; }
   [[nodiscard]] bool append(const RolloutPolicyV1& policy);
-  // Caller asserts that this generation was durably confirmed elsewhere.
-  [[nodiscard]] bool attach_confirmed_generation(std::uint64_t generation);
+  // A verified proposal for the caller's separate approval record.
+  [[nodiscard]] std::optional<RolloutConfirmationCutV1> confirmation_cut() const;
+  [[nodiscard]] bool attach_confirmed_cut(const RolloutConfirmationCutV1& confirmed);
   [[nodiscard]] std::optional<RolloutPolicyV1> policy_for(
       std::uint64_t quote_sequence) const;
 };

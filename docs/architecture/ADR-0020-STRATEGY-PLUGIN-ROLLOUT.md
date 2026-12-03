@@ -63,15 +63,12 @@ the first effective sequence, the selected policy is built-in. The ledger
 does not hash plugin files or execute any strategy code.
 
 GPR1 writes a CRC-checked prepare and acknowledgment pair for each
-generation and fsyncs both. Recovery revalidates with native fsync and
-rejects a torn, invalid or dangling pair. A complete in-file acknowledgment
-cannot prove that the caller observed a successful final fsync. Therefore
-an external, separately durable confirmed generation is required to expose
-an authoritative policy. Missing confirmation opens history only; a
-generation mismatch is Unacknowledged and authorizes no policy. Successful
-append also remains history only until the caller attaches the separately
-confirmed generation. While attachment is pending in that process, quotes
-before the new effective sequence retain their previously confirmed policy;
-the new generation is never exposed early. The current Strategy worker and
-QD1 journal do not consume GPR1, and no plugin promotion or rollback is
-active yet.
+generation and fsyncs both. Recovery verifies that each decoded frame
+matches the captured prefix and rejects a torn, invalid or dangling pair.
+The caller approves an exact path, device, inode, generation and bounded
+prefix in a separately durable record. A generation whose approval is
+absent opens as history only. A cut mismatch is Unacknowledged and prevents
+policy selection, including when a same-generation file holds a different
+artifact identity. Successful append also remains history only until the
+caller supplies its confirmed cut. Earlier quote sequences retain their
+previously confirmed policy while attachment is pending in that process.
