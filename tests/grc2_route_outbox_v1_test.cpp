@@ -178,7 +178,7 @@ void trade_report_wire_bytes() {
   assert(!execution::decode_trade_report_message_v1(*encoded));
 }
 
-enum class WorkerFlow { Manual,OwnerSuccess,OwnerWrongCandidate };
+enum class WorkerFlow { Manual,OwnerSuccess,OwnerWrongCandidate,OwnerWrongBinding };
 
 void owner_causal_execution_flow(
     execution_projection::Grc2CommitGateV1& gate,
@@ -206,6 +206,11 @@ void owner_causal_execution_flow(
   assert(executor.bind_producer());
   OwnerCausalExecutionLoopV1 loop(executor,gate,storage,gateway,projection,
       classified,commands);
+  if (scenario==WorkerFlow::OwnerWrongBinding) {
+    assert(!loop.bind_owner() && loop.tick().status==Tick::WrongThread);
+    assert(!storage.try_poll() && !projection.applied_cut() && !gateway.try_poll());
+    return;
+  }
   assert(loop.bind_owner());
   auto altered=first;
   ++altered.causation_id;
@@ -227,7 +232,11 @@ void owner_causal_execution_flow(
       if (tick_without_allocations().status==Tick::Faulted) return true;
       return std::nullopt;
     });
-    assert(faulted && projection.applied_cut() &&
+    const auto unresolved=loop.unresolved_current();
+    assert(faulted && unresolved && unresolved->event.event_id==first.event_id &&
+           unresolved->event.producer_sequence==first.producer_sequence &&
+           unresolved->stage==CausalSimulationStageV1::WaitReady);
+    assert(projection.applied_cut() &&
            projection.applied_cut()->source.prefix.sequence==1 &&
            !loop.last_completion() && loop.completed_commands()==0 &&
            state.position_lots(1,10,99)==0 && state.reserved_lots({1,10,99})==4 &&
@@ -261,7 +270,8 @@ void owner_causal_execution_flow(
     if (result.status==Tick::Stopped) return true;
     return std::nullopt;
   });
-  assert(stopped && saw_fill && loop.completed_commands()==2);
+  assert(stopped && saw_fill && loop.completed_commands()==2 &&
+         !loop.unresolved_current());
   const auto& rejected=loop.last_completion();
   assert(rejected && rejected->event_id==302 &&
          rejected->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
@@ -380,12 +390,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual) {
   assert(storage.start()==
          execution_projection::PartitionStorageStartStatusV1::Ready);
   assert(storage.bind_owner());
+  auto gate_binding=binding;
+  if (scenario==WorkerFlow::OwnerWrongBinding) {
+    execution::ExecutionIngressJournal alternate(dir/"alternate.gtw",stream);
+    assert(alternate.healthy() && alternate.file_identity());
+    gate_binding.ingress_genesis.file=*alternate.file_identity();
+    assert(gate_binding.ingress_genesis!=binding.ingress_genesis);
+  }
   execution_projection::AppliedIngressProjectionV1 projection(
-      state,stream,source_file);
+      state,stream,gate_binding.ingress_genesis.file);
   execution_projection::Grc2CommitGateV1 gate(
-      state,projection,storage,binding,*predecessor);
-  assert(gate.initialize()==
-         execution_projection::Grc2GateInitStatusV1::Ready);
+      state,projection,storage,gate_binding,*predecessor);
+  const auto expected_gate_status=scenario==WorkerFlow::OwnerWrongBinding
+      ? execution_projection::Grc2GateInitStatusV1::SourceMismatch
+      : execution_projection::Grc2GateInitStatusV1::Ready;
+  assert(gate.initialize()==expected_gate_status);
   if (scenario!=WorkerFlow::Manual) {
     owner_causal_execution_flow(gate,storage,projection,gateway,state,
         *candidate,*candidate_c,pause_worker,pause_observed,scenario);
@@ -395,8 +414,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual) {
     const execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool success=scenario==WorkerFlow::OwnerSuccess;
+    const auto expected_sequence=scenario==WorkerFlow::OwnerWrongBinding ? 0U :
+                                 success ? 2U : 1U;
     assert(reopened.healthy() &&
-           reopened.last_durable_sequence()==(success ? 2U : 1U) &&
+           reopened.last_durable_sequence()==expected_sequence &&
            reopened.ledger().snapshot().size()==(success ? 1U : 0U));
     const ems::Gro2WalV1 routes(config.route->gro2_path,
                               ems::Gro2WalOpenModeV1::RecoverExisting);
@@ -798,9 +819,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual) {
 int main(int argc,char** argv) {
   if (argc==2) {
     const std::string_view scenario=argv[1];
-    assert(scenario=="owner-loop" || scenario=="owner-loop-wrong-candidate");
-    worker_economic_route_flow(scenario=="owner-loop" ? WorkerFlow::OwnerSuccess :
-                                                       WorkerFlow::OwnerWrongCandidate);
+    assert(scenario=="owner-loop" || scenario=="owner-loop-wrong-candidate" ||
+           scenario=="owner-loop-wrong-binding");
+    if (scenario=="owner-loop")
+      worker_economic_route_flow(WorkerFlow::OwnerSuccess);
+    else if (scenario=="owner-loop-wrong-candidate")
+      worker_economic_route_flow(WorkerFlow::OwnerWrongCandidate);
+    else
+      worker_economic_route_flow(WorkerFlow::OwnerWrongBinding);
     return 0;
   }
   assert(argc==1);

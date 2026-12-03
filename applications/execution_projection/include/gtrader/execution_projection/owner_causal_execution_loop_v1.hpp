@@ -6,6 +6,7 @@
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -28,17 +29,24 @@ struct CausalSimulationCompletionV1 {
   bool replayed{};
 };
 
+enum class CausalSimulationStageV1 : std::uint8_t {
+  SubmitSource,WaitSource,ApplySource,Idle,SubmitRisk,WaitRisk,SubmitReady,
+  WaitReady,SubmitClaim,WaitClaim,WaitGateway,PublishTrade,SubmitTrade,
+  WaitTrade,ApplyTrade
+};
+
+struct CausalSimulationUnresolvedV1 {
+  runtime::EventEnvelopeV1 event;
+  CausalSimulationStageV1 stage;
+};
+
 // Fresh offline partition. The supplied source event establishes the first
 // non-economic cut. Commands reference an already recorded QD1 candidate;
 // storage checks that provenance and owns all durable writes.
 // Bind worker endpoints and initialize the gate before binding the loop. The
 // loop exclusively consumes storage and Gateway until Stopped or Faulted.
 class OwnerCausalExecutionLoopV1 {
-  enum class Phase {
-    SubmitSource,WaitSource,ApplySource,Idle,SubmitRisk,WaitRisk,SubmitReady,
-    WaitReady,SubmitClaim,WaitClaim,WaitGateway,PublishTrade,SubmitTrade,
-    WaitTrade,ApplyTrade
-  };
+  using Phase=CausalSimulationStageV1;
 
   static constexpr std::size_t kMaxCommands=8;
   runtime::InMemoryPartitionExecutorV1& executor_;
@@ -99,6 +107,11 @@ public:
   [[nodiscard]] const auto& last_completion() const noexcept {
     return last_completion_;
   }
+  // After a fault, identifies the interrupted owner step for the active
+  // command or initial source event. The stage describes owner progress.
+  // Recovery determines the durable outcome.
+  [[nodiscard]] std::optional<CausalSimulationUnresolvedV1>
+      unresolved_current() const noexcept;
   [[nodiscard]] std::size_t completed_commands() const noexcept {
     return completed_commands_;
   }

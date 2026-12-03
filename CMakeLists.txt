@@ -337,6 +337,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
   add_test(NAME owner_causal_execution_loop_wrong_candidate_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-candidate)
+  add_test(NAME owner_causal_execution_loop_wrong_binding_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-wrong-binding)
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE

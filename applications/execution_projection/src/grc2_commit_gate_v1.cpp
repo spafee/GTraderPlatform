@@ -63,7 +63,8 @@ Grc2GateInitStatusV1 Grc2CommitGateV1::initialize() noexcept {
   if (*fingerprint!=binding_.identity.preload_fingerprint ||
       state_.grc1_compatible() || !state_.causal_transition_frozen_)
     return Grc2GateInitStatusV1::StateMismatch;
-  if (!projection_.matches_genesis(binding_.ingress_genesis))
+  if (storage_.config_.binding!=binding_ ||
+      !projection_.matches_genesis(binding_.ingress_genesis))
     return Grc2GateInitStatusV1::SourceMismatch;
   if (!storage_.owner_ready())
     return Grc2GateInitStatusV1::StorageUnavailable;
@@ -81,6 +82,7 @@ bool Grc2CommitGateV1::resume_recovered(
       !trading_sim::valid_grc2_journal_binding(binding_) ||
       !(binding_.predecessor==frozen_predecessor_) ||
       !state_.causal_transition_frozen_ ||
+      storage_.config_.binding!=binding_ ||
       !storage_.owner_ready() ||
       recovered.size()!=storage_.recovered_grc2().size()) {
     fail();

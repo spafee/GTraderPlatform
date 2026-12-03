@@ -292,6 +292,16 @@ Poll OwnerCausalExecutionLoopV1::take_gateway() noexcept {
   return Poll::Consumed;
 }
 
+std::optional<CausalSimulationUnresolvedV1>
+OwnerCausalExecutionLoopV1::unresolved_current() const noexcept {
+  if (loop_.state()!=runtime::EventLoopStateV1::Faulted) return std::nullopt;
+  if (active_) return CausalSimulationUnresolvedV1{active_->event,phase_};
+  if (phase_==Phase::SubmitSource || phase_==Phase::WaitSource ||
+      phase_==Phase::ApplySource)
+    return CausalSimulationUnresolvedV1{initial_source_event_,phase_};
+  return std::nullopt;
+}
+
 void OwnerCausalExecutionLoopV1::finish() noexcept {
   last_completion_=current_;
   ++completed_commands_;

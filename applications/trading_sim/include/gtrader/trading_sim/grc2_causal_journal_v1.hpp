@@ -16,6 +16,7 @@ struct Grc2JournalBindingV1 {
   Grc1PredecessorCutV1 predecessor{};
   Grc2IngressCutV1 ingress_genesis{};
   Grc2SourceAuthorityV1 source_authority{};
+  bool operator==(const Grc2JournalBindingV1&) const = default;
 };
 [[nodiscard]] bool valid_grc2_journal_binding(
     const Grc2JournalBindingV1& value) noexcept;
