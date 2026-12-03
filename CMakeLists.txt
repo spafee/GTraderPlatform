@@ -86,6 +86,7 @@ endif()
 
 add_library(gtrader_execution_ingress STATIC
   applications/execution_ingress/src/ingress_journal.cpp
+  applications/execution_ingress/src/trade_report_message_v1.cpp
   applications/execution_ingress/src/durable_correction_journal_v2.cpp
   applications/execution_ingress/src/async_ingress_worker_v1.cpp)
 target_include_directories(gtrader_execution_ingress PUBLIC

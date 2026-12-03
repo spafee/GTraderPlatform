@@ -1,3 +1,4 @@
+#include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
@@ -375,6 +376,28 @@ int main(int argc,char** argv) {
   grc1.stop();
   const auto registry_cut=registry->capture_cut();
   assert(registry_cut);
+  const std::array fill_subscriptions{runtime::MessageBusSubscriptionV1{
+      stream.tenant_id,execution::kTradeReportMessageKindV1,1}};
+  std::optional<runtime::InProcessMessageBusV1> fill_bus;
+  if (!delivery.empty()) {
+    fill_bus.emplace(fill_subscriptions);
+    assert(fill_bus->bind_producer()==runtime::QueueStatusV1::Ok &&
+           fill_bus->bind_consumer(0)==runtime::QueueStatusV1::Ok);
+  }
+  const auto submit_fill=[&](execution_projection::AsyncPartitionStorageOwnerV1& owner,
+                             const execution::TradeReportV1& trade) {
+    if (!fill_bus) return owner.try_submit_trade(trade);
+    std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> bytes{};
+    const auto message=execution::encode_trade_report_message_v1(trade,stream.epoch,bytes);
+    assert(message);
+    assert(fill_bus->try_publish(*message)==runtime::MessageBusPublishStatusV1::Published);
+    const auto incoming=fill_bus->front(0);
+    assert(incoming.status==runtime::QueueStatusV1::Ok);
+    const auto status=owner.try_submit_trade_message(incoming.message);
+    assert(status==execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+    assert(fill_bus->discard_front(0)==runtime::QueueStatusV1::Ok);
+    return status;
+  };
   const auto manifest_file=manifest->file_identity();
   const trading_sim::Grc2SourceAuthorityV1 authority{
       manifest->generation(),manifest_file.first,manifest_file.second,
@@ -398,7 +421,7 @@ int main(int argc,char** argv) {
       state,projection,storage,binding,*predecessor);
   assert(gate.initialize()==execution_projection::Grc2GateInitStatusV1::Ready);
   const auto ingress_start=std::chrono::steady_clock::now();
-  assert(storage.try_submit_trade(*fill)==
+  assert(submit_fill(storage,*fill)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
   const auto ingress_done=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
@@ -462,7 +485,7 @@ int main(int argc,char** argv) {
   later_fill.envelope.event_id=702;
   later_fill.envelope.producer_sequence=2;
   later_fill.execution_id=602;
-  assert(storage.try_submit_trade(later_fill)==
+  assert(submit_fill(storage,later_fill)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
   const auto later_done=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
@@ -610,7 +633,7 @@ int main(int argc,char** argv) {
       std::chrono::steady_clock::now()-recovery_start);
   assert(replay_gate.submit(admit_b,*replay_projection.applied_cut()).status==
          execution_projection::Grc2GateSubmitStatusV1::Replay);
-  assert(replay_storage.try_submit_trade(*fill)==
+  assert(submit_fill(replay_storage,*fill)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
   const auto duplicate=wait_for<
       execution_projection::PartitionStorageCompletionV1>(

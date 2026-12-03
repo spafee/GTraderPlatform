@@ -1,3 +1,4 @@
+#include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
@@ -9,6 +10,7 @@
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/in_process_message_bus_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -575,8 +577,25 @@ void worker_economic_route_flow() {
       replay_handoff->plan,stream,3,703,603,31,1,100);
   assert(wrong_session);
   wrong_session->venue_session_id=32;
-  assert(replay_storage.try_submit_trade(*wrong_session)==
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> wire{};
+  const auto wrong_epoch=execution::encode_trade_report_message_v1(
+      *wrong_session,stream.epoch+1,wire);
+  assert(wrong_epoch && replay_storage.try_submit_trade_message(*wrong_epoch)==
+         execution_projection::PartitionStorageSubmitStatusV1::Invalid);
+  const auto trade_message=execution::encode_trade_report_message_v1(
+      *wrong_session,stream.epoch,wire);
+  assert(trade_message);
+  const std::array subscriptions{runtime::MessageBusSubscriptionV1{
+      stream.tenant_id,execution::kTradeReportMessageKindV1,1}};
+  runtime::InProcessMessageBusV1 trade_bus(subscriptions);
+  assert(trade_bus.bind_producer()==runtime::QueueStatusV1::Ok &&
+         trade_bus.bind_consumer(0)==runtime::QueueStatusV1::Ok);
+  assert(trade_bus.try_publish(*trade_message)==runtime::MessageBusPublishStatusV1::Published);
+  const auto incoming=trade_bus.front(0);
+  assert(incoming.status==runtime::QueueStatusV1::Ok &&
+         replay_storage.try_submit_trade_message(incoming.message)==
          execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+  assert(trade_bus.discard_front(0)==runtime::QueueStatusV1::Ok);
   const auto rejected=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return replay_storage.try_poll(); });

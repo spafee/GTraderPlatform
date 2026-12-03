@@ -51,7 +51,16 @@ and the simulated downstream route. The timestamp
 is the shared simulation clock. A live integration needs a trusted freshness
 clock and transport authorization.
 
-A second business consumer will use the same Bus for an Ingress interaction.
+The Execution Ingress adapter uses kind `0x54525031` (`TRP1`). Its envelope
+stays the source event identity and sequence. The payload is eight big-endian
+`u64` fields (source epoch, execution ID, order ID and revision, account,
+venue session, venue and instrument), a side byte, quantity as `u64` and
+price as signed 64-bit ticks. The GRC2 storage owner checks the source epoch
+and submits to its existing Ingress path. The journal and route proof still
+control economic admission and the durable acknowledgement. The offline
+acceptance routes Gateway fills through the bus and checks valid recovery,
+wrong-epoch rejection and wrong-session raw quarantine across restart.
+
 Network access
 outside local test processes requires a separately configured authenticated
 connection and scope authorization. Rolling deployment starts with consumers
