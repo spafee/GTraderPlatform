@@ -322,6 +322,12 @@ std::optional<RecoveredQuoteCandidateV1> RecoveredQuoteHistoryViewV1::candidate(
   return *it;
 }
 
+std::optional<RecoveredQuoteDecisionV1> RecoveredQuoteHistoryViewV1::decision(
+    std::size_t index) const {
+  if (index>=decisions_.size()) return std::nullopt;
+  return decisions_[index];
+}
+
 std::uint64_t candidate_receipt_fingerprint(
     const DurableCandidateReceiptV1& receipt) {
   std::uint64_t hash=14695981039346656037ULL;
@@ -747,16 +753,21 @@ DurableQuoteDecisionV1::read_recovered_history_prefix(
   QuoteIntentEvaluatorV1 evaluator(config,reference.reference);
   if (!evaluator.healthy()) return std::nullopt;
   std::vector<RecoveredQuoteCandidateV1> candidates;
+  std::vector<RecoveredQuoteDecisionV1> decisions;
+  decisions.reserve(prefix_size/kFrameSize-1);
   DurableCandidateReceiptV1 receipt{
       path,source.device,source.inode,0,0,reference,{}};
   for (std::size_t at=kFrameSize;at<prefix_size;at+=kFrameSize) {
     const auto index=at/kFrameSize;
     const auto record=replay_record(observed,at,index,evaluator);
     if (!record) return std::nullopt;
+    const auto frame_crc=static_cast<std::uint32_t>(
+        get(observed,at+kFrameSize-8,4));
+    decisions.push_back({index,frame_crc,*record});
     if (record->decision.status!=QuoteDecisionStatusV1::Candidate) continue;
     if (!record->decision.intent) return std::nullopt;
     receipt.record_index=index;
-    receipt.frame_crc=static_cast<std::uint32_t>(get(observed,at+kFrameSize-8,4));
+    receipt.frame_crc=frame_crc;
     receipt.intent=*record->decision.intent;
     candidates.push_back({receipt.record_index,receipt.frame_crc,
                           candidate_receipt_fingerprint(receipt),receipt.intent});
@@ -766,7 +777,8 @@ DurableQuoteDecisionV1::read_recovered_history_prefix(
       !matches_prefix_file(descriptor.fd,path,source.device,source.inode,prefix_size))
     return std::nullopt;
   return RecoveredQuoteHistoryViewV1(
-      source,prefix_size/kFrameSize-1,std::move(candidates));
+      source,prefix_size/kFrameSize-1,std::move(candidates),
+      std::move(decisions));
 }
 
 QuoteDecisionV1 DurableQuoteDecisionV1::evaluate(

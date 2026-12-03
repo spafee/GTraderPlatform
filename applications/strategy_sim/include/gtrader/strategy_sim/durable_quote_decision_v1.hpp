@@ -108,6 +108,12 @@ struct RecoveredQuoteCandidateV1 {
   contracts::ExecutionIntentV1 intent;
 };
 
+struct RecoveredQuoteDecisionV1 {
+  std::uint64_t record_index{};
+  std::uint32_t frame_crc{};
+  DurableQuoteDecisionRecordV1 record;
+};
+
 // Independently verified historical candidates for reconciling persisted facts.
 class RecoveredQuoteHistoryViewV1 {
 public:
@@ -120,16 +126,21 @@ private:
   Source source_;
   std::size_t record_count_;
   std::vector<RecoveredQuoteCandidateV1> candidates_;
+  std::vector<RecoveredQuoteDecisionV1> decisions_;
   RecoveredQuoteHistoryViewV1(Source source,std::size_t record_count,
-      std::vector<RecoveredQuoteCandidateV1> candidates)
+      std::vector<RecoveredQuoteCandidateV1> candidates,
+      std::vector<RecoveredQuoteDecisionV1> decisions)
       :source_(std::move(source)),record_count_(record_count),
-       candidates_(std::move(candidates)) {}
+       candidates_(std::move(candidates)),decisions_(std::move(decisions)) {}
   friend class DurableQuoteDecisionV1;
 public:
   [[nodiscard]] const Source& source() const noexcept { return source_; }
   [[nodiscard]] std::size_t record_count() const noexcept { return record_count_; }
   // The lookup index is zero-based. The result preserves QD1's one-based index.
   [[nodiscard]] std::optional<RecoveredQuoteCandidateV1> candidate(
+      std::size_t index) const;
+  // Zero-based lookup of the immutable, semantically replayed QD1 record.
+  [[nodiscard]] std::optional<RecoveredQuoteDecisionV1> decision(
       std::size_t index) const;
 };
 
