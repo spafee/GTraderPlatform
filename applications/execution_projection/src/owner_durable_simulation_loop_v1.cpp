@@ -25,8 +25,11 @@ OwnerDurableSimulationLoopV1::OwnerDurableSimulationLoopV1(
      descriptor_count_(descriptors.size()),
      descriptors_valid_(!descriptors.empty() &&
                         descriptors.size()<=kMaxDescriptors),
-     ports_{{{this,&poll_gate},{this,&poll_route},{this,&poll_outbox},
-             {this,&poll_gateway},{this,&poll_projection}}},
+     ports_{{{this,&poll_gate,&route_drained},
+             {this,&poll_route,&route_drained},
+             {this,&poll_outbox,&route_drained},
+             {this,&poll_gateway,&route_drained},
+             {this,&poll_projection,&projection_drained}}},
      loop_(executor,{this,&prepare,&commit},ports_),hooks_(hooks) {
   if (!descriptors_valid_) return;
   for (std::size_t i=0;i<descriptor_count_;++i) {
@@ -93,20 +96,61 @@ bool OwnerDurableSimulationLoopV1::retire_route_ports() noexcept {
   // Close producer admission even when an accepted command still needs to
   // complete. The owner can keep ticking and retry retirement later.
   submit_state_.fetch_or(1U,std::memory_order_acq_rel);
-  if (!last_fill_ || active_ || route_cut_ || route_submitted_ ||
+  if (!last_fill_ ||
       submit_state_.load(std::memory_order_acquire)!=1U ||
-      completed_commands_!=submitted_commands_.load(std::memory_order_acquire)) {
+      !route_drained(this)) {
     return false;
   }
   outbox_=nullptr;
+  if (report_production()==ReportProductionStateV1::Open)
+    report_production_.store(ReportProductionStateV1::Finished,
+                             std::memory_order_release);
   return true;
 }
 
+bool OwnerDurableSimulationLoopV1::request_stop() noexcept {
+  if (owner_!=std::this_thread::get_id()) return false;
+  const auto state=loop_.state();
+  if (state==runtime::EventLoopStateV1::Faulted) return false;
+  if (state!=runtime::EventLoopStateV1::Running || stop_requested_) return true;
+  submit_state_.fetch_or(1U,std::memory_order_acq_rel);
+  stop_requested_=true;
+  return true;
+}
+
+bool OwnerDurableSimulationLoopV1::route_drained(void* context) noexcept {
+  const auto& self=*static_cast<OwnerDurableSimulationLoopV1*>(context);
+  return !self.active_ && !self.route_cut_ && !self.route_submitted_ &&
+      self.completed_commands_==
+          self.submitted_commands_.load(std::memory_order_acquire);
+}
+
+bool OwnerDurableSimulationLoopV1::projection_drained(void* context) noexcept {
+  const auto& self=*static_cast<OwnerDurableSimulationLoopV1*>(context);
+  return self.report_production()==ReportProductionStateV1::Finished &&
+      !self.retained_projection_ && self.reports_.pending()==0 &&
+      self.bridge_.drained();
+}
+
 runtime::EventLoopTickResultV1 OwnerDurableSimulationLoopV1::tick() noexcept {
+  if (owner_!=std::this_thread::get_id()) return loop_.tick();
   if (faulted_) return {runtime::EventLoopTickStatusV1::Faulted,
                        runtime::PartitionDrainStatusV1::Empty,0};
+  // Submissions admitted by this adapter can still enter the executor until
+  // the adapter's outer admission gate is closed and empty.
+  if (stop_requested_ && submit_state_.load(std::memory_order_acquire)==1U)
+    (void)loop_.request_stop();
   const auto result=loop_.tick();
-  if (result.status==runtime::EventLoopTickStatusV1::Faulted) faulted_=true;
+  if (result.status==runtime::EventLoopTickStatusV1::Faulted) {
+    faulted_=true;
+    report_production_.store(ReportProductionStateV1::Faulted,
+                             std::memory_order_release);
+  } else if (stop_requested_ && loop_.state()==runtime::EventLoopStateV1::Draining &&
+             route_drained(this)) {
+    report_production_.store(ReportProductionStateV1::Finished,
+                             std::memory_order_release);
+    stop_requested_=false;
+  }
   return result;
 }
 

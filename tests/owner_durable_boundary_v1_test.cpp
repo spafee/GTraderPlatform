@@ -243,6 +243,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(simulation.try_submit(rejection_event)==
            runtime::PartitionSubmitStatusV1::Accepted);
     assert(timed_tick().command==runtime::PartitionDrainStatusV1::Drained);
+    assert(simulation.request_stop());
     pause_grc1.store(false,std::memory_order_release);
     const auto faulted=wait_for<runtime::EventLoopTickResultV1>([&]
         () -> std::optional<runtime::EventLoopTickResultV1> {
@@ -251,9 +252,12 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
           std::optional(result) : std::nullopt;
     });
     assert(faulted && simulation.faulted() && journal->faulted() &&
+           simulation.report_production()==
+               execution_projection::ReportProductionStateV1::Faulted &&
            !simulation.last_verified_cut() &&
            state->reserved_lots({1,10,99})==0 && claims.pending()==0 &&
            !gateway.try_poll());
+    assert(!simulation.request_stop() && !simulation.retire_route_ports());
     trace_marker("GTRADER_HOT_END:business_route\n");
     outbox->stop();
     gateway.stop();
@@ -320,6 +324,9 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
   assert(!simulation.last_verified_cut() && claims.pending()==0);
   if (quiesce_pending_case) {
     assert(!simulation.retire_route_ports());
+    assert(simulation.request_stop());
+    assert(simulation.report_production()==
+           execution_projection::ReportProductionStateV1::Open);
     assert(simulation.try_submit(command_event)==
            runtime::PartitionSubmitStatusV1::InvalidConfig);
   }
@@ -539,6 +546,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     pause_submit.store(true,std::memory_order_release);
     std::atomic<runtime::PartitionSubmitStatusV1> in_flight_status{};
     std::thread producer([&] {
+      assert(!simulation.request_stop());
       in_flight_status.store(simulation.try_submit(command_event),
           std::memory_order_release);
     });
@@ -549,6 +557,7 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
       std::this_thread::yield();
     assert(submit_entered.load(std::memory_order_acquire));
     assert(!simulation.retire_route_ports());
+    assert(simulation.request_stop());
     const auto during_quiesce=timed_tick();
     assert(during_quiesce.status==runtime::EventLoopTickStatusV1::Idle ||
            during_quiesce.status==runtime::EventLoopTickStatusV1::Progress);
@@ -559,7 +568,14 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(in_flight_status.load(std::memory_order_acquire)==
            runtime::PartitionSubmitStatusV1::WrongThread);
   }
+  if (quiesce_pending_case) {
+    assert(simulation.report_production()==
+           execution_projection::ReportProductionStateV1::Finished);
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Idle);
+  }
   assert(simulation.retire_route_ports());
+  assert(simulation.report_production()==
+         execution_projection::ReportProductionStateV1::Finished);
   assert(simulation.try_submit(command_event)==
          runtime::PartitionSubmitStatusV1::InvalidConfig);
   outbox->stop();
@@ -619,6 +635,8 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
 
   assert(bridge.healthy());
   std::atomic<bool> allow_report_take{false};
+  std::atomic<bool> report_taken{false};
+  std::atomic<bool> allow_projection_publish{false};
   std::atomic<bool> replay_seen{false};
   std::thread ingress_owner([&] {
     assert(report_handoff.bind_consumer()==runtime::QueueStatusV1::Ok);
@@ -628,11 +646,20 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
            std::chrono::steady_clock::now()<deadline)
       std::this_thread::yield();
     assert(allow_report_take.load(std::memory_order_acquire));
+    assert(simulation.report_production()==
+           execution_projection::ReportProductionStateV1::Finished);
     auto received=report_handoff.try_take();
     assert(received.status==runtime::QueueStatusV1::Ok && received.value);
     const auto& report=*received.value;
     assert(bridge.bind_producer()==
            execution_projection::BridgeBindStatusV1::Bound);
+    report_taken.store(true,std::memory_order_release);
+    const auto publish_deadline=std::chrono::steady_clock::now()+
+        std::chrono::seconds(5);
+    while (!allow_projection_publish.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now()<publish_deadline)
+      std::this_thread::yield();
+    assert(allow_projection_publish.load(std::memory_order_acquire));
     execution_flow::DurableIngressSourceRegistry ingress_registry(
         registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
     const auto ingress_manifest=
@@ -802,6 +829,10 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
              !inspect.validated_complete_prefix_cut());
       assert(!execution_flow::capture_active_source_prefix_v1(
           ingress_registry,inspect));
+      if (wrong_session_new_sequence_case) {
+        assert(bridge.fail_producing());
+        assert(!bridge.finish_producing());
+      }
       const auto raw_plan=recovered_outbox.session_bound_unknown_plan_for_raw(
           inspect,*ingress_manifest,ingress_registry);
       assert(raw_plan.has_value()==
@@ -1045,10 +1076,33 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(gap && gap->result.status==
            execution::IngressAppendStatus::SequenceGap && !gap->cut);
     final_recovery.stop();
+    assert(bridge.finish_producing());
+    assert(bridge.finish_producing());
+    assert(bridge.try_publish({})==
+           execution_projection::BridgePublishStatusV1::Closed);
   });
   assert(report_handoff.pending()==1);
+  assert(simulation.request_stop());
+  assert(timed_tick().status==runtime::EventLoopTickStatusV1::Idle);
   allow_report_take.store(true,std::memory_order_release);
+  const auto taken_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!report_taken.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now()<taken_deadline)
+    std::this_thread::yield();
+  assert(report_taken.load(std::memory_order_acquire));
+  assert(report_handoff.pending()==0 && bridge.pending()==0);
+  assert(!bridge.finish_producing());
+  assert(timed_tick().status==runtime::EventLoopTickStatusV1::Idle);
+  allow_projection_publish.store(true,std::memory_order_release);
   ingress_owner.join();
+  if (wrong_session_new_sequence_case) {
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Progress);
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Progress);
+    assert(timed_tick().status==runtime::EventLoopTickStatusV1::Faulted);
+    assert(simulation.faulted() && bridge.pending()==0 &&
+           state->position_lots(1,10,99)==2);
+  }
   if (wrong_session_new_sequence_case || recoverable_raw_case ||
       reconciled_raw_case ||
       wrong_price_raw_case || invalid_execution_raw_case) {
@@ -1073,6 +1127,9 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
          simulation.last_projection_result()->status==
              execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
          bridge.pending()==0 && state->position_lots(1,10,99)==2);
+  assert(timed_tick().status==runtime::EventLoopTickStatusV1::Stopped);
+  assert(simulation.request_stop());
+  assert(timed_tick().status==runtime::EventLoopTickStatusV1::Stopped);
   if (measuring) {
     const auto wall_total_ns=std::chrono::duration_cast<
         std::chrono::nanoseconds>(std::chrono::steady_clock::now()-wall_start).count();
