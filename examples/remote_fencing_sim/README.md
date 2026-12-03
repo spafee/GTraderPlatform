@@ -22,7 +22,7 @@ bin="$(pwd -P)/build-fencing/examples/remote_fencing_sim/gtrader_remote_fencing_
 - A 的 SSH key 固定执行 `restrict,command="/path/to/gtrader_remote_fencing_sim_v1 receive /path/to/lab/authority 11 22 33 101"`。
 - B 的 SSH key 固定执行 `restrict,command="/path/to/gtrader_remote_fencing_sim_v1 receive /path/to/lab/authority 11 22 33 102"`。
 - R 上独立获准的操作员能以实验日志所有者身份运行 `init`、`promote` 和 `state`。这三个操作不通过 writer key 开放。
-- 两台 writer 的 SSH 配置各有一个 `fence-receiver` 别名，分别使用其专属 key，目标均为 R。两者使用预先核验的接收端主机密钥。
+- 两台 writer 的 SSH 配置各有一个 `fence-receiver` 别名，目标均为 R。为每个别名只配置该 writer 的 `IdentityFile`，并使用预先核验的接收端主机密钥。
 
 以下命令中的 `log` 取受限命令绑定的同一个绝对路径。为获得证据，分别记录 R、A、B 的主机与对应 SSH 会话来源、运行提交及各步骤的标准输出和退出码。
 
@@ -40,6 +40,7 @@ bin="$(pwd -P)/build-fencing/examples/remote_fencing_sim/gtrader_remote_fencing_
    submit() {
        printf '%s' "$3" | "$bin" request 11 22 33 "$1" "$2" |
            ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
+               -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlPath=none \
                -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=1 \
                fence-receiver fence-submit
    }

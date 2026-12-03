@@ -1,4 +1,4 @@
-# ADR-0020 远程模拟接收端 fencing
+# ADR-0021 远程模拟接收端 fencing
 
 状态：实验切片。关联 Issue #4。
 
