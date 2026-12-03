@@ -1,0 +1,209 @@
+#include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_policy_v1.hpp>
+#include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
+#ifdef GTRADER_PLUGIN_SHA256_AVAILABLE
+#include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
+#include <fcntl.h>
+#endif
+
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+using namespace gtrader;
+using namespace gtrader::strategy_sim;
+using Mode=DecisionJournalOpenModeV1;
+using Status=StrategyQuoteRolloutStatusV1;
+using Durability=StrategyQuoteDurabilityV1;
+namespace fs=std::filesystem;
+
+constexpr QuoteSourceV1 kSource{1,20,3,7};
+constexpr StrategyIntentConfigV1 kConfig{
+    kSource,10,300,7,99,contracts::Side::Buy,105,4,1000,10,10};
+constexpr RolloutScopeV1 kScope{1,20,3,7,7,99};
+constexpr NormalizedTopOfBookV1 kQuote{
+    kSource,1,7,99,100,101,{2,1,20241128},100,104,2,3};
+constexpr std::size_t kProofBudget=4096;
+
+fs::path schedule(const fs::path& dir,const ArtifactSha256V1& digest,
+    bool include_rollback) {
+  assert(fs::create_directory(dir));
+  DurableRolloutPolicyV1 ledger(dir/"policy.gpr",kScope,
+      RolloutLedgerOpenModeV1::CreateNew);
+  constexpr RolloutStageV1 stages[]={RolloutStageV1::Shadow,
+      RolloutStageV1::OfflineCanaryVetoOnly,RolloutStageV1::BuiltinRollback};
+  fs::path approval;
+  for (std::uint64_t generation=1;generation<=(include_rollback ? 3U : 2U);
+       ++generation) {
+    assert(ledger.append({generation,generation,stages[generation-1],{1,3,1},digest}));
+    const auto proposed=ledger.confirmation_cut();
+    approval=dir/("approval-"+std::to_string(generation)+".gra");
+    assert(proposed && DurableRolloutApprovalV1::publish(approval,*proposed));
+    const auto observed=DurableRolloutApprovalV1::read(approval);
+    assert(observed && observed->generation==generation &&
+           ledger.attach_confirmed_cut(*observed));
+  }
+  return approval;
+}
+
+StrategyQuoteCompletionV1 submit(StrategyQuoteEventLoopV1& loop,
+    std::uint64_t sequence,std::uint64_t observed_at) {
+  auto quote=kQuote;
+  quote.sequence=sequence;
+  quote.exchange_time_ns+=sequence-1;
+  quote.receive_time_ns+=sequence-1;
+  assert(loop.try_submit(quote,observed_at)==runtime::PartitionSubmitStatusV1::Accepted);
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  do {
+    assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+    if (auto completion=loop.try_take()) return *completion;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now()<deadline);
+  std::abort();
+}
+
+void start(StrategyQuoteEventLoopV1& loop,const StrategyQuoteRolloutConfigV1& rollout) {
+  assert(loop.enable_fresh_candidates(kProofBudget) && loop.configure_rollout(rollout));
+  assert(loop.start()==StrategyQuoteStartStatusV1::Ready);
+  assert(loop.bind_owner() && loop.bind_producer());
+}
+
+void check_candidate(const StrategyQuoteCompletionV1& result,std::uint64_t generation,
+    Status expected,bool fresh) {
+  assert(result.durability==Durability::Recorded &&
+         result.decision.status==QuoteDecisionStatusV1::Candidate &&
+         result.decision.intent && result.rollout_generation==generation &&
+         result.rollout_status==expected && result.fresh_candidate.has_value()==fresh);
+}
+
+#ifdef GTRADER_PLUGIN_SHA256_AVAILABLE
+ArtifactSha256V1 digest_of(const fs::path& path) {
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);
+  assert(fd>=0);
+  ArtifactSha256V1 digest{};
+  assert(detail::quote_signal_sha256_fd_v1(fd,digest));
+  assert(::close(fd)==0);
+  return digest;
+}
+
+std::string bytes(const fs::path& path) {
+  std::ifstream input(path,std::ios::binary);
+  assert(input);
+  return {std::istreambuf_iterator<char>(input),{}};
+}
+#endif
+}
+
+int main(int argc,char** argv) {
+  assert(argc==5);
+  const fs::path inverted=argv[1],helper=argv[2];
+  char pattern[]="/tmp/gtrader-owner-rollout-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const fs::path dir(pattern);
+  const auto reference_path=dir/"reference.grf";
+  const contracts::MarketReferenceV1 reference{
+      {1,1,"USD",2},{2,1,"America/New_York"},
+      {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
+  market_reference::DurableMarketReferenceV1 catalog(reference_path);
+  assert(catalog.publish(1,reference)==market_reference::ReferencePublishStatusV1::Published);
+  const auto cut=catalog.current();
+  assert(cut);
+  const auto verify_unavailable=[&](const fs::path& scenario,const fs::path& plugin,
+                                    const ArtifactSha256V1& digest) {
+    const StrategyQuoteRolloutConfigV1 rollout{schedule(scenario,digest,false),plugin,helper};
+    StrategyQuoteEventLoopV1 loop(scenario/"decision.gqd",kConfig,reference_path,
+        Mode::CreateNew,cut,2);
+    start(loop,rollout);
+    assert(submit(loop,1,105).durability==Durability::Recorded);
+    check_candidate(submit(loop,2,106),2,Status::Unavailable,false);
+    assert(!loop.stop());
+  };
+#ifdef GTRADER_PLUGIN_SHA256_AVAILABLE
+  const fs::path matching=argv[3],bad_signal=argv[4];
+  const auto digest=digest_of(inverted);
+  const StrategyQuoteRolloutConfigV1 rollout{schedule(dir/"timeline",digest,true),
+      inverted,helper};
+  const auto decision_path=dir/"decision.gqd";
+  const auto approved=DurableRolloutApprovalV1::read(rollout.approval_path);
+  assert(approved);
+  {
+    auto wrong_config=kConfig;
+    ++wrong_config.source.epoch;
+    const auto wrong_path=dir/"wrong-approval-scope.gqd";
+    StrategyQuoteEventLoopV1 rejected(wrong_path,wrong_config,reference_path,
+        Mode::CreateNew,cut,2);
+    assert(rejected.enable_fresh_candidates(kProofBudget) &&
+           rejected.configure_rollout(rollout));
+    assert(rejected.start()==StrategyQuoteStartStatusV1::Unavailable &&
+           !fs::exists(wrong_path));
+  }
+  {
+    StrategyQuoteEventLoopV1 loop(decision_path,kConfig,reference_path,Mode::CreateNew,cut,2);
+    start(loop,rollout);
+    const auto shadow=submit(loop,1,105);
+    check_candidate(shadow,1,Status::Shadow,true);
+    assert(shadow.shadow_status==StrategyQuoteShadowStatusV1::Disagreement);
+    assert(shadow.fresh_candidate->receipt.matches_rollout(&*approved) &&
+           !shadow.fresh_candidate->receipt.matches_rollout(nullptr));
+    check_candidate(submit(loop,2,106),2,Status::CanaryVetoed,false);
+    check_candidate(submit(loop,3,107),3,Status::Builtin,true);
+    assert(!loop.stop());
+  }
+  const auto committed=bytes(decision_path);
+  {
+    StrategyQuoteEventLoopV1 historical(decision_path,kConfig,reference_path,
+        Mode::RecoverExisting,cut,2);
+    assert(historical.enable_fresh_candidates(kProofBudget));
+    assert(historical.start()==StrategyQuoteStartStatusV1::HistoryOnly &&
+           historical.recovered_prefix().size()==3 &&
+           !historical.bind_owner());
+    assert(!historical.stop() && bytes(decision_path)==committed);
+  }
+  {
+    DurableQuoteDecisionV1 historical(decision_path,kConfig,reference_path,
+        Mode::RecoverExisting);
+    assert(historical.healthy() && historical.requires_rollout() &&
+           historical.candidate_receipt(1) &&
+           !historical.trusted_candidate_receipt(1));
+  }
+  {
+    StrategyQuoteEventLoopV1 loop(decision_path,kConfig,reference_path,
+        Mode::RecoverExisting,cut,2);
+    start(loop,rollout);
+    const auto history=loop.recovered_prefix();
+    assert(history.size()==3 && history[1].quote.sequence==2 && history[1].decision.intent &&
+           history[1].decision.status==QuoteDecisionStatusV1::Candidate && !loop.try_take());
+    const auto replay=submit(loop,2,250);
+    assert(replay.durability==Durability::Replay &&
+           replay.decision.status==QuoteDecisionStatusV1::ReplayCandidate &&
+           replay.evaluation_time_ns==106 && replay.rollout_status==Status::NotEvaluated &&
+           !replay.fresh_candidate);
+    assert(!loop.stop() && bytes(decision_path)==committed);
+  }
+  const auto mismatched=digest_of(matching);
+  assert(digest!=mismatched);
+  verify_unavailable(dir/"wrong-digest",inverted,mismatched);
+  verify_unavailable(dir/"invalid-plugin-result",bad_signal,digest_of(bad_signal));
+  {
+    const StrategyQuoteRolloutConfigV1 allowed{
+        schedule(dir/"allow",digest_of(matching),false),matching,helper};
+    StrategyQuoteEventLoopV1 loop(dir/"allow.gqd",kConfig,reference_path,Mode::CreateNew,cut,2);
+    start(loop,allowed);
+    assert(submit(loop,1,105).durability==Durability::Recorded);
+    check_candidate(submit(loop,2,106),2,Status::CanaryAllowed,true);
+    assert(!loop.stop());
+  }
+#else
+  ArtifactSha256V1 unavailable{};
+  unavailable.fill(1);
+  verify_unavailable(dir/"no-sha256",inverted,unavailable);
+#endif
+  fs::remove_all(dir);
+}

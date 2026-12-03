@@ -343,6 +343,31 @@ bool DurableRolloutPolicyV1::attach_confirmed_cut(
   confirmed_generation_=confirmed.generation;
   return true;
 }
+bool DurableRolloutPolicyV1::verifies_cut(const RolloutConfirmationCutV1& confirmed) {
+  const auto bytes=confirmed.prefix.size();
+  if (!confirmed.path.is_absolute() ||
+      confirmed.path.native().find('\0')!=std::filesystem::path::string_type::npos ||
+      bytes<kFrameSize || bytes>kMaxFrames*kFrameSize || bytes%kFrameSize)
+    return false;
+  const int fd=::open(confirmed.path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  if (fd<0) return false;
+  struct HeldFile {
+    int fd;
+    ~HeldFile() { ::close(fd); }
+  } held{fd};
+  const auto matches_file=[&] {
+    struct stat info{};
+    return same_file(held.fd,confirmed.path) && ::fstat(held.fd,&info)==0 &&
+        info.st_size==static_cast<off_t>(bytes) &&
+        static_cast<std::uint64_t>(info.st_dev)==confirmed.device &&
+        static_cast<std::uint64_t>(info.st_ino)==confirmed.inode;
+  };
+  if (!matches_file()) return false;
+  Bytes observed(bytes);
+  return runtime::journal_read_exact_v1(held.fd,0,observed.data(),bytes) &&
+      observed==confirmed.prefix && matches_file();
+}
+
 std::optional<RolloutPolicyV1> DurableRolloutPolicyV1::policy_for(
     std::uint64_t quote_sequence) const {
   if (!quote_sequence || !bytes_match())

@@ -43,6 +43,7 @@ struct RolloutConfirmationCutV1 {
   std::filesystem::path path;
   std::uint64_t device{},inode{},generation{};
   std::vector<std::uint8_t> prefix;
+  bool operator==(const RolloutConfirmationCutV1&) const = default;
 };
 
 // Storage-only policy history. A separate caller approval binds a verified
@@ -75,6 +76,8 @@ public:
   // A verified proposal for the caller's separate approval record.
   [[nodiscard]] std::optional<RolloutConfirmationCutV1> confirmation_cut() const;
   [[nodiscard]] bool attach_confirmed_cut(const RolloutConfirmationCutV1& confirmed);
+  // Workers can verify retained approval bytes while Strategy holds the lock.
+  [[nodiscard]] static bool verifies_cut(const RolloutConfirmationCutV1& confirmed);
   [[nodiscard]] std::optional<RolloutPolicyV1> policy_for(
       std::uint64_t quote_sequence) const;
 };

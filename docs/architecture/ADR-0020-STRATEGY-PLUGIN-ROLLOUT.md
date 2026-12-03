@@ -86,3 +86,24 @@ policy selection, including when a same-generation file holds a different
 artifact identity. Successful append also remains history only until the
 caller supplies its confirmed cut. Earlier quote sequences retain their
 previously confirmed policy while attachment is pending in that process.
+
+An operator can publish a distinct, immutable GPA1 approval file from an
+exact GPR1 cut. The Strategy worker selects that file before startup and
+verifies the scope and ledger bytes. The schedule is frozen for the
+worker's lifetime. A rollout update selects a newly approved file at a
+controlled restart. Within an approved schedule, the built-in rollback
+stage takes effect at its configured quote sequence.
+
+In Shadow, the helper's result is observed and the built-in candidate
+remains eligible. An offline canary can veto an existing candidate or
+allow it. A missing result prevents a fresh route receipt for the selected
+candidate. QD1 continues recording the original built-in decision, including
+after a veto. A rollout-governed QD1 header identifies the route restriction.
+Historical inspection can read this journal, and a fresh route requires
+an approved live receipt. Older readers reject the new header kind.
+
+The receipt binds the approved ledger cut. The partition owner verifies
+the binding before submitting a new command. The storage worker compares
+the approved bytes and current ledger identity before Ready, Claim and
+economic admission. This integration uses trusted local artifacts and
+simulated routes.

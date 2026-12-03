@@ -1,5 +1,6 @@
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
+#include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
 
 #include <limits>
@@ -8,6 +9,13 @@
 namespace gtrader::strategy_sim {
 namespace {
 using runtime::QueueStatusV1;
+
+StrategyQuoteShadowStatusV1 shadow_comparison(
+    std::optional<bool> signal,bool candidate) noexcept {
+  using Status=StrategyQuoteShadowStatusV1;
+  if (!signal) return Status::Unavailable;
+  return *signal==candidate ? Status::Agreement : Status::Disagreement;
+}
 
 StrategyQuoteShadowStatusV1 compare_shadow(
     const StrategyQuoteShadowConfigV1& cohort,QuoteSignalPluginV1* plugin,
@@ -21,16 +29,81 @@ StrategyQuoteShadowStatusV1 compare_shadow(
       quote.sequence>cohort.last_sequence ||
       (quote.sequence-cohort.first_sequence)%cohort.every_nth!=0)
     return Status::Skipped;
-  if (!plugin) return Status::Unavailable;
-  const auto shadow_signal=plugin->evaluate(quote,config,result.evaluation_time_ns);
-  if (!shadow_signal) return Status::Unavailable;
-  return *shadow_signal==result.decision.intent.has_value() ?
-      Status::Agreement : Status::Disagreement;
+  const auto shadow_signal=plugin
+      ? plugin->evaluate(quote,config,result.evaluation_time_ns) : std::nullopt;
+  return shadow_comparison(shadow_signal,result.decision.intent.has_value());
 }
+
+class ApprovedQuoteRollout {
+  std::optional<DurableRolloutPolicyV1> ledger_;
+  std::shared_ptr<const RolloutConfirmationCutV1> confirmation_;
+  std::unique_ptr<QuoteSignalPluginV1> plugin_;
+  std::optional<ArtifactSha256V1> artifact_;
+public:
+  bool open(const StrategyQuoteRolloutConfigV1& config,
+            const StrategyIntentConfigV1& strategy) {
+    auto observed=DurableRolloutApprovalV1::read(config.approval_path);
+    if (!observed) return false;
+    const auto& source=strategy.source;
+    ledger_.emplace(observed->path,RolloutScopeV1{source.tenant,source.feed,
+        source.partition,source.epoch,strategy.venue,strategy.instrument},
+        RolloutLedgerOpenModeV1::RecoverExisting,observed);
+    if (ledger_->status()!=RolloutLedgerStatusV1::Ready) return false;
+    confirmation_=std::make_shared<const RolloutConfirmationCutV1>(std::move(*observed));
+    return true;
+  }
+
+  const auto& confirmation() const noexcept { return confirmation_; }
+
+  bool allows_candidate(const StrategyQuoteRolloutConfigV1& config,
+      const StrategyIntentConfigV1& strategy,const NormalizedTopOfBookV1& quote,
+      StrategyQuoteCompletionV1& result) {
+    using Status=StrategyQuoteRolloutStatusV1;
+    if (result.durability!=StrategyQuoteDurabilityV1::Recorded ||
+        (result.decision.status!=QuoteDecisionStatusV1::Candidate &&
+         result.decision.status!=QuoteDecisionStatusV1::NoSignal))
+      return false;
+    const auto policy=ledger_->policy_for(quote.sequence);
+    if (!policy) {
+      result.rollout_status=Status::Unavailable;
+      return false;
+    }
+    result.rollout_generation=policy->generation;
+    const bool candidate=result.decision.intent.has_value();
+    const bool shadow=policy->stage==RolloutStageV1::Shadow;
+    if (!cohort_selects(*policy,quote.sequence) || (!candidate && !shadow)) {
+      result.rollout_status=Status::Builtin;
+      return candidate;
+    }
+    const auto& digest=policy->expected_artifact_sha256;
+    if (!plugin_ || artifact_!=digest) {
+      plugin_=QuoteSignalPluginV1::load(config.trusted_plugin_path,
+          config.trusted_helper_path,{true,digest});
+      artifact_=digest;
+    }
+    const auto selected=plugin_ ? plugin_->evaluate(
+        quote,strategy,result.evaluation_time_ns) : std::nullopt;
+    if (ledger_->policy_for(quote.sequence)!=policy) {
+      result.rollout_status=Status::Unavailable;
+      return false;
+    }
+    if (shadow) {
+      result.rollout_status=Status::Shadow;
+      result.shadow_status=shadow_comparison(selected,candidate);
+      return candidate;
+    }
+    if (!selected) {
+      result.rollout_status=Status::Unavailable;
+      return false;
+    }
+    result.rollout_status=*selected ? Status::CanaryAllowed : Status::CanaryVetoed;
+    return *selected;
+  }
+};
 
 StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
     std::uint64_t submission_id,const NormalizedTopOfBookV1& quote,
-    std::uint64_t evaluation_time_ns,std::size_t max_candidate_prefix_bytes) {
+    std::uint64_t evaluation_time_ns) {
   const auto start=std::chrono::steady_clock::now();
   const auto before=journal.size();
   StrategyQuoteCompletionV1 result{submission_id,quote.sequence,
@@ -52,13 +125,6 @@ StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
         saved->decision.status==result.decision.status &&
         saved->decision.reason==result.decision.reason) {
       result.durability=StrategyQuoteDurabilityV1::Recorded;
-      if (max_candidate_prefix_bytes &&
-          result.decision.status==QuoteDecisionStatusV1::Candidate) {
-        auto receipt=journal.trusted_candidate_receipt(before,max_candidate_prefix_bytes);
-        if (receipt)
-          result.fresh_candidate.emplace(
-              StrategyQuoteCandidateV1{before,std::move(*receipt)});
-      }
     }
   }
   if (result.durability==StrategyQuoteDurabilityV1::Unresolved &&
@@ -98,13 +164,24 @@ bool StrategyQuoteEventLoopV1::enable_fresh_candidates(
   return true;
 }
 
+bool StrategyQuoteEventLoopV1::configure_rollout(StrategyQuoteRolloutConfigV1 config) {
+  if (shadow_ ||
+      startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::NotStarted ||
+      stop_requested_.load(std::memory_order_acquire) ||
+      !config.approval_path.is_absolute() || !config.trusted_plugin_path.is_absolute() ||
+      !config.trusted_helper_path.is_absolute()) return false;
+  rollout_=std::move(config);
+  return true;
+}
+
 StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   using Status=StrategyQuoteStartStatusV1;
   if (stop_requested_.load(std::memory_order_acquire))
     return Status::Unavailable;
   auto status=startup_.load(std::memory_order_acquire);
   if (status!=Status::NotStarted) return status;
-  if (!executor_.healthy() || !input_.valid()) return Status::InvalidConfig;
+  if (!executor_.healthy() || !input_.valid() ||
+      (rollout_ && !max_candidate_prefix_bytes_)) return Status::InvalidConfig;
   if (shadow_ && (!shadow_->first_sequence || !shadow_->every_nth ||
                   shadow_->last_sequence<shadow_->first_sequence))
     return Status::InvalidConfig;
@@ -273,8 +350,14 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
     startup_.notify_one();
   };
   try {
+    ApprovedQuoteRollout rollout;
+    if (rollout_ && !rollout.open(*rollout_,config_)) {
+      signal(Status::Unavailable);
+      return;
+    }
     DurableQuoteDecisionV1 journal(path_,config_,reference_path_,mode_,
-        mode_==DecisionJournalOpenModeV1::CreateNew ? cut_ : std::nullopt,sync_);
+        mode_==DecisionJournalOpenModeV1::CreateNew ? cut_ : std::nullopt,
+        sync_,{},{},rollout_.has_value());
     if (!journal.healthy()) {
       signal(Status::Unavailable);
       return;
@@ -285,6 +368,10 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       return;
     }
     recovered_=std::move(*prefix);
+    if (journal.requires_rollout()!=rollout_.has_value()) {
+      signal(Status::HistoryOnly);
+      return;
+    }
     if ((!recovered_.empty() &&
          recovered_.back().decision.status==QuoteDecisionStatusV1::Unavailable) ||
         !cut_ || !journal.attach_current_cut(*cut_)) {
@@ -323,8 +410,21 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
         break;
       }
       const auto& command=*pending.value;
-      auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns,
-                         max_candidate_prefix_bytes_);
+      auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns);
+      const bool approved=!rollout_ ||
+          rollout.allows_candidate(*rollout_,config_,command.quote,result);
+      if (approved && max_candidate_prefix_bytes_ &&
+          result.durability==StrategyQuoteDurabilityV1::Recorded &&
+          result.decision.status==QuoteDecisionStatusV1::Candidate) {
+        const auto started=std::chrono::steady_clock::now();
+        const auto index=journal.size()-1;
+        auto receipt=journal.mint_candidate_receipt(
+            index,max_candidate_prefix_bytes_,rollout.confirmation());
+        if (receipt)
+          result.fresh_candidate.emplace(
+              StrategyQuoteCandidateV1{index,std::move(*receipt)});
+        result.worker_elapsed+=std::chrono::steady_clock::now()-started;
+      }
       if (shadow_)
         result.shadow_status=compare_shadow(*shadow_,plugin.get(),config_,command.quote,result);
       const bool terminal=result.decision.status==QuoteDecisionStatusV1::Unavailable;

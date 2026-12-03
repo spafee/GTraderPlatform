@@ -114,6 +114,10 @@ Grc2RouteOutboxV1::candidate_receipt(
     if (found==live_proofs_.end()) return std::nullopt;
     proof=&found->second;
   }
+  const auto& approved=live_candidates_->approved_rollout;
+  if (!proof->matches_rollout(approved ? &*approved : nullptr) ||
+      (approved && !strategy_sim::DurableRolloutPolicyV1::verifies_cut(*approved)))
+    return std::nullopt;
   auto receipt=strategy_sim::DurableQuoteDecisionV1::read_candidate_prefix(
       live_candidates_->decision_path,live_candidates_->config,
       live_candidates_->reference_path,*proof);
@@ -126,6 +130,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session,
     const strategy_sim::TrustedDurableCandidateReceiptV1* proof) const {
+  if (decisions_ && decisions_->requires_rollout()) return std::nullopt;
   const auto& ack=permit.ack();
   const auto& record=ack.record;
   const auto& command=record.command;

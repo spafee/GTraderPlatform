@@ -1839,6 +1839,26 @@ int main(int argc,char** argv) {
       strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
   assert(recovered_decisions.healthy() &&
          recovered_decisions.verifies_candidate(*candidate));
+  {
+    const auto governed_path=dir/"rollout-audit.gqd";
+    using Mode=strategy_sim::DecisionJournalOpenModeV1;
+    {
+      strategy_sim::DurableQuoteDecisionV1 recorded(governed_path,decision_config,
+          dir/"reference.grf",Mode::CreateNew,*recovered_reference,{},{},{},true);
+      assert(recorded.healthy() && recorded.evaluate(quote,105).intent &&
+             recorded.evaluate(next_quote,106).intent);
+    }
+    strategy_sim::DurableQuoteDecisionV1 governed(governed_path,decision_config,
+        dir/"reference.grf",Mode::RecoverExisting);
+    assert(governed.healthy() && governed.requires_rollout() &&
+           governed.candidate_receipt(1));
+    execution_projection::Grc2RouteOutboxV1 historical_outbox(
+        dir/"rollout-audit.gro2",grc2_path,active_ingress,anchor,*recovered_reference,
+        governed,*manifest,registry,ems::Gro2WalOpenModeV1::CreateIfMissing);
+    assert(historical_outbox.healthy() && historical_outbox.enqueue_ready(
+        86,*admitted.route_permit,1,31)==ems::Gro2ReadyStatusV1::Unavailable &&
+        !historical_outbox.ready(86) && !historical_outbox.unknown(86));
+  }
   execution_projection::Grc2RouteOutboxV1 wrong_path(
       dir/"wrong.gro2",dir/"wrong.grc2",active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,

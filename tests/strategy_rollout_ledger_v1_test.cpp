@@ -79,6 +79,8 @@ int main() {
     assert(!cohort_selects(*ledger.policy_for(9),9));
     assert(ledger.append(policy(4,11,Shadow,artifact(0x6b))));
     latest_cut=confirm(ledger,4);
+    assert(DurableRolloutPolicyV1::verifies_cut(*latest_cut));
+    assert(!DurableRolloutPolicyV1::verifies_cut(*prior_cut));
   }
   {
     DurableRolloutPolicyV1 no_witness(path,kScope,Recover);
@@ -168,6 +170,7 @@ int main() {
     assert(intended && ::stat(intended_path.c_str(),&after)==0 &&
            before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
            before.st_size==after.st_size);
+    assert(!DurableRolloutPolicyV1::verifies_cut(*intended_cut));
     DurableRolloutPolicyV1 rebound(intended_path,kScope,Recover,intended_cut);
     assert(rebound.status()==RolloutLedgerStatusV1::Unacknowledged);
     assert(!rebound.policy_for(3));

@@ -286,11 +286,13 @@ if(GTRADER_PLUGIN_SHA256_AVAILABLE)
     GTRADER_PLUGIN_SHA256_AVAILABLE)
 endif()
 add_library(gtrader_strategy_rollout_ledger STATIC
-  applications/strategy_sim/src/durable_rollout_policy_v1.cpp)
+  applications/strategy_sim/src/durable_rollout_policy_v1.cpp
+  applications/strategy_sim/src/durable_rollout_approval_v1.cpp)
 target_include_directories(gtrader_strategy_rollout_ledger PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_rollout_ledger PUBLIC
   GTraderRuntime::runtime)
+target_link_libraries(gtrader_strategy_sim PRIVATE gtrader_strategy_rollout_ledger)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_strategy_rollout_ledger PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -893,6 +895,37 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME strategy_rollout_ledger_v1
     COMMAND gtrader_strategy_rollout_ledger_v1_test)
+  add_executable(gtrader_strategy_rollout_approval_v1_test
+    tests/strategy_rollout_approval_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_rollout_approval_v1_test PRIVATE
+    gtrader_strategy_rollout_ledger)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_rollout_approval_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME strategy_rollout_approval_v1
+    COMMAND gtrader_strategy_rollout_approval_v1_test)
+  add_executable(gtrader_strategy_quote_rollout_v1_test
+    tests/strategy_quote_rollout_v1_test.cpp)
+  target_link_libraries(gtrader_strategy_quote_rollout_v1_test PRIVATE
+    gtrader_strategy_sim gtrader_strategy_rollout_ledger gtrader_quote_plugin_sha256)
+  if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+    target_compile_definitions(gtrader_strategy_quote_rollout_v1_test PRIVATE
+      GTRADER_PLUGIN_SHA256_AVAILABLE)
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_strategy_quote_rollout_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_dependencies(gtrader_strategy_quote_rollout_v1_test
+    gtrader_quote_plugin_inverted gtrader_quote_plugin_helper_v1
+    gtrader_quote_plugin_matching gtrader_quote_plugin_bad_signal)
+  add_test(NAME strategy_quote_rollout_v1
+    COMMAND gtrader_strategy_quote_rollout_v1_test
+      $<TARGET_FILE:gtrader_quote_plugin_inverted>
+      $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
+      $<TARGET_FILE:gtrader_quote_plugin_matching>
+      $<TARGET_FILE:gtrader_quote_plugin_bad_signal>)
   add_executable(gtrader_spsc_migration_benchmark
     tests/spsc_migration_benchmark.cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
