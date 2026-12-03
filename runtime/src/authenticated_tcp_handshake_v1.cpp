@@ -122,7 +122,9 @@ bool make_mac(const TcpAuthSourceV1& source, std::string_view label,
   return success;
 }
 
-std::unique_ptr<TcpAuthSessionV1> authenticate(
+}  // namespace
+
+std::unique_ptr<TcpAuthSessionV1> authenticate_tcp_v1_impl(
     int descriptor, const TcpAuthSourceV1& source,
     Clock::time_point deadline, bool server) noexcept {
   OwnedFd owned{descriptor};
@@ -186,16 +188,17 @@ std::unique_ptr<TcpAuthSessionV1> authenticate(
     return nullptr;
   }
   auto session = std::unique_ptr<TcpAuthSessionV1>(
-      new (std::nothrow) TcpAuthSessionV1(descriptor, session_key));
+      new (std::nothrow) TcpAuthSessionV1(descriptor, session_key, source, server));
   detail::tcp_auth_clear_v1(session_key.data(), session_key.size());
   if (session) owned.descriptor = -1;
   return session;
 }
-}  // namespace
-
 TcpAuthSessionV1::TcpAuthSessionV1(
-    int descriptor, const std::array<std::uint8_t, 32>& session_key) noexcept
-    : port_(descriptor), session_key_(session_key) {}
+    int descriptor, const std::array<std::uint8_t, 32>& session_key,
+    const TcpAuthSourceV1& source, bool server_role) noexcept
+    : port_(descriptor), session_key_(session_key),
+      source_{source.tenant_id, source.partition_key, source.producer_id,
+              source.source_epoch, source.kind, {}}, server_role_(server_role) {}
 
 TcpAuthSessionV1::~TcpAuthSessionV1() {
   detail::tcp_auth_clear_v1(session_key_.data(), session_key_.size());
@@ -204,12 +207,12 @@ TcpAuthSessionV1::~TcpAuthSessionV1() {
 std::unique_ptr<TcpAuthSessionV1> authenticate_tcp_client_v1(
     int descriptor, const TcpAuthSourceV1& source,
     Clock::time_point deadline) noexcept {
-  return authenticate(descriptor, source, deadline, false);
+  return authenticate_tcp_v1_impl(descriptor, source, deadline, false);
 }
 
 std::unique_ptr<TcpAuthSessionV1> authenticate_tcp_server_v1(
     int descriptor, const TcpAuthSourceV1& source,
     Clock::time_point deadline) noexcept {
-  return authenticate(descriptor, source, deadline, true);
+  return authenticate_tcp_v1_impl(descriptor, source, deadline, true);
 }
 }  // namespace gtrader::runtime

@@ -18,6 +18,7 @@ include(GNUInstallDirs)
 add_library(gtrader_partition_runtime STATIC
   src/in_memory_partition_executor_v1.cpp
   src/authenticated_tcp_handshake_v1.cpp
+  src/authenticated_tcp_port_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
   src/in_process_message_bus_v1.cpp
   src/hot_path_io_guard_v1.cpp
@@ -124,6 +125,19 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   target_compile_options(gtrader_authenticated_tcp_handshake_v1_test PRIVATE -UNDEBUG)
   add_test(NAME authenticated_tcp_handshake_v1
     COMMAND gtrader_authenticated_tcp_handshake_v1_test)
+  add_executable(gtrader_authenticated_tcp_port_v1_test
+    tests/authenticated_tcp_port_v1_test.cpp)
+  target_link_libraries(gtrader_authenticated_tcp_port_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_include_directories(gtrader_authenticated_tcp_port_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  if(GTRADER_RUNTIME_TCP_AUTH_CRYPTO AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_compile_definitions(gtrader_authenticated_tcp_port_v1_test PRIVATE
+      GTRADER_TCP_AUTH_CRYPTO_AVAILABLE=1)
+  endif()
+  target_compile_options(gtrader_authenticated_tcp_port_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME authenticated_tcp_port_v1
+    COMMAND gtrader_authenticated_tcp_port_v1_test)
   add_executable(gtrader_tcp_auth_crypto_v1_test
     tests/tcp_auth_crypto_v1_test.cpp)
   target_include_directories(gtrader_tcp_auth_crypto_v1_test PRIVATE
