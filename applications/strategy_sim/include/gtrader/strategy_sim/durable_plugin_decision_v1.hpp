@@ -15,6 +15,9 @@
 
 namespace gtrader::strategy_sim {
 
+struct StrategyIntentConfigV1;
+class TrustedDurableQuoteRecordReceiptV1;
+
 struct PluginDecisionBindingV1 {
   RolloutScopeV1 scope;
   std::filesystem::path qd_path;
@@ -89,5 +92,17 @@ public:
       const PluginDecisionBindingV1& binding,
       const TrustedPromotedDecisionReceiptV1& trusted);
 };
+
+// Verify both independently acknowledged prefixes and replay the built-in QD1
+// decision before accepting the promoted logical candidate. Route admission
+// must repeat this read at each Ready/Claim boundary.
+[[nodiscard]] std::optional<PluginDecisionOutcomeV1>
+read_promoted_candidate_pair_v1(
+    const std::filesystem::path& promotion_path,
+    const PluginDecisionBindingV1& binding,
+    const StrategyIntentConfigV1& config,
+    const std::filesystem::path& reference_path,
+    const TrustedPromotedDecisionReceiptV1& promoted,
+    const TrustedDurableQuoteRecordReceiptV1& raw);
 
 } // namespace gtrader::strategy_sim

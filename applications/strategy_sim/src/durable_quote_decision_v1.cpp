@@ -618,7 +618,8 @@ DurableQuoteDecisionV1::read_quote_record_prefix(
       !proof.writer->active.load(std::memory_order_acquire))
     return std::nullopt;
   return VerifiedDurableQuoteRecordV1{
-      proof.record_index,proof.frame_crc,*selected,proof.reference};
+      proof.device,proof.inode,proof.record_index,proof.frame_crc,
+      *selected,proof.reference};
 }
 
 std::optional<TrustedDurableCandidateReceiptV1>

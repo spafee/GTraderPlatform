@@ -94,6 +94,7 @@ public:
 };
 
 struct VerifiedDurableQuoteRecordV1 {
+  std::uint64_t device{},inode{};
   std::uint64_t record_index{};
   std::uint32_t frame_crc{};
   DurableQuoteDecisionRecordV1 record;

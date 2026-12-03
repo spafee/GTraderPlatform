@@ -1,0 +1,59 @@
+#include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+
+namespace gtrader::strategy_sim {
+namespace {
+bool same_intent(const contracts::ExecutionIntentV1& a,
+                 const contracts::ExecutionIntentV1& b) noexcept {
+  return a.intent_id==b.intent_id && a.tenant_id==b.tenant_id &&
+      a.account_id==b.account_id && a.book_id==b.book_id &&
+      a.venue_id==b.venue_id && a.instrument_id==b.instrument_id &&
+      a.side==b.side && a.limit_price_ticks==b.limit_price_ticks &&
+      a.open_quantity_lots==b.open_quantity_lots &&
+      a.risk_admission_token==b.risk_admission_token;
+}
+bool same_outcome(const PluginDecisionOutcomeV1& a,
+                  const PluginDecisionOutcomeV1& b) noexcept {
+  return a.qd_index==b.qd_index && a.qd_frame_crc==b.qd_frame_crc &&
+      a.quote_sequence==b.quote_sequence &&
+      a.evaluation_time_ns==b.evaluation_time_ns &&
+      a.rollout_generation==b.rollout_generation && a.signal==b.signal &&
+      a.intent && b.intent && same_intent(*a.intent,*b.intent);
+}
+}
+
+std::optional<PluginDecisionOutcomeV1> read_promoted_candidate_pair_v1(
+    const std::filesystem::path& promotion_path,
+    const PluginDecisionBindingV1& binding,
+    const StrategyIntentConfigV1& config,
+    const std::filesystem::path& reference_path,
+    const TrustedPromotedDecisionReceiptV1& promoted,
+    const TrustedDurableQuoteRecordReceiptV1& raw) {
+  if (!promoted.fingerprint() || binding.qd_path.empty()) return {};
+  const auto original=DurableQuoteDecisionV1::read_quote_record_prefix(
+      binding.qd_path,config,reference_path,raw);
+  const auto outcome=DurablePluginDecisionV1::read_candidate_prefix(
+      promotion_path,binding,promoted);
+  if (!original || !outcome ||
+      original->device!=binding.qd_device ||
+      original->inode!=binding.qd_inode ||
+      original->record_index!=outcome->qd_index ||
+      original->frame_crc!=outcome->qd_frame_crc ||
+      original->record.quote.sequence!=outcome->quote_sequence ||
+      original->record.evaluation_time_ns!=outcome->evaluation_time_ns)
+    return {};
+  const auto derived=derive_promoted_quote_decision_v1(
+      config,original->record.quote,original->record.decision,outcome->signal);
+  const auto second=DurablePluginDecisionV1::read_candidate_prefix(
+      promotion_path,binding,promoted);
+  if (derived.status!=QuoteDecisionStatusV1::Candidate ||
+      !derived.intent || !outcome->intent ||
+      !same_intent(*derived.intent,*outcome->intent) ||
+      !promoted.matches_candidate(outcome->qd_index,*derived.intent) ||
+      !DurableQuoteDecisionV1::read_quote_record_prefix(
+          binding.qd_path,config,reference_path,raw) ||
+      !second || !same_outcome(*second,*outcome))
+    return {};
+  return outcome;
+}
+} // namespace gtrader::strategy_sim
