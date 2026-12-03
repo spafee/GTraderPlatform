@@ -82,8 +82,9 @@ process. It is not installed or wired to a business owner: artifact digest
 pinning and durable rollout are still required.
 An internal `PluginProcessV1` preview now supplies bounded host supervision
 for tests: it rejects owner hot-path calls, starts the helper with an empty
-environment and closed inherited descriptors, enforces a monotonic deadline,
-and terminates an unsuccessful child. It does not yet authenticate the module
+environment and closed inherited descriptors, bounds the read/wait phase by
+a monotonic deadline, and terminates an unsuccessful child. The POSIX spawn
+call itself is outside that deadline. It does not yet authenticate the module
 digest or bind a rollout approval, so no business module uses it.
 
 `StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
