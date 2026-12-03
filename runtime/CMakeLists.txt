@@ -42,6 +42,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
     include/gtrader/runtime/in_memory_partition_executor_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
+  install(FILES README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
   install(EXPORT GTraderRuntimeTargets
     NAMESPACE GTraderRuntime::
     DESTINATION "${runtime_package_dir}")
@@ -55,6 +56,24 @@ if(GTRADER_RUNTIME_INSTALL)
     "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfigVersion.cmake"
     DESTINATION "${runtime_package_dir}")
+endif()
+
+if(runtime_standalone AND GTRADER_RUNTIME_INSTALL)
+  set(runtime_package_arch "${CMAKE_SYSTEM_PROCESSOR}")
+  if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    string(REPLACE ";" "_" runtime_package_arch "${CMAKE_OSX_ARCHITECTURES}")
+  endif()
+  set(CPACK_GENERATOR TGZ)
+  set(CPACK_PACKAGE_NAME GTraderRuntime)
+  set(CPACK_PACKAGE_CHECKSUM SHA256)
+  set(runtime_archive_basename
+    "GTraderRuntime-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${runtime_package_arch}")
+  set(CPACK_PACKAGE_FILE_NAME "${runtime_archive_basename}")
+  set(CPACK_PROJECT_CONFIG_FILE
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeCPackConfig.cmake")
+  configure_file(cmake/GTraderRuntimeCPackConfig.cmake.in
+    "${CPACK_PROJECT_CONFIG_FILE}" @ONLY)
+  include(CPack)
 endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
@@ -73,13 +92,21 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     add_test(NAME "${test_name}" COMMAND gtrader_${test_name}_test)
   endforeach()
   if(GTRADER_RUNTIME_INSTALL)
-    add_test(NAME trading_runtime_installed_consumer COMMAND "${CMAKE_COMMAND}"
-      "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
-      "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer"
-      "-Dpackage_dir=${runtime_package_dir}"
-      "-Dconfig=$<CONFIG>"
-      "-Dgenerator=${CMAKE_GENERATOR}"
-      "-Dcompiler=${CMAKE_CXX_COMPILER}"
-      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_installed_consumer.cmake")
+    function(add_runtime_consumer_test name stage)
+      add_test(NAME "${name}" COMMAND "${CMAKE_COMMAND}"
+        "-Dstage=${stage}"
+        "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
+        "-Dconsumer_source=${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer"
+        "-Dpackage_dir=${runtime_package_dir}"
+        "-Dconfig=$<CONFIG>"
+        "-Dgenerator=${CMAKE_GENERATOR}"
+        "-Dcompiler=${CMAKE_CXX_COMPILER}"
+        "-Darchive_basename=${runtime_archive_basename}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_installed_consumer.cmake")
+    endfunction()
+    add_runtime_consumer_test(trading_runtime_installed_consumer install)
+    if(runtime_standalone)
+      add_runtime_consumer_test(trading_runtime_release_archive archive)
+    endif()
   endif()
 endif()

@@ -23,6 +23,18 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /absolute/path/to/gtrader-runtime
 ```
 
+## Create a release archive
+
+```sh
+cpack --config build/CPackConfig.cmake -C Release -B dist
+```
+
+The TGZ contains the SDK installation tree. CPack places its SHA-256 checksum
+alongside the archive. Unpack it and use the extracted directory as the
+package prefix.
+
+## Consume the SDK
+
 A consumer can link the installed target using its package prefix via
 `-DCMAKE_PREFIX_PATH=/absolute/path/to/gtrader-runtime`.
 
@@ -42,7 +54,8 @@ when the caller specifies one.
 See [the sample consumer](tests/consumer/main.cpp) for a queue delivering an
 event to a partition event loop. A CTest case installs the SDK, moves the
 installation prefix, then builds and runs that consumer using the moved
-package. The queue is volatile. Keep its producer and consumer bound to their
+package. A second test verifies the archive checksum, unpacks the SDK and
+runs the same consumer against the extracted files. The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
 nonblocking. Plugins, persistent replay, cross-host fencing and ABI stability
