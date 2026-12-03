@@ -129,6 +129,8 @@ void partial_writes_and_reads() {
 
 void unix_process_boundary() {
   const auto pair=unix_pair();
+  // Adopt while the peer is connected so the child can exit before receive.
+  StreamMessagePortV1 receiver(pair[1]);
   const auto producer=::fork();
   assert(producer>=0);
   if (producer==0) {
@@ -140,14 +142,13 @@ void unix_process_boundary() {
     ::_exit(0);
   }
   assert(::close(pair[0])==0);
-  StreamMessagePortV1 receiver(pair[1]);
+  int status{};
+  assert(::waitpid(producer,&status,0)==producer &&
+         WIFEXITED(status) && WEXITSTATUS(status)==0);
   const auto receive=[&] { return receiver.poll_receive().status; };
   assert(wait_for<Status>(receive,Status::Pending,Status::WouldBlock)==Status::Message);
   assert(std::ranges::equal(receiver.poll_receive().message.payload,kPayload));
   assert(receiver.release_received());
-  int status{};
-  assert(::waitpid(producer,&status,0)==producer &&
-         WIFEXITED(status) && WEXITSTATUS(status)==0);
   assert(receiver.poll_receive().status==Status::Closed);
 }
 
