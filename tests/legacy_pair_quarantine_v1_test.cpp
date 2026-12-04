@@ -221,6 +221,10 @@ int main() {
     assert(reader.healthy() && reader.entries().size()==2);
     assert(reader.entries()[0].original_path==
            std::filesystem::absolute(pair_path).lexically_normal());
+    assert(reader.entries()[0].disposition==
+           execution_flow::LegacyPairDispositionV1::NeedsReconciliation);
+    assert(reader.entries()[0].pair_version==1 &&
+           reader.entries()[1].pair_version==2);
     const auto cut=reader.file_cut();
     struct stat inventory_stat{};
     assert(cut && ::lstat(inventory_path.c_str(),&inventory_stat)==0);

@@ -91,6 +91,7 @@ public:
     return path_;
   }
   [[nodiscard]] bool checkpointed() const noexcept { return checkpointed_; }
+  [[nodiscard]] std::uint16_t version() const noexcept { return version_; }
   [[nodiscard]] PairRecoveryStatus recovery_status() const noexcept {
     return status_;
   }
