@@ -5,6 +5,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -130,12 +131,13 @@ int main() {
          unchanged_order->external==4 && unchanged_order->cancelled==0);
   execution_projection::AppliedIngressProjectionV1 projection(
       state,stream,file);
-  execution_projection::OwnedIngressBridgeV1 bridge(3);
+  execution_projection::OwnedIngressBridgeV1 bridge(2);
   assert(bridge.healthy());
   assert(bridge.bind_authority(projection)==
          execution_projection::BridgeBindStatusV1::Bound);
   std::optional<execution_projection::ResolvedIngressEventV1> resolved_cancel;
   std::optional<execution_projection::ResolvedIngressEventV1> resolved_next;
+  std::atomic<bool> queue_full_seen{},allow_retry{};
   std::thread producer([&] {
     assert(bridge.bind_producer()==
            execution_projection::BridgeBindStatusV1::Bound);
@@ -167,9 +169,21 @@ int main() {
     resolved_next=*next_result.event;
     assert(bridge.try_publish(next_result)==
            execution_projection::BridgePublishStatusV1::Accepted);
+    assert(bridge.try_publish(next_result)==
+           execution_projection::BridgePublishStatusV1::Full);
+    queue_full_seen.store(true,std::memory_order_release);
+    while (!allow_retry.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    assert(bridge.try_publish(next_result)==
+           execution_projection::BridgePublishStatusV1::Accepted);
     assert(bridge.finish_producing());
   });
-  producer.join();
+  const auto queue_deadline=std::chrono::steady_clock::now()+
+      std::chrono::seconds(5);
+  while (!queue_full_seen.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now()<queue_deadline)
+    std::this_thread::yield();
+  assert(queue_full_seen.load(std::memory_order_acquire));
 
   const auto before=state.reserved_lots({1,10,99});
   assert(before && *before==4);
@@ -194,6 +208,8 @@ int main() {
     assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied &&
            applied.cut && applied.cut->source.prefix.sequence==1);
   }
+  allow_retry.store(true,std::memory_order_release);
+  producer.join();
   if (trace_cancel) {
     constexpr char end[]="GTRADER_SPSC_END:cancel_owner_apply\n";
     assert(::write(STDERR_FILENO,end,sizeof end-1)==
@@ -216,6 +232,63 @@ int main() {
   assert(applied_next.status==
          execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic &&
          applied_next.cut && applied_next.cut->source.prefix.sequence==2);
-  assert(resolved_next && bridge.pending()==0 && bridge.drained());
+  assert(resolved_next);
+  const auto duplicate_next=bridge.try_take();
+  assert(duplicate_next.status==
+             execution_projection::BridgeTakeStatusV1::Taken &&
+         duplicate_next.event);
+  assert(projection.apply(*duplicate_next.event,
+             duplicate_next.authority_generation).status==
+         execution_projection::ApplyIngressStatusV1::Replay);
+  assert(bridge.pending()==0 && bridge.drained());
+
+  trading_sim::PreallocatedRiskOmsV1 revoked_state(1,1,1,1,2,1,1,1);
+  assert(revoked_state.preload_limit({1,10,99},4));
+  assert(revoked_state.preload_order(
+      {1,1001,1,10,7,99,4,contracts::Side::Buy}));
+  assert(revoked_state.seal());
+  assert(revoked_state.apply(revoked_state.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  execution_projection::AppliedIngressProjectionV1 revoked_projection(
+      revoked_state,stream,file);
+  execution_projection::OwnedIngressBridgeV1 revoked_bridge(2);
+  assert(revoked_bridge.healthy() &&
+         revoked_bridge.bind_authority(revoked_projection)==
+             execution_projection::BridgeBindStatusV1::Bound);
+  std::thread revoked_producer([&] {
+    assert(revoked_bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
+    execution_projection::BackgroundIngressResolverV1 resolver(
+        *manifest,registry,
+        [&](const contracts::ExternalCancelConfirmedV1& fact,
+            const execution::AsyncIngressSourceCutV1& source) {
+          return fact==cancel && source.stream.epoch==stream.epoch &&
+              source.file.device==file.device &&
+              source.file.inode==file.inode && source.prefix.sequence==1;
+        });
+    const auto result=resolver.resolve(cancel_completion);
+    assert(result.status==execution_projection::ResolveStatusV1::Resolved &&
+           result.event);
+    assert(revoked_bridge.try_publish(result)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(revoked_bridge.finish_producing());
+  });
+  revoked_producer.join();
+  const auto stale_credential=revoked_bridge.try_take();
+  assert(stale_credential.status==
+             execution_projection::BridgeTakeStatusV1::Taken &&
+         stale_credential.event &&
+         stale_credential.authority_generation==
+             revoked_projection.authority_generation());
+  assert(revoked_projection.revoke_authority(
+      {stream,file,stale_credential.authority_generation}));
+  assert(revoked_projection.apply(*stale_credential.event,
+             stale_credential.authority_generation).status==
+         execution_projection::ApplyIngressStatusV1::RevokedCredential);
+  const auto revoked_hold=revoked_state.hold_view(1,1101);
+  const auto revoked_order=revoked_state.order_view(1,1001);
+  assert(revoked_hold && !revoked_hold->cancel_pending &&
+         !revoked_hold->cancel_confirmed && revoked_order &&
+         revoked_order->external==4 && revoked_order->cancelled==0);
   std::filesystem::remove_all(root);
 }
