@@ -1,11 +1,13 @@
 #include <gtrader/execution_flow/legacy_pair_quarantine_v1.hpp>
 
 #include <cassert>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main() {
@@ -35,6 +37,24 @@ int main() {
   const execution_flow::PairBindingV1 binding{
       admitted,runtime::identity_of(buy_report.envelope),
       runtime::identity_of(sell_report.envelope),77};
+  const auto missing_inventory_path=directory/"missing-pairs.lpq";
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 missing_reader(
+        missing_inventory_path);
+    assert(!missing_reader.healthy());
+    assert(!std::filesystem::exists(missing_inventory_path));
+  }
+  const auto empty_inventory_path=directory/"empty-pairs.lpq";
+  {
+    execution_flow::LegacyPairQuarantineV1 empty_writer(empty_inventory_path);
+    assert(empty_writer.healthy());
+  }
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 empty_reader(
+        empty_inventory_path);
+    assert(empty_reader.healthy() && empty_reader.entries().empty() &&
+           empty_reader.still_valid());
+  }
   {
     execution_flow::DurablePairRecovery legacy(pair_path,binding);
     assert(legacy.healthy() && !legacy.route_binding());
@@ -124,6 +144,76 @@ int main() {
   std::string inventory_bytes((std::istreambuf_iterator<char>(inventory_input)),
                                std::istreambuf_iterator<char>());
   assert(inventory_bytes.size()>16);
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 reader(inventory_path);
+    assert(reader.healthy() && reader.entries().size()==2);
+    assert(reader.entries()[0].original_path==
+           std::filesystem::absolute(pair_path).lexically_normal());
+    const auto cut=reader.file_cut();
+    struct stat inventory_stat{};
+    assert(cut && ::lstat(inventory_path.c_str(),&inventory_stat)==0);
+    assert(cut->device==static_cast<std::uint64_t>(inventory_stat.st_dev));
+    assert(cut->inode==static_cast<std::uint64_t>(inventory_stat.st_ino));
+    assert(cut->byte_size==inventory_bytes.size());
+    assert(cut->crc32!=0 && reader.still_valid());
+  }
+  {
+    execution_flow::LegacyPairQuarantineV1 writer(inventory_path);
+    assert(writer.healthy());
+    execution_flow::LegacyPairQuarantineReaderV1 competing_reader(
+        inventory_path);
+    assert(!competing_reader.healthy());
+  }
+  const auto duplicate_inventory_path=directory/"duplicate-inventory.lpq";
+  {
+    std::ofstream duplicate(duplicate_inventory_path,std::ios::binary);
+    duplicate.write(inventory_bytes.data(),
+        static_cast<std::streamsize>(inventory_bytes.size()));
+    duplicate.write(inventory_bytes.data(),
+        static_cast<std::streamsize>(inventory_bytes.size()));
+  }
+  execution_flow::LegacyPairQuarantineReaderV1 duplicate_reader(
+      duplicate_inventory_path);
+  assert(!duplicate_reader.healthy());
+  const auto replacement_test_path=directory/"reader-replacement.lpq";
+  const auto moved_replacement_test_path=
+      directory/"reader-replacement-moved.lpq";
+  std::filesystem::copy_file(inventory_path,replacement_test_path);
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 reader(replacement_test_path);
+    assert(reader.healthy());
+    std::filesystem::rename(replacement_test_path,
+        moved_replacement_test_path);
+    std::filesystem::copy_file(inventory_path,replacement_test_path);
+    assert(!reader.still_valid());
+  }
+  const auto mutation_test_path=directory/"reader-mutation.lpq";
+  std::filesystem::copy_file(inventory_path,mutation_test_path);
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 reader(mutation_test_path);
+    assert(reader.healthy());
+    const int fd=::open(mutation_test_path.c_str(),O_WRONLY|O_CLOEXEC);
+    assert(fd>=0);
+    const char changed=static_cast<char>(inventory_bytes[12]^1);
+    assert(::pwrite(fd,&changed,1,12)==1);
+    assert(::fsync(fd)==0);
+    ::close(fd);
+    assert(!reader.still_valid());
+  }
+  const auto conflicting_inventory_path=
+      directory/"conflicting-inventory.lpq";
+  std::string conflicting_bytes=inventory_bytes;
+  conflicting_bytes[12]^=1;
+  {
+    std::ofstream conflicting(conflicting_inventory_path,std::ios::binary);
+    conflicting.write(inventory_bytes.data(),
+        static_cast<std::streamsize>(inventory_bytes.size()));
+    conflicting.write(conflicting_bytes.data(),
+        static_cast<std::streamsize>(conflicting_bytes.size()));
+  }
+  execution_flow::LegacyPairQuarantineReaderV1 conflicting_reader(
+      conflicting_inventory_path);
+  assert(!conflicting_reader.healthy());
   inventory_bytes[12]^=1;
   const auto corrupt_inventory_path=directory/"corrupt-inventory.lpq";
   {
