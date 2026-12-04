@@ -569,6 +569,70 @@ int main() {
   assert(reference_oms.confirm_cancel_external_v2(703,cancel_conflict)==
          oms::Status::IdempotencyConflict);
 
+  trading_sim::PreallocatedRiskOmsV1 multi_cancel(1,2,2,2,4,1,2,2);
+  oms::ReservationLedger multi_reference;
+  assert(multi_reference.add(
+      {1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  assert(multi_reference.add(
+      {1,902,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  assert(multi_reference.reserve_external(10,1,901,1,801,4)==
+         oms::Status::Ok);
+  assert(multi_reference.reserve_external(11,1,902,1,802,4)==
+         oms::Status::Ok);
+  assert(multi_reference.request_cancel_external(700,1,801)==
+         oms::Status::Ok);
+  assert(multi_reference.request_cancel_external(701,1,802)==
+         oms::Status::Ok);
+  assert(multi_cancel.preload_limit({1,10,99},8));
+  assert(multi_cancel.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(multi_cancel.preload_order(
+      {1,902,1,10,7,99,4,contracts::Side::Buy}));
+  assert(multi_cancel.seal());
+  assert(multi_cancel.apply(multi_cancel.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto second_command=command;
+  second_command.risk_command_id=2;
+  second_command.oms_command_id=12;
+  second_command.intent.intent_id=101;
+  second_command.order_id=902;
+  second_command.reservation_id=802;
+  assert(multi_cancel.apply(multi_cancel.prepare(second_command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  assert(multi_cancel.begin_external_cancel(1,801,700)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  assert(multi_cancel.begin_external_cancel(1,802,701)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  auto first_ack=cancel_fact;
+  first_ack.envelope={60,1,7,70,1,500,0,1};
+  first_ack.cancel_request_id=700;
+  first_ack.order_id=901;
+  first_ack.reservation_id=801;
+  first_ack.cancelled_lots=4;
+  assert(multi_cancel.apply_external_cancel(first_ack)==
+         trading_sim::CancelApplyStatusV1::Applied);
+  assert(multi_reference.confirm_cancel_external_v2(710,first_ack)==
+         oms::Status::Ok);
+  auto ack_reuse=first_ack;
+  ack_reuse.envelope={61,1,7,70,2,501,0,1};
+  ack_reuse.cancel_request_id=701;
+  ack_reuse.order_id=902;
+  ack_reuse.reservation_id=802;
+  assert(multi_cancel.apply_external_cancel(ack_reuse)==
+         trading_sim::CancelApplyStatusV1::Conflict);
+  assert(multi_reference.confirm_cancel_external_v2(711,ack_reuse)==
+         oms::Status::IdempotencyConflict);
+  auto event_reuse=ack_reuse;
+  event_reuse.cancel_ack_id=9002;
+  event_reuse.envelope.event_id=60;
+  assert(multi_cancel.apply_external_cancel(event_reuse)==
+         trading_sim::CancelApplyStatusV1::Conflict);
+  assert(multi_reference.confirm_cancel_external_v2(712,event_reuse)==
+         oms::Status::IdempotencyConflict);
+  assert(multi_cancel.reserved_lots({1,10,99})==8);
+  assert(multi_cancel.order_view(1,901)->cancelled==4);
+  assert(multi_cancel.order_view(1,902)->external==4);
+
   trading_sim::PreallocatedRiskOmsV1 one_execution(1,1,1,1,1,1,1,1);
   assert(one_execution.preload_limit({1,10,99},4));
   assert(one_execution.preload_order(
