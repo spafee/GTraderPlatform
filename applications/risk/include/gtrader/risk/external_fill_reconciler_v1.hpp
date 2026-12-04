@@ -17,7 +17,8 @@ enum class FillReconcileStatusV1 : std::uint8_t {
   Applied, Replay, Invalid, RiskRejected, OmsRejected, Divergent
 };
 enum class FillBatchStatusV1 : std::uint8_t {
-  Converged, ScanUnavailable, MissingBinding, FillFailed, StillDivergent
+  Converged, ScanUnavailable, MissingBinding, FillFailed, StillDivergent,
+  ForbiddenHotPath
 };
 struct FillBatchResultV1 {
   FillBatchStatusV1 status{FillBatchStatusV1::ScanUnavailable};
