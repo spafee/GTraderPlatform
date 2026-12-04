@@ -385,6 +385,7 @@ void LegacyPairQuarantineV1::recover() {
     DurablePairRecovery pair(entry.original_path,std::nullopt,
         PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy() || pair.route_binding()) return;
+    entry.pair_version=pair.version();
     if (entries_.empty() || !same(entries_.back(),entry))
       entries_.push_back(std::move(entry));
     cursor+=length;
