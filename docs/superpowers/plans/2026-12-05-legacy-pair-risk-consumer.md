@@ -119,5 +119,5 @@ Expected: Debug build succeeds and all registered tests pass.
 
 Run: `cmake -S . -B /tmp/gtrader-issue5-lpq-release -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/gtrader-issue5-lpq-release -j4 && ctest --test-dir /tmp/gtrader-issue5-lpq-release --output-on-failure -j1`
 Expected: Release configure/build succeeds and all registered tests pass.
-- [ ] **Step 4: Obtain an independent whole-branch code review** and resolve every Critical/Important finding with a test-first fix; rerun the affected and full suites.
+- [x] **Step 4: Obtain an independent whole-branch code review** and resolve every Critical/Important finding with a test-first fix; rerun the affected and full suites.
 - [ ] **Step 5: Commit** final docs/tests if needed, push the feature branch, open/update the Issue #5 Draft PR, and wait for exact-head Ubuntu/macOS Debug/Release CI before marking the PR ready.
