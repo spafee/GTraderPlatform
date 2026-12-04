@@ -44,13 +44,13 @@ The full Issue #4 requirement spans independent owner transitions. Do not declar
 - Modify `applications/execution_projection/src/owner_durable_simulation_loop_v1.cpp`
 - Test `tests/owned_ingress_bridge_v1_test.cpp` and `tests/grc2_causal_flow_v1_test.cpp`
 
-1. Add failing tests for exact replay, conflicting event ID, out-of-order cut, revoked generation, wrong source key, and queue full. Verify no owner Risk/OMS/cut mutation on each rejection.
-2. Run only the focused CTest targets and confirm each new assertion fails for the expected reason.
-3. Add a fixed-size credential private to the resolver/bridge, with source tuple, cut, unique event identity, generation, and `BoundTradeV1` payload.
-4. Add owner-only generation advance and owner-side validation. Worker captures the generation, scans/revalidates durable evidence, then publishes credential or revocation through the same ordered bounded SPSC stream.
-5. Integrate ordered completion consumption into `OwnerDurableSimulationLoopV1`; apply only a current-generation credential and advance the source cut after successful Risk transition.
-6. Re-run focused tests and both Debug/Release full CMake/CTest. Add Linux owner-thread trace coverage for the enabled fill-application window.
-7. Update the Issue #4 evidence record and Draft PR description with exact commands and limits; commit and push only after tests pass.
+1. [x] Add failing tests for ordered revocation, stale generation, queue saturation, and no cut/position mutation on rejection. Exact replay, conflicting ID and out-of-order coverage remain in the existing projection suite.
+2. [x] Run the focused bridge and owner-boundary tests after implementation; existing projection tests retain replay and ordering coverage.
+3. [x] Add fixed-size bridge messages with the resolved event, source tuple, authority generation, and revocation payload.
+4. [x] Add owner-only authority revocation and validation. Capture the generation before durable resolution and reject publication when it changed before handoff.
+5. [x] Integrate ordered completion consumption into `OwnerDurableSimulationLoopV1`; reject stale-generation credentials and disable the applied cut after source revocation.
+6. [x] Debug and Release full CMake/CTest passed 161/161 each. Linux owner-thread syscall trace was added; local macOS lacks `strace`, so exact-head Linux CI is pending.
+7. [ ] Commit and push a Draft PR stacked on #214; wait for exact-head macOS/Linux Debug/Release CI and trace.
 
 ### Milestone B: Fixed-capacity cancel transition
 

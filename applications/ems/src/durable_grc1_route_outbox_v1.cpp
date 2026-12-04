@@ -3,10 +3,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
 #include <set>
 #include <sys/stat.h>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
+
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 namespace gtrader::ems {
 void DurableGrc1RouteOutboxV1::pause_before_publish() const noexcept {
@@ -38,6 +44,59 @@ bool same_stream(const execution::IngressStreamV1& a,
                  const execution::IngressStreamV1& b) noexcept {
   return std::tie(a.tenant_id,a.producer_id,a.partition_key,a.epoch)==
          std::tie(b.tenant_id,b.producer_id,b.partition_key,b.epoch);
+}
+bool same_source_snapshot(const struct stat& before,
+                          const struct stat& after) noexcept {
+  if (before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size) return false;
+#ifdef __APPLE__
+  return before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+      before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
+      before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
+      before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec;
+#else
+  return before.st_mtim.tv_sec==after.st_mtim.tv_sec &&
+      before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+      before.st_ctim.tv_sec==after.st_ctim.tv_sec &&
+      before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+#endif
+}
+bool source_prefix_matches_disk(
+    const execution_flow::RegisteredIngressSourceV1& source,
+    const execution::AsyncIngressSourceCutV1& cut) noexcept {
+  if (source.device!=cut.file.device || source.inode!=cut.file.inode ||
+      !cut.prefix.sequence || !cut.prefix.byte_size ||
+      cut.prefix.byte_size>static_cast<std::uint64_t>(
+          std::numeric_limits<off_t>::max())) return false;
+  const int fd=::open(source.path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if (fd<0) return false;
+  struct stat before{},after{},named_before{},named_after{};
+  bool ok=::fstat(fd,&before)==0 && before.st_size>=0 &&
+      static_cast<std::uint64_t>(before.st_dev)==cut.file.device &&
+      static_cast<std::uint64_t>(before.st_ino)==cut.file.inode &&
+      static_cast<std::uint64_t>(before.st_size)>=cut.prefix.byte_size &&
+      ::lstat(source.path.c_str(),&named_before)==0 &&
+      S_ISREG(named_before.st_mode) && named_before.st_dev==before.st_dev &&
+      named_before.st_ino==before.st_ino;
+  runtime::JournalCrc32V1 crc;
+  std::array<std::uint8_t,4096> bytes{};
+  std::uint64_t at{};
+  while (ok && at<cut.prefix.byte_size) {
+    const auto wanted=static_cast<std::size_t>(std::min<std::uint64_t>(
+        bytes.size(),cut.prefix.byte_size-at));
+    const auto count=::pread(fd,bytes.data(),wanted,static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) { ok=false; break; }
+    crc.update({bytes.data(),static_cast<std::size_t>(count)});
+    at+=static_cast<std::uint64_t>(count);
+  }
+  ok=ok && crc.value()==cut.prefix.crc32 && ::fstat(fd,&after)==0 &&
+      same_source_snapshot(before,after) &&
+      ::lstat(source.path.c_str(),&named_after)==0 &&
+      S_ISREG(named_after.st_mode) && named_after.st_dev==after.st_dev &&
+      named_after.st_ino==after.st_ino;
+  ::close(fd);
+  return ok;
 }
 bool same_raw_cut(const execution::IngressUnclassifiedRawCutV1& a,
                   const execution::IngressUnclassifiedRawCutV1& b) noexcept {
@@ -435,7 +494,8 @@ DurableGrc1RouteOutboxV1::session_bound_unknown_plan_for_source(
       !same_stream(registered.stream,source.stream) ||
       !same_stream(required,source.stream) ||
       registered.device!=source.file.device ||
-      registered.inode!=source.file.inode) return std::nullopt;
+      registered.inode!=source.file.inode ||
+      !source_prefix_matches_disk(registered,source)) return std::nullopt;
   const auto cut=registry.capture_cut();
   if (!cut || cut->version!=1 ||
       f[37]!=cut->device || f[38]!=cut->inode ||

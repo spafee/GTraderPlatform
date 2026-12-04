@@ -31,6 +31,10 @@ OwnerDurableSimulationLoopV1::OwnerDurableSimulationLoopV1(
              {this,&poll_gateway,&route_drained},
              {this,&poll_projection,&projection_drained}}},
      loop_(executor,{this,&prepare,&commit},ports_),hooks_(hooks) {
+  if (bridge_.bind_authority(projection_)!=BridgeBindStatusV1::Bound) {
+    descriptors_valid_=false;
+    return;
+  }
   if (!descriptors_valid_) return;
   for (std::size_t i=0;i<descriptor_count_;++i) {
     if (!descriptors[i].event.valid() || !descriptors[i].plan_id ||
@@ -291,11 +295,19 @@ runtime::CompletionPollStatusV1 OwnerDurableSimulationLoopV1::poll_projection(
     auto taken=self.bridge_.try_take();
     if (taken.status==BridgeTakeStatusV1::Empty)
       return runtime::CompletionPollStatusV1::Empty;
-    if (taken.status!=BridgeTakeStatusV1::Taken || !taken.event)
+    if (taken.status!=BridgeTakeStatusV1::Taken)
       return runtime::CompletionPollStatusV1::Fatal;
+    if (taken.revocation)
+      return self.projection_.revoke_authority(*taken.revocation) ?
+          runtime::CompletionPollStatusV1::Consumed :
+          runtime::CompletionPollStatusV1::Fatal;
+    if (!taken.event) return runtime::CompletionPollStatusV1::Fatal;
     self.retained_projection_=*taken.event;
+    self.retained_projection_authority_generation_=
+        taken.authority_generation;
   }
-  const auto applied=self.projection_.apply(*self.retained_projection_);
+  const auto applied=self.projection_.apply(*self.retained_projection_,
+      self.retained_projection_authority_generation_);
   if (applied.status==ApplyIngressStatusV1::RetryLater)
     return runtime::CompletionPollStatusV1::RetryLater;
   self.last_projection_=applied;

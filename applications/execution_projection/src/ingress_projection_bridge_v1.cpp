@@ -164,7 +164,7 @@ AppliedIngressProjectionV1::AppliedIngressProjectionV1(
 std::optional<AppliedIngressCutV1>
 AppliedIngressProjectionV1::applied_cut() const noexcept {
   if (owner_!=std::this_thread::get_id() || !last_ || !issuer_id_ ||
-      recovering_)
+      recovering_ || authority_revoked_)
     return std::nullopt;
   return AppliedIngressCutV1{*last_->completion_.cut,generation_,issuer_id_};
 }
@@ -196,7 +196,8 @@ bool AppliedIngressProjectionV1::finish_recovery(
 
 bool AppliedIngressProjectionV1::matches_genesis(
     const trading_sim::Grc2IngressCutV1& genesis) const noexcept {
-  return owner_==std::this_thread::get_id() && !last_ && issuer_id_ &&
+  return owner_==std::this_thread::get_id() && !authority_revoked_ &&
+         !last_ && issuer_id_ &&
          same_stream(stream_,genesis.stream) &&
          same_file(file_,genesis.file) && !genesis.sequence &&
          !genesis.byte_size && !genesis.prefix_crc32;
@@ -204,9 +205,36 @@ bool AppliedIngressProjectionV1::matches_genesis(
 
 ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     const ResolvedIngressEventV1& event) noexcept {
+  // The compatibility path is the initial authority only. It must never
+  // silently upgrade a resolver result after the owner has revoked a source.
+  return apply(event,1);
+}
+
+bool AppliedIngressProjectionV1::revoke_authority(
+    const IngressAuthorityRevocationV1& revocation) noexcept {
+  if (owner_!=std::this_thread::get_id() || authority_revoked_ ||
+      revocation.authority_generation!=authority_generation_.load(
+          std::memory_order_acquire) ||
+      !same_stream(revocation.stream,stream_) ||
+      !same_file(revocation.file,file_) ||
+      revocation.authority_generation==std::numeric_limits<std::uint64_t>::max())
+    return false;
+  authority_revoked_=true;
+  authority_generation_.store(revocation.authority_generation+1,
+                             std::memory_order_release);
+  return true;
+}
+
+ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
+    const ResolvedIngressEventV1& event,
+    std::uint64_t credential_generation) noexcept {
   if (owner_!=std::this_thread::get_id() ||
       event.resolver_thread_==owner_)
     return {ApplyIngressStatusV1::WrongThread,{},{}};
+  if (authority_revoked_ || !credential_generation ||
+      credential_generation!=authority_generation_.load(
+          std::memory_order_acquire))
+    return {ApplyIngressStatusV1::RevokedCredential,{},{}};
   const auto& completion=event.completion_;
   if (!completion.cut || !issuer_id_ || !file_.device || !file_.inode ||
       !state_.healthy() || !same_stream(completion.cut->stream,stream_) ||

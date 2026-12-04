@@ -13,9 +13,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <new>
 #include <thread>
 #include <utility>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace gtrader;
@@ -164,6 +166,7 @@ int main() {
     auto completion=wait_completion();
     assert(completion && completion->status==
            execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+    const auto economic_source_cut=*completion->cut;
     auto wrong_source=*completion->cut;
     ++wrong_source.file.inode;
     assert(!outbox.session_bound_unknown_plan_for_source(
@@ -238,6 +241,27 @@ int main() {
     assert(resolver.resolve(*foreign_completion).status==
            execution_projection::ResolveStatusV1::Unavailable);
     foreign_worker.stop();
+    struct stat before_truncate{};
+    assert(::stat(ingress_path.c_str(),&before_truncate)==0 &&
+           before_truncate.st_size>0);
+    const int ingress_fd=::open(ingress_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(ingress_fd>=0);
+    std::uint8_t original_byte{};
+    assert(::pread(ingress_fd,&original_byte,1,0)==1);
+    const auto changed_byte=static_cast<std::uint8_t>(original_byte^0xffU);
+    assert(::pwrite(ingress_fd,&changed_byte,1,0)==1);
+    assert(!outbox.session_bound_unknown_plan_for_source(
+        85,*manifest,registry,economic_source_cut));
+    assert(::pwrite(ingress_fd,&original_byte,1,0)==1);
+    assert(::close(ingress_fd)==0);
+    assert(::truncate(ingress_path.c_str(),static_cast<off_t>(
+        economic_source_cut.prefix.byte_size-1))==0);
+    struct stat after_truncate{};
+    assert(::stat(ingress_path.c_str(),&after_truncate)==0 &&
+           before_truncate.st_dev==after_truncate.st_dev &&
+           before_truncate.st_ino==after_truncate.st_ino);
+    assert(!outbox.session_bound_unknown_plan_for_source(
+        85,*manifest,registry,economic_source_cut));
   });
   background.join();
   assert(bridge.pending()==2);
