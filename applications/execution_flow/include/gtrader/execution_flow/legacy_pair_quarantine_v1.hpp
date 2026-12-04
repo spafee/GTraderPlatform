@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -27,12 +28,15 @@ class LegacyPairQuarantineV1 {
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};
+  std::function<void()> after_append_sync_for_test_;
   std::vector<LegacyPairQuarantineEntryV1> entries_;
 
   void recover();
 
 public:
-  explicit LegacyPairQuarantineV1(std::filesystem::path path);
+  explicit LegacyPairQuarantineV1(
+      std::filesystem::path path,
+      std::function<void()> after_append_sync_for_test={});
   ~LegacyPairQuarantineV1();
   LegacyPairQuarantineV1(const LegacyPairQuarantineV1&)=delete;
   LegacyPairQuarantineV1& operator=(const LegacyPairQuarantineV1&)=delete;

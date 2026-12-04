@@ -165,8 +165,11 @@ bool same_file(int fd,const std::filesystem::path& path) {
 }
 } // namespace
 
-LegacyPairQuarantineV1::LegacyPairQuarantineV1(std::filesystem::path path)
-    :path_(std::move(path)) {
+LegacyPairQuarantineV1::LegacyPairQuarantineV1(
+    std::filesystem::path path,
+    std::function<void()> after_append_sync_for_test)
+    :path_(std::move(path)),
+     after_append_sync_for_test_(std::move(after_append_sync_for_test)) {
   descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
@@ -244,6 +247,19 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
       !same_file(descriptor_,path_)) {
     healthy_=false;
     return LegacyPairQuarantineStatusV1::IoError;
+  }
+  if (after_append_sync_for_test_) {
+    try {
+      after_append_sync_for_test_();
+    } catch (...) {
+      healthy_=false;
+      return LegacyPairQuarantineStatusV1::IoError;
+    }
+  }
+  const auto persisted_source=inspect_file(entry->original_path);
+  if (!persisted_source || !same(*entry,*persisted_source)) {
+    healthy_=false;
+    return LegacyPairQuarantineStatusV1::IdentityChanged;
   }
   entries_.push_back(*entry);
   return LegacyPairQuarantineStatusV1::Appended;

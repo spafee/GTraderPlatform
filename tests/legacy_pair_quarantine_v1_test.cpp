@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 
@@ -51,6 +52,43 @@ int main() {
   const std::string original((std::istreambuf_iterator<char>(original_input)),
                               std::istreambuf_iterator<char>());
   assert(!original.empty());
+  const auto raced_pair_path=directory/"legacy-raced.gtb";
+  const auto moved_raced_pair_path=directory/"legacy-raced-moved.gtb";
+  const auto raced_inventory_path=directory/"legacy-raced-pairs.lpq";
+  std::filesystem::copy_file(pair_path,raced_pair_path);
+  bool replaced_after_inventory_sync{};
+  {
+    execution_flow::LegacyPairQuarantineV1 raced_inventory(
+        raced_inventory_path,[&] {
+          std::filesystem::rename(raced_pair_path,moved_raced_pair_path);
+          std::ofstream replacement(raced_pair_path,std::ios::binary);
+          replacement.write(original.data(),
+              static_cast<std::streamsize>(original.size()));
+          replacement.close();
+          replaced_after_inventory_sync=true;
+        });
+    assert(raced_inventory.healthy());
+    assert(raced_inventory.quarantine(raced_pair_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::IdentityChanged);
+    assert(replaced_after_inventory_sync && !raced_inventory.healthy() &&
+           raced_inventory.entries().empty());
+  }
+  execution_flow::LegacyPairQuarantineV1 raced_recovery(raced_inventory_path);
+  assert(!raced_recovery.healthy());
+  const auto throwing_inventory_path=directory/"legacy-throwing-pairs.lpq";
+  execution_flow::LegacyPairQuarantineV1 throwing_inventory(
+      throwing_inventory_path,[] { throw std::runtime_error("injected"); });
+  auto throwing_status=execution_flow::LegacyPairQuarantineStatusV1::Appended;
+  bool callback_exception_escaped{};
+  try {
+    throwing_status=throwing_inventory.quarantine(pair_v2_path);
+  } catch (...) {
+    callback_exception_escaped=true;
+  }
+  assert(!callback_exception_escaped &&
+         throwing_status==execution_flow::LegacyPairQuarantineStatusV1::IoError &&
+         !throwing_inventory.healthy() && throwing_inventory.entries().empty());
+
   const auto inventory_path=directory/"legacy-pairs.lpq";
   {
     execution_flow::LegacyPairQuarantineV1 inventory(inventory_path);
