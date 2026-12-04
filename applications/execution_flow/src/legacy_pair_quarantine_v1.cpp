@@ -207,6 +207,9 @@ void LegacyPairQuarantineV1::recover() {
         get_u64(frame,20),get_u64(frame,28),get_u32(frame,36)};
     const auto current=inspect_file(entry.original_path);
     if (!current || !same(entry,*current)) return;
+    DurablePairRecovery pair(entry.original_path,std::nullopt,
+        PairOpenMode::RecoverExisting);
+    if (!pair.healthy() || pair.route_binding()) return;
     if (entries_.empty() || !same(entries_.back(),entry))
       entries_.push_back(std::move(entry));
     cursor+=length;
