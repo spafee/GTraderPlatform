@@ -310,6 +310,25 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
   const auto gqp_path=dir/"data"/"decision.gqp2";
   const auto fence_path=dir/"fence.gqf2";
   const auto length=fs::file_size(gqp_path);
+  const auto qd_path=dir/"data"/"quote.gqd";
+  const auto reference_path=dir/"data"/"reference.grf";
+  const auto reference=market_reference::DurableMarketReferenceV1::
+      recover_current(reference_path);
+  DurableQuoteDecisionV1 qd(qd_path,kConfig,reference_path,
+      DecisionJournalOpenModeV1::RecoverExisting);
+  const auto history=qd.recovered_history_proof(4096);
+  const auto raw=reference && history ?
+      DurableQuoteDecisionV1::read_recovered_history_prefix(
+          qd_path,kConfig,*reference,*history) :
+      std::optional<RecoveredQuoteHistoryViewV1>{};
+  const auto route=raw ? read_fenced_common_plugin_route_evidence_v1(
+      *raw,gqp_path,fence_path,kConfig,paths,dir/"module",dir/"helper",3) :
+      std::optional<CommonPluginRouteEvidenceV1>{};
+  if (!route || route->decision.intent.intent_id!=1003 ||
+      read_fenced_common_plugin_route_evidence_v1(*raw,gqp_path,
+          dir/"missing.gqf2",kConfig,paths,dir/"module",dir/"helper",3) ||
+      read_fenced_common_plugin_route_evidence_v1(*raw,gqp_path,
+          fence_path,kConfig,paths,dir/"module",dir/"helper",2)) return false;
   if (!CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
           selected->selected.approval_digest,
           selected->current.approval_digest,length) ||
