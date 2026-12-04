@@ -70,14 +70,23 @@ bool AsyncIngressWorkerV1::bind_owner() noexcept {
 
 AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_trade(
     const TradeReportV1& report) noexcept {
-  return enqueue({report,true});
+  return enqueue({report,true,{}});
 }
 
 AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_non_economic(
     const runtime::EventEnvelopeV1& envelope) noexcept {
   TradeReportV1 report{};
   report.envelope=envelope;
-  return enqueue({report,false});
+  return enqueue({report,false,{}});
+}
+
+AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_cancel(
+    const contracts::ExternalCancelConfirmedV1& fact) noexcept {
+  if (!hooks_.verify_cancel_convergence || !fact.valid())
+    return AsyncIngressSubmitStatusV1::Invalid;
+  TradeReportV1 report{};
+  report.envelope=fact.envelope;
+  return enqueue({report,false,fact});
 }
 
 AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::enqueue(
@@ -198,8 +207,7 @@ void AsyncIngressWorkerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
-    if (!journal.cancel_facts_snapshot().empty() ||
-        !journal.raw_corrections().empty() || journal.gap_state() ||
+    if (!journal.raw_corrections().empty() || journal.gap_state() ||
         journal.quarantined_report() ||
         journal.last_classified_sequence()!=journal.last_durable_sequence()) {
       start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
@@ -209,6 +217,7 @@ void AsyncIngressWorkerV1::run() noexcept {
     }
     const auto facts=journal.ledger().snapshot();
     const auto informational=journal.non_economic_snapshot();
+    const auto cancels=journal.cancel_events_snapshot();
     if (hooks_.strict_economic_admission) {
       for (const auto& report:facts) {
         // The final WAL check revalidates V9 witnesses. Ordinary and V8
@@ -224,17 +233,24 @@ void AsyncIngressWorkerV1::run() noexcept {
         }
       }
     }
-    if (facts.size()+informational.size()>recovered_.capacity()) {
+    if (facts.size()+informational.size()+cancels.size()>
+        recovered_.capacity()) {
       start_status_.store(AsyncIngressStartStatusV1::CapacityExceeded,
                           std::memory_order_release);
       startup_done_.store(true,std::memory_order_release);
       return;
     }
-    for (const auto& report:facts) recovered_.push_back({report,true});
+    for (const auto& report:facts) recovered_.push_back({report,true,{}});
     for (const auto& envelope:informational) {
       TradeReportV1 report{};
       report.envelope=envelope;
-      recovered_.push_back({report,false});
+      recovered_.push_back({report,false,{}});
+    }
+    for (const auto& [sequence,fact]:cancels) {
+      TradeReportV1 report{};
+      report.envelope=fact.envelope;
+      report.envelope.producer_sequence=sequence;
+      recovered_.push_back({report,false,fact});
     }
     std::sort(recovered_.begin(),recovered_.end(),
         [](const auto& a,const auto& b) {
@@ -278,6 +294,37 @@ void AsyncIngressWorkerV1::run() noexcept {
         return;
       }
       recovered_cut_=AsyncIngressSourceCutV1{stream_,*file,*prefix};
+      for (const auto& event:recovered_) {
+        if (!event.cancel) continue;
+        const auto cancel_prefix=journal.validated_classified_prefix_cut(
+            event.report.envelope.producer_sequence);
+        const auto before_file=journal.file_identity();
+        if (!cancel_prefix || !hooks_.verify_recovered_cancel ||
+            !hooks_.verify_recovered_cancel(*event.cancel,
+                AsyncIngressSourceCutV1{stream_,*file,*cancel_prefix}) ||
+            !journal.validated_wal_cut() ||
+            !journal.validates_complete_prefix_cut(*cancel_prefix) ||
+            !journal.path_identity_matches()) {
+          start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                              std::memory_order_release);
+          startup_done_.store(true,std::memory_order_release);
+          return;
+        }
+        const auto after_prefix=journal.validated_classified_prefix_cut(
+            event.report.envelope.producer_sequence);
+        const auto after_file=journal.file_identity();
+        if (!before_file || !after_file || !after_prefix ||
+            before_file->device!=after_file->device ||
+            before_file->inode!=after_file->inode ||
+            after_prefix->sequence!=cancel_prefix->sequence ||
+            after_prefix->byte_size!=cancel_prefix->byte_size ||
+            after_prefix->crc32!=cancel_prefix->crc32) {
+          start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                              std::memory_order_release);
+          startup_done_.store(true,std::memory_order_release);
+          return;
+        }
+      }
     }
     start_status_.store(AsyncIngressStartStatusV1::Ready,
                         std::memory_order_release);
@@ -336,6 +383,9 @@ void AsyncIngressWorkerV1::run() noexcept {
                 journal.classify_raw_trade() : journal.apply_committed();
           }
         }
+      } else if (request.cancel) {
+        completion.cancel=request.cancel;
+        completion.result=journal.append_cancel_confirmed(*request.cancel);
       } else {
         completion.result=journal.append_non_economic(
             request.report.envelope);
@@ -343,12 +393,18 @@ void AsyncIngressWorkerV1::run() noexcept {
       const auto& result=completion.result;
       const bool classified=
           result.ack==AckLevel::BusinessApplied &&
-          (request.economic ?
+          (request.cancel ?
+              (result.status==IngressAppendStatus::DurableCommitted ||
+               result.status==IngressAppendStatus::Replay) :
+          request.economic ?
               result.status==IngressAppendStatus::BusinessApplied &&
                   result.business_status==AppendStatus::Added :
               result.status==IngressAppendStatus::ClassifiedNonEconomic);
       if (classified) {
-        const auto prefix=journal.validated_complete_prefix_cut();
+        const auto prefix=request.cancel ?
+            journal.validated_classified_prefix_cut(
+                request.cancel->envelope.producer_sequence) :
+            journal.validated_complete_prefix_cut();
         const auto current_file=journal.file_identity();
         if (!prefix || !current_file ||
             current_file->device!=expected_file_.device ||
@@ -361,11 +417,32 @@ void AsyncIngressWorkerV1::run() noexcept {
           completion.status=AsyncIngressCompletionStatusV1::Unavailable;
           faulted_.store(true,std::memory_order_release);
         } else {
-          completion.status=request.economic ?
-              AsyncIngressCompletionStatusV1::BusinessApplied :
-              AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
           completion.cut=AsyncIngressSourceCutV1{stream_,*current_file,
                                                 *prefix};
+          if (request.cancel) {
+            const bool before=journal.validates_complete_prefix_cut(*prefix) &&
+                hooks_.verify_cancel_convergence(*request.cancel,
+                                                  *completion.cut);
+            const auto after=journal.validated_classified_prefix_cut(
+                request.cancel->envelope.producer_sequence);
+            const auto after_file=journal.file_identity();
+            if (!before || !after ||
+                after->sequence!=prefix->sequence ||
+                after->byte_size!=prefix->byte_size ||
+                after->crc32!=prefix->crc32 || !after_file ||
+                after_file->device!=current_file->device ||
+                after_file->inode!=current_file->inode) {
+              completion.status=AsyncIngressCompletionStatusV1::Unavailable;
+              faulted_.store(true,std::memory_order_release);
+            } else {
+              completion.status=
+                  AsyncIngressCompletionStatusV1::CancelConverged;
+            }
+          } else {
+            completion.status=request.economic ?
+                AsyncIngressCompletionStatusV1::BusinessApplied :
+                AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
+          }
         }
       } else if (result.status==IngressAppendStatus::Replay &&
                  result.ack==AckLevel::BusinessApplied) {

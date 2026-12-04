@@ -7,13 +7,22 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <thread>
+#include <utility>
 
 namespace gtrader::execution_projection {
 class OwnedIngressBridgeV1;
 class CausalRecoveryV1;
 class Grc2RouteOutboxV1;
+
+// The verifier runs only on the background resolver thread. It must confirm
+// the exact cancel fact is converged in durable Risk and OMS records for this
+// source cut; returning true is the authority needed to mint an owner value.
+using CancelEvidenceVerifierV1=std::function<bool(
+    const contracts::ExternalCancelConfirmedV1&,
+    const execution::AsyncIngressSourceCutV1&)>;
 
 struct IngressAuthorityRevocationV1 {
   execution::IngressStreamV1 stream{};
@@ -58,24 +67,31 @@ class BackgroundIngressResolverV1 {
   const Grc2RouteOutboxV1* grc2_outbox_{};
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
+  CancelEvidenceVerifierV1 cancel_verifier_;
   std::thread::id thread_;
 public:
   explicit BackgroundIngressResolverV1(
       const ems::DurableGrc1RouteOutboxV1& outbox,
       const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry) noexcept
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
       :outbox_(&outbox),manifest_(manifest),registry_(registry),
+       cancel_verifier_(std::move(cancel_verifier)),
        thread_(std::this_thread::get_id()) {}
   BackgroundIngressResolverV1(
       const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry) noexcept
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
       :manifest_(manifest),registry_(registry),
+       cancel_verifier_(std::move(cancel_verifier)),
        thread_(std::this_thread::get_id()) {}
   BackgroundIngressResolverV1(
       const Grc2RouteOutboxV1& outbox,
       const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry) noexcept
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      CancelEvidenceVerifierV1 cancel_verifier={}) noexcept
       :grc2_outbox_(&outbox),manifest_(manifest),registry_(registry),
+       cancel_verifier_(std::move(cancel_verifier)),
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;

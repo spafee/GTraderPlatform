@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
+#include <gtrader/contracts/external_cancel_v1.hpp>
 
 #include <gtrader/execution/ingress_journal.hpp>
 
@@ -25,7 +26,7 @@ enum class AsyncIngressSubmitStatusV1 : std::uint8_t {
   TransportAccepted,Backpressure,Invalid,WrongThread,NotReady
 };
 enum class AsyncIngressCompletionStatusV1 : std::uint8_t {
-  BusinessApplied,ClassifiedNoEconomic,Replay,Rejected,
+  BusinessApplied,ClassifiedNoEconomic,CancelConverged,Replay,Rejected,
   DurableUnapplied,Unavailable,RawDurableUnclassified
 };
 enum class EconomicAdmissionStatusV1 : std::uint8_t {
@@ -39,6 +40,7 @@ struct AsyncIngressSourceCutV1 {
 struct AsyncIngressCompletionV1 {
   TradeReportV1 report{};
   bool economic{};
+  std::optional<contracts::ExternalCancelConfirmedV1> cancel;
   AsyncIngressCompletionStatusV1 status{
       AsyncIngressCompletionStatusV1::Unavailable};
   IngressAppendResult result{};
@@ -47,6 +49,7 @@ struct AsyncIngressCompletionV1 {
 struct RecoveredIngressEventV1 {
   TradeReportV1 report{};
   bool economic{};
+  std::optional<contracts::ExternalCancelConfirmedV1> cancel;
 };
 struct AsyncIngressWorkerHooksV1 {
   std::atomic<bool>* pause_before_pop{};
@@ -60,6 +63,16 @@ struct AsyncIngressWorkerHooksV1 {
   std::function<EconomicAdmissionStatusV1(const TradeReportV1&)>
       admit_economic;
   IngressReconciliationVerifierV1 verify_reconciliation;
+  // Runs on the Ingress worker after the cancel prefix is durable and again
+  // belongs beside the resolver's durable Risk/OMS authority verification.
+  std::function<bool(const contracts::ExternalCancelConfirmedV1&,
+                     const AsyncIngressSourceCutV1&)>
+      verify_cancel_convergence;
+  // Supplies the exact, durable Ingress/Risk/OMS verifier only on the
+  // storage worker. It must be stable for the lifetime of the worker.
+  std::function<bool(const contracts::ExternalCancelConfirmedV1&,
+                     const AsyncIngressSourceCutV1&)>
+      verify_recovered_cancel;
 };
 
 // One source writer on a background thread. TransportAccepted only transfers
@@ -69,6 +82,7 @@ class AsyncIngressWorkerV1 {
   struct Request {
     TradeReportV1 report{};
     bool economic{};
+    std::optional<contracts::ExternalCancelConfirmedV1> cancel;
   };
   std::filesystem::path path_;
   IngressStreamV1 stream_{};
@@ -108,6 +122,8 @@ public:
       const TradeReportV1& report) noexcept;
   [[nodiscard]] AsyncIngressSubmitStatusV1 try_submit_non_economic(
       const runtime::EventEnvelopeV1& envelope) noexcept;
+  [[nodiscard]] AsyncIngressSubmitStatusV1 try_submit_cancel(
+      const contracts::ExternalCancelConfirmedV1& fact) noexcept;
   [[nodiscard]] std::optional<AsyncIngressCompletionV1> try_poll() noexcept;
   [[nodiscard]] std::size_t pending_completions() const noexcept;
   [[nodiscard]] std::span<const RecoveredIngressEventV1> recovered()

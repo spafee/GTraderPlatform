@@ -161,6 +161,15 @@ int main() {
            risk::CancelStatusV1::Replay);
     assert(risk.reserved_lots({1,10,99})==4);
     assert(risk.oms_consistent(oms));
+    const auto cancel_file=ingress.file_identity();
+    const auto cancel_prefix=ingress.validated_classified_prefix_cut(1);
+    assert(cancel_file && cancel_prefix);
+    assert(risk.verified_cancel_binding(cancel,oms,ingress,stream,
+        *cancel_file,*cancel_prefix));
+    auto wrong_prefix=*cancel_prefix;
+    ++wrong_prefix.byte_size;
+    assert(!risk.verified_cancel_binding(cancel,oms,ingress,stream,
+        *cancel_file,wrong_prefix));
     {
       oms::DurableReservationLedger wrong_oms(wrong_oms_path);
       assert(wrong_oms.healthy() && !risk.oms_consistent(wrong_oms));

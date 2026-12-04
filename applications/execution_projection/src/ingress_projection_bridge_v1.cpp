@@ -45,6 +45,8 @@ bool same_trade(const trading_sim::BoundTradeV1& a,
 bool same_completion(const execution::AsyncIngressCompletionV1& a,
                      const execution::AsyncIngressCompletionV1& b) noexcept {
   if (!same_report(a.report,b.report) || a.economic!=b.economic ||
+      a.cancel.has_value()!=b.cancel.has_value() ||
+      (a.cancel && *a.cancel!=*b.cancel) ||
       a.status!=b.status || a.result.status!=b.result.status ||
       a.result.ack!=b.result.ack ||
       a.result.business_status!=b.result.business_status ||
@@ -58,14 +60,15 @@ bool same_completion(const execution::AsyncIngressCompletionV1& a,
 }
 bool matches_source(const execution::AsyncIngressCompletionV1& completion)
     noexcept {
+  const auto& envelope=completion.cancel ? completion.cancel->envelope :
+                                           completion.report.envelope;
   if (!completion.cut || !completion.cut->file.device ||
       !completion.cut->file.inode ||
       !completion.cut->prefix.sequence ||
       !completion.cut->prefix.byte_size ||
       completion.cut->prefix.sequence!=
-          completion.report.envelope.producer_sequence) return false;
+          envelope.producer_sequence) return false;
   const auto& stream=completion.cut->stream;
-  const auto& envelope=completion.report.envelope;
   return envelope.valid() && stream.tenant_id==envelope.tenant_id &&
          stream.producer_id==envelope.producer_id &&
          stream.partition_key==envelope.partition_key && stream.epoch;
@@ -119,6 +122,26 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
     return {ResolveStatusV1::Rejected,{}};
   if (!matches_source(completion))
     return {ResolveStatusV1::Unavailable,{}};
+  if (completion.cancel) {
+    execution::TradeReportV1 empty_report{};
+    empty_report.envelope=completion.cancel->envelope;
+    if (completion.economic ||
+        !same_report(completion.report,empty_report) ||
+        !completion.cancel->valid() ||
+        completion.status!=
+            execution::AsyncIngressCompletionStatusV1::CancelConverged ||
+        (completion.result.status!=
+             execution::IngressAppendStatus::DurableCommitted &&
+         completion.result.status!=execution::IngressAppendStatus::Replay) ||
+        completion.result.ack!=execution::AckLevel::BusinessApplied ||
+        (completion.result.business_status!=execution::AppendStatus::Added &&
+         completion.result.business_status!=execution::AppendStatus::Replay) ||
+        !cancel_verifier_ ||
+        !cancel_verifier_(*completion.cancel,*completion.cut))
+      return {ResolveStatusV1::Unavailable,{}};
+    return {ResolveStatusV1::Resolved,
+            ResolvedIngressEventV1(completion,std::nullopt,thread_)};
+  }
   if (completion.economic) {
     if (!outbox_ && !grc2_outbox_)
       return {ResolveStatusV1::Unavailable,{}};
@@ -260,6 +283,14 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
       return {ApplyIngressStatusV1::RetryLater,trade_status,{}};
     if (trade_status!=trading_sim::TradeApplyStatusV1::Applied)
       return {ApplyIngressStatusV1::Unavailable,trade_status,{}};
+  } else if (completion.cancel) {
+    const auto status=
+        state_.apply_external_cancel_credential(*completion.cancel);
+    if (status==trading_sim::CancelApplyStatusV1::Backpressure)
+      return {ApplyIngressStatusV1::RetryLater,{}, {}};
+    if (status!=trading_sim::CancelApplyStatusV1::Applied &&
+        status!=trading_sim::CancelApplyStatusV1::Replay)
+      return {ApplyIngressStatusV1::Unavailable,{}, {}};
   } else if (event.trade_) {
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
@@ -267,8 +298,9 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
   byte_size_=prefix.byte_size;
   ++generation_;
   last_=event;
-  return {completion.economic ? ApplyIngressStatusV1::Applied :
-          ApplyIngressStatusV1::ClassifiedNoEconomic,
+  return {completion.economic || completion.cancel ?
+              ApplyIngressStatusV1::Applied :
+              ApplyIngressStatusV1::ClassifiedNoEconomic,
           completion.economic ? trading_sim::TradeApplyStatusV1::Applied :
                                 trading_sim::TradeApplyStatusV1::Invalid,
           applied_cut()};

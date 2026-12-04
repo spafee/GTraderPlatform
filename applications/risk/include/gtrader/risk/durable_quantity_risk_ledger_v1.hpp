@@ -303,6 +303,16 @@ public:
       const oms::DurableReservationLedger& oms,
       const std::vector<const execution::ExecutionIngressJournal*>& sources)
       const;
+  // Exact durable binding lookup for an already converged cancel. All source,
+  // Risk and OMS records are rechecked at the observed cuts before returning.
+  [[nodiscard]] std::optional<PendingExternalCancelV1>
+  verified_cancel_binding(
+      const contracts::ExternalCancelConfirmedV1& fact,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& source,
+      const execution::IngressStreamV1& stream,
+      const execution::IngressFileIdentityV1& file,
+      const execution::IngressClassifiedPrefixCutV1& prefix) const;
   [[nodiscard]] RiskSourceDiscoveryOutcomeV1 discover_unreconciled_sources(
       const oms::DurableReservationLedger& oms,
       const std::vector<const execution::ExecutionIngressJournal*>& sources)

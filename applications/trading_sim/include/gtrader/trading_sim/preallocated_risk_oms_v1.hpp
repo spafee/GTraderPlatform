@@ -191,6 +191,10 @@ public:
       std::uint64_t cancel_request_id) noexcept;
   [[nodiscard]] CancelApplyStatusV1 apply_external_cancel(
       const contracts::ExternalCancelConfirmedV1& fact) noexcept;
+  // Credential path: preflight the exact route and residual before making a
+  // pending-cancel mutation, so a rejected evidence value leaves no half-state.
+  [[nodiscard]] CancelApplyStatusV1 apply_external_cancel_credential(
+      const contracts::ExternalCancelConfirmedV1& fact) noexcept;
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots(
       risk::QuantityRiskScopeV1 scope) const noexcept;
   [[nodiscard]] std::optional<oms::View> order_view(

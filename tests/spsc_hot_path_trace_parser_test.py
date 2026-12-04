@@ -74,6 +74,16 @@ class ParserTest(unittest.TestCase):
             self.check(begin + '\nopenat(AT_FDCWD, "/dev/null", O_RDONLY) = 3\n'
                        + end + "\n", label=label)
 
+    def test_cancel_credential_owner_window(self):
+        label = "cancel_owner_apply"
+        begin = marker("BEGIN", label)
+        end = marker("END", label)
+        self.assertEqual(self.check(begin + "\n" + end + "\n",
+                                    'fsync(5) = 0\n', label), 1)
+        with self.assertRaisesRegex(TraceViolation, "openat"):
+            self.check(begin + '\nopenat(AT_FDCWD, "/dev/null", O_RDONLY) = 3\n'
+                       + end + "\n", label=label)
+
 
 if __name__ == "__main__":
     unittest.main()
