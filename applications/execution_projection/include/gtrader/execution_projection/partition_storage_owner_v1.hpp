@@ -99,6 +99,7 @@ struct PartitionStorageConfigV1 {
   std::size_t request_capacity{},completion_capacity{},recovery_capacity{};
   PartitionStorageOpenModeV1 mode{PartitionStorageOpenModeV1::CreateNew};
   PartitionStorageHooksV1 hooks{};
+  CancelEvidenceVerifierV1 verify_recovered_cancel{};
   std::optional<PartitionRouteWiringV1> route{};
 };
 

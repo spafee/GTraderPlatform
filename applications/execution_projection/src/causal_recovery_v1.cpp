@@ -182,21 +182,29 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
             if (!outbox->healthy()) { resolved_ok=false; return; }
           }
           std::optional<BackgroundIngressResolverV1> resolver;
-          if (outbox) resolver.emplace(*outbox,manifest_,registry_);
-          else resolver.emplace(manifest_,registry_);
+          if (outbox) resolver.emplace(*outbox,manifest_,registry_,
+              storage_.config_.verify_recovered_cancel);
+          else resolver.emplace(manifest_,registry_,
+              storage_.config_.verify_recovered_cancel);
           for (std::size_t i=0;i<events.size();++i) {
             execution::AsyncIngressCompletionV1 completion{};
             completion.report=events[i].report;
             completion.economic=events[i].economic;
             completion.cut=cuts[i];
-            completion.status=events[i].economic ?
+            completion.cancel=events[i].cancel;
+            completion.status=events[i].cancel ?
+                execution::AsyncIngressCompletionStatusV1::CancelConverged :
+                events[i].economic ?
                 execution::AsyncIngressCompletionStatusV1::BusinessApplied :
                 execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic;
             completion.result={
+                events[i].cancel ?
+                    execution::IngressAppendStatus::DurableCommitted :
                 events[i].economic ?
                     execution::IngressAppendStatus::BusinessApplied :
                     execution::IngressAppendStatus::ClassifiedNonEconomic,
                 execution::AckLevel::BusinessApplied,
+                events[i].cancel ? execution::AppendStatus::Added :
                 events[i].economic ? execution::AppendStatus::Added :
                                      execution::AppendStatus::Invalid};
             const auto result=resolver->resolve(completion);

@@ -286,6 +286,16 @@ public:
     }
     return result;
   }
+  [[nodiscard]] std::vector<std::pair<std::uint64_t,
+      contracts::ExternalCancelConfirmedV1>> cancel_events_snapshot() const {
+    std::vector<std::pair<std::uint64_t,
+        contracts::ExternalCancelConfirmedV1>> result;
+    const auto facts=ledger_.cancel_snapshot();
+    result.reserve(facts.size());
+    for (const auto& fact:facts)
+      result.emplace_back(fact.envelope.producer_sequence,fact);
+    return result;
+  }
   [[nodiscard]] IngressAppendResult append_non_economic(
       const runtime::EventEnvelopeV1& envelope);
   [[nodiscard]] IngressAppendResult commit_raw_correction(

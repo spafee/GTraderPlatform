@@ -22,6 +22,12 @@ int main() {
     assert(ingress.healthy());
     const auto first=ingress.append_cancel_confirmed(confirmed);
     assert(first.ack==execution::AckLevel::BusinessApplied);
+    const auto first_cut=ingress.validated_complete_prefix_cut();
+    assert(first_cut && first_cut->sequence==1);
+    const auto cancel_cut=ingress.validated_classified_prefix_cut(1);
+    assert(cancel_cut && cancel_cut->sequence==first_cut->sequence &&
+           cancel_cut->byte_size==first_cut->byte_size &&
+           cancel_cut->crc32==first_cut->crc32);
     assert(ingress.append_cancel_confirmed(confirmed).status==
            execution::IngressAppendStatus::Replay);
     auto changed=confirmed;
@@ -48,6 +54,8 @@ int main() {
     second.envelope.producer_sequence=2;
     assert(recovered.append_cancel_confirmed(second).ack==
            execution::AckLevel::BusinessApplied);
+    const auto second_cut=recovered.validated_classified_prefix_cut(2);
+    assert(second_cut && second_cut->sequence==2);
     auto reused_ack=gap;
     reused_ack.envelope.event_id=903;
     reused_ack.cancel_request_id=42;
@@ -57,6 +65,8 @@ int main() {
     gap.cancel_ack_id=8003;
     assert(recovered.append_cancel_confirmed(gap).ack==
            execution::AckLevel::BusinessApplied);
+    const auto final_cut=recovered.validated_complete_prefix_cut();
+    assert(final_cut && final_cut->sequence==3);
   }
   const auto complete_size=std::filesystem::file_size(path);
   const int descriptor=::open(path.c_str(),O_WRONLY|O_APPEND);

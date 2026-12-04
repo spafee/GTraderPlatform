@@ -515,6 +515,16 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME ingress_projection_bridge_v1
     COMMAND gtrader_ingress_projection_bridge_v1_test)
+  add_executable(gtrader_cancel_owner_credential_v1_test
+    tests/cancel_owner_credential_v1_test.cpp)
+  target_link_libraries(gtrader_cancel_owner_credential_v1_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_cancel_owner_credential_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME cancel_owner_credential_v1
+    COMMAND gtrader_cancel_owner_credential_v1_test)
   add_executable(gtrader_owned_ingress_bridge_v1_test
     tests/owned_ingress_bridge_v1_test.cpp)
   target_link_libraries(gtrader_owned_ingress_bridge_v1_test PRIVATE

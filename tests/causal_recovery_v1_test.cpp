@@ -174,6 +174,24 @@ int main() {
            execution_projection::PartitionStorageCompletionStatusV1::IngressApplied);
     storage.stop();
   }
+  const contracts::ExternalCancelConfirmedV1 recovered_cancel{
+      {702,1,70,90,2,85,0,1},30,31,902,202,10,401,1,502,40,
+      contracts::Side::Buy,1};
+  {
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    assert(ingress.healthy());
+    assert(ingress.append_cancel_confirmed(recovered_cancel).ack==
+           execution::AckLevel::BusinessApplied);
+  }
+  config.verify_recovered_cancel=[&](
+      const contracts::ExternalCancelConfirmedV1& fact,
+      const execution::AsyncIngressSourceCutV1& cut) {
+    return fact==recovered_cancel && cut.prefix.sequence==2 &&
+        cut.file.device==ingress_file.device &&
+        cut.file.inode==ingress_file.inode;
+  };
   config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
   auto valid_record=a;
   {
@@ -187,6 +205,15 @@ int main() {
                           cut->byte_size,cut->crc32};
   }
   auto valid_config=config;
+  {
+    auto no_cancel_verifier=config;
+    no_cancel_verifier.verify_recovered_cancel={};
+    execution_projection::AsyncPartitionStorageOwnerV1 rejected(
+        no_cancel_verifier,registry,*manifest);
+    assert(rejected.start()==
+           execution_projection::PartitionStorageStartStatusV1::SourceUnavailable);
+    rejected.stop();
+  }
   valid_config.grc2_path=dir/"valid.grc2";
   valid_config.anchor_path=dir/"valid.gra2";
   {
@@ -225,8 +252,11 @@ int main() {
     assert(valid_storage.owner_ready() && valid_state.healthy() &&
            valid_state.reserved_lots({1,10,40})==1 &&
            valid_state.position_lots(1,10,40)==2 &&
+           valid_state.hold_view(1,502) &&
+           valid_state.hold_view(1,502)->cancel_confirmed &&
+           valid_state.hold_view(1,502)->cancelled_lots==1 &&
            valid_projection.applied_cut() &&
-           valid_projection.applied_cut()->source.prefix.sequence==1);
+           valid_projection.applied_cut()->source.prefix.sequence==2);
     valid_storage.stop();
   }
   const auto expect_replay_mismatch=[&](
