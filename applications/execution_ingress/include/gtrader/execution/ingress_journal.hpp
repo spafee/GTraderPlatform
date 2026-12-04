@@ -243,6 +243,10 @@ public:
   [[nodiscard]] IngressAppendResult append(const TradeReportV1& report);
   // Persist the source's strict trade policy before accepting any requests.
   [[nodiscard]] bool enable_strict_trade_admission();
+  [[nodiscard]] bool strict_trade_admission_enabled() const noexcept {
+    return healthy() && strict_trade_history_ && strict_policy_offset_ &&
+        static_cast<bool>(recovery_admission_);
+  }
   // The source may have a durable policy frame without any sequenced records.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
   validated_empty_source_cut() const;

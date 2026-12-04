@@ -73,6 +73,13 @@ file identity and exact retained prefix. An absent verifier cannot satisfy
 V3. Existing GTB V1/V2 remain explicit legacy recovery contracts rather
 than silently acquiring V3 provenance.
 
+The route decision frame contains the pair and registered source cut, but
+does not contain its own file identity. After that frame is fsynced, EMS
+captures its device, inode, byte length and prefix CRC. GTB V3 persists
+those values alongside the route decision ID. This ordering avoids a
+circular file identity dependency and makes a copied or replacement route
+file fail V3 verification.
+
 ## Recovery and compatibility
 
 - Read GTB V1/V2 records without rewriting them. A historical checkpoint may

@@ -10,6 +10,9 @@
 
 namespace gtrader::execution_flow {
 
+class DurableInternalPairRouteV1;
+class DurableIngressSourceRegistry;
+
 struct PairBindingV1 {
   AdmittedPairV1 admitted{};
   runtime::EventIdentityV1 buy_event{};
@@ -21,6 +24,23 @@ struct PairBindingV2 {
   std::uint64_t buy_epoch{};
   std::uint64_t sell_epoch{};
 };
+struct PairBindingV3 {
+  PairBindingV2 scoped{};
+  std::uint64_t route_decision_id{};
+  std::uint64_t source_registry_device{};
+  std::uint64_t source_registry_inode{};
+  std::uint64_t source_registry_bytes{};
+  std::uint32_t source_registry_crc32{};
+  std::uint64_t source_registry_count{};
+  std::uint64_t route_file_device{};
+  std::uint64_t route_file_inode{};
+  std::uint64_t route_file_bytes{};
+  std::uint32_t route_file_crc32{};
+};
+
+// Canonical binding frame used by the independent EMS route decision.
+[[nodiscard]] std::vector<std::uint8_t> pair_binding_v3_frame(
+    const PairBindingV3& binding);
 
 enum class PairRecoveryStatus : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
@@ -36,14 +56,18 @@ class DurablePairRecovery {
   PairRecoveryStatus status_{PairRecoveryStatus::IoError};
   PairBindingV1 binding_{};
   std::optional<PairBindingV2> scoped_binding_;
+  std::optional<PairBindingV3> route_binding_;
   std::uint16_t version_{1};
 
   void fail(PairRecoveryStatus status) noexcept;
   void initialize(const std::optional<PairBindingV1>& requested,
                   const std::optional<PairBindingV2>& scoped,
+                  const std::optional<PairBindingV3>& routed,
                   PairOpenMode mode);
   void recover(const std::optional<PairBindingV1>& requested,
-               const std::optional<PairBindingV2>& scoped);
+               const std::optional<PairBindingV2>& scoped,
+               const std::optional<PairBindingV3>& routed);
+  [[nodiscard]] bool binding_prefix_matches() const;
   [[nodiscard]] FlowStatus finish_reconcile(FlowStatus result);
 
 public:
@@ -52,6 +76,8 @@ public:
       std::optional<PairBindingV1> requested = std::nullopt,
       PairOpenMode mode = PairOpenMode::CreateIfMissing);
   DurablePairRecovery(std::filesystem::path path, PairBindingV2 requested,
+                      PairOpenMode mode = PairOpenMode::CreateIfMissing);
+  DurablePairRecovery(std::filesystem::path path, PairBindingV3 requested,
                       PairOpenMode mode = PairOpenMode::CreateIfMissing);
   ~DurablePairRecovery();
   DurablePairRecovery(const DurablePairRecovery&) = delete;
@@ -66,6 +92,9 @@ public:
   [[nodiscard]] const std::optional<PairBindingV2>& scoped_binding() const noexcept {
     return scoped_binding_;
   }
+  [[nodiscard]] const std::optional<PairBindingV3>& route_binding() const noexcept {
+    return route_binding_;
+  }
   [[nodiscard]] FlowStatus reconcile(
       oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& ingress);
@@ -73,6 +102,12 @@ public:
       oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& buy_ingress,
       const execution::ExecutionIngressJournal& sell_ingress);
+  [[nodiscard]] FlowStatus reconcile(
+      oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& buy_ingress,
+      const execution::ExecutionIngressJournal& sell_ingress,
+      const DurableIngressSourceRegistry& registry,
+      const DurableInternalPairRouteV1& route);
 };
 
 [[nodiscard]] std::filesystem::path pair_binding_path(
@@ -103,5 +138,12 @@ struct PairDirectoryScan {
     oms::DurableReservationLedger& oms,
     const std::vector<std::reference_wrapper<
         const execution::ExecutionIngressJournal>>& sources);
+[[nodiscard]] PairDirectoryScan reconcile_pair_directory(
+    const std::filesystem::path& directory,
+    oms::DurableReservationLedger& oms,
+    const std::vector<std::reference_wrapper<
+        const execution::ExecutionIngressJournal>>& sources,
+    const DurableIngressSourceRegistry& registry,
+    const std::filesystem::path& route_directory);
 
 } // namespace gtrader::execution_flow

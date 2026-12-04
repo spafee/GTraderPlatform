@@ -536,10 +536,11 @@ std::optional<OpenedIngressSourcesV1> open_registered_sources(
   return std::move(result.sources);
 }
 
-PairDirectoryScan reconcile_registered_pair_directory(
+PairDirectoryScan reconcile_registered_pair_directory_impl(
     const std::filesystem::path& pairs_directory,
     oms::DurableReservationLedger& oms,
     const DurableIngressSourceRegistry& registry,
+    const std::filesystem::path* route_directory,
     execution::IngressReconciliationVerifierV1 reconciliation_verifier,
     std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
   auto opened=open_registered_sources(registry,std::move(reconciliation_verifier),
@@ -565,7 +566,32 @@ PairDirectoryScan reconcile_registered_pair_directory(
       return {};
     references.push_back(journal);
   }
-  return reconcile_pair_directory(pairs_directory,oms,references);
+  return route_directory
+      ? reconcile_pair_directory(pairs_directory,oms,references,registry,
+          *route_directory)
+      : reconcile_pair_directory(pairs_directory,oms,references);
+}
+
+PairDirectoryScan reconcile_registered_pair_directory(
+    const std::filesystem::path& pairs_directory,
+    oms::DurableReservationLedger& oms,
+    const DurableIngressSourceRegistry& registry,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  return reconcile_registered_pair_directory_impl(pairs_directory,oms,registry,
+      nullptr,std::move(reconciliation_verifier),std::move(recovery_admission));
+}
+
+PairDirectoryScan reconcile_registered_pair_directory(
+    const std::filesystem::path& pairs_directory,
+    oms::DurableReservationLedger& oms,
+    const DurableIngressSourceRegistry& registry,
+    const std::filesystem::path& route_directory,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier,
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  return reconcile_registered_pair_directory_impl(pairs_directory,oms,registry,
+      &route_directory,std::move(reconciliation_verifier),
+      std::move(recovery_admission));
 }
 
 } // namespace gtrader::execution_flow

@@ -1,4 +1,5 @@
 #include <gtrader/execution_flow/confirmed_pair.hpp>
+#include "confirmed_pair_internal.hpp"
 
 namespace gtrader::execution_flow {
 
@@ -10,7 +11,8 @@ FlowStatus apply_pair_impl(
     const AdmittedPairV1& admitted,
     const runtime::EventIdentityV1& buy_event,
     const runtime::EventIdentityV1& sell_event,
-    std::uint64_t command_id) {
+    std::uint64_t command_id,
+    const std::function<bool()>& route_proof={}) {
   if (!buy_ingress.healthy() || !sell_ingress.healthy())
     return FlowStatus::NotCommitted;
   const auto buy_cut=buy_ingress.validated_wal_cut();
@@ -84,6 +86,7 @@ FlowStatus apply_pair_impl(
     if (buy_ingress.validated_wal_cut()!=buy_cut ||
         sell_ingress.validated_wal_cut()!=sell_cut)
       return FlowStatus::NotCommitted;
+    if (route_proof && !route_proof()) return FlowStatus::SourceUnavailable;
     const auto result = orders.apply_pair_fill(
         command_id, tenant, admitted.buy_reservation_id,
         admitted.sell_reservation_id, buy->execution_id, sell->execution_id,
@@ -92,6 +95,20 @@ FlowStatus apply_pair_impl(
     if (result == oms::Status::Replay) return FlowStatus::Replay;
     return FlowStatus::OmsRejected;
   }
+}
+
+FlowStatus apply_confirmed_pair_route_bound(
+    oms::DurableReservationLedger& orders,
+    const execution::ExecutionIngressJournal& buy_ingress,
+    const execution::ExecutionIngressJournal& sell_ingress,
+    const AdmittedPairV1& admitted,
+    const runtime::EventIdentityV1& buy_event,
+    const runtime::EventIdentityV1& sell_event,
+    std::uint64_t command_id,
+    const std::function<bool()>& route_proof) {
+  if (!orders.healthy() || !route_proof) return FlowStatus::SourceUnavailable;
+  return apply_pair_impl<false>(orders,buy_ingress,sell_ingress,admitted,
+      buy_event,sell_event,command_id,route_proof);
 }
 
 FlowStatus apply_confirmed_pair(
