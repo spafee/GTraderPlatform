@@ -183,10 +183,19 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
           }
           std::optional<BackgroundIngressResolverV1> resolver;
           if (outbox) resolver.emplace(*outbox,manifest_,registry_,
-              storage_.config_.verify_recovered_cancel);
+              CancelEvidenceVerifierV1{});
           else resolver.emplace(manifest_,registry_,
-              storage_.config_.verify_recovered_cancel);
+              CancelEvidenceVerifierV1{});
           for (std::size_t i=0;i<events.size();++i) {
+            if (events[i].cancel) {
+              if (storage_.recovered_cancel_resolved_.size()!=events.size() ||
+                  !storage_.recovered_cancel_resolved_[i]) {
+                resolved_ok=false;
+                return;
+              }
+              resolved.push_back(*storage_.recovered_cancel_resolved_[i]);
+              continue;
+            }
             execution::AsyncIngressCompletionV1 completion{};
             completion.report=events[i].report;
             completion.economic=events[i].economic;

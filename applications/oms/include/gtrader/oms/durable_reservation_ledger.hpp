@@ -12,8 +12,11 @@
 namespace gtrader::oms {
 
 enum class OmsRecoveryStatus : std::uint8_t {
-  Ready, RecoveredTornTail, WriterBusy, IoError, CorruptJournal,
+  Ready, RecoveredTornTail, Missing, WriterBusy, IoError, CorruptJournal,
   UnsupportedVersion, ReplayConflict
+};
+enum class DurableReservationOpenMode : std::uint8_t {
+  CreateIfMissing, RecoverExisting
 };
 
 // Offline single-writer command/result journal. All mutations must use this
@@ -34,7 +37,9 @@ class DurableReservationLedger : private runtime::ForkBoundOwnerV1 {
                                        const Arguments& args);
 
 public:
-  explicit DurableReservationLedger(std::filesystem::path path);
+  explicit DurableReservationLedger(std::filesystem::path path,
+      DurableReservationOpenMode mode=
+          DurableReservationOpenMode::CreateIfMissing);
   ~DurableReservationLedger();
   DurableReservationLedger(const DurableReservationLedger&) = delete;
   DurableReservationLedger& operator=(const DurableReservationLedger&) = delete;

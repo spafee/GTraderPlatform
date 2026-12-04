@@ -185,12 +185,20 @@ int main() {
     assert(ingress.append_cancel_confirmed(recovered_cancel).ack==
            execution::AckLevel::BusinessApplied);
   }
-  config.verify_recovered_cancel=[&](
-      const contracts::ExternalCancelConfirmedV1& fact,
-      const execution::AsyncIngressSourceCutV1& cut) {
-    return fact==recovered_cancel && cut.prefix.sequence==2 &&
-        cut.file.device==ingress_file.device &&
-        cut.file.inode==ingress_file.inode;
+  const auto owner_thread=std::this_thread::get_id();
+  std::thread::id verifier_thread{};
+  config.make_recovered_cancel_verifier=[&](
+      execution::ExecutionIngressJournal& source) {
+    assert(std::this_thread::get_id()!=owner_thread && source.healthy());
+    verifier_thread=std::this_thread::get_id();
+    return execution_projection::CancelEvidenceVerifierV1{
+      [&](const contracts::ExternalCancelConfirmedV1& fact,
+          const execution::AsyncIngressSourceCutV1& cut) {
+        return std::this_thread::get_id()==verifier_thread &&
+            fact==recovered_cancel && cut.prefix.sequence==2 &&
+            cut.file.device==ingress_file.device &&
+            cut.file.inode==ingress_file.inode;
+      }};
   };
   config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
   auto valid_record=a;
@@ -207,7 +215,7 @@ int main() {
   auto valid_config=config;
   {
     auto no_cancel_verifier=config;
-    no_cancel_verifier.verify_recovered_cancel={};
+    no_cancel_verifier.make_recovered_cancel_verifier={};
     execution_projection::AsyncPartitionStorageOwnerV1 rejected(
         no_cancel_verifier,registry,*manifest);
     assert(rejected.start()==

@@ -17,9 +17,10 @@ class OwnedIngressBridgeV1;
 class CausalRecoveryV1;
 class Grc2RouteOutboxV1;
 
-// The verifier runs only on the background resolver thread. It must confirm
-// the exact cancel fact is converged in durable Risk and OMS records for this
-// source cut; returning true is the authority needed to mint an owner value.
+// The verifier runs only on its owning storage thread. A production verifier
+// should be created there so its mutable Risk and OMS ledgers never cross
+// threads. It must confirm the exact cancel fact is converged in durable Risk
+// and OMS records for this source cut before minting an owner value.
 using CancelEvidenceVerifierV1=std::function<bool(
     const contracts::ExternalCancelConfirmedV1&,
     const execution::AsyncIngressSourceCutV1&)>;

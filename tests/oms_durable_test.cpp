@@ -18,6 +18,16 @@
 using namespace gtrader::oms;
 
 int main() {
+  const auto missing_recovery_path=std::filesystem::temp_directory_path()/
+      ("gtrader-oms-missing-recovery-"+std::to_string(::getpid())+".wal");
+  std::filesystem::remove(missing_recovery_path);
+  {
+    DurableReservationLedger missing(
+        missing_recovery_path,DurableReservationOpenMode::RecoverExisting);
+    assert(!missing.healthy() &&
+           missing.recovery_status()==OmsRecoveryStatus::Missing);
+    assert(!std::filesystem::exists(missing_recovery_path));
+  }
   const auto crossing_path=std::filesystem::temp_directory_path()/
       ("gtrader-oms-crossing-"+std::to_string(::getpid())+".wal");
   std::filesystem::remove(crossing_path);

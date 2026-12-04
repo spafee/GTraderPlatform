@@ -861,6 +861,44 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
   }
   recover(created);
 }
+DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
+    std::filesystem::path path,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    RiskJournalOpenModeV1 mode,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    :path_(std::move(path)),manifest_(manifest),registry_(registry) {
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_.is_absolute() || path_.lexically_normal()!=path_ ||
+      !manifest_.matches(registry_)) {
+    status_=RiskJournalStatusV1::SourceUnavailable;
+    return;
+  }
+  bool created=false;
+  if (mode==RiskJournalOpenModeV1::CreateIfMissing) {
+    descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|
+        O_CLOEXEC,S_IRUSR|S_IWUSR);
+    created=descriptor_>=0;
+    if (descriptor_<0 && errno!=EEXIST) return;
+  }
+  if (descriptor_<0)
+    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (descriptor_<0) {
+    status_=errno==ENOENT ? RiskJournalStatusV1::Missing :
+                            RiskJournalStatusV1::IoError;
+    return;
+  }
+  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+    fail(errno==EWOULDBLOCK ? RiskJournalStatusV1::WriterBusy :
+                              RiskJournalStatusV1::IoError);
+    return;
+  }
+  if (!same_file(descriptor_,path_) || (created && !sync_parent(path_))) {
+    fail(RiskJournalStatusV1::IoError);
+    return;
+  }
+  recover(created,&sources);
+}
 DurableQuantityRiskLedgerV1::~DurableQuantityRiskLedgerV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }

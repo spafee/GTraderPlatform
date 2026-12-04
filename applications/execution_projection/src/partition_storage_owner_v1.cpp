@@ -218,6 +218,8 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
     :config_(std::move(config)),registry_(registry),manifest_(manifest),
      valid_(valid_paths(config_) &&
             trading_sim::valid_grc2_journal_binding(config_.binding) &&
+            (!config_.make_recovered_cancel_verifier ||
+             !config_.verify_recovered_cancel) &&
             valid_capacity(config_.request_capacity) &&
             valid_capacity(config_.completion_capacity) &&
             valid_capacity(config_.recovery_capacity) &&
@@ -247,6 +249,7 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
   recovered_ingress_.reserve(config_.recovery_capacity);
   recovered_source_cuts_.reserve(config_.recovery_capacity);
   recovered_resolved_.reserve(config_.recovery_capacity);
+  recovered_cancel_resolved_.reserve(config_.recovery_capacity);
   recovered_grc2_.reserve(config_.recovery_capacity);
   unresolved_.reserve(config_.request_capacity+
                       config_.completion_capacity+1);
@@ -689,6 +692,17 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+    execution::AsyncIngressCancelVerifierV1 worker_cancel_verifier=
+        config_.verify_recovered_cancel;
+    if (config_.make_recovered_cancel_verifier) {
+      worker_cancel_verifier=config_.make_recovered_cancel_verifier(ingress);
+      if (!worker_cancel_verifier) {
+        start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+    }
     const auto ingress_file=ingress.file_identity();
     if (!ingress_file || ingress_file->device!=genesis.file.device ||
         ingress_file->inode!=genesis.file.inode ||
@@ -739,6 +753,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       return;
     }
     auto cut_it=classified_cuts->begin();
+    BackgroundIngressResolverV1 cancel_resolver(
+        manifest_,registry_,worker_cancel_verifier);
     for (std::size_t i=0;i<recovered_ingress_.size();++i) {
       const auto& envelope=recovered_ingress_[i].report.envelope;
       if (envelope.tenant_id!=genesis.stream.tenant_id ||
@@ -761,14 +777,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         return;
       }
       recovered_source_cuts_.push_back({genesis.stream,*ingress_file,*cut_it});
+      recovered_cancel_resolved_.push_back(std::nullopt);
       if (recovered_ingress_[i].cancel) {
-        const auto verified=config_.verify_recovered_cancel &&
-            config_.verify_recovered_cancel(*recovered_ingress_[i].cancel,
-                                            recovered_source_cuts_.back());
+        const auto resolved=cancel_resolver.resolve(recovered_completion(
+            recovered_ingress_[i],recovered_source_cuts_.back()));
         const auto after_file=ingress.file_identity();
         const auto after_prefix=ingress.validated_classified_prefix_cut(
             envelope.producer_sequence);
-        if (!verified || !ingress.validated_wal_cut() ||
+        if (resolved.status!=ResolveStatusV1::Resolved || !resolved.event ||
+            !ingress.validated_wal_cut() ||
             !ingress.path_identity_matches() || !after_file || !after_prefix ||
             after_file->device!=ingress_file->device ||
             after_file->inode!=ingress_file->inode ||
@@ -780,6 +797,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           startup_done_.store(true,std::memory_order_release);
           return;
         }
+        recovered_cancel_resolved_.back()=*resolved.event;
       }
     }
     if (config_.mode==PartitionStorageOpenModeV1::CreateNew &&
@@ -905,7 +923,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         return;
       }
       BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_,
-          config_.verify_recovered_cancel);
+          worker_cancel_verifier);
       for (std::size_t i=0;i<recovered_ingress_.size();++i) {
         const auto result=resolver.resolve(recovered_completion(
             recovered_ingress_[i],recovered_source_cuts_[i]));
@@ -962,7 +980,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (route_evidence_ready) {
           BackgroundIngressResolverV1 resolver(
               *route_outbox,manifest_,registry_,
-              config_.verify_recovered_cancel);
+              worker_cancel_verifier);
           if (recovery_capture_settlement_)
             settlement_fills_.reserve(recovered_ingress_.size());
           for (std::size_t i=0;i<recovered_ingress_.size();++i) {
