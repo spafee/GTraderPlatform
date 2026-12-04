@@ -190,6 +190,8 @@ public:
       execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
       std::function<bool(const execution::TradeReportV1&)>
           recovery_admission={},
+      // Optional dedicated GTB V3/GIR1 directories for shared source scans.
+      // A legacy V1/V2 file in the pair directory makes the scan unavailable.
       std::filesystem::path internal_pair_directory={},
       std::filesystem::path internal_route_directory={});
   ~DurableQuantityRiskLedgerV1();

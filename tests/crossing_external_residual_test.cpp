@@ -171,6 +171,18 @@ int main() {
     flip_checkpoint();
     const auto restored=risk.discover_unreconciled(oms,*sources);
     assert(restored && restored->empty());
+    const auto legacy_path=execution_flow::pair_binding_path(
+        pair_directory,1,99);
+    const execution_flow::PairBindingV1 legacy_binding{
+        admitted,runtime::identity_of(buy_fill.envelope),
+        runtime::identity_of(sell_fill.envelope),99};
+    {
+      execution_flow::DurablePairRecovery legacy(legacy_path,legacy_binding);
+      assert(legacy.healthy() && !legacy.route_binding());
+    }
+    assert(!risk.discover_unreconciled(oms,*sources));
+    std::filesystem::remove(legacy_path);
+    assert(risk.discover_unreconciled(oms,*sources));
     assert(oms.reserve_external(6,1,1001,1,6001,21)==
            oms::Status::NoCapacity);
     assert(oms.reserve_external(6,1,1001,1,6001,20)==

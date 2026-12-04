@@ -23,6 +23,8 @@ verified GTB V3 checkpoint, GIR1 route, two strict source facts and matching
 OMS pair fill. Pending raw facts, an uncheckpointed pair, a replaced route
 inode and a corrupted pair checkpoint make the scan unavailable. A pending
 raw fact also prevents a complete Position checkpoint.
+The configured pair directory is V3-only; inserting a GTB V1 record makes the
+scan unavailable until it is removed. The test does not migrate legacy pairs.
 
 ## Local verification
 

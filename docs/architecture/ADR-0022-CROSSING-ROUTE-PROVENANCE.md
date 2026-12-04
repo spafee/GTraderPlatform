@@ -38,6 +38,12 @@ unknown source fact, missing route or changed WAL leaves the scan unavailable;
 it is never inferred to be external or silently ignored. The directory
 configuration is supplied again on Risk restart and is part of this offline
 adapter's recovery contract.
+The configured pair directory is V3-only. A GTB V1/V2 file in it makes the
+shared scan unavailable; historical V1/V2 files retain their original recovery
+path and cannot acquire new GIR provenance by being placed beside V3 records.
+This avoids rewriting or silently promoting old economic results. An operator
+must keep the active V3 directory separate until an explicit historical
+retirement/migration contract is implemented.
 
 ## Decision
 
