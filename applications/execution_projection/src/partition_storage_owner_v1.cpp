@@ -220,9 +220,11 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
             (!config_.route ||
              (config_.route->gateway_queue &&
               (!config_.route->approved_rollout || config_.route->live_candidate_bytes) &&
-              (config_.route->recovered_history.has_value()==
-               (config_.route->live_candidate_bytes &&
-                config_.mode==PartitionStorageOpenModeV1::RecoverExisting)) &&
+              (!config_.route->recovered_history ||
+               config_.route->live_candidate_bytes) &&
+              (!config_.route->live_candidate_bytes ||
+               config_.mode!=PartitionStorageOpenModeV1::RecoverExisting ||
+               config_.route->recovered_history) &&
               (!config_.route->recovered_history ||
                config_.route->recovered_history->matches_active_rollout(
                    config_.route->approved_rollout ? &*config_.route->approved_rollout :
@@ -314,9 +316,23 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
   if (request.kind==PartitionStorageRequestKindV1::RouteReady && config_.route) {
     const auto budget=config_.route->live_candidate_bytes;
     const auto bytes=live_candidate ? live_candidate->prefix_size() : 0;
-    const bool promoted=request.promoted_candidate.has_value() ||
-                        request.raw_candidate.has_value();
-    if (promoted) {
+    const bool promoted=request.promoted_candidate.has_value();
+    const bool common=request.common_candidate.has_value();
+    if ((promoted && common) ||
+        (request.fenced_common_candidate &&
+         (promoted || common || live_candidate)) ||
+        (request.raw_candidate.has_value()!=(promoted || common)))
+      return finish(PartitionStorageSubmitStatusV1::Invalid);
+    if (request.fenced_common_candidate) {
+      const auto& wiring=*config_.route;
+      if (!request.route_permit || !budget ||
+          request.candidate_index==std::numeric_limits<std::size_t>::max() ||
+          !wiring.recovered_history || wiring.common_path.empty() ||
+          wiring.common_fence_path.empty() ||
+          wiring.common_approval_paths.empty() ||
+          wiring.common_module_path.empty() || wiring.common_helper_path.empty())
+        return finish(PartitionStorageSubmitStatusV1::Invalid);
+    } else if (promoted) {
       const auto& wiring=*config_.route;
       if (live_candidate || !request.route_permit ||
           request.candidate_index==std::numeric_limits<std::size_t>::max() ||
@@ -331,6 +347,22 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
           request.promoted_candidate->prefix_size()>budget ||
           request.raw_candidate->prefix_size()>
               budget-request.promoted_candidate->prefix_size())
+        return finish(PartitionStorageSubmitStatusV1::Invalid);
+    } else if (common) {
+      const auto& wiring=*config_.route;
+      if (live_candidate || !request.route_permit ||
+          request.candidate_index==std::numeric_limits<std::size_t>::max() ||
+          !budget || wiring.common_path.empty() ||
+          !wiring.common_binding || wiring.common_approval_paths.empty() ||
+          wiring.common_module_path.empty() || wiring.common_helper_path.empty() ||
+          !request.common_candidate->matches_candidate(
+              request.candidate_index+1,
+              request.route_permit->ack().record.command.intent) ||
+          !request.common_candidate->prefix_size() ||
+          !request.raw_candidate->prefix_size() ||
+          request.common_candidate->prefix_size()>budget ||
+          request.raw_candidate->prefix_size()>
+              budget-request.common_candidate->prefix_size())
         return finish(PartitionStorageSubmitStatusV1::Invalid);
     } else if ((budget!=0)!=(live_candidate!=nullptr) ||
                (budget && (!bytes || bytes>budget))) {
@@ -430,6 +462,36 @@ AsyncPartitionStorageOwnerV1::try_submit_promoted_route_ready(
   request.route_permit=permit;
   request.promoted_candidate=promoted;
   request.raw_candidate=raw;
+  request.candidate_index=candidate_index;
+  request.expected_session=expected_session;
+  return enqueue(std::move(request));
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_common_plugin_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session,
+    const TrustedCommon& common,const TrustedRaw& raw) noexcept {
+  Request request{};
+  request.kind=PartitionStorageRequestKindV1::RouteReady;
+  request.id=plan_id;
+  request.route_permit=permit;
+  request.common_candidate=common;
+  request.raw_candidate=raw;
+  request.candidate_index=candidate_index;
+  request.expected_session=expected_session;
+  return enqueue(std::move(request));
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_fenced_common_plugin_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session) noexcept {
+  Request request{};
+  request.kind=PartitionStorageRequestKindV1::RouteReady;
+  request.id=plan_id;
+  request.route_permit=permit;
+  request.fenced_common_candidate=true;
   request.candidate_index=candidate_index;
   request.expected_session=expected_session;
   return enqueue(std::move(request));
@@ -781,8 +843,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                 wiring.decision_config,wiring.live_candidate_bytes,
                 wiring.approved_rollout,wiring.recovered_history,
                 wiring.promotion_path,wiring.promotion_binding,
-                wiring.promotion_recovered_history},
-            manifest_,registry_);
+                wiring.promotion_recovered_history,
+                wiring.common_path,wiring.common_module_path,
+                wiring.common_helper_path,wiring.common_fence_path,
+                wiring.common_approval_paths,wiring.common_binding,
+                wiring.common_recovered_history},
+            manifest_,registry_,
+            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
+                ems::Gro2WalOpenModeV1::CreateIfMissing :
+                ems::Gro2WalOpenModeV1::RecoverExisting);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(
             wiring.gro2_path,config_.grc2_path,ingress,*anchor,
@@ -994,7 +1063,16 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!route_outbox || !request.route_permit || !config_.route) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
-          const auto result=request.promoted_candidate && request.raw_candidate ?
+          const auto result=request.fenced_common_candidate ?
+              route_outbox->enqueue_fenced_common_plugin_ready(request.id,
+                  *request.route_permit,request.candidate_index,
+                  request.expected_session) :
+              request.common_candidate && request.raw_candidate ?
+              route_outbox->enqueue_common_plugin_ready(request.id,
+                  *request.route_permit,request.candidate_index,
+                  request.expected_session,*request.common_candidate,
+                  *request.raw_candidate) :
+              request.promoted_candidate && request.raw_candidate ?
               route_outbox->enqueue_promoted_ready(request.id,
                   *request.route_permit,request.candidate_index,
                   request.expected_session,*request.promoted_candidate,

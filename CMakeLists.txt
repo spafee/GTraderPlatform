@@ -88,7 +88,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(gtrader_market_reference STATIC
-  applications/market_reference/src/durable_market_reference_v1.cpp)
+  applications/market_reference/src/durable_market_reference_v1.cpp
+  applications/market_reference/src/advisory_plugin_v1.cpp)
 target_include_directories(gtrader_market_reference PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/market_reference/include")
 target_link_libraries(gtrader_market_reference PUBLIC gtrader_contracts)
@@ -291,6 +292,10 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp
   applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
+  applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
+  applications/strategy_sim/src/durable_common_plugin_decision_v1.cpp
+  applications/strategy_sim/src/common_plugin_route_evidence_v1.cpp
+  applications/strategy_sim/src/common_plugin_rollback_fence_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
   applications/strategy_sim/src/promoted_decision_pair_v1.cpp
   applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
@@ -306,7 +311,8 @@ endif()
 add_library(gtrader_strategy_rollout_ledger STATIC
   applications/strategy_sim/src/durable_rollout_policy_v1.cpp
   applications/strategy_sim/src/durable_rollout_approval_v1.cpp
-  applications/strategy_sim/src/durable_plugin_decision_v1.cpp)
+  applications/strategy_sim/src/durable_plugin_decision_v1.cpp
+  applications/strategy_sim/src/common_plugin_decision_format_v1.cpp)
 target_include_directories(gtrader_strategy_rollout_ledger PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_rollout_ledger PUBLIC
@@ -881,6 +887,69 @@ if(BUILD_TESTING)
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
   target_compile_features(gtrader_quote_plugin_inherited PRIVATE c_std_99)
   target_link_libraries(gtrader_quote_plugin_inherited PRIVATE gtrader_quote_plugin_matching)
+  if(GTRADER_PLUGIN_SHA256_AVAILABLE)
+    add_library(gtrader_common_quote_plugin_fixture MODULE
+      tests/fixtures/common_quote_signal_plugin_v1.cpp)
+    add_library(gtrader_common_quote_bad_signal_fixture MODULE
+      tests/fixtures/common_quote_signal_plugin_v1.cpp)
+    add_executable(gtrader_durable_common_plugin_deployment_v1_test
+      tests/durable_common_plugin_deployment_v1_test.cpp)
+    target_link_libraries(gtrader_durable_common_plugin_deployment_v1_test
+      PRIVATE gtrader_strategy_sim gtrader_quote_plugin_sha256)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_durable_common_plugin_deployment_v1_test
+        PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    target_compile_definitions(gtrader_common_quote_bad_signal_fixture PRIVATE
+      COMMON_QUOTE_BAD_SIGNAL)
+    target_include_directories(gtrader_common_quote_plugin_fixture PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+    target_include_directories(gtrader_common_quote_bad_signal_fixture PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
+    target_link_libraries(gtrader_common_quote_plugin_fixture PRIVATE
+      GTraderRuntime::runtime)
+    target_link_libraries(gtrader_common_quote_bad_signal_fixture PRIVATE
+      GTraderRuntime::runtime)
+    if(TARGET gtrader_plugin_helper_v1)
+      set(common_plugin_helper_path "$<TARGET_FILE:gtrader_plugin_helper_v1>")
+    else()
+      set(common_plugin_helper_path "${GTraderRuntime_PLUGIN_HELPER_V1}")
+    endif()
+    add_executable(gtrader_strategy_common_quote_plugin_v1_test
+      tests/strategy_common_quote_plugin_v1_test.cpp)
+    target_link_libraries(gtrader_strategy_common_quote_plugin_v1_test PRIVATE
+      gtrader_strategy_sim gtrader_quote_plugin_sha256)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_strategy_common_quote_plugin_v1_test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
+    add_test(NAME strategy_common_quote_plugin_v1
+      COMMAND gtrader_strategy_common_quote_plugin_v1_test
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
+        $<TARGET_FILE:gtrader_common_quote_plugin_fixture>
+        "${common_plugin_helper_path}"
+        $<TARGET_FILE:gtrader_common_quote_bad_signal_fixture>)
+    add_library(gtrader_reference_advisory_fixture MODULE
+      tests/fixtures/reference_advisory_plugin_v1.cpp)
+    target_include_directories(gtrader_reference_advisory_fixture PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/applications/market_reference/include")
+    target_link_libraries(gtrader_reference_advisory_fixture PRIVATE
+      GTraderRuntime::runtime)
+    add_executable(gtrader_market_reference_advisory_plugin_v1_test
+      tests/market_reference_advisory_plugin_v1_test.cpp)
+    target_link_libraries(gtrader_market_reference_advisory_plugin_v1_test PRIVATE
+      gtrader_market_reference gtrader_quote_plugin_sha256)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_market_reference_advisory_plugin_v1_test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
+    add_test(NAME market_reference_advisory_plugin_v1
+      COMMAND gtrader_market_reference_advisory_plugin_v1_test
+        $<TARGET_FILE:gtrader_reference_advisory_fixture>
+        "${common_plugin_helper_path}"
+        $<TARGET_FILE:gtrader_common_quote_plugin_fixture>)
+  endif()
   add_executable(gtrader_strategy_quote_plugin_v1_test tests/strategy_quote_plugin_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_plugin_v1_test PRIVATE
     gtrader_strategy_sim gtrader_quote_plugin_sha256)
@@ -938,6 +1007,24 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME strategy_plugin_decision_journal_v1
     COMMAND gtrader_strategy_plugin_decision_journal_v1_test)
+  add_executable(gtrader_common_plugin_decision_format_v1_test
+    tests/common_plugin_decision_format_v1_test.cpp)
+  target_link_libraries(gtrader_common_plugin_decision_format_v1_test PRIVATE
+    gtrader_strategy_rollout_ledger)
+  add_test(NAME common_plugin_decision_format_v1
+    COMMAND gtrader_common_plugin_decision_format_v1_test)
+  add_executable(gtrader_durable_common_plugin_decision_v1_test
+    tests/durable_common_plugin_decision_v1_test.cpp)
+  target_link_libraries(gtrader_durable_common_plugin_decision_v1_test PRIVATE
+    gtrader_strategy_sim)
+  add_test(NAME durable_common_plugin_decision_v1
+    COMMAND gtrader_durable_common_plugin_decision_v1_test)
+  add_executable(gtrader_common_plugin_rollback_fence_v1_test
+    tests/common_plugin_rollback_fence_v1_test.cpp)
+  target_link_libraries(gtrader_common_plugin_rollback_fence_v1_test PRIVATE
+    gtrader_strategy_sim)
+  add_test(NAME common_plugin_rollback_fence_v1
+    COMMAND gtrader_common_plugin_rollback_fence_v1_test)
   add_executable(gtrader_strategy_plugin_decision_derivation_v1_test
     tests/strategy_plugin_decision_derivation_v1_test.cpp)
   target_link_libraries(gtrader_strategy_plugin_decision_derivation_v1_test PRIVATE

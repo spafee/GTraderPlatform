@@ -10,6 +10,7 @@
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
 #include <atomic>
@@ -81,6 +82,12 @@ struct PartitionRouteWiringV1 {
   std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
   std::optional<strategy_sim::RecoveredPluginDecisionHistoryProofV1>
       promotion_recovered_history{};
+  std::filesystem::path common_path{},common_module_path{},common_helper_path{};
+  std::filesystem::path common_fence_path{};
+  std::vector<std::filesystem::path> common_approval_paths{};
+  std::optional<strategy_sim::CommonPluginDecisionHeaderV1> common_binding{};
+  std::optional<strategy_sim::RecoveredCommonPluginDecisionHistoryProofV1>
+      common_recovered_history{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
@@ -100,6 +107,7 @@ class AsyncPartitionStorageOwnerV1 {
   friend class Grc2CommitGateV1;
   using TrustedCandidate=strategy_sim::TrustedDurableCandidateReceiptV1;
   using TrustedPromotion=strategy_sim::TrustedPromotedDecisionReceiptV1;
+  using TrustedCommon=strategy_sim::TrustedCommonPluginDecisionReceiptV1;
   using TrustedRaw=strategy_sim::TrustedDurableQuoteRecordReceiptV1;
   struct Request {
     PartitionStorageRequestKindV1 kind{
@@ -110,6 +118,8 @@ class AsyncPartitionStorageOwnerV1 {
     std::optional<Grc2RoutePermitV1> route_permit;
     std::optional<TrustedCandidate> live_candidate;
     std::optional<TrustedPromotion> promoted_candidate;
+    std::optional<TrustedCommon> common_candidate;
+    bool fenced_common_candidate{};
     std::optional<TrustedRaw> raw_candidate;
     std::size_t candidate_index{};
     std::uint64_t expected_session{};
@@ -224,6 +234,19 @@ public:
   try_submit_promoted_route_ready(
       std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
       const TrustedPromotion&&,const TrustedRaw&&) noexcept=delete;
+  [[nodiscard]] PartitionStorageSubmitStatusV1
+  try_submit_common_plugin_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const TrustedCommon& common,const TrustedRaw& raw) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1
+  try_submit_common_plugin_route_ready(
+      std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
+      const TrustedCommon&&,const TrustedRaw&&) noexcept=delete;
+  [[nodiscard]] PartitionStorageSubmitStatusV1
+  try_submit_fenced_common_plugin_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;

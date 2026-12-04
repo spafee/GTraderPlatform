@@ -16,6 +16,8 @@ endif()
 include(GNUInstallDirs)
 
 add_library(gtrader_partition_runtime STATIC
+  src/approved_plugin_session_v1.cpp
+  src/durable_plugin_approval_v1.cpp
   src/in_memory_partition_executor_v1.cpp
   src/authenticated_tcp_handshake_v1.cpp
   src/authenticated_tcp_port_v1.cpp
@@ -25,6 +27,9 @@ add_library(gtrader_partition_runtime STATIC
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
   src/message_wire_v1.cpp
+  src/plugin_approval_record_v1.cpp
+  src/plugin_process_v1.cpp
+  src/plugin_rollout_manifest_v1.cpp
   src/source_bound_unix_receiver_v1.cpp
   src/stream_message_port_v1.cpp
   src/tcp_auth_crypto_v1.cpp)
@@ -55,12 +60,70 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+set(runtime_plugin_sha256_available OFF)
+if(NOT DEFINED GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
+  if(DEFINED GTRADER_ENABLE_PLUGIN_SHA256)
+    set(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256 "${GTRADER_ENABLE_PLUGIN_SHA256}")
+  else()
+    set(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256 ON)
+  endif()
+endif()
+if(GTRADER_RUNTIME_ENABLE_PLUGIN_SHA256)
+  if(APPLE)
+    include(CheckIncludeFileCXX)
+    check_include_file_cxx("CommonCrypto/CommonDigest.h"
+      GTRADER_RUNTIME_HAVE_COMMONCRYPTO)
+    if(GTRADER_RUNTIME_HAVE_COMMONCRYPTO)
+      set(runtime_plugin_sha256_available ON)
+    endif()
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_Crypto_FOUND)
+      set(runtime_plugin_sha256_available ON)
+    endif()
+  endif()
+endif()
+add_library(gtrader_plugin_sha256_v1 STATIC src/plugin_sha256_v1.cpp)
+set_target_properties(gtrader_plugin_sha256_v1 PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+target_compile_features(gtrader_plugin_sha256_v1 PRIVATE cxx_std_20)
+target_include_directories(gtrader_plugin_sha256_v1 PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_include_directories(gtrader_plugin_sha256_v1 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+if(runtime_plugin_sha256_available)
+  target_compile_definitions(gtrader_plugin_sha256_v1 PRIVATE
+    GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(gtrader_plugin_sha256_v1 PUBLIC OpenSSL::Crypto)
+  endif()
+endif()
+target_link_libraries(gtrader_partition_runtime PRIVATE
+  gtrader_plugin_sha256_v1)
+target_include_directories(gtrader_partition_runtime PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+add_executable(gtrader_plugin_helper_v1 src/plugin_helper_v1.cpp)
+target_compile_features(gtrader_plugin_helper_v1 PRIVATE cxx_std_20)
+target_include_directories(gtrader_plugin_helper_v1 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+target_link_libraries(gtrader_plugin_helper_v1 PRIVATE
+  gtrader_plugin_sha256_v1 ${CMAKE_DL_LIBS})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_plugin_helper_v1 PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 if(GTRADER_RUNTIME_INSTALL)
   include(CMakePackageConfigHelpers)
   set(runtime_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/GTraderRuntime")
-  install(TARGETS gtrader_partition_runtime EXPORT GTraderRuntimeTargets
+  install(TARGETS gtrader_partition_runtime gtrader_plugin_sha256_v1
+    EXPORT GTraderRuntimeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   install(FILES
+    include/gtrader/runtime/approved_plugin_session_v1.hpp
+    include/gtrader/runtime/durable_plugin_approval_v1.hpp
     include/gtrader/runtime/bounded_spsc_queue_v1.hpp
     include/gtrader/runtime/authenticated_tcp_port_v1.hpp
     include/gtrader/runtime/event_envelope.hpp
@@ -72,9 +135,18 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/journal_file_io_v1.hpp
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
+    include/gtrader/runtime/plugin_abi_v1.h
+    include/gtrader/runtime/plugin_abi_v1.hpp
+    include/gtrader/runtime/plugin_approval_record_v1.hpp
+    include/gtrader/runtime/plugin_digest_v1.hpp
+    include/gtrader/runtime/plugin_operator_deployment_v1.hpp
+    include/gtrader/runtime/plugin_process_v1.hpp
+    include/gtrader/runtime/plugin_rollout_manifest_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
     include/gtrader/runtime/stream_message_port_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
+  install(TARGETS gtrader_plugin_helper_v1
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
   install(FILES include/gtrader/runtime/detail/message_byte_order_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime/detail")
   install(FILES README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
@@ -114,6 +186,97 @@ if(runtime_standalone AND GTRADER_RUNTIME_INSTALL)
 endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
+  add_executable(gtrader_plugin_digest_v1_test tests/plugin_digest_v1_test.cpp)
+  target_link_libraries(gtrader_plugin_digest_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_plugin_digest_v1_test PRIVATE -UNDEBUG)
+  if(runtime_plugin_sha256_available)
+    target_compile_definitions(gtrader_plugin_digest_v1_test PRIVATE
+      GTRADER_EXPECT_PLUGIN_SHA256)
+  endif()
+  add_test(NAME plugin_digest_v1 COMMAND gtrader_plugin_digest_v1_test)
+  if(runtime_plugin_sha256_available)
+  add_executable(gtrader_approved_plugin_session_v1_test
+    tests/approved_plugin_session_v1_test.cpp)
+  target_include_directories(gtrader_approved_plugin_session_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_approved_plugin_session_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_approved_plugin_session_v1_test PRIVATE
+    -UNDEBUG)
+  add_test(NAME approved_plugin_session_v1
+    COMMAND gtrader_approved_plugin_session_v1_test
+    $<TARGET_FILE:gtrader_plugin_helper_v1>
+    $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>)
+  add_executable(gtrader_plugin_promotion_deployment_v1_test
+    tests/plugin_promotion_deployment_v1_test.cpp)
+  target_include_directories(gtrader_plugin_promotion_deployment_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_plugin_promotion_deployment_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  add_executable(gtrader_durable_plugin_approval_v1_test
+    tests/durable_plugin_approval_v1_test.cpp)
+  target_link_libraries(gtrader_durable_plugin_approval_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_durable_plugin_approval_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME durable_plugin_approval_v1
+    COMMAND gtrader_durable_plugin_approval_v1_test)
+  add_library(gtrader_plugin_abi_quote_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_second_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_crash_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_wrong_abi_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  add_library(gtrader_plugin_abi_hang_fixture MODULE
+    tests/fixtures/plugin_abi_v1_fixture.cpp)
+  target_compile_definitions(gtrader_plugin_abi_second_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_SECOND_DOMAIN)
+  target_compile_definitions(gtrader_plugin_abi_crash_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_CRASH)
+  target_compile_definitions(gtrader_plugin_abi_wrong_abi_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_WRONG_ABI)
+  target_compile_definitions(gtrader_plugin_abi_hang_fixture PRIVATE
+    GTRADER_PLUGIN_FIXTURE_HANG)
+  foreach(fixture IN ITEMS gtrader_plugin_abi_quote_fixture
+                           gtrader_plugin_abi_second_fixture
+                           gtrader_plugin_abi_crash_fixture
+                           gtrader_plugin_abi_wrong_abi_fixture
+                           gtrader_plugin_abi_hang_fixture)
+    target_compile_features(${fixture} PRIVATE cxx_std_20)
+    target_include_directories(${fixture} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  endforeach()
+  add_executable(gtrader_plugin_helper_v1_test tests/plugin_helper_v1_test.cpp)
+  target_compile_features(gtrader_plugin_helper_v1_test PRIVATE cxx_std_20)
+  target_include_directories(gtrader_plugin_helper_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_compile_options(gtrader_plugin_helper_v1_test PRIVATE -UNDEBUG)
+  target_link_libraries(gtrader_plugin_helper_v1_test PRIVATE
+    gtrader_plugin_sha256_v1)
+  add_test(NAME plugin_helper_v1 COMMAND gtrader_plugin_helper_v1_test
+    $<TARGET_FILE:gtrader_plugin_helper_v1>
+    $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_second_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_crash_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_wrong_abi_fixture>)
+  set_tests_properties(plugin_helper_v1 PROPERTIES TIMEOUT 30)
+  add_executable(gtrader_plugin_process_v1_test tests/plugin_process_v1_test.cpp)
+  target_compile_features(gtrader_plugin_process_v1_test PRIVATE cxx_std_20)
+  target_compile_options(gtrader_plugin_process_v1_test PRIVATE -UNDEBUG)
+  target_include_directories(gtrader_plugin_process_v1_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/internal/include")
+  target_link_libraries(gtrader_plugin_process_v1_test PRIVATE
+    GTraderRuntime::runtime gtrader_plugin_sha256_v1)
+  add_test(NAME plugin_process_v1 COMMAND gtrader_plugin_process_v1_test
+    $<TARGET_FILE:gtrader_plugin_helper_v1>
+    $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_second_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_crash_fixture>
+    $<TARGET_FILE:gtrader_plugin_abi_hang_fixture>)
+  set_tests_properties(plugin_process_v1 PROPERTIES TIMEOUT 30)
+  endif()
   add_executable(gtrader_authenticated_tcp_handshake_v1_test
     tests/authenticated_tcp_handshake_v1_test.cpp)
   target_link_libraries(gtrader_authenticated_tcp_handshake_v1_test PRIVATE
@@ -157,6 +320,9 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              journal_file_io_v1
                              journal_replay_v1
                              message_wire_v1
+                             plugin_abi_v1
+                             plugin_approval_record_v1
+                             plugin_rollout_manifest_v1
                              in_process_message_bus_v1
                              stream_message_port_v1
                              source_bound_unix_receiver_v1)
@@ -178,6 +344,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
         "-Druntime_build=${CMAKE_CURRENT_BINARY_DIR}"
         "-Druntime_source=${CMAKE_CURRENT_SOURCE_DIR}"
         "-Dconsumer_dir=${CMAKE_INSTALL_DOCDIR}/tests/consumer"
+        "-Druntime_bindir=${CMAKE_INSTALL_BINDIR}"
         "-Dpackage_dir=${runtime_package_dir}"
         "-Dconfig=$<CONFIG>"
         "-Dgenerator=${CMAKE_GENERATOR}"

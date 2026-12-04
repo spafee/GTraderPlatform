@@ -67,8 +67,44 @@ installed SDK on Linux and macOS in Debug and Release.
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
-nonblocking. Plugins, persistent replay, cross-host fencing and ABI stability
-remain outside the 0.1.0 SDK contract.
+nonblocking. Business-authoritative plugin rollout, persistent replay,
+cross-host fencing and ABI stability remain outside the 0.1.0 SDK contract.
+
+`plugin_abi_v1.h` is a preview, process-native C descriptor for a plugin
+capability, byte bounds and one synchronous evaluation function. The C++
+validator checks the exact version, table layout, capability and minimum
+host-required bounds. This header alone does not load or isolate a module,
+approve an artifact, or grant any business authority. Query and evaluation
+must run in a supervised helper; domain owners still validate payloads and
+decide what a result can authorize.
+The installed `gtrader_plugin_helper_v1` exercises dynamic query ownership,
+capability negotiation, bounded input/output and one evaluation in a child
+process. It hashes the opened module before loading and after evaluation,
+checking the caller's expected SHA-256 and the path's file identity. It is
+not wired to a business owner: the expected digest still needs an independent
+durable approval and rollout binding. The relocatable CMake package exposes
+its path as `GTraderRuntime_PLUGIN_HELPER_V1`. If the system SHA-256 backend is
+unavailable or disabled, evaluation fails closed.
+`PluginProcessV1` supplies bounded host supervision: it rejects owner hot-path
+calls, starts the helper with an empty
+environment and closed inherited descriptors, bounds the read/wait phase by
+a monotonic deadline, and terminates an unsuccessful child. The POSIX spawn
+call itself is outside that deadline. It forwards the expected digest but
+does not authenticate its approval. Current business adapters use it only for
+offline comparison and advisory evaluation.
+The helper process is not an OS sandbox: native modules retain the host user's
+file and network permissions. Only operator-trusted modules should be loaded.
+`DurablePluginApprovalV1` provides an offline GPA2 approval chain. Strategy and
+MarketReference adapters can load Shadow, CanaryVetoOnly or Rollback for
+offline evaluation; neither adapter activates PromotionCandidate or grants
+business authority. The chain does not close the helper path replacement
+window.
+`ApprovedPluginSessionV1` activates an explicit GPA2 chain for an offline
+worker. It checks scope, capability, schemas and configuration at load,
+selects source sequences by cohort, and rechecks the exact chain before and
+after evaluation. A new approval generation requires a controlled restart;
+an already running session does not discover later rollback files on its own.
+The returned bytes are a candidate payload, not a business decision.
 
 `StreamMessagePortV1` adopts a connected Unix or TCP descriptor and makes it
 nonblocking. A worker owns the port, buffers one message in each direction

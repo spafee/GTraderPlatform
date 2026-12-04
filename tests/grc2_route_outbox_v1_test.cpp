@@ -12,6 +12,7 @@
 #include <gtrader/strategy_sim/detail/quote_signal_sha256_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/quote_message_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
@@ -73,6 +74,23 @@ static_assert(CanSubmitPromotedProof<
 static_assert(!CanSubmitPromotedProof<
     strategy_sim::TrustedPromotedDecisionReceiptV1,
     strategy_sim::TrustedDurableQuoteRecordReceiptV1>);
+template<class Common,class Raw>
+concept CanSubmitCommonProof=requires(
+    execution_projection::AsyncPartitionStorageOwnerV1& storage,
+    const execution_projection::Grc2RoutePermitV1& permit,
+    Common&& common,Raw&& raw) {
+  storage.try_submit_common_plugin_route_ready(1,permit,0,31,
+      std::forward<Common>(common),std::forward<Raw>(raw));
+};
+static_assert(CanSubmitCommonProof<
+    const strategy_sim::TrustedCommonPluginDecisionReceiptV1&,
+    const strategy_sim::TrustedDurableQuoteRecordReceiptV1&>);
+static_assert(!CanSubmitCommonProof<
+    strategy_sim::TrustedCommonPluginDecisionReceiptV1,
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1>);
+static_assert(!CanSubmitCommonProof<
+    const strategy_sim::TrustedPromotedDecisionReceiptV1&,
+    const strategy_sim::TrustedDurableQuoteRecordReceiptV1&>);
 namespace {
 thread_local bool count_owner_allocations{};
 thread_local std::size_t owner_allocations{};
@@ -940,11 +958,17 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
 enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
   RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim,
-  PromotedReady,PromotedIngressTamper,PromotedWrongSession
+  PromotedReady,PromotedIngressTamper,PromotedWrongSession,CommonReady,
+  CommonFenced
 };
 
 struct RolloutArtifacts {
   std::filesystem::path plugin,helper;
+};
+struct CommonArtifacts {
+  std::filesystem::path module,helper;
+  std::vector<std::filesystem::path> approval_paths;
+  std::filesystem::path qd_path{},gqp_path{},reference_path{},fence_path{};
 };
 
 strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
@@ -964,11 +988,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::string_view transport={},
                                 CandidateMode candidate_mode=CandidateMode::Historical,
                                 bool verify_settlement=false,
-                                std::optional<RolloutArtifacts> rollout_artifacts={}) {
+                                std::optional<RolloutArtifacts> rollout_artifacts={},
+                                std::optional<CommonArtifacts> common_artifacts={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   const bool promoted_mode=candidate_mode==CandidateMode::PromotedReady ||
       candidate_mode==CandidateMode::PromotedIngressTamper ||
       candidate_mode==CandidateMode::PromotedWrongSession;
+  const bool common_mode=candidate_mode==CandidateMode::CommonReady;
+  const bool fenced_mode=candidate_mode==CandidateMode::CommonFenced;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -1015,7 +1042,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const auto reference_cut=reference->current();
   assert(reference_cut);
   const strategy_sim::StrategyIntentConfigV1 decision_config{
-      quote_source,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
+      quote_source,10,300,7,99,contracts::Side::Buy,
+      (common_mode || fenced_mode) ? 105 : 100,4,
+      (common_mode || fenced_mode) ? 1000ULL : 99ULL,10,10};
   auto writer_config=decision_config;
   if (candidate_mode==CandidateMode::WrongEpoch) ++writer_config.source.epoch;
   const strategy_sim::RolloutScopeV1 rollout_scope{1,20,3,7,7,99};
@@ -1052,6 +1081,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         {active_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper,
          promoted_mode ?
              dir/"plugin.gqp" : std::filesystem::path{}}));
+  if (common_artifacts && !fenced_mode)
+    assert(strategy.configure_common_plugin({
+        common_artifacts->approval_paths,common_artifacts->module,
+        common_artifacts->helper,dir/"common.gqp2",{}}));
   assert(strategy.start()==strategy_sim::StrategyQuoteStartStatusV1::Ready);
   assert(strategy.bind_owner() && strategy.bind_producer());
   const std::array quote_subscriptions{runtime::MessageBusSubscriptionV2{
@@ -1078,13 +1111,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(worker.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
       return worker.try_take();
     });
-    const bool promoted=promoted_mode &&
-                        top.sequence==3;
+    const bool promoted=promoted_mode && top.sequence==3;
+    const bool common=common_mode && top.sequence==3;
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
            decision->decision.intent &&
-           decision->fresh_candidate.has_value()==(live && !promoted) &&
-           decision->promoted_candidate.has_value()==promoted);
+           decision->fresh_candidate.has_value()==(live && !promoted && !common) &&
+           decision->promoted_candidate.has_value()==promoted &&
+           decision->common_candidate.has_value()==common);
     return *decision;
   };
   const strategy_sim::NormalizedTopOfBookV1 quote{
@@ -1113,10 +1147,39 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   ++third_quote.exchange_time_ns;
   ++third_quote.receive_time_ns;
   std::optional<strategy_sim::StrategyQuoteCompletionV1> candidate_after_restart;
+  std::optional<market_reference::TrustedMarketReferenceCutV1> external_reference;
+  std::unique_ptr<strategy_sim::DurableQuoteDecisionV1> external_writer;
+  std::optional<strategy_sim::RecoveredQuoteHistoryProofV1> external_history;
+  if (fenced_mode) {
+    external_reference=market_reference::DurableMarketReferenceV1::
+        recover_trusted(common_artifacts->reference_path);
+    assert(external_reference);
+    external_writer=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
+        common_artifacts->qd_path,decision_config,
+        common_artifacts->reference_path,
+        strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,
+        external_reference);
+    assert(external_writer->healthy());
+    external_history=external_writer->recovered_history_proof(8192);
+    const auto raw=external_history ?
+        strategy_sim::DurableQuoteDecisionV1::read_recovered_history_prefix(
+            common_artifacts->qd_path,decision_config,
+            external_reference->evidence(),*external_history) :
+        std::optional<strategy_sim::RecoveredQuoteHistoryViewV1>{};
+    const auto historical=raw ?
+        strategy_sim::read_fenced_common_plugin_route_evidence_v1(
+            *raw,common_artifacts->gqp_path,common_artifacts->fence_path,
+            decision_config,common_artifacts->approval_paths,
+            common_artifacts->module,common_artifacts->helper,3) :
+        std::optional<strategy_sim::CommonPluginRouteEvidenceV1>{};
+    assert(historical && historical->decision.intent.intent_id==1003);
+    candidate.decision.intent=historical->decision.intent;
+    candidate.quote_sequence=3;
+  }
   if (scenario==WorkerFlow::OwnerRecovery) {
     candidate_after_restart=record_candidate(strategy,third_quote,107);
   }
-  if (promoted_mode)
+  if (promoted_mode || common_mode)
     candidate=record_candidate(strategy,third_quote,107);
 
   const auto preload=[](trading_sim::PreallocatedRiskOmsV1& state) {
@@ -1176,16 +1239,52 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         static_cast<std::uint64_t>(qd_info.st_ino),qd_header,
         active_approval_path,*initial_approval,rollout_digest};
   }
+  if (common_mode) {
+    config.route->common_path=dir/"common.gqp2";
+    config.route->common_module_path=common_artifacts->module;
+    config.route->common_helper_path=common_artifacts->helper;
+    config.route->common_approval_paths.swap(common_artifacts->approval_paths);
+    const int fd=::open(config.route->common_path.c_str(),
+        O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    std::array<std::uint8_t,8> beginning{};
+    assert(fd>=0 && ::pread(fd,beginning.data(),beginning.size(),0)==
+        static_cast<ssize_t>(beginning.size()));
+    const auto length=(static_cast<std::uint32_t>(beginning[4])<<24U)|
+        (static_cast<std::uint32_t>(beginning[5])<<16U)|
+        (static_cast<std::uint32_t>(beginning[6])<<8U)|beginning[7];
+    assert(length>=20 && length<=8192);
+    std::vector<std::uint8_t> header_bytes(length);
+    assert(::pread(fd,header_bytes.data(),length,0)==
+        static_cast<ssize_t>(length) && ::close(fd)==0);
+    config.route->common_binding=
+        strategy_sim::decode_common_plugin_header_v1(header_bytes);
+    assert(config.route->common_binding);
+  }
+  if (fenced_mode) {
+    config.route->decision_path=common_artifacts->qd_path;
+    config.route->reference_path=common_artifacts->reference_path;
+    config.route->reference_cut=*external_reference;
+    config.route->recovered_history=*external_history;
+    config.route->common_path=common_artifacts->gqp_path;
+    config.route->common_module_path=common_artifacts->module;
+    config.route->common_helper_path=common_artifacts->helper;
+    config.route->common_fence_path=common_artifacts->fence_path;
+    config.route->common_approval_paths.swap(common_artifacts->approval_paths);
+  }
   const bool replace_at_activation=scenario==WorkerFlow::OwnerLiveRecoveryReplaced;
   const bool resume_live=scenario==WorkerFlow::OwnerLiveRecovery || replace_at_activation;
   if (live)
-    config.route->live_candidate_bytes=promoted_mode ?
+    config.route->live_candidate_bytes=(promoted_mode || common_mode || fenced_mode) ?
         8192 : resume_live ? 4096 :
         candidate_c.fresh_candidate->receipt.prefix_size();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
-  assert(storage.start()==
-         execution_projection::PartitionStorageStartStatusV1::Ready);
+  const auto storage_start=storage.start();
+  if (fenced_mode && storage_start!=
+          execution_projection::PartitionStorageStartStatusV1::Ready)
+    std::fprintf(stderr,"GQP2 fenced storage start=%u\n",
+        static_cast<unsigned>(storage_start));
+  assert(storage_start==execution_projection::PartitionStorageStartStatusV1::Ready);
   assert(storage.bind_owner());
   auto gate_binding=binding;
   if (scenario==WorkerFlow::OwnerWrongBinding) {
@@ -1423,6 +1522,99 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     using Submit=execution_projection::PartitionStorageSubmitStatusV1;
     using Completion=execution_projection::PartitionStorageCompletionV1;
     using Status=execution_projection::PartitionStorageCompletionStatusV1;
+    if (fenced_mode) {
+      assert(storage.try_submit_fenced_common_plugin_route_ready(86,
+          *admitted.route_permit,2,31)==Submit::Accepted);
+      const auto ready=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(ready && ready->status==Status::RouteReady);
+      const auto saved=config.route->common_path.string()+".fenced-saved";
+      std::filesystem::rename(config.route->common_path,saved);
+      assert(std::filesystem::copy_file(saved,config.route->common_path));
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,
+          2,31)==Submit::Accepted);
+      const auto replaced=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(replaced && replaced->status==Status::RouteUnavailable &&
+          claims.pending()==0 && !gateway.try_poll());
+      std::filesystem::remove(config.route->common_path);
+      std::filesystem::rename(saved,config.route->common_path);
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,
+          2,31)==Submit::Accepted);
+      const auto claimed=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(claimed && claimed->status==Status::RouteClaimed);
+      const auto routed=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+          [&] { return gateway.try_poll(); });
+      assert(routed && routed->plan.plan_id==86);
+      const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+          routed->plan,stream,2,702,602,31,4,100);
+      assert(fill && storage.try_submit_trade(*fill)==Submit::Accepted);
+      const auto classified=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(classified && classified->status==Status::IngressApplied &&
+          classified->resolved);
+      const auto applied=projection.apply(*classified->resolved);
+      assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied &&
+          state.position_lots(1,10,99)==4 &&
+          state.reserved_lots({1,10,99})==0);
+      storage.stop();
+      gateway.stop();
+      assert(!strategy.stop());
+      const ems::Gro2WalV1 wal(config.route->gro2_path,
+          ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy() && wal.ready(86) &&
+          wal.ready(86)->version==ems::kGro2CommonPluginProofVersion &&
+          wal.unknown(86)==true);
+      std::filesystem::remove_all(dir);
+      return;
+    }
+    if (common_mode) {
+      const auto& common=*candidate.common_candidate;
+      assert(storage.try_submit_common_plugin_route_ready(86,
+          *admitted.route_permit,0,31,common.receipt,
+          common.raw_record)==Submit::Invalid);
+      assert(storage.try_submit_common_plugin_route_ready(86,
+          *admitted.route_permit,common.qd_index-1,31,common.receipt,
+          common.raw_record)==Submit::Accepted);
+      const auto ready=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(ready && ready->status==Status::RouteReady);
+      const auto saved=config.route->common_path.string()+".saved";
+      std::filesystem::rename(config.route->common_path,saved);
+      assert(std::filesystem::copy_file(saved,config.route->common_path));
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,
+          common.qd_index-1,31)==Submit::Accepted);
+      const auto replaced=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(replaced && replaced->status==Status::RouteUnavailable &&
+          claims.pending()==0 && !gateway.try_poll());
+      std::filesystem::remove(config.route->common_path);
+      std::filesystem::rename(saved,config.route->common_path);
+      assert(storage.try_submit_route_claim(86,*admitted.route_permit,
+          common.qd_index-1,31)==Submit::Accepted);
+      const auto claimed=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(claimed && claimed->status==Status::RouteClaimed);
+      const auto routed=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+          [&] { return gateway.try_poll(); });
+      assert(routed && routed->plan.plan_id==86 &&
+          routed->plan.expected_venue_session_id==31);
+      const auto fill=gateway_sim::SimulatedGatewayV1::fill(
+          routed->plan,stream,2,702,602,31,4,100);
+      assert(fill && storage.try_submit_trade(*fill)==Submit::Accepted);
+      const auto classified=wait_for<Completion>([&] { return storage.try_poll(); });
+      assert(classified && classified->status==Status::IngressApplied &&
+          classified->resolved);
+      const auto applied=projection.apply(*classified->resolved);
+      assert(applied.status==execution_projection::ApplyIngressStatusV1::Applied &&
+          state.position_lots(1,10,99)==4 &&
+          state.reserved_lots({1,10,99})==0);
+      storage.stop();
+      gateway.stop();
+      assert(!strategy.stop());
+      const ems::Gro2WalV1 wal(config.route->gro2_path,
+          ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy() && wal.ready(86) &&
+          wal.ready(86)->version==ems::kGro2CommonPluginProofVersion &&
+          wal.ready(86)->fields[47]==common.receipt.fingerprint() &&
+          wal.unknown(86)==true);
+      std::filesystem::remove_all(dir);
+      return;
+    }
     if (promoted_mode) {
       const auto& promoted=*candidate.promoted_candidate;
       assert(promoted.raw_record);
@@ -2419,6 +2611,25 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 }
 
 int main(int argc,char** argv) {
+  if ((argc==12 || argc==13) &&
+      std::string_view(argv[1])=="owner-common-fenced") {
+    std::vector<std::filesystem::path> approvals{
+        argv[4],argv[5],argv[6],argv[7]};
+    if (argc==13) approvals.emplace_back(argv[8]);
+    const int offset=argc==13 ? 1 : 0;
+    worker_economic_route_flow(WorkerFlow::Manual,{},
+        CandidateMode::CommonFenced,false,{},
+        CommonArtifacts{argv[2],argv[3],
+            std::move(approvals),argv[8+offset],argv[9+offset],
+            argv[10+offset],argv[11+offset]});
+    return 0;
+  }
+  if (argc==7 && std::string_view(argv[1])=="owner-common-ready") {
+    worker_economic_route_flow(WorkerFlow::Manual,{},
+        CandidateMode::CommonReady,false,{},
+        CommonArtifacts{argv[2],argv[3],{argv[4],argv[5],argv[6]}});
+    return 0;
+  }
   if (argc==4) {
     const std::string_view mode(argv[1]);
     if (mode=="owner-loop-governed-recovery")

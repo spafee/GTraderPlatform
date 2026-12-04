@@ -1,8 +1,12 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+#include <gtrader/runtime/approved_plugin_session_v1.hpp>
+#include <gtrader/runtime/durable_plugin_approval_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
+#include <gtrader/runtime/plugin_process_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
 #include <gtrader/runtime/stream_message_port_v1.hpp>
 #include <gtrader/runtime/authenticated_tcp_port_v1.hpp>
@@ -12,6 +16,20 @@
 
 int main() {
   using namespace gtrader::runtime;
+
+  PluginProcessV1 plugin_process;
+  std::array<std::uint8_t,32> sample_digest{};
+  const std::array<std::uint8_t,1> sample{1};
+  if (!plugin_sha256_bytes_v1(sample,sample_digest) &&
+      sample_digest!=std::array<std::uint8_t,32>{}) return 10;
+  PluginApprovalRecordV1 approval{};
+  const auto approval_bytes=encode_plugin_approval_record_v1(approval);
+  if (decode_plugin_approval_record_v1(approval_bytes) ||
+      DurablePluginApprovalV1::recover({},approval.manifest.scope_digest,
+          approval.manifest.capability)) return 9;
+  constexpr std::array<std::uint8_t,32> no_digest{};
+  if (plugin_process.run("","",{},no_digest,{},0,
+          std::chrono::milliseconds(0))) return 8;
 
   if (!journal_read_exact_v1(-1,0,nullptr,0) ||
       !journal_write_exact_v1(-1,nullptr,0) || journal_crc32_v1({})!=0)

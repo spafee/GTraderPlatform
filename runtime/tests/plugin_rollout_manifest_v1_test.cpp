@@ -1,0 +1,73 @@
+#include <gtrader/runtime/plugin_rollout_manifest_v1.hpp>
+
+#include <cassert>
+
+int main() {
+  using namespace gtrader::runtime;
+  PluginRolloutManifestV1 first{};
+  first.generation=1;
+  first.effective_sequence=100;
+  first.capability={1,2};
+  first.abi_version=GTRADER_PLUGIN_ABI_V1;
+  first.input_schema_version=1;
+  first.output_schema_version=1;
+  first.input_bytes=32;
+  first.output_bytes=1;
+  first.scope_digest[0]=1;
+  first.module_digest[0]=2;
+  first.helper_digest[0]=3;
+  first.configuration_digest[0]=4;
+  first.first_sequence=100;
+  first.last_sequence=300;
+  first.every_nth=2;
+  assert(valid_plugin_rollout_next_v1(first,{}));
+  assert(plugin_rollout_selects_v1(first,100));
+  assert(!plugin_rollout_selects_v1(first,101));
+  assert(!plugin_rollout_selects_v1(first,99));
+  auto bad=first;
+  bad.stage=static_cast<PluginRolloutStageV1>(99);
+  assert(!plugin_rollout_selects_v1(bad,100));
+  bad=first;
+  bad.helper_digest.fill(0);
+  assert(!valid_plugin_rollout_next_v1(bad,{}));
+  bad=first;
+  bad.stage=PluginRolloutStageV1::PromotionCandidate;
+  assert(!valid_plugin_rollout_next_v1(bad,{}));
+  auto canary=first;
+  canary.generation=2;
+  canary.effective_sequence=120;
+  canary.stage=PluginRolloutStageV1::CanaryVetoOnly;
+  assert(valid_plugin_rollout_next_v1(canary,first));
+  assert(!plugin_rollout_selects_v1(canary,118));
+  assert(plugin_rollout_selects_v1(canary,120));
+  bad=canary;
+  bad.module_digest[0]^=1;
+  assert(!valid_plugin_rollout_next_v1(bad,first));
+  bad=canary;
+  bad.helper_digest[0]^=1;
+  assert(!valid_plugin_rollout_next_v1(bad,first));
+  bad=canary;
+  bad.capability.low^=1;
+  assert(!valid_plugin_rollout_next_v1(bad,first));
+  auto promoted=canary;
+  promoted.generation=3;
+  promoted.effective_sequence=140;
+  promoted.stage=PluginRolloutStageV1::PromotionCandidate;
+  assert(valid_plugin_rollout_next_v1(promoted,canary));
+  auto rollback=promoted;
+  rollback.generation=4;
+  rollback.effective_sequence=160;
+  rollback.stage=PluginRolloutStageV1::Rollback;
+  assert(valid_plugin_rollout_next_v1(rollback,promoted));
+  assert(!plugin_rollout_selects_v1(rollback,160));
+  auto replacement=rollback;
+  replacement.generation=5;
+  replacement.effective_sequence=200;
+  replacement.stage=PluginRolloutStageV1::Shadow;
+  replacement.module_digest[0]=9;
+  replacement.helper_digest[0]=8;
+  assert(valid_plugin_rollout_next_v1(replacement,rollback));
+  bad=replacement;
+  bad.scope_digest[0]^=1;
+  assert(!valid_plugin_rollout_next_v1(bad,rollback));
+}

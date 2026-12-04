@@ -84,6 +84,24 @@ int main() {
             kGro2PromotedProofVersion &&
         recovered.ready(promoted.fields[0])->fields[47]==promoted.fields[47]);
   }
+  const auto common_path=std::filesystem::path(directory)/"common.gro2";
+  auto common=promoted;
+  common.version=kGro2CommonPluginProofVersion;
+  common.fields[47]=0x87654321;
+  {
+    Gro2WalV1 wal(common_path);
+    assert(wal.append_ready(common)==Gro2ReadyStatusV1::Appended);
+    assert(wal.has_ready_version(kGro2CommonPluginProofVersion)==true);
+    assert(wal.has_ready_version(kGro2PromotedProofVersion)==false);
+  }
+  {
+    Gro2WalV1 recovered(common_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy() &&
+        recovered.ready(common.fields[0])->version==
+            kGro2CommonPluginProofVersion &&
+        recovered.ready(common.fields[0])->fields[47]==common.fields[47] &&
+        recovered.has_ready_version(kGro2PromotedProofVersion)==false);
+  }
   const auto corrupt_path=std::filesystem::path(directory)/"corrupt.gro2";
   std::filesystem::copy_file(path,corrupt_path);
   {

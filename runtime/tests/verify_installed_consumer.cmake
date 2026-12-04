@@ -46,6 +46,12 @@ foreach(internal_header IN ITEMS retirement_publication_fence.hpp
     message(FATAL_ERROR "The SDK installed a platform-internal header")
   endif()
 endforeach()
+if(NOT EXISTS "${prefix}/include/gtrader/runtime/plugin_process_v1.hpp")
+  message(FATAL_ERROR "The SDK omitted the common plugin process API")
+endif()
+if(NOT EXISTS "${prefix}/${runtime_bindir}/gtrader_plugin_helper_v1")
+  message(FATAL_ERROR "The SDK omitted the common plugin helper")
+endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}"
   -S "${prefix}/${consumer_dir}" -B "${work}/consumer-build" -G "${generator}"
