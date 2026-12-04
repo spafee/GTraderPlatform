@@ -153,6 +153,8 @@ target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/active_source_prefix_cut_v1.cpp
   applications/execution_flow/src/historical_fact_archive_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
+  applications/execution_flow/src/legacy_pair_quarantine_v1.cpp)
+target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/retired_lineage_proof_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/materialized_baseline_format_v1.cpp)
@@ -1245,6 +1247,16 @@ if(BUILD_TESTING)
     gtrader_execution_flow)
   add_test(NAME historical_fact_archive_v1
     COMMAND gtrader_historical_fact_archive_v1_test)
+  add_executable(gtrader_legacy_pair_quarantine_v1_test
+    tests/legacy_pair_quarantine_v1_test.cpp)
+  target_link_libraries(gtrader_legacy_pair_quarantine_v1_test PRIVATE
+    gtrader_execution_flow)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_legacy_pair_quarantine_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME legacy_pair_quarantine_v1
+    COMMAND gtrader_legacy_pair_quarantine_v1_test)
   add_executable(gtrader_active_source_prefix_cut_v1_test
     tests/active_source_prefix_cut_v1_test.cpp)
   target_link_libraries(gtrader_active_source_prefix_cut_v1_test PRIVATE
