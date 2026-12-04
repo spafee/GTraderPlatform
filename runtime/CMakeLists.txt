@@ -139,6 +139,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/plugin_abi_v1.hpp
     include/gtrader/runtime/plugin_approval_record_v1.hpp
     include/gtrader/runtime/plugin_digest_v1.hpp
+    include/gtrader/runtime/plugin_operator_deployment_v1.hpp
     include/gtrader/runtime/plugin_process_v1.hpp
     include/gtrader/runtime/plugin_rollout_manifest_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp

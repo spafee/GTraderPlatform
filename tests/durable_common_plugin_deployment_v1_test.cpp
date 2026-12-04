@@ -1,4 +1,5 @@
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/common_plugin_rollback_fence_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin.h>
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
 
@@ -202,6 +203,63 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
   }
   return true;
 }
+
+bool publish_rollback_and_fence(const fs::path& dir) {
+  const auto paths=approval_paths(dir);
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
+    return false;
+  const auto prior=DurablePluginApprovalV1::recover(paths,scope,kCapability);
+  if (!prior) return false;
+  PluginApprovalRecordV1 rollback;
+  rollback.manifest=prior->manifest;
+  rollback.manifest.generation=4;
+  rollback.manifest.effective_sequence=5;
+  rollback.manifest.stage=PluginRolloutStageV1::Rollback;
+  rollback.prior_approval_digest=prior->approval_digest;
+  const auto rollback_path=dir/"four.gpa2";
+  if (!DurablePluginApprovalV1::publish(rollback_path,rollback,paths) ||
+      ::chmod(rollback_path.c_str(),0444)!=0) return false;
+  auto current=paths;
+  current.push_back(rollback_path);
+  const auto tip=DurablePluginApprovalV1::recover(current,scope,kCapability);
+  return tip && CommonPluginRollbackFenceV1::publish(
+      dir/"fence.gqf2",dir/"data"/"decision.gqp2",
+      prior->approval_digest,tip->approval_digest);
+}
+
+bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
+  if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
+      ::setuid(user)!=0 || ::geteuid()!=user || !user) return false;
+  auto paths=approval_paths(dir);
+  paths.push_back(dir/"four.gpa2");
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
+    return false;
+  const auto selected=DurablePluginApprovalV1::select_promotion_history(
+      paths,scope,kCapability,3);
+  if (!selected) return false;
+  const auto gqp_path=dir/"data"/"decision.gqp2";
+  const auto fence_path=dir/"fence.gqf2";
+  const auto length=fs::file_size(gqp_path);
+  if (!CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
+          selected->selected.approval_digest,
+          selected->current.approval_digest,length) ||
+      CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
+          selected->selected.approval_digest,
+          selected->current.approval_digest,length+1) ||
+      CommonPluginRollbackFenceV1::verify(dir/"missing.gqf2",gqp_path,
+          selected->selected.approval_digest,
+          selected->current.approval_digest,length)) return false;
+  const int fd=::open(gqp_path.c_str(),O_WRONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  const std::uint8_t bad='X';
+  const bool changed=::pwrite(fd,&bad,1,0)==1 && ::fsync(fd)==0;
+  ::close(fd);
+  return changed && !CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
+      selected->selected.approval_digest,
+      selected->current.approval_digest,length);
+}
 }
 
 int main(int argc,char** argv) {
@@ -232,7 +290,16 @@ int main(int argc,char** argv) {
     int status{};
     const bool okay=child>0 && ::waitpid(child,&status,0)==child &&
         WIFEXITED(status) && WEXITSTATUS(status)==0;
+    if (!okay || !publish_rollback_and_fence(dir)) {
+      cleanup(); return okay ? 8 : 6;
+    }
+    const pid_t fence_child=::fork();
+    if (fence_child==0)
+      _exit(verify_fence(user,group,dir) ? 0 : 9);
+    const bool fenced=fence_child>0 &&
+        ::waitpid(fence_child,&status,0)==fence_child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
     cleanup();
-    return okay ? 0 : 6;
+    return fenced ? 0 : 10;
   } catch (...) { return 7; }
 }

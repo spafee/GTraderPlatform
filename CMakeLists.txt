@@ -294,6 +294,7 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/durable_common_plugin_decision_v1.cpp
+  applications/strategy_sim/src/common_plugin_rollback_fence_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
   applications/strategy_sim/src/promoted_decision_pair_v1.cpp
   applications/strategy_sim/src/strategy_quote_event_loop_v1.cpp)
@@ -1017,6 +1018,12 @@ if(BUILD_TESTING)
     gtrader_strategy_sim)
   add_test(NAME durable_common_plugin_decision_v1
     COMMAND gtrader_durable_common_plugin_decision_v1_test)
+  add_executable(gtrader_common_plugin_rollback_fence_v1_test
+    tests/common_plugin_rollback_fence_v1_test.cpp)
+  target_link_libraries(gtrader_common_plugin_rollback_fence_v1_test PRIVATE
+    gtrader_strategy_sim)
+  add_test(NAME common_plugin_rollback_fence_v1
+    COMMAND gtrader_common_plugin_rollback_fence_v1_test)
   add_executable(gtrader_strategy_plugin_decision_derivation_v1_test
     tests/strategy_plugin_decision_derivation_v1_test.cpp)
   target_link_libraries(gtrader_strategy_plugin_decision_derivation_v1_test PRIVATE

@@ -2,6 +2,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
 #include <gtrader/runtime/plugin_operator_owned_path_v1.hpp>
+#include <gtrader/runtime/plugin_operator_deployment_v1.hpp>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -56,6 +57,11 @@ bool plugin_operator_owned_path_v1(const std::filesystem::path& path) noexcept {
   } catch (...) { return false; }
 }
 } // namespace detail
+
+bool plugin_operator_owned_deployment_path_v1(
+    const std::filesystem::path& path) noexcept {
+  return detail::plugin_operator_owned_path_v1(path);
+}
 
 std::unique_ptr<ApprovedPluginSessionV1> ApprovedPluginSessionV1::load(
     const std::filesystem::path& module,const std::filesystem::path& helper,
