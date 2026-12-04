@@ -363,15 +363,21 @@ bool verify_rollback_worker(uid_t user,gid_t group,const fs::path& dir,
       data/"worker.gqp2";
   const auto fence=unresolved ? dir/"worker-unresolved-fence.gqf2" :
       dir/"worker-fence.gqf2";
-  if (!recovered.enable_recovered_history(4096) ||
-      !recovered.configure_common_plugin({paths,module,helper,
-          gqp,fence}) ||
-      recovered.start()!=(unresolved ?
-          StrategyQuoteStartStatusV1::HistoryOnly :
-          StrategyQuoteStartStatusV1::Ready) ||
-      recovered.recovered_prefix().size()!=4 || recovered.stop())
-    return false;
-  return true;
+  const bool configured=recovered.enable_recovered_history(4096) &&
+      recovered.configure_common_plugin({paths,module,helper,gqp,fence});
+  const auto started=configured ? recovered.start() :
+      StrategyQuoteStartStatusV1::InvalidConfig;
+  const auto count=recovered.recovered_prefix().size();
+  const auto stopped=recovered.stop();
+  const bool okay=configured && started==(unresolved ?
+      StrategyQuoteStartStatusV1::HistoryOnly :
+      StrategyQuoteStartStatusV1::Ready) && count==4 && !stopped;
+  if (!okay)
+    std::fprintf(stderr,
+        "GQP2 rollback worker unresolved=%d configured=%d start=%u records=%zu stop=%d\n",
+        unresolved,configured,static_cast<unsigned>(started),count,
+        stopped.has_value());
+  return okay;
 }
 
 bool publish_unresolved_worker_fence(const fs::path& dir) {
