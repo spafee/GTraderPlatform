@@ -1,0 +1,88 @@
+# Risk worker authority credentials Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Move validated Risk evidence discovery to background workers and apply bounded, revocable credentials through the owner loop without stale or duplicate economic effects.
+
+**Architecture:** Use source scoped authority generations, worker pre/post durable evidence validation, and ordered revocation/completion messages. The first milestone enables the fill path already represented by `PreallocatedRiskOmsV1`; cancellation, corrections, and query consumers remain separate milestones until their fixed-capacity owner state and durable recovery semantics are complete.
+
+**Tech Stack:** C++20/23, existing `CompletionPortV1`, `BoundedSpscQueueV1`, `OwnedIngressBridgeV1`, CMake, CTest.
+
+**Spec:** `docs/superpowers/specs/2026-12-04-risk-worker-authority-credentials-design.md`
+
+## Global Constraints
+
+- Simulation/offline only; no real venue, external ACK, or production deployment.
+- Owner callbacks do not access storage, allocate, or wait.
+- Credentials are fixed-size, volatile, one-operation values; durable journals remain recovery authority.
+- Revocations and credentials are linearized on the owner thread through ordered bounded completions.
+- Debug/Release CI on macOS/Linux and exact PR HEAD are required; independent physical hosts remain deferred.
+- Keep PR Draft and preserve CI and Review gates.
+
+## Review Focus
+
+- Durable source authority changes during a worker scan; test worker post-scan revalidation and owner fence rejection.
+- Revocation notice ordered before versus after a credential; test that owner state follows queue order.
+- Queue saturation; test no cut advancement and safe retry from durable evidence.
+- Conflicting event IDs and out-of-order source cuts; test fail-closed with no Risk/OMS mutation.
+- Restart with in-flight volatile credentials; test discard and durable reconstruction before new admission.
+
+---
+
+## Work Breakdown
+
+The full Issue #4 requirement spans independent owner transitions. Do not declare the Issue complete after the fill milestone.
+
+### Milestone A: Source-scoped revocation fence and fill credential
+
+**Files:**
+- Modify `applications/execution_projection/include/gtrader/execution_projection/ingress_projection_bridge_v1.hpp`
+- Modify `applications/execution_projection/src/ingress_projection_bridge_v1.cpp`
+- Modify `applications/execution_projection/include/gtrader/execution_projection/owned_ingress_bridge_v1.hpp`
+- Modify `applications/execution_projection/src/owned_ingress_bridge_v1.cpp`
+- Modify `applications/execution_projection/include/gtrader/execution_projection/owner_durable_simulation_loop_v1.hpp`
+- Modify `applications/execution_projection/src/owner_durable_simulation_loop_v1.cpp`
+- Test `tests/owned_ingress_bridge_v1_test.cpp` and `tests/grc2_causal_flow_v1_test.cpp`
+
+1. Add failing tests for exact replay, conflicting event ID, out-of-order cut, revoked generation, wrong source key, and queue full. Verify no owner Risk/OMS/cut mutation on each rejection.
+2. Run only the focused CTest targets and confirm each new assertion fails for the expected reason.
+3. Add a fixed-size credential private to the resolver/bridge, with source tuple, cut, unique event identity, generation, and `BoundTradeV1` payload.
+4. Add owner-only generation advance and owner-side validation. Worker captures the generation, scans/revalidates durable evidence, then publishes credential or revocation through the same ordered bounded SPSC stream.
+5. Integrate ordered completion consumption into `OwnerDurableSimulationLoopV1`; apply only a current-generation credential and advance the source cut after successful Risk transition.
+6. Re-run focused tests and both Debug/Release full CMake/CTest. Add Linux owner-thread trace coverage for the enabled fill-application window.
+7. Update the Issue #4 evidence record and Draft PR description with exact commands and limits; commit and push only after tests pass.
+
+### Milestone B: Fixed-capacity cancel transition
+
+**Files:**
+- Modify `applications/trading_sim/include/gtrader/trading_sim/preallocated_risk_oms_v1.hpp`
+- Modify `applications/trading_sim/src/preallocated_risk_oms_v1.cpp`
+- Modify `applications/execution_projection` credential and worker integration
+- Add focused tests for `ExternalCancelConfirmedV1` semantics, late fills, replay, conflict, and capacity exhaustion
+
+**Current progress:** `PreallocatedRiskOmsV1` now has owner-only `begin_external_cancel` and `apply_external_cancel`. The focused test compares pending-cancel fills, residual confirmation, exact replay, conflicting confirmation, and late-fill consumption against `oms::ReservationLedger`; it also checks wrong-thread rejection and zero allocations in the owner cancel-apply window. The async worker credential, durable recovery, cross-stream cut, queue-full, and storage-syscall trace requirements remain open.
+
+**Verified so far:** Debug and Release full CMake builds and CTest each passed 161/161 before the final wrong-thread assertions were added; the updated focused target passed in both configurations afterward. This does not validate the still-unimplemented worker/credential integration.
+
+1. Add failing tests for exact cancel replay, mismatched residual, stale reservation/order revision, late fill after cancel, and overflow/capacity failure.
+2. Preserve Risk and OMS authority boundaries and prove the preallocated transition matches the durable reconciler outcomes for every supported case.
+3. Only then allow worker credentials to invoke the owner transition; otherwise retain fail-closed rejection.
+4. Verify crash/restart rebuild from durable journals and no duplicate liability release.
+
+### Milestone C: Corrections and read-only queries
+
+**Files:**
+- Modify preallocated owner state, worker credential payloads, query/checkpoint consumers, and their tests.
+
+1. Specify correction revision chains, target identity, replacement/reversal liability semantics, and OMS atomicity from existing durable contracts.
+2. Add failing tests for duplicate/conflicting/reordered/old-revision corrections and query visibility while sources are unclassified.
+3. Implement fixed-capacity deterministic owner transitions and query snapshots only where durable acceptance is proven; otherwise reject and keep scanning in worker context.
+4. Verify reopen/restart replay, checkpoint consistency, bounded capacities, no storage syscalls, and exact four-matrix CI.
+
+### Final audit
+
+1. Compare every open Issue #4 and #5 acceptance item and each outstanding historical daily handoff with current PRs, merged commits, tests, Reviews, and exact-head CI.
+2. Verify scheduler configuration and actual invocation evidence separately; use automation run records if exposed, otherwise report invocation history as unverified.
+3. Reconcile or link each completed daily deliverable; do not count repeated tests as new development.
+4. Keep physical independent-host checks explicitly deferred until the user reports hosts ready.
+5. Do not close Issues or merge a Draft PR while any required CI, review, correctness, or restart evidence remains outstanding.
