@@ -644,6 +644,8 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
             second_cumulative_reference,{&third,&fourth});
     assert(compact_risk && compact_position && forbidden_opens.load()==0);
     if (trace_owner_window_only) {
+      first_forbidden.store(nullptr);
+      second_forbidden.store(nullptr);
       fs::remove_all(dir);
       return;
     }
