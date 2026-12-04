@@ -340,7 +340,32 @@ bool publish_rollback_and_fence(const fs::path& dir) {
   const auto tip=DurablePluginApprovalV1::recover(current,scope,kCapability);
   return tip && CommonPluginRollbackFenceV1::publish(
       dir/"fence.gqf2",dir/"data"/"decision.gqp2",
-      prior->approval_digest,tip->approval_digest);
+      prior->approval_digest,tip->approval_digest) &&
+      CommonPluginRollbackFenceV1::publish(
+          dir/"worker-fence.gqf2",dir/"data"/"worker.gqp2",
+          prior->approval_digest,tip->approval_digest);
+}
+
+bool verify_rollback_worker(uid_t user,gid_t group,const fs::path& dir,
+    const fs::path& helper,const fs::path& module) {
+  if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
+      ::setuid(user)!=0 || ::geteuid()!=user || !user) return false;
+  auto paths=approval_paths(dir);
+  paths.push_back(dir/"four.gpa2");
+  const auto data=dir/"data";
+  const auto reference=data/"reference.grf";
+  const auto cut=market_reference::DurableMarketReferenceV1::recover_trusted(
+      reference);
+  if (!cut) return false;
+  StrategyQuoteEventLoopV1 recovered(data/"worker.gqd",kConfig,reference,
+      DecisionJournalOpenModeV1::RecoverExisting,*cut,2);
+  if (!recovered.enable_recovered_history(4096) ||
+      !recovered.configure_common_plugin({paths,module,helper,
+          data/"worker.gqp2",dir/"worker-fence.gqf2"}) ||
+      recovered.start()!=StrategyQuoteStartStatusV1::Ready ||
+      recovered.recovered_prefix().size()!=4 || recovered.stop())
+    return false;
+  return true;
 }
 
 bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
@@ -452,6 +477,13 @@ int main(int argc,char** argv) {
     if (!route_okay || !publish_rollback_and_fence(dir)) {
       cleanup(); return route_okay ? 8 : 11;
     }
+    const pid_t worker_child=::fork();
+    if (worker_child==0)
+      _exit(verify_rollback_worker(user,group,dir,helper,module) ? 0 : 15);
+    const bool worker_okay=worker_child>0 &&
+        ::waitpid(worker_child,&status,0)==worker_child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
+    if (!worker_okay) { cleanup(); return 15; }
     const pid_t fenced_route_child=::fork();
     if (fenced_route_child==0) {
       auto paths=approval_paths(dir);

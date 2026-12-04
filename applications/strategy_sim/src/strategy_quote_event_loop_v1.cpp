@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <limits>
+#include <map>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -106,6 +107,102 @@ std::optional<CommonPluginDecisionHeaderV1> common_promotion_header(
   header.qd_device=static_cast<std::uint64_t>(opened.st_dev);
   header.qd_inode=static_cast<std::uint64_t>(opened.st_ino);
   return header;
+}
+
+bool same_common_intent(const contracts::ExecutionIntentV1& left,
+    const contracts::ExecutionIntentV1& right) noexcept {
+  return left.intent_id==right.intent_id &&
+      left.tenant_id==right.tenant_id &&
+      left.account_id==right.account_id &&
+      left.book_id==right.book_id &&
+      left.venue_id==right.venue_id &&
+      left.instrument_id==right.instrument_id &&
+      left.side==right.side &&
+      left.limit_price_ticks==right.limit_price_ticks &&
+      left.open_quantity_lots==right.open_quantity_lots &&
+      left.risk_admission_token==right.risk_admission_token;
+}
+
+bool verify_fenced_common_history(
+    const std::filesystem::path& gqp_path,
+    const std::filesystem::path& fence_path,
+    const CommonPluginDecisionHeaderV1& expected,
+    const runtime::PluginApprovalTipV1& rollback,
+    const StrategyIntentConfigV1& config,
+    const DurableQuoteDecisionV1& journal,
+    std::span<const DurableQuoteDecisionRecordV1> recovered) {
+  const auto fence=CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
+      expected.selected.approval_digest,rollback.approval_digest,1);
+  if (!fence || fence->gqp_bytes>8192+4096*129) return false;
+  const int fd=::open(gqp_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  struct stat opened{},named{};
+  const auto identity=[&] {
+    return ::fstat(fd,&opened)==0 && ::lstat(gqp_path.c_str(),&named)==0 &&
+        S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+        opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+        static_cast<std::uint64_t>(opened.st_dev)==fence->gqp_device &&
+        static_cast<std::uint64_t>(opened.st_ino)==fence->gqp_inode &&
+        opened.st_size>=static_cast<off_t>(fence->gqp_bytes);
+  };
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fence->gqp_bytes));
+  bool valid=identity() && runtime::journal_read_exact_v1(
+      fd,0,bytes.data(),bytes.size());
+  std::map<std::uint64_t,CommonPluginDecisionOutcomeV1> outcomes;
+  std::uint64_t last_index{},last_sequence{};
+  for (std::size_t at=0;valid && at<bytes.size();) {
+    if (bytes.size()-at<8) { valid=false; break; }
+    const auto size=(static_cast<std::uint32_t>(bytes[at+4])<<24U)|
+        (static_cast<std::uint32_t>(bytes[at+5])<<16U)|
+        (static_cast<std::uint32_t>(bytes[at+6])<<8U)|bytes[at+7];
+    if (size<20 || size>bytes.size()-at) { valid=false; break; }
+    const auto frame=std::span(bytes).subspan(at,size);
+    if (!at) {
+      const auto header=decode_common_plugin_header_v1(frame);
+      valid=header && *header==expected;
+    } else {
+      const auto outcome=decode_common_plugin_outcome_v1(frame);
+      valid=outcome && outcome->qd_index>last_index &&
+          outcome->quote_sequence>last_sequence &&
+          runtime::plugin_rollout_selects_v1(
+              expected.selected.manifest,outcome->quote_sequence);
+      if (valid) {
+        last_index=outcome->qd_index;
+        last_sequence=outcome->quote_sequence;
+        outcomes.emplace(outcome->qd_index,*outcome);
+      }
+    }
+    at+=size;
+  }
+  std::vector<std::uint8_t> rechecked(bytes.size());
+  valid=valid && runtime::journal_read_exact_v1(
+      fd,0,rechecked.data(),rechecked.size()) &&
+      bytes==rechecked && identity();
+  ::close(fd);
+  if (!valid || !CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
+          expected.selected.approval_digest,rollback.approval_digest,
+          bytes.size())) return false;
+  std::size_t selected_count{};
+  for (std::size_t index=0;index<recovered.size();++index) {
+    const auto& record=recovered[index];
+    if (!runtime::plugin_rollout_selects_v1(expected.selected.manifest,
+            record.quote.sequence)) continue;
+    ++selected_count;
+    const auto found=outcomes.find(index+1);
+    const auto crc=journal.record_frame_crc(index);
+    if (found==outcomes.end() || !crc) return false;
+    const auto& saved=found->second;
+    const auto derived=derive_promoted_quote_decision_v1(config,
+        record.quote,record.decision,saved.signal);
+    if (saved.qd_frame_crc!=*crc ||
+        saved.quote_sequence!=record.quote.sequence ||
+        saved.evaluation_time_ns!=record.evaluation_time_ns ||
+        derived.status==QuoteDecisionStatusV1::Unavailable ||
+        saved.intent.has_value()!=derived.intent.has_value() ||
+        (saved.intent && derived.intent &&
+         !same_common_intent(*saved.intent,*derived.intent))) return false;
+  }
+  return selected_count==outcomes.size();
 }
 
 class ApprovedQuoteRollout {
@@ -797,13 +894,15 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
             kCommonQuoteCapability);
         if (!prior) { signal(Status::Unavailable); return; }
         if (prior->manifest.stage==
-            runtime::PluginRolloutStageV1::PromotionCandidate &&
-            (common_rollout_->rollback_fence_path.empty() ||
-             !CommonPluginRollbackFenceV1::verify(
-                 common_rollout_->rollback_fence_path,
-                 common_rollout_->gqp_path,prior->approval_digest,
-                 common_tip->approval_digest,1))) {
-          signal(Status::Unavailable); return;
+            runtime::PluginRolloutStageV1::PromotionCandidate) {
+          const auto historical=common_promotion_header(path_,config_,
+              std::span(paths.data(),paths.size()-1),*prior);
+          if (common_rollout_->rollback_fence_path.empty() || !historical ||
+              !verify_fenced_common_history(common_rollout_->gqp_path,
+                  common_rollout_->rollback_fence_path,*historical,
+                  *common_tip,config_,journal,recovered_)) {
+            signal(Status::HistoryOnly); return;
+          }
         }
       }
       if (stage==runtime::PluginRolloutStageV1::PromotionCandidate) {
