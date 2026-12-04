@@ -764,7 +764,8 @@ if(BUILD_TESTING)
   add_executable(gtrader_crossing_external_residual_test
     tests/crossing_external_residual_test.cpp)
   target_link_libraries(gtrader_crossing_external_residual_test PRIVATE
-    gtrader_gateway_sim gtrader_position_projection)
+    gtrader_gateway_sim gtrader_position_projection
+    gtrader_settlement_handoff)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_crossing_external_residual_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

@@ -29,6 +29,16 @@ state remains a separate adapter requiring a single-owner handoff before it
 can be used for this Crossing residual. The route verifier alone does not
 classify an Ingress raw report or settle the external fill.
 
+Risk's external source scan may observe internal pair facts in the same
+registered source set. For a configured pair/route directory it excludes an
+internal report only after reopening a canonical GTB V3 binding and GIR1 route,
+verifying the completed pair checkpoint, exact two Ingress facts and OMS pair
+command, and rechecking that proof after the scan. An uncheckpointed pair,
+unknown source fact, missing route or changed WAL leaves the scan unavailable;
+it is never inferred to be external or silently ignored. The directory
+configuration is supplied again on Risk restart and is part of this offline
+adapter's recovery contract.
+
 ## Decision
 
 ### Current authority map

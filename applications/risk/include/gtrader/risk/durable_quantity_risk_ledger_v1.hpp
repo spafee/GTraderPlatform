@@ -93,6 +93,8 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   std::vector<RiskCorrectionEvidenceV1> correction_evidence_;
   execution::IngressReconciliationVerifierV1 reconciliation_verifier_;
   std::function<bool(const execution::TradeReportV1&)> recovery_admission_;
+  std::filesystem::path internal_pair_directory_;
+  std::filesystem::path internal_route_directory_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,CorrectionFields>
       correction_bindings_;
@@ -187,7 +189,9 @@ public:
       std::vector<RiskCorrectionEvidenceV1> correction_evidence={},
       execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
       std::function<bool(const execution::TradeReportV1&)>
-          recovery_admission={});
+          recovery_admission={},
+      std::filesystem::path internal_pair_directory={},
+      std::filesystem::path internal_route_directory={});
   ~DurableQuantityRiskLedgerV1();
   DurableQuantityRiskLedgerV1(const DurableQuantityRiskLedgerV1&)=delete;
   DurableQuantityRiskLedgerV1& operator=(
