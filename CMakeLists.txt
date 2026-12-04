@@ -237,6 +237,7 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/async_grc1_outbox_worker_v1.cpp
   applications/ems/src/route_planner_v1.cpp
   applications/ems/src/durable_route_outbox_v1.cpp
+  applications/ems/src/crossing_route_owner_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
@@ -650,6 +651,16 @@ if(BUILD_TESTING)
   add_test(NAME offline_risk_route_v1
     COMMAND gtrader_offline_risk_route_test)
 
+  add_executable(gtrader_crossing_route_owner_v1_test
+    tests/crossing_route_owner_v1_test.cpp)
+  target_link_libraries(gtrader_crossing_route_owner_v1_test PRIVATE
+    gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_crossing_route_owner_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME crossing_route_owner_v1
+    COMMAND gtrader_crossing_route_owner_v1_test)
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
   add_executable(gtrader_gro2_frame_v1_test
