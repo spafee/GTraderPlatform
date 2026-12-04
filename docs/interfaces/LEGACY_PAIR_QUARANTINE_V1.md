@@ -17,9 +17,19 @@ The inventory is single-writer, append-only, CRC-framed and fsynced. It never
 rewrites or removes a GTB file and does not convert V1/V2 into V3. Inventory
 records mean NeedsReconciliation: historical economics remain isolated
 until a later versioned migration contract proves source identity, exact OMS
-first-result semantics, route provenance and all consumer cuts. The Risk
-shared-source scan does not consume LPQ1 yet, so this component alone cannot
-retire a legacy pair or unblock a V3-only directory.
+first-result semantics, route provenance and all consumer cuts. Risk can open
+an explicitly configured existing inventory through a read-only shared-lock
+reader. The reader validates framing, every retained GTB identity, the
+inventory's opened/named file identity and its stable size, CRC, mtime and
+ctime cut before and after scanning. It never creates or repairs an inventory.
+
+A verified V1/V2 pair is returned as `NeedsReconciliation` with its exact LPQ1
+entry and no pending fill or cancel work. Missing, malformed, duplicated,
+replaced or changed evidence is `EvidenceUnavailable`. Both dispositions keep
+the compatibility fill/cancel APIs unavailable, so Risk checkpoints and
+Crossing/Position/Settlement publication remain blocked. A V3-only directory
+continues through its existing route proof unchanged. LPQ1 alone still cannot
+retire a legacy pair or unblock publication.
 
 This local filesystem contract does not prove cross-host fencing, independent
 host behavior, production storage guarantees or real venue authority.

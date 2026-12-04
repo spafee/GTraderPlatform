@@ -58,17 +58,25 @@ unknown source fact, missing route or changed WAL leaves the scan unavailable;
 it is never inferred to be external or silently ignored. The directory
 configuration is supplied again on Risk restart and is part of this offline
 adapter's recovery contract.
-The configured pair directory is V3-only. A GTB V1/V2 file in it makes the
-shared scan unavailable; historical V1/V2 files retain their original recovery
-path and cannot acquire new GIR provenance by being placed beside V3 records.
+The configured pair directory accepts route-proven V3 pairs and inventoried
+legacy V1/V2 pairs. A V1/V2 file is never treated as an internal economic fact:
+Risk reports it as `NeedsReconciliation` only when its normalized path, device,
+inode, length and CRC match one entry in an explicitly configured LPQ1
+inventory. The read-only LPQ1 reader holds a nonblocking shared lock and
+revalidates the inventory file cut and all retained source identities across
+the scan. Missing or changed evidence remains unavailable.
 Every entry in this dedicated directory must use the canonical `pair-*.gtb`
-name and pass the V3 proof. Renaming an unproven pair to another filename or
-extension inside that directory is not retirement and keeps the scan
-unavailable. Removing a historical file is not a migration protocol; the
-original WAL must be retained under an independently justified archival cut.
+name and pass either the V3 proof or exact LPQ1 identity check. Renaming an
+unproven pair to another filename or extension inside that directory is not
+retirement and keeps the scan unavailable. Removing a historical file is not a
+migration protocol; the original WAL must be retained under an independently
+justified archival cut.
 This avoids rewriting or silently promoting old economic results. An operator
 must keep the active V3 directory separate until an explicit historical
-retirement/migration contract is implemented.
+retirement/migration contract is implemented. A verified legacy blocker
+suppresses pending fill/cancel vectors and keeps consumer checkpoints, Crossing
+handoffs and route planning fail-closed; the inventory does not establish a
+disposition or authorize publication.
 
 ## Decision
 
@@ -149,10 +157,11 @@ Historical GTB V1/V2 without independently verifiable route provenance must
 be inventoried as `NeedsReconciliation`, with the original WAL retained.
 `LegacyPairQuarantineV1` records the normalized source path, device/inode,
 length and CRC in an additive LPQ1 journal and revalidates that identity on
-restart. LPQ1 is an isolation inventory only: it does not migrate the pair,
-apply OMS, establish a route, or unblock Risk/Position/Settlement publication.
-The shared Risk scan must consume a future versioned disposition proof before
-any quarantined legacy source can leave the fail-closed state.
+restart. The shared Risk scan reads LPQ1 only to expose a blocker-only
+`NeedsReconciliation` result. LPQ1 does not migrate the pair, apply OMS,
+establish a route, or unblock Risk/Position/Settlement publication. A future
+versioned disposition proof is required before any quarantined legacy source
+can leave the fail-closed state.
 
 ## Rejected approaches
 
