@@ -145,6 +145,15 @@ file fail V3 verification.
 - A pending V7 raw report or unknown route outcome blocks complete checkpoints
   without being silently classified informational or blindly retransmitted.
 
+Historical GTB V1/V2 without independently verifiable route provenance must
+be inventoried as `NeedsReconciliation`, with the original WAL retained.
+`LegacyPairQuarantineV1` records the normalized source path, device/inode,
+length and CRC in an additive LPQ1 journal and revalidates that identity on
+restart. LPQ1 is an isolation inventory only: it does not migrate the pair,
+apply OMS, establish a route, or unblock Risk/Position/Settlement publication.
+The shared Risk scan must consume a future versioned disposition proof before
+any quarantined legacy source can leave the fail-closed state.
+
 ## Rejected approaches
 
 - Treating a Crossing candidate or OMS reservation as the fill: neither is an
