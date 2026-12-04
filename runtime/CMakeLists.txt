@@ -208,6 +208,9 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     COMMAND gtrader_approved_plugin_session_v1_test
     $<TARGET_FILE:gtrader_plugin_helper_v1>
     $<TARGET_FILE:gtrader_plugin_abi_quote_fixture>)
+  # This success-path test launches a bounded helper process. Keep unrelated
+  # CTest CPU load from consuming the helper's runtime deadline.
+  set_tests_properties(approved_plugin_session_v1 PROPERTIES RUN_SERIAL TRUE)
   add_executable(gtrader_plugin_promotion_deployment_v1_test
     tests/plugin_promotion_deployment_v1_test.cpp)
   target_include_directories(gtrader_plugin_promotion_deployment_v1_test PRIVATE
