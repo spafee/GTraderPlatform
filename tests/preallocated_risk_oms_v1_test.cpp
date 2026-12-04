@@ -465,6 +465,178 @@ int main() {
   assert(fills.prepare_trade(too_many).status()==
          trading_sim::TradeApplyStatusV1::IdempotencyConflict);
 
+  trading_sim::PreallocatedRiskOmsV1 cancelled(1,1,1,1,1,1,2,1);
+  oms::ReservationLedger reference_oms;
+  assert(reference_oms.add(
+      {1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  assert(reference_oms.reserve_external(1,1,901,1,801,4)==oms::Status::Ok);
+  assert(cancelled.preload_limit({1,10,99},4));
+  assert(cancelled.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(cancelled.seal());
+  assert(cancelled.apply(cancelled.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto pending_fill=trade;
+  pending_fill.report.envelope={49,1,7,70,2,500,0,1};
+  pending_fill.report.execution_id=102;
+  const auto before_cancel=cancelled.prepare_trade(pending_fill);
+  assert(before_cancel.status()==trading_sim::TradeApplyStatusV1::Ready);
+  assert(cancelled.begin_external_cancel(1,801,700)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  assert(cancelled.apply_trade(before_cancel)==
+         trading_sim::TradeApplyStatusV1::StalePrepared);
+  assert(cancelled.begin_external_cancel(1,801,700)==
+         trading_sim::CancelRequestStatusV1::Replay);
+  std::atomic<trading_sim::CancelRequestStatusV1> off_thread_cancel_request{};
+  std::thread cancel_request_outsider([&] {
+    off_thread_cancel_request.store(
+        cancelled.begin_external_cancel(1,801,700));
+  });
+  cancel_request_outsider.join();
+  assert(off_thread_cancel_request.load()==
+         trading_sim::CancelRequestStatusV1::WrongThread);
+  assert(reference_oms.request_cancel_external(700,1,801)==oms::Status::Ok);
+  assert(cancelled.apply_trade(cancelled.prepare_trade(pending_fill))==
+         trading_sim::TradeApplyStatusV1::Applied);
+  assert(reference_oms.apply_external_fill(2,1,801,102,2,7,31)==
+         oms::Status::Ok);
+  contracts::ExternalCancelConfirmedV1 cancel_fact{};
+  cancel_fact.envelope={50,1,7,70,3,500,0,1};
+  cancel_fact.venue_id=7;
+  cancel_fact.venue_session_id=31;
+  cancel_fact.cancel_ack_id=9001;
+  cancel_fact.cancel_request_id=700;
+  cancel_fact.account_id=10;
+  cancel_fact.order_id=901;
+  cancel_fact.order_revision=1;
+  cancel_fact.reservation_id=801;
+  cancel_fact.instrument_id=99;
+  cancel_fact.side=contracts::Side::Buy;
+  cancel_fact.cancelled_lots=2;
+  std::atomic<trading_sim::CancelApplyStatusV1> off_thread_cancel_apply{};
+  std::thread cancel_apply_outsider([&] {
+    off_thread_cancel_apply.store(cancelled.apply_external_cancel(cancel_fact));
+  });
+  cancel_apply_outsider.join();
+  assert(off_thread_cancel_apply.load()==
+         trading_sim::CancelApplyStatusV1::WrongThread);
+  auto stale_cancel=cancel_fact;
+  stale_cancel.cancelled_lots=3;
+  assert(cancelled.apply_external_cancel(stale_cancel)==
+         trading_sim::CancelApplyStatusV1::StaleResidual);
+  assert(reference_oms.confirm_cancel_external_v2(702,stale_cancel)==
+         oms::Status::StaleRevision);
+  assert(cancelled.reserved_lots({1,10,99})==2);
+  const auto allocations_before_cancel=allocation_count;
+  trading_sim::CancelApplyStatusV1 cancel_result{};
+  count_allocation=true;
+  {
+    runtime::HotPathIoScopeV1 io_scope;
+    cancel_result=cancelled.apply_external_cancel(cancel_fact);
+  }
+  count_allocation=false;
+  assert(allocation_count==allocations_before_cancel);
+  assert(cancel_result==trading_sim::CancelApplyStatusV1::Applied);
+  assert(reference_oms.confirm_cancel_external_v2(701,cancel_fact)==
+         oms::Status::Ok);
+  assert(cancelled.apply_external_cancel(cancel_fact)==
+         trading_sim::CancelApplyStatusV1::Replay);
+  assert(reference_oms.confirm_cancel_external_v2(701,cancel_fact)==
+         oms::Status::Replay);
+  assert(cancelled.reserved_lots({1,10,99})==2);
+  assert(cancelled.order_view(1,901)->external==0);
+  assert(cancelled.order_view(1,901)->cancelled==2);
+  assert(cancelled.hold_view(1,801)->cancel_confirmed);
+
+  auto late_fill=trade;
+  late_fill.report.envelope={51,1,7,70,4,500,0,1};
+  late_fill.report.execution_id=103;
+  late_fill.report.quantity_lots=2;
+  assert(cancelled.prepare_trade(late_fill).status()==
+         trading_sim::TradeApplyStatusV1::Ready);
+  assert(cancelled.apply_trade(cancelled.prepare_trade(late_fill))==
+         trading_sim::TradeApplyStatusV1::Applied);
+  assert(reference_oms.apply_external_fill(3,1,801,103,2,7,31)==
+         oms::Status::Ok);
+  assert(cancelled.reserved_lots({1,10,99})==0);
+  assert(cancelled.order_view(1,901)->external==0);
+  assert(cancelled.order_view(1,901)->cancelled==0);
+  assert(cancelled.order_view(1,901)->executed==4);
+  assert(cancelled.position_lots(1,10,99)==4);
+  const auto oms_view=reference_oms.snapshot(1,901);
+  assert(oms_view && oms_view->external==0 && oms_view->cancelled==0 &&
+         oms_view->executed==4);
+  auto cancel_conflict=cancel_fact;
+  cancel_conflict.cancel_ack_id=9002;
+  assert(cancelled.apply_external_cancel(cancel_conflict)==
+         trading_sim::CancelApplyStatusV1::Conflict);
+  assert(reference_oms.confirm_cancel_external_v2(703,cancel_conflict)==
+         oms::Status::IdempotencyConflict);
+
+  trading_sim::PreallocatedRiskOmsV1 multi_cancel(1,2,2,2,4,1,2,2);
+  oms::ReservationLedger multi_reference;
+  assert(multi_reference.add(
+      {1,901,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  assert(multi_reference.add(
+      {1,902,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok);
+  assert(multi_reference.reserve_external(10,1,901,1,801,4)==
+         oms::Status::Ok);
+  assert(multi_reference.reserve_external(11,1,902,1,802,4)==
+         oms::Status::Ok);
+  assert(multi_reference.request_cancel_external(700,1,801)==
+         oms::Status::Ok);
+  assert(multi_reference.request_cancel_external(701,1,802)==
+         oms::Status::Ok);
+  assert(multi_cancel.preload_limit({1,10,99},8));
+  assert(multi_cancel.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(multi_cancel.preload_order(
+      {1,902,1,10,7,99,4,contracts::Side::Buy}));
+  assert(multi_cancel.seal());
+  assert(multi_cancel.apply(multi_cancel.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto second_command=command;
+  second_command.risk_command_id=2;
+  second_command.oms_command_id=12;
+  second_command.intent.intent_id=101;
+  second_command.order_id=902;
+  second_command.reservation_id=802;
+  assert(multi_cancel.apply(multi_cancel.prepare(second_command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  assert(multi_cancel.begin_external_cancel(1,801,700)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  assert(multi_cancel.begin_external_cancel(1,802,701)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  auto first_ack=cancel_fact;
+  first_ack.envelope={60,1,7,70,1,500,0,1};
+  first_ack.cancel_request_id=700;
+  first_ack.order_id=901;
+  first_ack.reservation_id=801;
+  first_ack.cancelled_lots=4;
+  assert(multi_cancel.apply_external_cancel(first_ack)==
+         trading_sim::CancelApplyStatusV1::Applied);
+  assert(multi_reference.confirm_cancel_external_v2(710,first_ack)==
+         oms::Status::Ok);
+  auto ack_reuse=first_ack;
+  ack_reuse.envelope={61,1,7,70,2,501,0,1};
+  ack_reuse.cancel_request_id=701;
+  ack_reuse.order_id=902;
+  ack_reuse.reservation_id=802;
+  assert(multi_cancel.apply_external_cancel(ack_reuse)==
+         trading_sim::CancelApplyStatusV1::Conflict);
+  assert(multi_reference.confirm_cancel_external_v2(711,ack_reuse)==
+         oms::Status::IdempotencyConflict);
+  auto event_reuse=ack_reuse;
+  event_reuse.cancel_ack_id=9002;
+  event_reuse.envelope.event_id=60;
+  assert(multi_cancel.apply_external_cancel(event_reuse)==
+         trading_sim::CancelApplyStatusV1::Conflict);
+  assert(multi_reference.confirm_cancel_external_v2(712,event_reuse)==
+         oms::Status::IdempotencyConflict);
+  assert(multi_cancel.reserved_lots({1,10,99})==8);
+  assert(multi_cancel.order_view(1,901)->cancelled==4);
+  assert(multi_cancel.order_view(1,902)->external==4);
+
   trading_sim::PreallocatedRiskOmsV1 one_execution(1,1,1,1,1,1,1,1);
   assert(one_execution.preload_limit({1,10,99},4));
   assert(one_execution.preload_order(

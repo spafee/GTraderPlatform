@@ -41,6 +41,15 @@ enum class TradeApplyStatusV1 : std::uint8_t {
   IdempotencyConflict,ArithmeticOverflow,Grc1Pending,ClaimInFlight
 };
 
+enum class CancelRequestStatusV1 : std::uint8_t {
+  Accepted,Replay,Invalid,WrongThread,MissingReservation,AlreadyFinal,Conflict,
+  Backpressure
+};
+enum class CancelApplyStatusV1 : std::uint8_t {
+  Applied,Replay,Invalid,WrongThread,MissingReservation,NotPending,
+  StaleResidual,Conflict,Backpressure
+};
+
 struct RiskOmsCommandV1 {
   std::uint64_t risk_command_id{},oms_command_id{};
   contracts::ExecutionIntentV1 intent{};
@@ -113,6 +122,7 @@ class PreallocatedRiskOmsV1 {
   struct HoldSlot {
     std::uint64_t tenant{},reservation{};
     oms::ReservationView view{};
+    std::optional<contracts::ExternalCancelConfirmedV1> cancel_fact;
     bool used{};
   };
   struct ReceiptSlot {
@@ -176,6 +186,11 @@ public:
       const BoundTradeV1& trade) const noexcept;
   [[nodiscard]] TradeApplyStatusV1 apply_trade(
       const PreparedTradeV1& prepared) noexcept;
+  [[nodiscard]] CancelRequestStatusV1 begin_external_cancel(
+      std::uint64_t tenant,std::uint64_t reservation,
+      std::uint64_t cancel_request_id) noexcept;
+  [[nodiscard]] CancelApplyStatusV1 apply_external_cancel(
+      const contracts::ExternalCancelConfirmedV1& fact) noexcept;
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots(
       risk::QuantityRiskScopeV1 scope) const noexcept;
   [[nodiscard]] std::optional<oms::View> order_view(

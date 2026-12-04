@@ -10,7 +10,8 @@ namespace gtrader::oms { class DurableReservationLedger; }
 namespace gtrader::risk {
 
 enum class CancelBatchStatusV1 : std::uint8_t {
-  Converged, ScanUnavailable, OmsRejected, RiskRejected, StillDivergent
+  Converged, ScanUnavailable, OmsRejected, RiskRejected, StillDivergent,
+  ForbiddenHotPath
 };
 struct CancelBatchResultV1 {
   CancelBatchStatusV1 status{CancelBatchStatusV1::ScanUnavailable};

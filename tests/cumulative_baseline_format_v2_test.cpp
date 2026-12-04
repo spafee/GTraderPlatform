@@ -4,6 +4,8 @@
 #include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -32,6 +34,7 @@ std::atomic<const char*> first_forbidden{nullptr};
 std::atomic<const char*> second_forbidden{nullptr};
 std::atomic<const char*> third_forbidden{nullptr};
 std::atomic<unsigned> forbidden_opens{0};
+bool trace_owner_window_only{};
 }
 
 extern "C" int open(const char* path,int flags,...) {
@@ -624,6 +627,15 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
     forbidden_opens.store(0);
     first_forbidden.store(old_path.c_str());
     second_forbidden.store(next_path.c_str());
+    trace_durable_risk_owner_window("baseline_v2_factory",true);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      const auto blocked=risk::DurableQuantityRiskLedgerV1::
+          recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
+              second_cumulative_reference,{&third,&fourth});
+      assert(!blocked);
+    }
+    trace_durable_risk_owner_window("baseline_v2_factory",false);
     const auto compact_risk=risk::DurableQuantityRiskLedgerV1::
         recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
             second_cumulative_reference,{&third,&fourth});
@@ -631,6 +643,12 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
         rebuild_from_cumulative_baseline(*manifest,registry,oms,
             second_cumulative_reference,{&third,&fourth});
     assert(compact_risk && compact_position && forbidden_opens.load()==0);
+    if (trace_owner_window_only) {
+      first_forbidden.store(nullptr);
+      second_forbidden.store(nullptr);
+      fs::remove_all(dir);
+      return;
+    }
     assert(!risk::DurableQuantityRiskLedgerV1::
         recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
             second_cumulative_reference,{&third}));
@@ -1455,6 +1473,11 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
 }
 
 int main(int argc,char** argv) {
+  if (argc==2 && std::string(argv[1])=="--trace-owner-window") {
+    trace_owner_window_only=true;
+    run_case(4);
+    return 0;
+  }
   if (argc==2 && std::string(argv[1])=="--late-replacement") {
     run_case(4,true,true);
     return 0;

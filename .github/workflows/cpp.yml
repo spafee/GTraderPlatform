@@ -57,6 +57,7 @@ jobs:
           python3 tests/grc2_hot_path_trace_parser_test.py
           python3 tests/spsc_hot_path_trace_parser_test.py
           python3 tests/owner_durable_boundary_trace_parser_test.py
+          python3 tests/durable_risk_hotpath_trace_parser_test.py
       - name: Offline GRC2 latency sampler tests
         env:
           GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test
@@ -118,5 +119,20 @@ jobs:
             grep -E "forbidden syscall in owner window .*/dev/null" "injected-${owner}-trace.log"
           done
           python3 tools/check_owner_durable_boundary_trace.py --binary build/gtrader_owner_durable_boundary_v1_test
+      - name: Trace durable Risk owner API boundary
+        if: runner.os == 'Linux'
+        run: |
+          if python3 tools/check_durable_risk_hotpath_trace.py --binary build/gtrader_risk_cancel_liability_test --inject > injected-risk-trace.log 2>&1; then
+            cat injected-risk-trace.log
+            exit 1
+          fi
+          grep -F 'negative control detected on TID' injected-risk-trace.log
+          for fixture in \
+            gtrader_risk_cancel_liability_test \
+            gtrader_durable_risk_correction_test \
+            gtrader_current_retirement_view_test \
+            gtrader_cumulative_baseline_format_v2_test; do
+            python3 tools/check_durable_risk_hotpath_trace.py --binary "build/${fixture}"
+          done
       - name: Repeat durable outbox corruption test
         run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure

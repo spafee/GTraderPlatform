@@ -346,7 +346,7 @@ RiskOmsResultV1 PreallocatedRiskOmsV1::apply(
     admissions_[prepared.admission_slot_]={admission,true};
     holds_[prepared.hold_slot_]={
         prepared.command_.intent.tenant_id,
-        prepared.command_.reservation_id,hold,true};
+        prepared.command_.reservation_id,hold,std::nullopt,true};
     RiskOmsResultV1 applied{RiskOmsStatusV1::Applied,admission,hold};
     receipts_[prepared.receipt_slot_]={
         prepared.command_,applied,true};
@@ -466,11 +466,11 @@ PreparedTradeV1 PreallocatedRiskOmsV1::prepare_trade(
       order.instrument!=report.instrument_id || order.side!=report.side ||
       hold.order!=report.order_id ||
       hold.revision!=report.order_revision ||
-      hold.route!=oms::Route::External || hold.cancel_pending ||
-      hold.cancel_confirmed || hold.cancelled_lots)
+      hold.route!=oms::Route::External)
     return reject(TradeApplyStatusV1::ScopeMismatch);
   const auto lots=report.quantity_lots;
-  if (lots>hold.lots || lots>view.external ||
+  if ((lots>hold.lots && lots-hold.lots>hold.cancelled_lots) ||
+      (lots>view.external && lots-view.external>view.cancelled) ||
       lots>limits_[prepared.limit_slot_].reserved ||
       view.executed>order.lots || lots>order.lots-view.executed)
     return reject(TradeApplyStatusV1::Overfill);
@@ -536,9 +536,16 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
   const auto lots=report.quantity_lots;
   limits_[prepared.limit_slot_].reserved-=lots;
   auto& view=orders_[prepared.order_slot_].view;
-  view.external-=lots;
+  auto& hold=holds_[prepared.hold_slot_].view;
+  const auto from_active=std::min(lots,hold.lots);
+  const auto from_cancelled=lots-from_active;
+  const auto from_external=std::min(lots,view.external);
+  const auto from_cancelled_view=lots-from_external;
+  view.external-=from_external;
+  view.cancelled-=from_cancelled_view;
   view.executed+=lots;
-  holds_[prepared.hold_slot_].view.lots-=lots;
+  hold.lots-=from_active;
+  hold.cancelled_lots-=from_cancelled;
   auto& position=positions_[prepared.position_slot_];
   position.tenant=report.envelope.tenant_id;
   position.account=report.account_id;
@@ -550,6 +557,100 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
   executions_[prepared.execution_slot_]={prepared.trade_,true};
   ++generation_;
   return TradeApplyStatusV1::Applied;
+}
+
+CancelRequestStatusV1 PreallocatedRiskOmsV1::begin_external_cancel(
+    std::uint64_t tenant,std::uint64_t reservation,
+    std::uint64_t cancel_request_id) noexcept {
+  if (!on_owner()) return CancelRequestStatusV1::WrongThread;
+  if (!tenant || !reservation || !cancel_request_id)
+    return CancelRequestStatusV1::Invalid;
+  for (auto& slot:holds_) {
+    if (slot.used && slot.tenant==tenant &&
+        slot.reservation!=reservation &&
+        slot.view.cancel_request_id==cancel_request_id)
+      return CancelRequestStatusV1::Conflict;
+    if (!slot.used || slot.tenant!=tenant ||
+        slot.reservation!=reservation) continue;
+    if (slot.view.cancel_confirmed || slot.cancel_fact)
+      return CancelRequestStatusV1::AlreadyFinal;
+    if (slot.view.cancel_pending)
+      return slot.view.cancel_request_id==cancel_request_id
+          ? CancelRequestStatusV1::Replay : CancelRequestStatusV1::Conflict;
+    if (!slot.view.lots) return CancelRequestStatusV1::AlreadyFinal;
+    if (generation_==std::numeric_limits<std::uint64_t>::max())
+      return CancelRequestStatusV1::Backpressure;
+    if (slot.view.route!=oms::Route::External)
+      return CancelRequestStatusV1::AlreadyFinal;
+    slot.view.cancel_pending=true;
+    slot.view.cancel_request_id=cancel_request_id;
+    ++generation_;
+    return CancelRequestStatusV1::Accepted;
+  }
+  return CancelRequestStatusV1::MissingReservation;
+}
+
+CancelApplyStatusV1 PreallocatedRiskOmsV1::apply_external_cancel(
+    const contracts::ExternalCancelConfirmedV1& fact) noexcept {
+  if (!on_owner()) return CancelApplyStatusV1::WrongThread;
+  if (!fact.valid()) return CancelApplyStatusV1::Invalid;
+  HoldSlot* selected=nullptr;
+  std::size_t order_slot=0;
+  for (auto& slot:holds_)
+    if (slot.used) {
+      if (slot.cancel_fact) {
+        const auto& prior=*slot.cancel_fact;
+        const bool same_ack=prior.envelope.tenant_id==
+                fact.envelope.tenant_id && prior.venue_id==fact.venue_id &&
+            prior.venue_session_id==fact.venue_session_id &&
+            prior.cancel_ack_id==fact.cancel_ack_id;
+        const bool same_event=runtime::identity_of(prior.envelope)==
+                              runtime::identity_of(fact.envelope);
+        if (same_ack || same_event)
+          return prior==fact ? CancelApplyStatusV1::Replay :
+                               CancelApplyStatusV1::Conflict;
+      }
+      if (slot.tenant==fact.envelope.tenant_id &&
+          slot.reservation==fact.reservation_id)
+        selected=&slot;
+    }
+  if (!selected) return CancelApplyStatusV1::MissingReservation;
+  if (!selected->view.cancel_pending)
+    return CancelApplyStatusV1::NotPending;
+  bool order_found=false;
+  for (std::size_t i=0;i<orders_.size();++i)
+    if (orders_[i].used &&
+        orders_[i].view.order.tenant==fact.envelope.tenant_id &&
+        orders_[i].view.order.id==fact.order_id) {
+      order_slot=i;
+      order_found=true;
+      break;
+    }
+  if (!order_found) return CancelApplyStatusV1::Conflict;
+  const auto& order=orders_[order_slot].view.order;
+  if (selected->view.route!=oms::Route::External ||
+      selected->view.order!=fact.order_id ||
+      selected->view.revision!=fact.order_revision ||
+      selected->view.cancel_request_id!=fact.cancel_request_id ||
+      order.account!=fact.account_id || order.venue!=fact.venue_id ||
+      order.instrument!=fact.instrument_id || order.side!=fact.side)
+    return CancelApplyStatusV1::Conflict;
+  auto& view=orders_[order_slot].view;
+  const auto lots=selected->view.lots;
+  if (lots!=fact.cancelled_lots) return CancelApplyStatusV1::StaleResidual;
+  if (generation_==std::numeric_limits<std::uint64_t>::max() ||
+      view.external<lots ||
+      lots>std::numeric_limits<std::uint64_t>::max()-view.cancelled)
+    return CancelApplyStatusV1::Backpressure;
+  view.external-=lots;
+  view.cancelled+=lots;
+  selected->view.cancelled_lots=lots;
+  selected->view.lots=0;
+  selected->view.cancel_pending=false;
+  selected->view.cancel_confirmed=true;
+  selected->cancel_fact=fact;
+  ++generation_;
+  return CancelApplyStatusV1::Applied;
 }
 
 std::optional<std::uint64_t> PreallocatedRiskOmsV1::reserved_lots(
