@@ -5,6 +5,7 @@
 #include <gtrader/source_retirement/retirement_readiness_v1.hpp>
 #include <gtrader/source_retirement/retirement_history_v1.hpp>
 #include <gtrader/source_retirement/successor_manifest_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -223,6 +224,11 @@ int main() {
            classified==execution::RawCorrectionClassificationStatusV1::Replay);
     const std::vector<const execution::ExecutionIngressJournal*> opened{
         &original,&successor};
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(!risk.discover_unreconciled(oms,opened));
+      assert(!risk.discover_unreconciled_cancels(oms,opened));
+    }
     const auto pending_fills=risk.discover_unreconciled(oms,opened);
     const auto pending_cancels=risk.discover_unreconciled_cancels(oms,opened);
     assert(pending_fills && pending_fills->empty());
