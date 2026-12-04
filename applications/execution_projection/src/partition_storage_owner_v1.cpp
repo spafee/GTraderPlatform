@@ -317,9 +317,20 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     const bool promoted=request.promoted_candidate.has_value();
     const bool common=request.common_candidate.has_value();
     if ((promoted && common) ||
+        (request.fenced_common_candidate &&
+         (promoted || common || live_candidate)) ||
         (request.raw_candidate.has_value()!=(promoted || common)))
       return finish(PartitionStorageSubmitStatusV1::Invalid);
-    if (promoted) {
+    if (request.fenced_common_candidate) {
+      const auto& wiring=*config_.route;
+      if (!request.route_permit || !budget ||
+          request.candidate_index==std::numeric_limits<std::size_t>::max() ||
+          !wiring.recovered_history || wiring.common_path.empty() ||
+          wiring.common_fence_path.empty() ||
+          wiring.common_approval_paths.empty() ||
+          wiring.common_module_path.empty() || wiring.common_helper_path.empty())
+        return finish(PartitionStorageSubmitStatusV1::Invalid);
+    } else if (promoted) {
       const auto& wiring=*config_.route;
       if (live_candidate || !request.route_permit ||
           request.candidate_index==std::numeric_limits<std::size_t>::max() ||
@@ -465,6 +476,20 @@ AsyncPartitionStorageOwnerV1::try_submit_common_plugin_route_ready(
   request.route_permit=permit;
   request.common_candidate=common;
   request.raw_candidate=raw;
+  request.candidate_index=candidate_index;
+  request.expected_session=expected_session;
+  return enqueue(std::move(request));
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_fenced_common_plugin_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session) noexcept {
+  Request request{};
+  request.kind=PartitionStorageRequestKindV1::RouteReady;
+  request.id=plan_id;
+  request.route_permit=permit;
+  request.fenced_common_candidate=true;
   request.candidate_index=candidate_index;
   request.expected_session=expected_session;
   return enqueue(std::move(request));
@@ -1033,7 +1058,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!route_outbox || !request.route_permit || !config_.route) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
-          const auto result=request.common_candidate && request.raw_candidate ?
+          const auto result=request.fenced_common_candidate ?
+              route_outbox->enqueue_fenced_common_plugin_ready(request.id,
+                  *request.route_permit,request.candidate_index,
+                  request.expected_session) :
+              request.common_candidate && request.raw_candidate ?
               route_outbox->enqueue_common_plugin_ready(request.id,
                   *request.route_permit,request.candidate_index,
                   request.expected_session,*request.common_candidate,

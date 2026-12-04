@@ -67,6 +67,8 @@ class Grc2RouteOutboxV1 {
   };
   std::map<std::uint64_t,CommonProofPair> common_proofs_;
   std::size_t live_proof_bytes_{};
+  [[nodiscard]] std::optional<strategy_sim::CommonPluginRouteEvidenceV1>
+  common_evidence(std::uint64_t plan_id,std::uint64_t qd_index) const;
   std::atomic<bool>* pause_before_gateway_publish_{};
   std::atomic<bool>* entered_before_gateway_publish_{};
   [[nodiscard]] std::optional<ems::Gro2RecordV1> validated_record(
@@ -134,6 +136,9 @@ public:
       std::size_t candidate_index,std::uint64_t expected_session,
       const strategy_sim::TrustedCommonPluginDecisionReceiptV1& common,
       const strategy_sim::TrustedDurableQuoteRecordReceiptV1& raw);
+  [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_fenced_common_plugin_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session);
   [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,

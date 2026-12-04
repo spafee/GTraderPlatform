@@ -193,6 +193,48 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
       source.promotion_recovered_history->writer_active();
 }
 
+std::optional<strategy_sim::CommonPluginRouteEvidenceV1>
+Grc2RouteOutboxV1::common_evidence(
+    std::uint64_t plan_id,std::uint64_t qd_index) const {
+  if (!live_candidates_ || !qd_index) return std::nullopt;
+  const auto& source=*live_candidates_;
+  const auto retained=common_proofs_.find(plan_id);
+  if (retained!=common_proofs_.end() && source.common_binding) {
+    const auto current=strategy_sim::read_common_plugin_route_evidence_v1(
+        source.common_path,*source.common_binding,source.config,
+        source.reference_path,source.common_approval_paths,
+        source.common_module_path,source.common_helper_path,
+        retained->second.common,retained->second.raw);
+    if (current && current->decision.record_index==qd_index)
+      return current;
+  }
+  if (!source.recovered_history) return std::nullopt;
+  const auto raw=strategy_sim::DurableQuoteDecisionV1::
+      read_recovered_history_prefix(source.decision_path,source.config,
+          reference_.evidence(),*source.recovered_history);
+  if (!raw || !source.recovered_history->writer_active())
+    return std::nullopt;
+  if (common_recovery_history_ && source.common_recovered_history &&
+      source.common_binding) {
+    const auto history=strategy_sim::DurableCommonPluginDecisionV1::
+        read_recovered_history_prefix(source.common_path,
+            *source.common_binding,source.config,
+            source.common_approval_paths,*source.common_recovered_history);
+    if (history && source.common_recovered_history->writer_active()) {
+      const auto current=strategy_sim::
+          read_recovered_common_plugin_route_evidence_v1(
+              *raw,*history,source.config,source.common_approval_paths,
+              source.common_module_path,source.common_helper_path,qd_index);
+      if (current) return current;
+    }
+  }
+  if (source.common_fence_path.empty()) return std::nullopt;
+  return strategy_sim::read_fenced_common_plugin_route_evidence_v1(
+      *raw,source.common_path,source.common_fence_path,source.config,
+      source.common_approval_paths,source.common_module_path,
+      source.common_helper_path,qd_index);
+}
+
 std::optional<strategy_sim::DurableCandidateReceiptV1>
 Grc2RouteOutboxV1::candidate_receipt(
     std::uint64_t plan_id,std::size_t candidate_index,
@@ -476,6 +518,38 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_common_plugin_ready(
   return status;
 }
 
+ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_fenced_common_plugin_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session) {
+  using Status=ems::Gro2ReadyStatusV1;
+  if (!healthy() || !live_candidates_ ||
+      candidate_index==std::numeric_limits<std::size_t>::max() ||
+      !live_candidates_->recovered_history ||
+      live_candidates_->common_fence_path.empty())
+    return Status::Unavailable;
+  const auto read=[&] {
+    const auto& source=*live_candidates_;
+    const auto raw=strategy_sim::DurableQuoteDecisionV1::
+        read_recovered_history_prefix(source.decision_path,source.config,
+            reference_.evidence(),*source.recovered_history);
+    if (!raw || !source.recovered_history->writer_active())
+      return std::optional<strategy_sim::CommonPluginRouteEvidenceV1>{};
+    return strategy_sim::read_fenced_common_plugin_route_evidence_v1(
+        *raw,source.common_path,source.common_fence_path,source.config,
+        source.common_approval_paths,source.common_module_path,
+        source.common_helper_path,candidate_index+1);
+  };
+  const auto evidence=read();
+  if (!evidence || evidence->decision.record_index!=candidate_index+1)
+    return Status::Unavailable;
+  const auto record=validated_record(plan_id,permit,candidate_index,
+      expected_session,nullptr,nullptr,&*evidence);
+  const auto after=read();
+  if (!record || !after || !same_common_evidence(*after,*evidence))
+    return Status::Unavailable;
+  return wal_.append_ready(*record);
+}
+
 ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session,
@@ -493,24 +567,12 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
       return false;
     std::optional<ems::Gro2RecordV1> expected;
     if (persisted->version==ems::kGro2CommonPluginProofVersion) {
-      const auto retained=common_proofs_.find(plan_id);
-      if (retained==common_proofs_.end() || !live_candidates_ ||
-          !live_candidates_->common_binding) return false;
-      const auto& source=*live_candidates_;
-      const auto& pair=retained->second;
-      const auto read=[&] {
-        return strategy_sim::read_common_plugin_route_evidence_v1(
-            source.common_path,*source.common_binding,source.config,
-            source.reference_path,source.common_approval_paths,
-            source.common_module_path,source.common_helper_path,
-            pair.common,pair.raw);
-      };
-      const auto evidence=read();
+      const auto evidence=common_evidence(plan_id,candidate_index+1);
       if (!evidence || evidence->decision.record_index!=candidate_index+1)
         return false;
       expected=validated_record(plan_id,permit,candidate_index,
           expected_session,nullptr,nullptr,&*evidence);
-      const auto after=read();
+      const auto after=common_evidence(plan_id,candidate_index+1);
       if (!after || !same_common_evidence(*after,*evidence)) return false;
     } else if (persisted->version==ems::kGro2PromotedProofVersion) {
       const auto retained=promoted_proofs_.find(plan_id);
@@ -784,42 +846,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   };
   const auto read_common=[&]()
       ->std::optional<strategy_sim::CommonPluginRouteEvidenceV1> {
-    if (!live_candidates_) return std::nullopt;
-    const auto& live=*live_candidates_;
-    const auto retained=common_proofs_.find(plan_id);
-    if (retained!=common_proofs_.end() && live.common_binding) {
-      const auto current=strategy_sim::read_common_plugin_route_evidence_v1(
-          live.common_path,*live.common_binding,live.config,
-          live.reference_path,live.common_approval_paths,
-          live.common_module_path,live.common_helper_path,
-          retained->second.common,retained->second.raw);
-      if (current) return current;
-    }
-    if (!live.recovered_history)
-      return std::nullopt;
-    const auto raw=strategy_sim::DurableQuoteDecisionV1::
-        read_recovered_history_prefix(live.decision_path,live.config,
-            reference_.evidence(),*live.recovered_history);
-    if (!raw || !live.recovered_history->writer_active()) return std::nullopt;
-    if (common_recovery_history_ && live.common_recovered_history &&
-        live.common_binding) {
-      const auto history=strategy_sim::DurableCommonPluginDecisionV1::
-          read_recovered_history_prefix(live.common_path,
-              *live.common_binding,live.config,live.common_approval_paths,
-              *live.common_recovered_history);
-      if (history && live.common_recovered_history->writer_active()) {
-        const auto current=strategy_sim::
-            read_recovered_common_plugin_route_evidence_v1(
-                *raw,*history,live.config,live.common_approval_paths,
-                live.common_module_path,live.common_helper_path,f[26]);
-        if (current) return current;
-      }
-    }
-    if (live.common_fence_path.empty()) return std::nullopt;
-    return strategy_sim::read_fenced_common_plugin_route_evidence_v1(
-        *raw,live.common_path,live.common_fence_path,live.config,
-        live.common_approval_paths,live.common_module_path,
-        live.common_helper_path,f[26]);
+    return this->common_evidence(plan_id,f[26]);
   };
   if (common) {
     common_evidence=read_common();

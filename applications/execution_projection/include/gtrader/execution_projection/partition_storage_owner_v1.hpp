@@ -119,6 +119,7 @@ class AsyncPartitionStorageOwnerV1 {
     std::optional<TrustedCandidate> live_candidate;
     std::optional<TrustedPromotion> promoted_candidate;
     std::optional<TrustedCommon> common_candidate;
+    bool fenced_common_candidate{};
     std::optional<TrustedRaw> raw_candidate;
     std::size_t candidate_index{};
     std::uint64_t expected_session{};
@@ -242,6 +243,10 @@ public:
   try_submit_common_plugin_route_ready(
       std::uint64_t,const Grc2RoutePermitV1&,std::size_t,std::uint64_t,
       const TrustedCommon&&,const TrustedRaw&&) noexcept=delete;
+  [[nodiscard]] PartitionStorageSubmitStatusV1
+  try_submit_fenced_common_plugin_route_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_claim(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session) noexcept;
