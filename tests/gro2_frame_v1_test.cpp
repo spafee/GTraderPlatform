@@ -73,6 +73,29 @@ int main() {
   bound.fields[47]=0x9876;
   bound.version=7;
   assert(!encode_gro2(bound));
+  Gro2RecordV1 crossing;
+  crossing.version=kGro2CrossingProofVersion;
+  crossing.kind=Gro2KindV1::Ready;
+  for (std::size_t i=0;i<=21;++i) crossing.fields[i]=i+1;
+  crossing.fields[11]=1;
+  crossing.fields[17]=0;
+  crossing.fields[46]=4001;
+  const auto crossing_frame=encode_gro2(crossing);
+  assert(crossing_frame);
+  const auto recovered_crossing=decode_gro2(*crossing_frame);
+  assert(recovered_crossing &&
+         recovered_crossing->version==kGro2CrossingProofVersion &&
+         recovered_crossing->fields==crossing.fields);
+  crossing.fields[22]=1;
+  assert(!encode_gro2(crossing));
+  crossing.fields[22]=0;
+  crossing.fields[13]=0;
+  assert(!encode_gro2(crossing));
+  crossing.fields[13]=14;
+  crossing.fields[46]=0;
+  assert(!encode_gro2(crossing));
+  crossing.fields[46]=4001;
+  assert(encode_gro2(crossing));
   bound.version=kGro2LiveProofVersion;
   assert(!encode_gro2(bound));
   bound.fields[47]=0;
@@ -119,6 +142,8 @@ int main() {
   const auto promoted_unknown=encode_gro2(unknown);
   assert(promoted_unknown &&
          decode_gro2(*promoted_unknown)->version==kGro2PromotedProofVersion);
+  unknown.version=kGro2CrossingProofVersion;
+  assert(encode_gro2(unknown));
   unknown.fields[1]=1;
   assert(!encode_gro2(unknown));
   unknown.fields[1]=0;

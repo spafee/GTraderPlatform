@@ -1,6 +1,10 @@
 #pragma once
 
 #include <gtrader/ems/route_planner_v1.hpp>
+#include <gtrader/ems/crossing_route_owner_v1.hpp>
+#include <gtrader/ems/crossing_hold_handoff_v1.hpp>
+#include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution_flow/internal_pair_route_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 
@@ -31,7 +35,9 @@ struct OutboxClaimV1 {
 // Local single-writer WAL for simulator handoff only. An Unknown entry cannot
 // be claimed again, including after recovery.
 class DurableRouteOutboxV1 {
-  enum class ReadyKind : std::uint8_t { Legacy=1,Reference=3,Decision=4 };
+  enum class ReadyKind : std::uint8_t {
+    Legacy=1,Reference=3,Decision=4,Crossing=6
+  };
   struct Entry {
     RoutePlanV1 plan;
     contracts::ExecutionIntentV1 intent;
@@ -40,6 +46,15 @@ class DurableRouteOutboxV1 {
     std::optional<std::array<std::uint64_t,6>> reference_binding;
     ReadyKind kind{ReadyKind::Legacy};
     std::optional<execution::IngressStreamV1> expected_stream;
+    std::optional<std::array<std::uint64_t,5>> crossing_oms_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_risk_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_registry_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_manifest_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_pair_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_internal_route_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_buy_source_cut;
+    std::optional<std::array<std::uint64_t,5>> crossing_sell_source_cut;
+    std::optional<CrossingHoldHandoffWitnessV1> crossing_handoff;
   };
   std::filesystem::path path_;
   int descriptor_{-1};
@@ -57,6 +72,12 @@ class DurableRouteOutboxV1 {
   [[nodiscard]] bool writable() const noexcept;
   [[nodiscard]] bool capture_cut() noexcept;
   [[nodiscard]] bool cut_matches() const noexcept;
+  [[nodiscard]] static std::optional<CrossingHoldHandoffPayloadV1>
+  crossing_payload(const Entry& entry);
+  [[nodiscard]] bool report_matches(std::uint64_t plan_id,
+      const execution::TradeReportV1& report,
+      const execution::IngressStreamV1& source,bool crossing)
+      const noexcept;
 
 public:
   explicit DurableRouteOutboxV1(std::filesystem::path path,
@@ -83,6 +104,35 @@ public:
   [[nodiscard]] bool verifies_report(std::uint64_t plan_id,
       const execution::TradeReportV1& report,
       const execution::IngressStreamV1& source) const noexcept;
+  [[nodiscard]] bool verifies_crossing_report(std::uint64_t plan_id,
+      const execution::TradeReportV1& report,
+      const execution::IngressStreamV1& source,
+      const oms::DurableReservationLedger& oms,
+      const CrossingRouteOwnerV1& owner,
+      const std::filesystem::path& risk_path,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const std::filesystem::path& pair_path,
+      const std::filesystem::path& internal_route_path)
+      const noexcept;
+  // Ingress-only historical proof; economic publication uses the
+  // Risk-aware overload below.
+  [[nodiscard]] bool verifies_crossing_route(std::uint64_t plan_id,
+      const oms::DurableReservationLedger& oms,
+      const CrossingRouteOwnerV1& owner,
+      const std::filesystem::path& risk_path,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const std::filesystem::path& pair_path,
+      const std::filesystem::path& internal_route_path) const noexcept;
+  [[nodiscard]] bool verifies_crossing_route(std::uint64_t plan_id,
+      const oms::DurableReservationLedger& oms,
+      const CrossingRouteOwnerV1& owner,
+      const risk::DurableQuantityRiskLedgerV1& risk,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const std::filesystem::path& pair_path,
+      const std::filesystem::path& internal_route_path) const noexcept;
   [[nodiscard]] OutboxEnqueueStatusV1 enqueue(
       std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
       const risk::AdmissionV1& admission,
@@ -93,6 +143,18 @@ public:
       const execution_flow::OpenedIngressSourcesV1& sources,
       std::uint64_t order_id,std::uint64_t order_revision,
       std::uint64_t reservation_id);
+  [[nodiscard]] OutboxEnqueueStatusV1 enqueue_crossing(
+      std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
+      const risk::AdmissionV1& admission,
+      risk::DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      std::uint64_t order_id,std::uint64_t order_revision,
+      std::uint64_t reservation_id,
+      const CrossingRouteOwnerV1& owner,
+      const CrossingRouteWitnessV1& witness);
   [[nodiscard]] OutboxEnqueueStatusV1 enqueue_bound(
       std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
       const risk::AdmissionV1& admission,
@@ -124,6 +186,17 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const execution_flow::OpenedIngressSourcesV1& sources);
+  [[nodiscard]] OutboxClaimV1 claim_crossing(
+      std::uint64_t plan_id,
+      const risk::DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::OpenedIngressSourcesV1& sources,
+      const CrossingRouteOwnerV1& owner,
+      const CrossingRouteWitnessV1& witness,
+      const std::filesystem::path& pair_path,
+      const std::filesystem::path& internal_route_path);
   [[nodiscard]] OutboxClaimV1 claim_bound(
       std::uint64_t plan_id,
       const risk::DurableQuantityRiskLedgerV1& risk,

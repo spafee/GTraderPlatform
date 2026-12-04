@@ -83,7 +83,8 @@ bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
       get(bytes,kFrameSize-8,4)!=crc(bytes.data(),kFrameSize-8))
     return false;
   type=static_cast<std::uint16_t>(get(bytes,10,2));
-  if (type!=1 && type!=2 && type!=3 && type!=4 && type!=5) return false;
+  if (type<1 || type>9)
+    return false;
   for (std::size_t i=0;i<fields.size();++i)
     fields[i]=get(bytes,12+i*8,8);
   return true;
@@ -94,11 +95,17 @@ bool prefix_is_torn_frame(const Bytes& bytes) {
   const auto bound=encode(3,Fields{});
   const auto decision=encode(4,Fields{});
   const auto session=encode(5,Fields{});
+  const auto crossing=encode(6,Fields{});
+  const auto attachment=encode(7,Fields{});
+  const auto source_attachment=encode(8,Fields{});
+  const auto handoff_attachment=encode(9,Fields{});
   const auto prefix=std::min(bytes.size(),std::size_t{12});
   for (std::size_t i=0;i<prefix;++i)
     if (bytes[i]!=ready[i] && bytes[i]!=unknown[i] &&
         bytes[i]!=bound[i] && bytes[i]!=decision[i] &&
-        bytes[i]!=session[i])
+        bytes[i]!=session[i] && bytes[i]!=crossing[i] &&
+        bytes[i]!=attachment[i] && bytes[i]!=source_attachment[i] &&
+        bytes[i]!=handoff_attachment[i])
       return false;
   return true;
 }
@@ -174,6 +181,73 @@ std::array<std::uint64_t,6> decision_fields(
           cut.prefix_crc,
           strategy_sim::candidate_receipt_fingerprint(receipt)};
 }
+std::uint64_t path_hash(const std::filesystem::path& path) {
+  std::uint64_t value=14695981039346656037ULL;
+  for (const unsigned char byte:path.string()) {
+    value^=byte;
+    value*=1099511628211ULL;
+  }
+  return value;
+}
+std::optional<std::array<std::uint64_t,5>> capture_path_cut(
+    const std::filesystem::path& path) {
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return std::nullopt;
+  struct stat info{};
+  const bool identity=same_file(fd,path) && ::fstat(fd,&info)==0;
+  const auto cut=identity ? file_cut(fd) : std::nullopt;
+  const bool retained=same_file(fd,path);
+  ::close(fd);
+  if (!cut || !retained) return std::nullopt;
+  return std::array<std::uint64_t,5>{path_hash(path),
+      static_cast<std::uint64_t>(info.st_dev),
+      static_cast<std::uint64_t>(info.st_ino),cut->first,cut->second};
+}
+bool matches_path_prefix(const std::filesystem::path& path,
+    const std::array<std::uint64_t,5>& saved) {
+  if (path_hash(path)!=saved[0]) return false;
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  struct stat info{};
+  bool good=same_file(fd,path) && ::fstat(fd,&info)==0 &&
+      static_cast<std::uint64_t>(info.st_dev)==saved[1] &&
+      static_cast<std::uint64_t>(info.st_ino)==saved[2] &&
+      info.st_size>=0 && static_cast<std::uint64_t>(info.st_size)>=saved[3];
+  std::array<std::uint8_t,4096> block{};
+  std::uint32_t value=0xffffffffU;
+  std::uint64_t at{};
+  while (good && at<saved[3]) {
+    const auto wanted=static_cast<std::size_t>(
+        std::min<std::uint64_t>(block.size(),saved[3]-at));
+    const auto count=::pread(fd,block.data(),wanted,static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) { good=false; break; }
+    value=crc_update(value,block.data(),static_cast<std::size_t>(count));
+    at+=static_cast<std::uint64_t>(count);
+  }
+  good=good && ~value==saved[4] && same_file(fd,path);
+  ::close(fd);
+  return good;
+}
+bool matches_registered_source_prefix(
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const std::array<std::uint64_t,5>& cut) {
+  const execution_flow::RegisteredIngressSourceV1* match=nullptr;
+  for (const auto& registered:registry.sources()) {
+    if (path_hash(registered.path)!=cut[0]) continue;
+    if (match) return false;
+    match=&registered;
+  }
+  return match && match->device==cut[1] && match->inode==cut[2] &&
+      matches_path_prefix(match->path,cut);
+}
+std::array<std::uint64_t,6> crossing_fields(
+    const CrossingRouteOwnerV1& owner,
+    const CrossingRouteWitnessV1& witness) {
+  return {witness.device,witness.inode,witness.byte_size,
+          witness.prefix_crc32,
+          static_cast<std::uint64_t>(witness.kind),path_hash(owner.path())};
+}
 bool receipt_matches_intent(
     const strategy_sim::DurableCandidateReceiptV1& receipt,
     const contracts::ExecutionIntentV1& intent,
@@ -233,6 +307,13 @@ bool valid_ready_fields(const Fields& f,bool bound) {
     if (f[i]!=f[10+i]) return false;
   if (f[9]!=f[20] || f[19]!=0) return false;
   return true;
+}
+bool valid_crossing_fields(const Fields& f) {
+  auto base=f;
+  for (std::size_t i=26;i<base.size();++i) base[i]=0;
+  return valid_ready_fields(base,false) && f[26] && f[27] && f[28] &&
+      f[29]<=std::numeric_limits<std::uint32_t>::max() && f[30]==1 &&
+      f[31];
 }
 } // namespace
 
@@ -313,8 +394,9 @@ void DurableRouteOutboxV1::recover() {
     if (!read_at(descriptor_,at,bytes) || !decode(bytes,type,f)) {
       fail(OutboxStatusV1::Corrupt); return;
     }
-    if (type==1 || type==3 || type==4) {
-      if (!valid_ready_fields(f,type!=1)) {
+    if (type==1 || type==3 || type==4 || type==6) {
+      if (!(type==6 ? valid_crossing_fields(f) :
+            valid_ready_fields(f,type!=1))) {
         fail(OutboxStatusV1::Corrupt); return;
       }
       const auto intent=decode_intent(f,0);
@@ -330,7 +412,7 @@ void DurableRouteOutboxV1::recover() {
         }
       }
       std::optional<std::array<std::uint64_t,6>> binding;
-      if (type==3 || type==4) {
+      if (type==3 || type==4 || type==6) {
         binding.emplace();
         for (std::size_t i=0;i<binding->size();++i)
           (*binding)[i]=f[26+i];
@@ -338,9 +420,97 @@ void DurableRouteOutboxV1::recover() {
       if (!entries_.emplace(plan.plan_id,
                             Entry{plan,intent,admission,
                                   RouteHandoffStateV1::Ready,binding,
-                                  static_cast<ReadyKind>(type),{}}).second) {
+                                  static_cast<ReadyKind>(type),{},
+                                  {},{},{},{},{},{},{},{},{}}).second) {
         fail(OutboxStatusV1::Corrupt); return;
       }
+    } else if (type==7) {
+      for (std::size_t i=0;i<f.size();++i)
+        if (i==31) if (f[i]) {
+          fail(OutboxStatusV1::Corrupt); return;
+        }
+      const auto found=entries_.find(f[22]);
+      if (found==entries_.end() ||
+          found->second.kind!=ReadyKind::Crossing ||
+          found->second.state!=RouteHandoffStateV1::Ready ||
+          found->second.crossing_oms_cut ||
+          found->second.crossing_risk_cut || !f[0] || !f[1] ||
+          !f[2] || !f[3] ||
+          f[4]>std::numeric_limits<std::uint32_t>::max() ||
+          found->second.crossing_registry_cut || !f[5] || !f[6] ||
+          !f[7] || !f[8] ||
+          f[9]>std::numeric_limits<std::uint32_t>::max() ||
+          found->second.crossing_manifest_cut || !f[10] || !f[11] ||
+          !f[12] || !f[13] ||
+          f[14]>std::numeric_limits<std::uint32_t>::max() ||
+          found->second.crossing_pair_cut || !f[15] || !f[16] ||
+          !f[17] || !f[18] ||
+          f[19]>std::numeric_limits<std::uint32_t>::max() ||
+          found->second.crossing_internal_route_cut || !f[20] || !f[21] ||
+          !f[28] || !f[29] ||
+          f[30]>std::numeric_limits<std::uint32_t>::max() ||
+          !f[23] || !f[24] || !f[25] || !f[26] ||
+          f[27]>std::numeric_limits<std::uint32_t>::max()) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      found->second.crossing_oms_cut=
+          std::array<std::uint64_t,5>{f[23],f[24],f[25],f[26],f[27]};
+      found->second.crossing_risk_cut=
+          std::array<std::uint64_t,5>{f[0],f[1],f[2],f[3],f[4]};
+      found->second.crossing_registry_cut=
+          std::array<std::uint64_t,5>{f[5],f[6],f[7],f[8],f[9]};
+      found->second.crossing_manifest_cut=
+          std::array<std::uint64_t,5>{f[10],f[11],f[12],f[13],f[14]};
+      found->second.crossing_pair_cut=
+          std::array<std::uint64_t,5>{f[15],f[16],f[17],f[18],f[19]};
+      found->second.crossing_internal_route_cut=
+          std::array<std::uint64_t,5>{f[20],f[21],f[28],f[29],f[30]};
+    } else if (type==8) {
+      for (std::size_t i=0;i<f.size();++i)
+        if (i>9 && (i<22 || i>26)) if (f[i]) {
+          fail(OutboxStatusV1::Corrupt); return;
+        }
+      const auto found=entries_.find(f[22]);
+      if (!f[22] || !f[0] || !f[1] || !f[2] || !f[3] ||
+          f[4]>std::numeric_limits<std::uint32_t>::max() ||
+          !f[5] || !f[6] || !f[7] || !f[8] ||
+          f[9]>std::numeric_limits<std::uint32_t>::max() ||
+          !f[23] || !f[24] || !f[25] || !f[26] ||
+          found==entries_.end() ||
+          found->second.kind!=ReadyKind::Crossing ||
+          found->second.state!=RouteHandoffStateV1::Ready ||
+          !found->second.crossing_oms_cut ||
+          found->second.crossing_buy_source_cut ||
+          found->second.crossing_sell_source_cut ||
+          !found->second.expected_stream ||
+          found->second.expected_stream->tenant_id!=f[23] ||
+          found->second.expected_stream->producer_id!=f[24] ||
+          found->second.expected_stream->partition_key!=f[25] ||
+          found->second.expected_stream->epoch!=f[26]) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      found->second.crossing_buy_source_cut=
+          std::array<std::uint64_t,5>{f[0],f[1],f[2],f[3],f[4]};
+      found->second.crossing_sell_source_cut=
+          std::array<std::uint64_t,5>{f[5],f[6],f[7],f[8],f[9]};
+    } else if (type==9) {
+      for (std::size_t i=0;i<f.size();++i)
+        if (i<22 || i>27) if (f[i]) {
+          fail(OutboxStatusV1::Corrupt); return;
+        }
+      const auto found=entries_.find(f[22]);
+      if (!f[22] || !f[23] || !f[24] || !f[25] || !f[26] ||
+          f[27]>std::numeric_limits<std::uint32_t>::max() ||
+          found==entries_.end() ||
+          found->second.kind!=ReadyKind::Crossing ||
+          found->second.state!=RouteHandoffStateV1::Ready ||
+          !found->second.crossing_buy_source_cut ||
+          !found->second.crossing_sell_source_cut ||
+          found->second.crossing_handoff) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      found->second.crossing_handoff=
+          CrossingHoldHandoffWitnessV1{f[23],f[24],f[25],f[26],f[27]};
     } else if (type==5) {
       for (std::size_t i=0;i<f.size();++i)
         if (i<22 || i>27) if (f[i]) {
@@ -363,6 +533,18 @@ void DurableRouteOutboxV1::recover() {
       const auto found=entries_.find(f[22]);
       if (found==entries_.end() ||
           found->second.state!=RouteHandoffStateV1::Ready) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      if (found->second.kind==ReadyKind::Crossing &&
+          (!found->second.crossing_oms_cut ||
+           !found->second.crossing_risk_cut ||
+           !found->second.crossing_registry_cut ||
+           !found->second.crossing_manifest_cut ||
+           !found->second.crossing_pair_cut ||
+           !found->second.crossing_internal_route_cut ||
+           !found->second.crossing_buy_source_cut ||
+           !found->second.crossing_sell_source_cut ||
+           !found->second.crossing_handoff)) {
         fail(OutboxStatusV1::Corrupt); return;
       }
       found->second.state=RouteHandoffStateV1::HandoffUnknown;
@@ -401,6 +583,32 @@ std::optional<RouteHandoffStateV1> DurableRouteOutboxV1::state(
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return std::nullopt;
   return found->second.state;
+}
+std::optional<CrossingHoldHandoffPayloadV1>
+DurableRouteOutboxV1::crossing_payload(const Entry& entry) {
+  if (entry.kind!=ReadyKind::Crossing || !entry.reference_binding ||
+      !entry.expected_stream || !entry.crossing_oms_cut ||
+      !entry.crossing_risk_cut || !entry.crossing_registry_cut ||
+      !entry.crossing_manifest_cut || !entry.crossing_pair_cut ||
+      !entry.crossing_internal_route_cut ||
+      !entry.crossing_buy_source_cut || !entry.crossing_sell_source_cut)
+    return std::nullopt;
+  const auto& stream=*entry.expected_stream;
+  return CrossingHoldHandoffPayloadV1{
+      entry.plan.plan_id,entry.plan.tenant_id,entry.plan.reservation_id,
+      static_cast<std::uint64_t>(CrossingRouteKindV1::Gro1),
+      entry.plan.risk_token,
+      entry.plan.order_id,entry.plan.order_revision,entry.plan.lots,
+      static_cast<std::uint64_t>(entry.plan.side),
+      std::bit_cast<std::uint64_t>(entry.plan.limit_price_ticks),
+      entry.plan.expected_venue_session_id,entry.plan.account_id,
+      entry.plan.venue_id,entry.plan.instrument_id,
+      {stream.tenant_id,stream.producer_id,stream.partition_key,stream.epoch},
+      {*entry.crossing_oms_cut,*entry.crossing_risk_cut,
+       *entry.crossing_registry_cut,*entry.crossing_manifest_cut,
+       *entry.crossing_pair_cut,*entry.crossing_internal_route_cut,
+       *entry.crossing_buy_source_cut,*entry.crossing_sell_source_cut},
+      *entry.reference_binding};
 }
 OutboxEnqueueStatusV1 DurableRouteOutboxV1::bind_expected_session(
     std::uint64_t plan_id,std::uint64_t venue_session_id,
@@ -449,13 +657,115 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::bind_expected_session(
 bool DurableRouteOutboxV1::verifies_report(std::uint64_t plan_id,
     const execution::TradeReportV1& report,
     const execution::IngressStreamV1& source) const noexcept {
+  return report_matches(plan_id,report,source,false);
+}
+bool DurableRouteOutboxV1::verifies_crossing_report(
+    std::uint64_t plan_id,const execution::TradeReportV1& report,
+    const execution::IngressStreamV1& source,
+    const oms::DurableReservationLedger& oms,
+    const CrossingRouteOwnerV1& owner,
+    const std::filesystem::path& risk_path,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const std::filesystem::path& pair_path,
+    const std::filesystem::path& internal_route_path)
+    const noexcept {
+  return report_matches(plan_id,report,source,true) &&
+      verifies_crossing_route(plan_id,oms,owner,risk_path,registry,manifest,
+          pair_path,internal_route_path);
+}
+bool DurableRouteOutboxV1::verifies_crossing_route(
+    std::uint64_t plan_id,const oms::DurableReservationLedger& oms,
+    const CrossingRouteOwnerV1& owner,
+    const std::filesystem::path& risk_path,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const std::filesystem::path& pair_path,
+    const std::filesystem::path& internal_route_path) const noexcept {
+  if (!healthy() || !cut_matches() || !oms.path_identity_matches() ||
+      !registry.path_identity_matches()) return false;
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end() ||
+      found->second.kind!=ReadyKind::Crossing ||
+      found->second.state!=RouteHandoffStateV1::HandoffUnknown ||
+      !found->second.expected_stream ||
+      !found->second.plan.expected_venue_session_id ||
+      !found->second.reference_binding ||
+      !found->second.crossing_handoff ||
+      !found->second.crossing_oms_cut ||
+      !found->second.crossing_risk_cut ||
+      !found->second.crossing_registry_cut ||
+      !found->second.crossing_manifest_cut ||
+      !found->second.crossing_pair_cut ||
+      !found->second.crossing_internal_route_cut ||
+      !found->second.crossing_buy_source_cut ||
+      !found->second.crossing_sell_source_cut ||
+      !matches_path_prefix(oms.path(),*found->second.crossing_oms_cut) ||
+      !matches_path_prefix(risk_path,*found->second.crossing_risk_cut) ||
+      !matches_path_prefix(registry.path(),
+          *found->second.crossing_registry_cut) ||
+      !matches_path_prefix(manifest.path(),
+          *found->second.crossing_manifest_cut) ||
+      !matches_path_prefix(pair_path,*found->second.crossing_pair_cut) ||
+      !matches_path_prefix(internal_route_path,
+          *found->second.crossing_internal_route_cut) ||
+      !matches_registered_source_prefix(registry,
+          *found->second.crossing_buy_source_cut) ||
+      !matches_registered_source_prefix(registry,
+          *found->second.crossing_sell_source_cut) ||
+      !manifest.matches(registry))
+    return false;
+  const auto payload=crossing_payload(found->second);
+  const auto retained=CrossingHoldHandoffV1::read(
+      crossing_hold_handoff_path_v1(path_,plan_id),
+      *found->second.crossing_handoff);
+  if (!payload || !retained || *retained!=*payload) return false;
+  const auto& plan=found->second.plan;
+  const auto choice=oms.external_route_choice(plan.tenant_id,
+      plan.reservation_id);
+  if (!choice || choice->kind!=oms::ExternalRouteKindV1::Gro1 ||
+      choice->plan_id!=plan_id ||
+      !oms.crossing_route_progress_matches(plan.tenant_id,
+          plan.reservation_id,plan.order_id,plan.order_revision,
+          plan.account_id,plan.venue_id,plan.instrument_id,plan.side,
+          plan.lots)) return false;
+  const auto& binding=*found->second.reference_binding;
+  if (binding[4]!=static_cast<std::uint64_t>(CrossingRouteKindV1::Gro1) ||
+      binding[5]!=path_hash(owner.path()) ||
+      binding[3]>std::numeric_limits<std::uint32_t>::max()) return false;
+  const CrossingRouteWitnessV1 witness{plan.tenant_id,plan.reservation_id,
+      plan_id,CrossingRouteKindV1::Gro1,binding[0],binding[1],binding[2],
+      static_cast<std::uint32_t>(binding[3])};
+  return owner.matches_prefix(witness);
+}
+bool DurableRouteOutboxV1::verifies_crossing_route(
+    std::uint64_t plan_id,const oms::DurableReservationLedger& oms,
+    const CrossingRouteOwnerV1& owner,
+    const risk::DurableQuantityRiskLedgerV1& risk,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const std::filesystem::path& pair_path,
+    const std::filesystem::path& internal_route_path) const noexcept {
+  if (!verifies_crossing_route(plan_id,oms,owner,risk.path(),registry,
+          manifest,pair_path,internal_route_path)) return false;
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end()) return false;
+  const auto& plan=found->second.plan;
+  return risk.route_matches(plan.risk_token,plan.order_id,
+      plan.order_revision,plan.reservation_id);
+}
+bool DurableRouteOutboxV1::report_matches(std::uint64_t plan_id,
+    const execution::TradeReportV1& report,
+    const execution::IngressStreamV1& source,bool crossing) const noexcept {
   if (!healthy() || !cut_matches() || !report.envelope.valid() ||
       !report.execution_id)
     return false;
   const auto found=entries_.find(plan_id);
   if (found==entries_.end() ||
       found->second.state!=RouteHandoffStateV1::HandoffUnknown ||
-      !found->second.expected_stream) return false;
+      !found->second.expected_stream ||
+      (crossing ? found->second.kind!=ReadyKind::Crossing :
+                  found->second.kind==ReadyKind::Crossing)) return false;
   const auto& p=found->second.plan;
   const auto& s=*found->second.expected_stream;
   const auto& e=report.envelope;
@@ -510,10 +820,59 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue(
       manifest,registry,sources,order_id,order_revision,reservation_id);
   if (!planned) return OutboxEnqueueStatusV1::Unavailable;
   Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,{},
-              ReadyKind::Legacy,{}};
+      ReadyKind::Legacy,{},{},{},{},{},{},{},{},{},{}};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;
+}
+OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_crossing(
+    std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
+    const risk::AdmissionV1& admission,
+    risk::DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    std::uint64_t order_id,std::uint64_t order_revision,
+    std::uint64_t reservation_id,
+    const CrossingRouteOwnerV1& owner,
+    const CrossingRouteWitnessV1& witness) {
+  if (runtime::HotPathIoScopeV1::active())
+    return OutboxEnqueueStatusV1::HotPathForbidden;
+  if (!writable()) return OutboxEnqueueStatusV1::IoError;
+  if (witness.kind!=CrossingRouteKindV1::Gro1 ||
+      witness.tenant!=intent.tenant_id ||
+      witness.reservation!=reservation_id || witness.plan_id!=plan_id ||
+      !owner.matches_prefix(witness))
+    return OutboxEnqueueStatusV1::Unavailable;
+  const auto binding=crossing_fields(owner,witness);
+  const RoutePlanV1 expected{plan_id,intent.intent_id,intent.tenant_id,
+      intent.account_id,order_id,order_revision,reservation_id,
+      intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
+      admission.token,intent.side,intent.limit_price_ticks};
+  if (const auto found=entries_.find(plan_id);found!=entries_.end())
+    return found->second.kind==ReadyKind::Crossing &&
+           ready_fields(found->second.plan,found->second.intent,
+                        found->second.admission,
+                        found->second.reference_binding)==
+               ready_fields(expected,intent,admission,binding)
+        ? OutboxEnqueueStatusV1::Replay : OutboxEnqueueStatusV1::Conflict;
+  for (const auto& [other_id,other]:entries_) {
+    (void)other_id;
+    if (other.admission.token==admission.token)
+      return OutboxEnqueueStatusV1::Conflict;
+  }
+  const auto planned=RoutePlannerV1::plan(plan_id,intent,admission,risk,oms,
+      manifest,registry,sources,order_id,order_revision,reservation_id,
+      oms::ExternalRouteKindV1::Gro1);
+  if (!planned || !owner.matches_prefix(witness))
+    return OutboxEnqueueStatusV1::Unavailable;
+  Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,binding,
+      ReadyKind::Crossing,{},{},{},{},{},{},{},{},{},{}};
+  if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
+  entries_.emplace(plan_id,std::move(entry));
+  return owner.matches_prefix(witness) ? OutboxEnqueueStatusV1::Ready :
+                                         OutboxEnqueueStatusV1::Unavailable;
 }
 OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_bound(
     std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
@@ -556,7 +915,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_bound(
       !market_reference::DurableMarketReferenceV1::verify_current(cut))
     return OutboxEnqueueStatusV1::Unavailable;
   Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,binding,
-              ReadyKind::Reference,{}};
+      ReadyKind::Reference,{},{},{},{},{},{},{},{},{},{}};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;
@@ -606,7 +965,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_decision_bound(
       !market_reference::DurableMarketReferenceV1::verify_current(cut))
     return OutboxEnqueueStatusV1::Unavailable;
   Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,binding,
-              ReadyKind::Decision,{}};
+      ReadyKind::Decision,{},{},{},{},{},{},{},{},{},{}};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;
@@ -632,6 +991,215 @@ OutboxClaimV1 DurableRouteOutboxV1::claim(
     return {OutboxClaimStatusV1::Unavailable,{}};
   if (!append_unknown(plan_id)) return {OutboxClaimStatusV1::IoError,{}};
   entry.state=RouteHandoffStateV1::HandoffUnknown;
+  return {OutboxClaimStatusV1::Claimed,entry.plan};
+}
+OutboxClaimV1 DurableRouteOutboxV1::claim_crossing(
+    std::uint64_t plan_id,const risk::DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::OpenedIngressSourcesV1& sources,
+    const CrossingRouteOwnerV1& owner,
+    const CrossingRouteWitnessV1& witness,
+    const std::filesystem::path& pair_path,
+    const std::filesystem::path& internal_route_path) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {OutboxClaimStatusV1::HotPathForbidden,{}};
+  if (!writable()) return {OutboxClaimStatusV1::IoError,{}};
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end()) return {OutboxClaimStatusV1::Missing,{}};
+  auto& entry=found->second;
+  if (entry.state==RouteHandoffStateV1::HandoffUnknown)
+    return {OutboxClaimStatusV1::Unknown,{}};
+  if (entry.kind!=ReadyKind::Crossing || !entry.reference_binding ||
+      witness.kind!=CrossingRouteKindV1::Gro1 ||
+      witness.tenant!=entry.plan.tenant_id ||
+      witness.reservation!=entry.plan.reservation_id ||
+      witness.plan_id!=plan_id ||
+      *entry.reference_binding!=crossing_fields(owner,witness) ||
+      !owner.matches_prefix(witness) ||
+      !RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
+          entry.admission,risk,oms,manifest,registry,sources,
+          oms::ExternalRouteKindV1::Gro1))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  {
+  execution_flow::DurablePairRecovery pair(pair_path,std::nullopt,
+      execution_flow::PairOpenMode::RecoverExisting);
+  execution_flow::DurableInternalPairRouteV1 internal_route(
+      internal_route_path,
+      execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);
+  if (!pair.healthy() || !internal_route.healthy())
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  const auto& pair_binding=pair.binding();
+  const auto& admitted=pair_binding.admitted;
+  const bool original_order=
+      (admitted.buy_order_id==entry.plan.order_id &&
+       admitted.buy_revision==entry.plan.order_revision) ||
+      (admitted.sell_order_id==entry.plan.order_id &&
+       admitted.sell_revision==entry.plan.order_revision);
+  if (!original_order ||
+      admitted.proposal.tenant_id!=entry.plan.tenant_id ||
+      !pair.route_binding() || !pair.scoped_binding() ||
+      !pair.checkpointed() ||
+      !internal_route.healthy() || sources.size()!=3)
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  const auto find_source=[&](const runtime::EventIdentityV1& event,
+                             std::uint64_t epoch)
+      -> const execution::ExecutionIngressJournal* {
+    for (const auto& source:sources) {
+      if (!source) continue;
+      const auto stream=source->stream();
+      if (stream.tenant_id==event.tenant_id &&
+          stream.producer_id==event.producer_id &&
+          stream.partition_key==event.partition_key &&
+          stream.epoch==epoch) return source.get();
+    }
+    return nullptr;
+  };
+  const auto& scoped=*pair.scoped_binding();
+  const auto* buy_source=find_source(pair_binding.buy_event,scoped.buy_epoch);
+  const auto* sell_source=find_source(pair_binding.sell_event,scoped.sell_epoch);
+  if (!buy_source || !sell_source || buy_source==sell_source ||
+      !pair.verifies_checkpoint(oms,*buy_source,*sell_source,registry,
+          internal_route)) return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!entry.crossing_oms_cut) {
+    const auto cut=capture_path_cut(oms.path());
+    const auto risk_cut=capture_path_cut(risk.path());
+    const auto registry_cut=capture_path_cut(registry.path());
+    const auto manifest_cut=capture_path_cut(manifest.path());
+    const auto pair_cut=capture_path_cut(pair.path());
+    const auto internal_route_cut=capture_path_cut(internal_route.path());
+    if (!cut || !risk_cut || !registry_cut || !manifest_cut ||
+        !pair_cut || !internal_route_cut)
+      return {OutboxClaimStatusV1::Unavailable,{}};
+    Fields f{}; f[22]=plan_id;
+    for (std::size_t i=0;i<cut->size();++i) f[23+i]=(*cut)[i];
+    for (std::size_t i=0;i<risk_cut->size();++i) f[i]=(*risk_cut)[i];
+    for (std::size_t i=0;i<registry_cut->size();++i)
+      f[5+i]=(*registry_cut)[i];
+    for (std::size_t i=0;i<manifest_cut->size();++i)
+      f[10+i]=(*manifest_cut)[i];
+    for (std::size_t i=0;i<pair_cut->size();++i) f[15+i]=(*pair_cut)[i];
+    f[20]=(*internal_route_cut)[0]; f[21]=(*internal_route_cut)[1];
+    f[28]=(*internal_route_cut)[2]; f[29]=(*internal_route_cut)[3];
+    f[30]=(*internal_route_cut)[4];
+    const auto bytes=encode(7,f);
+    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+        sync_(descriptor_)!=0 || !capture_cut()) {
+      fail(OutboxStatusV1::IoError);
+      return {OutboxClaimStatusV1::IoError,{}};
+    }
+    entry.crossing_oms_cut=*cut;
+    entry.crossing_risk_cut=*risk_cut;
+    entry.crossing_registry_cut=*registry_cut;
+    entry.crossing_manifest_cut=*manifest_cut;
+    entry.crossing_pair_cut=*pair_cut;
+    entry.crossing_internal_route_cut=*internal_route_cut;
+  }
+  if (!entry.crossing_risk_cut || !entry.crossing_registry_cut ||
+      !entry.crossing_manifest_cut || !entry.crossing_pair_cut ||
+      !entry.crossing_internal_route_cut ||
+      !matches_path_prefix(oms.path(),*entry.crossing_oms_cut) ||
+      !matches_path_prefix(risk.path(),*entry.crossing_risk_cut) ||
+      !matches_path_prefix(registry.path(),*entry.crossing_registry_cut) ||
+      !matches_path_prefix(manifest.path(),*entry.crossing_manifest_cut))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!matches_path_prefix(pair.path(),*entry.crossing_pair_cut) ||
+      !matches_path_prefix(internal_route.path(),
+          *entry.crossing_internal_route_cut))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!entry.expected_stream ||
+      !entry.expected_stream->tenant_id ||
+      !entry.expected_stream->producer_id ||
+      !entry.expected_stream->partition_key ||
+      !entry.expected_stream->epoch)
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  std::size_t external_count{};
+  for (const auto& source:sources) {
+    if (!source) continue;
+    const auto stream=source->stream();
+    if (stream.tenant_id==entry.expected_stream->tenant_id &&
+        stream.producer_id==entry.expected_stream->producer_id &&
+        stream.partition_key==entry.expected_stream->partition_key &&
+        stream.epoch==entry.expected_stream->epoch &&
+        source.get()!=buy_source && source.get()!=sell_source)
+      ++external_count;
+  }
+  if (external_count!=1) return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!entry.crossing_buy_source_cut) {
+    const auto buy_cut=capture_path_cut(buy_source->path());
+    const auto sell_cut=capture_path_cut(sell_source->path());
+    if (!buy_cut || !sell_cut || *buy_cut==*sell_cut)
+      return {OutboxClaimStatusV1::Unavailable,{}};
+    Fields f{}; f[22]=plan_id;
+    for (std::size_t i=0;i<buy_cut->size();++i) f[i]=(*buy_cut)[i];
+    for (std::size_t i=0;i<sell_cut->size();++i) f[5+i]=(*sell_cut)[i];
+    f[23]=entry.expected_stream->tenant_id;
+    f[24]=entry.expected_stream->producer_id;
+    f[25]=entry.expected_stream->partition_key;
+    f[26]=entry.expected_stream->epoch;
+    const auto bytes=encode(8,f);
+    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+        sync_(descriptor_)!=0 || !capture_cut()) {
+      fail(OutboxStatusV1::IoError);
+      return {OutboxClaimStatusV1::IoError,{}};
+    }
+    entry.crossing_buy_source_cut=*buy_cut;
+    entry.crossing_sell_source_cut=*sell_cut;
+  }
+  if (!entry.crossing_sell_source_cut ||
+      !matches_registered_source_prefix(registry,
+          *entry.crossing_buy_source_cut) ||
+      !matches_registered_source_prefix(registry,
+          *entry.crossing_sell_source_cut))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  }
+  const auto payload=crossing_payload(entry);
+  if (!payload || !entry.crossing_oms_cut || !entry.crossing_risk_cut ||
+      capture_path_cut(oms.path())!=entry.crossing_oms_cut ||
+      capture_path_cut(risk.path())!=entry.crossing_risk_cut)
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  const auto handoff_path=crossing_hold_handoff_path_v1(path_,plan_id);
+  if (!entry.crossing_handoff) {
+    const auto witness=CrossingHoldHandoffV1::publish(handoff_path,*payload);
+    if (!witness) return {OutboxClaimStatusV1::Unavailable,{}};
+    Fields f{}; f[22]=plan_id;
+    for (std::size_t i=0;i<witness->size();++i) f[23+i]=(*witness)[i];
+    const auto bytes=encode(9,f);
+    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+        sync_(descriptor_)!=0 || !capture_cut()) {
+      fail(OutboxStatusV1::IoError);
+      return {OutboxClaimStatusV1::IoError,{}};
+    }
+    entry.crossing_handoff=*witness;
+  }
+  if (!CrossingHoldHandoffV1::read(handoff_path,*entry.crossing_handoff))
+    return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!append_unknown(plan_id)) return {OutboxClaimStatusV1::IoError,{}};
+  entry.state=RouteHandoffStateV1::HandoffUnknown;
+  if (!owner.matches_prefix(witness) ||
+      !entry.crossing_oms_cut || !entry.crossing_risk_cut ||
+      !entry.crossing_registry_cut || !entry.crossing_manifest_cut ||
+      !entry.crossing_pair_cut || !entry.crossing_internal_route_cut ||
+      !entry.crossing_buy_source_cut || !entry.crossing_sell_source_cut ||
+      !entry.crossing_handoff ||
+      CrossingHoldHandoffV1::read(handoff_path,*entry.crossing_handoff)!=
+          payload ||
+      !matches_path_prefix(oms.path(),*entry.crossing_oms_cut) ||
+      !matches_path_prefix(risk.path(),*entry.crossing_risk_cut) ||
+      !matches_path_prefix(registry.path(),*entry.crossing_registry_cut) ||
+      !matches_path_prefix(manifest.path(),*entry.crossing_manifest_cut) ||
+      !matches_path_prefix(pair_path,*entry.crossing_pair_cut) ||
+      !matches_path_prefix(internal_route_path,
+          *entry.crossing_internal_route_cut) ||
+      !matches_registered_source_prefix(registry,
+          *entry.crossing_buy_source_cut) ||
+      !matches_registered_source_prefix(registry,
+          *entry.crossing_sell_source_cut) ||
+      !RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
+          entry.admission,risk,oms,manifest,registry,sources,
+          oms::ExternalRouteKindV1::Gro1))
+    return {OutboxClaimStatusV1::Unavailable,{}};
   return {OutboxClaimStatusV1::Claimed,entry.plan};
 }
 OutboxClaimV1 DurableRouteOutboxV1::claim_bound(

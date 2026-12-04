@@ -1,6 +1,7 @@
 #include <gtrader/crossing_recovery/joint_economic_handoff_v1.hpp>
 
 #include <utility>
+#include <algorithm>
 
 namespace gtrader::crossing_recovery {
 namespace {
@@ -16,9 +17,31 @@ std::optional<ProofCut> verified_cut(
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
-    const std::vector<const execution::ExecutionIngressJournal*>& sources) {
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const std::vector<CrossingRoutePublicationV1>& routes) {
   if (!risk.healthy() || !oms.healthy() || !manifest.matches(registry) ||
       sources.size()!=manifest.required().size()) return std::nullopt;
+  const auto choices=oms.crossing_external_choices();
+  if (!choices || choices->size()!=routes.size()) return std::nullopt;
+  for (const auto& choice:*choices) {
+    const auto count=std::count_if(routes.begin(),routes.end(),
+        [&](const auto& route) {
+          if (route.tenant!=choice.tenant ||
+              route.reservation!=choice.reservation ||
+              route.plan_id!=choice.choice.plan_id || !route.owner ||
+              bool(route.gro1)==bool(route.gro2)) return false;
+          if (choice.choice.kind==oms::ExternalRouteKindV1::Gro1)
+            return route.gro1 && route.gro1->verifies_crossing_route(
+                route.plan_id,oms,*route.owner,risk,registry,
+                manifest,route.pair_path,route.internal_route_path);
+          if (choice.choice.kind==oms::ExternalRouteKindV1::Gro2)
+            return route.gro2 && route.gro2->verifies_unknown(
+                route.plan_id,oms,risk,manifest,registry,*route.owner,
+                route.pair_path,route.internal_route_path);
+          return false;
+        });
+    if (count!=1) return std::nullopt;
+  }
   const auto risk_cut=risk.journal_position();
   const auto oms_cut=oms.journal_position();
   const auto registry_cut=registry.capture_cut();
@@ -70,12 +93,13 @@ std::optional<JointEconomicHandoffV1> JointEconomicHandoffV1::read(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
-    const positions::DurablePositionCheckpointV2& checkpoint) {
-  const auto before=verified_cut(risk,oms,manifest,registry,sources);
+    const positions::DurablePositionCheckpointV2& checkpoint,
+    const std::vector<CrossingRoutePublicationV1>& routes) {
+  const auto before=verified_cut(risk,oms,manifest,registry,sources,routes);
   if (!before) return std::nullopt;
   auto settlement=settlement::SettlementFactHandoffV1::read(manifest,registry,
       oms,checkpoint,{},sources,{});
-  const auto after=verified_cut(risk,oms,manifest,registry,sources);
+  const auto after=verified_cut(risk,oms,manifest,registry,sources,routes);
   if (!settlement || !after || *after!=*before) return std::nullopt;
   return JointEconomicHandoffV1{std::move(*settlement),before->risk,
       before->oms,before->sources};
@@ -88,12 +112,13 @@ std::optional<JointEconomicHandoffV1> JointEconomicHandoffV1::capture(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
-    positions::DurablePositionCheckpointV2& checkpoint) {
-  const auto before=verified_cut(risk,oms,manifest,registry,sources);
+    positions::DurablePositionCheckpointV2& checkpoint,
+    const std::vector<CrossingRoutePublicationV1>& routes) {
+  const auto before=verified_cut(risk,oms,manifest,registry,sources,routes);
   if (!before || !checkpoint.capture(projection_version,manifest,registry,
           oms,{},sources)) return std::nullopt;
-  auto handoff=read(risk,oms,manifest,registry,sources,checkpoint);
-  const auto after=verified_cut(risk,oms,manifest,registry,sources);
+  auto handoff=read(risk,oms,manifest,registry,sources,checkpoint,routes);
+  const auto after=verified_cut(risk,oms,manifest,registry,sources,routes);
   if (!handoff || !after || *after!=*before) return std::nullopt;
   return handoff;
 }

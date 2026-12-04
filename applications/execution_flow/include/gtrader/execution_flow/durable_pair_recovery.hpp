@@ -84,6 +84,9 @@ public:
   DurablePairRecovery& operator=(const DurablePairRecovery&) = delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] bool checkpointed() const noexcept { return checkpointed_; }
   [[nodiscard]] PairRecoveryStatus recovery_status() const noexcept {
     return status_;

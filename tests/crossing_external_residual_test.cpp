@@ -1,5 +1,7 @@
 #include <gtrader/crossing/crossing.hpp>
 #include <gtrader/ems/durable_route_outbox_v1.hpp>
+#include <gtrader/ems/crossing_route_owner_v1.hpp>
+#include <gtrader/ems/crossing_hold_handoff_v1.hpp>
 #include <gtrader/ems/durable_internal_pair_route_owner_v1.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
@@ -28,8 +30,13 @@ int main() {
   const auto oms_path=dir/"orders.omj";
   const auto risk_path=dir/"risk.grk";
   const auto route_path=dir/"external.gro";
+  const auto handoff_path=ems::crossing_hold_handoff_path_v1(route_path,70);
+  const auto route_owner_path=dir/"external-owner.cro1";
   const auto pair_directory=dir/"pairs";
   const auto internal_route_directory=dir/"internal-routes";
+  const auto pair_path=execution_flow::pair_binding_path(pair_directory,1,2);
+  const auto internal_route_path=execution_flow::internal_pair_route_path(
+      internal_route_directory,1,9001);
   std::filesystem::create_directories(pair_directory);
   std::filesystem::create_directories(internal_route_directory);
   const execution::IngressStreamV1 internal_stream{1,90,7,42};
@@ -77,11 +84,14 @@ int main() {
   {
     oms::DurableReservationLedger oms(oms_path);
     ems::DurableRouteOutboxV1 outbox(route_path);
+    ems::CrossingRouteOwnerV1 route_owner(route_owner_path);
     const auto admission_check=[&](const execution::TradeReportV1& report) {
       if (report.envelope.producer_id==internal_stream.producer_id ||
           report.envelope.producer_id==sell_stream.producer_id)
         return internal_admission(report);
-      return outbox.verifies_report(70,report,external_stream);
+      return outbox.verifies_crossing_report(70,report,external_stream,
+          oms,route_owner,risk_path,registry,*manifest,pair_path,
+          internal_route_path);
     };
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
         risk::RiskJournalOpenModeV1::CreateIfMissing,{}, {},admission_check,
@@ -144,16 +154,12 @@ int main() {
     }
     const auto verified=risk.discover_unreconciled(oms,*sources);
     assert(verified && verified->empty());
-    const auto internal_route_path=execution_flow::internal_pair_route_path(
-        internal_route_directory,1,pair_binding.route_decision_id);
     const auto saved_route=dir/"saved-pair-route.gir";
     std::filesystem::rename(internal_route_path,saved_route);
     std::filesystem::copy_file(saved_route,internal_route_path);
     assert(!risk.discover_unreconciled(oms,*sources));
     std::filesystem::remove(internal_route_path);
     std::filesystem::rename(saved_route,internal_route_path);
-    const auto pair_path=execution_flow::pair_binding_path(pair_directory,
-        pair_binding.scoped.pair);
     const auto flip_checkpoint=[&] {
       const auto offset=static_cast<std::streamoff>(
           std::filesystem::file_size(pair_path)-12);
@@ -189,7 +195,8 @@ int main() {
            oms::Status::NoCapacity);
     assert(oms.reserve_external(6,1,1001,1,6001,20)==
            oms::Status::IdempotencyConflict);
-    assert(oms.reserve_external(7,1,1001,1,6002,20)==
+    assert(oms.reserve_crossing_external(7,1,1001,1,6002,20,
+        oms::ExternalRouteKindV1::Gro1,70)==
            oms::Status::Ok);
     const auto before=oms.snapshot(1,1001);
     assert(before && before->internal==30 && before->external==20 &&
@@ -203,11 +210,33 @@ int main() {
     assert(admission);
     residual.risk_admission_token=admission->token;
     assert(outbox.healthy());
+    assert(route_owner.choose(1,6002,ems::CrossingRouteKindV1::Gro1,70)==
+           ems::CrossingRouteChoiceStatusV1::Chosen);
+    const auto route_witness=route_owner.capture(1,6002);
+    assert(route_witness);
+    assert(route_owner.choose(1,6002,ems::CrossingRouteKindV1::Gro2,71)==
+           ems::CrossingRouteChoiceStatusV1::Conflict);
     assert(outbox.enqueue(70,residual,*admission,risk,oms,*manifest,
-        registry,*sources,1001,1,6002)==ems::OutboxEnqueueStatusV1::Ready);
+        registry,*sources,1001,1,6002)==
+        ems::OutboxEnqueueStatusV1::Unavailable);
+    assert(outbox.enqueue_crossing(70,residual,*admission,risk,oms,*manifest,
+        registry,*sources,1001,1,6002,route_owner,*route_witness)==
+           ems::OutboxEnqueueStatusV1::Ready);
     assert(outbox.bind_expected_session(70,4001,external_stream,*manifest,
         registry)==ems::OutboxEnqueueStatusV1::Ready);
-    const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(outbox.claim(70,risk,oms,*manifest,registry,*sources).status==
+           ems::OutboxClaimStatusV1::Unavailable);
+    const auto saved_owner=dir/"saved-route-owner.cro1";
+    std::filesystem::rename(route_owner_path,saved_owner);
+    std::filesystem::copy_file(saved_owner,route_owner_path);
+    assert(outbox.claim_crossing(70,risk,oms,*manifest,registry,*sources,
+        route_owner,*route_witness,pair_path,internal_route_path).status==
+        ems::OutboxClaimStatusV1::Unavailable);
+    assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
+    std::filesystem::remove(route_owner_path);
+    std::filesystem::rename(saved_owner,route_owner_path);
+    const auto claim=outbox.claim_crossing(70,risk,oms,*manifest,registry,
+        *sources,route_owner,*route_witness,pair_path,internal_route_path);
     assert(claim.status==ems::OutboxClaimStatusV1::Claimed && claim.plan);
     sources.reset();
 
@@ -215,9 +244,115 @@ int main() {
         {},execution::IngressOpenMode::RecoverExisting,{},admission_check);
     assert(external.healthy() && external.enable_strict_trade_admission());
     for (std::uint64_t part=0;part<2;++part) {
-      const auto report=gateway_sim::SimulatedGatewayV1::fill(
-          *claim.plan,external_stream,part+1,part+1,701+part,4001,10,100);
+      const auto report=gateway_sim::SimulatedGatewayV1::fill_crossing(
+          *claim.plan,external_stream,part+1,part+1,701+part,4001,10,100,
+          outbox,oms,risk,route_owner,registry,*manifest,pair_path,
+          internal_route_path);
       assert(report && admission_check(*report));
+      assert(!outbox.verifies_report(70,*report,external_stream));
+      if (part==0) {
+        const auto saved_oms=dir/"saved-orders.omj";
+        std::filesystem::rename(oms_path,saved_oms);
+        std::filesystem::copy_file(saved_oms,oms_path);
+        assert(!admission_check(*report));
+        assert(!gateway_sim::SimulatedGatewayV1::fill_crossing(
+            *claim.plan,external_stream,part+1,part+1,701+part,4001,10,100,
+            outbox,oms,risk,route_owner,registry,*manifest,pair_path,
+            internal_route_path));
+        std::filesystem::remove(oms_path);
+        std::filesystem::rename(saved_oms,oms_path);
+        assert(admission_check(*report));
+        const auto saved_risk=dir/"saved-risk.grk";
+        std::filesystem::rename(risk_path,saved_risk);
+        std::filesystem::copy_file(saved_risk,risk_path);
+        assert(!admission_check(*report));
+        assert(!gateway_sim::SimulatedGatewayV1::fill_crossing(
+            *claim.plan,external_stream,part+1,part+1,701+part,4001,10,100,
+            outbox,oms,risk,route_owner,registry,*manifest,pair_path,
+            internal_route_path));
+        std::filesystem::remove(risk_path);
+        std::filesystem::rename(saved_risk,risk_path);
+        assert(admission_check(*report));
+        const auto saved_registry=dir/"saved-sources.gts";
+        std::filesystem::rename(registry_path,saved_registry);
+        std::filesystem::copy_file(saved_registry,registry_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(registry_path);
+        std::filesystem::rename(saved_registry,registry_path);
+        assert(admission_check(*report));
+        const auto saved_manifest=dir/"saved-sources.gtm";
+        std::filesystem::rename(manifest_path,saved_manifest);
+        std::filesystem::copy_file(saved_manifest,manifest_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(manifest_path);
+        std::filesystem::rename(saved_manifest,manifest_path);
+        assert(admission_check(*report));
+        const auto saved_pair=dir/"saved-pair.gtb";
+        std::filesystem::rename(pair_path,saved_pair);
+        std::filesystem::copy_file(saved_pair,pair_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(pair_path);
+        std::filesystem::rename(saved_pair,pair_path);
+        assert(admission_check(*report));
+        const auto saved_internal_route=dir/"saved-internal-route.gir";
+        std::filesystem::rename(internal_route_path,saved_internal_route);
+        std::filesystem::copy_file(saved_internal_route,internal_route_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(internal_route_path);
+        std::filesystem::rename(saved_internal_route,internal_route_path);
+        assert(admission_check(*report));
+        const auto saved_buy_source=dir/"saved-internal.gtw";
+        std::filesystem::rename(internal_path,saved_buy_source);
+        std::filesystem::copy_file(saved_buy_source,internal_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(internal_path);
+        std::filesystem::rename(saved_buy_source,internal_path);
+        assert(admission_check(*report));
+        const auto saved_sell_source=dir/"saved-sell.gtw";
+        std::filesystem::rename(sell_path,saved_sell_source);
+        std::filesystem::copy_file(saved_sell_source,sell_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(sell_path);
+        std::filesystem::rename(saved_sell_source,sell_path);
+        assert(admission_check(*report));
+        const auto flip_source_byte=[&](const std::filesystem::path& path) {
+          std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+          assert(file);
+          file.seekg(12);
+          char byte{};
+          file.get(byte);
+          assert(file);
+          file.seekp(12);
+          file.put(static_cast<char>(static_cast<unsigned char>(byte)^1U));
+          file.flush();
+          assert(file);
+        };
+        flip_source_byte(internal_path);
+        assert(!admission_check(*report));
+        flip_source_byte(internal_path);
+        assert(admission_check(*report));
+        flip_source_byte(sell_path);
+        assert(!admission_check(*report));
+        flip_source_byte(sell_path);
+        assert(admission_check(*report));
+        const auto saved_handoff=dir/"saved-crossing.chh1";
+        std::filesystem::rename(handoff_path,saved_handoff);
+        std::filesystem::copy_file(saved_handoff,handoff_path);
+        assert(!admission_check(*report));
+        std::filesystem::remove(handoff_path);
+        std::filesystem::rename(saved_handoff,handoff_path);
+        assert(admission_check(*report));
+        std::filesystem::rename(route_owner_path,saved_owner);
+        std::filesystem::copy_file(saved_owner,route_owner_path);
+        assert(!admission_check(*report));
+        assert(!gateway_sim::SimulatedGatewayV1::fill_crossing(
+            *claim.plan,external_stream,part+1,part+1,701+part,4001,10,100,
+            outbox,oms,risk,route_owner,registry,*manifest,pair_path,
+            internal_route_path));
+        std::filesystem::remove(route_owner_path);
+        std::filesystem::rename(saved_owner,route_owner_path);
+        assert(admission_check(*report));
+      }
       assert(external.commit_raw_trade(*report).status==
              execution::IngressAppendStatus::RawDurable);
       assert(external.classify_raw_trade().ack==
@@ -261,19 +396,73 @@ int main() {
   {
     ems::DurableRouteOutboxV1 outbox(
         route_path,ems::OutboxOpenModeV1::RecoverExisting);
+    ems::CrossingRouteOwnerV1 route_owner(route_owner_path,
+        ems::CrossingRouteOwnerOpenModeV1::RecoverExisting);
+    oms::DurableReservationLedger oms(oms_path);
     assert(outbox.healthy() && outbox.state(70)==
-           ems::RouteHandoffStateV1::HandoffUnknown);
+           ems::RouteHandoffStateV1::HandoffUnknown && route_owner.healthy() &&
+           oms.healthy());
     const auto admission_check=[&](const execution::TradeReportV1& report) {
       if (report.envelope.producer_id==internal_stream.producer_id ||
           report.envelope.producer_id==sell_stream.producer_id)
         return internal_admission(report);
-      return outbox.verifies_report(70,report,external_stream);
+      return outbox.verifies_crossing_report(70,report,external_stream,
+          oms,route_owner,risk_path,registry,*manifest,pair_path,
+          internal_route_path);
     };
-    oms::DurableReservationLedger oms(oms_path);
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
         risk::RiskJournalOpenModeV1::RecoverExisting,{}, {},admission_check,
         pair_directory,internal_route_directory);
     assert(oms.healthy() && risk.healthy());
+    const auto copied_oms_path=dir/"copied-orders.omj";
+    std::filesystem::copy_file(oms_path,copied_oms_path);
+    oms::DurableReservationLedger copied_oms(copied_oms_path);
+    assert(copied_oms.healthy());
+    const execution::TradeReportV1 historical_report{
+        {1,1,7,91,1,70,70,1},701,1001,1,10,4001,7,99,
+        contracts::Side::Buy,10,100};
+    assert(admission_check(historical_report));
+    const auto saved_handoff=dir/"restarted-crossing.chh1";
+    std::filesystem::rename(handoff_path,saved_handoff);
+    std::filesystem::copy_file(saved_handoff,handoff_path);
+    assert(!admission_check(historical_report));
+    std::filesystem::remove(handoff_path);
+    std::filesystem::rename(saved_handoff,handoff_path);
+    assert(admission_check(historical_report));
+    assert(!outbox.verifies_crossing_report(70,historical_report,
+        external_stream,copied_oms,route_owner,risk_path,registry,*manifest,
+        pair_path,internal_route_path));
+    const auto copied_risk_path=dir/"copied-risk.grk";
+    std::filesystem::copy_file(risk_path,copied_risk_path);
+    assert(!outbox.verifies_crossing_report(70,historical_report,
+        external_stream,oms,route_owner,copied_risk_path,registry,*manifest,
+        pair_path,internal_route_path));
+    const auto copied_registry_path=dir/"copied-sources.gts";
+    std::filesystem::copy_file(registry_path,copied_registry_path);
+    execution_flow::DurableIngressSourceRegistry copied_registry(
+        copied_registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
+    assert(copied_registry.healthy());
+    assert(!outbox.verifies_crossing_report(70,historical_report,
+        external_stream,oms,route_owner,risk_path,copied_registry,*manifest,
+        pair_path,internal_route_path));
+    const auto copied_manifest_path=dir/"copied-sources.gtm";
+    std::filesystem::copy_file(manifest_path,copied_manifest_path);
+    const auto copied_manifest=execution_flow::DurableSourceManifestV1::recover(
+        copied_manifest_path);
+    assert(copied_manifest);
+    assert(!outbox.verifies_crossing_report(70,historical_report,
+        external_stream,oms,route_owner,risk_path,registry,*copied_manifest,
+        pair_path,internal_route_path));
+    const auto copied_pair_path=dir/"copied-pair.gtb";
+    std::filesystem::copy_file(pair_path,copied_pair_path);
+    assert(!outbox.verifies_crossing_report(70,historical_report,
+        external_stream,oms,route_owner,risk_path,registry,*manifest,
+        copied_pair_path,internal_route_path));
+    const auto copied_internal_route_path=dir/"copied-internal-route.gir";
+    std::filesystem::copy_file(internal_route_path,copied_internal_route_path);
+    assert(!outbox.verifies_crossing_report(70,historical_report,
+        external_stream,oms,route_owner,risk_path,registry,*manifest,
+        pair_path,copied_internal_route_path));
     {
       execution::ExecutionIngressJournal external(external_path,external_stream,
           {},execution::IngressOpenMode::RecoverExisting,{},admission_check);
@@ -289,7 +478,8 @@ int main() {
     assert(pending && pending->empty() && risk.oms_consistent(oms));
     assert(oms.reserve_external(6,1,1001,1,6001,21)==
            oms::Status::NoCapacity);
-    assert(oms.reserve_external(7,1,1001,1,6002,20)==
+    assert(oms.reserve_crossing_external(7,1,1001,1,6002,20,
+        oms::ExternalRouteKindV1::Gro1,70)==
            oms::Status::Replay);
     assert(oms.request_cancel_external(40,1,6002)==oms::Status::Replay);
     const auto order=oms.snapshot(1,1001);
@@ -306,6 +496,22 @@ int main() {
     const std::vector<const execution::ExecutionIngressJournal*> source_ptrs{
         (*all_sources)[0].get(),(*all_sources)[1].get(),
         (*all_sources)[2].get()};
+    const std::vector<crossing_recovery::CrossingRoutePublicationV1>
+        route_evidence{{1,6002,70,&outbox,&route_owner,pair_path,
+                        internal_route_path}};
+    positions::DurablePositionCheckpointV2 missing_route(
+        dir/"missing-route-position.gpc2",84);
+    assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk,oms,*manifest,registry,source_ptrs,missing_route));
+    auto wrong_route=route_evidence;
+    wrong_route[0].plan_id=71;
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,missing_route,wrong_route));
+    auto duplicate_route=route_evidence;
+    duplicate_route.push_back(route_evidence[0]);
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,missing_route,
+        duplicate_route));
     const auto route_file=execution_flow::internal_pair_route_path(
         internal_route_directory,1,9001);
     const auto revoked_file=dir/"revoked-during-position.gir";
@@ -322,19 +528,31 @@ int main() {
         });
     assert(raced.healthy());
     assert(!crossing_recovery::JointEconomicHandoffV1::capture(
-        1,risk,oms,*manifest,registry,source_ptrs,raced));
+        1,risk,oms,*manifest,registry,source_ptrs,raced,route_evidence));
     assert(revoked_during_sync);
     std::filesystem::remove(route_file);
     std::filesystem::rename(revoked_file,route_file);
-    assert(crossing_recovery::JointEconomicHandoffV1::read(
-        risk,oms,*manifest,registry,source_ptrs,raced));
+    assert(risk.oms_consistent(oms));
+    const auto restored_pending=risk.discover_unreconciled(oms,*all_sources);
+    assert(restored_pending && restored_pending->empty());
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,raced,route_evidence));
     positions::DurablePositionCheckpointV2 checkpoint(dir/"position.gpc2",81);
     assert(checkpoint.healthy());
     const auto handoff=crossing_recovery::JointEconomicHandoffV1::capture(
-        1,risk,oms,*manifest,registry,source_ptrs,checkpoint);
+        1,risk,oms,*manifest,registry,source_ptrs,checkpoint,route_evidence);
     assert(handoff && handoff->settlement.lines().size()==4);
+    const auto saved_publication_handoff=dir/"saved-publication.chh1";
+    std::filesystem::rename(handoff_path,saved_publication_handoff);
+    std::filesystem::copy_file(saved_publication_handoff,handoff_path);
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,checkpoint,route_evidence));
+    std::filesystem::remove(handoff_path);
+    std::filesystem::rename(saved_publication_handoff,handoff_path);
+    assert(crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,checkpoint,route_evidence));
     const auto replay=crossing_recovery::JointEconomicHandoffV1::read(
-        risk,oms,*manifest,registry,source_ptrs,checkpoint);
+        risk,oms,*manifest,registry,source_ptrs,checkpoint,route_evidence);
     assert(replay && replay->settlement.lines().size()==4 &&
            replay->risk_cut==handoff->risk_cut &&
            replay->oms_cut==handoff->oms_cut);
@@ -342,11 +560,11 @@ int main() {
     std::filesystem::rename(route_file,saved);
     std::filesystem::copy_file(saved,route_file);
     assert(!crossing_recovery::JointEconomicHandoffV1::read(
-        risk,oms,*manifest,registry,source_ptrs,checkpoint));
+        risk,oms,*manifest,registry,source_ptrs,checkpoint,route_evidence));
     std::filesystem::remove(route_file);
     std::filesystem::rename(saved,route_file);
     assert(crossing_recovery::JointEconomicHandoffV1::read(
-        risk,oms,*manifest,registry,source_ptrs,checkpoint));
+        risk,oms,*manifest,registry,source_ptrs,checkpoint,route_evidence));
   }
   std::filesystem::remove_all(dir);
 }

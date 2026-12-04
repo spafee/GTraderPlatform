@@ -1,0 +1,70 @@
+# Crossing GRO2 Single Owner Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Route a Crossing residual through GRO2 using its original OMS hold, with one durable route owner across GRO1/GRO2 and fail-closed economic recovery.
+
+**Architecture:** An additive OMJ command reserves the Crossing external hold and fixes one route kind and plan ID atomically. CRO1 records an EMS witness of that choice, and a separate Crossing handoff binds the original OMJ/GRK cuts and three-source proof. A new GRO2 Ready version references the handoff; typed claim and Ingress verification reopen it. The joint publication gate validates the route after restart.
+
+**Tech Stack:** C++20/23, CMake/CTest, append-only CRC/fsynced WALs, offline simulator.
+
+**Spec:** `docs/superpowers/specs/2026-12-04-crossing-gro2-single-owner-design.md`
+
+## Global Constraints
+
+- Keep existing GRO2 V1–V6 records readable and their typed claim behavior intact.
+- Keep `DurableReservationLedger` as the only quantity owner for this Crossing order; never call GRC1 reserve for its residual.
+- Preserve raw/classified Ingress and Risk/OMS/Position/Settlement authority boundaries.
+- No real venue order, production deployment, funds instruction, Secrets/permissions change, or WAL deletion.
+- Independent physical macOS/Linux host validation is deferred by the operator.
+
+## Review Focus
+
+- Same hold chosen by GRO1 and GRO2 concurrently: exactly one durable winner; loser never claims.
+- Same hold with two GRO2 plan IDs: second Ready/Unknown must be unavailable across restart.
+- OMJ/GRK advances after legitimate fills: historical prefix verifies while current liability stays consistent.
+- Three-source registry: wrong external stream or unproven internal pair cannot classify a report.
+- Unknown sync uncertainty: never publish an unproven claim or blind retry.
+
+---
+
+### Task 1: Atomic OMS route choice and secondary EMS witness
+
+**Files:** Modify `applications/oms/include/gtrader/oms/reservation_ledger.hpp`, `applications/oms/include/gtrader/oms/durable_reservation_ledger.hpp`, `applications/oms/src/durable_reservation_ledger.cpp`; create `applications/ems/include/gtrader/ems/crossing_route_owner_v1.hpp`, `applications/ems/src/crossing_route_owner_v1.cpp`; modify `CMakeLists.txt`; test `tests/crossing_route_owner_v1_test.cpp` and an OMS recovery test.
+
+**Interfaces:** `DurableReservationLedger::reserve_crossing_external(command_id, tenant, order, revision, reservation, lots, route_kind, plan_id)` atomically holds quantity and fixes the kind/plan in OMJ. `external_route_choice(tenant,reservation)` reads it. `CrossingRouteOwnerV1(path, open_mode, sync)` owns the secondary single-writer CRC WAL. `choose(tenant, reservation, kind, plan_id)` mirrors only the exact OMJ choice; `matches_prefix` verifies its historical witness. A valid CRO1 record alone cannot grant Gateway send authority.
+
+- [ ] Write a failing test for atomic original OMS hold/choice, exact replay, conflicting plan/kind, torn tail, replaced inode, uncertain fsync, restart and two writers.
+- [ ] Build and run `crossing_route_owner_v1` to confirm RED.
+- [ ] Implement the append, recovery and read-only witness contract without changing either route adapter.
+- [ ] Run the targeted test and commit the isolated registry slice.
+
+### Task 2: Crossing handoff and GRO1 participation
+
+**Files:** Create `applications/ems/include/gtrader/ems/crossing_hold_handoff_v1.hpp`, `applications/ems/src/crossing_hold_handoff_v1.cpp`; modify `applications/ems/include/gtrader/ems/durable_route_outbox_v1.hpp`, `applications/ems/src/durable_route_outbox_v1.cpp`; test `tests/crossing_hold_handoff_v1_test.cpp`.
+
+**Interfaces:** `CrossingHoldHandoffV1::capture/read` binds original OMJ/GRK cuts, Risk admission and route, GTB V3/GIR1 internal pair, exact external stream, manifest/registry and Task 1 owner witness. New typed GRO1 enqueue and Gateway handoff require the exact OMJ choice and CRO1 witness. Legacy GRO1 entry points reject any hold with an OMJ Crossing choice; a bare `RoutePlanV1` is not a send permit.
+
+- [ ] Write RED tests for one original hold, three registered sources, GRO1 versus GRO2 conflict, changed file identity, and legitimate OMJ/GRK advancement after Unknown.
+- [ ] Implement a retained, fsynced handoff with historical prefix verification and current monotonic reconciliation checks.
+- [ ] Implement typed GRO1 participation, then run targeted tests and commit.
+
+### Task 3: GRO2 typed Ready and Gateway claim
+
+**Files:** Modify `applications/ems/include/gtrader/ems/gro2_frame_v1.hpp`, `applications/ems/src/gro2_frame_v1.cpp`, `applications/ems/include/gtrader/ems/gateway_claim_queue_v1.hpp`; create `applications/ems/include/gtrader/ems/crossing_gro2_route_outbox_v1.hpp`, `applications/ems/src/crossing_gro2_route_outbox_v1.cpp`; test `tests/crossing_gro2_route_outbox_v1_test.cpp`.
+
+**Interfaces:** New GRO2 version and typed outbox take Task 2 handoff and Task 1 owner witness. `enqueue_ready` returns an existing GRO2 status; `claim_fresh/claim_recovered` return `Gro2ClaimStatusV1`. They accept no GRC1 `VerifiedRiskOmsCutV1` and never reserve OMS quantity. Queue access remains private to the typed outbox.
+
+- [ ] Write RED tests for legacy V1–V6 decoding, new Ready replay/conflict, queue backpressure, both sync failures, Unknown recovery, lost result, wrong owner and concurrent plan IDs.
+- [ ] Implement additive frame validation and typed Ready/Unknown claim with pre/post proof checks.
+- [ ] Run targeted old and new GRO2 tests and commit.
+
+### Task 4: Ingress, joint publication and complete recovery
+
+**Files:** Modify `applications/crossing_recovery/include/gtrader/crossing_recovery/joint_economic_handoff_v1.hpp`, `applications/crossing_recovery/src/joint_economic_handoff_v1.cpp`; create a typed Crossing GRO2 report verifier in `applications/ems`; extend `tests/crossing_external_residual_test.cpp`; update `docs/architecture/ADR-0022-CROSSING-ROUTE-PROVENANCE.md` and verification record.
+
+**Interfaces:** Report verifier takes raw `TradeReportV1`, named external source, GRO2 Unknown evidence, handoff and owner witness; returns false on ambiguity. Joint gate takes the new route evidence and refuses publication if the historical prefix, owner choice, pair proof or current reconciliation fails.
+
+- [ ] Write RED integrated tests for wrong session/source/hold/price, raw pending, two partial fills, cancel-pending late fill, restart, replaced historical prefix and exact four-fact publication.
+- [ ] Implement strict admission and route-aware joint gate; run targeted tests.
+- [ ] Run local full Debug/Release CTest, independent review, exact-head Ubuntu/macOS Debug/Release CI, Draft PR, merge after gates, postmerge main CI, and Issue #5 evidence update.

@@ -25,12 +25,14 @@ constexpr std::uint32_t kFrameSize = 100;
 constexpr std::uint16_t kVersion = 5;
 constexpr std::uint16_t kScopedFillVersion = 8;
 constexpr std::uint8_t kScopedFillType = 18;
+constexpr std::uint16_t kCrossingRouteVersion = 9;
+constexpr std::uint8_t kCrossingRouteType = 19;
 constexpr std::uint32_t kReplaceFrameSize=140;
 constexpr std::uint32_t kCancelFrameSize=180;
 constexpr std::uint32_t kCommitMarker=runtime::kJournalCommitMarkerV1;
 JournalFrameStatusV1 validate_frame(std::uint16_t version,
                                     std::uint32_t size) noexcept {
-  if (version<1 || version>kScopedFillVersion)
+  if (version<1 || version>kCrossingRouteVersion)
     return JournalFrameStatusV1::UnsupportedVersion;
   const auto expected=version==7 ? kCancelFrameSize :
                        version==6 ? kReplaceFrameSize : kFrameSize;
@@ -92,7 +94,8 @@ std::vector<std::uint8_t> encode(std::uint8_t type,
   put_u32(bytes,cancelling ? kCancelFrameSize :
                 (replacing ? kReplaceFrameSize : kFrameSize));
   put_u16(bytes,cancelling ? 7 :
-      replacing ? 6 : type==kScopedFillType ? kScopedFillVersion : kVersion);
+      replacing ? 6 : type==kScopedFillType ? kScopedFillVersion :
+      type==kCrossingRouteType ? kCrossingRouteVersion : kVersion);
   bytes.push_back(type);
   bytes.push_back(static_cast<std::uint8_t>(result));
   for (std::size_t i=0;i<(cancelling ? 20U :
@@ -179,7 +182,8 @@ void DurableReservationLedger::recover() {
     const auto& frame=saved.bytes;
     const auto version=saved.version;
     if (frame[10] < 1 ||
-        (version==kScopedFillVersion ? frame[10]!=kScopedFillType :
+        (version==kCrossingRouteVersion ? frame[10]!=kCrossingRouteType :
+         version==kScopedFillVersion ? frame[10]!=kScopedFillType :
          version==7 ? frame[10]!=17 :
          version==6 ? frame[10]!=16 :
          frame[10] > (version==5 ? 15 : version==4 ? 13 :
@@ -239,6 +243,9 @@ Status DurableReservationLedger::dispatch(std::uint8_t type,
   case kScopedFillType: return a[2] && a[3] ?
       ledger_.apply_external_fill(a[0],a[1],a[4],a[5],a[6],a[2],a[3]) :
       Status::Invalid;
+  case kCrossingRouteType: return ledger_.reserve_crossing_external(
+      a[0],a[1],a[2],a[3],a[4],a[5],
+      static_cast<ExternalRouteKindV1>(a[6]),a[7]);
   case 16: return ledger_.replace_external_fill_v2(
       a[0],a[1],a[2],a[3],a[4],a[5],a[6],
       static_cast<std::int64_t>(a[13]),
@@ -280,6 +287,14 @@ Status DurableReservationLedger::reserve_external(std::uint64_t command_id,
     std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
     std::uint64_t reservation,std::uint64_t lots) {
   return execute_and_log(2,{command_id,tenant,order,revision,reservation,lots});
+}
+Status DurableReservationLedger::reserve_crossing_external(
+    std::uint64_t command_id,std::uint64_t tenant,std::uint64_t order,
+    std::uint64_t revision,std::uint64_t reservation,std::uint64_t lots,
+    ExternalRouteKindV1 kind,std::uint64_t plan_id) {
+  return execute_and_log(kCrossingRouteType,
+      {command_id,tenant,order,revision,reservation,lots,
+       static_cast<std::uint64_t>(kind),plan_id});
 }
 Status DurableReservationLedger::reserve_pair(std::uint64_t command_id,
     std::uint64_t tenant,std::uint64_t buy,std::uint64_t buy_revision,

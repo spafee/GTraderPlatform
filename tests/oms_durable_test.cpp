@@ -3,6 +3,7 @@
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 
 #include <cassert>
+#include <atomic>
 #include <csignal>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,73 @@
 using namespace gtrader::oms;
 
 int main() {
+  const auto crossing_path=std::filesystem::temp_directory_path()/
+      ("gtrader-oms-crossing-"+std::to_string(::getpid())+".wal");
+  std::filesystem::remove(crossing_path);
+  {
+    DurableReservationLedger oms(crossing_path);
+    assert(oms.add({1,701,1,10,7,99,20,Side::Buy})==Status::Ok);
+    assert(oms.reserve_crossing_external(70,1,701,1,6002,20,
+        ExternalRouteKindV1::Gro1,9001)==Status::Ok);
+    const auto choice=oms.external_route_choice(1,6002);
+    assert(choice && choice->kind==ExternalRouteKindV1::Gro1 &&
+           choice->plan_id==9001);
+    const auto choices=oms.crossing_external_choices();
+    assert((choices && choices->size()==1 &&
+           (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
+    assert(oms.reserve_crossing_external(70,1,701,1,6002,20,
+        ExternalRouteKindV1::Gro2,9002)==Status::IdempotencyConflict);
+    assert(oms.snapshot(1,701)->external==20);
+  }
+  {
+    DurableReservationLedger oms(crossing_path);
+    assert(oms.healthy());
+    assert(oms.reserve_crossing_external(70,1,701,1,6002,20,
+        ExternalRouteKindV1::Gro1,9001)==Status::Replay);
+    const auto choice=oms.external_route_choice(1,6002);
+    assert(choice && choice->kind==ExternalRouteKindV1::Gro1 &&
+           choice->plan_id==9001);
+    const auto choices=oms.crossing_external_choices();
+    assert((choices && choices->size()==1 &&
+           (*choices)[0]==ScopedExternalRouteChoiceV1{1,6002,*choice}));
+    assert(oms.reserve_crossing_external(71,1,701,1,6002,20,
+        ExternalRouteKindV1::Gro2,9002)==Status::ReservationExists);
+    assert(oms.snapshot(1,701)->external==20);
+    assert(oms.crossing_route_progress_matches(1,6002,701,1,10,7,99,
+        Side::Buy,20));
+    assert(oms.release_external(72,1,6002)==Status::Ok);
+    assert(!oms.crossing_route_progress_matches(1,6002,701,1,10,7,99,
+        Side::Buy,20));
+  }
+  std::filesystem::remove(crossing_path);
+  const auto race_path=std::filesystem::temp_directory_path()/
+      ("gtrader-oms-crossing-race-"+std::to_string(::getpid())+".wal");
+  std::filesystem::remove(race_path);
+  {
+    DurableReservationLedger oms(race_path);
+    assert(oms.add({1,801,1,10,7,99,20,Side::Buy})==Status::Ok);
+    std::atomic<bool> go{false};
+    Status gro1=Status::IoError,gro2=Status::IoError;
+    std::thread first([&] {
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+      gro1=oms.reserve_crossing_external(80,1,801,1,7001,20,
+          ExternalRouteKindV1::Gro1,9101);
+    });
+    std::thread second([&] {
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+      gro2=oms.reserve_crossing_external(81,1,801,1,7001,20,
+          ExternalRouteKindV1::Gro2,9102);
+    });
+    go.store(true,std::memory_order_release);
+    first.join(); second.join();
+    assert((gro1==Status::Ok && gro2==Status::ReservationExists) ||
+           (gro2==Status::Ok && gro1==Status::ReservationExists));
+    const auto choice=oms.external_route_choice(1,7001);
+    assert(choice && choice->kind==(gro1==Status::Ok ?
+        ExternalRouteKindV1::Gro1 : ExternalRouteKindV1::Gro2));
+    assert(oms.snapshot(1,801)->external==20);
+  }
+  std::filesystem::remove(race_path);
   const auto path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-durable-" + std::to_string(::getpid()) + ".wal");
   {
@@ -183,8 +251,12 @@ int main() {
     assert(oms.apply_external_fill_v2(208,1,8,4001,613,700,4)==
            Status::IdempotencyConflict);
     assert(oms.apply_external_fill_v2(203,1,7,4001,613,700,4)==Status::Ok);
+    assert(oms.crossing_route_progress_matches(1,613,603,1,10,7,99,
+        Side::Buy,4));
     assert(oms.apply_external_fill_v2(204,1,7,4002,614,700,4)==Status::Ok);
     assert(oms.reverse_external_fill_v2(205,1,7,4001,700,800,4)==Status::Ok);
+    assert(oms.crossing_route_progress_matches(1,613,603,1,10,7,99,
+        Side::Buy,4));
     assert(oms.reverse_external_fill_v2(206,1,7,4002,700,800,4)==Status::Ok);
     assert(oms.snapshot(1,603)->executed==0);
     assert(oms.snapshot(1,604)->executed==0);
@@ -397,7 +469,7 @@ int main() {
   const auto unknown_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-unknown-" + std::to_string(::getpid()) + ".wal");
   bytes.resize(100);
-  bytes[9]=9;
+  bytes[9]=10;
   {
     std::ofstream output(unknown_path,std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()),100);
