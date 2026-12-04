@@ -109,7 +109,7 @@ CrossingGro2RouteOutboxV1::capture_payload(
       input.route_witness.plan_id!=plan.plan_id ||
       !owner.matches_prefix(input.route_witness)) return std::nullopt;
   execution_flow::DurablePairRecovery pair(input.pair_path,std::nullopt,
-      execution_flow::PairOpenMode::RecoverExisting);
+      execution_flow::PairOpenMode::InspectExistingReadOnly);
   execution_flow::DurableInternalPairRouteV1 internal_route(
       input.internal_route_path,
       execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);

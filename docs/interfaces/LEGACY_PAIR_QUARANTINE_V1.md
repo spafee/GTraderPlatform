@@ -23,6 +23,17 @@ reader. The reader validates framing, every retained GTB identity, the
 inventory's opened/named file identity and its stable size, CRC, mtime and
 ctime cut before and after scanning. It never creates or repairs an inventory.
 
+GTB validation uses `PairOpenMode::InspectExistingReadOnly`: it opens the
+existing pair with `O_RDONLY`, takes a nonblocking shared lock, verifies the
+opened and named file identity, and does not sync, truncate, append, or repair
+the pair. A complete V1/V2/V3 binding and optional checkpoint can be inspected.
+A torn extra checkpoint tail is `CorruptJournal` and remains byte-for-byte
+unchanged; only the explicit `RecoverExisting` writer/recovery mode may repair
+that tail. Read-only instances may verify route checkpoints but every
+`reconcile` overload returns `CheckpointIoError` without touching OMS or WALs.
+Risk, LPQ validation and EMS checkpoint consumers use inspection mode. If a
+writer currently owns the pair, the shared nonblocking lock fails closed.
+
 A verified V1/V2 pair is returned as `NeedsReconciliation` with its exact LPQ1
 entry and no pending fill or cancel work. Missing, malformed, duplicated,
 replaced or changed evidence is `EvidenceUnavailable`. Both dispositions keep

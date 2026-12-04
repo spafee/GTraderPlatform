@@ -305,7 +305,7 @@ void LegacyPairQuarantineReaderV1::recover() {
     const auto current=inspect_file(entry.original_path);
     if (!current || !same(entry,*current)) return;
     DurablePairRecovery pair(entry.original_path,std::nullopt,
-        PairOpenMode::RecoverExisting);
+        PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy() || pair.route_binding()) return;
     recovered_entries.push_back(std::move(entry));
     cursor+=length;
@@ -328,7 +328,7 @@ bool LegacyPairQuarantineReaderV1::still_valid() const {
     const auto current=inspect_file(entry.original_path);
     if (!current || !same(entry,*current)) return false;
     DurablePairRecovery pair(entry.original_path,std::nullopt,
-        PairOpenMode::RecoverExisting);
+        PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy() || pair.route_binding()) return false;
   }
   return true;
@@ -380,7 +380,7 @@ void LegacyPairQuarantineV1::recover() {
     const auto current=inspect_file(entry.original_path);
     if (!current || !same(entry,*current)) return;
     DurablePairRecovery pair(entry.original_path,std::nullopt,
-        PairOpenMode::RecoverExisting);
+        PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy() || pair.route_binding()) return;
     if (entries_.empty() || !same(entries_.back(),entry))
       entries_.push_back(std::move(entry));
@@ -395,7 +395,7 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
   const auto entry=inspect_file(legacy_pair_path);
   if (!entry) return LegacyPairQuarantineStatusV1::InvalidLegacyPair;
   DurablePairRecovery pair(entry->original_path,std::nullopt,
-      PairOpenMode::RecoverExisting);
+      PairOpenMode::InspectExistingReadOnly);
   if (!pair.healthy() || pair.route_binding())
     return LegacyPairQuarantineStatusV1::InvalidLegacyPair;
   const auto confirmed=inspect_file(entry->original_path);

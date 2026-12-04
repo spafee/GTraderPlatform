@@ -1024,7 +1024,7 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_crossing(
     return {OutboxClaimStatusV1::Unavailable,{}};
   {
   execution_flow::DurablePairRecovery pair(pair_path,std::nullopt,
-      execution_flow::PairOpenMode::RecoverExisting);
+      execution_flow::PairOpenMode::InspectExistingReadOnly);
   execution_flow::DurableInternalPairRouteV1 internal_route(
       internal_route_path,
       execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);

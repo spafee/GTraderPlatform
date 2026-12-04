@@ -630,7 +630,7 @@ LegacyDisposition inspect_legacy_disposition(
     if (!name.starts_with("pair-") || !name.ends_with(".gtb")) return result;
     const auto before=stable_identity_of_legacy(iterator->path());
     execution_flow::DurablePairRecovery pair(iterator->path(),std::nullopt,
-        execution_flow::PairOpenMode::RecoverExisting);
+        execution_flow::PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy()) return result;
     if (pair.route_binding()) continue;
     const auto after=stable_identity_of_legacy(iterator->path());
@@ -750,7 +750,7 @@ std::optional<InternalFacts> verified_internal_pair_facts(
     if (!name.starts_with("pair-") || !name.ends_with(".gtb"))
       return std::nullopt;
     execution_flow::DurablePairRecovery pair(path,std::nullopt,
-        execution_flow::PairOpenMode::RecoverExisting);
+        execution_flow::PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy() || !pair.checkpointed() || !pair.route_binding() ||
         path!=execution_flow::pair_binding_path(pair_directory,pair.binding()))
       return std::nullopt;
