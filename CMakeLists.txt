@@ -294,6 +294,7 @@ add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/durable_common_plugin_decision_v1.cpp
+  applications/strategy_sim/src/common_plugin_route_evidence_v1.cpp
   applications/strategy_sim/src/common_plugin_rollback_fence_v1.cpp
   applications/strategy_sim/src/durable_quote_decision_v1.cpp
   applications/strategy_sim/src/promoted_decision_pair_v1.cpp

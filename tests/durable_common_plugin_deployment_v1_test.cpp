@@ -1,4 +1,5 @@
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/common_plugin_route_evidence_v1.hpp>
 #include <gtrader/strategy_sim/common_plugin_rollback_fence_v1.hpp>
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin.h>
@@ -170,6 +171,14 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
         gqp_path,header,kConfig,reference_path,paths,*receipt,*raw);
     if (!reread || !reread->intent ||
         reread->intent->intent_id!=1003) return fail(__LINE__);
+    const auto route=read_common_plugin_route_evidence_v1(
+        gqp_path,header,kConfig,reference_path,paths,module,helper,
+        *receipt,*raw);
+    if (!route || route->common_plugin_fingerprint!=receipt->fingerprint() ||
+        route->decision.intent.intent_id!=1003 ||
+        read_common_plugin_route_evidence_v1(gqp_path,header,kConfig,
+            reference_path,paths,module,data/"missing-helper",*receipt,*raw))
+      return fail(__LINE__);
   }
   {
     DurableCommonPluginDecisionV1 recovered(gqp_path,header,kConfig,
