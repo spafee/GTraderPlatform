@@ -261,7 +261,8 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_confirmed_fill(
       (intent.side==contracts::Side::Sell &&
        report.price_ticks<intent.limit_price_ticks))
     return ConsumeStatusV1::ScopeMismatch;
-  if (!ingress.healthy() || !ingress.path_identity_matches())
+  const auto wal_cut=ingress.validated_wal_cut();
+  if (!wal_cut || !ingress.healthy() || !ingress.path_identity_matches())
     return ConsumeStatusV1::UnconfirmedFact;
   const auto fact=ingress.ledger().find(runtime::identity_of(report.envelope));
   if (!fact ||
@@ -287,6 +288,8 @@ ConsumeStatusV1 QuantityRiskLedgerV1::consume_confirmed_fill(
     return ConsumeStatusV1::UnconfirmedFact;
   const auto authority=verify_fill_reservation(token,report,ingress,verifier);
   if (authority!=ConsumeStatusV1::Applied) return authority;
+  if (ingress.validated_wal_cut()!=wal_cut)
+    return ConsumeStatusV1::UnconfirmedFact;
   return consume_verified_fill(token,report,ingress.stream());
 }
 

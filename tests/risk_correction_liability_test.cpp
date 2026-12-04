@@ -29,6 +29,50 @@ int main() {
     return event;
   };
   {
+    const auto ingress_path=dir/"changed-cut.gtw";
+    execution::ExecutionIngressJournal ingress(ingress_path,stream);
+    risk::QuantityRiskLedgerV1 risk;
+    assert(ingress.healthy());
+    assert(risk.set_limit({1,10,99},5));
+    assert(risk.admit(1,intent).admission);
+    assert(risk.bind_route(1,901,1,801));
+    assert(ingress.append(fill).ack==execution::AckLevel::BusinessApplied);
+    assert(ingress.validated_wal_cut());
+    std::filesystem::resize_file(ingress_path,
+        std::filesystem::file_size(ingress_path)-1);
+    assert(!ingress.validated_wal_cut());
+    assert(risk.consume_fill(1,fill,ingress)==
+           risk::ConsumeStatusV1::UnconfirmedFact);
+    assert(risk.reserved_lots({1,10,99})==4);
+  }
+  {
+    const auto ingress_path=dir/"changed-during-consume.gtw";
+    {
+      execution::ExecutionIngressJournal original(ingress_path,stream);
+      assert(original.healthy());
+      assert(original.append(fill).ack==execution::AckLevel::BusinessApplied);
+    }
+    bool armed=false;
+    int checks=0;
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},
+        [&](const execution::TradeReportV1&) {
+          if (armed && ++checks==2)
+            std::filesystem::resize_file(ingress_path,
+                std::filesystem::file_size(ingress_path)-1);
+          return true;
+        });
+    risk::QuantityRiskLedgerV1 risk;
+    assert(ingress.healthy());
+    assert(risk.set_limit({1,10,99},5));
+    assert(risk.admit(1,intent).admission);
+    assert(risk.bind_route(1,901,1,801));
+    armed=true;
+    assert(risk.consume_fill(1,fill,ingress)==
+           risk::ConsumeStatusV1::UnconfirmedFact);
+    assert(checks==2 && risk.reserved_lots({1,10,99})==4);
+  }
+  {
     execution::ExecutionIngressJournal ingress(dir/"reverse.gtw",stream);
     oms::DurableReservationLedger oms(dir/"reverse.omj");
     risk::QuantityRiskLedgerV1 risk;
