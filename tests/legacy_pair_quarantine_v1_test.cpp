@@ -168,18 +168,39 @@ int main() {
   execution_flow::LegacyPairQuarantineV1 raced_recovery(raced_inventory_path);
   assert(!raced_recovery.healthy());
   const auto throwing_inventory_path=directory/"legacy-throwing-pairs.lpq";
-  execution_flow::LegacyPairQuarantineV1 throwing_inventory(
-      throwing_inventory_path,[] { throw std::runtime_error("injected"); });
-  auto throwing_status=execution_flow::LegacyPairQuarantineStatusV1::Appended;
-  bool callback_exception_escaped{};
-  try {
-    throwing_status=throwing_inventory.quarantine(pair_v2_path);
-  } catch (...) {
-    callback_exception_escaped=true;
+  {
+    execution_flow::LegacyPairQuarantineV1 throwing_inventory(
+        throwing_inventory_path,[] { throw std::runtime_error("injected"); });
+    auto throwing_status=execution_flow::LegacyPairQuarantineStatusV1::Appended;
+    bool callback_exception_escaped{};
+    try {
+      throwing_status=throwing_inventory.quarantine(pair_v2_path);
+    } catch (...) {
+      callback_exception_escaped=true;
+    }
+    assert(!callback_exception_escaped &&
+           throwing_status==execution_flow::LegacyPairQuarantineStatusV1::IoError &&
+           !throwing_inventory.healthy() && throwing_inventory.entries().empty());
   }
-  assert(!callback_exception_escaped &&
-         throwing_status==execution_flow::LegacyPairQuarantineStatusV1::IoError &&
-         !throwing_inventory.healthy() && throwing_inventory.entries().empty());
+  const auto ambiguous_append_size=std::filesystem::file_size(
+      throwing_inventory_path);
+  {
+    // A crash after the synchronized append but before in-memory publication
+    // must recover the durable blocker and make the same operation idempotent.
+    execution_flow::LegacyPairQuarantineV1 recovered_after_ambiguous_append(
+        throwing_inventory_path);
+    assert(recovered_after_ambiguous_append.healthy() &&
+           recovered_after_ambiguous_append.entries().size()==1);
+    const auto& recovered_entry=
+        recovered_after_ambiguous_append.entries().front();
+    assert(recovered_entry.pair_version==2 &&
+           recovered_entry.disposition==
+               execution_flow::LegacyPairDispositionV1::NeedsReconciliation);
+    assert(recovered_after_ambiguous_append.quarantine(pair_v2_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::Replay);
+    assert(std::filesystem::file_size(throwing_inventory_path)==
+           ambiguous_append_size);
+  }
 
   const auto inventory_path=directory/"legacy-pairs.lpq";
   {
