@@ -251,6 +251,17 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
       CommonPluginRollbackFenceV1::verify(dir/"missing.gqf2",gqp_path,
           selected->selected.approval_digest,
           selected->current.approval_digest,length)) return false;
+  const auto replacement=dir/"data"/"replacement.gqp2";
+  const auto original=dir/"data"/"original.gqp2";
+  if (!fs::copy_file(gqp_path,replacement)) return false;
+  fs::rename(gqp_path,original);
+  fs::rename(replacement,gqp_path);
+  const bool rejects_replaced=!CommonPluginRollbackFenceV1::verify(
+      fence_path,gqp_path,selected->selected.approval_digest,
+      selected->current.approval_digest,length);
+  fs::rename(gqp_path,replacement);
+  fs::rename(original,gqp_path);
+  if (!rejects_replaced) return false;
   const int fd=::open(gqp_path.c_str(),O_WRONLY|O_NOFOLLOW|O_CLOEXEC);
   if (fd<0) return false;
   const std::uint8_t bad='X';
