@@ -73,6 +73,23 @@ static_assert(CanSubmitPromotedProof<
 static_assert(!CanSubmitPromotedProof<
     strategy_sim::TrustedPromotedDecisionReceiptV1,
     strategy_sim::TrustedDurableQuoteRecordReceiptV1>);
+template<class Common,class Raw>
+concept CanSubmitCommonProof=requires(
+    execution_projection::AsyncPartitionStorageOwnerV1& storage,
+    const execution_projection::Grc2RoutePermitV1& permit,
+    Common&& common,Raw&& raw) {
+  storage.try_submit_common_plugin_route_ready(1,permit,0,31,
+      std::forward<Common>(common),std::forward<Raw>(raw));
+};
+static_assert(CanSubmitCommonProof<
+    const strategy_sim::TrustedCommonPluginDecisionReceiptV1&,
+    const strategy_sim::TrustedDurableQuoteRecordReceiptV1&>);
+static_assert(!CanSubmitCommonProof<
+    strategy_sim::TrustedCommonPluginDecisionReceiptV1,
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1>);
+static_assert(!CanSubmitCommonProof<
+    const strategy_sim::TrustedPromotedDecisionReceiptV1&,
+    const strategy_sim::TrustedDurableQuoteRecordReceiptV1&>);
 namespace {
 thread_local bool count_owner_allocations{};
 thread_local std::size_t owner_allocations{};

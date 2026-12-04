@@ -37,4 +37,14 @@ read_fenced_common_plugin_route_evidence_v1(
     const std::filesystem::path& helper_path,
     std::uint64_t qd_index);
 
+[[nodiscard]] std::optional<CommonPluginRouteEvidenceV1>
+read_recovered_common_plugin_route_evidence_v1(
+    const RecoveredQuoteHistoryViewV1& raw,
+    const RecoveredCommonPluginDecisionHistoryViewV1& common,
+    const StrategyIntentConfigV1& config,
+    std::span<const std::filesystem::path> approval_paths,
+    const std::filesystem::path& module_path,
+    const std::filesystem::path& helper_path,
+    std::uint64_t qd_index);
+
 } // namespace gtrader::strategy_sim

@@ -123,6 +123,36 @@ struct TrustedCommonPluginDecisionReceiptV1::Proof {
   int owner_pid{};
   std::shared_ptr<std::atomic<bool>> writer_active;
 };
+struct RecoveredCommonPluginDecisionHistoryProofV1::Proof {
+  std::filesystem::path path;
+  CommonPluginDecisionHeaderV1 header;
+  std::uint64_t device{},inode{};
+  Bytes prefix;
+  int owner_pid{};
+  std::shared_ptr<std::atomic<bool>> writer_active;
+};
+
+std::size_t RecoveredCommonPluginDecisionHistoryProofV1::prefix_size() const noexcept {
+  return proof_ ? proof_->prefix.size() : 0;
+}
+bool RecoveredCommonPluginDecisionHistoryProofV1::writer_active() const noexcept {
+  return proof_ && proof_->owner_pid==::getpid() &&
+      proof_->writer_active->load(std::memory_order_acquire);
+}
+std::optional<CommonPluginDecisionOutcomeV1>
+RecoveredCommonPluginDecisionHistoryViewV1::outcome(
+    std::uint64_t qd_index) const {
+  const auto found=outcomes_.find(qd_index);
+  return found==outcomes_.end() ? std::nullopt :
+      std::optional(found->second);
+}
+std::optional<std::uint64_t>
+RecoveredCommonPluginDecisionHistoryViewV1::fingerprint(
+    std::uint64_t qd_index) const {
+  const auto found=fingerprints_.find(qd_index);
+  return found==fingerprints_.end() ? std::nullopt :
+      std::optional(found->second);
+}
 
 std::size_t TrustedCommonPluginDecisionReceiptV1::prefix_size() const noexcept {
   return proof_ ? proof_->prefix.size() : 0;
@@ -300,6 +330,8 @@ DurableCommonPluginDecisionV1::DurableCommonPluginDecisionV1(
   status_=bytes_match() && sources_match() ?
       CommonPluginDecisionStatusV1::Ready :
       CommonPluginDecisionStatusV1::Corrupt;
+  if (status_==CommonPluginDecisionStatusV1::Ready)
+    recovered_bytes_=bytes_.size();
 }
 
 DurableCommonPluginDecisionV1::~DurableCommonPluginDecisionV1() {
@@ -410,6 +442,108 @@ DurableCommonPluginDecisionV1::mint_candidate_receipt(
   proof->fingerprint=proof_fingerprint(path_,proof->prefix,device_,inode_);
   if (!proof->fingerprint) return {};
   return TrustedCommonPluginDecisionReceiptV1(std::move(proof));
+}
+
+std::optional<RecoveredCommonPluginDecisionHistoryProofV1>
+DurableCommonPluginDecisionV1::recovered_history_proof(
+    std::size_t max_prefix_bytes) const {
+  if (!uses_native_io_ || status_!=CommonPluginDecisionStatusV1::Ready ||
+      !recovered_bytes_ || recovered_bytes_>max_prefix_bytes ||
+      recovered_bytes_>bytes_.size() || !bytes_match() || !sources_match() ||
+      !writer_active_->load(std::memory_order_acquire)) return {};
+  auto proof=std::make_shared<RecoveredCommonPluginDecisionHistoryProofV1::Proof>();
+  proof->path=path_;
+  proof->header=header_;
+  proof->device=device_;
+  proof->inode=inode_;
+  proof->prefix.assign(bytes_.begin(),bytes_.begin()+
+      static_cast<std::ptrdiff_t>(recovered_bytes_));
+  proof->owner_pid=owner_pid_;
+  proof->writer_active=writer_active_;
+  return RecoveredCommonPluginDecisionHistoryProofV1(std::move(proof));
+}
+
+std::optional<RecoveredCommonPluginDecisionHistoryViewV1>
+DurableCommonPluginDecisionV1::read_recovered_history_prefix(
+    const std::filesystem::path& path,
+    const CommonPluginDecisionHeaderV1& header,
+    const StrategyIntentConfigV1& config,
+    std::span<const std::filesystem::path> approval_paths,
+    const RecoveredCommonPluginDecisionHistoryProofV1& trusted) {
+  const auto& proof=trusted.proof_;
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!proof || proof->owner_pid!=::getpid() ||
+      !proof->writer_active->load(std::memory_order_acquire) ||
+      proof->path!=path || proof->header!=header ||
+      proof->prefix.empty() ||
+      proof->prefix.size()>kMaxHeader+kMaxRecords*kOutcomeSize ||
+      !common_quote_plugin_digests_v1(config,scope,configuration) ||
+      scope!=header.scope_digest ||
+      configuration!=header.configuration_digest ||
+      runtime::DurablePluginApprovalV1::recover(approval_paths,scope,
+          kQuoteCapability)!=header.selected) return {};
+  const int fd=::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  struct stat opened{},named{};
+  const auto identity=[&] {
+    return ::fstat(fd,&opened)==0 && ::lstat(path.c_str(),&named)==0 &&
+        S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+        opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+        static_cast<std::uint64_t>(opened.st_dev)==proof->device &&
+        static_cast<std::uint64_t>(opened.st_ino)==proof->inode &&
+        opened.st_size>=static_cast<off_t>(proof->prefix.size());
+  };
+  Bytes observed(proof->prefix.size());
+  bool valid=identity() && runtime::journal_read_exact_v1(fd,0,
+      observed.data(),observed.size()) && observed==proof->prefix;
+  std::map<std::uint64_t,CommonPluginDecisionOutcomeV1> outcomes;
+  std::map<std::uint64_t,std::uint64_t> fingerprints;
+  std::uint64_t at=0,index=0,sequence=0;
+  while (valid && at<observed.size()) {
+    const auto found=runtime::read_journal_frame_v1(fd,at,
+        observed.size(),kLayout);
+    if (found.status!=runtime::JournalFrameStatusV1::Frame ||
+        found.bytes.size()>observed.size()-at ||
+        !std::equal(found.bytes.begin(),found.bytes.end(),
+            observed.begin()+static_cast<std::ptrdiff_t>(at))) {
+      valid=false; break;
+    }
+    if (!at) valid=found.bytes==encode_common_plugin_header_v1(header);
+    else {
+      const auto outcome=decode_common_plugin_outcome_v1(found.bytes);
+      valid=outcome && outcome->qd_index>index &&
+          outcome->quote_sequence>sequence &&
+          runtime::plugin_rollout_selects_v1(header.selected.manifest,
+              outcome->quote_sequence) &&
+          qd_frame_matches(header,*outcome) &&
+          intent_matches(header,*outcome);
+      if (valid) {
+        index=outcome->qd_index;
+        sequence=outcome->quote_sequence;
+        const auto fingerprint=proof_fingerprint(path,
+            std::span(observed).first(at+found.bytes.size()),
+            proof->device,proof->inode);
+        valid=fingerprint!=0;
+        if (valid) {
+          outcomes.emplace(index,*outcome);
+          fingerprints.emplace(index,fingerprint);
+        }
+      }
+    }
+    at+=found.bytes.size();
+  }
+  Bytes rechecked(observed.size());
+  valid=valid && at==observed.size() &&
+      runtime::journal_read_exact_v1(fd,0,rechecked.data(),rechecked.size()) &&
+      rechecked==observed && identity() &&
+      proof->writer_active->load(std::memory_order_acquire) &&
+      runtime::DurablePluginApprovalV1::recover(approval_paths,scope,
+          kQuoteCapability)==header.selected;
+  ::close(fd);
+  return valid ? std::optional<RecoveredCommonPluginDecisionHistoryViewV1>(
+      RecoveredCommonPluginDecisionHistoryViewV1(header,path,proof->device,
+          proof->inode,std::move(outcomes),std::move(fingerprints))) :
+      std::nullopt;
 }
 
 std::optional<CommonPluginDecisionOutcomeV1>

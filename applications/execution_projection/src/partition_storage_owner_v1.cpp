@@ -819,7 +819,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                 wiring.promotion_recovered_history,
                 wiring.common_path,wiring.common_module_path,
                 wiring.common_helper_path,wiring.common_fence_path,
-                wiring.common_approval_paths,wiring.common_binding},
+                wiring.common_approval_paths,wiring.common_binding,
+                wiring.common_recovered_history},
             manifest_,registry_);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(

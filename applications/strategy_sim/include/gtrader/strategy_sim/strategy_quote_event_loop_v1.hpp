@@ -118,6 +118,7 @@ class StrategyQuoteEventLoopV1 {
   std::vector<DurableQuoteDecisionRecordV1> recovered_;
   std::optional<RecoveredQuoteHistoryProofV1> recovered_history_;
   std::optional<RecoveredPluginDecisionHistoryProofV1> promotion_history_;
+  std::optional<RecoveredCommonPluginDecisionHistoryProofV1> common_history_;
   std::thread::id producer_,owner_;
   std::uint64_t accepted_{},in_flight_{},observed_{};
   std::optional<StrategyQuoteCompletionV1> output_;
@@ -154,6 +155,8 @@ public:
       recovered_history_proof() const noexcept;
   [[nodiscard]] std::optional<RecoveredPluginDecisionHistoryProofV1>
       recovered_promotion_history_proof() const noexcept;
+  [[nodiscard]] std::optional<RecoveredCommonPluginDecisionHistoryProofV1>
+      recovered_common_history_proof() const noexcept;
   [[nodiscard]] StrategyQuoteStartStatusV1 start();
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;

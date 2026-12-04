@@ -36,6 +36,47 @@ public:
       const contracts::ExecutionIntentV1& intent) const noexcept;
 };
 
+class RecoveredCommonPluginDecisionHistoryProofV1 {
+  struct Proof;
+  std::shared_ptr<const Proof> proof_;
+  explicit RecoveredCommonPluginDecisionHistoryProofV1(
+      std::shared_ptr<const Proof> proof):proof_(std::move(proof)) {}
+  friend class DurableCommonPluginDecisionV1;
+public:
+  [[nodiscard]] std::size_t prefix_size() const noexcept;
+  [[nodiscard]] bool writer_active() const noexcept;
+};
+
+class RecoveredCommonPluginDecisionHistoryViewV1 {
+  CommonPluginDecisionHeaderV1 header_;
+  std::filesystem::path path_;
+  std::uint64_t device_{},inode_{};
+  std::map<std::uint64_t,CommonPluginDecisionOutcomeV1> outcomes_;
+  std::map<std::uint64_t,std::uint64_t> fingerprints_;
+  RecoveredCommonPluginDecisionHistoryViewV1(
+      CommonPluginDecisionHeaderV1 header,std::filesystem::path path,
+      std::uint64_t device,std::uint64_t inode,
+      std::map<std::uint64_t,CommonPluginDecisionOutcomeV1> outcomes,
+      std::map<std::uint64_t,std::uint64_t> fingerprints)
+      :header_(std::move(header)),path_(std::move(path)),device_(device),
+       inode_(inode),outcomes_(std::move(outcomes)),
+       fingerprints_(std::move(fingerprints)) {}
+  friend class DurableCommonPluginDecisionV1;
+public:
+  [[nodiscard]] const CommonPluginDecisionHeaderV1& header() const noexcept {
+    return header_;
+  }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
+  [[nodiscard]] std::uint64_t device() const noexcept { return device_; }
+  [[nodiscard]] std::uint64_t inode() const noexcept { return inode_; }
+  [[nodiscard]] std::optional<CommonPluginDecisionOutcomeV1> outcome(
+      std::uint64_t qd_index) const;
+  [[nodiscard]] std::optional<std::uint64_t> fingerprint(
+      std::uint64_t qd_index) const;
+};
+
 // A local Strategy-owned GQP2 writer. A record alone is historical evidence;
 // economic admission must reread the exact QD1/GQP2 pair and GPA2 chain.
 class DurableCommonPluginDecisionV1 {
@@ -49,6 +90,7 @@ class DurableCommonPluginDecisionV1 {
   std::vector<std::uint8_t> bytes_;
   std::map<std::uint64_t,CommonPluginDecisionOutcomeV1> records_;
   std::set<std::uint64_t> live_indices_;
+  std::size_t recovered_bytes_{};
   std::shared_ptr<std::atomic<bool>> writer_active_{
       std::make_shared<std::atomic<bool>>(true)};
   const bool uses_native_io_;
@@ -82,6 +124,14 @@ public:
   [[nodiscard]] std::optional<TrustedCommonPluginDecisionReceiptV1>
   mint_candidate_receipt(std::uint64_t qd_index,
       std::size_t max_prefix_bytes) const;
+  [[nodiscard]] std::optional<RecoveredCommonPluginDecisionHistoryProofV1>
+  recovered_history_proof(std::size_t max_prefix_bytes) const;
+  [[nodiscard]] static std::optional<RecoveredCommonPluginDecisionHistoryViewV1>
+  read_recovered_history_prefix(const std::filesystem::path& path,
+      const CommonPluginDecisionHeaderV1& header,
+      const StrategyIntentConfigV1& config,
+      std::span<const std::filesystem::path> approval_paths,
+      const RecoveredCommonPluginDecisionHistoryProofV1& trusted);
   [[nodiscard]] static std::optional<CommonPluginDecisionOutcomeV1>
   read_candidate_prefix(const std::filesystem::path& path,
       const CommonPluginDecisionHeaderV1& header,

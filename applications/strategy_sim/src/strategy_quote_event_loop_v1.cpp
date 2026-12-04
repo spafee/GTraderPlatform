@@ -490,6 +490,16 @@ StrategyQuoteEventLoopV1::recovered_promotion_history_proof() const noexcept {
   return promotion_history_;
 }
 
+std::optional<RecoveredCommonPluginDecisionHistoryProofV1>
+StrategyQuoteEventLoopV1::recovered_common_history_proof() const noexcept {
+  const auto status=startup_.load(std::memory_order_acquire);
+  if ((status!=StrategyQuoteStartStatusV1::Ready &&
+       status!=StrategyQuoteStartStatusV1::RecoveryOnly) ||
+      !common_history_ || !common_history_->writer_active())
+    return std::nullopt;
+  return common_history_;
+}
+
 StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   using Status=StrategyQuoteStartStatusV1;
   if (stop_requested_.load(std::memory_order_acquire))
@@ -759,6 +769,7 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
     std::optional<runtime::PluginApprovalTipV1> common_tip;
     std::unique_ptr<CommonQuoteSignalPluginV1> common_plugin;
     std::unique_ptr<DurableCommonPluginDecisionV1> common_decisions;
+    bool common_recovered=false;
     if (common_rollout_) {
       std::array<std::uint8_t,32> scope{},configuration{};
       if (!common_quote_plugin_digests_v1(config_,scope,configuration)) {
@@ -807,6 +818,7 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
         struct stat existing{};
         const bool has_file=::lstat(common_rollout_->gqp_path.c_str(),
             &existing)==0;
+        common_recovered=has_file;
         if (!has_file && selected_history) {
           signal(Status::HistoryOnly); return;
         }
@@ -853,6 +865,12 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       }
     }
     if (max_recovered_prefix_bytes_) {
+      if (common_decisions && common_recovered &&
+          mode_==DecisionJournalOpenModeV1::RecoverExisting) {
+        common_history_=common_decisions->recovered_history_proof(
+            max_recovered_prefix_bytes_);
+        if (!common_history_) { signal(Status::Unavailable); return; }
+      }
       recovered_history_=journal.mint_recovered_history_proof(
           max_recovered_prefix_bytes_,rollout.confirmation());
       if (!recovered_history_) {

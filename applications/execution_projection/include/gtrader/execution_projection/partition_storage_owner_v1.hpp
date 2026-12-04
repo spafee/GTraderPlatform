@@ -86,6 +86,8 @@ struct PartitionRouteWiringV1 {
   std::filesystem::path common_fence_path{};
   std::vector<std::filesystem::path> common_approval_paths{};
   std::optional<strategy_sim::CommonPluginDecisionHeaderV1> common_binding{};
+  std::optional<strategy_sim::RecoveredCommonPluginDecisionHistoryProofV1>
+      common_recovered_history{};
 };
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;

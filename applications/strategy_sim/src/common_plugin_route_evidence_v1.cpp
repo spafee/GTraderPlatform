@@ -249,4 +249,60 @@ read_fenced_common_plugin_route_evidence_v1(
        source.reference_cut,*outcome->intent},proof};
 }
 
+std::optional<CommonPluginRouteEvidenceV1>
+read_recovered_common_plugin_route_evidence_v1(
+    const RecoveredQuoteHistoryViewV1& raw,
+    const RecoveredCommonPluginDecisionHistoryViewV1& common,
+    const StrategyIntentConfigV1& config,
+    std::span<const std::filesystem::path> approval_paths,
+    const std::filesystem::path& module_path,
+    const std::filesystem::path& helper_path,
+    std::uint64_t qd_index) {
+  if (!qd_index || qd_index>raw.record_count() ||
+      common.header().qd_path!=raw.source().path ||
+      common.header().qd_device!=raw.source().device ||
+      common.header().qd_inode!=raw.source().inode) return {};
+  const auto original=raw.decision(static_cast<std::size_t>(qd_index-1));
+  const auto outcome=common.outcome(qd_index);
+  const auto proof=common.fingerprint(qd_index);
+  if (!original || !outcome || !outcome->signal || !outcome->intent ||
+      !proof || !*proof || outcome->qd_index!=original->record_index ||
+      outcome->qd_frame_crc!=original->frame_crc ||
+      outcome->quote_sequence!=original->record.quote.sequence ||
+      outcome->evaluation_time_ns!=original->record.evaluation_time_ns)
+    return {};
+  const auto& manifest=common.header().selected.manifest;
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(config,scope,configuration) ||
+      scope!=common.header().scope_digest ||
+      configuration!=common.header().configuration_digest ||
+      manifest.stage!=runtime::PluginRolloutStageV1::PromotionCandidate ||
+      manifest.generation<2 ||
+      manifest.generation!=approval_paths.size() ||
+      manifest.input_schema_version!=1 ||
+      manifest.output_schema_version!=1 || manifest.output_bytes!=1)
+    return {};
+  const auto prior=runtime::DurablePluginApprovalV1::recover(
+      approval_paths.first(approval_paths.size()-1),scope,manifest.capability);
+  if (!prior || common.header().prior_approval_digest!=prior->approval_digest)
+    return {};
+  const runtime::PluginApprovalExpectationV1 expected{
+      scope,configuration,manifest.capability,
+      manifest.input_schema_version,manifest.output_schema_version,
+      manifest.input_bytes,manifest.output_bytes};
+  const auto deployment=runtime::ApprovedPluginSessionV1::load(
+      module_path,helper_path,approval_paths,expected);
+  if (!deployment || deployment->manifest()!=manifest) return {};
+  const auto derived=derive_promoted_quote_decision_v1(config,
+      original->record.quote,original->record.decision,outcome->signal);
+  if (derived.status!=QuoteDecisionStatusV1::Candidate || !derived.intent ||
+      !same_intent(*derived.intent,*outcome->intent) ||
+      runtime::DurablePluginApprovalV1::recover(approval_paths,scope,
+          manifest.capability)!=common.header().selected) return {};
+  const auto& source=raw.source();
+  return CommonPluginRouteEvidenceV1{
+      {source.path,source.device,source.inode,original->record_index,
+       original->frame_crc,source.reference_cut,*outcome->intent},*proof};
+}
+
 } // namespace gtrader::strategy_sim

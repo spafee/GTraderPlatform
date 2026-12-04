@@ -145,6 +145,7 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
   if (!prior) return fail(__LINE__);
   header.prior_approval_digest=prior->approval_digest;
   const auto gqp_path=data/"decision.gqp2";
+  std::uint64_t candidate_fingerprint{};
   {
     DurableCommonPluginDecisionV1 journal(gqp_path,header,kConfig,
         reference_path,paths,CommonPluginDecisionOpenModeV1::CreateNew);
@@ -167,6 +168,7 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     const auto receipt=journal.mint_candidate_receipt(3,4096);
     if (!receipt || !receipt->fingerprint() ||
         !receipt->matches_candidate(3,*record->intent)) return fail(__LINE__);
+    candidate_fingerprint=receipt->fingerprint();
     const auto reread=DurableCommonPluginDecisionV1::read_candidate_prefix(
         gqp_path,header,kConfig,reference_path,paths,*receipt,*raw);
     if (!reread || !reread->intent ||
@@ -187,6 +189,14 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     if (recovered.status()!=CommonPluginDecisionStatusV1::Ready ||
         !record || !record->intent || record->intent->intent_id!=1003)
       return fail(__LINE__);
+    const auto proof=recovered.recovered_history_proof(4096);
+    const auto view=proof ?
+        DurableCommonPluginDecisionV1::read_recovered_history_prefix(
+            gqp_path,header,kConfig,paths,*proof) :
+        std::optional<RecoveredCommonPluginDecisionHistoryViewV1>{};
+    if (!view || !view->outcome(3) ||
+        view->fingerprint(3)!=candidate_fingerprint ||
+        view->outcome(4) || !proof->writer_active()) return fail(__LINE__);
   }
   {
     int sync_calls=0;
@@ -264,9 +274,46 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     StrategyQuoteEventLoopV1 recovered(worker_qd,kConfig,reference_path,
         DecisionJournalOpenModeV1::RecoverExisting,cut,2);
     if (!recovered.enable_fresh_candidates(4096) ||
+        !recovered.enable_recovered_history(4096) ||
         !recovered.configure_common_plugin(
             {paths,module,helper,worker_gqp,{}}) ||
-        recovered.start()!=StrategyQuoteStartStatusV1::Ready ||
+        recovered.start()!=StrategyQuoteStartStatusV1::Ready)
+      return fail(__LINE__);
+    const auto raw_proof=recovered.recovered_history_proof();
+    const auto common_proof=recovered.recovered_common_history_proof();
+    const auto raw_view=raw_proof ?
+        DurableQuoteDecisionV1::read_recovered_history_prefix(
+            worker_qd,kConfig,cut->evidence(),*raw_proof) :
+        std::optional<RecoveredQuoteHistoryViewV1>{};
+    const int journal=::open(worker_gqp.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    std::array<std::uint8_t,8> first{};
+    const bool header_start=journal>=0 &&
+        ::pread(journal,first.data(),first.size(),0)==
+            static_cast<ssize_t>(first.size());
+    const auto size=header_start ?
+        (static_cast<std::uint32_t>(first[4])<<24U)|
+        (static_cast<std::uint32_t>(first[5])<<16U)|
+        (static_cast<std::uint32_t>(first[6])<<8U)|first[7] : 0;
+    std::vector<std::uint8_t> header_bytes(size && size<=8192 ? size : 0);
+    const bool header_read=!header_bytes.empty() &&
+        ::pread(journal,header_bytes.data(),header_bytes.size(),0)==
+            static_cast<ssize_t>(header_bytes.size());
+    if (journal>=0) ::close(journal);
+    const auto binding=header_read ?
+        decode_common_plugin_header_v1(header_bytes) :
+        std::optional<CommonPluginDecisionHeaderV1>{};
+    const auto common_view=common_proof && binding ?
+        DurableCommonPluginDecisionV1::read_recovered_history_prefix(
+            worker_gqp,*binding,kConfig,paths,*common_proof) :
+        std::optional<RecoveredCommonPluginDecisionHistoryViewV1>{};
+    const auto route=raw_view && common_view ?
+        read_recovered_common_plugin_route_evidence_v1(
+            *raw_view,*common_view,kConfig,paths,module,helper,3) :
+        std::optional<CommonPluginRouteEvidenceV1>{};
+    if (!route || route->decision.intent.intent_id!=1003 ||
+        !common_view->outcome(4) ||
+        read_recovered_common_plugin_route_evidence_v1(
+            *raw_view,*common_view,kConfig,paths,module,helper,4) ||
         recovered.stop()) return fail(__LINE__);
   }
   return true;

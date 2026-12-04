@@ -158,6 +158,19 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
       (source.common_path.empty() || source.common_approval_paths.empty() ||
        source.common_module_path.empty() || source.common_helper_path.empty())))
     return false;
+  if (source.common_recovered_history) {
+    if (!source.common_binding ||
+        source.common_binding->qd_path!=source.decision_path) return false;
+    common_recovery_history_=
+        strategy_sim::DurableCommonPluginDecisionV1::
+            read_recovered_history_prefix(source.common_path,
+                *source.common_binding,source.config,
+                source.common_approval_paths,*source.common_recovered_history);
+    if (!common_recovery_history_ ||
+        !source.common_recovered_history->writer_active()) return false;
+  } else if (*common_ready && source.common_fence_path.empty()) {
+    return false;
+  }
   if (!promotion_configured) return true;
   if (!*promoted_ready && !source.promotion_recovered_history)
     return true;
@@ -787,12 +800,27 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
           retained->second.common,retained->second.raw);
       if (current) return current;
     }
-    if (!live.recovered_history || live.common_fence_path.empty())
+    if (!live.recovered_history)
       return std::nullopt;
     const auto raw=strategy_sim::DurableQuoteDecisionV1::
         read_recovered_history_prefix(live.decision_path,live.config,
             reference_.evidence(),*live.recovered_history);
     if (!raw || !live.recovered_history->writer_active()) return std::nullopt;
+    if (common_recovery_history_ && live.common_recovered_history &&
+        live.common_binding) {
+      const auto history=strategy_sim::DurableCommonPluginDecisionV1::
+          read_recovered_history_prefix(live.common_path,
+              *live.common_binding,live.config,live.common_approval_paths,
+              *live.common_recovered_history);
+      if (history && live.common_recovered_history->writer_active()) {
+        const auto current=strategy_sim::
+            read_recovered_common_plugin_route_evidence_v1(
+                *raw,*history,live.config,live.common_approval_paths,
+                live.common_module_path,live.common_helper_path,f[26]);
+        if (current) return current;
+      }
+    }
+    if (live.common_fence_path.empty()) return std::nullopt;
     return strategy_sim::read_fenced_common_plugin_route_evidence_v1(
         *raw,live.common_path,live.common_fence_path,live.config,
         live.common_approval_paths,live.common_module_path,
