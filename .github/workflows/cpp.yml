@@ -57,6 +57,7 @@ jobs:
           python3 tests/grc2_hot_path_trace_parser_test.py
           python3 tests/spsc_hot_path_trace_parser_test.py
           python3 tests/owner_durable_boundary_trace_parser_test.py
+          python3 tests/durable_risk_hotpath_trace_parser_test.py
       - name: Offline GRC2 latency sampler tests
         env:
           GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test

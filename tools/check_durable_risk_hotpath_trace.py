@@ -66,6 +66,10 @@ def inspect(paths: list[Path], expected_windows: set[str]) -> tuple[Path, tuple[
     return next(iter(windows.values())), None
 
 
+def is_injected_open(line: str) -> bool:
+    return re.match(r'^open(?:at|at2)?\(.*"/dev/null"', line) is not None
+
+
 def run(binary: Path, inject: bool) -> int:
     executable = shutil.which("strace")
     if executable is None:
@@ -80,9 +84,12 @@ def run(binary: Path, inject: bool) -> int:
             environment["GTRADER_TRACE_INJECT_RISK_IO"] = "1"
         else:
             environment.pop("GTRADER_TRACE_INJECT_RISK_IO", None)
+        fixture_args = [str(binary)]
+        if binary.name == "gtrader_cumulative_baseline_format_v2_test":
+            fixture_args.append("--trace-owner-window")
         result = subprocess.run(
             [executable, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-             "-e", "trace=%file,%desc", str(binary)],
+             "-e", "trace=%file,%desc", *fixture_args],
             env=environment, capture_output=True, text=True, timeout=60,
             check=False,
         )
@@ -94,7 +101,7 @@ def run(binary: Path, inject: bool) -> int:
             raise TraceViolation(f"unknown fixture binary: {binary.name}")
         owner_tid, violation = inspect(sorted(prefix.parent.glob("trace.*")), expected_windows)
         if inject:
-            if not violation or not re.match(r'^open(?:at|at2)?\(.*"/dev/null"', violation[1]):
+            if not violation or not is_injected_open(violation[1]):
                 raise TraceViolation("injected open was not detected in owner window")
             print(f"negative control detected on TID {violation[0].name.rsplit('.', 1)[-1]}: "
                   f"{violation[1]}")

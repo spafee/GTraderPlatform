@@ -1466,6 +1466,10 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
 }
 
 int main(int argc,char** argv) {
+  if (argc==2 && std::string(argv[1])=="--trace-owner-window") {
+    run_case(4);
+    return 0;
+  }
   if (argc==2 && std::string(argv[1])=="--late-replacement") {
     run_case(4,true,true);
     return 0;
