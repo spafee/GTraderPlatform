@@ -868,9 +868,11 @@ void DurableQuantityRiskLedgerV1::fail(RiskJournalStatusV1 status) noexcept {
   if (descriptor_>=0) { ::close(descriptor_); descriptor_=-1; }
 }
 bool DurableQuantityRiskLedgerV1::path_identity_matches() const noexcept {
-  return healthy_ && descriptor_>=0 && same_file(descriptor_,path_);
+  return !runtime::HotPathIoScopeV1::active() && healthy_ &&
+      descriptor_>=0 && same_file(descriptor_,path_);
 }
 bool DurableQuantityRiskLedgerV1::journal_cut_matches() const {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   struct stat before{},after{};
   if (!path_identity_matches() || !baseline_matches() ||
       ::fstat(descriptor_,&before)!=0 ||
@@ -887,6 +889,7 @@ bool DurableQuantityRiskLedgerV1::journal_cut_matches() const {
 }
 std::optional<std::array<std::uint64_t,3>>
 DurableQuantityRiskLedgerV1::journal_position() const noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   struct stat info{};
   if (!journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() ||
@@ -898,6 +901,7 @@ DurableQuantityRiskLedgerV1::journal_position() const noexcept {
       static_cast<std::uint64_t>(info.st_size)};
 }
 bool DurableQuantityRiskLedgerV1::ready_to_write() {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   if (journal_cut_matches() && manifest_.matches(registry_) &&
       correction_evidence_matches()) return true;
   if (healthy_) fail(RiskJournalStatusV1::SourceUnavailable);
@@ -1322,7 +1326,8 @@ bool DurableQuantityRiskLedgerV1::correction_evidence_matches() const {
 bool DurableQuantityRiskLedgerV1::matches_source_generation(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry) const {
-  if (!path_identity_matches() || !baseline_matches() ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_identity_matches() || !baseline_matches() ||
       !manifest_.matches(registry_) ||
       !manifest.matches(registry) ||
       manifest_.path()!=manifest.path() ||
@@ -1344,7 +1349,8 @@ bool DurableQuantityRiskLedgerV1::matches_source_generation(
 }
 std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
 DurableQuantityRiskLedgerV1::applied_corrections_snapshot() const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up()) return std::nullopt;
   std::vector<RiskAppliedCorrectionCheckpointV1> result;
@@ -1371,7 +1377,8 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
     std::uint64_t token,const execution::TradeReportV1& original,
     const execution::ExecutionCorrectionV2& correction,
     std::uint64_t oms_command_id) const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !token || !oms_command_id)
     return false;
   const auto fill=fill_bindings_.find(report_key(original));
@@ -1489,7 +1496,8 @@ bool DurableQuantityRiskLedgerV1::baseline_matches() const {
 std::optional<execution_flow::MaterializedBoundFileV1>
 DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
     const execution_flow::HistoricalBaselineReferenceV1& reference) const {
-  if (!baseline_ || baseline_->cumulative || !baseline_matches() ||
+  if (runtime::HotPathIoScopeV1::active() || !baseline_ ||
+      baseline_->cumulative || !baseline_matches() ||
       reference.archive_path!=baseline_->reference.archive_path ||
       reference.archive_cut!=baseline_->reference.archive_cut ||
       reference.baseline_path!=baseline_->reference.baseline_path ||
@@ -1502,7 +1510,8 @@ DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
 std::optional<execution_flow::MaterializedBoundFileV1>
 DurableQuantityRiskLedgerV1::baseline_prior_checkpoint(
     const execution_flow::HistoricalBaselineReferenceV2& reference) const {
-  if (!baseline_ || !baseline_->cumulative || !baseline_matches() ||
+  if (runtime::HotPathIoScopeV1::active() || !baseline_ ||
+      !baseline_->cumulative || !baseline_matches() ||
       reference.archive.path!=baseline_->cumulative->archive.path ||
       reference.archive.cut!=baseline_->cumulative->archive.cut ||
       reference.baseline.path!=baseline_->cumulative->baseline.path ||
@@ -1520,7 +1529,8 @@ bool DurableQuantityRiskLedgerV1::baseline_active_sources_match(
     const execution_flow::HistoricalBaselineReferenceV1& reference,
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
-  if (!baseline_prior_checkpoint(reference) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !baseline_prior_checkpoint(reference) ||
       sources.size()+1!=baseline_->sources.size()) return false;
   std::size_t at{};
   for (const auto* source:baseline_->sources) {
@@ -1533,7 +1543,8 @@ bool DurableQuantityRiskLedgerV1::baseline_active_sources_match(
     const execution_flow::HistoricalBaselineReferenceV2& reference,
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
-  if (!baseline_prior_checkpoint(reference) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !baseline_prior_checkpoint(reference) ||
       sources.size()+baseline_->retired_indices.size()!=
           baseline_->sources.size()) return false;
   std::size_t at{};
@@ -1740,6 +1751,7 @@ bool DurableQuantityRiskLedgerV1::register_pending_correction(
     const execution::ExecutionCorrectionV2& correction,
     const execution::DurableCorrectionJournalV2& corrections,
     const execution_flow::DurableCorrectionRecoveryV2& recovery) {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !recovery.healthy() ||
       !corrections.healthy() ||
@@ -1808,8 +1820,9 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
     const execution::DurableCorrectionJournalV2& corrections,
     const execution_flow::DurableCorrectionRecoveryV2& recovery,
     const oms::DurableReservationLedger& oms) {
-  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   using Status=RiskCorrectionStatusV1;
+  if (runtime::HotPathIoScopeV1::active()) return Status::DurabilityError;
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write()) return Status::DurabilityError;
   const auto fill=fill_bindings_.find(report_key(original));
   if (fill==fill_bindings_.end() || fill->second[0]!=token ||
@@ -1885,6 +1898,7 @@ RiskCorrectionStatusV1 DurableQuantityRiskLedgerV1::apply_correction(
 }
 bool DurableQuantityRiskLedgerV1::set_limit(
     QuantityRiskScopeV1 scope,std::uint64_t maximum) {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write()) return false;
   if (!ledger_.set_limit(scope,maximum)) return false;
@@ -1895,6 +1909,8 @@ bool DurableQuantityRiskLedgerV1::set_limit(
 }
 AdmissionResultV1 DurableQuantityRiskLedgerV1::admit(
     std::uint64_t command_id,const contracts::ExecutionIntentV1& intent) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {AdmissionStatusV1::DurabilityError,{}};
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write())
     return {AdmissionStatusV1::DurabilityError,{}};
@@ -1927,7 +1943,8 @@ AdmissionResultV1 DurableQuantityRiskLedgerV1::admit(
 bool DurableQuantityRiskLedgerV1::verifies(
     const AdmissionV1& admission,
     const contracts::ExecutionIntentV1& intent) const {
-  return path_identity_matches() && manifest_.matches(registry_) &&
+  return !runtime::HotPathIoScopeV1::active() &&
+         path_identity_matches() && manifest_.matches(registry_) &&
          correction_evidence_matches() && pending_corrections_.empty() &&
          raw_corrections_caught_up() && baseline_facts_reconciled() &&
          ledger_.verifies(admission,intent);
@@ -1935,6 +1952,7 @@ bool DurableQuantityRiskLedgerV1::verifies(
 bool DurableQuantityRiskLedgerV1::bind_route(
     std::uint64_t token,std::uint64_t order_id,
     std::uint64_t order_revision,std::uint64_t reservation_id) {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up() || !baseline_facts_reconciled() ||
@@ -1948,7 +1966,8 @@ bool DurableQuantityRiskLedgerV1::bind_route(
 }
 bool DurableQuantityRiskLedgerV1::oms_consistent(
     const oms::DurableReservationLedger& oms) const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up() || !baseline_facts_reconciled() ||
       !ledger_.oms_consistent(oms))
@@ -1965,14 +1984,16 @@ bool DurableQuantityRiskLedgerV1::oms_consistent(
 bool DurableQuantityRiskLedgerV1::route_matches(
     std::uint64_t token,std::uint64_t order_id,
     std::uint64_t order_revision,std::uint64_t reservation_id) const {
-  if (!reconciliation_route_matches(token,order_id,order_revision,
+  if (runtime::HotPathIoScopeV1::active() ||
+      !reconciliation_route_matches(token,order_id,order_revision,
           reservation_id) || !baseline_facts_reconciled()) return false;
   return raw_corrections_caught_up() && baseline_facts_reconciled();
 }
 bool DurableQuantityRiskLedgerV1::reconciliation_route_matches(
     std::uint64_t token,std::uint64_t order_id,
     std::uint64_t order_revision,std::uint64_t reservation_id) const {
-  return path_identity_matches() && manifest_.matches(registry_) &&
+  return !runtime::HotPathIoScopeV1::active() &&
+         path_identity_matches() && manifest_.matches(registry_) &&
          correction_evidence_matches() && pending_corrections_.empty() &&
          raw_corrections_caught_up() &&
          ledger_.route_matches(token,order_id,order_revision,reservation_id);
@@ -1981,7 +2002,8 @@ std::optional<bool> DurableQuantityRiskLedgerV1::fill_match(
     std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
     std::uint64_t session,std::uint64_t execution_id,
     std::uint64_t lots) const {
-  if (!baseline_facts_reconciled()) return std::nullopt;
+  if (runtime::HotPathIoScopeV1::active() || !baseline_facts_reconciled())
+    return std::nullopt;
   const auto result=reconciliation_fill_match(token,tenant,venue,session,
                                               execution_id,lots);
   if (!result || !raw_corrections_caught_up() ||
@@ -1992,7 +2014,8 @@ std::optional<bool> DurableQuantityRiskLedgerV1::reconciliation_fill_match(
     std::uint64_t token,std::uint64_t tenant,std::uint64_t venue,
     std::uint64_t session,std::uint64_t execution_id,
     std::uint64_t lots) const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up())
     return std::nullopt;
@@ -2090,6 +2113,7 @@ bool DurableQuantityRiskLedgerV1::register_cancel(
     const contracts::ExternalCancelConfirmedV1& fact,
     const oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !oms_command_id || !fact.valid() ||
       !ingress.validated_wal_cut() || !confirmed_cancel(ingress,fact) ||
@@ -2151,6 +2175,8 @@ CancelStatusV1 DurableQuantityRiskLedgerV1::transfer_cancel(
     std::uint64_t token,
     const contracts::ExternalCancelConfirmedV1& fact,
     const execution::ExecutionIngressJournal& ingress) {
+  if (runtime::HotPathIoScopeV1::active())
+    return CancelStatusV1::UnconfirmedFact;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write()) return CancelStatusV1::DurabilityError;
   if (!fact.valid() || !ingress.validated_wal_cut() ||
@@ -2493,7 +2519,8 @@ ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
 }
 std::optional<std::uint64_t> DurableQuantityRiskLedgerV1::reserved_lots(
     QuantityRiskScopeV1 scope) const {
-  if (!path_identity_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up() || !baseline_facts_reconciled())
     return std::nullopt;
@@ -2505,7 +2532,8 @@ std::optional<std::uint64_t> DurableQuantityRiskLedgerV1::reserved_lots(
 
 std::optional<RiskLiabilitySnapshotV1>
 DurableQuantityRiskLedgerV1::liabilities_snapshot() const {
-  if (!journal_cut_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !journal_cut_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !raw_corrections_caught_up() || !baseline_facts_reconciled())
     return std::nullopt;
@@ -2522,7 +2550,8 @@ DurableQuantityRiskLedgerV1::replay_liabilities_snapshot(
     const oms::DurableReservationLedger& oms,
     const std::vector<const execution::ExecutionIngressJournal*>& sources,
     const std::vector<RiskCorrectionEvidenceV1>& corrections) const {
-  if (!journal_cut_matches() || !manifest_.matches(registry_) ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !journal_cut_matches() || !manifest_.matches(registry_) ||
       !oms.healthy() || !oms.path_identity_matches()) return std::nullopt;
   const auto saved_position=journal_position();
   const auto oms_position=oms.journal_position();
