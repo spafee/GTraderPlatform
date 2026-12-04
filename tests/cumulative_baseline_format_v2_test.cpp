@@ -34,6 +34,7 @@ std::atomic<const char*> first_forbidden{nullptr};
 std::atomic<const char*> second_forbidden{nullptr};
 std::atomic<const char*> third_forbidden{nullptr};
 std::atomic<unsigned> forbidden_opens{0};
+bool trace_owner_window_only{};
 }
 
 extern "C" int open(const char* path,int flags,...) {
@@ -642,6 +643,10 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
         rebuild_from_cumulative_baseline(*manifest,registry,oms,
             second_cumulative_reference,{&third,&fourth});
     assert(compact_risk && compact_position && forbidden_opens.load()==0);
+    if (trace_owner_window_only) {
+      fs::remove_all(dir);
+      return;
+    }
     assert(!risk::DurableQuantityRiskLedgerV1::
         recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
             second_cumulative_reference,{&third}));
@@ -1467,6 +1472,7 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
 
 int main(int argc,char** argv) {
   if (argc==2 && std::string(argv[1])=="--trace-owner-window") {
+    trace_owner_window_only=true;
     run_case(4);
     return 0;
   }
