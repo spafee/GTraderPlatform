@@ -1243,7 +1243,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     config.route->common_path=dir/"common.gqp2";
     config.route->common_module_path=common_artifacts->module;
     config.route->common_helper_path=common_artifacts->helper;
-    config.route->common_approval_paths=common_artifacts->approval_paths;
+    config.route->common_approval_paths.swap(common_artifacts->approval_paths);
     const int fd=::open(config.route->common_path.c_str(),
         O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
     std::array<std::uint8_t,8> beginning{};
@@ -1269,7 +1269,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     config.route->common_module_path=common_artifacts->module;
     config.route->common_helper_path=common_artifacts->helper;
     config.route->common_fence_path=common_artifacts->fence_path;
-    config.route->common_approval_paths=common_artifacts->approval_paths;
+    config.route->common_approval_paths.swap(common_artifacts->approval_paths);
     ems::Gro2WalV1 initial(config.route->gro2_path,
         ems::Gro2WalOpenModeV1::CreateNew);
     assert(initial.healthy());
