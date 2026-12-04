@@ -2,6 +2,7 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/risk/external_cancel_reconciler_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <barrier>
 #include <cassert>
@@ -69,6 +70,20 @@ void scenario(int gap, bool late_fill_during_recovery=false) {
            execution::AckLevel::BusinessApplied);
     assert(!ems::RoutePlannerV1::plan(70,routed,*b,risk,oms,*manifest,
         registry,*sources,702,1,712));
+    const auto owner_hold=oms.snapshot_hold(1,711);
+    const auto owner_reserved=risk.reserved_lots({1,10,99});
+    assert(owner_hold && owner_reserved && owner_hold->lots==4 &&
+           *owner_reserved==5);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      const auto owner_result=risk::ExternalCancelReconcilerV1::
+          apply_all_discovered(risk,oms,*sources);
+      assert(owner_result.status==
+             risk::CancelBatchStatusV1::ForbiddenHotPath);
+    }
+    const auto after_owner_hold=oms.snapshot_hold(1,711);
+    assert(after_owner_hold && after_owner_hold->lots==owner_hold->lots &&
+           risk.reserved_lots({1,10,99})==owner_reserved);
     assert(risk::ExternalCancelReconcilerV1::apply_all_discovered(
         risk,oms,*sources).status==risk::CancelBatchStatusV1::ScanUnavailable);
     assert(oms.snapshot_hold(1,711)->lots==4);

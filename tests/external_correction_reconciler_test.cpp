@@ -1,5 +1,6 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -131,6 +132,18 @@ void test_external_correction(bool reconciled) {
           reverse.target,reverse.target_source_key,reverse.source_key,900,93};
       execution_flow::DurableCorrectionRecoveryV2 pending_recovery(
           dir/"pending.gtr",pending_binding);
+      const auto before_owner_risk=risk.journal_position();
+      const auto before_owner_oms=oms.journal_position();
+      {
+        runtime::HotPathIoScopeV1 owner_scope;
+        const auto owner_result=risk::ExternalCorrectionReconcilerV1::reconcile(
+            risk,oms,original,successor,initial,pending_recovery,1,fill,reverse);
+        assert(owner_result==
+               risk::CorrectionReconcileStatusV1::ForbiddenHotPath);
+      }
+      assert(risk.journal_position()==before_owner_risk &&
+             oms.journal_position()==before_owner_oms &&
+             !pending_recovery.checkpointed());
       assert(risk::ExternalCorrectionReconcilerV1::reconcile(
           risk,oms,original,successor,initial,pending_recovery,1,fill,reverse)==
           risk::CorrectionReconcileStatusV1::Pending);

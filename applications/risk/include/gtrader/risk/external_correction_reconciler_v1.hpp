@@ -6,7 +6,8 @@
 namespace gtrader::risk {
 
 enum class CorrectionReconcileStatusV1 : std::uint8_t {
-  Applied, Replay, Pending, Conflict, RiskUnavailable, DurabilityError
+  Applied, Replay, Pending, Conflict, RiskUnavailable, DurabilityError,
+  ForbiddenHotPath
 };
 
 // Offline sequencing only: raw correction, GTC2, OMS/GTR2, then GRK2.

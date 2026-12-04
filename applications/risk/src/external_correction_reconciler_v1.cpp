@@ -1,4 +1,5 @@
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 
@@ -14,6 +15,8 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile(
     const execution::ExecutionCorrectionV2& event) {
   using Flow=execution_flow::CorrectionFlowStatusV2;
   using Result=CorrectionReconcileStatusV1;
+  if (runtime::HotPathIoScopeV1::active())
+    return Result::ForbiddenHotPath;
   if (!token || !risk.healthy() || !oms.healthy())
     return Result::RiskUnavailable;
   const auto& binding=recovery.binding();

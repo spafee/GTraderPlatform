@@ -1,6 +1,7 @@
 #include <gtrader/risk/external_cancel_reconciler_v1.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 namespace gtrader::risk {
 
@@ -8,6 +9,8 @@ CancelBatchResultV1 ExternalCancelReconcilerV1::apply_all_discovered(
     DurableQuantityRiskLedgerV1& risk,
     oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {CancelBatchStatusV1::ForbiddenHotPath,0};
   runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   const auto pending=risk.discover_unreconciled_cancels(oms,sources);
   if (!pending) return {CancelBatchStatusV1::ScanUnavailable,0};
