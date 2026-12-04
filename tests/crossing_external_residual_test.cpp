@@ -34,6 +34,7 @@ int main() {
   const auto route_owner_path=dir/"external-owner.cro1";
   const auto pair_directory=dir/"pairs";
   const auto internal_route_directory=dir/"internal-routes";
+  const auto legacy_inventory_path=dir/"legacy.lpq";
   const auto pair_path=execution_flow::pair_binding_path(pair_directory,1,2);
   const auto internal_route_path=execution_flow::internal_pair_route_path(
       internal_route_directory,1,9001);
@@ -95,7 +96,7 @@ int main() {
     };
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
         risk::RiskJournalOpenModeV1::CreateIfMissing,{}, {},admission_check,
-        pair_directory,internal_route_directory);
+        pair_directory,internal_route_directory,legacy_inventory_path);
     auto sources=execution_flow::open_registered_sources(registry,{},
         admission_check);
     assert(oms.healthy() && risk.healthy() && sources && sources->size()==3);
@@ -179,6 +180,13 @@ int main() {
     flip_checkpoint();
     const auto restored=risk.discover_unreconciled(oms,*sources);
     assert(restored && restored->empty());
+    const std::vector<const execution::ExecutionIngressJournal*> live_sources{
+        (*sources)[0].get(),(*sources)[1].get(),(*sources)[2].get()};
+    const auto structured=risk.discover_unreconciled_sources(oms,live_sources);
+    assert(structured.status==risk::RiskSourceDiscoveryStatusV1::Ready);
+    assert(structured.pending_fills.empty() &&
+           structured.pending_cancels.empty() &&
+           structured.legacy_blockers.empty());
     const auto legacy_path=execution_flow::pair_binding_path(
         pair_directory,1,99);
     const execution_flow::PairBindingV1 legacy_binding{
@@ -188,8 +196,48 @@ int main() {
       execution_flow::DurablePairRecovery legacy(legacy_path,legacy_binding);
       assert(legacy.healthy() && !legacy.route_binding());
     }
+    const auto legacy_v2_path=execution_flow::pair_binding_path(
+        pair_directory,1,98);
+    const execution_flow::PairBindingV2 legacy_v2_binding{
+        {admitted,runtime::identity_of(buy_fill.envelope),
+         runtime::identity_of(sell_fill.envelope),98},
+        internal_stream.epoch,sell_stream.epoch};
+    {
+      execution_flow::DurablePairRecovery legacy_v2(legacy_v2_path,
+          legacy_v2_binding);
+      assert(legacy_v2.healthy() && !legacy_v2.route_binding());
+    }
     assert(!risk.discover_unreconciled(oms,*sources));
+    {
+      execution_flow::LegacyPairQuarantineV1 inventory(legacy_inventory_path);
+      assert(inventory.healthy());
+      assert(inventory.quarantine(legacy_path)==
+             execution_flow::LegacyPairQuarantineStatusV1::Appended);
+      assert(inventory.quarantine(legacy_v2_path)==
+             execution_flow::LegacyPairQuarantineStatusV1::Appended);
+    }
+    const auto quarantined=risk.discover_unreconciled_sources(oms,live_sources);
+    assert(quarantined.status==
+           risk::RiskSourceDiscoveryStatusV1::NeedsReconciliation);
+    assert(quarantined.pending_fills.empty() &&
+           quarantined.pending_cancels.empty() &&
+           quarantined.legacy_blockers.size()==2);
+    assert(quarantined.legacy_blockers[0].original_path==legacy_path &&
+           quarantined.legacy_blockers[1].original_path==legacy_v2_path);
+    assert(!risk.discover_unreconciled(oms,*sources));
+    const auto saved_inventory=dir/"saved-legacy.lpq";
+    std::filesystem::rename(legacy_inventory_path,saved_inventory);
+    const auto inventory_missing=risk.discover_unreconciled_sources(
+        oms,live_sources);
+    assert(inventory_missing.status==
+           risk::RiskSourceDiscoveryStatusV1::EvidenceUnavailable);
+    assert(inventory_missing.pending_fills.empty() &&
+           inventory_missing.pending_cancels.empty() &&
+           inventory_missing.legacy_blockers.empty());
+    std::filesystem::rename(saved_inventory,legacy_inventory_path);
     std::filesystem::remove(legacy_path);
+    std::filesystem::remove(legacy_v2_path);
+    std::filesystem::remove(legacy_inventory_path);
     assert(risk.discover_unreconciled(oms,*sources));
     assert(oms.reserve_external(6,1,1001,1,6001,21)==
            oms::Status::NoCapacity);
