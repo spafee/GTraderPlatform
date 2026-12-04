@@ -31,8 +31,8 @@ std::uint64_t get(const Bytes& bytes,std::size_t at,int width) {
     result=(result<<8)|bytes[at+static_cast<std::size_t>(i)];
   return result;
 }
-std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
-  std::uint32_t result=0xffffffffU;
+std::uint32_t crc_update(std::uint32_t result,const std::uint8_t* data,
+                         std::size_t size) {
   for (std::size_t i=0;i<size;++i) {
     result^=data[i];
     for (int bit=0;bit<8;++bit) {
@@ -40,7 +40,32 @@ std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
       result=(result>>1U)^(0xedb88320U&mask);
     }
   }
-  return ~result;
+  return result;
+}
+std::uint32_t crc(const std::uint8_t* data,std::size_t size) {
+  return ~crc_update(0xffffffffU,data,size);
+}
+std::optional<std::pair<std::uint64_t,std::uint32_t>> file_cut(
+    int fd) noexcept {
+  struct stat info{};
+  if (::fstat(fd,&info)!=0 || info.st_size<0) return std::nullopt;
+  std::array<std::uint8_t,4096> block{};
+  std::uint32_t value=0xffffffffU;
+  std::uint64_t at{};
+  const auto length=static_cast<std::uint64_t>(info.st_size);
+  while (at<length) {
+    const auto wanted=static_cast<std::size_t>(
+        std::min<std::uint64_t>(block.size(),length-at));
+    const auto count=::pread(fd,block.data(),wanted,static_cast<off_t>(at));
+    if (count<0 && errno==EINTR) continue;
+    if (count<=0) return std::nullopt;
+    value=crc_update(value,block.data(),static_cast<std::size_t>(count));
+    at+=static_cast<std::uint64_t>(count);
+  }
+  if (::fstat(fd,&info)!=0 || info.st_size<0 ||
+      static_cast<std::uint64_t>(info.st_size)!=length)
+    return std::nullopt;
+  return std::pair{length,~value};
 }
 Bytes encode(std::uint16_t type,const Fields& fields) {
   Bytes bytes{'G','R','O','1'};
@@ -58,7 +83,7 @@ bool decode(const Bytes& bytes,std::uint16_t& type,Fields& fields) {
       get(bytes,kFrameSize-8,4)!=crc(bytes.data(),kFrameSize-8))
     return false;
   type=static_cast<std::uint16_t>(get(bytes,10,2));
-  if (type!=1 && type!=2 && type!=3 && type!=4) return false;
+  if (type!=1 && type!=2 && type!=3 && type!=4 && type!=5) return false;
   for (std::size_t i=0;i<fields.size();++i)
     fields[i]=get(bytes,12+i*8,8);
   return true;
@@ -68,10 +93,12 @@ bool prefix_is_torn_frame(const Bytes& bytes) {
   const auto unknown=encode(2,Fields{});
   const auto bound=encode(3,Fields{});
   const auto decision=encode(4,Fields{});
+  const auto session=encode(5,Fields{});
   const auto prefix=std::min(bytes.size(),std::size_t{12});
   for (std::size_t i=0;i<prefix;++i)
     if (bytes[i]!=ready[i] && bytes[i]!=unknown[i] &&
-        bytes[i]!=bound[i] && bytes[i]!=decision[i])
+        bytes[i]!=bound[i] && bytes[i]!=decision[i] &&
+        bytes[i]!=session[i])
       return false;
   return true;
 }
@@ -247,7 +274,21 @@ bool DurableRouteOutboxV1::path_identity_matches() const noexcept {
   return owner_pid_==::getpid() && same_file(descriptor_,path_);
 }
 bool DurableRouteOutboxV1::writable() const noexcept {
-  return status_==OutboxStatusV1::Ready && path_identity_matches();
+  return status_==OutboxStatusV1::Ready && cut_matches();
+}
+bool DurableRouteOutboxV1::capture_cut() noexcept {
+  if (!path_identity_matches()) return false;
+  const auto cut=file_cut(descriptor_);
+  if (!cut) return false;
+  journal_bytes_=cut->first;
+  journal_crc_=cut->second;
+  return path_identity_matches();
+}
+bool DurableRouteOutboxV1::cut_matches() const noexcept {
+  if (!path_identity_matches()) return false;
+  const auto cut=file_cut(descriptor_);
+  return cut && cut->first==journal_bytes_ && cut->second==journal_crc_ &&
+      path_identity_matches();
 }
 void DurableRouteOutboxV1::recover() {
   struct stat info{};
@@ -297,9 +338,25 @@ void DurableRouteOutboxV1::recover() {
       if (!entries_.emplace(plan.plan_id,
                             Entry{plan,intent,admission,
                                   RouteHandoffStateV1::Ready,binding,
-                                  static_cast<ReadyKind>(type)}).second) {
+                                  static_cast<ReadyKind>(type),{}}).second) {
         fail(OutboxStatusV1::Corrupt); return;
       }
+    } else if (type==5) {
+      for (std::size_t i=0;i<f.size();++i)
+        if (i<22 || i>27) if (f[i]) {
+          fail(OutboxStatusV1::Corrupt); return;
+        }
+      const auto found=entries_.find(f[22]);
+      if (!f[22] || !f[23] || !f[24] || !f[25] || !f[26] || !f[27] ||
+          found==entries_.end() ||
+          found->second.state!=RouteHandoffStateV1::Ready ||
+          found->second.plan.expected_venue_session_id ||
+          found->second.intent.tenant_id!=f[24]) {
+        fail(OutboxStatusV1::Corrupt); return;
+      }
+      found->second.plan.expected_venue_session_id=f[23];
+      found->second.expected_stream=execution::IngressStreamV1{
+          f[24],f[25],f[26],f[27]};
     } else {
       for (std::size_t i=0;i<f.size();++i)
         if (i!=22 && f[i]) { fail(OutboxStatusV1::Corrupt); return; }
@@ -312,7 +369,8 @@ void DurableRouteOutboxV1::recover() {
     }
     at+=static_cast<off_t>(kFrameSize);
   }
-  if (!path_identity_matches() || ::lseek(descriptor_,0,SEEK_END)<0)
+  if (!path_identity_matches() || ::lseek(descriptor_,0,SEEK_END)<0 ||
+      !capture_cut())
     fail(OutboxStatusV1::IoError);
   else status_=OutboxStatusV1::Ready;
 }
@@ -322,7 +380,7 @@ bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
       ready_fields(entry.plan,entry.intent,entry.admission,
                    entry.reference_binding));
   if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !path_identity_matches()) {
+      sync_(descriptor_)!=0 || !capture_cut()) {
     fail(OutboxStatusV1::IoError); return false;
   }
   return true;
@@ -332,7 +390,7 @@ bool DurableRouteOutboxV1::append_unknown(std::uint64_t plan_id) {
   Fields f{}; f[22]=plan_id;
   const auto bytes=encode(2,f);
   if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !path_identity_matches()) {
+      sync_(descriptor_)!=0 || !capture_cut()) {
     fail(OutboxStatusV1::IoError); return false;
   }
   return true;
@@ -343,6 +401,81 @@ std::optional<RouteHandoffStateV1> DurableRouteOutboxV1::state(
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return std::nullopt;
   return found->second.state;
+}
+OutboxEnqueueStatusV1 DurableRouteOutboxV1::bind_expected_session(
+    std::uint64_t plan_id,std::uint64_t venue_session_id,
+    const execution::IngressStreamV1& source,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry) {
+  if (runtime::HotPathIoScopeV1::active())
+    return OutboxEnqueueStatusV1::HotPathForbidden;
+  if (!writable()) return OutboxEnqueueStatusV1::IoError;
+  const auto found=entries_.find(plan_id);
+  if (!plan_id || !venue_session_id || !source.tenant_id ||
+      !source.producer_id || !source.partition_key || !source.epoch ||
+      found==entries_.end() || source.tenant_id!=found->second.intent.tenant_id ||
+      found->second.state!=RouteHandoffStateV1::Ready)
+    return OutboxEnqueueStatusV1::Unavailable;
+  auto& plan=found->second.plan;
+  if (plan.expected_venue_session_id)
+    return plan.expected_venue_session_id==venue_session_id &&
+           found->second.expected_stream &&
+           found->second.expected_stream->tenant_id==source.tenant_id &&
+           found->second.expected_stream->producer_id==source.producer_id &&
+           found->second.expected_stream->partition_key==source.partition_key &&
+           found->second.expected_stream->epoch==source.epoch
+        ? OutboxEnqueueStatusV1::Replay : OutboxEnqueueStatusV1::Conflict;
+  if (!manifest.matches(registry) || !registry.path_identity_matches() ||
+      std::none_of(registry.sources().begin(),registry.sources().end(),
+          [&](const auto& registered) {
+            const auto& s=registered.stream;
+            return s.tenant_id==source.tenant_id &&
+                s.producer_id==source.producer_id &&
+                s.partition_key==source.partition_key &&
+                s.epoch==source.epoch;
+          })) return OutboxEnqueueStatusV1::Unavailable;
+  Fields f{}; f[22]=plan_id; f[23]=venue_session_id;
+  f[24]=source.tenant_id; f[25]=source.producer_id;
+  f[26]=source.partition_key; f[27]=source.epoch;
+  const auto bytes=encode(5,f);
+  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
+      sync_(descriptor_)!=0 || !capture_cut()) {
+    fail(OutboxStatusV1::IoError); return OutboxEnqueueStatusV1::IoError;
+  }
+  plan.expected_venue_session_id=venue_session_id;
+  found->second.expected_stream=source;
+  return OutboxEnqueueStatusV1::Ready;
+}
+bool DurableRouteOutboxV1::verifies_report(std::uint64_t plan_id,
+    const execution::TradeReportV1& report,
+    const execution::IngressStreamV1& source) const noexcept {
+  if (!healthy() || !cut_matches() || !report.envelope.valid() ||
+      !report.execution_id)
+    return false;
+  const auto found=entries_.find(plan_id);
+  if (found==entries_.end() ||
+      found->second.state!=RouteHandoffStateV1::HandoffUnknown ||
+      !found->second.expected_stream) return false;
+  const auto& p=found->second.plan;
+  const auto& s=*found->second.expected_stream;
+  const auto& e=report.envelope;
+  return p.expected_venue_session_id &&
+      source.tenant_id==s.tenant_id &&
+      source.producer_id==s.producer_id &&
+      source.partition_key==s.partition_key && source.epoch==s.epoch &&
+      e.tenant_id==s.tenant_id && e.producer_id==s.producer_id &&
+      e.partition_key==s.partition_key &&
+      e.correlation_id==plan_id && e.causation_id==plan_id &&
+      report.venue_session_id==p.expected_venue_session_id &&
+      report.order_id==p.order_id &&
+      report.order_revision==p.order_revision &&
+      report.account_id==p.account_id && report.venue_id==p.venue_id &&
+      report.instrument_id==p.instrument_id && report.side==p.side &&
+      report.quantity_lots>0 && report.quantity_lots<=p.lots &&
+      report.price_ticks>0 &&
+      (p.side==contracts::Side::Buy
+           ? report.price_ticks<=p.limit_price_ticks
+           : report.price_ticks>=p.limit_price_ticks);
 }
 OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue(
     std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
@@ -377,7 +510,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue(
       manifest,registry,sources,order_id,order_revision,reservation_id);
   if (!planned) return OutboxEnqueueStatusV1::Unavailable;
   Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,{},
-              ReadyKind::Legacy};
+              ReadyKind::Legacy,{}};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;
@@ -423,7 +556,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_bound(
       !market_reference::DurableMarketReferenceV1::verify_current(cut))
     return OutboxEnqueueStatusV1::Unavailable;
   Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,binding,
-              ReadyKind::Reference};
+              ReadyKind::Reference,{}};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;
@@ -473,7 +606,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::enqueue_decision_bound(
       !market_reference::DurableMarketReferenceV1::verify_current(cut))
     return OutboxEnqueueStatusV1::Unavailable;
   Entry entry{*planned,intent,admission,RouteHandoffStateV1::Ready,binding,
-              ReadyKind::Decision};
+              ReadyKind::Decision,{}};
   if (!append_ready(entry)) return OutboxEnqueueStatusV1::IoError;
   entries_.emplace(plan_id,std::move(entry));
   return OutboxEnqueueStatusV1::Ready;

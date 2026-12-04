@@ -39,11 +39,14 @@ class DurableRouteOutboxV1 {
     RouteHandoffStateV1 state{RouteHandoffStateV1::Ready};
     std::optional<std::array<std::uint64_t,6>> reference_binding;
     ReadyKind kind{ReadyKind::Legacy};
+    std::optional<execution::IngressStreamV1> expected_stream;
   };
   std::filesystem::path path_;
   int descriptor_{-1};
   int owner_pid_{};
   OutboxStatusV1 status_{OutboxStatusV1::IoError};
+  std::uint64_t journal_bytes_{};
+  std::uint32_t journal_crc_{};
   std::map<std::uint64_t,Entry> entries_;
   std::function<int(int)> sync_;
 
@@ -52,6 +55,8 @@ class DurableRouteOutboxV1 {
   [[nodiscard]] bool append_ready(const Entry& entry);
   [[nodiscard]] bool append_unknown(std::uint64_t plan_id);
   [[nodiscard]] bool writable() const noexcept;
+  [[nodiscard]] bool capture_cut() noexcept;
+  [[nodiscard]] bool cut_matches() const noexcept;
 
 public:
   explicit DurableRouteOutboxV1(std::filesystem::path path,
@@ -68,6 +73,16 @@ public:
   [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] std::optional<RouteHandoffStateV1> state(
       std::uint64_t plan_id) const noexcept;
+  // Persist the simulated venue session before Gateway claim. A changed
+  // session under the same plan ID is a conflict, including after restart.
+  [[nodiscard]] OutboxEnqueueStatusV1 bind_expected_session(
+      std::uint64_t plan_id,std::uint64_t venue_session_id,
+      const execution::IngressStreamV1& source,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry);
+  [[nodiscard]] bool verifies_report(std::uint64_t plan_id,
+      const execution::TradeReportV1& report,
+      const execution::IngressStreamV1& source) const noexcept;
   [[nodiscard]] OutboxEnqueueStatusV1 enqueue(
       std::uint64_t plan_id,const contracts::ExecutionIntentV1& intent,
       const risk::AdmissionV1& admission,

@@ -1,6 +1,8 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution_flow/internal_pair_route_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <algorithm>
@@ -530,6 +532,86 @@ bool bound_prefixes_match(const CorrectionFields& fields,
   }
   return true;
 }
+using InternalFactKey=std::pair<std::size_t,std::uint64_t>;
+using InternalFacts=std::map<InternalFactKey,execution::TradeReportV1>;
+std::optional<std::pair<std::uint64_t,std::uint64_t>> directory_identity(
+    const std::filesystem::path& path) {
+  struct stat info{};
+  if (::lstat(path.c_str(),&info)!=0 || !S_ISDIR(info.st_mode))
+    return std::nullopt;
+  return std::pair{static_cast<std::uint64_t>(info.st_dev),
+                   static_cast<std::uint64_t>(info.st_ino)};
+}
+
+std::optional<InternalFacts> verified_internal_pair_facts(
+    const std::filesystem::path& pair_directory,
+    const std::filesystem::path& route_directory,
+    const oms::DurableReservationLedger& oms,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources) {
+  const auto pair_directory_file=directory_identity(pair_directory);
+  const auto route_directory_file=directory_identity(route_directory);
+  if (!pair_directory_file || !route_directory_file) return std::nullopt;
+  InternalFacts facts;
+  std::error_code error;
+  std::filesystem::directory_iterator iterator(pair_directory,error);
+  if (error) return std::nullopt;
+  const std::filesystem::directory_iterator end;
+  for (;iterator!=end;iterator.increment(error)) {
+    if (error) return std::nullopt;
+    const auto path=iterator->path();
+    const auto name=path.filename().string();
+    if (!name.starts_with("pair-") || !name.ends_with(".gtb")) continue;
+    execution_flow::DurablePairRecovery pair(path,std::nullopt,
+        execution_flow::PairOpenMode::RecoverExisting);
+    if (!pair.healthy() || !pair.checkpointed() || !pair.route_binding() ||
+        path!=execution_flow::pair_binding_path(pair_directory,pair.binding()))
+      return std::nullopt;
+    const auto& binding=*pair.route_binding();
+    const auto source_index=[&](const runtime::EventIdentityV1& event,
+                                std::uint64_t epoch)
+        -> std::optional<std::size_t> {
+      std::optional<std::size_t> result;
+      for (std::size_t i=0;i<sources.size();++i) {
+        if (!sources[i]) return std::nullopt;
+        const auto stream=sources[i]->stream();
+        if (stream.tenant_id==event.tenant_id &&
+            stream.producer_id==event.producer_id &&
+            stream.partition_key==event.partition_key &&
+            stream.epoch==epoch) {
+          if (result) return std::nullopt;
+          result=i;
+        }
+      }
+      return result;
+    };
+    const auto buy=source_index(binding.scoped.pair.buy_event,
+        binding.scoped.buy_epoch);
+    const auto sell=source_index(binding.scoped.pair.sell_event,
+        binding.scoped.sell_epoch);
+    if (!buy || !sell) return std::nullopt;
+    execution_flow::DurableInternalPairRouteV1 route(
+        execution_flow::internal_pair_route_path(route_directory,
+            binding.scoped.pair.admitted.proposal.tenant_id,
+            binding.route_decision_id),
+        execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);
+    if (!route.healthy() || !pair.verifies_checkpoint(oms,*sources[*buy],
+        *sources[*sell],registry,route)) return std::nullopt;
+    const auto buy_report=sources[*buy]->ledger().find(
+        binding.scoped.pair.buy_event);
+    const auto sell_report=sources[*sell]->ledger().find(
+        binding.scoped.pair.sell_event);
+    if (!buy_report || !sell_report ||
+        !facts.emplace(InternalFactKey{*buy,buy_report->envelope.event_id},
+            *buy_report).second ||
+        !facts.emplace(InternalFactKey{*sell,sell_report->envelope.event_id},
+            *sell_report).second) return std::nullopt;
+  }
+  if (error || directory_identity(pair_directory)!=pair_directory_file ||
+      directory_identity(route_directory)!=route_directory_file)
+    return std::nullopt;
+  return facts;
+}
 } // namespace
 
 DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
@@ -539,12 +621,22 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     RiskJournalOpenModeV1 mode,
     std::vector<RiskCorrectionEvidenceV1> correction_evidence,
     execution::IngressReconciliationVerifierV1 reconciliation_verifier,
-    std::function<bool(const execution::TradeReportV1&)> recovery_admission)
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission,
+    std::filesystem::path internal_pair_directory,
+    std::filesystem::path internal_route_directory)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
       correction_evidence_(std::move(correction_evidence)),
       reconciliation_verifier_(std::move(reconciliation_verifier)),
-      recovery_admission_(std::move(recovery_admission)) {
+      recovery_admission_(std::move(recovery_admission)),
+      internal_pair_directory_(std::move(internal_pair_directory)),
+      internal_route_directory_(std::move(internal_route_directory)) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
+      internal_pair_directory_.empty()!=internal_route_directory_.empty() ||
+      (!internal_pair_directory_.empty() &&
+       (!internal_pair_directory_.is_absolute() ||
+        internal_pair_directory_.lexically_normal()!=internal_pair_directory_ ||
+        !internal_route_directory_.is_absolute() ||
+        internal_route_directory_.lexically_normal()!=internal_route_directory_)) ||
       !manifest_.matches(registry_)) {
     status_=RiskJournalStatusV1::SourceUnavailable; return;
   }
@@ -2130,6 +2222,13 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
         identity->inode!=registered->inode) return std::nullopt;
     cuts.push_back(source->last_durable_sequence());
   }
+  if (internal_pair_directory_.empty()!=internal_route_directory_.empty())
+    return std::nullopt;
+  const auto internal=internal_pair_directory_.empty()
+      ? std::optional<InternalFacts>{InternalFacts{}}
+      : verified_internal_pair_facts(internal_pair_directory_,
+          internal_route_directory_,oms,registry_,sources);
+  if (!internal) return std::nullopt;
   const auto bindings=ledger_.bound_admissions();
   std::vector<PendingExternalFillV1> pending;
   std::set<std::tuple<std::uint64_t,std::uint64_t,
@@ -2139,6 +2238,12 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
       if (!seen_executions.emplace(report.envelope.tenant_id,
               report.venue_id,report.venue_session_id,
               report.execution_id).second) return std::nullopt;
+      const auto internal_fact=internal->find(
+          InternalFactKey{i,report.envelope.event_id});
+      if (internal_fact!=internal->end()) {
+        if (!same_report(internal_fact->second,report)) return std::nullopt;
+        continue;
+      }
       const auto registered_fill=fill_bindings_.find(report_key(report));
       std::optional<std::uint64_t> witnessed_reservation;
       if (sources[i]->recovered_via_reconciliation(
@@ -2164,7 +2269,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
         if (matched) return std::nullopt;
         matched=&binding;
       }
-      // A confirmed fact without a Risk route cannot be classified as safe.
+      // Every remaining fact needs an external Risk route. Internal facts
+      // were removed only after their completed GTB/GIR/OMS proof matched.
       if (!matched) return std::nullopt;
       if (registered_fill!=fill_bindings_.end()) {
         const auto identity=sources[i]->file_identity();
@@ -2210,6 +2316,19 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
         sources[i]->last_durable_sequence()!=cuts[i] ||
         !source_classified_or_corrected(*sources[i]))
       return std::nullopt;
+  if (!internal_pair_directory_.empty()) {
+    const auto rechecked=verified_internal_pair_facts(
+        internal_pair_directory_,internal_route_directory_,oms,registry_,
+        sources);
+    if (!rechecked || rechecked->size()!=internal->size())
+      return std::nullopt;
+    for (const auto& [key,report]:*internal) {
+      const auto found=rechecked->find(key);
+      if (found==rechecked->end() ||
+          !same_report(report,found->second))
+        return std::nullopt;
+    }
+  }
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       oms.journal_position()!=oms_cut) return std::nullopt;
   return pending;

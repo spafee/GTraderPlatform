@@ -95,6 +95,13 @@ public:
   [[nodiscard]] const std::optional<PairBindingV3>& route_binding() const noexcept {
     return route_binding_;
   }
+  // Read-only proof for a completed V3 pair; does not append or replay OMS.
+  [[nodiscard]] bool verifies_checkpoint(
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& buy_ingress,
+      const execution::ExecutionIngressJournal& sell_ingress,
+      const DurableIngressSourceRegistry& registry,
+      const DurableInternalPairRouteV1& route) const;
   [[nodiscard]] FlowStatus reconcile(
       oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& ingress);

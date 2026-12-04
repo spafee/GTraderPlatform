@@ -406,6 +406,48 @@ bool DurablePairRecovery::binding_prefix_matches() const {
   return read_exact(descriptor_,0,retained) && retained==expected &&
       same_file(descriptor_,path_);
 }
+bool DurablePairRecovery::verifies_checkpoint(
+    const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& buy_ingress,
+    const execution::ExecutionIngressJournal& sell_ingress,
+    const DurableIngressSourceRegistry& registry,
+    const DurableInternalPairRouteV1& route) const {
+  if (!healthy_ || !checkpointed_ || !route_binding_ ||
+      !scoped_binding_ || !binding_prefix_matches() ||
+      !buy_ingress.strict_trade_admission_enabled() ||
+      !sell_ingress.strict_trade_admission_enabled()) return false;
+  const auto& buy_id=binding_.buy_event;
+  const auto& sell_id=binding_.sell_event;
+  const auto& buy_stream=buy_ingress.stream();
+  const auto& sell_stream=sell_ingress.stream();
+  if (buy_stream.tenant_id!=buy_id.tenant_id ||
+      buy_stream.producer_id!=buy_id.producer_id ||
+      buy_stream.partition_key!=buy_id.partition_key ||
+      buy_stream.epoch!=scoped_binding_->buy_epoch ||
+      sell_stream.tenant_id!=sell_id.tenant_id ||
+      sell_stream.producer_id!=sell_id.producer_id ||
+      sell_stream.partition_key!=sell_id.partition_key ||
+      sell_stream.epoch!=scoped_binding_->sell_epoch) return false;
+  Fields checkpoint{}; checkpoint[0]=binding_.command_id;
+  const auto expected=encode(version_,2,checkpoint);
+  std::vector<std::uint8_t> retained(expected.size());
+  if (!read_exact(descriptor_,static_cast<off_t>(expected.size()),retained) ||
+      retained!=expected) return false;
+  const auto buy_fact=buy_ingress.ledger().find(buy_id);
+  const auto sell_fact=sell_ingress.ledger().find(sell_id);
+  const auto proof=[&] {
+    return binding_prefix_matches() && route.verifies(*route_binding_,oms,
+        registry,buy_ingress,sell_ingress) &&
+        buy_fact && sell_fact &&
+        route.verifies_report(*route_binding_,*buy_fact,true) &&
+        route.verifies_report(*route_binding_,*sell_fact,false);
+  };
+  if (!proof() || verify_confirmed_pair(oms,buy_ingress,sell_ingress,
+          binding_.admitted,buy_id,sell_id,binding_.command_id)!=
+          FlowStatus::Replay) return false;
+  return proof() && read_exact(descriptor_,
+      static_cast<off_t>(expected.size()),retained) && retained==expected;
+}
 FlowStatus DurablePairRecovery::reconcile(
     oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
