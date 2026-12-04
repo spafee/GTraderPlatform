@@ -84,6 +84,11 @@ int main() {
       manifest_path);
   assert(registry.healthy() && manifest);
   {
+    execution_flow::LegacyPairQuarantineV1 empty_inventory(
+        legacy_inventory_path);
+    assert(empty_inventory.healthy());
+  }
+  {
     oms::DurableReservationLedger oms(oms_path);
     ems::DurableRouteOutboxV1 outbox(route_path);
     ems::CrossingRouteOwnerV1 route_owner(route_owner_path);
@@ -248,6 +253,17 @@ int main() {
     std::filesystem::remove(legacy_path);
     std::filesystem::remove(legacy_v2_path);
     std::filesystem::remove(legacy_inventory_path);
+    const auto inventory_missing_without_legacy=
+        risk.discover_unreconciled_sources(oms,live_sources);
+    assert(inventory_missing_without_legacy.status==
+           risk::RiskSourceDiscoveryStatusV1::EvidenceUnavailable);
+    {
+      execution_flow::LegacyPairQuarantineV1 empty_inventory(
+          legacy_inventory_path);
+      assert(empty_inventory.healthy());
+    }
+    const auto v3_only=risk.discover_unreconciled_sources(oms,live_sources);
+    assert(v3_only.status==risk::RiskSourceDiscoveryStatusV1::Ready);
     assert(risk.discover_unreconciled(oms,*sources));
     assert(oms.reserve_external(6,1,1001,1,6001,21)==
            oms::Status::NoCapacity);
