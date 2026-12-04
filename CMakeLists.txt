@@ -218,6 +218,16 @@ target_include_directories(gtrader_risk_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/risk/include")
 target_link_libraries(gtrader_risk_sim PUBLIC
   gtrader_contracts gtrader_execution_flow)
+add_library(gtrader_crossing_recovery STATIC
+  applications/crossing_recovery/src/joint_economic_handoff_v1.cpp)
+target_include_directories(gtrader_crossing_recovery PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing_recovery/include")
+target_link_libraries(gtrader_crossing_recovery PUBLIC
+  gtrader_risk_sim gtrader_settlement_handoff)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_crossing_recovery PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_risk_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -765,7 +775,7 @@ if(BUILD_TESTING)
     tests/crossing_external_residual_test.cpp)
   target_link_libraries(gtrader_crossing_external_residual_test PRIVATE
     gtrader_gateway_sim gtrader_position_projection
-    gtrader_settlement_handoff)
+    gtrader_settlement_handoff gtrader_crossing_recovery)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_crossing_external_residual_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
