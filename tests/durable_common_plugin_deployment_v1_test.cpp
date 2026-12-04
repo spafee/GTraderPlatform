@@ -363,7 +363,8 @@ bool verify_rollback_worker(uid_t user,gid_t group,const fs::path& dir,
       data/"worker.gqp2";
   const auto fence=unresolved ? dir/"worker-unresolved-fence.gqf2" :
       dir/"worker-fence.gqf2";
-  const bool configured=recovered.enable_recovered_history(4096) &&
+  const bool configured=recovered.enable_fresh_candidates(4096) &&
+      recovered.enable_recovered_history(4096) &&
       recovered.configure_common_plugin({paths,module,helper,gqp,fence});
   const auto started=configured ? recovered.start() :
       StrategyQuoteStartStatusV1::InvalidConfig;
