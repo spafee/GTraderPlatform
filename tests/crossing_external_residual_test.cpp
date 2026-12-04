@@ -7,6 +7,7 @@
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
+#include <gtrader/crossing_recovery/joint_economic_handoff_v1.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -126,7 +127,8 @@ int main() {
           dir/"premature-position.gpc2",80);
       const std::vector<const execution::ExecutionIngressJournal*> live_sources{
           (*sources)[0].get(),(*sources)[1].get(),(*sources)[2].get()};
-      assert(!premature.capture(1,*manifest,registry,oms,{},live_sources));
+      assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+          1,risk,oms,*manifest,registry,live_sources,premature));
       assert((*sources)[0]->classify_raw_trade().ack==
              execution::AckLevel::BusinessApplied);
       assert((*sources)[1]->commit_raw_trade(sell_fill).status==
@@ -220,6 +222,22 @@ int main() {
              execution::IngressAppendStatus::RawDurable);
       assert(external.classify_raw_trade().ack==
              execution::AckLevel::BusinessApplied);
+      {
+        execution::ExecutionIngressJournal buy_source(internal_path,
+            internal_stream,{},execution::IngressOpenMode::RecoverExisting,{},
+            admission_check);
+        execution::ExecutionIngressJournal sell_source(sell_path,
+            sell_stream,{},execution::IngressOpenMode::RecoverExisting,{},
+            admission_check);
+        assert(buy_source.healthy() && sell_source.healthy());
+        const std::vector<const execution::ExecutionIngressJournal*>
+            before_consumption{&buy_source,&sell_source,&external};
+        positions::DurablePositionCheckpointV2 early(
+            dir/(part==0 ? "early-first.gpc2" : "early-second.gpc2"),
+            82+part);
+        assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+            1,risk,oms,*manifest,registry,before_consumption,early));
+      }
       assert(risk::ExternalFillReconcilerV1::apply(risk,oms,external,
           admission->token,6002,30+part,*report)==
           risk::FillReconcileStatusV1::Applied);
@@ -288,13 +306,47 @@ int main() {
     const std::vector<const execution::ExecutionIngressJournal*> source_ptrs{
         (*all_sources)[0].get(),(*all_sources)[1].get(),
         (*all_sources)[2].get()};
+    const auto route_file=execution_flow::internal_pair_route_path(
+        internal_route_directory,1,9001);
+    const auto revoked_file=dir/"revoked-during-position.gir";
+    bool revoked_during_sync=false;
+    positions::DurablePositionCheckpointV2 raced(dir/"raced-position.gpc2",
+        83,positions::PositionCheckpointOpenModeV2::CreateIfMissing,
+        [&](int descriptor) {
+          if (!revoked_during_sync) {
+            std::filesystem::rename(route_file,revoked_file);
+            std::filesystem::copy_file(revoked_file,route_file);
+            revoked_during_sync=true;
+          }
+          return ::fsync(descriptor);
+        });
+    assert(raced.healthy());
+    assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk,oms,*manifest,registry,source_ptrs,raced));
+    assert(revoked_during_sync);
+    std::filesystem::remove(route_file);
+    std::filesystem::rename(revoked_file,route_file);
+    assert(crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,raced));
     positions::DurablePositionCheckpointV2 checkpoint(dir/"position.gpc2",81);
-    assert(checkpoint.healthy() && checkpoint.capture(1,*manifest,registry,
-        oms,{},source_ptrs));
-    assert(checkpoint.verify(*manifest,registry,oms,{},source_ptrs));
-    const auto handoff=settlement::SettlementFactHandoffV1::read(*manifest,
-        registry,oms,checkpoint,{},source_ptrs,{});
-    assert(handoff && handoff->lines().size()==4);
+    assert(checkpoint.healthy());
+    const auto handoff=crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk,oms,*manifest,registry,source_ptrs,checkpoint);
+    assert(handoff && handoff->settlement.lines().size()==4);
+    const auto replay=crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,checkpoint);
+    assert(replay && replay->settlement.lines().size()==4 &&
+           replay->risk_cut==handoff->risk_cut &&
+           replay->oms_cut==handoff->oms_cut);
+    const auto saved=dir/"saved-after-checkpoint.gir";
+    std::filesystem::rename(route_file,saved);
+    std::filesystem::copy_file(saved,route_file);
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,checkpoint));
+    std::filesystem::remove(route_file);
+    std::filesystem::rename(saved,route_file);
+    assert(crossing_recovery::JointEconomicHandoffV1::read(
+        risk,oms,*manifest,registry,source_ptrs,checkpoint));
   }
   std::filesystem::remove_all(dir);
 }
