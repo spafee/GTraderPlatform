@@ -126,11 +126,12 @@ bool read_frame(int fd,std::uint64_t offset,Frame& frame) noexcept {
 } // namespace
 
 CrossingRouteOwnerV1::CrossingRouteOwnerV1(std::filesystem::path path,
-    CrossingRouteOwnerOpenModeV1 mode,std::function<int(int)> sync)
+    CrossingRouteOwnerOpenModeV1 mode,std::function<int(int)> sync,
+    std::optional<CrossingRouteRegistryIdentityV1> expected)
     :path_(std::move(path)),owner_pid_(::getpid()),
      sync_(sync?std::move(sync):std::function<int(int)>(::fsync)) {
   bool created=false;
-  if (mode==CrossingRouteOwnerOpenModeV1::CreateIfMissing) {
+  if (mode==CrossingRouteOwnerOpenModeV1::CreateIfMissing && !expected) {
     fd_=::open(path_.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if (fd_>=0) created=true;
     else if (errno!=EEXIST) return;
@@ -145,7 +146,12 @@ CrossingRouteOwnerV1::CrossingRouteOwnerV1(std::filesystem::path path,
                                     CrossingRouteOwnerStatusV1::IoError;
     return;
   }
-  if (!same_file(fd_,path_) || (created && !sync_parent(path_))) return;
+  struct stat info{};
+  if (!same_file(fd_,path_) || ::fstat(fd_,&info)!=0 ||
+      (expected &&
+       (static_cast<std::uint64_t>(info.st_dev)!=expected->device ||
+        static_cast<std::uint64_t>(info.st_ino)!=expected->inode)) ||
+      (created && !sync_parent(path_))) return;
   recover();
 }
 CrossingRouteOwnerV1::~CrossingRouteOwnerV1() {
@@ -192,7 +198,8 @@ bool CrossingRouteOwnerV1::bytes_match() const noexcept {
 CrossingRouteChoiceStatusV1 CrossingRouteOwnerV1::choose(
     std::uint64_t tenant,std::uint64_t reservation,
     CrossingRouteKindV1 kind,std::uint64_t plan_id) {
-  if (!healthy() || !tenant || !reservation || !plan_id ||
+  std::lock_guard lock(operation_mutex_);
+  if (!healthy_unlocked() || !tenant || !reservation || !plan_id ||
       (kind!=CrossingRouteKindV1::Gro1 && kind!=CrossingRouteKindV1::Gro2))
     return CrossingRouteChoiceStatusV1::Unavailable;
   const auto key=std::pair{tenant,reservation};
@@ -219,7 +226,7 @@ CrossingRouteChoiceStatusV1 CrossingRouteOwnerV1::choose(
   }
   frames_.push_back(frame);
   choices_.emplace(key,Choice{kind,plan_id});
-  if (!healthy()) {
+  if (!healthy_unlocked()) {
     status_=CrossingRouteOwnerStatusV1::IoError;
     return CrossingRouteChoiceStatusV1::Unavailable;
   }
@@ -227,7 +234,12 @@ CrossingRouteChoiceStatusV1 CrossingRouteOwnerV1::choose(
 }
 std::optional<CrossingRouteWitnessV1> CrossingRouteOwnerV1::capture(
     std::uint64_t tenant,std::uint64_t reservation) const noexcept {
-  if (!healthy()) return std::nullopt;
+  std::lock_guard lock(operation_mutex_);
+  return capture_unlocked(tenant,reservation);
+}
+std::optional<CrossingRouteWitnessV1> CrossingRouteOwnerV1::capture_unlocked(
+    std::uint64_t tenant,std::uint64_t reservation) const noexcept {
+  if (!healthy_unlocked()) return std::nullopt;
   const auto found=choices_.find({tenant,reservation});
   if (found==choices_.end()) return std::nullopt;
   struct stat info{};
@@ -239,7 +251,8 @@ std::optional<CrossingRouteWitnessV1> CrossingRouteOwnerV1::capture(
 }
 bool CrossingRouteOwnerV1::matches(
     const CrossingRouteWitnessV1& witness) const noexcept {
-  const auto current=capture(witness.tenant,witness.reservation);
+  std::lock_guard lock(operation_mutex_);
+  const auto current=capture_unlocked(witness.tenant,witness.reservation);
   return current && current->plan_id==witness.plan_id &&
       current->kind==witness.kind && current->device==witness.device &&
       current->inode==witness.inode &&
@@ -248,7 +261,8 @@ bool CrossingRouteOwnerV1::matches(
 }
 bool CrossingRouteOwnerV1::matches_prefix(
     const CrossingRouteWitnessV1& witness) const noexcept {
-  if (!healthy() || !witness.tenant || !witness.reservation ||
+  std::lock_guard lock(operation_mutex_);
+  if (!healthy_unlocked() || !witness.tenant || !witness.reservation ||
       !witness.plan_id || witness.byte_size==0 ||
       witness.byte_size%Frame{}.size()!=0 ||
       witness.byte_size>frames_.size()*Frame{}.size()) return false;

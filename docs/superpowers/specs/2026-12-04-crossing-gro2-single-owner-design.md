@@ -34,6 +34,11 @@ GRO2 route for that same hold without a second reserve.
    publication. No direct route API may bypass it in the Crossing flow.
    Recovery reopens the registry before either outbox; an uncertain ownership
    write blocks both choices instead of letting each choose independently.
+   The fsynced handoff retains the ownership registry device/inode and exact
+   choice prefix. Any recovered adapter must reopen that expected identity;
+   a new registry at the same pathname cannot validate an old handoff. If a
+   path replacement occurs before any handoff, the old instance cannot issue
+   one, so the abandoned choice grants no send authority.
 3. Add an additive GRO2 Ready version that references this Crossing handoff
    by identity and exact cut. Preserve existing V1–V6 decoding and claim
    behavior. A new typed outbox entry point verifies the handoff and original
