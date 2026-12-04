@@ -671,6 +671,63 @@ std::optional<std::pair<std::uint64_t,std::uint64_t>> directory_identity(
   return std::pair{static_cast<std::uint64_t>(info.st_dev),
                    static_cast<std::uint64_t>(info.st_ino)};
 }
+std::optional<std::vector<std::uint64_t>> internal_directory_cut(
+    const std::filesystem::path& path) {
+  struct stat before{},after{};
+  if (::lstat(path.c_str(),&before)!=0 || !S_ISDIR(before.st_mode))
+    return std::nullopt;
+  std::vector<std::uint64_t> result{
+      static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino)};
+#ifdef __APPLE__
+  result.insert(result.end(),{
+      static_cast<std::uint64_t>(before.st_mtimespec.tv_sec),
+      static_cast<std::uint64_t>(before.st_mtimespec.tv_nsec),
+      static_cast<std::uint64_t>(before.st_ctimespec.tv_sec),
+      static_cast<std::uint64_t>(before.st_ctimespec.tv_nsec)});
+#else
+  result.insert(result.end(),{
+      static_cast<std::uint64_t>(before.st_mtim.tv_sec),
+      static_cast<std::uint64_t>(before.st_mtim.tv_nsec),
+      static_cast<std::uint64_t>(before.st_ctim.tv_sec),
+      static_cast<std::uint64_t>(before.st_ctim.tv_nsec)});
+#endif
+  std::error_code error;
+  std::vector<std::filesystem::path> paths;
+  for (std::filesystem::directory_iterator it(path,error),end;
+       !error && it!=end;it.increment(error)) paths.push_back(it->path());
+  if (error) return std::nullopt;
+  std::sort(paths.begin(),paths.end());
+  result.push_back(paths.size());
+  for (const auto& item:paths) {
+    const auto identity=stable_identity_of_legacy(item);
+    if (!identity) return std::nullopt;
+    const auto name=item.filename().string();
+    result.push_back(name.size());
+    result.push_back(crc(reinterpret_cast<const std::uint8_t*>(name.data()),
+                         name.size()));
+    result.insert(result.end(),{identity->entry.device,identity->entry.inode,
+        identity->entry.byte_size,identity->entry.crc32,
+        static_cast<std::uint64_t>(identity->mtime_sec),
+        static_cast<std::uint64_t>(identity->mtime_nsec),
+        static_cast<std::uint64_t>(identity->ctime_sec),
+        static_cast<std::uint64_t>(identity->ctime_nsec)});
+  }
+  if (::lstat(path.c_str(),&after)!=0 || !S_ISDIR(after.st_mode) ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_mtime!=after.st_mtime || before.st_ctime!=after.st_ctime)
+    return std::nullopt;
+#ifdef __APPLE__
+  if (before.st_mtimespec.tv_nsec!=after.st_mtimespec.tv_nsec ||
+      before.st_ctimespec.tv_nsec!=after.st_ctimespec.tv_nsec)
+    return std::nullopt;
+#else
+  if (before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec ||
+      before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec)
+    return std::nullopt;
+#endif
+  return result;
+}
 
 std::optional<InternalFacts> verified_internal_pair_facts(
     const std::filesystem::path& pair_directory,
@@ -2649,6 +2706,17 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_sources(
       if (!identity || !wal) return std::nullopt;
       cut.insert(cut.end(),{identity->device,identity->inode,
           wal->first,wal->second,source->last_durable_sequence()});
+    }
+    if (internal_pair_directory_.empty()) {
+      cut.push_back(0);
+    } else {
+      const auto pairs=internal_directory_cut(internal_pair_directory_);
+      const auto routes=internal_directory_cut(internal_route_directory_);
+      if (!pairs || !routes) return std::nullopt;
+      cut.push_back(pairs->size());
+      cut.insert(cut.end(),pairs->begin(),pairs->end());
+      cut.push_back(routes->size());
+      cut.insert(cut.end(),routes->begin(),routes->end());
     }
     return cut;
   };
