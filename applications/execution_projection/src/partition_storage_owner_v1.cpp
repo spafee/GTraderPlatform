@@ -314,8 +314,11 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
   if (request.kind==PartitionStorageRequestKindV1::RouteReady && config_.route) {
     const auto budget=config_.route->live_candidate_bytes;
     const auto bytes=live_candidate ? live_candidate->prefix_size() : 0;
-    const bool promoted=request.promoted_candidate.has_value() ||
-                        request.raw_candidate.has_value();
+    const bool promoted=request.promoted_candidate.has_value();
+    const bool common=request.common_candidate.has_value();
+    if ((promoted && common) ||
+        (request.raw_candidate.has_value()!=(promoted || common)))
+      return finish(PartitionStorageSubmitStatusV1::Invalid);
     if (promoted) {
       const auto& wiring=*config_.route;
       if (live_candidate || !request.route_permit ||
@@ -331,6 +334,22 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
           request.promoted_candidate->prefix_size()>budget ||
           request.raw_candidate->prefix_size()>
               budget-request.promoted_candidate->prefix_size())
+        return finish(PartitionStorageSubmitStatusV1::Invalid);
+    } else if (common) {
+      const auto& wiring=*config_.route;
+      if (live_candidate || !request.route_permit ||
+          request.candidate_index==std::numeric_limits<std::size_t>::max() ||
+          !budget || wiring.common_path.empty() ||
+          !wiring.common_binding || wiring.common_approval_paths.empty() ||
+          wiring.common_module_path.empty() || wiring.common_helper_path.empty() ||
+          !request.common_candidate->matches_candidate(
+              request.candidate_index+1,
+              request.route_permit->ack().record.command.intent) ||
+          !request.common_candidate->prefix_size() ||
+          !request.raw_candidate->prefix_size() ||
+          request.common_candidate->prefix_size()>budget ||
+          request.raw_candidate->prefix_size()>
+              budget-request.common_candidate->prefix_size())
         return finish(PartitionStorageSubmitStatusV1::Invalid);
     } else if ((budget!=0)!=(live_candidate!=nullptr) ||
                (budget && (!bytes || bytes>budget))) {
@@ -429,6 +448,22 @@ AsyncPartitionStorageOwnerV1::try_submit_promoted_route_ready(
   request.id=plan_id;
   request.route_permit=permit;
   request.promoted_candidate=promoted;
+  request.raw_candidate=raw;
+  request.candidate_index=candidate_index;
+  request.expected_session=expected_session;
+  return enqueue(std::move(request));
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::try_submit_common_plugin_route_ready(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session,
+    const TrustedCommon& common,const TrustedRaw& raw) noexcept {
+  Request request{};
+  request.kind=PartitionStorageRequestKindV1::RouteReady;
+  request.id=plan_id;
+  request.route_permit=permit;
+  request.common_candidate=common;
   request.raw_candidate=raw;
   request.candidate_index=candidate_index;
   request.expected_session=expected_session;
@@ -781,7 +816,10 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                 wiring.decision_config,wiring.live_candidate_bytes,
                 wiring.approved_rollout,wiring.recovered_history,
                 wiring.promotion_path,wiring.promotion_binding,
-                wiring.promotion_recovered_history},
+                wiring.promotion_recovered_history,
+                wiring.common_path,wiring.common_module_path,
+                wiring.common_helper_path,wiring.common_fence_path,
+                wiring.common_approval_paths,wiring.common_binding},
             manifest_,registry_);
       } else {
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(
@@ -994,7 +1032,12 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!route_outbox || !request.route_permit || !config_.route) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
-          const auto result=request.promoted_candidate && request.raw_candidate ?
+          const auto result=request.common_candidate && request.raw_candidate ?
+              route_outbox->enqueue_common_plugin_ready(request.id,
+                  *request.route_permit,request.candidate_index,
+                  request.expected_session,*request.common_candidate,
+                  *request.raw_candidate) :
+              request.promoted_candidate && request.raw_candidate ?
               route_outbox->enqueue_promoted_ready(request.id,
                   *request.route_permit,request.candidate_index,
                   request.expected_session,*request.promoted_candidate,

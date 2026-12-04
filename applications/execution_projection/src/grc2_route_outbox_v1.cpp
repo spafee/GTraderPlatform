@@ -150,7 +150,13 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
       source.promotion_binding || source.promotion_recovered_history;
   const auto promoted_ready=wal_.has_ready_version(
       ems::kGro2PromotedProofVersion);
+  const auto common_ready=wal_.has_ready_version(
+      ems::kGro2CommonPluginProofVersion);
   if (!promoted_ready || (*promoted_ready && !promotion_configured))
+    return false;
+  if (!common_ready || (*common_ready &&
+      (source.common_path.empty() || source.common_approval_paths.empty() ||
+       source.common_module_path.empty() || source.common_helper_path.empty())))
     return false;
   if (!promotion_configured) return true;
   if (!*promoted_ready && !source.promotion_recovered_history)
@@ -607,9 +613,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
-  if (ready->version==ems::kGro2CommonPluginProofVersion)
-    return std::nullopt;
   const bool promoted=ready->version==ems::kGro2PromotedProofVersion;
+  const bool common=ready->version==ems::kGro2CommonPluginProofVersion;
   if (decisions_ && decisions_->requires_rollout() &&
       ready->version!=ems::kGro2LiveProofVersion)
     return std::nullopt;
@@ -655,7 +660,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
         f[9],f[10],static_cast<contracts::Side>(f[11]),
         std::bit_cast<std::int64_t>(f[12]),f[46]};
   }
-  const bool requires_live=ready->version==ems::kGro2LiveProofVersion || promoted;
+  const bool requires_live=ready->version==ems::kGro2LiveProofVersion ||
+      promoted || common;
   if (ready->version!=3 && !requires_live) return std::nullopt;
   // Historical V4 Unknown evidence can validate facts within the durable
   // source prefix. New economic reports require the active proof.
@@ -665,7 +671,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   const auto cut=registry_.capture_cut();
   const auto manifest_file=manifest_.file_identity();
   if (!plan_id || f[0]!=plan_id || !f[46] ||
-      (promoted ? !f[47] : f[47]) ||
+      ((promoted || common) ? !f[47] : f[47]) ||
       grc2_path_!=anchor_.journal_path() ||
       f[41]!=trading_sim::grc2_path_hash_v1(grc2_path_) ||
       !ingress_.healthy() || !ingress_.path_identity_matches() ||
@@ -747,6 +753,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   const auto index=static_cast<std::size_t>(f[26]-1);
   std::optional<strategy_sim::DurableCandidateReceiptV1> candidate;
   std::optional<strategy_sim::PromotedRouteEvidenceV1> promoted_evidence;
+  std::optional<strategy_sim::CommonPluginRouteEvidenceV1> common_evidence;
   const bool recovered_candidate=requires_live && recovery_history_ &&
       report_sequence==source.prefix.sequence && report_sequence<=recovery_source_sequence_;
   const auto read_recovered_promoted=[&]()
@@ -767,7 +774,37 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     return strategy_sim::read_recovered_route_evidence_v1(
         *raw,*promotion,live.config,f[26]);
   };
-  if (promoted) {
+  const auto read_common=[&]()
+      ->std::optional<strategy_sim::CommonPluginRouteEvidenceV1> {
+    if (!live_candidates_) return std::nullopt;
+    const auto& live=*live_candidates_;
+    const auto retained=common_proofs_.find(plan_id);
+    if (retained!=common_proofs_.end() && live.common_binding) {
+      const auto current=strategy_sim::read_common_plugin_route_evidence_v1(
+          live.common_path,*live.common_binding,live.config,
+          live.reference_path,live.common_approval_paths,
+          live.common_module_path,live.common_helper_path,
+          retained->second.common,retained->second.raw);
+      if (current) return current;
+    }
+    if (!live.recovered_history || live.common_fence_path.empty())
+      return std::nullopt;
+    const auto raw=strategy_sim::DurableQuoteDecisionV1::
+        read_recovered_history_prefix(live.decision_path,live.config,
+            reference_.evidence(),*live.recovered_history);
+    if (!raw || !live.recovered_history->writer_active()) return std::nullopt;
+    return strategy_sim::read_fenced_common_plugin_route_evidence_v1(
+        *raw,live.common_path,live.common_fence_path,live.config,
+        live.common_approval_paths,live.common_module_path,
+        live.common_helper_path,f[26]);
+  };
+  if (common) {
+    common_evidence=read_common();
+    if (!common_evidence ||
+        common_evidence->common_plugin_fingerprint!=f[47])
+      return std::nullopt;
+    candidate=common_evidence->decision;
+  } else if (promoted) {
     if (recovered_candidate) {
       promoted_evidence=read_recovered_promoted();
     } else if (live_candidates_ &&
@@ -813,7 +850,11 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       !ingress_.validates_complete_prefix_cut(source.prefix) ||
       !anchor_.verifies_witnessed_ack(ack))
     return std::nullopt;
-  if (promoted && !recovered_candidate) {
+  if (common) {
+    const auto after=read_common();
+    if (!after || !same_common_evidence(*after,*common_evidence))
+      return std::nullopt;
+  } else if (promoted && !recovered_candidate) {
     const auto retained=promoted_proofs_.find(plan_id);
     if (retained==promoted_proofs_.end() || !live_candidates_ ||
         !live_candidates_->promotion_binding) return std::nullopt;
@@ -833,7 +874,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (!current || current->version!=ready->version ||
       current->fields!=ready->fields) return std::nullopt;
   if (evidence) {
-    if (!decisions_ && !recovered_candidate) return std::nullopt;
+    if (!decisions_ && !recovered_candidate && !common)
+      return std::nullopt;
     auto gro2=wal_.capture_unknown(plan_id);
     if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready->version ||
         !ingress_.validates_complete_prefix_cut(source.prefix) ||
@@ -843,7 +885,13 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       return std::nullopt;
     evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});
   }
-  if (promoted && recovered_candidate) {
+  if (common) {
+    const auto after=read_common();
+    if (!after || !same_common_evidence(*after,*common_evidence)) {
+      if (evidence) evidence->reset();
+      return std::nullopt;
+    }
+  } else if (promoted && recovered_candidate) {
     const auto after=read_recovered_promoted();
     if (!after || !same_promoted_evidence(*after,*promoted_evidence)) {
       if (evidence) evidence->reset();

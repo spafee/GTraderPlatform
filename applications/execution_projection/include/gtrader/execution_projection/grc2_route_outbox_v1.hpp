@@ -29,6 +29,7 @@ struct Grc2LiveCandidateSourceV1 {
   std::optional<strategy_sim::RecoveredPluginDecisionHistoryProofV1>
       promotion_recovered_history{};
   std::filesystem::path common_path{},common_module_path{},common_helper_path{};
+  std::filesystem::path common_fence_path{};
   std::vector<std::filesystem::path> common_approval_paths{};
   std::optional<strategy_sim::CommonPluginDecisionHeaderV1> common_binding{};
 };
