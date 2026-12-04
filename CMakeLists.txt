@@ -761,6 +761,17 @@ if(BUILD_TESTING)
   add_test(NAME durable_route_outbox_v1
     COMMAND gtrader_durable_route_outbox_v1_test)
 
+  add_executable(gtrader_crossing_external_residual_test
+    tests/crossing_external_residual_test.cpp)
+  target_link_libraries(gtrader_crossing_external_residual_test PRIVATE
+    gtrader_gateway_sim gtrader_position_projection)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_crossing_external_residual_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME crossing_external_residual_v1
+    COMMAND gtrader_crossing_external_residual_test)
+
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)
   target_link_libraries(gtrader_durable_risk_journal_v1_test PRIVATE
