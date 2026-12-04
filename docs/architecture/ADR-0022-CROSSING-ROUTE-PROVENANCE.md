@@ -163,11 +163,14 @@ Historical GTB V1/V2 without independently verifiable route provenance must
 be inventoried as `NeedsReconciliation`, with the original WAL retained.
 `LegacyPairQuarantineV1` records the normalized source path, device/inode,
 length and CRC in an additive LPQ1 journal and revalidates that identity on
-restart. The shared Risk scan reads LPQ1 only to expose a blocker-only
-`NeedsReconciliation` result. LPQ1 does not migrate the pair, apply OMS,
-establish a route, or unblock Risk/Position/Settlement publication. A future
-versioned disposition proof is required before any quarantined legacy source
-can leave the fail-closed state.
+restart. Each decoded entry exposes the original GTB version and the explicit
+`LegacyPairDispositionV1::NeedsReconciliation` reason. This disposition is a
+blocker, not proof that the old pair was routed or applied. LPQ1 does not
+migrate the pair, apply OMS, establish a route, or unblock Risk/Position/
+Settlement publication. A future versioned disposition proof is required
+before any quarantined legacy source can leave the fail-closed state; without
+independent route evidence no such proof may be synthesized from the pair's
+self-asserted binding or its OMS command ID.
 
 ## Rejected approaches
 

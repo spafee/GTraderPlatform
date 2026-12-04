@@ -14,12 +14,19 @@ enum class LegacyPairQuarantineStatusV1 : std::uint8_t {
   Appended, Replay, InvalidLegacyPair, IdentityChanged, IoError, Corrupt
 };
 
+enum class LegacyPairDispositionV1 : std::uint8_t {
+  NeedsReconciliation
+};
+
 struct LegacyPairQuarantineEntryV1 {
   std::filesystem::path original_path;
   std::uint64_t device{};
   std::uint64_t inode{};
   std::uint64_t byte_size{};
   std::uint32_t crc32{};
+  std::uint16_t pair_version{};
+  LegacyPairDispositionV1 disposition{
+      LegacyPairDispositionV1::NeedsReconciliation};
 };
 
 struct LegacyPairQuarantineFileCutV1 {
@@ -56,8 +63,9 @@ public:
   [[nodiscard]] bool still_valid() const;
 };
 
-// Append-only operator-reconciliation inventory for GTB V1/V2. This records
-// provenance that is missing; it never upgrades a legacy pair or applies OMS.
+// Append-only disposition inventory for GTB V1/V2. Every record is a
+// blocker-only NeedsReconciliation disposition bound to the exact source
+// identity. It never upgrades a legacy pair or applies OMS.
 class LegacyPairQuarantineV1 {
   std::filesystem::path path_;
   int descriptor_{-1};

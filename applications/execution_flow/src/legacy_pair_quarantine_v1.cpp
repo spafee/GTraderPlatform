@@ -217,7 +217,8 @@ std::optional<LegacyPairQuarantineEntryV1> inspect_file(
   return LegacyPairQuarantineEntryV1{path,
       static_cast<std::uint64_t>(opened.st_dev),
       static_cast<std::uint64_t>(opened.st_ino),size,
-      crc32(bytes.data(),bytes.size())};
+      crc32(bytes.data(),bytes.size()),version,
+      LegacyPairDispositionV1::NeedsReconciliation};
 }
 std::vector<std::uint8_t> encode(
     const LegacyPairQuarantineEntryV1& entry) {
@@ -307,6 +308,8 @@ void LegacyPairQuarantineReaderV1::recover() {
     DurablePairRecovery pair(entry.original_path,std::nullopt,
         PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy() || pair.route_binding()) return;
+    entry.pair_version=pair.version();
+    entry.disposition=LegacyPairDispositionV1::NeedsReconciliation;
     recovered_entries.push_back(std::move(entry));
     cursor+=length;
   }

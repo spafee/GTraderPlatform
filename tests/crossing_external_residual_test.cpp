@@ -230,6 +230,12 @@ int main() {
            quarantined.legacy_blockers.size()==2);
     assert(quarantined.legacy_blockers[0].original_path==legacy_path &&
            quarantined.legacy_blockers[1].original_path==legacy_v2_path);
+    assert(quarantined.legacy_blockers[0].pair_version==1 &&
+           quarantined.legacy_blockers[1].pair_version==2);
+    assert(quarantined.legacy_blockers[0].disposition==
+               execution_flow::LegacyPairDispositionV1::NeedsReconciliation &&
+           quarantined.legacy_blockers[1].disposition==
+               execution_flow::LegacyPairDispositionV1::NeedsReconciliation);
     assert(!risk.discover_unreconciled(oms,*sources));
     assert(!risk.discover_unreconciled_cancels(oms,*sources));
     risk::DurableRiskConsumerCheckpointV1 blocked_risk_cut(
