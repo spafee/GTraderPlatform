@@ -2183,6 +2183,7 @@ std::optional<std::vector<PendingExternalFillV1>>
 DurableQuantityRiskLedgerV1::discover_unreconciled(
     const oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   std::vector<const execution::ExecutionIngressJournal*> observed;
   observed.reserve(sources.size());
   for (const auto& source:sources) observed.push_back(source.get());
@@ -2193,6 +2194,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
     const oms::DurableReservationLedger& oms,
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
@@ -2340,6 +2342,7 @@ std::optional<std::vector<PendingExternalCancelV1>>
 DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     const oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   std::vector<const execution::ExecutionIngressJournal*> observed;
   observed.reserve(sources.size());
   for (const auto& source:sources) observed.push_back(source.get());
@@ -2350,6 +2353,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     const oms::DurableReservationLedger& oms,
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
