@@ -11,6 +11,7 @@ enum class Gro2KindV1 : std::uint16_t { Ready=1,Unknown=2 };
 inline constexpr std::uint16_t kGro2LiveProofVersion=4;
 inline constexpr std::uint16_t kGro2PromotedProofVersion=5;
 inline constexpr std::uint16_t kGro2CommonPluginProofVersion=6;
+inline constexpr std::uint16_t kGro2CrossingProofVersion=7;
 struct Gro2RecordV1 {
   Gro2KindV1 kind{Gro2KindV1::Ready};
   // V1: GRC1 empty-source route; V2: GRC1 plus expected Gateway session;
@@ -22,6 +23,9 @@ struct Gro2RecordV1 {
   // field 47. It does not itself authorize a fresh route or Gateway claim.
   // V6 uses the same layout but field 47 identifies a distinct GQP2 proof.
   // Its route and claim checks must never interpret that field as GQP1.
+  // V7 is a disjoint Crossing Ready: 0..12 encode the original plan,
+  // 13..17 bind CHH1, 18..21 select one external stream from the three-source
+  // manifest, and 46 binds the expected venue session. 22..45 and 47 are zero.
   // Decoding any version grants no Gateway claim authority.
   std::uint16_t version{1};
   std::array<std::uint64_t,48> fields{};

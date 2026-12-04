@@ -9,10 +9,22 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <vector>
 namespace gtrader::oms {
 // In-memory single-process OMS quantity authority simulator; not durable.
 using Side = contracts::Side;
 enum class Route : std::uint8_t { External=1, Internal=2 };
+enum class ExternalRouteKindV1 : std::uint8_t { Gro1=1, Gro2=2 };
+struct ExternalRouteChoiceV1 {
+  ExternalRouteKindV1 kind{ExternalRouteKindV1::Gro1};
+  std::uint64_t plan_id{};
+  bool operator==(const ExternalRouteChoiceV1&) const = default;
+};
+struct ScopedExternalRouteChoiceV1 {
+  std::uint64_t tenant{},reservation{};
+  ExternalRouteChoiceV1 choice{};
+  bool operator==(const ScopedExternalRouteChoiceV1&) const = default;
+};
 enum class Status : std::uint8_t {
   Ok, Replay, Invalid, NotFound, StaleRevision, NoCapacity,
   ReservationExists, ReservationNotFound, PairMismatch, IdempotencyConflict,
@@ -65,6 +77,7 @@ class ReservationLedger {
   mutable std::mutex mutex_;
   std::map<Key,View> orders_;
   std::map<Key,Hold> holds_; // persistent tombstone after release
+  std::map<Key,ExternalRouteChoiceV1> external_route_choices_;
   std::map<Key,Fill> fills_;
   std::map<ScopedKey,std::pair<std::uint64_t,std::uint64_t>> external_fills_;
   std::map<ScopedKey,std::uint64_t> reversed_external_executions_;
@@ -195,6 +208,47 @@ public:
     o->external+=lots;
     holds_.emplace(Key{tenant,reservation},Hold{order,revision,lots,0,Route::External});
     return done(cmd,Status::Ok);
+  }
+  Status reserve_crossing_external(std::uint64_t command_id,
+      std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
+      std::uint64_t reservation,std::uint64_t lots,
+      ExternalRouteKindV1 kind,std::uint64_t plan_id) {
+    std::lock_guard lock(mutex_);
+    const Command cmd{command_id,tenant,19,order,revision,
+        static_cast<std::uint64_t>(kind),plan_id,reservation,0,lots};
+    if (auto old=replay(cmd)) return *old;
+    if (!command_id || !tenant || !reservation || !lots || !plan_id ||
+        (kind!=ExternalRouteKindV1::Gro1 &&
+         kind!=ExternalRouteKindV1::Gro2)) return done(cmd,Status::Invalid);
+    auto* o=find(tenant,order);
+    if (!o) return done(cmd,Status::NotFound);
+    if (o->order.revision!=revision) return done(cmd,Status::StaleRevision);
+    if (holds_.contains({tenant,reservation}) ||
+        external_route_choices_.contains({tenant,reservation}))
+      return done(cmd,Status::ReservationExists);
+    if (o->available()<lots) return done(cmd,Status::NoCapacity);
+    o->external+=lots;
+    holds_.emplace(Key{tenant,reservation},
+                   Hold{order,revision,lots,0,Route::External});
+    external_route_choices_.emplace(Key{tenant,reservation},
+                                    ExternalRouteChoiceV1{kind,plan_id});
+    return done(cmd,Status::Ok);
+  }
+  [[nodiscard]] std::optional<ExternalRouteChoiceV1> external_route_choice(
+      std::uint64_t tenant,std::uint64_t reservation) const {
+    std::lock_guard lock(mutex_);
+    const auto found=external_route_choices_.find({tenant,reservation});
+    return found==external_route_choices_.end() ? std::nullopt :
+                                                 std::optional{found->second};
+  }
+  [[nodiscard]] std::vector<ScopedExternalRouteChoiceV1>
+  crossing_external_choices() const {
+    std::lock_guard lock(mutex_);
+    std::vector<ScopedExternalRouteChoiceV1> result;
+    result.reserve(external_route_choices_.size());
+    for (const auto& [key,choice]:external_route_choices_)
+      result.push_back({key.first,key.second,choice});
+    return result;
   }
   // Atomic both-leg hold. Only allocation; NEVER a real trade or compliance approval.
   Status reserve_pair(std::uint64_t command_id,std::uint64_t tenant,
@@ -686,6 +740,34 @@ public:
     return ReservationView{hold.order,hold.revision,hold.lots,hold.peer,
         hold.route,hold.cancel_pending,hold.cancel_confirmed,
         hold.cancelled_lots,hold.cancel_request_id};
+  }
+  [[nodiscard]] bool crossing_route_progress_matches(
+      std::uint64_t tenant,std::uint64_t reservation,std::uint64_t order,
+      std::uint64_t revision,std::uint64_t account,std::uint64_t venue,
+      std::uint64_t instrument,Side side,std::uint64_t initial_lots) const {
+    std::lock_guard lock(mutex_);
+    const auto held=holds_.find({tenant,reservation});
+    const auto ordered=orders_.find({tenant,order});
+    if (!initial_lots || held==holds_.end() || ordered==orders_.end() ||
+        held->second.route!=Route::External ||
+        held->second.order!=order || held->second.revision!=revision ||
+        ordered->second.order.revision!=revision ||
+        ordered->second.order.account!=account ||
+        ordered->second.order.venue!=venue ||
+        ordered->second.order.instrument!=instrument ||
+        ordered->second.order.side!=side ||
+        held->second.lots>initial_lots ||
+        held->second.cancelled_lots>initial_lots-held->second.lots)
+      return false;
+    std::uint64_t accounted=held->second.lots+
+        held->second.cancelled_lots;
+    for (const auto& [key,fill]:external_fills_) {
+      if (std::get<0>(key)!=tenant || fill.first!=reservation) continue;
+      if (reversed_external_executions_.contains(key)) continue;
+      if (fill.second>initial_lots-accounted) return false;
+      accounted+=fill.second;
+    }
+    return accounted==initial_lots;
   }
   [[nodiscard]] bool external_fill_recorded(
       std::uint64_t tenant,std::uint64_t venue,

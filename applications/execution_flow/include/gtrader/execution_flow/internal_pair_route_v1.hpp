@@ -56,6 +56,9 @@ public:
   [[nodiscard]] bool healthy() const noexcept {
     return status_==InternalPairRouteStatusV1::Ready && path_identity_matches();
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] InternalPairRouteStatusV1 status() const noexcept {
     return status_;
   }

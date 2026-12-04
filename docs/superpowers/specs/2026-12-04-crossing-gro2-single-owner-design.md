@@ -1,6 +1,6 @@
 # Crossing residual through GRO2: single quantity owner
 
-**Status:** design under review, offline simulation only
+**Status:** implementation under verification, offline simulation only
 **Issue:** #5
 **Base:** PR #207 `6013d7878ce487f12f720c52fa11caf9a7f55453`
 
@@ -26,19 +26,23 @@ GRO2 route for that same hold without a second reserve.
    checks. The proof is a retained, fsynced record with its own file identity
    and prefix CRC. Its payload has a domain tag so it cannot be decoded as
    a GRC1 receipt.
-2. Introduce one fsynced, single-writer route ownership registry keyed by
-   `(tenant, original OMS reservation)`. Its first decision fixes one route
-   kind and plan ID; replay of the exact choice is idempotent and any GRO1 or
-   GRO2 alternative is a conflict. Both adapters must verify this registry
-   before durable Ready, before Unknown, and immediately before Gateway queue
-   publication. No direct route API may bypass it in the Crossing flow.
-   Recovery reopens the registry before either outbox; an uncertain ownership
-   write blocks both choices instead of letting each choose independently.
-   The fsynced handoff retains the ownership registry device/inode and exact
-   choice prefix. Any recovered adapter must reopen that expected identity;
-   a new registry at the same pathname cannot validate an old handoff. If a
-   path replacement occurs before any handoff, the old instance cannot issue
-   one, so the abandoned choice grants no send authority.
+   Its immutable cut table records OMJ, GRK, CRO1, GTB V3, GIR1, both
+   internal source WALs, and the source registry by path hash, device,
+   inode, byte length and prefix CRC. The external stream identity is
+   explicit. Later OMJ/GRK fills may append, but every retained prefix and
+   file identity must still match. A copied OMJ or GRK on a new inode fails
+   before Gateway report creation and before Ingress classification.
+2. Make the original OMJ the authoritative route owner. Add an additive
+   `reserve_crossing_external` command that atomically creates the external
+   hold and fixes its route kind and plan ID in one fsynced result. A legacy
+   route planner must reject a hold marked for the other route kind, and a
+   Crossing typed claim must require the exact OMJ choice. This closes the
+   interval where a reserved hold exists without a route choice. The CRO1
+   WAL is a secondary EMS witness with exact file identity and prefix;
+   it cannot override or replace the OMJ decision. Replaying the same
+   command ID returns its first result; a second kind or plan is a conflict.
+   A replacement CRO1 at the same pathname cannot validate the old handoff.
+   A replaced OMJ lacks the original hold and fails the retained OMJ identity.
 3. Add an additive GRO2 Ready version that references this Crossing handoff
    by identity and exact cut. Preserve existing V1–V6 decoding and claim
    behavior. A new typed outbox entry point verifies the handoff and original
@@ -46,12 +50,23 @@ GRO2 route for that same hold without a second reserve.
    Crossing proof. A legacy entry point cannot claim the new version. Give
    the typed adapter narrow friend access to `GatewayClaimQueueV1`; do not
    expose raw queue reservation as a public API.
+   GRO1 Crossing Ready first records its CRO1 witness, then additive
+   attachment frames record the original OMJ/GRK, registry, manifest,
+   GTB/GIR and internal source WAL cuts, plus the selected external stream.
+   The final attachment also records the separately fsynced handoff file
+   identity and cut; Unknown requires both attachment frames and that handoff.
+   Legacy GRO1 claim cannot consume that Ready. This avoids a circular
+   dependency: the handoff is published after Risk route binding in Ready,
+   and Unknown is forbidden until the attachment is fsynced.
 4. On a fresh claim, acquire the same bounded Gateway queue reservation,
    recheck original OMS/Risk/source/route proof, durably append GRO2 Unknown,
    then recheck proof before publishing to the queue. A failed or ambiguous
    post-Unknown check leaves Unknown and requires reconciliation under the
    original plan ID. Recovery can claim only an exact durable Ready before
    Unknown; it cannot append a new Ready under a replay receipt.
+   GRO1 Crossing route release also uses a typed Gateway handoff operation
+   that rechecks the OMJ choice and CRO1 witness immediately before simulated
+   delivery; returning a bare plan is insufficient.
 5. An Ingress admission verifier accepts a raw report only when the source,
    expected venue session, report scope, plan ID, original reservation, lots
    and price match the Unknown route and retained handoff. The verifier

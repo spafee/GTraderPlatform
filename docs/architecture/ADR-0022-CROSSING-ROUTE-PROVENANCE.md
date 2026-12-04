@@ -4,6 +4,26 @@
 **Date:** 2026-12-04
 **Scope:** Issue #5, Crossing, OMS, Risk, EMS/GRO2, Ingress, Position and Settlement
 
+## Offline implementation update (2026-12-04)
+
+The historical gap described below is addressed by an additive offline
+adapter. OMJ V9 atomically creates the original Crossing external hold and
+fixes its GRO1 or GRO2 plan ID. CRO1 stores a secondary route witness. A
+separately fsynced CHH1 handoff binds the original OMJ/GRK, registry,
+manifest, GTB/GIR and two internal source WAL prefixes, plus the external
+stream and expected venue session. GRO1 uses additive proof frames; GRO2 V7
+Ready names CHH1 and its typed adapter writes Unknown before publishing a
+private Gateway queue reservation. Older GRO2 frame versions remain readable.
+
+After Unknown, the adapter verifies the retained historical prefixes and
+current OMJ route choice. OMS also checks that the original hold's initial
+lots are accounted for by remaining, cancelled and recorded external fill
+lots. The joint economic publication gate additionally requires the current
+Risk route binding and rechecks all four economic authorities. A strict
+Ingress admission callback uses the route verifier; classification and
+Risk/OMS reconciliation remain separate durable steps. This is an offline
+simulation contract and grants no live venue send permission.
+
 ## Problem
 
 `DurablePairRecovery` currently persists a pair proposal, expected Ingress

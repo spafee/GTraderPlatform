@@ -123,6 +123,31 @@ public:
   Status reserve_external(std::uint64_t command_id, std::uint64_t tenant,
                           std::uint64_t order, std::uint64_t revision,
                           std::uint64_t reservation, std::uint64_t lots);
+  Status reserve_crossing_external(std::uint64_t command_id,
+      std::uint64_t tenant,std::uint64_t order,std::uint64_t revision,
+      std::uint64_t reservation,std::uint64_t lots,
+      ExternalRouteKindV1 kind,std::uint64_t plan_id);
+  [[nodiscard]] std::optional<ExternalRouteChoiceV1> external_route_choice(
+      std::uint64_t tenant,std::uint64_t reservation) const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.external_route_choice(tenant,reservation);
+  }
+  [[nodiscard]] bool crossing_route_progress_matches(
+      std::uint64_t tenant,std::uint64_t reservation,std::uint64_t order,
+      std::uint64_t revision,std::uint64_t account,std::uint64_t venue,
+      std::uint64_t instrument,Side side,std::uint64_t initial_lots) const {
+    std::lock_guard lock(operation_mutex_);
+    return healthy_ && ledger_.crossing_route_progress_matches(tenant,
+        reservation,order,revision,account,venue,instrument,side,
+        initial_lots);
+  }
+  [[nodiscard]] std::optional<std::vector<ScopedExternalRouteChoiceV1>>
+  crossing_external_choices() const {
+    std::lock_guard lock(operation_mutex_);
+    if (!healthy_) return std::nullopt;
+    return ledger_.crossing_external_choices();
+  }
   Status reserve_pair(std::uint64_t command_id, std::uint64_t tenant,
                       std::uint64_t buy, std::uint64_t buy_revision,
                       std::uint64_t sell, std::uint64_t sell_revision,

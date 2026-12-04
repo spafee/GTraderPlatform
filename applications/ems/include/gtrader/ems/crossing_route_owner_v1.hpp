@@ -69,6 +69,9 @@ public:
     std::lock_guard lock(operation_mutex_);
     return status_;
   }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept {
+    return path_;
+  }
   [[nodiscard]] CrossingRouteChoiceStatusV1 choose(std::uint64_t tenant,
       std::uint64_t reservation,CrossingRouteKindV1 kind,
       std::uint64_t plan_id);

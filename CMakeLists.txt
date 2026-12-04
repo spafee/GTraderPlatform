@@ -223,7 +223,7 @@ add_library(gtrader_crossing_recovery STATIC
 target_include_directories(gtrader_crossing_recovery PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/crossing_recovery/include")
 target_link_libraries(gtrader_crossing_recovery PUBLIC
-  gtrader_risk_sim gtrader_settlement_handoff)
+  gtrader_risk_sim gtrader_settlement_handoff gtrader_ems_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_crossing_recovery PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -238,6 +238,8 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/route_planner_v1.cpp
   applications/ems/src/durable_route_outbox_v1.cpp
   applications/ems/src/crossing_route_owner_v1.cpp
+  applications/ems/src/crossing_hold_handoff_v1.cpp
+  applications/ems/src/crossing_gro2_route_outbox_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
@@ -661,6 +663,27 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME crossing_route_owner_v1
     COMMAND gtrader_crossing_route_owner_v1_test)
+
+  add_executable(gtrader_crossing_gro2_route_outbox_v1_test
+    tests/crossing_gro2_route_outbox_v1_test.cpp)
+  target_link_libraries(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
+    gtrader_crossing_recovery gtrader_gateway_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME crossing_gro2_route_outbox_v1
+    COMMAND gtrader_crossing_gro2_route_outbox_v1_test)
+  add_executable(gtrader_crossing_hold_handoff_v1_test
+    tests/crossing_hold_handoff_v1_test.cpp)
+  target_link_libraries(gtrader_crossing_hold_handoff_v1_test PRIVATE
+    gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_crossing_hold_handoff_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME crossing_hold_handoff_v1
+    COMMAND gtrader_crossing_hold_handoff_v1_test)
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
   add_executable(gtrader_gro2_frame_v1_test
