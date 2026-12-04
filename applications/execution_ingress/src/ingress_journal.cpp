@@ -1908,8 +1908,8 @@ bool ExecutionIngressJournal::reconciliation_authority_matches() const {
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_wal_cut() const {
   if (!wal_cut_matches()) return std::nullopt;
-  if (!recovered_reconciliations_.empty() &&
-      (!reconciliation_authority_matches() || !wal_cut_matches()))
+  if (!recovery_admission_matches() ||
+      !reconciliation_authority_matches() || !wal_cut_matches())
     return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }

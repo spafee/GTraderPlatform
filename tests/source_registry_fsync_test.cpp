@@ -508,7 +508,7 @@ int main() {
             if (++admissions==2) rewrite(replacement);
             return true;
           });
-      assert(admissions==2 && !scan.scanned);
+      assert(admissions>=2 && !scan.scanned);
       rewrite(original);
       assert(execution_flow::reconcile_registered_pair_directory(
           pairs,oms,registry).scanned);

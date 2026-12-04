@@ -17,6 +17,49 @@
 #include <unistd.h>
 #include <vector>
 
+void test_position_rechecks_v8_admission_after_recovery() {
+  using namespace gtrader;
+  using namespace execution;
+  std::string pattern="/tmp/gtrader-position-v8-admission-XXXXXX";
+  assert(::mkdtemp(pattern.data()));
+  const std::filesystem::path dir(pattern);
+  const IngressStreamV1 stream{1,90,7,42};
+  const TradeReportV1 trade{{800,1,7,90,1,80,81,1},501,902,1,10,4002,7,99,
+      contracts::Side::Buy,2,110};
+  bool authorized=true;
+  const auto admit=[&](const TradeReportV1& candidate) {
+    return authorized && candidate.execution_id==trade.execution_id;
+  };
+  {
+    ExecutionIngressJournal writer(dir/"source.gtw",stream,{},
+        IngressOpenMode::CreateIfMissing,{},admit);
+    assert(writer.enable_strict_trade_admission());
+    assert(writer.commit_raw_trade(trade).status==IngressAppendStatus::RawDurable);
+    assert(writer.classify_raw_trade().ack==AckLevel::BusinessApplied);
+  }
+  ExecutionIngressJournal recovered(dir/"source.gtw",stream,{},
+      IngressOpenMode::RecoverExisting,{},admit);
+  assert(recovered.healthy() && recovered.ledger().size()==1);
+  execution_flow::DurableIngressSourceRegistry registry(dir/"sources.gts");
+  assert(registry.register_source(recovered));
+  const auto manifest=execution_flow::DurableSourceManifestV1::publish(
+      dir/"sources.gtm",1,registry,{stream});
+  assert(manifest);
+  oms::DurableReservationLedger oms(dir/"orders.omj");
+  const auto project_v2=[&] {
+    return positions::PositionDeltaProjectionV2::rebuild_opened(
+        *manifest,registry,oms,{}, {&recovered});
+  };
+  assert(positions::PositionDeltaProjectionV1::rebuild(recovered).has_value());
+  assert(project_v2().has_value());
+  authorized=false;
+  assert(!recovered.validated_wal_cut());
+  assert(!recovered.validated_complete_prefix_cut());
+  assert(!positions::PositionDeltaProjectionV1::rebuild(recovered));
+  assert(!project_v2());
+  std::filesystem::remove_all(dir);
+}
+
 void test_position_rejects_source_changes_during_final_verification() {
   using namespace gtrader;
   using namespace execution;
@@ -226,6 +269,7 @@ void test_position_rejects_source_changes_during_final_verification() {
 }
 
 int main() {
+  test_position_rechecks_v8_admission_after_recovery();
   test_position_rejects_source_changes_during_final_verification();
   using namespace gtrader;
   namespace fs=std::filesystem;
