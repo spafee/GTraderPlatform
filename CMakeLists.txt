@@ -1048,6 +1048,9 @@ if(BUILD_TESTING)
       $<TARGET_FILE:gtrader_quote_plugin_malformed_output>
       $<TARGET_FILE:gtrader_quote_plugin_early_close>
       $<TARGET_FILE:gtrader_quote_plugin_replace_self>)
+  # Successful helper invocations have a bounded runtime deadline; avoid
+  # unrelated parallel CTest load making this integration test flaky.
+  set_tests_properties(strategy_quote_plugin_v1 PROPERTIES RUN_SERIAL TRUE)
   add_executable(gtrader_strategy_rollout_ledger_v1_test
     tests/strategy_rollout_ledger_v1_test.cpp)
   target_link_libraries(gtrader_strategy_rollout_ledger_v1_test PRIVATE
