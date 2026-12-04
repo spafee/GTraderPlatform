@@ -1270,9 +1270,6 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     config.route->common_helper_path=common_artifacts->helper;
     config.route->common_fence_path=common_artifacts->fence_path;
     config.route->common_approval_paths.swap(common_artifacts->approval_paths);
-    ems::Gro2WalV1 initial(config.route->gro2_path,
-        ems::Gro2WalOpenModeV1::CreateNew);
-    assert(initial.healthy());
   }
   const bool replace_at_activation=scenario==WorkerFlow::OwnerLiveRecoveryReplaced;
   const bool resume_live=scenario==WorkerFlow::OwnerLiveRecovery || replace_at_activation;

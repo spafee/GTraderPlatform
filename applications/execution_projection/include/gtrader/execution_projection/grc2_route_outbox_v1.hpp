@@ -112,7 +112,8 @@ public:
       const market_reference::TrustedMarketReferenceCutV1& reference,
       Grc2LiveCandidateSourceV1 live_candidates,
       const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry);
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      ems::Gro2WalOpenModeV1 mode=ems::Gro2WalOpenModeV1::CreateNew);
   [[nodiscard]] bool healthy() const noexcept {
     return (!live_candidates_ ||
             (live_candidates_->max_retained_bytes &&

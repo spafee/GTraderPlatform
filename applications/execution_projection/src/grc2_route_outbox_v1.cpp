@@ -127,12 +127,12 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     const market_reference::TrustedMarketReferenceCutV1& reference,
     Grc2LiveCandidateSourceV1 live_candidates,
     const execution_flow::DurableSourceManifestV1& manifest,
-    const execution_flow::DurableIngressSourceRegistry& registry)
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    ems::Gro2WalOpenModeV1 mode)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),live_candidates_(std::move(live_candidates)),
      manifest_(manifest),registry_(registry),
-     wal_(std::move(gro2_path),live_candidates_->recovered_history ?
-         ems::Gro2WalOpenModeV1::RecoverExisting : ems::Gro2WalOpenModeV1::CreateNew),
+     wal_(std::move(gro2_path),mode),
      recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
 bool Grc2RouteOutboxV1::read_recovery_history() {
