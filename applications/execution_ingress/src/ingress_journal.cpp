@@ -2013,6 +2013,7 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
   struct stat before{},after{};
   if (!healthy_ || (pending_ && pending_->raw_unclassified) ||
       !observed_wal_cut_ || descriptor_<0 ||
+      !recovery_admission_matches() ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&before)!=0 || before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=observed_wal_cut_->size)
@@ -2059,6 +2060,7 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
   }
   if (running.value()!=observed_wal_cut_->checksum ||
       fingerprint!=observed_wal_fingerprint_ ||
+      !recovery_admission_matches() ||
       !reconciliation_authority_matches() ||
       !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
