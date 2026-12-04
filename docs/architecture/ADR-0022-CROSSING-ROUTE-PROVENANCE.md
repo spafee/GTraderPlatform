@@ -19,6 +19,16 @@ route as a fresh reservation would count the same quantity in two authorities.
 The test's OMS hold is therefore neither Gateway delivery nor an economic
 external fill.
 
+For the offline incremental adapter, GRO1 can use the same OMS ledger as the
+Crossing hold and the durable Risk admission. Its route planner checks that
+exact external reservation before enqueue. A new additive GRO1 type-5 frame
+binds a Ready route to a simulated venue session and registered source stream;
+the verifier requires the route's durable Unknown handoff, retained WAL cut,
+source epoch, report scope, causation, quantity and price. GRO2's private GRC1
+state remains a separate adapter requiring a single-owner handoff before it
+can be used for this Crossing residual. The route verifier alone does not
+classify an Ingress raw report or settle the external fill.
+
 ## Decision
 
 ### Current authority map

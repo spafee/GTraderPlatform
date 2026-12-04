@@ -104,7 +104,9 @@ bool RoutePlannerV1::verifies_bound(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources) {
-  if (plan!=RoutePlanV1{plan.plan_id,intent.intent_id,intent.tenant_id,
+  auto route_identity=plan;
+  route_identity.expected_venue_session_id=0;
+  if (route_identity!=RoutePlanV1{plan.plan_id,intent.intent_id,intent.tenant_id,
       intent.account_id,plan.order_id,plan.order_revision,plan.reservation_id,
       intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
       admission.token,intent.side,intent.limit_price_ticks} ||

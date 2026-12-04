@@ -117,6 +117,17 @@ int main() {
     assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
                           *sources,901,1,801)==
            ems::OutboxEnqueueStatusV1::Ready);
+    auto unregistered=stream;
+    ++unregistered.epoch;
+    assert(outbox.bind_expected_session(70,4001,unregistered,*manifest,
+                                        registry)==
+           ems::OutboxEnqueueStatusV1::Unavailable);
+    assert(outbox.bind_expected_session(70,4001,stream,*manifest,registry)==
+           ems::OutboxEnqueueStatusV1::Ready);
+    assert(outbox.bind_expected_session(70,4001,stream,*manifest,registry)==
+           ems::OutboxEnqueueStatusV1::Replay);
+    assert(outbox.bind_expected_session(70,4002,stream,*manifest,registry)==
+           ems::OutboxEnqueueStatusV1::Conflict);
     assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
     const auto before_claim=file_bytes(outbox_path);
     {
@@ -419,6 +430,12 @@ int main() {
         outbox_path,ems::OutboxOpenModeV1::RecoverExisting);
     assert(outbox.healthy() && outbox.state(70)==
            ems::RouteHandoffStateV1::Ready);
+    assert(outbox.bind_expected_session(70,4001,stream,*manifest,registry)==
+           ems::OutboxEnqueueStatusV1::Replay);
+    auto wrong_source=stream;
+    ++wrong_source.epoch;
+    assert(outbox.bind_expected_session(70,4001,wrong_source,*manifest,registry)==
+           ems::OutboxEnqueueStatusV1::Conflict);
     const auto journal_before=risk.journal_position();
     assert(outbox.claim(70,risk,oms,*manifest,registry,{}).status==
            ems::OutboxClaimStatusV1::Unavailable);
@@ -441,6 +458,27 @@ int main() {
     assert(sources && sources->size()==1);
     const auto claim=outbox.claim(70,risk,oms,*manifest,registry,*sources);
     assert(claim.status==ems::OutboxClaimStatusV1::Claimed && claim.plan);
+    assert(claim.plan->expected_venue_session_id==4001);
+    const auto accepted_report=gateway_sim::SimulatedGatewayV1::fill(
+        *claim.plan,stream,10,700,500,4001,4,100);
+    assert(accepted_report && outbox.verifies_report(70,*accepted_report,stream));
+    auto wrong_session=*accepted_report;
+    ++wrong_session.venue_session_id;
+    assert(!outbox.verifies_report(70,wrong_session,stream));
+    flip_file_byte(outbox_path,static_cast<std::streamoff>(
+        std::filesystem::file_size(outbox_path)-12));
+    assert(!outbox.verifies_report(70,*accepted_report,stream));
+    flip_file_byte(outbox_path,static_cast<std::streamoff>(
+        std::filesystem::file_size(outbox_path)-12));
+    auto wrong_stream=stream;
+    ++wrong_stream.epoch;
+    assert(!outbox.verifies_report(70,*accepted_report,wrong_stream));
+    auto wrong_route=*accepted_report;
+    ++wrong_route.envelope.causation_id;
+    assert(!outbox.verifies_report(70,wrong_route,stream));
+    auto wrong_lots=*accepted_report;
+    wrong_lots.quantity_lots=5;
+    assert(!outbox.verifies_report(70,wrong_lots,stream));
     plan=claim.plan;
     assert(risk.journal_position()==journal_before);
     assert(outbox.claim(70,risk,oms,*manifest,registry,*sources).status==
@@ -452,10 +490,49 @@ int main() {
         outbox_path,ems::OutboxOpenModeV1::RecoverExisting);
     assert(outbox.healthy() && outbox.state(70)==
            ems::RouteHandoffStateV1::HandoffUnknown);
+    const auto recovered_report=gateway_sim::SimulatedGatewayV1::fill(
+        *plan,stream,10,700,500,4001,4,100);
+    assert(recovered_report &&
+           outbox.verifies_report(70,*recovered_report,stream));
+    const auto admission=[&](const execution::TradeReportV1& report) {
+      return outbox.verifies_report(70,report,stream);
+    };
+    {
+      execution::ExecutionIngressJournal strict(
+          dir/"route-strict.gtw",stream,{},
+          execution::IngressOpenMode::CreateIfMissing,{},admission);
+      assert(strict.healthy() && strict.enable_strict_trade_admission());
+      assert(strict.commit_raw_trade(*recovered_report).status==
+             execution::IngressAppendStatus::RawDurable);
+      assert(strict.classify_raw_trade().ack==
+             execution::AckLevel::BusinessApplied);
+      assert(strict.ledger().size()==1);
+    }
+    {
+      execution::ExecutionIngressJournal strict(
+          dir/"route-strict.gtw",stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},admission);
+      assert(strict.healthy() && strict.ledger().size()==1);
+    }
+    {
+      auto wrong=*recovered_report;
+      ++wrong.venue_session_id;
+      execution::ExecutionIngressJournal strict(
+          dir/"route-wrong-session.gtw",stream,{},
+          execution::IngressOpenMode::CreateIfMissing,{},admission);
+      assert(strict.healthy() && strict.enable_strict_trade_admission());
+      assert(strict.commit_raw_trade(wrong).status==
+             execution::IngressAppendStatus::RawDurable);
+      assert(strict.classify_raw_trade().status==
+             execution::IngressAppendStatus::AdmissionUnavailable);
+      assert(strict.ledger().size()==0);
+    }
     assert(outbox.claim(70,risk,oms,*manifest,registry,*sources).status==
            ems::OutboxClaimStatusV1::Unknown);
   }
   auto& ingress=*(*sources)[0];
+  assert(!gateway_sim::SimulatedGatewayV1::fill(
+      *plan,stream,10,700,500,4002,4,100));
   const auto fill=gateway_sim::SimulatedGatewayV1::fill(
       *plan,stream,10,700,500,4001,4,100);
   assert(fill);
