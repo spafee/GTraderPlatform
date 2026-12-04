@@ -2,6 +2,7 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution_flow/legacy_pair_quarantine_v1.hpp>
 #include <gtrader/execution_flow/internal_pair_route_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
@@ -536,12 +537,196 @@ bool bound_prefixes_match(const CorrectionFields& fields,
 using InternalFactKey=std::pair<std::size_t,std::uint64_t>;
 using InternalFacts=std::map<InternalFactKey,execution::TradeReportV1>;
 std::optional<std::pair<std::uint64_t,std::uint64_t>> directory_identity(
+    const std::filesystem::path& path);
+bool same_legacy_identity(const execution_flow::LegacyPairQuarantineEntryV1& a,
+                         const execution_flow::LegacyPairQuarantineEntryV1& b) {
+  return a.original_path==b.original_path && a.device==b.device &&
+      a.inode==b.inode && a.byte_size==b.byte_size && a.crc32==b.crc32;
+}
+struct LegacyDisposition {
+  bool evidence_available{};
+  std::vector<execution_flow::LegacyPairQuarantineEntryV1> blockers;
+  std::optional<execution_flow::LegacyPairQuarantineFileCutV1> inventory_cut;
+};
+struct StableFileIdentity {
+  execution_flow::LegacyPairQuarantineEntryV1 entry;
+  std::int64_t mtime_sec{},mtime_nsec{},ctime_sec{},ctime_nsec{};
+  bool operator==(const StableFileIdentity& other) const {
+    return same_legacy_identity(entry,other.entry) &&
+        mtime_sec==other.mtime_sec && mtime_nsec==other.mtime_nsec &&
+        ctime_sec==other.ctime_sec && ctime_nsec==other.ctime_nsec;
+  }
+};
+std::optional<StableFileIdentity> stable_identity_of_legacy(
+    const std::filesystem::path& path) {
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if (fd<0) return std::nullopt;
+  struct stat before{},after{},named{};
+  if (::fstat(fd,&before)!=0 || !S_ISREG(before.st_mode) ||
+      before.st_size<0 || ::lstat(path.c_str(),&named)!=0 ||
+      !S_ISREG(named.st_mode) || before.st_dev!=named.st_dev ||
+      before.st_ino!=named.st_ino) { ::close(fd); return std::nullopt; }
+  Bytes bytes(static_cast<std::size_t>(before.st_size));
+  std::size_t at{};
+  while (at<bytes.size()) {
+    const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
+                         static_cast<off_t>(at));
+    if (n<0 && errno==EINTR) continue;
+    if (n<=0) { ::close(fd); return std::nullopt; }
+    at+=static_cast<std::size_t>(n);
+  }
+  const bool stable=::fstat(fd,&after)==0 && ::lstat(path.c_str(),&named)==0 &&
+      after.st_dev==before.st_dev && after.st_ino==before.st_ino &&
+      after.st_size==before.st_size && named.st_dev==before.st_dev &&
+      named.st_ino==before.st_ino && named.st_size==before.st_size &&
+#ifdef __APPLE__
+      after.st_mtimespec.tv_sec==before.st_mtimespec.tv_sec &&
+      after.st_mtimespec.tv_nsec==before.st_mtimespec.tv_nsec &&
+      after.st_ctimespec.tv_sec==before.st_ctimespec.tv_sec &&
+      after.st_ctimespec.tv_nsec==before.st_ctimespec.tv_nsec &&
+      named.st_mtimespec.tv_sec==before.st_mtimespec.tv_sec &&
+      named.st_mtimespec.tv_nsec==before.st_mtimespec.tv_nsec &&
+      named.st_ctimespec.tv_sec==before.st_ctimespec.tv_sec &&
+      named.st_ctimespec.tv_nsec==before.st_ctimespec.tv_nsec;
+#else
+      after.st_mtim.tv_sec==before.st_mtim.tv_sec &&
+      after.st_mtim.tv_nsec==before.st_mtim.tv_nsec &&
+      after.st_ctim.tv_sec==before.st_ctim.tv_sec &&
+      after.st_ctim.tv_nsec==before.st_ctim.tv_nsec &&
+      named.st_mtim.tv_sec==before.st_mtim.tv_sec &&
+      named.st_mtim.tv_nsec==before.st_mtim.tv_nsec &&
+      named.st_ctim.tv_sec==before.st_ctim.tv_sec &&
+      named.st_ctim.tv_nsec==before.st_ctim.tv_nsec;
+#endif
+  ::close(fd);
+  if (!stable) return std::nullopt;
+  execution_flow::LegacyPairQuarantineEntryV1 entry{path,
+      static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino),
+      static_cast<std::uint64_t>(before.st_size),crc(bytes.data(),bytes.size())};
+#ifdef __APPLE__
+  return StableFileIdentity{entry,before.st_mtimespec.tv_sec,
+      before.st_mtimespec.tv_nsec,before.st_ctimespec.tv_sec,
+      before.st_ctimespec.tv_nsec};
+#else
+  return StableFileIdentity{entry,before.st_mtim.tv_sec,
+      before.st_mtim.tv_nsec,before.st_ctim.tv_sec,before.st_ctim.tv_nsec};
+#endif
+}
+LegacyDisposition inspect_legacy_disposition(
+    const std::filesystem::path& pair_directory,
+    const std::filesystem::path& inventory_path) {
+  LegacyDisposition result;
+  if (pair_directory.empty()) { result.evidence_available=true; return result; }
+  const auto directory_cut=directory_identity(pair_directory);
+  if (!directory_cut) return result;
+  std::error_code error;
+  std::filesystem::directory_iterator iterator(pair_directory,error);
+  if (error) return result;
+  std::vector<execution_flow::LegacyPairQuarantineEntryV1> legacy;
+  for (;iterator!=std::filesystem::directory_iterator{};iterator.increment(error)) {
+    if (error) return result;
+    const auto name=iterator->path().filename().string();
+    if (!name.starts_with("pair-") || !name.ends_with(".gtb")) return result;
+    const auto before=stable_identity_of_legacy(iterator->path());
+    execution_flow::DurablePairRecovery pair(iterator->path(),std::nullopt,
+        execution_flow::PairOpenMode::RecoverExisting);
+    if (!pair.healthy()) return result;
+    if (pair.route_binding()) continue;
+    const auto after=stable_identity_of_legacy(iterator->path());
+    if (!before || !after || *before!=*after) return result;
+    legacy.push_back(after->entry);
+  }
+  if (error || directory_identity(pair_directory)!=directory_cut) return result;
+  if (inventory_path.empty()) {
+    result.evidence_available=legacy.empty();
+    return result;
+  }
+  execution_flow::LegacyPairQuarantineReaderV1 inventory(inventory_path);
+  if (!inventory.healthy()) return result;
+  result.inventory_cut=inventory.file_cut();
+  for (const auto& item:legacy) {
+    const auto found=std::find_if(inventory.entries().begin(),
+        inventory.entries().end(),[&](const auto& entry) {
+          return same_legacy_identity(entry,item);
+        });
+    if (found==inventory.entries().end()) return result;
+    result.blockers.push_back(*found);
+  }
+  for (const auto& item:inventory.entries())
+    if (item.original_path.parent_path()==pair_directory &&
+        std::find_if(legacy.begin(),legacy.end(),[&](const auto& entry) {
+          return same_legacy_identity(entry,item);
+        })==legacy.end()) return result;
+  if (!inventory.still_valid() || directory_identity(pair_directory)!=directory_cut)
+    return LegacyDisposition{};
+  result.evidence_available=true;
+  return result;
+}
+std::optional<std::pair<std::uint64_t,std::uint64_t>> directory_identity(
     const std::filesystem::path& path) {
   struct stat info{};
   if (::lstat(path.c_str(),&info)!=0 || !S_ISDIR(info.st_mode))
     return std::nullopt;
   return std::pair{static_cast<std::uint64_t>(info.st_dev),
                    static_cast<std::uint64_t>(info.st_ino)};
+}
+std::optional<std::vector<std::uint64_t>> internal_directory_cut(
+    const std::filesystem::path& path) {
+  struct stat before{},after{};
+  if (::lstat(path.c_str(),&before)!=0 || !S_ISDIR(before.st_mode))
+    return std::nullopt;
+  std::vector<std::uint64_t> result{
+      static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino)};
+#ifdef __APPLE__
+  result.insert(result.end(),{
+      static_cast<std::uint64_t>(before.st_mtimespec.tv_sec),
+      static_cast<std::uint64_t>(before.st_mtimespec.tv_nsec),
+      static_cast<std::uint64_t>(before.st_ctimespec.tv_sec),
+      static_cast<std::uint64_t>(before.st_ctimespec.tv_nsec)});
+#else
+  result.insert(result.end(),{
+      static_cast<std::uint64_t>(before.st_mtim.tv_sec),
+      static_cast<std::uint64_t>(before.st_mtim.tv_nsec),
+      static_cast<std::uint64_t>(before.st_ctim.tv_sec),
+      static_cast<std::uint64_t>(before.st_ctim.tv_nsec)});
+#endif
+  std::error_code error;
+  std::vector<std::filesystem::path> paths;
+  for (std::filesystem::directory_iterator it(path,error),end;
+       !error && it!=end;it.increment(error)) paths.push_back(it->path());
+  if (error) return std::nullopt;
+  std::sort(paths.begin(),paths.end());
+  result.push_back(paths.size());
+  for (const auto& item:paths) {
+    const auto identity=stable_identity_of_legacy(item);
+    if (!identity) return std::nullopt;
+    const auto name=item.filename().string();
+    result.push_back(name.size());
+    result.push_back(crc(reinterpret_cast<const std::uint8_t*>(name.data()),
+                         name.size()));
+    result.insert(result.end(),{identity->entry.device,identity->entry.inode,
+        identity->entry.byte_size,identity->entry.crc32,
+        static_cast<std::uint64_t>(identity->mtime_sec),
+        static_cast<std::uint64_t>(identity->mtime_nsec),
+        static_cast<std::uint64_t>(identity->ctime_sec),
+        static_cast<std::uint64_t>(identity->ctime_nsec)});
+  }
+  if (::lstat(path.c_str(),&after)!=0 || !S_ISDIR(after.st_mode) ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_mtime!=after.st_mtime || before.st_ctime!=after.st_ctime)
+    return std::nullopt;
+#ifdef __APPLE__
+  if (before.st_mtimespec.tv_nsec!=after.st_mtimespec.tv_nsec ||
+      before.st_ctimespec.tv_nsec!=after.st_ctimespec.tv_nsec)
+    return std::nullopt;
+#else
+  if (before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec ||
+      before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec)
+    return std::nullopt;
+#endif
+  return result;
 }
 
 std::optional<InternalFacts> verified_internal_pair_facts(
@@ -625,13 +810,16 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     execution::IngressReconciliationVerifierV1 reconciliation_verifier,
     std::function<bool(const execution::TradeReportV1&)> recovery_admission,
     std::filesystem::path internal_pair_directory,
-    std::filesystem::path internal_route_directory)
+    std::filesystem::path internal_route_directory,
+    std::filesystem::path legacy_quarantine_inventory_path)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
       correction_evidence_(std::move(correction_evidence)),
       reconciliation_verifier_(std::move(reconciliation_verifier)),
       recovery_admission_(std::move(recovery_admission)),
       internal_pair_directory_(std::move(internal_pair_directory)),
-      internal_route_directory_(std::move(internal_route_directory)) {
+      internal_route_directory_(std::move(internal_route_directory)),
+      legacy_quarantine_inventory_path_(
+          std::move(legacy_quarantine_inventory_path)) {
   if (runtime::HotPathIoScopeV1::active()) {
     status_=RiskJournalStatusV1::SourceUnavailable;
     return;
@@ -643,6 +831,10 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
         internal_pair_directory_.lexically_normal()!=internal_pair_directory_ ||
         !internal_route_directory_.is_absolute() ||
         internal_route_directory_.lexically_normal()!=internal_route_directory_)) ||
+      (!legacy_quarantine_inventory_path_.empty() &&
+       (!legacy_quarantine_inventory_path_.is_absolute() ||
+        legacy_quarantine_inventory_path_.lexically_normal()!=
+            legacy_quarantine_inventory_path_)) ||
       !manifest_.matches(registry_)) {
     status_=RiskJournalStatusV1::SourceUnavailable; return;
   }
@@ -2228,6 +2420,10 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
+      legacy_quarantine_inventory_path_);
+  if (!legacy.evidence_available || !legacy.blockers.empty())
+    return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
@@ -2387,6 +2583,10 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     const std::vector<const execution::ExecutionIngressJournal*>& sources)
     const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
+      legacy_quarantine_inventory_path_);
+  if (!legacy.evidence_available || !legacy.blockers.empty())
+    return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
@@ -2472,6 +2672,69 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       oms.journal_position()!=oms_cut) return std::nullopt;
   return pending;
+}
+RiskSourceDiscoveryOutcomeV1
+DurableQuantityRiskLedgerV1::discover_unreconciled_sources(
+    const oms::DurableReservationLedger& oms,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources)
+    const {
+  RiskSourceDiscoveryOutcomeV1 result;
+  if (runtime::HotPathIoScopeV1::active()) return result;
+  const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
+      legacy_quarantine_inventory_path_);
+  if (!legacy.evidence_available) return result;
+  if (!legacy.blockers.empty()) {
+    result.status=RiskSourceDiscoveryStatusV1::NeedsReconciliation;
+    result.legacy_blockers=legacy.blockers;
+    return result;
+  }
+  const auto scan_cut=[&]() -> std::optional<std::vector<std::uint64_t>> {
+    if (!path_identity_matches() || !manifest_.matches(registry_))
+      return std::nullopt;
+    const auto risk_cut=journal_position();
+    const auto oms_cut=oms.journal_position();
+    if (!risk_cut || !oms_cut) return std::nullopt;
+    std::vector<std::uint64_t> cut{
+        (*risk_cut)[0],(*risk_cut)[1],(*risk_cut)[2],
+        (*oms_cut)[0],(*oms_cut)[1],(*oms_cut)[2]};
+    cut.reserve(cut.size()+sources.size()*7);
+    for (const auto* source:sources) {
+      if (!source || !source->healthy() || !source->path_identity_matches())
+        return std::nullopt;
+      const auto identity=source->file_identity();
+      const auto wal=source->validated_wal_cut();
+      if (!identity || !wal) return std::nullopt;
+      cut.insert(cut.end(),{identity->device,identity->inode,
+          wal->first,wal->second,source->last_durable_sequence()});
+    }
+    if (internal_pair_directory_.empty()) {
+      cut.push_back(0);
+    } else {
+      const auto pairs=internal_directory_cut(internal_pair_directory_);
+      const auto routes=internal_directory_cut(internal_route_directory_);
+      if (!pairs || !routes) return std::nullopt;
+      cut.push_back(pairs->size());
+      cut.insert(cut.end(),pairs->begin(),pairs->end());
+      cut.push_back(routes->size());
+      cut.insert(cut.end(),routes->begin(),routes->end());
+    }
+    return cut;
+  };
+  const auto before=scan_cut();
+  if (!before) return result;
+  auto fills=discover_unreconciled(oms,sources);
+  auto cancels=discover_unreconciled_cancels(oms,sources);
+  if (!fills || !cancels) return result;
+  const auto after=scan_cut();
+  const auto legacy_after=inspect_legacy_disposition(internal_pair_directory_,
+      legacy_quarantine_inventory_path_);
+  if (!after || *after!=*before || !legacy_after.evidence_available ||
+      !legacy_after.blockers.empty() ||
+      legacy_after.inventory_cut!=legacy.inventory_cut) return result;
+  result.status=RiskSourceDiscoveryStatusV1::Ready;
+  result.pending_fills=std::move(*fills);
+  result.pending_cancels=std::move(*cancels);
+  return result;
 }
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,

@@ -1,8 +1,10 @@
 #include <gtrader/execution_flow/legacy_pair_quarantine_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
+#include <set>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -52,6 +54,89 @@ std::uint32_t crc32(const std::uint8_t* bytes,std::size_t size) {
   }
   return ~crc;
 }
+std::uint32_t crc32_update(std::uint32_t state,
+                           const std::uint8_t* bytes,std::size_t size) {
+  for (std::size_t i=0;i<size;++i) {
+    state^=bytes[i];
+    for (int bit=0;bit<8;++bit) {
+      const auto mask=0U-(state&1U);
+      state=(state>>1U)^(0xedb88320U&mask);
+    }
+  }
+  return state;
+}
+struct FileStamp {
+  dev_t device{};
+  ino_t inode{};
+  off_t size{};
+  timespec mtime{};
+  timespec ctime{};
+  bool operator==(const FileStamp& other) const {
+    return device==other.device && inode==other.inode && size==other.size &&
+        mtime.tv_sec==other.mtime.tv_sec &&
+        mtime.tv_nsec==other.mtime.tv_nsec &&
+        ctime.tv_sec==other.ctime.tv_sec &&
+        ctime.tv_nsec==other.ctime.tv_nsec;
+  }
+};
+std::optional<FileStamp> file_stamp(const struct stat& info) {
+  if (!S_ISREG(info.st_mode) || info.st_size<0) return std::nullopt;
+  FileStamp stamp{};
+  stamp.device=info.st_dev;
+  stamp.inode=info.st_ino;
+  stamp.size=info.st_size;
+#if defined(__APPLE__)
+  stamp.mtime=info.st_mtimespec;
+  stamp.ctime=info.st_ctimespec;
+#else
+  stamp.mtime=info.st_mtim;
+  stamp.ctime=info.st_ctim;
+#endif
+  return stamp;
+}
+std::optional<LegacyPairQuarantineFileCutV1> file_cut_for_path(
+    int descriptor,const std::filesystem::path& path) {
+  struct stat before{},named_before{},after{},named_after{};
+  if (::fstat(descriptor,&before)!=0 || ::lstat(path.c_str(),&named_before)!=0)
+    return std::nullopt;
+  const auto opened_stamp=file_stamp(before);
+  const auto named_stamp=file_stamp(named_before);
+  if (!opened_stamp || !named_stamp ||
+      opened_stamp->device!=named_stamp->device ||
+      opened_stamp->inode!=named_stamp->inode) return std::nullopt;
+  std::uint32_t state=0xffffffffU;
+  std::array<std::uint8_t,4096> buffer{};
+  std::uint64_t offset{};
+  const auto size=static_cast<std::uint64_t>(opened_stamp->size);
+  while (offset<size) {
+    const auto count=static_cast<std::size_t>(std::min<std::uint64_t>(
+        buffer.size(),size-offset));
+    std::size_t consumed{};
+    while (consumed<count) {
+      const auto read=::pread(descriptor,buffer.data()+consumed,
+          count-consumed,static_cast<off_t>(offset+consumed));
+      if (read<0 && errno==EINTR) continue;
+      if (read<=0) return std::nullopt;
+      consumed+=static_cast<std::size_t>(read);
+    }
+    state=crc32_update(state,buffer.data(),count);
+    offset+=count;
+  }
+  if (::fstat(descriptor,&after)!=0 || ::lstat(path.c_str(),&named_after)!=0)
+    return std::nullopt;
+  const auto after_stamp=file_stamp(after);
+  const auto named_after_stamp=file_stamp(named_after);
+  if (!after_stamp || !named_after_stamp ||
+      *opened_stamp!=*after_stamp || *opened_stamp!=*named_after_stamp)
+    return std::nullopt;
+  return LegacyPairQuarantineFileCutV1{
+      static_cast<std::uint64_t>(opened_stamp->device),
+      static_cast<std::uint64_t>(opened_stamp->inode),size,~state,
+      static_cast<std::int64_t>(opened_stamp->mtime.tv_sec),
+      static_cast<std::int64_t>(opened_stamp->mtime.tv_nsec),
+      static_cast<std::int64_t>(opened_stamp->ctime.tv_sec),
+      static_cast<std::int64_t>(opened_stamp->ctime.tv_nsec)};
+}
 bool read_exact(int fd,std::uint64_t offset,std::vector<std::uint8_t>& bytes) {
   std::size_t read{};
   while (read<bytes.size()) {
@@ -81,10 +166,15 @@ std::optional<LegacyPairQuarantineEntryV1> inspect_file(
   const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
   if (fd<0) return std::nullopt;
   struct stat opened{},named{};
-  if (::fstat(fd,&opened)!=0 || ::lstat(path.c_str(),&named)!=0 ||
-      !S_ISREG(opened.st_mode) || !S_ISREG(named.st_mode) ||
-      opened.st_dev!=named.st_dev || opened.st_ino!=named.st_ino ||
-      opened.st_size<20) {
+  if (::fstat(fd,&opened)!=0 || ::lstat(path.c_str(),&named)!=0) {
+    ::close(fd);
+    return std::nullopt;
+  }
+  const auto opened_stamp=file_stamp(opened);
+  const auto named_stamp_before=file_stamp(named);
+  if (!opened_stamp || !named_stamp_before ||
+      opened_stamp->device!=named_stamp_before->device ||
+      opened_stamp->inode!=named_stamp_before->inode || opened.st_size<20) {
     ::close(fd);
     return std::nullopt;
   }
@@ -92,10 +182,13 @@ std::optional<LegacyPairQuarantineEntryV1> inspect_file(
   if (size>1024*1024) { ::close(fd); return std::nullopt; }
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
   struct stat after{};
-  const bool okay=read_exact(fd,0,bytes) && ::fstat(fd,&after)==0 &&
-      ::lstat(path.c_str(),&named)==0 && after.st_dev==opened.st_dev &&
-      after.st_ino==opened.st_ino && after.st_size==opened.st_size &&
-      named.st_dev==opened.st_dev && named.st_ino==opened.st_ino;
+  const auto initial_stamp=opened_stamp;
+  const bool read_ok=read_exact(fd,0,bytes) && ::fstat(fd,&after)==0 &&
+      ::lstat(path.c_str(),&named)==0;
+  const auto after_stamp=read_ok?file_stamp(after):std::nullopt;
+  const auto named_stamp=read_ok?file_stamp(named):std::nullopt;
+  const bool okay=read_ok && initial_stamp && after_stamp && named_stamp &&
+      *initial_stamp==*after_stamp && *initial_stamp==*named_stamp;
   ::close(fd);
   if (!okay || bytes[0]!='G' || bytes[1]!='T' || bytes[2]!='B' ||
       bytes[3]!='1' || bytes[8]!=0 ||
@@ -164,6 +257,82 @@ bool same_file(int fd,const std::filesystem::path& path) {
       opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
 }
 } // namespace
+
+LegacyPairQuarantineReaderV1::LegacyPairQuarantineReaderV1(
+    std::filesystem::path path):path_(std::move(path)) {
+  if (!path_.is_absolute() || path_.lexically_normal()!=path_) return;
+  descriptor_=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if (descriptor_<0) return;
+  if (::flock(descriptor_,LOCK_SH|LOCK_NB)!=0) {
+    ::close(descriptor_); descriptor_=-1; return;
+  }
+  recover();
+}
+LegacyPairQuarantineReaderV1::~LegacyPairQuarantineReaderV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+void LegacyPairQuarantineReaderV1::recover() {
+  const auto initial=file_cut_for_path(descriptor_,path_);
+  if (!initial) return;
+  std::uint64_t cursor{};
+  std::set<std::filesystem::path> seen_paths;
+  std::vector<LegacyPairQuarantineEntryV1> recovered_entries;
+  while (cursor<initial->byte_size) {
+    std::vector<std::uint8_t> header(8);
+    if (initial->byte_size-cursor<header.size() ||
+        !read_exact(descriptor_,cursor,header) || header[0]!='L' ||
+        header[1]!='P' || header[2]!='Q' || header[3]!='1') return;
+    const auto length=get_u32(header,4);
+    if (length<kFixedSize+kTrailerSize ||
+        length>kFixedSize+kMaximumPath+kTrailerSize ||
+        length>initial->byte_size-cursor) return;
+    std::vector<std::uint8_t> frame(length);
+    if (!read_exact(descriptor_,cursor,frame) || get_u16(frame,8)!=1 ||
+        get_u16(frame,10)!=1 || get_u32(frame,length-4)!=kMarker ||
+        get_u32(frame,length-8)!=crc32(frame.data(),length-8)) return;
+    const auto path_size=get_u32(frame,40);
+    if (path_size>kMaximumPath ||
+        length!=kFixedSize+path_size+kTrailerSize) return;
+    const std::string encoded_path(frame.begin()+44,
+                                  frame.begin()+44+path_size);
+    const std::filesystem::path source_path(encoded_path);
+    if (!source_path.is_absolute() ||
+        source_path.lexically_normal()!=source_path ||
+        source_path.string()!=encoded_path) return;
+    LegacyPairQuarantineEntryV1 entry{source_path,get_u64(frame,12),
+        get_u64(frame,20),get_u64(frame,28),get_u32(frame,36)};
+    if (!seen_paths.insert(entry.original_path).second) return;
+    const auto current=inspect_file(entry.original_path);
+    if (!current || !same(entry,*current)) return;
+    DurablePairRecovery pair(entry.original_path,std::nullopt,
+        PairOpenMode::RecoverExisting);
+    if (!pair.healthy() || pair.route_binding()) return;
+    recovered_entries.push_back(std::move(entry));
+    cursor+=length;
+  }
+  const auto final=file_cut_for_path(descriptor_,path_);
+  if (!final || *final!=*initial) return;
+  entries_=std::move(recovered_entries);
+  file_cut_=initial;
+  healthy_=still_valid();
+  if (!healthy_) {
+    entries_.clear();
+    file_cut_.reset();
+  }
+}
+bool LegacyPairQuarantineReaderV1::still_valid() const {
+  if (!healthy_ && !file_cut_) return false;
+  if (descriptor_<0 || !file_cut_ ||
+      file_cut_for_path(descriptor_,path_)!=file_cut_) return false;
+  for (const auto& entry:entries_) {
+    const auto current=inspect_file(entry.original_path);
+    if (!current || !same(entry,*current)) return false;
+    DurablePairRecovery pair(entry.original_path,std::nullopt,
+        PairOpenMode::RecoverExisting);
+    if (!pair.healthy() || pair.route_binding()) return false;
+  }
+  return true;
+}
 
 LegacyPairQuarantineV1::LegacyPairQuarantineV1(
     std::filesystem::path path,

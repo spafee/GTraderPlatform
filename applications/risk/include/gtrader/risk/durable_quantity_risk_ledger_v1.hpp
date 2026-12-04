@@ -8,6 +8,7 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/execution_flow/materialized_baseline_format_v1.hpp>
 #include <gtrader/execution_flow/cumulative_baseline_format_v2.hpp>
+#include <gtrader/execution_flow/legacy_pair_quarantine_v1.hpp>
 
 #include <array>
 #include <cstddef>
@@ -46,6 +47,16 @@ struct PendingExternalCancelV1 {
   std::uint64_t token{},oms_command_id{};
   std::size_t source_index{};
   PendingCancelSideV1 side{PendingCancelSideV1::MissingBoth};
+};
+enum class RiskSourceDiscoveryStatusV1 : std::uint8_t {
+  Ready, NeedsReconciliation, EvidenceUnavailable
+};
+struct RiskSourceDiscoveryOutcomeV1 {
+  RiskSourceDiscoveryStatusV1 status{
+      RiskSourceDiscoveryStatusV1::EvidenceUnavailable};
+  std::vector<PendingExternalFillV1> pending_fills;
+  std::vector<PendingExternalCancelV1> pending_cancels;
+  std::vector<execution_flow::LegacyPairQuarantineEntryV1> legacy_blockers;
 };
 struct RiskCorrectionEvidenceV1 {
   const execution::ExecutionIngressJournal* correction_ingress{};
@@ -95,6 +106,7 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   std::function<bool(const execution::TradeReportV1&)> recovery_admission_;
   std::filesystem::path internal_pair_directory_;
   std::filesystem::path internal_route_directory_;
+  std::filesystem::path legacy_quarantine_inventory_path_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,CorrectionFields>
       correction_bindings_;
@@ -193,7 +205,8 @@ public:
       // Optional dedicated GTB V3/GIR1 directories for shared source scans.
       // A legacy V1/V2 file in the pair directory makes the scan unavailable.
       std::filesystem::path internal_pair_directory={},
-      std::filesystem::path internal_route_directory={});
+      std::filesystem::path internal_route_directory={},
+      std::filesystem::path legacy_quarantine_inventory_path={});
   // The ledger owns an open writer descriptor. Destroy it on the storage
   // worker, outside HotPathIoScopeV1, so closing it cannot release the WAL
   // lease from a business-owner callback.
@@ -287,6 +300,10 @@ public:
       const execution_flow::OpenedIngressSourcesV1& sources) const;
   [[nodiscard]] std::optional<std::vector<PendingExternalCancelV1>>
   discover_unreconciled_cancels(
+      const oms::DurableReservationLedger& oms,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources)
+      const;
+  [[nodiscard]] RiskSourceDiscoveryOutcomeV1 discover_unreconciled_sources(
       const oms::DurableReservationLedger& oms,
       const std::vector<const execution::ExecutionIngressJournal*>& sources)
       const;
