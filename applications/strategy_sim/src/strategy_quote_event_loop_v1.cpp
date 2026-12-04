@@ -164,6 +164,7 @@ bool verify_fenced_common_history(
       const auto outcome=decode_common_plugin_outcome_v1(frame);
       valid=outcome && outcome->qd_index>last_index &&
           outcome->quote_sequence>last_sequence &&
+          outcome->quote_sequence<rollback.manifest.effective_sequence &&
           runtime::plugin_rollout_selects_v1(
               expected.selected.manifest,outcome->quote_sequence);
       if (valid) {
@@ -185,7 +186,8 @@ bool verify_fenced_common_history(
   std::size_t selected_count{};
   for (std::size_t index=0;index<recovered.size();++index) {
     const auto& record=recovered[index];
-    if (!runtime::plugin_rollout_selects_v1(expected.selected.manifest,
+    if (record.quote.sequence>=rollback.manifest.effective_sequence ||
+        !runtime::plugin_rollout_selects_v1(expected.selected.manifest,
             record.quote.sequence)) continue;
     ++selected_count;
     const auto found=outcomes.find(index+1);
