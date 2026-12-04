@@ -129,17 +129,22 @@ read_fenced_common_plugin_route_evidence_v1(
       select_promotion_history(approval_paths,scope,
           {0x51554f54455f5631ULL,0x5349474e414c5f31ULL},
           original->record.quote.sequence);
-  if (!selected || selected->current.manifest.stage!=
-          runtime::PluginRolloutStageV1::Rollback ||
-      selected->selected==selected->current ||
-      selected->selected.manifest.generation>approval_paths.size() ||
+  if (!selected ||
+      selected->selected.manifest.generation>=approval_paths.size() ||
       selected->selected.manifest.generation<2 ||
       selected->selected.manifest.input_schema_version!=1 ||
       selected->selected.manifest.output_schema_version!=1 ||
       selected->selected.manifest.output_bytes!=1) return {};
+  const auto rollback=runtime::DurablePluginApprovalV1::recover(
+      approval_paths.first(static_cast<std::size_t>(
+          selected->selected.manifest.generation+1)),scope,
+      selected->selected.manifest.capability);
+  if (!rollback || rollback->manifest.stage!=
+          runtime::PluginRolloutStageV1::Rollback)
+    return {};
   const auto fence=CommonPluginRollbackFenceV1::verify(
       fence_path,common_path,selected->selected.approval_digest,
-      selected->current.approval_digest,1);
+      rollback->approval_digest,1);
   if (!fence || fence->gqp_bytes>kMaxGqpBytes) return {};
   const int fd=::open(common_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (fd<0) return {};
@@ -199,7 +204,7 @@ read_fenced_common_plugin_route_evidence_v1(
       outcome->evaluation_time_ns!=original->record.evaluation_time_ns ||
       !CommonPluginRollbackFenceV1::verify(fence_path,common_path,
           selected->selected.approval_digest,
-          selected->current.approval_digest,candidate_end)) return {};
+          rollback->approval_digest,candidate_end)) return {};
   const runtime::PluginApprovalExpectationV1 expected{
       scope,configuration,selected->selected.manifest.capability,
       selected->selected.manifest.input_schema_version,

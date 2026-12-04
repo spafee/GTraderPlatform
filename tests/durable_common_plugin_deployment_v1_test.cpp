@@ -410,6 +410,26 @@ bool publish_unresolved_worker_fence(const fs::path& dir) {
       prior->approval_digest,tip->approval_digest);
 }
 
+bool publish_new_cycle(const fs::path& dir) {
+  auto paths=approval_paths(dir);
+  paths.push_back(dir/"four.gpa2");
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
+    return false;
+  const auto rollback=DurablePluginApprovalV1::recover(paths,scope,kCapability);
+  if (!rollback || rollback->manifest.stage!=PluginRolloutStageV1::Rollback)
+    return false;
+  PluginApprovalRecordV1 next;
+  next.manifest=rollback->manifest;
+  next.manifest.generation=5;
+  next.manifest.effective_sequence=6;
+  next.manifest.stage=PluginRolloutStageV1::Shadow;
+  next.prior_approval_digest=rollback->approval_digest;
+  const auto fifth=dir/"five.gpa2";
+  return DurablePluginApprovalV1::publish(fifth,next,paths) &&
+      ::chmod(fifth.c_str(),0444)==0;
+}
+
 bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
   if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
       ::setuid(user)!=0 || ::geteuid()!=user || !user) return false;
@@ -418,9 +438,13 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
   std::array<std::uint8_t,32> scope{},configuration{};
   if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
     return false;
+  const auto rollback=DurablePluginApprovalV1::recover(paths,scope,kCapability);
+  paths.push_back(dir/"five.gpa2");
   const auto selected=DurablePluginApprovalV1::select_promotion_history(
       paths,scope,kCapability,3);
-  if (!selected) return false;
+  if (!selected || !rollback ||
+      selected->current.manifest.stage!=PluginRolloutStageV1::Shadow)
+    return false;
   const auto gqp_path=dir/"data"/"decision.gqp2";
   const auto fence_path=dir/"fence.gqf2";
   const auto length=fs::file_size(gqp_path);
@@ -445,13 +469,13 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
           fence_path,kConfig,paths,dir/"module",dir/"helper",2)) return false;
   if (!CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
           selected->selected.approval_digest,
-          selected->current.approval_digest,length) ||
+          rollback->approval_digest,length) ||
       CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
           selected->selected.approval_digest,
-          selected->current.approval_digest,length+1) ||
+          rollback->approval_digest,length+1) ||
       CommonPluginRollbackFenceV1::verify(dir/"missing.gqf2",gqp_path,
           selected->selected.approval_digest,
-          selected->current.approval_digest,length)) return false;
+          rollback->approval_digest,length)) return false;
   const auto replacement=dir/"data"/"replacement.gqp2";
   const auto original=dir/"data"/"original.gqp2";
   if (!fs::copy_file(gqp_path,replacement)) return false;
@@ -459,7 +483,7 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
   fs::rename(replacement,gqp_path);
   const bool rejects_replaced=!CommonPluginRollbackFenceV1::verify(
       fence_path,gqp_path,selected->selected.approval_digest,
-      selected->current.approval_digest,length);
+      rollback->approval_digest,length);
   fs::rename(gqp_path,replacement);
   fs::rename(original,gqp_path);
   if (!rejects_replaced) return false;
@@ -470,7 +494,7 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
   ::close(fd);
   return changed && !CommonPluginRollbackFenceV1::verify(fence_path,gqp_path,
       selected->selected.approval_digest,
-      selected->current.approval_digest,length);
+      rollback->approval_digest,length);
 }
 }
 
@@ -554,6 +578,29 @@ int main(int argc,char** argv) {
         ::waitpid(fenced_route_child,&status,0)==fenced_route_child &&
         WIFEXITED(status) && WEXITSTATUS(status)==0;
     if (!fenced_route_okay) { cleanup(); return 12; }
+    if (!publish_new_cycle(dir)) { cleanup(); return 18; }
+    const pid_t next_cycle_child=::fork();
+    if (next_cycle_child==0) {
+      auto paths=approval_paths(dir);
+      paths.push_back(dir/"four.gpa2");
+      paths.push_back(dir/"five.gpa2");
+      const auto qd=dir/"data"/"quote.gqd";
+      const auto gqp=dir/"data"/"decision.gqp2";
+      const auto reference=dir/"data"/"reference.grf";
+      const auto fence=dir/"fence.gqf2";
+      if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
+          ::setuid(user)!=0) _exit(19);
+      ::execl(argv[5],argv[5],"owner-common-fenced",module.c_str(),
+          helper.c_str(),paths[0].c_str(),paths[1].c_str(),
+          paths[2].c_str(),paths[3].c_str(),paths[4].c_str(),
+          qd.c_str(),gqp.c_str(),reference.c_str(),fence.c_str(),
+          static_cast<char*>(nullptr));
+      _exit(20);
+    }
+    const bool next_cycle_okay=next_cycle_child>0 &&
+        ::waitpid(next_cycle_child,&status,0)==next_cycle_child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
+    if (!next_cycle_okay) { cleanup(); return 20; }
     const pid_t fence_child=::fork();
     if (fence_child==0)
       _exit(verify_fence(user,group,dir) ? 0 : 9);

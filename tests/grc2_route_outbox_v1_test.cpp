@@ -2607,12 +2607,17 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 }
 
 int main(int argc,char** argv) {
-  if (argc==12 && std::string_view(argv[1])=="owner-common-fenced") {
+  if ((argc==12 || argc==13) &&
+      std::string_view(argv[1])=="owner-common-fenced") {
+    std::vector<std::filesystem::path> approvals{
+        argv[4],argv[5],argv[6],argv[7]};
+    if (argc==13) approvals.emplace_back(argv[8]);
+    const int offset=argc==13 ? 1 : 0;
     worker_economic_route_flow(WorkerFlow::Manual,{},
         CandidateMode::CommonFenced,false,{},
         CommonArtifacts{argv[2],argv[3],
-            {argv[4],argv[5],argv[6],argv[7]},
-            argv[8],argv[9],argv[10],argv[11]});
+            std::move(approvals),argv[8+offset],argv[9+offset],
+            argv[10+offset],argv[11+offset]});
     return 0;
   }
   if (argc==7 && std::string_view(argv[1])=="owner-common-ready") {
