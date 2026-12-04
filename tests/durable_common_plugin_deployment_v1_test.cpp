@@ -347,7 +347,7 @@ bool publish_rollback_and_fence(const fs::path& dir) {
 }
 
 bool verify_rollback_worker(uid_t user,gid_t group,const fs::path& dir,
-    const fs::path& helper,const fs::path& module) {
+    const fs::path& helper,const fs::path& module,bool unresolved) {
   if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
       ::setuid(user)!=0 || ::geteuid()!=user || !user) return false;
   auto paths=approval_paths(dir);
@@ -359,13 +359,55 @@ bool verify_rollback_worker(uid_t user,gid_t group,const fs::path& dir,
   if (!cut) return false;
   StrategyQuoteEventLoopV1 recovered(data/"worker.gqd",kConfig,reference,
       DecisionJournalOpenModeV1::RecoverExisting,*cut,2);
+  const auto gqp=unresolved ? data/"worker-unresolved.gqp2" :
+      data/"worker.gqp2";
+  const auto fence=unresolved ? dir/"worker-unresolved-fence.gqf2" :
+      dir/"worker-fence.gqf2";
   if (!recovered.enable_recovered_history(4096) ||
       !recovered.configure_common_plugin({paths,module,helper,
-          data/"worker.gqp2",dir/"worker-fence.gqf2"}) ||
-      recovered.start()!=StrategyQuoteStartStatusV1::Ready ||
+          gqp,fence}) ||
+      recovered.start()!=(unresolved ?
+          StrategyQuoteStartStatusV1::HistoryOnly :
+          StrategyQuoteStartStatusV1::Ready) ||
       recovered.recovered_prefix().size()!=4 || recovered.stop())
     return false;
   return true;
+}
+
+bool publish_unresolved_worker_fence(const fs::path& dir) {
+  const auto data=dir/"data";
+  const auto source=data/"worker.gqp2";
+  const auto incomplete=data/"worker-unresolved.gqp2";
+  if (!fs::copy_file(source,incomplete)) return false;
+  const int fd=::open(incomplete.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return false;
+  std::array<std::uint8_t,8> frame{};
+  std::size_t end{};
+  bool valid=true;
+  for (int index=0;index<2;++index) {
+    if (::pread(fd,frame.data(),frame.size(),static_cast<off_t>(end))!=
+        static_cast<ssize_t>(frame.size())) { valid=false; break; }
+    const auto length=(static_cast<std::uint32_t>(frame[4])<<24U)|
+        (static_cast<std::uint32_t>(frame[5])<<16U)|
+        (static_cast<std::uint32_t>(frame[6])<<8U)|frame[7];
+    if (length<20 || length>8192) { valid=false; break; }
+    end+=length;
+  }
+  valid=valid && ::ftruncate(fd,static_cast<off_t>(end))==0 &&
+      ::fsync(fd)==0;
+  ::close(fd);
+  if (!valid || ::chmod(incomplete.c_str(),0444)!=0) return false;
+  const auto paths=approval_paths(dir);
+  std::array<std::uint8_t,32> scope{},configuration{};
+  if (!common_quote_plugin_digests_v1(kConfig,scope,configuration))
+    return false;
+  const auto prior=DurablePluginApprovalV1::recover(paths,scope,kCapability);
+  auto current=paths;
+  current.push_back(dir/"four.gpa2");
+  const auto tip=DurablePluginApprovalV1::recover(current,scope,kCapability);
+  return prior && tip && CommonPluginRollbackFenceV1::publish(
+      dir/"worker-unresolved-fence.gqf2",incomplete,
+      prior->approval_digest,tip->approval_digest);
 }
 
 bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
@@ -479,11 +521,19 @@ int main(int argc,char** argv) {
     }
     const pid_t worker_child=::fork();
     if (worker_child==0)
-      _exit(verify_rollback_worker(user,group,dir,helper,module) ? 0 : 15);
+      _exit(verify_rollback_worker(user,group,dir,helper,module,false) ? 0 : 15);
     const bool worker_okay=worker_child>0 &&
         ::waitpid(worker_child,&status,0)==worker_child &&
         WIFEXITED(status) && WEXITSTATUS(status)==0;
     if (!worker_okay) { cleanup(); return 15; }
+    if (!publish_unresolved_worker_fence(dir)) { cleanup(); return 16; }
+    const pid_t unresolved_child=::fork();
+    if (unresolved_child==0)
+      _exit(verify_rollback_worker(user,group,dir,helper,module,true) ? 0 : 17);
+    const bool unresolved_okay=unresolved_child>0 &&
+        ::waitpid(unresolved_child,&status,0)==unresolved_child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
+    if (!unresolved_okay) { cleanup(); return 17; }
     const pid_t fenced_route_child=::fork();
     if (fenced_route_child==0) {
       auto paths=approval_paths(dir);
