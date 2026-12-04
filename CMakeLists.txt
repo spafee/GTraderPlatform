@@ -146,6 +146,7 @@ add_library(gtrader_execution_flow STATIC
   applications/execution_flow/src/confirmed_pair.cpp
   applications/execution_flow/src/durable_correction_recovery_v2.cpp
   applications/execution_flow/src/durable_pair_recovery.cpp
+  applications/execution_flow/src/internal_pair_route_v1.cpp
   applications/execution_flow/src/source_registry.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/source_manifest.cpp
@@ -1195,7 +1196,7 @@ if(BUILD_TESTING)
   target_include_directories(gtrader_execution_flow_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
   target_link_libraries(gtrader_execution_flow_test PRIVATE
-    gtrader_execution_flow)
+    gtrader_ems_sim)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_execution_flow_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

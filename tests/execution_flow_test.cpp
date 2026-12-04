@@ -2,15 +2,22 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution_flow/internal_pair_route_v1.hpp>
+#include <gtrader/ems/durable_internal_pair_route_owner_v1.hpp>
+#include <gtrader/execution_flow/source_registry.hpp>
 #include <gtrader/oms/reservation_ledger.hpp>
 
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -122,6 +129,299 @@ void test_confirmed_pair_rechecks_v8_authority() {
       runtime::identity_of(sell_fill.envelope),2)==
       execution_flow::FlowStatus::NotCommitted);
   assert(wal_bytes(dir/"orders.oms")==reserved);
+  std::filesystem::remove_all(dir);
+}
+
+void test_new_pair_binding_requires_durable_route_proof() {
+  using namespace execution;
+  using namespace execution_flow;
+  for (const int scenario : {0,1,2,3,4,5,6}) {
+  const bool route_before_facts=scenario!=0;
+  char pattern[]="/tmp/gtrader-pair-route-proof-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const std::filesystem::path dir(pattern);
+  const IngressStreamV1 buy_stream{1,90,7,42};
+  const IngressStreamV1 sell_stream{1,91,7,43};
+  const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+      contracts::Side::Buy,110,80,3101};
+  const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+      contracts::Side::Sell,90,60,3102};
+  const auto proposal=crossing::propose(buy,sell,{5,{{1,10,20,7,99}}},
+      {7,99,100,11,5},{90,1,99,45,1,5,6,1});
+  assert(proposal.proposal);
+  const AdmittedPairV1 admitted{*proposal.proposal,1001,1,1002,1,5001,5002};
+  const TradeReportV1 buy_fill{{1,1,7,90,1,800,9001,1},501,1001,1,10,
+      4001,7,99,contracts::Side::Buy,30,100};
+  const TradeReportV1 sell_fill{{2,1,7,91,1,800,9001,1},502,1002,1,20,
+      4001,7,99,contracts::Side::Sell,30,100};
+  const auto admit=[](const TradeReportV1& report) {
+    return report.envelope.causation_id==9001;
+  };
+  const std::function<bool(const TradeReportV1&)> policy=
+      scenario==5 ? std::function<bool(const TradeReportV1&)>{} :
+      scenario==6 ? std::function<bool(const TradeReportV1&)>{
+          [](const TradeReportV1&) { return true; }} : admit;
+  ExecutionIngressJournal buy_ingress(dir/"buy.gtw",buy_stream,{},
+      IngressOpenMode::CreateIfMissing,{},policy);
+  ExecutionIngressJournal sell_ingress(dir/"sell.gtw",sell_stream,{},
+      IngressOpenMode::CreateIfMissing,{},policy);
+  if (scenario!=5) {
+    assert(buy_ingress.enable_strict_trade_admission());
+    assert(sell_ingress.enable_strict_trade_admission());
+  }
+  DurableIngressSourceRegistry registry(dir/"sources.gts");
+  assert(registry.register_source(buy_ingress));
+  assert(registry.register_source(sell_ingress));
+  const auto cut=registry.capture_cut();
+  assert(cut);
+  oms::DurableReservationLedger orders(dir/"orders.oms");
+  assert(orders.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+  assert(orders.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==oms::Status::Ok);
+  assert(orders.reserve_pair(1,1,1001,1,1002,1,5001,5002,60)==oms::Status::Ok);
+  PairBindingV3 binding{{{admitted,runtime::identity_of(buy_fill.envelope),
+      runtime::identity_of(sell_fill.envelope),2},buy_stream.epoch,
+      sell_stream.epoch},9001,cut->device,cut->inode,cut->byte_size,
+      cut->prefix_crc32,cut->sources.size(),1,1,1,1};
+  auto route=std::make_unique<ems::DurableInternalPairRouteOwnerV1>(dir/"route.gir",
+      InternalPairRouteOpenModeV1::CreateIfMissing,
+      [scenario](int descriptor) {
+        if (scenario==2) { errno=EIO; return -1; }
+        return ::fsync(descriptor);
+      });
+  assert(route->healthy());
+  if (scenario==4) {
+    const auto before_raw=wal_bytes(dir/"orders.oms");
+    assert(buy_ingress.commit_raw_trade(buy_fill).status==
+        IngressAppendStatus::RawDurable);
+    assert(buy_ingress.unclassified_raw_report());
+    assert(!route->accept(binding,orders,registry,buy_ingress,sell_ingress));
+    assert(wal_bytes(dir/"orders.oms")==before_raw);
+    std::filesystem::remove_all(dir);
+    continue;
+  }
+  if (route_before_facts) {
+    const bool accepted=route->accept(binding,orders,registry,buy_ingress,sell_ingress);
+    assert(accepted==(scenario!=2));
+    if (scenario==1) {
+      auto changed=binding;
+      ++changed.route_decision_id;
+      assert(!route->accept(changed,orders,registry,buy_ingress,sell_ingress));
+      const auto child=::fork();
+      assert(child>=0);
+      if (child==0) {
+        assert(!route->healthy());
+        assert(!route->accept(binding,orders,registry,buy_ingress,sell_ingress));
+        ::_exit(0);
+      }
+      int status{};
+      assert(::waitpid(child,&status,0)==child && WIFEXITED(status) &&
+          WEXITSTATUS(status)==0);
+    }
+    if (scenario==2) {
+      assert(route->status()==InternalPairRouteStatusV1::IoError);
+      route.reset();
+      route=std::make_unique<ems::DurableInternalPairRouteOwnerV1>(dir/"route.gir",
+          InternalPairRouteOpenModeV1::RecoverExisting);
+      assert(route->healthy());
+    }
+    const auto route_cut=route->capture_cut();
+    assert(route_cut);
+    binding.route_file_device=route_cut->device;
+    binding.route_file_inode=route_cut->inode;
+    binding.route_file_bytes=route_cut->byte_size;
+    binding.route_file_crc32=route_cut->prefix_crc32;
+  }
+  auto recovery=std::make_unique<DurablePairRecovery>(dir/"pair.gtb",binding);
+  assert(recovery->healthy() && !recovery->checkpointed());
+  if (scenario==5) {
+    assert(buy_ingress.append(buy_fill).ack==AckLevel::BusinessApplied);
+    assert(sell_ingress.append(sell_fill).ack==AckLevel::BusinessApplied);
+  } else {
+    auto received_buy=buy_fill;
+    if (scenario==6) received_buy.envelope.causation_id=9002;
+    assert(buy_ingress.commit_raw_trade(received_buy).status==
+        IngressAppendStatus::RawDurable);
+    assert(buy_ingress.classify_raw_trade().ack==AckLevel::BusinessApplied);
+    assert(sell_ingress.commit_raw_trade(sell_fill).status==IngressAppendStatus::RawDurable);
+    assert(sell_ingress.classify_raw_trade().ack==AckLevel::BusinessApplied);
+  }
+  const auto before=wal_bytes(dir/"orders.oms");
+  assert(recovery->reconcile(orders,buy_ingress,sell_ingress)==
+      FlowStatus::SourceUnavailable);
+  assert(!recovery->checkpointed() && wal_bytes(dir/"orders.oms")==before);
+  if (route_before_facts) {
+    if (scenario==5) {
+      assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,
+          route->proof())==FlowStatus::SourceUnavailable);
+      assert(wal_bytes(dir/"orders.oms")==before);
+      std::filesystem::remove_all(dir);
+      continue;
+    }
+    if (scenario==6) {
+      assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,
+          route->proof())==FlowStatus::SourceUnavailable);
+      assert(wal_bytes(dir/"orders.oms")==before);
+      std::filesystem::remove_all(dir);
+      continue;
+    }
+    if (scenario==3) {
+      ExecutionIngressJournal extra(dir/"extra.gtw",{1,92,7,44});
+      assert(registry.register_source(extra));
+      assert(route->proof().verifies(binding,orders,registry,buy_ingress,
+          sell_ingress));
+    }
+    assert(route->proof().verifies(binding,orders,registry,buy_ingress,sell_ingress));
+    auto changed=binding;
+    ++changed.route_decision_id;
+    assert(!route->proof().verifies(changed,orders,registry,buy_ingress,sell_ingress));
+    std::filesystem::rename(dir/"pair.gtb",dir/"pair-old.gtb");
+    { std::ofstream replacement(dir/"pair.gtb"); replacement.put('x'); }
+    assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,
+        route->proof())==FlowStatus::SourceUnavailable);
+    assert(wal_bytes(dir/"orders.oms")==before);
+    std::filesystem::remove(dir/"pair.gtb");
+    std::filesystem::rename(dir/"pair-old.gtb",dir/"pair.gtb");
+    std::filesystem::rename(dir/"route.gir",dir/"route-old.gir");
+    { std::ofstream replacement(dir/"route.gir"); replacement.put('x'); }
+    assert(!route->healthy());
+    assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,route->proof())==
+        FlowStatus::SourceUnavailable);
+    assert(wal_bytes(dir/"orders.oms")==before);
+    std::filesystem::remove(dir/"route.gir");
+    std::filesystem::rename(dir/"route-old.gir",dir/"route.gir");
+    assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,route->proof())==
+        FlowStatus::Applied);
+    assert(recovery->checkpointed());
+    assert(orders.snapshot(1,1001)->executed==30);
+    assert(orders.snapshot(1,1002)->executed==30);
+    assert(route->accept(binding,orders,registry,buy_ingress,sell_ingress));
+    route.reset();
+    const auto accepted_bytes=wal_bytes(dir/"route.gir");
+    std::filesystem::copy_file(dir/"route.gir",dir/"copied.gir");
+    ems::DurableInternalPairRouteOwnerV1 copied(dir/"copied.gir",
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(copied.healthy());
+    assert(!copied.proof().verifies(binding,orders,registry,buy_ingress,sell_ingress));
+    {
+      std::ofstream torn(dir/"torn.gir",std::ios::binary);
+      torn.write(accepted_bytes.data(),3);
+    }
+    ems::DurableInternalPairRouteOwnerV1 torn(dir/"torn.gir",
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(torn.healthy() && std::filesystem::file_size(dir/"torn.gir")==0);
+    auto corrupt_bytes=accepted_bytes;
+    corrupt_bytes[24]^=0x01;
+    {
+      std::ofstream corrupt(dir/"corrupt.gir",std::ios::binary);
+      corrupt.write(corrupt_bytes.data(),
+          static_cast<std::streamsize>(corrupt_bytes.size()));
+    }
+    ems::DurableInternalPairRouteOwnerV1 corrupt(dir/"corrupt.gir",
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(corrupt.status()==InternalPairRouteStatusV1::Corrupt);
+    ems::DurableInternalPairRouteOwnerV1 reopened(dir/"route.gir",
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(reopened.healthy());
+    assert(reopened.proof().verifies(binding,orders,registry,buy_ingress,sell_ingress));
+    recovery.reset();
+    recovery=std::make_unique<DurablePairRecovery>(dir/"pair.gtb",binding,
+        PairOpenMode::RecoverExisting);
+    assert(recovery->healthy() && recovery->checkpointed());
+    assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,reopened.proof())==
+        FlowStatus::Replay);
+  } else {
+    assert(!route->accept(binding,orders,registry,buy_ingress,sell_ingress));
+    assert(recovery->reconcile(orders,buy_ingress,sell_ingress,registry,route->proof())==
+        FlowStatus::SourceUnavailable);
+    assert(wal_bytes(dir/"orders.oms")==before);
+  }
+  std::filesystem::remove_all(dir);
+  }
+}
+
+void test_route_aware_registered_directory_restart() {
+  using namespace execution;
+  using namespace execution_flow;
+  char pattern[]="/tmp/gtrader-route-directory-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const std::filesystem::path dir(pattern);
+  const IngressStreamV1 buy_stream{1,90,7,42};
+  const IngressStreamV1 sell_stream{1,91,7,43};
+  const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+      contracts::Side::Buy,110,80,3101};
+  const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+      contracts::Side::Sell,90,60,3102};
+  const auto proposal=crossing::propose(buy,sell,{5,{{1,10,20,7,99}}},
+      {7,99,100,11,5},{90,1,99,45,1,5,6,1});
+  assert(proposal.proposal);
+  const AdmittedPairV1 admitted{*proposal.proposal,1001,1,1002,1,5001,5002};
+  const TradeReportV1 buy_fill{{1,1,7,90,1,800,9001,1},501,1001,1,10,
+      4001,7,99,contracts::Side::Buy,30,100};
+  const TradeReportV1 sell_fill{{2,1,7,91,1,800,9001,1},502,1002,1,20,
+      4001,7,99,contracts::Side::Sell,30,100};
+  const auto admit=[](const TradeReportV1& report) {
+    return report.envelope.causation_id==9001;
+  };
+  {
+    ExecutionIngressJournal buy_ingress(dir/"buy.gtw",buy_stream,{},
+        IngressOpenMode::CreateIfMissing,{},admit);
+    ExecutionIngressJournal sell_ingress(dir/"sell.gtw",sell_stream,{},
+        IngressOpenMode::CreateIfMissing,{},admit);
+    assert(buy_ingress.enable_strict_trade_admission());
+    assert(sell_ingress.enable_strict_trade_admission());
+    DurableIngressSourceRegistry registry(dir/"sources.gts");
+    assert(registry.register_source(buy_ingress));
+    assert(registry.register_source(sell_ingress));
+    const auto cut=registry.capture_cut();
+    assert(cut);
+    oms::DurableReservationLedger orders(dir/"orders.oms");
+    assert(orders.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+    assert(orders.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==oms::Status::Ok);
+    assert(orders.reserve_pair(1,1,1001,1,1002,1,5001,5002,60)==oms::Status::Ok);
+    PairBindingV3 binding{{{admitted,runtime::identity_of(buy_fill.envelope),
+        runtime::identity_of(sell_fill.envelope),2},buy_stream.epoch,
+        sell_stream.epoch},9001,cut->device,cut->inode,cut->byte_size,
+        cut->prefix_crc32,cut->sources.size(),1,1,1,1};
+    ems::DurableInternalPairRouteOwnerV1 route(
+        internal_pair_route_path(dir,1,binding.route_decision_id));
+    assert(route.accept(binding,orders,registry,buy_ingress,sell_ingress));
+    const auto route_cut=route.capture_cut();
+    assert(route_cut);
+    binding.route_file_device=route_cut->device;
+    binding.route_file_inode=route_cut->inode;
+    binding.route_file_bytes=route_cut->byte_size;
+    binding.route_file_crc32=route_cut->prefix_crc32;
+    DurablePairRecovery pair(pair_binding_path(dir,binding.scoped.pair),binding);
+    assert(pair.healthy() && !pair.checkpointed());
+    assert(buy_ingress.commit_raw_trade(buy_fill).status==
+        IngressAppendStatus::RawDurable);
+    assert(buy_ingress.classify_raw_trade().ack==AckLevel::BusinessApplied);
+    assert(sell_ingress.commit_raw_trade(sell_fill).status==
+        IngressAppendStatus::RawDurable);
+    assert(sell_ingress.classify_raw_trade().ack==AckLevel::BusinessApplied);
+    assert(orders.snapshot(1,1001)->executed==0);
+  }
+  {
+    oms::DurableReservationLedger orders(dir/"orders.oms");
+    DurableIngressSourceRegistry registry(dir/"sources.gts",
+        SourceRegistryOpenMode::RecoverExisting);
+    assert(orders.healthy() && registry.healthy());
+    const auto without_route=reconcile_registered_pair_directory(dir,orders,
+        registry,execution::IngressReconciliationVerifierV1{},admit);
+    assert(without_route.scanned && without_route.entries.size()==1 &&
+        without_route.entries[0].flow_status==FlowStatus::SourceUnavailable &&
+        orders.snapshot(1,1001)->executed==0);
+    const auto scan=reconcile_registered_pair_directory(dir,orders,registry,
+        dir,{},admit);
+    assert(scan.scanned && scan.entries.size()==1 &&
+        scan.entries[0].flow_status==FlowStatus::Applied &&
+        scan.entries[0].checkpointed);
+    assert(orders.snapshot(1,1001)->executed==30);
+    const auto replay=reconcile_registered_pair_directory(dir,orders,registry,
+        dir,{},admit);
+    assert(replay.scanned && replay.entries.size()==1 &&
+        replay.entries[0].flow_status==FlowStatus::Replay);
+  }
   std::filesystem::remove_all(dir);
 }
 
@@ -286,6 +586,8 @@ void test_internal_pair_rejects_v9_external_evidence() {
 } // namespace
 
 int main() {
+  test_new_pair_binding_requires_durable_route_proof();
+  test_route_aware_registered_directory_restart();
   test_confirmed_pair_rechecks_v8_authority();
   test_confirmed_external_rechecks_v8_authority();
   test_confirmed_external_rechecks_v9_authority();

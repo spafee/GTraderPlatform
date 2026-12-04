@@ -1,0 +1,116 @@
+# ADR-0022: Durable route provenance for offline Crossing recovery
+
+**Status:** Proposed for offline implementation; no production or legal approval
+**Date:** 2026-12-04
+**Scope:** Issue #5, Crossing, OMS, Risk, EMS/GRO2, Ingress, Position and Settlement
+
+## Problem
+
+`DurablePairRecovery` currently persists a pair proposal, expected Ingress
+events and OMS reservation IDs. It can compare two already classified fills
+with those fields and apply the OMS pair command. The binding itself is supplied
+by the caller; it is not evidence that an EMS route owner accepted the pair.
+Its V1/V2 records cannot establish independent route provenance after restart.
+
+The current Crossing recovery test reserves the external residual in
+`DurableReservationLedger` and stops. GRC1/GRO2's simulated external route
+uses a separate preallocated Risk/OMS state. Sending the residual through that
+route as a fresh reservation would count the same quantity in two authorities.
+The test's OMS hold is therefore neither Gateway delivery nor an economic
+external fill.
+
+## Decision
+
+### Current authority map
+
+| State | Current owner | Recovery evidence | Missing edge |
+| --- | --- | --- | --- |
+| Order quantity and first command result | `oms::DurableReservationLedger` | OMJ WAL, including rejected `reserve_external` attempts | No durable link from an external hold to GRO2 |
+| Internal pair proposal and OMS hold identities | `DurablePairRecovery` GTB V1/V2 | GTB binding and optional checkpoint | Binding is caller supplied; no independent EMS acceptance |
+| External Gateway route | `DurableGrc1RouteOutboxV1` / GRO2 | GRC1 cut and GRO2 Ready/Unknown | GRC1 has a separate Risk/OMS simulator, so a Crossing hold cannot be reserved there again |
+| Source ownership and economic facts | Ingress source registry/manifest and `ExecutionIngressJournal` | GTS/manifest and validated Journal WAL cut | Both internal sources and the external residual must share one scan boundary |
+| Position and Settlement | Fact derived projections and durable consumer checkpoints | Classified source cuts | A pending raw tail or unknown route must block a complete cut |
+
+`apply_confirmed_pair` and `apply_confirmed_external` now revalidate the
+Journal cut before a direct Ledger read and before the OMS effect. That
+closes revoked-admission consumption but does not authenticate the caller's
+internal route or give a Crossing residual an external Gateway route.
+
+1. Keep `DurableReservationLedger` as the sole order and hold authority for
+   this Crossing scenario. Keep Risk's admission and liability state distinct
+   from OMS. Crossing proposes; EMS accepts a route; Ingress classifies reports;
+   Fact Ledger owns immutable economic facts.
+2. Add an append-only, fsynced internal route acceptance record issued by the
+   simulated EMS route owner before either leg is exposed to Ingress. Its
+   versioned identity binds tenant, pair command, intent/order/revision,
+   proposal/policy/reference IDs, the two OMS holds, both expected source
+   stream/epoch/event identities, and the source registry/manifest cut. A
+   complete record's file identity, prefix cut and CRC form the route witness.
+   The pair binding references this witness; self-declared matching fields
+   alone cannot establish it.
+3. New strict pair recovery requires the route witness, both currently
+   classified Ingress cuts, exact OMS holds and current Risk/source authority
+   before it applies the pair command. It rechecks source and route cuts before
+   publishing a result. A missing, changed, ambiguous or sync-uncertain proof
+   is unavailable, not a negative execution fact or permission to reroute.
+4. Bind the residual to the **existing** OMS external hold. The simulated
+   GRO2 route must consume a durable handoff of that hold and Risk admission;
+   it must not reserve the same lots a second time in GRC1's private OMS state.
+   Until the adapter can prove this single-owner handoff, no Gateway claim or
+   economic classification is permitted. Gateway observation remains distinct
+   from venue acknowledgement. Strict Ingress admission or V9 reconciliation
+   must prove the source, session, route state, order, hold and report fields.
+5. Replay existing OMS command IDs to their first recorded result, including
+   refusals. An unknown external outcome is reconciled under its original ID;
+   a fresh ID is used only for a genuinely new, proven remaining quantity.
+
+The internal decision is issued by a new EMS-owned writer. `execution_flow`
+must consume a read-only verified witness because the existing EMS library
+already depends on `execution_flow`; linking `execution_flow` back to EMS
+would make the build graph cyclic. The witness binds the GTB V3 route ID and
+durable decision cut, and pair reconciliation checks the writer's current
+file identity and exact retained prefix. An absent verifier cannot satisfy
+V3. Existing GTB V1/V2 remain explicit legacy recovery contracts rather
+than silently acquiring V3 provenance.
+
+The route decision frame contains the pair and registered source cut, but
+does not contain its own file identity. After that frame is fsynced, EMS
+captures its device, inode, byte length and prefix CRC. GTB V3 persists
+those values alongside the route decision ID. This ordering avoids a
+circular file identity dependency and makes a copied or replacement route
+file fail V3 verification.
+
+## Recovery and compatibility
+
+- Read GTB V1/V2 records without rewriting them. A historical checkpoint may
+  be verified under its original contract; an uncheckpointed V1/V2 binding is
+  not promoted into a newly authenticated internal route.
+- New route and binding formats use separate versioned frames and additive
+  files. A torn final frame requires truncation and sync before reuse; a
+  complete CRC or identity mismatch fails closed. Preserve original WALs.
+- After any crash, reopen OMS, Risk, route, Ingress and consumer checkpoints
+  independently. Publish a complete Position or Settlement cut only after all
+  classified source prefixes and both economic consumers reconcile.
+- A pending V7 raw report or unknown route outcome blocks complete checkpoints
+  without being silently classified informational or blindly retransmitted.
+
+## Rejected approaches
+
+- Treating a Crossing candidate or OMS reservation as the fill: neither is an
+  execution fact.
+- Reusing a self-asserted GTB pair binding as independent route proof: it has
+  no separate durable route decision.
+- Reserving the residual again in the existing GRC1 Risk/OMS simulator: this
+  creates two quantity authorities for one order.
+
+## Acceptance boundary
+
+Deterministic tests must cover two-leg partial fills, external residual fill,
+cancel pending/late fill, duplicate and changed execution IDs, wrong
+source/session/scope, first rejected result replay, sync uncertainty, torn and
+corrupt route frames, two-source restart, and Position/Risk/Settlement cuts.
+The invariant is `internal_reserved + external_reserved + executed <=
+authorized_lots` at each durable OMS cut, with exactly one economic fact for
+each accepted execution. This ADR only specifies an offline simulation; real
+Crossing legality, venue identity/finality, external-effect atomicity,
+cross-host fencing and independent physical-host validation are unproven.

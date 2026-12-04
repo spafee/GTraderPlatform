@@ -119,5 +119,12 @@ open_registered_sources_observed(
     const DurableIngressSourceRegistry& registry,
     execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
     std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
+[[nodiscard]] PairDirectoryScan reconcile_registered_pair_directory(
+    const std::filesystem::path& pairs_directory,
+    oms::DurableReservationLedger& oms,
+    const DurableIngressSourceRegistry& registry,
+    const std::filesystem::path& route_directory,
+    execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
+    std::function<bool(const execution::TradeReportV1&)> recovery_admission={});
 
 } // namespace gtrader::execution_flow
