@@ -114,6 +114,24 @@ int main() {
   }
   std::filesystem::remove(path);
 
+  const auto rejected_path = std::filesystem::temp_directory_path() /
+      ("gtrader-oms-rejected-replay-" + std::to_string(::getpid()) + ".wal");
+  {
+    DurableReservationLedger oms(rejected_path);
+    assert(oms.healthy());
+    assert(oms.reserve_external(31,1,401,1,901,1)==Status::NotFound);
+    assert(oms.add({1,401,1,10,7,99,10,Side::Buy})==Status::Ok);
+  }
+  {
+    DurableReservationLedger recovered(rejected_path);
+    assert(recovered.healthy());
+    assert(recovered.reserve_external(31,1,401,1,901,1)==Status::NotFound);
+    assert(recovered.reserve_external(31,1,401,1,901,2)==
+           Status::IdempotencyConflict);
+    assert(recovered.snapshot(1,401)->available()==10);
+  }
+  std::filesystem::remove(rejected_path);
+
   const auto replaced_path = std::filesystem::temp_directory_path() /
       ("gtrader-oms-replaced-" + std::to_string(::getpid()) + ".wal");
   const auto detached_path = replaced_path.string() + ".detached";
