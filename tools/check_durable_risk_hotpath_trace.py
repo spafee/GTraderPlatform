@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Trace file and descriptor syscalls inside named durable Risk owner windows."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+class TraceViolation(RuntimeError):
+    pass
+
+
+MARKER = re.compile(
+    r'^write\(2, "GTRADER_RISK_(BEGIN|END):([a-z0-9_]+)\\n", (\d+)\)\s+=\s+(\d+)$'
+)
+
+
+EXPECTED_WINDOWS = {
+    "gtrader_risk_cancel_liability_test": {"ledger_api", "cancel_register", "cancel_transfer"},
+    "gtrader_durable_risk_correction_test": {"correction_api"},
+    "gtrader_current_retirement_view_test": {"baseline_v1_factory"},
+    "gtrader_cumulative_baseline_format_v2_test": {"baseline_v2_factory"},
+}
+
+def inspect(paths: list[Path], expected_windows: set[str]) -> tuple[Path, tuple[Path, str] | None]:
+    windows = {}
+    violations = []
+    for path in paths:
+        active = None
+        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if "GTRADER_RISK_" in line:
+                match = MARKER.fullmatch(line)
+                if not match:
+                    raise TraceViolation(f"malformed marker {path}:{number}: {line}")
+                kind, label, length, returned = match.groups()
+                expected = len(f"GTRADER_RISK_{kind}:{label}\n")
+                if int(length) != expected or int(returned) != expected:
+                    raise TraceViolation(f"malformed marker length {path}:{number}")
+                if kind == "BEGIN":
+                    if active is not None or label in windows:
+                        raise TraceViolation(f"nested or duplicate owner window {label} in {path}:{number}")
+                    windows[label] = path
+                    active = label
+                else:
+                    if active != label:
+                        raise TraceViolation(f"unmatched owner end {label} in {path}:{number}")
+                    active = None
+                continue
+            if active:
+                violations.append((path, line))
+        if active:
+            raise TraceViolation(f"unfinished owner window in {path}")
+    if not windows:
+        raise TraceViolation("no owner windows found")
+    if len(set(windows.values())) != 1:
+        raise TraceViolation("owner window spans multiple TIDs")
+    if set(windows) != expected_windows:
+        raise TraceViolation(f"owner windows differ: expected {sorted(expected_windows)}, found {sorted(windows)}")
+    if violations:
+        return next(iter(windows.values())), violations[0]
+    return next(iter(windows.values())), None
+
+
+def run(binary: Path, inject: bool) -> int:
+    executable = shutil.which("strace")
+    if executable is None:
+        raise TraceViolation("strace is required; no trace was run")
+    if not binary.is_file():
+        raise TraceViolation(f"missing fixture binary: {binary}")
+    with tempfile.TemporaryDirectory(prefix="gtrader-durable-risk-trace-") as directory:
+        prefix = Path(directory) / "trace"
+        environment = dict(os.environ)
+        environment["GTRADER_TRACE_DURABLE_RISK"] = "1"
+        if inject:
+            environment["GTRADER_TRACE_INJECT_RISK_IO"] = "1"
+        else:
+            environment.pop("GTRADER_TRACE_INJECT_RISK_IO", None)
+        result = subprocess.run(
+            [executable, "-ff", "-qq", "-s", "256", "-o", str(prefix),
+             "-e", "trace=%file,%desc", str(binary)],
+            env=environment, capture_output=True, text=True, timeout=60,
+            check=False,
+        )
+        if result.returncode:
+            raise TraceViolation(f"fixture/strace exit {result.returncode}: "
+                                 f"{result.stderr[-1000:]}")
+        expected_windows = EXPECTED_WINDOWS.get(binary.name)
+        if expected_windows is None:
+            raise TraceViolation(f"unknown fixture binary: {binary.name}")
+        owner_tid, violation = inspect(sorted(prefix.parent.glob("trace.*")), expected_windows)
+        if inject:
+            if not violation or not re.match(r'^open(?:at|at2)?\(.*"/dev/null"', violation[1]):
+                raise TraceViolation("injected open was not detected in owner window")
+            print(f"negative control detected on TID {violation[0].name.rsplit('.', 1)[-1]}: "
+                  f"{violation[1]}")
+            return 1
+        if violation:
+            raise TraceViolation(
+                f"forbidden syscall in durable Risk owner window TID "
+                f"{violation[0].name.rsplit('.', 1)[-1]}: {violation[1]}"
+            )
+        print(f"durable Risk owner window passed on TID "
+              f"{owner_tid.name.rsplit('.', 1)[-1]}")
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--inject", action="store_true")
+    args = parser.parse_args()
+    try:
+        return run(args.binary, args.inject)
+    except (TraceViolation, subprocess.TimeoutExpired) as error:
+        print(f"Durable Risk trace failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

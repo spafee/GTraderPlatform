@@ -194,6 +194,9 @@ public:
       // A legacy V1/V2 file in the pair directory makes the scan unavailable.
       std::filesystem::path internal_pair_directory={},
       std::filesystem::path internal_route_directory={});
+  // The ledger owns an open writer descriptor. Destroy it on the storage
+  // worker, outside HotPathIoScopeV1, so closing it cannot release the WAL
+  // lease from a business-owner callback.
   ~DurableQuantityRiskLedgerV1();
   DurableQuantityRiskLedgerV1(const DurableQuantityRiskLedgerV1&)=delete;
   DurableQuantityRiskLedgerV1& operator=(

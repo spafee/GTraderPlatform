@@ -632,6 +632,10 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
       recovery_admission_(std::move(recovery_admission)),
       internal_pair_directory_(std::move(internal_pair_directory)),
       internal_route_directory_(std::move(internal_route_directory)) {
+  if (runtime::HotPathIoScopeV1::active()) {
+    status_=RiskJournalStatusV1::SourceUnavailable;
+    return;
+  }
   if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
       internal_pair_directory_.empty()!=internal_route_directory_.empty() ||
       (!internal_pair_directory_.empty() &&
@@ -700,7 +704,8 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
       reconciliation_verifier_(std::move(reconciliation_verifier)),
       recovery_admission_(std::move(recovery_admission)),
       baseline_(std::move(state)) {
-  if (!path_.is_absolute() || path_.lexically_normal()!=path_ ||
+  if (runtime::HotPathIoScopeV1::active() ||
+      !path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !manifest_.matches(registry_)) {
     status_=RiskJournalStatusV1::SourceUnavailable;return;
   }
@@ -731,6 +736,7 @@ DurableQuantityRiskLedgerV1::recover_from_baseline(
     std::vector<RiskCorrectionEvidenceV1> correction_evidence,
     execution::IngressReconciliationVerifierV1 reconciliation_verifier,
     std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  if (runtime::HotPathIoScopeV1::active()) return {};
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (reference.archive_version!=archive.format_version() ||
       !execution_flow::HistoricalFactArchiveV1::supports_retired_metadata(
@@ -818,6 +824,7 @@ DurableQuantityRiskLedgerV1::recover_from_cumulative_baseline(
     std::vector<RiskCorrectionEvidenceV1> correction_evidence,
     execution::IngressReconciliationVerifierV1 reconciliation_verifier,
     std::function<bool(const execution::TradeReportV1&)> recovery_admission) {
+  if (runtime::HotPathIoScopeV1::active()) return {};
   runtime::RetirementPublicationFenceV1 publication_guard;
   if (!oms.healthy() || !oms.path_identity_matches() ||
       !manifest.matches(registry)) return {};

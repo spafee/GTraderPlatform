@@ -4,6 +4,8 @@
 #include <gtrader/source_retirement/current_retirement_view_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -624,6 +626,15 @@ void run_case(int mutation,bool v9=false,bool test_late_replacement=false) {
     forbidden_opens.store(0);
     first_forbidden.store(old_path.c_str());
     second_forbidden.store(next_path.c_str());
+    trace_durable_risk_owner_window("baseline_v2_factory",true);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      const auto blocked=risk::DurableQuantityRiskLedgerV1::
+          recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
+              second_cumulative_reference,{&third,&fourth});
+      assert(!blocked);
+    }
+    trace_durable_risk_owner_window("baseline_v2_factory",false);
     const auto compact_risk=risk::DurableQuantityRiskLedgerV1::
         recover_from_cumulative_baseline(risk_path,*manifest,registry,oms,
             second_cumulative_reference,{&third,&fourth});

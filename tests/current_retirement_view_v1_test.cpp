@@ -4,6 +4,8 @@
 #include <gtrader/execution_flow/historical_fact_archive_v1.hpp>
 #include <gtrader/execution_flow/retired_lineage_proof_v1.hpp>
 #include <gtrader/source_retirement/materialized_baseline_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #include <algorithm>
 #ifdef NDEBUG
@@ -785,6 +787,15 @@ int main(int argc,char** argv) {
     assert(!risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
         risk_path,*latest,registry,oms,*wrong_archive,*bad_reservation_baseline,
         *wrong_proof,{&next,&third}));
+    trace_durable_risk_owner_window("baseline_v1_factory",true);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      auto blocked=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
+          risk_path,*latest,registry,oms,*archive,*saved_baseline,*proof,
+          {&next,&third});
+      assert(!blocked);
+    }
+    trace_durable_risk_owner_window("baseline_v1_factory",false);
     auto restored=risk::DurableQuantityRiskLedgerV1::recover_from_baseline(
         risk_path,*latest,registry,oms,*archive,*saved_baseline,*proof,
         {&next,&third});

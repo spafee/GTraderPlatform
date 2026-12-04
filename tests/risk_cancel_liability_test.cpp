@@ -2,11 +2,15 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <fcntl.h>
 #include <unistd.h>
 
 int main() {
@@ -56,9 +60,21 @@ int main() {
     assert(oms.request_cancel_external(12,1,711)==oms::Status::Ok);
     const auto risk_cut=risk.journal_position();
     const auto reserved_before=risk.reserved_lots({1,10,99});
+    const auto forbidden_risk_path=dir/"owner-scope-risk.grk";
+    std::unique_ptr<risk::DurableQuantityRiskLedgerV1> forbidden_risk;
     assert(risk_cut && reserved_before==4);
+    trace_durable_risk_owner_window("ledger_api",true);
     {
       runtime::HotPathIoScopeV1 owner_scope;
+      if (std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
+        const int injected=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+        assert(injected>=0 && ::close(injected)==0);
+      }
+      forbidden_risk=std::make_unique<risk::DurableQuantityRiskLedgerV1>(
+          forbidden_risk_path,*manifest,registry);
+      assert(!forbidden_risk->healthy() &&
+             forbidden_risk->status()==
+                 risk::RiskJournalStatusV1::SourceUnavailable);
       auto next_intent=intent;
       next_intent.intent_id=101;
       assert(!risk.path_identity_matches());
@@ -76,14 +92,14 @@ int main() {
       assert(!risk.reserved_lots({1,10,99}));
       assert(!risk.liabilities_snapshot());
       assert(!risk.replay_liabilities_snapshot(oms,{&ingress},{}));
-      assert(!risk.register_cancel(1,13,cancel,oms,ingress));
-      assert(risk.transfer_cancel(1,cancel,ingress)==
-             risk::CancelStatusV1::UnconfirmedFact);
       assert(risk.consume_fill(1,late_fill,ingress)==
              risk::ConsumeStatusV1::UnconfirmedFact);
       assert(!risk.register_fill(1,13,late_fill,oms,ingress));
       assert(risk.healthy());
     }
+    trace_durable_risk_owner_window("ledger_api",false);
+    assert(!std::filesystem::exists(forbidden_risk_path));
+    forbidden_risk.reset();
     assert(risk.journal_position()==risk_cut &&
            risk.reserved_lots({1,10,99})==reserved_before &&
            risk.route_matches(1,701,1,711));
@@ -93,6 +109,19 @@ int main() {
     assert(ingress.append_cancel_confirmed(cancel).ack==
            execution::AckLevel::BusinessApplied);
     assert(risk.register_cancel(1,13,cancel,oms,ingress));
+    const auto registered_cancel_cut=risk.journal_position();
+    assert(registered_cancel_cut);
+    trace_durable_risk_owner_window("cancel_register",true);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(!risk.register_cancel(1,13,cancel,oms,ingress));
+      assert(risk.transfer_cancel(1,cancel,ingress)==
+             risk::CancelStatusV1::UnconfirmedFact);
+      assert(risk.healthy());
+    }
+    trace_durable_risk_owner_window("cancel_register",false);
+    assert(risk.journal_position()==registered_cancel_cut &&
+           risk.register_cancel(1,13,cancel,oms,ingress));
     assert(risk.register_cancel(1,13,cancel,oms,ingress));
     assert(!risk.oms_consistent(oms));
     auto conflict=cancel;
@@ -114,6 +143,18 @@ int main() {
     }
     assert(oms.confirm_cancel_external_v2(13,cancel)==oms::Status::Ok);
     assert(!risk.oms_consistent(oms));
+    const auto transfer_cancel_cut=risk.journal_position();
+    assert(transfer_cancel_cut && risk.reserved_lots({1,10,99})==4);
+    trace_durable_risk_owner_window("cancel_transfer",true);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(risk.transfer_cancel(1,cancel,ingress)==
+             risk::CancelStatusV1::UnconfirmedFact);
+      assert(risk.healthy());
+    }
+    trace_durable_risk_owner_window("cancel_transfer",false);
+    assert(risk.journal_position()==transfer_cancel_cut &&
+           risk.reserved_lots({1,10,99})==4);
     assert(risk.transfer_cancel(1,cancel,ingress)==
            risk::CancelStatusV1::Applied);
     assert(risk.transfer_cancel(1,cancel,ingress)==

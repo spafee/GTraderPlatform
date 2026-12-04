@@ -2,6 +2,8 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -119,6 +121,21 @@ int main() {
     execution_flow::DurableCorrectionRecoveryV2 recovery(recovery_path,*binding);
     assert(recovery.reconcile(ingress,corrections,oms)==
            execution_flow::CorrectionFlowStatusV2::Applied);
+    const auto correction_cut=risk.journal_position();
+    assert(correction_cut && risk.healthy());
+    trace_durable_risk_owner_window("correction_api",true);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(!risk.correction_eligible(1,fill,reverse,5));
+      assert(!risk.register_pending_correction(1,fill,ingress,reverse,
+                                                corrections,recovery));
+      assert(risk.apply_correction(1,fill,ingress,reverse,corrections,
+                                   recovery,oms)==
+             risk::RiskCorrectionStatusV1::DurabilityError);
+      assert(risk.healthy());
+    }
+    trace_durable_risk_owner_window("correction_api",false);
+    assert(risk.journal_position()==correction_cut && risk.healthy());
     const auto saved_before_apply=dir/"pre-apply-wal.gtw";
     std::filesystem::copy_file(wal_path,saved_before_apply);
     std::filesystem::resize_file(wal_path,
