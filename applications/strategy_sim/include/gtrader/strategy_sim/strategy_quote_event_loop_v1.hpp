@@ -5,6 +5,7 @@
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
+#include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
 
 #include <array>
@@ -41,6 +42,21 @@ struct StrategyQuoteRolloutConfigV1 {
   std::filesystem::path approval_path,trusted_plugin_path,trusted_helper_path;
   std::filesystem::path promotion_journal_path{};
 };
+struct StrategyCommonPluginRolloutConfigV1 {
+  std::vector<std::filesystem::path> approval_paths;
+  std::filesystem::path module_path,helper_path,gqp_path;
+  std::filesystem::path rollback_fence_path;
+};
+enum class StrategyCommonPluginStatusV1 : std::uint8_t {
+  Disabled,Builtin,ShadowAgreement,ShadowDisagreement,CanaryAllowed,
+  CanaryVetoed,PromotionRecorded,PromotionReplay,Rollback,Unresolved,
+  Unavailable
+};
+struct StrategyCommonPluginCandidateV1 {
+  std::uint64_t qd_index{};
+  TrustedCommonPluginDecisionReceiptV1 receipt;
+  TrustedDurableQuoteRecordReceiptV1 raw_record;
+};
 struct StrategyQuoteCandidateV1 {
   std::size_t candidate_index{};
   TrustedDurableCandidateReceiptV1 receipt;
@@ -59,6 +75,9 @@ struct StrategyQuoteCompletionV1 {
   // Present for an original candidate with an opted-in native QD1 receipt.
   std::optional<StrategyQuoteCandidateV1> fresh_candidate{};
   std::optional<StrategyPromotedCandidateV1> promoted_candidate{};
+  std::optional<StrategyCommonPluginCandidateV1> common_candidate{};
+  StrategyCommonPluginStatusV1 common_status{
+      StrategyCommonPluginStatusV1::Disabled};
   StrategyQuoteRolloutStatusV1 rollout_status{StrategyQuoteRolloutStatusV1::NotEvaluated};
   std::uint64_t rollout_generation{};
 };
@@ -84,6 +103,7 @@ class StrategyQuoteEventLoopV1 {
   std::function<int(int)> sync_;
   std::optional<StrategyQuoteShadowConfigV1> shadow_;
   std::optional<StrategyQuoteRolloutConfigV1> rollout_;
+  std::optional<StrategyCommonPluginRolloutConfigV1> common_rollout_;
   std::size_t max_candidate_prefix_bytes_{};
   std::size_t max_recovered_prefix_bytes_{};
   runtime::BoundedSpscQueueV1<Request> input_,requests_;
@@ -125,6 +145,8 @@ public:
   [[nodiscard]] bool enable_fresh_candidates(std::size_t max_prefix_bytes) noexcept;
   // The worker reads the independently published approval at startup.
   [[nodiscard]] bool configure_rollout(StrategyQuoteRolloutConfigV1 config);
+  [[nodiscard]] bool configure_common_plugin(
+      StrategyCommonPluginRolloutConfigV1 config);
   // Before native RecoverExisting start. A Ready or RecoveryOnly writer
   // publishes the frozen prefix and keeps its QD1 lock for its lifetime.
   [[nodiscard]] bool enable_recovered_history(std::size_t max_prefix_bytes) noexcept;

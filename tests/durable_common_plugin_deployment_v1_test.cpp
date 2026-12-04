@@ -1,10 +1,12 @@
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/common_plugin_rollback_fence_v1.hpp>
+#include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin.h>
 #include <gtrader/runtime/plugin_sha256_v1.hpp>
 
 #include <array>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -15,6 +17,7 @@
 #include <unistd.h>
 #include <vector>
 #include <string>
+#include <thread>
 
 namespace {
 namespace fs=std::filesystem;
@@ -200,6 +203,62 @@ bool exercise(uid_t user,gid_t group,const fs::path& dir,
     if (recovered.status()!=CommonPluginDecisionStatusV1::Ready ||
         recovered.record(4) || recovered.mint_candidate_receipt(3,4096))
       return fail(__LINE__);
+  }
+  const auto worker_qd=data/"worker.gqd";
+  const auto worker_gqp=data/"worker.gqp2";
+  {
+    StrategyQuoteEventLoopV1 loop(worker_qd,kConfig,reference_path,
+        DecisionJournalOpenModeV1::CreateNew,cut,2);
+    if (!loop.enable_fresh_candidates(4096) ||
+        !loop.configure_common_plugin({paths,module,helper,worker_gqp,{}}) ||
+        loop.start()!=StrategyQuoteStartStatusV1::Ready ||
+        !loop.bind_owner() || !loop.bind_producer()) return fail(__LINE__);
+    for (std::uint64_t sequence=1;sequence<=4;++sequence) {
+      quote.sequence=sequence;
+      quote.exchange_time_ns=100+sequence;
+      quote.receive_time_ns=101+sequence;
+      quote.ask_ticks=sequence==4 ? 106 : 104;
+      if (loop.try_submit(quote,104+sequence)!=
+          runtime::PartitionSubmitStatusV1::Accepted)
+        return fail(__LINE__);
+      const auto deadline=std::chrono::steady_clock::now()+
+          std::chrono::seconds(5);
+      std::optional<StrategyQuoteCompletionV1> result;
+      do {
+        if (loop.tick().status==runtime::EventLoopTickStatusV1::Faulted)
+          return fail(__LINE__);
+        result=loop.try_take();
+        if (result) break;
+        std::this_thread::yield();
+      } while (std::chrono::steady_clock::now()<deadline);
+      if (!result || result->durability!=StrategyQuoteDurabilityV1::Recorded)
+        return fail(__LINE__);
+      if (sequence<3 &&
+          (result->common_status!=StrategyCommonPluginStatusV1::Builtin ||
+           !result->fresh_candidate)) return fail(__LINE__);
+      if (sequence==3 &&
+          (result->common_status!=
+               StrategyCommonPluginStatusV1::PromotionRecorded ||
+           !result->common_candidate || result->fresh_candidate ||
+           !result->common_candidate->receipt.fingerprint()))
+        return fail(__LINE__);
+      if (sequence==4 &&
+          (result->common_status!=
+               StrategyCommonPluginStatusV1::PromotionRecorded ||
+           result->common_candidate ||
+           result->decision.status!=QuoteDecisionStatusV1::NoSignal))
+        return fail(__LINE__);
+    }
+    if (loop.stop()) return fail(__LINE__);
+  }
+  {
+    StrategyQuoteEventLoopV1 recovered(worker_qd,kConfig,reference_path,
+        DecisionJournalOpenModeV1::RecoverExisting,cut,2);
+    if (!recovered.enable_fresh_candidates(4096) ||
+        !recovered.configure_common_plugin(
+            {paths,module,helper,worker_gqp,{}}) ||
+        recovered.start()!=StrategyQuoteStartStatusV1::Ready ||
+        recovered.stop()) return fail(__LINE__);
   }
   return true;
 }

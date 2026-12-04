@@ -3,6 +3,8 @@
 #include <gtrader/strategy_sim/durable_rollout_approval_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/quote_signal_plugin_v1.hpp>
+#include <gtrader/strategy_sim/common_quote_signal_plugin_v1.hpp>
+#include <gtrader/strategy_sim/common_plugin_rollback_fence_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 
 #include <fcntl.h>
@@ -14,6 +16,8 @@
 namespace gtrader::strategy_sim {
 namespace {
 using runtime::QueueStatusV1;
+constexpr runtime::PluginCapabilityV1 kCommonQuoteCapability{
+    0x51554f54455f5631ULL,0x5349474e414c5f31ULL};
 
 enum class PluginSignal { Unavailable,NoSignal,Signal };
 
@@ -70,6 +74,38 @@ std::optional<PluginDecisionBindingV1> promotion_binding(
       static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino),header,rollout.approval_path,
       approval,artifact};
+}
+
+std::optional<CommonPluginDecisionHeaderV1> common_promotion_header(
+    const std::filesystem::path& qd_path,
+    const StrategyIntentConfigV1& strategy,
+    std::span<const std::filesystem::path> approval_paths,
+    const runtime::PluginApprovalTipV1& selected) {
+  if (approval_paths.size()<2) return {};
+  CommonPluginDecisionHeaderV1 header;
+  if (!common_quote_plugin_digests_v1(strategy,header.scope_digest,
+          header.configuration_digest)) return {};
+  const auto prior=runtime::DurablePluginApprovalV1::recover(
+      approval_paths.first(approval_paths.size()-1),
+      header.scope_digest,kCommonQuoteCapability);
+  if (!prior) return {};
+  header.prior_approval_digest=prior->approval_digest;
+  header.selected=selected;
+  header.qd_path=qd_path;
+  const int fd=::open(qd_path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (fd<0) return {};
+  struct stat opened{},named{};
+  const bool valid=::fstat(fd,&opened)==0 &&
+      ::lstat(qd_path.c_str(),&named)==0 &&
+      S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
+      opened.st_dev==named.st_dev && opened.st_ino==named.st_ino &&
+      runtime::journal_read_exact_v1(fd,0,header.qd_header.data(),
+          header.qd_header.size());
+  ::close(fd);
+  if (!valid) return {};
+  header.qd_device=static_cast<std::uint64_t>(opened.st_dev);
+  header.qd_inode=static_cast<std::uint64_t>(opened.st_ino);
+  return header;
 }
 
 class ApprovedQuoteRollout {
@@ -251,6 +287,120 @@ StrategyQuoteCompletionV1 decide(DurableQuoteDecisionV1& journal,
   result.worker_elapsed=std::chrono::steady_clock::now()-start;
   return result;
 }
+
+bool apply_common_plugin(const StrategyIntentConfigV1& config,
+    const runtime::PluginApprovalTipV1& tip,
+    CommonQuoteSignalPluginV1* plugin,
+    DurableCommonPluginDecisionV1* decisions,
+    DurableQuoteDecisionV1& qd,
+    const NormalizedTopOfBookV1& quote,
+    std::uint64_t qd_index,std::size_t proof_budget,
+    StrategyQuoteCompletionV1& result) {
+  using Stage=runtime::PluginRolloutStageV1;
+  using Status=StrategyCommonPluginStatusV1;
+  const auto stage=tip.manifest.stage;
+  const bool candidate=result.decision.intent.has_value();
+  if (result.durability==StrategyQuoteDurabilityV1::Replay) {
+    if (stage==Stage::PromotionCandidate &&
+        runtime::plugin_rollout_selects_v1(tip.manifest,quote.sequence)) {
+      const auto saved=decisions ? decisions->record(quote.sequence) :
+          std::optional<CommonPluginDecisionOutcomeV1>{};
+      if (!saved || saved->quote_sequence!=quote.sequence ||
+          saved->evaluation_time_ns!=result.evaluation_time_ns) {
+        result.common_status=Status::Unresolved;
+        result.decision={QuoteDecisionStatusV1::Unavailable,
+            QuoteDecisionReasonV1::JournalUnavailable,{}};
+      } else {
+        result.common_status=Status::PromotionReplay;
+        result.decision={saved->signal ?
+            QuoteDecisionStatusV1::ReplayCandidate :
+            QuoteDecisionStatusV1::ReplayNoSignal,
+            QuoteDecisionReasonV1::None,saved->intent};
+      }
+    } else if (stage==Stage::Rollback) {
+      result.common_status=Status::Rollback;
+      // Historical promoted routes require the GQF2 cut at Ready/Claim.
+      return false;
+    } else result.common_status=Status::Builtin;
+    return false;
+  }
+  if (result.durability!=StrategyQuoteDurabilityV1::Recorded ||
+      (result.decision.status!=QuoteDecisionStatusV1::Candidate &&
+       result.decision.status!=QuoteDecisionStatusV1::NoSignal))
+    return false;
+  if (stage==Stage::Rollback) {
+    result.common_status=Status::Rollback;
+    if (quote.sequence>=tip.manifest.effective_sequence) return candidate;
+    result.common_status=Status::Unresolved;
+    result.durability=StrategyQuoteDurabilityV1::Unresolved;
+    result.decision={QuoteDecisionStatusV1::Unavailable,
+        QuoteDecisionReasonV1::JournalUnavailable,{}};
+    return false;
+  }
+  if (!runtime::plugin_rollout_selects_v1(tip.manifest,quote.sequence)) {
+    result.common_status=Status::Builtin;
+    return candidate;
+  }
+  const auto evidence=plugin ? plugin->evaluate_approved_with_evidence(
+      quote,config,result.evaluation_time_ns) :
+      std::optional<CommonQuoteSignalEvidenceV1>{};
+  if (stage==Stage::Shadow) {
+    result.common_status=!evidence ? Status::Unavailable :
+        evidence->signal_value()==candidate ?
+            Status::ShadowAgreement : Status::ShadowDisagreement;
+    return candidate;
+  }
+  if (stage==Stage::CanaryVetoOnly) {
+    result.common_status=!evidence ? Status::Unavailable :
+        evidence->signal_value() ? Status::CanaryAllowed :
+            Status::CanaryVetoed;
+    return candidate && evidence && evidence->signal_value();
+  }
+  if (stage!=Stage::PromotionCandidate || !decisions || !evidence ||
+      !qd_index || !proof_budget) {
+    result.common_status=Status::Unresolved;
+    result.durability=StrategyQuoteDurabilityV1::Unresolved;
+    result.decision={QuoteDecisionStatusV1::Unavailable,
+        QuoteDecisionReasonV1::JournalUnavailable,{}};
+    return false;
+  }
+  const auto raw=qd.trusted_quote_record_receipt(
+      static_cast<std::size_t>(qd_index-1),proof_budget);
+  if (!raw || decisions->append(*raw,*evidence)!=
+          CommonPluginDecisionAppendV1::Applied) {
+    result.common_status=Status::Unresolved;
+    result.durability=StrategyQuoteDurabilityV1::Unresolved;
+    result.decision={QuoteDecisionStatusV1::Unavailable,
+        QuoteDecisionReasonV1::JournalUnavailable,{}};
+    return false;
+  }
+  const auto derived=derive_promoted_quote_decision_v1(config,quote,
+      result.decision,evidence->signal_value());
+  if (derived.status!=QuoteDecisionStatusV1::Candidate &&
+      derived.status!=QuoteDecisionStatusV1::NoSignal) {
+    result.common_status=Status::Unresolved;
+    result.durability=StrategyQuoteDurabilityV1::Unresolved;
+    result.decision={QuoteDecisionStatusV1::Unavailable,
+        QuoteDecisionReasonV1::JournalUnavailable,{}};
+    return false;
+  }
+  if (derived.intent) {
+    auto receipt=decisions->mint_candidate_receipt(qd_index,proof_budget);
+    if (!receipt) {
+      result.common_status=Status::Unresolved;
+      result.durability=StrategyQuoteDurabilityV1::Unresolved;
+      result.decision={QuoteDecisionStatusV1::Unavailable,
+          QuoteDecisionReasonV1::JournalUnavailable,{}};
+      return false;
+    }
+    result.common_candidate.emplace(StrategyCommonPluginCandidateV1{
+        qd_index,std::move(*receipt),*raw});
+  }
+  result.decision=derived;
+  result.common_status=Status::PromotionRecorded;
+  // A GQP2 receipt is a candidate only; the GRC2 gate grants route authority.
+  return false;
+}
 }
 
 StrategyQuoteEventLoopV1::StrategyQuoteEventLoopV1(
@@ -281,7 +431,7 @@ bool StrategyQuoteEventLoopV1::enable_fresh_candidates(
 }
 
 bool StrategyQuoteEventLoopV1::configure_rollout(StrategyQuoteRolloutConfigV1 config) {
-  if (shadow_ ||
+  if (shadow_ || common_rollout_ ||
       startup_.load(std::memory_order_acquire)!=StrategyQuoteStartStatusV1::NotStarted ||
       stop_requested_.load(std::memory_order_acquire) ||
       !config.approval_path.is_absolute() || !config.trusted_plugin_path.is_absolute() ||
@@ -289,6 +439,24 @@ bool StrategyQuoteEventLoopV1::configure_rollout(StrategyQuoteRolloutConfigV1 co
       (!config.promotion_journal_path.empty() &&
        !config.promotion_journal_path.is_absolute())) return false;
   rollout_=std::move(config);
+  return true;
+}
+
+bool StrategyQuoteEventLoopV1::configure_common_plugin(
+    StrategyCommonPluginRolloutConfigV1 config) {
+  if (shadow_ || rollout_ || common_rollout_ ||
+      startup_.load(std::memory_order_acquire)!=
+          StrategyQuoteStartStatusV1::NotStarted ||
+      stop_requested_.load(std::memory_order_acquire) ||
+      config.approval_paths.empty() ||
+      !config.module_path.is_absolute() ||
+      !config.helper_path.is_absolute() ||
+      !config.gqp_path.is_absolute() ||
+      (!config.rollback_fence_path.empty() &&
+       !config.rollback_fence_path.is_absolute())) return false;
+  for (const auto& path:config.approval_paths)
+    if (!path.is_absolute()) return false;
+  common_rollout_=std::move(config);
   return true;
 }
 
@@ -329,7 +497,8 @@ StrategyQuoteStartStatusV1 StrategyQuoteEventLoopV1::start() {
   auto status=startup_.load(std::memory_order_acquire);
   if (status!=Status::NotStarted) return status;
   if (!executor_.healthy() || !input_.valid() ||
-      (rollout_ && !max_candidate_prefix_bytes_)) return Status::InvalidConfig;
+      ((rollout_ || common_rollout_) && !max_candidate_prefix_bytes_))
+    return Status::InvalidConfig;
   if (shadow_ && (!shadow_->first_sequence || !shadow_->every_nth ||
                   shadow_->last_sequence<shadow_->first_sequence))
     return Status::InvalidConfig;
@@ -587,6 +756,102 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
         }
       }
     }
+    std::optional<runtime::PluginApprovalTipV1> common_tip;
+    std::unique_ptr<CommonQuoteSignalPluginV1> common_plugin;
+    std::unique_ptr<DurableCommonPluginDecisionV1> common_decisions;
+    if (common_rollout_) {
+      std::array<std::uint8_t,32> scope{},configuration{};
+      if (!common_quote_plugin_digests_v1(config_,scope,configuration)) {
+        signal(Status::Unavailable); return;
+      }
+      common_tip=runtime::DurablePluginApprovalV1::recover(
+          common_rollout_->approval_paths,scope,kCommonQuoteCapability);
+      if (!common_tip ||
+          common_tip->manifest.configuration_digest!=configuration ||
+          common_tip->manifest.last_sequence>config_.max_sequence) {
+        signal(Status::Unavailable); return;
+      }
+      const auto stage=common_tip->manifest.stage;
+      if (stage!=runtime::PluginRolloutStageV1::Rollback) {
+        common_plugin=CommonQuoteSignalPluginV1::load_approved(
+            common_rollout_->module_path,common_rollout_->helper_path,
+            common_rollout_->approval_paths,config_);
+        if (!common_plugin) { signal(Status::Unavailable); return; }
+      }
+      if (stage==runtime::PluginRolloutStageV1::Rollback) {
+        const auto& paths=common_rollout_->approval_paths;
+        if (paths.size()<2) { signal(Status::Unavailable); return; }
+        const auto prior=runtime::DurablePluginApprovalV1::recover(
+            std::span(paths.data(),paths.size()-1),scope,
+            kCommonQuoteCapability);
+        if (!prior) { signal(Status::Unavailable); return; }
+        if (prior->manifest.stage==
+            runtime::PluginRolloutStageV1::PromotionCandidate &&
+            (common_rollout_->rollback_fence_path.empty() ||
+             !CommonPluginRollbackFenceV1::verify(
+                 common_rollout_->rollback_fence_path,
+                 common_rollout_->gqp_path,prior->approval_digest,
+                 common_tip->approval_digest,1))) {
+          signal(Status::Unavailable); return;
+        }
+      }
+      if (stage==runtime::PluginRolloutStageV1::PromotionCandidate) {
+        const auto header=common_promotion_header(path_,config_,
+            common_rollout_->approval_paths,*common_tip);
+        if (!header) { signal(Status::Unavailable); return; }
+        bool selected_history=false;
+        for (const auto& record:recovered_)
+          selected_history=selected_history ||
+              runtime::plugin_rollout_selects_v1(common_tip->manifest,
+                  record.quote.sequence);
+        struct stat existing{};
+        const bool has_file=::lstat(common_rollout_->gqp_path.c_str(),
+            &existing)==0;
+        if (!has_file && selected_history) {
+          signal(Status::HistoryOnly); return;
+        }
+        common_decisions=std::make_unique<DurableCommonPluginDecisionV1>(
+            common_rollout_->gqp_path,*header,config_,reference_path_,
+            common_rollout_->approval_paths,
+            has_file ? CommonPluginDecisionOpenModeV1::RecoverExisting :
+                CommonPluginDecisionOpenModeV1::CreateNew);
+        if (common_decisions->status()!=CommonPluginDecisionStatusV1::Ready) {
+          signal(Status::Unavailable); return;
+        }
+        for (std::size_t index=0;index<recovered_.size();++index) {
+          const auto& record=recovered_[index];
+          if (!runtime::plugin_rollout_selects_v1(common_tip->manifest,
+                  record.quote.sequence)) continue;
+          const auto saved=common_decisions->record(index+1);
+          const auto crc=journal.record_frame_crc(index);
+          const auto derived=saved ? derive_promoted_quote_decision_v1(
+              config_,record.quote,record.decision,saved->signal) :
+              QuoteDecisionV1{};
+          if (!saved || !crc || saved->qd_index!=index+1 ||
+              saved->qd_frame_crc!=*crc ||
+              saved->quote_sequence!=record.quote.sequence ||
+              saved->evaluation_time_ns!=record.evaluation_time_ns ||
+              derived.status==QuoteDecisionStatusV1::Unavailable ||
+              saved->intent.has_value()!=derived.intent.has_value() ||
+              (saved->intent && derived.intent &&
+               (saved->intent->intent_id!=derived.intent->intent_id ||
+                saved->intent->tenant_id!=derived.intent->tenant_id ||
+                saved->intent->account_id!=derived.intent->account_id ||
+                saved->intent->book_id!=derived.intent->book_id ||
+                saved->intent->venue_id!=derived.intent->venue_id ||
+                saved->intent->instrument_id!=derived.intent->instrument_id ||
+                saved->intent->side!=derived.intent->side ||
+                saved->intent->limit_price_ticks!=
+                    derived.intent->limit_price_ticks ||
+                saved->intent->open_quantity_lots!=
+                    derived.intent->open_quantity_lots ||
+                saved->intent->risk_admission_token!=
+                    derived.intent->risk_admission_token))) {
+            signal(Status::HistoryOnly); return;
+          }
+        }
+      }
+    }
     if (max_recovered_prefix_bytes_) {
       recovered_history_=journal.mint_recovered_history_proof(
           max_recovered_prefix_bytes_,rollout.confirmation());
@@ -646,9 +911,13 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
           journal.size() : 0;
       const auto qd_crc=qd_index ? journal.record_frame_crc(qd_index-1) :
           std::optional<std::uint32_t>{};
-      const bool approved=!rollout_ ||
+      bool approved=!rollout_ ||
           rollout.allows_candidate(*rollout_,config_,command.quote,result,
               promotion.get(),qd_index,qd_crc,max_candidate_prefix_bytes_);
+      if (common_tip)
+        approved=apply_common_plugin(config_,*common_tip,
+            common_plugin.get(),common_decisions.get(),journal,command.quote,
+            qd_index,max_candidate_prefix_bytes_,result);
       if (result.promoted_candidate) {
         auto raw=journal.trusted_quote_record_receipt(
             static_cast<std::size_t>(qd_index-1),max_candidate_prefix_bytes_);
