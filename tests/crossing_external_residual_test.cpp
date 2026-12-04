@@ -8,6 +8,7 @@
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
+#include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
 #include <gtrader/crossing_recovery/joint_economic_handoff_v1.hpp>
 
@@ -225,6 +226,15 @@ int main() {
     assert(quarantined.legacy_blockers[0].original_path==legacy_path &&
            quarantined.legacy_blockers[1].original_path==legacy_v2_path);
     assert(!risk.discover_unreconciled(oms,*sources));
+    assert(!risk.discover_unreconciled_cancels(oms,*sources));
+    risk::DurableRiskConsumerCheckpointV1 blocked_risk_cut(
+        dir/"blocked-risk.grcp",71);
+    assert(!blocked_risk_cut.capture(*manifest,registry,risk,oms,live_sources,{}));
+    assert(!blocked_risk_cut.validated_checkpoint_file_cut());
+    positions::DurablePositionCheckpointV2 blocked_position_cut(
+        dir/"blocked-position.gpc2",72);
+    assert(!crossing_recovery::JointEconomicHandoffV1::capture(1,risk,oms,
+        *manifest,registry,live_sources,blocked_position_cut));
     const auto saved_inventory=dir/"saved-legacy.lpq";
     std::filesystem::rename(legacy_inventory_path,saved_inventory);
     const auto inventory_missing=risk.discover_unreconciled_sources(
