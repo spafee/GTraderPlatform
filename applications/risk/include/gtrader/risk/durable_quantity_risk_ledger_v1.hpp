@@ -207,6 +207,13 @@ public:
       std::filesystem::path internal_pair_directory={},
       std::filesystem::path internal_route_directory={},
       std::filesystem::path legacy_quarantine_inventory_path={});
+  // Recovery variant for a storage owner that already holds the exact
+  // registered Ingress source locks on its worker thread.
+  DurableQuantityRiskLedgerV1(std::filesystem::path path,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      RiskJournalOpenModeV1 mode,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources);
   // The ledger owns an open writer descriptor. Destroy it on the storage
   // worker, outside HotPathIoScopeV1, so closing it cannot release the WAL
   // lease from a business-owner callback.

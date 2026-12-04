@@ -279,7 +279,8 @@ add_library(gtrader_execution_projection_sim STATIC
   applications/execution_projection/src/grc2_route_outbox_v1.cpp
   applications/execution_projection/src/grc2_trade_stream_ingress_v1.cpp
   applications/execution_projection/src/causal_recovery_v1.cpp
-  applications/execution_projection/src/partition_storage_owner_v1.cpp)
+  applications/execution_projection/src/partition_storage_owner_v1.cpp
+  applications/execution_projection/src/durable_cancel_verifier_factory_v1.cpp)
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
@@ -1472,6 +1473,17 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME async_ingress_worker_v1
     COMMAND gtrader_async_ingress_worker_v1_test)
+
+  add_executable(gtrader_durable_cancel_worker_composition_test
+    tests/durable_cancel_worker_composition_test.cpp)
+  target_link_libraries(gtrader_durable_cancel_worker_composition_test PRIVATE
+    gtrader_execution_projection_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_durable_cancel_worker_composition_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME durable_cancel_worker_composition_v1
+    COMMAND gtrader_durable_cancel_worker_composition_test)
 
   add_executable(gtrader_preallocated_risk_oms_v1_test
     tests/preallocated_risk_oms_v1_test.cpp)

@@ -37,6 +37,11 @@ struct AsyncIngressSourceCutV1 {
   IngressFileIdentityV1 file{};
   IngressClassifiedPrefixCutV1 prefix{};
 };
+using AsyncIngressCancelVerifierV1=std::function<bool(
+    const contracts::ExternalCancelConfirmedV1&,
+    const AsyncIngressSourceCutV1&)>;
+using AsyncIngressCancelVerifierFactoryV1=std::function<
+    AsyncIngressCancelVerifierV1(ExecutionIngressJournal&)>;
 struct AsyncIngressCompletionV1 {
   TradeReportV1 report{};
   bool economic{};
@@ -65,14 +70,14 @@ struct AsyncIngressWorkerHooksV1 {
   IngressReconciliationVerifierV1 verify_reconciliation;
   // Runs on the Ingress worker after the cancel prefix is durable and again
   // belongs beside the resolver's durable Risk/OMS authority verification.
-  std::function<bool(const contracts::ExternalCancelConfirmedV1&,
-                     const AsyncIngressSourceCutV1&)>
-      verify_cancel_convergence;
+  AsyncIngressCancelVerifierV1 verify_cancel_convergence;
   // Supplies the exact, durable Ingress/Risk/OMS verifier only on the
   // storage worker. It must be stable for the lifetime of the worker.
-  std::function<bool(const contracts::ExternalCancelConfirmedV1&,
-                     const AsyncIngressSourceCutV1&)>
-      verify_recovered_cancel;
+  AsyncIngressCancelVerifierV1 verify_recovered_cancel;
+  // Called on the worker after it opens the exact Ingress Journal. The
+  // returned verifier lives and is destroyed on that worker, so durable Risk
+  // and OMS objects can share the Journal's single-writer lifecycle.
+  AsyncIngressCancelVerifierFactoryV1 make_cancel_verifier;
 };
 
 // One source writer on a background thread. TransportAccepted only transfers

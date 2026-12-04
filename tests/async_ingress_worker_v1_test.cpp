@@ -770,6 +770,34 @@ int main() {
     assert(unsupported.start()==
            execution::AsyncIngressStartStatusV1::UnsupportedSource);
   }
+  {
+    const auto caller=std::this_thread::get_id();
+    std::thread::id factory_thread{},verifier_thread{};
+    execution::AsyncIngressWorkerHooksV1 hooks;
+    hooks.make_cancel_verifier=[&](execution::ExecutionIngressJournal& source) {
+      factory_thread=std::this_thread::get_id();
+      return [&source,&verifier_thread,caller,stream](
+          const contracts::ExternalCancelConfirmedV1& fact,
+          const execution::AsyncIngressSourceCutV1& cut) {
+        verifier_thread=std::this_thread::get_id();
+        return verifier_thread!=caller && source.healthy() &&
+            source.cancel_facts_snapshot()==
+                std::vector<contracts::ExternalCancelConfirmedV1>{fact} &&
+            cut.stream.epoch==stream.epoch && cut.file.inode &&
+            cut.prefix.sequence==fact.envelope.producer_sequence;
+      };
+    };
+    execution::AsyncIngressWorkerV1 recovered(
+        cancel_path,stream,cancel_identity,2,2,4,std::move(hooks));
+    assert(recovered.start()==execution::AsyncIngressStartStatusV1::Ready);
+    assert(factory_thread!=caller && verifier_thread==factory_thread);
+    assert(recovered.recovered().size()==1 &&
+           recovered.recovered()[0].cancel &&
+           recovered.recovered()[0].cancel->cancel_ack_id==8001);
+    assert(recovered.recovered_cut() &&
+           recovered.recovered_cut()->prefix.sequence==1);
+    recovered.stop();
+  }
   const auto failed_path=std::filesystem::path(directory)/"failed.gtw";
   execution::IngressFileIdentityV1 failed_identity{};
   {

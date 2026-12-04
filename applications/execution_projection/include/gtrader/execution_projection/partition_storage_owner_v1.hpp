@@ -100,6 +100,8 @@ struct PartitionStorageConfigV1 {
   PartitionStorageOpenModeV1 mode{PartitionStorageOpenModeV1::CreateNew};
   PartitionStorageHooksV1 hooks{};
   CancelEvidenceVerifierV1 verify_recovered_cancel{};
+  execution::AsyncIngressCancelVerifierFactoryV1
+      make_recovered_cancel_verifier{};
   std::optional<PartitionRouteWiringV1> route{};
 };
 
@@ -139,6 +141,8 @@ class AsyncPartitionStorageOwnerV1 {
   std::vector<execution::RecoveredIngressEventV1> recovered_ingress_;
   std::vector<execution::AsyncIngressSourceCutV1> recovered_source_cuts_;
   std::vector<ResolvedIngressEventV1> recovered_resolved_;
+  std::vector<std::optional<ResolvedIngressEventV1>>
+      recovered_cancel_resolved_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
   std::vector<PartitionStorageUnresolvedV1> unresolved_;
   alignas(64) std::atomic<std::uint64_t> request_head_{},request_tail_{};

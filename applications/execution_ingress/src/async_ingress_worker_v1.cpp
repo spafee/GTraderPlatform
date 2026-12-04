@@ -82,7 +82,8 @@ AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_non_economic(
 
 AsyncIngressSubmitStatusV1 AsyncIngressWorkerV1::try_submit_cancel(
     const contracts::ExternalCancelConfirmedV1& fact) noexcept {
-  if (!hooks_.verify_cancel_convergence || !fact.valid())
+  if ((!hooks_.verify_cancel_convergence && !hooks_.make_cancel_verifier) ||
+      !fact.valid())
     return AsyncIngressSubmitStatusV1::Invalid;
   TradeReportV1 report{};
   report.envelope=fact.envelope;
@@ -207,6 +208,24 @@ void AsyncIngressWorkerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+    AsyncIngressCancelVerifierV1 worker_cancel_verifier;
+    if (hooks_.make_cancel_verifier) {
+      try {
+        worker_cancel_verifier=hooks_.make_cancel_verifier(journal);
+      } catch (...) {
+        worker_cancel_verifier={};
+      }
+      if (!worker_cancel_verifier) {
+        start_status_.store(AsyncIngressStartStatusV1::Unavailable,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+    }
+    const auto& verify_cancel_convergence=worker_cancel_verifier ?
+        worker_cancel_verifier : hooks_.verify_cancel_convergence;
+    const auto& verify_recovered_cancel=worker_cancel_verifier ?
+        worker_cancel_verifier : hooks_.verify_recovered_cancel;
     if (!journal.raw_corrections().empty() || journal.gap_state() ||
         journal.quarantined_report() ||
         journal.last_classified_sequence()!=journal.last_durable_sequence()) {
@@ -218,6 +237,12 @@ void AsyncIngressWorkerV1::run() noexcept {
     const auto facts=journal.ledger().snapshot();
     const auto informational=journal.non_economic_snapshot();
     const auto cancels=journal.cancel_events_snapshot();
+    if (!cancels.empty() && !verify_recovered_cancel) {
+      start_status_.store(AsyncIngressStartStatusV1::UnsupportedSource,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
     if (hooks_.strict_economic_admission) {
       for (const auto& report:facts) {
         // The final WAL check revalidates V9 witnesses. Ordinary and V8
@@ -299,8 +324,8 @@ void AsyncIngressWorkerV1::run() noexcept {
         const auto cancel_prefix=journal.validated_classified_prefix_cut(
             event.report.envelope.producer_sequence);
         const auto before_file=journal.file_identity();
-        if (!cancel_prefix || !hooks_.verify_recovered_cancel ||
-            !hooks_.verify_recovered_cancel(*event.cancel,
+        if (!cancel_prefix || !verify_recovered_cancel ||
+            !verify_recovered_cancel(*event.cancel,
                 AsyncIngressSourceCutV1{stream_,*file,*cancel_prefix}) ||
             !journal.validated_wal_cut() ||
             !journal.validates_complete_prefix_cut(*cancel_prefix) ||
@@ -421,8 +446,7 @@ void AsyncIngressWorkerV1::run() noexcept {
                                                 *prefix};
           if (request.cancel) {
             const bool before=journal.validates_complete_prefix_cut(*prefix) &&
-                hooks_.verify_cancel_convergence(*request.cancel,
-                                                  *completion.cut);
+                verify_cancel_convergence(*request.cancel,*completion.cut);
             const auto after=journal.validated_classified_prefix_cut(
                 request.cancel->envelope.producer_sequence);
             const auto after_file=journal.file_identity();

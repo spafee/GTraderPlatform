@@ -108,13 +108,16 @@ std::vector<std::uint8_t> encode(std::uint8_t type,
 
 } // namespace
 
-DurableReservationLedger::DurableReservationLedger(std::filesystem::path path)
+DurableReservationLedger::DurableReservationLedger(
+    std::filesystem::path path,DurableReservationOpenMode mode)
     : path_(std::move(path)) {
-  descriptor_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC |
-                                          O_NOFOLLOW,
-                       S_IRUSR | S_IWUSR);
+  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+      (mode==DurableReservationOpenMode::CreateIfMissing ? O_CREAT : 0);
+  descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
   if (descriptor_ < 0) {
-    fail(OmsRecoveryStatus::IoError);
+    fail(errno==ENOENT &&
+         mode==DurableReservationOpenMode::RecoverExisting ?
+             OmsRecoveryStatus::Missing : OmsRecoveryStatus::IoError);
     return;
   }
   if (::flock(descriptor_, LOCK_EX | LOCK_NB) != 0) {
