@@ -44,6 +44,87 @@ void write_v9_report(const std::filesystem::path& path,
          IngressAppendStatus::ReconciliationCommitted);
 }
 
+void test_confirmed_external_rechecks_v8_authority() {
+  using namespace execution;
+  char pattern[]="/tmp/gtrader-oms-v8-revoked-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const std::filesystem::path dir(pattern);
+  const IngressStreamV1 stream{1,90,7,42};
+  const TradeReportV1 fill{{1,1,7,90,1,800,700,1},900,2001,1,10,
+      4001,7,99,contracts::Side::Buy,10,100};
+  bool authorized=true;
+  const auto admit=[&](const TradeReportV1& report) {
+    return authorized && report.execution_id==fill.execution_id;
+  };
+  {
+    ExecutionIngressJournal writer(dir/"ingress.gtw",stream,{},
+        IngressOpenMode::CreateIfMissing,{},admit);
+    assert(writer.enable_strict_trade_admission());
+    assert(writer.commit_raw_trade(fill).status==IngressAppendStatus::RawDurable);
+    assert(writer.classify_raw_trade().ack==AckLevel::BusinessApplied);
+  }
+  ExecutionIngressJournal ingress(dir/"ingress.gtw",stream,{},
+      IngressOpenMode::RecoverExisting,{},admit);
+  assert(ingress.healthy() && ingress.ledger().size()==1);
+  oms::DurableReservationLedger orders(dir/"orders.oms");
+  assert(orders.add({1,2001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+  assert(orders.reserve_external(70,1,2001,1,7001,60)==oms::Status::Ok);
+  const auto reserved=wal_bytes(dir/"orders.oms");
+  authorized=false;
+  assert(execution_flow::apply_confirmed_external(orders,ingress,
+      {1,2001,1,7001},runtime::identity_of(fill.envelope),72)==
+      execution_flow::FlowStatus::NotCommitted);
+  assert(wal_bytes(dir/"orders.oms")==reserved);
+  std::filesystem::remove_all(dir);
+}
+
+void test_confirmed_pair_rechecks_v8_authority() {
+  using namespace execution;
+  char pattern[]="/tmp/gtrader-pair-v8-revoked-XXXXXX";
+  assert(::mkdtemp(pattern));
+  const std::filesystem::path dir(pattern);
+  const IngressStreamV1 stream{1,90,7,42};
+  const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+      contracts::Side::Buy,110,80,3101};
+  const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+      contracts::Side::Sell,90,60,3102};
+  const auto proposal=crossing::propose(buy,sell,{5,{{1,10,20,7,99}}},
+      {7,99,100,11,5},{90,1,99,45,1,5,6,1});
+  assert(proposal.proposal);
+  const execution_flow::AdmittedPairV1 admitted{
+      *proposal.proposal,1001,1,1002,1,5001,5002};
+  const TradeReportV1 buy_fill{{1,1,7,90,1,800,700,1},501,1001,1,10,
+      4001,7,99,contracts::Side::Buy,30,100};
+  const TradeReportV1 sell_fill{{2,1,7,90,2,800,700,1},502,1002,1,20,
+      4001,7,99,contracts::Side::Sell,30,100};
+  bool authorized=true;
+  const auto admit=[&](const TradeReportV1&) { return authorized; };
+  {
+    ExecutionIngressJournal writer(dir/"ingress.gtw",stream,{},
+        IngressOpenMode::CreateIfMissing,{},admit);
+    assert(writer.enable_strict_trade_admission());
+    for (const auto& fill:{buy_fill,sell_fill}) {
+      assert(writer.commit_raw_trade(fill).status==IngressAppendStatus::RawDurable);
+      assert(writer.classify_raw_trade().ack==AckLevel::BusinessApplied);
+    }
+  }
+  ExecutionIngressJournal ingress(dir/"ingress.gtw",stream,{},
+      IngressOpenMode::RecoverExisting,{},admit);
+  assert(ingress.healthy() && ingress.ledger().size()==2);
+  oms::DurableReservationLedger orders(dir/"orders.oms");
+  assert(orders.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+  assert(orders.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==oms::Status::Ok);
+  assert(orders.reserve_pair(1,1,1001,1,1002,1,5001,5002,60)==oms::Status::Ok);
+  const auto reserved=wal_bytes(dir/"orders.oms");
+  authorized=false;
+  assert(execution_flow::apply_confirmed_pair(orders,ingress,admitted,
+      runtime::identity_of(buy_fill.envelope),
+      runtime::identity_of(sell_fill.envelope),2)==
+      execution_flow::FlowStatus::NotCommitted);
+  assert(wal_bytes(dir/"orders.oms")==reserved);
+  std::filesystem::remove_all(dir);
+}
+
 void test_confirmed_external_rechecks_v9_authority() {
   using namespace execution;
   char pattern[]="/tmp/gtrader-oms-witness-XXXXXX";
@@ -205,6 +286,8 @@ void test_internal_pair_rejects_v9_external_evidence() {
 } // namespace
 
 int main() {
+  test_confirmed_pair_rechecks_v8_authority();
+  test_confirmed_external_rechecks_v8_authority();
   test_confirmed_external_rechecks_v9_authority();
   test_internal_pair_rejects_v9_external_evidence();
   const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,

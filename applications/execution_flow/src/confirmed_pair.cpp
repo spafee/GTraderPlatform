@@ -13,6 +13,10 @@ FlowStatus apply_pair_impl(
     std::uint64_t command_id) {
   if (!buy_ingress.healthy() || !sell_ingress.healthy())
     return FlowStatus::NotCommitted;
+  const auto buy_cut=buy_ingress.validated_wal_cut();
+  const auto sell_cut=&buy_ingress==&sell_ingress ? buy_cut :
+      sell_ingress.validated_wal_cut();
+  if (!buy_cut || !sell_cut) return FlowStatus::NotCommitted;
   const auto buy = buy_ingress.ledger().find(buy_event);
   const auto sell = sell_ingress.ledger().find(sell_event);
   if (!buy || !sell) return FlowStatus::NotCommitted;
@@ -69,11 +73,17 @@ FlowStatus apply_pair_impl(
   }
 
   if constexpr (VerifyOnly) {
+    if (buy_ingress.validated_wal_cut()!=buy_cut ||
+        sell_ingress.validated_wal_cut()!=sell_cut)
+      return FlowStatus::NotCommitted;
     return orders.pair_fill_recorded(command_id,tenant,
         admitted.buy_reservation_id,admitted.sell_reservation_id,
         buy->execution_id,sell->execution_id,buy->quantity_lots)
         ? FlowStatus::Replay : FlowStatus::Mismatch;
   } else {
+    if (buy_ingress.validated_wal_cut()!=buy_cut ||
+        sell_ingress.validated_wal_cut()!=sell_cut)
+      return FlowStatus::NotCommitted;
     const auto result = orders.apply_pair_fill(
         command_id, tenant, admitted.buy_reservation_id,
         admitted.sell_reservation_id, buy->execution_id, sell->execution_id,
@@ -141,6 +151,8 @@ FlowStatus apply_confirmed_external(
     std::uint64_t command_id) {
   if (!ingress.healthy()) return FlowStatus::NotCommitted;
   if (!orders.healthy()) return FlowStatus::OmsRejected;
+  const auto source_cut=ingress.validated_wal_cut();
+  if (!source_cut) return FlowStatus::NotCommitted;
   const auto fact = ingress.ledger().find(event);
   if (!fact) return FlowStatus::NotCommitted;
   if (ingress.recovered_via_reconciliation(fact->envelope.producer_sequence)) {
@@ -166,6 +178,8 @@ FlowStatus apply_confirmed_external(
       fact->side != order->order.side ||
       !fact->quantity_lots || !fact->price_ticks)
     return FlowStatus::Mismatch;
+  if (ingress.validated_wal_cut()!=source_cut)
+    return FlowStatus::NotCommitted;
   const auto result = orders.apply_external_fill(command_id,
       admitted.tenant_id, admitted.reservation_id, fact->execution_id,
       fact->quantity_lots);
