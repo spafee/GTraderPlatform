@@ -139,5 +139,45 @@ int main() {
            cuts->back().sequence==kRecoveryCapacity &&
            scanned_bytes==fs::file_size(longer_wal));
   }
+  {
+    const auto strict_wal=dir/"revoked-admission.gtw";
+    bool admitted=true;
+    const auto admission=[&](const execution::TradeReportV1&) {
+      return admitted;
+    };
+    const execution::TradeReportV1 trade{
+        {2001,1,7,90,1,800,700,1},500,101,3,10,4001,
+        7,99,contracts::Side::Buy,4,12345};
+    {
+      execution::ExecutionIngressJournal writer(strict_wal,stream,{},
+          execution::IngressOpenMode::CreateIfMissing,{},admission);
+      assert(writer.healthy() && writer.enable_strict_trade_admission());
+      assert(writer.commit_raw_trade(trade).status==
+             execution::IngressAppendStatus::RawDurable);
+      assert(writer.classify_raw_trade().ack==
+             execution::AckLevel::BusinessApplied);
+    }
+    {
+      execution::ExecutionIngressJournal recovered(strict_wal,stream,{},
+          execution::IngressOpenMode::RecoverExisting,{},admission);
+      assert(recovered.healthy());
+      assert(recovered.validated_classified_prefix_cuts());
+      admitted=false;
+      assert(!recovered.validated_wal_cut());
+      assert(!recovered.validated_classified_prefix_cuts());
+    }
+    int checks=0;
+    bool revoke_during_scan=false;
+    execution::ExecutionIngressJournal changing(strict_wal,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},
+        [&](const execution::TradeReportV1&) {
+          return !revoke_during_scan || ++checks<2;
+        });
+    assert(changing.healthy());
+    revoke_during_scan=true;
+    checks=0;
+    assert(!changing.validated_classified_prefix_cuts());
+    assert(checks==2);
+  }
   fs::remove_all(dir);
 }
