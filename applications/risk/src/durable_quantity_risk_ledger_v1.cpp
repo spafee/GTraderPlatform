@@ -4,6 +4,7 @@
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/execution_flow/internal_pair_route_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -2002,6 +2003,7 @@ bool DurableQuantityRiskLedgerV1::register_fill(
     const execution::TradeReportV1& report,
     const oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
+  if (runtime::HotPathIoScopeV1::active()) return false;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write() || !oms_command_id ||
       !ingress.durable_report_matches(report)) return false;
@@ -2437,6 +2439,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,
     const execution::ExecutionIngressJournal& ingress) {
+  if (runtime::HotPathIoScopeV1::active())
+    return ConsumeStatusV1::UnconfirmedFact;
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!ready_to_write())
     return ConsumeStatusV1::DurabilityError;

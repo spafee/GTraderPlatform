@@ -5,6 +5,7 @@
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -120,6 +121,27 @@ void test_v7_reconciliation_unblocks_risk_admission() {
            risk::ConsumeStatusV1::UnconfirmedFact);
     assert(risk->journal_position()==risk_cut);
     authority_valid=true;
+    const auto risk_path=dir/"risk.grk";
+    const auto moved_risk_path=dir/"risk-moved.grk";
+    std::filesystem::rename(risk_path,moved_risk_path);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(!risk->register_fill(token,92,fill,oms,recovered));
+      assert(risk->healthy());
+      assert(risk->consume_fill(token,fill,recovered)==
+             risk::ConsumeStatusV1::UnconfirmedFact);
+      assert(risk::ExternalFillReconcilerV1::apply(
+          *risk,oms,recovered,token,801,92,fill)==
+          risk::FillReconcileStatusV1::RiskRejected);
+      const execution_flow::OpenedIngressSourcesV1 no_sources;
+      const auto batch=risk::ExternalFillReconcilerV1::apply_all_discovered(
+          *risk,oms,no_sources);
+      assert(batch.status==risk::FillBatchStatusV1::ForbiddenHotPath &&
+             batch.completed==0);
+    }
+    assert(risk->healthy());
+    std::filesystem::rename(moved_risk_path,risk_path);
+    assert(risk->journal_position()==risk_cut);
     assert(risk::ExternalFillReconcilerV1::apply(
         *risk,oms,recovered,token,801,92,fill)==
         risk::FillReconcileStatusV1::Applied);

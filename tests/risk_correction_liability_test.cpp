@@ -2,6 +2,7 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution/correction_v2.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <cassert>
 #include <filesystem>
@@ -28,6 +29,37 @@ int main() {
     event.target_source_key={1,90,7,42,700};
     return event;
   };
+  {
+    const auto ingress_path=dir/"hot-path.gtw";
+    int authority_checks=0;
+    {
+      execution::ExecutionIngressJournal writer(ingress_path,stream);
+      assert(writer.healthy());
+      assert(writer.append(fill).ack==execution::AckLevel::BusinessApplied);
+    }
+    execution::ExecutionIngressJournal ingress(ingress_path,stream,{},
+        execution::IngressOpenMode::RecoverExisting,{},
+        [&](const execution::TradeReportV1&) {
+          ++authority_checks;
+          return true;
+        });
+    risk::QuantityRiskLedgerV1 risk;
+    assert(ingress.healthy());
+    assert(risk.set_limit({1,10,99},5));
+    assert(risk.admit(1,intent).admission);
+    assert(risk.bind_route(1,901,1,801));
+    authority_checks=0;
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(!ingress.validated_wal_cut());
+      assert(risk.consume_fill(1,fill,ingress)==
+             risk::ConsumeStatusV1::UnconfirmedFact);
+    }
+    assert(authority_checks==0 && risk.reserved_lots({1,10,99})==4);
+    assert(ingress.validated_wal_cut());
+    assert(risk.consume_fill(1,fill,ingress)==risk::ConsumeStatusV1::Applied);
+    assert(risk.reserved_lots({1,10,99})==0);
+  }
   {
     const auto ingress_path=dir/"changed-cut.gtw";
     execution::ExecutionIngressJournal ingress(ingress_path,stream);

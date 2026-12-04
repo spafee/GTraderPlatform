@@ -1,6 +1,7 @@
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 
@@ -1907,6 +1908,7 @@ bool ExecutionIngressJournal::reconciliation_authority_matches() const {
 }
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_wal_cut() const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   if (!wal_cut_matches()) return std::nullopt;
   if (!recovery_admission_matches() ||
       !reconciliation_authority_matches() || !wal_cut_matches())

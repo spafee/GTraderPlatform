@@ -2,6 +2,7 @@
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 
@@ -14,6 +15,8 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
     std::uint64_t token,std::uint64_t reservation_id,
     std::uint64_t oms_command_id,
     const execution::TradeReportV1& report) {
+  if (runtime::HotPathIoScopeV1::active())
+    return FillReconcileStatusV1::RiskRejected;
   runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   if (!token || !reservation_id || !oms_command_id ||
       !risk.reconciliation_route_matches(token,report.order_id,
@@ -79,6 +82,8 @@ FillBatchResultV1 ExternalFillReconcilerV1::apply_all_discovered(
     DurableQuantityRiskLedgerV1& risk,
     oms::DurableReservationLedger& oms,
     const execution_flow::OpenedIngressSourcesV1& sources) {
+  if (runtime::HotPathIoScopeV1::active())
+    return {FillBatchStatusV1::ForbiddenHotPath,0};
   runtime::RetirementPublicationFenceV1 publication_guard(risk.owner_pid_);
   const auto pending=risk.discover_unreconciled(oms,sources);
   if (!pending) return {FillBatchStatusV1::ScanUnavailable,0};
