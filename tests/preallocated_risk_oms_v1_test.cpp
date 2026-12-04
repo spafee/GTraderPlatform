@@ -476,8 +476,15 @@ int main() {
   assert(cancelled.seal());
   assert(cancelled.apply(cancelled.prepare(command)).status==
          trading_sim::RiskOmsStatusV1::Applied);
+  auto pending_fill=trade;
+  pending_fill.report.envelope={49,1,7,70,2,500,0,1};
+  pending_fill.report.execution_id=102;
+  const auto before_cancel=cancelled.prepare_trade(pending_fill);
+  assert(before_cancel.status()==trading_sim::TradeApplyStatusV1::Ready);
   assert(cancelled.begin_external_cancel(1,801,700)==
          trading_sim::CancelRequestStatusV1::Accepted);
+  assert(cancelled.apply_trade(before_cancel)==
+         trading_sim::TradeApplyStatusV1::StalePrepared);
   assert(cancelled.begin_external_cancel(1,801,700)==
          trading_sim::CancelRequestStatusV1::Replay);
   std::atomic<trading_sim::CancelRequestStatusV1> off_thread_cancel_request{};
@@ -489,9 +496,6 @@ int main() {
   assert(off_thread_cancel_request.load()==
          trading_sim::CancelRequestStatusV1::WrongThread);
   assert(reference_oms.request_cancel_external(700,1,801)==oms::Status::Ok);
-  auto pending_fill=trade;
-  pending_fill.report.envelope={49,1,7,70,2,500,0,1};
-  pending_fill.report.execution_id=102;
   assert(cancelled.apply_trade(cancelled.prepare_trade(pending_fill))==
          trading_sim::TradeApplyStatusV1::Applied);
   assert(reference_oms.apply_external_fill(2,1,801,102,2,7,31)==
