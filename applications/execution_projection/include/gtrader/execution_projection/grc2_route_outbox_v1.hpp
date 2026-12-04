@@ -7,6 +7,7 @@
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/strategy_sim/common_plugin_route_evidence_v1.hpp>
 #include <gtrader/strategy_sim/promoted_route_evidence_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
@@ -27,6 +28,9 @@ struct Grc2LiveCandidateSourceV1 {
   std::optional<strategy_sim::PluginDecisionBindingV1> promotion_binding{};
   std::optional<strategy_sim::RecoveredPluginDecisionHistoryProofV1>
       promotion_recovered_history{};
+  std::filesystem::path common_path{},common_module_path{},common_helper_path{};
+  std::vector<std::filesystem::path> common_approval_paths{};
+  std::optional<strategy_sim::CommonPluginDecisionHeaderV1> common_binding{};
 };
 
 // Background-thread adapter for one classified Ingress source and strategy
@@ -52,6 +56,11 @@ class Grc2RouteOutboxV1 {
     strategy_sim::TrustedDurableQuoteRecordReceiptV1 raw;
   };
   std::map<std::uint64_t,PromotedProofPair> promoted_proofs_;
+  struct CommonProofPair {
+    strategy_sim::TrustedCommonPluginDecisionReceiptV1 common;
+    strategy_sim::TrustedDurableQuoteRecordReceiptV1 raw;
+  };
+  std::map<std::uint64_t,CommonProofPair> common_proofs_;
   std::size_t live_proof_bytes_{};
   std::atomic<bool>* pause_before_gateway_publish_{};
   std::atomic<bool>* entered_before_gateway_publish_{};
@@ -60,7 +69,8 @@ class Grc2RouteOutboxV1 {
       std::size_t candidate_index,
       std::uint64_t expected_session,
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr,
-      const strategy_sim::PromotedRouteEvidenceV1* promoted=nullptr) const;
+      const strategy_sim::PromotedRouteEvidenceV1* promoted=nullptr,
+      const strategy_sim::CommonPluginRouteEvidenceV1* common=nullptr) const;
   [[nodiscard]] std::optional<strategy_sim::DurableCandidateReceiptV1>
   candidate_receipt(std::uint64_t plan_id,std::size_t candidate_index,
       const strategy_sim::TrustedDurableCandidateReceiptV1* proof=nullptr) const;
@@ -112,6 +122,11 @@ public:
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
       const strategy_sim::TrustedPromotedDecisionReceiptV1& promotion,
+      const strategy_sim::TrustedDurableQuoteRecordReceiptV1& raw);
+  [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_common_plugin_ready(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      const strategy_sim::TrustedCommonPluginDecisionReceiptV1& common,
       const strategy_sim::TrustedDurableQuoteRecordReceiptV1& raw);
   [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
