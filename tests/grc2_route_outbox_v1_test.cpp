@@ -1279,8 +1279,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         candidate_c.fresh_candidate->receipt.prefix_size();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
-  assert(storage.start()==
-         execution_projection::PartitionStorageStartStatusV1::Ready);
+  const auto storage_start=storage.start();
+  if (fenced_mode && storage_start!=
+          execution_projection::PartitionStorageStartStatusV1::Ready)
+    std::fprintf(stderr,"GQP2 fenced storage start=%u\n",
+        static_cast<unsigned>(storage_start));
+  assert(storage_start==execution_projection::PartitionStorageStartStatusV1::Ready);
   assert(storage.bind_owner());
   auto gate_binding=binding;
   if (scenario==WorkerFlow::OwnerWrongBinding) {

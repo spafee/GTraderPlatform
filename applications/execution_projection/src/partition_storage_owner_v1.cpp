@@ -220,9 +220,11 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
             (!config_.route ||
              (config_.route->gateway_queue &&
               (!config_.route->approved_rollout || config_.route->live_candidate_bytes) &&
-              (config_.route->recovered_history.has_value()==
-               (config_.route->live_candidate_bytes &&
-                config_.mode==PartitionStorageOpenModeV1::RecoverExisting)) &&
+              (!config_.route->recovered_history ||
+               config_.route->live_candidate_bytes) &&
+              (!config_.route->live_candidate_bytes ||
+               config_.mode!=PartitionStorageOpenModeV1::RecoverExisting ||
+               config_.route->recovered_history) &&
               (!config_.route->recovered_history ||
                config_.route->recovered_history->matches_active_rollout(
                    config_.route->approved_rollout ? &*config_.route->approved_rollout :
