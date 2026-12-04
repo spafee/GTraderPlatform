@@ -23,20 +23,29 @@ enum class BridgeTakeStatusV1 : std::uint8_t {
 struct BridgeTakeResultV1 {
   BridgeTakeStatusV1 status{BridgeTakeStatusV1::Invalid};
   std::optional<ResolvedIngressEventV1> event;
+  std::optional<IngressAuthorityRevocationV1> revocation;
+  std::uint64_t authority_generation{1};
 };
 
-// The one producer publishes copied, route-resolved values. The business
-// owner polls without allocation, journal access or waiting on the producer.
-// The producer must be stopped and joined before destroying this ring.
+// The one producer publishes route-resolved credentials and source revocations
+// in one ordered stream. The business owner polls without allocation, journal
+// access or waiting on the producer. The producer must be stopped and joined
+// before destroying this ring.
 class OwnedIngressBridgeV1 {
   enum class ProducerState : std::uint8_t {
     Unbound,Binding,Bound,Finished,Failed
   };
-  runtime::BoundedSpscQueueV1<ResolvedIngressEventV1> queue_;
+  struct Message {
+    std::optional<ResolvedIngressEventV1> event;
+    std::optional<IngressAuthorityRevocationV1> revocation;
+    std::uint64_t authority_generation{1};
+  };
+  runtime::BoundedSpscQueueV1<Message> queue_;
   // States from Bound onward publish the producer identity.
   std::atomic<ProducerState> producer_state_{ProducerState::Unbound};
   const std::thread::id owner_;
   std::thread::id producer_{};
+  AppliedIngressProjectionV1* authority_{};
   const bool valid_;
   [[nodiscard]] bool end_production(ProducerState final_state) noexcept;
 public:
@@ -45,8 +54,16 @@ public:
   OwnedIngressBridgeV1& operator=(const OwnedIngressBridgeV1&)=delete;
   [[nodiscard]] bool healthy() const noexcept { return valid_; }
   [[nodiscard]] BridgeBindStatusV1 bind_producer() noexcept;
+  [[nodiscard]] BridgeBindStatusV1 bind_authority(
+      AppliedIngressProjectionV1& projection) noexcept;
+  [[nodiscard]] std::uint64_t capture_authority_generation() const noexcept;
   [[nodiscard]] BridgePublishStatusV1 try_publish(
-      const ResolveIngressResultV1& resolved) noexcept;
+      const ResolveIngressResultV1& resolved,
+      std::uint64_t authority_generation=1) noexcept;
+  [[nodiscard]] BridgePublishStatusV1 try_publish_revocation(
+      execution::IngressStreamV1 stream,
+      execution::IngressFileIdentityV1 file,
+      std::uint64_t authority_generation) noexcept;
   // The bound producer calls this after all upstream work is settled and all
   // resolved events have been published. A full queue can still be drained.
   [[nodiscard]] bool finish_producing() noexcept;

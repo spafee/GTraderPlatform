@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <new>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -182,6 +183,125 @@ int main() {
   }
   assert(bridge.pending()==0 && bridge.try_take().status==
          execution_projection::BridgeTakeStatusV1::Empty);
+
+  trading_sim::PreallocatedRiskOmsV1 revoked_state(1,1,1,1,1,1,2,1);
+  assert(revoked_state.seal());
+  execution_projection::AppliedIngressProjectionV1 revoked_projection(
+      revoked_state,stream,file);
+  execution_projection::OwnedIngressBridgeV1 revocation_bridge(3);
+  assert(revocation_bridge.healthy());
+  assert(revocation_bridge.bind_authority(revoked_projection)==
+         execution_projection::BridgeBindStatusV1::Bound);
+  std::atomic<std::uint64_t> captured_generation{};
+  std::thread revoking_producer([&] {
+    assert(revocation_bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
+    execution_projection::BackgroundIngressResolverV1 resolver(
+        outbox,*manifest,registry);
+    const auto generation=revocation_bridge.capture_authority_generation();
+    assert(generation==1);
+    captured_generation.store(generation,std::memory_order_release);
+    const auto first=resolver.resolve(completions[0]);
+    const auto stale=resolver.resolve(completions[1]);
+    const auto overflow=resolver.resolve(completions[2]);
+    assert(first.status==execution_projection::ResolveStatusV1::Resolved &&
+           stale.status==execution_projection::ResolveStatusV1::Resolved &&
+           overflow.status==execution_projection::ResolveStatusV1::Resolved);
+    assert(revocation_bridge.try_publish(first,generation)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(revocation_bridge.try_publish_revocation(stream,file,generation)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(revocation_bridge.try_publish(stale,generation)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(revocation_bridge.try_publish(overflow,generation)==
+           execution_projection::BridgePublishStatusV1::Full);
+    assert(revocation_bridge.finish_producing());
+  });
+  revoking_producer.join();
+  const auto before_revoke=revocation_bridge.try_take();
+  assert(before_revoke.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         before_revoke.event && !before_revoke.revocation);
+  assert(revoked_projection.apply(*before_revoke.event).status==
+         execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
+  const auto revoke=revocation_bridge.try_take();
+  assert(revoke.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         revoke.revocation && !revoke.event &&
+         revoke.revocation->authority_generation==
+             captured_generation.load(std::memory_order_acquire));
+  const bool trace_revocation=std::getenv("GTRADER_SPSC_TRACE_WINDOW") &&
+      std::string_view(std::getenv("GTRADER_SPSC_TRACE_WINDOW"))==
+          "bridge_revocation_apply";
+  if (trace_revocation) {
+    constexpr char begin[]="GTRADER_SPSC_BEGIN:bridge_revocation_apply\n";
+    assert(::write(STDERR_FILENO,begin,sizeof begin-1)==
+           static_cast<ssize_t>(sizeof begin-1));
+    if (std::getenv("GTRADER_SPSC_TRACE_INJECT_IO")) {
+      const int descriptor=::open("/dev/null",O_RDONLY);
+      if (descriptor>=0) ::close(descriptor);
+    }
+  }
+  assert(revoked_projection.revoke_authority(*revoke.revocation));
+  assert(!revoked_projection.applied_cut());
+  const auto after_revoke=revocation_bridge.try_take();
+  assert(after_revoke.status==execution_projection::BridgeTakeStatusV1::Taken &&
+         after_revoke.event && !after_revoke.revocation);
+  const auto stale_apply=revoked_projection.apply(*after_revoke.event);
+  assert(stale_apply.status==
+         execution_projection::ApplyIngressStatusV1::RevokedCredential &&
+         !stale_apply.cut && revoked_state.position_lots(1,10,99)==0);
+  assert(revoked_projection.apply(*after_revoke.event).status==
+         execution_projection::ApplyIngressStatusV1::RevokedCredential);
+  if (trace_revocation) {
+    constexpr char end[]="GTRADER_SPSC_END:bridge_revocation_apply\n";
+    assert(::write(STDERR_FILENO,end,sizeof end-1)==
+           static_cast<ssize_t>(sizeof end-1));
+  }
+  assert(revocation_bridge.drained());
+
+  trading_sim::PreallocatedRiskOmsV1 overflow_state(1,1,1,1,1,1,2,1);
+  assert(overflow_state.seal());
+  execution_projection::AppliedIngressProjectionV1 overflow_projection(
+      overflow_state,stream,file);
+  execution_projection::OwnedIngressBridgeV1 overflow_bridge(2);
+  assert(overflow_bridge.bind_authority(overflow_projection)==
+         execution_projection::BridgeBindStatusV1::Bound);
+  std::thread overflow_producer([&] {
+    assert(overflow_bridge.bind_producer()==
+           execution_projection::BridgeBindStatusV1::Bound);
+    execution_projection::BackgroundIngressResolverV1 resolver(
+        outbox,*manifest,registry);
+    const auto generation=overflow_bridge.capture_authority_generation();
+    const auto event=resolver.resolve(completions[0]);
+    const auto second_event=resolver.resolve(completions[1]);
+    assert(event.status==execution_projection::ResolveStatusV1::Resolved &&
+           second_event.status==execution_projection::ResolveStatusV1::Resolved);
+    assert(overflow_bridge.try_publish(event,generation)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(overflow_bridge.try_publish(second_event,generation)==
+           execution_projection::BridgePublishStatusV1::Accepted);
+    assert(overflow_bridge.try_publish_revocation(stream,file,generation)==
+           execution_projection::BridgePublishStatusV1::Full);
+    assert(!overflow_bridge.finish_producing());
+  });
+  overflow_producer.join();
+  const auto retained_before_fault=overflow_bridge.try_take();
+  assert(retained_before_fault.status==
+             execution_projection::BridgeTakeStatusV1::Taken &&
+         retained_before_fault.event &&
+         overflow_projection.apply(*retained_before_fault.event,
+             retained_before_fault.authority_generation).status==
+             execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
+  const auto second_before_fault=overflow_bridge.try_take();
+  assert(second_before_fault.status==
+             execution_projection::BridgeTakeStatusV1::Taken &&
+         second_before_fault.event &&
+         overflow_projection.apply(*second_before_fault.event,
+             second_before_fault.authority_generation).status==
+             execution_projection::ApplyIngressStatusV1::ClassifiedNoEconomic);
+  assert(overflow_bridge.try_take().status==
+         execution_projection::BridgeTakeStatusV1::ProducerFaulted);
+  assert(overflow_state.position_lots(1,10,99)==0 &&
+         overflow_projection.authority_generation()==1);
   if (std::getenv("GTRADER_SPSC_BENCHMARK_SAMPLE")) {
     const auto* count_text=std::getenv("GTRADER_SPSC_BENCHMARK_ITERATIONS");
     char* end=nullptr;

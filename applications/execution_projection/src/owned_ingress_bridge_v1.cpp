@@ -39,8 +39,22 @@ BridgeBindStatusV1 OwnedIngressBridgeV1::bind_producer() noexcept {
                               BridgeBindStatusV1::WrongThread;
 }
 
+BridgeBindStatusV1 OwnedIngressBridgeV1::bind_authority(
+    AppliedIngressProjectionV1& projection) noexcept {
+  if (!valid_ || std::this_thread::get_id()!=owner_ ||
+      producer_state_.load(std::memory_order_acquire)!=ProducerState::Unbound)
+    return BridgeBindStatusV1::Invalid;
+  authority_=&projection;
+  return BridgeBindStatusV1::Bound;
+}
+
+std::uint64_t OwnedIngressBridgeV1::capture_authority_generation() const noexcept {
+  return authority_ ? authority_->authority_generation() : 1;
+}
+
 BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish(
-    const ResolveIngressResultV1& resolved) noexcept {
+    const ResolveIngressResultV1& resolved,
+    std::uint64_t authority_generation) noexcept {
   if (!valid_) return BridgePublishStatusV1::Invalid;
   const auto current=std::this_thread::get_id();
   const auto state=producer_state_.load(std::memory_order_acquire);
@@ -51,7 +65,11 @@ BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish(
   if (state!=ProducerState::Bound) return BridgePublishStatusV1::Closed;
   if (resolved.status!=ResolveStatusV1::Resolved || !resolved.event)
     return BridgePublishStatusV1::NotResolved;
-  const auto status=queue_.try_emplace(*resolved.event);
+  if (!authority_generation ||
+      (authority_ && authority_generation!=capture_authority_generation()))
+    return BridgePublishStatusV1::Closed;
+  Message message{resolved.event,std::nullopt,authority_generation};
+  const auto status=queue_.try_emplace(message);
   switch (status) {
     case runtime::QueueStatusV1::Ok:
       return BridgePublishStatusV1::Accepted;
@@ -63,6 +81,34 @@ BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish(
     default:
       return BridgePublishStatusV1::Invalid;
   }
+}
+
+BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish_revocation(
+    execution::IngressStreamV1 stream,
+    execution::IngressFileIdentityV1 file,
+    std::uint64_t authority_generation) noexcept {
+  if (!valid_ || !authority_generation || !file.device || !file.inode)
+    return BridgePublishStatusV1::Invalid;
+  const auto current=std::this_thread::get_id();
+  const auto state=producer_state_.load(std::memory_order_acquire);
+  if (state<ProducerState::Bound || producer_!=current || current==owner_)
+    return BridgePublishStatusV1::WrongThread;
+  if (state!=ProducerState::Bound) return BridgePublishStatusV1::Closed;
+  Message message{std::nullopt,
+      IngressAuthorityRevocationV1{stream,file,authority_generation},
+      authority_generation};
+  const auto status=queue_.try_emplace(message);
+  if (status==runtime::QueueStatusV1::Ok)
+    return BridgePublishStatusV1::Accepted;
+  if (status==runtime::QueueStatusV1::Full ||
+      status==runtime::QueueStatusV1::SequenceExhausted) {
+    // Losing the revocation edge could let later work appear current. Preserve
+    // already queued order, then make the owner observe ProducerFaulted.
+    (void)end_production(ProducerState::Failed);
+    return BridgePublishStatusV1::Full;
+  }
+  return status==runtime::QueueStatusV1::WrongThread ?
+      BridgePublishStatusV1::WrongThread : BridgePublishStatusV1::Invalid;
 }
 
 bool OwnedIngressBridgeV1::end_production(ProducerState final_state) noexcept {
@@ -82,20 +128,22 @@ bool OwnedIngressBridgeV1::fail_producing() noexcept {
 }
 
 BridgeTakeResultV1 OwnedIngressBridgeV1::try_take() noexcept {
-  if (!valid_) return {BridgeTakeStatusV1::Invalid,{}};
+  if (!valid_) return {BridgeTakeStatusV1::Invalid,{},{},1};
   if (std::this_thread::get_id()!=owner_)
-    return {BridgeTakeStatusV1::WrongThread,{}};
+    return {BridgeTakeStatusV1::WrongThread,{},{},1};
   auto taken=queue_.try_take();
   if (taken.status==runtime::QueueStatusV1::Empty) {
     // After acquiring Failed, check publications that raced the empty poll.
     if (producer_state_.load(std::memory_order_acquire)==ProducerState::Failed &&
         queue_.pending()==0)
-      return {BridgeTakeStatusV1::ProducerFaulted,{}};
-    return {BridgeTakeStatusV1::Empty,{}};
+      return {BridgeTakeStatusV1::ProducerFaulted,{},{},1};
+    return {BridgeTakeStatusV1::Empty,{},{},1};
   }
   if (taken.status!=runtime::QueueStatusV1::Ok)
-    return {BridgeTakeStatusV1::Invalid,{}};
-  return {BridgeTakeStatusV1::Taken,std::move(taken.value)};
+    return {BridgeTakeStatusV1::Invalid,{},{},1};
+  return {BridgeTakeStatusV1::Taken,std::move(taken.value->event),
+          std::move(taken.value->revocation),
+          taken.value->authority_generation};
 }
 
 std::size_t OwnedIngressBridgeV1::pending() const noexcept {

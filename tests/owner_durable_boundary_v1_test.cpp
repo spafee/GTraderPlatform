@@ -732,9 +732,10 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(ingress_completion && ingress_completion->status==
            execution::AsyncIngressCompletionStatusV1::BusinessApplied);
     trace_marker("GTRADER_HOT_END:ingress_owner\n");
+    const auto authority_generation=bridge.capture_authority_generation();
     const auto resolved=resolver.resolve(*ingress_completion);
     assert(resolved.status==execution_projection::ResolveStatusV1::Resolved);
-    assert(bridge.try_publish(resolved)==
+    assert(bridge.try_publish(resolved,authority_generation)==
            execution_projection::BridgePublishStatusV1::Accepted);
     ingress.stop();
     auto restart_hooks=ingress_hooks;
@@ -780,10 +781,11 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
         [&] { return restarted.try_poll(); });
     assert(classified && classified->status==
            execution::AsyncIngressCompletionStatusV1::ClassifiedNoEconomic);
+    const auto classified_generation=bridge.capture_authority_generation();
     const auto classified_resolved=resolver.resolve(*classified);
     assert(classified_resolved.status==
            execution_projection::ResolveStatusV1::Resolved);
-    assert(bridge.try_publish(classified_resolved)==
+    assert(bridge.try_publish(classified_resolved,classified_generation)==
            execution_projection::BridgePublishStatusV1::Accepted);
     assert(bridge.pending()==2);
     if (wrong_session_new_sequence_case || recoverable_raw_case ||

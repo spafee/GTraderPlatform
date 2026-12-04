@@ -56,6 +56,7 @@ class OwnerDurableSimulationLoopV1 {
   std::optional<ems::AsyncOutboxCompletionV1> last_outbox_;
   std::optional<execution::TradeReportV1> last_fill_;
   std::optional<ResolvedIngressEventV1> retained_projection_;
+  std::uint64_t retained_projection_authority_generation_{1};
   std::optional<ApplyIngressResultV1> last_projection_;
   std::thread::id owner_{};
   std::atomic<std::uint64_t> submitted_commands_{};

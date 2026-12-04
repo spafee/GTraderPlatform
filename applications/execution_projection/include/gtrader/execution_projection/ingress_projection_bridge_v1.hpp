@@ -5,6 +5,7 @@
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 #include <gtrader/trading_sim/grc2_causal_frame_v1.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <thread>
@@ -13,6 +14,12 @@ namespace gtrader::execution_projection {
 class OwnedIngressBridgeV1;
 class CausalRecoveryV1;
 class Grc2RouteOutboxV1;
+
+struct IngressAuthorityRevocationV1 {
+  execution::IngressStreamV1 stream{};
+  execution::IngressFileIdentityV1 file{};
+  std::uint64_t authority_generation{};
+};
 
 // Immutable value copied from the storage side to the owner. Its route
 // binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
@@ -84,7 +91,7 @@ struct AppliedIngressCutV1 {
 };
 enum class ApplyIngressStatusV1 : std::uint8_t {
   Applied,ClassifiedNoEconomic,Replay,RetryLater,WrongThread,
-  WrongSource,OutOfOrder,Unavailable
+  WrongSource,OutOfOrder,Unavailable,RevokedCredential
 };
 struct ApplyIngressResultV1 {
   ApplyIngressStatusV1 status{ApplyIngressStatusV1::Unavailable};
@@ -102,6 +109,8 @@ class AppliedIngressProjectionV1 {
   execution::IngressFileIdentityV1 file_{};
   std::thread::id owner_{};
   std::uint64_t sequence_{},byte_size_{},generation_{1},issuer_id_{};
+  std::atomic<std::uint64_t> authority_generation_{1};
+  bool authority_revoked_{};
   std::optional<ResolvedIngressEventV1> last_;
   bool recovering_{};
   [[nodiscard]] bool begin_recovery() noexcept;
@@ -113,6 +122,14 @@ public:
       execution::IngressFileIdentityV1 file) noexcept;
   [[nodiscard]] ApplyIngressResultV1 apply(
       const ResolvedIngressEventV1& event) noexcept;
+  [[nodiscard]] ApplyIngressResultV1 apply(
+      const ResolvedIngressEventV1& event,
+      std::uint64_t authority_generation) noexcept;
+  [[nodiscard]] bool revoke_authority(
+      const IngressAuthorityRevocationV1& revocation) noexcept;
+  [[nodiscard]] std::uint64_t authority_generation() const noexcept {
+    return authority_generation_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::optional<AppliedIngressCutV1> applied_cut()
       const noexcept;
   [[nodiscard]] bool matches_genesis(
