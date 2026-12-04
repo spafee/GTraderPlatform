@@ -34,7 +34,8 @@ jobs:
           sudo -n build/gtrader_durable_common_plugin_deployment_v1_test \
             "$(id -u)" "$(id -g)" \
             build/runtime/gtrader_plugin_helper_v1 \
-            build/libgtrader_common_quote_plugin_fixture.so
+            build/libgtrader_common_quote_plugin_fixture.so \
+            build/gtrader_grc2_route_outbox_v1_test
       - name: Build and test standalone Trading Runtime
         run: |
           cp -R runtime "$RUNNER_TEMP/gtrader-runtime-src"

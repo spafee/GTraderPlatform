@@ -485,11 +485,6 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   const auto state=wal_.unknown(plan_id);
   if (!state) return ems::Gro2ClaimStatusV1::Missing;
   if (*state) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
-  // Settlement recovery for V6 must be available before a Gateway send can
-  // be published. Ready alone does not grant that economic authority.
-  const auto ready=wal_.ready(plan_id);
-  if (ready && ready->version==ems::kGro2CommonPluginProofVersion)
-    return ems::Gro2ClaimStatusV1::Unavailable;
   const auto matches_ready=[&](bool expected_unknown=false) {
     const auto persisted=wal_.ready(plan_id);
     if (!persisted ||

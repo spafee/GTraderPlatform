@@ -408,7 +408,7 @@ bool verify_fence(uid_t user,gid_t group,const fs::path& dir) {
 }
 
 int main(int argc,char** argv) {
-  if (argc!=5 || ::geteuid()!=0) return 2;
+  if (argc!=6 || ::geteuid()!=0) return 2;
   try {
     const auto user=static_cast<uid_t>(std::stoul(argv[1]));
     const auto group=static_cast<gid_t>(std::stoul(argv[2]));
@@ -435,8 +435,22 @@ int main(int argc,char** argv) {
     int status{};
     const bool okay=child>0 && ::waitpid(child,&status,0)==child &&
         WIFEXITED(status) && WEXITSTATUS(status)==0;
-    if (!okay || !publish_rollback_and_fence(dir)) {
-      cleanup(); return okay ? 8 : 6;
+    if (!okay) { cleanup(); return 6; }
+    const pid_t route_child=::fork();
+    if (route_child==0) {
+      const auto paths=approval_paths(dir);
+      if (::setgroups(0,nullptr)!=0 || ::setgid(group)!=0 ||
+          ::setuid(user)!=0) _exit(11);
+      ::execl(argv[5],argv[5],"owner-common-ready",module.c_str(),
+          helper.c_str(),paths[0].c_str(),paths[1].c_str(),
+          paths[2].c_str(),static_cast<char*>(nullptr));
+      _exit(12);
+    }
+    const bool route_okay=route_child>0 &&
+        ::waitpid(route_child,&status,0)==route_child &&
+        WIFEXITED(status) && WEXITSTATUS(status)==0;
+    if (!route_okay || !publish_rollback_and_fence(dir)) {
+      cleanup(); return route_okay ? 8 : 11;
     }
     const pid_t fence_child=::fork();
     if (fence_child==0)
