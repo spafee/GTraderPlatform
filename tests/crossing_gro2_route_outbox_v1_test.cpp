@@ -132,31 +132,41 @@ int main() {
       pair_binding.route_file_inode=route_cut->inode;
       pair_binding.route_file_bytes=route_cut->byte_size;
       pair_binding.route_file_crc32=route_cut->prefix_crc32;
-      execution_flow::DurablePairRecovery pair(
-          execution_flow::pair_binding_path(pair_directory,pair_binding.scoped.pair),
-          pair_binding);
-      assert(pair.healthy() && !pair.checkpointed());
-      assert((*sources)[0]->commit_raw_trade(buy_fill).status==
-             execution::IngressAppendStatus::RawDurable);
-      assert(!risk.discover_unreconciled(oms,*sources));
-      positions::DurablePositionCheckpointV2 premature(
-          dir/"premature-position.gpc2",80);
-      const std::vector<const execution::ExecutionIngressJournal*> live_sources{
-          (*sources)[0].get(),(*sources)[1].get(),(*sources)[2].get()};
-      assert(!crossing_recovery::JointEconomicHandoffV1::capture(
-          1,risk,oms,*manifest,registry,live_sources,premature));
-      assert((*sources)[0]->classify_raw_trade().ack==
-             execution::AckLevel::BusinessApplied);
-      assert((*sources)[1]->commit_raw_trade(sell_fill).status==
-             execution::IngressAppendStatus::RawDurable);
-      assert((*sources)[1]->classify_raw_trade().ack==
-             execution::AckLevel::BusinessApplied);
-      assert(!risk.discover_unreconciled(oms,*sources));
-      assert(pair.reconcile(oms,*(*sources)[0],*(*sources)[1],registry,
-          internal_route.proof())==execution_flow::FlowStatus::Applied);
-      assert(pair.checkpointed());
-      assert(pair.verifies_checkpoint(oms,*(*sources)[0],*(*sources)[1],
-          registry,internal_route.proof()));
+      {
+        execution_flow::DurablePairRecovery pair(
+            execution_flow::pair_binding_path(pair_directory,
+                pair_binding.scoped.pair),pair_binding);
+        assert(pair.healthy() && !pair.checkpointed());
+        assert((*sources)[0]->commit_raw_trade(buy_fill).status==
+               execution::IngressAppendStatus::RawDurable);
+        assert(!risk.discover_unreconciled(oms,*sources));
+        positions::DurablePositionCheckpointV2 premature(
+            dir/"premature-position.gpc2",80);
+        const std::vector<const execution::ExecutionIngressJournal*>
+            live_sources{(*sources)[0].get(),(*sources)[1].get(),
+                (*sources)[2].get()};
+        assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+            1,risk,oms,*manifest,registry,live_sources,premature));
+        assert((*sources)[0]->classify_raw_trade().ack==
+               execution::AckLevel::BusinessApplied);
+        assert((*sources)[1]->commit_raw_trade(sell_fill).status==
+               execution::IngressAppendStatus::RawDurable);
+        assert((*sources)[1]->classify_raw_trade().ack==
+               execution::AckLevel::BusinessApplied);
+        assert(!risk.discover_unreconciled(oms,*sources));
+        assert(pair.reconcile(oms,*(*sources)[0],*(*sources)[1],registry,
+            internal_route.proof())==execution_flow::FlowStatus::Applied);
+        assert(pair.checkpointed());
+        assert(pair.verifies_checkpoint(oms,*(*sources)[0],*(*sources)[1],
+            registry,internal_route.proof()));
+      }
+    {
+      execution_flow::DurablePairRecovery inspected(pair_path,std::nullopt,
+          execution_flow::PairOpenMode::InspectExistingReadOnly);
+      assert(inspected.healthy() && inspected.checkpointed() &&
+             inspected.verifies_checkpoint(oms,*(*sources)[0],
+                 *(*sources)[1],registry,internal_route.proof()));
+    }
     }
     const auto verified=risk.discover_unreconciled(oms,*sources);
     assert(verified && verified->empty());

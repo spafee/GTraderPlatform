@@ -45,13 +45,16 @@ struct PairBindingV3 {
 enum class PairRecoveryStatus : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
 };
-enum class PairOpenMode : std::uint8_t { CreateIfMissing, RecoverExisting };
+enum class PairOpenMode : std::uint8_t {
+  CreateIfMissing, RecoverExisting, InspectExistingReadOnly
+};
 
 // Single-pair offline recovery prototype. Register before exposing the route.
 class DurablePairRecovery {
   std::filesystem::path path_;
   int descriptor_{-1};
   bool healthy_{};
+  bool read_only_{};
   bool checkpointed_{};
   PairRecoveryStatus status_{PairRecoveryStatus::IoError};
   PairBindingV1 binding_{};

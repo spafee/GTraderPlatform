@@ -238,16 +238,19 @@ void DurablePairRecovery::initialize(
     const std::optional<PairBindingV1>& requested,
     const std::optional<PairBindingV2>& scoped,
     const std::optional<PairBindingV3>& routed, PairOpenMode mode) {
-  const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
+  read_only_=mode==PairOpenMode::InspectExistingReadOnly;
+  const int flags=(read_only_ ? O_RDONLY : O_RDWR|O_APPEND)|O_CLOEXEC|O_NOFOLLOW|
       (mode==PairOpenMode::CreateIfMissing ? O_CREAT : 0);
   descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
   if (descriptor_<0) { fail(PairRecoveryStatus::IoError); return; }
-  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+  if (::flock(descriptor_,(read_only_ ? LOCK_SH : LOCK_EX)|LOCK_NB)!=0) {
     fail(errno==EWOULDBLOCK ? PairRecoveryStatus::WriterBusy
                            : PairRecoveryStatus::IoError);
     return;
   }
-  if (!sync_parent(path_)) { fail(PairRecoveryStatus::IoError); return; }
+  if (!read_only_ && !sync_parent(path_)) {
+    fail(PairRecoveryStatus::IoError); return;
+  }
   recover(requested,scoped,routed);
 }
 DurablePairRecovery::~DurablePairRecovery() {
@@ -267,6 +270,7 @@ void DurablePairRecovery::recover(
   }
   const auto size=static_cast<std::size_t>(info.st_size);
   if (size==0) {
+    if (read_only_) { fail(PairRecoveryStatus::MissingBinding); return; }
     if (!requested && !scoped && !routed) {
       fail(PairRecoveryStatus::MissingBinding); return;
     }
@@ -374,16 +378,21 @@ void DurablePairRecovery::recover(
       for (std::size_t i=1;i<fields.size();++i)
         if (fields[i]!=0) { fail(PairRecoveryStatus::CorruptJournal); return; }
       expected_prefix.insert(expected_prefix.end(),checkpoint.begin(),checkpoint.end());
-    } else if (size>record_size &&
-               (!same_file(descriptor_,path_) ||
-                ::ftruncate(descriptor_,static_cast<off_t>(record_size))!=0)) {
-      fail(PairRecoveryStatus::IoError); return;
+    } else if (size>record_size) {
+      if (read_only_) {
+        fail(PairRecoveryStatus::CorruptJournal); return;
+      }
+      if (!same_file(descriptor_,path_) ||
+          ::ftruncate(descriptor_,static_cast<off_t>(record_size))!=0) {
+        fail(PairRecoveryStatus::IoError); return;
+      }
     }
     // Complete frames may survive a failed sync. Confirm the retained prefix
     // under the writer lock before acknowledging recovery.
     std::vector<std::uint8_t> confirmed(expected_prefix.size());
     struct stat after{};
-    if (!same_file(descriptor_,path_) || ::fsync(descriptor_)!=0 ||
+    if (!same_file(descriptor_,path_) ||
+        (!read_only_ && ::fsync(descriptor_)!=0) ||
         !read_exact(descriptor_,0,confirmed) || confirmed!=expected_prefix ||
         ::fstat(descriptor_,&after)!=0 ||
         after.st_size!=static_cast<off_t>(expected_prefix.size()) ||
@@ -413,6 +422,7 @@ bool DurablePairRecovery::verifies_checkpoint(
     const DurableIngressSourceRegistry& registry,
     const DurableInternalPairRouteV1& route) const {
   if (!healthy_ || !checkpointed_ || !route_binding_ ||
+      !same_file(descriptor_,path_) ||
       !scoped_binding_ || !binding_prefix_matches() ||
       !buy_ingress.strict_trade_admission_enabled() ||
       !sell_ingress.strict_trade_admission_enabled()) return false;
@@ -451,7 +461,7 @@ bool DurablePairRecovery::verifies_checkpoint(
 FlowStatus DurablePairRecovery::reconcile(
     oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& ingress) {
-  if (!healthy_) return FlowStatus::CheckpointIoError;
+  if (!healthy_ || read_only_) return FlowStatus::CheckpointIoError;
   if (route_binding_) return FlowStatus::SourceUnavailable;
   if (scoped_binding_) return reconcile(oms,ingress,ingress);
   const auto result=checkpointed_
@@ -465,7 +475,7 @@ FlowStatus DurablePairRecovery::reconcile(
     oms::DurableReservationLedger& oms,
     const execution::ExecutionIngressJournal& buy_ingress,
     const execution::ExecutionIngressJournal& sell_ingress) {
-  if (!healthy_) return FlowStatus::CheckpointIoError;
+  if (!healthy_ || read_only_) return FlowStatus::CheckpointIoError;
   if (route_binding_) return FlowStatus::SourceUnavailable;
   if (!scoped_binding_) return FlowStatus::Mismatch;
   const auto& buy_stream=buy_ingress.stream();
@@ -494,7 +504,7 @@ FlowStatus DurablePairRecovery::reconcile(
     const execution::ExecutionIngressJournal& sell_ingress,
     const DurableIngressSourceRegistry& registry,
     const DurableInternalPairRouteV1& route) {
-  if (!healthy_) return FlowStatus::CheckpointIoError;
+  if (!healthy_ || read_only_) return FlowStatus::CheckpointIoError;
   if (!route_binding_) return FlowStatus::Mismatch;
   const auto& buy_stream=buy_ingress.stream();
   const auto& sell_stream=sell_ingress.stream();

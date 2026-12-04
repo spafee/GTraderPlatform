@@ -1,4 +1,6 @@
 #include <gtrader/execution_flow/legacy_pair_quarantine_v1.hpp>
+#include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/oms/durable_reservation_ledger.hpp>
 
 #include <cassert>
 #include <fcntl.h>
@@ -72,6 +74,76 @@ int main() {
   const std::string original((std::istreambuf_iterator<char>(original_input)),
                               std::istreambuf_iterator<char>());
   assert(!original.empty());
+  const auto torn_pair_path=directory/"legacy-torn-tail.gtb";
+  {
+    std::ofstream torn(torn_pair_path,std::ios::binary);
+    torn.write(original.data(),static_cast<std::streamsize>(original.size()));
+    torn.put('x');
+  }
+  std::ifstream torn_before_input(torn_pair_path,std::ios::binary);
+  const std::string torn_before(
+      (std::istreambuf_iterator<char>(torn_before_input)),
+      std::istreambuf_iterator<char>());
+  assert(torn_before.size()==original.size()+1);
+  {
+    execution_flow::DurablePairRecovery read_only(pair_path,std::nullopt,
+        execution_flow::PairOpenMode::InspectExistingReadOnly);
+    assert(read_only.healthy() && !read_only.checkpointed() &&
+           !read_only.route_binding());
+    execution_flow::DurablePairRecovery writer(pair_path,std::nullopt,
+        execution_flow::PairOpenMode::RecoverExisting);
+    assert(!writer.healthy() && writer.recovery_status()==
+               execution_flow::PairRecoveryStatus::WriterBusy);
+    std::ifstream input(pair_path,std::ios::binary);
+    const std::string after((std::istreambuf_iterator<char>(input)),
+                            std::istreambuf_iterator<char>());
+    assert(after==original);
+  }
+  {
+    execution_flow::DurablePairRecovery read_only(pair_v2_path,std::nullopt,
+        execution_flow::PairOpenMode::InspectExistingReadOnly);
+    assert(read_only.healthy() && read_only.scoped_binding() &&
+           !read_only.route_binding());
+  }
+  {
+    execution_flow::DurablePairRecovery read_only(torn_pair_path,std::nullopt,
+        execution_flow::PairOpenMode::InspectExistingReadOnly);
+    assert(!read_only.healthy() &&
+           read_only.recovery_status()==
+               execution_flow::PairRecoveryStatus::CorruptJournal);
+    std::ifstream input(torn_pair_path,std::ios::binary);
+    const std::string after((std::istreambuf_iterator<char>(input)),
+                            std::istreambuf_iterator<char>());
+    assert(after==torn_before);
+  }
+  {
+    execution_flow::DurablePairRecovery read_only(pair_path,std::nullopt,
+        execution_flow::PairOpenMode::InspectExistingReadOnly);
+    execution::ExecutionIngressJournal unused_ingress(
+        directory/"unused-ingress.wal",{1,90,7,1});
+    // Inspect mode must never grant access to the mutating reconciliation path.
+    oms::DurableReservationLedger unused_oms(directory/"unused-oms.wal");
+    const auto status=read_only.reconcile(unused_oms,unused_ingress);
+    assert(status==execution_flow::FlowStatus::CheckpointIoError);
+    std::ifstream input(pair_path,std::ios::binary);
+    const std::string after((std::istreambuf_iterator<char>(input)),
+                            std::istreambuf_iterator<char>());
+    assert(after==original);
+  }
+  const auto torn_inventory_path=directory/"legacy-torn-pairs.lpq";
+  {
+    execution_flow::LegacyPairQuarantineV1 torn_inventory(
+        torn_inventory_path);
+    assert(torn_inventory.healthy());
+    const auto status=torn_inventory.quarantine(torn_pair_path);
+    assert(status!=execution_flow::LegacyPairQuarantineStatusV1::Appended &&
+           status!=execution_flow::LegacyPairQuarantineStatusV1::Replay);
+  }
+  std::ifstream torn_after_input(torn_pair_path,std::ios::binary);
+  const std::string torn_after(
+      (std::istreambuf_iterator<char>(torn_after_input)),
+      std::istreambuf_iterator<char>());
+  assert(torn_after==torn_before);
   const auto raced_pair_path=directory/"legacy-raced.gtb";
   const auto moved_raced_pair_path=directory/"legacy-raced-moved.gtb";
   const auto raced_inventory_path=directory/"legacy-raced-pairs.lpq";

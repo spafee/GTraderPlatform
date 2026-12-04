@@ -58,6 +58,12 @@ unknown source fact, missing route or changed WAL leaves the scan unavailable;
 it is never inferred to be external or silently ignored. The directory
 configuration is supplied again on Risk restart and is part of this offline
 adapter's recovery contract.
+All Risk/LPQ/EMS pair inspection now uses
+`PairOpenMode::InspectExistingReadOnly` (`O_RDONLY`, nonblocking shared lock).
+It validates a complete binding/checkpoint without `fsync`, truncation, repair,
+or reconciliation; a torn extra tail is reported as corrupt without changing
+the original bytes. `RecoverExisting` remains the explicit writer recovery
+path. A concurrent pair writer makes an inspection fail closed.
 The configured pair directory accepts route-proven V3 pairs and inventoried
 legacy V1/V2 pairs. A V1/V2 file is never treated as an internal economic fact:
 Risk reports it as `NeedsReconciliation` only when its normalized path, device,
