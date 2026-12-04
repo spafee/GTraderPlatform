@@ -23,6 +23,18 @@ BridgeBindStatusV1 OwnedIngressBridgeV1::bind_producer() noexcept {
   if (!valid_) return BridgeBindStatusV1::Invalid;
   const auto current=std::this_thread::get_id();
   if (current==owner_) return BridgeBindStatusV1::WrongThread;
+  while (setup_lock_.test_and_set(std::memory_order_acquire))
+    std::this_thread::yield();
+  const auto release_setup=[this] {
+    setup_lock_.clear(std::memory_order_release);
+  };
+  const auto state=producer_state_.load(std::memory_order_acquire);
+  if (state!=ProducerState::Unbound) {
+    const auto result=state==ProducerState::Bound && producer_==current ?
+        BridgeBindStatusV1::Bound : BridgeBindStatusV1::WrongThread;
+    release_setup();
+    return result;
+  }
   auto unbound=ProducerState::Unbound;
   if (producer_state_.compare_exchange_strong(
           unbound,ProducerState::Binding,
@@ -31,20 +43,26 @@ BridgeBindStatusV1 OwnedIngressBridgeV1::bind_producer() noexcept {
     if (queue_.bind_producer()!=runtime::QueueStatusV1::Ok)
       std::terminate();
     producer_state_.store(ProducerState::Bound,std::memory_order_release);
+    release_setup();
     return BridgeBindStatusV1::Bound;
   }
-  while (producer_state_.load(std::memory_order_acquire)==ProducerState::Binding)
-    std::this_thread::yield();
-  return producer_==current ? BridgeBindStatusV1::Bound :
-                              BridgeBindStatusV1::WrongThread;
+  release_setup();
+  return BridgeBindStatusV1::WrongThread;
 }
 
 BridgeBindStatusV1 OwnedIngressBridgeV1::bind_authority(
     AppliedIngressProjectionV1& projection) noexcept {
-  if (!valid_ || std::this_thread::get_id()!=owner_ ||
-      producer_state_.load(std::memory_order_acquire)!=ProducerState::Unbound)
+  if (!valid_ || std::this_thread::get_id()!=owner_)
     return BridgeBindStatusV1::Invalid;
+  while (setup_lock_.test_and_set(std::memory_order_acquire))
+    std::this_thread::yield();
+  if (producer_state_.load(std::memory_order_acquire)!=ProducerState::Unbound ||
+      (authority_ && authority_!=&projection)) {
+    setup_lock_.clear(std::memory_order_release);
+    return BridgeBindStatusV1::Invalid;
+  }
   authority_=&projection;
+  setup_lock_.clear(std::memory_order_release);
   return BridgeBindStatusV1::Bound;
 }
 
@@ -102,8 +120,9 @@ BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish_revocation(
     return BridgePublishStatusV1::Accepted;
   if (status==runtime::QueueStatusV1::Full ||
       status==runtime::QueueStatusV1::SequenceExhausted) {
-    // Losing the revocation edge could let later work appear current. Preserve
-    // already queued order, then make the owner observe ProducerFaulted.
+    // Preserve the revocation edge after the already-published queue prefix.
+    terminal_revocation_=IngressAuthorityRevocationV1{
+        stream,file,authority_generation};
     (void)end_production(ProducerState::Failed);
     return BridgePublishStatusV1::Full;
   }
@@ -134,6 +153,13 @@ BridgeTakeResultV1 OwnedIngressBridgeV1::try_take() noexcept {
   auto taken=queue_.try_take();
   if (taken.status==runtime::QueueStatusV1::Empty) {
     // After acquiring Failed, check publications that raced the empty poll.
+    if (producer_state_.load(std::memory_order_acquire)==ProducerState::Failed &&
+        queue_.pending()==0 && terminal_revocation_) {
+      auto revocation=std::move(terminal_revocation_);
+      const auto generation=revocation->authority_generation;
+      terminal_revocation_.reset();
+      return {BridgeTakeStatusV1::Taken,{},std::move(revocation),generation};
+    }
     if (producer_state_.load(std::memory_order_acquire)==ProducerState::Failed &&
         queue_.pending()==0)
       return {BridgeTakeStatusV1::ProducerFaulted,{},{},1};

@@ -441,6 +441,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME owner_causal_execution_loop_revoked_ingress_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-revoked-handoff)
   add_test(NAME owner_causal_execution_loop_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
   add_test(NAME causal_settlement_wrong_session_v1

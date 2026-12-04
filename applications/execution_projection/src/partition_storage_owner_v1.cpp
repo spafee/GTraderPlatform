@@ -407,30 +407,37 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
 }
 
 PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::try_submit_trade(
-    const execution::TradeReportV1& report) noexcept {
+    const execution::TradeReportV1& report,
+    std::uint64_t authority_generation) noexcept {
+  if (!authority_generation) return PartitionStorageSubmitStatusV1::Invalid;
   Request request{};
   request.kind=PartitionStorageRequestKindV1::EconomicIngress;
   request.id=report.envelope.event_id;
+  request.authority_generation=authority_generation;
   request.report=report;
   return enqueue(request);
 }
 
 PartitionStorageSubmitStatusV1
 AsyncPartitionStorageOwnerV1::try_submit_trade_message(
-    const runtime::RuntimeMessageViewV1& message) noexcept {
+    const runtime::RuntimeMessageViewV1& message,
+    std::uint64_t authority_generation) noexcept {
   if (!config_.route) return PartitionStorageSubmitStatusV1::Invalid;
   const auto trade=execution::decode_trade_report_message_v1(message);
   if (!trade || trade->source_epoch!=config_.binding.ingress_genesis.stream.epoch)
     return PartitionStorageSubmitStatusV1::Invalid;
-  return try_submit_trade(trade->report);
+  return try_submit_trade(trade->report,authority_generation);
 }
 
 PartitionStorageSubmitStatusV1
 AsyncPartitionStorageOwnerV1::try_submit_non_economic(
-    const runtime::EventEnvelopeV1& envelope) noexcept {
+    const runtime::EventEnvelopeV1& envelope,
+    std::uint64_t authority_generation) noexcept {
+  if (!authority_generation) return PartitionStorageSubmitStatusV1::Invalid;
   Request request{};
   request.kind=PartitionStorageRequestKindV1::NonEconomicIngress;
   request.id=envelope.event_id;
+  request.authority_generation=authority_generation;
   request.report.envelope=envelope;
   return enqueue(request);
 }
@@ -1018,6 +1025,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       PartitionStorageCompletionV1 done{};
       done.kind=request.kind;
       done.request_id=request.id;
+      done.authority_generation=request.authority_generation;
       if (request.kind==PartitionStorageRequestKindV1::CausalCommand) {
         const bool source_ready=
             predecessor_matches(predecessor.fd,config_.grc1_path,
@@ -1202,6 +1210,22 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             faulted_.store(true,std::memory_order_release);
           }
         }
+      }
+      if (done.status==PartitionStorageCompletionStatusV1::Unavailable &&
+          request.authority_generation &&
+          (request.kind==PartitionStorageRequestKindV1::EconomicIngress ||
+           request.kind==PartitionStorageRequestKindV1::NonEconomicIngress ||
+           request.kind==PartitionStorageRequestKindV1::CausalCommand))
+        done.revocation=IngressAuthorityRevocationV1{
+            genesis.stream,genesis.file,request.authority_generation};
+      if (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
+          done.resolved && config_.hooks.pause_after_ingress_resolution) {
+        if (config_.hooks.ingress_resolution_entered)
+          config_.hooks.ingress_resolution_entered->store(
+              true,std::memory_order_release);
+        while (config_.hooks.pause_after_ingress_resolution->load(
+                   std::memory_order_acquire))
+          std::this_thread::yield();
       }
       completions_[completion_tail%completions_.size()]=done;
       completion_tail_.store(completion_tail+1,std::memory_order_release);

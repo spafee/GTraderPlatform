@@ -48,8 +48,10 @@ struct PartitionStorageCompletionV1 {
   PartitionStorageRequestKindV1 kind{
       PartitionStorageRequestKindV1::EconomicIngress};
   std::uint64_t request_id{};
+  std::uint64_t authority_generation{1};
   PartitionStorageCompletionStatusV1 status{
       PartitionStorageCompletionStatusV1::Unavailable};
+  std::optional<IngressAuthorityRevocationV1> revocation;
   std::optional<execution::AsyncIngressCompletionV1> ingress;
   std::optional<trading_sim::Grc2JournalAckV1> causal_ack;
   std::optional<ResolvedIngressEventV1> resolved;
@@ -62,6 +64,8 @@ struct PartitionStorageUnresolvedV1 {
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
   std::atomic<bool>* pause_observed{};
+  std::atomic<bool>* pause_after_ingress_resolution{};
+  std::atomic<bool>* ingress_resolution_entered{};
   std::atomic<bool>* pause_before_recovery_validation{};
   std::atomic<bool>* recovery_validation_entered{};
   trading_sim::Grc2JournalHooksV1 grc2{};
@@ -113,6 +117,7 @@ class AsyncPartitionStorageOwnerV1 {
     PartitionStorageRequestKindV1 kind{
         PartitionStorageRequestKindV1::EconomicIngress};
     std::uint64_t id{};
+    std::uint64_t authority_generation{1};
     execution::TradeReportV1 report{};
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
@@ -204,13 +209,16 @@ public:
                              config_.route->reference_cut.evidence());
   }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
-      const execution::TradeReportV1& report) noexcept;
+      const execution::TradeReportV1& report,
+      std::uint64_t authority_generation=1) noexcept;
   // Requires configured GRC2 route proof. The caller owns peer authentication
   // and retaining a frame under backpressure.
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade_message(
-      const runtime::RuntimeMessageViewV1& message) noexcept;
+      const runtime::RuntimeMessageViewV1& message,
+      std::uint64_t authority_generation=1) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
-      const runtime::EventEnvelopeV1& envelope) noexcept;
+      const runtime::EventEnvelopeV1& envelope,
+      std::uint64_t authority_generation=1) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_grc2(
       const trading_sim::Grc2RecordV1& record) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(

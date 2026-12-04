@@ -231,7 +231,7 @@ void trade_report_wire_bytes() {
 
 enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
-  OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding
+  OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 
 void owner_causal_execution_flow(
@@ -243,6 +243,8 @@ void owner_causal_execution_flow(
     const strategy_sim::StrategyQuoteCompletionV1& candidate,
     const strategy_sim::StrategyQuoteCompletionV1& second_candidate,
     std::atomic<bool>& pause_worker,std::atomic<bool>& pause_observed,
+    std::atomic<bool>& pause_ingress_handoff,
+    std::atomic<bool>& ingress_handoff_entered,
     WorkerFlow scenario) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
@@ -303,6 +305,8 @@ void owner_causal_execution_flow(
   assert(loop.try_submit(second)==Submit::Accepted);
   assert(loop.request_stop());
   assert(loop.try_submit(first)==Submit::Closed);
+  if (scenario==WorkerFlow::OwnerRevokedHandoff)
+    pause_ingress_handoff.store(true,std::memory_order_release);
   const auto tick_without_allocations=[&] {
     owner_allocations=0;
     count_owner_allocations=true;
@@ -337,6 +341,35 @@ void owner_causal_execution_flow(
   assert(paused && !projection.applied_cut() && !loop.last_completion() &&
          state.position_lots(1,10,99)==0 && state.reserved_lots({1,10,99})==0);
   pause_worker.store(false,std::memory_order_release);
+
+  if (scenario==WorkerFlow::OwnerRevokedHandoff) {
+    const auto resolved=wait_for<bool>([&]() -> std::optional<bool> {
+      if (ingress_handoff_entered.load(std::memory_order_acquire)) return true;
+      const auto status=tick_without_allocations().status;
+      assert(status!=Tick::Faulted && status!=Tick::Stopped);
+      return std::nullopt;
+    });
+    assert(resolved && projection.applied_cut() &&
+           projection.authority_generation()==1 &&
+           state.position_lots(1,10,99)==0 &&
+           state.order_view(1,902)->executed==0);
+    const auto cut=projection.applied_cut();
+    assert(cut && projection.revoke_authority(
+        {cut->source.stream,cut->source.file,
+         projection.authority_generation()}));
+    assert(!projection.applied_cut());
+    pause_ingress_handoff.store(false,std::memory_order_release);
+    const auto faulted=wait_for<bool>([&]() -> std::optional<bool> {
+      if (tick_without_allocations().status==Tick::Faulted) return true;
+      return std::nullopt;
+    });
+    assert(faulted && loop.completed_commands()==0 &&
+           state.position_lots(1,10,99)==0 &&
+           state.order_view(1,902)->executed==0 &&
+           state.reserved_lots({1,10,99})==4 &&
+           !projection.applied_cut());
+    return;
+  }
 
   bool saw_fill=false;
   const auto stopped=wait_for<bool>([&]() -> std::optional<bool> {
@@ -1216,11 +1249,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(gateway.bind_response_owner());
   std::atomic<bool> pause_worker{},pause_observed{};
+  std::atomic<bool> pause_ingress_handoff{},ingress_handoff_entered{};
   execution_projection::PartitionStorageConfigV1 config{
       ingress_path,grc1_path,grc2_path,anchor_path,binding,2,1,4,
       execution_projection::PartitionStorageOpenModeV1::CreateNew};
   config.hooks.pause_before_pop=&pause_worker;
   config.hooks.pause_observed=&pause_observed;
+  config.hooks.pause_after_ingress_resolution=&pause_ingress_handoff;
+  config.hooks.ingress_resolution_entered=&ingress_handoff_entered;
   config.route=execution_projection::PartitionRouteWiringV1{
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
@@ -1303,7 +1339,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   assert(gate.initialize()==expected_gate_status);
   if (scenario!=WorkerFlow::Manual) {
     owner_causal_execution_flow(gate,storage,projection,gateway,state,
-        candidate,candidate_c,pause_worker,pause_observed,scenario);
+        candidate,candidate_c,pause_worker,pause_observed,
+        pause_ingress_handoff,ingress_handoff_entered,scenario);
     if (live) {
       const strategy_sim::DurableQuoteDecisionV1 locked_writer(
           config.route->decision_path,decision_config,config.route->reference_path,
@@ -1457,17 +1494,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool success=scenario==WorkerFlow::OwnerSuccess ||
                        scenario==WorkerFlow::OwnerLive || resume_live || recovered;
+    const bool ingress_committed=success ||
+        scenario==WorkerFlow::OwnerRevokedHandoff;
     const bool never_started=scenario==WorkerFlow::OwnerWrongBinding ||
                              scenario==WorkerFlow::OwnerWrongLiveScope;
-    const auto expected_sequence=never_started ? 0U :
+    const auto expected_sequence=scenario==WorkerFlow::OwnerRevokedHandoff ? 2U :
+                                 never_started ? 0U :
                                  recovered ? 3U : success ? 2U : 1U;
     assert(reopened.healthy() &&
            reopened.last_durable_sequence()==expected_sequence &&
-           reopened.ledger().snapshot().size()==(recovered ? 2U : success ? 1U : 0U));
+           reopened.ledger().snapshot().size()==
+               (recovered ? 2U : ingress_committed ? 1U : 0U));
     const ems::Gro2WalV1 routes(config.route->gro2_path,
                               ems::Gro2WalOpenModeV1::RecoverExisting);
-    assert(routes.healthy() && routes.ready(86).has_value()==success &&
-           (routes.unknown(86)==true)==success);
+    assert(routes.healthy() && routes.ready(86).has_value()==ingress_committed &&
+           (routes.unknown(86)==true)==ingress_committed);
     if (scenario==WorkerFlow::OwnerLive || resume_live)
       assert(routes.ready(86)->version==ems::kGro2LiveProofVersion);
     if (resume_live && recovered) assert(routes.ready(88)->version==ems::kGro2LiveProofVersion);
@@ -2688,6 +2729,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerWrongLiveScope,{},CandidateMode::WrongEpoch);
     } else if (scenario=="owner-loop-wrong-candidate") {
       worker_economic_route_flow(WorkerFlow::OwnerWrongCandidate);
+    } else if (scenario=="owner-loop-revoked-handoff") {
+      worker_economic_route_flow(WorkerFlow::OwnerRevokedHandoff);
     } else {
       assert(scenario=="owner-loop-wrong-binding");
       worker_economic_route_flow(WorkerFlow::OwnerWrongBinding);

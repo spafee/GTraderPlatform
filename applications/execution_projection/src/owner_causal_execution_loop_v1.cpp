@@ -151,12 +151,13 @@ Poll OwnerCausalExecutionLoopV1::submitted(Submit status,Phase next) noexcept {
 Poll OwnerCausalExecutionLoopV1::advance() noexcept {
   switch (phase_) {
     case Phase::SubmitSource:
-      return submitted(storage_.try_submit_non_economic(*initial_source_event_),
-                       Phase::WaitSource);
+      return submitted(storage_.try_submit_non_economic(*initial_source_event_,
+          projection_.authority_generation()),Phase::WaitSource);
     case Phase::ApplySource:
     case Phase::ApplyTrade: {
       const bool trade=phase_==Phase::ApplyTrade;
-      const auto applied=projection_.apply(*resolved_);
+      const auto applied=projection_.apply(*resolved_,
+          resolved_authority_generation_);
       if (applied.status==ApplyIngressStatusV1::RetryLater) return Poll::RetryLater;
       const auto expected=trade ? ApplyIngressStatusV1::Applied :
                                  ApplyIngressStatusV1::ClassifiedNoEconomic;
@@ -216,8 +217,9 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::SubmitTrade: {
       const auto next=trade_bus_.front(0);
       if (next.status!=runtime::QueueStatusV1::Ok) return Poll::Fatal;
-      const auto result=submitted(storage_.try_submit_trade_message(next.message),
-                                  Phase::WaitTrade);
+      const auto authority_generation=projection_.authority_generation();
+      const auto result=submitted(storage_.try_submit_trade_message(
+          next.message,authority_generation),Phase::WaitTrade);
       if (result==Poll::Consumed &&
           trade_bus_.discard_front(0)!=runtime::QueueStatusV1::Ok)
         return Poll::Fatal;
@@ -229,12 +231,20 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
 }
 
 Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
+  // A retained ingress credential is earlier than every completion still in
+  // the storage queue. Keep it owner-local until its Risk projection commits.
+  if (phase_==Phase::ApplySource || phase_==Phase::ApplyTrade)
+    return Poll::Empty;
   const auto completion=storage_.try_poll();
   if (!completion) {
     if (!storage_.owner_ready() || storage_.stopping()) return Poll::Fatal;
     return Poll::Empty;
   }
   const auto& done=*completion;
+  if (done.revocation) {
+    if (!projection_.revoke_authority(*done.revocation)) return Poll::Fatal;
+    return Poll::Fatal;
+  }
   switch (phase_) {
     case Phase::WaitSource:
     case Phase::WaitTrade: {
@@ -245,6 +255,7 @@ Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
           done.status!=(trade ? Done::IngressApplied : Done::IngressNoEconomic))
         return Poll::Fatal;
       resolved_=*done.resolved;
+      resolved_authority_generation_=done.authority_generation;
       phase_=trade ? Phase::ApplyTrade : Phase::ApplySource;
       break;
     }

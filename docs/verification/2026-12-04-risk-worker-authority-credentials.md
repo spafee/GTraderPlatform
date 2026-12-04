@@ -2,7 +2,7 @@
 
 ## Scope
 
-This is the Issue #4 fill-path milestone only. The implementation adds an owner-thread source authority generation to `AppliedIngressProjectionV1`, carries that generation with each resolved completion through `OwnedIngressBridgeV1`, and places source revocation notices in the same bounded SPSC stream. Queue order defines whether a fill precedes revocation. A fill with an older generation is rejected before Risk/OMS or applied-cut mutation. If a revocation cannot enter a full queue, the producer fails closed; the owner drains already-published messages and then observes `ProducerFaulted`.
+This is the Issue #4 wrong-session fill recovery milestone only. The implementation adds an owner-thread source authority generation to `AppliedIngressProjectionV1`, carries that generation through both the standalone `OwnedIngressBridgeV1` and the actual `AsyncPartitionStorageOwnerV1` → `OwnerCausalExecutionLoopV1` GRC2 path, and orders source revocation with the resolved fill. A fill with an old generation is rejected before Risk/OMS or applied-cut mutation. If a revocation cannot enter a full bridge queue, a reserved terminal notice makes the owner revoke after draining the already-published prefix and before observing `ProducerFaulted`.
 
 The owner loop consumes revocation and fill messages serially. Workers capture the generation before resolving durable evidence and publish using that captured generation. A generation changed before publication closes the stale publisher; a generation changed after publication is handled by queue order and owner validation.
 
@@ -10,7 +10,8 @@ The owner loop consumes revocation and fill messages serially. Workers capture t
 
 - Accepted fill before revocation applies once; the ordered revocation advances authority generation; a later queued old-generation fill is rejected without a cut or position change.
 - A full queue rejects the revocation edge, moves the producer to failed, preserves already-published events for draining, and reports `ProducerFaulted` afterward.
-- Existing owner durable boundary test captures the generation before each resolver scan and passes it through publication.
+- A deterministic real GRC2 owner-loop test pauses after resolving an economic fill, revokes the current source, then resumes the worker; the stale completion faults without executing the fill or releasing the reservation.
+- GRC1 Unknown recovery reopens the registered source with no-follow semantics and rechecks device/inode, path identity, prefix length, CRC, file size and nanosecond mtime/ctime stability. Regressions reject same-size in-place prefix corruption and truncation of the same inode inside the economic cut.
 - Linux CI adds `bridge_revocation_apply` syscall trace coverage, including an injected `/dev/null` open to check that the detector catches storage calls.
 
 ## Boundaries
@@ -22,4 +23,4 @@ The owner loop consumes revocation and fill messages serially. Workers capture t
 
 ## Verification state
 
-The full Debug and Release CMake builds and CTest suites passed (161/161 each). Focused bridge and owner durable boundary tests passed, and `tests/spsc_hot_path_trace_parser_test.py` passed locally (5/5). The local macOS host has no `strace`; the new owner-thread syscall trace must be confirmed on the exact Linux CI head. Exact-head CI is pending.
+The full Debug and Release CMake builds and serial CTest suites passed (162/162 each). Release parallel CTest initially had two timing-sensitive failures; both passed on immediate serial rerun and in the full serial suite. `tests/spsc_hot_path_trace_parser_test.py` passed locally (5/5). The local macOS host has no `strace`; the new owner-thread syscall trace must be confirmed on the exact Linux CI head. Exact-head CI is pending.

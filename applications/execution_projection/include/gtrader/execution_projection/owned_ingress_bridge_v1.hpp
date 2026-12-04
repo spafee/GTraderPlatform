@@ -43,9 +43,13 @@ class OwnedIngressBridgeV1 {
   runtime::BoundedSpscQueueV1<Message> queue_;
   // States from Bound onward publish the producer identity.
   std::atomic<ProducerState> producer_state_{ProducerState::Unbound};
+  std::atomic_flag setup_lock_=ATOMIC_FLAG_INIT;
   const std::thread::id owner_;
   std::thread::id producer_{};
   AppliedIngressProjectionV1* authority_{};
+  // Reserved terminal control slot used only when an ordered revocation cannot
+  // fit in the ordinary queue. Published before ProducerState::Failed.
+  std::optional<IngressAuthorityRevocationV1> terminal_revocation_;
   const bool valid_;
   [[nodiscard]] bool end_production(ProducerState final_state) noexcept;
 public:
