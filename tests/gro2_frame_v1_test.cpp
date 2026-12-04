@@ -61,7 +61,17 @@ int main() {
   bound.fields[26]=0;
   assert(!encode_gro2(bound));
   bound.fields[26]=index;
-  bound.version=6;
+  bound.version=kGro2CommonPluginProofVersion;
+  const auto common_frame=encode_gro2(bound);
+  assert(common_frame && (*common_frame)[8]==0 && (*common_frame)[9]==6);
+  const auto common_recovered=decode_gro2(*common_frame);
+  assert(common_recovered &&
+         common_recovered->version==kGro2CommonPluginProofVersion &&
+         common_recovered->fields==bound.fields);
+  bound.fields[47]=0;
+  assert(!encode_gro2(bound));
+  bound.fields[47]=0x9876;
+  bound.version=7;
   assert(!encode_gro2(bound));
   bound.version=kGro2LiveProofVersion;
   assert(!encode_gro2(bound));

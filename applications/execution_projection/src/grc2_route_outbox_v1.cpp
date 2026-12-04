@@ -401,6 +401,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   const auto matches_ready=[&](bool expected_unknown=false) {
     const auto persisted=wal_.ready(plan_id);
     if (!persisted ||
+        persisted->version==ems::kGro2CommonPluginProofVersion ||
         (persisted->version==ems::kGro2LiveProofVersion &&
          !live_proofs_.contains(plan_id)))
       return false;
@@ -514,6 +515,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
+  if (ready->version==ems::kGro2CommonPluginProofVersion)
+    return std::nullopt;
   const bool promoted=ready->version==ems::kGro2PromotedProofVersion;
   if (decisions_ && decisions_->requires_rollout() &&
       ready->version!=ems::kGro2LiveProofVersion)
