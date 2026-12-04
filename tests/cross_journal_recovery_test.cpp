@@ -337,6 +337,12 @@ int main() {
     assert(oms.reserve_external(residual_external_command,1,1001,1,
         residual_external_reservation,external_residual_lots) ==
         (restart==0 ? oms::Status::Ok : oms::Status::Replay));
+    assert(oms.reserve_external(rejected_external_command,1,1001,1,
+        rejected_external_reservation,external_residual_lots+1)==
+        oms::Status::NoCapacity);
+    assert(oms.reserve_external(rejected_external_command,1,1001,1,
+        rejected_external_reservation,external_residual_lots)==
+        oms::Status::IdempotencyConflict);
     const auto buy_state = oms.snapshot(1,1001);
     const auto sell_state = oms.snapshot(1,1002);
     assert(buy_state && sell_state &&
