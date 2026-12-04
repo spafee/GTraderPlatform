@@ -61,6 +61,11 @@ adapter's recovery contract.
 The configured pair directory is V3-only. A GTB V1/V2 file in it makes the
 shared scan unavailable; historical V1/V2 files retain their original recovery
 path and cannot acquire new GIR provenance by being placed beside V3 records.
+Every entry in this dedicated directory must use the canonical `pair-*.gtb`
+name and pass the V3 proof. Renaming an unproven pair to another filename or
+extension inside that directory is not retirement and keeps the scan
+unavailable. Removing a historical file is not a migration protocol; the
+original WAL must be retained under an independently justified archival cut.
 This avoids rewriting or silently promoting old economic results. An operator
 must keep the active V3 directory separate until an explicit historical
 retirement/migration contract is implemented.

@@ -195,6 +195,14 @@ int main() {
       assert(legacy.healthy() && !legacy.route_binding());
     }
     assert(!risk.discover_unreconciled(oms,*sources));
+    const auto renamed_legacy=pair_directory/"legacy.gtb";
+    std::filesystem::rename(legacy_path,renamed_legacy);
+    assert(!risk.discover_unreconciled(oms,*sources));
+    std::filesystem::rename(renamed_legacy,legacy_path);
+    const auto parked_legacy=pair_directory/"legacy.bak";
+    std::filesystem::rename(legacy_path,parked_legacy);
+    assert(!risk.discover_unreconciled(oms,*sources));
+    std::filesystem::rename(parked_legacy,legacy_path);
     std::filesystem::remove(legacy_path);
     assert(risk.discover_unreconciled(oms,*sources));
     assert(oms.reserve_external(6,1,1001,1,6001,21)==

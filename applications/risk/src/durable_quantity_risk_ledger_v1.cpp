@@ -561,7 +561,8 @@ std::optional<InternalFacts> verified_internal_pair_facts(
     if (error) return std::nullopt;
     const auto path=iterator->path();
     const auto name=path.filename().string();
-    if (!name.starts_with("pair-") || !name.ends_with(".gtb")) continue;
+    if (!name.starts_with("pair-") || !name.ends_with(".gtb"))
+      return std::nullopt;
     execution_flow::DurablePairRecovery pair(path,std::nullopt,
         execution_flow::PairOpenMode::RecoverExisting);
     if (!pair.healthy() || !pair.checkpointed() || !pair.route_binding() ||
