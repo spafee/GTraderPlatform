@@ -154,8 +154,12 @@ bool CommonPluginRollbackFenceV1::publish(
       identity(journal,gqp_path,opened,
           static_cast<std::size_t>(opened.st_size),true);
   Bytes prefix(okay ? static_cast<std::size_t>(opened.st_size) : 0);
-  okay=okay && valid_gqp(journal,prefix.size(),prior) &&
-      runtime::journal_read_exact_v1(journal,0,prefix.data(),prefix.size());
+  okay=okay && runtime::journal_read_exact_v1(journal,0,
+      prefix.data(),prefix.size()) &&
+      valid_gqp(journal,prefix.size(),prior);
+  Bytes checked(prefix.size());
+  okay=okay && runtime::journal_read_exact_v1(journal,0,
+      checked.data(),checked.size()) && checked==prefix;
   CommonPluginRollbackFenceRecordV1 record;
   if (okay) {
     record.prior_approval_digest=prior;
@@ -210,11 +214,14 @@ CommonPluginRollbackFenceV1::verify(
       static_cast<std::uint64_t>(info.st_dev)==record->gqp_device &&
       static_cast<std::uint64_t>(info.st_ino)==record->gqp_inode;
   Bytes prefix(present ? static_cast<std::size_t>(record->gqp_bytes) : 0);
+  Bytes rechecked(prefix.size());
   std::array<std::uint8_t,32> digest{};
   const bool okay=present && runtime::journal_read_exact_v1(journal,0,
       prefix.data(),prefix.size()) &&
       runtime::plugin_sha256_bytes_v1(prefix,digest) &&
       digest==record->prefix_sha256 &&
+      runtime::journal_read_exact_v1(journal,0,
+          rechecked.data(),rechecked.size()) && rechecked==prefix &&
       identity(journal,gqp_path,info,prefix.size(),false) &&
       static_cast<std::uint64_t>(info.st_dev)==record->gqp_device &&
       static_cast<std::uint64_t>(info.st_ino)==record->gqp_inode;
