@@ -85,7 +85,10 @@ def run(binary: Path, inject: bool) -> int:
         else:
             environment.pop("GTRADER_TRACE_INJECT_RISK_IO", None)
         fixture_args = [str(binary)]
-        if binary.name == "gtrader_cumulative_baseline_format_v2_test":
+        if binary.name in {
+            "gtrader_current_retirement_view_test",
+            "gtrader_cumulative_baseline_format_v2_test",
+        }:
             fixture_args.append("--trace-owner-window")
         result = subprocess.run(
             [executable, "-ff", "-qq", "-s", "256", "-o", str(prefix),

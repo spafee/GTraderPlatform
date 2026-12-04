@@ -27,6 +27,7 @@
 namespace {
 std::atomic<const char*> forbidden_retired_wal{nullptr};
 std::atomic<unsigned> forbidden_retired_opens{0};
+bool trace_owner_window_only{};
 }
 
 extern "C" int open(const char* path,int flags,...) {
@@ -50,8 +51,10 @@ extern "C" int open(const char* path,int flags,...) {
 }
 
 int main(int argc,char** argv) {
+  trace_owner_window_only=argc==2 &&
+      std::string(argv[1])=="--trace-owner-window";
   const bool test_late_replacement=argc==2 && std::string(argv[1])=="--late-replacement";
-  assert(argc==1 || test_late_replacement);
+  assert(argc==1 || test_late_replacement || trace_owner_window_only);
   using namespace gtrader;
   namespace fs=std::filesystem;
   std::string pattern="/tmp/gtrader-current-retirement-XXXXXX";
@@ -801,6 +804,13 @@ int main(int argc,char** argv) {
         {&next,&third});
     assert(restored && restored->healthy() &&
            restored->reserved_lots({1,10,99})==0);
+    if (trace_owner_window_only) {
+      restored.reset();
+      forbidden_retired_wal.store(nullptr);
+      assert(::flock(old_blocker,LOCK_UN)==0 && ::close(old_blocker)==0);
+      fs::remove_all(dir);
+      return 0;
+    }
     {
       risk::DurableRiskConsumerCheckpointV1 initial_risk(
           dir/"current.grcp2",79);
