@@ -199,12 +199,13 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::ApplyTrade: {
       const bool trade=phase_==Phase::ApplyTrade;
       const auto applied=projection_.apply(*resolved_,
-          resolved_authority_generation_);
+          resolved_authority_generation_,resolved_correction_snapshot_);
       if (applied.status==ApplyIngressStatusV1::RetryLater) return Poll::RetryLater;
       const auto expected=trade ? ApplyIngressStatusV1::Applied :
                                  ApplyIngressStatusV1::ClassifiedNoEconomic;
       if (applied.status!=expected || !applied.cut) return Poll::Fatal;
       resolved_.reset();
+      resolved_correction_snapshot_.reset();
       if (trade) {
         current_.projection=applied;
         finish();
@@ -311,6 +312,7 @@ Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
           done.status!=(trade ? Done::IngressApplied : Done::IngressNoEconomic))
         return Poll::Fatal;
       resolved_=*done.resolved;
+      resolved_correction_snapshot_=done.correction_evidence;
       resolved_authority_generation_=done.authority_generation;
       phase_=trade ? Phase::ApplyTrade : Phase::ApplySource;
       break;

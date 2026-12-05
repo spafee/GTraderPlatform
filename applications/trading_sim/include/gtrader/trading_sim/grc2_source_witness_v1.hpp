@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <sys/stat.h>
 
 namespace gtrader::trading_sim {
@@ -23,6 +24,9 @@ enum class Grc2SourceWitnessStatusV1 : std::uint8_t {
   Ready,InvalidConfig,AlreadyExists,Missing,WriterBusy,Corrupt,
   BindingMismatch,IoError
 };
+
+// Canonical TRP1 runtime wire frame, including its event envelope.
+using Grc2FillReportImageV1=std::array<std::uint8_t,157>;
 
 struct Grc2FillIntentV1 {
   std::uint64_t sequence{},event_id{},oms_command_id{};
@@ -43,7 +47,8 @@ class Grc2SourceWitnessV1 {
   int descriptor_{-1};
   struct stat durable_file_{};
   std::optional<Grc2FillIntentV1> pending_fill_;
-  [[nodiscard]] bool append_frame(const std::array<std::uint8_t,32>& bytes) noexcept;
+  std::optional<Grc2FillReportImageV1> pending_report_;
+  [[nodiscard]] bool append_frame(std::span<const std::uint8_t> bytes) noexcept;
 public:
   Grc2SourceWitnessV1(std::filesystem::path path,
       Grc2JournalBindingV1 binding,Grc2SourceWitnessOpenModeV1 mode);
@@ -64,7 +69,11 @@ public:
   }
   [[nodiscard]] bool verifies_fill_intents(
       const std::function<bool(const Grc2FillIntentV1&)>& matches) const;
-  [[nodiscard]] bool prepare_fill(const Grc2FillIntentV1& intent) noexcept;
+  [[nodiscard]] const std::optional<Grc2FillReportImageV1>& pending_fill_report() const noexcept {
+    return pending_report_;
+  }
+  [[nodiscard]] bool prepare_fill(const Grc2FillIntentV1& intent,
+      const Grc2FillReportImageV1& report) noexcept;
   [[nodiscard]] bool append(const Grc2IngressCutV1& cut) noexcept;
   // Check the named file against the descriptor state captured at its last
   // verified write or recovery. This is a storage-thread operation.

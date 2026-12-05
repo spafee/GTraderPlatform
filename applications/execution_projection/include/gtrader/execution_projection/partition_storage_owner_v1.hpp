@@ -78,6 +78,7 @@ struct PartitionStorageHooksV1 {
   trading_sim::Grc2JournalHooksV1 grc2{};
   trading_sim::Grc2AnchorHooksV1 anchor{};
   bool fail_before_fill_reconcile{};
+  bool fail_after_fill_intent{};
 };
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;

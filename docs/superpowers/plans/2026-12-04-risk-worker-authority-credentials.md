@@ -171,10 +171,11 @@ instead of adding a second mutation path or a correction-specific owner queue.
   confirmed fill before witnessing the cut. Tests also exercise Replace
   after that fill and the restart window after Ingress but before
   Risk/OMS reconciliation. A restart without the pending fill authorization
-  refuses activation. After GSW2 writes the intent and before Ingress
-  persists the report, recovery still needs the exact original report.
-  Store its canonical payload with the intent so restart can complete the
-  verified Ingress write without reclaiming or resending the route.
+  refuses activation. GSW2 stores the canonical report with the intent.
+  If the writer stops before GTW persists the report, restart checks the
+  saved payload against its source, authorization and historical route,
+  appends the fill, and completes reconciliation without sending the
+  Gateway claim again. A corrupted saved report leaves GTW unchanged.
   Reuse an owner claim/revocation boundary for the new fill credential
   and validate execution and Position capacity before the worker writes.
 - [ ] In the existing durable verifier factory and

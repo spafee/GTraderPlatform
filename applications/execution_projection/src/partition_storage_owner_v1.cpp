@@ -15,6 +15,35 @@
 
 namespace gtrader::execution_projection {
 namespace {
+std::optional<trading_sim::Grc2FillReportImageV1> encode_fill_report(
+    const execution::TradeReportV1& report,std::uint64_t epoch) noexcept {
+  static_assert(trading_sim::Grc2FillReportImageV1{}.size()==
+      runtime::kRuntimeMessageHeaderSizeV1+execution::kTradeReportMessagePayloadSizeV1);
+  std::array<std::uint8_t,execution::kTradeReportMessagePayloadSizeV1> payload{};
+  const auto message=execution::encode_trade_report_message_v1(report,epoch,payload);
+  if (!message) return std::nullopt;
+  trading_sim::Grc2FillReportImageV1 bytes{};
+  const auto encoded=runtime::encode_runtime_message_v1(*message,bytes);
+  return encoded.status==runtime::MessageWireStatusV1::Ok && encoded.size==bytes.size()
+      ? std::optional{bytes} : std::nullopt;
+}
+
+std::optional<execution::TradeReportV1> decode_fill_report(
+    const trading_sim::Grc2FillReportImageV1& bytes,
+    const trading_sim::Grc2FillIntentV1& intent,
+    const execution::IngressStreamV1& stream) noexcept {
+  const auto decoded=runtime::decode_runtime_message_v1(bytes);
+  if (decoded.status!=runtime::MessageWireStatusV1::Ok) return std::nullopt;
+  const auto report=execution::decode_trade_report_message_v1(decoded.message);
+  if (!report || report->source_epoch!=stream.epoch) return std::nullopt;
+  const auto& event=report->report.envelope;
+  if (event.tenant_id!=stream.tenant_id || event.producer_id!=stream.producer_id ||
+      event.partition_key!=stream.partition_key || event.event_id!=intent.event_id ||
+      event.producer_sequence!=intent.sequence ||
+      encode_fill_report(report->report,stream.epoch)!=bytes) return std::nullopt;
+  return report->report;
+}
+
 struct FdGuard {
   int fd{-1};
   ~FdGuard() { if (fd>=0) ::close(fd); }
@@ -880,6 +909,24 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+    std::optional<execution::TradeReportV1> restore_fill;
+    if (pending_fill && source_witness.pending_fill_report()) {
+      const auto saved=decode_fill_report(
+          *source_witness.pending_fill_report(),*pending_fill,genesis.stream);
+      if (!saved || (ingress.last_durable_sequence()==pending_fill->sequence &&
+                     !ingress.durable_report_matches(*saved))) {
+        start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+      if (ingress.last_durable_sequence()<pending_fill->sequence) restore_fill=saved;
+    } else if (pending_fill && ingress.last_durable_sequence()<pending_fill->sequence) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
     const auto witnessed_source=source_witness.high_water();
     const auto witnessed_cut_current=[&] {
       return witnessed_source &&
@@ -1025,6 +1072,36 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
         return;
+      }
+      if (restore_fill) {
+        // This report was admitted before the crash. Restore the saved bytes
+        // through the witnessed route without claiming the gateway again.
+        const auto complete=[&] {
+          if (!route_outbox || !witnessed_source || !prepare_fill || !apply_fill ||
+              source_cut_state(ingress,*witnessed_source,genesis)!=SourceCutState::Exact ||
+              !ingress.can_append_fresh_trade(*restore_fill)) return false;
+          const execution::AsyncIngressSourceCutV1 prior{genesis.stream,genesis.file,
+              {witnessed_source->sequence,witnessed_source->byte_size,
+               witnessed_source->prefix_crc32}};
+          BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_);
+          const auto route=resolver.bind_candidate_trade(*restore_fill,&prior);
+          if (!route || prepare_fill(*route)!=pending_fill ||
+              !source_witness.validates_durable_prefix() ||
+              ingress.commit_durable(*restore_fill).ack!=execution::AckLevel::DurableCommitted ||
+              ingress.apply_committed().ack!=execution::AckLevel::BusinessApplied)
+            return false;
+          route_outbox->recovery_source_sequence_=ingress.last_classified_sequence();
+          const auto recovered_route=check_route(*restore_fill,ingress);
+          return recovered_route && source_witness.validates_durable_prefix() &&
+              apply_fill(*recovered_route) && verify_fill(*recovered_route) &&
+              source_witness.validates_durable_prefix();
+        };
+        if (!complete()) {
+          start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                              std::memory_order_release);
+          startup_done_.store(true,std::memory_order_release);
+          return;
+        }
       }
       if (route_outbox)
         route_outbox->recovery_source_sequence_=ingress.last_classified_sequence();
@@ -1519,7 +1596,6 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       resolved.correction_publication_=proof->publication;
       done.ingress=completion;
       done.correction_evidence=publish_correction_snapshot();
-      resolved.correction_snapshot_=done.correction_evidence;
       done.resolved=std::move(resolved);
       return Completion::IngressApplied;
     };
@@ -1680,6 +1756,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           const auto intent=fresh && candidate && prepare_fill &&
                   ingress.can_append_fresh_trade(request.report)
               ? prepare_fill(*candidate) : std::nullopt;
+          const auto fill_image=intent ?
+              encode_fill_report(request.report,genesis.stream.epoch) : std::nullopt;
           if (fresh && source_witness.pending_fill() &&
               source_witness.pending_fill()!=intent) {
             ingress_done.result={execution::IngressAppendStatus::Invalid,
@@ -1691,7 +1769,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             ingress_done.result={execution::IngressAppendStatus::Invalid,
                                  execution::AckLevel::TransportAccepted,
                                  execution::AppendStatus::Invalid};
-          } else if (intent && !source_witness.prepare_fill(*intent)) {
+          } else if (intent && (!fill_image ||
+                                !source_witness.prepare_fill(*intent,*fill_image) ||
+                                config_.hooks.fail_after_fill_intent)) {
             ingress_done.result={execution::IngressAppendStatus::IoError,
                                  execution::AckLevel::TransportAccepted,
                                  execution::AppendStatus::Invalid};
@@ -1825,7 +1905,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
           done.status==Completion::IngressApplied && verify_fill &&
           done.resolved && !durable_corrections.empty())
-        done.resolved->correction_snapshot_=publish_correction_snapshot();
+        done.correction_evidence=publish_correction_snapshot();
       if (done.status==PartitionStorageCompletionStatusV1::Unavailable &&
           request.authority_generation &&
           (request.kind==PartitionStorageRequestKindV1::EconomicIngress ||

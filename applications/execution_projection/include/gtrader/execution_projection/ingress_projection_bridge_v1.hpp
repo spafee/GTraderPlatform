@@ -48,7 +48,6 @@ class ResolvedIngressEventV1 {
   std::optional<execution::ExecutionCorrectionV2> correction_;
   std::uint64_t correction_risk_token_{},correction_oms_command_{};
   std::optional<risk::DurableCorrectionPublicationEvidenceV1> correction_publication_;
-  std::shared_ptr<const CausalCorrectionEvidenceV1> correction_snapshot_;
   [[nodiscard]] bool same_correction(
       const ResolvedIngressEventV1& other) const noexcept;
   std::thread::id resolver_thread_{};
@@ -88,6 +87,9 @@ class BackgroundIngressResolverV1 {
       const execution::AsyncIngressCompletionV1& completion,bool recovery) const;
   [[nodiscard]] ResolveIngressResultV1 resolve_recovered(
       const execution::AsyncIngressCompletionV1& completion) const;
+  [[nodiscard]] std::optional<trading_sim::BoundTradeV1> bind_candidate_trade(
+      const execution::TradeReportV1& report,
+      const execution::AsyncIngressSourceCutV1* witnessed_prefix=nullptr) const;
 public:
   explicit BackgroundIngressResolverV1(
       const ems::DurableGrc1RouteOutboxV1& outbox,
@@ -114,8 +116,6 @@ public:
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;
-  [[nodiscard]] std::optional<trading_sim::BoundTradeV1> bind_candidate_trade(
-      const execution::TradeReportV1& report) const;
 };
 
 // Observation of volatile state. It is not a durable checkpoint or a new
@@ -163,7 +163,8 @@ public:
       const ResolvedIngressEventV1& event) noexcept;
   [[nodiscard]] ApplyIngressResultV1 apply(
       const ResolvedIngressEventV1& event,
-      std::uint64_t authority_generation) noexcept;
+      std::uint64_t authority_generation,
+      const std::shared_ptr<const CausalCorrectionEvidenceV1>& correction_snapshot={}) noexcept;
   [[nodiscard]] bool revoke_authority(
       const IngressAuthorityRevocationV1& revocation) noexcept;
   [[nodiscard]] std::uint64_t authority_generation() const noexcept {

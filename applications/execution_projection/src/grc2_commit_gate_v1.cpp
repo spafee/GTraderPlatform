@@ -301,7 +301,8 @@ ApplyIngressResultV1 Grc2CommitGateV1::on_correction_completion(
     if (!storage_.finish_correction(event_id,false)) fail();
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
-  const auto applied=projection_.apply(*completion.resolved,completion.authority_generation);
+  const auto applied=projection_.apply(*completion.resolved,completion.authority_generation,
+                                       completion.correction_evidence);
   if (applied.status==ApplyIngressStatusV1::Applied)
     state_.unbound_correction_applied_=false;
   if (!storage_.finish_correction(event_id,applied.status==ApplyIngressStatusV1::Applied))

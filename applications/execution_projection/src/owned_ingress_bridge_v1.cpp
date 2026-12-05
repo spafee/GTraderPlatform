@@ -87,7 +87,7 @@ BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish(
       (authority_ && authority_generation!=capture_authority_generation()))
     return BridgePublishStatusV1::Closed;
   Message message{resolved.event,std::nullopt,authority_generation};
-  const auto status=queue_.try_emplace(std::move(message));
+  const auto status=queue_.try_emplace(message);
   switch (status) {
     case runtime::QueueStatusV1::Ok:
       return BridgePublishStatusV1::Accepted;
@@ -115,7 +115,7 @@ BridgePublishStatusV1 OwnedIngressBridgeV1::try_publish_revocation(
   Message message{std::nullopt,
       IngressAuthorityRevocationV1{stream,file,authority_generation},
       authority_generation};
-  const auto status=queue_.try_emplace(std::move(message));
+  const auto status=queue_.try_emplace(message);
   if (status==runtime::QueueStatusV1::Ok)
     return BridgePublishStatusV1::Accepted;
   if (status==runtime::QueueStatusV1::Full ||

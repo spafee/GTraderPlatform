@@ -115,11 +115,14 @@ bool ResolvedIngressEventV1::same_authority(
 }
 
 std::optional<trading_sim::BoundTradeV1> BackgroundIngressResolverV1::bind_candidate_trade(
-    const execution::TradeReportV1& report) const {
+    const execution::TradeReportV1& report,
+    const execution::AsyncIngressSourceCutV1* witnessed_prefix) const {
   if (!grc2_outbox_ || thread_!=std::this_thread::get_id() ||
       runtime::HotPathIoScopeV1::active()) return std::nullopt;
-  const auto plan=grc2_outbox_->session_bound_unknown_plan_for_candidate(
-      report.envelope);
+  const auto plan=witnessed_prefix ? grc2_outbox_->session_bound_unknown_plan(
+      report.envelope.correlation_id,*witnessed_prefix,
+      report.envelope.producer_sequence,nullptr,true) :
+      grc2_outbox_->session_bound_unknown_plan_for_candidate(report.envelope);
   if (!plan || !matches_plan(report,*plan)) return std::nullopt;
   const auto& key=report.envelope;
   return trading_sim::BoundTradeV1{
@@ -284,7 +287,8 @@ bool AppliedIngressProjectionV1::revoke_authority(
 
 ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     const ResolvedIngressEventV1& event,
-    std::uint64_t credential_generation) noexcept {
+    std::uint64_t credential_generation,
+    const std::shared_ptr<const CausalCorrectionEvidenceV1>& correction_snapshot) noexcept {
   if (owner_!=std::this_thread::get_id() ||
       event.resolver_thread_==owner_)
     return {ApplyIngressStatusV1::WrongThread,{},{}};
@@ -345,7 +349,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
   sequence_=event_sequence;
-  if (event.correction_snapshot_) correction_snapshot_=event.correction_snapshot_;
+  if (correction_snapshot) correction_snapshot_=correction_snapshot;
   ++generation_;
   if (event_sequence==prefix.sequence) {
     byte_size_=prefix.byte_size;
