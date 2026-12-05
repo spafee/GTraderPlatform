@@ -143,7 +143,8 @@ public:
   [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
-      ems::GatewayClaimQueueV1& gateway_queue);
+      ems::GatewayClaimQueueV1& gateway_queue,
+      const std::function<bool()>& verify_publication_authority={});
   [[nodiscard]] std::optional<ems::Gro2RecordV1> ready(
       std::uint64_t plan_id) const { return wal_.ready(plan_id); }
   [[nodiscard]] std::optional<bool> unknown(

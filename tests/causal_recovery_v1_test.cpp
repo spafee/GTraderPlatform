@@ -336,8 +336,9 @@ int main() {
   }
   using Recovery=execution_projection::CausalRecoveryStatusV1;
   const auto run_corrected=[&](bool authorize,std::uint64_t token,
-                               bool revoke,Recovery expected,
-                               bool revoke_after_activation=false) {
+                               unsigned revoke_after_checks,Recovery expected,
+                               bool revoke_after_activation=false,
+                               bool revoke_before_completion=false) {
     auto corrected_config=valid_config;
     unsigned verification_calls{};
     std::atomic<bool> revoked{false};
@@ -352,7 +353,8 @@ int main() {
           ++verification_calls;
           const auto cut=source_ptr->validated_correction_visibility_cut(event);
           if (!cut || event.tie()!=reverse.tie() ||
-              (revoke && verification_calls>1) ||
+              (revoke_after_checks && verification_calls>revoke_after_checks) ||
+              (revoke_before_completion && verification_calls>4) ||
               revoked.load(std::memory_order_acquire)) return std::nullopt;
           return risk::VerifiedRiskCorrectionBindingV1{token,203,ingress_file,*cut};
         };
@@ -377,15 +379,15 @@ int main() {
         registry,*manifest);
     assert(runner.recover()==expected);
     if (expected==Recovery::Ready) {
-      assert(verification_calls==2 && state.position_lots(1,10,40)==0 &&
+      assert(verification_calls==3 && state.position_lots(1,10,40)==0 &&
              state.reserved_lots({1,10,40})==3 &&
              state.hold_view(1,501)->lots==2 &&
              state.order_view(1,401)->executed==0 &&
              projection.applied_cut()->source.prefix.sequence==3);
       assert(gate.query_position({1,10,40}).status==
              execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable);
-      if (revoke_after_activation) {
-        revoked.store(true,std::memory_order_release);
+      if (revoke_after_activation || revoke_before_completion) {
+        revoked.store(revoke_after_activation,std::memory_order_release);
         assert(storage.try_submit_non_economic({704,1,70,90,4,0,0,1})==
                execution_projection::PartitionStorageSubmitStatusV1::Accepted);
         const auto result=wait_completion(storage);
@@ -400,16 +402,17 @@ int main() {
     }
     storage.stop();
   };
-  run_corrected(false,601,false,Recovery::SourceUnavailable);
-  run_corrected(true,999,false,Recovery::ReplayMismatch);
-  run_corrected(true,601,true,Recovery::ActivationFailed);
-  run_corrected(true,601,false,Recovery::Ready,true);
-  run_corrected(true,601,false,Recovery::Ready);
+  run_corrected(false,601,0,Recovery::SourceUnavailable);
+  run_corrected(true,999,0,Recovery::ReplayMismatch);
+  run_corrected(true,601,1,Recovery::ActivationFailed);
+  run_corrected(true,601,2,Recovery::ActivationFailed);
+  run_corrected(true,601,0,Recovery::Ready,true);
+  run_corrected(true,601,0,Recovery::Ready,false,true);
   {
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
         ingress_file);
-    assert(ingress.healthy() && ingress.last_durable_sequence()==3);
+    assert(ingress.healthy() && ingress.last_durable_sequence()==4);
   }
   std::filesystem::remove_all(dir);
 }

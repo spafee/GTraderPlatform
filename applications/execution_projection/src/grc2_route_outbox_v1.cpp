@@ -1,4 +1,5 @@
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <bit>
 #include <cerrno>
@@ -553,7 +554,8 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_fenced_common_plugin_ready(
 ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
     std::size_t candidate_index,std::uint64_t expected_session,
-    ems::GatewayClaimQueueV1& gateway_queue) {
+    ems::GatewayClaimQueueV1& gateway_queue,
+    const std::function<bool()>& verify_publication_authority) {
   if (!wal_.healthy()) return ems::Gro2ClaimStatusV1::IoError;
   if (!healthy()) return ems::Gro2ClaimStatusV1::Unavailable;
   const auto state=wal_.unknown(plan_id);
@@ -634,6 +636,14 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   while (pause_before_gateway_publish_ &&
          pause_before_gateway_publish_->load(std::memory_order_acquire))
     std::this_thread::yield();
+  // Hold the publication fence through both independent authority checks
+  // and the queue handoff. Resolve corrections before the final route read.
+  std::optional<runtime::RetirementPublicationFenceV1> publication;
+  if (verify_publication_authority) {
+    publication.emplace(::getpid());
+    if (!verify_publication_authority())
+      return ems::Gro2ClaimStatusV1::Unavailable;
+  }
   if (!matches_ready(true) || wal_.unknown(plan_id)!=true)
     return ems::Gro2ClaimStatusV1::Unavailable;
   gateway_queue.publish_reserved();

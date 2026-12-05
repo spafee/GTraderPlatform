@@ -1116,10 +1116,21 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         faulted_.store(true,std::memory_order_release);
         return;
       }
+      if (!correction_authority_current()) {
+        faulted_.store(true,std::memory_order_release);
+        return;
+      }
       start_status_.store(PartitionStorageStartStatusV1::Ready,
                           std::memory_order_release);
       ready_.store(true,std::memory_order_release);
     }
+    const std::function<bool()> route_publication_authority=
+        correction_indices.empty() ? std::function<bool()>{} :
+        std::function<bool()>{[&] {
+          const bool current=correction_authority_current();
+          if (!current) faulted_.store(true,std::memory_order_release);
+          return current;
+        }};
     while (!stop_requested_.load(std::memory_order_acquire)) {
       if (config_.hooks.pause_before_pop &&
           config_.hooks.pause_before_pop->load(std::memory_order_acquire)) {
@@ -1226,7 +1237,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         } else {
           const auto result=route_outbox->claim_fresh(
               request.id,*request.route_permit,request.candidate_index,
-              request.expected_session,*config_.route->gateway_queue);
+              request.expected_session,*config_.route->gateway_queue,
+              route_publication_authority);
           done.status=result==ems::Gro2ClaimStatusV1::Claimed ?
               PartitionStorageCompletionStatusV1::RouteClaimed :
               result==ems::Gro2ClaimStatusV1::Backpressure ?
@@ -1340,13 +1352,6 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           }
         }
       }
-      if (done.status==PartitionStorageCompletionStatusV1::Unavailable &&
-          request.authority_generation &&
-          (request.kind==PartitionStorageRequestKindV1::EconomicIngress ||
-           request.kind==PartitionStorageRequestKindV1::NonEconomicIngress ||
-           request.kind==PartitionStorageRequestKindV1::CausalCommand))
-        done.revocation=IngressAuthorityRevocationV1{
-            genesis.stream,genesis.file,request.authority_generation};
       if (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
           done.resolved && config_.hooks.pause_after_ingress_resolution) {
         if (config_.hooks.ingress_resolution_entered)
@@ -1356,6 +1361,24 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                    std::memory_order_acquire))
           std::this_thread::yield();
       }
+      using Completion=PartitionStorageCompletionStatusV1;
+      if ((done.status==Completion::IngressApplied ||
+           done.status==Completion::IngressNoEconomic ||
+           done.status==Completion::IngressReplay ||
+           done.status==Completion::RouteReady) &&
+          !correction_authority_current()) {
+        done.status=Completion::Unavailable;
+        done.ingress.reset();
+        done.resolved.reset();
+        faulted_.store(true,std::memory_order_release);
+      }
+      if (done.status==PartitionStorageCompletionStatusV1::Unavailable &&
+          request.authority_generation &&
+          (request.kind==PartitionStorageRequestKindV1::EconomicIngress ||
+           request.kind==PartitionStorageRequestKindV1::NonEconomicIngress ||
+           request.kind==PartitionStorageRequestKindV1::CausalCommand))
+        done.revocation=IngressAuthorityRevocationV1{
+            genesis.stream,genesis.file,request.authority_generation};
       completions_[completion_tail%completions_.size()]=done;
       completion_tail_.store(completion_tail+1,std::memory_order_release);
       inflight_id_.store(0,std::memory_order_release);
