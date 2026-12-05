@@ -640,6 +640,15 @@ bool StrategyQuoteEventLoopV1::bind_owner() noexcept {
   return true;
 }
 
+runtime::PartitionSchedulerStatusV1 StrategyQuoteEventLoopV1::register_with(
+    runtime::InMemoryPartitionSchedulerV1& scheduler) noexcept {
+  using Status=runtime::PartitionSchedulerStatusV1;
+  if (!accepting_.load(std::memory_order_acquire) || owner_==std::thread::id{})
+    return Status::InvalidLoop;
+  if (owner_!=std::this_thread::get_id()) return Status::WrongThread;
+  return scheduler.register_loop(loop_);
+}
+
 runtime::PartitionSubmitStatusV1 StrategyQuoteEventLoopV1::try_submit(
     const NormalizedTopOfBookV1& quote,std::uint64_t evaluation_time_ns) noexcept {
   using Status=runtime::PartitionSubmitStatusV1;
@@ -724,16 +733,21 @@ runtime::PartitionPrepareStatusV2 StrategyQuoteEventLoopV1::prepare(
     void* context,const runtime::EventEnvelopeV1& event) noexcept {
   using Status=runtime::PartitionPrepareStatusV2;
   auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
-  if (self.faulted_.load(std::memory_order_acquire)) return Status::Fatal;
+  if (self.stop_requested_.load(std::memory_order_acquire) ||
+      self.faulted_.load(std::memory_order_acquire)) return Status::Fatal;
   if (self.in_flight_ || !self.accepting_.load(std::memory_order_acquire))
     return Status::RetryLater;
   const auto pending=self.input_.front();
   if (pending.status==QueueStatusV1::Empty) return Status::RetryLater;
-  if (pending.status!=QueueStatusV1::Ok || pending.value->id!=event.event_id)
+  if (pending.status!=QueueStatusV1::Ok || pending.value->id!=event.event_id) {
+    self.fault();
     return Status::Fatal;
+  }
   const auto reserved=self.requests_.try_reserve(*pending.value);
+  if (reserved==QueueStatusV1::Ok) return Status::Ready;
   if (reserved==QueueStatusV1::Full) return Status::RetryLater;
-  return reserved==QueueStatusV1::Ok ? Status::Ready : Status::Fatal;
+  self.fault();
+  return Status::Fatal;
 }
 
 void StrategyQuoteEventLoopV1::commit(
@@ -748,15 +762,20 @@ runtime::CompletionPollStatusV1 StrategyQuoteEventLoopV1::poll(
     void* context) noexcept {
   using Status=runtime::CompletionPollStatusV1;
   auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
-  if (self.faulted_.load(std::memory_order_acquire)) return Status::Fatal;
+  if (self.stop_requested_.load(std::memory_order_acquire) ||
+      self.faulted_.load(std::memory_order_acquire)) return Status::Fatal;
   const auto result=self.results_.front();
   if (result.status==QueueStatusV1::Empty) return Status::Empty;
   if (result.status!=QueueStatusV1::Ok ||
-      result.value->submission_id!=self.in_flight_) return Status::Fatal;
+      result.value->submission_id!=self.in_flight_) {
+    self.fault();
+    return Status::Fatal;
+  }
   if (self.output_) return Status::RetryLater;
   self.output_.emplace(*result.value);
   if (self.results_.discard_front()!=QueueStatusV1::Ok) {
     self.output_.reset();
+    self.fault();
     return Status::Fatal;
   }
   self.in_flight_=0;

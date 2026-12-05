@@ -1,7 +1,7 @@
 #pragma once
 
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
-#include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
@@ -160,6 +160,10 @@ public:
   [[nodiscard]] StrategyQuoteStartStatusV1 start();
   [[nodiscard]] bool bind_producer() noexcept;
   [[nodiscard]] bool bind_owner() noexcept;
+  // Bind the owner before registration. The producer binds independently.
+  // Keep the Strategy loop alive until the scheduler has detached it.
+  [[nodiscard]] runtime::PartitionSchedulerStatusV1 register_with(
+      runtime::InMemoryPartitionSchedulerV1& scheduler) noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns) noexcept;

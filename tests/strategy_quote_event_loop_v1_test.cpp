@@ -1,4 +1,5 @@
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -77,17 +78,24 @@ std::string bytes(const std::filesystem::path& path) {
   return {std::istreambuf_iterator<char>(input),{}};
 }
 
-void traced_candidate(StrategyQuoteEventLoopV1& loop) {
-  static constexpr char begin[]="GTRADER_SPSC_BEGIN:strategy_owner\n";
-  static constexpr char end[]="GTRADER_SPSC_END:strategy_owner\n";
-  assert(::write(STDERR_FILENO,begin,sizeof(begin)-1)==sizeof(begin)-1);
+template<class Take>
+void traced_candidate(bool scheduled,Take take_candidate) {
+  const std::string_view begin=scheduled ?
+      "GTRADER_SPSC_BEGIN:scheduled_strategy_owner\n" :
+      "GTRADER_SPSC_BEGIN:strategy_owner\n";
+  const std::string_view end=scheduled ?
+      "GTRADER_SPSC_END:scheduled_strategy_owner\n" :
+      "GTRADER_SPSC_END:strategy_owner\n";
+  assert(::write(STDERR_FILENO,begin.data(),begin.size())==
+         static_cast<ssize_t>(begin.size()));
   if (std::getenv("GTRADER_SPSC_TRACE_INJECT_IO")) {
     const int descriptor=::open("/dev/null",O_RDONLY);
     assert(descriptor>=0);
     assert(::close(descriptor)==0);
   }
-  const auto candidate=take(loop);
-  assert(::write(STDERR_FILENO,end,sizeof(end)-1)==sizeof(end)-1);
+  const auto candidate=take_candidate();
+  assert(::write(STDERR_FILENO,end.data(),end.size())==
+         static_cast<ssize_t>(end.size()));
   assert(candidate.durability==Durability::Recorded && candidate.decision.intent &&
          candidate.fresh_candidate);
 }
@@ -136,17 +144,200 @@ int main() {
   constexpr std::size_t proof_budget=4096;
   constexpr std::size_t first_prefix_bytes=2*276;
   const auto trace=std::getenv("GTRADER_SPSC_TRACE_WINDOW");
-  if (trace && std::string_view(trace)=="strategy_owner") {
+  const bool scheduled_trace=trace && std::string_view(trace)=="scheduled_strategy_owner";
+  if (trace && (scheduled_trace || std::string_view(trace)=="strategy_owner")) {
     StrategyQuoteEventLoopV1 loop(decision_path,config,reference_path,
         Mode::CreateNew,cut,2);
     assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_producer() && loop.bind_owner());
     assert(loop.try_submit(first,105)==Submit::Accepted);
-    traced_candidate(loop);
+    if (scheduled_trace) {
+      runtime::InMemoryPartitionSchedulerV1 scheduler(1);
+      assert(loop.register_with(scheduler)==runtime::PartitionSchedulerStatusV1::Ready);
+      traced_candidate(true,[&] {
+        std::optional<StrategyQuoteCompletionV1> result;
+        until([&] {
+          runtime::PartitionVisitV1 visit;
+          measure_allocations=true;
+          const auto run=scheduler.run(std::span(&visit,1));
+          result=loop.try_take();
+          measure_allocations=false;
+          assert(run.status==runtime::PartitionSchedulerStatusV1::Ready && run.visited==1);
+          return result.has_value();
+        });
+        return *result;
+      });
+    } else {
+      traced_candidate(false,[&] { return take(loop); });
+    }
     assert(!loop.stop() && allocations==0);
     fs::remove_all(dir);
     return 0;
+  }
+  {
+    using Scheduler=runtime::PartitionSchedulerStatusV1;
+    using Tick=runtime::EventLoopTickStatusV1;
+    const runtime::PartitionKeyV1 hot_key{source.tenant,source.partition};
+    auto cold_config=config;
+    ++cold_config.source.partition;
+    const runtime::PartitionKeyV1 cold_key{
+        cold_config.source.tenant,cold_config.source.partition};
+    auto cold_quote=first;
+    cold_quote.source=cold_config.source;
+    std::atomic<unsigned> hot_syncs{};
+    std::atomic<bool> release_hot{};
+    StrategyQuoteEventLoopV1 hot(dir/"scheduled-hot.gqd",config,reference_path,
+        Mode::CreateNew,cut,2,[&](int fd) {
+          if (hot_syncs.fetch_add(1,std::memory_order_release)==1)
+            release_hot.wait(false,std::memory_order_acquire);
+          return ::fsync(fd);
+        });
+    unsigned cold_syncs{};
+    StrategyQuoteEventLoopV1 cold(dir/"scheduled-cold.gqd",cold_config,
+        reference_path,Mode::CreateNew,cut,2,[&](int fd) {
+          if (cold_syncs++!=2) return ::fsync(fd);
+          errno=EIO;
+          return -1;
+        });
+    runtime::InMemoryPartitionSchedulerV1 scheduler(1);
+    assert(hot.register_with(scheduler)==Scheduler::InvalidLoop);
+    assert(hot.start()==Start::Ready && cold.start()==Start::Ready);
+    assert(hot.bind_producer() && hot.bind_owner());
+    assert(cold.bind_producer() && cold.bind_owner());
+    Scheduler foreign=Scheduler::Ready;
+    std::thread wrong_owner([&] { foreign=hot.register_with(scheduler); });
+    wrong_owner.join();
+    assert(foreign==Scheduler::WrongThread);
+    assert(hot.register_with(scheduler)==Scheduler::Ready);
+    assert(cold.register_with(scheduler)==Scheduler::Ready);
+    assert(hot.tick().status==Tick::Scheduled && !hot.request_stop());
+    const auto run=[&] {
+      runtime::PartitionVisitV1 visit;
+      measure_allocations=true;
+      const auto result=scheduler.run(std::span(&visit,1));
+      measure_allocations=false;
+      assert(result.status==Scheduler::Ready && result.visited==1);
+      return visit;
+    };
+    assert(hot.try_submit(first,105)==Submit::Accepted);
+    assert(run().tick.command==Drain::Drained);
+    until([&] { return hot_syncs.load(std::memory_order_acquire)==2; });
+    assert(hot.try_submit(first,999)==Submit::Accepted);
+    assert(hot.try_submit(second,106)==Submit::Accepted);
+    assert(hot.try_submit(third,107)==Submit::Backpressure);
+    assert(cold.try_submit(cold_quote,105)==Submit::Accepted);
+    assert(scheduler.request_stop(hot_key)==Scheduler::Ready);
+    assert(hot.try_submit(third,107)==Submit::Closed);
+    bool hot_backpressured=false;
+    std::optional<StrategyQuoteCompletionV1> cold_result;
+    until([&] {
+      const auto visit=run();
+      if (visit.key==hot_key) {
+        hot_backpressured|=visit.tick.command==Drain::Backpressure;
+        assert(!hot.try_take());
+        return false;
+      }
+      assert(visit.key==cold_key);
+      if (const auto completion=cold.try_take()) cold_result=completion;
+      return hot_backpressured && cold_result.has_value();
+    });
+    assert(cold_result->durability==Durability::Recorded &&
+           cold_result->decision.status==QuoteDecisionStatusV1::Candidate);
+    auto failed_quote=cold_quote;
+    failed_quote.sequence=2;
+    ++failed_quote.exchange_time_ns;
+    ++failed_quote.receive_time_ns;
+    assert(cold.try_submit(failed_quote,106)==Submit::Accepted);
+    cold_result.reset();
+    until([&] {
+      const auto visit=run();
+      if (visit.key==cold_key) cold_result=cold.try_take();
+      return cold_result.has_value();
+    });
+    assert(cold_result->submission_id==2 &&
+           cold_result->durability==Durability::Unresolved);
+    assert(cold.try_submit(failed_quote,106)==Submit::Faulted);
+    release_hot.store(true,std::memory_order_release);
+    release_hot.notify_one();
+    std::array<StrategyQuoteCompletionV1,3> hot_results{};
+    std::size_t count{};
+    bool hot_stopped=false,cold_faulted=false;
+    until([&] {
+      const auto visit=run();
+      if (visit.key==hot_key) {
+        if (const auto completion=hot.try_take()) {
+          assert(count<hot_results.size());
+          hot_results[count++]=*completion;
+        }
+        hot_stopped|=visit.tick.status==Tick::Stopped;
+      } else {
+        assert(visit.key==cold_key);
+        cold_faulted|=visit.tick.status==Tick::Faulted;
+      }
+      return hot_stopped && cold_faulted;
+    });
+    assert(count==3 && hot_results[0].submission_id==1 &&
+           hot_results[1].submission_id==2 && hot_results[2].submission_id==3);
+    assert(hot_results[0].durability==Durability::Recorded &&
+           hot_results[0].decision.status==QuoteDecisionStatusV1::Candidate);
+    assert(hot_results[1].durability==Durability::Replay &&
+           hot_results[1].evaluation_time_ns==105);
+    assert(hot_results[2].durability==Durability::Recorded &&
+           hot_results[2].decision.status==QuoteDecisionStatusV1::NoSignal);
+    assert(!hot.stop() && allocations==0);
+    const auto unresolved=cold.stop();
+    assert(unresolved && unresolved->first==2 && unresolved->last==2);
+  }
+  {
+    StrategyQuoteEventLoopV1 recovered(dir/"scheduled-hot.gqd",config,reference_path,
+        Mode::RecoverExisting,cut,2);
+    assert(recovered.start()==Start::Ready);
+    const auto prefix=recovered.recovered_prefix();
+    assert(prefix.size()==2 && prefix[0].quote==first && prefix[1].quote==second);
+    assert(recovered.bind_owner() && recovered.bind_producer());
+    auto peer_config=config;
+    ++peer_config.source.partition;
+    StrategyQuoteEventLoopV1 peer(dir/"scheduled-peer.gqd",peer_config,reference_path,
+        Mode::CreateNew,cut,2);
+    runtime::InMemoryPartitionSchedulerV1 scheduler(1);
+    assert(recovered.register_with(scheduler)==runtime::PartitionSchedulerStatusV1::Ready);
+    assert(peer.start()==Start::Ready && peer.bind_owner());
+    assert(peer.register_with(scheduler)==runtime::PartitionSchedulerStatusV1::Ready);
+    assert(peer.bind_producer());
+    assert(recovered.try_submit(first,999)==Submit::Accepted);
+    std::optional<StrategyQuoteCompletionV1> replay;
+    until([&] {
+      runtime::PartitionVisitV1 visit;
+      const auto run=scheduler.run(std::span(&visit,1));
+      assert(run.visited==1 && run.status==runtime::PartitionSchedulerStatusV1::Ready);
+      replay=recovered.try_take();
+      return replay.has_value();
+    });
+    assert(replay->durability==Durability::Replay && replay->evaluation_time_ns==105 &&
+           replay->decision.status==QuoteDecisionStatusV1::ReplayCandidate);
+    assert(recovered.try_submit(second,106)==Submit::Accepted);
+    const auto unresolved=recovered.stop();
+    assert(unresolved && unresolved->first==2 && unresolved->last==2);
+    auto peer_quote=first;
+    peer_quote.source=peer_config.source;
+    assert(peer.try_submit(peer_quote,105)==Submit::Accepted);
+    bool recovered_faulted=false;
+    std::optional<StrategyQuoteCompletionV1> peer_result;
+    until([&] {
+      runtime::PartitionVisitV1 visit;
+      const auto run=scheduler.run(std::span(&visit,1));
+      assert(run.visited==1 && run.status==runtime::PartitionSchedulerStatusV1::Ready);
+      if (visit.key.partition==source.partition) {
+        assert(visit.tick.status==runtime::EventLoopTickStatusV1::Faulted);
+        recovered_faulted=true;
+      } else {
+        assert(visit.key.partition==peer_config.source.partition);
+        if (const auto completion=peer.try_take()) peer_result=completion;
+      }
+      return recovered_faulted && peer_result.has_value();
+    });
+    assert(peer_result->durability==Durability::Recorded && !peer.stop());
   }
   {
     StrategyQuoteEventLoopV1 loop(dir/"default.gqd",config,reference_path,
