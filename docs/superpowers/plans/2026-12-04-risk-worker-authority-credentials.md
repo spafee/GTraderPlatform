@@ -107,6 +107,22 @@ unclassified source intervals, correction ordering across the classified cut,
 restart reconstruction, checkpoint binding, and syscall tracing remain open.
 Do not use this slice as durable acceptance or claim Milestone C complete.
 
+**Owner-boundary follow-up (2026-12-05):** The existing Linux trace step covers
+durable Risk API rejection in `HotPathIoScopeV1`, but did not trace the new
+volatile `PreallocatedRiskOmsV1` correction preflight/apply path. Add an exact
+TID trace window and `/dev/null` negative control for this transition. This
+proves only that the volatile owner projection performs no file/descriptor
+syscalls; it does not resolve cross-stream correction ordering or enable GRC2
+worker/recovery credentials.
+
+The test fixture brackets owner-side correction preflight/apply with the
+existing TID markers. A `/dev/null` open can be injected inside the same window
+to verify the Linux trace checker detects it. Local AppleClang Debug target
+build and `preallocated_risk_oms_v1` CTest passed 1/1; the trace parser's
+positive and injected-I/O controls passed with synthetic syscall records.
+This host has no `strace`, so only exact-head Linux CI can provide the actual
+syscall trace. Independent physical-host validation remains deferred.
+
 ### Final audit
 
 1. Compare every open Issue #4 and #5 acceptance item and each outstanding historical daily handoff with current PRs, merged commits, tests, Reviews, and exact-head CI.

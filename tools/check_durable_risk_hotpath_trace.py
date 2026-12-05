@@ -23,6 +23,7 @@ MARKER = re.compile(
 EXPECTED_WINDOWS = {
     "gtrader_risk_cancel_liability_test": {"ledger_api", "cancel_register", "cancel_transfer"},
     "gtrader_durable_risk_correction_test": {"correction_api"},
+    "gtrader_preallocated_risk_oms_v1_test": {"correction_owner"},
     "gtrader_current_retirement_view_test": {"baseline_v1_factory"},
     "gtrader_cumulative_baseline_format_v2_test": {"baseline_v2_factory"},
 }
