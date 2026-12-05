@@ -32,6 +32,14 @@ struct DurableCorrectionRecoveryLocationV1 {
   std::optional<ResumeAuthorization> resume{};
 };
 
+// Restart-stable OMS command for a live fill. Risk token and reservation are
+// obtained independently from the verified route.
+struct DurableFillAuthorizationV1 {
+  execution::SourceEventKeyV2 source;
+  std::uint64_t producer_sequence{},plan_id{},venue_id{},venue_session_id{};
+  std::uint64_t execution_id{},oms_command_id{};
+};
+
 // Recovery uses exactly the configured GTC2/GTR2 files and borrows Ingress
 // from the calling worker. Cancel and correction share the same Risk/OMS
 // writer locks. All locations required by the Risk log must be provided.
@@ -40,6 +48,7 @@ make_durable_recovery_verifiers_factory_v1(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,std::filesystem::path oms_path,
-    std::vector<DurableCorrectionRecoveryLocationV1> corrections);
+    std::vector<DurableCorrectionRecoveryLocationV1> corrections,
+    std::vector<DurableFillAuthorizationV1> fills={});
 
 } // namespace gtrader::execution_projection

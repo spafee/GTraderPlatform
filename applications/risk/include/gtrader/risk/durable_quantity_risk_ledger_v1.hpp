@@ -303,6 +303,10 @@ public:
   // Check that a published GRK prefix survived an authorized append.
   [[nodiscard]] bool validates_journal_prefix(
       const CorrectionJournalPrefixV1& prefix) const;
+  [[nodiscard]] bool verified_fill_binding(
+      std::uint64_t token,std::uint64_t oms_command_id,
+      const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& source) const;
   [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
                                std::uint64_t maximum);
   [[nodiscard]] bool correction_eligible(

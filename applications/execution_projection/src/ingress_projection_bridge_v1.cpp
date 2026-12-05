@@ -114,13 +114,19 @@ bool ResolvedIngressEventV1::same_authority(
          (!trade_ || same_trade(*trade_,*other.trade_));
 }
 
-bool BackgroundIngressResolverV1::admits_grc2_trade(
+std::optional<trading_sim::BoundTradeV1> BackgroundIngressResolverV1::bind_candidate_trade(
     const execution::TradeReportV1& report) const {
   if (!grc2_outbox_ || thread_!=std::this_thread::get_id() ||
-      runtime::HotPathIoScopeV1::active()) return false;
+      runtime::HotPathIoScopeV1::active()) return std::nullopt;
   const auto plan=grc2_outbox_->session_bound_unknown_plan_for_candidate(
       report.envelope);
-  return plan && matches_plan(report,*plan);
+  if (!plan || !matches_plan(report,*plan)) return std::nullopt;
+  const auto& key=report.envelope;
+  return trading_sim::BoundTradeV1{
+      report,plan->plan_id,plan->expected_venue_session_id,
+      plan->risk_token,plan->reservation_id,
+      {key.tenant_id,key.producer_id,key.partition_key,
+       grc2_outbox_->ingress_.stream().epoch,key.event_id}};
 }
 
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
@@ -339,6 +345,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
   sequence_=event_sequence;
+  if (event.correction_snapshot_) correction_snapshot_=event.correction_snapshot_;
   ++generation_;
   if (event_sequence==prefix.sequence) {
     byte_size_=prefix.byte_size;

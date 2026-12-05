@@ -82,8 +82,6 @@ class Grc2CommitGateV1 {
   trading_sim::Grc1PredecessorCutV1 frozen_predecessor_{};
   std::thread::id owner_{};
   std::optional<Pending> pending_;
-  std::shared_ptr<const CausalCorrectionEvidenceV1> startup_corrections_;
-  std::shared_ptr<const CausalCorrectionEvidenceV1> recovered_corrections_;
   std::uint64_t next_sequence_{1},byte_cut_{},file_device_{},file_inode_{};
   std::uint32_t crc_running_{0xffffffffU};
   bool initialized_{},faulted_{};

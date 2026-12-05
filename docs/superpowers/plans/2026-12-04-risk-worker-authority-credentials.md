@@ -164,8 +164,19 @@ instead of adding a second mutation path or a correction-specific owner queue.
   order and registered WAL before recording a pending correction. It rejects
   unrelated used correction commands and accepts an exact durable replay.
   Historical callers can still use the existing reconciler when the original
-  OMS fill and the Risk registration used different command IDs. Fresh routed
-  fill integration and the runtime worker caller remain open.
+  OMS fill and the Risk registration used different command IDs. A live
+  GRC2 route now supplies the Risk token and OMS reservation independently
+  of the configured fill command. The worker verifies the hold before
+  writing Ingress, records the pending command in GSW2, and reconciles the
+  confirmed fill before witnessing the cut. Tests also exercise Replace
+  after that fill and the restart window after Ingress but before
+  Risk/OMS reconciliation. A restart without the pending fill authorization
+  refuses activation. After GSW2 writes the intent and before Ingress
+  persists the report, recovery still needs the exact original report.
+  Store its canonical payload with the intent so restart can complete the
+  verified Ingress write without reclaiming or resending the route.
+  Reuse an owner claim/revocation boundary for the new fill credential
+  and validate execution and Position capacity before the worker writes.
 - [ ] In the existing durable verifier factory and
   `partition_storage_owner_v1.cpp`, add a worker-only correction operation
   that binds an authorized correction to the exact original fill and the
@@ -222,7 +233,8 @@ instead of adding a second mutation path or a correction-specific owner queue.
   submission, handling the completion and querying Position on the owner.
   It requires a successful GTC2 write and sync on the same non-owner TID,
   and checks that an injected owner open is detected. Actual Linux traces
-  remain pending until the workflow runs.
+  passed on Ubuntu Debug and Release for the trace change. Repeat
+  this step on the final combined PR head.
 
 ### Final audit
 

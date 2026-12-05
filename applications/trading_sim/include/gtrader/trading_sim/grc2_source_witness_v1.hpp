@@ -2,8 +2,10 @@
 
 #include <gtrader/trading_sim/grc2_causal_journal_v1.hpp>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <sys/stat.h>
 
@@ -22,6 +24,11 @@ enum class Grc2SourceWitnessStatusV1 : std::uint8_t {
   BindingMismatch,IoError
 };
 
+struct Grc2FillIntentV1 {
+  std::uint64_t sequence{},event_id{},oms_command_id{};
+  bool operator==(const Grc2FillIntentV1&) const = default;
+};
+
 // Independent, append-only high-water evidence for classified GTW prefixes.
 // The storage thread writes a cut before returning BusinessApplied to the
 // owner. Recovery must validate the last witnessed prefix before activation.
@@ -35,6 +42,8 @@ class Grc2SourceWitnessV1 {
   std::uint32_t prefix_crc_{};
   int descriptor_{-1};
   struct stat durable_file_{};
+  std::optional<Grc2FillIntentV1> pending_fill_;
+  [[nodiscard]] bool append_frame(const std::array<std::uint8_t,32>& bytes) noexcept;
 public:
   Grc2SourceWitnessV1(std::filesystem::path path,
       Grc2JournalBindingV1 binding,Grc2SourceWitnessOpenModeV1 mode);
@@ -50,6 +59,12 @@ public:
   [[nodiscard]] std::optional<Grc2IngressCutV1> high_water() const noexcept {
     return healthy() ? std::optional{high_water_} : std::nullopt;
   }
+  [[nodiscard]] std::optional<Grc2FillIntentV1> pending_fill() const noexcept {
+    return pending_fill_;
+  }
+  [[nodiscard]] bool verifies_fill_intents(
+      const std::function<bool(const Grc2FillIntentV1&)>& matches) const;
+  [[nodiscard]] bool prepare_fill(const Grc2FillIntentV1& intent) noexcept;
   [[nodiscard]] bool append(const Grc2IngressCutV1& cut) noexcept;
   // Check the named file against the descriptor state captured at its last
   // verified write or recovery. This is a storage-thread operation.

@@ -302,10 +302,8 @@ ApplyIngressResultV1 Grc2CommitGateV1::on_correction_completion(
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
   const auto applied=projection_.apply(*completion.resolved,completion.authority_generation);
-  if (applied.status==ApplyIngressStatusV1::Applied) {
-    recovered_corrections_=completion.correction_evidence;
+  if (applied.status==ApplyIngressStatusV1::Applied)
     state_.unbound_correction_applied_=false;
-  }
   if (!storage_.finish_correction(event_id,applied.status==ApplyIngressStatusV1::Applied))
     fail();
   return applied;
@@ -349,9 +347,9 @@ Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
   snapshot.grc2_device=file_device_;
   snapshot.grc2_inode=file_inode_;
   snapshot.grc2_prefix_crc32=~crc_running_;
-  if (recovered_corrections_) {
+  if (projection_.correction_snapshot_) {
     snapshot.scope=Grc2PositionSnapshotScopeV1::SingleIngressGrc2WithVerifiedCorrections;
-    snapshot.corrections=recovered_corrections_;
+    snapshot.corrections=projection_.correction_snapshot_;
   }
   return {Grc2PositionQueryStatusV1::Available,snapshot};
 }

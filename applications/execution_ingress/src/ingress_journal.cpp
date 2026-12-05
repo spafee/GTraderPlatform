@@ -2121,6 +2121,21 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
   return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
 }
 
+bool ExecutionIngressJournal::can_append_fresh_trade(const TradeReportV1& report) const {
+  const auto& event=report.envelope;
+  if (runtime::HotPathIoScopeV1::active() || !healthy_ || !wal_cut_matches() ||
+      recovery_admission_ || strict_trade_history_ || pending_ || gap_state_ ||
+      !matches_stream(report,stream_) || !ExecutionFactLedger::valid(report) ||
+      event.producer_sequence<=last_durable_sequence_ ||
+      (last_durable_sequence_ && event.producer_sequence-last_durable_sequence_!=1) ||
+      event_sequences_.contains(event.event_id)) return false;
+  const auto execution=ExecutionFactLedger::execution_key(report);
+  std::lock_guard lock(ledger_.mutex_);
+  return std::none_of(ledger_.facts_.begin(),ledger_.facts_.end(),[&](const auto& fact) {
+    return ExecutionFactLedger::execution_key(fact.second)==execution;
+  });
+}
+
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);

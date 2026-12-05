@@ -378,8 +378,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
     if (correction_publication) {
       // Retain the startup snapshot through live owner replacements.
-      grc2_gate_.startup_corrections_=correction_publication;
-      grc2_gate_.recovered_corrections_=std::move(correction_publication);
+      projection_.startup_corrections_=correction_publication;
+      projection_.correction_snapshot_=std::move(correction_publication);
       state_.unbound_correction_applied_=false;
     }
     recovered_permits_=std::move(recovered_permits);

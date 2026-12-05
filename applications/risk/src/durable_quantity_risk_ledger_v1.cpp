@@ -2403,6 +2403,26 @@ std::optional<bool> DurableQuantityRiskLedgerV1::reconciliation_fill_match(
     return std::nullopt;
   return ledger_.fill_match(token,tenant,venue,session,execution_id,lots);
 }
+bool DurableQuantityRiskLedgerV1::verified_fill_binding(
+    std::uint64_t token,std::uint64_t oms_command_id,
+    const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& source) const {
+  if (runtime::HotPathIoScopeV1::active() || !token || !oms_command_id)
+    return false;
+  const auto position=journal_position();
+  const auto file=source.file_identity();
+  const auto stored=fill_bindings_.find(report_key(report));
+  if (!position || !file || stored==fill_bindings_.end()) return false;
+  Fields expected{};
+  encode_report(expected,token,report,source.stream().epoch,file->device,file->inode);
+  expected[23]=oms_command_id;
+  return stored->second==expected && source.durable_report_matches(report) &&
+      original_fill_source_available(expected) &&
+      fill_match(token,report.envelope.tenant_id,report.venue_id,
+          report.venue_session_id,report.execution_id,report.quantity_lots)==true &&
+      journal_position()==position;
+}
+
 bool DurableQuantityRiskLedgerV1::register_fill(
     std::uint64_t token,std::uint64_t oms_command_id,
     const execution::TradeReportV1& report,

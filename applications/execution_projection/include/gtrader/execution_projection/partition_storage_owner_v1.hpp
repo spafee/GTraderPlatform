@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
@@ -76,6 +77,7 @@ struct PartitionStorageHooksV1 {
   std::atomic<bool>* recovery_validation_entered{};
   trading_sim::Grc2JournalHooksV1 grc2{};
   trading_sim::Grc2AnchorHooksV1 anchor{};
+  bool fail_before_fill_reconcile{};
 };
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;
@@ -111,8 +113,13 @@ struct RecoveredEvidenceVerifiersV1 {
       const execution::ExecutionCorrectionV2&,const trading_sim::BoundTradeV1&)>
       apply_correction{};
   std::function<bool(const risk::CorrectionJournalPrefixV1&)> verify_risk_prefix{};
+  std::function<std::optional<trading_sim::Grc2FillIntentV1>(
+      const trading_sim::BoundTradeV1&)> prepare_fill{};
+  std::function<bool(const trading_sim::BoundTradeV1&)> apply_fill{};
+  std::function<bool(const trading_sim::BoundTradeV1&)> verify_fill{};
 };
 struct DurableCorrectionRecoveryLocationV1;
+struct DurableFillAuthorizationV1;
 
 // Custom factories can verify replay. Only the durable factory can also
 // authorize publication, using its own live journal readers for each check.
@@ -124,15 +131,18 @@ class RecoveredEvidenceVerifiersFactoryV1 {
   Function factory_;
   bool can_publish_{};
   bool can_resume_{};
+  std::function<bool(const trading_sim::Grc2FillIntentV1&)> matches_fill_intent_;
   friend class AsyncPartitionStorageOwnerV1;
   friend RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
       const execution_flow::DurableSourceManifestV1&,
       const execution_flow::DurableIngressSourceRegistry&,
       std::filesystem::path,std::filesystem::path,
-      std::vector<DurableCorrectionRecoveryLocationV1>);
+      std::vector<DurableCorrectionRecoveryLocationV1>,
+      std::vector<DurableFillAuthorizationV1>);
   explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish,
-                                                bool can_resume)
-      :factory_(std::move(factory)),can_publish_(can_publish),can_resume_(can_resume) {}
+      bool can_resume,decltype(matches_fill_intent_) matches_fill_intent)
+      :factory_(std::move(factory)),can_publish_(can_publish),can_resume_(can_resume),
+       matches_fill_intent_(std::move(matches_fill_intent)) {}
 
 public:
   RecoveredEvidenceVerifiersFactoryV1()=default;

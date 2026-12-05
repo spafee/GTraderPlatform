@@ -79,6 +79,18 @@ Bytes frame(const Grc2IngressCutV1& cut) noexcept {
   put(bytes,28,kMarker,4);
   return bytes;
 }
+Bytes fill_intent_frame(const Grc2FillIntentV1& intent) noexcept {
+  Bytes bytes{};
+  bytes[0]='G'; bytes[1]='S'; bytes[2]='F'; bytes[3]='2';
+  put(bytes,4,intent.sequence,8);
+  put(bytes,12,intent.event_id,8);
+  put(bytes,20,intent.oms_command_id,8);
+  put(bytes,28,crc(bytes,28),4);
+  return bytes;
+}
+bool is_fill_intent(const Bytes& bytes) noexcept {
+  return bytes[0]=='G' && bytes[1]=='S' && bytes[2]=='F' && bytes[3]=='2';
+}
 bool valid_frame(const Bytes& bytes) noexcept {
   return bytes[0]=='G' && bytes[1]=='S' && bytes[2]=='C' &&
       bytes[3]=='2' && get(bytes,4,8) && get(bytes,12,8) &&
@@ -204,18 +216,31 @@ Grc2SourceWitnessV1::Grc2SourceWitnessV1(
     prefix_crc_=crc(bytes,bytes.size());
     for (std::uint64_t offset=bytes.size();offset<size;
          offset+=bytes.size()) {
-      if (!read_all(descriptor_,bytes,offset) || !valid_frame(bytes)) {
+      if (!read_all(descriptor_,bytes,offset)) {
         status_=Grc2SourceWitnessStatusV1::Corrupt;
         return;
       }
       prefix_crc_=crc(bytes,bytes.size(),~prefix_crc_);
       const auto sequence=get(bytes,4,8);
+      if (is_fill_intent(bytes)) {
+        const Grc2FillIntentV1 intent{sequence,get(bytes,12,8),get(bytes,20,8)};
+        if (pending_fill_ || sequence<=high_water_.sequence ||
+            sequence-high_water_.sequence!=1 || !intent.event_id ||
+            !intent.oms_command_id || bytes!=fill_intent_frame(intent)) {
+          status_=Grc2SourceWitnessStatusV1::Corrupt;
+          return;
+        }
+        pending_fill_=intent;
+        continue;
+      }
       const auto byte_size=get(bytes,12,8);
-      if (sequence<=high_water_.sequence ||
-          byte_size<=high_water_.byte_size) {
+      if (!valid_frame(bytes) || sequence<=high_water_.sequence ||
+          byte_size<=high_water_.byte_size ||
+          (pending_fill_ && pending_fill_->sequence!=sequence)) {
         status_=Grc2SourceWitnessStatusV1::Corrupt;
         return;
       }
+      pending_fill_.reset();
       high_water_.sequence=sequence;
       high_water_.byte_size=byte_size;
       high_water_.prefix_crc32=static_cast<std::uint32_t>(get(bytes,20,4));
@@ -236,14 +261,43 @@ Grc2SourceWitnessV1::~Grc2SourceWitnessV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }
 
+bool Grc2SourceWitnessV1::verifies_fill_intents(
+    const std::function<bool(const Grc2FillIntentV1&)>& matches) const {
+  if (!durable_state_current()) return false;
+  for (std::uint64_t offset=Bytes{}.size();offset<byte_cut_;offset+=Bytes{}.size()) {
+    Bytes bytes{};
+    if (!read_all(descriptor_,bytes,offset)) return false;
+    if (is_fill_intent(bytes) &&
+        (!matches || !matches({get(bytes,4,8),get(bytes,12,8),get(bytes,20,8)})))
+      return false;
+  }
+  return validates_durable_prefix();
+}
+
+bool Grc2SourceWitnessV1::prepare_fill(const Grc2FillIntentV1& intent) noexcept {
+  if (!healthy() || !intent.event_id || !intent.oms_command_id ||
+      intent.sequence<=high_water_.sequence ||
+      intent.sequence-high_water_.sequence!=1) return false;
+  if (pending_fill_) return *pending_fill_==intent && durable_state_current();
+  if (!append_frame(fill_intent_frame(intent))) return false;
+  pending_fill_=intent;
+  return true;
+}
+
 bool Grc2SourceWitnessV1::append(const Grc2IngressCutV1& cut) noexcept {
   if (!healthy() || !same_source(cut,high_water_) ||
-      cut.sequence<=high_water_.sequence ||
-      cut.byte_size<=high_water_.byte_size ||
-      byte_cut_>static_cast<std::uint64_t>(
-          std::numeric_limits<off_t>::max())-Bytes{}.size()) return false;
+      cut.sequence<=high_water_.sequence || cut.byte_size<=high_water_.byte_size ||
+      (pending_fill_ && pending_fill_->sequence!=cut.sequence) ||
+      !append_frame(frame(cut))) return false;
+  pending_fill_.reset();
+  high_water_=cut;
+  return true;
+}
+
+bool Grc2SourceWitnessV1::append_frame(const Bytes& bytes) noexcept {
+  if (byte_cut_>static_cast<std::uint64_t>(
+          std::numeric_limits<off_t>::max())-bytes.size()) return false;
   struct stat before{},after{},confirmed{};
-  const auto bytes=frame(cut);
   Bytes observed{};
   if (!same_file(descriptor_,path_,before) || before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=byte_cut_ ||
@@ -260,7 +314,6 @@ bool Grc2SourceWitnessV1::append(const Grc2IngressCutV1& cut) noexcept {
   }
   byte_cut_+=bytes.size();
   prefix_crc_=crc(bytes,bytes.size(),~prefix_crc_);
-  high_water_=cut;
   durable_file_=confirmed;
   return true;
 }

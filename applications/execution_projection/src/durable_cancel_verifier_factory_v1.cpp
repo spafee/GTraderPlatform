@@ -4,6 +4,7 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
@@ -119,6 +120,62 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
   return true;
 }
 
+bool matches_fill(const DurableFillAuthorizationV1& expected,
+                  const execution::TradeReportV1& report) {
+  const auto& envelope=report.envelope;
+  return expected.source.tenant_id==envelope.tenant_id &&
+      expected.source.producer_id==envelope.producer_id &&
+      expected.source.partition_key==envelope.partition_key &&
+      expected.source.event_id==envelope.event_id &&
+      expected.producer_sequence==envelope.producer_sequence &&
+      expected.plan_id==envelope.correlation_id &&
+      expected.venue_id==report.venue_id &&
+      expected.venue_session_id==report.venue_session_id &&
+      expected.execution_id==report.execution_id;
+}
+
+bool apply_authorized_fill(OpenedRecoveryEvidence& opened,
+    const execution::ExecutionIngressJournal& source,
+    const DurableFillAuthorizationV1& authorization,
+    const trading_sim::BoundTradeV1& route) {
+  if (route.source_key.tie()!=authorization.source.tie() ||
+      route.route_plan_id!=authorization.plan_id ||
+      route.expected_venue_session_id!=authorization.venue_session_id ||
+      !matches_fill(authorization,route.report)) return false;
+  const auto status=risk::ExternalFillReconcilerV1::apply(
+      *opened.risk,*opened.oms,source,route.risk_token,route.reservation_id,
+      authorization.oms_command_id,route.report);
+  return status==risk::FillReconcileStatusV1::Applied ||
+         status==risk::FillReconcileStatusV1::Replay;
+}
+
+bool verifies_fill(OpenedRecoveryEvidence& opened,
+    const execution::ExecutionIngressJournal& source,
+    const DurableFillAuthorizationV1& authorization,
+    const trading_sim::BoundTradeV1& route) {
+  if (route.source_key.tie()!=authorization.source.tie() ||
+      route.route_plan_id!=authorization.plan_id ||
+      route.expected_venue_session_id!=authorization.venue_session_id ||
+      !matches_fill(authorization,route.report)) return false;
+  const auto& report=route.report;
+  const auto tenant=report.envelope.tenant_id;
+  const auto risk_cut=opened.risk->journal_position();
+  const auto oms_cut=opened.oms->validated_journal_cut();
+  return risk_cut && oms_cut &&
+      opened.risk->route_matches(route.risk_token,report.order_id,
+          report.order_revision,route.reservation_id) &&
+      opened.risk->verified_fill_binding(route.risk_token,authorization.oms_command_id,
+          report,source) &&
+      opened.oms->command_matches_external_fill(tenant,authorization.oms_command_id,
+          report.venue_id,report.venue_session_id,route.reservation_id,
+          report.execution_id,report.quantity_lots)==true &&
+      opened.oms->external_fill_order_match(tenant,report.venue_id,
+          report.venue_session_id,report.execution_id,report.order_id,
+          report.order_revision,report.account_id,report.instrument_id,report.side)==true &&
+      opened.risk->journal_position()==risk_cut &&
+      opened.oms->validated_journal_cut()==oms_cut;
+}
+
 enum class CorrectionStartupState { Unavailable, Prepared, Pending, Applied };
 
 CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
@@ -194,11 +251,22 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,std::filesystem::path oms_path,
-    std::vector<DurableCorrectionRecoveryLocationV1> corrections) {
+    std::vector<DurableCorrectionRecoveryLocationV1> corrections,
+    std::vector<DurableFillAuthorizationV1> fills) {
+  std::function<bool(const trading_sim::Grc2FillIntentV1&)> matches_fill_intent;
+  if (!fills.empty())
+    matches_fill_intent=[fills](const trading_sim::Grc2FillIntentV1& intent) {
+      return std::any_of(fills.begin(),fills.end(),[&](const auto& fill) {
+        return fill.producer_sequence==intent.sequence &&
+            fill.source.event_id==intent.event_id &&
+            fill.oms_command_id==intent.oms_command_id;
+      });
+    };
   const bool can_resume=std::any_of(corrections.begin(),corrections.end(),
       [](const auto& entry) { return entry.resume.has_value(); });
   auto factory=[&manifest,&registry,risk_path=std::move(risk_path),
-          oms_path=std::move(oms_path),corrections=std::move(corrections)](
+          oms_path=std::move(oms_path),corrections=std::move(corrections),
+          fills=std::move(fills)](
       execution::ExecutionIngressJournal& source,
       const RecoveredEvidenceVerifiersFactoryV1::ResumeRouteCheck& verify_route)
       -> std::optional<RecoveredEvidenceVerifiersV1> {
@@ -230,6 +298,36 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
         risk_path,manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
         opened->source_views,opened->corrections);
     if (!opened->risk->healthy()) return std::nullopt;
+    if (!fills.empty() && (!verify_route || source.quarantined_report() ||
+                          source.unclassified_raw_report() || source.gap_state()))
+      return std::nullopt;
+    std::set<std::uint64_t> fill_events,fill_sequences,fill_commands;
+    std::set<std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>> fill_executions;
+    std::vector<std::pair<const DurableFillAuthorizationV1*,trading_sim::BoundTradeV1>>
+        recovered_fills;
+    for (const auto& fill:fills) {
+      const auto& key=fill.source;
+      const auto& stream=source.stream();
+      if (std::tuple{key.tenant_id,key.producer_id,key.partition_key,key.epoch}!=
+              stream_key(stream) ||
+          !key.event_id || !fill.producer_sequence || !fill.plan_id || !fill.venue_id ||
+          !fill.venue_session_id || !fill.execution_id || !fill.oms_command_id ||
+          !fill_events.insert(key.event_id).second ||
+          !fill_sequences.insert(fill.producer_sequence).second ||
+          !fill_commands.insert(fill.oms_command_id).second ||
+          !fill_executions.emplace(fill.venue_id,fill.venue_session_id,fill.execution_id).second ||
+          std::any_of(opened->checkpoints.begin(),opened->checkpoints.end(),
+              [&](const auto& checkpoint) {
+                return checkpoint->binding().oms_command_id==fill.oms_command_id;
+              })) return std::nullopt;
+      if (fill.producer_sequence>source.last_durable_sequence()) continue;
+      const auto report=source.ledger().find(
+          {key.tenant_id,key.producer_id,key.partition_key,key.event_id});
+      if (!report || !matches_fill(fill,*report)) return std::nullopt;
+      const auto route=verify_route(*report,source);
+      if (!route) return std::nullopt;
+      recovered_fills.emplace_back(&fill,*route);
+    }
     struct AuthorizedCorrection {
       DurableCorrectionRecoveryLocationV1::ResumeAuthorization authorization;
       execution::DurableCorrectionJournalV2* journal;
@@ -248,7 +346,10 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     for (std::size_t index=0;index<corrections.size();++index) {
       const auto& entry=corrections[index];
       if (!entry.resume) continue;
-      if (!authorized_sequences.insert(entry.resume->event.producer_sequence).second)
+      const auto& event=entry.resume->event;
+      if (fill_sequences.contains(event.producer_sequence) ||
+          fill_events.contains(event.source_key.event_id) ||
+          !authorized_sequences.insert(event.producer_sequence).second)
         return std::nullopt;
       switch (resume(index,false)) {
         case CorrectionStartupState::Unavailable: return std::nullopt;
@@ -286,6 +387,16 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
       if (!applied || applied->size()!=opened->corrections.size()-prepared)
         return std::nullopt;
     }
+
+    // A pending correction can only target an already reconciled fill.
+    // Resume the correction first so its GRK and OMS cuts can converge.
+    std::sort(recovered_fills.begin(),recovered_fills.end(),[](const auto& a,const auto& b) {
+      return a.first->producer_sequence<b.first->producer_sequence;
+    });
+    for (const auto& [fill,route]:recovered_fills)
+      if (!verifies_fill(*opened,source,*fill,route) &&
+          (!apply_authorized_fill(*opened,source,*fill,route) ||
+           !verifies_fill(*opened,source,*fill,route))) return std::nullopt;
 
     decltype(RecoveredEvidenceVerifiersV1::apply_correction) apply;
     const auto worker=std::this_thread::get_id();
@@ -350,6 +461,36 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     opened->source_views.clear();
     opened->sources.clear();
 
+    decltype(RecoveredEvidenceVerifiersV1::prepare_fill) prepare_fill;
+    decltype(RecoveredEvidenceVerifiersV1::apply_fill) apply_fill;
+    decltype(RecoveredEvidenceVerifiersV1::verify_fill) verify_fill;
+    if (!fills.empty()) {
+      const auto find_fill=[worker,fills](const execution::TradeReportV1& report)
+          -> const DurableFillAuthorizationV1* {
+        if (std::this_thread::get_id()!=worker) return nullptr;
+        const auto fill=std::find_if(fills.begin(),fills.end(),
+            [&](const auto& item) { return matches_fill(item,report); });
+        return fill==fills.end() ? nullptr : &*fill;
+      };
+      prepare_fill=[opened,find_fill](const trading_sim::BoundTradeV1& route)
+          -> std::optional<trading_sim::Grc2FillIntentV1> {
+        const auto* fill=find_fill(route.report);
+        if (!fill || route.source_key.tie()!=fill->source.tie() ||
+            !risk::ExternalFillReconcilerV1::eligible(*opened->risk,*opened->oms,
+                route.risk_token,route.reservation_id,fill->oms_command_id,route.report))
+          return std::nullopt;
+        return trading_sim::Grc2FillIntentV1{
+            fill->producer_sequence,fill->source.event_id,fill->oms_command_id};
+      };
+      apply_fill=[opened,&source,find_fill](const trading_sim::BoundTradeV1& route) {
+        const auto* fill=find_fill(route.report);
+        return fill && apply_authorized_fill(*opened,source,*fill,route);
+      };
+      verify_fill=[opened,&source,find_fill](const trading_sim::BoundTradeV1& route) {
+        const auto* fill=find_fill(route.report);
+        return fill && verifies_fill(*opened,source,*fill,route);
+      };
+    }
     return RecoveredEvidenceVerifiersV1{
         [opened,&source,worker](const contracts::ExternalCancelConfirmedV1& fact,
                                 const execution::AsyncIngressSourceCutV1& cut) {
@@ -372,9 +513,9 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
         [opened,worker](const risk::CorrectionJournalPrefixV1& prefix) {
           return std::this_thread::get_id()==worker &&
               opened->risk->validates_journal_prefix(prefix);
-        }};
+        },std::move(prepare_fill),std::move(apply_fill),std::move(verify_fill)};
   };
-  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true,can_resume);
+  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true,can_resume,std::move(matches_fill_intent));
 }
 
 execution::AsyncIngressCancelVerifierFactoryV1
