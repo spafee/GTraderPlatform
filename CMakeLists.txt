@@ -485,7 +485,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_causal_recovery_v1_test
     tests/causal_recovery_v1_test.cpp)
   target_link_libraries(gtrader_causal_recovery_v1_test PRIVATE
-    gtrader_execution_projection_sim)
+    gtrader_execution_projection_sim gtrader_settlement_handoff)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_causal_recovery_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
