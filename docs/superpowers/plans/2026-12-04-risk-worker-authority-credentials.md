@@ -137,6 +137,17 @@ Debug/Release and exact-head CI remain pending. This does not implement the
 multi-source correction worker, correction recovery, or complete Position
 checkpoint.
 
+**Correction/query cut guard (2026-12-05):** A fresh audit found that the
+volatile correction projection can mutate the same owner position without
+advancing this gate's GRC2 prefix. The gate now fails the position query closed
+after any such correction is applied. This guard is lifetime-latched because
+no validated correction cut is currently part of the snapshot identity. A
+regression test applies a Reverse to the recovered owner state and proves the
+old GRC2 cut can no longer return a position. Targeted Debug test passed after
+a test-first failure. AppleClang Debug/Release full build and serial CTest each
+passed 165/165; the trace parser passed 6/6. The exact-head Linux trace and
+macOS/Linux CI remain pending.
+
 ### Final audit
 
 1. Compare every open Issue #4 and #5 acceptance item and each outstanding historical daily handoff with current PRs, merged commits, tests, Reviews, and exact-head CI.

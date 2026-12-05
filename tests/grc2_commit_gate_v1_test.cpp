@@ -527,6 +527,35 @@ int main() {
              !result.route_permit &&
              replay_state.reserved_lots({1,10,40})==2);
     }
+    execution::ExecutionCorrectionV2 owner_only_reverse{};
+    owner_only_reverse.source_event_id=703;
+    owner_only_reverse.tenant_id=1;
+    owner_only_reverse.venue_id=30;
+    owner_only_reverse.producer_id=91;
+    owner_only_reverse.source_epoch=42;
+    owner_only_reverse.producer_sequence=1;
+    owner_only_reverse.correction_id=902;
+    owner_only_reverse.target_source_event_id=701;
+    owner_only_reverse.target={1,30,31,601};
+    owner_only_reverse.predecessor_revision=0;
+    owner_only_reverse.revision=1;
+    owner_only_reverse.kind=execution::CorrectionKindV2::Reverse;
+    owner_only_reverse.source_key={1,91,71,42,703};
+    owner_only_reverse.target_source_key={1,90,70,42,701};
+    assert(replay_state.apply_correction(
+        replay_state.prepare_correction(owner_only_reverse))==
+        trading_sim::CorrectionApplyStatusV1::Applied);
+    trace_durable_risk_owner_window("correction_query_unbound",true);
+    const auto unbound_correction_position=replay_gate.query_position(
+        {1,10,40},replay_projection.applied_cut());
+    if (std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
+      const int injected=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+      assert(injected>=0 && ::close(injected)==0);
+    }
+    trace_durable_risk_owner_window("correction_query_unbound",false);
+    assert(unbound_correction_position.status==
+               execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable &&
+           !unbound_correction_position.snapshot);
     recovered_storage.stop();
   }
   auto wrong_binding=binding;

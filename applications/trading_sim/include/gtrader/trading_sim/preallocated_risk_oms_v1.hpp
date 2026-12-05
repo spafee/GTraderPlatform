@@ -175,7 +175,7 @@ class PreallocatedRiskOmsV1 {
   std::thread::id owner_{};
   std::uint64_t generation_{1},next_token_{1},first_token_{1};
   bool valid_{},sealed_{},token_exhausted_{},grc1_pending_{},
-      causal_transition_frozen_{};
+      causal_transition_frozen_{},unbound_correction_applied_{};
   // Low bits count in-flight Outbox claims; high bit permanently revokes
   // GRC1 route authority before the first applied fill.
   std::atomic<std::uint32_t> route_claim_state_{};
