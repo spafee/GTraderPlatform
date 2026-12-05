@@ -2159,6 +2159,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              classified_fill->ingress->result.ack==execution::AckLevel::DurableCommitted &&
              projection.applied_cut()->source.prefix.sequence==1 &&
              state.position_lots(1,10,99)==0 && state.reserved_lots({1,10,99})==4);
+      const auto unavailable_position=gate.query_position(
+          {1,10,99},projection.applied_cut());
+      assert(unavailable_position.status==
+                 execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable &&
+             !unavailable_position.snapshot);
       storage.stop();
       gateway.stop();
       assert(!strategy.stop());

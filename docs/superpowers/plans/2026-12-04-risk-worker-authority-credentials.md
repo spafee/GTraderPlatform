@@ -123,6 +123,20 @@ positive and injected-I/O controls passed with synthetic syscall records.
 This host has no `strace`, so only exact-head Linux CI can provide the actual
 syscall trace. Independent physical-host validation remains deferred.
 
+**GRC2 position query slice (2026-12-05):** `Grc2CommitGateV1::query_position`
+returns a read-only position only with a ready storage owner, no pending
+causal command, a current single-source applied cut, and an existing position
+record. The result binds the value to the exact Ingress cut, GRC1 predecessor,
+GRC2 identity, and owner-observed GRC2 command prefix. It distinguishes
+unknown position from zero. Regression coverage proves unclassified durable
+Ingress hides the query even when the prior projection cut remains present,
+pending commands hide the query, stale cuts and wrong-thread reads are
+rejected. Linux TID tracing for the owner query includes a `/dev/null` negative
+control. Local AppleClang Debug focused tests and parser tests pass; full local
+Debug/Release and exact-head CI remain pending. This does not implement the
+multi-source correction worker, correction recovery, or complete Position
+checkpoint.
+
 ### Final audit
 
 1. Compare every open Issue #4 and #5 acceptance item and each outstanding historical daily handoff with current PRs, merged commits, tests, Reviews, and exact-head CI.

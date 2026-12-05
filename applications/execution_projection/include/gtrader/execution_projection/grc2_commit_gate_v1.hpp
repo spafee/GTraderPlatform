@@ -36,6 +36,24 @@ struct Grc2GateCompletionResultV1 {
   std::optional<Grc2RoutePermitV1> route_permit;
 };
 
+enum class Grc2PositionQueryStatusV1 : std::uint8_t {
+  Available,NotReady,WrongThread,Pending,SourceUnavailable,StaleCut,
+  UnknownPosition
+};
+struct Grc2PositionSnapshotV1 {
+  std::int64_t position_lots{};
+  AppliedIngressCutV1 applied_ingress_cut{};
+  trading_sim::Grc2IdentityV1 identity{};
+  trading_sim::Grc1PredecessorCutV1 predecessor{};
+  std::uint64_t grc2_sequence{},grc2_byte_size{},grc2_device{},grc2_inode{};
+  std::uint32_t grc2_prefix_crc32{};
+};
+struct Grc2PositionQueryResultV1 {
+  Grc2PositionQueryStatusV1 status{
+      Grc2PositionQueryStatusV1::NotReady};
+  std::optional<Grc2PositionSnapshotV1> snapshot;
+};
+
 // Owner-thread gate. The caller routes every storage completion to exactly
 // one consumer; Ingress completions remain with the projection bridge.
 // A lost ACK never applies volatile business state and requires replay.
@@ -84,6 +102,12 @@ public:
       std::optional<AppliedIngressCutV1> cut) noexcept;
   [[nodiscard]] Grc2GateCompletionResultV1 on_completion(
       const PartitionStorageCompletionV1& completion) noexcept;
+  // Owner-only, read-only position at one exact applied Ingress cut and one
+  // durable GRC2 command prefix. It is unavailable while either source is
+  // uncertain or a command is awaiting its durable completion.
+  [[nodiscard]] Grc2PositionQueryResultV1 query_position(
+      risk::QuantityRiskScopeV1 scope,
+      std::optional<AppliedIngressCutV1> expected_cut=std::nullopt) const noexcept;
   [[nodiscard]] bool pending() const noexcept { return pending_.has_value(); }
   [[nodiscard]] bool faulted() const noexcept { return faulted_; }
 };
