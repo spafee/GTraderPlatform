@@ -131,6 +131,10 @@ GRC2 Settlement capture takes the same immutable proof list and recovers
 route evidence using the fill's raw producer sequence and its first complete
 Ingress boundary. It independently folds verified corrections into the
 original fills and compares the resulting balances with owner state. The
-batch carries only actual classified boundaries. The existing receipt
-encoder rejects corrected batches until it can durably represent the
-boundary sequence and the correction evidence.
+batch carries only actual classified boundaries. Corrected GSI2 payloads
+record the sparse sequence/offset/checksum table, each correction revision,
+and the exact journal prefixes behind its proof. The reader preserves older
+uncorrected receipts in the same inbox, requires fixed historical source
+and route cuts, and reconstructs effective quantities and prices after
+restart. The consumer acknowledges only an fsynced receipt and returns
+the recorded cut on replay.
