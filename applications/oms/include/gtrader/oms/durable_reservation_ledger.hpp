@@ -1,5 +1,6 @@
 #pragma once
 #include <gtrader/runtime/retirement_publication_fence.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <gtrader/oms/reservation_ledger.hpp>
 
@@ -28,6 +29,8 @@ class DurableReservationLedger : private runtime::ForkBoundOwnerV1 {
   bool healthy_{};
   OmsRecoveryStatus recovery_status_{OmsRecoveryStatus::IoError};
   ReservationLedger ledger_;
+  std::uint64_t observed_size_{};
+  runtime::JournalCrc32V1 observed_crc_;
   mutable std::mutex operation_mutex_;
 
   void fail(OmsRecoveryStatus status) noexcept;
@@ -55,6 +58,9 @@ public:
   // Local observed journal cut; not a consumer checkpoint or upstream ACK.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
+  // Exact disk prefix backing the command/result state recovered by this writer.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+  validated_journal_cut() const noexcept;
   [[nodiscard]] OmsRecoveryStatus recovery_status() const noexcept {
     std::lock_guard lock(operation_mutex_);
     return recovery_status_;

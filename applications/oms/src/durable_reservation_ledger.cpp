@@ -1,5 +1,6 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
@@ -153,6 +154,43 @@ DurableReservationLedger::journal_position() const noexcept {
       static_cast<std::uint64_t>(info.st_size)};
 }
 
+std::optional<std::array<std::uint64_t,4>>
+DurableReservationLedger::validated_journal_cut() const noexcept {
+  if (owner_pid_!=::getpid() || runtime::HotPathIoScopeV1::active())
+    return std::nullopt;
+  std::lock_guard lock(operation_mutex_);
+  struct stat before{},after{};
+  if (!healthy_ || descriptor_<0 || !same_file(descriptor_,path_) ||
+      ::fstat(descriptor_,&before)!=0 || before.st_size<0 ||
+      static_cast<std::uint64_t>(before.st_size)!=observed_size_) return std::nullopt;
+  runtime::JournalCrc32V1 crc;
+  std::array<std::uint8_t,8192> block{};
+  for (std::uint64_t offset=0;offset<observed_size_;) {
+    const auto count=static_cast<std::size_t>(
+        std::min<std::uint64_t>(block.size(),observed_size_-offset));
+    if (!runtime::journal_read_exact_v1(descriptor_,offset,block.data(),count))
+      return std::nullopt;
+    crc.update(std::span{block}.first(count));
+    offset+=count;
+  }
+  if (crc.value()!=observed_crc_.value() || ::fstat(descriptor_,&after)!=0 ||
+      after.st_size!=before.st_size || !same_file(descriptor_,path_))
+    return std::nullopt;
+#ifdef __APPLE__
+  if (before.st_mtimespec.tv_sec!=after.st_mtimespec.tv_sec ||
+      before.st_mtimespec.tv_nsec!=after.st_mtimespec.tv_nsec ||
+      before.st_ctimespec.tv_sec!=after.st_ctimespec.tv_sec ||
+      before.st_ctimespec.tv_nsec!=after.st_ctimespec.tv_nsec) return std::nullopt;
+#else
+  if (before.st_mtim.tv_sec!=after.st_mtim.tv_sec ||
+      before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec ||
+      before.st_ctim.tv_sec!=after.st_ctim.tv_sec ||
+      before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec) return std::nullopt;
+#endif
+  return std::array<std::uint64_t,4>{static_cast<std::uint64_t>(before.st_dev),
+      static_cast<std::uint64_t>(before.st_ino),observed_size_,crc.value()};
+}
+
 void DurableReservationLedger::fail(OmsRecoveryStatus status) noexcept {
   healthy_ = false;
   recovery_status_ = status;
@@ -204,6 +242,7 @@ void DurableReservationLedger::recover() {
       fail(OmsRecoveryStatus::ReplayConflict);
       return;
     }
+    observed_crc_.update(frame);
     offset += frame.size();
   }
   // A complete frame can survive a failed append sync. Confirm it before exposing state.
@@ -214,6 +253,7 @@ void DurableReservationLedger::recover() {
     fail(OmsRecoveryStatus::IoError);
     return;
   }
+  observed_size_=offset;
   recovery_status_ = torn_tail ? OmsRecoveryStatus::RecoveredTornTail
                                : OmsRecoveryStatus::Ready;
   healthy_ = true;
@@ -279,6 +319,8 @@ Status DurableReservationLedger::execute_and_log(std::uint8_t type,
     fail(OmsRecoveryStatus::IoError);
     return Status::IoError;
   }
+  observed_size_+=frame.size();
+  observed_crc_.update(frame);
   return result;
 }
 

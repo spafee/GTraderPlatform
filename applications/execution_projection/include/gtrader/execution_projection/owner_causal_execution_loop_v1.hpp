@@ -29,11 +29,16 @@ struct CausalSimulationCompletionV1 {
   std::optional<ApplyIngressResultV1> projection;
   bool replayed{};
 };
+struct CausalSimulationCorrectionV1 {
+  runtime::EventEnvelopeV1 event{};
+  execution::ExecutionCorrectionV2 correction{};
+  std::uint64_t risk_token{};
+};
 
 enum class CausalSimulationStageV1 : std::uint8_t {
   SubmitSource,WaitSource,ApplySource,Idle,SubmitRisk,WaitRisk,SubmitReady,
   WaitReady,SubmitClaim,WaitClaim,WaitGateway,PublishTrade,SubmitTrade,
-  WaitTrade,ApplyTrade
+  WaitTrade,ApplyTrade,SubmitCorrection,WaitCorrection
 };
 
 struct CausalSimulationUnresolvedV1 {
@@ -61,11 +66,14 @@ class OwnerCausalExecutionLoopV1 {
   std::optional<runtime::EventEnvelopeV1> initial_source_event_;
   std::array<CausalSimulationCommandV1,kMaxCommands> commands_{};
   std::size_t command_count_{};
+  std::array<CausalSimulationCorrectionV1,kMaxCommands> corrections_{};
+  std::size_t correction_count_{};
   bool valid_{};
   runtime::InProcessMessageBusV1 trade_bus_;
   runtime::InMemoryPartitionEventLoopV1 loop_;
   Phase phase_;
   const CausalSimulationCommandV1* active_{};
+  const CausalSimulationCorrectionV1* active_correction_{};
   std::optional<Grc2RoutePermitV1> permit_;
   std::optional<ResolvedIngressEventV1> resolved_;
   std::uint64_t resolved_authority_generation_{1};
@@ -74,6 +82,8 @@ class OwnerCausalExecutionLoopV1 {
   std::size_t completed_commands_{};
 
   [[nodiscard]] const CausalSimulationCommandV1* find(
+      const runtime::EventEnvelopeV1& event) const noexcept;
+  [[nodiscard]] const CausalSimulationCorrectionV1* find_correction(
       const runtime::EventEnvelopeV1& event) const noexcept;
   static runtime::PartitionPrepareStatusV2 prepare(
       void* context,const runtime::EventEnvelopeV1& event) noexcept;
@@ -94,7 +104,8 @@ public:
       gateway_sim::AsyncSimulatedGatewayV1& gateway,
       AppliedIngressProjectionV1& projection,
       std::optional<runtime::EventEnvelopeV1> initial_source_event,
-      std::span<const CausalSimulationCommandV1> commands);
+      std::span<const CausalSimulationCommandV1> commands,
+      std::span<const CausalSimulationCorrectionV1> corrections={});
   [[nodiscard]] bool bind_owner() noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const runtime::EventEnvelopeV1& event) noexcept;

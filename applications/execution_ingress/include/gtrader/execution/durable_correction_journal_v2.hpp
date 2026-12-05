@@ -11,7 +11,9 @@
 namespace gtrader::execution {
 
 enum class CorrectionJournalOpenModeV2 : std::uint8_t {
-  CreateIfMissing, RecoverExisting
+  CreateIfMissing, RecoverExisting,
+  // Open an already pinned journal that may have no committed correction yet.
+  RecoverPrepared
 };
 
 struct CorrectionFileIdentityV2 {
@@ -53,6 +55,10 @@ public:
   validated_durable_cut(const ExecutionCorrectionV2& event,
       std::optional<std::array<std::uint64_t,3>> expected_cut=std::nullopt)
       const;
+  // Exact device, inode, size and CRC32 of the validated correction prefix.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+  validated_durable_fingerprint(const ExecutionCorrectionV2& event,
+      std::optional<std::array<std::uint64_t,3>> expected_cut=std::nullopt) const;
   [[nodiscard]] std::optional<CorrectionFileIdentityV2> file_identity()
       const noexcept;
   [[nodiscard]] bool matches_file_identity(
