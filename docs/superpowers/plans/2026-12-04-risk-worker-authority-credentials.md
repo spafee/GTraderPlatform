@@ -70,6 +70,14 @@ The full Issue #4 requirement spans independent owner transitions. Do not declar
 
 **Implementation progress (2026-12-05):** The live `AsyncIngressWorkerV1` path now creates a typed `CancelConverged` completion only after its callback verifies durable convergence and the worker rechecks the exact classified prefix and source file. `DurableQuantityRiskLedgerV1::verified_cancel_binding` checks the exact Ingress fact, GRK binding, OMS command, registered source identity and historical prefix. Both ingress-worker and partition-storage recovery retain cancel events in producer-sequence order and require a background verifier; missing or changing evidence remains fail-closed. `CausalRecoveryV1` now interleaves a recovered cancel with GRC2, and a regression case proves route replay then cancel replay to owner cut 2; a missing-verifier case is rejected. Owner projection applies the typed fact through a preflighted fixed-capacity transition, preserving late-fill liability and avoiding partial pending state on stale residual.
 
+The standalone Ingress factory now accepts a restart-stable cancel binding for
+an exact fact, source epoch, Risk token and OMS command. It checks the OMS
+order and hold scope before registering the command. If restart finds OMS
+already committed, it verifies that command before completing Risk without
+appending another OMS result. The grouped GRC2 startup still needs an ordered
+reconciliation path before accepting new cancel authorizations.
+
+
 **Verified on this tree:** Full Debug and Release builds completed; Debug and Release CTest each passed 164/164. The new owner credential, durable risk binding, async ingress recovery, and CausalRecovery tests passed; Python SPSC trace parser passed 6/6; `git diff --check` is clean. A code review found and fixed a recovered-completion status mismatch, then the CausalRecovery test passed again. The current branch still needs a fresh full Debug run after that review fix, Linux syscall trace and exact-head macOS/Linux Debug/Release CI. The independent physical-host check remains deferred as requested.
 
 **Remaining Milestone B gates:** No application caller yet wires production Risk/OMS instances into the live and recovery verifier hooks; tests validate the callbacks with deterministic fixtures, while the durable lookup API is tested separately. Cancel-specific queue-full retry and source revocation ordering also need caller-level coverage. Do not claim the full Issue #4 cancel milestone until those wiring and behavior gates pass.

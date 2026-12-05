@@ -122,6 +122,7 @@ struct RecoveredEvidenceVerifiersV1 {
 };
 struct DurableCorrectionRecoveryLocationV1;
 struct DurableFillAuthorizationV1;
+struct DurableCancelAuthorizationV1;
 
 // Custom factories can verify replay. Only the durable factory can also
 // authorize publication, using its own live journal readers for each check.
@@ -141,6 +142,18 @@ class RecoveredEvidenceVerifiersFactoryV1 {
       std::filesystem::path,std::filesystem::path,
       std::vector<DurableCorrectionRecoveryLocationV1>,
       std::vector<DurableFillAuthorizationV1>);
+  friend execution::AsyncIngressCancelVerifierFactoryV1 make_durable_cancel_verifier_factory_v1(
+      const execution_flow::DurableSourceManifestV1&,
+      const execution_flow::DurableIngressSourceRegistry&,
+      std::filesystem::path,std::filesystem::path,
+      std::vector<DurableCancelAuthorizationV1>);
+  static RecoveredEvidenceVerifiersFactoryV1 build(
+      const execution_flow::DurableSourceManifestV1&,
+      const execution_flow::DurableIngressSourceRegistry&,
+      std::filesystem::path,std::filesystem::path,
+      std::vector<DurableCorrectionRecoveryLocationV1>,
+      std::vector<DurableFillAuthorizationV1>,
+      std::vector<DurableCancelAuthorizationV1>);
   explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish,
       bool can_resume,decltype(matches_fill_intent_) matches_fill_intent)
       :factory_(std::move(factory)),can_publish_(can_publish),can_resume_(can_resume),

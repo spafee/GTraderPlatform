@@ -10,6 +10,12 @@
 
 namespace gtrader::execution_projection {
 
+// Explicit command binding for a cancel the offline Ingress worker may reconcile.
+struct DurableCancelAuthorizationV1 {
+  contracts::ExternalCancelConfirmedV1 fact;
+  std::uint64_t source_epoch{},risk_token{},oms_command_id{};
+};
+
 // Build this factory before starting an Ingress worker, then pass it as the
 // worker hook. The Risk and OMS writers are opened inside the Ingress storage
 // thread, verified against the exact source there, and closed when it stops.
@@ -18,7 +24,8 @@ make_durable_cancel_verifier_factory_v1(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,
-    std::filesystem::path oms_path);
+    std::filesystem::path oms_path,
+    std::vector<DurableCancelAuthorizationV1> cancels={});
 
 struct DurableCorrectionRecoveryLocationV1 {
   std::filesystem::path journal_path;

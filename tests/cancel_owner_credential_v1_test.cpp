@@ -1,4 +1,5 @@
 #include <gtrader/execution_projection/owned_ingress_bridge_v1.hpp>
+#include <gtrader/execution_projection/durable_cancel_verifier_factory_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
@@ -25,9 +26,13 @@
 
 int main(int argc,char** argv) {
   using namespace gtrader;
-  const bool durable=argc==2 && std::string_view(argv[1])=="--durable";
+  const auto mode=argc==2 ? std::string_view(argv[1]) : std::string_view{};
+  const bool resume=mode=="--durable-resume";
+  const bool unauthorized=mode=="--unauthorized";
+  const bool wrong_order_scope=mode=="--wrong-order-scope";
+  const bool durable=mode=="--durable" || resume || unauthorized || wrong_order_scope;
   assert(durable || argc==1);
-  const bool trace_durable=durable && std::getenv("GTRADER_TRACE_DURABLE_RISK");
+  const bool trace_durable=mode=="--durable" && std::getenv("GTRADER_TRACE_DURABLE_RISK");
   std::string directory="/tmp/gtrader-cancel-owner-credential-XXXXXX";
   assert(::mkdtemp(directory.data()));
   const auto root=std::filesystem::path(directory);
@@ -73,10 +78,17 @@ int main(int argc,char** argv) {
     const auto admission=risk.admit(command.risk_command_id,command.intent);
     assert(admission.admission && admission.admission->token==1 &&
            risk.bind_route(1,command.order_id,command.order_revision,command.reservation_id));
-    assert(oms.add({1,command.order_id,1,10,7,99,4,contracts::Side::Buy})==oms::Status::Ok &&
+    const std::uint64_t oms_instrument=wrong_order_scope ? 98 : 99;
+    assert(oms.add({1,command.order_id,1,10,7,oms_instrument,4,contracts::Side::Buy})==
+               oms::Status::Ok &&
            oms.reserve_external(command.oms_command_id,1,command.order_id,1,
                                 command.reservation_id,4)==oms::Status::Ok &&
            oms.request_cancel_external(cancel.cancel_request_id,1,command.reservation_id)==oms::Status::Ok);
+    if (resume) {
+      assert(journal.append_cancel_confirmed(cancel).ack==execution::AckLevel::BusinessApplied);
+      assert(risk.register_cancel(1,13,cancel,oms,journal));
+      assert(oms.confirm_cancel_external_v2(13,cancel)==oms::Status::Ok);
+    }
   }
 
   const auto exact_source=[&](
@@ -114,16 +126,27 @@ int main(int argc,char** argv) {
   };
   execution::AsyncIngressWorkerHooksV1 worker_hooks;
   if (durable) {
-    worker_hooks.make_cancel_verifier=[&](execution::ExecutionIngressJournal& journal) {
-      return open_cancel_verifier(journal,true);
-    };
+    auto authorized=cancel;
+    if (unauthorized) ++authorized.cancel_ack_id;
+    worker_hooks.make_cancel_verifier=
+        execution_projection::make_durable_cancel_verifier_factory_v1(
+            *manifest,registry,risk_path,oms_path,{{authorized,stream.epoch,1,13}});
   } else {
     worker_hooks.verify_cancel_convergence=exact_source;
   }
   execution::AsyncIngressWorkerV1 ingress_worker(
       wal,stream,file,2,2,4,worker_hooks);
+  const auto oms_before_start=durable ? std::filesystem::file_size(oms_path) : 0;
   assert(ingress_worker.start()==execution::AsyncIngressStartStatusV1::Ready);
   assert(ingress_worker.bind_owner());
+  if (resume) {
+    assert(std::filesystem::file_size(oms_path)==oms_before_start);
+    assert(ingress_worker.recovered().size()==1 &&
+           ingress_worker.recovered().front().cancel==cancel &&
+           ingress_worker.recovered_cut()->prefix.sequence==1);
+  }
+  const auto risk_size=durable ? std::filesystem::file_size(risk_path) : 0;
+  const auto oms_size=durable ? std::filesystem::file_size(oms_path) : 0;
   const auto poll_completion=[&](bool yield=true) {
     const auto deadline=std::chrono::steady_clock::now()+
         std::chrono::seconds(5);
@@ -139,6 +162,18 @@ int main(int argc,char** argv) {
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
     return poll_completion(!trace_durable);
   },true);
+  if (unauthorized || wrong_order_scope) {
+    assert(cancel_completion.status==execution::AsyncIngressCompletionStatusV1::Unavailable &&
+           ingress_worker.faulted());
+    ingress_worker.stop();
+    assert(std::filesystem::file_size(risk_path)==risk_size &&
+           std::filesystem::file_size(oms_path)==oms_size);
+    std::filesystem::remove_all(root);
+    return 0;
+  }
+  if (resume)
+    assert(std::filesystem::file_size(risk_path)==risk_size &&
+           std::filesystem::file_size(oms_path)==oms_size);
   assert(cancel_completion.status==
              execution::AsyncIngressCompletionStatusV1::CancelConverged &&
          cancel_completion.cancel && *cancel_completion.cancel==cancel &&
@@ -161,6 +196,18 @@ int main(int argc,char** argv) {
         oms_path,oms::DurableReservationOpenMode::RecoverExisting);
     const auto cut=journal.validated_classified_prefix_cut(1);
     assert(cut && risk.verified_cancel_binding(cancel,oms,journal,stream,file,*cut));
+  }
+
+  if (durable) {
+    auto different=cancel;
+    ++different.cancel_ack_id;
+    execution::AsyncIngressWorkerHooksV1 mismatched_hooks;
+    mismatched_hooks.make_cancel_verifier=
+        execution_projection::make_durable_cancel_verifier_factory_v1(
+            *manifest,registry,risk_path,oms_path,{{different,stream.epoch,1,13}});
+    execution::AsyncIngressWorkerV1 mismatched(
+        wal,stream,file,2,2,4,mismatched_hooks);
+    assert(mismatched.start()!=execution::AsyncIngressStartStatusV1::Ready);
   }
 
   {
