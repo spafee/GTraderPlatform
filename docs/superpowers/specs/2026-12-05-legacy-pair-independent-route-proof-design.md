@@ -50,6 +50,19 @@ disposition, an unconfirmable sync or source replacement keeps the economic
 scan unavailable. Recovery verifies all references again before accepting
 the persisted disposition. Keep the original GTB and LPQ1 files on disk.
 
+LPM1 stores one immutable frame per tenant and original command under a
+durably provisioned directory. The frame carries the exact quarantined GTB entry, the
+normalized LPQ1 path and inventory inode, and the canonical archived route
+binding. Appending other valid LPQ1 entries preserves the selected entry.
+Publication syncs a private staged file, revalidates proof and staged bytes,
+then creates the canonical name with a non-overwriting link and syncs the
+directory. A staged file is provisional. The consumer enumerates canonical
+record names and ignores only recognized staging filenames. If interruption leaves a canonical
+name with uncertain directory sync, the storage worker confirms the retained
+record and directory with fresh syncs before returning a recovered record.
+The caller then verifies the record against the original sources. For the
+same stable key, only a byte-identical valid record can return Replay.
+
 The shared Risk scanner can exclude the two existing internal facts only
 for a complete disposition and a fresh successful route and outcome check.
 Ambiguous or unmatched dispositions keep the scan unavailable.

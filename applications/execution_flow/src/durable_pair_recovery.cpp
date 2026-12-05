@@ -218,6 +218,23 @@ std::vector<std::uint8_t> pair_binding_v3_frame(
   return encode(3,1,fields_of(binding));
 }
 
+std::optional<PairBindingV3> parse_pair_binding_v3_frame(
+    const std::vector<std::uint8_t>& bytes) {
+  Fields fields{};
+  std::uint16_t version{},kind{};
+  if (!decode(bytes,version,kind,fields) || version!=3 || kind!=1)
+    return std::nullopt;
+  const auto pair=binding_from(fields);
+  const PairBindingV3 result{{pair,fields[34],fields[35]},fields[36],
+      fields[37],fields[38],fields[39],static_cast<std::uint32_t>(fields[40]),
+      fields[41],fields[42],fields[43],fields[44],
+      static_cast<std::uint32_t>(fields[45])};
+  if (!valid(pair) || fields_of(result)!=fields ||
+      std::any_of(fields.begin()+34,fields.end(),[](auto value) { return value==0; }))
+    return std::nullopt;
+  return result;
+}
+
 DurablePairRecovery::DurablePairRecovery(
     std::filesystem::path path, std::optional<PairBindingV1> requested,
     PairOpenMode mode)

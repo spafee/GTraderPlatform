@@ -153,7 +153,8 @@ target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/active_source_prefix_cut_v1.cpp
   applications/execution_flow/src/historical_fact_archive_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
-  applications/execution_flow/src/legacy_pair_quarantine_v1.cpp)
+  applications/execution_flow/src/legacy_pair_quarantine_v1.cpp
+  applications/execution_flow/src/legacy_pair_migration_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/retired_lineage_proof_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE

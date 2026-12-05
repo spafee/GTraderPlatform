@@ -41,6 +41,8 @@ struct PairBindingV3 {
 // Canonical binding frame used by the independent EMS route decision.
 [[nodiscard]] std::vector<std::uint8_t> pair_binding_v3_frame(
     const PairBindingV3& binding);
+[[nodiscard]] std::optional<PairBindingV3> parse_pair_binding_v3_frame(
+    const std::vector<std::uint8_t>& bytes);
 
 enum class PairRecoveryStatus : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
