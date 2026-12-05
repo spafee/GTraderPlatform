@@ -30,8 +30,8 @@ std::uint64_t get(const std::vector<std::uint8_t>& in,std::size_t& at,int width)
   for (int i=0;i<width;++i) value=(value<<8)|in[at++];
   return value;
 }
-std::uint32_t crc32(const std::vector<std::uint8_t>& in,std::size_t size) {
-  std::uint32_t crc=0xffffffffU;
+std::uint32_t crc32(const std::vector<std::uint8_t>& in,std::size_t size,
+                    std::uint32_t crc=0xffffffffU) {
   for (std::size_t i=0;i<size;++i) {
     crc^=in[i];
     for (int bit=0;bit<8;++bit) {
@@ -188,6 +188,13 @@ DurableCorrectionRecoveryV2::journal_position() const noexcept {
 }
 std::optional<std::array<std::uint64_t,3>>
 DurableCorrectionRecoveryV2::validated_checkpoint_cut() const {
+  const auto result=validated_checkpoint_fingerprint();
+  if (!result) return std::nullopt;
+  return std::array{(*result)[0],(*result)[1],(*result)[2]};
+}
+
+std::optional<std::array<std::uint64_t,4>>
+DurableCorrectionRecoveryV2::validated_checkpoint_fingerprint() const {
   struct stat before{},after{};
   if (!checkpointed_ || !path_identity_matches() ||
       ::fsync(descriptor_)!=0 || ::fstat(descriptor_,&before)!=0 ||
@@ -204,10 +211,12 @@ DurableCorrectionRecoveryV2::validated_checkpoint_cut() const {
       ::fstat(descriptor_,&after)!=0 ||
       before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
       before.st_size!=after.st_size) return std::nullopt;
-  return std::array<std::uint64_t,3>{
+  const auto prefix_crc=crc32(marker_frame,marker_frame.size(),
+                              ~crc32(binding_frame,binding_frame.size()));
+  return std::array<std::uint64_t,4>{
       static_cast<std::uint64_t>(after.st_dev),
       static_cast<std::uint64_t>(after.st_ino),
-      static_cast<std::uint64_t>(after.st_size)};
+      static_cast<std::uint64_t>(after.st_size),prefix_crc};
 }
 void DurableCorrectionRecoveryV2::fail(
     CorrectionRecoveryStatusV2 status) noexcept {

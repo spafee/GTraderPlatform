@@ -383,8 +383,9 @@ PositionDeltaProjectionV2::rebuild_opened(
     if (!identity || identity->device!=registered.device ||
         identity->inode!=registered.inode) return std::nullopt;
   }
-  const auto oms_position=oms.journal_position();
-  if (!oms_position) return std::nullopt;
+  const auto oms_cut=oms.validated_journal_cut();
+  const auto registry_cut=registry.capture_cut();
+  if (!oms_cut || !registry_cut) return std::nullopt;
   const auto key=[](const execution::IngressStreamV1& stream) {
     return std::tuple{stream.tenant_id,stream.producer_id,
                       stream.partition_key,stream.epoch};
@@ -406,8 +407,8 @@ PositionDeltaProjectionV2::rebuild_opened(
     const execution_flow::DurableCorrectionRecoveryV2* checkpoint{};
     const execution::DurableCorrectionJournalV2* journal{};
     StreamKey original_key;
-    std::array<std::uint64_t,3> checkpoint_cut;
-    std::array<std::uint64_t,3> logical_cut;
+    std::array<std::uint64_t,4> checkpoint_cut;
+    std::array<std::uint64_t,4> logical_cut;
   };
   std::map<StreamKey,OpenedCorrection> correction_locks;
   std::map<StreamKey,const execution::ExecutionIngressJournal*> source_by_key;
@@ -428,8 +429,11 @@ PositionDeltaProjectionV2::rebuild_opened(
   PositionDeltaProjectionV2 result;
   const auto [manifest_device,manifest_inode]=manifest.file_identity();
   PositionSnapshotTokenV2 token{manifest.generation(),manifest_device,
-      manifest_inode,(*oms_position)[0],(*oms_position)[1],
-      (*oms_position)[2],{}};
+      manifest_inode,(*oms_cut)[0],(*oms_cut)[1],
+      (*oms_cut)[2],{}};
+  token.observed_oms_cut=oms_cut;
+  token.observed_registry_cut=std::array<std::uint64_t,4>{registry_cut->device,
+      registry_cut->inode,registry_cut->byte_size,registry_cut->prefix_crc32};
   std::map<StreamKey,std::pair<std::uint64_t,std::uint64_t>> identities;
   for (const auto& source : registry.sources())
     if (!identities.emplace(key(source.stream),
@@ -458,7 +462,7 @@ PositionDeltaProjectionV2::rebuild_opened(
     if (!checkpoint->healthy() || !checkpoint->checkpointed() ||
         !checkpoint->binding().correction_file.device)
       return std::nullopt;
-    const auto checkpoint_cut=checkpoint->validated_checkpoint_cut();
+    const auto checkpoint_cut=checkpoint->validated_checkpoint_fingerprint();
     if (!checkpoint_cut) return std::nullopt;
     const auto& target=checkpoint->binding().original_source;
     const StreamKey original_key{target.tenant_id,target.producer_id,
@@ -486,7 +490,7 @@ PositionDeltaProjectionV2::rebuild_opened(
     if (correction_id->device!=checkpoint->binding().correction_file.device ||
         correction_id->inode!=checkpoint->binding().correction_file.inode)
       return std::nullopt;
-    const auto logical_cut=corrections->validated_durable_cut(
+    const auto logical_cut=corrections->validated_durable_fingerprint(
         corrections->records().front());
     if (!logical_cut) return std::nullopt;
     for (const auto& correction:corrections->records()) {
@@ -532,6 +536,7 @@ PositionDeltaProjectionV2::rebuild_opened(
     PositionSnapshotSourceV2 source{stream,identity->second.first,
         identity->second.second,journal->last_durable_sequence(),
         journal->last_classified_sequence(),facts.size(),0,0,0,false};
+    source.observed_wal_cut=wal_cuts.at(key(stream));
     const auto found=correction_locks.find(key(stream));
     if (found==correction_locks.end()) {
       if (!journal->raw_corrections().empty() ||
@@ -575,10 +580,11 @@ PositionDeltaProjectionV2::rebuild_opened(
     source.correction_device=correction_file->device;
     source.correction_inode=correction_file->inode;
     source.reconciled=true;
+    source.observed_correction_cut=found->second.logical_cut;
+    source.observed_recovery_cut=found->second.checkpoint_cut;
     token.sources.push_back(source);
   }
-  if (!manifest.matches(registry) ||
-      oms.journal_position()!=oms_position) return std::nullopt;
+  if (!manifest.matches(registry)) return std::nullopt;
   for (std::size_t i=0;i<sources.size();++i) {
     const auto& journal=*sources[i];
     if (!journal.path_identity_matches() ||
@@ -588,8 +594,8 @@ PositionDeltaProjectionV2::rebuild_opened(
       return std::nullopt;
   }
   for (const auto& [source_key,lock] : correction_locks)
-    if (lock.checkpoint->validated_checkpoint_cut()!=lock.checkpoint_cut ||
-        lock.journal->validated_durable_cut(
+    if (lock.checkpoint->validated_checkpoint_fingerprint()!=lock.checkpoint_cut ||
+        lock.journal->validated_durable_fingerprint(
             lock.journal->records().front())!=lock.logical_cut)
       return std::nullopt;
   // A later source verifier can advance an earlier source. Compare all
@@ -598,7 +604,9 @@ PositionDeltaProjectionV2::rebuild_opened(
     if (!source->observed_wal_matches_disk(wal_cuts.at(key(source->stream()))))
       return std::nullopt;
   if (!manifest.matches(registry) ||
-      oms.journal_position()!=oms_position) return std::nullopt;
+      oms.validated_journal_cut()!=oms_cut ||
+      !registry.verify_cut(*registry_cut,execution_flow::SourceCutMatchMode::Exact))
+    return std::nullopt;
   std::sort(token.sources.begin(),token.sources.end(),[&](const auto& a,
       const auto& b) { return key(a.stream)<key(b.stream); });
   result.executions_.assign(executions.begin(),executions.end());

@@ -28,8 +28,8 @@ std::uint64_t get(const std::vector<std::uint8_t>& in,std::size_t& at,int width)
   for (int i=0;i<width;++i) value=(value<<8)|in[at++];
   return value;
 }
-std::uint32_t crc32(const std::vector<std::uint8_t>& in,std::size_t size) {
-  std::uint32_t crc=0xffffffffU;
+std::uint32_t crc32(const std::vector<std::uint8_t>& in,std::size_t size,
+                    std::uint32_t crc=0xffffffffU) {
   for (std::size_t i=0;i<size;++i) {
     crc^=in[i];
     for (int bit=0;bit<8;++bit) {
@@ -222,6 +222,15 @@ std::optional<std::array<std::uint64_t,3>>
 DurableCorrectionJournalV2::validated_durable_cut(
     const ExecutionCorrectionV2& event,
     std::optional<std::array<std::uint64_t,3>> expected_cut) const {
+  const auto result=validated_durable_fingerprint(event,expected_cut);
+  if (!result) return std::nullopt;
+  return std::array{(*result)[0],(*result)[1],(*result)[2]};
+}
+
+std::optional<std::array<std::uint64_t,4>>
+DurableCorrectionJournalV2::validated_durable_fingerprint(
+    const ExecutionCorrectionV2& event,
+    std::optional<std::array<std::uint64_t,3>> expected_cut) const {
   if (std::count_if(records_.begin(),records_.end(),
           [&](const auto& candidate) {
             return candidate.tie()==event.tie();
@@ -235,6 +244,7 @@ DurableCorrectionJournalV2::validated_durable_cut(
   std::uint64_t offset{};
   bool event_in_prefix=false;
   bool frame_boundary=false;
+  std::uint32_t prefix_crc{};
   for (const auto& record:records_) {
     const auto expected=encode(record);
     if (offset>(*before)[2] ||
@@ -243,12 +253,15 @@ DurableCorrectionJournalV2::validated_durable_cut(
     if (!read_all(descriptor_,static_cast<std::size_t>(offset),actual) ||
         actual!=expected) return std::nullopt;
     offset+=expected.size();
-    if (offset<=cut[2] && record.tie()==event.tie()) event_in_prefix=true;
+    if (offset<=cut[2]) {
+      prefix_crc=crc32(actual,actual.size(),~prefix_crc);
+      if (record.tie()==event.tie()) event_in_prefix=true;
+    }
     if (offset==cut[2]) frame_boundary=true;
   }
   if (!event_in_prefix || !frame_boundary ||
       offset!=(*before)[2] || journal_position()!=before) return std::nullopt;
-  return cut;
+  return std::array<std::uint64_t,4>{cut[0],cut[1],cut[2],prefix_crc};
 }
 std::optional<CorrectionFileIdentityV2>
 DurableCorrectionJournalV2::file_identity() const noexcept {

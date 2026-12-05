@@ -2,9 +2,11 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/execution_flow/source_registry.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <fcntl.h>
 #include <map>
@@ -149,13 +151,11 @@ struct SourceState {
   std::uint64_t correction_id{},correction_device{},correction_inode{};
   bool reconciled{};
 };
-struct BoundFile {
-  std::filesystem::path path;
-  Cut cut;
-};
+using BoundFile=PositionCheckpointBoundFileV2;
 struct Evidence {
   std::uint16_t version{2};
   std::uint64_t generation{};
+  std::size_t lots_offset{},lot_count{};
   std::vector<SourceState> sources;
   std::vector<BoundFile> files;
 };
@@ -215,6 +215,8 @@ std::optional<Evidence> decode_evidence(const Bytes& payload,
   const auto lot_count=get(payload,at,2);
   at+=2;
   if (lot_count>(payload.size()-at)/32) return std::nullopt;
+  result.lots_offset=at;
+  result.lot_count=static_cast<std::size_t>(lot_count);
   at+=static_cast<std::size_t>(lot_count)*32;
   std::set<std::filesystem::path> paths;
   for (std::size_t i=0;i<3+source_count;++i) {
@@ -380,11 +382,10 @@ std::optional<Bytes> snapshot(std::uint64_t consumer_id,
   const auto registry_cut=file_cut(registry.path());
   const auto oms_cut=file_cut(oms.path());
   if (!manifest_cut || !registry_cut || !oms_cut ||
+      *manifest_cut!=manifest.fingerprint() ||
       (*manifest_cut)[0]!=token.manifest_device ||
       (*manifest_cut)[1]!=token.manifest_inode ||
-      (*oms_cut)[0]!=token.oms_device ||
-      (*oms_cut)[1]!=token.oms_inode ||
-      (*oms_cut)[2]!=token.oms_size ||
+      registry_cut!=token.observed_registry_cut || oms_cut!=token.observed_oms_cut ||
       !put_path_cut(out,manifest.path(),*manifest_cut) ||
       !put_path_cut(out,registry.path(),*registry_cut) ||
       !put_path_cut(out,oms.path(),*oms_cut)) return std::nullopt;
@@ -392,7 +393,10 @@ std::optional<Bytes> snapshot(std::uint64_t consumer_id,
     const auto found=sources.find(key(source.stream));
     if (found==sources.end()) return std::nullopt;
     const auto cut=file_cut(found->second->path);
-    if (!cut || (*cut)[0]!=source.device || (*cut)[1]!=source.inode ||
+    if (!cut || !source.observed_wal_cut ||
+        (*cut)[0]!=source.device || (*cut)[1]!=source.inode ||
+        (*cut)[2]!=source.observed_wal_cut->first ||
+        (*cut)[3]!=source.observed_wal_cut->second ||
         !put_path_cut(out,found->second->path,*cut)) return std::nullopt;
   }
   auto sorted=corrections;
@@ -412,17 +416,14 @@ std::optional<Bytes> snapshot(std::uint64_t consumer_id,
     const auto correction_cut=file_cut(sorted[i].correction_path);
     const auto checkpoint_cut=file_cut(sorted[i].checkpoint_path);
     if (!correction_cut || !checkpoint_cut ||
-        (*correction_cut)[0]!=found->correction_device ||
-        (*correction_cut)[1]!=found->correction_inode ||
+        found->observed_correction_cut!=correction_cut ||
+        found->observed_recovery_cut!=checkpoint_cut ||
         !put_path_cut(out,sorted[i].correction_path,*correction_cut) ||
         !put_path_cut(out,sorted[i].checkpoint_path,*checkpoint_cut))
       return std::nullopt;
   }
   if (out.size()>kMaxFrame-20 || !manifest.matches(registry) ||
-      oms.journal_position()!=
-          std::optional<std::array<std::uint64_t,3>>({token.oms_device,
-                                                       token.oms_inode,
-                                                       token.oms_size}))
+      oms.validated_journal_cut()!=token.observed_oms_cut)
     return std::nullopt;
   return out;
 }
@@ -836,6 +837,76 @@ bool DurablePositionCheckpointV2::verify(
   return current && *current==*current_payload_ &&
       file_cut(path_)==current_file_cut_ && history_valid(history_,2);
 }
+std::optional<std::int64_t> PositionCheckpointSnapshotV2::position_lots(
+    std::uint64_t tenant,std::uint64_t account,std::uint64_t instrument) const {
+  const auto key=std::tuple{tenant,account,instrument};
+  const auto found=std::lower_bound(lots.begin(),lots.end(),key,
+      [](const auto& row,const auto& scope) { return row.first<scope; });
+  return found!=lots.end() && found->first==key ?
+      std::optional{found->second} : std::nullopt;
+}
+
+std::optional<PositionCheckpointSnapshotV2>
+DurablePositionCheckpointV2::read_verified_snapshot(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const oms::DurableReservationLedger& oms,
+    const std::vector<CorrectionSourceLocationV2>& corrections,
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const std::vector<OpenedCorrectionSourceV2>& opened_corrections) const {
+  if (owner_pid_!=::getpid() || runtime::HotPathIoScopeV1::active())
+    return std::nullopt;
+  runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
+  if (!verify(manifest,registry,oms,corrections,sources,opened_corrections))
+    return std::nullopt;
+  const auto& payload=*current_payload_;
+  const auto evidence=decode_evidence(payload);
+  if (!evidence) return std::nullopt;
+  PositionCheckpointSnapshotV2 result;
+  result.checkpoint={path_,*current_file_cut_};
+  result.manifest=evidence->files[0];
+  result.registry=evidence->files[1];
+  result.oms=evidence->files[2];
+  result.token={evidence->generation,result.manifest.cut[0],result.manifest.cut[1],
+                result.oms.cut[0],result.oms.cut[1],result.oms.cut[2],{}};
+  result.token.observed_oms_cut=result.oms.cut;
+  result.token.observed_registry_cut=result.registry.cut;
+  auto correction_index=3+evidence->sources.size();
+  for (std::size_t i=0;i<evidence->sources.size();++i) {
+    const auto& source=evidence->sources[i];
+    const auto [tenant,producer,partition,epoch]=source.stream;
+    PositionSnapshotSourceV2 token_source{{tenant,producer,partition,epoch},
+        source.device,source.inode,source.durable,source.classified,
+        source.fact_count,source.correction_id,source.correction_device,
+        source.correction_inode,source.reconciled};
+    PositionCheckpointSourceEvidenceV2 source_evidence{evidence->files[3+i],{},{}};
+    const auto& wal=source_evidence.ingress.cut;
+    token_source.observed_wal_cut=std::pair{wal[2],static_cast<std::uint32_t>(wal[3])};
+    if (source.reconciled) {
+      if (evidence->files.size()-correction_index<2) return std::nullopt;
+      source_evidence.correction=evidence->files[correction_index++];
+      source_evidence.recovery=evidence->files[correction_index++];
+      token_source.observed_correction_cut=source_evidence.correction->cut;
+      token_source.observed_recovery_cut=source_evidence.recovery->cut;
+    }
+    result.token.sources.push_back(std::move(token_source));
+    result.sources.push_back(std::move(source_evidence));
+  }
+  if (correction_index!=evidence->files.size()) return std::nullopt;
+  result.lots.reserve(evidence->lot_count);
+  for (std::size_t i=0;i<evidence->lot_count;++i) {
+    const auto at=evidence->lots_offset+i*32;
+    const auto key=std::tuple{get(payload,at,8),get(payload,at+8,8),get(payload,at+16,8)};
+    result.lots.emplace_back(key,std::bit_cast<std::int64_t>(get(payload,at+24,8)));
+  }
+  // Keep the new publication bound to the exact bytes just verified, even
+  // if an external writer can change a path outside the publication fence.
+  for (const auto& file:evidence->files)
+    if (file_cut(file.path)!=file.cut) return std::nullopt;
+  if (file_cut(path_)!=current_file_cut_) return std::nullopt;
+  return result;
+}
+
 bool DurablePositionCheckpointV2::capture_baseline(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,

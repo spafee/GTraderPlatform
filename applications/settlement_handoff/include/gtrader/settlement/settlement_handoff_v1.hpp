@@ -20,8 +20,7 @@ struct SettlementExecutionLineV1 {
 };
 
 class SettlementFactHandoffV1 {
-  positions::PositionSnapshotTokenV2 token_;
-  std::array<std::uint64_t,4> checkpoint_cut_{};
+  positions::PositionCheckpointSnapshotV2 position_snapshot_;
   std::vector<SettlementExecutionLineV1> lines_;
 
 public:
@@ -35,10 +34,12 @@ public:
       const std::vector<positions::OpenedCorrectionSourceV2>&
           opened_corrections);
   [[nodiscard]] const positions::PositionSnapshotTokenV2& snapshot_token()
-      const noexcept { return token_; }
+      const noexcept { return position_snapshot_.token; }
   [[nodiscard]] std::array<std::uint64_t,4> checkpoint_cut() const noexcept {
-    return checkpoint_cut_;
+    return position_snapshot_.checkpoint.cut;
   }
+  [[nodiscard]] const positions::PositionCheckpointSnapshotV2& position_snapshot()
+      const noexcept { return position_snapshot_; }
   [[nodiscard]] const std::vector<SettlementExecutionLineV1>& lines()
       const noexcept { return lines_; }
 };
