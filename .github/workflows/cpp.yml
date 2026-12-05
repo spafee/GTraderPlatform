@@ -49,9 +49,10 @@ jobs:
           cmake -S . -B build-runtime-consumer -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DGTRADER_USE_INSTALLED_RUNTIME=ON -DCMAKE_PREFIX_PATH="$sdk_prefix"
           cmake --build build-runtime-consumer --parallel 2 --target \
-            gtrader_strategy_quote_event_loop_v1_test gtrader_owner_durable_boundary_v1_test
+            gtrader_strategy_quote_event_loop_v1_test gtrader_owner_durable_boundary_v1_test \
+            gtrader_grc2_route_outbox_v1_test
           ctest --test-dir build-runtime-consumer \
-            -R '^(strategy_quote_event_loop_v1|owner_durable_boundary_v1)$' --output-on-failure
+            -R '^(strategy_quote_event_loop_v1|owner_durable_boundary_v1|owner_causal_execution_loop_(v1|recovery_v1))$' --output-on-failure
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
@@ -80,6 +81,12 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window classified_projection.*open(at|at2)?\(.*"/dev/null"' injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled --inject > scheduled-injected-trace.log 2>&1; then
+            cat scheduled-injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' scheduled-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled
       - name: Trace migrated bridge owner window
         if: runner.os == 'Linux'
         run: |

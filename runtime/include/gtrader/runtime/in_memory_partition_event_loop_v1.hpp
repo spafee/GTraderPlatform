@@ -11,6 +11,12 @@
 
 namespace gtrader::runtime {
 
+struct PartitionKeyV1 {
+  std::uint64_t tenant{};
+  std::uint64_t partition{};
+  constexpr bool operator==(const PartitionKeyV1&) const noexcept = default;
+};
+
 enum class CompletionPollStatusV1 : std::uint8_t {
   Empty,Consumed,RetryLater,Fatal
 };
@@ -25,7 +31,8 @@ struct CompletionPortV1 {
 };
 
 enum class EventLoopTickStatusV1 : std::uint8_t {
-  Progress,Idle,Backpressure,Faulted,WrongThread,InvalidConfig,Stopped
+  Progress,Idle,Backpressure,Faulted,WrongThread,InvalidConfig,Stopped,
+  Scheduled,Busy
 };
 
 enum class EventLoopStateV1 : std::uint8_t {
@@ -41,6 +48,7 @@ struct EventLoopTickResultV1 {
 // One partition owner. Each tick polls every fixed completion port at most
 // once, then attempts exactly one ordinary command. No callback may block.
 class InMemoryPartitionEventLoopV1 {
+  friend class InMemoryPartitionSchedulerV1;
   static constexpr std::size_t kMaxPorts=8;
   InMemoryPartitionExecutorV1& executor_;
   PartitionTransitionV2 command_{};
@@ -48,12 +56,21 @@ class InMemoryPartitionEventLoopV1 {
   std::size_t port_count_{},next_first_{};
   std::thread::id owner_{};
   bool valid_{};
+  bool scheduled_{},ticking_{};
   EventLoopStateV1 state_{EventLoopStateV1::NotStarted};
   [[nodiscard]] bool ports_drained() const noexcept;
+  [[nodiscard]] bool request_stop_owned() noexcept;
+  [[nodiscard]] EventLoopTickResultV1 tick_owned() noexcept;
+  [[nodiscard]] EventLoopTickResultV1 tick_impl() noexcept;
 public:
   InMemoryPartitionEventLoopV1(InMemoryPartitionExecutorV1& executor,
       PartitionTransitionV2 command,
       std::span<const CompletionPortV1> ports) noexcept;
+  InMemoryPartitionEventLoopV1(const InMemoryPartitionEventLoopV1&)=delete;
+  InMemoryPartitionEventLoopV1& operator=(const InMemoryPartitionEventLoopV1&)=delete;
+  [[nodiscard]] PartitionKeyV1 partition_key() const noexcept {
+    return {executor_.tenant_,executor_.partition_};
+  }
   [[nodiscard]] bool bind_owner() noexcept;
   // After binding, lifecycle observation and stop requests belong to the owner.
   [[nodiscard]] EventLoopStateV1 state() const noexcept;
