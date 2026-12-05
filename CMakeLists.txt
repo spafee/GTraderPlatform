@@ -1178,6 +1178,10 @@ if(BUILD_TESTING)
       $<TARGET_FILE:gtrader_quote_plugin_helper_v1>
       $<TARGET_FILE:gtrader_quote_plugin_matching>
       $<TARGET_FILE:gtrader_quote_plugin_bad_signal>)
+  if(APPLE)
+    # Cold plugin loading can consume the helper deadline during parallel tests.
+    set_tests_properties(strategy_quote_rollout_v1 PROPERTIES RUN_SERIAL TRUE)
+  endif()
   target_link_libraries(gtrader_grc2_route_outbox_v1_test PRIVATE
     gtrader_quote_plugin_sha256)
   if(GTRADER_PLUGIN_SHA256_AVAILABLE)
