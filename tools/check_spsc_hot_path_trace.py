@@ -67,7 +67,8 @@ def run_trace(binary: Path, label: str, inject: bool) -> int:
             environment.pop("GTRADER_SPSC_TRACE_INJECT_IO", None)
         result = subprocess.run(
             [executable, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-             "-e", "trace=%file,%desc", str(binary)],
+             "-e", "trace=%file,%desc,futex" if label == "scheduled_strategy_owner"
+             else "trace=%file,%desc", str(binary)],
             env=environment, capture_output=True, text=True, timeout=60,
             check=False,
         )
@@ -83,7 +84,7 @@ def main() -> int:
     parser.add_argument("--window", required=True,
                         choices=("bridge_take_apply", "bridge_revocation_apply",
                                  "gateway_claim", "strategy_owner",
-                                 "cancel_owner_apply"))
+                                 "scheduled_strategy_owner", "cancel_owner_apply"))
     parser.add_argument("--inject", action="store_true")
     args = parser.parse_args()
     try:

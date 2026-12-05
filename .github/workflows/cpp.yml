@@ -126,12 +126,14 @@ jobs:
       - name: Trace Strategy owner command and completion
         if: runner.os == 'Linux'
         run: |
-          if python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_strategy_quote_event_loop_v1_test --window strategy_owner --inject > injected-strategy-trace.log 2>&1; then
-            cat injected-strategy-trace.log
-            exit 1
-          fi
-          grep -E 'forbidden syscall in owner window strategy_owner.*open(at|at2)?\(.*"/dev/null"' injected-strategy-trace.log
-          python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_strategy_quote_event_loop_v1_test --window strategy_owner
+          for window in strategy_owner scheduled_strategy_owner; do
+            if python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_strategy_quote_event_loop_v1_test --window "$window" --inject > injected-strategy-trace.log 2>&1; then
+              cat injected-strategy-trace.log
+              exit 1
+            fi
+            grep -E "forbidden syscall in owner window ${window}"'.*open(at|at2)?\(.*"/dev/null"' injected-strategy-trace.log
+            python3 tools/check_spsc_hot_path_trace.py --binary build/gtrader_strategy_quote_event_loop_v1_test --window "$window"
+          done
       - name: Trace owner and durable worker boundary
         if: runner.os == 'Linux'
         run: |
