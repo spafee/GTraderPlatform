@@ -866,8 +866,10 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry,
     RiskJournalOpenModeV1 mode,
-    const std::vector<const execution::ExecutionIngressJournal*>& sources)
-    :path_(std::move(path)),manifest_(manifest),registry_(registry) {
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    std::vector<RiskCorrectionEvidenceV1> correction_evidence)
+    :path_(std::move(path)),manifest_(manifest),registry_(registry),
+     correction_evidence_(std::move(correction_evidence)) {
   if (runtime::HotPathIoScopeV1::active() ||
       !path_.is_absolute() || path_.lexically_normal()!=path_ ||
       !manifest_.matches(registry_)) {

@@ -1,4 +1,7 @@
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
+#include <gtrader/execution_projection/durable_cancel_verifier_factory_v1.hpp>
+#include <gtrader/risk/external_correction_reconciler_v1.hpp>
+#include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 
@@ -38,7 +41,7 @@ int main() {
   const auto manifest_path=dir/"sources.gtm";
   const auto outbox_path=dir/"routes.gro2";
   const execution::IngressStreamV1 stream{1,90,70,42};
-  trading_sim::PreallocatedRiskOmsV1 preload(1,1,3,3,5,601,2,1);
+  trading_sim::PreallocatedRiskOmsV1 preload(1,1,3,3,5,1,2,1);
   assert(preload.preload_limit({1,10,40},2));
   assert(preload.preload_order(
       {1,401,1,10,30,40,4,contracts::Side::Buy}));
@@ -118,7 +121,7 @@ int main() {
   a.command.intent.open_quantity_lots=1;
   a.command.reservation_id=502;
   a.prepared_status=trading_sim::RiskOmsStatusV1::Ready;
-  a.prospective_token=602;
+  a.prospective_token=2;
   {
     ems::Gro2WalV1 wal(outbox_path);
     assert(wal.healthy());
@@ -130,7 +133,7 @@ int main() {
     ready.fields[4]=401; ready.fields[5]=1;
     ready.fields[6]=501; ready.fields[7]=30;
     ready.fields[8]=40; ready.fields[9]=2;
-    ready.fields[10]=601; ready.fields[11]=1;
+    ready.fields[10]=1; ready.fields[11]=1;
     ready.fields[12]=100;
     ready.fields[34]=manifest->generation();
     ready.fields[35]=manifest_file.first;
@@ -239,7 +242,7 @@ int main() {
     assert(ack && anchor.witness_write(*ack));
   }
   {
-    trading_sim::PreallocatedRiskOmsV1 valid_state(1,1,3,3,5,601,2,1);
+    trading_sim::PreallocatedRiskOmsV1 valid_state(1,1,3,3,5,1,2,1);
     assert(valid_state.preload_limit({1,10,40},2));
     assert(valid_state.preload_order(
         {1,401,1,10,30,40,4,contracts::Side::Buy}));
@@ -271,7 +274,7 @@ int main() {
   }
   const auto expect_replay_mismatch=[&](
       const execution_projection::PartitionStorageConfigV1& replay_config) {
-    trading_sim::PreallocatedRiskOmsV1 replay_state(1,1,3,3,5,601,2,1);
+    trading_sim::PreallocatedRiskOmsV1 replay_state(1,1,3,3,5,1,2,1);
     assert(replay_state.preload_limit({1,10,40},2));
     assert(replay_state.preload_order(
         {1,401,1,10,30,40,4,contracts::Side::Buy}));
@@ -322,15 +325,60 @@ int main() {
   reverse.source_key={1,90,70,42,703};
   reverse.target_source_key={1,90,70,42,701};
   const auto correction_path=dir/"correction.gtc";
+  const auto correction_checkpoint_path=dir/"correction.gtr";
+  const auto risk_path=dir/"risk.grk";
+  const auto oms_path=dir/"orders.omj";
   {
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
         ingress_file);
-    execution::DurableCorrectionJournalV2 corrections(correction_path);
+    oms::DurableReservationLedger oms(oms_path);
+    risk::DurableQuantityRiskLedgerV1 risk(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::CreateIfMissing,
+        std::vector<const execution::ExecutionIngressJournal*>{&ingress});
+    assert(oms.healthy() && risk.healthy() && risk.set_limit({1,10,40},2));
+    assert(oms.add({1,401,1,10,30,40,4,contracts::Side::Buy})==oms::Status::Ok);
+    const auto first_admission=risk.admit(101,admit_a.intent);
+    assert(first_admission.admission && first_admission.admission->token==1);
+    assert(risk.bind_route(1,401,1,501));
+    assert(oms.reserve_external(201,1,401,1,501,2)==oms::Status::Ok);
+    const auto original=ingress.ledger().find({1,90,70,701});
+    assert(original);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,ingress,1,501,204,*original)==
+        risk::FillReconcileStatusV1::Applied);
+    const auto second_admission=risk.admit(102,a.command.intent);
+    assert(second_admission.admission && second_admission.admission->token==2);
+    assert(risk.bind_route(2,401,1,502));
+    assert(oms.reserve_external(211,1,401,1,502,1)==oms::Status::Ok);
+    assert(oms.request_cancel_external(202,1,502)==oms::Status::Ok);
+    assert(risk.register_cancel(2,205,recovered_cancel,oms,ingress));
+    assert(oms.confirm_cancel_external_v2(205,recovered_cancel)==oms::Status::Ok);
+    assert(risk.transfer_cancel(2,recovered_cancel,ingress)==
+           risk::CancelStatusV1::Applied);
     assert(ingress.commit_raw_correction(reverse).ack==
            execution::AckLevel::DurableCommitted);
-    assert(corrections.commit(reverse)==
-           execution::CorrectionStatusV2::DurableCommitted);
+    execution::CorrectionFileIdentityV2 correction_file{};
+    {
+      execution::DurableCorrectionJournalV2 created(correction_path);
+      assert(created.commit(reverse)==
+             execution::CorrectionStatusV2::DurableCommitted);
+      const auto identity=created.file_identity();
+      assert(identity);
+      correction_file=*identity;
+    }
+    execution::DurableCorrectionJournalV2 corrections(
+        correction_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        correction_file);
+    const auto correction_binding=execution_flow::bind_correction_file(
+        {reverse.target,reverse.target_source_key,reverse.source_key,901,203},
+        corrections);
+    assert(correction_binding);
+    execution_flow::DurableCorrectionRecoveryV2 correction_checkpoint(
+        correction_checkpoint_path,*correction_binding);
+    assert(risk::ExternalCorrectionReconcilerV1::reconcile(
+        risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
+        *original,reverse)==risk::CorrectionReconcileStatusV1::Applied);
     assert(ingress.classify_raw_correction(reverse,corrections)==
            execution::RawCorrectionClassificationStatusV1::Classified);
   }
@@ -338,11 +386,18 @@ int main() {
   const auto run_corrected=[&](bool authorize,std::uint64_t token,
                                unsigned revoke_after_checks,Recovery expected,
                                bool revoke_after_activation=false,
-                               bool revoke_before_completion=false) {
+                               bool revoke_before_completion=false,
+                               bool use_durable_verifier=false) {
     auto corrected_config=valid_config;
     unsigned verification_calls{};
     std::atomic<bool> revoked{false};
-    if (authorize) {
+    if (use_durable_verifier) {
+      corrected_config.make_recovered_cancel_verifier={};
+      corrected_config.make_recovered_evidence_verifiers=
+          execution_projection::make_durable_recovery_verifiers_factory_v1(
+              *manifest,registry,risk_path,oms_path,
+              {{correction_path,correction_checkpoint_path}});
+    } else if (authorize) {
       corrected_config.make_recovered_correction_verifier=
           [&](const execution::ExecutionIngressJournal& source) {
         assert(std::this_thread::get_id()!=owner_thread);
@@ -360,7 +415,7 @@ int main() {
         };
       };
     }
-    trading_sim::PreallocatedRiskOmsV1 state(1,1,3,3,5,601,2,1);
+    trading_sim::PreallocatedRiskOmsV1 state(1,1,3,3,5,1,2,1);
     assert(state.preload_limit({1,10,40},2));
     assert(state.preload_order({1,401,1,10,30,40,4,contracts::Side::Buy}));
     assert(state.seal());
@@ -379,7 +434,8 @@ int main() {
         registry,*manifest);
     assert(runner.recover()==expected);
     if (expected==Recovery::Ready) {
-      assert(verification_calls==3 && state.position_lots(1,10,40)==0 &&
+      assert((use_durable_verifier || verification_calls==3) &&
+             state.position_lots(1,10,40)==0 &&
              state.reserved_lots({1,10,40})==3 &&
              state.hold_view(1,501)->lots==2 &&
              state.order_view(1,401)->executed==0 &&
@@ -402,12 +458,25 @@ int main() {
     }
     storage.stop();
   };
-  run_corrected(false,601,0,Recovery::SourceUnavailable);
+  run_corrected(false,1,0,Recovery::SourceUnavailable);
   run_corrected(true,999,0,Recovery::ReplayMismatch);
-  run_corrected(true,601,1,Recovery::ActivationFailed);
-  run_corrected(true,601,2,Recovery::ActivationFailed);
-  run_corrected(true,601,0,Recovery::Ready,true);
-  run_corrected(true,601,0,Recovery::Ready,false,true);
+  run_corrected(true,1,1,Recovery::ActivationFailed);
+  run_corrected(true,1,2,Recovery::ActivationFailed);
+  run_corrected(true,1,0,Recovery::Ready,false,false,true);
+  const auto moved_checkpoint=dir/"unavailable-correction.gtr";
+  std::filesystem::rename(correction_checkpoint_path,moved_checkpoint);
+  run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true);
+  assert(!std::filesystem::exists(correction_checkpoint_path));
+  std::filesystem::rename(moved_checkpoint,correction_checkpoint_path);
+  const auto moved_journal=dir/"original-correction.gtc";
+  std::filesystem::rename(correction_path,moved_journal);
+  std::filesystem::copy_file(moved_journal,correction_path);
+  run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true);
+  std::filesystem::remove(correction_path);
+  std::filesystem::rename(moved_journal,correction_path);
+  run_corrected(true,1,0,Recovery::Ready,false,false,true);
+  run_corrected(true,1,0,Recovery::Ready,true);
+  run_corrected(true,1,0,Recovery::Ready,false,true);
   {
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,

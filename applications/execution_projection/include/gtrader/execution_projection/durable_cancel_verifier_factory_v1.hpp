@@ -1,9 +1,10 @@
 #pragma once
 
-#include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 
 #include <filesystem>
+#include <vector>
 
 namespace gtrader::execution_projection {
 
@@ -16,5 +17,20 @@ make_durable_cancel_verifier_factory_v1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,
     std::filesystem::path oms_path);
+
+struct DurableCorrectionRecoveryLocationV1 {
+  std::filesystem::path journal_path;
+  std::filesystem::path checkpoint_path;
+};
+
+// Recovery uses exactly the configured GTC2/GTR2 files and borrows Ingress
+// from the calling worker. Cancel and correction share the same Risk/OMS
+// writer locks. All locations required by the Risk log must be provided.
+[[nodiscard]] RecoveredEvidenceVerifiersFactoryV1
+make_durable_recovery_verifiers_factory_v1(
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    std::filesystem::path risk_path,std::filesystem::path oms_path,
+    std::vector<DurableCorrectionRecoveryLocationV1> corrections);
 
 } // namespace gtrader::execution_projection

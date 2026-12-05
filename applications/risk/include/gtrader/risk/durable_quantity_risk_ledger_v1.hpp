@@ -221,7 +221,8 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       RiskJournalOpenModeV1 mode,
-      const std::vector<const execution::ExecutionIngressJournal*>& sources);
+      const std::vector<const execution::ExecutionIngressJournal*>& sources,
+      std::vector<RiskCorrectionEvidenceV1> correction_evidence={});
   // The ledger owns an open writer descriptor. Destroy it on the storage
   // worker, outside HotPathIoScopeV1, so closing it cannot release the WAL
   // lease from a business-owner callback.
