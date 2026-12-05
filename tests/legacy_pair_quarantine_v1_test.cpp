@@ -269,9 +269,20 @@ int main() {
     duplicate.write(inventory_bytes.data(),
         static_cast<std::streamsize>(inventory_bytes.size()));
   }
-  execution_flow::LegacyPairQuarantineReaderV1 duplicate_reader(
-      duplicate_inventory_path);
-  assert(!duplicate_reader.healthy());
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 duplicate_reader(
+        duplicate_inventory_path);
+    assert(!duplicate_reader.healthy() && duplicate_reader.entries().empty());
+  }
+  {
+    execution_flow::LegacyPairQuarantineV1 duplicate_writer(
+        duplicate_inventory_path);
+    assert(!duplicate_writer.healthy() && duplicate_writer.entries().empty());
+    assert(duplicate_writer.quarantine(pair_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::IoError);
+    assert(std::filesystem::file_size(duplicate_inventory_path)==
+           2*inventory_bytes.size());
+  }
   const auto replacement_test_path=directory/"reader-replacement.lpq";
   const auto moved_replacement_test_path=
       directory/"reader-replacement-moved.lpq";
