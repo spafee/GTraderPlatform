@@ -100,6 +100,13 @@ using RecoveredCorrectionVerifierV1=std::function<
         const execution::ExecutionCorrectionV2&)>;
 using RecoveredCorrectionVerifierFactoryV1=std::function<
     RecoveredCorrectionVerifierV1(const execution::ExecutionIngressJournal&)>;
+struct RecoveredEvidenceVerifiersV1 {
+  CancelEvidenceVerifierV1 cancel;
+  RecoveredCorrectionVerifierV1 correction;
+};
+using RecoveredEvidenceVerifiersFactoryV1=std::function<
+    std::optional<RecoveredEvidenceVerifiersV1>(
+        const execution::ExecutionIngressJournal&)>;
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
   trading_sim::Grc2JournalBindingV1 binding{};
@@ -113,6 +120,8 @@ struct PartitionStorageConfigV1 {
   // The factory and its verifier live on the storage worker. The verifier
   // checks durable Risk, OMS and correction evidence on every invocation.
   RecoveredCorrectionVerifierFactoryV1 make_recovered_correction_verifier{};
+  // Opens one shared set of durable ledgers for both operations.
+  RecoveredEvidenceVerifiersFactoryV1 make_recovered_evidence_verifiers{};
 };
 
 // A single background writer owns the active Ingress WAL, immutable GRC1

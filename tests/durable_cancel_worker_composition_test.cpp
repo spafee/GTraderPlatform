@@ -18,12 +18,14 @@ int main() {
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
   const auto ingress_path=dir/"ingress.gtw";
+  const auto sibling_path=dir/"sibling.gtw";
   const auto registry_path=dir/"sources.gts";
   const auto manifest_path=dir/"sources.gtm";
   const auto risk_path=dir/"risk.grk";
   const auto oms_path=dir/"orders.omj";
   const auto wrong_oms_path=dir/"wrong-orders.omj";
   const execution::IngressStreamV1 stream{1,94,11,46};
+  const execution::IngressStreamV1 sibling_stream{1,95,11,46};
   const contracts::ExecutionIntentV1 intent{
       100,1,10,300,7,99,contracts::Side::Buy,100,4,0};
   const contracts::ExternalCancelConfirmedV1 cancel{
@@ -33,9 +35,11 @@ int main() {
   {
     execution::ExecutionIngressJournal ingress(ingress_path,stream);
     execution_flow::DurableIngressSourceRegistry registry(registry_path);
+    execution::ExecutionIngressJournal sibling(sibling_path,sibling_stream);
     assert(ingress.healthy() && registry.register_source(ingress));
+    assert(sibling.healthy() && registry.register_source(sibling));
     assert(execution_flow::DurableSourceManifestV1::publish(
-        manifest_path,1,registry,{stream}));
+        manifest_path,1,registry,{stream,sibling_stream}));
     ingress_file=*ingress.file_identity();
   }
   {
@@ -86,6 +90,11 @@ int main() {
            worker.recovered()[0].cancel==cancel &&
            worker.recovered_cut() &&
            worker.recovered_cut()->prefix.sequence==1);
+    execution::ExecutionIngressJournal sibling(
+        sibling_path,sibling_stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(sibling.healthy());
+    assert(sibling.append_non_economic({1,1,11,95,1,0,0,1}).ack==
+           execution::AckLevel::BusinessApplied);
     worker.stop();
   }
   {

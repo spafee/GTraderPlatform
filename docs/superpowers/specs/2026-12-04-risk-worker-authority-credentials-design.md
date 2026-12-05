@@ -86,6 +86,13 @@ ordered recovery. The worker rechecks the proof before activation and before
 subsequent work. A shared boundary still requires grouped replay. Position
 query and settlement publication require their own combined correction cut.
 
+The durable recovery factory opens one shared Risk and OMS writer for both
+cancel and correction verification. It recovers each configured GTC2 journal
+using the file identity from its GTR2 checkpoint, matches the exact correction
+record, and requires the configured pairs to cover the applied Risk records.
+It releases sibling Ingress writer locks after bootstrapping Risk, retaining
+the active Ingress borrow and correction handles needed by that worker.
+
 ## GRC2 Position Query Slice (2026-12-05)
 
 `Grc2CommitGateV1::query_position` is a read-only, owner-thread query over a

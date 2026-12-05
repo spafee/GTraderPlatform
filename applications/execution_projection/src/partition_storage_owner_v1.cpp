@@ -220,6 +220,11 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
             trading_sim::valid_grc2_journal_binding(config_.binding) &&
             (!config_.make_recovered_cancel_verifier ||
              !config_.verify_recovered_cancel) &&
+            (!config_.make_recovered_evidence_verifiers ||
+             (!config_.make_recovered_cancel_verifier &&
+              !config_.verify_recovered_cancel &&
+              !config_.make_recovered_correction_verifier &&
+              config_.mode==PartitionStorageOpenModeV1::RecoverExisting)) &&
             valid_capacity(config_.request_capacity) &&
             valid_capacity(config_.completion_capacity) &&
             valid_capacity(config_.recovery_capacity) &&
@@ -722,6 +727,17 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
         config_.make_recovered_correction_verifier)
       correction_verifier=config_.make_recovered_correction_verifier(ingress);
+    if (config_.make_recovered_evidence_verifiers) {
+      auto durable=config_.make_recovered_evidence_verifiers(ingress);
+      if (!durable || !durable->cancel || !durable->correction) {
+        start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+      worker_cancel_verifier=std::move(durable->cancel);
+      correction_verifier=std::move(durable->correction);
+    }
     const auto ingress_file=ingress.file_identity();
     if (!ingress_file || ingress_file->device!=genesis.file.device ||
         ingress_file->inode!=genesis.file.inode ||
