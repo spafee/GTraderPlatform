@@ -23,6 +23,7 @@
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/source_bound_unix_receiver_v1.hpp>
 
@@ -146,22 +147,24 @@ void with_in_place_change(const std::filesystem::path& path,
 }
 enum class TraceWindowKind : std::size_t {
   ClassifiedProjection,Grc2Submit,Grc2Completion,
-  RouteReady,RouteClaim,RouteBackpressure
+  RouteReady,RouteClaim,RouteBackpressure,ScheduledCausalTick
 };
-constexpr std::array<std::string_view,6> trace_begins{
+constexpr std::array<std::string_view,7> trace_begins{
     "GTRADER_HOT_BEGIN:classified_projection\n",
     "GTRADER_HOT_BEGIN:grc2_submit\n",
     "GTRADER_HOT_BEGIN:grc2_completion\n",
     "GTRADER_HOT_BEGIN:route_ready\n",
     "GTRADER_HOT_BEGIN:route_claim\n",
-    "GTRADER_HOT_BEGIN:route_backpressure\n"};
-constexpr std::array<std::string_view,6> trace_ends{
+    "GTRADER_HOT_BEGIN:route_backpressure\n",
+    "GTRADER_HOT_BEGIN:scheduled_causal_tick\n"};
+constexpr std::array<std::string_view,7> trace_ends{
     "GTRADER_HOT_END:classified_projection\n",
     "GTRADER_HOT_END:grc2_submit\n",
     "GTRADER_HOT_END:grc2_completion\n",
     "GTRADER_HOT_END:route_ready\n",
     "GTRADER_HOT_END:route_claim\n",
-    "GTRADER_HOT_END:route_backpressure\n"};
+    "GTRADER_HOT_END:route_backpressure\n",
+    "GTRADER_HOT_END:scheduled_causal_tick\n"};
 class TraceHotWindow {
   bool enabled_{std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr};
   std::size_t index_{};
@@ -240,6 +243,48 @@ enum class WorkerFlow {
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 
+class ScheduledCausalOwner {
+  using SchedulerStatus=runtime::PartitionSchedulerStatusV1;
+  static constexpr runtime::PartitionKeyV1 causal_key{1,7},second_key{1,8};
+  runtime::InMemoryPartitionExecutorV1 second_executor_{1,8,20,1,2};
+  std::size_t second_commits_{};
+  runtime::InMemoryPartitionEventLoopV1 second_loop_{
+      second_executor_,{this,
+        [](void*,const runtime::EventEnvelopeV1&) noexcept {
+          return runtime::PartitionPrepareStatusV2::Ready;
+        },
+        [](void* context,const runtime::EventEnvelopeV1&) noexcept {
+          ++static_cast<ScheduledCausalOwner*>(context)->second_commits_;
+        }},
+      std::array{runtime::CompletionPortV1{nullptr,
+        [](void*) noexcept { return runtime::CompletionPollStatusV1::Empty; },
+        [](void*) noexcept { return true; }}}};
+  runtime::InMemoryPartitionSchedulerV1 scheduler_{2};
+public:
+  explicit ScheduledCausalOwner(
+      execution_projection::OwnerCausalExecutionLoopV1& causal) {
+    assert(causal.register_with(scheduler_)==SchedulerStatus::Ready);
+    assert(second_executor_.bind_producer() && second_loop_.bind_owner());
+    assert(scheduler_.register_loop(second_loop_)==SchedulerStatus::Ready);
+    assert(second_executor_.try_submit({1,1,8,20,1})==
+           runtime::PartitionSubmitStatusV1::Accepted);
+  }
+
+  void request_stop() {
+    assert(scheduler_.request_stop(causal_key)==SchedulerStatus::Ready);
+    assert(scheduler_.request_stop(second_key)==SchedulerStatus::Ready);
+  }
+
+  runtime::EventLoopTickResultV1 tick() {
+    std::array<runtime::PartitionVisitV1,2> visits{};
+    const auto round=scheduler_.run(visits);
+    assert(round.status==SchedulerStatus::Ready && round.visited==2);
+    assert(visits[0].key==causal_key && visits[1].key==second_key);
+    assert(second_commits_==1);
+    return visits[0].tick;
+  }
+};
+
 void owner_causal_execution_flow(
     execution_projection::Grc2CommitGateV1& gate,
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
@@ -298,25 +343,40 @@ void owner_causal_execution_flow(
     assert(!storage.try_poll() && !projection.applied_cut() && !gateway.try_poll());
     return;
   }
+  if (scenario==WorkerFlow::OwnerSuccess) {
+    runtime::InMemoryPartitionExecutorV1 wrong_partition(1,8,20,1,2);
+    OwnerCausalExecutionLoopV1 mismatch(wrong_partition,gate,storage,gateway,
+        projection,classified,commands);
+    assert(mismatch.bind_owner());
+    runtime::InMemoryPartitionSchedulerV1 scheduler(1);
+    assert(mismatch.register_with(scheduler)==
+           runtime::PartitionSchedulerStatusV1::InvalidLoop);
+  }
   if (scenario==WorkerFlow::OwnerRecovery) {
     OwnerCausalExecutionLoopV1 premature(executor,gate,storage,gateway,
         projection,std::nullopt,commands);
     assert(!premature.bind_owner() && !storage.try_poll());
   }
   assert(loop.bind_owner());
+  ScheduledCausalOwner schedule(loop);
+  assert(loop.tick().status==Tick::Scheduled);
   auto altered=first;
   ++altered.causation_id;
   assert(loop.try_submit(altered)==Submit::InvalidEnvelope);
   assert(loop.try_submit(first)==Submit::Accepted);
   assert(loop.try_submit(second)==Submit::Accepted);
-  assert(loop.request_stop());
+  schedule.request_stop();
   assert(loop.try_submit(first)==Submit::Closed);
   if (scenario==WorkerFlow::OwnerRevokedHandoff)
     pause_ingress_handoff.store(true,std::memory_order_release);
   const auto tick_without_allocations=[&] {
     owner_allocations=0;
     count_owner_allocations=true;
-    const auto result=loop.tick();
+    const auto result=[&] {
+      if (scenario!=WorkerFlow::OwnerSuccess) return schedule.tick();
+      const TraceHotWindow trace(TraceWindowKind::ScheduledCausalTick);
+      return schedule.tick();
+    }();
     count_owner_allocations=false;
     assert(owner_allocations==0);
     return result;
@@ -788,10 +848,11 @@ resume_causal_execution_flow(
           std::span<const CausalSimulationCorrectionV1>(corrections) :
           std::span<const CausalSimulationCorrectionV1>{});
   assert(loop.bind_owner());
+  ScheduledCausalOwner schedule(loop);
   if (!live) {
     assert(loop.try_submit(replay_event)==Submit::Accepted);
     const auto replayed=wait_for<bool>([&]() -> std::optional<bool> {
-      assert(loop.tick().status!=Tick::Faulted);
+      assert(schedule.tick().status!=Tick::Faulted);
       if (loop.completed_commands()==1) return true;
       return std::nullopt;
     });
@@ -803,7 +864,7 @@ resume_causal_execution_flow(
            projection.applied_cut()->source.prefix.sequence==2);
     assert(loop.try_submit(rejected_event)==Submit::Accepted);
     assert(wait_for<bool>([&]() -> std::optional<bool> {
-      assert(loop.tick().status!=Tick::Faulted);
+      assert(schedule.tick().status!=Tick::Faulted);
       if (loop.completed_commands()==2) return true;
       return std::nullopt;
     }));
@@ -822,7 +883,7 @@ resume_causal_execution_flow(
     assert(trace_risk_owner(trace_fill,"live_fill_owner",[&] {
       assert(enqueue.measure([&] { return loop.try_submit(new_event); })==Submit::Accepted);
       return wait_for<bool>([&]() -> std::optional<bool> {
-        assert(loop.tick().status!=Tick::Faulted);
+        assert(schedule.tick().status!=Tick::Faulted);
         return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
       },false);
     },true));
@@ -844,7 +905,7 @@ resume_causal_execution_flow(
   assert(loop.try_submit(new_event)==Submit::Accepted);
   if (revoke_fill) {
     assert(wait_for<bool>([&]() -> std::optional<bool> {
-      assert(loop.tick().status!=Tick::Faulted);
+      assert(schedule.tick().status!=Tick::Faulted);
       return entered_fill_handoff.load(std::memory_order_acquire) ?
           std::optional{true} : std::nullopt;
     }));
@@ -862,7 +923,7 @@ resume_causal_execution_flow(
       return storage.faulted() ? std::optional{true} : std::nullopt;
     }));
     assert(wait_for<bool>([&]() -> std::optional<bool> {
-      return loop.tick().status==Tick::Faulted ? std::optional{true} : std::nullopt;
+      return schedule.tick().status==Tick::Faulted ? std::optional{true} : std::nullopt;
     }));
     assert(state.position_lots(1,10,99)==4 &&
            gate.query_position({1,10,99}).status==Grc2PositionQueryStatusV1::SourceUnavailable);
@@ -874,7 +935,7 @@ resume_causal_execution_flow(
   }
   if (interrupt_fill || interrupt_intent || missing_hold || exhausted) {
     assert(wait_for<bool>([&]() -> std::optional<bool> {
-      return loop.tick().status==Tick::Faulted ? std::optional{true} : std::nullopt;
+      return schedule.tick().status==Tick::Faulted ? std::optional{true} : std::nullopt;
     }));
     assert(state.position_lots(1,10,99)==4);
     storage.stop();
@@ -896,9 +957,9 @@ resume_causal_execution_flow(
     assert(oms.command_id_used(1,fill_command)==false && evidence);
     return *evidence;
   }
-  if (!verify_durable_fill) assert(loop.request_stop());
+  if (!verify_durable_fill) schedule.request_stop();
   assert(wait_for<bool>([&]() -> std::optional<bool> {
-    const auto result=loop.tick().status;
+    const auto result=schedule.tick().status;
     assert(result!=Tick::Faulted);
     if (verify_durable_fill ? loop.completed_commands()==1 : result==Tick::Stopped)
       return true;
@@ -917,9 +978,9 @@ resume_causal_execution_flow(
            evidence->positions().front().lots==4);
   if (verify_durable_fill) {
     assert(loop.try_submit(correction_command)==Submit::Accepted);
-    assert(loop.request_stop());
+    schedule.request_stop();
     assert(wait_for<bool>([&]() -> std::optional<bool> {
-      const auto result=loop.tick().status;
+      const auto result=schedule.tick().status;
       assert(result!=Tick::Faulted);
       return result==Tick::Stopped ? std::optional{true} : std::nullopt;
     }));

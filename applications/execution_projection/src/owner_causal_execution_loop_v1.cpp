@@ -135,6 +135,14 @@ bool OwnerCausalExecutionLoopV1::bind_owner() noexcept {
       loop_.bind_owner();
 }
 
+runtime::PartitionSchedulerStatusV1 OwnerCausalExecutionLoopV1::register_with(
+    runtime::InMemoryPartitionSchedulerV1& scheduler) noexcept {
+  const runtime::PartitionKeyV1 source{stream_.tenant_id,stream_.partition_key};
+  if (!valid_ || loop_.partition_key()!=source)
+    return runtime::PartitionSchedulerStatusV1::InvalidLoop;
+  return scheduler.register_loop(loop_);
+}
+
 runtime::PartitionSubmitStatusV1 OwnerCausalExecutionLoopV1::try_submit(
     const runtime::EventEnvelopeV1& event) noexcept {
   using Status=runtime::PartitionSubmitStatusV1;
