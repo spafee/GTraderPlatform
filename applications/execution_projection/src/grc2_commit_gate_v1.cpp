@@ -259,6 +259,58 @@ Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
   return {Grc2GateCompletionStatusV1::BusinessApplied,business,ack,permit};
 }
 
+PartitionStorageSubmitStatusV1 Grc2CommitGateV1::submit_correction(
+    const execution::ExecutionCorrectionV2& event,std::uint64_t risk_token) noexcept {
+  using Submit=PartitionStorageSubmitStatusV1;
+  if (owner_!=std::this_thread::get_id()) return Submit::WrongThread;
+  if (!initialized_ || faulted_ || !storage_.owner_ready()) return Submit::NotReady;
+  if (pending_ || storage_.ingress_handoff_pending()) return Submit::Backpressure;
+  runtime::HotPathIoScopeV1 scope;
+  trading_sim::Grc2IngressCutV1 cut{};
+  if (!risk_token || !matches_current_cut(projection_.applied_cut(),cut))
+    return Submit::Invalid;
+  const auto prepared=state_.prepare_correction(event,risk_token);
+  if (prepared.status()!=trading_sim::CorrectionApplyStatusV1::Ready &&
+      prepared.status()!=trading_sim::CorrectionApplyStatusV1::Replay)
+    return Submit::Invalid;
+  return storage_.try_submit_correction(event,cut,projection_.authority_generation());
+}
+
+ApplyIngressResultV1 Grc2CommitGateV1::on_correction_completion(
+    std::uint64_t event_id) noexcept {
+  if (owner_!=std::this_thread::get_id())
+    return {ApplyIngressStatusV1::WrongThread,{},{}};
+  runtime::HotPathIoScopeV1 scope;
+  const auto& polled=storage_.handoff_polled_;
+  if (!polled || polled->request_id!=event_id ||
+      polled->kind!=PartitionStorageRequestKindV1::CorrectionIngress)
+    return {ApplyIngressStatusV1::Unavailable,{},{}};
+  const auto completion=*polled;
+  using Status=PartitionStorageCompletionStatusV1;
+  if (completion.revocation) {
+    if (!projection_.revoke_authority(*completion.revocation)) fail();
+    if (!storage_.finish_handoff(event_id,false)) fail();
+    return {ApplyIngressStatusV1::RevokedCredential,{},{}};
+  }
+  if (completion.status!=Status::IngressApplied) {
+    if (!storage_.finish_handoff(event_id,false)) fail();
+    return {completion.status==Status::IngressReplay ? ApplyIngressStatusV1::Replay :
+              ApplyIngressStatusV1::Unavailable,{},projection_.applied_cut()};
+  }
+  if (!completion.resolved || !completion.correction_evidence ||
+      !storage_.claim_handoff()) {
+    if (!storage_.finish_handoff(event_id,false)) fail();
+    return {ApplyIngressStatusV1::Unavailable,{},{}};
+  }
+  const auto applied=projection_.apply(*completion.resolved,completion.authority_generation,
+                                       completion.correction_evidence);
+  if (applied.status==ApplyIngressStatusV1::Applied)
+    state_.unbound_correction_applied_=false;
+  if (!storage_.finish_handoff(event_id,applied.status==ApplyIngressStatusV1::Applied))
+    fail();
+  return applied;
+}
+
 Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
     risk::QuantityRiskScopeV1 scope,
     std::optional<AppliedIngressCutV1> expected_cut) const noexcept {
@@ -266,10 +318,10 @@ Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
     return {Grc2PositionQueryStatusV1::WrongThread,{}};
   if (!initialized_ || faulted_)
     return {Grc2PositionQueryStatusV1::NotReady,{}};
-  if (pending_)
-    return {Grc2PositionQueryStatusV1::Pending,{}};
-  if (!storage_.owner_ready())
+  if (!storage_.owner_ready() || storage_.stopping())
     return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
+  if (pending_ || storage_.ingress_handoff_pending())
+    return {Grc2PositionQueryStatusV1::Pending,{}};
   // Volatile corrections invalidate the recovered publication evidence.
   if (state_.unbound_correction_applied_)
     return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
@@ -297,9 +349,9 @@ Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
   snapshot.grc2_device=file_device_;
   snapshot.grc2_inode=file_inode_;
   snapshot.grc2_prefix_crc32=~crc_running_;
-  if (recovered_corrections_) {
+  if (projection_.correction_snapshot_) {
     snapshot.scope=Grc2PositionSnapshotScopeV1::SingleIngressGrc2WithVerifiedCorrections;
-    snapshot.corrections=recovered_corrections_;
+    snapshot.corrections=projection_.correction_snapshot_;
   }
   return {Grc2PositionQueryStatusV1::Available,snapshot};
 }

@@ -8,6 +8,7 @@ business owner's windows.
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,9 @@ EXPECTED_WINDOWS = (
     "classified_projection", "grc2_submit", "grc2_completion",
     "route_ready", "route_claim", "route_backpressure",
 )
+SCHEDULED_WINDOWS = ("scheduled_causal_tick",)
+INGRESS_WAL_SYNC = re.compile(r"^(?:fsync|fdatasync)\(\d+<[^>]+/fills\.gtw>\) = 0$")
+STDERR_DESCRIPTOR = re.compile(r"^write\(2<[^>]*>, ")
 
 
 class TraceViolation(RuntimeError):
@@ -31,15 +35,19 @@ def marker_line(kind, label):
     return f'write(2, "{message}\\n", {size}) = {size}'
 
 
-def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS):
+def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False):
     if not paths:
         raise TraceViolation("missing per-thread trace files")
     completed = []
     owner_path = None
+    sync_threads = set()
     for path in paths:
         inside = None
         for line_number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if scheduled and INGRESS_WAL_SYNC.fullmatch(line):
+                sync_threads.add(path)
             if "GTRADER_HOT_" in line:
+                line = STDERR_DESCRIPTOR.sub("write(2, ", line)
                 if owner_path is None:
                     owner_path = path
                 elif owner_path != path:
@@ -47,9 +55,9 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS):
                         f"markers span owner threads {owner_path.name} and {path.name}"
                     )
                 if inside is None:
-                    if len(completed) >= len(expected_windows):
+                    if not scheduled and len(completed) >= len(expected_windows):
                         raise TraceViolation(f"unexpected extra window at {path}:{line_number}")
-                    label = expected_windows[len(completed)]
+                    label = SCHEDULED_WINDOWS[0] if scheduled else expected_windows[len(completed)]
                     if line != marker_line("BEGIN", label):
                         raise TraceViolation(f"malformed or out-of-order begin at {path}:{line_number}: {line}")
                     inside = label
@@ -66,14 +74,18 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS):
                 )
         if inside is not None:
             raise TraceViolation(f"unfinished owner window in {path}")
-    if len(completed) != len(expected_windows):
+    if scheduled and len(completed) < 2:
+        raise TraceViolation("missing repeated scheduled causal owner windows")
+    if not scheduled and len(completed) != len(expected_windows):
         raise TraceViolation(
             f"expected exact windows {expected_windows}, found {tuple(completed)}"
         )
+    if scheduled and not sync_threads.difference({owner_path}):
+        raise TraceViolation("missing successful fills.gtw sync on a non-owner thread")
     return len(completed)
 
 
-def run_trace(binary, inject):
+def run_trace(binary, inject, scheduled=False):
     strace = shutil.which("strace")
     if not strace:
         raise TraceViolation("strace is required; no trace was run")
@@ -89,24 +101,29 @@ def run_trace(binary, inject):
             environment.pop("GTRADER_TRACE_HOT_PATH_INJECT_IO", None)
         command = [
             strace, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-            "-e", "trace=%file,%desc", str(binary),
+            "-e", "trace=%file,%desc,futex" if scheduled else "trace=%file,%desc",
+            str(binary),
         ]
+        if scheduled:
+            command.insert(1, "-yy")
+            command.append("owner-loop")
         result = subprocess.run(command, env=environment, capture_output=True,
                                 text=True, timeout=60)
         if result.returncode:
             raise TraceViolation(
                 f"fixture/strace exited {result.returncode}: {result.stderr[-1000:]}"
             )
-        return check_trace_files(sorted(prefix.parent.glob("trace.*")))
+        return check_trace_files(sorted(prefix.parent.glob("trace.*")), scheduled=scheduled)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--inject", action="store_true")
+    parser.add_argument("--scheduled", action="store_true")
     args = parser.parse_args()
     try:
-        windows = run_trace(args.binary, args.inject)
+        windows = run_trace(args.binary, args.inject, args.scheduled)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1

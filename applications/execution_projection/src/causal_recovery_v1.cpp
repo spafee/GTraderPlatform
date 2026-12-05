@@ -188,6 +188,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
     grc1_worker_.stop();
     if (!projection_.begin_recovery())
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
+    if (!storage_.config_.route)
+      storage_.recovery_legacy_outbox_path_=outbox_path_;
     if (storage_.start()!=PartitionStorageStartStatusV1::RecoveryRequired)
       return abort(CausalRecoveryStatusV1::SourceUnavailable);
     const auto events=storage_.recovered_ingress();
@@ -221,9 +223,11 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
             economic_seen=economic_seen || event.economic;
           std::optional<ems::DurableGrc1RouteOutboxV1> outbox;
           if (economic_seen) {
-            storage_.recovered_legacy_route_current_=
-                storage_.capture_legacy_route_file(outbox_path_);
-            if (!storage_.recovered_legacy_route_current_) {
+            if (!storage_.recovered_legacy_route_current_)
+              storage_.recovered_legacy_route_current_=
+                  storage_.capture_legacy_route_file(outbox_path_);
+            if (!storage_.recovered_legacy_route_current_ ||
+                !storage_.recovered_legacy_route_current_()) {
               resolved_ok=false;
               return;
             }
@@ -373,7 +377,9 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
     if (capture_settlement && !seal_settlement_evidence(final_cut,correction_publication))
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
     if (correction_publication) {
-      grc2_gate_.recovered_corrections_=std::move(correction_publication);
+      // Retain the startup snapshot through live owner replacements.
+      projection_.startup_corrections_=correction_publication;
+      projection_.correction_snapshot_=std::move(correction_publication);
       state_.unbound_correction_applied_=false;
     }
     recovered_permits_=std::move(recovered_permits);

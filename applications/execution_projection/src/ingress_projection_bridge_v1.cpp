@@ -114,13 +114,22 @@ bool ResolvedIngressEventV1::same_authority(
          (!trade_ || same_trade(*trade_,*other.trade_));
 }
 
-bool BackgroundIngressResolverV1::admits_grc2_trade(
-    const execution::TradeReportV1& report) const {
+std::optional<trading_sim::BoundTradeV1> BackgroundIngressResolverV1::bind_candidate_trade(
+    const execution::TradeReportV1& report,
+    const execution::AsyncIngressSourceCutV1* witnessed_prefix) const {
   if (!grc2_outbox_ || thread_!=std::this_thread::get_id() ||
-      runtime::HotPathIoScopeV1::active()) return false;
-  const auto plan=grc2_outbox_->session_bound_unknown_plan_for_candidate(
-      report.envelope);
-  return plan && matches_plan(report,*plan);
+      runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto plan=witnessed_prefix ? grc2_outbox_->session_bound_unknown_plan(
+      report.envelope.correlation_id,*witnessed_prefix,
+      report.envelope.producer_sequence,nullptr,true) :
+      grc2_outbox_->session_bound_unknown_plan_for_candidate(report.envelope);
+  if (!plan || !matches_plan(report,*plan)) return std::nullopt;
+  const auto& key=report.envelope;
+  return trading_sim::BoundTradeV1{
+      report,plan->plan_id,plan->expected_venue_session_id,
+      plan->risk_token,plan->reservation_id,
+      {key.tenant_id,key.producer_id,key.partition_key,
+       grc2_outbox_->ingress_.stream().epoch,key.event_id}};
 }
 
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
@@ -254,6 +263,14 @@ bool AppliedIngressProjectionV1::matches_genesis(
          !genesis.byte_size && !genesis.prefix_crc32;
 }
 
+trading_sim::TradeApplyStatusV1 AppliedIngressProjectionV1::preflight_trade(
+    const trading_sim::BoundTradeV1& trade) const noexcept {
+  runtime::HotPathIoScopeV1 scope;
+  if (owner_!=std::this_thread::get_id() || authority_revoked_ || recovering_)
+    return trading_sim::TradeApplyStatusV1::Invalid;
+  return state_.prepare_trade(trade).status();
+}
+
 ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     const ResolvedIngressEventV1& event) noexcept {
   // The compatibility path is the initial authority only. It must never
@@ -278,7 +295,8 @@ bool AppliedIngressProjectionV1::revoke_authority(
 
 ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     const ResolvedIngressEventV1& event,
-    std::uint64_t credential_generation) noexcept {
+    std::uint64_t credential_generation,
+    const std::shared_ptr<const CausalCorrectionEvidenceV1>& correction_snapshot) noexcept {
   if (owner_!=std::this_thread::get_id() ||
       event.resolver_thread_==owner_)
     return {ApplyIngressStatusV1::WrongThread,{},{}};
@@ -326,7 +344,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
         status!=trading_sim::CancelApplyStatusV1::Replay)
       return {ApplyIngressStatusV1::Unavailable,{}, {}};
   } else if (event.correction_) {
-    if (!recovering_ || !event.correction_risk_token_ ||
+    if ((!recovering_ && !event.correction_publication_) || !event.correction_risk_token_ ||
         !event.correction_oms_command_)
       return {ApplyIngressStatusV1::Unavailable,{},{}};
     runtime::HotPathIoScopeV1 owner_scope;
@@ -339,6 +357,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
   sequence_=event_sequence;
+  if (correction_snapshot) correction_snapshot_=correction_snapshot;
   ++generation_;
   if (event_sequence==prefix.sequence) {
     byte_size_=prefix.byte_size;
