@@ -27,6 +27,8 @@ EXPECTED_WINDOWS = {
     "gtrader_grc2_commit_gate_v1_test": {
         "correction_query", "correction_query_unbound"},
     "gtrader_causal_recovery_v1_test": {"verified_correction_query"},
+    "gtrader_grc2_route_outbox_v1_test": {
+        "live_correction_submit", "live_correction_complete", "live_correction_query"},
     "gtrader_current_retirement_view_test": {"baseline_v1_factory"},
     "gtrader_cumulative_baseline_format_v2_test": {"baseline_v2_factory"},
 }
@@ -74,7 +76,23 @@ def is_injected_open(line: str) -> bool:
     return re.match(r'^open(?:at|at2)?\(.*"/dev/null"', line) is not None
 
 
-def run(binary: Path, inject: bool) -> int:
+def require_worker_journal_io(paths: list[Path], owner_tid: Path, journal: str,
+                              require_write: bool = False) -> None:
+    descriptor = r"\d+<[^>]+/" + re.escape(journal) + r">"
+    sync = re.compile(r"^(?:fsync|fdatasync)\(" + descriptor + r"\)\s+=\s+0$", re.M)
+    write = re.compile(r"^(?:write|pwrite64)\(" + descriptor +
+                       r",.*\)\s+=\s+[1-9]\d*$", re.M)
+    for path in paths:
+        if path == owner_tid:
+            continue
+        log = path.read_text(errors="replace")
+        if sync.search(log) and (not require_write or write.search(log)):
+            return
+    operation = "write and sync" if require_write else "sync"
+    raise TraceViolation(f"no successful {journal} {operation} on a non-owner TID")
+
+
+def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
     executable = shutil.which("strace")
     if executable is None:
         raise TraceViolation("strace is required; no trace was run")
@@ -88,16 +106,19 @@ def run(binary: Path, inject: bool) -> int:
             environment["GTRADER_TRACE_INJECT_RISK_IO"] = "1"
         else:
             environment.pop("GTRADER_TRACE_INJECT_RISK_IO", None)
-        fixture_args = [str(binary)]
+        fixture_args = [str(binary), *fixture_args]
         if binary.name in {
             "gtrader_current_retirement_view_test",
             "gtrader_cumulative_baseline_format_v2_test",
         }:
             fixture_args.append("--trace-owner-window")
         trace_filter = "trace=%file,%desc"
-        verified_query = binary.name == "gtrader_causal_recovery_v1_test"
+        correction_journal = {
+            "gtrader_causal_recovery_v1_test": "correction.gtc",
+            "gtrader_grc2_route_outbox_v1_test": "group.gtc",
+        }.get(binary.name)
         trace_options = []
-        if verified_query:
+        if correction_journal:
             trace_filter += ",futex,clock_nanosleep,nanosleep,sched_yield,wait4,waitid"
             trace_options.append("-y")
         result = subprocess.run(
@@ -114,13 +135,9 @@ def run(binary: Path, inject: bool) -> int:
             raise TraceViolation(f"unknown fixture binary: {binary.name}")
         paths = sorted(prefix.parent.glob("trace.*"))
         owner_tid, violation = inspect(paths, expected_windows)
-        if verified_query and not any(
-            re.search(
-                r"^(?:fsync|fdatasync)\(\d+<[^>]+/correction\.gtc>\)\s+=\s+0$",
-                path.read_text(errors="replace"), re.M)
-            for path in paths if path != owner_tid
-        ):
-            raise TraceViolation("no successful correction journal sync on a non-owner TID")
+        if correction_journal:
+            require_worker_journal_io(paths, owner_tid, correction_journal,
+                                      require_write=binary.name=="gtrader_grc2_route_outbox_v1_test")
         if inject:
             if not violation or not is_injected_open(violation[1]):
                 raise TraceViolation("injected open was not detected in owner window")
@@ -141,9 +158,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--inject", action="store_true")
+    parser.add_argument("--fixture-arg", action="append", default=[])
     args = parser.parse_args()
     try:
-        return run(args.binary, args.inject)
+        return run(args.binary, args.inject, args.fixture_arg)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"Durable Risk trace failed: {error}", file=sys.stderr)
         return 1

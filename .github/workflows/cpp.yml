@@ -170,5 +170,20 @@ jobs:
             gtrader_cumulative_baseline_format_v2_test; do
             python3 tools/check_durable_risk_hotpath_trace.py --binary "build/${fixture}"
           done
+      - name: Trace live GRC2 correction owner
+        if: runner.os == 'Linux'
+        run: |
+          fixture=(
+            --binary build/gtrader_grc2_route_outbox_v1_test
+            --fixture-arg owner-promoted-active-correction
+            --fixture-arg build/libgtrader_quote_plugin_matching.so
+            --fixture-arg build/gtrader_quote_plugin_helper_v1
+          )
+          if python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --inject > injected-live-correction-trace.log 2>&1; then
+            cat injected-live-correction-trace.log
+            exit 1
+          fi
+          grep -F 'negative control detected on TID' injected-live-correction-trace.log
+          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}"
       - name: Repeat durable outbox corruption test
         run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure

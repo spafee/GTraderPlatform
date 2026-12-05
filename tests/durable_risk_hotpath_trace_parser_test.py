@@ -12,6 +12,7 @@ from check_durable_risk_hotpath_trace import (
     TraceViolation,
     inspect,
     is_injected_open,
+    require_worker_journal_io,
 )
 
 
@@ -70,6 +71,26 @@ class TraceParserTest(unittest.TestCase):
         second = self.trace(102, [marker("END", "cancel_register")])
         with self.assertRaises(TraceViolation):
             inspect([first, second], {"cancel_register"})
+
+    def test_live_correction_sync_must_succeed_on_a_worker(self):
+        owner = self.trace(101, ["fsync(3</tmp/example/group.gtc>) = 0"])
+        worker = self.trace(102, ["fsync(3</tmp/example/group.gtc>) = -1 EIO"])
+        with self.assertRaisesRegex(TraceViolation, "non-owner TID"):
+            require_worker_journal_io([owner, worker], owner, "group.gtc")
+        worker = self.trace(102, ["fdatasync(3</tmp/example/group.gtc>) = 0"])
+        require_worker_journal_io([owner, worker], owner, "group.gtc")
+
+    def test_live_journal_write_and_sync_must_share_the_worker_tid(self):
+        owner = self.trace(101, [])
+        writer = self.trace(102, ['write(3</tmp/example/group.gtc>, "frame", 5) = 5'])
+        syncer = self.trace(103, ["fsync(3</tmp/example/group.gtc>) = 0"])
+        with self.assertRaisesRegex(TraceViolation, "write and sync"):
+            require_worker_journal_io([owner, writer, syncer], owner, "group.gtc", True)
+        writer = self.trace(102, [
+            'write(3</tmp/example/group.gtc>, "frame", 5) = 5',
+            "fsync(3</tmp/example/group.gtc>) = 0",
+        ])
+        require_worker_journal_io([owner, writer, syncer], owner, "group.gtc", True)
 
     def test_injected_open_matches_only_open_syscalls(self):
         self.assertTrue(is_injected_open('openat(AT_FDCWD, "/dev/null", O_RDONLY) = 3'))

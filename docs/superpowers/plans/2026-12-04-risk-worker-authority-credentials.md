@@ -218,6 +218,11 @@ instead of adding a second mutation path or a correction-specific owner queue.
   on Linux using the existing TID checker with its injected-I/O control.
   Verify durable writes run on the worker. Run full local Debug and Release,
   independent review, exact-head four-matrix CI, and post-merge main CI.
+  The Linux workflow invokes the live promoted-route fixture. It brackets
+  submission, handling the completion and querying Position on the owner.
+  It requires a successful GTC2 write and sync on the same non-owner TID,
+  and checks that an injected owner open is detected. Actual Linux traces
+  remain pending until the workflow runs.
 
 ### Final audit
 

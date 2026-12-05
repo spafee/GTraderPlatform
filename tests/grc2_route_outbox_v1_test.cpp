@@ -99,12 +99,12 @@ namespace {
 thread_local bool count_owner_allocations{};
 thread_local std::size_t owner_allocations{};
 template<class T,class Poll>
-std::optional<T> wait_for(Poll&& poll) {
+std::optional<T> wait_for(Poll&& poll,bool yield=true) {
   const auto deadline=std::chrono::steady_clock::now()+
       std::chrono::seconds(5);
   std::optional<T> value;
   while (!(value=poll()) && std::chrono::steady_clock::now()<deadline)
-    std::this_thread::yield();
+    if (yield) std::this_thread::yield();
   return value;
 }
 std::uint32_t frame_crc(const std::uint8_t* data,std::size_t size) {
@@ -185,6 +185,23 @@ public:
            static_cast<ssize_t>(marker.size()));
   }
 };
+template<typename Action>
+auto trace_live_correction(bool enabled,std::string_view label,Action action,
+                           bool inject=false) {
+  if (!enabled) return action();
+  const auto begin="GTRADER_RISK_BEGIN:"+std::string(label)+"\n";
+  const auto end="GTRADER_RISK_END:"+std::string(label)+"\n";
+  assert(::write(STDERR_FILENO,begin.data(),begin.size())==
+         static_cast<ssize_t>(begin.size()));
+  if (inject && std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
+    const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+    assert(fd>=0 && ::close(fd)==0);
+  }
+  auto result=action();
+  assert(::write(STDERR_FILENO,end.data(),end.size())==
+         static_cast<ssize_t>(end.size()));
+  return result;
+}
 } // namespace
 
 void* operator new(std::size_t size) {
@@ -2093,29 +2110,46 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             executor,recovered_gate,recovered,restarted_gateway,recovered_projection,
             std::nullopt,{},corrections);
         assert(loop.bind_owner());
+        const bool trace_correction=candidate_mode==CandidateMode::PromotedActiveCorrection &&
+            std::getenv("GTRADER_TRACE_DURABLE_RISK");
         pause_worker.store(true,std::memory_order_release);
-        assert(loop.try_submit(owner_event)==runtime::PartitionSubmitStatusV1::Accepted);
-        assert(wait_for<bool>([&]() -> std::optional<bool> {
-          assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
-          return recovered.correction_pending() ? std::optional{true} : std::nullopt;
-        }));
+        const auto wait_for_submission=[&] {
+          assert(loop.try_submit(owner_event)==runtime::PartitionSubmitStatusV1::Accepted);
+          return wait_for<bool>([&]() -> std::optional<bool> {
+            assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+            return recovered.correction_pending() ? std::optional{true} : std::nullopt;
+          },!trace_correction);
+        };
+        assert(trace_live_correction(trace_correction,"live_correction_submit",
+                                     wait_for_submission,true));
         assert(recovered_gate.query_position({1,10,99}).status==Query::Pending);
         assert(recovered_gate.submit_correction(correction,token)==Submit::Backpressure);
         pause_worker.store(false,std::memory_order_release);
-        assert(wait_for<bool>([&]() -> std::optional<bool> {
-          assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
-          return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
+        assert(trace_live_correction(trace_correction,"live_correction_complete",[&] {
+          return wait_for<bool>([&]() -> std::optional<bool> {
+            assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+            return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
+          },!trace_correction);
         }));
         const auto applied=loop.last_completion()->projection;
         assert(applied && applied->status==Apply::Applied && applied->cut &&
                applied->cut->source.prefix.sequence==correction.producer_sequence);
-        const auto corrected=recovered_gate.query_position({1,10,99});
+        const auto corrected=trace_live_correction(trace_correction,
+            "live_correction_query",[&] { return recovered_gate.query_position({1,10,99}); });
         assert(corrected.status==Query::Available && corrected.snapshot &&
                corrected.snapshot->position_lots==static_cast<std::int64_t>(successive ? 2 : corrected_lots) &&
                recovered_state.reserved_lots({1,10,99})==fill->quantity_lots-corrected_lots &&
                corrected.snapshot->corrections &&
                corrected.snapshot->corrections->size()==1 &&
                corrected.snapshot->corrections->front().event().tie()==correction.tie());
+        if (trace_correction) {
+          // End after the live operation so a restart cannot supply the worker sync.
+          recovered.stop();
+          restarted_gateway.stop();
+          assert(!restarted.stop());
+          std::filesystem::remove_all(dir);
+          return;
+        }
         const auto first_proof=corrected.snapshot->corrections->front();
         if (successive && !restart_between_corrections) {
           const runtime::EventEnvelopeV1 ordinary{
