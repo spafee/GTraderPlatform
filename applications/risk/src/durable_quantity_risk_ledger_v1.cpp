@@ -1620,8 +1620,9 @@ DurableQuantityRiskLedgerV1::verified_correction_binding(
   if (!current || !same_correction_record(record,*current))
     return std::nullopt;
 
-  const auto logical=evidence.corrections->validated_durable_cut(event);
-  if (!logical || ingress.validated_classification_cut(event)!=logical ||
+  const auto logical=ingress.validated_classification_cut(event);
+  if (!logical ||
+      !evidence.corrections->validated_durable_cut(event,*logical) ||
       !evidence.recovery->validated_checkpoint_cut() ||
       !ingress.validates_complete_prefix_cut(*prefix) ||
       ingress.last_durable_sequence()!=prefix->sequence ||

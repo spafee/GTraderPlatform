@@ -1787,9 +1787,7 @@ ExecutionIngressJournal::classify_raw_correction(
   const auto existing=classified_correction_cuts_.find(
       event.producer_sequence);
   if (existing!=classified_correction_cuts_.end())
-    return existing->second[0]==(*logical_cut)[0] &&
-           existing->second[1]==(*logical_cut)[1] &&
-           existing->second[2]<=(*logical_cut)[2]
+    return logical.validated_durable_cut(event,existing->second)
         ? Status::Replay : Status::IdentityConflict;
   const auto frame=encode_classification(event,*logical_cut);
   struct stat before{},after{};

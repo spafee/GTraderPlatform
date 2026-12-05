@@ -184,6 +184,19 @@ int main() {
     assert(recovered.classify_raw_correction(second,corrections)==
            Classification::Classified);
     assert(recovered.last_classified_sequence()==13);
+    const auto first_cut=recovered.validated_classification_cut(first);
+    const auto latest=corrections.validated_durable_cut(first);
+    assert(first_cut && latest && (*first_cut)[2]<(*latest)[2]);
+    assert(corrections.validated_durable_cut(first,*first_cut)==first_cut);
+    assert(recovered.classify_raw_correction(first,corrections)==
+           Classification::Replay);
+    assert(!corrections.validated_durable_cut(second,*first_cut));
+    auto partial_frame=*first_cut;
+    --partial_frame[2];
+    assert(!corrections.validated_durable_cut(first,partial_frame));
+    auto replaced_file=*first_cut;
+    ++replaced_file[1];
+    assert(!corrections.validated_durable_cut(first,replaced_file));
     assert(recovered.classify_raw_correction(second,corrections)==
            Classification::Replay);
     auto changed=second;

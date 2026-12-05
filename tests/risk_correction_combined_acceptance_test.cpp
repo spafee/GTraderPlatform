@@ -473,6 +473,20 @@ int main() {
     assert(settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,position,{correction_location},
         {&original,&successor},opened_correction));
+    auto later_correction=reverse;
+    later_correction.correction_id=901;
+    later_correction.producer_sequence=3;
+    later_correction.source_event_id=704;
+    later_correction.source_key.event_id=704;
+    later_correction.target.execution_id=501;
+    later_correction.target_source_event_id=703;
+    later_correction.target_source_key={1,90,7,43,703};
+    assert(corrections.commit(later_correction)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    assert(risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms}));
+    assert(!risk.verified_correction_binding(
+        later_correction,{&successor,&corrections,&recovery,&oms}));
     const execution::IngressStreamV1 third_stream{1,80,7,1};
     execution::ExecutionIngressJournal third(dir/"third.gtw",third_stream);
     assert(third.healthy() && registry.register_source(third));
