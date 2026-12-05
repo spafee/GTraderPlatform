@@ -1162,6 +1162,10 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-active-correction
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_active_replace_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-active-replace
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_correction_capacity_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-correction-capacity
         $<TARGET_FILE:gtrader_quote_plugin_matching>

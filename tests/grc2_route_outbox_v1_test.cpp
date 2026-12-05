@@ -1049,7 +1049,7 @@ enum class CandidateMode {
   PromotedWrongSession,PromotedCorrectionCapacity,PromotedCorrectionRevoked,
   PromotedCorrectionRouteRevoked,PromotedCorrectionAnchorRevoked,
   PromotedCorrectionWitnessRevoked,CommonReady,
-  CommonFenced
+  CommonFenced,PromotedActiveReplace
 };
 
 struct RolloutArtifacts {
@@ -1082,6 +1082,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::optional<CommonArtifacts> common_artifacts={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   const bool grouped_recovery=candidate_mode==CandidateMode::PromotedGroupedRecovery;
+  const bool replace_correction=candidate_mode==CandidateMode::PromotedActiveReplace;
   const bool correction_capacity=candidate_mode==CandidateMode::PromotedCorrectionCapacity;
   const bool correction_route_revoked=
       candidate_mode==CandidateMode::PromotedCorrectionRouteRevoked;
@@ -1092,7 +1093,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool correction_revoked=correction_route_revoked || correction_anchor_revoked ||
       correction_witness_revoked || candidate_mode==CandidateMode::PromotedCorrectionRevoked;
   const bool active_correction=candidate_mode==CandidateMode::PromotedActiveCorrection ||
-      correction_capacity || correction_revoked;
+      replace_correction || correction_capacity || correction_revoked;
   const bool promoted_mode=candidate_mode==CandidateMode::PromotedReady ||
       grouped_recovery || active_correction ||
       candidate_mode==CandidateMode::PromotedIngressTamper ||
@@ -1806,7 +1807,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                wal.ready(86)->fields[47]==promoted.receipt.fingerprint() &&
                wal.unknown(86)==true);
       }
-      const execution::ExecutionCorrectionV2 reverse{
+      execution::ExecutionCorrectionV2 correction{
           703,stream.tenant_id,fill->venue_id,stream.producer_id,stream.epoch,
           3,901,fill->envelope.event_id,
           {stream.tenant_id,fill->venue_id,fill->venue_session_id,fill->execution_id},
@@ -1814,6 +1815,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           {stream.tenant_id,stream.producer_id,stream.partition_key,stream.epoch,703},
           {stream.tenant_id,stream.producer_id,stream.partition_key,stream.epoch,
            fill->envelope.event_id},{}};
+      const std::int64_t replacement_price=99;
+      const std::uint64_t corrected_lots=replace_correction ? 2 : 0;
+      if (replace_correction) {
+        correction.kind=execution::CorrectionKindV2::Replace;
+        correction.replacement=contracts::ReplacementTradeV2{
+            fill->account_id,fill->instrument_id,fill->side,fill->order_id,
+            fill->order_revision,corrected_lots,replacement_price};
+      }
       const auto append_correction_group=[&] {
         const auto late_fill=gateway_sim::SimulatedGatewayV1::fill(
             routed->plan,stream,4,704,604,31,1,100);
@@ -1845,14 +1854,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             risk::FillReconcileStatusV1::Applied);
         execution::DurableCorrectionJournalV2 corrections(correction_path);
         const auto binding=execution_flow::bind_correction_file(
-            {reverse.target,reverse.target_source_key,reverse.source_key,
-             reverse.correction_id,912},corrections);
+            {correction.target,correction.target_source_key,correction.source_key,
+             correction.correction_id,912},corrections);
         assert(binding);
         execution_flow::DurableCorrectionRecoveryV2 checkpoint(
             correction_checkpoint_path,*binding);
         assert(checkpoint.healthy() && !checkpoint.checkpointed());
         if (grouped_recovery) {
-          assert(ingress.commit_raw_correction(reverse).ack==
+          assert(ingress.commit_raw_correction(correction).ack==
                  execution::AckLevel::DurableCommitted);
           assert(ingress.append(*late_fill).ack==execution::AckLevel::BusinessApplied);
           assert(ingress.append_non_economic({705,stream.tenant_id,
@@ -1866,7 +1875,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         config.make_recovered_evidence_verifiers=
             execution_projection::make_durable_recovery_verifiers_factory_v1(
                 *manifest,registry,risk_path,oms_path,
-                {{correction_path,correction_checkpoint_path,Authorization{reverse,token,912}}});
+                {{correction_path,correction_checkpoint_path,Authorization{correction,token,912}}});
       };
       strategy_sim::StrategyQuoteEventLoopV1 restarted(
           config.route->decision_path,decision_config,
@@ -1922,9 +1931,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(before.status==Query::Available && before.snapshot &&
                before.snapshot->position_lots>0);
         const auto token=routed->plan.risk_token;
-        assert(recovered_gate.submit_correction(reverse,token+1)==Submit::Invalid);
+        assert(recovered_gate.submit_correction(correction,token+1)==Submit::Invalid);
         if (correction_capacity || correction_revoked) {
-          assert(recovered_gate.submit_correction(reverse,token)==Submit::Accepted);
+          assert(recovered_gate.submit_correction(correction,token)==Submit::Accepted);
           const auto done=wait_for<Completion>([&] { return recovered.try_poll(); });
           assert(done);
           if (correction_capacity) {
@@ -1974,7 +1983,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           const auto ingress_bytes=std::filesystem::file_size(ingress_path);
           std::filesystem::rename(checkpoint,saved);
           assert(std::filesystem::copy_file(saved,checkpoint));
-          assert(recovered_gate.submit_correction(reverse,token)==Submit::Accepted);
+          assert(recovered_gate.submit_correction(correction,token)==Submit::Accepted);
           const auto blocked=wait_for<Completion>([&] { return recovered.try_poll(); });
           assert(blocked && blocked->status==execution_projection::
               PartitionStorageCompletionStatusV1::IngressRejected);
@@ -1995,7 +2004,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         const runtime::EventEnvelopeV1 owner_event{
             900,stream.tenant_id,stream.partition_key,20,1,0,0,1};
         const std::array corrections{
-            execution_projection::CausalSimulationCorrectionV1{owner_event,reverse,token}};
+            execution_projection::CausalSimulationCorrectionV1{owner_event,correction,token}};
         execution_projection::OwnerCausalExecutionLoopV1 loop(
             executor,recovered_gate,recovered,restarted_gateway,recovered_projection,
             std::nullopt,{},corrections);
@@ -2007,7 +2016,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           return recovered.correction_pending() ? std::optional{true} : std::nullopt;
         }));
         assert(recovered_gate.query_position({1,10,99}).status==Query::Pending);
-        assert(recovered_gate.submit_correction(reverse,token)==Submit::Backpressure);
+        assert(recovered_gate.submit_correction(correction,token)==Submit::Backpressure);
         pause_worker.store(false,std::memory_order_release);
         assert(wait_for<bool>([&]() -> std::optional<bool> {
           assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
@@ -2018,11 +2027,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                applied->cut->source.prefix.sequence==3);
         const auto corrected=recovered_gate.query_position({1,10,99});
         assert(corrected.status==Query::Available && corrected.snapshot &&
-               corrected.snapshot->position_lots==0 &&
+               corrected.snapshot->position_lots==static_cast<std::int64_t>(corrected_lots) &&
+               recovered_state.reserved_lots({1,10,99})==fill->quantity_lots-corrected_lots &&
                corrected.snapshot->corrections &&
                corrected.snapshot->corrections->size()==1 &&
-               corrected.snapshot->corrections->front().event().tie()==reverse.tie());
-        assert(recovered_gate.submit_correction(reverse,token)==Submit::Accepted);
+               corrected.snapshot->corrections->front().event().tie()==correction.tie());
+        assert(recovered_gate.submit_correction(correction,token)==Submit::Accepted);
         const auto replay=wait_for<Completion>([&] { return recovered.try_poll(); });
         assert(replay && recovered_gate.on_correction_completion(
             replay->request_id).status==Apply::Replay);
@@ -2031,6 +2041,25 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         const auto settlement_after=recover_settlement_snapshot(config,registry,*manifest);
         assert(settlement_after && settlement_after->source_cut().sequence==3 &&
                settlement_after->corrections().size()==1);
+        if (replace_correction) {
+          using InboxStatus=settlement::SettlementInboxStatusV1;
+          const auto inbox_path=dir/"active-replace.gsi";
+          const settlement::CausalSettlementInboxSourceV1 inbox_source{stream,source_file};
+          {
+            settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source,
+                settlement::SettlementInboxOpenModeV1::CreateNew);
+            assert(inbox.deliver(*settlement_after).status==InboxStatus::Committed);
+          }
+          settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source);
+          const auto lines=inbox.latest_lines();
+          assert(lines && lines->size()==1);
+          const auto& line=lines->front();
+          assert(line.original.execution_id==fill->execution_id &&
+                 line.effective_lots==corrected_lots &&
+                 line.effective_price_ticks==replacement_price &&
+                 line.correction && line.correction->tie()==correction.tie());
+          assert(inbox.deliver(*settlement_after).status==InboxStatus::Replay);
+        }
         assert(!restarted.stop());
         std::filesystem::remove_all(dir);
         return;
@@ -2049,7 +2078,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                batch->fills()[1].report.envelope.producer_sequence==4 &&
                batch->fills()[1].source.prefix.sequence==5);
         assert(batch->corrections().size()==1 &&
-               batch->corrections().front().event().tie()==reverse.tie() &&
+               batch->corrections().front().event().tie()==correction.tie() &&
                batch->corrections().front().source_prefix().sequence==5);
         using InboxStatus=settlement::SettlementInboxStatusV1;
         const settlement::CausalSettlementInboxSourceV1 inbox_source{stream,source_file};
@@ -2061,7 +2090,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           assert((*lines)[0].original.execution_id==602 &&
                  (*lines)[0].effective_lots==0 &&
                  !(*lines)[0].effective_price_ticks && (*lines)[0].correction &&
-                 (*lines)[0].correction->tie()==reverse.tie());
+                 (*lines)[0].correction->tie()==correction.tie());
           assert((*lines)[1].original.execution_id==604 &&
                  (*lines)[1].effective_lots==1 &&
                  (*lines)[1].effective_price_ticks==100 && !(*lines)[1].correction);
@@ -3033,6 +3062,7 @@ int main(int argc,char** argv) {
       assert(mode=="owner-promoted-ready" ||
              mode=="owner-promoted-grouped-recovery" ||
              mode=="owner-promoted-active-correction" ||
+             mode=="owner-promoted-active-replace" ||
              mode=="owner-promoted-correction-capacity" ||
              mode=="owner-promoted-correction-revoked" ||
              mode=="owner-promoted-correction-route-revoked" ||
@@ -3046,6 +3076,8 @@ int main(int argc,char** argv) {
               CandidateMode::PromotedGroupedRecovery :
           mode=="owner-promoted-active-correction" ?
               CandidateMode::PromotedActiveCorrection :
+          mode=="owner-promoted-active-replace" ?
+              CandidateMode::PromotedActiveReplace :
           mode=="owner-promoted-correction-capacity" ?
               CandidateMode::PromotedCorrectionCapacity :
           mode=="owner-promoted-correction-revoked" ?
