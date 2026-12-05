@@ -868,12 +868,63 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         recovered_cancel_resolved_.back()=*resolved.event;
       }
     }
+    std::vector<std::filesystem::path> correction_authority_files;
+    std::size_t required_authority_files{};
+    if (!correction_indices.empty()) {
+      correction_authority_files={config_.grc1_path,config_.grc2_path,
+          config_.anchor_path,config_.ingress_path,manifest_.path(),registry_.path(),
+          trading_sim::grc2_source_witness_path_v1(config_.grc1_path)};
+      if (!config_.route && !recovery_outbox_path_.empty())
+        correction_authority_files.push_back(recovery_outbox_path_);
+      if (config_.route) {
+        const auto& route=*config_.route;
+        correction_authority_files.insert(correction_authority_files.end(),
+            {route.gro2_path,route.decision_path,route.reference_path});
+      }
+      required_authority_files=correction_authority_files.size();
+      if (config_.route) {
+        const auto& route=*config_.route;
+        for (const auto* file:{&route.promotion_path,&route.common_path,
+                              &route.common_fence_path,
+                              &route.common_module_path,&route.common_helper_path}) {
+          if (!file->empty()) correction_authority_files.push_back(*file);
+        }
+        if (route.approved_rollout)
+          correction_authority_files.push_back(route.approved_rollout->path);
+        correction_authority_files.insert(correction_authority_files.end(),
+            route.common_approval_paths.begin(),route.common_approval_paths.end());
+      }
+    }
+    std::vector<struct stat> before_correction_check(correction_authority_files.size());
     const auto correction_authority_current=[&] {
+      // A verifier may do I/O outside these journals. Reject any change to
+      // authority already checked by the worker before it publishes Ready,
+      // an ingress completion, or a gateway claim.
+      for (std::size_t i=0;i<correction_authority_files.size();++i) {
+        auto& before=before_correction_check[i];
+        if (::lstat(correction_authority_files[i].c_str(),&before)!=0) {
+          if (i<required_authority_files || errno!=ENOENT) return false;
+          before={};
+        } else if (!S_ISREG(before.st_mode)) {
+          return false;
+        }
+      }
       for (const auto index:correction_indices) {
         const auto fresh=resolve_correction(index);
         if (!fresh ||
             !fresh->same_authority(*recovered_correction_resolved_[index]))
           return false;
+      }
+      for (std::size_t i=0;i<correction_authority_files.size();++i) {
+        const auto& before=before_correction_check[i];
+        struct stat after{};
+        if (::lstat(correction_authority_files[i].c_str(),&after)!=0) {
+          if (before.st_mode==0 && errno==ENOENT) continue;
+          return false;
+        }
+        if (!S_ISREG(after.st_mode) || before.st_dev!=after.st_dev ||
+            before.st_ino!=after.st_ino || before.st_size!=after.st_size ||
+            !same_times(before,after)) return false;
       }
       return true;
     };
