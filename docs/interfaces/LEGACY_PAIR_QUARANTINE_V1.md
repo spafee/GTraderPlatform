@@ -15,11 +15,11 @@ inventory unavailable. Both LPQ1 and the original GTB WAL must remain intact.
 
 The inventory is single-writer, append-only, CRC-framed and fsynced. It never
 rewrites or removes a GTB file and does not convert V1/V2 into V3. Inventory
-records mean NeedsReconciliation: historical economics remain isolated
-until a later versioned migration contract proves source identity, exact OMS
-first-result semantics, route provenance and all consumer cuts. Risk can open
-an explicitly configured existing inventory through a read-only shared-lock
-reader. The reader validates framing, every retained GTB identity, the
+records mean NeedsReconciliation. Historical economics remain isolated
+until the retained evidence supports an LPM1 disposition and the consumers
+revalidate the required cuts. Risk can open an explicitly configured existing
+inventory through a read-only shared-lock reader. The reader validates
+framing, every retained GTB identity, the
 inventory's opened/named file identity and its stable size, CRC, mtime and
 ctime cut before and after scanning. It never creates or repairs an inventory.
 
@@ -34,13 +34,21 @@ that tail. Read-only instances may verify route checkpoints but every
 Risk, LPQ validation and EMS checkpoint consumers use inspection mode. If a
 writer currently owns the pair, the shared nonblocking lock fails closed.
 
-A verified V1/V2 pair is returned as `NeedsReconciliation` with its exact LPQ1
-entry and no pending fill or cancel work. Missing, malformed, duplicated,
-replaced or changed evidence is `EvidenceUnavailable`. Both dispositions keep
-the compatibility fill/cancel APIs unavailable, so Risk checkpoints and
-Crossing/Position/Settlement publication remain blocked. A V3-only directory
-continues through its existing route proof unchanged. LPQ1 alone still cannot
-retire a legacy pair or unblock publication.
+When Risk finds a valid LPQ1 entry without an LPM1 record, it reports
+`NeedsReconciliation` with the exact entry and releases no pending fill or
+cancel work. Missing LPQ1 evidence, or malformed, duplicated, replaced or
+changed evidence, is `EvidenceUnavailable`. In both cases the compatibility
+fill/cancel APIs, Risk checkpoints and Crossing/Position/Settlement publication
+remain blocked.
+
+With a migration directory configured, Risk can revalidate an existing LPM1
+record against its LPQ1 entry, original GTB, independently retained GIR1
+decision and its originally recorded cut, exact classified Ingress facts and
+original successful OMS first result. The joined consumers still verify their
+required cuts before publication. The migration preserves the retained WALs
+and issues no OMS command.
+The [Crossing recovery ADR](../architecture/ADR-0022-CROSSING-ROUTE-PROVENANCE.md)
+describes the simulated residual handoff and acceptance boundary.
 
 This local filesystem contract does not prove cross-host fencing, independent
 host behavior, production storage guarantees or real venue authority.
