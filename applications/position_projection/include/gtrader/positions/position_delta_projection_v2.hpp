@@ -48,6 +48,10 @@ struct PositionSnapshotSourceV2 {
   std::uint64_t correction_device{};
   std::uint64_t correction_inode{};
   bool reconciled{};
+  // Observation used to bind a new checkpoint to this exact rebuild.
+  std::optional<std::pair<std::uint64_t,std::uint32_t>> observed_wal_cut{};
+  std::optional<std::array<std::uint64_t,4>> observed_correction_cut{};
+  std::optional<std::array<std::uint64_t,4>> observed_recovery_cut{};
 };
 
 // Local as-of read evidence. Not a wire token, durable checkpoint, or ACK.
@@ -59,6 +63,7 @@ struct PositionSnapshotTokenV2 {
   std::uint64_t oms_inode{};
   std::uint64_t oms_size{};
   std::vector<PositionSnapshotSourceV2> sources;
+  std::optional<std::array<std::uint64_t,4>> observed_registry_cut{},observed_oms_cut{};
 };
 struct PositionCorrectionRevisionV2 {
   std::uint64_t tenant_id{},venue_id{},venue_session_id{},execution_id{};

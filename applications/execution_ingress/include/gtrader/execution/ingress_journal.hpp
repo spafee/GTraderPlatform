@@ -255,6 +255,8 @@ public:
       IngressStreamV1 stream,const IngressClassifiedPrefixCutV1& cut);
   [[nodiscard]] bool validates_source_genesis_cut(
       const IngressClassifiedPrefixCutV1& cut) const;
+  // Read-only check before an external durable fill intent can be published.
+  [[nodiscard]] bool can_append_fresh_trade(const TradeReportV1& report) const;
   // Strict raw-first path. A durable raw report alone is never a fact or cut.
   [[nodiscard]] IngressAppendResult commit_raw_trade(
       const TradeReportV1& report);

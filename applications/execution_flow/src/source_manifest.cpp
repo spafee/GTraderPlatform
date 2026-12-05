@@ -200,6 +200,8 @@ DurableSourceManifestV1::publish_generation(
   result.generation_=generation;
   result.checksum_=static_cast<std::uint32_t>(
       get(bytes,bytes.size()-8,4));
+  result.frame_size_=bytes.size();
+  result.frame_crc_=crc(bytes.data(),bytes.size());
   result.predecessor_frame_=std::move(predecessor);
   result.required_=std::move(streams);
   result.file_identities_=std::move(identities);
@@ -239,6 +241,8 @@ std::optional<DurableSourceManifestV1> DurableSourceManifestV1::recover(
   result.inode_=static_cast<std::uint64_t>(info.st_ino);
   result.checksum_=static_cast<std::uint32_t>(
       get(bytes,bytes.size()-8,4));
+  result.frame_size_=bytes.size();
+  result.frame_crc_=crc(bytes.data(),bytes.size());
   result.healthy_=true;
   return result;
 }
@@ -263,8 +267,8 @@ bool DurableSourceManifestV1::matches_registered_subset(
         file->checksum_!=prior.checksum) return false;
   }
   const auto current=recover(path_);
-  if (!current || current->device_!=device_ ||
-      current->inode_!=inode_ || current->generation_!=generation_ ||
+  if (!current || current->fingerprint()!=fingerprint() ||
+      current->generation_!=generation_ ||
       current->checksum_!=checksum_ ||
       current->predecessor_frame_!=predecessor_frame_ ||
       current->required_.size()!=required_.size() ||

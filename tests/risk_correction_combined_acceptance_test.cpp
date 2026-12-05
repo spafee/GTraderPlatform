@@ -14,6 +14,7 @@
 #include <barrier>
 #include <cassert>
 #include <filesystem>
+#include <fcntl.h>
 #include <optional>
 #include <string>
 #include <sys/wait.h>
@@ -410,6 +411,45 @@ int main() {
            handoff->lines()[1].effective_lots==1 &&
            !handoff->lines()[1].correction &&
            handoff->snapshot_token().sources.size()==2);
+    const auto& combined=handoff->position_snapshot();
+    assert(combined.checkpoint.cut==handoff->checkpoint_cut() &&
+           combined.manifest.path==manifest_path &&
+           combined.manifest.cut==manifest->fingerprint() &&
+           combined.registry.path==registry_path && combined.oms.path==oms_path &&
+           combined.sources.size()==2 && combined.position_lots(1,10,99)==1 &&
+           !combined.position_lots(1,10,100));
+    assert(combined.sources[0].ingress.path==original_path &&
+           !combined.sources[0].correction && !combined.sources[0].recovery &&
+           combined.sources[1].ingress.path==successor_path &&
+           combined.sources[1].correction &&
+           combined.sources[1].correction->path==correction_path &&
+           combined.sources[1].recovery &&
+           combined.sources[1].recovery->path==recovery_path);
+    for (std::size_t i=0;i<combined.sources.size();++i) {
+      const auto wal=(*sources)[i]->validated_wal_cut();
+      assert(wal && combined.sources[i].ingress.cut[2]==wal->first &&
+             combined.sources[i].ingress.cut[3]==wal->second);
+    }
+    assert(combined.token.sources[0].classified_sequence==2 &&
+           combined.token.sources[1].classified_sequence==2);
+    assert(combined.sources[1].correction->cut==
+               corrections.validated_durable_fingerprint(reverse) &&
+           combined.sources[1].recovery->cut==recovery.validated_checkpoint_fingerprint() &&
+           combined.oms.cut==oms.validated_journal_cut());
+    // Alter bytes in place without moving the open OMS inode or changing length.
+    {
+      const int fd=::open(oms_path.c_str(),O_RDWR|O_CLOEXEC);
+      assert(fd>=0);
+      std::uint8_t original_byte{};
+      assert(::pread(fd,&original_byte,1,12)==1);
+      const auto changed_byte=static_cast<std::uint8_t>(original_byte^1);
+      assert(::pwrite(fd,&changed_byte,1,12)==1 && ::fsync(fd)==0);
+      assert(!oms.validated_journal_cut() &&
+             !position.read_verified_snapshot(*manifest,registry,oms,
+                 {correction_location},{&original,&successor},opened_correction));
+      assert(::pwrite(fd,&original_byte,1,12)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+      assert(oms.validated_journal_cut()==combined.oms.cut);
+    }
     auto wrong_location=correction_location;
     wrong_location.stream=original_stream;
     assert(!settlement::SettlementFactHandoffV1::read(
@@ -432,6 +472,8 @@ int main() {
     const auto moved=std::filesystem::path(successor_path.string()+".moved");
     std::filesystem::rename(successor_path,moved);
     std::filesystem::copy_file(moved,successor_path);
+    assert(!position.read_verified_snapshot(*manifest,registry,oms,
+        {correction_location},{&original,&successor},opened_correction));
     assert(!risk.verified_correction_binding(
         reverse,{&successor,&corrections,&recovery,&oms}));
     assert(!settlement::SettlementFactHandoffV1::read(

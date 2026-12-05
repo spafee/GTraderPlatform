@@ -56,6 +56,8 @@ class DurableCorrectionRecoveryV2 : private runtime::ForkBoundOwnerV1 {
 
   void fail(CorrectionRecoveryStatusV2 status) noexcept;
   void recover(std::optional<CorrectionBindingV2> requested);
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+      observed_journal_fingerprint() const;
 
 public:
   explicit DurableCorrectionRecoveryV2(
@@ -74,9 +76,15 @@ public:
   // Device, inode, and observed byte position; checkpointed() is separate.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
+  // Fsync and check the binding and any completed marker against disk.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+      validated_journal_fingerprint() const;
   // Confirm the recovered binding and checkpoint frames still match disk.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
   validated_checkpoint_cut() const;
+  // Exact device, inode, size and CRC32 of the verified recovery checkpoint.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+  validated_checkpoint_fingerprint() const;
   [[nodiscard]] CorrectionRecoveryStatusV2 recovery_status() const noexcept {
     return status_;
   }

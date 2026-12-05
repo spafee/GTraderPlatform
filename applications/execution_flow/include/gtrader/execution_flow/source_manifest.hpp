@@ -26,6 +26,8 @@ class DurableSourceManifestV1 {
   std::uint64_t inode_{};
   std::uint64_t generation_{};
   std::uint32_t checksum_{};
+  std::uint64_t frame_size_{};
+  std::uint32_t frame_crc_{};
   std::optional<std::array<std::uint64_t,4>> predecessor_frame_;
   std::vector<execution::IngressStreamV1> required_;
   std::vector<std::pair<std::uint64_t,std::uint64_t>> file_identities_;
@@ -76,6 +78,10 @@ public:
   }
   [[nodiscard]] std::uint32_t checksum() const noexcept {
     return checksum_;
+  }
+  // Full frame fingerprint from the immutable recovered manifest.
+  [[nodiscard]] std::array<std::uint64_t,4> fingerprint() const noexcept {
+    return {device_,inode_,frame_size_,frame_crc_};
   }
   [[nodiscard]] std::pair<std::uint64_t,std::uint64_t> file_identity()
       const noexcept { return {device_,inode_}; }

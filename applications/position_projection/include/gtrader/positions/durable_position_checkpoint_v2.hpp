@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace gtrader::positions {
@@ -17,6 +19,31 @@ enum class PositionCheckpointOpenModeV2 : std::uint8_t {
 };
 enum class PositionCheckpointStatusV2 : std::uint8_t {
   Ready, WriterBusy, Missing, Corrupt, IoError
+};
+
+struct PositionCheckpointBoundFileV2 {
+  std::filesystem::path path;
+  // Device, inode, byte length, and CRC32.
+  std::array<std::uint64_t,4> cut{};
+};
+
+struct PositionCheckpointSourceEvidenceV2 {
+  PositionCheckpointBoundFileV2 ingress;
+  std::optional<PositionCheckpointBoundFileV2> correction,recovery;
+};
+
+// As-of positions and the exact manifest, sources, corrections and OMS
+// prefixes from one verified active-source checkpoint.
+struct PositionCheckpointSnapshotV2 {
+  PositionSnapshotTokenV2 token;
+  PositionCheckpointBoundFileV2 checkpoint,manifest,registry,oms;
+  // Same source order as token.sources.
+  std::vector<PositionCheckpointSourceEvidenceV2> sources;
+  std::vector<std::pair<std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>,
+                        std::int64_t>> lots;
+
+  [[nodiscard]] std::optional<std::int64_t> position_lots(
+      std::uint64_t tenant,std::uint64_t account,std::uint64_t instrument) const;
 };
 
 // Offline durable lot projection and exact evidence cut. It is neither an
@@ -71,6 +98,15 @@ public:
       const std::vector<const execution::ExecutionIngressJournal*>& sources={},
       const std::vector<OpenedCorrectionSourceV2>& opened_corrections={});
   [[nodiscard]] bool verify(
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const oms::DurableReservationLedger& oms,
+      const std::vector<CorrectionSourceLocationV2>& corrections,
+      const std::vector<const execution::ExecutionIngressJournal*>& sources={},
+      const std::vector<OpenedCorrectionSourceV2>& opened_corrections={}) const;
+  // Requires a current GPC2 checkpoint and all configured evidence. Intended
+  // for offline consumers or a worker, outside the owner hot path.
+  [[nodiscard]] std::optional<PositionCheckpointSnapshotV2> read_verified_snapshot(
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       const oms::DurableReservationLedger& oms,

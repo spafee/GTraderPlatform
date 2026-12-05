@@ -8,6 +8,7 @@
 #include <gtrader/execution_flow/active_source_prefix_cut_v1.hpp>
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <atomic>
 #include <cassert>
@@ -757,12 +758,29 @@ bool causal_path_reaches_projection(bool gateway_stop_case=false,
     assert(recovered.size()==1 && recovered[0].economic &&
            recovered[0].report.execution_id==fill->execution_id);
     assert(restarted.bind_owner());
-    assert(restarted.try_submit_trade(report)==
-           execution::AsyncIngressSubmitStatusV1::TransportAccepted);
-    const auto replay=wait_for<execution::AsyncIngressCompletionV1>(
-        [&] { return restarted.try_poll(); });
-    assert(replay && replay->status==
-           execution::AsyncIngressCompletionStatusV1::Replay && !replay->cut);
+    const auto replay_once=[&] {
+      assert(restarted.try_submit_trade(report)==
+             execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+      const auto replay=wait_for<execution::AsyncIngressCompletionV1>(
+          [&] { return restarted.try_poll(); });
+      if (!replay || replay->status!=execution::AsyncIngressCompletionStatusV1::Replay ||
+          replay->cut)
+        std::fprintf(stderr,"restart replay available=%d status=%d faulted=%d\n",
+                     static_cast<bool>(replay),
+                     replay ? static_cast<int>(replay->status) : -1,restarted.faulted());
+      assert(replay && replay->status==
+             execution::AsyncIngressCompletionStatusV1::Replay && !replay->cut);
+    };
+    if (std::getenv("GTRADER_TEST_REPLAY_DURING_RETIREMENT")) {
+      const auto wal_size=std::filesystem::file_size(ingress_path);
+      {
+        runtime::RetirementPublicationFenceV1 held_by_retirement;
+        replay_once();
+      }
+      assert(std::filesystem::file_size(ingress_path)==wal_size);
+    } else {
+      replay_once();
+    }
     auto wrong_session=report;
     wrong_session.venue_session_id=32;
     assert(restarted.try_submit_trade(wrong_session)==
