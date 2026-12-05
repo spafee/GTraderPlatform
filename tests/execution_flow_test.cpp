@@ -3,6 +3,7 @@
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/execution_flow/internal_pair_route_v1.hpp>
+#include <gtrader/execution_flow/legacy_pair_migration_v1.hpp>
 #include <gtrader/ems/durable_internal_pair_route_owner_v1.hpp>
 #include <gtrader/execution_flow/source_registry.hpp>
 #include <gtrader/oms/reservation_ledger.hpp>
@@ -18,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -367,7 +369,9 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     const TradeReportV1 sell_fill{{2,1,7,sell_stream.producer_id,
         single_source ? 2U : 1U,800,9001,1},502,1002,1,20,
         4001,7,99,contracts::Side::Sell,30,100};
-    const auto admit=[](const TradeReportV1& report) {
+    std::function<void()> admit_hook;
+    const auto admit=[&](const TradeReportV1& report) {
+      if (admit_hook) admit_hook();
       return report.envelope.causation_id==9001;
     };
     const auto open_source=[&](const auto& path,const auto& stream,auto mode) {
@@ -499,6 +503,94 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     assert(!verify_different() && wal_bytes(different_omj)==different_bytes);
     assert(different.reserve_external(original_command,1,1001,1,6001,200)==
            oms::Status::NoCapacity);
+
+    const auto inventory_path=dir/"quarantine.lpq";
+    const auto migration_dir=dir/"migrations";
+    assert(std::filesystem::create_directory(migration_dir));
+    {
+      LegacyPairQuarantineV1 inventory(inventory_path);
+      assert(inventory.quarantine(gtb)==LegacyPairQuarantineStatusV1::Appended);
+    }
+    const auto initial_inventory=wal_bytes(inventory_path);
+    LegacyPairQuarantineReaderV1 inventory(inventory_path);
+    using Migration=LegacyPairMigrationStatusV1;
+    const auto publish=[&](const PairBindingV3& proof,const auto& backup,
+                           const auto& sources,const auto& sync) {
+      return persist_legacy_pair_migration(
+          migration_dir,pair,sources,proof,backup,*buy_wal,sell_ingress,registry,
+          route.proof(),sync);
+    };
+    const auto recover=[&] {
+      return recover_legacy_pair_migration(migration_dir,1,original_command);
+    };
+    const auto no_sync_override=std::function<int(int)>{};
+    assert(recover().status==Migration::Missing);
+    const auto record_path=migration_dir/"pair-1-2.lpm";
+    assert(::mkfifo(record_path.c_str(),0600)==0);
+    assert(recover().status==Migration::Corrupt);
+    assert(std::filesystem::remove(record_path));
+    assert(publish(evidence,different,inventory,no_sync_override)==
+           Migration::InvalidEvidence);
+    assert(publish(mismatched,orders,inventory,no_sync_override)==
+           Migration::InvalidEvidence);
+    assert(publish(evidence,orders,inventory,[](int) { return -1; })==
+           Migration::IoError);
+    assert(recover().status==Migration::Missing);
+    assert(publish(evidence,orders,inventory,[](int fd) {
+      const char corrupt='X';
+      assert(::pwrite(fd,&corrupt,1,0)==1);
+      return ::fsync(fd);
+    })==Migration::IoError);
+    assert(recover().status==Migration::Missing);
+    unsigned sync_attempts{};
+    assert(publish(evidence,orders,inventory,[&](int fd) {
+      return ++sync_attempts==2 ? -1 : ::fsync(fd);
+    })==Migration::IoError);
+    const auto recovered=recover();
+    assert(recovered.status==Migration::Replay && recovered.record);
+    assert(verifies_legacy_pair_migration(*recovered.record,pair,inventory,
+        orders,*buy_wal,sell_ingress,registry,route.proof()));
+    assert(!verifies_legacy_pair_migration(*recovered.record,pair,inventory,
+        different,*buy_wal,sell_ingress,registry,route.proof()));
+    assert(publish(evidence,orders,inventory,no_sync_override)==Migration::Replay);
+    const auto other_inventory_path=dir/"quarantine-copy.lpq";
+    assert(std::filesystem::copy_file(inventory_path,other_inventory_path));
+    LegacyPairQuarantineReaderV1 other_inventory(other_inventory_path);
+    assert(other_inventory.healthy());
+    assert(publish(evidence,orders,other_inventory,no_sync_override)==Migration::Conflict);
+    assert(!verifies_legacy_pair_migration(*recovered.record,pair,other_inventory,
+        orders,*buy_wal,sell_ingress,registry,route.proof()));
+    const auto original_record=wal_bytes(record_path);
+    const int lpm=::open(record_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(lpm>=0);
+    const char corrupt='X';
+    assert(::pwrite(lpm,&corrupt,1,0)==1);
+    assert(recover().status==Migration::Corrupt);
+    assert(::pwrite(lpm,&original_record.front(),1,0)==1 && ::close(lpm)==0);
+    assert(recover().status==Migration::Replay);
+    const auto normal_dir=dir/"normal-migrations";
+    assert(std::filesystem::create_directory(normal_dir));
+    assert(persist_legacy_pair_migration(normal_dir,pair,inventory,evidence,
+        orders,*buy_wal,sell_ingress,registry,route.proof())==Migration::Published);
+
+    std::size_t admissions{};
+    admit_hook=[&] { ++admissions; };
+    assert(verifies_legacy_pair_migration(*recovered.record,pair,inventory,
+        orders,*buy_wal,sell_ingress,registry,route.proof()));
+    const auto first_pass=admissions;
+    assert(first_pass>0);
+    admissions=0;
+    const auto hidden=dir/"hidden.lpm";
+    admit_hook=[&] {
+      if (++admissions==first_pass+1)
+        std::filesystem::rename(record_path,hidden);
+    };
+    assert(publish(evidence,orders,inventory,no_sync_override)==Migration::IoError);
+    admit_hook={};
+    std::filesystem::rename(hidden,record_path);
+    assert(recover().status==Migration::Replay);
+    assert(wal_bytes(gtb)==old_pair && wal_bytes(omj)==old_oms &&
+           wal_bytes(inventory_path)==initial_inventory);
     std::filesystem::remove_all(dir);
   }
 }

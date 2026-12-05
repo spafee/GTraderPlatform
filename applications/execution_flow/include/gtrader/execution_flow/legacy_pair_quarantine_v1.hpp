@@ -56,6 +56,7 @@ public:
       const LegacyPairQuarantineReaderV1&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+  [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
   [[nodiscard]] const std::vector<LegacyPairQuarantineEntryV1>& entries()
       const noexcept { return entries_; }
   [[nodiscard]] const std::optional<LegacyPairQuarantineFileCutV1>&
