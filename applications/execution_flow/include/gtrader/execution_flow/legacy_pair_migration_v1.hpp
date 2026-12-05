@@ -20,6 +20,10 @@ struct LegacyPairMigrationRecoveryV1 {
   std::optional<LegacyPairMigrationRecordV1> record;
 };
 
+[[nodiscard]] std::filesystem::path legacy_pair_migration_record_path(
+    const std::filesystem::path& directory,std::uint64_t tenant,
+    std::uint64_t command);
+
 // Confirm the immutable record and its directory entry on the storage worker.
 // Call verifies_legacy_pair_migration before relying on any economic evidence.
 [[nodiscard]] LegacyPairMigrationRecoveryV1 recover_legacy_pair_migration(

@@ -269,6 +269,12 @@ public:
   [[nodiscard]] bool legacy_migration_enabled() const noexcept {
     return !legacy_migration_directory_.empty();
   }
+  [[nodiscard]] const std::filesystem::path& legacy_migration_directory() const noexcept {
+    return legacy_migration_directory_;
+  }
+  [[nodiscard]] const std::filesystem::path& legacy_quarantine_inventory_path() const noexcept {
+    return legacy_quarantine_inventory_path_;
+  }
   [[nodiscard]] bool legacy_migration_cut_is_current(
       const LegacyMigrationPublicationCutV1& cut) const;
   // Recovery variant for a storage owner that already holds the exact
