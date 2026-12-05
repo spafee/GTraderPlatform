@@ -794,6 +794,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         config_.verify_recovered_cancel;
     RecoveredCorrectionVerifierV1 correction_verifier;
     decltype(RecoveredEvidenceVerifiersV1::apply_correction) apply_correction;
+    decltype(RecoveredEvidenceVerifiersV1::verify_risk_prefix) verify_risk_prefix;
     bool allow_correction_publication=false;
     const auto initialize_verifiers=[&](
         const RecoveredEvidenceVerifiersFactoryV1::ResumeRouteCheck& check_route) {
@@ -811,6 +812,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         worker_cancel_verifier=std::move(durable->cancel);
         correction_verifier=std::move(durable->correction);
         apply_correction=std::move(durable->apply_correction);
+        verify_risk_prefix=std::move(durable->verify_risk_prefix);
         allow_correction_publication=config_.make_recovered_evidence_verifiers.can_publish_;
       }
       return true;
@@ -984,11 +986,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           return resolved.event ? resolved.event->trade_ : std::nullopt;
         }
         if (recovery_legacy_outbox_path_.empty()) return std::nullopt;
-        recovered_legacy_route_current_=capture_legacy_route_file(recovery_legacy_outbox_path_);
-        if (!recovered_legacy_route_current_) return std::nullopt;
-        legacy=std::make_unique<ems::DurableGrc1RouteOutboxV1>(
-            recovery_legacy_outbox_path_,config_.grc1_path,
-            ems::Gro2WalOpenModeV1::RecoverExisting);
+        if (!legacy) {
+          recovered_legacy_route_current_=capture_legacy_route_file(recovery_legacy_outbox_path_);
+          if (!recovered_legacy_route_current_) return std::nullopt;
+          legacy=std::make_unique<ems::DurableGrc1RouteOutboxV1>(
+              recovery_legacy_outbox_path_,config_.grc1_path,
+              ems::Gro2WalOpenModeV1::RecoverExisting);
+        }
         BackgroundIngressResolverV1 resolver(*legacy,manifest_,registry_,{});
         const auto resolved=resolver.resolve_recovered(ingress_event);
         return legacy->healthy() && recovered_legacy_route_current_() && resolved.event
@@ -1154,7 +1158,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       }
     }
     std::vector<std::filesystem::path> correction_authority_files;
-    std::optional<risk::DurableCorrectionPublicationEvidenceV1> active_correction;
+    CausalCorrectionEvidenceV1 durable_corrections;
+    for (const auto index:correction_indices) {
+      if (const auto& publication=recovered_correction_resolved_[index]
+              ->correction_publication_)
+        durable_corrections.push_back(*publication);
+    }
+    std::shared_ptr<const CausalCorrectionEvidenceV1> latest_correction_publication;
+    std::shared_ptr<const CausalCorrectionEvidenceV1> previous_correction_publication;
     std::size_t required_authority_files{};
     const auto witness_path=trading_sim::grc2_source_witness_path_v1(config_.grc1_path);
     const auto correction_updates=[&](const std::filesystem::path& path) {
@@ -1220,21 +1231,23 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           return false;
         }
       }
-      for (const auto index:correction_indices) {
-        const auto fresh=resolve_correction(index);
-        if (!fresh ||
-            !fresh->same_authority(*recovered_correction_resolved_[index]))
-          return false;
+      if (!allow_correction_publication) {
+        for (const auto index:correction_indices) {
+          const auto fresh=resolve_correction(index);
+          if (!fresh ||
+              !fresh->same_authority(*recovered_correction_resolved_[index]))
+            return false;
+        }
       }
-      if (active_correction) {
-        const auto fresh=correction_verifier(active_correction->event());
-        if (!fresh || fresh->publication!=active_correction) return false;
+      for (const auto& expected:durable_corrections) {
+        const auto fresh=correction_verifier(expected.event());
+        if (!fresh || fresh->publication!=expected) return false;
       }
       for (std::size_t i=0;i<correction_authority_files.size();++i) {
         if (!path_matches_stamp(correction_authority_files[i],
                                 before_correction_check[i])) return false;
       }
-      return (!active_correction && correction_indices.empty()) ||
+      return (durable_corrections.empty() && correction_indices.empty()) ||
           !recovered_legacy_route_current_ || recovered_legacy_route_current_();
     };
     if (route_outbox) {
@@ -1405,8 +1418,10 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                                             Completion::IngressRejected;
       if (event.producer_sequence-cut.sequence!=1 ||
           event.producer_sequence>config_.recovery_capacity ||
-          !correction_indices.empty() || active_correction || !route_outbox)
+          !route_outbox || !verify_risk_prefix)
         return Completion::IngressRejected;
+      active_ingress_current=capture_legacy_route_file(config_.ingress_path);
+      if (!active_ingress_current) return Completion::Unavailable;
       const auto& target=event.target_source_key;
       const auto original=ingress.ledger().find(
           {target.tenant_id,target.producer_id,target.partition_key,target.event_id});
@@ -1434,7 +1449,25 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const trading_sim::Grc2IngressCutV1 witnessed{genesis.stream,genesis.file,
           proof->source_prefix.sequence,proof->source_prefix.byte_size,
           proof->source_prefix.crc32};
-      active_correction=proof->publication;
+      // Only the authorized transaction can advance GRK. Recheck every
+      // previously published shared prefix and keep the other bindings exact.
+      if (!durable_corrections.empty() &&
+          !verify_risk_prefix(durable_corrections.back().risk_prefix()))
+        return Completion::Unavailable;
+      for (auto& expected:durable_corrections) {
+        const auto fresh=correction_verifier(expected.event());
+        if (!fresh || !fresh->publication) return Completion::Unavailable;
+        const auto& publication=*fresh->publication;
+        if (!publication.matches(expected.event(),expected.risk_token(),
+                expected.oms_command_id(),expected.source_file(),expected.source_prefix()) ||
+            publication.correction_prefix()!=expected.correction_prefix() ||
+            publication.checkpoint_prefix()!=expected.checkpoint_prefix() ||
+            publication.oms_prefix()!=expected.oms_prefix() ||
+            publication.risk_prefix()!=proof->publication->risk_prefix())
+          return Completion::Unavailable;
+        expected=publication;
+      }
+      durable_corrections.push_back(*proof->publication);
       if (source_cut_state(ingress,witnessed,genesis)!=SourceCutState::Exact ||
           !source_witness.append(witnessed) || !source_witness.validates_durable_prefix())
         return Completion::Unavailable;
@@ -1452,9 +1485,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       resolved.correction_publication_=proof->publication;
       done.ingress=completion;
       done.resolved=resolved;
-      done.correction_evidence=std::make_shared<CausalCorrectionEvidenceV1>(
-          std::initializer_list<risk::DurableCorrectionPublicationEvidenceV1>{
-              *active_correction});
+      // Keep the replaced snapshot alive through the owner handoff.
+      previous_correction_publication=std::move(latest_correction_publication);
+      latest_correction_publication=
+          std::make_shared<const CausalCorrectionEvidenceV1>(durable_corrections);
+      done.correction_evidence=latest_correction_publication;
       return Completion::IngressApplied;
     };
     while (!stop_requested_.load(std::memory_order_acquire)) {

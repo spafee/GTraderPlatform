@@ -110,6 +110,7 @@ struct RecoveredEvidenceVerifiersV1 {
   std::function<std::optional<risk::VerifiedRiskCorrectionBindingV1>(
       const execution::ExecutionCorrectionV2&,const trading_sim::BoundTradeV1&)>
       apply_correction{};
+  std::function<bool(const risk::CorrectionJournalPrefixV1&)> verify_risk_prefix{};
 };
 struct DurableCorrectionRecoveryLocationV1;
 

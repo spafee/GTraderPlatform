@@ -377,6 +377,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
     if (capture_settlement && !seal_settlement_evidence(final_cut,correction_publication))
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
     if (correction_publication) {
+      // Retain the startup snapshot through live owner replacements.
+      grc2_gate_.startup_corrections_=correction_publication;
       grc2_gate_.recovered_corrections_=std::move(correction_publication);
       state_.unbound_correction_applied_=false;
     }

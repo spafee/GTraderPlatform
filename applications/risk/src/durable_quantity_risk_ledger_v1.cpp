@@ -1126,6 +1126,15 @@ bool DurableQuantityRiskLedgerV1::journal_cut_matches() const {
       static_cast<std::uint64_t>(after.st_size)==journal_size_ &&
       same_file(descriptor_,path_);
 }
+bool DurableQuantityRiskLedgerV1::validates_journal_prefix(
+    const CorrectionJournalPrefixV1& prefix) const {
+  const auto current=journal_position();
+  return current && (*current)[0]==prefix.device && (*current)[1]==prefix.inode &&
+      prefix.byte_size<=(*current)[2] &&
+      prefix_crc(path_,prefix.byte_size,prefix.device,prefix.inode)==prefix.crc32 &&
+      journal_position()==current;
+}
+
 std::optional<std::array<std::uint64_t,3>>
 DurableQuantityRiskLedgerV1::journal_position() const noexcept {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;

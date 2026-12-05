@@ -300,6 +300,9 @@ public:
   // Observed file cut only; it does not prove consumer reconciliation.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
+  // Check that a published GRK prefix survived an authorized append.
+  [[nodiscard]] bool validates_journal_prefix(
+      const CorrectionJournalPrefixV1& prefix) const;
   [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
                                std::uint64_t maximum);
   [[nodiscard]] bool correction_eligible(

@@ -193,8 +193,8 @@ instead of adding a second mutation path or a correction-specific owner queue.
   full, confirm backpressure, the unchanged owner cut and unavailable
   Position publication. Verify that the same correction can resume once,
   and that later work cannot overtake it.
-  The running owner FIFO now submits one prepared correction through the
-  same worker ring. Tests cover refusal at recovery capacity, a replaced
+  The running owner FIFO submits prepared corrections through the same
+  worker ring. Tests cover refusal at recovery capacity, a replaced
   checkpoint before raw commit, and a paused worker holding a pending query.
 - [ ] Connect the completion to `OwnerCausalExecutionLoopV1`,
   `AppliedIngressProjectionV1` and `Grc2CommitGateV1`. Test wrong scope,
@@ -207,8 +207,13 @@ instead of adding a second mutation path or a correction-specific owner queue.
   the same Position and Settlement facts and receipts.
   The runtime Reverse and exact replay are exercised through a promoted route.
   Worker revocation wins over an unclaimed completion, including when GTC2,
-  GRO2, the anchor or the source witness changes. Replace and cumulative
-  publication across different authorized corrections remain to be verified.
+  GRO2, the anchor or the source witness changes. The promoted-route fixture
+  reverses one fill, applies an intervening non-economic event, and replaces
+  a second fill using the same GTC2. The first correction retains its
+  original bindings and both corrections publish the validated GRK head.
+  A separate fixture restarts with the second raw correction unclassified.
+  Both verify final Position and persisted Settlement replay. Startup
+  rejects conflicting authorizations before writing to Ingress or GTC2.
 - [ ] Trace the real owner submission, credential application and query
   on Linux using the existing TID checker with its injected-I/O control.
   Verify durable writes run on the worker. Run full local Debug and Release,

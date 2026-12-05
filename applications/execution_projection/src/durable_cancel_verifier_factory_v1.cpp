@@ -66,6 +66,9 @@ bool open_sources(OpenedRecoveryEvidence& opened,
 
 bool open_corrections(OpenedRecoveryEvidence& opened,
     const std::vector<DurableCorrectionRecoveryLocationV1>& corrections) {
+  std::set<execution::ExecutionTargetKeyV2> targets;
+  std::set<std::tuple<std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t>> ids;
+  std::set<std::uint64_t> commands;
   for (const auto& entry:corrections) {
     auto checkpoint=
         std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
@@ -83,6 +86,12 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
           expected_file);
     if (!journal->second->matches_file_identity(expected_file)) return false;
     const auto& binding=checkpoint->binding();
+    const auto& target=binding.target;
+    if (!targets.insert(target).second ||
+        !ids.emplace(target.tenant_id,target.venue_id,target.venue_session_id,
+                     binding.correction_id).second ||
+        !commands.insert(binding.oms_command_id).second)
+      return false;
     const auto& records=journal->second->records();
     if (checkpoint->checkpointed() &&
         std::none_of(records.begin(),records.end(),[&](const auto& event) {
@@ -110,7 +119,7 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
   return true;
 }
 
-enum class CorrectionStartupState { Unavailable, Prepared, Applied };
+enum class CorrectionStartupState { Unavailable, Prepared, Pending, Applied };
 
 CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
     execution::ExecutionIngressJournal& active,
@@ -118,11 +127,13 @@ CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
     const risk::RiskCorrectionEvidenceV1& evidence,
     execution::DurableCorrectionJournalV2& journal,
     execution_flow::DurableCorrectionRecoveryV2& checkpoint,
-    const auto& verify_route) {
+    const auto& verify_route,bool commit) {
   const auto& event=auth.event;
   const auto& binding=checkpoint.binding();
   using Status=CorrectionStartupState;
-  if (!auth.risk_token || !auth.oms_command_id ||
+  if (!execution::ExecutionCorrectionLedgerV2::valid_event(event) ||
+      event.predecessor_revision!=0 || event.revision!=1 ||
+      !auth.risk_token || !auth.oms_command_id ||
       evidence.correction_ingress!=&active || !verify_route ||
       binding.oms_command_id!=auth.oms_command_id ||
       binding.correction_id!=event.correction_id ||
@@ -130,18 +141,13 @@ CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
       binding.original_source.tie()!=event.target_source_key.tie() ||
       binding.correction_source.tie()!=event.source_key.tie())
     return Status::Unavailable;
-  bool found=false;
-  for (const auto* source:opened.source_views) {
-    if (source->gap_state() || source->quarantined_report())
-      return Status::Unavailable;
-    for (const auto& raw:source->raw_corrections()) {
-      if (source==&active && raw.tie()==event.tie()) {
-        found=true;
-      } else if (!source->validated_classification_cut(raw)) {
-        return Status::Unavailable;
-      }
-    }
-  }
+  const auto& raw=active.raw_corrections();
+  const auto recorded=std::find_if(raw.begin(),raw.end(),[&](const auto& candidate) {
+    return candidate.source_key.tie()==event.source_key.tie();
+  });
+  if (recorded!=raw.end() && recorded->tie()!=event.tie())
+    return Status::Unavailable;
+  const bool found=recorded!=raw.end();
   if (!found) {
     const auto& records=journal.records();
     const bool logical_record_seen=std::any_of(records.begin(),records.end(),
@@ -151,12 +157,6 @@ CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
         });
     return !checkpoint.checkpointed() && !logical_record_seen
         ? Status::Prepared : Status::Unavailable;
-  }
-  if (active.validated_classification_cut(event)) {
-    const auto proof=opened.risk->verified_correction_binding(event,evidence);
-    return proof && proof->risk_token==auth.risk_token &&
-        proof->oms_command_id==auth.oms_command_id
-        ? Status::Applied : Status::Unavailable;
   }
   const auto& key=event.target_source_key;
   const auto source=std::find_if(opened.source_views.begin(),
@@ -173,6 +173,14 @@ CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
       !opened.risk->correction_eligible(auth.risk_token,*original,event,
           auth.oms_command_id,*opened.oms,**source,route->reservation_id))
     return Status::Unavailable;
+  if (active.validated_classification_cut(event)) {
+    if (!commit) return Status::Applied;
+    const auto proof=opened.risk->verified_correction_binding(event,evidence);
+    return proof && proof->risk_token==auth.risk_token &&
+        proof->oms_command_id==auth.oms_command_id
+        ? Status::Applied : Status::Unavailable;
+  }
+  if (!commit) return Status::Pending;
   const auto status=risk::ExternalCorrectionReconcilerV1::resume_verified(
       *opened.risk,*opened.oms,**source,active,journal,checkpoint,
       auth.risk_token,*original,event);
@@ -204,16 +212,12 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     };
     if (!add_path(risk_path) || !add_path(oms_path)) return std::nullopt;
     std::set<std::filesystem::path> journal_paths;
-    std::optional<std::size_t> resume_index;
     for (std::size_t index=0;index<corrections.size();++index) {
       const auto& entry=corrections[index];
       if ((journal_paths.insert(entry.journal_path).second &&
            !add_path(entry.journal_path)) || !add_path(entry.checkpoint_path))
         return std::nullopt;
-      if (entry.resume) {
-        if (!verify_route || resume_index) return std::nullopt;
-        resume_index=index;
-      }
+      if (entry.resume && !verify_route) return std::nullopt;
     }
 
     auto opened=std::make_shared<OpenedRecoveryEvidence>();
@@ -226,44 +230,97 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
         risk_path,manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
         opened->source_views,opened->corrections);
     if (!opened->risk->healthy()) return std::nullopt;
-    bool prepared=false;
-    if (resume_index) {
-      const auto index=*resume_index;
+    struct AuthorizedCorrection {
+      DurableCorrectionRecoveryLocationV1::ResumeAuthorization authorization;
+      execution::DurableCorrectionJournalV2* journal;
+      execution_flow::DurableCorrectionRecoveryV2* checkpoint;
+    };
+    std::vector<AuthorizedCorrection> authorized;
+    std::size_t prepared=0;
+    std::set<std::uint64_t> authorized_sequences;
+    std::optional<std::size_t> pending;
+    const auto resume=[&](std::size_t index,bool commit) {
       const auto& entry=corrections[index];
-      const auto startup=resume_correction(*opened,source,*entry.resume,
+      return resume_correction(*opened,source,*entry.resume,
           opened->corrections[index],*opened->journals.at(entry.journal_path),
-          *opened->checkpoints[index],verify_route);
-      if (startup==CorrectionStartupState::Unavailable) return std::nullopt;
-      prepared=startup==CorrectionStartupState::Prepared;
+          *opened->checkpoints[index],verify_route,commit);
+    };
+    for (std::size_t index=0;index<corrections.size();++index) {
+      const auto& entry=corrections[index];
+      if (!entry.resume) continue;
+      if (!authorized_sequences.insert(entry.resume->event.producer_sequence).second)
+        return std::nullopt;
+      switch (resume(index,false)) {
+        case CorrectionStartupState::Unavailable: return std::nullopt;
+        case CorrectionStartupState::Prepared: ++prepared; break;
+        case CorrectionStartupState::Pending:
+          if (pending) return std::nullopt;
+          pending=index;
+          break;
+        case CorrectionStartupState::Applied: break;
+      }
+      authorized.push_back({*entry.resume,opened->journals.at(entry.journal_path).get(),
+                            opened->checkpoints[index].get()});
+    }
+    // Inspect all source cuts before resuming the sole authorized raw gap.
+    if (!authorized.empty()) {
+      for (const auto* member:opened->source_views) {
+        if (member->gap_state() || member->quarantined_report()) return std::nullopt;
+        for (const auto& raw:member->raw_corrections()) {
+          if (!member->validated_classification_cut(raw) &&
+              (member!=&source || !pending ||
+               raw.tie()!=corrections[*pending].resume->event.tie()))
+            return std::nullopt;
+        }
+      }
+      if (pending && resume(*pending,true)!=CorrectionStartupState::Applied)
+        return std::nullopt;
+      for (std::size_t index=0;index<corrections.size();++index) {
+        if (corrections[index].resume && index!=pending &&
+            resume(index,true)==CorrectionStartupState::Unavailable)
+          return std::nullopt;
+      }
     }
     if (!corrections.empty()) {
       const auto applied=opened->risk->applied_corrections_snapshot();
-      if (!applied || applied->size()!=opened->corrections.size()-(prepared ? 1 : 0))
+      if (!applied || applied->size()!=opened->corrections.size()-prepared)
         return std::nullopt;
     }
 
     decltype(RecoveredEvidenceVerifiersV1::apply_correction) apply;
-    if (resume_index) {
-      const auto index=*resume_index;
-      const auto& entry=corrections[index];
-      auto* journal=opened->journals.at(entry.journal_path).get();
-      auto* checkpoint=opened->checkpoints[index].get();
-      const auto authorization=*entry.resume;
-      apply=[opened,&source,journal,checkpoint,authorization](
+    const auto worker=std::this_thread::get_id();
+    if (!authorized.empty()) {
+      apply=[opened,&source,worker,authorized=std::move(authorized)](
           const execution::ExecutionCorrectionV2& event,
           const trading_sim::BoundTradeV1& route)
           -> std::optional<risk::VerifiedRiskCorrectionBindingV1> {
-        if (event.tie()!=authorization.event.tie() ||
-            route.source_key.tie()!=event.target_source_key.tie() ||
+        if (std::this_thread::get_id()!=worker) return std::nullopt;
+        const auto selected=std::find_if(authorized.begin(),authorized.end(),
+            [&](const auto& item) { return item.authorization.event.tie()==event.tie(); });
+        if (selected==authorized.end()) return std::nullopt;
+        const auto& [authorization,journal,checkpoint]=*selected;
+        if (route.source_key.tie()!=event.target_source_key.tie() ||
             route.risk_token!=authorization.risk_token || !route.reservation_id ||
             !opened->risk->correction_eligible(route.risk_token,route.report,event,
                 authorization.oms_command_id,*opened->oms,source,
                 route.reservation_id)) return std::nullopt;
         if (!source.validated_raw_correction_cut(event)) {
           const auto logical=journal->journal_position();
+          const auto& records=journal->records();
+          const bool blocked=std::any_of(records.begin(),records.end(),
+              [&](const auto& prior) {
+                return prior.source_key.tie()==event.source_key.tie() ||
+                    (prior.target.tie()==event.target.tie() &&
+                     prior.revision==event.revision) ||
+                    (prior.correction_id==event.correction_id &&
+                     prior.tenant_id==event.tenant_id && prior.venue_id==event.venue_id &&
+                     prior.target.venue_session_id==event.target.venue_session_id);
+              });
+          const bool valid_cut=logical && (records.empty() ? (*logical)[2]==0 :
+              journal->validated_durable_cut(records.back(),*logical).has_value());
           if (!checkpoint->validated_journal_fingerprint() || checkpoint->checkpointed() ||
               !journal->matches_file_identity(checkpoint->binding().correction_file) ||
-              !logical || !journal->records().empty() || (*logical)[2]!=0 ||
+              !valid_cut || blocked ||
               source.commit_raw_correction(event).ack!=execution::AckLevel::DurableCommitted)
             return std::nullopt;
         }
@@ -293,7 +350,6 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     opened->source_views.clear();
     opened->sources.clear();
 
-    const auto worker=std::this_thread::get_id();
     return RecoveredEvidenceVerifiersV1{
         [opened,&source,worker](const contracts::ExternalCancelConfirmedV1& fact,
                                 const execution::AsyncIngressSourceCutV1& cut) {
@@ -312,7 +368,11 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
               });
           if (evidence==opened->corrections.end()) return std::nullopt;
           return opened->risk->verified_correction_binding(event,*evidence);
-        },std::move(apply)};
+        },std::move(apply),
+        [opened,worker](const risk::CorrectionJournalPrefixV1& prefix) {
+          return std::this_thread::get_id()==worker &&
+              opened->risk->validates_journal_prefix(prefix);
+        }};
   };
   return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true,can_resume);
 }
