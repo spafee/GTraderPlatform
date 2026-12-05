@@ -136,15 +136,7 @@ bool reconcile_authorized_cancel(OpenedRecoveryEvidence& opened,
         fact,*opened.oms,source,cut.stream,cut.file,cut.prefix);
   };
   if (authorization==cancels.end()) return verify_binding().has_value();
-  const auto verified=[&]() -> std::optional<risk::PendingExternalCancelV1> {
-    const auto risk_cut=opened.risk->journal_position();
-    const auto oms_cut=opened.oms->validated_journal_cut();
-    if (!risk_cut || !oms_cut) return std::nullopt;
-    const auto proof=verify_binding();
-    return opened.risk->journal_position()==risk_cut &&
-        opened.oms->validated_journal_cut()==oms_cut ? proof : std::nullopt;
-  };
-  if (const auto proof=verified()) {
+  if (const auto proof=verify_binding()) {
     return proof->token==authorization->risk_token &&
         proof->oms_command_id==authorization->oms_command_id;
   }
@@ -187,7 +179,7 @@ bool reconcile_authorized_cancel(OpenedRecoveryEvidence& opened,
   const auto applied=opened.risk->transfer_cancel(authorization->risk_token,fact,source);
   if (applied!=risk::CancelStatusV1::Applied && applied!=risk::CancelStatusV1::Replay)
     return false;
-  const auto proof=verified();
+  const auto proof=verify_binding();
   return proof && proof->token==authorization->risk_token &&
       proof->oms_command_id==authorization->oms_command_id;
 }

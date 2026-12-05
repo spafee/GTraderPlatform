@@ -2916,9 +2916,10 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
       current_prefix->crc32!=prefix.crc32)
     return std::nullopt;
   const auto source_cut=source.last_durable_sequence();
-  const auto oms_cut=oms.journal_position();
+  const auto risk_cut=journal_position();
+  const auto oms_cut=oms.validated_journal_cut();
   const auto found=cancel_bindings_.find(cancel_key(fact));
-  if (!oms_cut || found==cancel_bindings_.end()) return std::nullopt;
+  if (!risk_cut || !oms_cut || found==cancel_bindings_.end()) return std::nullopt;
   const auto& fields=found->second;
   Fields expected{};
   encode_cancel(expected,fields[0],fact,stream.epoch,file.device,file.inode,
@@ -2933,8 +2934,7 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
       !source.path_identity_matches() ||
       source.last_durable_sequence()!=source_cut ||
       !source.validates_complete_prefix_cut(*current_prefix) ||
-      !oms.path_identity_matches() || oms.journal_position()!=oms_cut ||
-      !path_identity_matches() || !manifest_.matches(registry_))
+      oms.validated_journal_cut()!=oms_cut || journal_position()!=risk_cut)
     return std::nullopt;
   return PendingExternalCancelV1{fact,fields[0],fields[23],
       static_cast<std::size_t>(std::distance(registry_.sources().begin(),
