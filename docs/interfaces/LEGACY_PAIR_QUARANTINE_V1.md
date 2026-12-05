@@ -43,10 +43,11 @@ remain blocked.
 
 With a migration directory configured, Risk can revalidate an existing LPM1
 record against its LPQ1 entry, original GTB, independently retained GIR1
-route, exact classified Ingress facts and original successful OMS first
-result. The joined consumers still verify their required cuts before
-publication. The migration preserves the retained WALs and issues no OMS
-command. The [Crossing recovery ADR](../architecture/ADR-0022-CROSSING-ROUTE-PROVENANCE.md)
+decision and its originally recorded cut, exact classified Ingress facts and
+original successful OMS first result. The joined consumers still verify their
+required cuts before publication. The migration preserves the retained WALs
+and issues no OMS command.
+The [Crossing recovery ADR](../architecture/ADR-0022-CROSSING-ROUTE-PROVENANCE.md)
 describes the simulated residual handoff and acceptance boundary.
 
 This local filesystem contract does not prove cross-host fencing, independent

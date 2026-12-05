@@ -63,13 +63,13 @@ classify an Ingress raw report or settle the external fill.
 
 Risk's external source scan may observe internal pair facts in the same
 registered source set. For a configured pair/route directory it excludes an
-internal report only after reopening a canonical GTB V3 binding and GIR1 route,
-verifying the completed pair checkpoint, exact two Ingress facts and OMS pair
-command, and rechecking that proof after the scan. An uncheckpointed pair,
-unknown source fact, missing route or changed WAL leaves the scan unavailable;
-it is never inferred to be external or silently ignored. The directory
-configuration is supplied again on Risk restart and is part of this offline
-adapter's recovery contract.
+internal report after verifying either a canonical GTB V3 binding or a GTB
+V1/V2 pair with a valid LPM1 migration record. Both paths verify the GIR1
+route, completed pair checkpoint, two exact Ingress facts and OMS pair
+command. The scan rechecks the evidence before exposing results. An
+uncheckpointed pair, unknown source fact, missing route or changed WAL
+leaves the scan unavailable. Risk receives the same directory configuration
+on restart.
 All Risk/LPQ/EMS pair inspection now uses
 `PairOpenMode::InspectExistingReadOnly` (`O_RDONLY`, nonblocking shared lock).
 It validates a complete binding/checkpoint without `fsync`, truncation, repair,
@@ -178,9 +178,12 @@ facts and requires the original OMS pair command's durable first result to
 be successful. Publishing the migration record preserves the GTB, LPQ1 and
 OMS journals and issues no new OMS command. Risk revalidates the proof and
 the observed cuts before joined Crossing, Position and Settlement publication.
-The offline acceptance uses historical-format fixtures. Verification against
-real archives still depends on obtaining the retained GTB, independently
-trusted route evidence, and the matching Ingress and OMS journals.
+The offline acceptance uses historical-format fixtures. Real archive
+verification requires the original checkpointed GTB, the independently
+retained EMS decision and its originally recorded GIR1 cut, and the matching
+Ingress and OMS journals. The GIR1 cut includes device, inode, prefix length
+and CRC. The registered source identities and epochs must match the decision
+and the source registry and manifest used by the Risk scan.
 See the [LPQ1 interface contract](../interfaces/LEGACY_PAIR_QUARANTINE_V1.md).
 
 Before replay or append, the LPQ1 writer checks the retained GTBs,
