@@ -160,7 +160,13 @@ public:
   // during recovery. It cannot authorize a new Gateway claim or ingress fact.
   [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
   settlement_evidence_for_source(std::uint64_t plan_id,
-      const execution::AsyncIngressSourceCutV1& source) const;
+      const execution::AsyncIngressSourceCutV1& source) const {
+    return settlement_evidence_for_source(plan_id,source,source.prefix.sequence);
+  }
+  [[nodiscard]] std::optional<Grc2SettlementRouteEvidenceV1>
+  settlement_evidence_for_source(std::uint64_t plan_id,
+      const execution::AsyncIngressSourceCutV1& source,
+      std::uint64_t report_sequence) const;
   // Check route evidence against the current classified cut before the
   // candidate itself has a cut or any economic state.
   [[nodiscard]] std::optional<ems::RoutePlanV1>

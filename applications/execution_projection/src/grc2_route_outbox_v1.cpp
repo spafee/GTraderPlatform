@@ -660,10 +660,11 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_source(
 
 std::optional<Grc2SettlementRouteEvidenceV1>
 Grc2RouteOutboxV1::settlement_evidence_for_source(std::uint64_t plan_id,
-    const execution::AsyncIngressSourceCutV1& source) const {
+    const execution::AsyncIngressSourceCutV1& source,
+    std::uint64_t report_sequence) const {
   std::optional<Grc2SettlementRouteEvidenceV1> evidence;
-  if (!source.prefix.sequence ||
-      !session_bound_unknown_plan(plan_id,source,source.prefix.sequence,&evidence))
+  if (!report_sequence || report_sequence>source.prefix.sequence ||
+      !session_bound_unknown_plan(plan_id,source,report_sequence,&evidence))
     return std::nullopt;
   return evidence;
 }

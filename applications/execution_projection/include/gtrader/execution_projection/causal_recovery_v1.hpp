@@ -40,7 +40,8 @@ class CausalRecoveryV1 {
   std::vector<std::optional<Grc2RoutePermitV1>> recovered_permits_;
   std::optional<CausalSettlementEvidenceBatchV1> settlement_evidence_;
   [[nodiscard]] bool seal_settlement_evidence(
-      const trading_sim::Grc2IngressCutV1& cut);
+      const trading_sim::Grc2IngressCutV1& cut,
+      std::shared_ptr<const CausalCorrectionEvidenceV1> corrections);
 public:
   CausalRecoveryV1(trading_sim::PreallocatedRiskOmsV1& state,
       trading_sim::CommitGateV1& grc1_gate,

@@ -2,11 +2,13 @@
 
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/grc2_causal_journal_v1.hpp>
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -24,6 +26,9 @@ struct CausalSettlementFillEvidenceV1 {
   Grc2SettlementRouteEvidenceV1 route;
 };
 
+using CausalCorrectionEvidenceV1=
+    std::vector<risk::DurableCorrectionPublicationEvidenceV1>;
+
 struct CausalSettlementPositionV1 {
   std::uint64_t tenant_id{},account_id{},instrument_id{};
   std::int64_t lots{};
@@ -40,6 +45,7 @@ class CausalSettlementEvidenceBatchV1 {
   std::filesystem::path manifest_path_,registry_path_;
   std::vector<execution::IngressClassifiedPrefixCutV1> prefixes_;
   std::vector<CausalSettlementFillEvidenceV1> fills_;
+  std::shared_ptr<const CausalCorrectionEvidenceV1> corrections_;
   std::vector<CausalSettlementPositionV1> positions_;
   CausalSettlementEvidenceBatchV1()=default;
 
@@ -53,11 +59,17 @@ public:
   }
   [[nodiscard]] const auto& manifest_path() const noexcept { return manifest_path_; }
   [[nodiscard]] const auto& registry_path() const noexcept { return registry_path_; }
-  // Exact classified cuts in producer sequence order, including non-economic events.
+  // Exact classified boundaries in producer sequence order. Several raw
+  // events can share one boundary; no interior boundary is synthesized.
   [[nodiscard]] std::span<const execution::IngressClassifiedPrefixCutV1>
       prefixes() const noexcept { return prefixes_; }
   [[nodiscard]] std::span<const CausalSettlementFillEvidenceV1> fills() const noexcept {
     return fills_;
+  }
+  [[nodiscard]] std::span<const risk::DurableCorrectionPublicationEvidenceV1>
+      corrections() const noexcept {
+    return corrections_ ? std::span{*corrections_} :
+        std::span<const risk::DurableCorrectionPublicationEvidenceV1>{};
   }
   [[nodiscard]] std::span<const CausalSettlementPositionV1> positions() const noexcept {
     return positions_;
