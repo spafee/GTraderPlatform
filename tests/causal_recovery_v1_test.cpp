@@ -1,9 +1,11 @@
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/execution/durable_correction_journal_v2.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -314,5 +316,146 @@ int main() {
     assert(ack && anchor.witness_write(*ack));
   }
   expect_replay_mismatch(beyond_config);
+  execution::ExecutionCorrectionV2 reverse{
+      703,1,30,90,42,3,901,701,{1,30,31,601},0,1,
+      execution::CorrectionKindV2::Reverse};
+  reverse.source_key={1,90,70,42,703};
+  reverse.target_source_key={1,90,70,42,701};
+  const auto correction_path=dir/"correction.gtc";
+  {
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    execution::DurableCorrectionJournalV2 corrections(correction_path);
+    assert(ingress.commit_raw_correction(reverse).ack==
+           execution::AckLevel::DurableCommitted);
+    assert(corrections.commit(reverse)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    assert(ingress.classify_raw_correction(reverse,corrections)==
+           execution::RawCorrectionClassificationStatusV1::Classified);
+  }
+  using Recovery=execution_projection::CausalRecoveryStatusV1;
+  const auto run_corrected=[&](bool authorize,std::uint64_t token,
+                               unsigned revoke_after_checks,Recovery expected,
+                               bool revoke_after_activation=false,
+                               bool revoke_before_completion=false,
+                               unsigned replace_authority_at_check=0,
+                               std::filesystem::path replacement_target={},
+                               bool replace_before_activation=false) {
+    auto corrected_config=valid_config;
+    std::atomic<bool> pause_activation{true},activation_entered{};
+    if (replace_before_activation) {
+      corrected_config.hooks.pause_before_recovery_validation=&pause_activation;
+      corrected_config.hooks.recovery_validation_entered=&activation_entered;
+    }
+    unsigned verification_calls{};
+    std::atomic<bool> revoked{false};
+    if (replacement_target.empty()) replacement_target=grc1_path;
+    const auto saved_authority=dir/"correction-replaced-authority";
+    if (authorize) {
+      corrected_config.make_recovered_correction_verifier=
+          [&](const execution::ExecutionIngressJournal& source) {
+        assert(std::this_thread::get_id()!=owner_thread);
+        return [&,source_ptr=&source](
+            const execution::ExecutionCorrectionV2& event)
+            -> std::optional<risk::VerifiedRiskCorrectionBindingV1> {
+          assert(std::this_thread::get_id()!=owner_thread);
+          ++verification_calls;
+          if (verification_calls==replace_authority_at_check) {
+            std::filesystem::rename(replacement_target,saved_authority);
+            std::filesystem::copy_file(saved_authority,replacement_target);
+          }
+          const auto cut=source_ptr->validated_correction_visibility_cut(event);
+          if (!cut || event.tie()!=reverse.tie() ||
+              (revoke_after_checks && verification_calls>revoke_after_checks) ||
+              (revoke_before_completion && verification_calls>4) ||
+              revoked.load(std::memory_order_acquire)) return std::nullopt;
+          return risk::VerifiedRiskCorrectionBindingV1{token,203,ingress_file,*cut};
+        };
+      };
+    }
+    trading_sim::PreallocatedRiskOmsV1 state(1,1,3,3,5,601,2,1);
+    assert(state.preload_limit({1,10,40},2));
+    assert(state.preload_order({1,401,1,10,30,40,4,contracts::Side::Buy}));
+    assert(state.seal());
+    trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
+        grc1_path,{7,11,*fingerprint},2,2,4);
+    trading_sim::CommitGateV1 old_gate(
+        state,trading_sim::make_grc1_worker_port(grc1),7,11);
+    execution_projection::AsyncPartitionStorageOwnerV1 storage(
+        corrected_config,registry,*manifest);
+    execution_projection::AppliedIngressProjectionV1 projection(
+        state,stream,ingress_file);
+    execution_projection::Grc2CommitGateV1 gate(
+        state,projection,storage,binding,predecessor);
+    execution_projection::CausalRecoveryV1 runner(
+        state,old_gate,grc1,storage,projection,gate,binding,outbox_path,
+        registry,*manifest);
+    std::thread swap;
+    if (replace_before_activation) {
+      swap=std::thread([&] {
+        const auto deadline=std::chrono::steady_clock::now()+
+            std::chrono::seconds(5);
+        while (!activation_entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now()<deadline)
+          std::this_thread::yield();
+        assert(activation_entered.load(std::memory_order_acquire));
+        std::filesystem::rename(replacement_target,saved_authority);
+        std::filesystem::copy_file(saved_authority,replacement_target);
+        pause_activation.store(false,std::memory_order_release);
+      });
+    }
+    const auto recovered=runner.recover();
+    if (swap.joinable()) swap.join();
+    assert(recovered==expected);
+    if (expected==Recovery::Ready) {
+      assert(verification_calls==3 && state.position_lots(1,10,40)==0 &&
+             state.reserved_lots({1,10,40})==3 &&
+             state.hold_view(1,501)->lots==2 &&
+             state.order_view(1,401)->executed==0 &&
+             projection.applied_cut()->source.prefix.sequence==
+                 (replace_authority_at_check==5 ? 4 : 3));
+      assert(gate.query_position({1,10,40}).status==
+             execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable);
+      if (revoke_after_activation || revoke_before_completion ||
+          replace_authority_at_check==5) {
+        revoked.store(revoke_after_activation,std::memory_order_release);
+        assert(storage.try_submit_non_economic({704,1,70,90,4,0,0,1})==
+               execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+        const auto result=wait_completion(storage);
+        assert(result && result->revocation &&
+               result->status==
+                   execution_projection::PartitionStorageCompletionStatusV1::
+                       Unavailable);
+      }
+    } else {
+      assert(!storage.owner_ready() && !projection.applied_cut() &&
+             !state.healthy());
+    }
+    storage.stop();
+    if (replace_authority_at_check || replace_before_activation) {
+      assert(std::filesystem::exists(saved_authority));
+      std::filesystem::remove(replacement_target);
+      std::filesystem::rename(saved_authority,replacement_target);
+    }
+  };
+  run_corrected(false,601,0,Recovery::SourceUnavailable);
+  run_corrected(true,999,0,Recovery::ReplayMismatch);
+  run_corrected(true,601,1,Recovery::ActivationFailed);
+  run_corrected(true,601,2,Recovery::ActivationFailed);
+  run_corrected(true,601,0,Recovery::ActivationFailed,false,false,3);
+  run_corrected(true,601,0,Recovery::ActivationFailed,false,false,3,
+                valid_config.anchor_path);
+  run_corrected(true,601,0,Recovery::ActivationFailed,false,false,3,outbox_path);
+  run_corrected(true,601,0,Recovery::ActivationFailed,false,false,0,outbox_path,true);
+  run_corrected(true,601,0,Recovery::Ready,true);
+  run_corrected(true,601,0,Recovery::Ready,false,true);
+  run_corrected(true,601,0,Recovery::Ready,false,false,5);
+  {
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    assert(ingress.healthy() && ingress.last_durable_sequence()==4);
+  }
   std::filesystem::remove_all(dir);
 }

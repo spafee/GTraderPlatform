@@ -55,6 +55,7 @@ struct RecoveredIngressEventV1 {
   TradeReportV1 report{};
   bool economic{};
   std::optional<contracts::ExternalCancelConfirmedV1> cancel;
+  std::optional<ExecutionCorrectionV2> correction{};
 };
 struct AsyncIngressWorkerHooksV1 {
   std::atomic<bool>* pause_before_pop{};

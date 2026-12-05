@@ -8,6 +8,7 @@
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
+#include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
@@ -17,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <thread>
@@ -93,6 +95,11 @@ struct PartitionRouteWiringV1 {
   std::optional<strategy_sim::RecoveredCommonPluginDecisionHistoryProofV1>
       common_recovered_history{};
 };
+using RecoveredCorrectionVerifierV1=std::function<
+    std::optional<risk::VerifiedRiskCorrectionBindingV1>(
+        const execution::ExecutionCorrectionV2&)>;
+using RecoveredCorrectionVerifierFactoryV1=std::function<
+    RecoveredCorrectionVerifierV1(const execution::ExecutionIngressJournal&)>;
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
   trading_sim::Grc2JournalBindingV1 binding{};
@@ -103,6 +110,9 @@ struct PartitionStorageConfigV1 {
   execution::AsyncIngressCancelVerifierFactoryV1
       make_recovered_cancel_verifier{};
   std::optional<PartitionRouteWiringV1> route{};
+  // The factory and its verifier live on the storage worker. The verifier
+  // checks durable Risk, OMS and correction evidence on every invocation.
+  RecoveredCorrectionVerifierFactoryV1 make_recovered_correction_verifier{};
 };
 
 // A single background writer owns the active Ingress WAL, immutable GRC1
@@ -143,6 +153,8 @@ class AsyncPartitionStorageOwnerV1 {
   std::vector<ResolvedIngressEventV1> recovered_resolved_;
   std::vector<std::optional<ResolvedIngressEventV1>>
       recovered_cancel_resolved_;
+  std::vector<std::optional<ResolvedIngressEventV1>>
+      recovered_correction_resolved_;
   std::vector<trading_sim::Grc2JournalAckV1> recovered_grc2_;
   std::vector<PartitionStorageUnresolvedV1> unresolved_;
   alignas(64) std::atomic<std::uint64_t> request_head_{},request_tail_{};
@@ -154,6 +166,9 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
+  std::function<bool()> recovered_legacy_route_current_;
+  [[nodiscard]] static std::function<bool()> capture_legacy_route_file(
+      const std::filesystem::path& path);
   bool recovery_capture_settlement_{};
   std::optional<trading_sim::Grc2IngressCutV1> settlement_source_;
   std::vector<CausalSettlementFillEvidenceV1> settlement_fills_;

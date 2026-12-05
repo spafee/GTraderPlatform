@@ -3305,6 +3305,42 @@ int main(int argc,char** argv) {
              94,*admitted.route_permit,1,31,claims)==
              ems::Gro2ClaimStatusV1::AlreadyUnknown &&
          claims.pending()==0);
+  {
+    execution_projection::Grc2RouteOutboxV1 revoked_outbox(
+        dir/"revoked-authority.gro2",grc2_path,active_ingress,anchor,
+        *recovered_reference,recovered_decisions,*manifest,registry,
+        ems::Gro2WalOpenModeV1::CreateIfMissing);
+    assert(revoked_outbox.enqueue_ready(86,*admitted.route_permit,1,31)==
+           ems::Gro2ReadyStatusV1::Appended);
+    bool checked_after_commit=false;
+    const auto authority=[&] {
+      checked_after_commit=revoked_outbox.unknown(86)==true;
+      return !checked_after_commit;
+    };
+    assert(revoked_outbox.claim_fresh(
+        86,*admitted.route_permit,1,31,claims,authority)==
+        ems::Gro2ClaimStatusV1::Unavailable);
+    assert(checked_after_commit && revoked_outbox.unknown(86)==true &&
+           claims.pending()==0);
+  }
+  {
+    execution_projection::Grc2RouteOutboxV1 replaced_outbox(
+        dir/"route-changed-during-authority.gro2",grc2_path,active_ingress,anchor,
+        *recovered_reference,recovered_decisions,*manifest,registry,
+        ems::Gro2WalOpenModeV1::CreateIfMissing);
+    assert(replaced_outbox.enqueue_ready(86,*admitted.route_permit,1,31)==
+           ems::Gro2ReadyStatusV1::Appended);
+    const auto moved_anchor=dir/"authority-check-moved-anchor";
+    const auto replace_route_evidence=[&] {
+      std::filesystem::rename(anchor_path,moved_anchor);
+      return true;
+    };
+    const auto status=replaced_outbox.claim_fresh(
+        86,*admitted.route_permit,1,31,claims,replace_route_evidence);
+    std::filesystem::rename(moved_anchor,anchor_path);
+    assert(status==ems::Gro2ClaimStatusV1::Unavailable &&
+           replaced_outbox.unknown(86)==true && claims.pending()==0);
+  }
   execution_projection::Grc2RouteOutboxV1 wrong_session_outbox(
       dir/"wrong-session.gro2",grc2_path,active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,

@@ -577,7 +577,8 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
 }
 
 PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
-    const execution::ExecutionCorrectionV2& correction) const noexcept {
+    const execution::ExecutionCorrectionV2& correction,
+    std::uint64_t expected_risk_token) const noexcept {
   PreparedCorrectionV1 prepared;
   prepared.owner_=this;
   prepared.correction_=correction;
@@ -606,7 +607,9 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
       const bool same_source=old.source_key.tie()==correction.source_key.tie();
       if (same_correction || same_source ||
           old.target.tie()==correction.target.tie())
-        return reject(old.tie()==correction.tie() ?
+        return reject(old.tie()==correction.tie() &&
+                      (!expected_risk_token ||
+                       expected_risk_token==slot.trade.risk_token) ?
             CorrectionApplyStatusV1::Replay :
             CorrectionApplyStatusV1::IdempotencyConflict);
     }
@@ -630,7 +633,8 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
       report.envelope.tenant_id,report.envelope.producer_id,
       report.envelope.partition_key,original.source_key.epoch,
       report.envelope.event_id};
-  if (!original.source_key.epoch ||
+  if ((expected_risk_token && original.risk_token!=expected_risk_token) ||
+      !original.source_key.epoch ||
       original.source_key.tie()!=expected_source.tie() ||
       correction.target_source_event_id!=report.envelope.event_id ||
       correction.target_source_key.tie()!=original.source_key.tie() ||
