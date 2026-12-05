@@ -372,6 +372,34 @@ int main() {
                              *current_cut).status==
            ems::OutboxClaimStatusV1::Claimed);
   }
+  const auto truncated_unknown_path=dir/"truncated-unknown.gro";
+  {
+    bool truncate_unknown=false;
+    off_t ready_size{};
+    ems::DurableRouteOutboxV1 outbox(truncated_unknown_path,
+        ems::OutboxOpenModeV1::CreateIfMissing,[&](int fd) {
+          if (truncate_unknown) assert(::ftruncate(fd,ready_size)==0);
+          return ::fsync(fd);
+        });
+    assert(outbox.enqueue(70,routed,*admission,risk,oms,*manifest,registry,
+        *sources,901,1,801)==ems::OutboxEnqueueStatusV1::Ready);
+    assert(outbox.bind_expected_session(70,4001,stream,*manifest,registry)==
+           ems::OutboxEnqueueStatusV1::Ready);
+    ready_size=static_cast<off_t>(std::filesystem::file_size(truncated_unknown_path));
+    truncate_unknown=true;
+    const auto failed=outbox.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(failed.status==ems::OutboxClaimStatusV1::IoError && !failed.plan);
+    assert(!outbox.healthy());
+  }
+  {
+    ems::DurableRouteOutboxV1 recovered(truncated_unknown_path,
+        ems::OutboxOpenModeV1::RecoverExisting);
+    assert(recovered.state(70)==ems::RouteHandoffStateV1::Ready);
+    const auto claimed=recovered.claim(70,risk,oms,*manifest,registry,*sources);
+    assert(claimed.status==ems::OutboxClaimStatusV1::Claimed && claimed.plan);
+    assert(recovered.claim(70,risk,oms,*manifest,registry,*sources).status==
+           ems::OutboxClaimStatusV1::Unknown);
+  }
   // A failed sync returns no plan, even if its complete frame is later found.
   const auto uncertain_path=dir/"uncertain.gro";
   {

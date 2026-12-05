@@ -15,6 +15,16 @@ stream and expected venue session. GRO1 uses additive proof frames; GRO2 V7
 Ready names CHH1 and its typed adapter writes Unknown before publishing a
 private Gateway queue reservation. Older GRO2 frame versions remain readable.
 
+Both adapters can hand off the residual of a verified legacy pair when Risk
+has explicitly configured the quarantine inventory and migration directory.
+CHH1 version 2 retains the LPQ1 prefix and the exact LPM1 migration record
+alongside the original GTB and independent GIR evidence. V1 pairs share an
+internal ingress source; V2 and V3 pairs use distinct internal sources. The
+external stream is independently registered in each case. A healthy append to
+the same LPQ1 inventory preserves the issued proof. Replacement, corruption,
+or loss of the retained evidence makes the handoff unavailable. Recovering an
+Unknown route never issues a second claim.
+
 After Unknown, the adapter verifies the retained historical prefixes and
 current OMJ route choice. OMS also checks that the original hold's initial
 lots are accounted for by remaining, cancelled and recorded external fill

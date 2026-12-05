@@ -1,7 +1,5 @@
 #include <gtrader/ems/crossing_gro2_route_outbox_v1.hpp>
-#include <gtrader/execution_flow/durable_pair_recovery.hpp>
-#include <gtrader/execution_flow/internal_pair_route_v1.hpp>
-#include <gtrader/execution_flow/legacy_pair_migration_v1.hpp>
+#include "crossing_pair_evidence.hpp"
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
@@ -25,19 +23,6 @@ bool same_stream(const execution::IngressStreamV1& a,
                  const execution::IngressStreamV1& b) {
   return a.tenant_id==b.tenant_id && a.producer_id==b.producer_id &&
       a.partition_key==b.partition_key && a.epoch==b.epoch;
-}
-const execution::ExecutionIngressJournal* find_source(
-    const execution_flow::OpenedIngressSourcesV1& sources,
-    const runtime::EventIdentityV1& event,std::uint64_t epoch) {
-  for (const auto& source:sources) {
-    if (!source) continue;
-    const auto stream=source->stream();
-    if (stream.tenant_id==event.tenant_id &&
-        stream.producer_id==event.producer_id &&
-        stream.partition_key==event.partition_key &&
-        stream.epoch==epoch) return source.get();
-  }
-  return nullptr;
 }
 bool registered_cut_matches(
     const execution_flow::DurableIngressSourceRegistry& registry,
@@ -112,68 +97,12 @@ CrossingGro2RouteOutboxV1::capture_payload(
       input.route_witness.reservation!=plan.reservation_id ||
       input.route_witness.plan_id!=plan.plan_id ||
       !owner.matches_prefix(input.route_witness)) return std::nullopt;
-  execution_flow::DurablePairRecovery pair(input.pair_path,std::nullopt,
-      execution_flow::PairOpenMode::InspectExistingReadOnly);
-  execution_flow::DurableInternalPairRouteV1 internal_route(
-      input.internal_route_path,
-      execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);
-  if (!pair.healthy() || !internal_route.healthy() || !pair.checkpointed())
-    return std::nullopt;
-  const bool shared_source=pair.version()==1;
-  const std::size_t required_sources=shared_source ? 2 : 3;
-  if (sources.size()!=required_sources || manifest.required().size()!=required_sources ||
-      registry.sources().size()!=required_sources) return std::nullopt;
-  const auto& binding=pair.binding();
-  const auto& admitted=binding.admitted;
-  if (admitted.proposal.tenant_id!=plan.tenant_id ||
-      !((admitted.buy_order_id==plan.order_id &&
-         admitted.buy_revision==plan.order_revision) ||
-        (admitted.sell_order_id==plan.order_id &&
-         admitted.sell_revision==plan.order_revision)))
-    return std::nullopt;
-  std::optional<CrossingMigrationHandoffV1> migration;
-  std::optional<execution_flow::LegacyPairMigrationRecordV1> record;
-  std::optional<execution_flow::LegacyPairQuarantineReaderV1> inventory;
-  if (!pair.route_binding()) {
-    if (!risk.legacy_migration_enabled()) return std::nullopt;
-    const auto record_path=execution_flow::legacy_pair_migration_record_path(
-        risk.legacy_migration_directory(),plan.tenant_id,binding.command_id);
-    const auto& inventory_path=risk.legacy_quarantine_inventory_path();
-    const auto inventory_cut=CrossingHoldHandoffV1::capture_file_cut(inventory_path);
-    const auto record_cut=CrossingHoldHandoffV1::capture_file_cut(record_path);
-    if (!inventory_cut || !record_cut) return std::nullopt;
-    auto recovered=execution_flow::recover_legacy_pair_migration(
-        risk.legacy_migration_directory(),plan.tenant_id,binding.command_id);
-    if (!recovered.record) return std::nullopt;
-    record=std::move(recovered.record);
-    inventory.emplace(inventory_path);
-    migration=CrossingMigrationHandoffV1{
-        pair.version(),inventory_path,record_path,*inventory_cut,*record_cut};
-  }
-  const auto& scoped=record ? record->archived_route.scoped : *pair.scoped_binding();
-  const auto* buy=find_source(sources,binding.buy_event,scoped.buy_epoch);
-  const auto* sell=find_source(sources,binding.sell_event,scoped.sell_epoch);
-  if (!buy || !sell || (buy==sell)!=shared_source)
-    return std::nullopt;
-  const auto verify_pair=[&] {
-    return record ? execution_flow::verifies_legacy_pair_migration(
-        *record,pair,*inventory,oms,*buy,*sell,registry,internal_route) &&
-          CrossingHoldHandoffV1::verify_migration(*migration)
-      : pair.verifies_checkpoint(oms,*buy,*sell,registry,internal_route);
-  };
-  if (!verify_pair()) return std::nullopt;
-  const execution::ExecutionIngressJournal* external=nullptr;
-  for (const auto& source:sources) {
-    if (source && same_stream(source->stream(),input.external_stream)) {
-      if (external) return std::nullopt;
-      external=source.get();
-    }
-  }
-  if (!external || external==buy || external==sell ||
-      !external->path_identity_matches()) return std::nullopt;
+  const CrossingPairEvidence evidence(input.pair_path,input.internal_route_path,
+      plan,input.external_stream,risk,manifest,registry,sources);
+  if (!evidence.verifies(oms,registry)) return std::nullopt;
   const std::array<std::filesystem::path,8> paths{
-      oms.path(),risk.path(),registry.path(),manifest.path(),pair.path(),
-      internal_route.path(),buy->path(),sell->path()};
+      oms.path(),risk.path(),registry.path(),manifest.path(),input.pair_path,
+      input.internal_route_path,evidence.buy().path(),evidence.sell().path()};
   CrossingHoldHandoffPayloadV1 payload{};
   payload.plan_id=plan.plan_id; payload.tenant=plan.tenant_id;
   payload.reservation=plan.reservation_id; payload.route_kind=2;
@@ -193,8 +122,9 @@ CrossingGro2RouteOutboxV1::capture_payload(
     if (!cut) return std::nullopt;
     payload.cuts[i]=*cut;
   }
-  if (!verify_pair() || !owner.matches_prefix(input.route_witness)) return std::nullopt;
-  payload.migration=std::move(migration);
+  if (!evidence.verifies(oms,registry) || !owner.matches_prefix(input.route_witness))
+    return std::nullopt;
+  payload.migration=evidence.migration();
   return payload;
 }
 
@@ -376,22 +306,7 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
       payload->route_owner[2],
       static_cast<std::uint32_t>(payload->route_owner[3])};
   if (!owner.matches_prefix(route_witness)) return false;
-  const execution::IngressStreamV1 external{
-      f[18],f[19],f[20],f[21]};
-  const auto stream_count=std::count_if(registry.sources().begin(),
-      registry.sources().end(),[&](const auto& registered) {
-        if (!same_stream(registered.stream,external)) return false;
-        const auto cut=CrossingHoldHandoffV1::capture_file_cut(
-            registered.path);
-        return cut && cut->at(0)==path_hash(registered.path) &&
-            cut->at(1)==registered.device &&
-            cut->at(2)==registered.inode &&
-            cut->at(0)!=payload->cuts[6][0] && cut->at(0)!=payload->cuts[7][0];
-      });
-  const bool shared_source=payload->migration && payload->migration->pair_version==1;
-  if (registry.sources().size()!=(shared_source ? 2U : 3U) ||
-      manifest.required().size()!=registry.sources().size() || stream_count!=1)
-    return false;
+  if (!crossing_source_roles_match(manifest,registry,*payload)) return false;
   const std::array<std::filesystem::path,6> paths{oms.path(),risk_path,
       registry.path(),manifest.path(),pair_path,internal_route_path};
   for (std::size_t i=0;i<paths.size();++i)
@@ -399,7 +314,6 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
       return false;
   return registered_cut_matches(registry,payload->cuts[6]) &&
       registered_cut_matches(registry,payload->cuts[7]) &&
-      (payload->cuts[6]==payload->cuts[7])==shared_source &&
       (!payload->migration || CrossingHoldHandoffV1::verify_migration(*payload->migration));
 }
 
@@ -420,11 +334,7 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
     return false;
   const auto payload=CrossingHoldHandoffV1::read(
       crossing_hold_handoff_path_v1(path_,plan_id),handoff_witness(*ready));
-  return payload && (!payload->migration ||
-      (risk.legacy_migration_enabled() &&
-       payload->migration->inventory_path==risk.legacy_quarantine_inventory_path() &&
-       payload->migration->record_path.parent_path()==risk.legacy_migration_directory() &&
-       CrossingHoldHandoffV1::verify_migration(*payload->migration)));
+  return payload && crossing_migration_matches_risk(payload->migration,risk);
 }
 
 bool CrossingGro2RouteOutboxV1::verifies_report(
