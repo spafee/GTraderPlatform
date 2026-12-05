@@ -241,7 +241,10 @@ instead of adding a second mutation path or a correction-specific owner queue.
   passed on Ubuntu Debug and Release for the trace change. The live fill
   fixture additionally brackets the causal owner through an applied fill
   and a Position query, requiring an ordered write and sync for both GRK
-  and OMJ on one non-owner TID. Repeat these steps on the combined PR head.
+  and OMJ on one non-owner TID. A durable cancel fixture uses the Ingress
+  worker to reconcile the authorized cancel, reopens the journals to
+  verify the exact command before issuing the credential, and traces
+  owner submission and application. Repeat these steps on the combined PR head.
 
 ### Final audit
 

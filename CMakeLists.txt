@@ -526,6 +526,8 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME cancel_owner_credential_v1
     COMMAND gtrader_cancel_owner_credential_v1_test)
+  add_test(NAME cancel_owner_durable_credential_v1
+    COMMAND gtrader_cancel_owner_credential_v1_test --durable)
   add_executable(gtrader_owned_ingress_bridge_v1_test
     tests/owned_ingress_bridge_v1_test.cpp)
   target_link_libraries(gtrader_owned_ingress_bridge_v1_test PRIVATE

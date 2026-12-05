@@ -27,6 +27,7 @@ EXPECTED_WINDOWS = {
     "gtrader_grc2_commit_gate_v1_test": {
         "correction_query", "correction_query_unbound"},
     "gtrader_causal_recovery_v1_test": {"verified_correction_query"},
+    "gtrader_cancel_owner_credential_v1_test": {"live_cancel_submit", "live_cancel_apply"},
     "gtrader_grc2_route_outbox_v1_test": {
         "live_correction_submit", "live_correction_complete", "live_correction_query"},
     "gtrader_current_retirement_view_test": {"baseline_v1_factory"},
@@ -130,6 +131,7 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
         trace_filter = "trace=%file,%desc"
         journals = {
             "gtrader_causal_recovery_v1_test": ("correction.gtc",),
+            "gtrader_cancel_owner_credential_v1_test": ("cancel.grk", "cancel.omj"),
             "gtrader_grc2_route_outbox_v1_test": ("group.gtc",),
         }.get(binary.name, ())
         if live_fill:
@@ -151,7 +153,7 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
         owner_tid, violation = inspect(paths, expected_windows)
         if journals:
             require_worker_journal_io(paths, owner_tid, journals,
-                                      require_write=binary.name == "gtrader_grc2_route_outbox_v1_test")
+                                      require_write=binary.name != "gtrader_causal_recovery_v1_test")
         if inject:
             if not violation or not is_injected_open(violation[1]):
                 raise TraceViolation("injected open was not detected in owner window")
