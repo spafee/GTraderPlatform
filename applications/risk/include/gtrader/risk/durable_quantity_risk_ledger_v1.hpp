@@ -64,6 +64,14 @@ struct RiskCorrectionEvidenceV1 {
   const execution_flow::DurableCorrectionRecoveryV2* recovery{};
   const oms::DurableReservationLedger* oms{};
 };
+// Observed durable evidence for one correction. The source prefix may
+// include later events if classification closed an earlier gap.
+struct VerifiedRiskCorrectionBindingV1 {
+  std::uint64_t risk_token{};
+  std::uint64_t oms_command_id{};
+  execution::IngressFileIdentityV1 source_file{};
+  execution::IngressClassifiedPrefixCutV1 source_prefix{};
+};
 struct RiskAppliedCorrectionCheckpointV1 {
   execution::ExecutionTargetKeyV2 target{};
   execution::SourceEventKeyV2 original_source{};
@@ -326,6 +334,12 @@ public:
       const;
   [[nodiscard]] bool oms_consistent(
       const oms::DurableReservationLedger& oms) const override;
+  // Worker-side lookup only. Validates the exact classified event and its
+  // committed Risk/OMS binding without applying or appending any event.
+  [[nodiscard]] std::optional<VerifiedRiskCorrectionBindingV1>
+  verified_correction_binding(
+      const execution::ExecutionCorrectionV2& event,
+      const RiskCorrectionEvidenceV1& evidence) const;
   // The complete durable GRK2 correction set at this local Risk cut.
   [[nodiscard]] std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
   applied_corrections_snapshot() const;
