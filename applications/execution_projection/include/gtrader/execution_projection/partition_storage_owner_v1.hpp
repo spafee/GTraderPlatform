@@ -79,6 +79,7 @@ struct PartitionStorageHooksV1 {
   trading_sim::Grc2AnchorHooksV1 anchor{};
   bool fail_before_fill_reconcile{};
   bool fail_after_fill_intent{};
+  std::atomic<bool>* fill_completion_enqueued{};
 };
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;
@@ -189,6 +190,7 @@ struct PartitionStorageConfigV1 {
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
+  friend class OwnerCausalExecutionLoopV1;
   using TrustedCandidate=strategy_sim::TrustedDurableCandidateReceiptV1;
   using TrustedPromotion=strategy_sim::TrustedPromotedDecisionReceiptV1;
   using TrustedCommon=strategy_sim::TrustedCommonPluginDecisionReceiptV1;
@@ -234,8 +236,10 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<std::uint32_t> submit_state_{};
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
-  enum class CorrectionHandoff : std::uint8_t { Idle, Published, Accepted, Revoked };
-  std::atomic<CorrectionHandoff> correction_handoff_{CorrectionHandoff::Idle};
+  enum class IngressHandoff : std::uint8_t {
+    Idle,Published,Accepted,RetryRequested,Revoked
+  };
+  std::atomic<IngressHandoff> ingress_handoff_{IngressHandoff::Idle};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
   std::function<bool()> recovered_legacy_route_current_;
   [[nodiscard]] static std::function<bool()> capture_legacy_route_file(
@@ -250,10 +254,17 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
-  std::uint64_t correction_pending_{};
-  std::optional<PartitionStorageCompletionV1> correction_polled_;
+  std::uint64_t handoff_pending_{};
+  PartitionStorageRequestKindV1 handoff_kind_{PartitionStorageRequestKindV1::EconomicIngress};
+  std::optional<PartitionStorageCompletionV1> handoff_polled_;
   bool rollout_history_only_{};
   std::filesystem::path recovery_legacy_outbox_path_;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_trade(
+      const execution::TradeReportV1& report,
+      std::uint64_t authority_generation,bool owner_preflighted) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_trade_message(
+      const runtime::RuntimeMessageViewV1& message,
+      std::uint64_t authority_generation,bool owner_preflighted) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
       Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(
@@ -269,8 +280,11 @@ class AsyncPartitionStorageOwnerV1 {
       const execution::ExecutionCorrectionV2& event,
       const trading_sim::Grc2IngressCutV1& cut,
       std::uint64_t authority_generation) noexcept;
-  [[nodiscard]] bool finish_correction(std::uint64_t event_id,bool applied) noexcept;
-  [[nodiscard]] bool claim_correction() noexcept;
+  [[nodiscard]] bool finish_handoff(std::uint64_t event_id,bool applied) noexcept;
+  [[nodiscard]] bool claim_handoff() noexcept;
+  // Consume the exact polled durable fill after storage publishes its claim.
+  [[nodiscard]] ApplyIngressResultV1 apply_polled_fill(
+      AppliedIngressProjectionV1& projection,std::uint64_t event_id) noexcept;
 public:
   AsyncPartitionStorageOwnerV1(PartitionStorageConfigV1 config,
       const execution_flow::DurableIngressSourceRegistry& registry,
@@ -308,6 +322,8 @@ public:
                              config_.route->decision_config,
                              config_.route->reference_cut.evidence());
   }
+  // Durable-fill mode uses the causal owner path, which checks execution
+  // and Position capacity before submitting a trade to storage.
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report,
       std::uint64_t authority_generation=1) noexcept;
@@ -319,8 +335,14 @@ public:
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
       const runtime::EventEnvelopeV1& envelope,
       std::uint64_t authority_generation=1) noexcept;
+  [[nodiscard]] bool requires_fill_handoff() const noexcept {
+    return static_cast<bool>(config_.make_recovered_evidence_verifiers.matches_fill_intent_);
+  }
+  [[nodiscard]] bool ingress_handoff_pending() const noexcept {
+    return handoff_pending_!=0;
+  }
   [[nodiscard]] bool correction_pending() const noexcept {
-    return correction_pending_!=0;
+    return ingress_handoff_pending() && handoff_kind_==PartitionStorageRequestKindV1::CorrectionIngress;
   }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_grc2(
       const trading_sim::Grc2RecordV1& record) noexcept;

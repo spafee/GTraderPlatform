@@ -1,6 +1,7 @@
 #include <gtrader/execution/trade_report_message_v1.hpp>
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
 #include <algorithm>
@@ -374,7 +375,7 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     submit_state_.fetch_sub(2U,std::memory_order_release);
     return result;
   };
-  if (correction_pending_) return finish(PartitionStorageSubmitStatusV1::Backpressure);
+  if (handoff_pending_) return finish(PartitionStorageSubmitStatusV1::Backpressure);
   const bool route_request=
       request.kind==PartitionStorageRequestKindV1::RouteReady ||
       request.kind==PartitionStorageRequestKindV1::RouteClaim;
@@ -459,8 +460,9 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     return finish(PartitionStorageSubmitStatusV1::NotReady);
   const auto tail=request_tail_.load(std::memory_order_relaxed);
   const auto head=request_head_.load(std::memory_order_acquire);
-  const bool correction=request.kind==PartitionStorageRequestKindV1::CorrectionIngress;
-  if (correction && (head!=tail || causal_pending_ || polled_causal_ ||
+  const bool ordered_handoff=request.kind==PartitionStorageRequestKindV1::CorrectionIngress ||
+      (request.kind==PartitionStorageRequestKindV1::EconomicIngress && requires_fill_handoff());
+  if (ordered_handoff && (head!=tail || causal_pending_ || polled_causal_ ||
       inflight_id_.load(std::memory_order_acquire) ||
       completion_head_.load(std::memory_order_relaxed)!=
           completion_tail_.load(std::memory_order_acquire)))
@@ -471,7 +473,10 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
   auto& slot=requests_[tail%requests_.size()];
   slot=std::move(request);
   if (live_candidate) slot.live_candidate.emplace(*live_candidate);
-  if (correction) correction_pending_=slot.id;
+  if (ordered_handoff) {
+    handoff_pending_=slot.id;
+    handoff_kind_=slot.kind;
+  }
   request_tail_.store(tail+1,std::memory_order_release);
   if (request.kind==PartitionStorageRequestKindV1::CausalCommand)
     causal_pending_=true;
@@ -481,7 +486,14 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
 PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::try_submit_trade(
     const execution::TradeReportV1& report,
     std::uint64_t authority_generation) noexcept {
-  if (!authority_generation) return PartitionStorageSubmitStatusV1::Invalid;
+  return submit_trade(report,authority_generation,false);
+}
+
+PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::submit_trade(
+    const execution::TradeReportV1& report,std::uint64_t authority_generation,
+    bool owner_preflighted) noexcept {
+  if (!authority_generation || (requires_fill_handoff() && !owner_preflighted))
+    return PartitionStorageSubmitStatusV1::Invalid;
   Request request{};
   request.kind=PartitionStorageRequestKindV1::EconomicIngress;
   request.id=report.envelope.event_id;
@@ -494,11 +506,18 @@ PartitionStorageSubmitStatusV1
 AsyncPartitionStorageOwnerV1::try_submit_trade_message(
     const runtime::RuntimeMessageViewV1& message,
     std::uint64_t authority_generation) noexcept {
+  return submit_trade_message(message,authority_generation,false);
+}
+
+PartitionStorageSubmitStatusV1
+AsyncPartitionStorageOwnerV1::submit_trade_message(
+    const runtime::RuntimeMessageViewV1& message,std::uint64_t authority_generation,
+    bool owner_preflighted) noexcept {
   if (!config_.route) return PartitionStorageSubmitStatusV1::Invalid;
   const auto trade=execution::decode_trade_report_message_v1(message);
   if (!trade || trade->source_epoch!=config_.binding.ingress_genesis.stream.epoch)
     return PartitionStorageSubmitStatusV1::Invalid;
-  return try_submit_trade(trade->report,authority_generation);
+  return submit_trade(trade->report,authority_generation,owner_preflighted);
 }
 
 PartitionStorageSubmitStatusV1
@@ -639,36 +658,70 @@ AsyncPartitionStorageOwnerV1::try_poll() noexcept {
   const auto head=completion_head_.load(std::memory_order_relaxed);
   const auto tail=completion_tail_.load(std::memory_order_acquire);
   if (head==tail) return std::nullopt;
-  const auto result=completions_[head%completions_.size()];
+  auto result=completions_[head%completions_.size()];
   completion_head_.store(head+1,std::memory_order_release);
   if (result.kind==PartitionStorageRequestKindV1::CausalCommand) {
     causal_pending_=false;
     polled_causal_=result;
   }
-  if (result.kind==PartitionStorageRequestKindV1::CorrectionIngress &&
-      result.request_id==correction_pending_)
-    correction_polled_=result;
+  if (result.kind==handoff_kind_ && result.request_id==handoff_pending_) {
+    handoff_polled_=result;
+    // Only the owner claim APIs may consume a revocable credential.
+    result.resolved.reset();
+    result.correction_evidence.reset();
+  }
   return result;
 }
 
-bool AsyncPartitionStorageOwnerV1::claim_correction() noexcept {
+bool AsyncPartitionStorageOwnerV1::claim_handoff() noexcept {
   if (!owner_ready() || stopping()) return false;
-  auto expected=CorrectionHandoff::Published;
-  return correction_handoff_.compare_exchange_strong(
-      expected,CorrectionHandoff::Accepted,std::memory_order_acq_rel);
+  auto expected=IngressHandoff::Published;
+  return ingress_handoff_.compare_exchange_strong(
+      expected,IngressHandoff::Accepted,std::memory_order_acq_rel);
 }
 
-bool AsyncPartitionStorageOwnerV1::finish_correction(
+bool AsyncPartitionStorageOwnerV1::finish_handoff(
     std::uint64_t event_id,bool applied) noexcept {
   if (!owner_bound_ || owner_!=std::this_thread::get_id() || !event_id ||
-      event_id!=correction_pending_ || !correction_polled_) return false;
-  const bool should_apply=correction_polled_->status==
+      event_id!=handoff_pending_ || !handoff_polled_) return false;
+  const bool should_apply=handoff_polled_->status==
       PartitionStorageCompletionStatusV1::IngressApplied;
   if (applied!=should_apply) faulted_.store(true,std::memory_order_release);
-  correction_pending_=0;
-  correction_polled_.reset();
-  correction_handoff_.store(CorrectionHandoff::Idle,std::memory_order_release);
+  handoff_pending_=0;
+  handoff_polled_.reset();
+  ingress_handoff_.store(IngressHandoff::Idle,std::memory_order_release);
   return !faulted();
+}
+
+ApplyIngressResultV1 AsyncPartitionStorageOwnerV1::apply_polled_fill(
+    AppliedIngressProjectionV1& projection,std::uint64_t event_id) noexcept {
+  runtime::HotPathIoScopeV1 scope;
+  if (!owner_bound_ || owner_!=std::this_thread::get_id() || !event_id ||
+      handoff_kind_!=PartitionStorageRequestKindV1::EconomicIngress ||
+      !handoff_polled_ || handoff_polled_->request_id!=event_id)
+    return {ApplyIngressStatusV1::Unavailable,{},{}};
+  const auto& done=*handoff_polled_;
+  using Status=PartitionStorageCompletionStatusV1;
+  if (done.status!=Status::IngressApplied) {
+    if (done.revocation) (void)projection.revoke_authority(*done.revocation);
+    const auto result=done.status==Status::IngressReplay ? ApplyIngressStatusV1::Replay :
+        done.revocation ? ApplyIngressStatusV1::RevokedCredential : ApplyIngressStatusV1::Unavailable;
+    (void)finish_handoff(event_id,false);
+    return {result,{},projection.applied_cut()};
+  }
+  if (ingress_handoff_.load(std::memory_order_acquire)==IngressHandoff::RetryRequested)
+    return {ApplyIngressStatusV1::RetryLater,{},{}};
+  if (!done.resolved || !claim_handoff())
+    return {ApplyIngressStatusV1::RevokedCredential,{},{}};
+  const auto result=projection.apply(
+      *done.resolved,done.authority_generation,done.correction_evidence);
+  if (result.status==ApplyIngressStatusV1::RetryLater) {
+    ingress_handoff_.store(IngressHandoff::RetryRequested,std::memory_order_release);
+    return result;
+  }
+  if (!finish_handoff(event_id,result.status==ApplyIngressStatusV1::Applied))
+    return {ApplyIngressStatusV1::Unavailable,{},{}};
+  return result;
 }
 
 bool AsyncPartitionStorageOwnerV1::consume_polled_causal(
@@ -752,9 +805,8 @@ void AsyncPartitionStorageOwnerV1::stop() noexcept {
     std::this_thread::yield();
   stop_requested_.store(true,std::memory_order_release);
   if (worker_.joinable()) worker_.join();
-  if (correction_polled_)
-    unresolved_.push_back({PartitionStorageRequestKindV1::CorrectionIngress,
-                           correction_polled_->request_id});
+  if (handoff_polled_)
+    unresolved_.push_back({handoff_kind_,handoff_polled_->request_id});
   const auto completion_head=completion_head_.load(std::memory_order_acquire);
   const auto completion_tail=completion_tail_.load(std::memory_order_acquire);
   for (auto at=completion_head;at<completion_tail;++at) {
@@ -1599,15 +1651,31 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       done.resolved=std::move(resolved);
       return Completion::IngressApplied;
     };
+    std::optional<ResolvedIngressEventV1> published_fill;
+    const auto fill_authority_current=[&] {
+      if (!published_fill || !published_fill->trade_ || !route_outbox ||
+          !source_witness.validates_durable_prefix()) return false;
+      const BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_);
+      const auto current=resolver.resolve(published_fill->completion_);
+      return current.event && current.event->same_authority(*published_fill) &&
+          verify_fill(*published_fill->trade_) &&
+          source_witness.durable_state_current();
+    };
     while (!stop_requested_.load(std::memory_order_acquire)) {
-      if (correction_handoff_.load(std::memory_order_acquire)==
-              CorrectionHandoff::Published &&
-          (!correction_authority_current() || !active_route_current())) {
-        auto expected=CorrectionHandoff::Published;
-        if (correction_handoff_.compare_exchange_strong(
-                expected,CorrectionHandoff::Revoked,std::memory_order_acq_rel)) {
-          faulted_.store(true,std::memory_order_release);
-          return;
+      auto pending_handoff=ingress_handoff_.load(std::memory_order_acquire);
+      if (pending_handoff==IngressHandoff::Published ||
+          pending_handoff==IngressHandoff::RetryRequested) {
+        const bool current=correction_authority_current() &&
+            (published_fill ? fill_authority_current() : active_route_current());
+        if (!current) {
+          if (ingress_handoff_.compare_exchange_strong(
+                  pending_handoff,IngressHandoff::Revoked,std::memory_order_acq_rel)) {
+            faulted_.store(true,std::memory_order_release);
+            return;
+          }
+        } else if (pending_handoff==IngressHandoff::RetryRequested) {
+          (void)ingress_handoff_.compare_exchange_strong(
+              pending_handoff,IngressHandoff::Published,std::memory_order_acq_rel);
         }
       }
       if (config_.hooks.pause_before_pop &&
@@ -1914,12 +1982,17 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
            request.kind==PartitionStorageRequestKindV1::CausalCommand))
         done.revocation=IngressAuthorityRevocationV1{
             genesis.stream,genesis.file,request.authority_generation};
-      if (request.kind==PartitionStorageRequestKindV1::CorrectionIngress &&
-          done.status==Completion::IngressApplied)
-        correction_handoff_.store(CorrectionHandoff::Published,
-                                  std::memory_order_release);
+      const bool publish_fill=verify_fill &&
+          request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
+          done.status==Completion::IngressApplied;
+      published_fill=publish_fill ? done.resolved : std::nullopt;
+      if (publish_fill || (request.kind==PartitionStorageRequestKindV1::CorrectionIngress &&
+                           done.status==Completion::IngressApplied))
+        ingress_handoff_.store(IngressHandoff::Published,std::memory_order_release);
       completions_[completion_tail%completions_.size()]=done;
       completion_tail_.store(completion_tail+1,std::memory_order_release);
+      if (publish_fill && config_.hooks.fill_completion_enqueued)
+        config_.hooks.fill_completion_enqueued->store(true,std::memory_order_release);
       inflight_id_.store(0,std::memory_order_release);
       if (faulted()) return;
     }

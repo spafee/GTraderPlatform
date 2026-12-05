@@ -176,8 +176,12 @@ instead of adding a second mutation path or a correction-specific owner queue.
   saved payload against its source, authorization and historical route,
   appends the fill, and completes reconciliation without sending the
   Gateway claim again. A corrupted saved report leaves GTW unchanged.
-  Reuse an owner claim/revocation boundary for the new fill credential
-  and validate execution and Position capacity before the worker writes.
+  The causal owner checks execution and Position capacity before submitting
+  a durable fill. The worker and owner share the guarded handoff with
+  corrections. Polling exposes status and request identity, with the
+  resolved credential held until the owner claims it. A deferred apply
+  requires worker revalidation. Tests cover full execution capacity before
+  GTW and revocation after the fill completion reaches the owner queue.
 - [ ] In the existing durable verifier factory and
   `partition_storage_owner_v1.cpp`, add a worker-only correction operation
   that binds an authorized correction to the exact original fill and the

@@ -263,6 +263,14 @@ bool AppliedIngressProjectionV1::matches_genesis(
          !genesis.byte_size && !genesis.prefix_crc32;
 }
 
+trading_sim::TradeApplyStatusV1 AppliedIngressProjectionV1::preflight_trade(
+    const trading_sim::BoundTradeV1& trade) const noexcept {
+  runtime::HotPathIoScopeV1 scope;
+  if (owner_!=std::this_thread::get_id() || authority_revoked_ || recovering_)
+    return trading_sim::TradeApplyStatusV1::Invalid;
+  return state_.prepare_trade(trade).status();
+}
+
 ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     const ResolvedIngressEventV1& event) noexcept {
   // The compatibility path is the initial authority only. It must never

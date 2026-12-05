@@ -1154,6 +1154,14 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-durable-fill
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_causal_execution_loop_full_execution_capacity_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-full-execution-capacity
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_causal_execution_loop_revoked_durable_fill_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-revoked-durable-fill
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_causal_execution_loop_missing_fill_hold_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-missing-fill-hold
         $<TARGET_FILE:gtrader_quote_plugin_matching>

@@ -140,6 +140,7 @@ struct ApplyIngressResultV1 {
 class AppliedIngressProjectionV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
+  friend class OwnerCausalExecutionLoopV1;
   trading_sim::PreallocatedRiskOmsV1& state_;
   execution::IngressStreamV1 stream_{};
   execution::IngressFileIdentityV1 file_{};
@@ -152,6 +153,8 @@ class AppliedIngressProjectionV1 {
   std::shared_ptr<const CausalCorrectionEvidenceV1> correction_snapshot_;
   bool recovering_{};
   std::optional<execution::IngressClassifiedPrefixCutV1> recovery_group_;
+  [[nodiscard]] trading_sim::TradeApplyStatusV1 preflight_trade(
+      const trading_sim::BoundTradeV1& trade) const noexcept;
   [[nodiscard]] bool begin_recovery() noexcept;
   [[nodiscard]] bool finish_recovery(
       const trading_sim::Grc2IngressCutV1& final_cut) noexcept;

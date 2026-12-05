@@ -423,7 +423,7 @@ void owner_causal_execution_flow(
 std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
-    const execution_flow::DurableSourceManifestV1& manifest) {
+    const execution_flow::DurableSourceManifestV1& manifest,std::size_t capacity=2) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -431,7 +431,7 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
   config.mode=PartitionStorageOpenModeV1::RecoverExisting;
   config.hooks={};
   config.route->gateway_queue=&claims;
-  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
+  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,capacity,1);
   assert(state.preload_limit({1,10,99},4));
   assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
   assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
@@ -575,7 +575,7 @@ void causal_settlement_delivery(const std::filesystem::path& dir,
   }
 }
 
-enum class DurableFillFixture { Complete,Interrupt,InterruptIntent,MissingHold };
+enum class DurableFillFixture { Complete,Interrupt,InterruptIntent,MissingHold,Revoke,Capacity };
 
 std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 resume_causal_execution_flow(
@@ -607,13 +607,21 @@ resume_causal_execution_flow(
   const bool missing_hold=fill_fixture==DurableFillFixture::MissingHold;
   config.hooks.fail_before_fill_reconcile=interrupt_fill;
   config.hooks.fail_after_fill_intent=interrupt_intent;
+  const bool revoke_fill=fill_fixture==DurableFillFixture::Revoke;
+  const bool exhausted=fill_fixture==DurableFillFixture::Capacity;
+  std::atomic<bool> pause_fill_handoff{revoke_fill},entered_fill_handoff{},fill_enqueued{};
+  if (revoke_fill) {
+    config.hooks.pause_after_ingress_resolution=&pause_fill_handoff;
+    config.hooks.ingress_resolution_entered=&entered_fill_handoff;
+    config.hooks.fill_completion_enqueued=&fill_enqueued;
+  }
   config.route->gateway_queue=&claims;
   std::atomic<bool> pause_activation{replace_qd_at_activation},validating_activation{};
   if (replace_qd_at_activation) {
     config.hooks.pause_before_recovery_validation=&pause_activation;
     config.hooks.recovery_validation_entered=&validating_activation;
   }
-  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
+  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,exhausted ? 1 : 2,1);
   assert(state.preload_limit({1,10,99},4));
   assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
   assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
@@ -821,7 +829,37 @@ resume_causal_execution_flow(
            projection.applied_cut()->source.prefix.sequence==2);
   }
   assert(loop.try_submit(new_event)==Submit::Accepted);
-  if (interrupt_fill || interrupt_intent || missing_hold) {
+  if (revoke_fill) {
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      assert(loop.tick().status!=Tick::Faulted);
+      return entered_fill_handoff.load(std::memory_order_acquire) ?
+          std::optional{true} : std::nullopt;
+    }));
+    pause_fill_handoff.store(false,std::memory_order_release);
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      return fill_enqueued.load(std::memory_order_acquire) ?
+          std::optional{true} : std::nullopt;
+    }));
+    const auto polled=storage.try_poll();
+    assert(polled && polled->request_id==704 && !polled->resolved && !polled->correction_evidence);
+    const auto original_path=oms_path.string()+".held";
+    std::filesystem::rename(oms_path,original_path);
+    assert(std::filesystem::copy_file(original_path,oms_path));
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      return storage.faulted() ? std::optional{true} : std::nullopt;
+    }));
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      return loop.tick().status==Tick::Faulted ? std::optional{true} : std::nullopt;
+    }));
+    assert(state.position_lots(1,10,99)==4 &&
+           gate.query_position({1,10,99}).status==Grc2PositionQueryStatusV1::SourceUnavailable);
+    storage.stop();
+    gateway.stop();
+    std::filesystem::rename(original_path,oms_path);
+    assert(evidence);
+    return *evidence;
+  }
+  if (interrupt_fill || interrupt_intent || missing_hold || exhausted) {
     assert(wait_for<bool>([&]() -> std::optional<bool> {
       return loop.tick().status==Tick::Faulted ? std::optional{true} : std::nullopt;
     }));
@@ -1193,7 +1231,7 @@ enum class CandidateMode {
   PromotedCorrectionRouteRevoked,PromotedCorrectionAnchorRevoked,
   PromotedCorrectionWitnessRevoked,CommonReady,
   CommonFenced,LiveDurableFill,LiveInterruptedDurableFill,LiveInterruptedFillIntent,
-  LiveMissingFillHold,
+  LiveMissingFillHold,LiveRevokedFill,LiveFullExecutionCapacity,
   PromotedActiveReplace,PromotedSuccessiveCorrections,
   PromotedSuccessiveCorrectionRecovery
 };
@@ -1444,7 +1482,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         {1,903,1,10,7,99,8,contracts::Side::Buy}));
     assert(state.seal());
   };
-  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,2,1);
+  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,
+      candidate_mode==CandidateMode::LiveFullExecutionCapacity ? 1 : 2,1);
   preload(state);
   const auto fingerprint=state.preload_fingerprint(7,11);
   assert(fingerprint);
@@ -1587,7 +1626,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         auto historical=config;
         historical.route->live_candidate_bytes=0;
         historical.route->approved_rollout.reset();
-        const auto original=recover_settlement_snapshot(historical,registry,*manifest);
+        const auto original=recover_settlement_snapshot(historical,registry,*manifest,
+            candidate_mode==CandidateMode::LiveFullExecutionCapacity ? 1 : 2);
         assert(original && original->source_cut().sequence==2 && original->fills().size()==1);
         DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source,
             SettlementInboxOpenModeV1::CreateNew);
@@ -1637,8 +1677,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           candidate_mode==CandidateMode::LiveInterruptedDurableFill;
       const bool missing_hold=candidate_mode==CandidateMode::LiveMissingFillHold;
       const bool corrected_fill=candidate_mode==CandidateMode::LiveDurableFill;
-      const bool durable_fill=corrected_fill || interrupted_fill || missing_hold;
-      const auto fill_fixture=missing_hold ? DurableFillFixture::MissingHold :
+      const bool revoked_fill=candidate_mode==CandidateMode::LiveRevokedFill;
+      const bool exhausted=candidate_mode==CandidateMode::LiveFullExecutionCapacity;
+      const bool durable_fill=corrected_fill || interrupted_fill || missing_hold || revoked_fill ||
+          exhausted;
+      const auto fill_fixture=exhausted ? DurableFillFixture::Capacity :
+          revoked_fill ? DurableFillFixture::Revoke :
+          missing_hold ? DurableFillFixture::MissingHold :
           interrupted_intent ? DurableFillFixture::InterruptIntent :
           interrupted_fill ? DurableFillFixture::Interrupt : DurableFillFixture::Complete;
       const auto restored=resume_causal_execution_flow(config,registry,*manifest,candidate,
@@ -1654,7 +1699,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           durable_fill ? &config.make_recovered_evidence_verifiers : nullptr,fill_fixture);
       assert(!restarted.stop());
       assert(!config.route->recovered_history->writer_active());
-      if (missing_hold) {
+      if (missing_hold || exhausted) {
         assert(restored && restored->source_cut().sequence==2);
         reopened.reset();
         std::filesystem::remove_all(dir);
@@ -2217,7 +2262,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         if (correction_capacity || correction_revoked) {
           assert(recovered_gate.submit_correction(correction,token)==Submit::Accepted);
           const auto done=wait_for<Completion>([&] { return recovered.try_poll(); });
-          assert(done);
+          assert(done && !done->resolved && !done->correction_evidence);
           if (correction_capacity) {
             assert(done->status==execution_projection::
                 PartitionStorageCompletionStatusV1::IngressRejected);
@@ -3422,7 +3467,13 @@ int main(int argc,char** argv) {
   }
   if (argc==4) {
     const std::string_view mode(argv[1]);
-    if (mode=="owner-loop-interrupted-fill-intent")
+    if (mode=="owner-loop-full-execution-capacity")
+      worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
+          CandidateMode::LiveFullExecutionCapacity,true,RolloutArtifacts{argv[2],argv[3]});
+    else if (mode=="owner-loop-revoked-durable-fill")
+      worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
+          CandidateMode::LiveRevokedFill,true,RolloutArtifacts{argv[2],argv[3]});
+    else if (mode=="owner-loop-interrupted-fill-intent")
       worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
           CandidateMode::LiveInterruptedFillIntent,true,RolloutArtifacts{argv[2],argv[3]});
     else if (mode=="owner-loop-missing-fill-hold")

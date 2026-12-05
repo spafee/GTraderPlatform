@@ -264,7 +264,7 @@ PartitionStorageSubmitStatusV1 Grc2CommitGateV1::submit_correction(
   using Submit=PartitionStorageSubmitStatusV1;
   if (owner_!=std::this_thread::get_id()) return Submit::WrongThread;
   if (!initialized_ || faulted_ || !storage_.owner_ready()) return Submit::NotReady;
-  if (pending_ || storage_.correction_pending()) return Submit::Backpressure;
+  if (pending_ || storage_.ingress_handoff_pending()) return Submit::Backpressure;
   runtime::HotPathIoScopeV1 scope;
   trading_sim::Grc2IngressCutV1 cut{};
   if (!risk_token || !matches_current_cut(projection_.applied_cut(),cut))
@@ -281,31 +281,32 @@ ApplyIngressResultV1 Grc2CommitGateV1::on_correction_completion(
   if (owner_!=std::this_thread::get_id())
     return {ApplyIngressStatusV1::WrongThread,{},{}};
   runtime::HotPathIoScopeV1 scope;
-  const auto& polled=storage_.correction_polled_;
-  if (!polled || polled->request_id!=event_id)
+  const auto& polled=storage_.handoff_polled_;
+  if (!polled || polled->request_id!=event_id ||
+      polled->kind!=PartitionStorageRequestKindV1::CorrectionIngress)
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   const auto completion=*polled;
   using Status=PartitionStorageCompletionStatusV1;
   if (completion.revocation) {
     if (!projection_.revoke_authority(*completion.revocation)) fail();
-    if (!storage_.finish_correction(event_id,false)) fail();
+    if (!storage_.finish_handoff(event_id,false)) fail();
     return {ApplyIngressStatusV1::RevokedCredential,{},{}};
   }
   if (completion.status!=Status::IngressApplied) {
-    if (!storage_.finish_correction(event_id,false)) fail();
+    if (!storage_.finish_handoff(event_id,false)) fail();
     return {completion.status==Status::IngressReplay ? ApplyIngressStatusV1::Replay :
               ApplyIngressStatusV1::Unavailable,{},projection_.applied_cut()};
   }
   if (!completion.resolved || !completion.correction_evidence ||
-      !storage_.claim_correction()) {
-    if (!storage_.finish_correction(event_id,false)) fail();
+      !storage_.claim_handoff()) {
+    if (!storage_.finish_handoff(event_id,false)) fail();
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
   const auto applied=projection_.apply(*completion.resolved,completion.authority_generation,
                                        completion.correction_evidence);
   if (applied.status==ApplyIngressStatusV1::Applied)
     state_.unbound_correction_applied_=false;
-  if (!storage_.finish_correction(event_id,applied.status==ApplyIngressStatusV1::Applied))
+  if (!storage_.finish_handoff(event_id,applied.status==ApplyIngressStatusV1::Applied))
     fail();
   return applied;
 }
@@ -319,7 +320,7 @@ Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
     return {Grc2PositionQueryStatusV1::NotReady,{}};
   if (!storage_.owner_ready() || storage_.stopping())
     return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
-  if (pending_ || storage_.correction_pending())
+  if (pending_ || storage_.ingress_handoff_pending())
     return {Grc2PositionQueryStatusV1::Pending,{}};
   // Volatile corrections invalidate the recovered publication evidence.
   if (state_.unbound_correction_applied_)

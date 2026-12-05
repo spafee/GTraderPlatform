@@ -76,7 +76,6 @@ class OwnerCausalExecutionLoopV1 {
   const CausalSimulationCorrectionV1* active_correction_{};
   std::optional<Grc2RoutePermitV1> permit_;
   std::optional<ResolvedIngressEventV1> resolved_;
-  std::shared_ptr<const CausalCorrectionEvidenceV1> resolved_correction_snapshot_;
   std::uint64_t resolved_authority_generation_{1};
   CausalSimulationCompletionV1 current_{};
   std::optional<CausalSimulationCompletionV1> last_completion_;

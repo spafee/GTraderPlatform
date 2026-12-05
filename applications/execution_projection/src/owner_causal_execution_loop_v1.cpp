@@ -198,14 +198,14 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::ApplySource:
     case Phase::ApplyTrade: {
       const bool trade=phase_==Phase::ApplyTrade;
-      const auto applied=projection_.apply(*resolved_,
-          resolved_authority_generation_,resolved_correction_snapshot_);
+      const auto applied=trade && storage_.requires_fill_handoff() ?
+          storage_.apply_polled_fill(projection_,active_->fill_event_id) :
+          projection_.apply(*resolved_,resolved_authority_generation_);
       if (applied.status==ApplyIngressStatusV1::RetryLater) return Poll::RetryLater;
       const auto expected=trade ? ApplyIngressStatusV1::Applied :
                                  ApplyIngressStatusV1::ClassifiedNoEconomic;
       if (applied.status!=expected || !applied.cut) return Poll::Fatal;
       resolved_.reset();
-      resolved_correction_snapshot_.reset();
       if (trade) {
         current_.projection=applied;
         finish();
@@ -260,9 +260,22 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::SubmitTrade: {
       const auto next=trade_bus_.front(0);
       if (next.status!=runtime::QueueStatusV1::Ok) return Poll::Fatal;
-      const auto authority_generation=projection_.authority_generation();
-      const auto result=submitted(storage_.try_submit_trade_message(
-          next.message,authority_generation),Phase::WaitTrade);
+      const bool requires_preflight=storage_.requires_fill_handoff();
+      if (requires_preflight) {
+        const auto& report=*current_.fill;
+        const trading_sim::BoundTradeV1 candidate{
+            report,active_->plan_id,active_->venue_session_id,permit_->admission().token,
+            active_->command.reservation_id,
+            {stream_.tenant_id,stream_.producer_id,stream_.partition_key,
+             stream_.epoch,report.envelope.event_id}};
+        using Trade=trading_sim::TradeApplyStatusV1;
+        const auto status=projection_.preflight_trade(candidate);
+        if (status==Trade::Grc1Pending || status==Trade::ClaimInFlight)
+          return Poll::RetryLater;
+        if (status!=Trade::Ready) return Poll::Fatal;
+      }
+      const auto result=submitted(storage_.submit_trade_message(
+          next.message,projection_.authority_generation(),requires_preflight),Phase::WaitTrade);
       if (result==Poll::Consumed &&
           trade_bus_.discard_front(0)!=runtime::QueueStatusV1::Ok)
         return Poll::Fatal;
@@ -306,13 +319,12 @@ Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
     case Phase::WaitSource:
     case Phase::WaitTrade: {
       const bool trade=phase_==Phase::WaitTrade;
-      if (!done.resolved ||
+      if ((!done.resolved && !(trade && storage_.requires_fill_handoff())) ||
           done.request_id!=(trade ? active_->fill_event_id : initial_source_event_->event_id) ||
           done.kind!=(trade ? Kind::EconomicIngress : Kind::NonEconomicIngress) ||
           done.status!=(trade ? Done::IngressApplied : Done::IngressNoEconomic))
         return Poll::Fatal;
-      resolved_=*done.resolved;
-      resolved_correction_snapshot_=done.correction_evidence;
+      resolved_=done.resolved;
       resolved_authority_generation_=done.authority_generation;
       phase_=trade ? Phase::ApplyTrade : Phase::ApplySource;
       break;
