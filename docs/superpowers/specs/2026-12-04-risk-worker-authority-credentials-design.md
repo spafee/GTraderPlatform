@@ -138,3 +138,15 @@ uncorrected receipts in the same inbox, requires fixed historical source
 and route cuts, and reconstructs effective quantities and prices after
 restart. The consumer acknowledges only an fsynced receipt and returns
 the recorded cut on replay.
+
+## Manifest-wide offline Position and Settlement read
+
+The verified GPC2 read returns the Position quantities and exact file cuts
+for the manifest, source registry, each Ingress WAL, its optional correction
+and recovery pair, and OMS. A consumer can distinguish absent position from
+a recorded zero. Settlement uses this same verified checkpoint and compares
+the effective execution lines with its quantities. The checkpoint writer
+compares file fingerprints with the bytes used to rebuild Position. Changed
+evidence makes a new read unavailable. The GPC2 disk layout stays the same.
+This manifest-wide read uses the offline checkpoint path. GRC2 owner
+queries retain their configured single-source scope.

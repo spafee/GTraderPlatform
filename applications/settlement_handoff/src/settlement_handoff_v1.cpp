@@ -48,16 +48,11 @@ std::optional<SettlementFactHandoffV1> SettlementFactHandoffV1::read(
     const std::vector<positions::OpenedCorrectionSourceV2>&
         opened_corrections) {
   runtime::RetirementPublicationFenceV1 publication_guard;
-  if (corrections.size()!=opened_corrections.size() ||
-      !position_checkpoint.verify(manifest,registry,oms,corrections,sources,
-                                  opened_corrections))
+  if (corrections.size()!=opened_corrections.size() || sources.empty())
     return std::nullopt;
-  const auto checkpoint_cut=position_checkpoint.validated_checkpoint_file_cut();
-  const auto oms_cut=oms.journal_position();
-  const auto projected=positions::PositionDeltaProjectionV2::rebuild_opened(
+  auto position=position_checkpoint.read_verified_snapshot(
       manifest,registry,oms,corrections,sources,opened_corrections);
-  if (!checkpoint_cut || !oms_cut || !projected ||
-      !projected->snapshot_token()) return std::nullopt;
+  if (!position) return std::nullopt;
 
   std::map<ExecutionKey,SettlementExecutionLineV1> records;
   for (const auto* source:sources) {
@@ -104,17 +99,13 @@ std::optional<SettlementFactHandoffV1> SettlementFactHandoffV1::read(
     if (!add(totals,line)) return std::nullopt;
     result.lines_.push_back(std::move(line));
   }
-  const auto projected_totals=projected->lots_snapshot();
-  if (!projected_totals ||
-      std::vector<std::pair<PositionKey,std::int64_t>>(
-          totals.begin(),totals.end())!=*projected_totals ||
+  if (std::vector<std::pair<PositionKey,std::int64_t>>(
+          totals.begin(),totals.end())!=position->lots ||
       !position_checkpoint.verify(manifest,registry,oms,corrections,sources,
                                   opened_corrections) ||
-      position_checkpoint.validated_checkpoint_file_cut()!=checkpoint_cut ||
-      oms.journal_position()!=oms_cut)
+      position_checkpoint.validated_checkpoint_file_cut()!=position->checkpoint.cut)
     return std::nullopt;
-  result.token_=*projected->snapshot_token();
-  result.checkpoint_cut_=*checkpoint_cut;
+  result.position_snapshot_=std::move(*position);
   return result;
 }
 
