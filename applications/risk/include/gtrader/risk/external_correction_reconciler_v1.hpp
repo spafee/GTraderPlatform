@@ -20,7 +20,8 @@ class ExternalCorrectionReconcilerV1 {
       const execution::DurableCorrectionJournalV2& corrections,
       execution_flow::DurableCorrectionRecoveryV2& recovery,
       std::uint64_t token,const execution::TradeReportV1& original,
-      const execution::ExecutionCorrectionV2& event,bool verify_original_command);
+      const execution::ExecutionCorrectionV2& event,bool verify_original_command,
+      execution::DurableCorrectionJournalV2* resume_journal=nullptr);
 public:
   [[nodiscard]] static CorrectionReconcileStatusV1 reconcile(
       DurableQuantityRiskLedgerV1& risk,
@@ -39,6 +40,16 @@ public:
       const execution::ExecutionIngressJournal& original_ingress,
       const execution::ExecutionIngressJournal& correction_ingress,
       const execution::DurableCorrectionJournalV2& corrections,
+      execution_flow::DurableCorrectionRecoveryV2& recovery,
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& event);
+  // The caller must provide the full restart-stable authorization for token
+  // and event. Success also verifies Ingress classification.
+  [[nodiscard]] static CorrectionReconcileStatusV1 resume_verified(
+      DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& original_ingress,
+      execution::ExecutionIngressJournal& correction_ingress,
+      execution::DurableCorrectionJournalV2& corrections,
       execution_flow::DurableCorrectionRecoveryV2& recovery,
       std::uint64_t token,const execution::TradeReportV1& original,
       const execution::ExecutionCorrectionV2& event);

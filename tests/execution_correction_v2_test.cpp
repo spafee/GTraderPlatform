@@ -85,6 +85,44 @@ int main() {
     assert(std::filesystem::file_size(absent)==4);
     std::filesystem::remove(absent);
   }
+  {
+    const auto path=std::filesystem::temp_directory_path()/
+        ("gtrader-prepared-gtc2-"+std::to_string(::getpid()));
+    const auto retired=path.string()+".original";
+    CorrectionFileIdentityV2 identity{};
+    {
+      DurableCorrectionJournalV2 created(path);
+      const auto file=created.file_identity();
+      assert(file);
+      identity=*file;
+    }
+    {
+      DurableCorrectionJournalV2 unbound(path,CorrectionJournalOpenModeV2::RecoverPrepared);
+      assert(!unbound.healthy());
+      DurableCorrectionJournalV2 prepared(path,
+          CorrectionJournalOpenModeV2::RecoverPrepared,identity);
+      assert(prepared.healthy() && prepared.records().empty());
+    }
+    { std::ofstream torn(path,std::ios::binary|std::ios::app);
+      torn.write("GTC2",4); }
+    {
+      DurableCorrectionJournalV2 torn(path,CorrectionJournalOpenModeV2::RecoverPrepared,
+                                      identity);
+      assert(!torn.healthy() && std::filesystem::file_size(path)==4);
+    }
+    std::filesystem::rename(path,retired);
+    { std::ofstream replacement(path,std::ios::binary); }
+    {
+      DurableCorrectionJournalV2 replaced(path,
+          CorrectionJournalOpenModeV2::RecoverPrepared,identity);
+      assert(!replaced.healthy() && std::filesystem::file_size(path)==0);
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(retired);
+    DurableCorrectionJournalV2 missing(path,CorrectionJournalOpenModeV2::RecoverPrepared,
+                                       identity);
+    assert(!missing.healthy() && !std::filesystem::exists(path));
+  }
   ExecutionCorrectionLedgerV2 ledger;
   const ExecutionTargetKeyV2 target{1,7,4001,500};
   const SourceEventKeyV2 original_source{1,90,7,42,700};

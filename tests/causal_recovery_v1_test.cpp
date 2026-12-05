@@ -394,6 +394,14 @@ int main() {
     assert(oms.confirm_cancel_external_v2(205,recovered_cancel)==oms::Status::Ok);
     assert(risk.transfer_cancel(2,recovered_cancel,ingress)==
            risk::CancelStatusV1::Applied);
+    execution::DurableCorrectionJournalV2 corrections(correction_path);
+    const auto correction_binding=execution_flow::bind_correction_file(
+        {reverse.target,reverse.target_source_key,reverse.source_key,901,203},
+        corrections);
+    assert(correction_binding);
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        correction_checkpoint_path,*correction_binding);
+    assert(checkpoint.healthy() && !checkpoint.checkpointed());
     assert(ingress.commit_raw_correction(reverse).ack==
            execution::AckLevel::DurableCommitted);
     auto late_fill=*original;
@@ -407,34 +415,55 @@ int main() {
     assert(!ingress.validated_classified_prefix_cut(3));
     assert(!ingress.validated_classified_prefix_cut(4));
     assert(!ingress.validated_classified_prefix_cut(5));
-    execution::CorrectionFileIdentityV2 correction_file{};
-    {
-      execution::DurableCorrectionJournalV2 created(correction_path);
-      assert(created.commit(reverse)==
-             execution::CorrectionStatusV2::DurableCommitted);
-      const auto identity=created.file_identity();
-      assert(identity);
-      correction_file=*identity;
-    }
-    execution::DurableCorrectionJournalV2 corrections(
-        correction_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
-        correction_file);
-    const auto correction_binding=execution_flow::bind_correction_file(
-        {reverse.target,reverse.target_source_key,reverse.source_key,901,203},
-        corrections);
-    assert(correction_binding);
+  }
+  {
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    oms::DurableReservationLedger oms(
+        oms_path,oms::DurableReservationOpenMode::RecoverExisting);
+    risk::DurableQuantityRiskLedgerV1 risk(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
+        std::vector<const execution::ExecutionIngressJournal*>{&ingress});
+    assert(ingress.healthy() && oms.healthy() && risk.healthy());
     execution_flow::DurableCorrectionRecoveryV2 correction_checkpoint(
-        correction_checkpoint_path,*correction_binding);
-    assert(risk::ExternalCorrectionReconcilerV1::reconcile_verified(
+        correction_checkpoint_path);
+    assert(correction_checkpoint.healthy() && !correction_checkpoint.checkpointed());
+    execution::DurableCorrectionJournalV2 corrections(
+        correction_path,execution::CorrectionJournalOpenModeV2::RecoverPrepared,
+        correction_checkpoint.binding().correction_file);
+    assert(corrections.healthy() && corrections.records().empty());
+    const auto original=ingress.ledger().find({1,90,70,701});
+    const auto late_fill=ingress.ledger().find({1,90,70,704});
+    assert(original && late_fill && !ingress.validated_classified_prefix_cut(5));
+    {
+      const int fd=::open(correction_checkpoint_path.c_str(),O_RDWR|O_CLOEXEC);
+      char original_byte{};
+      assert(fd>=0 && ::pread(fd,&original_byte,1,12)==1);
+      const char corrupt_byte=static_cast<char>(original_byte^1);
+      assert(::pwrite(fd,&corrupt_byte,1,12)==1 && ::fsync(fd)==0);
+      const auto risk_cut=risk.journal_position();
+      const auto oms_cut=oms.validated_journal_cut();
+      assert(risk::ExternalCorrectionReconcilerV1::resume_verified(
+          risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
+          *original,reverse)==risk::CorrectionReconcileStatusV1::Conflict);
+      assert(risk_cut && oms_cut && risk.journal_position()==risk_cut &&
+             oms.validated_journal_cut()==oms_cut && corrections.records().empty());
+      assert(::pwrite(fd,&original_byte,1,12)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+    }
+    assert(risk::ExternalCorrectionReconcilerV1::resume_verified(
         risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
         *original,reverse)==risk::CorrectionReconcileStatusV1::Applied);
-    assert(ingress.classify_raw_correction(reverse,corrections)==
-           execution::RawCorrectionClassificationStatusV1::Classified);
+    const auto applied_cut=risk.journal_position();
+    assert(applied_cut && risk::ExternalCorrectionReconcilerV1::resume_verified(
+        risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
+        *original,reverse)==risk::CorrectionReconcileStatusV1::Replay);
+    assert(risk.journal_position()==applied_cut && corrections.records().size()==1);
     assert(!ingress.validated_classified_prefix_cut(3));
     assert(!ingress.validated_classified_prefix_cut(4));
     assert(ingress.validated_classified_prefix_cut(5));
     assert(risk::ExternalFillReconcilerV1::apply(
-        risk,oms,ingress,1,501,206,late_fill)==
+        risk,oms,ingress,1,501,206,*late_fill)==
         risk::FillReconcileStatusV1::Applied);
   }
   using Recovery=execution_projection::CausalRecoveryStatusV1;

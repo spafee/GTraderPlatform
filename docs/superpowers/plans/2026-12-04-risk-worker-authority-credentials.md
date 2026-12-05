@@ -176,6 +176,13 @@ instead of adding a second mutation path or a correction-specific owner queue.
   correction, Risk token and OMS command. Verify one economic effect,
   including when the prior operation's result is unknown. Test that missing
   authorization leaves a pending source unavailable and preserves the raw fact.
+  The worker-side resume operation now reopens the pinned prepared GTC2, checks
+  the GTR2 binding before writing, and finishes GTC2, OMS, Risk and Ingress
+  classification. A regression restarts with a raw correction, an empty GTC2
+  and an uncheckpointed GTR2. It verifies exact replay and rejects in-place
+  GTC2 and GTR2 changes. An incomplete first GTC2 frame remains unavailable.
+  Factory wiring, witness restoration and fault coverage at the remaining
+  boundaries are still open.
 - [ ] Add a bounded correction request and completion to
   `partition_storage_owner_v1.hpp` and its worker. In
   `tests/grc2_causal_flow_v1_test.cpp`, submit a correction after a fill
