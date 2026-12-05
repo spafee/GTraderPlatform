@@ -545,14 +545,16 @@ int main() {
     assert(replay_state.apply_correction(
         replay_state.prepare_correction(owner_only_reverse))==
         trading_sim::CorrectionApplyStatusV1::Applied);
-    trace_durable_risk_owner_window("correction_query_unbound",true);
+    if (restart==0)
+      trace_durable_risk_owner_window("correction_query_unbound",true);
     const auto unbound_correction_position=replay_gate.query_position(
         {1,10,40},replay_projection.applied_cut());
-    if (std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
+    if (restart==0 && std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
       const int injected=::open("/dev/null",O_RDONLY|O_CLOEXEC);
       assert(injected>=0 && ::close(injected)==0);
     }
-    trace_durable_risk_owner_window("correction_query_unbound",false);
+    if (restart==0)
+      trace_durable_risk_owner_window("correction_query_unbound",false);
     assert(unbound_correction_position.status==
                execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable &&
            !unbound_correction_position.snapshot);
