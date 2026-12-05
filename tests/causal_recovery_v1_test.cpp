@@ -554,9 +554,12 @@ int main() {
         position_path,78,positions::PositionCheckpointOpenModeV2::RecoverExisting);
     const auto handoff=settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,position,locations,sources,opened);
-    assert(handoff && handoff->snapshot_token().sources.size()==1 &&
-           handoff->snapshot_token().sources.front().classified_sequence==
-               recovered_group_cut->sequence);
+    assert(handoff && handoff->snapshot_token().sources.size()==1);
+    const auto& settlement_source=handoff->snapshot_token().sources.front();
+    assert(settlement_source.device==ingress_file.device &&
+           settlement_source.inode==ingress_file.inode &&
+           settlement_source.durable_sequence==recovered_group_cut->sequence &&
+           settlement_source.classified_sequence==recovered_group_cut->sequence);
     const auto assert_lines=[&](const auto& lines) {
       assert(lines.size()==2 &&
              lines[0].original.execution_id==601 && lines[0].effective_lots==0 &&
@@ -572,15 +575,17 @@ int main() {
       settlement::DurableSettlementInboxV1 inbox(
           inbox_path,79,checkpoint_identity,
           settlement::SettlementInboxOpenModeV1::CreateNew);
-      assert(inbox.deliver(*handoff).status==
-             settlement::SettlementInboxStatusV1::Committed);
+      const auto delivered=inbox.deliver(*handoff);
+      assert(delivered.status==settlement::SettlementInboxStatusV1::Committed &&
+             delivered.checkpoint_cut==position_cut);
     }
     settlement::DurableSettlementInboxV1 inbox(inbox_path,79,checkpoint_identity);
     const auto latest=inbox.latest_lines();
     assert(latest);
     assert_lines(*latest);
-    assert(inbox.deliver(*handoff).status==
-           settlement::SettlementInboxStatusV1::Replay);
+    const auto replayed=inbox.deliver(*handoff);
+    assert(replayed.status==settlement::SettlementInboxStatusV1::Replay &&
+           replayed.checkpoint_cut==position_cut);
   }
   run_corrected(true,1,0,Recovery::Ready,true);
   run_corrected(true,1,0,Recovery::Ready,false,true);
