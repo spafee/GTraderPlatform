@@ -9,6 +9,7 @@ struct ProofCut {
   std::array<std::uint64_t,3> risk{},oms{};
   std::array<std::uint64_t,4> registry{};
   std::vector<JointSourceCutV1> sources;
+  std::optional<risk::LegacyMigrationPublicationCutV1> migration;
   bool operator==(const ProofCut&) const = default;
 };
 
@@ -44,11 +45,14 @@ std::optional<ProofCut> verified_cut(
   }
   const auto risk_cut=risk.journal_position();
   const auto oms_cut=oms.journal_position();
+  const auto migrate=risk.legacy_migration_enabled();
+  const auto durable_oms=migrate ? oms.validated_journal_cut() : std::nullopt;
   const auto registry_cut=registry.capture_cut();
-  if (!risk_cut || !oms_cut || !registry_cut) return std::nullopt;
+  if (!risk_cut || !oms_cut || !registry_cut || (migrate && !durable_oms))
+    return std::nullopt;
   ProofCut result{*risk_cut,*oms_cut,
       {registry_cut->device,registry_cut->inode,registry_cut->byte_size,
-       registry_cut->prefix_crc32},{}};
+       registry_cut->prefix_crc32},{},{}};
   result.sources.reserve(sources.size());
   for (const auto* source:sources) {
     if (!source || !source->healthy() || !source->path_identity_matches() ||
@@ -63,10 +67,19 @@ std::optional<ProofCut> verified_cut(
         stream.partition_key,stream.epoch,file->device,file->inode,
         source->last_classified_sequence(),cut->first,cut->second});
   }
-  const auto pending=risk.discover_unreconciled(oms,sources);
-  const auto cancels=risk.discover_unreconciled_cancels(oms,sources);
-  if (!pending || !pending->empty() || !cancels || !cancels->empty() ||
-      !risk.oms_consistent(oms)) return std::nullopt;
+  if (migrate) {
+    auto discovery=risk.discover_unreconciled_sources(oms,sources);
+    if (discovery.status!=risk::RiskSourceDiscoveryStatusV1::Ready ||
+        !discovery.pending_fills.empty() || !discovery.pending_cancels.empty() ||
+        !discovery.migration_cut) return std::nullopt;
+    result.migration=std::move(discovery.migration_cut);
+  } else {
+    const auto pending=risk.discover_unreconciled(oms,sources);
+    const auto cancels=risk.discover_unreconciled_cancels(oms,sources);
+    if (!pending || !pending->empty() || !cancels || !cancels->empty())
+      return std::nullopt;
+  }
+  if (!risk.oms_consistent(oms)) return std::nullopt;
   if (risk.journal_position()!=risk_cut || oms.journal_position()!=oms_cut)
     return std::nullopt;
   const auto registry_after=registry.capture_cut();
@@ -82,6 +95,16 @@ std::optional<ProofCut> verified_cut(
         file->inode!=expected.inode || sources[i]->last_classified_sequence()!=expected.sequence ||
         cut->first!=expected.bytes || cut->second!=expected.crc)
       return std::nullopt;
+  }
+  if (result.migration) {
+    if (!risk.legacy_migration_cut_is_current(*result.migration) ||
+        oms.validated_journal_cut()!=durable_oms || risk.journal_position()!=risk_cut)
+      return std::nullopt;
+    for (std::size_t i=0;i<sources.size();++i) {
+      const auto& expected=result.sources[i];
+      if (!sources[i]->observed_wal_matches_disk({expected.bytes,expected.crc}))
+        return std::nullopt;
+    }
   }
   return result;
 }
@@ -102,7 +125,7 @@ std::optional<JointEconomicHandoffV1> JointEconomicHandoffV1::read(
   const auto after=verified_cut(risk,oms,manifest,registry,sources,routes);
   if (!settlement || !after || *after!=*before) return std::nullopt;
   return JointEconomicHandoffV1{std::move(*settlement),before->risk,
-      before->oms,before->sources};
+      before->oms,before->sources,before->migration};
 }
 
 std::optional<JointEconomicHandoffV1> JointEconomicHandoffV1::capture(
@@ -119,7 +142,8 @@ std::optional<JointEconomicHandoffV1> JointEconomicHandoffV1::capture(
           oms,{},sources)) return std::nullopt;
   auto handoff=read(risk,oms,manifest,registry,sources,checkpoint,routes);
   const auto after=verified_cut(risk,oms,manifest,registry,sources,routes);
-  if (!handoff || !after || *after!=*before) return std::nullopt;
+  if (!handoff || !after || *after!=*before ||
+      handoff->migration_cut!=before->migration) return std::nullopt;
   return handoff;
 }
 

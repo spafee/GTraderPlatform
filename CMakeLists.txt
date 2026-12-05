@@ -1285,7 +1285,7 @@ if(BUILD_TESTING)
   target_include_directories(gtrader_execution_flow_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
   target_link_libraries(gtrader_execution_flow_test PRIVATE
-    gtrader_ems_sim)
+    gtrader_ems_sim gtrader_crossing_recovery)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_execution_flow_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

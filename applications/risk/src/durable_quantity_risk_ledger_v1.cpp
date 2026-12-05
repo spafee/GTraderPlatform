@@ -3,6 +3,7 @@
 #include <gtrader/oms/durable_reservation_ledger.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/execution_flow/legacy_pair_quarantine_v1.hpp>
+#include <gtrader/execution_flow/legacy_pair_migration_v1.hpp>
 #include <gtrader/execution_flow/internal_pair_route_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
@@ -536,6 +537,14 @@ bool bound_prefixes_match(const CorrectionFields& fields,
 }
 using InternalFactKey=std::pair<std::size_t,std::uint64_t>;
 using InternalFacts=std::map<InternalFactKey,execution::TradeReportV1>;
+bool migration_sources_match(
+    const std::vector<const execution::ExecutionIngressJournal*>& sources,
+    const std::vector<std::uint64_t>& sequences) {
+  for (std::size_t i=0;i<sources.size();++i)
+    if (sources[i]->last_durable_sequence()!=sequences[i] ||
+        !sources[i]->observed_wal_matches_disk()) return false;
+  return true;
+}
 std::optional<std::pair<std::uint64_t,std::uint64_t>> directory_identity(
     const std::filesystem::path& path);
 bool same_legacy_identity(const execution_flow::LegacyPairQuarantineEntryV1& a,
@@ -547,6 +556,15 @@ struct LegacyDisposition {
   bool evidence_available{};
   std::vector<execution_flow::LegacyPairQuarantineEntryV1> blockers;
   std::optional<execution_flow::LegacyPairQuarantineFileCutV1> inventory_cut;
+  std::optional<std::vector<std::uint64_t>> pair_cut,route_cut,migration_cut;
+  std::map<std::filesystem::path,execution_flow::LegacyPairMigrationRecordV1> migrated;
+
+  bool ready() const noexcept { return evidence_available && blockers.empty(); }
+  bool same_ready_cut(const LegacyDisposition& before) const noexcept {
+    return ready() && inventory_cut==before.inventory_cut &&
+        pair_cut==before.pair_cut && route_cut==before.route_cut &&
+        migration_cut==before.migration_cut;
+  }
 };
 struct StableFileIdentity {
   execution_flow::LegacyPairQuarantineEntryV1 entry;
@@ -559,11 +577,15 @@ struct StableFileIdentity {
 };
 std::optional<StableFileIdentity> stable_identity_of_legacy(
     const std::filesystem::path& path) {
-  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  // GTB, GIR1 and LPM1 are bounded records. Reject corrupt large files before
+  // allocating a buffer or opening them as evidence.
+  constexpr std::size_t max_bytes=16*1024;
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
   if (fd<0) return std::nullopt;
   struct stat before{},after{},named{};
   if (::fstat(fd,&before)!=0 || !S_ISREG(before.st_mode) ||
-      before.st_size<0 || ::lstat(path.c_str(),&named)!=0 ||
+      before.st_size<0 || static_cast<std::uint64_t>(before.st_size)>max_bytes ||
+      ::lstat(path.c_str(),&named)!=0 ||
       !S_ISREG(named.st_mode) || before.st_dev!=named.st_dev ||
       before.st_ino!=named.st_ino) { ::close(fd); return std::nullopt; }
   Bytes bytes(static_cast<std::size_t>(before.st_size));
@@ -613,13 +635,38 @@ std::optional<StableFileIdentity> stable_identity_of_legacy(
       before.st_mtim.tv_nsec,before.st_ctim.tv_sec,before.st_ctim.tv_nsec};
 #endif
 }
+bool migration_staging_name(std::string_view name) {
+  constexpr std::string_view prefix=".lpm-pending-";
+  if (!name.starts_with(prefix)) return false;
+  name.remove_prefix(prefix.size());
+  const auto separator=name.find('-');
+  const auto decimal=[](std::string_view part) {
+    return !part.empty() && std::all_of(part.begin(),part.end(),
+        [](char character) { return character>='0' && character<='9'; });
+  };
+  return separator!=std::string_view::npos &&
+      decimal(name.substr(0,separator)) && decimal(name.substr(separator+1));
+}
+
+std::optional<std::vector<std::uint64_t>> internal_directory_cut(
+    const std::filesystem::path& path,bool migration=false);
+
 LegacyDisposition inspect_legacy_disposition(
     const std::filesystem::path& pair_directory,
-    const std::filesystem::path& inventory_path) {
+    const std::filesystem::path& route_directory,
+    const std::filesystem::path& inventory_path,
+    const std::filesystem::path& migration_directory) {
   LegacyDisposition result;
   if (pair_directory.empty()) { result.evidence_available=true; return result; }
   const auto directory_cut=directory_identity(pair_directory);
   if (!directory_cut) return result;
+  if (!migration_directory.empty()) {
+    result.pair_cut=internal_directory_cut(pair_directory);
+    result.route_cut=internal_directory_cut(route_directory);
+    result.migration_cut=internal_directory_cut(migration_directory,true);
+    if (!result.pair_cut || !result.route_cut || !result.migration_cut) return result;
+  }
+  std::map<std::filesystem::path,std::pair<std::uint64_t,std::uint64_t>> keys;
   std::error_code error;
   std::filesystem::directory_iterator iterator(pair_directory,error);
   if (error) return result;
@@ -629,12 +676,20 @@ LegacyDisposition inspect_legacy_disposition(
     const auto name=iterator->path().filename().string();
     if (!name.starts_with("pair-") || !name.ends_with(".gtb")) return result;
     const auto before=stable_identity_of_legacy(iterator->path());
+    if (!before) return result;
     execution_flow::DurablePairRecovery pair(iterator->path(),std::nullopt,
         execution_flow::PairOpenMode::InspectExistingReadOnly);
     if (!pair.healthy()) return result;
     if (pair.route_binding()) continue;
     const auto after=stable_identity_of_legacy(iterator->path());
-    if (!before || !after || *before!=*after) return result;
+    if (!after || *before!=*after) return result;
+    const auto& binding=pair.binding();
+    if (!migration_directory.empty()) {
+      if (iterator->path()!=execution_flow::pair_binding_path(pair_directory,binding))
+        return result;
+      keys.emplace(iterator->path(),
+          std::pair{binding.admitted.proposal.tenant_id,binding.command_id});
+    }
     legacy.push_back(after->entry);
   }
   if (error || directory_identity(pair_directory)!=directory_cut) return result;
@@ -645,12 +700,31 @@ LegacyDisposition inspect_legacy_disposition(
   execution_flow::LegacyPairQuarantineReaderV1 inventory(inventory_path);
   if (!inventory.healthy()) return result;
   result.inventory_cut=inventory.file_cut();
+  std::set<std::filesystem::path> matched_records;
   for (const auto& item:legacy) {
     const auto found=std::find_if(inventory.entries().begin(),
         inventory.entries().end(),[&](const auto& entry) {
           return same_legacy_identity(entry,item);
         });
     if (found==inventory.entries().end()) return result;
+    if (!migration_directory.empty()) {
+      const auto [tenant,command]=keys.at(item.original_path);
+      auto recovery=execution_flow::recover_legacy_pair_migration(
+          migration_directory,tenant,command);
+      if (recovery.status!=execution_flow::LegacyPairMigrationStatusV1::Missing) {
+        if (!recovery.record || !same_legacy_identity(recovery.record->source,*found) ||
+            recovery.record->source.pair_version!=found->pair_version ||
+            recovery.record->inventory_path!=inventory.path() ||
+            recovery.record->inventory_device!=inventory.file_cut()->device ||
+            recovery.record->inventory_inode!=inventory.file_cut()->inode)
+          return result;
+        auto filename=item.original_path.filename();
+        filename.replace_extension(".lpm");
+        matched_records.insert(std::move(filename));
+        result.migrated.emplace(item.original_path,std::move(*recovery.record));
+        continue;
+      }
+    }
     result.blockers.push_back(*found);
   }
   for (const auto& item:inventory.entries())
@@ -658,6 +732,20 @@ LegacyDisposition inspect_legacy_disposition(
         std::find_if(legacy.begin(),legacy.end(),[&](const auto& entry) {
           return same_legacy_identity(entry,item);
         })==legacy.end()) return result;
+  if (result.migration_cut) {
+    std::filesystem::directory_iterator records(migration_directory,error);
+    for (;!error && records!=std::filesystem::directory_iterator{};
+         records.increment(error)) {
+      const auto name=records->path().filename();
+      if (!migration_staging_name(name.native()) && !matched_records.erase(name))
+        return LegacyDisposition{};
+    }
+    if (error || !matched_records.empty() ||
+        internal_directory_cut(pair_directory)!=result.pair_cut ||
+        internal_directory_cut(route_directory)!=result.route_cut ||
+        internal_directory_cut(migration_directory,true)!=result.migration_cut)
+      return LegacyDisposition{};
+  }
   if (!inventory.still_valid() || directory_identity(pair_directory)!=directory_cut)
     return LegacyDisposition{};
   result.evidence_available=true;
@@ -672,7 +760,7 @@ std::optional<std::pair<std::uint64_t,std::uint64_t>> directory_identity(
                    static_cast<std::uint64_t>(info.st_ino)};
 }
 std::optional<std::vector<std::uint64_t>> internal_directory_cut(
-    const std::filesystem::path& path) {
+    const std::filesystem::path& path,bool migration) {
   struct stat before{},after{};
   if (::lstat(path.c_str(),&before)!=0 || !S_ISDIR(before.st_mode))
     return std::nullopt;
@@ -695,7 +783,10 @@ std::optional<std::vector<std::uint64_t>> internal_directory_cut(
   std::error_code error;
   std::vector<std::filesystem::path> paths;
   for (std::filesystem::directory_iterator it(path,error),end;
-       !error && it!=end;it.increment(error)) paths.push_back(it->path());
+       !error && it!=end;it.increment(error)) {
+    if (!migration || !migration_staging_name(it->path().filename().native()))
+      paths.push_back(it->path());
+  }
   if (error) return std::nullopt;
   std::sort(paths.begin(),paths.end());
   result.push_back(paths.size());
@@ -732,13 +823,21 @@ std::optional<std::vector<std::uint64_t>> internal_directory_cut(
 std::optional<InternalFacts> verified_internal_pair_facts(
     const std::filesystem::path& pair_directory,
     const std::filesystem::path& route_directory,
+    const std::filesystem::path& inventory_path,const LegacyDisposition& legacy,
     const oms::DurableReservationLedger& oms,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const std::vector<const execution::ExecutionIngressJournal*>& sources) {
   const auto pair_directory_file=directory_identity(pair_directory);
   const auto route_directory_file=directory_identity(route_directory);
   if (!pair_directory_file || !route_directory_file) return std::nullopt;
+  std::optional<execution_flow::LegacyPairQuarantineReaderV1> inventory;
+  if (!legacy.migrated.empty()) {
+    inventory.emplace(inventory_path);
+    if (!inventory->healthy() || inventory->file_cut()!=legacy.inventory_cut)
+      return std::nullopt;
+  }
   InternalFacts facts;
+  std::size_t migrations{};
   std::error_code error;
   std::filesystem::directory_iterator iterator(pair_directory,error);
   if (error) return std::nullopt;
@@ -751,10 +850,14 @@ std::optional<InternalFacts> verified_internal_pair_facts(
       return std::nullopt;
     execution_flow::DurablePairRecovery pair(path,std::nullopt,
         execution_flow::PairOpenMode::InspectExistingReadOnly);
-    if (!pair.healthy() || !pair.checkpointed() || !pair.route_binding() ||
+    if (!pair.healthy() || !pair.checkpointed() ||
         path!=execution_flow::pair_binding_path(pair_directory,pair.binding()))
       return std::nullopt;
-    const auto& binding=*pair.route_binding();
+    const auto migration=legacy.migrated.find(path);
+    const auto has_migration=migration!=legacy.migrated.end();
+    if (bool(pair.route_binding())==has_migration) return std::nullopt;
+    const auto& binding=has_migration ? migration->second.archived_route :
+        *pair.route_binding();
     const auto source_index=[&](const runtime::EventIdentityV1& event,
                                 std::uint64_t epoch)
         -> std::optional<std::size_t> {
@@ -782,8 +885,14 @@ std::optional<InternalFacts> verified_internal_pair_facts(
             binding.scoped.pair.admitted.proposal.tenant_id,
             binding.route_decision_id),
         execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);
-    if (!route.healthy() || !pair.verifies_checkpoint(oms,*sources[*buy],
-        *sources[*sell],registry,route)) return std::nullopt;
+    if (!route.healthy()) return std::nullopt;
+    if (has_migration) {
+      if (!execution_flow::verifies_legacy_pair_migration(migration->second,pair,
+          *inventory,oms,*sources[*buy],*sources[*sell],registry,route))
+        return std::nullopt;
+      ++migrations;
+    } else if (!pair.verifies_checkpoint(oms,*sources[*buy],*sources[*sell],registry,route))
+      return std::nullopt;
     const auto buy_report=sources[*buy]->ledger().find(
         binding.scoped.pair.buy_event);
     const auto sell_report=sources[*sell]->ledger().find(
@@ -794,7 +903,9 @@ std::optional<InternalFacts> verified_internal_pair_facts(
         !facts.emplace(InternalFactKey{*sell,sell_report->envelope.event_id},
             *sell_report).second) return std::nullopt;
   }
-  if (error || directory_identity(pair_directory)!=pair_directory_file ||
+  if (error || migrations!=legacy.migrated.size() ||
+      (inventory && !inventory->still_valid()) ||
+      directory_identity(pair_directory)!=pair_directory_file ||
       directory_identity(route_directory)!=route_directory_file)
     return std::nullopt;
   return facts;
@@ -811,7 +922,8 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     std::function<bool(const execution::TradeReportV1&)> recovery_admission,
     std::filesystem::path internal_pair_directory,
     std::filesystem::path internal_route_directory,
-    std::filesystem::path legacy_quarantine_inventory_path)
+    std::filesystem::path legacy_quarantine_inventory_path,
+    std::filesystem::path legacy_migration_directory)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
       correction_evidence_(std::move(correction_evidence)),
       reconciliation_verifier_(std::move(reconciliation_verifier)),
@@ -819,7 +931,8 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
       internal_pair_directory_(std::move(internal_pair_directory)),
       internal_route_directory_(std::move(internal_route_directory)),
       legacy_quarantine_inventory_path_(
-          std::move(legacy_quarantine_inventory_path)) {
+          std::move(legacy_quarantine_inventory_path)),
+      legacy_migration_directory_(std::move(legacy_migration_directory)) {
   if (runtime::HotPathIoScopeV1::active()) {
     status_=RiskJournalStatusV1::SourceUnavailable;
     return;
@@ -835,6 +948,10 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
        (!legacy_quarantine_inventory_path_.is_absolute() ||
         legacy_quarantine_inventory_path_.lexically_normal()!=
             legacy_quarantine_inventory_path_)) ||
+      (!legacy_migration_directory_.empty() &&
+       (internal_pair_directory_.empty() || legacy_quarantine_inventory_path_.empty() ||
+        !legacy_migration_directory_.is_absolute() ||
+        legacy_migration_directory_.lexically_normal()!=legacy_migration_directory_)) ||
       !manifest_.matches(registry_)) {
     status_=RiskJournalStatusV1::SourceUnavailable; return;
   }
@@ -2540,15 +2657,17 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
     const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
-      legacy_quarantine_inventory_path_);
-  if (!legacy.evidence_available || !legacy.blockers.empty())
-    return std::nullopt;
+      internal_route_directory_,legacy_quarantine_inventory_path_,
+      legacy_migration_directory_);
+  if (!legacy.ready()) return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
       sources.size()!=manifest_.required().size()) return std::nullopt;
   const auto oms_cut=oms.journal_position();
-  if (!oms_cut) return std::nullopt;
+  const auto durable_oms=legacy_migration_enabled() ? oms.validated_journal_cut() : std::nullopt;
+  if (!oms_cut || (legacy_migration_enabled() && !durable_oms))
+    return std::nullopt;
   std::set<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>> seen;
   std::vector<std::uint64_t> cuts;
@@ -2580,7 +2699,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
   const auto internal=internal_pair_directory_.empty()
       ? std::optional<InternalFacts>{InternalFacts{}}
       : verified_internal_pair_facts(internal_pair_directory_,
-          internal_route_directory_,oms,registry_,sources);
+          internal_route_directory_,legacy_quarantine_inventory_path_,legacy,
+          oms,registry_,sources);
   if (!internal) return std::nullopt;
   const auto bindings=ledger_.bound_admissions();
   std::vector<PendingExternalFillV1> pending;
@@ -2671,8 +2791,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
       return std::nullopt;
   if (!internal_pair_directory_.empty()) {
     const auto rechecked=verified_internal_pair_facts(
-        internal_pair_directory_,internal_route_directory_,oms,registry_,
-        sources);
+        internal_pair_directory_,internal_route_directory_,
+        legacy_quarantine_inventory_path_,legacy,oms,registry_,sources);
     if (!rechecked || rechecked->size()!=internal->size())
       return std::nullopt;
     for (const auto& [key,report]:*internal) {
@@ -2682,6 +2802,12 @@ DurableQuantityRiskLedgerV1::discover_unreconciled(
         return std::nullopt;
     }
   }
+  if (durable_oms &&
+      (!inspect_legacy_disposition(internal_pair_directory_,
+          internal_route_directory_,
+          legacy_quarantine_inventory_path_,legacy_migration_directory_)
+           .same_ready_cut(legacy) || oms.validated_journal_cut()!=durable_oms ||
+       !migration_sources_match(sources,cuts))) return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       oms.journal_position()!=oms_cut) return std::nullopt;
   return pending;
@@ -2703,15 +2829,17 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
   const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
-      legacy_quarantine_inventory_path_);
-  if (!legacy.evidence_available || !legacy.blockers.empty())
-    return std::nullopt;
+      internal_route_directory_,legacy_quarantine_inventory_path_,
+      legacy_migration_directory_);
+  if (!legacy.ready()) return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       !correction_evidence_matches() || !pending_corrections_.empty() ||
       !oms.path_identity_matches() ||
       sources.size()!=manifest_.required().size()) return std::nullopt;
   const auto oms_cut=oms.journal_position();
-  if (!oms_cut) return std::nullopt;
+  const auto durable_oms=legacy_migration_enabled() ? oms.validated_journal_cut() : std::nullopt;
+  if (!oms_cut || (legacy_migration_enabled() && !durable_oms))
+    return std::nullopt;
   std::set<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>> seen_streams;
   std::vector<std::uint64_t> cuts;
@@ -2783,11 +2911,21 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_cancels(
     }
   }
   if (seen_acks.size()!=cancel_bindings_.size()) return std::nullopt;
+  if (!legacy.migrated.empty() &&
+      !verified_internal_pair_facts(internal_pair_directory_,internal_route_directory_,
+          legacy_quarantine_inventory_path_,legacy,oms,registry_,sources))
+    return std::nullopt;
   for (std::size_t i=0;i<sources.size();++i)
     if (!sources[i]->healthy() || !sources[i]->path_identity_matches() ||
         sources[i]->last_durable_sequence()!=cuts[i] ||
         !source_classified_or_corrected(*sources[i]))
       return std::nullopt;
+  if (durable_oms &&
+      (!inspect_legacy_disposition(internal_pair_directory_,
+          internal_route_directory_,
+          legacy_quarantine_inventory_path_,legacy_migration_directory_)
+           .same_ready_cut(legacy) || oms.validated_journal_cut()!=durable_oms ||
+       !migration_sources_match(sources,cuts))) return std::nullopt;
   if (!path_identity_matches() || !manifest_.matches(registry_) ||
       oms.journal_position()!=oms_cut) return std::nullopt;
   return pending;
@@ -2865,7 +3003,7 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_sources(
   RiskSourceDiscoveryOutcomeV1 result;
   if (runtime::HotPathIoScopeV1::active()) return result;
   const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
-      legacy_quarantine_inventory_path_);
+      internal_route_directory_,legacy_quarantine_inventory_path_,legacy_migration_directory_);
   if (!legacy.evidence_available) return result;
   if (!legacy.blockers.empty()) {
     result.status=RiskSourceDiscoveryStatusV1::NeedsReconciliation;
@@ -2911,14 +3049,27 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_sources(
   if (!fills || !cancels) return result;
   const auto after=scan_cut();
   const auto legacy_after=inspect_legacy_disposition(internal_pair_directory_,
-      legacy_quarantine_inventory_path_);
-  if (!after || *after!=*before || !legacy_after.evidence_available ||
-      !legacy_after.blockers.empty() ||
-      legacy_after.inventory_cut!=legacy.inventory_cut) return result;
+      internal_route_directory_,legacy_quarantine_inventory_path_,legacy_migration_directory_);
+  if (!after || *after!=*before || !legacy_after.same_ready_cut(legacy)) return result;
   result.status=RiskSourceDiscoveryStatusV1::Ready;
   result.pending_fills=std::move(*fills);
   result.pending_cancels=std::move(*cancels);
+  if (legacy.migration_cut)
+    result.migration_cut=LegacyMigrationPublicationCutV1{
+        *legacy.inventory_cut,*legacy.pair_cut,*legacy.route_cut,*legacy.migration_cut};
   return result;
+}
+
+bool DurableQuantityRiskLedgerV1::legacy_migration_cut_is_current(
+    const LegacyMigrationPublicationCutV1& cut) const {
+  if (runtime::HotPathIoScopeV1::active() || !legacy_migration_enabled()) return false;
+  const execution_flow::LegacyPairQuarantineReaderV1 inventory(
+      legacy_quarantine_inventory_path_);
+  return inventory.healthy() && inventory.file_cut()==cut.inventory &&
+      internal_directory_cut(internal_pair_directory_)==cut.pairs &&
+      internal_directory_cut(internal_route_directory_)==cut.routes &&
+      internal_directory_cut(legacy_migration_directory_,true)==cut.directory &&
+      inventory.still_valid();
 }
 ConsumeStatusV1 DurableQuantityRiskLedgerV1::consume_fill(
     std::uint64_t token,const execution::TradeReportV1& report,
