@@ -8,6 +8,44 @@
 
 namespace gtrader::risk {
 
+namespace {
+bool matches_hold(const oms::DurableReservationLedger& oms,
+    std::uint64_t reservation_id,const execution::TradeReportV1& report,
+    bool already_in_oms) {
+  const auto hold=oms.snapshot_hold(report.envelope.tenant_id,reservation_id);
+  const auto order=oms.snapshot(report.envelope.tenant_id,report.order_id);
+  if (!hold || !order || hold->route!=oms::Route::External ||
+      hold->order!=report.order_id ||
+      hold->revision!=report.order_revision ||
+      order->order.revision!=report.order_revision ||
+      order->order.account!=report.account_id ||
+      order->order.venue!=report.venue_id ||
+      order->order.instrument!=report.instrument_id ||
+      order->order.side!=report.side ||
+      (!already_in_oms && report.quantity_lots>hold->lots &&
+       report.quantity_lots-hold->lots>hold->cancelled_lots))
+    return false;
+  return true;
+}
+} // namespace
+
+bool ExternalFillReconcilerV1::eligible(
+    const DurableQuantityRiskLedgerV1& risk,
+    const oms::DurableReservationLedger& oms,
+    std::uint64_t token,std::uint64_t reservation_id,std::uint64_t oms_command_id,
+    const execution::TradeReportV1& report) {
+  if (runtime::HotPathIoScopeV1::active() || !token || !reservation_id ||
+      !oms_command_id || !report.quantity_lots ||
+      !risk.route_matches(token,report.order_id,report.order_revision,reservation_id))
+    return false;
+  const auto risk_cut=risk.journal_position();
+  const auto oms_cut=oms.validated_journal_cut();
+  return risk_cut && oms_cut && matches_hold(oms,reservation_id,report,false) &&
+      oms.command_id_used(report.envelope.tenant_id,oms_command_id)==false &&
+      risk.oms_consistent(oms) && risk.journal_position()==risk_cut &&
+      oms.validated_journal_cut()==oms_cut;
+}
+
 FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
     DurableQuantityRiskLedgerV1& risk,
     oms::DurableReservationLedger& oms,
@@ -23,21 +61,10 @@ FillReconcileStatusV1 ExternalFillReconcilerV1::apply(
                           report.order_revision,
                           reservation_id) ||
       !oms.path_identity_matches()) return FillReconcileStatusV1::Invalid;
-  const auto hold=oms.snapshot_hold(report.envelope.tenant_id,reservation_id);
-  const auto order=oms.snapshot(report.envelope.tenant_id,report.order_id);
   const bool already_in_oms=oms.external_fill_recorded(
       report.envelope.tenant_id,report.venue_id,report.venue_session_id,
       report.execution_id,reservation_id,report.quantity_lots);
-  if (!hold || !order || hold->route!=oms::Route::External ||
-      hold->order!=report.order_id ||
-      hold->revision!=report.order_revision ||
-      order->order.revision!=report.order_revision ||
-      order->order.account!=report.account_id ||
-      order->order.venue!=report.venue_id ||
-      order->order.instrument!=report.instrument_id ||
-      order->order.side!=report.side ||
-      (!already_in_oms && report.quantity_lots>hold->lots &&
-       report.quantity_lots-hold->lots>hold->cancelled_lots))
+  if (!matches_hold(oms,reservation_id,report,already_in_oms))
     return FillReconcileStatusV1::Invalid;
   const auto command_used=oms.command_id_used(
       report.envelope.tenant_id,oms_command_id);

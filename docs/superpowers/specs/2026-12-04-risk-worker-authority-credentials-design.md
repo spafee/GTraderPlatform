@@ -94,6 +94,98 @@ record, and requires the configured pairs to cover the applied Risk records.
 It releases sibling Ingress writer locks after bootstrapping Risk, retaining
 the active Ingress borrow and correction handles needed by that worker.
 
+## Corrections during GRC2 simulation
+
+The recovery path can replay an already durable correction. Simulated owner
+admission must also handle a correction that arrives while the partition is
+running. The same durable Risk and OMS records remain authoritative in both
+paths. The simulation accepts corrections for its active registered Ingress
+source. A correction can target another source only when the existing durable
+Risk verifier can prove the original routed fill on that exact registered
+source and epoch.
+
+The current GRC2 owner fill transition does not create the GRK2/OMJ binding
+needed for a correction. Revalidate that binding for an already converged fill.
+For fills accepted during this simulation, connect the verified route, existing
+reservation identity and fill to durable Risk and OMS through the existing fill
+reconciler. Revalidate a sibling source against its pinned read-only prefix
+without retaining its writer lock.
+
+The worker receives a bounded correction request on the partition's existing
+request ring. The request carries the correction payload and the owner-observed
+applied cut and authority generation. A worker-owned authorization supplied by
+the simulation binds the full correction, original fill, Risk token, OMS
+command, GTC2 file and corresponding GTR2 checkpoint. The caller cannot supply
+arbitrary journal paths or authorize an OMS command through the ring. Reject
+unavailable authorization before recording an economic transition. A received
+raw correction can remain pending for reconciliation.
+
+Retain full authorization across restart. GTR2 binds event keys and OMS
+command, while authorization also binds the payload and Risk token. Use a
+configured existing GTC2 with pinned identity and one bounded GTR2 location per
+correction. Register the GTR2 binding before accepting raw. A pending binding
+can exist before a GTC2 record or finalized GTR2 checkpoint. A raw fact with a
+missing binding stays unavailable. Every applied Risk correction requires the
+exact GTC2 record and finalized GTR2 checkpoint. Validate the applied set
+against evidence independently of the pending catalog.
+
+Enter corrections through the owner's existing FIFO command loop. Run owner
+preflight before storage submission and repeat it before applying the
+credential. Keep a pending phase through owner application to block later
+commands and query publication. Permit at most one partially durable correction
+per partition. Previously classified events still use grouped recovery.
+
+At the worker, confirm the exact source identity and current complete cut,
+persist the raw event and logical correction, run the existing correction
+reconciler through durable OMS and Risk convergence, and classify the Ingress
+event. Append and revalidate the GRC2 source witness at the exact complete
+classified prefix before publishing a credential. If a crash leaves the witness
+behind a valid classification, restore it from that exact prefix before
+opening normal admission. Bind the credential to the admitted
+request, source epoch, full correction event and authority generation. Keep
+later commands and reports behind this correction until the owner consumes it.
+A full queue leaves the request with its current owner and preserves its
+identity for retry. A terminal durability failure after raw commit leaves the
+source unavailable for economic admission and query publication.
+
+Use the current ordered recovery path after any interruption. On startup the
+worker must first validate the registered source and frozen GRC1, GRC2, anchor
+and applicable route evidence. It can then resolve an authorized durable
+partial correction through the same reconciler and refresh the classified cuts
+before opening normal admission. Use the existing raw event and
+original command identity when resuming. If the proof is absent, inconsistent or
+has changed, leave that source unavailable. A correction that already
+converged can contribute a recovered credential once at its original raw
+sequence. The first complete classified prefix after a gap continues to govern
+grouped recovery.
+
+At the owner, validate the credential and preflight the existing fixed-capacity
+correction transition before changing Risk or OMS projection state. Apply once
+and advance the classified cut at the same owner sequencing point. Responding
+to an exact request replay reports the existing durable outcome without
+reapplying the projection. Resolve older replays on the worker against the
+authorized durable record, including after unrelated events advance the cut.
+Revalidate authority before queueing the completion. The owner sequences
+revocation against its pending credential and checks the generation immediately
+before applying it. Recheck worker evidence after any queue-full delay. The
+worker orders a known revocation ahead of an unpublished credential. The owner
+applies an authorized completion in that same FIFO step, with no retained
+credential waiting across later revocations. If the final owner preflight
+fails after durable commit, stop admission and recover the committed record
+before resuming. A changed payload under the same identity, a stale authority
+generation or a conflicting source cut fails closed. No acquisition of storage
+locks, allocation or synchronous wait occurs on this owner path.
+
+Publish a corrected Position query only when the proof for every correction at
+its cut is available. Prepare any new publication storage off the owner path
+and retain it for as long as a snapshot can reference it. Seal the exact source,
+GRC2 and durable correction evidence used for that snapshot. Track each
+correction's accepted GRK2 prefix separately from the current complete snapshot
+cut. Verify earlier prefixes and the new append before changing a receipt, and
+revalidate authorities acquired after startup. Verify Settlement after reopening
+through the existing durable capture and receipt protocol. Report proof or
+capacity failures as unavailable while preserving any already durable facts.
+
 ## GRC2 Position Query Slice (2026-12-05)
 
 `Grc2CommitGateV1::query_position` is a read-only, owner-thread query over a
@@ -133,6 +225,24 @@ and injects a `/dev/null` open as a negative control. The opt-in
 `GTRADER_REPORT_CORRECTED_QUERY_LATENCY=1` measurement reports local owner
 query P50, P99 and P99.9. Its timed interval is one query call, outside
 journal recovery, synchronization and network work.
+
+For live offline fill, cancel and correction, use
+`tools/benchmark_grc2_offline.py --scenario fill|cancel|correction` with the
+same binary and fixture arguments as the corresponding CI trace. Each sample
+uses a fresh fixture process and records the enqueue call separately from the
+submit-to-completion interval. The correction reports submit-to-pending and
+worker release-to-completion separately. Fill and correction also report
+owner query time, and cancel reports the in-memory credential apply. The
+completion intervals include scheduling, worker validation and journal
+operations. The simulated gateway runs in process and these samples have no
+network measurement.
+
+The positive Linux owner trace can use `--measure-worker-journals`. It reports
+successful write and sync call counts and elapsed syscall time for each
+selected Risk, OMS and correction journal, only inside the live operation
+window and only on worker TIDs. These values come from a traced run and
+describe syscall time. The untraced owner latency quantiles and the traced
+journal times are recorded independently.
 
 GRC2 Settlement capture takes the same immutable proof list and recovers
 route evidence using the fill's raw producer sequence and its first complete

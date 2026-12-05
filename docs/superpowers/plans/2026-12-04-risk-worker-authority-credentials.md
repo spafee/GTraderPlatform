@@ -70,6 +70,14 @@ The full Issue #4 requirement spans independent owner transitions. Do not declar
 
 **Implementation progress (2026-12-05):** The live `AsyncIngressWorkerV1` path now creates a typed `CancelConverged` completion only after its callback verifies durable convergence and the worker rechecks the exact classified prefix and source file. `DurableQuantityRiskLedgerV1::verified_cancel_binding` checks the exact Ingress fact, GRK binding, OMS command, registered source identity and historical prefix. Both ingress-worker and partition-storage recovery retain cancel events in producer-sequence order and require a background verifier; missing or changing evidence remains fail-closed. `CausalRecoveryV1` now interleaves a recovered cancel with GRC2, and a regression case proves route replay then cancel replay to owner cut 2; a missing-verifier case is rejected. Owner projection applies the typed fact through a preflighted fixed-capacity transition, preserving late-fill liability and avoiding partial pending state on stale residual.
 
+The standalone Ingress factory now accepts a restart-stable cancel binding for
+an exact fact, source epoch, Risk token and OMS command. It checks the OMS
+order and hold scope before registering the command. If restart finds OMS
+already committed, it verifies that command before completing Risk without
+appending another OMS result. The grouped GRC2 startup still needs an ordered
+reconciliation path before accepting new cancel authorizations.
+
+
 **Verified on this tree:** Full Debug and Release builds completed; Debug and Release CTest each passed 164/164. The new owner credential, durable risk binding, async ingress recovery, and CausalRecovery tests passed; Python SPSC trace parser passed 6/6; `git diff --check` is clean. A code review found and fixed a recovered-completion status mismatch, then the CausalRecovery test passed again. The current branch still needs a fresh full Debug run after that review fix, Linux syscall trace and exact-head macOS/Linux Debug/Release CI. The independent physical-host check remains deferred as requested.
 
 **Remaining Milestone B gates:** No application caller yet wires production Risk/OMS instances into the live and recovery verifier hooks; tests validate the callbacks with deterministic fixtures, while the durable lookup API is tested separately. Cancel-specific queue-full retry and source revocation ordering also need caller-level coverage. Do not claim the full Issue #4 cancel milestone until those wiring and behavior gates pass.
@@ -147,6 +155,104 @@ old GRC2 cut can no longer return a position. Targeted Debug test passed after
 a test-first failure. AppleClang Debug/Release full build and serial CTest each
 passed 165/165; the trace parser passed 6/6. The exact-head Linux trace and
 macOS/Linux CI remain pending.
+
+### Milestone C follow-up: corrections during a running GRC2 simulation
+
+The existing recovery, Position and Settlement changes are prerequisites.
+Use the current route worker, owner correction preflight and GRC2 recovery
+instead of adding a second mutation path or a correction-specific owner queue.
+
+- [ ] Prove the original routed fill has a durable GRK2/OMJ binding before
+  correction admission. Cover an already converged fill reopened at startup
+  and a fresh routed fill through the running worker. For the latter, reuse the
+  verified route, existing OMS hold identity and durable fill reconciler. Test
+  rejection for an owner-only fill and a mismatched original source. Verify
+  that sibling source validation leaves its writer lock available.
+  The strict reconciler now checks the exact GRK2/OMJ original fill command,
+  order and registered WAL before recording a pending correction. It rejects
+  unrelated used correction commands and accepts an exact durable replay.
+  Historical callers can still use the existing reconciler when the original
+  OMS fill and the Risk registration used different command IDs. A live
+  GRC2 route now supplies the Risk token and OMS reservation independently
+  of the configured fill command. The worker verifies the hold before
+  writing Ingress, records the pending command in GSW2, and reconciles the
+  confirmed fill before witnessing the cut. Tests also exercise Replace
+  after that fill and the restart window after Ingress but before
+  Risk/OMS reconciliation. A restart without the pending fill authorization
+  refuses activation. GSW2 stores the canonical report with the intent.
+  If the writer stops before GTW persists the report, restart checks the
+  saved payload against its source, authorization and historical route,
+  appends the fill, and completes reconciliation without sending the
+  Gateway claim again. A corrupted saved report leaves GTW unchanged.
+  The causal owner checks execution and Position capacity before submitting
+  a durable fill. The worker and owner share the guarded handoff with
+  corrections. Polling exposes status and request identity, with the
+  resolved credential held until the owner claims it. A deferred apply
+  requires worker revalidation. Tests cover full execution capacity before
+  GTW and revocation after the fill completion reaches the owner queue.
+- [ ] In the existing durable verifier factory and
+  `partition_storage_owner_v1.cpp`, add a worker-only correction operation
+  that binds an authorized correction to the exact original fill and the
+  active source. Test raw, logical, OMS, Risk and classification interruption
+  points in `tests/causal_recovery_v1_test.cpp`. Start from a route-backed
+  fill, interrupt at each durable boundary including the source witness, and
+  reopen using the same
+  correction, Risk token and OMS command. Verify one economic effect,
+  including when the prior operation's result is unknown. Test that missing
+  authorization leaves a pending source unavailable and preserves the raw fact.
+  The worker-side resume operation now reopens the pinned prepared GTC2, checks
+  the GTR2 binding before writing, and finishes GTC2, OMS, Risk and Ingress
+  classification. A regression restarts with a raw correction, an empty GTC2
+  and an uncheckpointed GTR2. It verifies exact replay and rejects in-place
+  GTC2 and GTR2 changes. An incomplete first GTC2 frame remains unavailable.
+  Partition startup can now take the restart authorization and resume one
+  pending raw correction. Startup verifies the original route, including the
+  Risk token and reservation, before mutation. Legacy and promoted-route
+  grouped fixtures verify classification, replay and the completed source
+  witness.
+- [ ] Add a bounded correction request and completion to
+  `partition_storage_owner_v1.hpp` and its worker. In
+  `tests/grc2_causal_flow_v1_test.cpp`, submit a correction after a fill
+  while the owner stays active. With the worker paused and with each ring
+  full, confirm backpressure, the unchanged owner cut and unavailable
+  Position publication. Verify that the same correction can resume once,
+  and that later work cannot overtake it.
+  The running owner FIFO submits prepared corrections through the same
+  worker ring. Tests cover refusal at recovery capacity, a replaced
+  checkpoint before raw commit, and a paused worker holding a pending query.
+- [ ] Connect the completion to `OwnerCausalExecutionLoopV1`,
+  `AppliedIngressProjectionV1` and `Grc2CommitGateV1`. Test wrong scope,
+  wrong epoch, out-of-order position, exact replay, conflicting payload,
+  capacity exhaustion and revocation during handoff. Assert untouched
+  economic state and cut on every rejected transition. Apply a Reverse and a
+  Replace to different original fills in sequence. Verify the second append
+  preserves the first proof without reapplying it. Query Position and verify the
+  classified source cut and the exact durable evidence. Restart and compare
+  the same Position and Settlement facts and receipts.
+  The runtime Reverse and exact replay are exercised through a promoted route.
+  Worker revocation wins over an unclaimed completion, including when GTC2,
+  GRO2, the anchor or the source witness changes. The promoted-route fixture
+  reverses one fill, applies an intervening non-economic event, and replaces
+  a second fill using the same GTC2. The first correction retains its
+  original bindings and both corrections publish the validated GRK head.
+  A separate fixture restarts with the second raw correction unclassified.
+  Both verify final Position and persisted Settlement replay. Startup
+  rejects conflicting authorizations before writing to Ingress or GTC2.
+- [ ] Trace the real owner submission, credential application and query
+  on Linux using the existing TID checker with its injected-I/O control.
+  Verify durable writes run on the worker. Run full local Debug and Release,
+  independent review, exact-head four-matrix CI, and post-merge main CI.
+  The Linux workflow invokes the live promoted-route fixture. It brackets
+  submission, handling the completion and querying Position on the owner.
+  It requires a successful GTC2 write and sync on the same non-owner TID,
+  and checks that an injected owner open is detected. Actual Linux traces
+  passed on Ubuntu Debug and Release for the trace change. The live fill
+  fixture additionally brackets the causal owner through an applied fill
+  and a Position query, requiring an ordered write and sync for both GRK
+  and OMJ on one non-owner TID. A durable cancel fixture uses the Ingress
+  worker to reconcile the authorized cancel, reopens the journals to
+  verify the exact command before issuing the credential, and traces
+  owner submission and application. Repeat these steps on the combined PR head.
 
 ### Final audit
 
