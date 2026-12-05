@@ -85,7 +85,8 @@ class Grc2RouteOutboxV1 {
   [[nodiscard]] std::optional<ems::RoutePlanV1> session_bound_unknown_plan(
       std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
       std::uint64_t report_sequence,
-      std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr) const;
+      std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr,
+      bool witnessed_pending_fill=false) const;
   [[nodiscard]] bool read_recovery_history();
   void discard_recovery_history() noexcept {
     recovery_history_.reset();

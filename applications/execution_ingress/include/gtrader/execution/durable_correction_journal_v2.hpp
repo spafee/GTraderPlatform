@@ -11,7 +11,9 @@
 namespace gtrader::execution {
 
 enum class CorrectionJournalOpenModeV2 : std::uint8_t {
-  CreateIfMissing, RecoverExisting
+  CreateIfMissing, RecoverExisting,
+  // Open an already pinned journal that may have no committed correction yet.
+  RecoverPrepared
 };
 
 struct CorrectionFileIdentityV2 {

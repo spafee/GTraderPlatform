@@ -12,7 +12,7 @@
 #include <string>
 #include <unistd.h>
 
-void test_external_correction(bool reconciled) {
+void test_external_correction(bool reconciled,bool legacy_fill_command=false) {
   using namespace gtrader;
   std::string pattern="/tmp/gtrader-external-correction-XXXXXX";
   assert(::mkdtemp(pattern.data()));
@@ -122,7 +122,8 @@ void test_external_correction(bool reconciled) {
     if (!reconciled)
       assert(original.append(fill).ack==execution::AckLevel::BusinessApplied);
     assert(risk.register_fill(1,92,fill,oms,original));
-    assert(oms.apply_external_fill_v2(92,1,7,4001,801,500,4)==
+    assert(oms.apply_external_fill_v2(legacy_fill_command ? 192 : 92,
+                                      1,7,4001,801,500,4)==
            oms::Status::Ok);
     assert(risk.consume_fill(1,fill,original)==
            risk::ConsumeStatusV1::Applied);
@@ -149,6 +150,50 @@ void test_external_correction(bool reconciled) {
           risk::CorrectionReconcileStatusV1::Pending);
       assert(successor.commit_raw_correction(reverse).ack==
              execution::AckLevel::DurableCommitted);
+      const auto reject_unrelated_oms=[&](const char* name,
+                                          std::uint64_t order_id,
+                                          std::uint64_t fill_command) {
+        oms::DurableReservationLedger unrelated_oms(dir/name);
+        assert(unrelated_oms.add({1,order_id,1,10,7,99,4,contracts::Side::Buy})==
+               oms::Status::Ok);
+        assert(unrelated_oms.reserve_external(91,1,order_id,1,801,4)==oms::Status::Ok);
+        assert(unrelated_oms.apply_external_fill_v2(fill_command,1,7,4001,801,500,4)==
+               oms::Status::Ok);
+        const auto risk_cut=risk.journal_position();
+        const auto oms_cut=unrelated_oms.journal_position();
+        assert(risk::ExternalCorrectionReconcilerV1::reconcile_verified(
+            risk,unrelated_oms,original,successor,initial,pending_recovery,1,
+            fill,reverse)==risk::CorrectionReconcileStatusV1::Conflict);
+        assert(risk_cut && oms_cut && risk.journal_position()==risk_cut &&
+               unrelated_oms.journal_position()==oms_cut &&
+               !pending_recovery.checkpointed());
+      };
+      reject_unrelated_oms("wrong-command.omj",901,192);
+      reject_unrelated_oms("wrong-order.omj",911,92);
+      // V9 recovery already rejects copies because its marker binds the inode.
+      if (!legacy_fill_command && !reconciled) {
+        const auto copied_wal=dir/"copied-original.gtw";
+        assert(std::filesystem::copy_file(original_path,copied_wal));
+        execution::ExecutionIngressJournal copied(
+            copied_wal,original_stream,{},execution::IngressOpenMode::RecoverExisting,
+            {},{},verifier);
+        assert(copied.healthy() && copied.durable_report_matches(fill));
+        auto reused_binding=pending_binding;
+        reused_binding.oms_command_id=91;
+        execution_flow::DurableCorrectionRecoveryV2 reused_command(
+            dir/"reused-command.gtr",reused_binding);
+        const auto risk_cut=risk.journal_position();
+        const auto oms_cut=oms.validated_journal_cut();
+        assert(risk::ExternalCorrectionReconcilerV1::reconcile_verified(
+            risk,oms,copied,successor,initial,pending_recovery,1,fill,reverse)==
+               risk::CorrectionReconcileStatusV1::Conflict);
+        assert(risk::ExternalCorrectionReconcilerV1::reconcile_verified(
+            risk,oms,original,successor,initial,reused_command,1,fill,reverse)==
+               risk::CorrectionReconcileStatusV1::Conflict);
+        assert(risk_cut && oms_cut && risk.journal_position()==risk_cut &&
+               oms.validated_journal_cut()==oms_cut &&
+               !pending_recovery.checkpointed() && !reused_command.checkpointed());
+      }
       if (reconciled) {
         const auto risk_cut=risk.journal_position();
         withdraw_on_successor=true;
@@ -313,9 +358,16 @@ void test_external_correction(bool reconciled) {
     execution::ExecutionIngressJournal successor(
         successor_path,successor_stream,{},
         execution::IngressOpenMode::RecoverExisting,{},{},verifier);
-    assert(risk::ExternalCorrectionReconcilerV1::reconcile(
-        risk,oms,original,successor,corrections,recovery,1,fill,reverse)==
-        risk::CorrectionReconcileStatusV1::Replay);
+    const auto verified=risk::ExternalCorrectionReconcilerV1::reconcile_verified(
+        risk,oms,original,successor,corrections,recovery,1,fill,reverse);
+    if (legacy_fill_command) {
+      assert(verified==risk::CorrectionReconcileStatusV1::Conflict);
+      assert(risk::ExternalCorrectionReconcilerV1::reconcile(
+          risk,oms,original,successor,corrections,recovery,1,fill,reverse)==
+          risk::CorrectionReconcileStatusV1::Replay);
+    } else {
+      assert(verified==risk::CorrectionReconcileStatusV1::Replay);
+    }
   }
   // A newly durable raw record has no GRK pending frame. Restart must still
   // withhold admission until that record is classified and reconciled.
@@ -359,4 +411,5 @@ void test_external_correction(bool reconciled) {
 int main() {
   test_external_correction(false);
   test_external_correction(true);
+  test_external_correction(false,true);
 }

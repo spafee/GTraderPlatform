@@ -235,6 +235,22 @@ int main() {
              oms.journal_position()==oms_cut &&
              oms.snapshot(1,options.booked_order)->executed==4);
     } else {
+      if (!options.replacing) {
+        std::fstream disk(corrections.path(),
+                          std::ios::in|std::ios::out|std::ios::binary);
+        disk.seekg(12);
+        const int byte=disk.get();
+        assert(byte!=std::char_traits<char>::eof());
+        disk.seekp(12);
+        disk.put(static_cast<char>(byte^1)).flush();
+        assert(disk && recovery.reconcile(ingress,corrections,oms)==
+                           CorrectionFlowStatusV2::Mismatch);
+        assert(!recovery.checkpointed() && recovery.journal_position()==checkpoint &&
+               oms.journal_position()==oms_cut);
+        disk.seekp(12);
+        disk.put(static_cast<char>(byte)).flush();
+        assert(disk);
+      }
       assert(recovery.reconcile(ingress,corrections,oms)==
              (options.oms_ahead ? CorrectionFlowStatusV2::Replay
                         : CorrectionFlowStatusV2::Applied));

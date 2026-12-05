@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
@@ -46,7 +47,8 @@ enum class PartitionStorageCompletionStatusV1 : std::uint8_t {
   RouteReady,RouteClaimed,RouteBackpressure,RouteUnavailable,RouteIoError
 };
 enum class PartitionStorageRequestKindV1 : std::uint8_t {
-  EconomicIngress,NonEconomicIngress,CausalCommand,RouteReady,RouteClaim
+  EconomicIngress,NonEconomicIngress,CausalCommand,RouteReady,RouteClaim,
+  CorrectionIngress
 };
 struct PartitionStorageCompletionV1 {
   PartitionStorageRequestKindV1 kind{
@@ -59,6 +61,7 @@ struct PartitionStorageCompletionV1 {
   std::optional<execution::AsyncIngressCompletionV1> ingress;
   std::optional<trading_sim::Grc2JournalAckV1> causal_ack;
   std::optional<ResolvedIngressEventV1> resolved;
+  std::shared_ptr<const CausalCorrectionEvidenceV1> correction_evidence{};
 };
 struct PartitionStorageUnresolvedV1 {
   PartitionStorageRequestKindV1 kind{
@@ -74,6 +77,9 @@ struct PartitionStorageHooksV1 {
   std::atomic<bool>* recovery_validation_entered{};
   trading_sim::Grc2JournalHooksV1 grc2{};
   trading_sim::Grc2AnchorHooksV1 anchor{};
+  bool fail_before_fill_reconcile{};
+  bool fail_after_fill_intent{};
+  std::atomic<bool>* fill_completion_enqueued{};
 };
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;
@@ -105,39 +111,73 @@ using RecoveredCorrectionVerifierFactoryV1=std::function<
 struct RecoveredEvidenceVerifiersV1 {
   CancelEvidenceVerifierV1 cancel;
   RecoveredCorrectionVerifierV1 correction;
+  std::function<std::optional<risk::VerifiedRiskCorrectionBindingV1>(
+      const execution::ExecutionCorrectionV2&,const trading_sim::BoundTradeV1&)>
+      apply_correction{};
+  std::function<bool(const risk::CorrectionJournalPrefixV1&)> verify_risk_prefix{};
+  std::function<std::optional<trading_sim::Grc2FillIntentV1>(
+      const trading_sim::BoundTradeV1&)> prepare_fill{};
+  std::function<bool(const trading_sim::BoundTradeV1&)> apply_fill{};
+  std::function<bool(const trading_sim::BoundTradeV1&)> verify_fill{};
 };
 struct DurableCorrectionRecoveryLocationV1;
+struct DurableFillAuthorizationV1;
+struct DurableCancelAuthorizationV1;
 
 // Custom factories can verify replay. Only the durable factory can also
 // authorize publication, using its own live journal readers for each check.
 class RecoveredEvidenceVerifiersFactoryV1 {
+  using ResumeRouteCheck=std::function<std::optional<trading_sim::BoundTradeV1>(
+      const execution::TradeReportV1&,const execution::ExecutionIngressJournal&)>;
   using Function=std::function<std::optional<RecoveredEvidenceVerifiersV1>(
-      const execution::ExecutionIngressJournal&)>;
+      execution::ExecutionIngressJournal&,const ResumeRouteCheck&)>;
   Function factory_;
   bool can_publish_{};
+  bool can_resume_{};
+  std::function<bool(const trading_sim::Grc2FillIntentV1&)> matches_fill_intent_;
   friend class AsyncPartitionStorageOwnerV1;
   friend RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
       const execution_flow::DurableSourceManifestV1&,
       const execution_flow::DurableIngressSourceRegistry&,
       std::filesystem::path,std::filesystem::path,
-      std::vector<DurableCorrectionRecoveryLocationV1>);
-  explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish)
-      :factory_(std::move(factory)),can_publish_(can_publish) {}
+      std::vector<DurableCorrectionRecoveryLocationV1>,
+      std::vector<DurableFillAuthorizationV1>,
+      std::vector<DurableCancelAuthorizationV1>);
+  friend execution::AsyncIngressCancelVerifierFactoryV1 make_durable_cancel_verifier_factory_v1(
+      const execution_flow::DurableSourceManifestV1&,
+      const execution_flow::DurableIngressSourceRegistry&,
+      std::filesystem::path,std::filesystem::path,
+      std::vector<DurableCancelAuthorizationV1>);
+  static RecoveredEvidenceVerifiersFactoryV1 build(
+      const execution_flow::DurableSourceManifestV1&,
+      const execution_flow::DurableIngressSourceRegistry&,
+      std::filesystem::path,std::filesystem::path,
+      std::vector<DurableCorrectionRecoveryLocationV1>,
+      std::vector<DurableFillAuthorizationV1>,
+      std::vector<DurableCancelAuthorizationV1>,bool grouped_recovery);
+  explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish,
+      bool can_resume,decltype(matches_fill_intent_) matches_fill_intent)
+      :factory_(std::move(factory)),can_publish_(can_publish),can_resume_(can_resume),
+       matches_fill_intent_(std::move(matches_fill_intent)) {}
 
 public:
   RecoveredEvidenceVerifiersFactoryV1()=default;
   template <class Factory>
     requires (!std::is_same_v<std::remove_cvref_t<Factory>,
                              RecoveredEvidenceVerifiersFactoryV1> &&
-              std::is_constructible_v<Function,Factory>)
+              std::is_invocable_r_v<std::optional<RecoveredEvidenceVerifiersV1>,
+                                    Factory&,const execution::ExecutionIngressJournal&>)
   RecoveredEvidenceVerifiersFactoryV1(Factory&& factory)
-      :factory_(std::forward<Factory>(factory)) {}
+      :factory_([callback=std::forward<Factory>(factory)](
+          execution::ExecutionIngressJournal& source,const ResumeRouteCheck&) mutable {
+        return callback(source);
+      }) {}
   [[nodiscard]] explicit operator bool() const noexcept {
     return static_cast<bool>(factory_);
   }
   [[nodiscard]] std::optional<RecoveredEvidenceVerifiersV1> operator()(
-      const execution::ExecutionIngressJournal& source) const {
-    return factory_(source);
+      execution::ExecutionIngressJournal& source) const {
+    return factory_(source,{});
   }
 };
 struct PartitionStorageConfigV1 {
@@ -164,6 +204,7 @@ struct PartitionStorageConfigV1 {
 class AsyncPartitionStorageOwnerV1 {
   friend class CausalRecoveryV1;
   friend class Grc2CommitGateV1;
+  friend class OwnerCausalExecutionLoopV1;
   using TrustedCandidate=strategy_sim::TrustedDurableCandidateReceiptV1;
   using TrustedPromotion=strategy_sim::TrustedPromotedDecisionReceiptV1;
   using TrustedCommon=strategy_sim::TrustedCommonPluginDecisionReceiptV1;
@@ -174,6 +215,8 @@ class AsyncPartitionStorageOwnerV1 {
     std::uint64_t id{};
     std::uint64_t authority_generation{1};
     execution::TradeReportV1 report{};
+    execution::ExecutionCorrectionV2 correction{};
+    trading_sim::Grc2IngressCutV1 correction_cut{};
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
     std::optional<TrustedCandidate> live_candidate;
@@ -207,6 +250,10 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<std::uint32_t> submit_state_{};
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
+  enum class IngressHandoff : std::uint8_t {
+    Idle,Published,Accepted,RetryRequested,Revoked
+  };
+  std::atomic<IngressHandoff> ingress_handoff_{IngressHandoff::Idle};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
   std::function<bool()> recovered_legacy_route_current_;
   [[nodiscard]] static std::function<bool()> capture_legacy_route_file(
@@ -221,7 +268,17 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
+  std::uint64_t handoff_pending_{};
+  PartitionStorageRequestKindV1 handoff_kind_{PartitionStorageRequestKindV1::EconomicIngress};
+  std::optional<PartitionStorageCompletionV1> handoff_polled_;
   bool rollout_history_only_{};
+  std::filesystem::path recovery_legacy_outbox_path_;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_trade(
+      const execution::TradeReportV1& report,
+      std::uint64_t authority_generation,bool owner_preflighted) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_trade_message(
+      const runtime::RuntimeMessageViewV1& message,
+      std::uint64_t authority_generation,bool owner_preflighted) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
       Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(
@@ -233,6 +290,15 @@ class AsyncPartitionStorageOwnerV1 {
       const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept;
   [[nodiscard]] bool consume_polled_causal(
       const PartitionStorageCompletionV1& completion) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_correction(
+      const execution::ExecutionCorrectionV2& event,
+      const trading_sim::Grc2IngressCutV1& cut,
+      std::uint64_t authority_generation) noexcept;
+  [[nodiscard]] bool finish_handoff(std::uint64_t event_id,bool applied) noexcept;
+  [[nodiscard]] bool claim_handoff() noexcept;
+  // Consume the exact polled durable fill after storage publishes its claim.
+  [[nodiscard]] ApplyIngressResultV1 apply_polled_fill(
+      AppliedIngressProjectionV1& projection,std::uint64_t event_id) noexcept;
 public:
   AsyncPartitionStorageOwnerV1(PartitionStorageConfigV1 config,
       const execution_flow::DurableIngressSourceRegistry& registry,
@@ -270,6 +336,8 @@ public:
                              config_.route->decision_config,
                              config_.route->reference_cut.evidence());
   }
+  // Durable-fill mode uses the causal owner path, which checks execution
+  // and Position capacity before submitting a trade to storage.
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_trade(
       const execution::TradeReportV1& report,
       std::uint64_t authority_generation=1) noexcept;
@@ -281,6 +349,15 @@ public:
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
       const runtime::EventEnvelopeV1& envelope,
       std::uint64_t authority_generation=1) noexcept;
+  [[nodiscard]] bool requires_fill_handoff() const noexcept {
+    return static_cast<bool>(config_.make_recovered_evidence_verifiers.matches_fill_intent_);
+  }
+  [[nodiscard]] bool ingress_handoff_pending() const noexcept {
+    return handoff_pending_!=0;
+  }
+  [[nodiscard]] bool correction_pending() const noexcept {
+    return ingress_handoff_pending() && handoff_kind_==PartitionStorageRequestKindV1::CorrectionIngress;
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_grc2(
       const trading_sim::Grc2RecordV1& record) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(

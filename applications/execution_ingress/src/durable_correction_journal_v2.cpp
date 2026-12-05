@@ -153,8 +153,9 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
     std::optional<CorrectionFileIdentityV2> expected_file)
     :path_(std::move(path)),expected_file_(expected_file) {
   if (expected_file_ &&
-      (mode!=CorrectionJournalOpenModeV2::RecoverExisting ||
+      (mode==CorrectionJournalOpenModeV2::CreateIfMissing ||
        !expected_file_->device || !expected_file_->inode)) return;
+  if (mode==CorrectionJournalOpenModeV2::RecoverPrepared && !expected_file_) return;
   const int flags=O_RDWR|O_APPEND|O_CLOEXEC|O_NOFOLLOW|
       (mode==CorrectionJournalOpenModeV2::CreateIfMissing ? O_CREAT : 0);
   descriptor_=::open(path_.c_str(),flags,S_IRUSR|S_IWUSR);
@@ -193,7 +194,8 @@ DurableCorrectionJournalV2::DurableCorrectionJournalV2(
     records_.push_back(event);
     offset+=length;
   }
-  if (mode==CorrectionJournalOpenModeV2::RecoverExisting && offset==0)
+  if (mode!=CorrectionJournalOpenModeV2::CreateIfMissing && offset==0 &&
+      (mode!=CorrectionJournalOpenModeV2::RecoverPrepared || size!=0))
     return;
   if (offset<size &&
       (!same_file(descriptor_,path_,expected_file_) ||

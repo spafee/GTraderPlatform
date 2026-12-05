@@ -25,12 +25,12 @@ def pair(label):
 
 
 class TraceParserTest(unittest.TestCase):
-    def check(self, owner, worker="", expected=WINDOWS):
+    def check(self, owner, worker="", expected=WINDOWS, scheduled=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "trace.100").write_text(owner)
             (root / "trace.101").write_text(worker)
-            return check_trace_files(sorted(root.glob("trace.*")), expected)
+            return check_trace_files(sorted(root.glob("trace.*")), expected, scheduled=scheduled)
 
     def test_worker_storage_is_separate(self):
         self.assertEqual(
@@ -43,6 +43,23 @@ class TraceParserTest(unittest.TestCase):
                 marker("BEGIN", WINDOWS[0]) + '\nopenat(AT_FDCWD, "/dev/null", O_RDONLY) = 3\n' +
                 marker("END", WINDOWS[0]) + '\n', expected=WINDOWS[:1]
             )
+
+    def test_scheduled_owner_requires_a_worker_sync(self):
+        label = "scheduled_causal_tick"
+        owner = (2 * pair(label)).replace("write(2, ", "write(2<pipe:[123]>, ")
+        sync = "fsync(4</tmp/gtrader-worker/fills.gtw>) = 0\n"
+        self.assertEqual(self.check(owner, sync, scheduled=True), 2)
+        with self.assertRaisesRegex(TraceViolation, "non-owner thread"):
+            self.check(sync + owner, "fsync(4</tmp/other.gtw>) = 0\n", scheduled=True)
+        with self.assertRaisesRegex(TraceViolation, "repeated"):
+            self.check(pair(label), sync, scheduled=True)
+
+    def test_scheduled_owner_wait_is_rejected(self):
+        label = "scheduled_causal_tick"
+        owner = "\n".join((marker("BEGIN", label), "futex(0x0, FUTEX_WAIT, 0, NULL) = 0",
+                           marker("END", label)))
+        with self.assertRaisesRegex(TraceViolation, "futex"):
+            self.check(owner, scheduled=True)
 
     def test_missing_or_unbalanced_windows_fail(self):
         for trace in ("", marker("BEGIN", WINDOWS[0]) + "\n",

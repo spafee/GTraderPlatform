@@ -1243,6 +1243,15 @@ bool DurableQuantityRiskLedgerV1::journal_cut_matches() const {
       static_cast<std::uint64_t>(after.st_size)==journal_size_ &&
       same_file(descriptor_,path_);
 }
+bool DurableQuantityRiskLedgerV1::validates_journal_prefix(
+    const CorrectionJournalPrefixV1& prefix) const {
+  const auto current=journal_position();
+  return current && (*current)[0]==prefix.device && (*current)[1]==prefix.inode &&
+      prefix.byte_size<=(*current)[2] &&
+      prefix_crc(path_,prefix.byte_size,prefix.device,prefix.inode)==prefix.crc32 &&
+      journal_position()==current;
+}
+
 std::optional<std::array<std::uint64_t,3>>
 DurableQuantityRiskLedgerV1::journal_position() const noexcept {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
@@ -1839,6 +1848,61 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
       original_stream,correction,oms_command_id);
   return status==RiskCorrectionStatusV1::Applied ||
          status==RiskCorrectionStatusV1::Replay;
+}
+bool DurableQuantityRiskLedgerV1::correction_eligible(
+    std::uint64_t token,const execution::TradeReportV1& original,
+    const execution::ExecutionCorrectionV2& correction,
+    std::uint64_t oms_command_id,const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& original_ingress,
+    std::optional<std::uint64_t> expected_reservation) const {
+  if (runtime::HotPathIoScopeV1::active()) return false;
+  const auto risk_cut=journal_position();
+  const auto oms_cut=oms.validated_journal_cut();
+  if (!risk_cut || !oms_cut ||
+      !correction_eligible(token,original,correction,oms_command_id))
+    return false;
+  const auto fill=fill_bindings_.find(report_key(original));
+  const auto admission=ledger_.active_.find(token);
+  const auto file=original_ingress.file_identity();
+  const auto source_cut=original_ingress.validated_wal_cut();
+  if (fill==fill_bindings_.end() || admission==ledger_.active_.end() ||
+      (expected_reservation &&
+       admission->second.reservation_id!=*expected_reservation) ||
+      !file || !source_cut || file->device!=fill->second[20] ||
+      file->inode!=fill->second[21] ||
+      !same_stream(original_ingress.stream(),original,fill->second[19]) ||
+      !original_ingress.durable_report_matches(original)) return false;
+  const auto source_registered=std::any_of(registry_.sources().begin(),
+      registry_.sources().end(),[&](const auto& source) {
+        return source.path==original_ingress.path() &&
+            source.device==file->device && source.inode==file->inode;
+      });
+  if (!source_registered ||
+      oms.command_matches_external_fill(
+          original.envelope.tenant_id,fill->second[23],original.venue_id,
+          original.venue_session_id,admission->second.reservation_id,
+          original.execution_id,original.quantity_lots)!=true ||
+      oms.external_fill_order_match(
+          original.envelope.tenant_id,original.venue_id,
+          original.venue_session_id,original.execution_id,original.order_id,
+          original.order_revision,original.account_id,original.instrument_id,
+          original.side)!=true) return false;
+  const auto tenant=original.envelope.tenant_id;
+  const auto used=oms.command_id_used(tenant,oms_command_id);
+  if (!used) return false;
+  if (*used) {
+    const bool exact=correction.replacement
+        ? oms.external_replacement_recorded(oms_command_id,tenant,
+              original.venue_id,original.venue_session_id,original.execution_id,
+              correction.correction_id,original.quantity_lots,
+              original.price_ticks,*correction.replacement)
+        : oms.external_reverse_command_recorded(oms_command_id,tenant,
+              original.venue_id,original.venue_session_id,original.execution_id,
+              correction.correction_id,original.quantity_lots);
+    if (!exact) return false;
+  }
+  return original_ingress.observed_wal_matches_disk(*source_cut) &&
+      oms.validated_journal_cut()==oms_cut && journal_position()==risk_cut;
 }
 bool DurableQuantityRiskLedgerV1::baseline_matches() const {
   if (!baseline_) return true;
@@ -2456,6 +2520,49 @@ std::optional<bool> DurableQuantityRiskLedgerV1::reconciliation_fill_match(
     return std::nullopt;
   return ledger_.fill_match(token,tenant,venue,session,execution_id,lots);
 }
+bool DurableQuantityRiskLedgerV1::verified_fill_binding(
+    std::uint64_t token,std::uint64_t oms_command_id,
+    const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& source) const {
+  if (runtime::HotPathIoScopeV1::active() || !token || !oms_command_id)
+    return false;
+  const auto position=journal_position();
+  const auto file=source.file_identity();
+  const auto stored=fill_bindings_.find(report_key(report));
+  if (!position || !file || stored==fill_bindings_.end()) return false;
+  Fields expected{};
+  encode_report(expected,token,report,source.stream().epoch,file->device,file->inode);
+  expected[23]=oms_command_id;
+  return stored->second==expected && source.durable_report_matches(report) &&
+      original_fill_source_available(expected) &&
+      fill_match(token,report.envelope.tenant_id,report.venue_id,
+          report.venue_session_id,report.execution_id,report.quantity_lots)==true &&
+      journal_position()==position;
+}
+
+bool DurableQuantityRiskLedgerV1::verified_fill_at_classified_cut(
+    std::uint64_t token,std::uint64_t reservation_id,std::uint64_t oms_command_id,
+    const execution::TradeReportV1& report,
+    const execution::ExecutionIngressJournal& source) const {
+  if (runtime::HotPathIoScopeV1::active() || !token || !reservation_id ||
+      !oms_command_id || !baseline_facts_reconciled()) return false;
+  const auto position=journal_position();
+  const auto file=source.file_identity();
+  const auto cut=source.validated_first_complete_prefix_covering(
+      report.envelope.producer_sequence);
+  const auto stored=fill_bindings_.find(report_key(report));
+  if (!position || !file || !cut || stored==fill_bindings_.end()) return false;
+  Fields expected{};
+  encode_report(expected,token,report,source.stream().epoch,file->device,file->inode);
+  expected[23]=oms_command_id;
+  return stored->second==expected && source.durable_report_matches(report) &&
+      original_fill_source_available(expected) &&
+      ledger_.route_matches(token,report.order_id,report.order_revision,reservation_id) &&
+      ledger_.fill_match(token,report.envelope.tenant_id,report.venue_id,
+          report.venue_session_id,report.execution_id,report.quantity_lots)==true &&
+      source.validates_complete_prefix_cut(*cut) && journal_position()==position;
+}
+
 bool DurableQuantityRiskLedgerV1::register_fill(
     std::uint64_t token,std::uint64_t oms_command_id,
     const execution::TradeReportV1& report,
@@ -2604,6 +2711,26 @@ bool DurableQuantityRiskLedgerV1::register_cancel(
     fail(RiskJournalStatusV1::SourceUnavailable); return false;
   }
   cancel_bindings_.emplace(cancel_key(fact),fields);
+  return true;
+}
+std::optional<bool> DurableQuantityRiskLedgerV1::cancel_registration_matches(
+    std::uint64_t token,std::uint64_t oms_command_id,
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const execution::ExecutionIngressJournal& source) const {
+  if (runtime::HotPathIoScopeV1::active() || !token || !oms_command_id ||
+      !fact.valid() || !source.validated_wal_cut() || !confirmed_cancel(source,fact))
+    return std::nullopt;
+  const auto risk_cut=journal_position();
+  const auto file=source.file_identity();
+  const auto stream=source.stream();
+  if (!risk_cut || !file || !same_stream(stream,fact,stream.epoch) ||
+      !ledger_.route_matches(token,fact.order_id,fact.order_revision,fact.reservation_id))
+    return std::nullopt;
+  const auto binding=cancel_bindings_.find(cancel_key(fact));
+  if (binding==cancel_bindings_.end()) return false;
+  Fields expected{};
+  encode_cancel(expected,token,fact,stream.epoch,file->device,file->inode,oms_command_id);
+  if (binding->second!=expected || journal_position()!=risk_cut) return std::nullopt;
   return true;
 }
 CancelStatusV1 DurableQuantityRiskLedgerV1::transfer_cancel(
@@ -2938,11 +3065,22 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
     const execution::IngressStreamV1& stream,
     const execution::IngressFileIdentityV1& file,
     const execution::IngressClassifiedPrefixCutV1& prefix) const {
+  if (runtime::HotPathIoScopeV1::active() || !pending_corrections_.empty())
+    return std::nullopt;
+  return verified_cancel_at_classified_cut(fact,oms,source,stream,file,prefix);
+}
+std::optional<PendingExternalCancelV1>
+DurableQuantityRiskLedgerV1::verified_cancel_at_classified_cut(
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& source,
+    const execution::IngressStreamV1& stream,
+    const execution::IngressFileIdentityV1& file,
+    const execution::IngressClassifiedPrefixCutV1& prefix) const {
   if (runtime::HotPathIoScopeV1::active() || !fact.valid() ||
       !healthy_ || !source.healthy() || !source.path_identity_matches() ||
       !path_identity_matches() || !oms.path_identity_matches() ||
       !manifest_.matches(registry_) || !correction_evidence_matches() ||
-      !pending_corrections_.empty() ||
       std::tuple{source.stream().tenant_id,source.stream().producer_id,
                  source.stream().partition_key,source.stream().epoch}!=
           std::tie(stream.tenant_id,stream.producer_id,
@@ -2970,9 +3108,10 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
       current_prefix->crc32!=prefix.crc32)
     return std::nullopt;
   const auto source_cut=source.last_durable_sequence();
-  const auto oms_cut=oms.journal_position();
+  const auto risk_cut=journal_position();
+  const auto oms_cut=oms.validated_journal_cut();
   const auto found=cancel_bindings_.find(cancel_key(fact));
-  if (!oms_cut || found==cancel_bindings_.end()) return std::nullopt;
+  if (!risk_cut || !oms_cut || found==cancel_bindings_.end()) return std::nullopt;
   const auto& fields=found->second;
   Fields expected{};
   encode_cancel(expected,fields[0],fact,stream.epoch,file.device,file.inode,
@@ -2987,13 +3126,29 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
       !source.path_identity_matches() ||
       source.last_durable_sequence()!=source_cut ||
       !source.validates_complete_prefix_cut(*current_prefix) ||
-      !oms.path_identity_matches() || oms.journal_position()!=oms_cut ||
-      !path_identity_matches() || !manifest_.matches(registry_))
+      oms.validated_journal_cut()!=oms_cut || journal_position()!=risk_cut)
     return std::nullopt;
   return PendingExternalCancelV1{fact,fields[0],fields[23],
       static_cast<std::size_t>(std::distance(registry_.sources().begin(),
                                              registered)),
       PendingCancelSideV1::MissingBoth};
+}
+bool DurableQuantityRiskLedgerV1::durable_cancel_effect_matches(
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& source) const {
+  if (runtime::HotPathIoScopeV1::active()) return false;
+  const auto found=cancel_bindings_.find(cancel_key(fact));
+  if (found==cancel_bindings_.end()) return false;
+  const auto risk_cut=journal_position();
+  const auto oms_cut=oms.validated_journal_cut();
+  const auto& fields=found->second;
+  if (!risk_cut || !oms_cut ||
+      cancel_registration_matches(fields[0],fields[23],fact,source)!=true ||
+      !oms.command_matches_external_cancel(fields[23],fact)) return false;
+  auto preview=ledger_;
+  return preview.transfer_cancel(fields[0],fact)==CancelStatusV1::Replay &&
+      journal_position()==risk_cut && oms.validated_journal_cut()==oms_cut;
 }
 RiskSourceDiscoveryOutcomeV1
 DurableQuantityRiskLedgerV1::discover_unreconciled_sources(

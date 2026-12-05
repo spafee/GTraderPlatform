@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
+#include <gtrader/execution_projection/causal_settlement_evidence_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
 #include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -17,6 +19,7 @@ namespace gtrader::execution_projection {
 class OwnedIngressBridgeV1;
 class CausalRecoveryV1;
 class Grc2RouteOutboxV1;
+class Grc2CommitGateV1;
 
 // The verifier runs only on its owning storage thread. A production verifier
 // should be created there so its mutable Risk and OMS ledgers never cross
@@ -84,6 +87,9 @@ class BackgroundIngressResolverV1 {
       const execution::AsyncIngressCompletionV1& completion,bool recovery) const;
   [[nodiscard]] ResolveIngressResultV1 resolve_recovered(
       const execution::AsyncIngressCompletionV1& completion) const;
+  [[nodiscard]] std::optional<trading_sim::BoundTradeV1> bind_candidate_trade(
+      const execution::TradeReportV1& report,
+      const execution::AsyncIngressSourceCutV1* witnessed_prefix=nullptr) const;
 public:
   explicit BackgroundIngressResolverV1(
       const ems::DurableGrc1RouteOutboxV1& outbox,
@@ -110,8 +116,6 @@ public:
        thread_(std::this_thread::get_id()) {}
   [[nodiscard]] ResolveIngressResultV1 resolve(
       const execution::AsyncIngressCompletionV1& completion) const;
-  [[nodiscard]] bool admits_grc2_trade(
-      const execution::TradeReportV1& report) const;
 };
 
 // Observation of volatile state. It is not a durable checkpoint or a new
@@ -135,6 +139,8 @@ struct ApplyIngressResultV1 {
 // interleaved GRC2 recovery before this component can authorize new work.
 class AppliedIngressProjectionV1 {
   friend class CausalRecoveryV1;
+  friend class Grc2CommitGateV1;
+  friend class OwnerCausalExecutionLoopV1;
   trading_sim::PreallocatedRiskOmsV1& state_;
   execution::IngressStreamV1 stream_{};
   execution::IngressFileIdentityV1 file_{};
@@ -143,8 +149,12 @@ class AppliedIngressProjectionV1 {
   std::atomic<std::uint64_t> authority_generation_{1};
   bool authority_revoked_{};
   std::optional<ResolvedIngressEventV1> last_;
+  std::shared_ptr<const CausalCorrectionEvidenceV1> startup_corrections_;
+  std::shared_ptr<const CausalCorrectionEvidenceV1> correction_snapshot_;
   bool recovering_{};
   std::optional<execution::IngressClassifiedPrefixCutV1> recovery_group_;
+  [[nodiscard]] trading_sim::TradeApplyStatusV1 preflight_trade(
+      const trading_sim::BoundTradeV1& trade) const noexcept;
   [[nodiscard]] bool begin_recovery() noexcept;
   [[nodiscard]] bool finish_recovery(
       const trading_sim::Grc2IngressCutV1& final_cut) noexcept;
@@ -156,7 +166,8 @@ public:
       const ResolvedIngressEventV1& event) noexcept;
   [[nodiscard]] ApplyIngressResultV1 apply(
       const ResolvedIngressEventV1& event,
-      std::uint64_t authority_generation) noexcept;
+      std::uint64_t authority_generation,
+      const std::shared_ptr<const CausalCorrectionEvidenceV1>& correction_snapshot={}) noexcept;
   [[nodiscard]] bool revoke_authority(
       const IngressAuthorityRevocationV1& revocation) noexcept;
   [[nodiscard]] std::uint64_t authority_generation() const noexcept {

@@ -72,6 +72,7 @@ class LegacyPairQuarantineV1 {
   int descriptor_{-1};
   bool healthy_{};
   std::function<void()> after_append_sync_for_test_;
+  std::function<void()> before_decision_for_test_;
   std::vector<LegacyPairQuarantineEntryV1> entries_;
 
   void recover();
@@ -79,7 +80,8 @@ class LegacyPairQuarantineV1 {
 public:
   explicit LegacyPairQuarantineV1(
       std::filesystem::path path,
-      std::function<void()> after_append_sync_for_test={});
+      std::function<void()> after_append_sync_for_test={},
+      std::function<void()> before_decision_for_test={});
   ~LegacyPairQuarantineV1();
   LegacyPairQuarantineV1(const LegacyPairQuarantineV1&)=delete;
   LegacyPairQuarantineV1& operator=(const LegacyPairQuarantineV1&)=delete;

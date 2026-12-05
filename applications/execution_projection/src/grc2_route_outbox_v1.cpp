@@ -690,7 +690,13 @@ Grc2RouteOutboxV1::session_bound_unknown_plan_for_candidate(
 std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     std::uint64_t plan_id,const execution::AsyncIngressSourceCutV1& source,
     std::uint64_t report_sequence,
-    std::optional<Grc2SettlementRouteEvidenceV1>* evidence) const {
+    std::optional<Grc2SettlementRouteEvidenceV1>* evidence,
+    bool witnessed_pending_fill) const {
+  if (witnessed_pending_fill &&
+      (report_sequence<=source.prefix.sequence ||
+       report_sequence-source.prefix.sequence!=1 || !recovery_history_ ||
+       source.prefix.sequence!=recovery_source_sequence_))
+    return std::nullopt;
   if (wal_.unknown(plan_id)!=true) return std::nullopt;
   const auto ready=wal_.ready(plan_id);
   if (!ready) return std::nullopt;
@@ -746,7 +752,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (ready->version!=3 && !requires_live) return std::nullopt;
   // Historical V4 Unknown evidence can validate facts within the durable
   // source prefix. New economic reports require the active proof.
-  if (requires_live && !live_candidates_ && report_sequence>source.prefix.sequence)
+  if (requires_live && !live_candidates_ && !witnessed_pending_fill &&
+      report_sequence>source.prefix.sequence)
     return std::nullopt;
   const auto file=ingress_.file_identity();
   const auto cut=registry_.capture_cut();
@@ -836,7 +843,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   std::optional<strategy_sim::PromotedRouteEvidenceV1> promoted_evidence;
   std::optional<strategy_sim::CommonPluginRouteEvidenceV1> common_evidence;
   const bool recovered_candidate=requires_live && recovery_history_ &&
-      report_sequence<=source.prefix.sequence &&
+      (witnessed_pending_fill || report_sequence<=source.prefix.sequence) &&
       source.prefix.sequence<=recovery_source_sequence_;
   const auto read_recovered_promoted=[&]()
       ->std::optional<strategy_sim::PromotedRouteEvidenceV1> {
