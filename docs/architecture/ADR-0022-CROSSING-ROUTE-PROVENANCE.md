@@ -22,10 +22,10 @@ alongside the original GTB and independent GIR evidence. V1 pairs share an
 internal ingress source; V2 and V3 pairs use distinct internal sources. The
 external stream is independently registered in each case. A healthy append to
 the same LPQ1 inventory preserves the issued proof. Replacement, corruption,
-or loss of the retained evidence makes the handoff unavailable. GRO1 verifies
-that each synced frame extends the prior journal by exactly the expected
-bytes. It rechecks the complete handoff evidence before and after persisting
-Unknown. Recovering an Unknown route never issues a second claim.
+or loss of the retained evidence makes the handoff unavailable. Both journals
+verify the retained prefix and exact appended frame before returning durable
+success. The adapters recheck the complete handoff evidence before and after
+persisting Unknown. Recovering an Unknown route never issues a second claim.
 
 After Unknown, the adapter verifies the retained historical prefixes and
 current OMJ route choice. OMS also checks that the original hold's initial

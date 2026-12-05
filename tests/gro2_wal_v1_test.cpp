@@ -219,6 +219,40 @@ int main() {
     assert(recovered.append_unknown(ready.fields[0])==
            Gro2UnknownStatusV1::AlreadyUnknown);
   }
+  for (const auto append_kind:{Gro2KindV1::Ready,Gro2KindV1::Unknown}) {
+    const auto prefix_path=std::filesystem::path(directory)/
+        (append_kind==Gro2KindV1::Ready ? "prefix-before-ready.gro2" :
+                                          "prefix-before-unknown.gro2");
+    bool invalidate_prefix=false;
+    {
+      Gro2WalV1 wal(prefix_path,Gro2WalOpenModeV1::CreateIfMissing,[&](int fd) {
+        if (invalidate_prefix) {
+          constexpr off_t position=80;
+          std::uint8_t byte{};
+          assert(::pread(fd,&byte,1,position)==1);
+          byte^=1U;
+          assert(::pwrite(fd,&byte,1,position)==1);
+        }
+        return ::fsync(fd);
+      });
+      assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+      invalidate_prefix=true;
+      if (append_kind==Gro2KindV1::Ready) {
+        auto another=ready;
+        ++another.fields[0];
+        ++another.fields[10];
+        assert(wal.append_ready(another)==Gro2ReadyStatusV1::IoError);
+      } else {
+        assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::IoError);
+      }
+      assert(wal.status()==Gro2WalStatusV1::IoError && !wal.healthy());
+      assert(!wal.ready(ready.fields[0]) && !wal.unknown(ready.fields[0]));
+    }
+    // Preserve the durable bytes for reconciliation rather than repairing them.
+    assert(std::filesystem::file_size(prefix_path)==2*Gro2FrameV1{}.size());
+    Gro2WalV1 reopened(prefix_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(reopened.status()==Gro2WalStatusV1::Corrupt);
+  }
   const auto changed_path=std::filesystem::path(directory)/"changed.gro2";
   {
     Gro2WalV1 wal(changed_path,Gro2WalOpenModeV1::CreateIfMissing,{},
