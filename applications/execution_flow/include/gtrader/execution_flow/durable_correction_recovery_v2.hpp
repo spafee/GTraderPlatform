@@ -77,6 +77,9 @@ public:
   // Confirm the recovered binding and checkpoint frames still match disk.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
   validated_checkpoint_cut() const;
+  // Exact device, inode, size and CRC32 of the verified recovery checkpoint.
+  [[nodiscard]] std::optional<std::array<std::uint64_t,4>>
+  validated_checkpoint_fingerprint() const;
   [[nodiscard]] CorrectionRecoveryStatusV2 recovery_status() const noexcept {
     return status_;
   }
