@@ -85,6 +85,12 @@ event must hide the snapshot even though the prior applied prefix remains
 available as historical state. Linux TID tracing with an injected `/dev/null`
 negative control is required for the new owner query window.
 
+Every available result identifies its scope as `SingleIngressGrc2Prefix`.
+Consumers must not treat it as a complete tenant/account Position across the
+registered source manifest. A future cross-source query requires a versioned
+combined source/correction cut and must remain unavailable until that protocol
+is implemented and recovered.
+
 If a volatile owner correction changes the shared position projection outside
 the gate's durable GRC2 prefix, the query becomes unavailable. It stays
 unavailable for that owner projection lifetime because no correction cut is

@@ -351,6 +351,9 @@ int main() {
              execution_projection::Grc2PositionQueryStatusV1::Available &&
          live_position.snapshot &&
          live_position.snapshot->position_lots==2 &&
+         live_position.snapshot->scope==
+             execution_projection::Grc2PositionSnapshotScopeV1::
+                 SingleIngressGrc2Prefix &&
          live_position.snapshot->applied_ingress_cut.source.prefix.sequence==1 &&
          live_position.snapshot->grc2_sequence==1);
   const auto unknown_position=gate.query_position(

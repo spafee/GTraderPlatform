@@ -40,7 +40,12 @@ enum class Grc2PositionQueryStatusV1 : std::uint8_t {
   Available,NotReady,WrongThread,Pending,SourceUnavailable,StaleCut,
   UnknownPosition
 };
+enum class Grc2PositionSnapshotScopeV1 : std::uint8_t {
+  SingleIngressGrc2Prefix
+};
 struct Grc2PositionSnapshotV1 {
+  Grc2PositionSnapshotScopeV1 scope{
+      Grc2PositionSnapshotScopeV1::SingleIngressGrc2Prefix};
   std::int64_t position_lots{};
   AppliedIngressCutV1 applied_ingress_cut{};
   trading_sim::Grc2IdentityV1 identity{};
