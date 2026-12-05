@@ -1,10 +1,10 @@
 # ADR-0022: Durable route provenance for offline Crossing recovery
 
-**Status:** Proposed for offline implementation; no production or legal approval
+**Status:** Offline implementation verified with fixtures
 **Date:** 2026-12-04
 **Scope:** Issue #5, Crossing, OMS, Risk, EMS/GRO1/GRO2, Ingress, Position and Settlement
 
-## Offline implementation update (2026-12-04)
+## Offline implementation update (2026-12-05)
 
 The historical gap described below is addressed by an additive offline
 adapter. OMJ V9 atomically creates the original Crossing external hold and
@@ -36,16 +36,16 @@ Ingress admission callback uses the route verifier; classification and
 Risk/OMS reconciliation remain separate durable steps. This is an offline
 simulation contract and grants no live venue send permission.
 
-## Problem
+## Original recovery limitations
 
-`DurablePairRecovery` currently persists a pair proposal, expected Ingress
-events and OMS reservation IDs. It can compare two already classified fills
+`DurablePairRecovery` originally persisted a pair proposal, expected Ingress
+events and OMS reservation IDs. It could compare two already classified fills
 with those fields and apply the OMS pair command. The binding itself is supplied
 by the caller; it is not evidence that an EMS route owner accepted the pair.
 Its V1/V2 records cannot establish independent route provenance after restart.
 
-The current Crossing recovery test reserves the external residual in
-`DurableReservationLedger` and stops. GRC1/GRO2's simulated external route
+The original Crossing recovery test reserved the external residual in
+`DurableReservationLedger` and stopped. GRC1/GRO2's simulated external route
 uses a separate preallocated Risk/OMS state. Sending the residual through that
 route as a fresh reservation would count the same quantity in two authorities.
 The test's OMS hold is therefore neither Gateway delivery nor an economic
@@ -77,30 +77,24 @@ or reconciliation; a torn extra tail is reported as corrupt without changing
 the original bytes. `RecoverExisting` remains the explicit writer recovery
 path. A concurrent pair writer makes an inspection fail closed.
 The configured pair directory accepts route-proven V3 pairs and inventoried
-legacy V1/V2 pairs. A V1/V2 file is never treated as an internal economic fact:
-Risk reports it as `NeedsReconciliation` only when its normalized path, device,
-inode, length and CRC match one entry in an explicitly configured LPQ1
-inventory. The read-only LPQ1 reader holds a nonblocking shared lock and
+legacy V1/V2 pairs. For a legacy pair without a migration record, Risk reports
+`NeedsReconciliation` only when its normalized path, device, inode, length
+and CRC match one entry in an explicitly configured LPQ1 inventory. The
+read-only LPQ1 reader holds a nonblocking shared lock and
 revalidates the inventory file cut and all retained source identities across
 the scan. Missing or changed evidence remains unavailable.
 Every entry in this dedicated directory must use the canonical `pair-*.gtb`
 name and pass either the V3 proof or exact LPQ1 identity check. Renaming an
-unproven pair to another filename or extension inside that directory is not
-retirement and keeps the scan unavailable. Removing a historical file is not a
-migration protocol; the original WAL must be retained under an independently
-justified archival cut.
-This avoids rewriting or silently promoting old economic results. An operator
-must keep the active V3 directory separate until an explicit historical
-retirement/migration contract is implemented. A verified legacy blocker
-suppresses pending fill/cancel vectors and keeps consumer checkpoints, Crossing
-handoffs and route planning fail-closed; the inventory does not establish a
-disposition or authorize publication.
+unproven pair keeps the scan unavailable. Retain the original WAL under an
+independently justified archival cut. A verified legacy blocker suppresses
+pending fill/cancel vectors and keeps consumer checkpoints, Crossing
+handoffs and route planning fail-closed.
 
 ## Decision
 
-### Current authority map
+### Original authority map
 
-| State | Current owner | Recovery evidence | Missing edge |
+| State | Owner | Recovery evidence | Missing edge |
 | --- | --- | --- | --- |
 | Order quantity and first command result | `oms::DurableReservationLedger` | OMJ WAL, including rejected `reserve_external` attempts | No durable link from an external hold to GRO2 |
 | Internal pair proposal and OMS hold identities | `DurablePairRecovery` GTB V1/V2 | GTB binding and optional checkpoint | Binding is caller supplied; no independent EMS acceptance |
@@ -176,13 +170,19 @@ be inventoried as `NeedsReconciliation`, with the original WAL retained.
 `LegacyPairQuarantineV1` records the normalized source path, device/inode,
 length and CRC in an additive LPQ1 journal and revalidates that identity on
 restart. Each decoded entry exposes the original GTB version and the explicit
-`LegacyPairDispositionV1::NeedsReconciliation` reason. This disposition is a
-blocker, not proof that the old pair was routed or applied. LPQ1 does not
-migrate the pair, apply OMS, establish a route, or unblock Risk/Position/
-Settlement publication. A future versioned disposition proof is required
-before any quarantined legacy source can leave the fail-closed state; without
-independent route evidence no such proof may be synthesized from the pair's
-self-asserted binding or its OMS command ID.
+`LegacyPairDispositionV1::NeedsReconciliation` reason. The LPQ1 disposition
+keeps the legacy pair blocked until a separately persisted LPM1 record can be
+verified. LPM1 binds the retained GTB and LPQ1 identity to independent EMS
+GIR1 route evidence. Verification also checks the exact classified Ingress
+facts and requires the original OMS pair command's durable first result to
+be successful. Publishing the migration record preserves the GTB, LPQ1 and
+OMS journals and issues no new OMS command. Risk revalidates the proof and
+the observed cuts before joined Crossing, Position and Settlement publication.
+The offline acceptance uses historical-format fixtures. Verification against
+real archives still depends on obtaining the retained GTB, independently
+trusted route evidence, and the matching Ingress and OMS journals.
+See the [LPQ1 interface contract](../interfaces/LEGACY_PAIR_QUARANTINE_V1.md).
+
 Before replay or append, the LPQ1 writer checks the retained GTBs,
 the previously validated inventory cut and the requested GTB at the decision
 boundary. A replacement observed at that point cannot return Replay or add
