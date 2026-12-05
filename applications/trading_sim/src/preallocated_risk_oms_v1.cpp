@@ -831,6 +831,7 @@ CorrectionApplyStatusV1 PreallocatedRiskOmsV1::apply_correction(
   position.lots=prepared.next_position_lots_;
   execution.effective_lots=effective;
   execution.correction=prepared.correction_;
+  unbound_correction_applied_=true;
   ++generation_;
   return CorrectionApplyStatusV1::Applied;
 }

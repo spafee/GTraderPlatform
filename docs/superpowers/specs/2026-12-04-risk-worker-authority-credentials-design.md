@@ -84,3 +84,10 @@ worker credentials or restart reconstruction. A durable unclassified ingress
 event must hide the snapshot even though the prior applied prefix remains
 available as historical state. Linux TID tracing with an injected `/dev/null`
 negative control is required for the new owner query window.
+
+If a volatile owner correction changes the shared position projection outside
+the gate's durable GRC2 prefix, the query becomes unavailable. It stays
+unavailable for that owner projection lifetime because no correction cut is
+currently bound into the GRC2 snapshot identity. The query may be re-enabled
+only by a recovery protocol that reconstructs the correction and source cuts
+before publishing a combined snapshot.
