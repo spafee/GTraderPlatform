@@ -82,7 +82,6 @@ class Grc2CommitGateV1 {
   trading_sim::Grc1PredecessorCutV1 frozen_predecessor_{};
   std::thread::id owner_{};
   std::optional<Pending> pending_;
-  std::shared_ptr<const CausalCorrectionEvidenceV1> recovered_corrections_;
   std::uint64_t next_sequence_{1},byte_cut_{},file_device_{},file_inode_{};
   std::uint32_t crc_running_{0xffffffffU};
   bool initialized_{},faulted_{};
@@ -115,6 +114,10 @@ public:
       std::optional<AppliedIngressCutV1> cut) noexcept;
   [[nodiscard]] Grc2GateCompletionResultV1 on_completion(
       const PartitionStorageCompletionV1& completion) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_correction(
+      const execution::ExecutionCorrectionV2& event,std::uint64_t risk_token) noexcept;
+  [[nodiscard]] ApplyIngressResultV1 on_correction_completion(
+      std::uint64_t event_id) noexcept;
   // Owner-only, read-only position at one exact applied Ingress cut and one
   // durable GRC2 command prefix. It is unavailable while either source is
   // uncertain or a command is awaiting its durable completion.

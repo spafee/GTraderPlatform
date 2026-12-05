@@ -195,19 +195,30 @@ DurableCorrectionRecoveryV2::validated_checkpoint_cut() const {
 
 std::optional<std::array<std::uint64_t,4>>
 DurableCorrectionRecoveryV2::validated_checkpoint_fingerprint() const {
+  return checkpointed_ ? validated_journal_fingerprint() : std::nullopt;
+}
+
+std::optional<std::array<std::uint64_t,4>>
+DurableCorrectionRecoveryV2::validated_journal_fingerprint() const {
+  if (!path_identity_matches() || ::fsync(descriptor_)!=0) return std::nullopt;
+  return observed_journal_fingerprint();
+}
+
+std::optional<std::array<std::uint64_t,4>>
+DurableCorrectionRecoveryV2::observed_journal_fingerprint() const {
   struct stat before{},after{};
-  if (!checkpointed_ || !path_identity_matches() ||
-      ::fsync(descriptor_)!=0 || ::fstat(descriptor_,&before)!=0 ||
+  if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
       before.st_size<0) return std::nullopt;
   const auto binding_frame=encode(1,binding_);
-  const auto marker_frame=encode(2,binding_);
+  const auto marker_frame=checkpointed_ ? encode(2,binding_) :
+                                          std::vector<std::uint8_t>{};
   if (before.st_size!=static_cast<off_t>(binding_frame.size()+
                                        marker_frame.size()))
     return std::nullopt;
   std::vector<std::uint8_t> observed(binding_frame.size());
   if (!read_frame(descriptor_,0,observed) || observed!=binding_frame ||
-      !read_frame(descriptor_,binding_frame.size(),observed) ||
-      observed!=marker_frame || !path_identity_matches() ||
+      (checkpointed_ && (!read_frame(descriptor_,binding_frame.size(),observed) ||
+                         observed!=marker_frame)) || !path_identity_matches() ||
       ::fstat(descriptor_,&after)!=0 ||
       before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
       before.st_size!=after.st_size) return std::nullopt;
@@ -302,7 +313,7 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   const auto original_cut=original_ingress.validated_wal_cut();
   const auto correction_cut=correction_ingress.validated_wal_cut();
   const auto correction_journal_cut=corrections.journal_position();
-  auto recovery_cut=journal_position();
+  auto recovery_cut=observed_journal_fingerprint();
   if (!original_cut || !correction_cut || !correction_journal_cut ||
       !recovery_cut || !oms.healthy() || !oms.path_identity_matches())
     return CorrectionFlowStatusV2::Mismatch;
@@ -414,6 +425,9 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
         replacement.order_revision!=original->order_revision)
       return CorrectionFlowStatusV2::Mismatch;
   }
+  const auto logical_cut=corrections.validated_durable_fingerprint(
+      event,correction_journal_cut);
+  if (!logical_cut) return CorrectionFlowStatusV2::Mismatch;
   const auto recorded=[&] {
     if (replacing) return oms.external_replacement_recorded(
         binding_.oms_command_id,binding_.target.tenant_id,
@@ -458,7 +472,10 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
            original_ingress.observed_wal_matches_disk(*original_cut) &&
            correction_ingress.observed_wal_matches_disk(*correction_cut) &&
            corrections.journal_position()==correction_journal_cut &&
-           oms.path_identity_matches() && journal_position()==recovery_cut;
+           corrections.validated_durable_fingerprint(event,correction_journal_cut)==
+               logical_cut &&
+           oms.path_identity_matches() &&
+           observed_journal_fingerprint()==recovery_cut;
   };
   if (checkpointed_) {
     if (!recorded() || !evidence_matches())
@@ -491,6 +508,8 @@ CorrectionFlowStatusV2 DurableCorrectionRecoveryV2::reconcile(
   }
   checkpointed_=true;
   (*recovery_cut)[2]+=marker.size();
+  (*recovery_cut)[3]=crc32(marker,marker.size(),
+                          ~static_cast<std::uint32_t>((*recovery_cut)[3]));
   if (!evidence_matches()) return CorrectionFlowStatusV2::Mismatch;
   return result==oms::Status::Ok ? CorrectionFlowStatusV2::Applied
                                  : CorrectionFlowStatusV2::Replay;

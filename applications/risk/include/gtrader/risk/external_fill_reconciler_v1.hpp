@@ -30,6 +30,12 @@ struct FillBatchResultV1 {
 // A registered cancel must converge in both journals before the fill applies.
 class ExternalFillReconcilerV1 {
 public:
+  // Validate the current durable hold before a fresh Ingress write.
+  [[nodiscard]] static bool eligible(
+      const DurableQuantityRiskLedgerV1& risk,
+      const oms::DurableReservationLedger& oms,
+      std::uint64_t token,std::uint64_t reservation_id,
+      std::uint64_t oms_command_id,const execution::TradeReportV1& report);
   [[nodiscard]] static FillReconcileStatusV1 apply(
       DurableQuantityRiskLedgerV1& risk,
       oms::DurableReservationLedger& oms,
