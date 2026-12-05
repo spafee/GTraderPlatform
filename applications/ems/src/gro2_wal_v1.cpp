@@ -100,20 +100,22 @@ Gro2WalV1::~Gro2WalV1() {
 bool Gro2WalV1::path_identity_matches() const noexcept {
   return owner_pid_==::getpid() && same_file(descriptor_,path_);
 }
-bool Gro2WalV1::bytes_match() const noexcept {
+bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended) const noexcept {
   struct stat before{},after{};
+  const auto frame_count=journal_.size()+(appended ? 1 : 0);
   if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
-      before.st_size<0 ||
-      static_cast<std::uint64_t>(before.st_size)!=
-          journal_.size()*Gro2FrameV1{}.size()) return false;
+      before.st_size<0 || static_cast<std::uint64_t>(before.st_size)!=
+          frame_count*Gro2FrameV1{}.size()) return false;
   std::uint64_t at{};
+  Gro2FrameV1 actual{};
   for (const auto& record:journal_) {
     const auto expected=encode_gro2(record);
-    Gro2FrameV1 actual{};
     if (!expected || !read_at(descriptor_,at,actual) || actual!=*expected)
       return false;
     at+=actual.size();
   }
+  if (appended && (!read_at(descriptor_,at,actual) || actual!=*appended))
+    return false;
   return path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after);
 }
@@ -164,16 +166,10 @@ bool Gro2WalV1::append_frame(const Gro2RecordV1& record) {
   const auto frame=encode_gro2(record);
   const auto offset=frame && healthy() ?
       ::lseek(descriptor_,0,SEEK_END) : static_cast<off_t>(-1);
-  Gro2FrameV1 observed{};
-  struct stat after{};
-  if (offset<0 ||
+  if (offset<0 || static_cast<std::uint64_t>(offset)!=
+          journal_.size()*Gro2FrameV1{}.size() ||
       !write_all(descriptor_,*frame,write_) || sync_(descriptor_)!=0 ||
-      !path_identity_matches() ||
-      !read_at(descriptor_,static_cast<std::uint64_t>(offset),observed) ||
-      observed!=*frame || ::fstat(descriptor_,&after)!=0 ||
-      after.st_size<0 ||
-      static_cast<std::uint64_t>(after.st_size)!=
-          static_cast<std::uint64_t>(offset)+frame->size()) {
+      !bytes_match(&*frame)) {
     status_=Gro2WalStatusV1::IoError;
     return false;
   }
