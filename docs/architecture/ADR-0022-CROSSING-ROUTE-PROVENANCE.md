@@ -171,9 +171,11 @@ Settlement publication. A future versioned disposition proof is required
 before any quarantined legacy source can leave the fail-closed state; without
 independent route evidence no such proof may be synthesized from the pair's
 self-asserted binding or its OMS command ID.
-The LPQ1 writer revalidates the complete existing journal and each retained
-GTB identity before returning Replay or appending another blocker, then
-revalidates the appended journal before publishing the new entry in memory.
+The LPQ1 writer revalidates the existing journal and each retained GTB
+identity, then checks that the inventory still matches that cut after
+inspecting the requested GTB. Replay and append require that check to succeed.
+Writes use append mode to preserve existing bytes. Before publishing a new
+entry in memory, the writer verifies that only the expected frame was added.
 If another writer changes bytes despite the file lock, the writer fails closed
 and requires recovery; the original GTB files remain untouched.
 

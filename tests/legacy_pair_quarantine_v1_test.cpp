@@ -280,6 +280,24 @@ int main() {
     assert(!writer.healthy() && writer.entries().size()==2);
     assert(std::filesystem::file_size(writer_mutation_path)==original_size);
   }
+  for (const auto& pair:{pair_v2_path,third_pair_path}) {
+    const auto late_inventory=directory/(pair.stem().string()+"-late-mutation.lpq");
+    std::filesystem::copy_file(inventory_path,late_inventory);
+    const auto original_size=std::filesystem::file_size(late_inventory);
+    bool mutated=false;
+    execution_flow::LegacyPairQuarantineV1 writer(late_inventory,{},[&] {
+      const int fd=::open(late_inventory.c_str(),O_WRONLY|O_CLOEXEC);
+      assert(fd>=0);
+      const char changed=static_cast<char>(inventory_bytes[12]^1);
+      assert(::pwrite(fd,&changed,1,12)==1 && ::fsync(fd)==0);
+      assert(::close(fd)==0);
+      mutated=true;
+    });
+    assert(writer.healthy());
+    assert(writer.quarantine(pair)==execution_flow::LegacyPairQuarantineStatusV1::IoError);
+    assert(mutated && !writer.healthy() && writer.entries().size()==2);
+    assert(std::filesystem::file_size(late_inventory)==original_size);
+  }
   const auto duplicate_inventory_path=directory/"duplicate-inventory.lpq";
   {
     std::ofstream duplicate(duplicate_inventory_path,std::ios::binary);

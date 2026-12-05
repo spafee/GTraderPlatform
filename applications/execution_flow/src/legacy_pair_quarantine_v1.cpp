@@ -344,10 +344,12 @@ bool LegacyPairQuarantineReaderV1::still_valid() const {
 
 LegacyPairQuarantineV1::LegacyPairQuarantineV1(
     std::filesystem::path path,
-    std::function<void()> after_append_sync_for_test)
+    std::function<void()> after_append_sync_for_test,
+    std::function<void()> before_decision_for_test)
     :path_(std::move(path)),
-     after_append_sync_for_test_(std::move(after_append_sync_for_test)) {
-  descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+     after_append_sync_for_test_(std::move(after_append_sync_for_test)),
+     before_decision_for_test_(std::move(before_decision_for_test)) {
+  descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW,0600);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
     ::close(descriptor_); descriptor_=-1; return;
@@ -396,12 +398,28 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
       [&](const auto& item) {
         return item.original_path==entry->original_path;
       });
+  if (before_decision_for_test_) {
+    try {
+      before_decision_for_test_();
+    } catch (...) {
+      healthy_=false;
+      return LegacyPairQuarantineStatusV1::IoError;
+    }
+  }
+  if (file_cut_for_path(descriptor_,path_)!=inventory_cut) {
+    healthy_=false;
+    return LegacyPairQuarantineStatusV1::IoError;
+  }
   if (existing!=entries_.end())
     return same(*existing,*entry) ? LegacyPairQuarantineStatusV1::Replay
                                   : LegacyPairQuarantineStatusV1::IdentityChanged;
   const auto bytes=encode(*entry);
-  if (!same_file(descriptor_,path_) || ::lseek(descriptor_,0,SEEK_END)<0)
+  const auto end=::lseek(descriptor_,0,SEEK_END);
+  if (end<0 || static_cast<std::uint64_t>(end)!=inventory_cut->byte_size ||
+      !same_file(descriptor_,path_)) {
+    healthy_=false;
     return LegacyPairQuarantineStatusV1::IoError;
+  }
   if (!write_all(descriptor_,bytes) || ::fsync(descriptor_)!=0 ||
       !same_file(descriptor_,path_) || !sync_parent(path_) ||
       !same_file(descriptor_,path_)) {
@@ -422,7 +440,9 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
     return LegacyPairQuarantineStatusV1::IdentityChanged;
   }
   const auto appended_cut=file_cut_for_path(descriptor_,path_);
-  const auto appended=appended_cut
+  const auto appended=appended_cut &&
+      appended_cut->byte_size>=inventory_cut->byte_size &&
+      appended_cut->byte_size-inventory_cut->byte_size==bytes.size()
       ? read_inventory_entries(descriptor_,appended_cut->byte_size)
       : std::nullopt;
   if (!appended || appended->size()!=entries_.size()+1 ||
