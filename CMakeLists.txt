@@ -841,6 +841,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_crossing_external_residual_test migrated)
   add_test(NAME crossing_migrated_shared_residual_v1
     COMMAND gtrader_crossing_external_residual_test migrated-shared-source)
+  add_test(NAME crossing_migrated_truncated_attachment_v1
+    COMMAND gtrader_crossing_external_residual_test migrated-truncated-attachment)
 
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)

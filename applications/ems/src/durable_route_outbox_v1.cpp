@@ -557,21 +557,9 @@ void DurableRouteOutboxV1::recover() {
     fail(OutboxStatusV1::IoError);
   else status_=OutboxStatusV1::Ready;
 }
-bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
+bool DurableRouteOutboxV1::append_record(std::uint16_t type,const Fields& fields) {
   if (!writable()) return false;
-  const auto bytes=encode(static_cast<std::uint16_t>(entry.kind),
-      ready_fields(entry.plan,entry.intent,entry.admission,
-                   entry.reference_binding));
-  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !capture_cut()) {
-    fail(OutboxStatusV1::IoError); return false;
-  }
-  return true;
-}
-bool DurableRouteOutboxV1::append_unknown(std::uint64_t plan_id) {
-  if (!writable()) return false;
-  Fields f{}; f[22]=plan_id;
-  const auto bytes=encode(2,f);
+  const auto bytes=encode(type,fields);
   const auto expected_crc=~crc_update(~journal_crc_,bytes.data(),bytes.size());
   const auto end=::lseek(descriptor_,0,SEEK_END);
   if (end<0 || static_cast<std::uint64_t>(end)!=journal_bytes_ ||
@@ -590,6 +578,15 @@ bool DurableRouteOutboxV1::append_unknown(std::uint64_t plan_id) {
   journal_bytes_=cut->first;
   journal_crc_=cut->second;
   return true;
+}
+bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
+  return append_record(static_cast<std::uint16_t>(entry.kind),
+      ready_fields(entry.plan,entry.intent,entry.admission,entry.reference_binding));
+}
+bool DurableRouteOutboxV1::append_unknown(std::uint64_t plan_id) {
+  Fields fields{};
+  fields[22]=plan_id;
+  return append_record(2,fields);
 }
 std::optional<RouteHandoffStateV1> DurableRouteOutboxV1::state(
     std::uint64_t plan_id) const noexcept {
@@ -659,11 +656,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::bind_expected_session(
   Fields f{}; f[22]=plan_id; f[23]=venue_session_id;
   f[24]=source.tenant_id; f[25]=source.producer_id;
   f[26]=source.partition_key; f[27]=source.epoch;
-  const auto bytes=encode(5,f);
-  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !capture_cut()) {
-    fail(OutboxStatusV1::IoError); return OutboxEnqueueStatusV1::IoError;
-  }
+  if (!append_record(5,f)) return OutboxEnqueueStatusV1::IoError;
   plan.expected_venue_session_id=venue_session_id;
   found->second.expected_stream=source;
   return OutboxEnqueueStatusV1::Ready;
@@ -1077,12 +1070,7 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_crossing(
       f[20]=(*internal_route_cut)[0]; f[21]=(*internal_route_cut)[1];
       f[28]=(*internal_route_cut)[2]; f[29]=(*internal_route_cut)[3];
       f[30]=(*internal_route_cut)[4];
-      const auto bytes=encode(7,f);
-      if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-          sync_(descriptor_)!=0 || !capture_cut()) {
-        fail(OutboxStatusV1::IoError);
-        return {OutboxClaimStatusV1::IoError,{}};
-      }
+      if (!append_record(7,f)) return {OutboxClaimStatusV1::IoError,{}};
       entry.crossing_oms_cut=*cut;
       entry.crossing_risk_cut=*risk_cut;
       entry.crossing_registry_cut=*registry_cut;
@@ -1115,12 +1103,7 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_crossing(
       f[24]=entry.expected_stream->producer_id;
       f[25]=entry.expected_stream->partition_key;
       f[26]=entry.expected_stream->epoch;
-      const auto bytes=encode(8,f);
-      if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-          sync_(descriptor_)!=0 || !capture_cut()) {
-        fail(OutboxStatusV1::IoError);
-        return {OutboxClaimStatusV1::IoError,{}};
-      }
+      if (!append_record(8,f)) return {OutboxClaimStatusV1::IoError,{}};
       entry.crossing_buy_source_cut=*buy_cut;
       entry.crossing_sell_source_cut=*sell_cut;
     }
@@ -1147,12 +1130,7 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_crossing(
     if (!witness) return {OutboxClaimStatusV1::Unavailable,{}};
     Fields f{}; f[22]=plan_id;
     for (std::size_t i=0;i<witness->size();++i) f[23+i]=(*witness)[i];
-    const auto bytes=encode(9,f);
-    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-        sync_(descriptor_)!=0 || !capture_cut()) {
-      fail(OutboxStatusV1::IoError);
-      return {OutboxClaimStatusV1::IoError,{}};
-    }
+    if (!append_record(9,f)) return {OutboxClaimStatusV1::IoError,{}};
     entry.crossing_handoff=*witness;
   }
   // The planner reopens pair evidence through Risk. Check it after releasing

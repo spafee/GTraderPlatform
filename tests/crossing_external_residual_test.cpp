@@ -28,7 +28,8 @@ int main(int argc,char* argv[]) {
   using namespace gtrader;
   const std::string_view scenario=argc==2 ? argv[1] : "";
   const bool shared_source=scenario=="migrated-shared-source";
-  const bool migrated=shared_source || scenario=="migrated";
+  const bool truncate_attachment=scenario=="migrated-truncated-attachment";
+  const bool migrated=shared_source || truncate_attachment || scenario=="migrated";
   assert(argc==1 || migrated);
   const std::size_t source_count=shared_source ? 2U : 3U;
   std::string pattern="/tmp/gtrader-crossing-residual-XXXXXX";
@@ -122,16 +123,27 @@ int main(int argc,char* argv[]) {
     const auto displaced_route=dir/"displaced-at-attachment.gir";
     bool revoke_during_attachment=false;
     bool route_revoked=false;
-    ems::DurableRouteOutboxV1 outbox(route_path,ems::OutboxOpenModeV1::CreateIfMissing,
-        [&](int fd) {
+    bool truncate_during_attachment=false;
+    bool attachment_truncated=false;
+    off_t last_synced_size{};
+    std::optional<ems::DurableRouteOutboxV1> writer(std::in_place,
+        route_path,ems::OutboxOpenModeV1::CreateIfMissing,[&](int fd) {
+          if (truncate_during_attachment && std::filesystem::exists(handoff_path)) {
+            assert(::ftruncate(fd,last_synced_size)==0);
+            truncate_during_attachment=false;
+            attachment_truncated=true;
+          }
           if (revoke_during_attachment && std::filesystem::exists(handoff_path)) {
             std::filesystem::rename(internal_route_path,displaced_route);
             std::filesystem::copy_file(displaced_route,internal_route_path);
             revoke_during_attachment=false;
             route_revoked=true;
           }
+          last_synced_size=::lseek(fd,0,SEEK_END);
+          assert(last_synced_size>0);
           return ::fsync(fd);
         });
+    auto& outbox=*writer;
     ems::CrossingRouteOwnerV1 route_owner(route_owner_path);
     const auto admission_check=[&](const execution::TradeReportV1& report) {
       if (report.envelope.producer_id==internal_stream.producer_id ||
@@ -384,6 +396,27 @@ int main(int argc,char* argv[]) {
     assert(outbox.state(70)==ems::RouteHandoffStateV1::Ready);
     std::filesystem::remove(route_owner_path);
     std::filesystem::rename(saved_owner,route_owner_path);
+    if (truncate_attachment) {
+      truncate_during_attachment=true;
+      const auto failed=outbox.claim_crossing(70,risk,oms,*manifest,registry,
+          *sources,route_owner,*route_witness,pair_path,internal_route_path);
+      assert(attachment_truncated && failed.status==ems::OutboxClaimStatusV1::IoError &&
+             !failed.plan && !outbox.healthy());
+      writer.reset();
+      {
+        ems::DurableRouteOutboxV1 recovered(route_path,
+            ems::OutboxOpenModeV1::RecoverExisting);
+        assert(recovered.state(70)==ems::RouteHandoffStateV1::Ready);
+        const auto retry=recovered.claim_crossing(70,risk,oms,*manifest,registry,
+            *sources,route_owner,*route_witness,pair_path,internal_route_path);
+        assert(retry.status==ems::OutboxClaimStatusV1::Claimed && retry.plan);
+        const auto replay=recovered.claim_crossing(70,risk,oms,*manifest,registry,
+            *sources,route_owner,*route_witness,pair_path,internal_route_path);
+        assert(replay.status==ems::OutboxClaimStatusV1::Unknown && !replay.plan);
+      }
+      std::filesystem::remove_all(dir);
+      return 0;
+    }
     revoke_during_attachment=true;
     const auto revoked=outbox.claim_crossing(70,risk,oms,*manifest,registry,
         *sources,route_owner,*route_witness,pair_path,internal_route_path);

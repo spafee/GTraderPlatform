@@ -67,6 +67,8 @@ class DurableRouteOutboxV1 {
 
   void fail(OutboxStatusV1 status) noexcept;
   void recover();
+  [[nodiscard]] bool append_record(std::uint16_t type,
+      const std::array<std::uint64_t,32>& fields);
   [[nodiscard]] bool append_ready(const Entry& entry);
   [[nodiscard]] bool append_unknown(std::uint64_t plan_id);
   [[nodiscard]] bool writable() const noexcept;
