@@ -406,9 +406,22 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
       return LegacyPairQuarantineStatusV1::IoError;
     }
   }
+  for (const auto& retained:entries_) {
+    if (retained.original_path==entry->original_path) continue;
+    const auto current=inspect_file(retained.original_path);
+    if (!current || !same(retained,*current)) {
+      healthy_=false;
+      return LegacyPairQuarantineStatusV1::IoError;
+    }
+  }
   if (file_cut_for_path(descriptor_,path_)!=inventory_cut) {
     healthy_=false;
     return LegacyPairQuarantineStatusV1::IoError;
+  }
+  const auto current=inspect_file(entry->original_path);
+  if (!current || !same(*entry,*current)) {
+    if (existing!=entries_.end()) healthy_=false;
+    return LegacyPairQuarantineStatusV1::IdentityChanged;
   }
   if (existing!=entries_.end())
     return same(*existing,*entry) ? LegacyPairQuarantineStatusV1::Replay
