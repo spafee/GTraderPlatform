@@ -261,6 +261,25 @@ int main() {
         inventory_path);
     assert(!competing_reader.healthy());
   }
+  const auto writer_mutation_path=directory/"writer-mutation.lpq";
+  const auto third_pair_path=directory/"legacy-third.gtb";
+  std::filesystem::copy_file(inventory_path,writer_mutation_path);
+  std::filesystem::copy_file(pair_v2_path,third_pair_path);
+  {
+    execution_flow::LegacyPairQuarantineV1 writer(writer_mutation_path);
+    assert(writer.healthy() && writer.entries().size()==2);
+    const auto original_size=std::filesystem::file_size(writer_mutation_path);
+    const int fd=::open(writer_mutation_path.c_str(),O_WRONLY|O_CLOEXEC);
+    assert(fd>=0);
+    const char changed=static_cast<char>(inventory_bytes[12]^1);
+    assert(::pwrite(fd,&changed,1,12)==1);
+    assert(::fsync(fd)==0);
+    ::close(fd);
+    assert(writer.quarantine(third_pair_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::IoError);
+    assert(!writer.healthy() && writer.entries().size()==2);
+    assert(std::filesystem::file_size(writer_mutation_path)==original_size);
+  }
   const auto duplicate_inventory_path=directory/"duplicate-inventory.lpq";
   {
     std::ofstream duplicate(duplicate_inventory_path,std::ios::binary);
