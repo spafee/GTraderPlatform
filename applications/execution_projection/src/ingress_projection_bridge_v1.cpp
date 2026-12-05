@@ -40,7 +40,8 @@ bool same_trade(const trading_sim::BoundTradeV1& a,
          std::tie(a.route_plan_id,a.expected_venue_session_id,
                   a.risk_token,a.reservation_id)==
          std::tie(b.route_plan_id,b.expected_venue_session_id,
-                  b.risk_token,b.reservation_id);
+                  b.risk_token,b.reservation_id) &&
+         a.source_key.tie()==b.source_key.tie();
 }
 bool same_completion(const execution::AsyncIngressCompletionV1& a,
                      const execution::AsyncIngressCompletionV1& b) noexcept {
@@ -161,7 +162,12 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
       return {ResolveStatusV1::Unavailable,{}};
     const trading_sim::BoundTradeV1 trade{
         completion.report,plan->plan_id,plan->expected_venue_session_id,
-        plan->risk_token,plan->reservation_id};
+        plan->risk_token,plan->reservation_id,
+        {completion.cut->stream.tenant_id,
+         completion.cut->stream.producer_id,
+         completion.cut->stream.partition_key,
+         completion.cut->stream.epoch,
+         completion.report.envelope.event_id}};
     return {ResolveStatusV1::Resolved,
             ResolvedIngressEventV1(completion,trade,thread_)};
   }

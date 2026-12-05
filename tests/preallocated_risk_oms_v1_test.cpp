@@ -1,4 +1,5 @@
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
+#include <gtrader/execution/correction_v2.hpp>
 #include <gtrader/runtime/in_memory_partition_executor_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -464,6 +465,162 @@ int main() {
   assert(fills.order_view(1,901)->executed==4);
   assert(fills.prepare_trade(too_many).status()==
          trading_sim::TradeApplyStatusV1::IdempotencyConflict);
+
+  // A correction must restore the same reservation liability and reverse the
+  // owner position only for the exact durable source identity of its fill.
+  trading_sim::PreallocatedRiskOmsV1 corrected(1,1,1,1,1,1,1,1);
+  assert(corrected.preload_limit({1,10,99},8));
+  assert(corrected.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(corrected.seal());
+  assert(corrected.apply(corrected.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto correction_fill=trade;
+  correction_fill.source_key={1,70,7,42,41};
+  auto wrong_source_fill=correction_fill;
+  wrong_source_fill.source_key.producer_id=71;
+  assert(corrected.prepare_trade(wrong_source_fill).status()==
+         trading_sim::TradeApplyStatusV1::ScopeMismatch);
+  assert(corrected.apply_trade(corrected.prepare_trade(correction_fill))==
+         trading_sim::TradeApplyStatusV1::Applied);
+  execution::ExecutionCorrectionV2 reverse{};
+  reverse.source_event_id=51;
+  reverse.tenant_id=1;
+  reverse.venue_id=7;
+  reverse.producer_id=90;
+  reverse.source_epoch=42;
+  reverse.producer_sequence=2;
+  reverse.correction_id=900;
+  reverse.target_source_event_id=41;
+  reverse.target={1,7,31,101};
+  reverse.predecessor_revision=0;
+  reverse.revision=1;
+  reverse.kind=execution::CorrectionKindV2::Reverse;
+  reverse.source_key={1,90,7,42,51};
+  reverse.target_source_key={1,70,7,42,41};
+  assert(corrected.prepare_correction(reverse).status()==
+         trading_sim::CorrectionApplyStatusV1::Ready);
+  const auto stale_correction=corrected.prepare_correction(reverse);
+  assert(corrected.begin_external_cancel(1,801,700)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  assert(corrected.apply_correction(stale_correction)==
+         trading_sim::CorrectionApplyStatusV1::StalePrepared);
+  assert(corrected.reserved_lots({1,10,99})==2);
+  assert(corrected.order_view(1,901)->executed==2);
+  auto wrong_epoch_correction=reverse;
+  wrong_epoch_correction.source_epoch=43;
+  wrong_epoch_correction.source_key.epoch=43;
+  wrong_epoch_correction.target_source_key.epoch=43;
+  assert(corrected.prepare_correction(wrong_epoch_correction).status()==
+         trading_sim::CorrectionApplyStatusV1::ScopeMismatch);
+  const auto reverse_plan=corrected.prepare_correction(reverse);
+  const auto allocations_before_correction=allocation_count;
+  trading_sim::CorrectionApplyStatusV1 reverse_result{};
+  count_allocation=true;
+  {
+    runtime::HotPathIoScopeV1 io_scope;
+    reverse_result=corrected.apply_correction(reverse_plan);
+  }
+  count_allocation=false;
+  assert(allocation_count==allocations_before_correction &&
+         reverse_result==trading_sim::CorrectionApplyStatusV1::Applied);
+  assert(corrected.reserved_lots({1,10,99})==4);
+  assert(corrected.hold_view(1,801)->lots==4);
+  assert(corrected.order_view(1,901)->executed==0);
+  assert(corrected.order_view(1,901)->external==4);
+  assert(corrected.position_lots(1,10,99)==0);
+  assert(corrected.apply_correction(
+      corrected.prepare_correction(reverse))==
+      trading_sim::CorrectionApplyStatusV1::Replay);
+  auto competing_correction=reverse;
+  competing_correction.source_event_id=52;
+  competing_correction.producer_sequence=3;
+  competing_correction.correction_id=901;
+  competing_correction.source_key.event_id=52;
+  assert(corrected.prepare_correction(competing_correction).status()==
+         trading_sim::CorrectionApplyStatusV1::IdempotencyConflict);
+  auto old_revision=reverse;
+  old_revision.source_event_id=53;
+  old_revision.producer_sequence=4;
+  old_revision.source_key.event_id=53;
+  old_revision.predecessor_revision=1;
+  old_revision.revision=2;
+  assert(corrected.prepare_correction(old_revision).status()==
+         trading_sim::CorrectionApplyStatusV1::OldRevision);
+
+  trading_sim::PreallocatedRiskOmsV1 replaced(1,1,1,1,1,1,1,1);
+  assert(replaced.preload_limit({1,10,99},8));
+  assert(replaced.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(replaced.seal());
+  assert(replaced.apply(replaced.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto replace_fill=trade;
+  replace_fill.source_key={1,70,7,42,41};
+  assert(replaced.apply_trade(replaced.prepare_trade(replace_fill))==
+         trading_sim::TradeApplyStatusV1::Applied);
+  auto replace=reverse;
+  replace.source_event_id=51;
+  replace.correction_id=902;
+  replace.kind=execution::CorrectionKindV2::Replace;
+  replace.source_key={1,90,7,42,51};
+  replace.replacement=contracts::ReplacementTradeV2{
+      10,99,contracts::Side::Buy,901,1,3,90};
+  assert(replaced.apply_correction(replaced.prepare_correction(replace))==
+         trading_sim::CorrectionApplyStatusV1::Applied);
+  assert(replaced.reserved_lots({1,10,99})==1);
+  assert(replaced.hold_view(1,801)->lots==1);
+  assert(replaced.order_view(1,901)->executed==3);
+  assert(replaced.order_view(1,901)->external==1);
+  assert(replaced.position_lots(1,10,99)==3);
+  assert(replaced.apply_correction(replaced.prepare_correction(replace))==
+         trading_sim::CorrectionApplyStatusV1::Replay);
+
+  trading_sim::PreallocatedRiskOmsV1 cancelled_reverse(
+      1,1,1,1,1,1,1,1);
+  assert(cancelled_reverse.preload_limit({1,10,99},8));
+  assert(cancelled_reverse.preload_order(
+      {1,901,1,10,7,99,4,contracts::Side::Buy}));
+  assert(cancelled_reverse.seal());
+  assert(cancelled_reverse.apply(cancelled_reverse.prepare(command)).status==
+         trading_sim::RiskOmsStatusV1::Applied);
+  auto cancelled_fill=trade;
+  cancelled_fill.source_key={1,70,7,42,41};
+  assert(cancelled_reverse.apply_trade(
+      cancelled_reverse.prepare_trade(cancelled_fill))==
+      trading_sim::TradeApplyStatusV1::Applied);
+  assert(cancelled_reverse.begin_external_cancel(1,801,700)==
+         trading_sim::CancelRequestStatusV1::Accepted);
+  contracts::ExternalCancelConfirmedV1 confirmed_cancel{};
+  confirmed_cancel.envelope={52,1,7,70,3,500,0,1};
+  confirmed_cancel.venue_id=7;
+  confirmed_cancel.venue_session_id=31;
+  confirmed_cancel.cancel_ack_id=9001;
+  confirmed_cancel.cancel_request_id=700;
+  confirmed_cancel.account_id=10;
+  confirmed_cancel.order_id=901;
+  confirmed_cancel.order_revision=1;
+  confirmed_cancel.reservation_id=801;
+  confirmed_cancel.instrument_id=99;
+  confirmed_cancel.side=contracts::Side::Buy;
+  confirmed_cancel.cancelled_lots=2;
+  assert(cancelled_reverse.apply_external_cancel(confirmed_cancel)==
+         trading_sim::CancelApplyStatusV1::Applied);
+  assert(cancelled_reverse.apply_correction(
+      cancelled_reverse.prepare_correction(reverse))==
+      trading_sim::CorrectionApplyStatusV1::Applied);
+  assert(cancelled_reverse.reserved_lots({1,10,99})==4);
+  assert(cancelled_reverse.hold_view(1,801)->cancelled_lots==4);
+  assert(cancelled_reverse.order_view(1,901)->cancelled==4);
+  assert(cancelled_reverse.position_lots(1,10,99)==0);
+  std::atomic<trading_sim::CorrectionApplyStatusV1> off_thread_correction{};
+  std::thread correction_outsider([&] {
+    off_thread_correction.store(
+        cancelled_reverse.prepare_correction(reverse).status());
+  });
+  correction_outsider.join();
+  assert(off_thread_correction.load()==
+         trading_sim::CorrectionApplyStatusV1::WrongThread);
 
   trading_sim::PreallocatedRiskOmsV1 cancelled(1,1,1,1,1,1,2,1);
   oms::ReservationLedger reference_oms;

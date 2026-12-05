@@ -3,6 +3,7 @@
 #include <gtrader/oms/reservation_ledger.hpp>
 #include <gtrader/risk/quantity_risk_ledger_v1.hpp>
 #include <gtrader/execution/fact_ledger.hpp>
+#include <gtrader/execution/correction_v2.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,8 @@ struct BoundTradeV1 {
   execution::TradeReportV1 report{};
   std::uint64_t route_plan_id{},expected_venue_session_id{};
   std::uint64_t risk_token{},reservation_id{};
+  // Bound by the storage resolver to the exact durable Ingress source epoch.
+  execution::SourceEventKeyV2 source_key{};
 };
 
 enum class TradeApplyStatusV1 : std::uint8_t {
@@ -48,6 +51,11 @@ enum class CancelRequestStatusV1 : std::uint8_t {
 enum class CancelApplyStatusV1 : std::uint8_t {
   Applied,Replay,Invalid,WrongThread,MissingReservation,NotPending,
   StaleResidual,Conflict,Backpressure
+};
+enum class CorrectionApplyStatusV1 : std::uint8_t {
+  Ready,Applied,Replay,Invalid,WrongThread,StalePrepared,MissingExecution,
+  ScopeMismatch,
+  IdempotencyConflict,OldRevision,Overfill,Backpressure,ArithmeticOverflow
 };
 
 struct RiskOmsCommandV1 {
@@ -99,6 +107,22 @@ public:
   }
 };
 
+class PreparedCorrectionV1 {
+  friend class PreallocatedRiskOmsV1;
+  const PreallocatedRiskOmsV1* owner_{};
+  execution::ExecutionCorrectionV2 correction_{};
+  CorrectionApplyStatusV1 status_{CorrectionApplyStatusV1::Invalid};
+  std::uint64_t generation_{},effective_lots_{};
+  std::size_t limit_slot_{},order_slot_{},hold_slot_{},position_slot_{},
+      execution_slot_{};
+  std::uint64_t consume_active_{},consume_cancelled_{},restore_lots_{};
+  std::int64_t next_position_lots_{};
+public:
+  [[nodiscard]] CorrectionApplyStatusV1 status() const noexcept {
+    return status_;
+  }
+};
+
 // One owner-thread, volatile simulation authority. No durable commit ACK or
 // Gateway send authority is implied by an Applied result.
 class PreallocatedRiskOmsV1 {
@@ -137,6 +161,8 @@ class PreallocatedRiskOmsV1 {
   };
   struct ExecutionSlot {
     BoundTradeV1 trade{};
+    std::optional<execution::ExecutionCorrectionV2> correction;
+    std::uint64_t effective_lots{};
     bool used{};
   };
   std::vector<LimitSlot> limits_;
@@ -186,6 +212,12 @@ public:
       const BoundTradeV1& trade) const noexcept;
   [[nodiscard]] TradeApplyStatusV1 apply_trade(
       const PreparedTradeV1& prepared) noexcept;
+  // Applies one revision to volatile simulation state only. The caller must
+  // obtain the ordered correction after durable Risk/OMS verification.
+  [[nodiscard]] PreparedCorrectionV1 prepare_correction(
+      const execution::ExecutionCorrectionV2& correction) const noexcept;
+  [[nodiscard]] CorrectionApplyStatusV1 apply_correction(
+      const PreparedCorrectionV1& prepared) noexcept;
   [[nodiscard]] CancelRequestStatusV1 begin_external_cancel(
       std::uint64_t tenant,std::uint64_t reservation,
       std::uint64_t cancel_request_id) noexcept;
