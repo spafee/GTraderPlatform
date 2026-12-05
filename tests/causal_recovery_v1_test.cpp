@@ -408,9 +408,15 @@ int main() {
                                const execution_projection::PartitionStorageConfigV1*
                                    override_config=nullptr,
                                unsigned replace_authority_at_check=0,
-                               std::filesystem::path replacement_target={}) {
+                               std::filesystem::path replacement_target={},
+                               bool replace_before_activation=false) {
     auto corrected_config=override_config ? *override_config : valid_config;
     corrected_config.recovery_capacity=6;
+    std::atomic<bool> pause_activation{true},activation_entered{};
+    if (replace_before_activation) {
+      corrected_config.hooks.pause_before_recovery_validation=&pause_activation;
+      corrected_config.hooks.recovery_validation_entered=&activation_entered;
+    }
     unsigned verification_calls{};
     std::atomic<bool> revoked{false};
     if (replacement_target.empty()) replacement_target=grc1_path;
@@ -460,7 +466,23 @@ int main() {
     execution_projection::CausalRecoveryV1 runner(
         state,old_gate,grc1,storage,projection,gate,binding,outbox_path,
         registry,*manifest);
-    assert(runner.recover()==expected);
+    std::thread swap;
+    if (replace_before_activation) {
+      swap=std::thread([&] {
+        const auto deadline=std::chrono::steady_clock::now()+
+            std::chrono::seconds(5);
+        while (!activation_entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now()<deadline)
+          std::this_thread::yield();
+        assert(activation_entered.load(std::memory_order_acquire));
+        std::filesystem::rename(replacement_target,saved_authority);
+        std::filesystem::copy_file(saved_authority,replacement_target);
+        pause_activation.store(false,std::memory_order_release);
+      });
+    }
+    const auto recovered=runner.recover();
+    if (swap.joinable()) swap.join();
+    assert(recovered==expected);
     if (expected==Recovery::Ready) {
       assert((use_durable_verifier || verification_calls==3) &&
              state.position_lots(1,10,40)==1 &&
@@ -487,7 +509,7 @@ int main() {
              !state.healthy());
     }
     storage.stop();
-    if (replace_authority_at_check) {
+    if (replace_authority_at_check || replace_before_activation) {
       assert(std::filesystem::exists(saved_authority));
       std::filesystem::remove(replacement_target);
       std::filesystem::rename(saved_authority,replacement_target);
@@ -523,6 +545,8 @@ int main() {
   run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3,
                 valid_config.anchor_path);
   run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3,outbox_path);
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,0,
+                outbox_path,true);
   run_corrected(true,1,0,Recovery::Ready,false,false,true);
   const auto moved_checkpoint=dir/"unavailable-correction.gtr";
   std::filesystem::rename(correction_checkpoint_path,moved_checkpoint);

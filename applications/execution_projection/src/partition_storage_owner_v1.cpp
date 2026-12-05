@@ -292,6 +292,19 @@ bool AsyncPartitionStorageOwnerV1::bind_owner() noexcept {
   return true;
 }
 
+std::function<bool()> AsyncPartitionStorageOwnerV1::capture_legacy_route_file(
+    const std::filesystem::path& path) {
+  struct stat expected{};
+  if (::lstat(path.c_str(),&expected)!=0 || !S_ISREG(expected.st_mode))
+    return {};
+  return [path,expected] {
+    struct stat current{};
+    return ::lstat(path.c_str(),&current)==0 && S_ISREG(current.st_mode) &&
+        expected.st_dev==current.st_dev && expected.st_ino==current.st_ino &&
+        expected.st_size==current.st_size && same_times(expected,current);
+  };
+}
+
 bool AsyncPartitionStorageOwnerV1::activate_recovered(
     const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept {
   if (start_thread_!=std::this_thread::get_id() ||
@@ -874,8 +887,6 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       correction_authority_files={config_.grc1_path,config_.grc2_path,
           config_.anchor_path,config_.ingress_path,manifest_.path(),registry_.path(),
           trading_sim::grc2_source_witness_path_v1(config_.grc1_path)};
-      if (!config_.route && !recovery_outbox_path_.empty())
-        correction_authority_files.push_back(recovery_outbox_path_);
       if (config_.route) {
         const auto& route=*config_.route;
         correction_authority_files.insert(correction_authority_files.end(),
@@ -926,7 +937,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             before.st_ino!=after.st_ino || before.st_size!=after.st_size ||
             !same_times(before,after)) return false;
       }
-      return true;
+      return correction_indices.empty() || !recovered_legacy_route_current_ ||
+          recovered_legacy_route_current_();
     };
     if (config_.mode==PartitionStorageOpenModeV1::CreateNew &&
         (!recovered_ingress_.empty() || ingress.last_durable_sequence() ||
@@ -1180,7 +1192,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         faulted_.store(true,std::memory_order_release);
         return;
       }
-      if (!correction_authority_current()) {
+      if (!correction_authority_current() ||
+          (correction_indices.empty() && recovered_legacy_route_current_ &&
+           !recovered_legacy_route_current_())) {
         faulted_.store(true,std::memory_order_release);
         return;
       }
