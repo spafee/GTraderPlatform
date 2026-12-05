@@ -2,7 +2,7 @@
 
 #include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
-#include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 
 #include <array>
@@ -107,6 +107,9 @@ public:
       std::span<const CausalSimulationCommandV1> commands,
       std::span<const CausalSimulationCorrectionV1> corrections={});
   [[nodiscard]] bool bind_owner() noexcept;
+  // Bind the execution owner and its dependencies before borrowing its loop.
+  [[nodiscard]] runtime::PartitionSchedulerStatusV1 register_with(
+      runtime::InMemoryPartitionSchedulerV1& scheduler) noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const runtime::EventEnvelopeV1& event) noexcept;
   // Keep ticking through Stopped before joining borrowed workers.

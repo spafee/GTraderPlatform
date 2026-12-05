@@ -30,8 +30,12 @@ EventLoopStateV1 InMemoryPartitionEventLoopV1::state() const noexcept {
 }
 
 bool InMemoryPartitionEventLoopV1::request_stop() noexcept {
-  if (owner_!=std::this_thread::get_id() ||
-      state()==EventLoopStateV1::Faulted) return false;
+  if (owner_!=std::this_thread::get_id() || scheduled_) return false;
+  return request_stop_owned();
+}
+
+bool InMemoryPartitionEventLoopV1::request_stop_owned() noexcept {
+  if (state()==EventLoopStateV1::Faulted) return false;
   if (state_!=EventLoopStateV1::Running) return true;
   const auto end=ports_.begin()+port_count_;
   if (!std::all_of(ports_.begin(),end,
@@ -58,6 +62,19 @@ EventLoopTickResultV1 InMemoryPartitionEventLoopV1::tick() noexcept {
   if (owner_!=std::this_thread::get_id())
     return {EventLoopTickStatusV1::WrongThread,
             PartitionDrainStatusV1::Empty,0};
+  if (scheduled_) return {EventLoopTickStatusV1::Scheduled};
+  return tick_owned();
+}
+
+EventLoopTickResultV1 InMemoryPartitionEventLoopV1::tick_owned() noexcept {
+  if (ticking_) return {EventLoopTickStatusV1::Busy};
+  ticking_=true;
+  const auto result=tick_impl();
+  ticking_=false;
+  return result;
+}
+
+EventLoopTickResultV1 InMemoryPartitionEventLoopV1::tick_impl() noexcept {
   if (state_==EventLoopStateV1::Stopped)
     return {EventLoopTickStatusV1::Stopped,PartitionDrainStatusV1::Empty,0};
   if (!healthy()) return {EventLoopTickStatusV1::Faulted,
