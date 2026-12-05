@@ -125,5 +125,12 @@ after replay has applied every correction and the final Ingress and GRC2
 cuts agree. Snapshot reads copy the shared proof without file I/O. A volatile
 or uncertified correction still makes the query unavailable, as does an
 observed authority revocation. The scope covers one recovered source and
-does not claim cross-source completeness. Direct GRC2 Settlement publishing
-still requires a versioned record for a shared boundary and its corrections.
+does not claim cross-source completeness.
+
+GRC2 Settlement capture takes the same immutable proof list and recovers
+route evidence using the fill's raw producer sequence and its first complete
+Ingress boundary. It independently folds verified corrections into the
+original fills and compares the resulting balances with owner state. The
+batch carries only actual classified boundaries. The existing receipt
+encoder rejects corrected batches until it can durably represent the
+boundary sequence and the correction evidence.

@@ -385,7 +385,9 @@ std::optional<Bytes> causal_payload(
   const auto& cut=evidence.source_cut();
   const auto fills=evidence.fills();
   const auto prefixes=evidence.prefixes();
-  if (prefixes.size()!=cut.sequence || !cut.sequence ||
+  // The existing causal receipt format has no correction records.
+  if (!evidence.corrections().empty() ||
+      prefixes.size()!=cut.sequence || !cut.sequence ||
       prefixes.size()>kMaxPayload/kCausalPrefixSize ||
       fills.empty() || fills.size()>kMaxLines ||
       fills.size()>kMaxPayload/kCausalFillSize)

@@ -1120,8 +1120,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
              !stop_requested_.load(std::memory_order_acquire))
         std::this_thread::yield();
       if (stop_requested_.load(std::memory_order_acquire)) return;
-      if ((!correction_indices.empty() && recovery_capture_settlement_) ||
-          !correction_authority_current()) {
+      if (!correction_authority_current()) {
         faulted_.store(true,std::memory_order_release);
         return;
       }
@@ -1152,7 +1151,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             if (recovery_capture_settlement_ && recovered.economic) {
               const auto& source=recovered_source_cuts_[i];
               auto evidence=route_outbox->settlement_evidence_for_source(
-                  recovered.report.envelope.correlation_id,source);
+                  recovered.report.envelope.correlation_id,source,
+                  recovered.report.envelope.producer_sequence);
               if (!evidence) {
                 route_evidence_ready=false;
                 break;

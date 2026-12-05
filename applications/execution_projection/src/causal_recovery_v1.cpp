@@ -55,25 +55,66 @@ bool result_matches(const trading_sim::Grc2RecordV1& record,
 } // namespace
 
 bool CausalRecoveryV1::seal_settlement_evidence(
-    const trading_sim::Grc2IngressCutV1& cut) {
+    const trading_sim::Grc2IngressCutV1& cut,
+    std::shared_ptr<const CausalCorrectionEvidenceV1> corrections) {
   if (!storage_.settlement_source_ || *storage_.settlement_source_!=cut)
     return false;
 
   using Scope=std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>;
   constexpr auto maximum=std::numeric_limits<std::int64_t>::max();
   constexpr auto minimum=std::numeric_limits<std::int64_t>::min();
+  const auto target=[](const execution::TradeReportV1& report) {
+    return execution::ExecutionTargetKeyV2{report.envelope.tenant_id,
+        report.venue_id,report.venue_session_id,report.execution_id};
+  };
+  execution::ExecutionCorrectionLedgerV2 ledger;
+  std::map<execution::ExecutionTargetKeyV2,const execution::TradeReportV1*> originals;
   std::map<Scope,std::int64_t> totals;
-  for (const auto& fill:storage_.settlement_fills_) {
-    const auto& report=fill.report;
-    if (report.quantity_lots>static_cast<std::uint64_t>(maximum)) return false;
-    const auto lots=static_cast<std::int64_t>(report.quantity_lots);
-    const auto delta=report.side==contracts::Side::Buy ? lots : -lots;
+  const auto adjust=[&](const execution::TradeReportV1& report,
+                        std::uint64_t previous,std::uint64_t effective) {
+    const bool increased=effective>=previous;
+    const auto magnitude=increased ? effective-previous : previous-effective;
+    if (magnitude>static_cast<std::uint64_t>(maximum)) return false;
+    const auto lots=static_cast<std::int64_t>(magnitude);
+    const auto delta=(report.side==contracts::Side::Buy)==increased ? lots : -lots;
     auto& total=totals[{report.envelope.tenant_id,report.account_id,report.instrument_id}];
     if ((delta>0 && total>maximum-delta) || (delta<0 && total<minimum-delta))
       return false;
     total+=delta;
+    return true;
+  };
+  auto fill=storage_.settlement_fills_.begin();
+  const auto end=storage_.settlement_fills_.end();
+  const auto apply_fill=[&] {
+    const auto& report=fill->report;
+    const auto& envelope=report.envelope;
+    const execution::SourceEventKeyV2 source{envelope.tenant_id,
+        envelope.producer_id,envelope.partition_key,cut.stream.epoch,
+        envelope.event_id};
+    const auto key=target(report);
+    if (ledger.append_original(key,report.quantity_lots,source)!=
+            execution::CorrectionStatusV2::Applied ||
+        !adjust(report,0,report.quantity_lots)) return false;
+    originals.emplace(key,&report);
+    ++fill;
+    return true;
+  };
+  if (corrections) {
+    for (const auto& proof:*corrections) {
+      const auto& event=proof.event();
+      while (fill!=end && fill->report.envelope.producer_sequence<event.producer_sequence)
+        if (!apply_fill()) return false;
+      const auto original=originals.find(event.target);
+      const auto previous=ledger.effective_lots(event.target);
+      if (original==originals.end() || !previous ||
+          ledger.apply(event)!=execution::CorrectionStatusV2::Applied)
+        return false;
+      const auto effective=ledger.effective_lots(event.target);
+      if (!effective || !adjust(*original->second,*previous,*effective)) return false;
+    }
   }
-
+  while (fill!=end)
+    if (!apply_fill()) return false;
   CausalSettlementEvidenceBatchV1 batch;
   batch.positions_.reserve(totals.size());
   for (const auto& restored:state_.positions_) {
@@ -97,9 +138,12 @@ bool CausalRecoveryV1::seal_settlement_evidence(
   batch.manifest_path_=manifest_.path();
   batch.registry_path_=registry_.path();
   batch.prefixes_.reserve(storage_.recovered_source_cuts_.size());
-  for (const auto& source:storage_.recovered_source_cuts_)
-    batch.prefixes_.push_back(source.prefix);
+  for (const auto& source:storage_.recovered_source_cuts_) {
+    if (batch.prefixes_.empty() || batch.prefixes_.back().sequence!=source.prefix.sequence)
+      batch.prefixes_.push_back(source.prefix);
+  }
   batch.fills_=std::move(storage_.settlement_fills_);
+  batch.corrections_=std::move(corrections);
   settlement_evidence_=std::move(batch);
   return true;
 }
@@ -154,10 +198,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
         causal.size()>std::numeric_limits<std::uint64_t>::max())
       return abort(CausalRecoveryStatusV1::SourceUnavailable);
     for (std::size_t i=0;i<events.size();++i) {
-      if ((capture_settlement && events[i].correction) ||
-          events[i].report.envelope.producer_sequence!=i+1 ||
+      if (events[i].report.envelope.producer_sequence!=i+1 ||
           cuts[i].prefix.sequence<i+1 || cuts[i].prefix.sequence>events.size() ||
-          (capture_settlement && cuts[i].prefix.sequence!=i+1) ||
           !same_stream(cuts[i].stream,binding_.ingress_genesis.stream) ||
           cuts[i].file.device!=binding_.ingress_genesis.file.device ||
           cuts[i].file.inode!=binding_.ingress_genesis.file.inode)
@@ -251,7 +293,7 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
       if (!resolved_ok || resolved.size()!=events.size())
         return abort(CausalRecoveryStatusV1::RouteUnavailable);
     }
-    Grc2PositionCorrectionEvidenceV1 correction_evidence;
+    CausalCorrectionEvidenceV1 correction_evidence;
     if (!state_.unbound_correction_applied_) {
       for (const auto& event:resolved) {
         if (!event.correction_) continue;
@@ -262,10 +304,13 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
         correction_evidence.push_back(*event.correction_publication_);
       }
     }
-    std::shared_ptr<const Grc2PositionCorrectionEvidenceV1> correction_publication;
+    std::shared_ptr<const CausalCorrectionEvidenceV1> correction_publication;
     if (!correction_evidence.empty())
-      correction_publication=std::make_shared<const Grc2PositionCorrectionEvidenceV1>(
+      correction_publication=std::make_shared<const CausalCorrectionEvidenceV1>(
           std::move(correction_evidence));
+    if (capture_settlement && !correction_publication &&
+        std::ranges::any_of(events,[](const auto& event) { return event.correction.has_value(); }))
+      return abort(CausalRecoveryStatusV1::SourceUnavailable);
     std::vector<std::optional<Grc2RoutePermitV1>> recovered_permits;
     recovered_permits.reserve(causal.size());
     std::size_t applied{};
@@ -325,7 +370,7 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
         !grc2_gate_.resume_recovered(causal) ||
         !projection_.finish_recovery(final_cut))
       return abort(CausalRecoveryStatusV1::ActivationFailed);
-    if (capture_settlement && !seal_settlement_evidence(final_cut))
+    if (capture_settlement && !seal_settlement_evidence(final_cut,correction_publication))
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
     if (correction_publication) {
       grc2_gate_.recovered_corrections_=std::move(correction_publication);
