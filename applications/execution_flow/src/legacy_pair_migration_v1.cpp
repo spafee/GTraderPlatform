@@ -202,6 +202,12 @@ struct StagedFile {
 };
 } // namespace
 
+std::filesystem::path legacy_pair_migration_record_path(
+    const std::filesystem::path& directory,std::uint64_t tenant,
+    std::uint64_t command) {
+  return directory/record_name(tenant,command);
+}
+
 LegacyPairMigrationRecoveryV1 recover_legacy_pair_migration(
     const std::filesystem::path& path,std::uint64_t tenant,std::uint64_t command) {
   if (runtime::HotPathIoScopeV1::active() || !normalized(path) || !tenant || !command)

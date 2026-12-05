@@ -1,6 +1,7 @@
 #include <gtrader/ems/crossing_gro2_route_outbox_v1.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
 #include <gtrader/execution_flow/internal_pair_route_v1.hpp>
+#include <gtrader/execution_flow/legacy_pair_migration_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
@@ -86,6 +87,10 @@ std::optional<RoutePlanV1> decode_plan(const Gro2RecordV1& ready) {
       f[9],f[10],static_cast<contracts::Side>(f[11]),
       std::bit_cast<std::int64_t>(f[12]),f[46]};
 }
+CrossingHoldHandoffWitnessV1 handoff_witness(const Gro2RecordV1& ready) {
+  const auto& fields=ready.fields;
+  return {fields[13],fields[14],fields[15],fields[16],fields[17]};
+}
 template<class F> struct ScopeExit {
   F action;
   ~ScopeExit() { action(); }
@@ -101,8 +106,7 @@ CrossingGro2RouteOutboxV1::capture_payload(
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources,
     const CrossingRouteOwnerV1& owner) const {
-  if (sources.size()!=3 || manifest.required().size()!=3 ||
-      registry.sources().size()!=3 || !manifest.matches(registry) ||
+  if (!manifest.matches(registry) ||
       input.route_witness.kind!=CrossingRouteKindV1::Gro2 ||
       input.route_witness.tenant!=plan.tenant_id ||
       input.route_witness.reservation!=plan.reservation_id ||
@@ -113,9 +117,12 @@ CrossingGro2RouteOutboxV1::capture_payload(
   execution_flow::DurableInternalPairRouteV1 internal_route(
       input.internal_route_path,
       execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);
-  if (!pair.healthy() || !internal_route.healthy() ||
-      !pair.route_binding() || !pair.scoped_binding() ||
-      !pair.checkpointed()) return std::nullopt;
+  if (!pair.healthy() || !internal_route.healthy() || !pair.checkpointed())
+    return std::nullopt;
+  const bool shared_source=pair.version()==1;
+  const std::size_t required_sources=shared_source ? 2 : 3;
+  if (sources.size()!=required_sources || manifest.required().size()!=required_sources ||
+      registry.sources().size()!=required_sources) return std::nullopt;
   const auto& binding=pair.binding();
   const auto& admitted=binding.admitted;
   if (admitted.proposal.tenant_id!=plan.tenant_id ||
@@ -124,12 +131,37 @@ CrossingGro2RouteOutboxV1::capture_payload(
         (admitted.sell_order_id==plan.order_id &&
          admitted.sell_revision==plan.order_revision)))
     return std::nullopt;
-  const auto& scoped=*pair.scoped_binding();
+  std::optional<CrossingMigrationHandoffV1> migration;
+  std::optional<execution_flow::LegacyPairMigrationRecordV1> record;
+  std::optional<execution_flow::LegacyPairQuarantineReaderV1> inventory;
+  if (!pair.route_binding()) {
+    if (!risk.legacy_migration_enabled()) return std::nullopt;
+    const auto record_path=execution_flow::legacy_pair_migration_record_path(
+        risk.legacy_migration_directory(),plan.tenant_id,binding.command_id);
+    const auto& inventory_path=risk.legacy_quarantine_inventory_path();
+    const auto inventory_cut=CrossingHoldHandoffV1::capture_file_cut(inventory_path);
+    const auto record_cut=CrossingHoldHandoffV1::capture_file_cut(record_path);
+    if (!inventory_cut || !record_cut) return std::nullopt;
+    auto recovered=execution_flow::recover_legacy_pair_migration(
+        risk.legacy_migration_directory(),plan.tenant_id,binding.command_id);
+    if (!recovered.record) return std::nullopt;
+    record=std::move(recovered.record);
+    inventory.emplace(inventory_path);
+    migration=CrossingMigrationHandoffV1{
+        pair.version(),inventory_path,record_path,*inventory_cut,*record_cut};
+  }
+  const auto& scoped=record ? record->archived_route.scoped : *pair.scoped_binding();
   const auto* buy=find_source(sources,binding.buy_event,scoped.buy_epoch);
   const auto* sell=find_source(sources,binding.sell_event,scoped.sell_epoch);
-  if (!buy || !sell || buy==sell ||
-      !pair.verifies_checkpoint(oms,*buy,*sell,registry,internal_route))
+  if (!buy || !sell || (buy==sell)!=shared_source)
     return std::nullopt;
+  const auto verify_pair=[&] {
+    return record ? execution_flow::verifies_legacy_pair_migration(
+        *record,pair,*inventory,oms,*buy,*sell,registry,internal_route) &&
+          CrossingHoldHandoffV1::verify_migration(*migration)
+      : pair.verifies_checkpoint(oms,*buy,*sell,registry,internal_route);
+  };
+  if (!verify_pair()) return std::nullopt;
   const execution::ExecutionIngressJournal* external=nullptr;
   for (const auto& source:sources) {
     if (source && same_stream(source->stream(),input.external_stream)) {
@@ -161,9 +193,9 @@ CrossingGro2RouteOutboxV1::capture_payload(
     if (!cut) return std::nullopt;
     payload.cuts[i]=*cut;
   }
-  return pair.verifies_checkpoint(oms,*buy,*sell,registry,internal_route) &&
-      owner.matches_prefix(input.route_witness)
-      ? std::optional{payload} : std::nullopt;
+  if (!verify_pair() || !owner.matches_prefix(input.route_witness)) return std::nullopt;
+  payload.migration=std::move(migration);
+  return payload;
 }
 
 bool CrossingGro2RouteOutboxV1::verifies_ready(
@@ -192,12 +224,10 @@ bool CrossingGro2RouteOutboxV1::verifies_ready(
   const auto payload=capture_payload(input,*plan,oms,risk,manifest,registry,
       sources,owner);
   if (!payload) return false;
-  const CrossingHoldHandoffWitnessV1 witness{
-      ready->fields[13],ready->fields[14],ready->fields[15],
-      ready->fields[16],ready->fields[17]};
+  const auto witness=handoff_witness(*ready);
   const auto retained=CrossingHoldHandoffV1::read(
       crossing_hold_handoff_path_v1(path_,input.plan_id),witness);
-  return retained && *retained==*payload &&
+  return retained && CrossingHoldHandoffV1::matches_request(*retained,*payload) &&
       ready_record(*plan,input.external_stream,witness).fields==ready->fields;
 }
 
@@ -288,7 +318,7 @@ Gro2ClaimStatusV1 CrossingGro2RouteOutboxV1::claim_recovered(
   if (written!=Gro2UnknownStatusV1::Appended)
     return written==Gro2UnknownStatusV1::IoError ?
         Gro2ClaimStatusV1::IoError : Gro2ClaimStatusV1::Unavailable;
-  if (!verifies_unknown(input.plan_id,oms,risk.path(),manifest,registry,
+  if (!verifies_unknown(input.plan_id,oms,risk,manifest,registry,
           owner,input.pair_path,input.internal_route_path))
     return Gro2ClaimStatusV1::Unavailable;
   queue.publish_reserved();
@@ -319,8 +349,7 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
           plan->account_id,plan->venue_id,plan->instrument_id,
           plan->side,plan->lots)) return false;
   const auto& f=ready->fields;
-  const CrossingHoldHandoffWitnessV1 witness{
-      f[13],f[14],f[15],f[16],f[17]};
+  const auto witness=handoff_witness(*ready);
   const auto payload=CrossingHoldHandoffV1::read(
       crossing_hold_handoff_path_v1(path_,plan_id),witness);
   if (!payload || payload->plan_id!=plan_id ||
@@ -356,9 +385,13 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
             registered.path);
         return cut && cut->at(0)==path_hash(registered.path) &&
             cut->at(1)==registered.device &&
-            cut->at(2)==registered.inode;
+            cut->at(2)==registered.inode &&
+            cut->at(0)!=payload->cuts[6][0] && cut->at(0)!=payload->cuts[7][0];
       });
-  if (registry.sources().size()!=3 || stream_count!=1) return false;
+  const bool shared_source=payload->migration && payload->migration->pair_version==1;
+  if (registry.sources().size()!=(shared_source ? 2U : 3U) ||
+      manifest.required().size()!=registry.sources().size() || stream_count!=1)
+    return false;
   const std::array<std::filesystem::path,6> paths{oms.path(),risk_path,
       registry.path(),manifest.path(),pair_path,internal_route_path};
   for (std::size_t i=0;i<paths.size();++i)
@@ -366,7 +399,8 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
       return false;
   return registered_cut_matches(registry,payload->cuts[6]) &&
       registered_cut_matches(registry,payload->cuts[7]) &&
-      payload->cuts[6]!=payload->cuts[7];
+      (payload->cuts[6]==payload->cuts[7])==shared_source &&
+      (!payload->migration || CrossingHoldHandoffV1::verify_migration(*payload->migration));
 }
 
 bool CrossingGro2RouteOutboxV1::verifies_unknown(
@@ -381,8 +415,16 @@ bool CrossingGro2RouteOutboxV1::verifies_unknown(
           pair_path,internal_route_path)) return false;
   const auto ready=wal_.ready(plan_id);
   const auto plan=ready ? decode_plan(*ready) : std::nullopt;
-  return plan && risk.route_matches(plan->risk_token,plan->order_id,
-      plan->order_revision,plan->reservation_id);
+  if (!plan || !risk.route_matches(
+      plan->risk_token,plan->order_id,plan->order_revision,plan->reservation_id))
+    return false;
+  const auto payload=CrossingHoldHandoffV1::read(
+      crossing_hold_handoff_path_v1(path_,plan_id),handoff_witness(*ready));
+  return payload && (!payload->migration ||
+      (risk.legacy_migration_enabled() &&
+       payload->migration->inventory_path==risk.legacy_quarantine_inventory_path() &&
+       payload->migration->record_path.parent_path()==risk.legacy_migration_directory() &&
+       CrossingHoldHandoffV1::verify_migration(*payload->migration)));
 }
 
 bool CrossingGro2RouteOutboxV1::verifies_report(

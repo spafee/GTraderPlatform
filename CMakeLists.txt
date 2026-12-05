@@ -690,6 +690,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME crossing_gro2_route_outbox_v1
     COMMAND gtrader_crossing_gro2_route_outbox_v1_test)
+  add_test(NAME crossing_gro2_migrated_residual_v1
+    COMMAND gtrader_crossing_gro2_route_outbox_v1_test migrated)
+  add_test(NAME crossing_gro2_migrated_shared_residual_v1
+    COMMAND gtrader_crossing_gro2_route_outbox_v1_test migrated-shared-source)
   add_executable(gtrader_crossing_hold_handoff_v1_test
     tests/crossing_hold_handoff_v1_test.cpp)
   target_link_libraries(gtrader_crossing_hold_handoff_v1_test PRIVATE
