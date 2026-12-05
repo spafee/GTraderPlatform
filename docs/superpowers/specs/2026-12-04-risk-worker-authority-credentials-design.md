@@ -226,6 +226,24 @@ and injects a `/dev/null` open as a negative control. The opt-in
 query P50, P99 and P99.9. Its timed interval is one query call, outside
 journal recovery, synchronization and network work.
 
+For live offline fill, cancel and correction, use
+`tools/benchmark_grc2_offline.py --scenario fill|cancel|correction` with the
+same binary and fixture arguments as the corresponding CI trace. Each sample
+uses a fresh fixture process and records the enqueue call separately from the
+submit-to-completion interval. The correction reports submit-to-pending and
+worker release-to-completion separately. Fill and correction also report
+owner query time, and cancel reports the in-memory credential apply. The
+completion intervals include scheduling, worker validation and journal
+operations. The simulated gateway runs in process and these samples have no
+network measurement.
+
+The positive Linux owner trace can use `--measure-worker-journals`. It reports
+successful write and sync call counts and elapsed syscall time for each
+selected Risk, OMS and correction journal, only inside the live operation
+window and only on worker TIDs. These values come from a traced run and
+describe syscall time. The untraced owner latency quantiles and the traced
+journal times are recorded independently.
+
 GRC2 Settlement capture takes the same immutable proof list and recovers
 route evidence using the fill's raw producer sequence and its first complete
 Ingress boundary. It independently folds verified corrections into the

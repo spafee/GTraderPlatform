@@ -2,6 +2,8 @@
 """Trace file and descriptor syscalls inside named durable Risk owner windows."""
 
 import argparse
+from decimal import Decimal
+import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +20,18 @@ class TraceViolation(RuntimeError):
 MARKER = re.compile(
     r'^write\(2(?:<[^>]*>)?, "GTRADER_RISK_(BEGIN|END):([a-z0-9_]+)\\n", (\d+)\)\s+=\s+(\d+)$'
 )
+TIMED_SYSCALL = re.compile(r"^(\d+\.\d+)\s+(.*?)\s+<(\d+\.\d+)>$")
+JOURNAL_SYSCALL = re.compile(
+    r"^(write|pwrite64|fsync|fdatasync)\(\d+<([^>]+)>.*\)\s+=\s+(\d+)$"
+)
+
+
+def timed_syscall(line: str) -> tuple[int, str, int] | None:
+    match = TIMED_SYSCALL.fullmatch(line)
+    if match is None:
+        return None
+    return (int(Decimal(match[1]) * 1_000_000_000), match[2],
+            int(Decimal(match[3]) * 1_000_000_000))
 
 
 EXPECTED_WINDOWS = {
@@ -34,12 +48,15 @@ EXPECTED_WINDOWS = {
     "gtrader_cumulative_baseline_format_v2_test": {"baseline_v2_factory"},
 }
 
-def inspect(paths: list[Path], expected_windows: set[str]) -> tuple[Path, tuple[Path, str] | None]:
+def inspect(paths: list[Path], expected_windows: set[str],
+            timed: bool = False) -> tuple[Path, tuple[Path, str] | None]:
     windows = {}
     violations = []
     for path in paths:
         active = None
         for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if timed and (entry := timed_syscall(line)):
+                line = entry[1]
             if "GTRADER_RISK_" in line:
                 match = MARKER.fullmatch(line)
                 if not match:
@@ -79,7 +96,7 @@ def is_injected_open(line: str) -> bool:
 
 def require_worker_journal_io(paths: list[Path], owner_tid: Path,
                               journals: str | tuple[str, ...],
-                              require_write: bool = False) -> None:
+                              require_write: bool = False, timed: bool = False) -> None:
     names = (journals,) if isinstance(journals, str) else journals
 
     def journal_covered(log: str, journal: str) -> bool:
@@ -95,13 +112,49 @@ def require_worker_journal_io(paths: list[Path], owner_tid: Path,
         if path == owner_tid:
             continue
         log = path.read_text(errors="replace")
+        if timed:
+            log = "\n".join(entry[1] for line in log.splitlines()
+                            if (entry := timed_syscall(line)))
         if all(journal_covered(log, journal) for journal in names):
             return
     operation = "write and sync" if require_write else "sync"
     raise TraceViolation(f"no successful {', '.join(names)} {operation} on one non-owner TID")
 
 
-def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
+def measure_worker_journal_syscalls(paths: list[Path], owner: Path, window: str,
+                                    journals: tuple[str, ...]) -> dict[str, dict[str, int]]:
+    bounds = {}
+    for line in owner.read_text(errors="replace").splitlines():
+        if (entry := timed_syscall(line)) and (marker := MARKER.fullmatch(entry[1])):
+            if marker[2] == window:
+                bounds[marker[1]] = entry[0] + (entry[2] if marker[1] == "BEGIN" else 0)
+    if "BEGIN" not in bounds or "END" not in bounds or bounds["BEGIN"] >= bounds["END"]:
+        raise TraceViolation(f"missing or invalid timing bounds for {window}")
+    metrics = {name: dict(write_calls=0, write_ns=0, sync_calls=0, sync_ns=0)
+               for name in journals}
+    for path in paths:
+        if path == owner:
+            continue
+        for line in path.read_text(errors="replace").splitlines():
+            entry = timed_syscall(line)
+            if not entry or entry[0] < bounds["BEGIN"] or entry[0] + entry[2] > bounds["END"]:
+                continue
+            match = JOURNAL_SYSCALL.fullmatch(entry[1])
+            if not match or (name := Path(match[2]).name) not in metrics:
+                continue
+            sync = match[1] in {"fsync", "fdatasync"}
+            result = int(match[3])
+            if (sync and result == 0) or (not sync and result > 0):
+                kind = "sync" if sync else "write"
+                metrics[name][kind + "_calls"] += 1
+                metrics[name][kind + "_ns"] += entry[2]
+    for name, values in metrics.items():
+        if not values["write_calls"] or not values["sync_calls"]:
+            raise TraceViolation(f"no successful write and sync for {name} inside {window}")
+    return metrics
+
+
+def run(binary: Path, inject: bool, fixture_args: list[str], timed: bool = False) -> int:
     executable = shutil.which("strace")
     if executable is None:
         raise TraceViolation("strace is required; no trace was run")
@@ -111,6 +164,7 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
         prefix = Path(directory) / "trace"
         environment = dict(os.environ)
         environment["GTRADER_TRACE_DURABLE_RISK"] = "1"
+        environment.pop("GTRADER_MEASURE_RISK_OWNER_LATENCY", None)
         if inject:
             environment["GTRADER_TRACE_INJECT_RISK_IO"] = "1"
         else:
@@ -136,10 +190,22 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
         }.get(binary.name, ())
         if live_fill:
             journals = ("live-fill.grk", "live-fill.omj")
+        timed_windows = {
+            "gtrader_cancel_owner_credential_v1_test":
+                ("live_cancel_submit", ("cancel.grk", "cancel.omj")),
+            "gtrader_grc2_route_outbox_v1_test":
+                ("live_correction_complete", ("group.gtc", "group.grk", "group.omj")),
+        }
+        timing = (("live_fill_owner", journals) if live_fill
+                  else timed_windows.get(binary.name))
+        if timed and (inject or timing is None):
+            raise TraceViolation("timing requires the positive live fill, cancel or correction fixture")
         trace_options = []
         if journals:
             trace_filter += ",futex,clock_nanosleep,nanosleep,sched_yield,wait4,waitid"
             trace_options.append("-y")
+        if timed:
+            trace_options.extend(("-ttt", "-T"))
         result = subprocess.run(
             [executable, "-ff", "-qq", "-s", "256", "-o", str(prefix),
              "-e", trace_filter, *trace_options, *fixture_args],
@@ -150,10 +216,11 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
             raise TraceViolation(f"fixture/strace exit {result.returncode}: "
                                  f"{result.stderr[-1000:]}")
         paths = sorted(prefix.parent.glob("trace.*"))
-        owner_tid, violation = inspect(paths, expected_windows)
+        owner_tid, violation = inspect(paths, expected_windows, timed)
         if journals:
             require_worker_journal_io(paths, owner_tid, journals,
-                                      require_write=binary.name != "gtrader_causal_recovery_v1_test")
+                                      require_write=binary.name != "gtrader_causal_recovery_v1_test",
+                                      timed=timed)
         if inject:
             if not violation or not is_injected_open(violation[1]):
                 raise TraceViolation("injected open was not detected in owner window")
@@ -167,6 +234,12 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
             )
         print(f"durable Risk owner window passed on TID "
               f"{owner_tid.name.rsplit('.', 1)[-1]}")
+        if timed:
+            window, names = timing
+            print("durable_risk_worker_syscall_latency " + json.dumps({
+                "window": window,
+                "journals": measure_worker_journal_syscalls(paths, owner_tid, window, names),
+            }, sort_keys=True))
         return 0
 
 
@@ -174,10 +247,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--inject", action="store_true")
+    parser.add_argument("--measure-worker-journals", action="store_true")
     parser.add_argument("--fixture-arg", action="append", default=[])
     args = parser.parse_args()
     try:
-        return run(args.binary, args.inject, args.fixture_arg)
+        return run(args.binary, args.inject, args.fixture_arg, args.measure_worker_journals)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"Durable Risk trace failed: {error}", file=sys.stderr)
         return 1

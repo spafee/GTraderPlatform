@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sample the existing offline GRC2 route fixture without live orders."""
+"""Sample offline GRC2 route and durable Risk owner fixtures."""
 
 import argparse
 from datetime import datetime, timezone
@@ -25,6 +25,19 @@ SAMPLE = re.compile(
     r"grc2_route_latency_ns "
     + " ".join(rf"{field}=(\d+)" for field in FIELDS)
 )
+RISK_PHASES = {
+    "fill": (
+        "live_fill_enqueue", "live_fill_owner", "live_fill_query",
+    ),
+    "cancel": (
+        "live_cancel_enqueue", "live_cancel_submit", "live_cancel_apply",
+    ),
+    "correction": (
+        "live_correction_enqueue", "live_correction_submit",
+        "live_correction_complete", "live_correction_query",
+    ),
+}
+RISK_SAMPLE = re.compile(r"grc2_risk_latency_ns ([a-z_]+)=(\d+)")
 
 
 def parse_sample(stderr: str) -> dict[str, int]:
@@ -37,6 +50,23 @@ def parse_sample(stderr: str) -> dict[str, int]:
     return sample
 
 
+def parse_risk_sample(stderr: str, scenario: str) -> dict[str, int]:
+    fields = RISK_PHASES[scenario]
+    sample = {}
+    for line in stderr.splitlines():
+        if not line.startswith("grc2_risk_latency_ns"):
+            continue
+        match = RISK_SAMPLE.fullmatch(line)
+        if match is None or match[1] not in fields or match[1] in sample:
+            raise ValueError(f"unexpected {scenario} latency phase: {line}")
+        sample[match[1]] = int(match[2])
+    if sample.keys() != set(fields):
+        raise ValueError(f"expected exactly these {scenario} latency phases: {fields}")
+    if sample[fields[0]] > sample[fields[1]]:
+        raise ValueError(f"{scenario} enqueue interval exceeds the enclosing interval")
+    return sample
+
+
 def nearest_rank(values: list[int], quantile: float) -> int:
     if not values or not 0 < quantile <= 1:
         raise ValueError("nonempty values and quantile in (0,1] required")
@@ -44,18 +74,26 @@ def nearest_rank(values: list[int], quantile: float) -> int:
     return ordered[math.ceil(len(ordered) * quantile) - 1]
 
 
-def run_fixture(binary: Path) -> dict[str, int]:
+def run_fixture(binary: Path, scenario: str, fixture_args: list[str]) -> dict[str, int]:
     environment = dict(os.environ)
-    environment["GTRADER_GRC2_LATENCY_REPORT"] = "1"
-    environment.pop("GTRADER_TRACE_HOT_PATH", None)
-    environment.pop("GTRADER_TRACE_HOT_PATH_INJECT_IO", None)
+    for key in (
+        "GTRADER_TRACE_HOT_PATH", "GTRADER_TRACE_HOT_PATH_INJECT_IO",
+        "GTRADER_TRACE_DURABLE_RISK", "GTRADER_TRACE_INJECT_RISK_IO",
+        "GTRADER_SPSC_TRACE_WINDOW", "GTRADER_SPSC_TRACE_INJECT_IO",
+        "GTRADER_GRC2_LATENCY_REPORT", "GTRADER_MEASURE_RISK_OWNER_LATENCY",
+    ):
+        environment.pop(key, None)
+    measurement = ("GTRADER_GRC2_LATENCY_REPORT" if scenario == "route"
+                   else "GTRADER_MEASURE_RISK_OWNER_LATENCY")
+    environment[measurement] = "1"
     result = subprocess.run(
-        [str(binary)], env=environment, capture_output=True, text=True,
+        [str(binary), *fixture_args], env=environment, capture_output=True, text=True,
         check=False, timeout=30,
     )
     if result.returncode != 0:
         raise RuntimeError(f"fixture exit {result.returncode}: {result.stderr[-2000:]}")
-    return parse_sample(result.stderr)
+    return (parse_sample(result.stderr) if scenario == "route"
+            else parse_risk_sample(result.stderr, scenario))
 
 
 def host_metadata() -> dict[str, object]:
@@ -77,18 +115,21 @@ def host_metadata() -> dict[str, object]:
     return metadata
 
 
-def create_report(binary: Path, warmup: int, runs: int) -> dict[str, object]:
+def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
+                  fixture_args: list[str] | None = None) -> dict[str, object]:
     if warmup < 0 or runs < 1:
         raise ValueError("warmup must be nonnegative and runs must be positive")
     if not binary.is_file():
         raise ValueError(f"fixture binary does not exist: {binary}")
+    arguments = fixture_args or []
+    fields = FIELDS if scenario == "route" else RISK_PHASES[scenario]
     binary_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     for _ in range(warmup):
-        run_fixture(binary)
+        run_fixture(binary, scenario, arguments)
     load_before = os.getloadavg() if hasattr(os, "getloadavg") else None
     cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter_ns()
-    samples = [run_fixture(binary) for _ in range(runs)]
+    samples = [run_fixture(binary, scenario, arguments) for _ in range(runs)]
     elapsed_ns = time.perf_counter_ns() - start
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     load_after = os.getloadavg() if hasattr(os, "getloadavg") else None
@@ -98,9 +139,9 @@ def create_report(binary: Path, warmup: int, runs: int) -> dict[str, object]:
             "p99": nearest_rank([sample[field] for sample in samples], 0.99),
             "p99_9": nearest_rank([sample[field] for sample in samples], 0.999),
         }
-        for field in FIELDS
+        for field in fields
     }
-    return {
+    report = {
         "schema": "gtrader-grc2-offline-benchmark-v2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "binary_path": str(binary.resolve()),
@@ -117,11 +158,21 @@ def create_report(binary: Path, warmup: int, runs: int) -> dict[str, object]:
         "latency_ns": latencies,
         "samples_ns": samples,
     }
+    if scenario != "route":
+        report.update(
+            schema="gtrader-grc2-durable-risk-benchmark-v1",
+            scenario=scenario,
+            fixture_args=arguments,
+            network="in_process_simulation",
+        )
+    return report
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--scenario", choices=["route", *RISK_PHASES], default="route")
+    parser.add_argument("--fixture-arg", action="append", default=[])
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--runs", type=int, default=1000)
     parser.add_argument("--output", type=Path, required=True)
@@ -130,7 +181,8 @@ def main() -> int:
         parser.error(f"refusing to overwrite existing report: {args.output}")
     temp_path = None
     try:
-        report = create_report(args.binary, args.warmup, args.runs)
+        report = create_report(args.binary, args.warmup, args.runs,
+                               args.scenario, args.fixture_arg)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=args.output.parent,

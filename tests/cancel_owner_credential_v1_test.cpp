@@ -157,11 +157,13 @@ int main(int argc,char** argv) {
     assert(result);
     return *result;
   };
+  RiskOwnerLatencySample enqueue;
   cancel_completion=trace_risk_owner(trace_durable,"live_cancel_submit",[&] {
-    assert(ingress_worker.try_submit_cancel(cancel)==
+    assert(enqueue.measure([&] { return ingress_worker.try_submit_cancel(cancel); })==
            execution::AsyncIngressSubmitStatusV1::TransportAccepted);
-    return poll_completion(!trace_durable);
+    return poll_completion(!trace_durable && !measure_risk_owner_latency());
   },true);
+  enqueue.report("live_cancel_enqueue");
   if (unauthorized || wrong_order_scope) {
     assert(cancel_completion.status==execution::AsyncIngressCompletionStatusV1::Unavailable &&
            ingress_worker.faulted());

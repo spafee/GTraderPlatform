@@ -185,7 +185,7 @@ jobs:
           fi
           cat injected-live-correction-trace.log
           grep -F 'negative control detected on TID' injected-live-correction-trace.log
-          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}"
+          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Trace live GRC2 fill owner
         if: runner.os == 'Linux'
         run: |
@@ -201,7 +201,7 @@ jobs:
           fi
           cat injected-live-fill-trace.log
           grep -F 'negative control detected on TID' injected-live-fill-trace.log
-          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}"
+          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Trace live cancel credential owner
         if: runner.os == 'Linux'
         run: |
@@ -212,6 +212,6 @@ jobs:
           fi
           cat injected-live-cancel-trace.log
           grep -F 'negative control detected on TID' injected-live-cancel-trace.log
-          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}"
+          python3 tools/check_durable_risk_hotpath_trace.py "${fixture[@]}" --measure-worker-journals
       - name: Repeat durable outbox corruption test
         run: ctest --test-dir build -R '^durable_route_outbox_v1$' --repeat until-fail:50 --output-on-failure

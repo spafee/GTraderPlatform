@@ -12,6 +12,7 @@ from check_durable_risk_hotpath_trace import (
     TraceViolation,
     inspect,
     is_injected_open,
+    measure_worker_journal_syscalls,
     require_worker_journal_io,
 )
 
@@ -113,6 +114,23 @@ class TraceParserTest(unittest.TestCase):
         self.assertTrue(is_injected_open('openat(AT_FDCWD, "/dev/null", O_RDONLY) = 3'))
         self.assertTrue(is_injected_open('open("/dev/null", O_RDONLY) = 3'))
         self.assertFalse(is_injected_open('read(3, "/dev/null", 8) = 8'))
+
+    def test_timed_journals_measure_only_the_named_operation(self):
+        owner = self.trace(101, [
+            f"20.000000 {marker('BEGIN', 'live_cancel_submit')} <0.000005>",
+            f"20.001000 {marker('END', 'live_cancel_submit')} <0.000002>",
+        ])
+        other = self.trace(102, [
+            "19.999999 fsync(3</tmp/run/cancel.grk>) = 0 <0.000090>",
+            "20.000070 pwrite64(3</tmp/run/cancel.grk>, \"x\", 1, 0) = 1 <0.000010>",
+            "20.000100 fsync(3</tmp/run/cancel.grk>) = 0 <0.000040>",
+            "20.000160 fsync(3</tmp/run/cancel.grk>) = -1 EIO <0.000010>",
+            "20.000990 fsync(3</tmp/run/cancel.grk>) = 0 <0.000090>",
+        ])
+        self.assertEqual(measure_worker_journal_syscalls(
+            [owner, other], owner, "live_cancel_submit", ("cancel.grk",)),
+            {"cancel.grk": {"write_calls": 1, "write_ns": 10000,
+                            "sync_calls": 1, "sync_ns": 40000}})
 
 
 if __name__ == "__main__":

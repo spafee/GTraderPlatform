@@ -815,15 +815,19 @@ resume_causal_execution_flow(
   }
   const bool trace_fill=verify_durable_fill && fill_fixture==DurableFillFixture::Complete &&
       std::getenv("GTRADER_TRACE_DURABLE_RISK");
-  if (trace_fill) {
-    assert(trace_risk_owner(true,"live_fill_owner",[&] {
-      assert(loop.try_submit(new_event)==Submit::Accepted);
+  const bool measure_fill=verify_durable_fill && fill_fixture==DurableFillFixture::Complete &&
+      measure_risk_owner_latency();
+  if (trace_fill || measure_fill) {
+    RiskOwnerLatencySample enqueue;
+    assert(trace_risk_owner(trace_fill,"live_fill_owner",[&] {
+      assert(enqueue.measure([&] { return loop.try_submit(new_event); })==Submit::Accepted);
       return wait_for<bool>([&]() -> std::optional<bool> {
         assert(loop.tick().status!=Tick::Faulted);
         return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
       },false);
     },true));
-    const auto queried=trace_risk_owner(true,"live_fill_query",[&] {
+    enqueue.report("live_fill_enqueue");
+    const auto queried=trace_risk_owner(trace_fill,"live_fill_query",[&] {
       return gate.query_position({1,10,99});
     });
     const auto& completed=loop.last_completion();
@@ -1708,7 +1712,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           durable_fill ? &config.make_recovered_evidence_verifiers : nullptr,fill_fixture);
       assert(!restarted.stop());
       assert(!config.route->recovered_history->writer_active());
-      if (corrected_fill && std::getenv("GTRADER_TRACE_DURABLE_RISK")) {
+      if (corrected_fill &&
+          (std::getenv("GTRADER_TRACE_DURABLE_RISK") || measure_risk_owner_latency())) {
         assert(restored && restored->source_cut().sequence==2);
         reopened.reset();
         std::filesystem::remove_all(dir);
@@ -2370,24 +2375,29 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(loop.bind_owner());
         const bool trace_correction=candidate_mode==CandidateMode::PromotedActiveCorrection &&
             std::getenv("GTRADER_TRACE_DURABLE_RISK");
+        const bool measure_correction=candidate_mode==CandidateMode::PromotedActiveCorrection &&
+            measure_risk_owner_latency();
         pause_worker.store(true,std::memory_order_release);
+        RiskOwnerLatencySample enqueue;
         const auto wait_for_submission=[&] {
-          assert(loop.try_submit(owner_event)==runtime::PartitionSubmitStatusV1::Accepted);
+          assert(enqueue.measure([&] { return loop.try_submit(owner_event); })==
+                 runtime::PartitionSubmitStatusV1::Accepted);
           return wait_for<bool>([&]() -> std::optional<bool> {
             assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
             return recovered.correction_pending() ? std::optional{true} : std::nullopt;
-          },!trace_correction);
+          },!trace_correction && !measure_correction);
         };
         assert(trace_risk_owner(trace_correction,"live_correction_submit",
                                      wait_for_submission,true));
+        enqueue.report("live_correction_enqueue");
         assert(recovered_gate.query_position({1,10,99}).status==Query::Pending);
         assert(recovered_gate.submit_correction(correction,token)==Submit::Backpressure);
-        pause_worker.store(false,std::memory_order_release);
         assert(trace_risk_owner(trace_correction,"live_correction_complete",[&] {
+          pause_worker.store(false,std::memory_order_release);
           return wait_for<bool>([&]() -> std::optional<bool> {
             assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
             return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
-          },!trace_correction);
+          },!trace_correction && !measure_correction);
         }));
         const auto applied=loop.last_completion()->projection;
         assert(applied && applied->status==Apply::Applied && applied->cut &&
@@ -2400,7 +2410,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                corrected.snapshot->corrections &&
                corrected.snapshot->corrections->size()==1 &&
                corrected.snapshot->corrections->front().event().tie()==correction.tie());
-        if (trace_correction) {
+        if (trace_correction || measure_correction) {
           // End after the live operation so a restart cannot supply the worker sync.
           recovered.stop();
           restarted_gateway.stop();

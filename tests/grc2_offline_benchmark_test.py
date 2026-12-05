@@ -98,6 +98,26 @@ class BenchmarkContractTest(unittest.TestCase):
                              {"p50": 7, "p99": 7, "p99_9": 7})
             self.assertGreater(report["fixture_runs_per_second"], 0)
 
+    def test_risk_samples_require_all_named_phases_once(self):
+        tool = load_tool()
+        line = (
+            "grc2_risk_latency_ns live_cancel_enqueue=12\n"
+            "grc2_risk_latency_ns live_cancel_submit=300\n"
+            "grc2_risk_latency_ns live_cancel_apply=19\n"
+        )
+        self.assertEqual(tool.parse_risk_sample(line, "cancel"), {
+            "live_cancel_enqueue": 12, "live_cancel_submit": 300,
+            "live_cancel_apply": 19,
+        })
+        for invalid in (
+            line + line,
+            line.replace("live_cancel_apply", "live_cancel_query"),
+            line.replace("live_cancel_submit=300", "live_cancel_submit=8"),
+            line.replace("live_cancel_apply=19", "live_cancel_apply=-19"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                tool.parse_risk_sample(invalid, "cancel")
+
     def test_cli_rejects_failed_child_without_publishing_report(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
