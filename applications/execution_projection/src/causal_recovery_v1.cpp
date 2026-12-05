@@ -156,7 +156,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
     for (std::size_t i=0;i<events.size();++i) {
       if ((capture_settlement && events[i].correction) ||
           events[i].report.envelope.producer_sequence!=i+1 ||
-          cuts[i].prefix.sequence!=i+1 ||
+          cuts[i].prefix.sequence<i+1 || cuts[i].prefix.sequence>events.size() ||
+          (capture_settlement && cuts[i].prefix.sequence!=i+1) ||
           !same_stream(cuts[i].stream,binding_.ingress_genesis.stream) ||
           cuts[i].file.device!=binding_.ingress_genesis.file.device ||
           cuts[i].file.inode!=binding_.ingress_genesis.file.inode)
@@ -232,7 +233,7 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
                 events[i].cancel ? execution::AppendStatus::Added :
                 events[i].economic ? execution::AppendStatus::Added :
                                      execution::AppendStatus::Invalid};
-            const auto result=resolver->resolve(completion);
+            const auto result=resolver->resolve_recovered(completion);
             if (result.status!=ResolveStatusV1::Resolved || !result.event) {
               resolved_ok=false;
               return;

@@ -40,6 +40,7 @@ struct Grc2LiveCandidateSourceV1 {
 // journal. Its Ready/Unknown records are simulated routes.
 class Grc2RouteOutboxV1 {
   friend class AsyncPartitionStorageOwnerV1;
+  friend class BackgroundIngressResolverV1;
   std::filesystem::path grc2_path_;
   execution::ExecutionIngressJournal& ingress_;
   trading_sim::Grc2TransitionAnchorV1& anchor_;

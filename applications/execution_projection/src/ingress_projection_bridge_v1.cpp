@@ -59,16 +59,17 @@ bool same_completion(const execution::AsyncIngressCompletionV1& a,
          std::tie(b.cut->prefix.sequence,b.cut->prefix.byte_size,
                   b.cut->prefix.crc32);
 }
-bool matches_source(const execution::AsyncIngressCompletionV1& completion)
-    noexcept {
+bool matches_source(const execution::AsyncIngressCompletionV1& completion,
+                    bool recovery) noexcept {
   const auto& envelope=completion.cancel ? completion.cancel->envelope :
                                            completion.report.envelope;
   if (!completion.cut || !completion.cut->file.device ||
       !completion.cut->file.inode ||
       !completion.cut->prefix.sequence ||
       !completion.cut->prefix.byte_size ||
-      completion.cut->prefix.sequence!=
-          envelope.producer_sequence) return false;
+      completion.cut->prefix.sequence<envelope.producer_sequence ||
+      (!recovery &&
+       completion.cut->prefix.sequence!=envelope.producer_sequence)) return false;
   const auto& stream=completion.cut->stream;
   return envelope.valid() && stream.tenant_id==envelope.tenant_id &&
          stream.producer_id==envelope.producer_id &&
@@ -123,6 +124,16 @@ bool BackgroundIngressResolverV1::admits_grc2_trade(
 
 ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
     const execution::AsyncIngressCompletionV1& completion) const {
+  return resolve_impl(completion,false);
+}
+
+ResolveIngressResultV1 BackgroundIngressResolverV1::resolve_recovered(
+    const execution::AsyncIngressCompletionV1& completion) const {
+  return resolve_impl(completion,true);
+}
+
+ResolveIngressResultV1 BackgroundIngressResolverV1::resolve_impl(
+    const execution::AsyncIngressCompletionV1& completion,bool recovery) const {
   if (thread_!=std::this_thread::get_id() ||
       runtime::HotPathIoScopeV1::active())
     return {ResolveStatusV1::WrongThread,{}};
@@ -130,7 +141,7 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
     return {ResolveStatusV1::Replay,{}};
   if (completion.status==execution::AsyncIngressCompletionStatusV1::Rejected)
     return {ResolveStatusV1::Rejected,{}};
-  if (!matches_source(completion))
+  if (!matches_source(completion,recovery))
     return {ResolveStatusV1::Unavailable,{}};
   if (completion.cancel) {
     execution::TradeReportV1 empty_report{};
@@ -162,8 +173,9 @@ ResolveIngressResultV1 BackgroundIngressResolverV1::resolve(
         completion.result.business_status!=execution::AppendStatus::Added)
       return {ResolveStatusV1::Unavailable,{}};
     const auto plan=grc2_outbox_ ?
-        grc2_outbox_->session_bound_unknown_plan_for_source(
-            completion.report.envelope.correlation_id,*completion.cut) :
+        grc2_outbox_->session_bound_unknown_plan(
+            completion.report.envelope.correlation_id,*completion.cut,
+            completion.report.envelope.producer_sequence) :
         outbox_->session_bound_unknown_plan_for_source(
             completion.report.envelope.correlation_id,manifest_,registry_,
             *completion.cut);
@@ -216,7 +228,7 @@ bool AppliedIngressProjectionV1::begin_recovery() noexcept {
 
 bool AppliedIngressProjectionV1::finish_recovery(
     const trading_sim::Grc2IngressCutV1& final_cut) noexcept {
-  if (owner_!=std::this_thread::get_id() || !recovering_ ||
+  if (owner_!=std::this_thread::get_id() || !recovering_ || recovery_group_ ||
       !same_stream(stream_,final_cut.stream) ||
       !same_file(file_,final_cut.file)) return false;
   if (!last_) {
@@ -277,17 +289,22 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
   if (!completion.cut || !issuer_id_ || !file_.device || !file_.inode ||
       !state_.healthy() || !same_stream(completion.cut->stream,stream_) ||
       !same_file(completion.cut->file,file_) ||
-      !matches_source(completion))
+      !matches_source(completion,recovering_))
     return {ApplyIngressStatusV1::WrongSource,{},{}};
   const auto& prefix=completion.cut->prefix;
-  if (prefix.sequence==sequence_ && last_ &&
+  const auto event_sequence=completion.report.envelope.producer_sequence;
+  if (event_sequence==sequence_ && !recovery_group_ && last_ &&
       same_completion(completion,last_->completion_) &&
       event.same_correction(*last_) &&
       event.trade_.has_value()==last_->trade_.has_value() &&
       (!event.trade_ || same_trade(*event.trade_,*last_->trade_)))
     return {ApplyIngressStatusV1::Replay,{},applied_cut()};
   if (sequence_==std::numeric_limits<std::uint64_t>::max() ||
-      prefix.sequence!=sequence_+1 || prefix.byte_size<=byte_size_ ||
+      event_sequence!=sequence_+1 || prefix.byte_size<=byte_size_ ||
+      (recovery_group_ &&
+       std::tie(prefix.sequence,prefix.byte_size,prefix.crc32)!=
+       std::tie(recovery_group_->sequence,recovery_group_->byte_size,
+                recovery_group_->crc32)) ||
       generation_==std::numeric_limits<std::uint64_t>::max())
     return {ApplyIngressStatusV1::OutOfOrder,{},{}};
   if (completion.economic) {
@@ -320,10 +337,15 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
   } else if (event.trade_) {
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
-  sequence_=prefix.sequence;
-  byte_size_=prefix.byte_size;
+  sequence_=event_sequence;
   ++generation_;
-  last_=event;
+  if (event_sequence==prefix.sequence) {
+    byte_size_=prefix.byte_size;
+    last_=event;
+    recovery_group_.reset();
+  } else {
+    recovery_group_=prefix;
+  }
   return {completion.economic || completion.cancel || event.correction_ ?
               ApplyIngressStatusV1::Applied :
               ApplyIngressStatusV1::ClassifiedNoEconomic,

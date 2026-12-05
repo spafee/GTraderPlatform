@@ -78,13 +78,14 @@ later appends. Recovery must preserve that group when interleaving with GRC2
 commands. It must never invent a separately complete cut at a correction's raw
 sequence inside the group.
 
-The single-source GRC2 restart path can replay a correction whose own
-producer sequence has an exact complete boundary. A worker-owned verification
-callback must supply durable Risk and OMS evidence. The owner checks the
-Risk token against the original execution and applies the correction during
-ordered recovery. The worker rechecks the proof before activation and before
-subsequent work. A shared boundary still requires grouped replay. Position
-query and settlement publication require their own combined correction cut.
+The single-source GRC2 restart path replays all events in a shared boundary
+in raw producer order. The owner holds the applied cut until the final event
+at that boundary. GRC2 commands must reference an exact complete boundary,
+including its recorded byte offset and checksum. An interior event has no
+command cut. The worker supplies durable Risk and OMS evidence and rechecks
+it before activation and subsequent work. The owner checks the Risk token
+against the original execution before applying the correction. Position query
+and settlement publication require their own combined correction cut.
 
 The durable recovery factory opens one shared Risk and OMS writer for both
 cancel and correction verification. It recovers each configured GTC2 journal

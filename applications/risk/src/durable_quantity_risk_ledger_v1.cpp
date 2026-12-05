@@ -2781,7 +2781,7 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
                  source.stream().partition_key,source.stream().epoch}!=
           std::tie(stream.tenant_id,stream.producer_id,
                    stream.partition_key,stream.epoch) ||
-      prefix.sequence!=fact.envelope.producer_sequence ||
+      prefix.sequence<fact.envelope.producer_sequence ||
       source.last_classified_sequence()<prefix.sequence ||
       source.last_durable_sequence()<prefix.sequence)
     return std::nullopt;
@@ -2794,12 +2794,13 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
             candidate.stream.epoch==stream.epoch;
       });
   const auto source_file=source.file_identity();
-  const auto current_prefix=source.validated_classified_prefix_cut(
-      prefix.sequence);
+  const auto current_prefix=source.validated_first_complete_prefix_covering(
+      fact.envelope.producer_sequence);
   if (registered==registry_.sources().end() || !source_file ||
       source_file->device!=file.device || source_file->inode!=file.inode ||
       registered->device!=file.device || registered->inode!=file.inode ||
-      !current_prefix || current_prefix->byte_size!=prefix.byte_size ||
+      !current_prefix || current_prefix->sequence!=prefix.sequence ||
+      current_prefix->byte_size!=prefix.byte_size ||
       current_prefix->crc32!=prefix.crc32)
     return std::nullopt;
   const auto source_cut=source.last_durable_sequence();

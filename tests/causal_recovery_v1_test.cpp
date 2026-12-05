@@ -358,6 +358,17 @@ int main() {
            risk::CancelStatusV1::Applied);
     assert(ingress.commit_raw_correction(reverse).ack==
            execution::AckLevel::DurableCommitted);
+    auto late_fill=*original;
+    late_fill.envelope.event_id=704;
+    late_fill.envelope.producer_sequence=4;
+    late_fill.execution_id=602;
+    late_fill.quantity_lots=1;
+    assert(ingress.append(late_fill).ack==execution::AckLevel::BusinessApplied);
+    assert(ingress.append_non_economic({705,1,70,90,5,0,0,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(!ingress.validated_classified_prefix_cut(3));
+    assert(!ingress.validated_classified_prefix_cut(4));
+    assert(!ingress.validated_classified_prefix_cut(5));
     execution::CorrectionFileIdentityV2 correction_file{};
     {
       execution::DurableCorrectionJournalV2 created(correction_path);
@@ -381,6 +392,12 @@ int main() {
         *original,reverse)==risk::CorrectionReconcileStatusV1::Applied);
     assert(ingress.classify_raw_correction(reverse,corrections)==
            execution::RawCorrectionClassificationStatusV1::Classified);
+    assert(!ingress.validated_classified_prefix_cut(3));
+    assert(!ingress.validated_classified_prefix_cut(4));
+    assert(ingress.validated_classified_prefix_cut(5));
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,ingress,1,501,206,late_fill)==
+        risk::FillReconcileStatusV1::Applied);
   }
   using Recovery=execution_projection::CausalRecoveryStatusV1;
   const auto run_corrected=[&](bool authorize,std::uint64_t token,
@@ -388,10 +405,13 @@ int main() {
                                bool revoke_after_activation=false,
                                bool revoke_before_completion=false,
                                bool use_durable_verifier=false,
+                               const execution_projection::PartitionStorageConfigV1*
+                                   override_config=nullptr,
                                unsigned replace_authority_at_check=0,
                                std::filesystem::path replacement_target={},
                                bool replace_before_activation=false) {
-    auto corrected_config=valid_config;
+    auto corrected_config=override_config ? *override_config : valid_config;
+    corrected_config.recovery_capacity=6;
     std::atomic<bool> pause_activation{true},activation_entered{};
     if (replace_before_activation) {
       corrected_config.hooks.pause_before_recovery_validation=&pause_activation;
@@ -465,18 +485,18 @@ int main() {
     assert(recovered==expected);
     if (expected==Recovery::Ready) {
       assert((use_durable_verifier || verification_calls==3) &&
-             state.position_lots(1,10,40)==0 &&
-             state.reserved_lots({1,10,40})==3 &&
-             state.hold_view(1,501)->lots==2 &&
-             state.order_view(1,401)->executed==0 &&
+             state.position_lots(1,10,40)==1 &&
+             state.reserved_lots({1,10,40})==2 &&
+             state.hold_view(1,501)->lots==1 &&
+             state.order_view(1,401)->executed==1 &&
              projection.applied_cut()->source.prefix.sequence==
-                 (replace_authority_at_check==5 ? 4 : 3));
+                 (replace_authority_at_check==5 ? 6 : 5));
       assert(gate.query_position({1,10,40}).status==
              execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable);
       if (revoke_after_activation || revoke_before_completion ||
           replace_authority_at_check==5) {
         revoked.store(revoke_after_activation,std::memory_order_release);
-        assert(storage.try_submit_non_economic({704,1,70,90,4,0,0,1})==
+        assert(storage.try_submit_non_economic({706,1,70,90,6,0,0,1})==
                execution_projection::PartitionStorageSubmitStatusV1::Accepted);
         const auto result=wait_completion(storage);
         assert(result && result->revocation &&
@@ -495,15 +515,37 @@ int main() {
       std::filesystem::rename(saved_authority,replacement_target);
     }
   };
+  auto interior_config=valid_config;
+  interior_config.grc2_path=dir/"interior.grc2";
+  interior_config.anchor_path=dir/"interior.gra2";
+  {
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    const auto raw=ingress.validated_raw_correction_cut(reverse);
+    assert(raw);
+    auto interior_record=valid_record;
+    interior_record.ingress={stream,ingress_file,3,raw->first,raw->second};
+    trading_sim::Grc2CausalJournalV1 journal(interior_config.grc2_path,binding,5);
+    assert(journal.healthy() && journal.file_identity());
+    trading_sim::Grc2TransitionAnchorV1 anchor(
+        interior_config.anchor_path,interior_config.grc2_path,binding,
+        trading_sim::Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+    assert(anchor.healthy());
+    const auto ack=journal.append(interior_record);
+    assert(ack && anchor.witness_write(*ack));
+  }
+  run_corrected(true,1,0,Recovery::ReplayMismatch,false,false,true,
+                &interior_config);
   run_corrected(false,1,0,Recovery::SourceUnavailable);
   run_corrected(true,999,0,Recovery::ReplayMismatch);
   run_corrected(true,1,1,Recovery::ActivationFailed);
   run_corrected(true,1,2,Recovery::ActivationFailed);
-  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,3);
-  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,3,
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3);
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3,
                 valid_config.anchor_path);
-  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,3,outbox_path);
-  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,0,
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3,outbox_path);
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,0,
                 outbox_path,true);
   run_corrected(true,1,0,Recovery::Ready,false,false,true);
   const auto moved_checkpoint=dir/"unavailable-correction.gtr";
@@ -520,12 +562,12 @@ int main() {
   run_corrected(true,1,0,Recovery::Ready,false,false,true);
   run_corrected(true,1,0,Recovery::Ready,true);
   run_corrected(true,1,0,Recovery::Ready,false,true);
-  run_corrected(true,1,0,Recovery::Ready,false,false,false,5);
+  run_corrected(true,1,0,Recovery::Ready,false,false,false,nullptr,5);
   {
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
         ingress_file);
-    assert(ingress.healthy() && ingress.last_durable_sequence()==4);
+    assert(ingress.healthy() && ingress.last_durable_sequence()==6);
   }
   std::filesystem::remove_all(dir);
 }

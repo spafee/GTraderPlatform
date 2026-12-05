@@ -360,6 +360,10 @@ public:
   // unrelated byte prefix.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
   validated_complete_prefix_cut() const;
+  // First complete classified boundary covering the given producer sequence.
+  // Recovery uses this when a late correction marker closes a group.
+  [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
+  validated_first_complete_prefix_covering(std::uint64_t sequence) const;
   // Recovery only: reconstruct an exact historical classified boundary.
   // A raw durable report without its classification has no such cut.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>

@@ -835,7 +835,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   std::optional<strategy_sim::PromotedRouteEvidenceV1> promoted_evidence;
   std::optional<strategy_sim::CommonPluginRouteEvidenceV1> common_evidence;
   const bool recovered_candidate=requires_live && recovery_history_ &&
-      report_sequence==source.prefix.sequence && report_sequence<=recovery_source_sequence_;
+      report_sequence<=source.prefix.sequence &&
+      source.prefix.sequence<=recovery_source_sequence_;
   const auto read_recovered_promoted=[&]()
       ->std::optional<strategy_sim::PromotedRouteEvidenceV1> {
     if (!promotion_recovery_history_ || !live_candidates_ ||
