@@ -37,6 +37,7 @@ bool valid_intent(const contracts::ExecutionIntentV1& intent) noexcept {
 bool same_trade(const BoundTradeV1& a,const BoundTradeV1& b) noexcept {
   const auto& x=a.report;
   const auto& y=b.report;
+  // The source epoch is part of execution identity for correction proof.
   return a.route_plan_id==b.route_plan_id &&
       a.expected_venue_session_id==b.expected_venue_session_id &&
       a.risk_token==b.risk_token && a.reservation_id==b.reservation_id &&
@@ -53,7 +54,8 @@ bool same_trade(const BoundTradeV1& a,const BoundTradeV1& b) noexcept {
           y.envelope.causation_id,y.envelope.schema_version,
           y.execution_id,y.order_id,y.order_revision,y.account_id,
           y.venue_session_id,y.venue_id,y.instrument_id,y.side,
-          y.quantity_lots,y.price_ticks);
+          y.quantity_lots,y.price_ticks) &&
+      a.source_key.tie()==b.source_key.tie();
 }
 void hash_u64(std::uint64_t& hash,std::uint64_t value) noexcept {
   for (int shift=56;shift>=0;shift-=8) {
@@ -386,6 +388,15 @@ PreparedTradeV1 PreallocatedRiskOmsV1::prepare_trade(
   if (report.envelope.correlation_id!=trade.route_plan_id ||
       report.venue_session_id!=trade.expected_venue_session_id)
     return reject(TradeApplyStatusV1::ScopeMismatch);
+  const auto& source=trade.source_key;
+  const bool source_bound=source.tenant_id || source.producer_id ||
+      source.partition_key || source.epoch || source.event_id;
+  if (source_bound &&
+      (!source.epoch || source.tenant_id!=report.envelope.tenant_id ||
+       source.producer_id!=report.envelope.producer_id ||
+       source.partition_key!=report.envelope.partition_key ||
+       source.event_id!=report.envelope.event_id))
+    return reject(TradeApplyStatusV1::ScopeMismatch);
   for (const auto& entry:executions_) {
     if (!entry.used) continue;
     const auto& seen=entry.trade.report;
@@ -397,6 +408,10 @@ PreparedTradeV1 PreallocatedRiskOmsV1::prepare_trade(
     const bool same_event=
         runtime::identity_of(seen.envelope)==
         runtime::identity_of(report.envelope);
+    const bool same_source=trade.source_key.epoch &&
+        entry.trade.source_key.tie()==trade.source_key.tie();
+    if (same_source && !same_execution && !same_event)
+      return reject(TradeApplyStatusV1::IdempotencyConflict);
     if (!same_execution && !same_event) continue;
     return reject(same_trade(entry.trade,trade) ?
         TradeApplyStatusV1::Replay :
@@ -554,9 +569,270 @@ TradeApplyStatusV1 PreallocatedRiskOmsV1::apply_trade(
   position.lots+=report.side==contracts::Side::Buy ?
       signed_lots : -signed_lots;
   position.used=true;
-  executions_[prepared.execution_slot_]={prepared.trade_,true};
+  executions_[prepared.execution_slot_].trade=prepared.trade_;
+  executions_[prepared.execution_slot_].effective_lots=lots;
+  executions_[prepared.execution_slot_].used=true;
   ++generation_;
   return TradeApplyStatusV1::Applied;
+}
+
+PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
+    const execution::ExecutionCorrectionV2& correction) const noexcept {
+  PreparedCorrectionV1 prepared;
+  prepared.owner_=this;
+  prepared.correction_=correction;
+  auto reject=[&](CorrectionApplyStatusV1 status) noexcept {
+    prepared.status_=status;
+    return prepared;
+  };
+  if (!valid_ || !sealed_) return reject(CorrectionApplyStatusV1::Invalid);
+  if (!on_owner()) return reject(CorrectionApplyStatusV1::WrongThread);
+  prepared.generation_=generation_;
+  if (correction.predecessor_revision!=0 || correction.revision!=1)
+    return reject(CorrectionApplyStatusV1::OldRevision);
+  if (!execution::ExecutionCorrectionLedgerV2::valid_event(correction))
+    return reject(CorrectionApplyStatusV1::Invalid);
+
+  std::size_t selected=executions_.size();
+  for (std::size_t i=0;i<executions_.size();++i) {
+    const auto& slot=executions_[i];
+    if (!slot.used) continue;
+    if (slot.correction) {
+      const auto& old=*slot.correction;
+      const bool same_correction=old.tenant_id==correction.tenant_id &&
+          old.venue_id==correction.venue_id &&
+          old.target.venue_session_id==correction.target.venue_session_id &&
+          old.correction_id==correction.correction_id;
+      const bool same_source=old.source_key.tie()==correction.source_key.tie();
+      if (same_correction || same_source ||
+          old.target.tie()==correction.target.tie())
+        return reject(old.tie()==correction.tie() ?
+            CorrectionApplyStatusV1::Replay :
+            CorrectionApplyStatusV1::IdempotencyConflict);
+    }
+    const auto& original=slot.trade;
+    const auto& report=original.report;
+    if (report.envelope.tenant_id==correction.target.tenant_id &&
+        report.venue_id==correction.target.venue_id &&
+        report.venue_session_id==correction.target.venue_session_id &&
+        report.execution_id==correction.target.execution_id)
+      selected=i;
+    if (slot.trade.source_key.tie()==correction.source_key.tie())
+      return reject(CorrectionApplyStatusV1::IdempotencyConflict);
+  }
+  if (selected==executions_.size())
+    return reject(CorrectionApplyStatusV1::MissingExecution);
+  prepared.execution_slot_=selected;
+  const auto& slot=executions_[selected];
+  const auto& original=slot.trade;
+  const auto& report=original.report;
+  const execution::SourceEventKeyV2 expected_source{
+      report.envelope.tenant_id,report.envelope.producer_id,
+      report.envelope.partition_key,original.source_key.epoch,
+      report.envelope.event_id};
+  if (!original.source_key.epoch ||
+      original.source_key.tie()!=expected_source.tie() ||
+      correction.target_source_event_id!=report.envelope.event_id ||
+      correction.target_source_key.tie()!=original.source_key.tie() ||
+      correction.tenant_id!=report.envelope.tenant_id ||
+      correction.venue_id!=report.venue_id ||
+      report.venue_session_id!=original.expected_venue_session_id)
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+
+  std::size_t hold_slot=holds_.size();
+  for (std::size_t i=0;i<holds_.size();++i)
+    if (holds_[i].used && holds_[i].tenant==report.envelope.tenant_id &&
+        holds_[i].reservation==original.reservation_id) {
+      hold_slot=i;
+      break;
+    }
+  if (hold_slot==holds_.size())
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  prepared.hold_slot_=hold_slot;
+  const auto& hold=holds_[hold_slot];
+
+  std::size_t order_slot=orders_.size();
+  for (std::size_t i=0;i<orders_.size();++i)
+    if (orders_[i].used &&
+        orders_[i].view.order.tenant==report.envelope.tenant_id &&
+        orders_[i].view.order.id==report.order_id) {
+      order_slot=i;
+      break;
+    }
+  if (order_slot==orders_.size())
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  prepared.order_slot_=order_slot;
+  const auto& order=orders_[order_slot].view.order;
+  if (hold.view.route!=oms::Route::External ||
+      hold.view.order!=report.order_id ||
+      hold.view.revision!=report.order_revision ||
+      order.account!=report.account_id || order.venue!=report.venue_id ||
+      order.instrument!=report.instrument_id || order.side!=report.side ||
+      slot.effective_lots!=report.quantity_lots)
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+
+  std::size_t admission_slot=admissions_.size();
+  for (std::size_t i=0;i<admissions_.size();++i)
+    if (admissions_[i].used &&
+        admissions_[i].admission.token==original.risk_token) {
+      admission_slot=i;
+      break;
+    }
+  if (admission_slot==admissions_.size())
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  const auto& intent=admissions_[admission_slot].admission.intent;
+  if (intent.tenant_id!=report.envelope.tenant_id ||
+      intent.account_id!=report.account_id ||
+      intent.venue_id!=report.venue_id ||
+      intent.instrument_id!=report.instrument_id ||
+      intent.side!=report.side || intent.limit_price_ticks<=0 ||
+      (intent.side==contracts::Side::Buy &&
+       report.price_ticks>intent.limit_price_ticks) ||
+      (intent.side==contracts::Side::Sell &&
+       report.price_ticks<intent.limit_price_ticks))
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+
+  std::size_t limit_slot=limits_.size();
+  for (std::size_t i=0;i<limits_.size();++i)
+    if (limits_[i].used && limits_[i].scope==risk::QuantityRiskScopeV1{
+            intent.tenant_id,intent.account_id,intent.instrument_id}) {
+      limit_slot=i;
+      break;
+    }
+  if (limit_slot==limits_.size())
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  prepared.limit_slot_=limit_slot;
+
+  std::size_t position_slot=positions_.size();
+  for (std::size_t i=0;i<positions_.size();++i)
+    if (positions_[i].used && positions_[i].tenant==report.envelope.tenant_id &&
+        positions_[i].account==report.account_id &&
+        positions_[i].instrument==report.instrument_id) {
+      position_slot=i;
+      break;
+    }
+  if (position_slot==positions_.size())
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  prepared.position_slot_=position_slot;
+
+  std::uint64_t effective=0;
+  if (correction.kind==execution::CorrectionKindV2::Replace) {
+    const auto& replacement=*correction.replacement;
+    if (replacement.account_id!=report.account_id ||
+        replacement.instrument_id!=report.instrument_id ||
+        replacement.side!=report.side || replacement.order_id!=report.order_id ||
+        replacement.order_revision!=report.order_revision ||
+        replacement.price_ticks<=0 ||
+        (intent.side==contracts::Side::Buy &&
+         replacement.price_ticks>intent.limit_price_ticks) ||
+        (intent.side==contracts::Side::Sell &&
+         replacement.price_ticks<intent.limit_price_ticks))
+      return reject(CorrectionApplyStatusV1::ScopeMismatch);
+    effective=replacement.quantity_lots;
+  }
+  const auto previous=slot.effective_lots;
+  auto& view=orders_[order_slot].view;
+  const auto& position=positions_[position_slot];
+  if (view.executed<previous)
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  const auto other_executed=view.executed-previous;
+  if (effective>order.lots || other_executed>order.lots-effective)
+    return reject(CorrectionApplyStatusV1::AuthorizedQuantityExceeded);
+  if (effective>previous) {
+    const auto increase=effective-previous;
+    const auto from_active=std::min(increase,hold.view.lots);
+    const auto from_cancelled=increase-from_active;
+    if (from_cancelled>hold.view.cancelled_lots ||
+        view.external<from_active || view.cancelled<from_cancelled)
+      return reject(CorrectionApplyStatusV1::Overfill);
+    if (limits_[limit_slot].reserved<increase)
+      return reject(CorrectionApplyStatusV1::ScopeMismatch);
+    if (view.executed>std::numeric_limits<std::uint64_t>::max()-increase)
+      return reject(CorrectionApplyStatusV1::ArithmeticOverflow);
+    prepared.consume_active_=from_active;
+    prepared.consume_cancelled_=from_cancelled;
+  } else if (effective<previous) {
+    const auto restore=previous-effective;
+    const auto& limit=limits_[limit_slot];
+    if (restore>std::numeric_limits<std::uint64_t>::max()-limit.reserved ||
+        (hold.view.cancel_confirmed &&
+         (restore>std::numeric_limits<std::uint64_t>::max()-
+                      hold.view.cancelled_lots ||
+          restore>std::numeric_limits<std::uint64_t>::max()-view.cancelled)) ||
+        (!hold.view.cancel_confirmed &&
+         (restore>std::numeric_limits<std::uint64_t>::max()-hold.view.lots ||
+          restore>std::numeric_limits<std::uint64_t>::max()-view.external)))
+      return reject(CorrectionApplyStatusV1::ArithmeticOverflow);
+    if (view.executed<restore)
+      return reject(CorrectionApplyStatusV1::ScopeMismatch);
+    prepared.restore_lots_=restore;
+  }
+
+  const auto signed_max=std::numeric_limits<std::int64_t>::max();
+  const auto signed_min=std::numeric_limits<std::int64_t>::min();
+  const auto delta=effective>previous ? effective-previous : previous-effective;
+  if (delta>static_cast<std::uint64_t>(signed_max))
+    return reject(CorrectionApplyStatusV1::ArithmeticOverflow);
+  auto next_position=position.lots;
+  const bool increase=effective>previous;
+  const bool add_positive=(report.side==contracts::Side::Buy)==increase;
+  const auto signed_delta=static_cast<std::int64_t>(delta);
+  if (add_positive) {
+    if (next_position>signed_max-signed_delta)
+      return reject(CorrectionApplyStatusV1::ArithmeticOverflow);
+    next_position+=signed_delta;
+  } else {
+    if (next_position<signed_min+signed_delta)
+      return reject(CorrectionApplyStatusV1::ArithmeticOverflow);
+    next_position-=signed_delta;
+  }
+  if (generation_==std::numeric_limits<std::uint64_t>::max())
+    return reject(CorrectionApplyStatusV1::Backpressure);
+  prepared.effective_lots_=effective;
+  prepared.next_position_lots_=next_position;
+  prepared.status_=CorrectionApplyStatusV1::Ready;
+  return prepared;
+}
+
+CorrectionApplyStatusV1 PreallocatedRiskOmsV1::apply_correction(
+    const PreparedCorrectionV1& prepared) noexcept {
+  if (!on_owner()) return CorrectionApplyStatusV1::WrongThread;
+  if (prepared.owner_!=this || prepared.generation_!=generation_)
+    return CorrectionApplyStatusV1::StalePrepared;
+  if (prepared.status_!=CorrectionApplyStatusV1::Ready)
+    return prepared.status_;
+  auto& execution=executions_[prepared.execution_slot_];
+  auto& limit=limits_[prepared.limit_slot_];
+  auto& hold=holds_[prepared.hold_slot_];
+  auto& view=orders_[prepared.order_slot_].view;
+  auto& position=positions_[prepared.position_slot_];
+  const auto previous=execution.effective_lots;
+  const auto effective=prepared.effective_lots_;
+  if (effective>previous) {
+    const auto increase=effective-previous;
+    limit.reserved-=increase;
+    hold.view.lots-=prepared.consume_active_;
+    hold.view.cancelled_lots-=prepared.consume_cancelled_;
+    view.external-=prepared.consume_active_;
+    view.cancelled-=prepared.consume_cancelled_;
+    view.executed+=increase;
+  } else if (effective<previous) {
+    const auto restore=prepared.restore_lots_;
+    limit.reserved+=restore;
+    view.executed-=restore;
+    if (hold.view.cancel_confirmed) {
+      hold.view.cancelled_lots+=restore;
+      view.cancelled+=restore;
+    } else {
+      hold.view.lots+=restore;
+      view.external+=restore;
+    }
+  }
+  position.lots=prepared.next_position_lots_;
+  execution.effective_lots=effective;
+  execution.correction=prepared.correction_;
+  ++generation_;
+  return CorrectionApplyStatusV1::Applied;
 }
 
 CancelRequestStatusV1 PreallocatedRiskOmsV1::begin_external_cancel(

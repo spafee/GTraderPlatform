@@ -89,6 +89,24 @@ The full Issue #4 requirement spans independent owner transitions. Do not declar
 3. Implement fixed-capacity deterministic owner transitions and query snapshots only where durable acceptance is proven; otherwise reject and keep scanning in worker context.
 4. Verify reopen/restart replay, checkpoint consistency, bounded capacities, no storage syscalls, and exact four-matrix CI.
 
+**Implementation progress (2026-12-05):** The volatile `PreallocatedRiskOmsV1`
+projection now has a preflighted, fixed-capacity correction transition for the
+ADR-0018 one-step revision `0 -> 1` contract. It binds the correction target to
+the exact fill source key retained by `BackgroundIngressResolverV1`, handles
+Reverse and Replace deltas against active or confirmed-cancel liability, and
+rejects stale prepared values, duplicate/conflicting identities, wrong source
+epochs, and later revisions. The owner apply path allocates no memory. Focused
+Debug tests pass for Reverse/Replace, cancelled-hold restoration, replay,
+conflict, wrong source, old revision, over-authorized replacement, stale
+preflight, and owner-thread access.
+
+This is only the volatile owner projection. The GRC2 worker and startup recovery
+still reject or do not carry correction credentials, and durable Risk/OMS
+convergence is not yet connected to this transition. Query visibility during
+unclassified source intervals, correction ordering across the classified cut,
+restart reconstruction, checkpoint binding, and syscall tracing remain open.
+Do not use this slice as durable acceptance or claim Milestone C complete.
+
 ### Final audit
 
 1. Compare every open Issue #4 and #5 acceptance item and each outstanding historical daily handoff with current PRs, merged commits, tests, Reviews, and exact-head CI.
