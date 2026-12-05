@@ -127,6 +127,13 @@ or uncertified correction still makes the query unavailable, as does an
 observed authority revocation. The scope covers one recovered source and
 does not claim cross-source completeness.
 
+Linux CI traces the successful recovered query on the owner TID. The fixture
+requires a successful GTC2 sync on a different TID during the same recovery
+and injects a `/dev/null` open as a negative control. The opt-in
+`GTRADER_REPORT_CORRECTED_QUERY_LATENCY=1` measurement reports local owner
+query P50, P99 and P99.9. Its timed interval is one query call, outside
+journal recovery, synchronization and network work.
+
 GRC2 Settlement capture takes the same immutable proof list and recovers
 route evidence using the fill's raw producer sequence and its first complete
 Ingress boundary. It independently folds verified corrections into the
