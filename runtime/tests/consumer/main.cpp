@@ -1,7 +1,7 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/runtime/durable_plugin_approval_v1.hpp>
-#include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
+#include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
@@ -86,7 +86,12 @@ int main() {
       return 3;
   }
   admission.close();
-  const auto result=loop.tick();
+  InMemoryPartitionSchedulerV1 scheduler(1);
+  if (scheduler.register_loop(loop)!=PartitionSchedulerStatusV1::Ready) return 11;
+  std::array<PartitionVisitV1,1> visits{};
+  const auto result=scheduler.run(visits);
   return admission.close_complete() &&
-      result.status==EventLoopTickStatusV1::Progress && committed==1 ? 0 : 4;
+      result.status==PartitionSchedulerStatusV1::Ready && result.visited==1 &&
+      visits[0].key==PartitionKeyV1{1,7} &&
+      visits[0].tick.status==EventLoopTickStatusV1::Progress && committed==1 ? 0 : 4;
 }

@@ -22,6 +22,7 @@ add_library(gtrader_partition_runtime STATIC
   src/authenticated_tcp_handshake_v1.cpp
   src/authenticated_tcp_port_v1.cpp
   src/in_memory_partition_event_loop_v1.cpp
+  src/in_memory_partition_scheduler_v1.cpp
   src/in_process_message_bus_v1.cpp
   src/hot_path_io_guard_v1.cpp
   src/journal_file_io_v1.cpp
@@ -130,6 +131,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/hot_path_io_guard_v1.hpp
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
     include/gtrader/runtime/in_memory_partition_executor_v1.hpp
+    include/gtrader/runtime/in_memory_partition_scheduler_v1.hpp
     include/gtrader/runtime/in_process_message_bus_v1.hpp
     include/gtrader/runtime/source_bound_unix_receiver_v1.hpp
     include/gtrader/runtime/journal_file_io_v1.hpp
@@ -318,6 +320,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   add_test(NAME tcp_auth_crypto_v1 COMMAND gtrader_tcp_auth_crypto_v1_test)
   foreach(test_name IN ITEMS in_memory_partition_executor_v1
                              in_memory_partition_event_loop_v1
+                             in_memory_partition_scheduler_v1
                              bounded_spsc_queue_v1
                              single_producer_admission_v1
                              journal_file_io_v1

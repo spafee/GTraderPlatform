@@ -2121,6 +2121,21 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
   return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
 }
 
+bool ExecutionIngressJournal::can_append_fresh_trade(const TradeReportV1& report) const {
+  const auto& event=report.envelope;
+  if (runtime::HotPathIoScopeV1::active() || !healthy_ || !wal_cut_matches() ||
+      recovery_admission_ || strict_trade_history_ || pending_ || gap_state_ ||
+      !matches_stream(report,stream_) || !ExecutionFactLedger::valid(report) ||
+      event.producer_sequence<=last_durable_sequence_ ||
+      (last_durable_sequence_ && event.producer_sequence-last_durable_sequence_!=1) ||
+      event_sequences_.contains(event.event_id)) return false;
+  const auto execution=ExecutionFactLedger::execution_key(report);
+  std::lock_guard lock(ledger_.mutex_);
+  return std::none_of(ledger_.facts_.begin(),ledger_.facts_.end(),[&](const auto& fact) {
+    return ExecutionFactLedger::execution_key(fact.second)==execution;
+  });
+}
+
 IngressAppendResult ExecutionIngressJournal::commit_durable(
     const TradeReportV1& report) {
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
@@ -2132,6 +2147,28 @@ IngressAppendResult ExecutionIngressJournal::commit_durable(
 
 IngressAppendResult ExecutionIngressJournal::commit_raw_trade(
     const TradeReportV1& report) {
+  // An exact, already classified replay neither appends nor advances any
+  // cut. Revalidate its source without waiting on another writer's fence.
+  if (owner_pid_==::getpid() && recovery_admission_ && !pending_ &&
+      report.envelope.producer_sequence<=last_classified_sequence_) {
+    const auto prior=ledger_.find(runtime::identity_of(report.envelope));
+    if (prior && ExecutionFactLedger::identical(*prior,report)) {
+      if (!healthy_ || descriptor_<0)
+        return {IngressAppendStatus::NotHealthy,
+                AckLevel::TransportAccepted,AppendStatus::Invalid};
+      if (!durable_report_matches(report)) {
+        if (!wal_cut_matches()) {
+          fail(JournalRecoveryStatus::IoError);
+          return {IngressAppendStatus::IoError,
+                  AckLevel::TransportAccepted,AppendStatus::Invalid};
+        }
+        return {IngressAppendStatus::AdmissionUnavailable,
+                AckLevel::TransportAccepted,AppendStatus::Invalid};
+      }
+      return {IngressAppendStatus::Replay,AckLevel::BusinessApplied,
+              AppendStatus::Replay};
+    }
+  }
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!recovery_admission_)
     return {IngressAppendStatus::AdmissionUnavailable,

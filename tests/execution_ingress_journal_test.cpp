@@ -1523,11 +1523,27 @@ void test_marked_raw_requires_strict_recovery_authority() {
     assert(!denied.healthy() && denied.ledger().snapshot().empty());
   }
   {
+    bool authority_current=true;
     ExecutionIngressJournal allowed(path,stream,{},
         gtrader::execution::IngressOpenMode::RecoverExisting,{},
-        [](const TradeReportV1&) { return true; });
+        [&](const TradeReportV1&) { return authority_current; });
     assert(allowed.healthy() && allowed.ledger().snapshot().size()==1 &&
            allowed.validated_complete_prefix_cut());
+    const auto marked_bytes=read_bytes(path);
+    authority_current=false;
+    const auto revoked_replay=allowed.commit_raw_trade(first);
+    assert(revoked_replay.status==IngressAppendStatus::AdmissionUnavailable &&
+           revoked_replay.ack==AckLevel::TransportAccepted &&
+           read_bytes(path)==marked_bytes);
+    authority_current=true;
+    assert(allowed.commit_raw_trade(first).status==IngressAppendStatus::Replay);
+    const auto replacement=temp.path/"replacement.gtw";
+    std::filesystem::copy_file(path,replacement);
+    std::filesystem::rename(replacement,path);
+    const auto replaced_replay=allowed.commit_raw_trade(first);
+    assert(replaced_replay.status==IngressAppendStatus::IoError &&
+           replaced_replay.ack==AckLevel::TransportAccepted && !allowed.healthy() &&
+           read_bytes(path)==marked_bytes);
   }
 }
 
