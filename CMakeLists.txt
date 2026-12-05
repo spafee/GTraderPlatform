@@ -1154,6 +1154,10 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ready
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_grouped_recovery_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-grouped-recovery
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_ingress_tamper_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ingress-tamper
         $<TARGET_FILE:gtrader_quote_plugin_matching>
