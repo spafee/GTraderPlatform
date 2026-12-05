@@ -148,6 +148,49 @@ a test-first failure. AppleClang Debug/Release full build and serial CTest each
 passed 165/165; the trace parser passed 6/6. The exact-head Linux trace and
 macOS/Linux CI remain pending.
 
+### Milestone C follow-up: corrections during a running GRC2 simulation
+
+The existing recovery, Position and Settlement changes are prerequisites.
+Use the current route worker, owner correction preflight and GRC2 recovery
+instead of adding a second mutation path or a correction-specific owner queue.
+
+- [ ] Prove the original routed fill has a durable GRK2/OMJ binding before
+  correction admission. Cover an already converged fill reopened at startup
+  and a fresh routed fill through the running worker. For the latter, reuse the
+  verified route, existing OMS hold identity and durable fill reconciler. Test
+  rejection for an owner-only fill and a mismatched original source. Verify
+  that sibling source validation leaves its writer lock available.
+- [ ] In the existing durable verifier factory and
+  `partition_storage_owner_v1.cpp`, add a worker-only correction operation
+  that binds an authorized correction to the exact original fill and the
+  active source. Test raw, logical, OMS, Risk and classification interruption
+  points in `tests/causal_recovery_v1_test.cpp`. Start from a route-backed
+  fill, interrupt at each durable boundary including the source witness, and
+  reopen using the same
+  correction, Risk token and OMS command. Verify one economic effect,
+  including when the prior operation's result is unknown. Test that missing
+  authorization leaves a pending source unavailable and preserves the raw fact.
+- [ ] Add a bounded correction request and completion to
+  `partition_storage_owner_v1.hpp` and its worker. In
+  `tests/grc2_causal_flow_v1_test.cpp`, submit a correction after a fill
+  while the owner stays active. With the worker paused and with each ring
+  full, confirm backpressure, the unchanged owner cut and unavailable
+  Position publication. Verify that the same correction can resume once,
+  and that later work cannot overtake it.
+- [ ] Connect the completion to `OwnerCausalExecutionLoopV1`,
+  `AppliedIngressProjectionV1` and `Grc2CommitGateV1`. Test wrong scope,
+  wrong epoch, out-of-order position, exact replay, conflicting payload,
+  capacity exhaustion and revocation during handoff. Assert untouched
+  economic state and cut on every rejected transition. Apply a Reverse and a
+  Replace to different original fills in sequence. Verify the second append
+  preserves the first proof without reapplying it. Query Position and verify the
+  classified source cut and the exact durable evidence. Restart and compare
+  the same Position and Settlement facts and receipts.
+- [ ] Trace the real owner submission, credential application and query
+  on Linux using the existing TID checker with its injected-I/O control.
+  Verify durable writes run on the worker. Run full local Debug and Release,
+  independent review, exact-head four-matrix CI, and post-merge main CI.
+
 ### Final audit
 
 1. Compare every open Issue #4 and #5 acceptance item and each outstanding historical daily handoff with current PRs, merged commits, tests, Reviews, and exact-head CI.
