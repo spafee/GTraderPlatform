@@ -1100,6 +1100,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         const auto ingress_event=recovered_completion(
             {report,true,{}},{source.stream(),*file,*cut});
         if (route_outbox) {
+          // Classification can advance inside the startup verifier before it
+          // asks for the route of a later recovered fill.
+          route_outbox->recovery_source_sequence_=ingress.last_classified_sequence();
           BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_,
                                                 {});
           const auto resolved=resolver.resolve_recovered(ingress_event);

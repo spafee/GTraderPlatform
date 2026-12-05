@@ -141,7 +141,8 @@ class RecoveredEvidenceVerifiersFactoryV1 {
       const execution_flow::DurableIngressSourceRegistry&,
       std::filesystem::path,std::filesystem::path,
       std::vector<DurableCorrectionRecoveryLocationV1>,
-      std::vector<DurableFillAuthorizationV1>);
+      std::vector<DurableFillAuthorizationV1>,
+      std::vector<DurableCancelAuthorizationV1>);
   friend execution::AsyncIngressCancelVerifierFactoryV1 make_durable_cancel_verifier_factory_v1(
       const execution_flow::DurableSourceManifestV1&,
       const execution_flow::DurableIngressSourceRegistry&,
@@ -153,7 +154,7 @@ class RecoveredEvidenceVerifiersFactoryV1 {
       std::filesystem::path,std::filesystem::path,
       std::vector<DurableCorrectionRecoveryLocationV1>,
       std::vector<DurableFillAuthorizationV1>,
-      std::vector<DurableCancelAuthorizationV1>);
+      std::vector<DurableCancelAuthorizationV1>,bool grouped_recovery);
   explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish,
       bool can_resume,decltype(matches_fill_intent_) matches_fill_intent)
       :factory_(std::move(factory)),can_publish_(can_publish),can_resume_(can_resume),

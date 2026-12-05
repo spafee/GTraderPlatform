@@ -4,6 +4,7 @@
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 
 namespace gtrader::risk {
+class GroupedRecoveryCorrectionAccessV1;
 
 enum class CorrectionReconcileStatusV1 : std::uint8_t {
   Applied, Replay, Pending, Conflict, RiskUnavailable, DurabilityError,
@@ -13,6 +14,7 @@ enum class CorrectionReconcileStatusV1 : std::uint8_t {
 // Offline sequencing only: raw correction, GTC2, OMS/GTR2, then GRK2.
 // It does not acknowledge a venue event or certify a complete source cut.
 class ExternalCorrectionReconcilerV1 {
+  friend class GroupedRecoveryCorrectionAccessV1;
   [[nodiscard]] static CorrectionReconcileStatusV1 reconcile_impl(
       DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& original_ingress,
@@ -21,7 +23,16 @@ class ExternalCorrectionReconcilerV1 {
       execution_flow::DurableCorrectionRecoveryV2& recovery,
       std::uint64_t token,const execution::TradeReportV1& original,
       const execution::ExecutionCorrectionV2& event,bool verify_original_command,
-      execution::DurableCorrectionJournalV2* resume_journal=nullptr);
+      execution::DurableCorrectionJournalV2* resume_journal=nullptr,
+      bool require_full_consistency=true);
+  [[nodiscard]] static CorrectionReconcileStatusV1 resume_impl(
+      DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& original_ingress,
+      execution::ExecutionIngressJournal& correction_ingress,
+      execution::DurableCorrectionJournalV2& corrections,
+      execution_flow::DurableCorrectionRecoveryV2& recovery,
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& event,bool require_full_consistency);
 public:
   [[nodiscard]] static CorrectionReconcileStatusV1 reconcile(
       DurableQuantityRiskLedgerV1& risk,

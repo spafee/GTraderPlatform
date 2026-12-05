@@ -37,6 +37,18 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::resume_verified(
     execution_flow::DurableCorrectionRecoveryV2& recovery,
     std::uint64_t token,const execution::TradeReportV1& original,
     const execution::ExecutionCorrectionV2& event) {
+  return resume_impl(risk,oms,original_ingress,correction_ingress,corrections,
+                     recovery,token,original,event,true);
+}
+
+CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::resume_impl(
+    DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& original_ingress,
+    execution::ExecutionIngressJournal& correction_ingress,
+    execution::DurableCorrectionJournalV2& corrections,
+    execution_flow::DurableCorrectionRecoveryV2& recovery,
+    std::uint64_t token,const execution::TradeReportV1& original,
+    const execution::ExecutionCorrectionV2& event,bool require_full_consistency) {
   using Result=CorrectionReconcileStatusV1;
   using Classification=execution::RawCorrectionClassificationStatusV1;
   if (runtime::HotPathIoScopeV1::active()) return Result::ForbiddenHotPath;
@@ -45,7 +57,7 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::resume_verified(
       !corrections.matches_file_identity(file)) return Result::Conflict;
   const auto result=reconcile_impl(risk,oms,original_ingress,correction_ingress,
                                   corrections,recovery,token,original,event,
-                                  true,&corrections);
+                                  true,&corrections,require_full_consistency);
   if (result!=Result::Applied && result!=Result::Replay) return result;
   const auto classification=correction_ingress.classify_raw_correction(event,corrections);
   if (classification==Classification::IoError ||
@@ -65,7 +77,8 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile_impl(
     execution_flow::DurableCorrectionRecoveryV2& recovery,
     std::uint64_t token,const execution::TradeReportV1& original,
     const execution::ExecutionCorrectionV2& event,bool verify_original_command,
-    execution::DurableCorrectionJournalV2* resume_journal) {
+    execution::DurableCorrectionJournalV2* resume_journal,
+    bool require_full_consistency) {
   using Flow=execution_flow::CorrectionFlowStatusV2;
   using Result=CorrectionReconcileStatusV1;
   if (runtime::HotPathIoScopeV1::active())
@@ -134,7 +147,8 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile_impl(
   if (result!=RiskCorrectionStatusV1::Applied &&
       result!=RiskCorrectionStatusV1::Replay)
     return Result::Conflict;
-  if (!risk.oms_consistent(oms)) return Result::RiskUnavailable;
+  if (require_full_consistency && !risk.oms_consistent(oms))
+    return Result::RiskUnavailable;
   return result==RiskCorrectionStatusV1::Applied
       ? Result::Applied : Result::Replay;
 }

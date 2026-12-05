@@ -307,6 +307,12 @@ public:
       std::uint64_t token,std::uint64_t oms_command_id,
       const execution::TradeReportV1& report,
       const execution::ExecutionIngressJournal& source) const;
+  // Read-only proof for a fill inside a complete historical source boundary.
+  // It can verify an earlier fill while a later correction is still pending.
+  [[nodiscard]] bool verified_fill_at_classified_cut(
+      std::uint64_t token,std::uint64_t reservation_id,std::uint64_t oms_command_id,
+      const execution::TradeReportV1& report,
+      const execution::ExecutionIngressJournal& source) const;
   [[nodiscard]] bool set_limit(QuantityRiskScopeV1 scope,
                                std::uint64_t maximum);
   [[nodiscard]] bool correction_eligible(
@@ -356,6 +362,12 @@ public:
       const contracts::ExternalCancelConfirmedV1& fact,
       const oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& ingress);
+  // Check the exact registration without appending. False means absent and
+  // nullopt means conflicting or unverifiable authority.
+  [[nodiscard]] std::optional<bool> cancel_registration_matches(
+      std::uint64_t token,std::uint64_t oms_command_id,
+      const contracts::ExternalCancelConfirmedV1& fact,
+      const execution::ExecutionIngressJournal& source) const;
   [[nodiscard]] CancelStatusV1 transfer_cancel(std::uint64_t token,
       const contracts::ExternalCancelConfirmedV1& fact,
       const execution::ExecutionIngressJournal& ingress);
@@ -399,6 +411,12 @@ public:
       const execution::IngressStreamV1& stream,
       const execution::IngressFileIdentityV1& file,
       const execution::IngressClassifiedPrefixCutV1& prefix) const;
+  // Check whether both ledgers already recorded this exact durable fact.
+  // This check cannot certify an Ingress classification boundary.
+  [[nodiscard]] bool durable_cancel_effect_matches(
+      const contracts::ExternalCancelConfirmedV1& fact,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& source) const;
   [[nodiscard]] RiskSourceDiscoveryOutcomeV1 discover_unreconciled_sources(
       const oms::DurableReservationLedger& oms,
       const std::vector<const execution::ExecutionIngressJournal*>& sources)

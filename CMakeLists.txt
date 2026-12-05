@@ -494,6 +494,12 @@ if(BUILD_TESTING)
     COMMAND gtrader_causal_recovery_v1_test)
   add_test(NAME causal_recovery_pending_cancel_v1
     COMMAND gtrader_causal_recovery_v1_test pending-cancel)
+  add_test(NAME causal_recovery_cancel_then_fill_v1
+    COMMAND gtrader_causal_recovery_v1_test pending-cancel-fill)
+  add_test(NAME causal_recovery_correction_then_cancel_v1
+    COMMAND gtrader_causal_recovery_v1_test correction-then-cancel)
+  add_test(NAME causal_recovery_correction_then_durable_cancel_v1
+    COMMAND gtrader_causal_recovery_v1_test correction-then-durable-cancel)
   add_executable(gtrader_grc2_causal_flow_v1_test
     tests/grc2_causal_flow_v1_test.cpp)
   target_link_libraries(gtrader_grc2_causal_flow_v1_test PRIVATE

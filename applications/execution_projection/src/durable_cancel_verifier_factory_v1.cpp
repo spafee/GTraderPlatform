@@ -15,6 +15,25 @@
 #include <tuple>
 #include <utility>
 
+namespace gtrader::risk {
+class GroupedRecoveryCorrectionAccessV1 {
+public:
+  static CorrectionReconcileStatusV1 resume(
+      DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& original_ingress,
+      execution::ExecutionIngressJournal& correction_ingress,
+      execution::DurableCorrectionJournalV2& corrections,
+      execution_flow::DurableCorrectionRecoveryV2& recovery,
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& event) {
+    // The ordered recovery caller checks global consistency after the suffix.
+    return ExternalCorrectionReconcilerV1::resume_impl(
+        risk,oms,original_ingress,correction_ingress,corrections,
+        recovery,token,original,event,false);
+  }
+};
+}
+
 namespace gtrader::execution_projection {
 namespace {
 bool valid_path(const std::filesystem::path& path) {
@@ -120,42 +139,20 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
   return true;
 }
 
-bool reconcile_authorized_cancel(OpenedRecoveryEvidence& opened,
-    const execution::ExecutionIngressJournal& source,
-    const contracts::ExternalCancelConfirmedV1& fact,
-    const execution::AsyncIngressSourceCutV1& cut,
-    const std::vector<DurableCancelAuthorizationV1>& cancels) {
-  const auto authorization=std::find_if(cancels.begin(),cancels.end(),
-      [&](const auto& entry) {
-        return entry.fact.envelope.event_id==fact.envelope.event_id ||
-            entry.fact.envelope.producer_sequence==fact.envelope.producer_sequence;
-      });
-  if (authorization!=cancels.end() && authorization->fact!=fact) return false;
-  const auto verify_binding=[&] {
-    return opened.risk->verified_cancel_binding(
-        fact,*opened.oms,source,cut.stream,cut.file,cut.prefix);
-  };
-  if (authorization==cancels.end()) return verify_binding().has_value();
-  if (const auto proof=verify_binding()) {
-    return proof->token==authorization->risk_token &&
-        proof->oms_command_id==authorization->oms_command_id;
-  }
-  const auto file=source.file_identity();
-  if (!file ||
-      file->device!=cut.file.device || file->inode!=cut.file.inode ||
-      stream_key(cut.stream)!=stream_key(source.stream()) ||
-      source.stream().epoch!=authorization->source_epoch ||
-      cut.prefix.sequence!=fact.envelope.producer_sequence ||
-      !source.validates_complete_prefix_cut(cut.prefix))
-    return false;
-
+std::optional<bool> authorized_cancel_command_state(
+    OpenedRecoveryEvidence& opened,const execution::ExecutionIngressJournal& source,
+    const DurableCancelAuthorizationV1& authorization) {
+  const auto& fact=authorization.fact;
   const auto tenant=fact.envelope.tenant_id;
-  const auto command=authorization->oms_command_id;
+  const auto command=authorization.oms_command_id;
   const auto oms_cut=opened.oms->validated_journal_cut();
   const auto used=opened.oms->command_id_used(tenant,command);
-  if (!oms_cut || !used || !opened.risk->journal_position()) return false;
+  const auto registered=opened.risk->cancel_registration_matches(
+      authorization.risk_token,command,fact,source);
+  if (!oms_cut || !used || !registered) return std::nullopt;
   if (*used) {
-    if (!opened.oms->command_matches_external_cancel(command,fact)) return false;
+    if (!*registered || !opened.oms->command_matches_external_cancel(command,fact))
+      return std::nullopt;
   } else {
     const auto hold=opened.oms->snapshot_hold(tenant,fact.reservation_id);
     const auto order=opened.oms->snapshot(tenant,fact.order_id);
@@ -165,9 +162,48 @@ bool reconcile_authorized_cancel(OpenedRecoveryEvidence& opened,
         !order || order->order.revision!=fact.order_revision ||
         order->order.account!=fact.account_id || order->order.venue!=fact.venue_id ||
         order->order.instrument!=fact.instrument_id || order->order.side!=fact.side)
-      return false;
+      return std::nullopt;
   }
-  if (opened.oms->validated_journal_cut()!=oms_cut ||
+  return opened.oms->validated_journal_cut()==oms_cut ? used : std::nullopt;
+}
+
+bool reconcile_authorized_cancel(OpenedRecoveryEvidence& opened,
+    const execution::ExecutionIngressJournal& source,
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const execution::AsyncIngressSourceCutV1& cut,
+    const std::vector<DurableCancelAuthorizationV1>& cancels,
+    bool historical_recovery=false) {
+  const auto authorization=std::find_if(cancels.begin(),cancels.end(),
+      [&](const auto& entry) {
+        return entry.fact.envelope.event_id==fact.envelope.event_id ||
+            entry.fact.envelope.producer_sequence==fact.envelope.producer_sequence;
+      });
+  if (authorization!=cancels.end() && authorization->fact!=fact) return false;
+  const auto verify_binding=[&] {
+    return historical_recovery
+        ? opened.risk->verified_cancel_at_classified_cut(
+            fact,*opened.oms,source,cut.stream,cut.file,cut.prefix)
+        : opened.risk->verified_cancel_binding(
+            fact,*opened.oms,source,cut.stream,cut.file,cut.prefix);
+  };
+  if (authorization==cancels.end()) return verify_binding().has_value();
+  if (const auto proof=verify_binding()) {
+    return proof->token==authorization->risk_token &&
+        proof->oms_command_id==authorization->oms_command_id;
+  }
+  const auto file=source.file_identity();
+  const auto first=source.validated_first_complete_prefix_covering(
+      fact.envelope.producer_sequence);
+  if (!file || !first || first->sequence!=cut.prefix.sequence ||
+      first->byte_size!=cut.prefix.byte_size || first->crc32!=cut.prefix.crc32 ||
+      file->device!=cut.file.device || file->inode!=cut.file.inode ||
+      stream_key(cut.stream)!=stream_key(source.stream()) ||
+      source.stream().epoch!=authorization->source_epoch)
+    return false;
+
+  const auto command=authorization->oms_command_id;
+  const auto used=authorized_cancel_command_state(opened,source,*authorization);
+  if (!used ||
       !opened.risk->register_cancel(authorization->risk_token,command,fact,*opened.oms,source))
     return false;
   if (!*used && opened.oms->confirm_cancel_external_v2(command,fact)!=oms::Status::Ok)
@@ -201,7 +237,7 @@ bool matches_fill(const DurableFillAuthorizationV1& expected,
 bool apply_authorized_fill(OpenedRecoveryEvidence& opened,
     const execution::ExecutionIngressJournal& source,
     const DurableFillAuthorizationV1& authorization,
-    const trading_sim::BoundTradeV1& route) {
+    const trading_sim::BoundTradeV1& route,bool grouped_recovery=false) {
   if (route.source_key.tie()!=authorization.source.tie() ||
       route.route_plan_id!=authorization.plan_id ||
       route.expected_venue_session_id!=authorization.venue_session_id ||
@@ -210,13 +246,14 @@ bool apply_authorized_fill(OpenedRecoveryEvidence& opened,
       *opened.risk,*opened.oms,source,route.risk_token,route.reservation_id,
       authorization.oms_command_id,route.report);
   return status==risk::FillReconcileStatusV1::Applied ||
-         status==risk::FillReconcileStatusV1::Replay;
+         status==risk::FillReconcileStatusV1::Replay ||
+         (grouped_recovery && status==risk::FillReconcileStatusV1::Divergent);
 }
 
 bool verifies_fill(OpenedRecoveryEvidence& opened,
     const execution::ExecutionIngressJournal& source,
     const DurableFillAuthorizationV1& authorization,
-    const trading_sim::BoundTradeV1& route) {
+    const trading_sim::BoundTradeV1& route,bool historical_recovery=false) {
   if (route.source_key.tie()!=authorization.source.tie() ||
       route.route_plan_id!=authorization.plan_id ||
       route.expected_venue_session_id!=authorization.venue_session_id ||
@@ -225,11 +262,16 @@ bool verifies_fill(OpenedRecoveryEvidence& opened,
   const auto tenant=report.envelope.tenant_id;
   const auto risk_cut=opened.risk->journal_position();
   const auto oms_cut=opened.oms->validated_journal_cut();
-  return risk_cut && oms_cut &&
-      opened.risk->route_matches(route.risk_token,report.order_id,
-          report.order_revision,route.reservation_id) &&
-      opened.risk->verified_fill_binding(route.risk_token,authorization.oms_command_id,
-          report,source) &&
+  const auto verify_risk=[&] {
+    if (historical_recovery)
+      return opened.risk->verified_fill_at_classified_cut(
+          route.risk_token,route.reservation_id,authorization.oms_command_id,report,source);
+    return opened.risk->route_matches(route.risk_token,report.order_id,
+               report.order_revision,route.reservation_id) &&
+        opened.risk->verified_fill_binding(route.risk_token,authorization.oms_command_id,
+            report,source);
+  };
+  return risk_cut && oms_cut && verify_risk() &&
       opened.oms->command_matches_external_fill(tenant,authorization.oms_command_id,
           report.venue_id,report.venue_session_id,route.reservation_id,
           report.execution_id,report.quantity_lots)==true &&
@@ -312,7 +354,7 @@ CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
             cancel,*opened.oms,active,active.stream(),*file,*cut))
       return Status::Unavailable;
   }
-  const auto status=risk::ExternalCorrectionReconcilerV1::resume_verified(
+  const auto status=risk::GroupedRecoveryCorrectionAccessV1::resume(
       *opened.risk,*opened.oms,**source,active,journal,checkpoint,
       auth.risk_token,*original,event);
   return status==risk::CorrectionReconcileStatusV1::Applied ||
@@ -327,7 +369,7 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
     std::filesystem::path risk_path,std::filesystem::path oms_path,
     std::vector<DurableCorrectionRecoveryLocationV1> corrections,
     std::vector<DurableFillAuthorizationV1> fills,
-    std::vector<DurableCancelAuthorizationV1> cancels) {
+    std::vector<DurableCancelAuthorizationV1> cancels,bool grouped_recovery) {
   std::function<bool(const trading_sim::Grc2FillIntentV1&)> matches_fill_intent;
   if (!fills.empty())
     matches_fill_intent=[fills](const trading_sim::Grc2FillIntentV1& intent) {
@@ -337,16 +379,19 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
             fill.oms_command_id==intent.oms_command_id;
       });
     };
-  const bool can_resume=std::any_of(corrections.begin(),corrections.end(),
+  const bool can_resume=(grouped_recovery && !cancels.empty()) ||
+      std::any_of(corrections.begin(),corrections.end(),
       [](const auto& entry) { return entry.resume.has_value(); });
   auto factory=[&manifest,&registry,risk_path=std::move(risk_path),
           oms_path=std::move(oms_path),corrections=std::move(corrections),
-          fills=std::move(fills),cancels=std::move(cancels)](
+          fills=std::move(fills),cancels=std::move(cancels),grouped_recovery](
       execution::ExecutionIngressJournal& source,
       const RecoveredEvidenceVerifiersFactoryV1::ResumeRouteCheck& verify_route)
       -> std::optional<RecoveredEvidenceVerifiersV1> {
     if (runtime::HotPathIoScopeV1::active() || !manifest.matches(registry) ||
         !source.healthy() || !source.path_identity_matches())
+      return std::nullopt;
+    if (grouped_recovery && !cancels.empty() && !verify_route)
       return std::nullopt;
     std::set<std::filesystem::path> protected_paths{manifest.path(),registry.path()};
     for (const auto& member:registry.sources()) protected_paths.insert(member.path);
@@ -373,6 +418,10 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
         risk_path,manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
         opened->source_views,opened->corrections);
     if (!opened->risk->healthy()) return std::nullopt;
+    auto recovered_cancels=grouped_recovery ? source.cancel_events_snapshot() :
+        decltype(source.cancel_events_snapshot()){};
+    std::sort(recovered_cancels.begin(),recovered_cancels.end(),
+              [](const auto& a,const auto& b) { return a.first<b.first; });
     std::set<std::uint64_t> cancel_events,cancel_sequences,cancel_commands;
     const auto& active_stream=source.stream();
     for (const auto& cancel:cancels) {
@@ -385,14 +434,25 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
           !cancel_events.insert(envelope.event_id).second ||
           !cancel_sequences.insert(envelope.producer_sequence).second ||
           !cancel_commands.insert(cancel.oms_command_id).second) return std::nullopt;
+      if (grouped_recovery &&
+          (std::none_of(recovered_cancels.begin(),recovered_cancels.end(),
+              [&](const auto& entry) { return entry.second==cancel.fact; }) ||
+          std::any_of(opened->checkpoints.begin(),opened->checkpoints.end(),
+              [&](const auto& checkpoint) {
+                return checkpoint->binding().oms_command_id==cancel.oms_command_id;
+              }))) return std::nullopt;
     }
     if (!fills.empty() && (!verify_route || source.quarantined_report() ||
                           source.unclassified_raw_report() || source.gap_state()))
       return std::nullopt;
     std::set<std::uint64_t> fill_events,fill_sequences,fill_commands;
     std::set<std::tuple<std::uint64_t,std::uint64_t,std::uint64_t>> fill_executions;
-    std::vector<std::pair<const DurableFillAuthorizationV1*,trading_sim::BoundTradeV1>>
-        recovered_fills;
+    struct RecoveryFill {
+      const DurableFillAuthorizationV1* authorization;
+      execution::TradeReportV1 report;
+      std::optional<trading_sim::BoundTradeV1> route;
+    };
+    std::vector<RecoveryFill> recovered_fills;
     for (const auto& fill:fills) {
       const auto& key=fill.source;
       const auto& stream=source.stream();
@@ -400,6 +460,9 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
               stream_key(stream) ||
           !key.event_id || !fill.producer_sequence || !fill.plan_id || !fill.venue_id ||
           !fill.venue_session_id || !fill.execution_id || !fill.oms_command_id ||
+          cancel_events.contains(key.event_id) ||
+          cancel_sequences.contains(fill.producer_sequence) ||
+          cancel_commands.contains(fill.oms_command_id) ||
           !fill_events.insert(key.event_id).second ||
           !fill_sequences.insert(fill.producer_sequence).second ||
           !fill_commands.insert(fill.oms_command_id).second ||
@@ -412,9 +475,12 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
       const auto report=source.ledger().find(
           {key.tenant_id,key.producer_id,key.partition_key,key.event_id});
       if (!report || !matches_fill(fill,*report)) return std::nullopt;
-      const auto route=verify_route(*report,source);
-      if (!route) return std::nullopt;
-      recovered_fills.emplace_back(&fill,*route);
+      std::optional<trading_sim::BoundTradeV1> route;
+      if (source.validated_first_complete_prefix_covering(fill.producer_sequence)) {
+        route=verify_route(*report,source);
+        if (!route) return std::nullopt;
+      }
+      recovered_fills.push_back({&fill,*report,std::move(route)});
     }
     struct AuthorizedCorrection {
       DurableCorrectionRecoveryLocationV1::ResumeAuthorization authorization;
@@ -437,6 +503,8 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
       const auto& event=entry.resume->event;
       if (fill_sequences.contains(event.producer_sequence) ||
           fill_events.contains(event.source_key.event_id) ||
+          cancel_sequences.contains(event.producer_sequence) ||
+          cancel_events.contains(event.source_key.event_id) ||
           !authorized_sequences.insert(event.producer_sequence).second)
         return std::nullopt;
       switch (resume(index,false)) {
@@ -451,10 +519,36 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
       authorized.push_back({*entry.resume,opened->journals.at(entry.journal_path).get(),
                             opened->checkpoints[index].get()});
     }
-    // Inspect all source cuts before resuming the sole authorized raw gap.
-    if (!authorized.empty()) {
+    const auto pending_sequence=pending ?
+        std::optional{corrections[*pending].resume->event.producer_sequence} :
+        std::nullopt;
+    for (const auto& fill:recovered_fills)
+      if (!fill.route && (!pending_sequence ||
+                         fill.authorization->producer_sequence<=*pending_sequence))
+        return std::nullopt;
+    if (pending_sequence) {
+      for (const auto& [sequence,fact]:recovered_cancels) {
+        if (sequence<=*pending_sequence) continue;
+        const auto auth=std::find_if(cancels.begin(),cancels.end(),
+            [&](const auto& entry) { return entry.fact==fact; });
+        if (auth==cancels.end()) {
+          if (!opened->risk->durable_cancel_effect_matches(fact,*opened->oms,source))
+            return std::nullopt;
+          continue;
+        }
+        const auto used=opened->oms->command_id_used(
+            fact.envelope.tenant_id,auth->oms_command_id);
+        if (!used || (*used && !authorized_cancel_command_state(*opened,source,*auth)) ||
+            !opened->risk->cancel_registration_matches(
+                auth->risk_token,auth->oms_command_id,fact,source)) return std::nullopt;
+      }
+    }
+    // Validate the recovery suffix before any authorized economic write.
+    if (grouped_recovery &&
+        (!authorized.empty() || !cancels.empty() || !recovered_fills.empty())) {
       for (const auto* member:opened->source_views) {
-        if (member->gap_state() || member->quarantined_report()) return std::nullopt;
+        if (member->gap_state() || member->quarantined_report() ||
+            member->unclassified_raw_report()) return std::nullopt;
         for (const auto& raw:member->raw_corrections()) {
           if (!member->validated_classification_cut(raw) &&
               (member!=&source || !pending ||
@@ -462,8 +556,46 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
             return std::nullopt;
         }
       }
-      if (pending && resume(*pending,true)!=CorrectionStartupState::Applied)
-        return std::nullopt;
+    }
+    std::sort(recovered_fills.begin(),recovered_fills.end(),[](const auto& a,const auto& b) {
+      return a.authorization->producer_sequence<b.authorization->producer_sequence;
+    });
+    auto fill_it=recovered_fills.cbegin();
+    auto cancel_it=recovered_cancels.cbegin();
+    const auto recover_before=[&](std::optional<std::uint64_t> limit) {
+      for (;;) {
+        const bool select_cancel=cancel_it!=recovered_cancels.cend() &&
+            (fill_it==recovered_fills.cend() ||
+             cancel_it->first<fill_it->authorization->producer_sequence);
+        if (!select_cancel && fill_it==recovered_fills.cend()) return true;
+        const auto sequence=select_cancel ? cancel_it->first :
+            fill_it->authorization->producer_sequence;
+        if (limit && sequence>=*limit) return true;
+        if (select_cancel) {
+          const auto file=source.file_identity();
+          const auto cut=source.validated_first_complete_prefix_covering(sequence);
+          if (!file || !cut || (limit && cut->sequence>=*limit) ||
+              !reconcile_authorized_cancel(*opened,source,cancel_it->second,
+                  {source.stream(),*file,*cut},cancels,true))
+            return false;
+          ++cancel_it;
+        } else {
+          const auto& fill=*fill_it++;
+          const auto route=verify_route(fill.report,source);
+          const auto& authorization=fill.authorization;
+          if (!route) return false;
+          if (verifies_fill(*opened,source,*authorization,*route,limit.has_value()))
+            continue;
+          if (limit || !apply_authorized_fill(*opened,source,*authorization,*route,true) ||
+              !verifies_fill(*opened,source,*authorization,*route)) return false;
+        }
+      }
+    };
+    if (pending &&
+        (!recover_before(pending_sequence) ||
+         resume(*pending,true)!=CorrectionStartupState::Applied))
+      return std::nullopt;
+    if (!authorized.empty()) {
       for (std::size_t index=0;index<corrections.size();++index) {
         if (corrections[index].resume && index!=pending &&
             resume(index,true)==CorrectionStartupState::Unavailable)
@@ -476,15 +608,9 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
         return std::nullopt;
     }
 
-    // A pending correction can only target an already reconciled fill.
-    // Resume the correction first so its GRK and OMS cuts can converge.
-    std::sort(recovered_fills.begin(),recovered_fills.end(),[](const auto& a,const auto& b) {
-      return a.first->producer_sequence<b.first->producer_sequence;
-    });
-    for (const auto& [fill,route]:recovered_fills)
-      if (!verifies_fill(*opened,source,*fill,route) &&
-          (!apply_authorized_fill(*opened,source,*fill,route) ||
-           !verifies_fill(*opened,source,*fill,route))) return std::nullopt;
+    if (grouped_recovery && !recover_before(std::nullopt)) return std::nullopt;
+    if (grouped_recovery && (pending || !cancels.empty() || !recovered_fills.empty()) &&
+        !opened->risk->oms_consistent(*opened->oms)) return std::nullopt;
 
     decltype(RecoveredEvidenceVerifiersV1::apply_correction) apply;
     const auto worker=std::this_thread::get_id();
@@ -580,10 +706,14 @@ RecoveredEvidenceVerifiersFactoryV1 RecoveredEvidenceVerifiersFactoryV1::build(
       };
     }
     return RecoveredEvidenceVerifiersV1{
-        [opened,&source,worker,cancels](const contracts::ExternalCancelConfirmedV1& fact,
+        [opened,&source,worker,cancels,grouped_recovery](
+            const contracts::ExternalCancelConfirmedV1& fact,
                                         const execution::AsyncIngressSourceCutV1& cut) {
-          return std::this_thread::get_id()==worker &&
-              reconcile_authorized_cancel(*opened,source,fact,cut,cancels);
+          if (std::this_thread::get_id()!=worker) return false;
+          if (!grouped_recovery)
+            return reconcile_authorized_cancel(*opened,source,fact,cut,cancels);
+          return opened->risk->verified_cancel_binding(
+              fact,*opened->oms,source,cut.stream,cut.file,cut.prefix).has_value();
         },
         [opened,&source,worker](const execution::ExecutionCorrectionV2& event)
             -> std::optional<risk::VerifiedRiskCorrectionBindingV1> {
@@ -610,10 +740,11 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,std::filesystem::path oms_path,
     std::vector<DurableCorrectionRecoveryLocationV1> corrections,
-    std::vector<DurableFillAuthorizationV1> fills) {
+    std::vector<DurableFillAuthorizationV1> fills,
+    std::vector<DurableCancelAuthorizationV1> cancels) {
   return RecoveredEvidenceVerifiersFactoryV1::build(
       manifest,registry,std::move(risk_path),std::move(oms_path),
-      std::move(corrections),std::move(fills),{});
+      std::move(corrections),std::move(fills),std::move(cancels),true);
 }
 
 execution::AsyncIngressCancelVerifierFactoryV1
@@ -624,7 +755,7 @@ make_durable_cancel_verifier_factory_v1(
     std::vector<DurableCancelAuthorizationV1> cancels) {
   return [factory=RecoveredEvidenceVerifiersFactoryV1::build(
               manifest,registry,std::move(risk_path),std::move(oms_path),{},{},
-              std::move(cancels))](
+              std::move(cancels),false)](
       execution::ExecutionIngressJournal& source)
       -> execution::AsyncIngressCancelVerifierV1 {
     auto verifiers=factory(source);

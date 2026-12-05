@@ -2202,10 +2202,24 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                {correction_path,conflict_checkpoint,Authorization{conflicting,token,914}}});
         }
         config.recovery_capacity=correction_capacity ? 2 : successive ? 6 : 5;
+        std::vector<execution_projection::DurableFillAuthorizationV1> fill_authorizations;
+        if (grouped_recovery) {
+          const auto authorize_fill=[&](const execution::TradeReportV1& report,
+                                        std::uint64_t oms_command) {
+            const auto& envelope=report.envelope;
+            fill_authorizations.push_back({
+                {stream.tenant_id,stream.producer_id,stream.partition_key,
+                 stream.epoch,envelope.event_id},
+                envelope.producer_sequence,envelope.correlation_id,report.venue_id,
+                report.venue_session_id,report.execution_id,oms_command});
+          };
+          authorize_fill(*fill,911);
+          authorize_fill(*late_fill,913);
+        }
         config.make_recovered_evidence_verifiers=
             execution_projection::make_durable_recovery_verifiers_factory_v1(
                 *manifest,registry,risk_path,oms_path,
-                std::move(locations));
+                std::move(locations),std::move(fill_authorizations));
       };
       strategy_sim::StrategyQuoteEventLoopV1 restarted(
           config.route->decision_path,decision_config,
@@ -2553,11 +2567,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               std::vector<const execution::ExecutionIngressJournal*>{&ingress},evidence);
           const auto late_fill=ingress.ledger().find(
               {stream.tenant_id,stream.producer_id,stream.partition_key,704});
-          assert(late_fill && risk::ExternalFillReconcilerV1::apply(
-              risk,oms,ingress,routed->plan.risk_token,
-              routed->plan.reservation_id,913,*late_fill)==
-                   risk::FillReconcileStatusV1::Applied);
-          assert(risk.healthy() && risk.set_limit({1,10,100},1));
+          assert(late_fill && ingress.healthy() && oms.healthy() && risk.healthy());
+          assert(oms.command_matches_external_fill(stream.tenant_id,913,late_fill->venue_id,
+                  late_fill->venue_session_id,routed->plan.reservation_id,
+                  late_fill->execution_id,late_fill->quantity_lots)==true);
+          assert(risk.verified_fill_binding(routed->plan.risk_token,913,*late_fill,ingress));
+          assert(risk.set_limit({1,10,100},1));
         }
         const auto refreshed=recover_settlement_snapshot(config,registry,*manifest);
         assert(refreshed && refreshed->source_cut()==batch->source_cut() &&

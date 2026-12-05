@@ -10,7 +10,7 @@
 
 namespace gtrader::execution_projection {
 
-// Explicit command binding for a cancel the offline Ingress worker may reconcile.
+// Explicit command binding for a cancel the offline worker may reconcile.
 struct DurableCancelAuthorizationV1 {
   contracts::ExternalCancelConfirmedV1 fact;
   std::uint64_t source_epoch{},risk_token{},oms_command_id{};
@@ -56,6 +56,7 @@ make_durable_recovery_verifiers_factory_v1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,std::filesystem::path oms_path,
     std::vector<DurableCorrectionRecoveryLocationV1> corrections,
-    std::vector<DurableFillAuthorizationV1> fills={});
+    std::vector<DurableFillAuthorizationV1> fills={},
+    std::vector<DurableCancelAuthorizationV1> cancels={});
 
 } // namespace gtrader::execution_projection

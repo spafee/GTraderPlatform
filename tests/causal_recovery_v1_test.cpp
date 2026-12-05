@@ -71,8 +71,15 @@ void report_verified_query_latency(
 }
 
 int main(int argc,char** argv) {
+  const bool cancel_already_converged=
+      argc==2 && std::string_view(argv[1])=="correction-then-durable-cancel";
+  const bool cancel_after_correction=cancel_already_converged ||
+      (argc==2 && std::string_view(argv[1])=="correction-then-cancel");
+  const bool recover_late_fill=
+      argc==2 && std::string_view(argv[1])=="pending-cancel-fill";
   const bool pending_cancel=
-      argc==2 && std::string_view(argv[1])=="pending-cancel";
+      cancel_after_correction || recover_late_fill ||
+      (argc==2 && std::string_view(argv[1])=="pending-cancel");
   assert(argc==1 || pending_cancel);
   char name[]="/tmp/gtrader-causal-recovery-XXXXXX";
   assert(::mkdtemp(name));
@@ -222,9 +229,10 @@ int main(int argc,char** argv) {
     storage.stop();
   }
   const contracts::ExternalCancelConfirmedV1 recovered_cancel{
-      {702,1,70,90,2,85,0,1},30,31,902,202,10,401,1,502,40,
+      {702,1,70,90,cancel_after_correction ? 3U : 2U,85,0,1},
+      30,31,902,202,10,401,1,502,40,
       contracts::Side::Buy,1};
-  {
+  if (!cancel_after_correction) {
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
         ingress_file);
@@ -260,7 +268,7 @@ int main(int argc,char** argv) {
                           cut->byte_size,cut->crc32};
   }
   auto valid_config=config;
-  {
+  if (!cancel_after_correction) {
     auto no_cancel_verifier=config;
     no_cancel_verifier.make_recovered_cancel_verifier={};
     execution_projection::AsyncPartitionStorageOwnerV1 rejected(
@@ -283,7 +291,7 @@ int main(int argc,char** argv) {
     const auto ack=journal.append(valid_record);
     assert(ack && anchor.witness_write(*ack));
   }
-  {
+  if (!cancel_after_correction) {
     trading_sim::PreallocatedRiskOmsV1 valid_state(1,1,3,3,5,1,2,1);
     assert(valid_state.preload_limit({1,10,40},2));
     assert(valid_state.preload_order(
@@ -362,7 +370,7 @@ int main(int argc,char** argv) {
   }
   expect_replay_mismatch(beyond_config);
   execution::ExecutionCorrectionV2 reverse{
-      703,1,30,90,42,3,901,701,{1,30,31,601},0,1,
+      703,1,30,90,42,cancel_after_correction ? 2U : 3U,901,701,{1,30,31,601},0,1,
       execution::CorrectionKindV2::Reverse};
   reverse.source_key={1,90,70,42,703};
   reverse.target_source_key={1,90,70,42,701};
@@ -394,11 +402,14 @@ int main(int argc,char** argv) {
     assert(risk.bind_route(2,401,1,502));
     assert(oms.reserve_external(211,1,401,1,502,1)==oms::Status::Ok);
     assert(oms.request_cancel_external(202,1,502)==oms::Status::Ok);
-    assert(risk.register_cancel(2,205,recovered_cancel,oms,ingress));
-    assert(oms.confirm_cancel_external_v2(205,recovered_cancel)==oms::Status::Ok);
-    if (!pending_cancel)
-      assert(risk.transfer_cancel(2,recovered_cancel,ingress)==
-             risk::CancelStatusV1::Applied);
+    const auto record_cancel_in_oms=[&] {
+      assert(risk.register_cancel(2,205,recovered_cancel,oms,ingress));
+      assert(oms.confirm_cancel_external_v2(205,recovered_cancel)==oms::Status::Ok);
+      if (!pending_cancel || cancel_already_converged)
+        assert(risk.transfer_cancel(2,recovered_cancel,ingress)==
+               risk::CancelStatusV1::Applied);
+    };
+    if (!cancel_after_correction) record_cancel_in_oms();
     execution::DurableCorrectionJournalV2 corrections(correction_path);
     const auto correction_binding=execution_flow::bind_correction_file(
         {reverse.target,reverse.target_source_key,reverse.source_key,901,203},
@@ -409,6 +420,11 @@ int main(int argc,char** argv) {
     assert(checkpoint.healthy() && !checkpoint.checkpointed());
     assert(ingress.commit_raw_correction(reverse).ack==
            execution::AckLevel::DurableCommitted);
+    if (cancel_after_correction) {
+      assert(ingress.append_cancel_confirmed(recovered_cancel).ack==
+             execution::AckLevel::BusinessApplied);
+      record_cancel_in_oms();
+    }
     auto late_fill=*original;
     late_fill.envelope.event_id=704;
     late_fill.envelope.producer_sequence=4;
@@ -629,13 +645,16 @@ int main(int argc,char** argv) {
     }
   };
   auto resume_config=valid_config;
-  const auto configure_resume=[&](const execution::ExecutionCorrectionV2& event) {
+  const auto configure_resume=[&](const execution::ExecutionCorrectionV2& event,
+      std::vector<execution_projection::DurableCancelAuthorizationV1> cancels={},
+      std::vector<execution_projection::DurableFillAuthorizationV1> fills={}) {
     using Authorization=execution_projection::
         DurableCorrectionRecoveryLocationV1::ResumeAuthorization;
     resume_config.make_recovered_evidence_verifiers=
         execution_projection::make_durable_recovery_verifiers_factory_v1(
             *manifest,registry,risk_path,oms_path,
-            {{correction_path,correction_checkpoint_path,Authorization{event,1,203}}});
+            {{correction_path,correction_checkpoint_path,Authorization{event,1,203}}},
+            std::move(fills),std::move(cancels));
   };
   const bool tracing=std::getenv("GTRADER_TRACE_DURABLE_RISK");
   if (!tracing) {
@@ -653,13 +672,38 @@ int main(int argc,char** argv) {
     const auto oms_size=std::filesystem::file_size(oms_path);
     const auto source_size=std::filesystem::file_size(ingress_path);
     const auto checkpoint_size=std::filesystem::file_size(correction_checkpoint_path);
-    run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true,
-                  &resume_config);
-    assert(std::filesystem::file_size(risk_path)==risk_size &&
-           std::filesystem::file_size(oms_path)==oms_size &&
-           std::filesystem::file_size(ingress_path)==source_size &&
-           std::filesystem::file_size(correction_checkpoint_path)==checkpoint_size &&
-           std::filesystem::file_size(correction_path)==0);
+    if (!cancel_already_converged) {
+      run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true,
+                    &resume_config);
+      assert(std::filesystem::file_size(risk_path)==risk_size &&
+             std::filesystem::file_size(oms_path)==oms_size &&
+             std::filesystem::file_size(ingress_path)==source_size &&
+             std::filesystem::file_size(correction_checkpoint_path)==checkpoint_size &&
+             std::filesystem::file_size(correction_path)==0);
+      configure_resume(reverse,{{recovered_cancel,stream.epoch,2,999}});
+      run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true,
+                    &resume_config);
+      assert(std::filesystem::file_size(risk_path)==risk_size &&
+             std::filesystem::file_size(oms_path)==oms_size &&
+             std::filesystem::file_size(correction_path)==0);
+      std::vector<execution_projection::DurableFillAuthorizationV1> fills;
+      if (recover_late_fill) {
+        fills.push_back({{1,90,70,42,701},1,85,30,31,601,204});
+        fills.push_back({{1,90,70,42,704},4,85,30,31,602,206});
+      }
+      configure_resume(reverse,{{recovered_cancel,stream.epoch,2,205}},std::move(fills));
+    }
+    run_corrected(true,1,0,Recovery::Ready,false,false,true,&resume_config);
+    assert(std::filesystem::file_size(risk_path)>risk_size &&
+           std::filesystem::file_size(correction_path)>0);
+    const auto recovered_risk_size=std::filesystem::file_size(risk_path);
+    const auto recovered_oms_size=std::filesystem::file_size(oms_path);
+    // OMJ adds the reverse and, when authorized, the late fill. No second cancel frame.
+    constexpr std::uintmax_t command_frame_bytes=100;
+    assert(recovered_oms_size==oms_size+(recover_late_fill ? 2 : 1)*command_frame_bytes);
+    run_corrected(true,1,0,Recovery::Ready,false,false,true,&resume_config);
+    assert(std::filesystem::file_size(risk_path)==recovered_risk_size &&
+           std::filesystem::file_size(oms_path)==recovered_oms_size);
     std::filesystem::remove_all(dir);
     return 0;
   }
