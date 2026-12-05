@@ -436,6 +436,56 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
   return *evidence;
 }
 
+void reject_impossible_correction_sequence(const std::filesystem::path& path,
+    const settlement::CausalSettlementInboxSourceV1& source) {
+  constexpr std::size_t word=8;
+  constexpr std::size_t gsi2_header=12*word;
+  constexpr std::size_t frame_header=3*word;
+  constexpr std::size_t frame_tail=2*word;
+  constexpr std::size_t routed_fill=22*word+2*ems::Gro2FrameV1{}.size()+
+                                     trading_sim::Grc2FrameV1{}.size();
+  const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+  assert(fd>=0);
+  const auto size=std::filesystem::file_size(path);
+  std::vector<std::uint8_t> bytes(size);
+  assert(::pread(fd,bytes.data(),size,0)==static_cast<ssize_t>(size));
+  const auto read=[&](std::size_t offset) {
+    std::uint64_t value=0;
+    for (unsigned i=0;i<word;++i)
+      value|=static_cast<std::uint64_t>(bytes.at(offset+i))<<(8*i);
+    return value;
+  };
+  const auto write=[&](std::size_t offset,std::uint64_t value) {
+    for (unsigned i=0;i<word;++i)
+      bytes.at(offset+i)=static_cast<std::uint8_t>(value>>(8*i));
+  };
+  const auto second=gsi2_header+frame_header+read(gsi2_header+word)+frame_tail;
+  const auto body=second+frame_header;
+  const auto trailer=body+read(second+word);
+  assert(trailer+frame_tail==size && read(body+4*word)==0 && read(body+5*word)==2);
+  const auto fill_count=body+9*word+read(body+8*word)+read(body+7*word)*3*word;
+  const auto correction_count=fill_count+word+read(fill_count)*routed_fill;
+  assert(read(correction_count)==1);
+  const auto correction_sequence=correction_count+6*word;
+  assert(read(correction_sequence)==3);
+  const auto sync_receipt=[&] {
+    write(trailer,frame_crc(bytes.data()+body,trailer-body));
+    assert(::pwrite(fd,bytes.data(),size,0)==static_cast<ssize_t>(size));
+    assert(::fsync(fd)==0);
+  };
+  // Sequence 4 is already a fill. Sequence 5 would leave the first raw
+  // event after classified boundary 2 unexplained.
+  for (const std::uint64_t sequence:{4,5}) {
+    write(correction_sequence,sequence);
+    sync_receipt();
+    settlement::DurableSettlementInboxV1 invalid(path,18,source);
+    assert(!invalid.latest_lines());
+  }
+  write(correction_sequence,3);
+  sync_receipt();
+  assert(::close(fd)==0);
+}
+
 void causal_settlement_delivery(const std::filesystem::path& dir,
     const execution_projection::CausalSettlementEvidenceBatchV1& first,
     const execution_projection::CausalSettlementEvidenceBatchV1& second) {
@@ -1751,7 +1801,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           {stream.tenant_id,stream.producer_id,stream.partition_key,stream.epoch,703},
           {stream.tenant_id,stream.producer_id,stream.partition_key,stream.epoch,
            fill->envelope.event_id},{}};
-      if (grouped_recovery) {
+      const auto append_correction_group=[&] {
         const auto late_fill=gateway_sim::SimulatedGatewayV1::fill(
             routed->plan,stream,4,704,604,31,1,100);
         assert(late_fill);
@@ -1819,7 +1869,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             execution_projection::make_durable_recovery_verifiers_factory_v1(
                 *manifest,registry,risk_path,oms_path,
                 {{correction_path,correction_checkpoint_path}});
-      }
+      };
       strategy_sim::StrategyQuoteEventLoopV1 restarted(
           config.route->decision_path,decision_config,
           config.route->reference_path,
@@ -1837,6 +1887,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(config.route->recovered_history &&
              config.route->promotion_recovered_history);
       config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+      std::optional<execution_projection::CausalSettlementEvidenceBatchV1> before_group;
+      if (grouped_recovery) {
+        before_group=recover_settlement_snapshot(config,registry,*manifest);
+        assert(before_group && before_group->source_cut().sequence==2 &&
+               before_group->corrections().empty());
+        append_correction_group();
+      }
       ems::GatewayClaimQueueV1 recovered_claims(1);
       config.route->gateway_queue=&recovered_claims;
       trading_sim::PreallocatedRiskOmsV1 recovered_state(1,2,3,3,5,1,2,1);
@@ -1871,16 +1928,64 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(batch->corrections().size()==1 &&
                batch->corrections().front().event().tie()==reverse.tie() &&
                batch->corrections().front().source_prefix().sequence==5);
-        settlement::DurableSettlementInboxV1 legacy_inbox(
-            dir/"grouped-legacy.gsi",18,{stream,source_file},
-            settlement::SettlementInboxOpenModeV1::CreateNew);
-        assert(legacy_inbox.deliver(*batch).status==
-               settlement::SettlementInboxStatusV1::Unavailable);
+        using InboxStatus=settlement::SettlementInboxStatusV1;
+        const settlement::CausalSettlementInboxSourceV1 inbox_source{stream,source_file};
+        causal_settlement_delivery(dir,*before_group,*batch);
+        {
+          settlement::DurableSettlementInboxV1 inbox(dir/"causal.gsi",18,inbox_source);
+          const auto lines=inbox.latest_lines();
+          assert(lines && lines->size()==2);
+          assert((*lines)[0].original.execution_id==602 &&
+                 (*lines)[0].effective_lots==0 &&
+                 !(*lines)[0].effective_price_ticks && (*lines)[0].correction &&
+                 (*lines)[0].correction->tie()==reverse.tie());
+          assert((*lines)[1].original.execution_id==604 &&
+                 (*lines)[1].effective_lots==1 &&
+                 (*lines)[1].effective_price_ticks==100 && !(*lines)[1].correction);
+          const auto replayed=inbox.deliver(*batch);
+          assert(replayed.status==InboxStatus::Replay &&
+                 replayed.source_cut==batch->source_cut());
+          const auto prior=inbox.deliver(*before_group);
+          assert(prior.status==InboxStatus::Replay &&
+                 prior.source_cut==before_group->source_cut());
+        }
         assert(recovered_projection.applied_cut()->source.prefix.sequence==5 &&
                recovered_state.position_lots(1,10,99)==1 &&
                recovered_state.reserved_lots({1,10,99})==3 &&
                recovered_state.order_view(1,902)->executed==1);
         recovered.stop();
+
+        const auto inbox_path=dir/"causal.gsi";
+        reject_impossible_correction_sequence(inbox_path,inbox_source);
+        {
+          execution::ExecutionIngressJournal ingress(
+              ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+              source_file);
+          oms::DurableReservationLedger oms(dir/"group.omj",
+              oms::DurableReservationOpenMode::RecoverExisting);
+          execution_flow::DurableCorrectionRecoveryV2 checkpoint(dir/"group.gtr");
+          execution::DurableCorrectionJournalV2 journal(dir/"group.gtc",
+              execution::CorrectionJournalOpenModeV2::RecoverExisting,
+              checkpoint.binding().correction_file);
+          const std::vector<risk::RiskCorrectionEvidenceV1> evidence{
+              {&ingress,&journal,&checkpoint,&oms}};
+          risk::DurableQuantityRiskLedgerV1 risk(
+              dir/"group.grk",*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
+              std::vector<const execution::ExecutionIngressJournal*>{&ingress},evidence);
+          assert(risk.healthy() && risk.set_limit({1,10,100},1));
+        }
+        const auto refreshed=recover_settlement_snapshot(config,registry,*manifest);
+        assert(refreshed && refreshed->source_cut()==batch->source_cut() &&
+               refreshed->corrections().front().risk_prefix().byte_size>
+                   batch->corrections().front().risk_prefix().byte_size);
+        {
+          const auto size=std::filesystem::file_size(inbox_path);
+          settlement::DurableSettlementInboxV1 inbox(inbox_path,18,inbox_source);
+          const auto replayed=inbox.deliver(*refreshed);
+          assert(replayed.status==InboxStatus::Replay &&
+                 replayed.source_cut==batch->source_cut() &&
+                 std::filesystem::file_size(inbox_path)==size);
+        }
         assert(!restarted.stop());
         std::filesystem::remove_all(dir);
         return;
