@@ -2147,6 +2147,28 @@ IngressAppendResult ExecutionIngressJournal::commit_durable(
 
 IngressAppendResult ExecutionIngressJournal::commit_raw_trade(
     const TradeReportV1& report) {
+  // An exact, already classified replay neither appends nor advances any
+  // cut. Revalidate its source without waiting on another writer's fence.
+  if (owner_pid_==::getpid() && recovery_admission_ && !pending_ &&
+      report.envelope.producer_sequence<=last_classified_sequence_) {
+    const auto prior=ledger_.find(runtime::identity_of(report.envelope));
+    if (prior && ExecutionFactLedger::identical(*prior,report)) {
+      if (!healthy_ || descriptor_<0)
+        return {IngressAppendStatus::NotHealthy,
+                AckLevel::TransportAccepted,AppendStatus::Invalid};
+      if (!durable_report_matches(report)) {
+        if (!wal_cut_matches()) {
+          fail(JournalRecoveryStatus::IoError);
+          return {IngressAppendStatus::IoError,
+                  AckLevel::TransportAccepted,AppendStatus::Invalid};
+        }
+        return {IngressAppendStatus::AdmissionUnavailable,
+                AckLevel::TransportAccepted,AppendStatus::Invalid};
+      }
+      return {IngressAppendStatus::Replay,AckLevel::BusinessApplied,
+              AppendStatus::Replay};
+    }
+  }
   runtime::RetirementPublicationFenceV1 publication_guard(owner_pid_);
   if (!recovery_admission_)
     return {IngressAppendStatus::AdmissionUnavailable,

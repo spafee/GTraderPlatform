@@ -51,7 +51,7 @@ jobs:
           cmake --build build-runtime-consumer --parallel 2 --target \
             gtrader_strategy_quote_event_loop_v1_test gtrader_owner_durable_boundary_v1_test
           ctest --test-dir build-runtime-consumer \
-            -R '^(strategy_quote_event_loop_v1|owner_durable_boundary_v1)$' --output-on-failure
+            -R '^(strategy_quote_event_loop_v1|owner_durable_(boundary|replay_during_retirement)_v1)$' --output-on-failure
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
