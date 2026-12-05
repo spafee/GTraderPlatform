@@ -144,6 +144,7 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
     grc1_worker_.stop();
     if (!projection_.begin_recovery())
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
+    storage_.recovery_outbox_path_=outbox_path_;
     if (storage_.start()!=PartitionStorageStartStatusV1::RecoveryRequired)
       return abort(CausalRecoveryStatusV1::SourceUnavailable);
     const auto events=storage_.recovered_ingress();
