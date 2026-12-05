@@ -257,6 +257,49 @@ bool same_file(int fd,const std::filesystem::path& path) {
       S_ISREG(opened.st_mode) && S_ISREG(named.st_mode) &&
       opened.st_dev==named.st_dev && opened.st_ino==named.st_ino;
 }
+
+std::optional<std::vector<LegacyPairQuarantineEntryV1>>
+read_inventory_entries(int descriptor,std::uint64_t byte_size) {
+  std::uint64_t cursor{};
+  std::set<std::filesystem::path> seen_paths;
+  std::vector<LegacyPairQuarantineEntryV1> recovered_entries;
+  while (cursor<byte_size) {
+    std::vector<std::uint8_t> header(8);
+    if (byte_size-cursor<header.size() ||
+        !read_exact(descriptor,cursor,header) || header[0]!='L' ||
+        header[1]!='P' || header[2]!='Q' || header[3]!='1') return std::nullopt;
+    const auto length=get_u32(header,4);
+    if (length<kFixedSize+kTrailerSize ||
+        length>kFixedSize+kMaximumPath+kTrailerSize ||
+        length>byte_size-cursor) return std::nullopt;
+    std::vector<std::uint8_t> frame(length);
+    if (!read_exact(descriptor,cursor,frame) || get_u16(frame,8)!=1 ||
+        get_u16(frame,10)!=1 || get_u32(frame,length-4)!=kMarker ||
+        get_u32(frame,length-8)!=crc32(frame.data(),length-8)) return std::nullopt;
+    const auto path_size=get_u32(frame,40);
+    if (path_size>kMaximumPath ||
+        length!=kFixedSize+path_size+kTrailerSize) return std::nullopt;
+    const std::string encoded_path(frame.begin()+44,
+                                  frame.begin()+44+path_size);
+    const std::filesystem::path source_path(encoded_path);
+    if (!source_path.is_absolute() ||
+        source_path.lexically_normal()!=source_path ||
+        source_path.string()!=encoded_path) return std::nullopt;
+    LegacyPairQuarantineEntryV1 entry{source_path,get_u64(frame,12),
+        get_u64(frame,20),get_u64(frame,28),get_u32(frame,36)};
+    if (!seen_paths.insert(entry.original_path).second) return std::nullopt;
+    const auto current=inspect_file(entry.original_path);
+    if (!current || !same(entry,*current)) return std::nullopt;
+    DurablePairRecovery pair(entry.original_path,std::nullopt,
+        PairOpenMode::InspectExistingReadOnly);
+    if (!pair.healthy() || pair.route_binding()) return std::nullopt;
+    entry.pair_version=pair.version();
+    entry.disposition=LegacyPairDispositionV1::NeedsReconciliation;
+    recovered_entries.push_back(std::move(entry));
+    cursor+=length;
+  }
+  return recovered_entries;
+}
 } // namespace
 
 LegacyPairQuarantineReaderV1::LegacyPairQuarantineReaderV1(
@@ -275,47 +318,9 @@ LegacyPairQuarantineReaderV1::~LegacyPairQuarantineReaderV1() {
 void LegacyPairQuarantineReaderV1::recover() {
   const auto initial=file_cut_for_path(descriptor_,path_);
   if (!initial) return;
-  std::uint64_t cursor{};
-  std::set<std::filesystem::path> seen_paths;
-  std::vector<LegacyPairQuarantineEntryV1> recovered_entries;
-  while (cursor<initial->byte_size) {
-    std::vector<std::uint8_t> header(8);
-    if (initial->byte_size-cursor<header.size() ||
-        !read_exact(descriptor_,cursor,header) || header[0]!='L' ||
-        header[1]!='P' || header[2]!='Q' || header[3]!='1') return;
-    const auto length=get_u32(header,4);
-    if (length<kFixedSize+kTrailerSize ||
-        length>kFixedSize+kMaximumPath+kTrailerSize ||
-        length>initial->byte_size-cursor) return;
-    std::vector<std::uint8_t> frame(length);
-    if (!read_exact(descriptor_,cursor,frame) || get_u16(frame,8)!=1 ||
-        get_u16(frame,10)!=1 || get_u32(frame,length-4)!=kMarker ||
-        get_u32(frame,length-8)!=crc32(frame.data(),length-8)) return;
-    const auto path_size=get_u32(frame,40);
-    if (path_size>kMaximumPath ||
-        length!=kFixedSize+path_size+kTrailerSize) return;
-    const std::string encoded_path(frame.begin()+44,
-                                  frame.begin()+44+path_size);
-    const std::filesystem::path source_path(encoded_path);
-    if (!source_path.is_absolute() ||
-        source_path.lexically_normal()!=source_path ||
-        source_path.string()!=encoded_path) return;
-    LegacyPairQuarantineEntryV1 entry{source_path,get_u64(frame,12),
-        get_u64(frame,20),get_u64(frame,28),get_u32(frame,36)};
-    if (!seen_paths.insert(entry.original_path).second) return;
-    const auto current=inspect_file(entry.original_path);
-    if (!current || !same(entry,*current)) return;
-    DurablePairRecovery pair(entry.original_path,std::nullopt,
-        PairOpenMode::InspectExistingReadOnly);
-    if (!pair.healthy() || pair.route_binding()) return;
-    entry.pair_version=pair.version();
-    entry.disposition=LegacyPairDispositionV1::NeedsReconciliation;
-    recovered_entries.push_back(std::move(entry));
-    cursor+=length;
-  }
-  const auto final=file_cut_for_path(descriptor_,path_);
-  if (!final || *final!=*initial) return;
-  entries_=std::move(recovered_entries);
+  auto entries=read_inventory_entries(descriptor_,initial->byte_size);
+  if (!entries) return;
+  entries_=std::move(*entries);
   file_cut_=initial;
   healthy_=still_valid();
   if (!healthy_) {
@@ -357,39 +362,11 @@ LegacyPairQuarantineV1::~LegacyPairQuarantineV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }
 void LegacyPairQuarantineV1::recover() {
-  struct stat info{};
-  if (::fstat(descriptor_,&info)!=0 || info.st_size<0) return;
-  std::uint64_t cursor{};
-  while (cursor<static_cast<std::uint64_t>(info.st_size)) {
-    std::vector<std::uint8_t> header(8);
-    if (static_cast<std::uint64_t>(info.st_size)-cursor<header.size() ||
-        !read_exact(descriptor_,cursor,header) || header[0]!='L' ||
-        header[1]!='P' || header[2]!='Q' || header[3]!='1' ||
-        get_u32(header,4)<kFixedSize+kTrailerSize) return;
-    const auto length=get_u32(header,4);
-    if (length<kFixedSize+kTrailerSize ||
-        length>kFixedSize+kMaximumPath+kTrailerSize ||
-        length>static_cast<std::uint64_t>(info.st_size)-cursor) return;
-    std::vector<std::uint8_t> frame(length);
-    if (!read_exact(descriptor_,cursor,frame) || get_u16(frame,8)!=1 ||
-        get_u16(frame,10)!=1 || get_u32(frame,length-4)!=kMarker ||
-        get_u32(frame,length-8)!=crc32(frame.data(),length-8)) return;
-    const auto path_size=get_u32(frame,40);
-    if (path_size>kMaximumPath || length!=kFixedSize+path_size+kTrailerSize)
-      return;
-    const std::string path(frame.begin()+44,frame.begin()+44+path_size);
-    LegacyPairQuarantineEntryV1 entry{path,get_u64(frame,12),
-        get_u64(frame,20),get_u64(frame,28),get_u32(frame,36)};
-    const auto current=inspect_file(entry.original_path);
-    if (!current || !same(entry,*current)) return;
-    DurablePairRecovery pair(entry.original_path,std::nullopt,
-        PairOpenMode::InspectExistingReadOnly);
-    if (!pair.healthy() || pair.route_binding()) return;
-    entry.pair_version=pair.version();
-    if (entries_.empty() || !same(entries_.back(),entry))
-      entries_.push_back(std::move(entry));
-    cursor+=length;
-  }
+  const auto initial=file_cut_for_path(descriptor_,path_);
+  if (!initial) return;
+  auto entries=read_inventory_entries(descriptor_,initial->byte_size);
+  if (!entries || file_cut_for_path(descriptor_,path_)!=initial) return;
+  entries_=std::move(*entries);
   healthy_=true;
 }
 LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
