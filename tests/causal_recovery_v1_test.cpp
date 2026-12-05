@@ -406,11 +406,15 @@ int main() {
                                bool revoke_before_completion=false,
                                bool use_durable_verifier=false,
                                const execution_projection::PartitionStorageConfigV1*
-                                   override_config=nullptr) {
+                                   override_config=nullptr,
+                               unsigned replace_authority_at_check=0,
+                               std::filesystem::path replacement_target={}) {
     auto corrected_config=override_config ? *override_config : valid_config;
     corrected_config.recovery_capacity=6;
     unsigned verification_calls{};
     std::atomic<bool> revoked{false};
+    if (replacement_target.empty()) replacement_target=grc1_path;
+    const auto saved_authority=dir/"correction-replaced-authority";
     if (use_durable_verifier) {
       corrected_config.make_recovered_cancel_verifier={};
       corrected_config.make_recovered_evidence_verifiers=
@@ -426,6 +430,10 @@ int main() {
             -> std::optional<risk::VerifiedRiskCorrectionBindingV1> {
           assert(std::this_thread::get_id()!=owner_thread);
           ++verification_calls;
+          if (verification_calls==replace_authority_at_check) {
+            std::filesystem::rename(replacement_target,saved_authority);
+            std::filesystem::copy_file(saved_authority,replacement_target);
+          }
           const auto cut=source_ptr->validated_correction_visibility_cut(event);
           if (!cut || event.tie()!=reverse.tie() ||
               (revoke_after_checks && verification_calls>revoke_after_checks) ||
@@ -459,10 +467,12 @@ int main() {
              state.reserved_lots({1,10,40})==2 &&
              state.hold_view(1,501)->lots==1 &&
              state.order_view(1,401)->executed==1 &&
-             projection.applied_cut()->source.prefix.sequence==5);
+             projection.applied_cut()->source.prefix.sequence==
+                 (replace_authority_at_check==5 ? 6 : 5));
       assert(gate.query_position({1,10,40}).status==
              execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable);
-      if (revoke_after_activation || revoke_before_completion) {
+      if (revoke_after_activation || revoke_before_completion ||
+          replace_authority_at_check==5) {
         revoked.store(revoke_after_activation,std::memory_order_release);
         assert(storage.try_submit_non_economic({706,1,70,90,6,0,0,1})==
                execution_projection::PartitionStorageSubmitStatusV1::Accepted);
@@ -477,6 +487,11 @@ int main() {
              !state.healthy());
     }
     storage.stop();
+    if (replace_authority_at_check) {
+      assert(std::filesystem::exists(saved_authority));
+      std::filesystem::remove(replacement_target);
+      std::filesystem::rename(saved_authority,replacement_target);
+    }
   };
   auto interior_config=valid_config;
   interior_config.grc2_path=dir/"interior.grc2";
@@ -504,6 +519,10 @@ int main() {
   run_corrected(true,999,0,Recovery::ReplayMismatch);
   run_corrected(true,1,1,Recovery::ActivationFailed);
   run_corrected(true,1,2,Recovery::ActivationFailed);
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3);
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3,
+                valid_config.anchor_path);
+  run_corrected(true,1,0,Recovery::ActivationFailed,false,false,false,nullptr,3,outbox_path);
   run_corrected(true,1,0,Recovery::Ready,false,false,true);
   const auto moved_checkpoint=dir/"unavailable-correction.gtr";
   std::filesystem::rename(correction_checkpoint_path,moved_checkpoint);
@@ -519,6 +538,7 @@ int main() {
   run_corrected(true,1,0,Recovery::Ready,false,false,true);
   run_corrected(true,1,0,Recovery::Ready,true);
   run_corrected(true,1,0,Recovery::Ready,false,true);
+  run_corrected(true,1,0,Recovery::Ready,false,false,false,nullptr,5);
   {
     execution::ExecutionIngressJournal ingress(
         ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
