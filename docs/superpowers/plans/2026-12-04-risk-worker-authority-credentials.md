@@ -238,8 +238,10 @@ instead of adding a second mutation path or a correction-specific owner queue.
   submission, handling the completion and querying Position on the owner.
   It requires a successful GTC2 write and sync on the same non-owner TID,
   and checks that an injected owner open is detected. Actual Linux traces
-  passed on Ubuntu Debug and Release for the trace change. Repeat
-  this step on the final combined PR head.
+  passed on Ubuntu Debug and Release for the trace change. The live fill
+  fixture additionally brackets the causal owner through an applied fill
+  and a Position query, requiring an ordered write and sync for both GRK
+  and OMJ on one non-owner TID. Repeat these steps on the combined PR head.
 
 ### Final audit
 

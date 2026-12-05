@@ -92,6 +92,23 @@ class TraceParserTest(unittest.TestCase):
         ])
         require_worker_journal_io([owner, writer, syncer], owner, "group.gtc", True)
 
+    def test_fill_journals_require_writes_then_syncs_on_one_worker(self):
+        owner = self.trace(101, [])
+        risk = ['write(3</tmp/example/live-fill.grk>, "frame", 5) = 5',
+                "fsync(3</tmp/example/live-fill.grk>) = 0"]
+        oms = ['pwrite64(4</tmp/example/live-fill.omj>, "frame", 5, 0) = 5',
+               "fdatasync(4</tmp/example/live-fill.omj>) = 0"]
+        worker = self.trace(102, risk + oms)
+        other = self.trace(103, oms)
+        journals = ("live-fill.grk", "live-fill.omj")
+        require_worker_journal_io([owner, worker, other], owner, journals, True)
+        worker = self.trace(102, risk)
+        with self.assertRaisesRegex(TraceViolation, "one non-owner TID"):
+            require_worker_journal_io([owner, worker, other], owner, journals, True)
+        worker = self.trace(102, risk + list(reversed(oms)))
+        with self.assertRaisesRegex(TraceViolation, "write and sync"):
+            require_worker_journal_io([owner, worker], owner, journals, True)
+
     def test_injected_open_matches_only_open_syscalls(self):
         self.assertTrue(is_injected_open('openat(AT_FDCWD, "/dev/null", O_RDONLY) = 3'))
         self.assertTrue(is_injected_open('open("/dev/null", O_RDONLY) = 3'))

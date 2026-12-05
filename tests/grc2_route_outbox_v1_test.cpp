@@ -186,7 +186,7 @@ public:
   }
 };
 template<typename Action>
-auto trace_live_correction(bool enabled,std::string_view label,Action action,
+auto trace_risk_owner(bool enabled,std::string_view label,Action action,
                            bool inject=false) {
   if (!enabled) return action();
   const auto begin="GTRADER_RISK_BEGIN:"+std::string(label)+"\n";
@@ -827,6 +827,30 @@ resume_causal_execution_flow(
            loop.last_completion()->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
            !loop.last_completion()->fill && !loop.last_completion()->projection &&
            projection.applied_cut()->source.prefix.sequence==2);
+  }
+  const bool trace_fill=verify_durable_fill && fill_fixture==DurableFillFixture::Complete &&
+      std::getenv("GTRADER_TRACE_DURABLE_RISK");
+  if (trace_fill) {
+    assert(trace_risk_owner(true,"live_fill_owner",[&] {
+      assert(loop.try_submit(new_event)==Submit::Accepted);
+      return wait_for<bool>([&]() -> std::optional<bool> {
+        assert(loop.tick().status!=Tick::Faulted);
+        return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
+      },false);
+    },true));
+    const auto queried=trace_risk_owner(true,"live_fill_query",[&] {
+      return gate.query_position({1,10,99});
+    });
+    const auto& completed=loop.last_completion();
+    assert(completed && completed->fill && completed->fill->execution_id==604 &&
+           completed->projection && completed->projection->status==ApplyIngressStatusV1::Applied &&
+           queried.snapshot && queried.snapshot->position_lots==8 &&
+           queried.snapshot->applied_ingress_cut.source.prefix.sequence==3);
+    // Stop before another journal operation can provide worker write evidence.
+    storage.stop();
+    gateway.stop();
+    assert(storage.unresolved().empty() && evidence);
+    return *evidence;
   }
   assert(loop.try_submit(new_event)==Submit::Accepted);
   if (revoke_fill) {
@@ -1699,6 +1723,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           durable_fill ? &config.make_recovered_evidence_verifiers : nullptr,fill_fixture);
       assert(!restarted.stop());
       assert(!config.route->recovered_history->writer_active());
+      if (corrected_fill && std::getenv("GTRADER_TRACE_DURABLE_RISK")) {
+        assert(restored && restored->source_cut().sequence==2);
+        reopened.reset();
+        std::filesystem::remove_all(dir);
+        return;
+      }
       if (missing_hold || exhausted) {
         assert(restored && restored->source_cut().sequence==2);
         reopened.reset();
@@ -2349,12 +2379,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             return recovered.correction_pending() ? std::optional{true} : std::nullopt;
           },!trace_correction);
         };
-        assert(trace_live_correction(trace_correction,"live_correction_submit",
+        assert(trace_risk_owner(trace_correction,"live_correction_submit",
                                      wait_for_submission,true));
         assert(recovered_gate.query_position({1,10,99}).status==Query::Pending);
         assert(recovered_gate.submit_correction(correction,token)==Submit::Backpressure);
         pause_worker.store(false,std::memory_order_release);
-        assert(trace_live_correction(trace_correction,"live_correction_complete",[&] {
+        assert(trace_risk_owner(trace_correction,"live_correction_complete",[&] {
           return wait_for<bool>([&]() -> std::optional<bool> {
             assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
             return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
@@ -2363,7 +2393,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         const auto applied=loop.last_completion()->projection;
         assert(applied && applied->status==Apply::Applied && applied->cut &&
                applied->cut->source.prefix.sequence==correction.producer_sequence);
-        const auto corrected=trace_live_correction(trace_correction,
+        const auto corrected=trace_risk_owner(trace_correction,
             "live_correction_query",[&] { return recovered_gate.query_position({1,10,99}); });
         assert(corrected.status==Query::Available && corrected.snapshot &&
                corrected.snapshot->position_lots==static_cast<std::int64_t>(successive ? 2 : corrected_lots) &&

@@ -76,20 +76,28 @@ def is_injected_open(line: str) -> bool:
     return re.match(r'^open(?:at|at2)?\(.*"/dev/null"', line) is not None
 
 
-def require_worker_journal_io(paths: list[Path], owner_tid: Path, journal: str,
+def require_worker_journal_io(paths: list[Path], owner_tid: Path,
+                              journals: str | tuple[str, ...],
                               require_write: bool = False) -> None:
-    descriptor = r"\d+<[^>]+/" + re.escape(journal) + r">"
-    sync = re.compile(r"^(?:fsync|fdatasync)\(" + descriptor + r"\)\s+=\s+0$", re.M)
-    write = re.compile(r"^(?:write|pwrite64)\(" + descriptor +
-                       r",.*\)\s+=\s+[1-9]\d*$", re.M)
+    names = (journals,) if isinstance(journals, str) else journals
+
+    def journal_covered(log: str, journal: str) -> bool:
+        descriptor = r"\d+<[^>]+/" + re.escape(journal) + r">"
+        sync = re.compile(r"^(?:fsync|fdatasync)\(" + descriptor + r"\)\s+=\s+0$", re.M)
+        if not require_write:
+            return sync.search(log) is not None
+        write = re.search(r"^(?:write|pwrite64)\(" + descriptor +
+                          r",.*\)\s+=\s+[1-9]\d*$", log, re.M)
+        return write is not None and sync.search(log, write.end()) is not None
+
     for path in paths:
         if path == owner_tid:
             continue
         log = path.read_text(errors="replace")
-        if sync.search(log) and (not require_write or write.search(log)):
+        if all(journal_covered(log, journal) for journal in names):
             return
     operation = "write and sync" if require_write else "sync"
-    raise TraceViolation(f"no successful {journal} {operation} on a non-owner TID")
+    raise TraceViolation(f"no successful {', '.join(names)} {operation} on one non-owner TID")
 
 
 def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
@@ -106,6 +114,13 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
             environment["GTRADER_TRACE_INJECT_RISK_IO"] = "1"
         else:
             environment.pop("GTRADER_TRACE_INJECT_RISK_IO", None)
+        expected_windows = EXPECTED_WINDOWS.get(binary.name)
+        if expected_windows is None:
+            raise TraceViolation(f"unknown fixture binary: {binary.name}")
+        live_fill = (binary.name == "gtrader_grc2_route_outbox_v1_test" and
+                     fixture_args[:1] == ["owner-loop-durable-fill"])
+        if live_fill:
+            expected_windows = {"live_fill_owner", "live_fill_query"}
         fixture_args = [str(binary), *fixture_args]
         if binary.name in {
             "gtrader_current_retirement_view_test",
@@ -113,12 +128,14 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
         }:
             fixture_args.append("--trace-owner-window")
         trace_filter = "trace=%file,%desc"
-        correction_journal = {
-            "gtrader_causal_recovery_v1_test": "correction.gtc",
-            "gtrader_grc2_route_outbox_v1_test": "group.gtc",
-        }.get(binary.name)
+        journals = {
+            "gtrader_causal_recovery_v1_test": ("correction.gtc",),
+            "gtrader_grc2_route_outbox_v1_test": ("group.gtc",),
+        }.get(binary.name, ())
+        if live_fill:
+            journals = ("live-fill.grk", "live-fill.omj")
         trace_options = []
-        if correction_journal:
+        if journals:
             trace_filter += ",futex,clock_nanosleep,nanosleep,sched_yield,wait4,waitid"
             trace_options.append("-y")
         result = subprocess.run(
@@ -130,14 +147,11 @@ def run(binary: Path, inject: bool, fixture_args: list[str]) -> int:
         if result.returncode:
             raise TraceViolation(f"fixture/strace exit {result.returncode}: "
                                  f"{result.stderr[-1000:]}")
-        expected_windows = EXPECTED_WINDOWS.get(binary.name)
-        if expected_windows is None:
-            raise TraceViolation(f"unknown fixture binary: {binary.name}")
         paths = sorted(prefix.parent.glob("trace.*"))
         owner_tid, violation = inspect(paths, expected_windows)
-        if correction_journal:
-            require_worker_journal_io(paths, owner_tid, correction_journal,
-                                      require_write=binary.name=="gtrader_grc2_route_outbox_v1_test")
+        if journals:
+            require_worker_journal_io(paths, owner_tid, journals,
+                                      require_write=binary.name == "gtrader_grc2_route_outbox_v1_test")
         if inject:
             if not violation or not is_injected_open(violation[1]):
                 raise TraceViolation("injected open was not detected in owner window")
