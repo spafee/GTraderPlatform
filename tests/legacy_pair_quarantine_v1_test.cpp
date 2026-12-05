@@ -261,6 +261,81 @@ int main() {
         inventory_path);
     assert(!competing_reader.healthy());
   }
+  const auto writer_mutation_path=directory/"writer-mutation.lpq";
+  const auto third_pair_path=directory/"legacy-third.gtb";
+  std::filesystem::copy_file(inventory_path,writer_mutation_path);
+  std::filesystem::copy_file(pair_v2_path,third_pair_path);
+  {
+    execution_flow::LegacyPairQuarantineV1 writer(writer_mutation_path);
+    assert(writer.healthy() && writer.entries().size()==2);
+    const auto original_size=std::filesystem::file_size(writer_mutation_path);
+    const int fd=::open(writer_mutation_path.c_str(),O_WRONLY|O_CLOEXEC);
+    assert(fd>=0);
+    const char changed=static_cast<char>(inventory_bytes[12]^1);
+    assert(::pwrite(fd,&changed,1,12)==1);
+    assert(::fsync(fd)==0);
+    ::close(fd);
+    assert(writer.quarantine(third_pair_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::IoError);
+    assert(!writer.healthy() && writer.entries().size()==2);
+    assert(std::filesystem::file_size(writer_mutation_path)==original_size);
+  }
+  for (const auto& pair:{pair_v2_path,third_pair_path}) {
+    const auto late_inventory=directory/(pair.stem().string()+"-late-mutation.lpq");
+    std::filesystem::copy_file(inventory_path,late_inventory);
+    const auto original_size=std::filesystem::file_size(late_inventory);
+    bool mutated=false;
+    execution_flow::LegacyPairQuarantineV1 writer(late_inventory,{},[&] {
+      const int fd=::open(late_inventory.c_str(),O_WRONLY|O_CLOEXEC);
+      assert(fd>=0);
+      const char changed=static_cast<char>(inventory_bytes[12]^1);
+      assert(::pwrite(fd,&changed,1,12)==1 && ::fsync(fd)==0);
+      assert(::close(fd)==0);
+      mutated=true;
+    });
+    assert(writer.healthy());
+    assert(writer.quarantine(pair)==execution_flow::LegacyPairQuarantineStatusV1::IoError);
+    assert(mutated && !writer.healthy() && writer.entries().size()==2);
+    assert(std::filesystem::file_size(late_inventory)==original_size);
+  }
+  for (const auto& pair:{pair_v2_path,third_pair_path}) {
+    const auto inventory_copy=directory/(pair.stem().string()+"-source-race.lpq");
+    const auto displaced=directory/"displaced-at-decision.gtb";
+    std::filesystem::copy_file(inventory_path,inventory_copy);
+    const auto original_size=std::filesystem::file_size(inventory_copy);
+    {
+      execution_flow::LegacyPairQuarantineV1 writer(inventory_copy,{},[&] {
+        std::filesystem::rename(pair,displaced);
+        std::filesystem::copy_file(displaced,pair);
+      });
+      assert(writer.healthy());
+      assert(writer.quarantine(pair)==
+             execution_flow::LegacyPairQuarantineStatusV1::IdentityChanged);
+      assert(writer.entries().size()==2);
+      assert(std::filesystem::file_size(inventory_copy)==original_size);
+    }
+    assert(std::filesystem::remove(pair));
+    std::filesystem::rename(displaced,pair);
+    execution_flow::LegacyPairQuarantineReaderV1 restored(inventory_copy);
+    assert(restored.healthy() && restored.entries().size()==2);
+  }
+  {
+    const auto inventory_copy=directory/"retained-source-race.lpq";
+    const auto displaced=directory/"displaced-retained.gtb";
+    std::filesystem::copy_file(inventory_path,inventory_copy);
+    const auto original_size=std::filesystem::file_size(inventory_copy);
+    execution_flow::LegacyPairQuarantineV1 writer(inventory_copy,{},[&] {
+      std::filesystem::rename(pair_path,displaced);
+      std::filesystem::copy_file(displaced,pair_path);
+    });
+    assert(writer.healthy());
+    assert(writer.quarantine(third_pair_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::IoError);
+    assert(!writer.healthy() && writer.entries().size()==2);
+    assert(std::filesystem::file_size(inventory_copy)==original_size);
+    assert(std::filesystem::remove(pair_path));
+    std::filesystem::rename(displaced,pair_path);
+  }
   const auto duplicate_inventory_path=directory/"duplicate-inventory.lpq";
   {
     std::ofstream duplicate(duplicate_inventory_path,std::ios::binary);

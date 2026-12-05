@@ -170,6 +170,19 @@ int main() {
     ++wrong_prefix.byte_size;
     assert(!risk.verified_cancel_binding(cancel,oms,ingress,stream,
         *cancel_file,wrong_prefix));
+    for (const auto& path:{oms_path,risk_path}) {
+      const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+      char saved{};
+      assert(fd>=0 && ::pread(fd,&saved,1,12)==1);
+      const char changed=static_cast<char>(saved^1);
+      assert(::pwrite(fd,&changed,1,12)==1 && ::fsync(fd)==0);
+      const bool accepted=risk.verified_cancel_binding(cancel,oms,ingress,stream,
+          *cancel_file,*cancel_prefix).has_value();
+      assert(::pwrite(fd,&saved,1,12)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+      assert(!accepted);
+      assert(risk.verified_cancel_binding(cancel,oms,ingress,stream,
+          *cancel_file,*cancel_prefix));
+    }
     {
       oms::DurableReservationLedger wrong_oms(wrong_oms_path);
       assert(wrong_oms.healthy() && !risk.oms_consistent(wrong_oms));
