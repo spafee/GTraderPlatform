@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -339,6 +340,169 @@ void test_new_pair_binding_requires_durable_route_proof() {
   }
 }
 
+void test_legacy_pair_requires_independent_route_after_restart() {
+  using namespace execution;
+  using namespace execution_flow;
+  for (const bool single_source : {true,false}) {
+    char pattern[]="/tmp/gtrader-legacy-pair-proof-XXXXXX";
+    assert(::mkdtemp(pattern));
+    const std::filesystem::path dir(pattern);
+    const auto gtb=dir/"legacy.gtb";
+    const auto gir=dir/"owner.gir";
+    const auto omj=dir/"orders.oms";
+    const auto bp=dir/"buy.gtw",sp=dir/"sell.gtw";
+    const IngressStreamV1 buy_stream{1,90,7,42};
+    const IngressStreamV1 sell_stream=single_source ? buy_stream :
+        IngressStreamV1{1,91,7,43};
+    const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
+        contracts::Side::Buy,110,80,3101};
+    const contracts::ExecutionIntentV1 sell{102,1,20,502,7,99,
+        contracts::Side::Sell,90,60,3102};
+    const auto proposal=crossing::propose(buy,sell,{5,{{1,10,20,7,99}}},
+        {7,99,100,11,5},{90,1,99,45,1,5,6,1});
+    assert(proposal.proposal);
+    const AdmittedPairV1 admitted{*proposal.proposal,1001,1,1002,1,5001,5002};
+    const TradeReportV1 buy_fill{{1,1,7,90,1,800,9001,1},501,1001,1,10,
+        4001,7,99,contracts::Side::Buy,30,100};
+    const TradeReportV1 sell_fill{{2,1,7,sell_stream.producer_id,
+        single_source ? 2U : 1U,800,9001,1},502,1002,1,20,
+        4001,7,99,contracts::Side::Sell,30,100};
+    const auto admit=[](const TradeReportV1& report) {
+      return report.envelope.causation_id==9001;
+    };
+    const auto open_source=[&](const auto& path,const auto& stream,auto mode) {
+      auto ingress=std::make_unique<ExecutionIngressJournal>(
+          path,stream,std::function<int(int)>{},mode,
+          std::optional<IngressFileIdentityV1>{},admit);
+      if (mode==IngressOpenMode::CreateIfMissing)
+        assert(ingress->enable_strict_trade_admission());
+      assert(ingress->healthy() && ingress->strict_trade_admission_enabled());
+      return ingress;
+    };
+    PairBindingV3 evidence{{{admitted,runtime::identity_of(buy_fill.envelope),
+        runtime::identity_of(sell_fill.envelope),2},buy_stream.epoch,
+        sell_stream.epoch},9001};
+    const auto seed_orders=[](oms::DurableReservationLedger& orders) {
+      assert(orders.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==oms::Status::Ok);
+      assert(orders.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==oms::Status::Ok);
+      assert(orders.reserve_pair(1,1,1001,1,1002,1,5001,5002,60)==oms::Status::Ok);
+    };
+    {
+      auto buy_wal=open_source(bp,buy_stream,IngressOpenMode::CreateIfMissing);
+      auto sell_wal=single_source ? nullptr :
+          open_source(sp,sell_stream,IngressOpenMode::CreateIfMissing);
+      auto& sell_ingress=sell_wal ? *sell_wal : *buy_wal;
+      DurableIngressSourceRegistry registry(dir/"sources.gts");
+      assert(registry.register_source(*buy_wal));
+      if (sell_wal) assert(registry.register_source(*sell_wal));
+      const auto source_cut=registry.capture_cut();
+      assert(source_cut);
+      evidence.source_registry_device=source_cut->device;
+      evidence.source_registry_inode=source_cut->inode;
+      evidence.source_registry_bytes=source_cut->byte_size;
+      evidence.source_registry_crc32=source_cut->prefix_crc32;
+      evidence.source_registry_count=source_cut->sources.size();
+      oms::DurableReservationLedger orders(omj);
+      seed_orders(orders);
+      ems::DurableInternalPairRouteOwnerV1 route(gir);
+      assert(route.accept(evidence,orders,registry,*buy_wal,sell_ingress));
+      const auto route_cut=route.capture_cut();
+      assert(route_cut);
+      evidence.route_file_device=route_cut->device;
+      evidence.route_file_inode=route_cut->inode;
+      evidence.route_file_bytes=route_cut->byte_size;
+      evidence.route_file_crc32=route_cut->prefix_crc32;
+      assert(buy_wal->commit_raw_trade(buy_fill).status==IngressAppendStatus::RawDurable);
+      assert(buy_wal->classify_raw_trade().ack==AckLevel::BusinessApplied);
+      assert(sell_ingress.commit_raw_trade(sell_fill).status==IngressAppendStatus::RawDurable);
+      assert(sell_ingress.classify_raw_trade().ack==AckLevel::BusinessApplied);
+      auto legacy=single_source
+          ? std::make_unique<DurablePairRecovery>(gtb,evidence.scoped.pair)
+          : std::make_unique<DurablePairRecovery>(gtb,evidence.scoped);
+      assert(!legacy->verifies_legacy_checkpoint(
+          evidence,orders,*buy_wal,sell_ingress,registry,route.proof()));
+      const auto status=single_source ? legacy->reconcile(orders,*buy_wal) :
+          legacy->reconcile(orders,*buy_wal,sell_ingress);
+      assert(status==FlowStatus::Applied && legacy->checkpointed());
+    }
+
+    const auto old_pair=wal_bytes(gtb),old_oms=wal_bytes(omj);
+    auto buy_wal=open_source(bp,buy_stream,IngressOpenMode::RecoverExisting);
+    auto sell_wal=single_source ? nullptr :
+        open_source(sp,sell_stream,IngressOpenMode::RecoverExisting);
+    const auto& sell_ingress=sell_wal ? *sell_wal : *buy_wal;
+    DurableIngressSourceRegistry registry(dir/"sources.gts",
+        SourceRegistryOpenMode::RecoverExisting);
+    oms::DurableReservationLedger orders(omj);
+    DurablePairRecovery pair(gtb,std::nullopt,PairOpenMode::InspectExistingReadOnly);
+    ems::DurableInternalPairRouteOwnerV1 route(gir,
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(pair.version()==(single_source ? 1 : 2));
+    const auto verifies=[&](const PairBindingV3& proof,const auto& owner) -> bool {
+      return pair.verifies_legacy_checkpoint(
+          proof,orders,*buy_wal,sell_ingress,registry,owner.proof());
+    };
+    assert(verifies(evidence,route));
+    assert(verifies(evidence,route));
+    auto mismatched=evidence;
+    ++mismatched.scoped.pair.admitted.proposal.policy_version;
+    assert(!verifies(mismatched,route));
+    mismatched=evidence;
+    ++mismatched.scoped.sell_epoch;
+    assert(!verifies(mismatched,route));
+    ems::DurableInternalPairRouteOwnerV1 absent(dir/"missing.gir",
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(!verifies(evidence,absent));
+    std::filesystem::copy_file(gir,dir/"copied.gir");
+    ems::DurableInternalPairRouteOwnerV1 copied(dir/"copied.gir",
+        InternalPairRouteOpenModeV1::RecoverExisting);
+    assert(!verifies(evidence,copied));
+    const auto reject_changed_journal=[&](const auto& path,const auto& bytes) {
+      const int descriptor=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+      assert(descriptor>=0);
+      const auto offset=static_cast<off_t>(bytes.size()-1);
+      const auto changed=static_cast<unsigned char>(bytes.back()^1);
+      assert(::pwrite(descriptor,&changed,1,offset)==1);
+      const bool matches=verifies(evidence,route);
+      assert(::pwrite(descriptor,&bytes.back(),1,offset)==1 && ::close(descriptor)==0);
+      return !matches;
+    };
+    assert(reject_changed_journal(gtb,old_pair));
+    assert(reject_changed_journal(omj,old_oms));
+    const auto displaced=dir/"held.oms";
+    std::filesystem::rename(omj,displaced);
+    std::filesystem::copy_file(displaced,omj);
+    assert(!verifies(evidence,route));
+    std::filesystem::remove(omj);
+    std::filesystem::rename(displaced,omj);
+    assert(verifies(evidence,route));
+    assert(wal_bytes(gtb)==old_pair && wal_bytes(omj)==old_oms);
+    assert(orders.snapshot(1,1001)->executed==30 &&
+           orders.snapshot(1,1002)->executed==30);
+
+    const auto different_omj=dir/"different.oms";
+    oms::DurableReservationLedger different(different_omj);
+    seed_orders(different);
+    const auto original_command=evidence.scoped.pair.command_id;
+    assert(different.apply_pair_fill(3,1,5001,5002,
+        buy_fill.execution_id,sell_fill.execution_id,30)==oms::Status::Ok);
+    const auto verify_different=[&] {
+      return pair.verifies_legacy_checkpoint(
+          evidence,different,*buy_wal,sell_ingress,registry,route.proof());
+    };
+    auto different_bytes=wal_bytes(different_omj);
+    assert(!verify_different() && wal_bytes(different_omj)==different_bytes);
+    assert(different.reserve_external(original_command,1,1001,1,6001,200)==
+           oms::Status::NoCapacity);
+    assert(different.command_id_used(1,original_command)==std::optional(true));
+    different_bytes=wal_bytes(different_omj);
+    assert(!verify_different() && wal_bytes(different_omj)==different_bytes);
+    assert(different.reserve_external(original_command,1,1001,1,6001,200)==
+           oms::Status::NoCapacity);
+    std::filesystem::remove_all(dir);
+  }
+}
+
 void test_route_aware_registered_directory_restart() {
   using namespace execution;
   using namespace execution_flow;
@@ -587,6 +751,7 @@ void test_internal_pair_rejects_v9_external_evidence() {
 
 int main() {
   test_new_pair_binding_requires_durable_route_proof();
+  test_legacy_pair_requires_independent_route_after_restart();
   test_route_aware_registered_directory_restart();
   test_confirmed_pair_rechecks_v8_authority();
   test_confirmed_external_rechecks_v8_authority();
