@@ -1723,6 +1723,58 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
   return status==RiskCorrectionStatusV1::Applied ||
          status==RiskCorrectionStatusV1::Replay;
 }
+bool DurableQuantityRiskLedgerV1::correction_eligible(
+    std::uint64_t token,const execution::TradeReportV1& original,
+    const execution::ExecutionCorrectionV2& correction,
+    std::uint64_t oms_command_id,const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& original_ingress) const {
+  if (runtime::HotPathIoScopeV1::active()) return false;
+  const auto risk_cut=journal_position();
+  const auto oms_cut=oms.validated_journal_cut();
+  if (!risk_cut || !oms_cut ||
+      !correction_eligible(token,original,correction,oms_command_id))
+    return false;
+  const auto fill=fill_bindings_.find(report_key(original));
+  const auto admission=ledger_.active_.find(token);
+  const auto file=original_ingress.file_identity();
+  const auto source_cut=original_ingress.validated_wal_cut();
+  if (fill==fill_bindings_.end() || admission==ledger_.active_.end() ||
+      !file || !source_cut || file->device!=fill->second[20] ||
+      file->inode!=fill->second[21] ||
+      !same_stream(original_ingress.stream(),original,fill->second[19]) ||
+      !original_ingress.durable_report_matches(original)) return false;
+  const auto source_registered=std::any_of(registry_.sources().begin(),
+      registry_.sources().end(),[&](const auto& source) {
+        return source.path==original_ingress.path() &&
+            source.device==file->device && source.inode==file->inode;
+      });
+  if (!source_registered ||
+      oms.command_matches_external_fill(
+          original.envelope.tenant_id,fill->second[23],original.venue_id,
+          original.venue_session_id,admission->second.reservation_id,
+          original.execution_id,original.quantity_lots)!=true ||
+      oms.external_fill_order_match(
+          original.envelope.tenant_id,original.venue_id,
+          original.venue_session_id,original.execution_id,original.order_id,
+          original.order_revision,original.account_id,original.instrument_id,
+          original.side)!=true) return false;
+  const auto tenant=original.envelope.tenant_id;
+  const auto used=oms.command_id_used(tenant,oms_command_id);
+  if (!used) return false;
+  if (*used) {
+    const bool exact=correction.replacement
+        ? oms.external_replacement_recorded(oms_command_id,tenant,
+              original.venue_id,original.venue_session_id,original.execution_id,
+              correction.correction_id,original.quantity_lots,
+              original.price_ticks,*correction.replacement)
+        : oms.external_reverse_command_recorded(oms_command_id,tenant,
+              original.venue_id,original.venue_session_id,original.execution_id,
+              correction.correction_id,original.quantity_lots);
+    if (!exact) return false;
+  }
+  return original_ingress.observed_wal_matches_disk(*source_cut) &&
+      oms.validated_journal_cut()==oms_cut && journal_position()==risk_cut;
+}
 bool DurableQuantityRiskLedgerV1::baseline_matches() const {
   if (!baseline_) return true;
   const auto& saved=*baseline_;

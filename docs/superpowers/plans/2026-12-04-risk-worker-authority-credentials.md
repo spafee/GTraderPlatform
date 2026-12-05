@@ -160,6 +160,12 @@ instead of adding a second mutation path or a correction-specific owner queue.
   verified route, existing OMS hold identity and durable fill reconciler. Test
   rejection for an owner-only fill and a mismatched original source. Verify
   that sibling source validation leaves its writer lock available.
+  The strict reconciler now checks the exact GRK2/OMJ original fill command,
+  order and registered WAL before recording a pending correction. It rejects
+  unrelated used correction commands and accepts an exact durable replay.
+  Historical callers can still use the existing reconciler when the original
+  OMS fill and the Risk registration used different command IDs. Fresh routed
+  fill integration and the runtime worker caller remain open.
 - [ ] In the existing durable verifier factory and
   `partition_storage_owner_v1.cpp`, add a worker-only correction operation
   that binds an authorized correction to the exact original fill and the

@@ -13,6 +13,30 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile(
     execution_flow::DurableCorrectionRecoveryV2& recovery,
     std::uint64_t token,const execution::TradeReportV1& original,
     const execution::ExecutionCorrectionV2& event) {
+  return reconcile_impl(risk,oms,original_ingress,correction_ingress,
+                        corrections,recovery,token,original,event,false);
+}
+
+CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile_verified(
+    DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& original_ingress,
+    const execution::ExecutionIngressJournal& correction_ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    execution_flow::DurableCorrectionRecoveryV2& recovery,
+    std::uint64_t token,const execution::TradeReportV1& original,
+    const execution::ExecutionCorrectionV2& event) {
+  return reconcile_impl(risk,oms,original_ingress,correction_ingress,
+                        corrections,recovery,token,original,event,true);
+}
+
+CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile_impl(
+    DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& original_ingress,
+    const execution::ExecutionIngressJournal& correction_ingress,
+    const execution::DurableCorrectionJournalV2& corrections,
+    execution_flow::DurableCorrectionRecoveryV2& recovery,
+    std::uint64_t token,const execution::TradeReportV1& original,
+    const execution::ExecutionCorrectionV2& event,bool verify_original_command) {
   using Flow=execution_flow::CorrectionFlowStatusV2;
   using Result=CorrectionReconcileStatusV1;
   if (runtime::HotPathIoScopeV1::active())
@@ -23,9 +47,13 @@ CorrectionReconcileStatusV1 ExternalCorrectionReconcilerV1::reconcile(
   if (binding.target.tie()!=event.target.tie() ||
       binding.original_source.tie()!=event.target_source_key.tie() ||
       binding.correction_source.tie()!=event.source_key.tie() ||
-      binding.correction_id!=event.correction_id ||
-      !risk.correction_eligible(token,original,event,
-                                binding.oms_command_id))
+      binding.correction_id!=event.correction_id)
+    return Result::Conflict;
+  const bool eligible=verify_original_command
+      ? risk.correction_eligible(token,original,event,binding.oms_command_id,
+                                oms,original_ingress)
+      : risk.correction_eligible(token,original,event,binding.oms_command_id);
+  if (!eligible)
     return Result::Conflict;
   const auto& raw=correction_ingress.raw_corrections();
   const auto raw_found=std::find_if(raw.begin(),raw.end(),

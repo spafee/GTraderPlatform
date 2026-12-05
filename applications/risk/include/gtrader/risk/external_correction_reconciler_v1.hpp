@@ -13,8 +13,27 @@ enum class CorrectionReconcileStatusV1 : std::uint8_t {
 // Offline sequencing only: raw correction, GTC2, OMS/GTR2, then GRK2.
 // It does not acknowledge a venue event or certify a complete source cut.
 class ExternalCorrectionReconcilerV1 {
+  [[nodiscard]] static CorrectionReconcileStatusV1 reconcile_impl(
+      DurableQuantityRiskLedgerV1& risk,oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& original_ingress,
+      const execution::ExecutionIngressJournal& correction_ingress,
+      const execution::DurableCorrectionJournalV2& corrections,
+      execution_flow::DurableCorrectionRecoveryV2& recovery,
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& event,bool verify_original_command);
 public:
   [[nodiscard]] static CorrectionReconcileStatusV1 reconcile(
+      DurableQuantityRiskLedgerV1& risk,
+      oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& original_ingress,
+      const execution::ExecutionIngressJournal& correction_ingress,
+      const execution::DurableCorrectionJournalV2& corrections,
+      execution_flow::DurableCorrectionRecoveryV2& recovery,
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& event);
+  // Use for new owner credentials that require the original OMS fill command
+  // to match the exact command recorded by durable Risk.
+  [[nodiscard]] static CorrectionReconcileStatusV1 reconcile_verified(
       DurableQuantityRiskLedgerV1& risk,
       oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& original_ingress,

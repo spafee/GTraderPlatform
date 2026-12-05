@@ -306,6 +306,14 @@ public:
       std::uint64_t token,const execution::TradeReportV1& original,
       const execution::ExecutionCorrectionV2& correction,
       std::uint64_t oms_command_id) const;
+  // Worker preflight for a correction whose original fill must already have
+  // converged to the exact successful OMS command recorded by Risk.
+  [[nodiscard]] bool correction_eligible(
+      std::uint64_t token,const execution::TradeReportV1& original,
+      const execution::ExecutionCorrectionV2& correction,
+      std::uint64_t oms_command_id,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& original_ingress) const;
   // Fsync a conservative admission barrier before OMS/GTR2 may advance.
   [[nodiscard]] bool register_pending_correction(
       std::uint64_t token,const execution::TradeReportV1& original,

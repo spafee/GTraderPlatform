@@ -425,7 +425,7 @@ int main() {
     assert(correction_binding);
     execution_flow::DurableCorrectionRecoveryV2 correction_checkpoint(
         correction_checkpoint_path,*correction_binding);
-    assert(risk::ExternalCorrectionReconcilerV1::reconcile(
+    assert(risk::ExternalCorrectionReconcilerV1::reconcile_verified(
         risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
         *original,reverse)==risk::CorrectionReconcileStatusV1::Applied);
     assert(ingress.classify_raw_correction(reverse,corrections)==
