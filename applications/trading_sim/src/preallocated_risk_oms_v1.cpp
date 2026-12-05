@@ -733,6 +733,11 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
   const auto previous=slot.effective_lots;
   auto& view=orders_[order_slot].view;
   const auto& position=positions_[position_slot];
+  if (view.executed<previous)
+    return reject(CorrectionApplyStatusV1::ScopeMismatch);
+  const auto other_executed=view.executed-previous;
+  if (effective>order.lots || other_executed>order.lots-effective)
+    return reject(CorrectionApplyStatusV1::AuthorizedQuantityExceeded);
   if (effective>previous) {
     const auto increase=effective-previous;
     const auto from_active=std::min(increase,hold.view.lots);

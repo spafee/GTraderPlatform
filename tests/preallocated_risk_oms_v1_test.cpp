@@ -566,6 +566,14 @@ int main() {
   replace.source_key={1,90,7,42,51};
   replace.replacement=contracts::ReplacementTradeV2{
       10,99,contracts::Side::Buy,901,1,3,90};
+  auto over_authorized=replace;
+  over_authorized.replacement->quantity_lots=5;
+  assert(replaced.prepare_correction(over_authorized).status()==
+         trading_sim::CorrectionApplyStatusV1::AuthorizedQuantityExceeded);
+  assert(replaced.reserved_lots({1,10,99})==2);
+  assert(replaced.hold_view(1,801)->lots==2);
+  assert(replaced.order_view(1,901)->executed==2);
+  assert(replaced.position_lots(1,10,99)==2);
   assert(replaced.apply_correction(replaced.prepare_correction(replace))==
          trading_sim::CorrectionApplyStatusV1::Applied);
   assert(replaced.reserved_lots({1,10,99})==1);

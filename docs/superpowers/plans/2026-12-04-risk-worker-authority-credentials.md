@@ -97,7 +97,8 @@ Reverse and Replace deltas against active or confirmed-cancel liability, and
 rejects stale prepared values, duplicate/conflicting identities, wrong source
 epochs, and later revisions. The owner apply path allocates no memory. Focused
 Debug tests pass for Reverse/Replace, cancelled-hold restoration, replay,
-conflict, wrong source, old revision, stale preflight, and owner-thread access.
+conflict, wrong source, old revision, over-authorized replacement, stale
+preflight, and owner-thread access.
 
 This is only the volatile owner projection. The GRC2 worker and startup recovery
 still reject or do not carry correction credentials, and durable Risk/OMS

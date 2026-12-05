@@ -54,7 +54,7 @@ enum class CancelApplyStatusV1 : std::uint8_t {
 };
 enum class CorrectionApplyStatusV1 : std::uint8_t {
   Ready,Applied,Replay,Invalid,WrongThread,StalePrepared,MissingExecution,
-  ScopeMismatch,
+  ScopeMismatch,AuthorizedQuantityExceeded,
   IdempotencyConflict,OldRevision,Overfill,Backpressure,ArithmeticOverflow
 };
 
