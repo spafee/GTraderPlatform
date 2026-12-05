@@ -69,12 +69,18 @@ struct ResolveIngressResultV1 {
 // owns the Outbox WAL. resolve() may check the file and must never be called
 // from the business owner or inside HotPathIoScopeV1.
 class BackgroundIngressResolverV1 {
+  friend class AsyncPartitionStorageOwnerV1;
+  friend class CausalRecoveryV1;
   const ems::DurableGrc1RouteOutboxV1* outbox_{};
   const Grc2RouteOutboxV1* grc2_outbox_{};
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
   CancelEvidenceVerifierV1 cancel_verifier_;
   std::thread::id thread_;
+  [[nodiscard]] ResolveIngressResultV1 resolve_impl(
+      const execution::AsyncIngressCompletionV1& completion,bool recovery) const;
+  [[nodiscard]] ResolveIngressResultV1 resolve_recovered(
+      const execution::AsyncIngressCompletionV1& completion) const;
 public:
   explicit BackgroundIngressResolverV1(
       const ems::DurableGrc1RouteOutboxV1& outbox,
@@ -135,6 +141,7 @@ class AppliedIngressProjectionV1 {
   bool authority_revoked_{};
   std::optional<ResolvedIngressEventV1> last_;
   bool recovering_{};
+  std::optional<execution::IngressClassifiedPrefixCutV1> recovery_group_;
   [[nodiscard]] bool begin_recovery() noexcept;
   [[nodiscard]] bool finish_recovery(
       const trading_sim::Grc2IngressCutV1& final_cut) noexcept;

@@ -780,8 +780,6 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto& cut=recovered_source_cuts_[index];
       const auto proof=correction_verifier(correction);
       const auto visibility=ingress.validated_correction_visibility_cut(correction);
-      // This recovery path has one durable cut per event. A group sharing
-      // one cut is rejected until the owner can replay the whole group.
       if (!proof || !visibility || !proof->risk_token || !proof->oms_command_id ||
           proof->source_file.device!=cut.file.device ||
           proof->source_file.inode!=cut.file.inode ||
@@ -828,8 +826,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       }
       while (cut_it!=classified_cuts->end() &&
              cut_it->sequence<envelope.producer_sequence) ++cut_it;
-      if (cut_it==classified_cuts->end() ||
-          cut_it->sequence!=envelope.producer_sequence) {
+      if (cut_it==classified_cuts->end()) {
         start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
@@ -850,11 +847,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         correction_indices.push_back(i);
       }
       if (recovered_ingress_[i].cancel) {
-        const auto resolved=cancel_resolver.resolve(recovered_completion(
+        const auto resolved=cancel_resolver.resolve_recovered(recovered_completion(
             recovered_ingress_[i],recovered_source_cuts_.back()));
         const auto after_file=ingress.file_identity();
         const auto after_prefix=ingress.validated_classified_prefix_cut(
-            envelope.producer_sequence);
+            cut_it->sequence);
         if (resolved.status!=ResolveStatusV1::Resolved || !resolved.event ||
             !ingress.validated_wal_cut() ||
             !ingress.path_identity_matches() || !after_file || !after_prefix ||
@@ -1009,7 +1006,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           recovered_resolved_.push_back(*recovered_correction_resolved_[i]);
           continue;
         }
-        const auto result=resolver.resolve(recovered_completion(
+        const auto result=resolver.resolve_recovered(recovered_completion(
             recovered_ingress_[i],recovered_source_cuts_[i]));
         if (result.status!=ResolveStatusV1::Resolved || !result.event) {
           start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
@@ -1074,7 +1071,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             settlement_fills_.reserve(recovered_ingress_.size());
           for (std::size_t i=0;i<recovered_ingress_.size();++i) {
             if (recovered_correction_resolved_[i]) continue;
-            const auto fresh=resolver.resolve(recovered_completion(
+            const auto fresh=resolver.resolve_recovered(recovered_completion(
                 recovered_ingress_[i],recovered_source_cuts_[i]));
             if (fresh.status!=ResolveStatusV1::Resolved || !fresh.event ||
                 !fresh.event->same_authority(recovered_resolved_[i])) {

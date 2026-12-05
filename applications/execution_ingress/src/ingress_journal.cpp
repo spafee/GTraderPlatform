@@ -1891,10 +1891,7 @@ ExecutionIngressJournal::validated_correction_visibility_cut(
       !validated_classification_cut(event)) return std::nullopt;
   // A classified event may have no complete prefix at its own raw
   // sequence when a marker was committed after later raw events.
-  const auto boundary=complete_prefix_offsets_.lower_bound(
-      event.producer_sequence);
-  if (boundary==complete_prefix_offsets_.end()) return std::nullopt;
-  return validated_classified_prefix_cut(boundary->first);
+  return validated_first_complete_prefix_covering(event.producer_sequence);
 }
 std::optional<std::array<std::uint64_t,3>>
 ExecutionIngressJournal::observed_classification_cut(
@@ -2010,6 +2007,14 @@ ExecutionIngressJournal::validated_complete_prefix_cut() const {
        wal->first-found->second!=kV10FrameSize)) return std::nullopt;
   return IngressClassifiedPrefixCutV1{
       last_durable_sequence_,wal->first,wal->second};
+}
+std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_first_complete_prefix_covering(
+    std::uint64_t sequence) const {
+  if (!sequence || runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto boundary=complete_prefix_offsets_.lower_bound(sequence);
+  if (boundary==complete_prefix_offsets_.end()) return std::nullopt;
+  return validated_classified_prefix_cut(boundary->first);
 }
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_classified_prefix_cut(
