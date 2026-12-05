@@ -48,7 +48,8 @@ class Gro2WalV1 {
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   void recover();
   [[nodiscard]] bool append_frame(const Gro2RecordV1& record);
-  [[nodiscard]] bool bytes_match() const noexcept;
+  [[nodiscard]] bool bytes_match(
+      const Gro2FrameV1* appended=nullptr) const noexcept;
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
