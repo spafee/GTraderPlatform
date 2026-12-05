@@ -73,6 +73,19 @@ publication while operators reconcile the original evidence.
 
 ## Verification sequence
 
+Risk configuration opts into a dedicated LPM1 directory alongside the GTB
+and GIR1 directories and LPQ1 inventory. A missing disposition reports
+NeedsReconciliation. A corrupt, ambiguous, orphaned or unverified disposition
+keeps evidence unavailable. Both fill and cancel discovery, and the joined
+Position and Settlement publication path, must respect these results. The Risk
+scanner verifies the migrated pair against the same source snapshot as its
+V3 pair proofs and checks the inventory and all three directories again before
+exposing results. The joined publication rechecks those cuts after the final
+admission callbacks and requires the same cuts across checkpoint capture.
+A byte-identical LPM1 already stored at the correct key can be revalidated
+against its original GTB, LPQ1 and GIR1 identities. A replacement during a
+publish attempt changes the observed directory cut and blocks that attempt.
+
 1. Add read-only outcome verification and show it accepts both legacy formats
    with a real simulated EMS decision issued before the reports. Cover missing,
    mismatched and replaced route evidence, changed checkpoint bytes, missing

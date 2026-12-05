@@ -1,4 +1,5 @@
 #include <gtrader/crossing/crossing.hpp>
+#include <gtrader/crossing_recovery/joint_economic_handoff_v1.hpp>
 #include <gtrader/execution/ingress_journal.hpp>
 #include <gtrader/execution_flow/confirmed_pair.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
@@ -349,8 +350,12 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     char pattern[]="/tmp/gtrader-legacy-pair-proof-XXXXXX";
     assert(::mkdtemp(pattern));
     const std::filesystem::path dir(pattern);
-    const auto gtb=dir/"legacy.gtb";
-    const auto gir=dir/"owner.gir";
+    const auto pairs=dir/"pairs",routes=dir/"routes";
+    assert(std::filesystem::create_directory(pairs));
+    assert(std::filesystem::create_directory(routes));
+    const auto gtb=pair_binding_path(pairs,1,2);
+    const auto gir=internal_pair_route_path(routes,1,9001);
+    const auto manifest_path=dir/"sources.gtm";
     const auto omj=dir/"orders.oms";
     const auto bp=dir/"buy.gtw",sp=dir/"sell.gtw";
     const IngressStreamV1 buy_stream{1,90,7,42};
@@ -399,6 +404,9 @@ void test_legacy_pair_requires_independent_route_after_restart() {
       DurableIngressSourceRegistry registry(dir/"sources.gts");
       assert(registry.register_source(*buy_wal));
       if (sell_wal) assert(registry.register_source(*sell_wal));
+      const auto streams=single_source ? std::vector{buy_stream} :
+          std::vector{buy_stream,sell_stream};
+      assert(DurableSourceManifestV1::publish(manifest_path,1,registry,streams));
       const auto source_cut=registry.capture_cut();
       assert(source_cut);
       evidence.source_registry_device=source_cut->device;
@@ -431,29 +439,42 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     }
 
     const auto old_pair=wal_bytes(gtb),old_oms=wal_bytes(omj);
+    const auto inventory_path=dir/"quarantine.lpq";
+    const auto migration_dir=dir/"migrations";
+    assert(std::filesystem::create_directory(migration_dir));
+    {
+      LegacyPairQuarantineV1 inventory(inventory_path);
+      assert(inventory.quarantine(gtb)==LegacyPairQuarantineStatusV1::Appended);
+    }
+    DurableIngressSourceRegistry registry(dir/"sources.gts",
+        SourceRegistryOpenMode::RecoverExisting);
+    const auto manifest=DurableSourceManifestV1::recover(manifest_path);
+    assert(manifest);
+    risk::DurableQuantityRiskLedgerV1 risk_ledger(dir/"risk.grk",*manifest,registry,
+        risk::RiskJournalOpenModeV1::CreateIfMissing,{},{},admit,
+        pairs,routes,inventory_path,migration_dir);
+    assert(risk_ledger.healthy());
     auto buy_wal=open_source(bp,buy_stream,IngressOpenMode::RecoverExisting);
     auto sell_wal=single_source ? nullptr :
         open_source(sp,sell_stream,IngressOpenMode::RecoverExisting);
     const auto& sell_ingress=sell_wal ? *sell_wal : *buy_wal;
-    DurableIngressSourceRegistry registry(dir/"sources.gts",
-        SourceRegistryOpenMode::RecoverExisting);
     oms::DurableReservationLedger orders(omj);
     DurablePairRecovery pair(gtb,std::nullopt,PairOpenMode::InspectExistingReadOnly);
-    ems::DurableInternalPairRouteOwnerV1 route(gir,
-        InternalPairRouteOpenModeV1::RecoverExisting);
+    auto route=std::make_unique<ems::DurableInternalPairRouteOwnerV1>(
+        gir,InternalPairRouteOpenModeV1::RecoverExisting);
     assert(pair.version()==(single_source ? 1 : 2));
     const auto verifies=[&](const PairBindingV3& proof,const auto& owner) -> bool {
       return pair.verifies_legacy_checkpoint(
           proof,orders,*buy_wal,sell_ingress,registry,owner.proof());
     };
-    assert(verifies(evidence,route));
-    assert(verifies(evidence,route));
+    assert(verifies(evidence,*route));
+    assert(verifies(evidence,*route));
     auto mismatched=evidence;
     ++mismatched.scoped.pair.admitted.proposal.policy_version;
-    assert(!verifies(mismatched,route));
+    assert(!verifies(mismatched,*route));
     mismatched=evidence;
     ++mismatched.scoped.sell_epoch;
-    assert(!verifies(mismatched,route));
+    assert(!verifies(mismatched,*route));
     ems::DurableInternalPairRouteOwnerV1 absent(dir/"missing.gir",
         InternalPairRouteOpenModeV1::RecoverExisting);
     assert(!verifies(evidence,absent));
@@ -467,7 +488,7 @@ void test_legacy_pair_requires_independent_route_after_restart() {
       const auto offset=static_cast<off_t>(bytes.size()-1);
       const auto changed=static_cast<unsigned char>(bytes.back()^1);
       assert(::pwrite(descriptor,&changed,1,offset)==1);
-      const bool matches=verifies(evidence,route);
+      const bool matches=verifies(evidence,*route);
       assert(::pwrite(descriptor,&bytes.back(),1,offset)==1 && ::close(descriptor)==0);
       return !matches;
     };
@@ -476,10 +497,10 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     const auto displaced=dir/"held.oms";
     std::filesystem::rename(omj,displaced);
     std::filesystem::copy_file(displaced,omj);
-    assert(!verifies(evidence,route));
+    assert(!verifies(evidence,*route));
     std::filesystem::remove(omj);
     std::filesystem::rename(displaced,omj);
-    assert(verifies(evidence,route));
+    assert(verifies(evidence,*route));
     assert(wal_bytes(gtb)==old_pair && wal_bytes(omj)==old_oms);
     assert(orders.snapshot(1,1001)->executed==30 &&
            orders.snapshot(1,1002)->executed==30);
@@ -492,7 +513,7 @@ void test_legacy_pair_requires_independent_route_after_restart() {
         buy_fill.execution_id,sell_fill.execution_id,30)==oms::Status::Ok);
     const auto verify_different=[&] {
       return pair.verifies_legacy_checkpoint(
-          evidence,different,*buy_wal,sell_ingress,registry,route.proof());
+          evidence,different,*buy_wal,sell_ingress,registry,route->proof());
     };
     auto different_bytes=wal_bytes(different_omj);
     assert(!verify_different() && wal_bytes(different_omj)==different_bytes);
@@ -504,21 +525,21 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     assert(different.reserve_external(original_command,1,1001,1,6001,200)==
            oms::Status::NoCapacity);
 
-    const auto inventory_path=dir/"quarantine.lpq";
-    const auto migration_dir=dir/"migrations";
-    assert(std::filesystem::create_directory(migration_dir));
-    {
-      LegacyPairQuarantineV1 inventory(inventory_path);
-      assert(inventory.quarantine(gtb)==LegacyPairQuarantineStatusV1::Appended);
-    }
     const auto initial_inventory=wal_bytes(inventory_path);
     LegacyPairQuarantineReaderV1 inventory(inventory_path);
+    std::vector<const ExecutionIngressJournal*> sources{buy_wal.get()};
+    if (sell_wal) sources.push_back(sell_wal.get());
+    using Discovery=risk::RiskSourceDiscoveryStatusV1;
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::NeedsReconciliation);
+    assert(!risk_ledger.discover_unreconciled(orders,sources));
+    assert(!risk_ledger.discover_unreconciled_cancels(orders,sources));
     using Migration=LegacyPairMigrationStatusV1;
     const auto publish=[&](const PairBindingV3& proof,const auto& backup,
                            const auto& sources,const auto& sync) {
       return persist_legacy_pair_migration(
           migration_dir,pair,sources,proof,backup,*buy_wal,sell_ingress,registry,
-          route.proof(),sync);
+          route->proof(),sync);
     };
     const auto recover=[&] {
       return recover_legacy_pair_migration(migration_dir,1,original_command);
@@ -549,9 +570,9 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     const auto recovered=recover();
     assert(recovered.status==Migration::Replay && recovered.record);
     assert(verifies_legacy_pair_migration(*recovered.record,pair,inventory,
-        orders,*buy_wal,sell_ingress,registry,route.proof()));
+        orders,*buy_wal,sell_ingress,registry,route->proof()));
     assert(!verifies_legacy_pair_migration(*recovered.record,pair,inventory,
-        different,*buy_wal,sell_ingress,registry,route.proof()));
+        different,*buy_wal,sell_ingress,registry,route->proof()));
     assert(publish(evidence,orders,inventory,no_sync_override)==Migration::Replay);
     const auto other_inventory_path=dir/"quarantine-copy.lpq";
     assert(std::filesystem::copy_file(inventory_path,other_inventory_path));
@@ -559,7 +580,7 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     assert(other_inventory.healthy());
     assert(publish(evidence,orders,other_inventory,no_sync_override)==Migration::Conflict);
     assert(!verifies_legacy_pair_migration(*recovered.record,pair,other_inventory,
-        orders,*buy_wal,sell_ingress,registry,route.proof()));
+        orders,*buy_wal,sell_ingress,registry,route->proof()));
     const auto original_record=wal_bytes(record_path);
     const int lpm=::open(record_path.c_str(),O_RDWR|O_CLOEXEC);
     assert(lpm>=0);
@@ -571,12 +592,12 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     const auto normal_dir=dir/"normal-migrations";
     assert(std::filesystem::create_directory(normal_dir));
     assert(persist_legacy_pair_migration(normal_dir,pair,inventory,evidence,
-        orders,*buy_wal,sell_ingress,registry,route.proof())==Migration::Published);
+        orders,*buy_wal,sell_ingress,registry,route->proof())==Migration::Published);
 
     std::size_t admissions{};
     admit_hook=[&] { ++admissions; };
     assert(verifies_legacy_pair_migration(*recovered.record,pair,inventory,
-        orders,*buy_wal,sell_ingress,registry,route.proof()));
+        orders,*buy_wal,sell_ingress,registry,route->proof()));
     const auto first_pass=admissions;
     assert(first_pass>0);
     admissions=0;
@@ -589,6 +610,101 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     admit_hook={};
     std::filesystem::rename(hidden,record_path);
     assert(recover().status==Migration::Replay);
+    route.reset();
+    const auto ready=risk_ledger.discover_unreconciled_sources(orders,sources);
+    assert(ready.status==Discovery::Ready && ready.pending_fills.empty() &&
+           ready.pending_cancels.empty() && ready.legacy_blockers.empty());
+    positions::DurablePositionCheckpointV2 checkpoint(dir/"position.gpc2",71);
+    const auto joint=crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk_ledger,orders,*manifest,registry,sources,checkpoint);
+    assert(joint && joint->migration_cut && joint->settlement.lines().size()==2);
+    for (const auto& line:joint->settlement.lines())
+      assert(line.effective_lots==30 && line.effective_price_ticks==100 &&
+             !line.correction);
+    const auto& position=joint->settlement.position_snapshot();
+    assert(position.position_lots(1,10,99)==30 &&
+           position.position_lots(1,20,99)==-30);
+    const auto abandoned=migration_dir/".lpm-pending-10-2";
+    { std::ofstream staged(abandoned); staged << "incomplete"; }
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::Ready);
+    std::filesystem::remove(abandoned);
+    std::filesystem::copy_file(record_path,migration_dir/"pair-1-3.lpm");
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::EvidenceUnavailable);
+    assert(!risk_ledger.discover_unreconciled_cancels(orders,sources));
+    std::filesystem::remove(migration_dir/"pair-1-3.lpm");
+    std::filesystem::rename(record_path,hidden);
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::NeedsReconciliation);
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk_ledger,orders,*manifest,registry,sources,checkpoint));
+    std::filesystem::rename(hidden,record_path);
+    const auto replay=crossing_recovery::JointEconomicHandoffV1::read(
+        risk_ledger,orders,*manifest,registry,sources,checkpoint);
+    assert(replay && replay->settlement.lines().size()==2 &&
+           replay->source_cuts==joint->source_cuts &&
+           replay->migration_cut && replay->migration_cut!=joint->migration_cut);
+    bool moved_before_publication=false;
+    positions::DurablePositionCheckpointV2 raced(dir/"raced.gpc2",72,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,
+        [&](int fd) {
+          if (!moved_before_publication) {
+            std::filesystem::rename(record_path,hidden);
+            moved_before_publication=true;
+          }
+          return ::fsync(fd);
+        });
+    assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk_ledger,orders,*manifest,registry,sources,raced));
+    assert(moved_before_publication);
+    std::filesystem::rename(hidden,record_path);
+    bool copied_before_publication=false;
+    positions::DurablePositionCheckpointV2 copied_evidence(dir/"copied-evidence.gpc2",73,
+        positions::PositionCheckpointOpenModeV2::CreateIfMissing,
+        [&](int fd) {
+          if (!copied_before_publication) {
+            std::filesystem::rename(record_path,hidden);
+            std::filesystem::copy_file(hidden,record_path);
+            copied_before_publication=true;
+          }
+          return ::fsync(fd);
+        });
+    assert(!crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk_ledger,orders,*manifest,registry,sources,copied_evidence));
+    assert(copied_before_publication);
+    std::filesystem::remove(record_path);
+    std::filesystem::rename(hidden,record_path);
+    admissions=0;
+    admit_hook=[&] { ++admissions; };
+    assert(crossing_recovery::JointEconomicHandoffV1::read(
+        risk_ledger,orders,*manifest,registry,sources,checkpoint));
+    const auto final_admission=admissions;
+    assert(final_admission>0);
+    admissions=0;
+    admit_hook=[&] {
+      if (++admissions==final_admission)
+        std::filesystem::rename(record_path,hidden);
+    };
+    assert(!crossing_recovery::JointEconomicHandoffV1::read(
+        risk_ledger,orders,*manifest,registry,sources,checkpoint));
+    admit_hook={};
+    assert(admissions==final_admission);
+    std::filesystem::rename(hidden,record_path);
+    const int oms_fd=::open(omj.c_str(),O_RDWR|O_CLOEXEC);
+    assert(oms_fd>=0);
+    const auto oms_offset=static_cast<off_t>(old_oms.size()-1);
+    const auto changed_oms=static_cast<unsigned char>(old_oms.back()^1);
+    admissions=0;
+    admit_hook=[&] {
+      if (++admissions==final_admission)
+        assert(::pwrite(oms_fd,&changed_oms,1,oms_offset)==1);
+    };
+    const auto stale_oms=crossing_recovery::JointEconomicHandoffV1::read(
+        risk_ledger,orders,*manifest,registry,sources,checkpoint);
+    admit_hook={};
+    assert(::pwrite(oms_fd,&old_oms.back(),1,oms_offset)==1 && ::close(oms_fd)==0);
+    assert(admissions==final_admission && !stale_oms);
     assert(wal_bytes(gtb)==old_pair && wal_bytes(omj)==old_oms &&
            wal_bytes(inventory_path)==initial_inventory);
     std::filesystem::remove_all(dir);

@@ -305,7 +305,7 @@ read_inventory_entries(int descriptor,std::uint64_t byte_size) {
 LegacyPairQuarantineReaderV1::LegacyPairQuarantineReaderV1(
     std::filesystem::path path):path_(std::move(path)) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_) return;
-  descriptor_=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  descriptor_=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_SH|LOCK_NB)!=0) {
     ::close(descriptor_); descriptor_=-1; return;
