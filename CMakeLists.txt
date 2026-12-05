@@ -1052,6 +1052,12 @@ if(BUILD_TESTING)
         $<TARGET_FILE:gtrader_reference_advisory_fixture>
         "${common_plugin_helper_path}"
         $<TARGET_FILE:gtrader_common_quote_plugin_fixture>)
+    if(APPLE)
+      # Concurrent cold module loads can exhaust the bounded helper deadline
+      # inside dyld. Run these success-path fixtures without other CTest jobs.
+      set_tests_properties(strategy_common_quote_plugin_v1
+        market_reference_advisory_plugin_v1 PROPERTIES RUN_SERIAL TRUE)
+    endif()
   endif()
   add_executable(gtrader_strategy_quote_plugin_v1_test tests/strategy_quote_plugin_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_plugin_v1_test PRIVATE
