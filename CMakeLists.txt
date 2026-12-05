@@ -242,6 +242,7 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/durable_route_outbox_v1.cpp
   applications/ems/src/crossing_route_owner_v1.cpp
   applications/ems/src/crossing_hold_handoff_v1.cpp
+  applications/ems/src/crossing_pair_evidence.cpp
   applications/ems/src/crossing_gro2_route_outbox_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
@@ -855,6 +856,12 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME crossing_external_residual_v1
     COMMAND gtrader_crossing_external_residual_test)
+  add_test(NAME crossing_migrated_residual_v1
+    COMMAND gtrader_crossing_external_residual_test migrated)
+  add_test(NAME crossing_migrated_shared_residual_v1
+    COMMAND gtrader_crossing_external_residual_test migrated-shared-source)
+  add_test(NAME crossing_migrated_truncated_attachment_v1
+    COMMAND gtrader_crossing_external_residual_test migrated-truncated-attachment)
 
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)

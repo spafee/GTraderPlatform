@@ -67,6 +67,8 @@ class DurableRouteOutboxV1 {
 
   void fail(OutboxStatusV1 status) noexcept;
   void recover();
+  [[nodiscard]] bool append_record(std::uint16_t type,
+      const std::array<std::uint64_t,32>& fields);
   [[nodiscard]] bool append_ready(const Entry& entry);
   [[nodiscard]] bool append_unknown(std::uint64_t plan_id);
   [[nodiscard]] bool writable() const noexcept;
@@ -74,6 +76,14 @@ class DurableRouteOutboxV1 {
   [[nodiscard]] bool cut_matches() const noexcept;
   [[nodiscard]] static std::optional<CrossingHoldHandoffPayloadV1>
   crossing_payload(const Entry& entry);
+  [[nodiscard]] std::optional<CrossingHoldHandoffPayloadV1>
+  verify_crossing_handoff(
+      std::uint64_t plan_id,const oms::DurableReservationLedger& oms,
+      const CrossingRouteOwnerV1& owner,const std::filesystem::path& risk_path,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const std::filesystem::path& pair_path,
+      const std::filesystem::path& internal_route_path) const noexcept;
   [[nodiscard]] bool report_matches(std::uint64_t plan_id,
       const execution::TradeReportV1& report,
       const execution::IngressStreamV1& source,bool crossing)
