@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
+#include <map>
+#include <set>
 #include <span>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -333,14 +335,40 @@ std::optional<View> parse_payload(Fields bytes) {
 // The causal payload preserves source prefixes in producer order and the exact
 // verified route frames. Paths and the partition/source binding stay fixed.
 constexpr auto kCausalPrefixSize=2*kWord;
+constexpr auto kCorrectedPrefixSize=3*kWord;
+constexpr std::uint64_t kCorrectedCausalPayloadVersion=2;
+// An older causal payload stores a nonzero sequence after the four cut words.
 constexpr auto kCausalFillSize=22*kWord+2*ems::Gro2FrameV1{}.size()+
                                trading_sim::Grc2FrameV1{}.size();
 constexpr auto kMaxCausalBinding=32*1024;
+constexpr auto kMinCorrectionSize=47*kWord;
+constexpr auto kMaxCorrectionSize=54*kWord;
+
+using Prefix=execution::IngressClassifiedPrefixCutV1;
+
+template<class T>
+auto journal_prefix_fields(T& prefix) {
+  return std::tie(prefix.device,prefix.inode,prefix.byte_size,prefix.crc32);
+}
+
+template<class T>
+auto classified_prefix_fields(T& prefix) {
+  return std::tie(prefix.sequence,prefix.byte_size,prefix.crc32);
+}
+
+struct CausalCorrection {
+  execution::ExecutionCorrectionV2 event;
+  std::uint64_t risk_token{},oms_command{};
+  Prefix classified;
+  risk::CorrectionJournalPrefixV1 gtc,gtr,oms,risk;
+};
 
 struct CausalParts {
   Cut cut{};
   std::uint64_t sequence{};
-  Fields binding,prefixes,fills;
+  Fields binding,fills;
+  std::vector<Prefix> prefixes;
+  std::vector<CausalCorrection> corrections;
 };
 
 Fields take(Reader& reader,std::size_t count) {
@@ -355,20 +383,70 @@ std::optional<CausalParts> causal_parts(Fields body) {
   CausalParts parts;
   for (auto& word:parts.cut)
     if (!reader.read(word)) return std::nullopt;
-  std::uint64_t binding_size{},count{};
   if (!parts.cut[1] || !parts.cut[2] || parts.cut[3]>UINT32_MAX ||
-      !reader.read(parts.sequence) || !parts.sequence ||
-      parts.sequence>kMaxPayload/kCausalPrefixSize ||
+      !reader.read(parts.sequence)) return std::nullopt;
+  const bool corrected=parts.sequence==0;
+  std::uint64_t prefix_count=parts.sequence,binding_size{},count{};
+  if (corrected) {
+    std::uint64_t version{};
+    if (!reader.read(version) || version!=kCorrectedCausalPayloadVersion ||
+        !reader.read(parts.sequence) || !reader.read(prefix_count))
+      return std::nullopt;
+  }
+  const auto prefix_width=corrected ? kCorrectedPrefixSize : kCausalPrefixSize;
+  if (!prefix_count || prefix_count>parts.sequence ||
+      prefix_count>kMaxPayload/prefix_width ||
       !reader.read(binding_size) || !binding_size || binding_size>kMaxCausalBinding)
     return std::nullopt;
   parts.binding=take(reader,static_cast<std::size_t>(binding_size));
-  parts.prefixes=take(reader,static_cast<std::size_t>(parts.sequence)*kCausalPrefixSize);
-  if (parts.binding.empty() || parts.prefixes.empty() ||
-      !reader.read(count) || !count || count>kMaxLines ||
-      count>kMaxPayload/kCausalFillSize ||
-      reader.remaining.size()!=count*kCausalFillSize) return std::nullopt;
-  parts.fills=reader.remaining;
+  if (parts.binding.empty() || prefix_count>reader.remaining.size()/prefix_width)
+    return std::nullopt;
+  parts.prefixes.reserve(prefix_count);
+  Prefix previous{};
+  for (std::uint64_t i=0;i<prefix_count;++i) {
+    Prefix prefix{i+1,0,0};
+    if ((corrected && !reader.read(prefix.sequence)) ||
+        !reader.read(prefix.byte_size) || !reader.read(prefix.crc32) ||
+        prefix.sequence<=previous.sequence || prefix.byte_size<=previous.byte_size)
+      return std::nullopt;
+    parts.prefixes.push_back(prefix);
+    previous=prefix;
+  }
+  if (previous.sequence!=parts.sequence || previous.byte_size!=parts.cut[2] ||
+      previous.crc32!=parts.cut[3] || !reader.read(count) || !count ||
+      count>kMaxLines || count>kMaxPayload/kCausalFillSize)
+    return std::nullopt;
+  const auto fill_bytes=static_cast<std::size_t>(count)*kCausalFillSize;
+  parts.fills=take(reader,fill_bytes);
+  if (parts.fills.empty()) return std::nullopt;
+  if (corrected) {
+    const auto fills=count;
+    if (!reader.read(count) || !count || count>fills ||
+        count>reader.remaining.size()/kMinCorrectionSize) return std::nullopt;
+    parts.corrections.reserve(count);
+    for (std::size_t i=0;i<count;++i) {
+      CausalCorrection correction{};
+      bool replacement{};
+      if (!decode(reader,correction_fields(correction.event)) ||
+          !reader.read(replacement) ||
+          (replacement && !decode(reader,replacement_fields(
+              correction.event.replacement.emplace()))) ||
+          !reader.read(correction.risk_token) || !reader.read(correction.oms_command) ||
+          !decode(reader,classified_prefix_fields(correction.classified)))
+        return std::nullopt;
+      for (auto* journal:{&correction.gtc,&correction.gtr,&correction.oms,&correction.risk}) {
+        if (!decode(reader,journal_prefix_fields(*journal)) ||
+            !journal->inode || !journal->byte_size) return std::nullopt;
+      }
+      parts.corrections.push_back(std::move(correction));
+    }
+  }
+  if (!reader.remaining.empty()) return std::nullopt;
   return parts;
+}
+
+auto covering_prefix(const auto& prefixes,std::uint64_t sequence) {
+  return std::ranges::lower_bound(prefixes,sequence,{},&Prefix::sequence);
 }
 
 bool put_path(Bytes& out,const std::filesystem::path& path) {
@@ -385,10 +463,12 @@ std::optional<Bytes> causal_payload(
   const auto& cut=evidence.source_cut();
   const auto fills=evidence.fills();
   const auto prefixes=evidence.prefixes();
-  // The existing causal receipt format has no correction records.
-  if (!evidence.corrections().empty() ||
-      prefixes.size()!=cut.sequence || !cut.sequence ||
-      prefixes.size()>kMaxPayload/kCausalPrefixSize ||
+  const auto corrections=evidence.corrections();
+  const bool corrected=!corrections.empty();
+  const auto prefix_width=corrected ? kCorrectedPrefixSize : kCausalPrefixSize;
+  if (prefixes.empty() || !cut.sequence ||
+      (!corrected && prefixes.size()!=cut.sequence) ||
+      prefixes.size()>kMaxPayload/prefix_width || corrections.size()>fills.size() ||
       fills.empty() || fills.size()>kMaxLines ||
       fills.size()>kMaxPayload/kCausalFillSize)
     return std::nullopt;
@@ -411,18 +491,27 @@ std::optional<Bytes> causal_payload(
                         &first.decision.reference_cut.path}) {
     if (!put_path(bound,*path)) return std::nullopt;
   }
-  if (bound.size()>kMaxCausalBinding || 7*kWord+bound.size()+
-      prefixes.size()*kCausalPrefixSize+fills.size()*kCausalFillSize>kMaxPayload)
-    return std::nullopt;
+  const auto header_words=corrected ? 11 : 7;
+  if (bound.size()>kMaxCausalBinding || header_words*kWord+bound.size()+
+      prefixes.size()*prefix_width+fills.size()*kCausalFillSize+
+      corrections.size()*kMaxCorrectionSize>kMaxPayload) return std::nullopt;
 
   Bytes out;
-  encode(out,std::tuple{cut.file.device,cut.file.inode,cut.byte_size,cut.prefix_crc32,
-                       cut.sequence,bound.size()});
+  encode(out,std::tuple{cut.file.device,cut.file.inode,cut.byte_size,cut.prefix_crc32});
+  if (corrected)
+    encode(out,std::tuple{0,kCorrectedCausalPayloadVersion,cut.sequence,prefixes.size()});
+  else
+    put(out,cut.sequence);
+  put(out,bound.size());
   out.insert(out.end(),bound.begin(),bound.end());
   for (std::size_t i=0;i<prefixes.size();++i) {
     const auto& prefix=prefixes[i];
-    if (prefix.sequence!=i+1) return std::nullopt;
-    encode(out,std::tuple{prefix.byte_size,prefix.crc32});
+    if (corrected)
+      encode(out,classified_prefix_fields(prefix));
+    else {
+      if (prefix.sequence!=i+1) return std::nullopt;
+      encode(out,std::tuple{prefix.byte_size,prefix.crc32});
+    }
   }
   put(out,fills.size());
   for (const auto& fill:fills) {
@@ -430,10 +519,11 @@ std::optional<Bytes> causal_payload(
     const auto& receipt=route.decision;
     const auto& fields=route.gro2.ready.fields;
     const auto sequence=fill.report.envelope.producer_sequence;
-    if (!sequence || sequence>prefixes.size() ||
-        fill.source.prefix.sequence!=sequence ||
-        fill.source.prefix.byte_size!=prefixes[sequence-1].byte_size ||
-        fill.source.prefix.crc32!=prefixes[sequence-1].crc32 ||
+    const auto covering=covering_prefix(prefixes,sequence);
+    if (!sequence || covering==prefixes.end() ||
+        classified_prefix_fields(fill.source.prefix)!=classified_prefix_fields(*covering) ||
+        stream_key(fill.source.stream)!=stream_key(cut.stream) ||
+        fill.source.file.device!=cut.file.device || fill.source.file.inode!=cut.file.inode ||
         route.gro2.path!=first.gro2.path || receipt.path!=first.decision.path ||
         receipt.reference_cut.path!=first.decision.reference_cut.path ||
         fields[17]!=route.causal.byte_cut || fields[18]!=route.causal.device ||
@@ -454,11 +544,32 @@ std::optional<Bytes> causal_payload(
     out.insert(out.end(),ready->begin(),ready->end());
     out.insert(out.end(),unknown->begin(),unknown->end());
   }
+  if (corrected) put(out,corrections.size());
+  for (const auto& proof:corrections) {
+    if (proof.source_file().device!=cut.file.device ||
+        proof.source_file().inode!=cut.file.inode) return std::nullopt;
+    const auto& event=proof.event();
+    encode(out,correction_fields(event));
+    put(out,event.replacement.has_value());
+    if (event.replacement) encode(out,replacement_fields(*event.replacement));
+    put(out,proof.risk_token());
+    put(out,proof.oms_command_id());
+    encode(out,classified_prefix_fields(proof.source_prefix()));
+    for (const auto* journal:{&proof.correction_prefix(),&proof.checkpoint_prefix(),
+                             &proof.oms_prefix(),&proof.risk_prefix()})
+      encode(out,journal_prefix_fields(*journal));
+  }
   return out;
 }
 
+struct CausalRouteTerms {
+  std::uint64_t token{},authorized_lots{};
+  std::int64_t limit_price{};
+};
+
 bool valid_causal_route(Reader& fill,const execution::TradeReportV1& report,
-    const CausalSettlementInboxSourceV1& source,Fields prefixes) {
+    const CausalSettlementInboxSourceV1& source,std::span<const Prefix> prefixes,
+    CausalRouteTerms& terms) {
   std::array<std::uint64_t,4> gro2{};
   for (auto& word:gro2)
     if (!fill.read(word)) return false;
@@ -502,10 +613,12 @@ bool valid_causal_route(Reader& fill,const execution::TradeReportV1& report,
       (report.side==contracts::Side::Buy ? report.price_ticks>price
                                         : report.price_ticks<price))
     return false;
-  const auto admission_prefix=prefixes.subspan(
-      static_cast<std::size_t>(record->ingress.sequence-1)*kCausalPrefixSize);
-  return get(admission_prefix)==record->ingress.byte_size &&
-         get(admission_prefix.subspan(kWord))==record->ingress.prefix_crc32;
+  const auto prefix=covering_prefix(prefixes,record->ingress.sequence);
+  if (prefix==prefixes.end() || prefix->sequence!=record->ingress.sequence ||
+      prefix->byte_size!=record->ingress.byte_size ||
+      prefix->crc32!=record->ingress.prefix_crc32) return false;
+  terms={f[10],f[9],price};
+  return true;
 }
 
 std::optional<View> parse_causal_view(Fields body,
@@ -513,25 +626,21 @@ std::optional<View> parse_causal_view(Fields body,
   const auto parts=causal_parts(body);
   if (!parts || parts->cut[0]!=source.file.device || parts->cut[1]!=source.file.inode)
     return std::nullopt;
-  std::uint64_t offset{};
-  auto prefixes=parts->prefixes;
-  while (!prefixes.empty()) {
-    const auto size=get(prefixes);
-    const auto checksum=get(prefixes.subspan(kWord));
-    if (size<=offset || checksum>UINT32_MAX) return std::nullopt;
-    offset=size;
-    prefixes=prefixes.subspan(kCausalPrefixSize);
-    if (prefixes.empty() && (size!=parts->cut[2] || checksum!=parts->cut[3]))
-      return std::nullopt;
-  }
-
   View view{parts->cut,{}};
+  struct Original {
+    std::size_t index;
+    CausalRouteTerms route;
+  };
+  std::map<execution::ExecutionTargetKeyV2,Original> originals;
+  execution::ExecutionCorrectionLedgerV2 ledger;
+  std::set<std::uint64_t> fill_sequences;
   view.lines.reserve(parts->fills.size()/kCausalFillSize);
   Reader fills{parts->fills};
   std::uint64_t last_sequence{};
   while (!fills.remaining.empty()) {
     Reader row{take(fills,kCausalFillSize)};
     execution::TradeReportV1 report;
+    CausalRouteTerms terms;
     if (!decode(row,trade_fields(report))) return std::nullopt;
     const auto& e=report.envelope;
     if (!e.valid() || e.tenant_id!=source.stream.tenant_id ||
@@ -540,10 +649,65 @@ std::optional<View> parse_causal_view(Fields body,
         e.producer_sequence<=last_sequence || e.producer_sequence>parts->sequence ||
         !report.execution_id || !report.quantity_lots || report.price_ticks<=0 ||
         (report.side!=contracts::Side::Buy && report.side!=contracts::Side::Sell) ||
-        !valid_causal_route(row,report,source,parts->prefixes)) return std::nullopt;
+        !valid_causal_route(row,report,source,parts->prefixes,terms)) return std::nullopt;
     last_sequence=e.producer_sequence;
+    fill_sequences.insert(last_sequence);
+    const auto key=target(report);
+    if (ledger.append_original(key,report.quantity_lots,
+            {e.tenant_id,e.producer_id,e.partition_key,source.stream.epoch,e.event_id})!=
+        execution::CorrectionStatusV2::Applied) return std::nullopt;
+    originals.emplace(key,Original{view.lines.size(),terms});
     view.lines.push_back({report,source.stream.epoch,report.quantity_lots,
                           report.price_ticks,{}});
+  }
+
+  std::set<std::uint64_t> correction_sequences;
+  last_sequence=0;
+  for (const auto& proof:parts->corrections) {
+    const auto& event=proof.event;
+    const auto& key=event.source_key;
+    const auto found=originals.find(event.target);
+    const auto prefix=covering_prefix(parts->prefixes,event.producer_sequence);
+    if (found==originals.end() || !proof.risk_token || !proof.oms_command ||
+        proof.risk_token!=found->second.route.token ||
+        event.producer_sequence<=last_sequence ||
+        fill_sequences.contains(event.producer_sequence) ||
+        key.tenant_id!=source.stream.tenant_id || key.producer_id!=source.stream.producer_id ||
+        key.partition_key!=source.stream.partition_key || key.epoch!=source.stream.epoch ||
+        prefix==parts->prefixes.end() ||
+        classified_prefix_fields(*prefix)!=classified_prefix_fields(proof.classified))
+      return std::nullopt;
+    auto& line=view.lines[found->second.index];
+    const auto& original=line.original;
+    if (line.correction || event.producer_sequence<=original.envelope.producer_sequence ||
+        ledger.apply(event)!=execution::CorrectionStatusV2::Applied)
+      return std::nullopt;
+    if (event.replacement) {
+      const auto& replacement=*event.replacement;
+      const auto limit=found->second.route.limit_price;
+      if (std::tie(replacement.account_id,replacement.instrument_id,replacement.side,
+                   replacement.order_id,replacement.order_revision)!=
+          std::tie(original.account_id,original.instrument_id,original.side,
+                   original.order_id,original.order_revision) ||
+          replacement.quantity_lots>found->second.route.authorized_lots ||
+          (original.side==contracts::Side::Buy ? replacement.price_ticks>limit :
+                                                  replacement.price_ticks<limit))
+        return std::nullopt;
+      line.effective_lots=replacement.quantity_lots;
+      line.effective_price_ticks=replacement.price_ticks;
+    } else {
+      line.effective_lots=0;
+      line.effective_price_ticks.reset();
+    }
+    line.correction=event;
+    last_sequence=event.producer_sequence;
+    correction_sequences.insert(event.producer_sequence);
+  }
+  std::uint64_t previous_sequence{};
+  for (const auto& prefix:parts->prefixes) {
+    if (prefix.sequence-previous_sequence>1 &&
+        !correction_sequences.contains(previous_sequence+1)) return std::nullopt;
+    previous_sequence=prefix.sequence;
   }
 
   const auto key=[](const SettlementExecutionLineV1& line) {
@@ -556,20 +720,60 @@ std::optional<View> parse_causal_view(Fields body,
   return view;
 }
 
+auto prefix_key(const Prefix& prefix) {
+  return classified_prefix_fields(prefix);
+}
+
+bool preserves_correction_proofs(std::span<const CausalCorrection> before,
+                                 std::span<const CausalCorrection> after) {
+  if (before.size()>after.size()) return false;
+  for (std::size_t i=0;i<before.size();++i) {
+    const auto& prior=before[i];
+    const auto& current=after[i];
+    if (prior.event.tie()!=current.event.tie() || prior.risk_token!=current.risk_token ||
+        prior.oms_command!=current.oms_command ||
+        prefix_key(prior.classified)!=prefix_key(current.classified) ||
+        prior.gtc!=current.gtc || prior.gtr!=current.gtr || prior.oms!=current.oms ||
+        prior.risk.device!=current.risk.device || prior.risk.inode!=current.risk.inode ||
+        prior.risk.byte_size>current.risk.byte_size ||
+        (prior.risk.byte_size==current.risk.byte_size && prior.risk.crc32!=current.risk.crc32))
+      return false;
+  }
+  return true;
+}
+
 bool causal_follows(Fields before,Fields after) {
   const auto old=causal_parts(before);
   const auto next=causal_parts(after);
   if (!old || !next || old->sequence>=next->sequence ||
       !std::ranges::equal(old->binding,next->binding) ||
-      !std::ranges::equal(old->prefixes,next->prefixes.first(old->prefixes.size())) ||
+      old->prefixes.size()>next->prefixes.size() ||
+      !std::ranges::equal(old->prefixes,
+          std::span{next->prefixes}.first(old->prefixes.size()),{},prefix_key,prefix_key) ||
+      !preserves_correction_proofs(old->corrections,next->corrections) ||
       old->fills.size()>next->fills.size() ||
       !std::ranges::equal(old->fills,next->fills.first(old->fills.size())))
+    return false;
+  if (next->corrections.size()>old->corrections.size() &&
+      next->corrections[old->corrections.size()].event.producer_sequence<=old->sequence)
     return false;
   if (old->fills.size()==next->fills.size()) return true;
   Reader first_new{next->fills.subspan(old->fills.size(),kCausalFillSize)};
   execution::TradeReportV1 report;
   return decode(first_new,trade_fields(report)) &&
          report.envelope.producer_sequence>old->sequence;
+}
+
+bool same_causal_receipt_after_risk_append(Fields before,Fields after) {
+  const auto old=causal_parts(before);
+  const auto next=causal_parts(after);
+  return old && next && !old->corrections.empty() &&
+      old->cut==next->cut && old->sequence==next->sequence &&
+      std::ranges::equal(old->binding,next->binding) &&
+      std::ranges::equal(old->prefixes,next->prefixes,{},prefix_key,prefix_key) &&
+      std::ranges::equal(old->fills,next->fills) &&
+      old->corrections.size()==next->corrections.size() &&
+      preserves_correction_proofs(old->corrections,next->corrections);
 }
 
 bool follows(const std::vector<SettlementExecutionLineV1>& older,
@@ -861,7 +1065,9 @@ SettlementInboxStatusV1 DurableSettlementInboxV1::commit_view(std::uint64_t cut_
   using Status=SettlementInboxStatusV1;
   if (const auto previous=receipts_.find(cut_offset); previous!=receipts_.end()) {
     const auto [offset,size]=previous->second;
-    return std::ranges::equal(Fields(committed_).subspan(offset,size),body)
+    const auto saved=Fields(committed_).subspan(offset,size);
+    return std::ranges::equal(saved,body) ||
+           (causal_source_ && same_causal_receipt_after_risk_append(saved,body))
         ? Status::Replay : Status::Conflict;
   }
   if ((!receipts_.empty() && cut_offset<=receipts_.rbegin()->first) ||
