@@ -67,3 +67,20 @@ Regression coverage must include revocation during scan and during handoff, sour
 - A full bridge queue is backpressure: the worker retains the immutable credential and retries that same value before scanning or publishing a later source sequence. It must not mark the source prefix owner-applied. If the worker stops or restarts, it discards volatile credentials; startup recovery replays the durable Ingress prefix and reconciles Risk/OMS bindings into a fresh fixed-capacity owner projection before opening admission.
 - The source-scoped generation is shared with the Ingress fill fence because both operations use the same `(tenant, producer, partition, epoch, device, inode, manifest, registry cut)` authority. Any source replacement or authorization revocation invalidates both credential kinds. A cancel credential after a revocation must be rescanned and issued under the newly established generation.
 - Until startup reconstruction can prove an exact common classified prefix and Risk/OMS convergence, the owner projection remains unavailable. The volatile cancel state is never treated as a recovery authority or as proof that a durable cancel is complete.
+
+## GRC2 Position Query Slice (2026-12-05)
+
+`Grc2CommitGateV1::query_position` is a read-only, owner-thread query over a
+single configured Ingress source and its GRC2 command prefix. A returned value
+binds the position to the exact applied Ingress cut, GRC2 identity, frozen
+GRC1 predecessor, and owner-observed GRC2 prefix. The query is unavailable
+when the storage owner is unhealthy, an accepted GRC2 command is pending, the
+requested applied cut is stale, or the position has no recorded source event.
+Unknown position is distinct from a numeric zero.
+
+This API reports an as-of snapshot for this one source chain. It does not claim
+completeness across separate correction streams and does not enable correction
+worker credentials or restart reconstruction. A durable unclassified ingress
+event must hide the snapshot even though the prior applied prefix remains
+available as historical state. Linux TID tracing with an injected `/dev/null`
+negative control is required for the new owner query window.

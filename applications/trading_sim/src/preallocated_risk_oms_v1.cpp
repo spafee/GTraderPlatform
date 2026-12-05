@@ -1033,4 +1033,14 @@ std::optional<std::int64_t> PreallocatedRiskOmsV1::position_lots(
   return 0;
 }
 
+bool PreallocatedRiskOmsV1::has_position_record(
+    std::uint64_t tenant,std::uint64_t account,
+    std::uint64_t instrument) const noexcept {
+  if (!valid_ || !on_owner()) return false;
+  for (const auto& entry:positions_)
+    if (entry.used && entry.tenant==tenant && entry.account==account &&
+        entry.instrument==instrument) return true;
+  return false;
+}
+
 } // namespace gtrader::trading_sim

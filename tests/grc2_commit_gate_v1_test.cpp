@@ -2,6 +2,7 @@
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/trading_sim/commit_gate_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -9,7 +10,9 @@
 #include <cassert>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -128,6 +131,14 @@ int main() {
   outsider.join();
   assert(wrong_thread.load()==
          execution_projection::Grc2GateSubmitStatusV1::WrongThread);
+  std::atomic<execution_projection::Grc2PositionQueryStatusV1>
+      wrong_query_thread{};
+  std::thread query_outsider([&] {
+    wrong_query_thread.store(gate.query_position({1,10,40}).status);
+  });
+  query_outsider.join();
+  assert(wrong_query_thread.load()==
+         execution_projection::Grc2PositionQueryStatusV1::WrongThread);
   execution_projection::AppliedIngressCutV1 forged{};
   assert(gate.submit(command,forged).status==
          execution_projection::Grc2GateSubmitStatusV1::StaleCut);
@@ -329,10 +340,30 @@ int main() {
          applied_source.cut);
   assert(state.reserved_lots({1,10,40})==0 &&
          state.position_lots(1,10,40)==2);
+  trace_durable_risk_owner_window("correction_query",true);
+  const auto live_position=gate.query_position({1,10,40},applied_source.cut);
+  if (std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
+    const int injected=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+    assert(injected>=0 && ::close(injected)==0);
+  }
+  trace_durable_risk_owner_window("correction_query",false);
+  assert(live_position.status==
+             execution_projection::Grc2PositionQueryStatusV1::Available &&
+         live_position.snapshot &&
+         live_position.snapshot->position_lots==2 &&
+         live_position.snapshot->applied_ingress_cut.source.prefix.sequence==1 &&
+         live_position.snapshot->grc2_sequence==1);
+  const auto unknown_position=gate.query_position(
+      {1,10,999},applied_source.cut);
+  assert(unknown_position.status==
+             execution_projection::Grc2PositionQueryStatusV1::UnknownPosition &&
+         !unknown_position.snapshot);
   assert(gate.submit(next,std::nullopt).status==
          execution_projection::Grc2GateSubmitStatusV1::StaleCut);
   assert(gate.submit(next,*applied_source.cut).status==
          execution_projection::Grc2GateSubmitStatusV1::TransportAccepted);
+  assert(gate.query_position({1,10,40},applied_source.cut).status==
+         execution_projection::Grc2PositionQueryStatusV1::Pending);
   done.reset();
   const auto final_deadline=std::chrono::steady_clock::now()+
       std::chrono::seconds(5);
@@ -460,6 +491,22 @@ int main() {
            replay_projection.applied_cut()->source.prefix.sequence==2 &&
            replay_gate.submit(lost,*replay_projection.applied_cut()).status==
                execution_projection::Grc2GateSubmitStatusV1::Replay);
+    const auto position_snapshot=replay_gate.query_position(
+        {1,10,40},replay_projection.applied_cut());
+    assert(position_snapshot.status==
+               execution_projection::Grc2PositionQueryStatusV1::Available &&
+           position_snapshot.snapshot &&
+           position_snapshot.snapshot->position_lots==2 &&
+           position_snapshot.snapshot->applied_ingress_cut.source.prefix.sequence==2 &&
+           position_snapshot.snapshot->grc2_sequence==(restart==0 ? 3 : 4) &&
+           position_snapshot.snapshot->predecessor==*predecessor);
+    auto stale_source_cut=replay_projection.applied_cut();
+    assert(stale_source_cut);
+    ++stale_source_cut->source.prefix.sequence;
+    assert(replay_gate.query_position({1,10,40},stale_source_cut).status==
+           execution_projection::Grc2PositionQueryStatusV1::StaleCut);
+    assert(replay_gate.query_position({1,10,999},stale_source_cut).status==
+           execution_projection::Grc2PositionQueryStatusV1::StaleCut);
     if (restart==0) {
       auto fresh=lost;
       fresh.risk_command_id=104;

@@ -236,6 +236,8 @@ public:
   [[nodiscard]] std::optional<std::int64_t> position_lots(
       std::uint64_t tenant,std::uint64_t account,
       std::uint64_t instrument) const noexcept;
+  [[nodiscard]] bool has_position_record(std::uint64_t tenant,
+      std::uint64_t account,std::uint64_t instrument) const noexcept;
 };
 
 } // namespace gtrader::trading_sim

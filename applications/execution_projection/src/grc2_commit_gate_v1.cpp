@@ -259,4 +259,42 @@ Grc2GateCompletionResultV1 Grc2CommitGateV1::on_completion(
   return {Grc2GateCompletionStatusV1::BusinessApplied,business,ack,permit};
 }
 
+Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
+    risk::QuantityRiskScopeV1 scope,
+    std::optional<AppliedIngressCutV1> expected_cut) const noexcept {
+  if (owner_!=std::this_thread::get_id())
+    return {Grc2PositionQueryStatusV1::WrongThread,{}};
+  if (!initialized_ || faulted_)
+    return {Grc2PositionQueryStatusV1::NotReady,{}};
+  if (pending_)
+    return {Grc2PositionQueryStatusV1::Pending,{}};
+  if (!storage_.owner_ready())
+    return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
+  runtime::HotPathIoScopeV1 scope_guard;
+
+  const auto current_cut=expected_cut ? expected_cut : projection_.applied_cut();
+  if (!current_cut)
+    return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
+  trading_sim::Grc2IngressCutV1 ingress{};
+  if (!matches_current_cut(current_cut,ingress))
+    return {Grc2PositionQueryStatusV1::StaleCut,{}};
+  if (!state_.has_position_record(scope.tenant_id,scope.account_id,
+                                  scope.instrument_id))
+    return {Grc2PositionQueryStatusV1::UnknownPosition,{}};
+  const auto lots=state_.position_lots(scope.tenant_id,scope.account_id,
+                                       scope.instrument_id);
+  if (!lots) return {Grc2PositionQueryStatusV1::NotReady,{}};
+  Grc2PositionSnapshotV1 snapshot{};
+  snapshot.position_lots=*lots;
+  snapshot.applied_ingress_cut=*current_cut;
+  snapshot.identity=binding_.identity;
+  snapshot.predecessor=frozen_predecessor_;
+  snapshot.grc2_sequence=next_sequence_-1;
+  snapshot.grc2_byte_size=byte_cut_;
+  snapshot.grc2_device=file_device_;
+  snapshot.grc2_inode=file_inode_;
+  snapshot.grc2_prefix_crc32=~crc_running_;
+  return {Grc2PositionQueryStatusV1::Available,snapshot};
+}
+
 } // namespace gtrader::execution_projection
