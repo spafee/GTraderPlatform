@@ -35,10 +35,15 @@ struct IngressAuthorityRevocationV1 {
 // binding is resolved from a persisted GRO2 V2 HandoffUnknown record.
 class ResolvedIngressEventV1 {
   friend class BackgroundIngressResolverV1;
+  friend class AsyncPartitionStorageOwnerV1;
   friend class AppliedIngressProjectionV1;
   friend class OwnedIngressBridgeV1;
   execution::AsyncIngressCompletionV1 completion_{};
   std::optional<trading_sim::BoundTradeV1> trade_;
+  std::optional<execution::ExecutionCorrectionV2> correction_;
+  std::uint64_t correction_risk_token_{},correction_oms_command_{};
+  [[nodiscard]] bool same_correction(
+      const ResolvedIngressEventV1& other) const noexcept;
   std::thread::id resolver_thread_{};
   ResolvedIngressEventV1(execution::AsyncIngressCompletionV1 completion,
       std::optional<trading_sim::BoundTradeV1> trade,

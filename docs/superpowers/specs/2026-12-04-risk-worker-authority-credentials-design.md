@@ -78,6 +78,14 @@ later appends. Recovery must preserve that group when interleaving with GRC2
 commands. It must never invent a separately complete cut at a correction's raw
 sequence inside the group.
 
+The single-source GRC2 restart path can replay a correction whose own
+producer sequence has an exact complete boundary. A worker-owned verification
+callback must supply durable Risk and OMS evidence. The owner checks the
+Risk token against the original execution and applies the correction during
+ordered recovery. The worker rechecks the proof before activation and before
+subsequent work. A shared boundary still requires grouped replay. Position
+query and settlement publication require their own combined correction cut.
+
 ## GRC2 Position Query Slice (2026-12-05)
 
 `Grc2CommitGateV1::query_position` is a read-only, owner-thread query over a

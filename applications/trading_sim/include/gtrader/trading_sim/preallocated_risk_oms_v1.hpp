@@ -215,7 +215,8 @@ public:
   // Applies one revision to volatile simulation state only. The caller must
   // obtain the ordered correction after durable Risk/OMS verification.
   [[nodiscard]] PreparedCorrectionV1 prepare_correction(
-      const execution::ExecutionCorrectionV2& correction) const noexcept;
+      const execution::ExecutionCorrectionV2& correction,
+      std::uint64_t expected_risk_token=0) const noexcept;
   [[nodiscard]] CorrectionApplyStatusV1 apply_correction(
       const PreparedCorrectionV1& prepared) noexcept;
   [[nodiscard]] CancelRequestStatusV1 begin_external_cancel(

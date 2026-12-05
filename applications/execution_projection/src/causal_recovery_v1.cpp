@@ -154,7 +154,8 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
         causal.size()>std::numeric_limits<std::uint64_t>::max())
       return abort(CausalRecoveryStatusV1::SourceUnavailable);
     for (std::size_t i=0;i<events.size();++i) {
-      if (events[i].report.envelope.producer_sequence!=i+1 ||
+      if ((capture_settlement && events[i].correction) ||
+          events[i].report.envelope.producer_sequence!=i+1 ||
           cuts[i].prefix.sequence!=i+1 ||
           !same_stream(cuts[i].stream,binding_.ingress_genesis.stream) ||
           cuts[i].file.device!=binding_.ingress_genesis.file.device ||
@@ -187,6 +188,15 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
           else resolver.emplace(manifest_,registry_,
               CancelEvidenceVerifierV1{});
           for (std::size_t i=0;i<events.size();++i) {
+            if (events[i].correction) {
+              if (storage_.recovered_correction_resolved_.size()!=events.size() ||
+                  !storage_.recovered_correction_resolved_[i]) {
+                resolved_ok=false;
+                return;
+              }
+              resolved.push_back(*storage_.recovered_correction_resolved_[i]);
+              continue;
+            }
             if (events[i].cancel) {
               if (storage_.recovered_cancel_resolved_.size()!=events.size() ||
                   !storage_.recovered_cancel_resolved_[i]) {

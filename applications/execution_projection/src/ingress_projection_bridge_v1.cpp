@@ -95,10 +95,19 @@ std::uint64_t next_issuer_id() noexcept {
 }
 } // namespace
 
+bool ResolvedIngressEventV1::same_correction(
+    const ResolvedIngressEventV1& other) const noexcept {
+  if (!correction_) return !other.correction_;
+  return other.correction_ && correction_->tie()==other.correction_->tie() &&
+         correction_risk_token_==other.correction_risk_token_ &&
+         correction_oms_command_==other.correction_oms_command_;
+}
+
 bool ResolvedIngressEventV1::same_authority(
     const ResolvedIngressEventV1& other) const noexcept {
   return resolver_thread_==other.resolver_thread_ &&
          same_completion(completion_,other.completion_) &&
+         same_correction(other) &&
          trade_.has_value()==other.trade_.has_value() &&
          (!trade_ || same_trade(*trade_,*other.trade_));
 }
@@ -273,6 +282,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
   const auto& prefix=completion.cut->prefix;
   if (prefix.sequence==sequence_ && last_ &&
       same_completion(completion,last_->completion_) &&
+      event.same_correction(*last_) &&
       event.trade_.has_value()==last_->trade_.has_value() &&
       (!event.trade_ || same_trade(*event.trade_,*last_->trade_)))
     return {ApplyIngressStatusV1::Replay,{},applied_cut()};
@@ -297,6 +307,16 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
     if (status!=trading_sim::CancelApplyStatusV1::Applied &&
         status!=trading_sim::CancelApplyStatusV1::Replay)
       return {ApplyIngressStatusV1::Unavailable,{}, {}};
+  } else if (event.correction_) {
+    if (!recovering_ || !event.correction_risk_token_ ||
+        !event.correction_oms_command_)
+      return {ApplyIngressStatusV1::Unavailable,{},{}};
+    runtime::HotPathIoScopeV1 owner_scope;
+    const auto prepared=state_.prepare_correction(
+        *event.correction_,event.correction_risk_token_);
+    if (state_.apply_correction(prepared)!=
+        trading_sim::CorrectionApplyStatusV1::Applied)
+      return {ApplyIngressStatusV1::Unavailable,{},{}};
   } else if (event.trade_) {
     return {ApplyIngressStatusV1::Unavailable,{},{}};
   }
@@ -304,7 +324,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
   byte_size_=prefix.byte_size;
   ++generation_;
   last_=event;
-  return {completion.economic || completion.cancel ?
+  return {completion.economic || completion.cancel || event.correction_ ?
               ApplyIngressStatusV1::Applied :
               ApplyIngressStatusV1::ClassifiedNoEconomic,
           completion.economic ? trading_sim::TradeApplyStatusV1::Applied :
