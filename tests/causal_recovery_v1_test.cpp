@@ -1,3 +1,4 @@
+#include <gtrader/settlement/durable_settlement_inbox_v1.hpp>
 #include <gtrader/execution_projection/causal_recovery_v1.hpp>
 #include <gtrader/execution_projection/durable_cancel_verifier_factory_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
@@ -8,11 +9,14 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 
 using namespace gtrader;
@@ -400,6 +404,7 @@ int main() {
         risk::FillReconcileStatusV1::Applied);
   }
   using Recovery=execution_projection::CausalRecoveryStatusV1;
+  std::optional<execution::IngressClassifiedPrefixCutV1> recovered_group_cut;
   const auto run_corrected=[&](bool authorize,std::uint64_t token,
                                unsigned revoke_after_checks,Recovery expected,
                                bool revoke_after_activation=false,
@@ -460,6 +465,8 @@ int main() {
              state.hold_view(1,501)->lots==1 &&
              state.order_view(1,401)->executed==1 &&
              projection.applied_cut()->source.prefix.sequence==5);
+      if (use_durable_verifier)
+        recovered_group_cut=projection.applied_cut()->source.prefix;
       assert(gate.query_position({1,10,40}).status==
              execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable);
       if (revoke_after_activation || revoke_before_completion) {
@@ -517,6 +524,64 @@ int main() {
   std::filesystem::remove(correction_path);
   std::filesystem::rename(moved_journal,correction_path);
   run_corrected(true,1,0,Recovery::Ready,false,false,true);
+  {
+    assert(recovered_group_cut);
+    execution::ExecutionIngressJournal source(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    assert(source.validates_complete_prefix_cut(*recovered_group_cut) &&
+           source.last_durable_sequence()==recovered_group_cut->sequence);
+    execution_flow::DurableCorrectionRecoveryV2 checkpoint(correction_checkpoint_path);
+    execution::DurableCorrectionJournalV2 journal(
+        correction_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        checkpoint.binding().correction_file);
+    oms::DurableReservationLedger oms(
+        oms_path,oms::DurableReservationOpenMode::RecoverExisting);
+    const std::vector<positions::CorrectionSourceLocationV2> locations{
+        {stream,correction_path,correction_checkpoint_path}};
+    const std::vector<const execution::ExecutionIngressJournal*> sources{&source};
+    const std::vector<positions::OpenedCorrectionSourceV2> opened{
+        {stream,&journal,&checkpoint}};
+    const auto projected=positions::PositionDeltaProjectionV2::rebuild_opened(
+        *manifest,registry,oms,locations,sources,opened);
+    assert(projected && projected->delta_lots(1,10,40)==1);
+    const auto position_path=dir/"group.position";
+    {
+      positions::DurablePositionCheckpointV2 position(position_path,78);
+      assert(position.capture(1,*manifest,registry,oms,locations,sources,opened));
+    }
+    positions::DurablePositionCheckpointV2 position(
+        position_path,78,positions::PositionCheckpointOpenModeV2::RecoverExisting);
+    const auto handoff=settlement::SettlementFactHandoffV1::read(
+        *manifest,registry,oms,position,locations,sources,opened);
+    assert(handoff && handoff->snapshot_token().sources.size()==1 &&
+           handoff->snapshot_token().sources.front().classified_sequence==
+               recovered_group_cut->sequence);
+    const auto assert_lines=[&](const auto& lines) {
+      assert(lines.size()==2 &&
+             lines[0].original.execution_id==601 && lines[0].effective_lots==0 &&
+             lines[0].correction && lines[0].correction->tie()==reverse.tie() &&
+             lines[1].original.execution_id==602 && lines[1].effective_lots==1 &&
+             !lines[1].correction);
+    };
+    assert_lines(handoff->lines());
+    const auto inbox_path=dir/"group.gsi";
+    const auto position_cut=handoff->checkpoint_cut();
+    const std::array checkpoint_identity{position_cut[0],position_cut[1]};
+    {
+      settlement::DurableSettlementInboxV1 inbox(
+          inbox_path,79,checkpoint_identity,
+          settlement::SettlementInboxOpenModeV1::CreateNew);
+      assert(inbox.deliver(*handoff).status==
+             settlement::SettlementInboxStatusV1::Committed);
+    }
+    settlement::DurableSettlementInboxV1 inbox(inbox_path,79,checkpoint_identity);
+    const auto latest=inbox.latest_lines();
+    assert(latest);
+    assert_lines(*latest);
+    assert(inbox.deliver(*handoff).status==
+           settlement::SettlementInboxStatusV1::Replay);
+  }
   run_corrected(true,1,0,Recovery::Ready,true);
   run_corrected(true,1,0,Recovery::Ready,false,true);
   {
