@@ -51,12 +51,18 @@ struct PendingExternalCancelV1 {
 enum class RiskSourceDiscoveryStatusV1 : std::uint8_t {
   Ready, NeedsReconciliation, EvidenceUnavailable
 };
+struct LegacyMigrationPublicationCutV1 {
+  execution_flow::LegacyPairQuarantineFileCutV1 inventory;
+  std::vector<std::uint64_t> pairs,routes,directory;
+  bool operator==(const LegacyMigrationPublicationCutV1&) const = default;
+};
 struct RiskSourceDiscoveryOutcomeV1 {
   RiskSourceDiscoveryStatusV1 status{
       RiskSourceDiscoveryStatusV1::EvidenceUnavailable};
   std::vector<PendingExternalFillV1> pending_fills;
   std::vector<PendingExternalCancelV1> pending_cancels;
   std::vector<execution_flow::LegacyPairQuarantineEntryV1> legacy_blockers;
+  std::optional<LegacyMigrationPublicationCutV1> migration_cut;
 };
 struct RiskCorrectionEvidenceV1 {
   const execution::ExecutionIngressJournal* correction_ingress{};
@@ -158,6 +164,7 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   std::filesystem::path internal_pair_directory_;
   std::filesystem::path internal_route_directory_;
   std::filesystem::path legacy_quarantine_inventory_path_;
+  std::filesystem::path legacy_migration_directory_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,CorrectionFields>
       correction_bindings_;
@@ -253,11 +260,23 @@ public:
       execution::IngressReconciliationVerifierV1 reconciliation_verifier={},
       std::function<bool(const execution::TradeReportV1&)>
           recovery_admission={},
-      // Optional dedicated GTB V3/GIR1 directories for shared source scans.
-      // A legacy V1/V2 file in the pair directory makes the scan unavailable.
+      // Optional dedicated GTB/GIR1 directories for shared source scans.
+      // A legacy V1/V2 pair requires a verified migration disposition.
       std::filesystem::path internal_pair_directory={},
       std::filesystem::path internal_route_directory={},
-      std::filesystem::path legacy_quarantine_inventory_path={});
+      std::filesystem::path legacy_quarantine_inventory_path={},
+      std::filesystem::path legacy_migration_directory={});
+  [[nodiscard]] bool legacy_migration_enabled() const noexcept {
+    return !legacy_migration_directory_.empty();
+  }
+  [[nodiscard]] const std::filesystem::path& legacy_migration_directory() const noexcept {
+    return legacy_migration_directory_;
+  }
+  [[nodiscard]] const std::filesystem::path& legacy_quarantine_inventory_path() const noexcept {
+    return legacy_quarantine_inventory_path_;
+  }
+  [[nodiscard]] bool legacy_migration_cut_is_current(
+      const LegacyMigrationPublicationCutV1& cut) const;
   // Recovery variant for a storage owner that already holds the exact
   // registered Ingress source locks on its worker thread.
   DurableQuantityRiskLedgerV1(std::filesystem::path path,

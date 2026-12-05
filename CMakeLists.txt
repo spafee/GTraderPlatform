@@ -153,7 +153,8 @@ target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/active_source_prefix_cut_v1.cpp
   applications/execution_flow/src/historical_fact_archive_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
-  applications/execution_flow/src/legacy_pair_quarantine_v1.cpp)
+  applications/execution_flow/src/legacy_pair_quarantine_v1.cpp
+  applications/execution_flow/src/legacy_pair_migration_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
   applications/execution_flow/src/retired_lineage_proof_v1.cpp)
 target_sources(gtrader_execution_flow PRIVATE
@@ -241,6 +242,7 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/durable_route_outbox_v1.cpp
   applications/ems/src/crossing_route_owner_v1.cpp
   applications/ems/src/crossing_hold_handoff_v1.cpp
+  applications/ems/src/crossing_pair_evidence.cpp
   applications/ems/src/crossing_gro2_route_outbox_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
@@ -705,6 +707,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME crossing_gro2_route_outbox_v1
     COMMAND gtrader_crossing_gro2_route_outbox_v1_test)
+  add_test(NAME crossing_gro2_migrated_residual_v1
+    COMMAND gtrader_crossing_gro2_route_outbox_v1_test migrated)
+  add_test(NAME crossing_gro2_migrated_shared_residual_v1
+    COMMAND gtrader_crossing_gro2_route_outbox_v1_test migrated-shared-source)
   add_executable(gtrader_crossing_hold_handoff_v1_test
     tests/crossing_hold_handoff_v1_test.cpp)
   target_link_libraries(gtrader_crossing_hold_handoff_v1_test PRIVATE
@@ -850,6 +856,12 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME crossing_external_residual_v1
     COMMAND gtrader_crossing_external_residual_test)
+  add_test(NAME crossing_migrated_residual_v1
+    COMMAND gtrader_crossing_external_residual_test migrated)
+  add_test(NAME crossing_migrated_shared_residual_v1
+    COMMAND gtrader_crossing_external_residual_test migrated-shared-source)
+  add_test(NAME crossing_migrated_truncated_attachment_v1
+    COMMAND gtrader_crossing_external_residual_test migrated-truncated-attachment)
 
   add_executable(gtrader_durable_risk_journal_v1_test
     tests/durable_risk_journal_v1_test.cpp)
@@ -1363,7 +1375,7 @@ if(BUILD_TESTING)
   target_include_directories(gtrader_execution_flow_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/oms/include")
   target_link_libraries(gtrader_execution_flow_test PRIVATE
-    gtrader_ems_sim)
+    gtrader_ems_sim gtrader_crossing_recovery)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_execution_flow_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

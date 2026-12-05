@@ -1,4 +1,5 @@
 #include <gtrader/ems/durable_route_outbox_v1.hpp>
+#include "crossing_pair_evidence.hpp"
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
@@ -556,26 +557,36 @@ void DurableRouteOutboxV1::recover() {
     fail(OutboxStatusV1::IoError);
   else status_=OutboxStatusV1::Ready;
 }
-bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
+bool DurableRouteOutboxV1::append_record(std::uint16_t type,const Fields& fields) {
   if (!writable()) return false;
-  const auto bytes=encode(static_cast<std::uint16_t>(entry.kind),
-      ready_fields(entry.plan,entry.intent,entry.admission,
-                   entry.reference_binding));
-  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !capture_cut()) {
-    fail(OutboxStatusV1::IoError); return false;
+  const auto bytes=encode(type,fields);
+  const auto expected_crc=~crc_update(~journal_crc_,bytes.data(),bytes.size());
+  const auto end=::lseek(descriptor_,0,SEEK_END);
+  if (end<0 || static_cast<std::uint64_t>(end)!=journal_bytes_ ||
+      !write_all(descriptor_,bytes) || sync_(descriptor_)!=0) {
+    fail(OutboxStatusV1::IoError);
+    return false;
   }
+  Bytes observed(bytes.size());
+  const auto cut=file_cut(descriptor_);
+  if (!cut || cut->first!=journal_bytes_+bytes.size() ||
+      cut->second!=expected_crc || !read_at(descriptor_,end,observed) ||
+      observed!=bytes || !path_identity_matches()) {
+    fail(OutboxStatusV1::IoError);
+    return false;
+  }
+  journal_bytes_=cut->first;
+  journal_crc_=cut->second;
   return true;
 }
+bool DurableRouteOutboxV1::append_ready(const Entry& entry) {
+  return append_record(static_cast<std::uint16_t>(entry.kind),
+      ready_fields(entry.plan,entry.intent,entry.admission,entry.reference_binding));
+}
 bool DurableRouteOutboxV1::append_unknown(std::uint64_t plan_id) {
-  if (!writable()) return false;
-  Fields f{}; f[22]=plan_id;
-  const auto bytes=encode(2,f);
-  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !capture_cut()) {
-    fail(OutboxStatusV1::IoError); return false;
-  }
-  return true;
+  Fields fields{};
+  fields[22]=plan_id;
+  return append_record(2,fields);
 }
 std::optional<RouteHandoffStateV1> DurableRouteOutboxV1::state(
     std::uint64_t plan_id) const noexcept {
@@ -645,11 +656,7 @@ OutboxEnqueueStatusV1 DurableRouteOutboxV1::bind_expected_session(
   Fields f{}; f[22]=plan_id; f[23]=venue_session_id;
   f[24]=source.tenant_id; f[25]=source.producer_id;
   f[26]=source.partition_key; f[27]=source.epoch;
-  const auto bytes=encode(5,f);
-  if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-      sync_(descriptor_)!=0 || !capture_cut()) {
-    fail(OutboxStatusV1::IoError); return OutboxEnqueueStatusV1::IoError;
-  }
+  if (!append_record(5,f)) return OutboxEnqueueStatusV1::IoError;
   plan.expected_venue_session_id=venue_session_id;
   found->second.expected_stream=source;
   return OutboxEnqueueStatusV1::Ready;
@@ -682,12 +689,24 @@ bool DurableRouteOutboxV1::verifies_crossing_route(
     const execution_flow::DurableSourceManifestV1& manifest,
     const std::filesystem::path& pair_path,
     const std::filesystem::path& internal_route_path) const noexcept {
+  return state(plan_id)==RouteHandoffStateV1::HandoffUnknown &&
+      verify_crossing_handoff(plan_id,oms,owner,risk_path,registry,manifest,
+          pair_path,internal_route_path).has_value();
+}
+std::optional<CrossingHoldHandoffPayloadV1>
+DurableRouteOutboxV1::verify_crossing_handoff(
+    std::uint64_t plan_id,const oms::DurableReservationLedger& oms,
+    const CrossingRouteOwnerV1& owner,
+    const std::filesystem::path& risk_path,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const std::filesystem::path& pair_path,
+    const std::filesystem::path& internal_route_path) const noexcept {
   if (!healthy() || !cut_matches() || !oms.path_identity_matches() ||
-      !registry.path_identity_matches()) return false;
+      !registry.path_identity_matches()) return std::nullopt;
   const auto found=entries_.find(plan_id);
   if (found==entries_.end() ||
       found->second.kind!=ReadyKind::Crossing ||
-      found->second.state!=RouteHandoffStateV1::HandoffUnknown ||
       !found->second.expected_stream ||
       !found->second.plan.expected_venue_session_id ||
       !found->second.reference_binding ||
@@ -714,12 +733,15 @@ bool DurableRouteOutboxV1::verifies_crossing_route(
       !matches_registered_source_prefix(registry,
           *found->second.crossing_sell_source_cut) ||
       !manifest.matches(registry))
-    return false;
-  const auto payload=crossing_payload(found->second);
-  const auto retained=CrossingHoldHandoffV1::read(
+    return std::nullopt;
+  auto payload=crossing_payload(found->second);
+  auto retained=CrossingHoldHandoffV1::read(
       crossing_hold_handoff_path_v1(path_,plan_id),
       *found->second.crossing_handoff);
-  if (!payload || !retained || *retained!=*payload) return false;
+  if (!payload || !retained) return std::nullopt;
+  payload->migration=retained->migration;
+  if (!CrossingHoldHandoffV1::matches_request(*retained,*payload) ||
+      !crossing_source_roles_match(manifest,registry,*payload)) return std::nullopt;
   const auto& plan=found->second.plan;
   const auto choice=oms.external_route_choice(plan.tenant_id,
       plan.reservation_id);
@@ -728,15 +750,15 @@ bool DurableRouteOutboxV1::verifies_crossing_route(
       !oms.crossing_route_progress_matches(plan.tenant_id,
           plan.reservation_id,plan.order_id,plan.order_revision,
           plan.account_id,plan.venue_id,plan.instrument_id,plan.side,
-          plan.lots)) return false;
+          plan.lots)) return std::nullopt;
   const auto& binding=*found->second.reference_binding;
   if (binding[4]!=static_cast<std::uint64_t>(CrossingRouteKindV1::Gro1) ||
       binding[5]!=path_hash(owner.path()) ||
-      binding[3]>std::numeric_limits<std::uint32_t>::max()) return false;
+      binding[3]>std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
   const CrossingRouteWitnessV1 witness{plan.tenant_id,plan.reservation_id,
       plan_id,CrossingRouteKindV1::Gro1,binding[0],binding[1],binding[2],
       static_cast<std::uint32_t>(binding[3])};
-  return owner.matches_prefix(witness);
+  return owner.matches_prefix(witness) ? std::move(retained) : std::nullopt;
 }
 bool DurableRouteOutboxV1::verifies_crossing_route(
     std::uint64_t plan_id,const oms::DurableReservationLedger& oms,
@@ -746,13 +768,12 @@ bool DurableRouteOutboxV1::verifies_crossing_route(
     const execution_flow::DurableSourceManifestV1& manifest,
     const std::filesystem::path& pair_path,
     const std::filesystem::path& internal_route_path) const noexcept {
-  if (!verifies_crossing_route(plan_id,oms,owner,risk.path(),registry,
-          manifest,pair_path,internal_route_path)) return false;
-  const auto found=entries_.find(plan_id);
-  if (found==entries_.end()) return false;
-  const auto& plan=found->second.plan;
-  return risk.route_matches(plan.risk_token,plan.order_id,
-      plan.order_revision,plan.reservation_id);
+  if (state(plan_id)!=RouteHandoffStateV1::HandoffUnknown) return false;
+  const auto payload=verify_crossing_handoff(plan_id,oms,owner,risk.path(),
+      registry,manifest,pair_path,internal_route_path);
+  return payload && risk.route_matches(payload->risk_token,payload->order_id,
+      payload->order_revision,payload->reservation) &&
+      crossing_migration_matches_risk(payload->migration,risk);
 }
 bool DurableRouteOutboxV1::report_matches(std::uint64_t plan_id,
     const execution::TradeReportV1& report,
@@ -1022,184 +1043,110 @@ OutboxClaimV1 DurableRouteOutboxV1::claim_crossing(
           entry.admission,risk,oms,manifest,registry,sources,
           oms::ExternalRouteKindV1::Gro1))
     return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!entry.expected_stream) return {OutboxClaimStatusV1::Unavailable,{}};
+  std::optional<CrossingMigrationHandoffV1> migration;
   {
-  execution_flow::DurablePairRecovery pair(pair_path,std::nullopt,
-      execution_flow::PairOpenMode::InspectExistingReadOnly);
-  execution_flow::DurableInternalPairRouteV1 internal_route(
-      internal_route_path,
-      execution_flow::InternalPairRouteOpenModeV1::RecoverExisting);
-  if (!pair.healthy() || !internal_route.healthy())
-    return {OutboxClaimStatusV1::Unavailable,{}};
-  const auto& pair_binding=pair.binding();
-  const auto& admitted=pair_binding.admitted;
-  const bool original_order=
-      (admitted.buy_order_id==entry.plan.order_id &&
-       admitted.buy_revision==entry.plan.order_revision) ||
-      (admitted.sell_order_id==entry.plan.order_id &&
-       admitted.sell_revision==entry.plan.order_revision);
-  if (!original_order ||
-      admitted.proposal.tenant_id!=entry.plan.tenant_id ||
-      !pair.route_binding() || !pair.scoped_binding() ||
-      !pair.checkpointed() ||
-      !internal_route.healthy() || sources.size()!=3)
-    return {OutboxClaimStatusV1::Unavailable,{}};
-  const auto find_source=[&](const runtime::EventIdentityV1& event,
-                             std::uint64_t epoch)
-      -> const execution::ExecutionIngressJournal* {
-    for (const auto& source:sources) {
-      if (!source) continue;
-      const auto stream=source->stream();
-      if (stream.tenant_id==event.tenant_id &&
-          stream.producer_id==event.producer_id &&
-          stream.partition_key==event.partition_key &&
-          stream.epoch==epoch) return source.get();
+    const CrossingPairEvidence evidence(pair_path,internal_route_path,entry.plan,
+        *entry.expected_stream,risk,manifest,registry,sources);
+    if (!evidence.verifies(oms,registry)) return {OutboxClaimStatusV1::Unavailable,{}};
+    if (!entry.crossing_oms_cut) {
+      const auto cut=capture_path_cut(oms.path());
+      const auto risk_cut=capture_path_cut(risk.path());
+      const auto registry_cut=capture_path_cut(registry.path());
+      const auto manifest_cut=capture_path_cut(manifest.path());
+      const auto pair_cut=capture_path_cut(pair_path);
+      const auto internal_route_cut=capture_path_cut(internal_route_path);
+      if (!cut || !risk_cut || !registry_cut || !manifest_cut ||
+          !pair_cut || !internal_route_cut)
+        return {OutboxClaimStatusV1::Unavailable,{}};
+      Fields f{}; f[22]=plan_id;
+      for (std::size_t i=0;i<cut->size();++i) f[23+i]=(*cut)[i];
+      for (std::size_t i=0;i<risk_cut->size();++i) f[i]=(*risk_cut)[i];
+      for (std::size_t i=0;i<registry_cut->size();++i)
+        f[5+i]=(*registry_cut)[i];
+      for (std::size_t i=0;i<manifest_cut->size();++i)
+        f[10+i]=(*manifest_cut)[i];
+      for (std::size_t i=0;i<pair_cut->size();++i) f[15+i]=(*pair_cut)[i];
+      f[20]=(*internal_route_cut)[0]; f[21]=(*internal_route_cut)[1];
+      f[28]=(*internal_route_cut)[2]; f[29]=(*internal_route_cut)[3];
+      f[30]=(*internal_route_cut)[4];
+      if (!append_record(7,f)) return {OutboxClaimStatusV1::IoError,{}};
+      entry.crossing_oms_cut=*cut;
+      entry.crossing_risk_cut=*risk_cut;
+      entry.crossing_registry_cut=*registry_cut;
+      entry.crossing_manifest_cut=*manifest_cut;
+      entry.crossing_pair_cut=*pair_cut;
+      entry.crossing_internal_route_cut=*internal_route_cut;
     }
-    return nullptr;
-  };
-  const auto& scoped=*pair.scoped_binding();
-  const auto* buy_source=find_source(pair_binding.buy_event,scoped.buy_epoch);
-  const auto* sell_source=find_source(pair_binding.sell_event,scoped.sell_epoch);
-  if (!buy_source || !sell_source || buy_source==sell_source ||
-      !pair.verifies_checkpoint(oms,*buy_source,*sell_source,registry,
-          internal_route)) return {OutboxClaimStatusV1::Unavailable,{}};
-  if (!entry.crossing_oms_cut) {
-    const auto cut=capture_path_cut(oms.path());
-    const auto risk_cut=capture_path_cut(risk.path());
-    const auto registry_cut=capture_path_cut(registry.path());
-    const auto manifest_cut=capture_path_cut(manifest.path());
-    const auto pair_cut=capture_path_cut(pair.path());
-    const auto internal_route_cut=capture_path_cut(internal_route.path());
-    if (!cut || !risk_cut || !registry_cut || !manifest_cut ||
-        !pair_cut || !internal_route_cut)
+    if (!entry.crossing_risk_cut || !entry.crossing_registry_cut ||
+        !entry.crossing_manifest_cut || !entry.crossing_pair_cut ||
+        !entry.crossing_internal_route_cut ||
+        !matches_path_prefix(oms.path(),*entry.crossing_oms_cut) ||
+        !matches_path_prefix(risk.path(),*entry.crossing_risk_cut) ||
+        !matches_path_prefix(registry.path(),*entry.crossing_registry_cut) ||
+        !matches_path_prefix(manifest.path(),*entry.crossing_manifest_cut))
       return {OutboxClaimStatusV1::Unavailable,{}};
-    Fields f{}; f[22]=plan_id;
-    for (std::size_t i=0;i<cut->size();++i) f[23+i]=(*cut)[i];
-    for (std::size_t i=0;i<risk_cut->size();++i) f[i]=(*risk_cut)[i];
-    for (std::size_t i=0;i<registry_cut->size();++i)
-      f[5+i]=(*registry_cut)[i];
-    for (std::size_t i=0;i<manifest_cut->size();++i)
-      f[10+i]=(*manifest_cut)[i];
-    for (std::size_t i=0;i<pair_cut->size();++i) f[15+i]=(*pair_cut)[i];
-    f[20]=(*internal_route_cut)[0]; f[21]=(*internal_route_cut)[1];
-    f[28]=(*internal_route_cut)[2]; f[29]=(*internal_route_cut)[3];
-    f[30]=(*internal_route_cut)[4];
-    const auto bytes=encode(7,f);
-    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-        sync_(descriptor_)!=0 || !capture_cut()) {
-      fail(OutboxStatusV1::IoError);
-      return {OutboxClaimStatusV1::IoError,{}};
-    }
-    entry.crossing_oms_cut=*cut;
-    entry.crossing_risk_cut=*risk_cut;
-    entry.crossing_registry_cut=*registry_cut;
-    entry.crossing_manifest_cut=*manifest_cut;
-    entry.crossing_pair_cut=*pair_cut;
-    entry.crossing_internal_route_cut=*internal_route_cut;
-  }
-  if (!entry.crossing_risk_cut || !entry.crossing_registry_cut ||
-      !entry.crossing_manifest_cut || !entry.crossing_pair_cut ||
-      !entry.crossing_internal_route_cut ||
-      !matches_path_prefix(oms.path(),*entry.crossing_oms_cut) ||
-      !matches_path_prefix(risk.path(),*entry.crossing_risk_cut) ||
-      !matches_path_prefix(registry.path(),*entry.crossing_registry_cut) ||
-      !matches_path_prefix(manifest.path(),*entry.crossing_manifest_cut))
-    return {OutboxClaimStatusV1::Unavailable,{}};
-  if (!matches_path_prefix(pair.path(),*entry.crossing_pair_cut) ||
-      !matches_path_prefix(internal_route.path(),
-          *entry.crossing_internal_route_cut))
-    return {OutboxClaimStatusV1::Unavailable,{}};
-  if (!entry.expected_stream ||
-      !entry.expected_stream->tenant_id ||
-      !entry.expected_stream->producer_id ||
-      !entry.expected_stream->partition_key ||
-      !entry.expected_stream->epoch)
-    return {OutboxClaimStatusV1::Unavailable,{}};
-  std::size_t external_count{};
-  for (const auto& source:sources) {
-    if (!source) continue;
-    const auto stream=source->stream();
-    if (stream.tenant_id==entry.expected_stream->tenant_id &&
-        stream.producer_id==entry.expected_stream->producer_id &&
-        stream.partition_key==entry.expected_stream->partition_key &&
-        stream.epoch==entry.expected_stream->epoch &&
-        source.get()!=buy_source && source.get()!=sell_source)
-      ++external_count;
-  }
-  if (external_count!=1) return {OutboxClaimStatusV1::Unavailable,{}};
-  if (!entry.crossing_buy_source_cut) {
-    const auto buy_cut=capture_path_cut(buy_source->path());
-    const auto sell_cut=capture_path_cut(sell_source->path());
-    if (!buy_cut || !sell_cut || *buy_cut==*sell_cut)
+    if (!matches_path_prefix(pair_path,*entry.crossing_pair_cut) ||
+        !matches_path_prefix(internal_route_path,
+            *entry.crossing_internal_route_cut))
       return {OutboxClaimStatusV1::Unavailable,{}};
-    Fields f{}; f[22]=plan_id;
-    for (std::size_t i=0;i<buy_cut->size();++i) f[i]=(*buy_cut)[i];
-    for (std::size_t i=0;i<sell_cut->size();++i) f[5+i]=(*sell_cut)[i];
-    f[23]=entry.expected_stream->tenant_id;
-    f[24]=entry.expected_stream->producer_id;
-    f[25]=entry.expected_stream->partition_key;
-    f[26]=entry.expected_stream->epoch;
-    const auto bytes=encode(8,f);
-    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-        sync_(descriptor_)!=0 || !capture_cut()) {
-      fail(OutboxStatusV1::IoError);
-      return {OutboxClaimStatusV1::IoError,{}};
+    if (!entry.crossing_buy_source_cut) {
+      const auto buy_cut=capture_path_cut(evidence.buy().path());
+      const auto sell_cut=capture_path_cut(evidence.sell().path());
+      const bool shared=&evidence.buy()==&evidence.sell();
+      if (!buy_cut || !sell_cut || (*buy_cut==*sell_cut)!=shared)
+        return {OutboxClaimStatusV1::Unavailable,{}};
+      Fields f{}; f[22]=plan_id;
+      for (std::size_t i=0;i<buy_cut->size();++i) f[i]=(*buy_cut)[i];
+      for (std::size_t i=0;i<sell_cut->size();++i) f[5+i]=(*sell_cut)[i];
+      f[23]=entry.expected_stream->tenant_id;
+      f[24]=entry.expected_stream->producer_id;
+      f[25]=entry.expected_stream->partition_key;
+      f[26]=entry.expected_stream->epoch;
+      if (!append_record(8,f)) return {OutboxClaimStatusV1::IoError,{}};
+      entry.crossing_buy_source_cut=*buy_cut;
+      entry.crossing_sell_source_cut=*sell_cut;
     }
-    entry.crossing_buy_source_cut=*buy_cut;
-    entry.crossing_sell_source_cut=*sell_cut;
+    if (!entry.crossing_sell_source_cut ||
+        (*entry.crossing_buy_source_cut==*entry.crossing_sell_source_cut)!=
+            (&evidence.buy()==&evidence.sell()) ||
+        !matches_registered_source_prefix(registry,
+            *entry.crossing_buy_source_cut) ||
+        !matches_registered_source_prefix(registry,
+            *entry.crossing_sell_source_cut) ||
+        !evidence.verifies(oms,registry))
+      return {OutboxClaimStatusV1::Unavailable,{}};
+    migration=evidence.migration();
   }
-  if (!entry.crossing_sell_source_cut ||
-      !matches_registered_source_prefix(registry,
-          *entry.crossing_buy_source_cut) ||
-      !matches_registered_source_prefix(registry,
-          *entry.crossing_sell_source_cut))
-    return {OutboxClaimStatusV1::Unavailable,{}};
-  }
-  const auto payload=crossing_payload(entry);
+  auto payload=crossing_payload(entry);
   if (!payload || !entry.crossing_oms_cut || !entry.crossing_risk_cut ||
       capture_path_cut(oms.path())!=entry.crossing_oms_cut ||
       capture_path_cut(risk.path())!=entry.crossing_risk_cut)
     return {OutboxClaimStatusV1::Unavailable,{}};
+  payload->migration=std::move(migration);
   const auto handoff_path=crossing_hold_handoff_path_v1(path_,plan_id);
   if (!entry.crossing_handoff) {
     const auto witness=CrossingHoldHandoffV1::publish(handoff_path,*payload);
     if (!witness) return {OutboxClaimStatusV1::Unavailable,{}};
     Fields f{}; f[22]=plan_id;
     for (std::size_t i=0;i<witness->size();++i) f[23+i]=(*witness)[i];
-    const auto bytes=encode(9,f);
-    if (::lseek(descriptor_,0,SEEK_END)<0 || !write_all(descriptor_,bytes) ||
-        sync_(descriptor_)!=0 || !capture_cut()) {
-      fail(OutboxStatusV1::IoError);
-      return {OutboxClaimStatusV1::IoError,{}};
-    }
+    if (!append_record(9,f)) return {OutboxClaimStatusV1::IoError,{}};
     entry.crossing_handoff=*witness;
   }
-  if (!CrossingHoldHandoffV1::read(handoff_path,*entry.crossing_handoff))
-    return {OutboxClaimStatusV1::Unavailable,{}};
+  // The planner reopens pair evidence through Risk. Check it after releasing
+  // the scoped GIR lock above, including after the witness's sync callback.
+  const auto claim_evidence_current=[&] {
+    if (!RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
+            entry.admission,risk,oms,manifest,registry,sources,
+            oms::ExternalRouteKindV1::Gro1)) return false;
+    const auto retained=verify_crossing_handoff(plan_id,oms,owner,risk.path(),
+        registry,manifest,pair_path,internal_route_path);
+    return retained && CrossingHoldHandoffV1::matches_request(*retained,*payload);
+  };
+  if (!claim_evidence_current()) return {OutboxClaimStatusV1::Unavailable,{}};
   if (!append_unknown(plan_id)) return {OutboxClaimStatusV1::IoError,{}};
   entry.state=RouteHandoffStateV1::HandoffUnknown;
-  if (!owner.matches_prefix(witness) ||
-      !entry.crossing_oms_cut || !entry.crossing_risk_cut ||
-      !entry.crossing_registry_cut || !entry.crossing_manifest_cut ||
-      !entry.crossing_pair_cut || !entry.crossing_internal_route_cut ||
-      !entry.crossing_buy_source_cut || !entry.crossing_sell_source_cut ||
-      !entry.crossing_handoff ||
-      CrossingHoldHandoffV1::read(handoff_path,*entry.crossing_handoff)!=
-          payload ||
-      !matches_path_prefix(oms.path(),*entry.crossing_oms_cut) ||
-      !matches_path_prefix(risk.path(),*entry.crossing_risk_cut) ||
-      !matches_path_prefix(registry.path(),*entry.crossing_registry_cut) ||
-      !matches_path_prefix(manifest.path(),*entry.crossing_manifest_cut) ||
-      !matches_path_prefix(pair_path,*entry.crossing_pair_cut) ||
-      !matches_path_prefix(internal_route_path,
-          *entry.crossing_internal_route_cut) ||
-      !matches_registered_source_prefix(registry,
-          *entry.crossing_buy_source_cut) ||
-      !matches_registered_source_prefix(registry,
-          *entry.crossing_sell_source_cut) ||
-      !RoutePlannerV1::verifies_bound(entry.plan,entry.intent,
-          entry.admission,risk,oms,manifest,registry,sources,
-          oms::ExternalRouteKindV1::Gro1))
-    return {OutboxClaimStatusV1::Unavailable,{}};
+  if (!claim_evidence_current()) return {OutboxClaimStatusV1::Unavailable,{}};
   return {OutboxClaimStatusV1::Claimed,entry.plan};
 }
 OutboxClaimV1 DurableRouteOutboxV1::claim_bound(

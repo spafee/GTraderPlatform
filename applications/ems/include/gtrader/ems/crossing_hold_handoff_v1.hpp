@@ -7,6 +7,13 @@
 
 namespace gtrader::ems {
 
+struct CrossingMigrationHandoffV1 {
+  std::uint16_t pair_version{};
+  std::filesystem::path inventory_path,record_path;
+  std::array<std::uint64_t,5> inventory_cut{},record_cut{};
+  bool operator==(const CrossingMigrationHandoffV1&) const = default;
+};
+
 // CHH1 is an immutable offline proof shared by the GRO1 and GRO2 adapters.
 // The eight cuts are OMJ, GRK, GTS, GTM, GTB, GIR, buy GTW and sell GTW.
 struct CrossingHoldHandoffPayloadV1 {
@@ -16,8 +23,8 @@ struct CrossingHoldHandoffPayloadV1 {
   std::array<std::uint64_t,4> external_stream{};
   std::array<std::array<std::uint64_t,5>,8> cuts{};
   std::array<std::uint64_t,6> route_owner{};
-  constexpr bool operator==(const CrossingHoldHandoffPayloadV1&) const
-      noexcept = default;
+  std::optional<CrossingMigrationHandoffV1> migration{};
+  bool operator==(const CrossingHoldHandoffPayloadV1&) const = default;
 };
 
 using CrossingHoldHandoffWitnessV1=std::array<std::uint64_t,5>;
@@ -32,6 +39,11 @@ public:
   [[nodiscard]] static bool verify_file_prefix(
       const std::filesystem::path& path,
       const std::array<std::uint64_t,5>& cut);
+  [[nodiscard]] static bool verify_migration(
+      const CrossingMigrationHandoffV1& migration);
+  [[nodiscard]] static bool matches_request(
+      const CrossingHoldHandoffPayloadV1& retained,
+      const CrossingHoldHandoffPayloadV1& request);
   [[nodiscard]] static std::optional<CrossingHoldHandoffWitnessV1> publish(
       const std::filesystem::path& path,
       const CrossingHoldHandoffPayloadV1& payload);

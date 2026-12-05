@@ -9,6 +9,7 @@
 #include <thread>
 #include <gtrader/ems/durable_internal_pair_route_owner_v1.hpp>
 #include <gtrader/execution_flow/durable_pair_recovery.hpp>
+#include <gtrader/execution_flow/legacy_pair_migration_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 #include <gtrader/positions/position_delta_projection.hpp>
@@ -20,11 +21,20 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unistd.h>
+#include <vector>
 
-int main() {
+int main(int argc,char* argv[]) {
   using namespace gtrader;
+  const std::string_view scenario=argc==2 ? argv[1] : "";
+  const bool shared_source=scenario=="migrated-shared-source";
+  const bool migrated=shared_source || scenario=="migrated";
+  assert(argc==1 || migrated);
   std::string pattern="/tmp/gtrader-crossing-gro2-XXXXXX";
   assert(::mkdtemp(pattern.data()));
   const std::filesystem::path dir(pattern);
@@ -40,13 +50,21 @@ int main() {
   const auto route_owner_path=dir/"external-owner.cro1";
   const auto pair_directory=dir/"pairs";
   const auto internal_route_directory=dir/"internal-routes";
+  const auto inventory_path=dir/"legacy.lpq";
+  const auto migration_directory=dir/"migrations";
   const auto pair_path=execution_flow::pair_binding_path(pair_directory,1,2);
   const auto internal_route_path=execution_flow::internal_pair_route_path(
       internal_route_directory,1,9001);
   std::filesystem::create_directories(pair_directory);
   std::filesystem::create_directories(internal_route_directory);
+  if (migrated) {
+    assert(std::filesystem::create_directory(migration_directory));
+    execution_flow::LegacyPairQuarantineV1 inventory(inventory_path);
+    assert(inventory.healthy());
+  }
   const execution::IngressStreamV1 internal_stream{1,90,7,42};
-  const execution::IngressStreamV1 sell_stream{1,92,7,44};
+  const execution::IngressStreamV1 sell_stream=shared_source ? internal_stream :
+      execution::IngressStreamV1{1,92,7,44};
   const execution::IngressStreamV1 external_stream{1,91,7,43};
   const contracts::ExecutionIntentV1 buy{101,1,10,501,7,99,
       contracts::Side::Buy,110,80,3101};
@@ -62,31 +80,41 @@ int main() {
   };
   const execution::TradeReportV1 buy_fill{{1,1,7,90,1,800,9001,1},
       501,1001,1,10,4001,7,99,contracts::Side::Buy,30,100};
-  const execution::TradeReportV1 sell_fill{{2,1,7,92,1,800,9001,1},
+  const execution::TradeReportV1 sell_fill{{2,1,7,sell_stream.producer_id,
+      shared_source ? 2U : 1U,800,9001,1},
       502,1002,1,20,4001,7,99,contracts::Side::Sell,30,100};
+  const auto open_sell=[&](auto mode,const auto& admission) {
+    return shared_source ? nullptr :
+        std::make_unique<execution::ExecutionIngressJournal>(sell_path,sell_stream,
+            std::function<int(int)>{},mode,
+            std::optional<execution::IngressFileIdentityV1>{},admission);
+  };
   {
     execution::ExecutionIngressJournal internal(internal_path,internal_stream,
         {},execution::IngressOpenMode::CreateIfMissing,{},internal_admission);
-    execution::ExecutionIngressJournal sell_source(sell_path,sell_stream,
-        {},execution::IngressOpenMode::CreateIfMissing,{},internal_admission);
+    auto sell_source=open_sell(execution::IngressOpenMode::CreateIfMissing,internal_admission);
     execution::ExecutionIngressJournal external(external_path,external_stream);
     execution_flow::DurableIngressSourceRegistry registry(registry_path);
-    assert(internal.healthy() && sell_source.healthy() && external.healthy() &&
+    assert(internal.healthy() && external.healthy() &&
            registry.healthy());
     assert(internal.enable_strict_trade_admission());
-    assert(sell_source.enable_strict_trade_admission());
     assert(registry.register_source(internal));
-    assert(registry.register_source(sell_source));
+    if (sell_source) {
+      assert(sell_source->enable_strict_trade_admission());
+      assert(registry.register_source(*sell_source));
+    }
     assert(registry.register_source(external));
+    const auto streams=shared_source ? std::vector{internal_stream,external_stream} :
+        std::vector{internal_stream,sell_stream,external_stream};
     assert(execution_flow::DurableSourceManifestV1::publish(
-        manifest_path,1,registry,
-        {internal_stream,sell_stream,external_stream}));
+        manifest_path,1,registry,streams));
   }
   execution_flow::DurableIngressSourceRegistry registry(
       registry_path,execution_flow::SourceRegistryOpenMode::RecoverExisting);
   const auto manifest=execution_flow::DurableSourceManifestV1::recover(
       manifest_path);
   assert(registry.healthy() && manifest);
+  std::optional<ems::CrossingGro2RouteInputV1> restart_input;
   {
     oms::DurableReservationLedger oms(oms_path);
     ems::CrossingGro2RouteOutboxV1 outbox(route_path);
@@ -101,10 +129,15 @@ int main() {
     };
     risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
         risk::RiskJournalOpenModeV1::CreateIfMissing,{}, {},admission_check,
-        pair_directory,internal_route_directory);
+        pair_directory,internal_route_directory,
+        migrated ? inventory_path : std::filesystem::path{},
+        migrated ? migration_directory : std::filesystem::path{});
     auto sources=execution_flow::open_registered_sources(registry,{},
         admission_check);
-    assert(oms.healthy() && risk.healthy() && sources && sources->size()==3);
+    assert(oms.healthy() && risk.healthy() && sources &&
+           sources->size()==(shared_source ? 2U : 3U));
+    auto& buy_ingress=*(*sources)[0];
+    auto& sell_ingress=shared_source ? buy_ingress : *(*sources)[1];
     assert(oms.add({1,1001,1,10,7,99,80,contracts::Side::Buy})==
            oms::Status::Ok);
     assert(oms.add({1,1002,1,20,7,99,60,contracts::Side::Sell})==
@@ -125,7 +158,7 @@ int main() {
           execution_flow::internal_pair_route_path(internal_route_directory,1,
               pair_binding.route_decision_id));
       assert(internal_route.healthy() && internal_route.accept(pair_binding,oms,
-          registry,*(*sources)[0],*(*sources)[1]));
+          registry,buy_ingress,sell_ingress));
       const auto route_cut=internal_route.capture_cut();
       assert(route_cut);
       pair_binding.route_file_device=route_cut->device;
@@ -133,40 +166,54 @@ int main() {
       pair_binding.route_file_bytes=route_cut->byte_size;
       pair_binding.route_file_crc32=route_cut->prefix_crc32;
       {
-        execution_flow::DurablePairRecovery pair(
-            execution_flow::pair_binding_path(pair_directory,
-                pair_binding.scoped.pair),pair_binding);
-        assert(pair.healthy() && !pair.checkpointed());
-        assert((*sources)[0]->commit_raw_trade(buy_fill).status==
+        auto pair=shared_source
+            ? std::make_unique<execution_flow::DurablePairRecovery>(
+                pair_path,pair_binding.scoped.pair)
+            : migrated
+            ? std::make_unique<execution_flow::DurablePairRecovery>(
+                pair_path,pair_binding.scoped)
+            : std::make_unique<execution_flow::DurablePairRecovery>(
+                pair_path,pair_binding);
+        assert(pair->healthy() && !pair->checkpointed());
+        assert(buy_ingress.commit_raw_trade(buy_fill).status==
                execution::IngressAppendStatus::RawDurable);
         assert(!risk.discover_unreconciled(oms,*sources));
         positions::DurablePositionCheckpointV2 premature(
             dir/"premature-position.gpc2",80);
-        const std::vector<const execution::ExecutionIngressJournal*>
-            live_sources{(*sources)[0].get(),(*sources)[1].get(),
-                (*sources)[2].get()};
+        std::vector<const execution::ExecutionIngressJournal*> live_sources;
+        for (const auto& source:*sources) live_sources.push_back(source.get());
         assert(!crossing_recovery::JointEconomicHandoffV1::capture(
             1,risk,oms,*manifest,registry,live_sources,premature));
-        assert((*sources)[0]->classify_raw_trade().ack==
+        assert(buy_ingress.classify_raw_trade().ack==
                execution::AckLevel::BusinessApplied);
-        assert((*sources)[1]->commit_raw_trade(sell_fill).status==
+        assert(sell_ingress.commit_raw_trade(sell_fill).status==
                execution::IngressAppendStatus::RawDurable);
-        assert((*sources)[1]->classify_raw_trade().ack==
+        assert(sell_ingress.classify_raw_trade().ack==
                execution::AckLevel::BusinessApplied);
         assert(!risk.discover_unreconciled(oms,*sources));
-        assert(pair.reconcile(oms,*(*sources)[0],*(*sources)[1],registry,
-            internal_route.proof())==execution_flow::FlowStatus::Applied);
-        assert(pair.checkpointed());
-        assert(pair.verifies_checkpoint(oms,*(*sources)[0],*(*sources)[1],
-            registry,internal_route.proof()));
+        const auto result=shared_source ? pair->reconcile(oms,buy_ingress) :
+            migrated ? pair->reconcile(oms,buy_ingress,sell_ingress) :
+              pair->reconcile(oms,buy_ingress,sell_ingress,registry,internal_route.proof());
+        assert(result==execution_flow::FlowStatus::Applied && pair->checkpointed());
       }
-    {
+      if (migrated) {
+        execution_flow::LegacyPairQuarantineV1 inventory(inventory_path);
+        assert(inventory.quarantine(pair_path)==
+               execution_flow::LegacyPairQuarantineStatusV1::Appended);
+      }
       execution_flow::DurablePairRecovery inspected(pair_path,std::nullopt,
           execution_flow::PairOpenMode::InspectExistingReadOnly);
-      assert(inspected.healthy() && inspected.checkpointed() &&
-             inspected.verifies_checkpoint(oms,*(*sources)[0],
-                 *(*sources)[1],registry,internal_route.proof()));
-    }
+      assert(inspected.healthy() && inspected.checkpointed());
+      if (migrated) {
+        execution_flow::LegacyPairQuarantineReaderV1 inventory(inventory_path);
+        assert(execution_flow::persist_legacy_pair_migration(migration_directory,
+            inspected,inventory,pair_binding,oms,buy_ingress,sell_ingress,
+            registry,internal_route.proof())==
+            execution_flow::LegacyPairMigrationStatusV1::Published);
+      } else {
+        assert(inspected.verifies_checkpoint(
+            oms,buy_ingress,sell_ingress,registry,internal_route.proof()));
+      }
     }
     const auto verified=risk.discover_unreconciled(oms,*sources);
     assert(verified && verified->empty());
@@ -235,8 +282,21 @@ int main() {
     const ems::CrossingGro2RouteInputV1 input{70,1001,1,6002,4001,
         residual,*admission,external_stream,*route_witness,pair_path,
         internal_route_path};
+    restart_input=input;
     assert(outbox.enqueue_ready(input,risk,oms,*manifest,registry,*sources,
         route_owner)==ems::Gro2ReadyStatusV1::Appended);
+    if (migrated) {
+      const auto unrelated=dir/"unrelated.gtb";
+      auto other=pair_binding.scoped.pair;
+      other.command_id=99;
+      {
+        execution_flow::DurablePairRecovery unrelated_pair(unrelated,other);
+        assert(unrelated_pair.healthy());
+      }
+      execution_flow::LegacyPairQuarantineV1 inventory(inventory_path);
+      assert(inventory.quarantine(unrelated)==
+             execution_flow::LegacyPairQuarantineStatusV1::Appended);
+    }
     assert(outbox.enqueue_ready(input,risk,oms,*manifest,registry,*sources,
         route_owner)==ems::Gro2ReadyStatusV1::Replay);
     auto wrong_input=input;
@@ -324,9 +384,14 @@ int main() {
     std::filesystem::rename(saved_oms,oms_path);
     assert(outbox.verifies_report(70,*report,external_stream,oms,risk_path,
         *manifest,registry,route_owner,pair_path,internal_route_path));
-    const std::array<std::filesystem::path,8> protected_paths{
+    std::vector<std::filesystem::path> protected_paths{
         risk_path,registry_path,manifest_path,pair_path,internal_route_path,
-        internal_path,sell_path,handoff_path};
+        internal_path,handoff_path};
+    if (!shared_source) protected_paths.push_back(sell_path);
+    if (migrated) {
+      protected_paths.push_back(inventory_path);
+      protected_paths.push_back(migration_directory/"pair-1-2.lpm");
+    }
     for (std::size_t i=0;i<protected_paths.size();++i) {
       const auto saved=dir/("saved-proof-"+std::to_string(i));
       const auto& path=protected_paths[i];
@@ -339,6 +404,15 @@ int main() {
       assert(outbox.verifies_unknown(70,oms,risk_path,*manifest,registry,
           route_owner,pair_path,internal_route_path));
     }
+    if (migrated) {
+      const auto retained_length=std::filesystem::file_size(inventory_path);
+      { std::ofstream damaged(inventory_path,std::ios::app); damaged << "torn"; }
+      assert(!outbox.verifies_report(70,*report,external_stream,oms,risk_path,
+          *manifest,registry,route_owner,pair_path,internal_route_path));
+      std::filesystem::resize_file(inventory_path,retained_length);
+      assert(outbox.verifies_report(70,*report,external_stream,oms,risk_path,
+          *manifest,registry,route_owner,pair_path,internal_route_path));
+    }
     assert(handoff_path==ems::crossing_hold_handoff_path_v1(route_path,70));
     sources.reset();
     execution::ExecutionIngressJournal external(external_path,external_stream,
@@ -350,11 +424,11 @@ int main() {
       execution::ExecutionIngressJournal buy_source(internal_path,
           internal_stream,{},execution::IngressOpenMode::RecoverExisting,{},
           admission_check);
-      execution::ExecutionIngressJournal sell_source(sell_path,sell_stream,
-          {},execution::IngressOpenMode::RecoverExisting,{},admission_check);
-      assert(buy_source.healthy() && sell_source.healthy());
-      const std::vector<const execution::ExecutionIngressJournal*> raw_sources{
-          &buy_source,&sell_source,&external};
+      auto sell_source=open_sell(execution::IngressOpenMode::RecoverExisting,admission_check);
+      assert(buy_source.healthy() && (!sell_source || sell_source->healthy()));
+      std::vector<const execution::ExecutionIngressJournal*> raw_sources{&buy_source};
+      if (sell_source) raw_sources.push_back(sell_source.get());
+      raw_sources.push_back(&external);
       const std::vector<crossing_recovery::CrossingRoutePublicationV1> routes{
           {1,6002,70,nullptr,&route_owner,pair_path,internal_route_path,
               &outbox}};
@@ -386,23 +460,28 @@ int main() {
         risk::FillReconcileStatusV1::Applied);
     const auto final_order=oms.snapshot(1,1001);
     assert(final_order && final_order->executed==50 &&
-        final_order->external==0);
+        final_order->external==0 && final_order->internal==30 &&
+        final_order->available()==0);
     execution::ExecutionIngressJournal buy_source(internal_path,
         internal_stream,{},execution::IngressOpenMode::RecoverExisting,{},
         admission_check);
-    execution::ExecutionIngressJournal sell_source(sell_path,sell_stream,
-        {},execution::IngressOpenMode::RecoverExisting,{},admission_check);
-    assert(buy_source.healthy() && sell_source.healthy());
-    const std::vector<const execution::ExecutionIngressJournal*> live_sources{
-        &buy_source,&sell_source,&external};
+    auto sell_source=open_sell(execution::IngressOpenMode::RecoverExisting,admission_check);
+    assert(buy_source.healthy() && (!sell_source || sell_source->healthy()));
+    std::vector<const execution::ExecutionIngressJournal*> live_sources{&buy_source};
+    if (sell_source) live_sources.push_back(sell_source.get());
+    live_sources.push_back(&external);
     const std::vector<crossing_recovery::CrossingRoutePublicationV1> routes{
         {1,6002,70,nullptr,&route_owner,pair_path,internal_route_path,
             &outbox}};
     positions::DurablePositionCheckpointV2 checkpoint(dir/"position.gpc2",80);
     assert(!crossing_recovery::JointEconomicHandoffV1::capture(1,risk,oms,
         *manifest,registry,live_sources,checkpoint));
-    assert(crossing_recovery::JointEconomicHandoffV1::capture(1,risk,oms,
-        *manifest,registry,live_sources,checkpoint,routes));
+    const auto published=crossing_recovery::JointEconomicHandoffV1::capture(
+        1,risk,oms,*manifest,registry,live_sources,checkpoint,routes);
+    assert(published && published->settlement.lines().size()==4);
+    const auto& position=published->settlement.position_snapshot();
+    assert(position.position_lots(1,10,99)==50 &&
+           position.position_lots(1,20,99)==-30);
     assert(crossing_recovery::JointEconomicHandoffV1::read(risk,oms,
         *manifest,registry,live_sources,checkpoint,routes));
   }
@@ -420,6 +499,38 @@ int main() {
         701,1001,1,10,4001,7,99,contracts::Side::Buy,10,100};
     assert(outbox.verifies_report(70,historical,external_stream,oms,risk_path,
         *manifest,registry,route_owner,pair_path,internal_route_path));
+    if (migrated) {
+      const auto admission_check=[&](const execution::TradeReportV1& report) {
+        const auto producer=report.envelope.producer_id;
+        if (producer==internal_stream.producer_id || producer==sell_stream.producer_id)
+          return internal_admission(report);
+        return outbox.verifies_report(70,report,external_stream,oms,risk_path,
+            *manifest,registry,route_owner,pair_path,internal_route_path);
+      };
+      {
+        risk::DurableQuantityRiskLedgerV1 without_migration(risk_path,*manifest,registry,
+            risk::RiskJournalOpenModeV1::RecoverExisting,{},{},admission_check,
+            pair_directory,internal_route_directory);
+        assert(without_migration.healthy());
+        assert(!outbox.verifies_unknown(70,oms,without_migration,*manifest,registry,
+            route_owner,pair_path,internal_route_path));
+      }
+      risk::DurableQuantityRiskLedgerV1 risk(risk_path,*manifest,registry,
+          risk::RiskJournalOpenModeV1::RecoverExisting,{},{},admission_check,
+          pair_directory,internal_route_directory,inventory_path,migration_directory);
+      auto sources=execution_flow::open_registered_sources(registry,{},admission_check);
+      assert(restart_input && risk.healthy() && sources);
+      ems::GatewayClaimQueueV1 queue(1);
+      assert(queue.bind_producer() && queue.bind_consumer(4001));
+      assert(outbox.claim_recovered(*restart_input,risk,oms,*manifest,registry,
+          *sources,route_owner,queue)==ems::Gro2ClaimStatusV1::AlreadyUnknown);
+      assert(queue.pending()==0);
+      assert(risk::ExternalFillReconcilerV1::apply(risk,oms,*sources->back(),
+          restart_input->admission.token,6002,30,historical)==risk::FillReconcileStatusV1::Replay);
+      assert(oms.snapshot(1,1001)->executed==50 && oms.snapshot(1,1002)->executed==30);
+      assert(oms.reserve_external(6,1,1001,1,6001,21)==oms::Status::NoCapacity);
+      assert(oms.reserve_external(6,1,1001,1,6001,20)==oms::Status::IdempotencyConflict);
+    }
   }
   std::filesystem::remove_all(dir);
 }

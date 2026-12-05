@@ -33,6 +33,7 @@ struct JointEconomicHandoffV1 {
   std::array<std::uint64_t,3> risk_cut{};
   std::array<std::uint64_t,3> oms_cut{};
   std::vector<JointSourceCutV1> source_cuts;
+  std::optional<risk::LegacyMigrationPublicationCutV1> migration_cut;
 
   [[nodiscard]] static std::optional<JointEconomicHandoffV1> capture(
       std::uint64_t projection_version,

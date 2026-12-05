@@ -41,6 +41,8 @@ struct PairBindingV3 {
 // Canonical binding frame used by the independent EMS route decision.
 [[nodiscard]] std::vector<std::uint8_t> pair_binding_v3_frame(
     const PairBindingV3& binding);
+[[nodiscard]] std::optional<PairBindingV3> parse_pair_binding_v3_frame(
+    const std::vector<std::uint8_t>& bytes);
 
 enum class PairRecoveryStatus : std::uint8_t {
   Ready, WriterBusy, IoError, CorruptJournal, MissingBinding, BindingMismatch
@@ -71,6 +73,13 @@ class DurablePairRecovery {
                const std::optional<PairBindingV2>& scoped,
                const std::optional<PairBindingV3>& routed);
   [[nodiscard]] bool binding_prefix_matches() const;
+  [[nodiscard]] bool verifies_routed_checkpoint(
+      const PairBindingV3& evidence,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& buy_ingress,
+      const execution::ExecutionIngressJournal& sell_ingress,
+      const DurableIngressSourceRegistry& registry,
+      const DurableInternalPairRouteV1& route) const;
   [[nodiscard]] FlowStatus finish_reconcile(FlowStatus result);
 
 public:
@@ -104,6 +113,15 @@ public:
   }
   // Read-only proof for a completed V3 pair; does not append or replay OMS.
   [[nodiscard]] bool verifies_checkpoint(
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& buy_ingress,
+      const execution::ExecutionIngressJournal& sell_ingress,
+      const DurableIngressSourceRegistry& registry,
+      const DurableInternalPairRouteV1& route) const;
+  // Verify an already applied V1/V2 checkpoint against an independently
+  // retained EMS decision and its original cut. Does not apply or migrate it.
+  [[nodiscard]] bool verifies_legacy_checkpoint(
+      const PairBindingV3& archived_evidence,
       const oms::DurableReservationLedger& oms,
       const execution::ExecutionIngressJournal& buy_ingress,
       const execution::ExecutionIngressJournal& sell_ingress,

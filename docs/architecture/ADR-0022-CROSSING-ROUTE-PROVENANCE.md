@@ -2,7 +2,7 @@
 
 **Status:** Proposed for offline implementation; no production or legal approval
 **Date:** 2026-12-04
-**Scope:** Issue #5, Crossing, OMS, Risk, EMS/GRO2, Ingress, Position and Settlement
+**Scope:** Issue #5, Crossing, OMS, Risk, EMS/GRO1/GRO2, Ingress, Position and Settlement
 
 ## Offline implementation update (2026-12-04)
 
@@ -14,6 +14,18 @@ manifest, GTB/GIR and two internal source WAL prefixes, plus the external
 stream and expected venue session. GRO1 uses additive proof frames; GRO2 V7
 Ready names CHH1 and its typed adapter writes Unknown before publishing a
 private Gateway queue reservation. Older GRO2 frame versions remain readable.
+
+Both adapters can hand off the residual of a verified legacy pair when Risk
+has explicitly configured the quarantine inventory and migration directory.
+CHH1 version 2 retains the LPQ1 prefix and the exact LPM1 migration record
+alongside the original GTB and independent GIR evidence. V1 pairs share an
+internal ingress source; V2 and V3 pairs use distinct internal sources. The
+external stream is independently registered in each case. A healthy append to
+the same LPQ1 inventory preserves the issued proof. Replacement, corruption,
+or loss of the retained evidence makes the handoff unavailable. GRO1 verifies
+that each synced frame extends the prior journal by exactly the expected
+bytes. It rechecks the complete handoff evidence before and after persisting
+Unknown. Recovering an Unknown route never issues a second claim.
 
 After Unknown, the adapter verifies the retained historical prefixes and
 current OMJ route choice. OMS also checks that the original hold's initial
@@ -171,6 +183,14 @@ Settlement publication. A future versioned disposition proof is required
 before any quarantined legacy source can leave the fail-closed state; without
 independent route evidence no such proof may be synthesized from the pair's
 self-asserted binding or its OMS command ID.
+Before replay or append, the LPQ1 writer checks the retained GTBs,
+the previously validated inventory cut and the requested GTB at the decision
+boundary. A replacement observed at that point cannot return Replay or add
+a record for the displaced file.
+Writes use append mode to preserve existing bytes. Before publishing a new
+entry in memory, the writer verifies that only the expected frame was added.
+If another writer changes bytes despite the file lock, the writer fails closed
+and requires recovery; the original GTB files remain untouched.
 
 ## Rejected approaches
 

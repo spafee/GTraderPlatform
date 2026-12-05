@@ -305,7 +305,7 @@ read_inventory_entries(int descriptor,std::uint64_t byte_size) {
 LegacyPairQuarantineReaderV1::LegacyPairQuarantineReaderV1(
     std::filesystem::path path):path_(std::move(path)) {
   if (!path_.is_absolute() || path_.lexically_normal()!=path_) return;
-  descriptor_=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  descriptor_=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_SH|LOCK_NB)!=0) {
     ::close(descriptor_); descriptor_=-1; return;
@@ -344,10 +344,12 @@ bool LegacyPairQuarantineReaderV1::still_valid() const {
 
 LegacyPairQuarantineV1::LegacyPairQuarantineV1(
     std::filesystem::path path,
-    std::function<void()> after_append_sync_for_test)
+    std::function<void()> after_append_sync_for_test,
+    std::function<void()> before_decision_for_test)
     :path_(std::move(path)),
-     after_append_sync_for_test_(std::move(after_append_sync_for_test)) {
-  descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+     after_append_sync_for_test_(std::move(after_append_sync_for_test)),
+     before_decision_for_test_(std::move(before_decision_for_test)) {
+  descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW,0600);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
     ::close(descriptor_); descriptor_=-1; return;
@@ -373,6 +375,16 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
     const std::filesystem::path& legacy_pair_path) {
   if (!healthy_ || descriptor_<0)
     return LegacyPairQuarantineStatusV1::IoError;
+  const auto inventory_cut=file_cut_for_path(descriptor_,path_);
+  const auto recorded=inventory_cut
+      ? read_inventory_entries(descriptor_,inventory_cut->byte_size)
+      : std::nullopt;
+  if (!recorded || recorded->size()!=entries_.size() ||
+      !std::equal(recorded->begin(),recorded->end(),entries_.begin(),same) ||
+      file_cut_for_path(descriptor_,path_)!=inventory_cut) {
+    healthy_=false;
+    return LegacyPairQuarantineStatusV1::IoError;
+  }
   const auto entry=inspect_file(legacy_pair_path);
   if (!entry) return LegacyPairQuarantineStatusV1::InvalidLegacyPair;
   DurablePairRecovery pair(entry->original_path,std::nullopt,
@@ -386,12 +398,41 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
       [&](const auto& item) {
         return item.original_path==entry->original_path;
       });
+  if (before_decision_for_test_) {
+    try {
+      before_decision_for_test_();
+    } catch (...) {
+      healthy_=false;
+      return LegacyPairQuarantineStatusV1::IoError;
+    }
+  }
+  for (const auto& retained:entries_) {
+    if (retained.original_path==entry->original_path) continue;
+    const auto current=inspect_file(retained.original_path);
+    if (!current || !same(retained,*current)) {
+      healthy_=false;
+      return LegacyPairQuarantineStatusV1::IoError;
+    }
+  }
+  if (file_cut_for_path(descriptor_,path_)!=inventory_cut) {
+    healthy_=false;
+    return LegacyPairQuarantineStatusV1::IoError;
+  }
+  const auto current=inspect_file(entry->original_path);
+  if (!current || !same(*entry,*current)) {
+    if (existing!=entries_.end()) healthy_=false;
+    return LegacyPairQuarantineStatusV1::IdentityChanged;
+  }
   if (existing!=entries_.end())
     return same(*existing,*entry) ? LegacyPairQuarantineStatusV1::Replay
                                   : LegacyPairQuarantineStatusV1::IdentityChanged;
   const auto bytes=encode(*entry);
-  if (!same_file(descriptor_,path_) || ::lseek(descriptor_,0,SEEK_END)<0)
+  const auto end=::lseek(descriptor_,0,SEEK_END);
+  if (end<0 || static_cast<std::uint64_t>(end)!=inventory_cut->byte_size ||
+      !same_file(descriptor_,path_)) {
+    healthy_=false;
     return LegacyPairQuarantineStatusV1::IoError;
+  }
   if (!write_all(descriptor_,bytes) || ::fsync(descriptor_)!=0 ||
       !same_file(descriptor_,path_) || !sync_parent(path_) ||
       !same_file(descriptor_,path_)) {
@@ -410,6 +451,19 @@ LegacyPairQuarantineStatusV1 LegacyPairQuarantineV1::quarantine(
   if (!persisted_source || !same(*entry,*persisted_source)) {
     healthy_=false;
     return LegacyPairQuarantineStatusV1::IdentityChanged;
+  }
+  const auto appended_cut=file_cut_for_path(descriptor_,path_);
+  const auto appended=appended_cut &&
+      appended_cut->byte_size>=inventory_cut->byte_size &&
+      appended_cut->byte_size-inventory_cut->byte_size==bytes.size()
+      ? read_inventory_entries(descriptor_,appended_cut->byte_size)
+      : std::nullopt;
+  if (!appended || appended->size()!=entries_.size()+1 ||
+      !std::equal(entries_.begin(),entries_.end(),appended->begin(),same) ||
+      !same(appended->back(),*entry) ||
+      file_cut_for_path(descriptor_,path_)!=appended_cut) {
+    healthy_=false;
+    return LegacyPairQuarantineStatusV1::IoError;
   }
   entries_.push_back(*entry);
   return LegacyPairQuarantineStatusV1::Appended;
