@@ -20,6 +20,8 @@
 
 namespace {
 std::atomic<bool> fail_gtc_sync{false};
+std::atomic<bool> count_gtc_sync{false};
+std::atomic<unsigned> gtc_sync_count{0};
 dev_t gtc_device{};
 ino_t gtc_inode{};
 using namespace gtrader;
@@ -47,10 +49,14 @@ execution::ExecutionCorrectionV2 reverse(std::uint64_t event,
 
 extern "C" int fsync(int fd) {
   struct stat info{};
-  if (fail_gtc_sync.load() && ::fstat(fd,&info)==0 &&
-      info.st_dev==gtc_device && info.st_ino==gtc_inode) {
-    errno=EIO;
-    return -1;
+  if ((fail_gtc_sync.load() || count_gtc_sync.load()) &&
+      ::fstat(fd,&info)==0 && info.st_dev==gtc_device &&
+      info.st_ino==gtc_inode) {
+    if (count_gtc_sync.load()) ++gtc_sync_count;
+    if (fail_gtc_sync.load()) {
+      errno=EIO;
+      return -1;
+    }
   }
   using Sync=int (*)(int);
   static const Sync real_sync=[] {
@@ -184,6 +190,19 @@ int main() {
     assert(recovered.classify_raw_correction(second,corrections)==
            Classification::Classified);
     assert(recovered.last_classified_sequence()==13);
+    const auto first_cut=recovered.validated_classification_cut(first);
+    const auto latest=corrections.validated_durable_cut(first);
+    assert(first_cut && latest && (*first_cut)[2]<(*latest)[2]);
+    assert(corrections.validated_durable_cut(first,*first_cut)==first_cut);
+    assert(recovered.classify_raw_correction(first,corrections)==
+           Classification::Replay);
+    assert(!corrections.validated_durable_cut(second,*first_cut));
+    auto partial_frame=*first_cut;
+    --partial_frame[2];
+    assert(!corrections.validated_durable_cut(first,partial_frame));
+    auto replaced_file=*first_cut;
+    ++replaced_file[1];
+    assert(!corrections.validated_durable_cut(first,replaced_file));
     assert(recovered.classify_raw_correction(second,corrections)==
            Classification::Replay);
     auto changed=second;
@@ -277,6 +296,17 @@ int main() {
     assert(ingress.classify_raw_correction(first,corrections)==
            Classification::Classified);
     assert(ingress.last_classified_sequence()==12);
+    count_gtc_sync=true;
+    assert(ingress.classify_raw_correction(first,corrections)==
+           Classification::Replay);
+    count_gtc_sync=false;
+    assert(gtc_sync_count.exchange(0)==1);
+    fail_gtc_sync=true;
+    assert(ingress.classify_raw_correction(first,corrections)==
+           Classification::EvidenceUnavailable);
+    fail_gtc_sync=false;
+    assert(ingress.classify_raw_correction(first,corrections)==
+           Classification::Replay);
   }
   for (int variant=0;variant<3;++variant) {
     const bool mutate_logical=variant==2;

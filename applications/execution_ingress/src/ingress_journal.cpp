@@ -1782,15 +1782,21 @@ ExecutionIngressJournal::classify_raw_correction(
   if (raw==raw_corrections_.end()) return Status::MissingRaw;
   if (raw->tie()!=event.tie()) return Status::IdentityConflict;
   const auto raw_cut=validated_raw_correction_cut(event);
-  const auto logical_cut=logical.validated_durable_cut(event);
-  if (!raw_cut || !logical_cut) return Status::EvidenceUnavailable;
+  if (!raw_cut) return Status::EvidenceUnavailable;
   const auto existing=classified_correction_cuts_.find(
       event.producer_sequence);
-  if (existing!=classified_correction_cuts_.end())
-    return existing->second[0]==(*logical_cut)[0] &&
-           existing->second[1]==(*logical_cut)[1] &&
-           existing->second[2]<=(*logical_cut)[2]
-        ? Status::Replay : Status::IdentityConflict;
+  if (existing!=classified_correction_cuts_.end()) {
+    const auto observed=logical.journal_position();
+    if (!observed) return Status::EvidenceUnavailable;
+    const auto& expected=existing->second;
+    if ((*observed)[0]!=expected[0] || (*observed)[1]!=expected[1] ||
+        (*observed)[2]<expected[2])
+      return Status::IdentityConflict;
+    return logical.validated_durable_cut(event,expected)
+        ? Status::Replay : Status::EvidenceUnavailable;
+  }
+  const auto logical_cut=logical.validated_durable_cut(event);
+  if (!logical_cut) return Status::EvidenceUnavailable;
   const auto frame=encode_classification(event,*logical_cut);
   struct stat before{},after{};
   if (frame.size()!=kV6FrameSize || !same_file_at_path(descriptor_,path_) ||

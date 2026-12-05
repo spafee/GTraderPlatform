@@ -1584,6 +1584,55 @@ bool DurableQuantityRiskLedgerV1::matches_source_generation(
   }
   return true;
 }
+std::optional<VerifiedRiskCorrectionBindingV1>
+DurableQuantityRiskLedgerV1::verified_correction_binding(
+    const execution::ExecutionCorrectionV2& event,
+    const RiskCorrectionEvidenceV1& evidence) const {
+  if (runtime::HotPathIoScopeV1::active() ||
+      !evidence.correction_ingress || !evidence.corrections ||
+      !evidence.recovery || !evidence.oms || !pending_corrections_.empty())
+    return std::nullopt;
+  const auto key=correction_key(event);
+  const auto saved=correction_bindings_.find(key);
+  const auto paths=correction_paths_.find(key);
+  if (saved==correction_bindings_.end() || paths==correction_paths_.end() ||
+      paths->second!=evidence_paths(evidence)) return std::nullopt;
+  const auto risk_cut=journal_position();
+  const auto oms_cut=evidence.oms->journal_position();
+  const auto& ingress=*evidence.correction_ingress;
+  const auto source_file=ingress.file_identity();
+  const auto prefix=ingress.validated_complete_prefix_cut();
+  if (!risk_cut || !oms_cut || !source_file || !prefix ||
+      prefix->sequence<event.producer_sequence) return std::nullopt;
+
+  const auto& original_key=event.target;
+  const auto fill=fill_bindings_.find(std::tuple{original_key.tenant_id,
+      original_key.venue_id,original_key.venue_session_id,
+      original_key.execution_id});
+  const auto& record=saved->second;
+  if (fill==fill_bindings_.end() || fill->second[0]!=record[0] ||
+      !original_fill_source_available(fill->second)) return std::nullopt;
+  const auto& original=fill->second;
+  const execution::IngressStreamV1 stream{
+      original[2],original[4],original[3],original[19]};
+  const auto current=correction_fields(record[0],decode_report(original),
+      stream,event,record[1],evidence);
+  if (!current || !same_correction_record(record,*current))
+    return std::nullopt;
+
+  const auto logical=ingress.validated_classification_cut(event);
+  if (!logical ||
+      !evidence.corrections->validated_durable_cut(event,*logical) ||
+      !evidence.recovery->validated_checkpoint_cut() ||
+      !ingress.validates_complete_prefix_cut(*prefix) ||
+      ingress.last_durable_sequence()!=prefix->sequence ||
+      !original_fill_source_available(original) ||
+      !bound_prefixes_match(*current,paths->second) ||
+      evidence.oms->journal_position()!=oms_cut ||
+      journal_position()!=risk_cut) return std::nullopt;
+  return VerifiedRiskCorrectionBindingV1{
+      record[0],record[1],*source_file,*prefix};
+}
 std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
 DurableQuantityRiskLedgerV1::applied_corrections_snapshot() const {
   if (runtime::HotPathIoScopeV1::active() ||

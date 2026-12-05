@@ -4,6 +4,7 @@
 #include <gtrader/risk/durable_risk_consumer_checkpoint_v1.hpp>
 #include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/positions/durable_position_checkpoint_v2.hpp>
 #include <gtrader/settlement/settlement_handoff_v1.hpp>
 
@@ -299,8 +300,24 @@ int main() {
         dir/"pending.gpc2",79);
     assert(!pending_position.capture(1,*manifest,registry,oms,
         {correction_location},{&original,&successor},opened_correction));
+    assert(!risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms}));
     assert(successor.classify_raw_correction(reverse,corrections)==
            execution::RawCorrectionClassificationStatusV1::Classified);
+    const auto verified=risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms});
+    assert(verified && verified->risk_token==1 &&
+           verified->oms_command_id==98 &&
+           verified->source_prefix.sequence==reverse.producer_sequence);
+    {
+      runtime::HotPathIoScopeV1 owner_scope;
+      assert(!risk.verified_correction_binding(
+          reverse,{&successor,&corrections,&recovery,&oms}));
+    }
+    auto wrong_event=reverse;
+    ++wrong_event.producer_sequence;
+    assert(!risk.verified_correction_binding(
+        wrong_event,{&successor,&corrections,&recovery,&oms}));
     assert(risk.reserved_lots({1,10,99})==6);
     assert(risk.admit(3,next).status==risk::AdmissionStatusV1::LimitExceeded);
     assert(risk.oms_consistent(oms));
@@ -358,6 +375,8 @@ int main() {
     const auto late_fill=successor.ledger().find(late_event);
     assert(partial && late_fill && partial->envelope.causation_id==70 &&
            late_fill->envelope.causation_id==70);
+    assert(risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms}));
     assert(risk.reserved_lots({1,10,99})==6);
     assert(oms.snapshot(1,901)->executed==1 &&
            original.last_durable_sequence()==2 &&
@@ -413,6 +432,8 @@ int main() {
     const auto moved=std::filesystem::path(successor_path.string()+".moved");
     std::filesystem::rename(successor_path,moved);
     std::filesystem::copy_file(moved,successor_path);
+    assert(!risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms}));
     assert(!settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,position,{correction_location},
         {&original,&successor},opened_correction));
@@ -426,6 +447,8 @@ int main() {
         std::filesystem::path(correction_path.string()+".moved");
     std::filesystem::rename(correction_path,moved_correction);
     std::filesystem::copy_file(moved_correction,correction_path);
+    assert(!risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms}));
     assert(!settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,position,{correction_location},
         {&original,&successor},opened_correction));
@@ -450,6 +473,20 @@ int main() {
     assert(settlement::SettlementFactHandoffV1::read(
         *manifest,registry,oms,position,{correction_location},
         {&original,&successor},opened_correction));
+    auto later_correction=reverse;
+    later_correction.correction_id=901;
+    later_correction.producer_sequence=3;
+    later_correction.source_event_id=704;
+    later_correction.source_key.event_id=704;
+    later_correction.target.execution_id=501;
+    later_correction.target_source_event_id=703;
+    later_correction.target_source_key={1,90,7,43,703};
+    assert(corrections.commit(later_correction)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    assert(risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms}));
+    assert(!risk.verified_correction_binding(
+        later_correction,{&successor,&corrections,&recovery,&oms}));
     const execution::IngressStreamV1 third_stream{1,80,7,1};
     execution::ExecutionIngressJournal third(dir/"third.gtw",third_stream);
     assert(third.healthy() && registry.register_source(third));

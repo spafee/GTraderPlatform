@@ -47,9 +47,12 @@ public:
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>> journal_position()
       const noexcept;
   // Promotes a surviving complete frame only after fsync and exact disk
-  // comparison with the recovered in-memory record set.
+  // comparison with the recovered in-memory record set. A requested
+  // historical cut must end on a frame boundary and contain this event.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
-  validated_durable_cut(const ExecutionCorrectionV2& event) const;
+  validated_durable_cut(const ExecutionCorrectionV2& event,
+      std::optional<std::array<std::uint64_t,3>> expected_cut=std::nullopt)
+      const;
   [[nodiscard]] std::optional<CorrectionFileIdentityV2> file_identity()
       const noexcept;
   [[nodiscard]] bool matches_file_identity(
