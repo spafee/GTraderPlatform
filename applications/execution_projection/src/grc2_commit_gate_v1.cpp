@@ -270,9 +270,7 @@ Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
     return {Grc2PositionQueryStatusV1::Pending,{}};
   if (!storage_.owner_ready())
     return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
-  // Corrections can change the shared position projection outside this
-  // gate's single Ingress/GRC2 prefix. Until their durable cut is part of
-  // causal recovery, this query cannot truthfully identify the snapshot.
+  // Volatile corrections invalidate the recovered publication evidence.
   if (state_.unbound_correction_applied_)
     return {Grc2PositionQueryStatusV1::SourceUnavailable,{}};
   runtime::HotPathIoScopeV1 scope_guard;
@@ -299,6 +297,10 @@ Grc2PositionQueryResultV1 Grc2CommitGateV1::query_position(
   snapshot.grc2_device=file_device_;
   snapshot.grc2_inode=file_inode_;
   snapshot.grc2_prefix_crc32=~crc_running_;
+  if (recovered_corrections_) {
+    snapshot.scope=Grc2PositionSnapshotScopeV1::SingleIngressGrc2WithVerifiedCorrections;
+    snapshot.corrections=recovered_corrections_;
+  }
   return {Grc2PositionQueryStatusV1::Available,snapshot};
 }
 

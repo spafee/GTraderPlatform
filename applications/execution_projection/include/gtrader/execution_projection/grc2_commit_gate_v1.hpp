@@ -5,7 +5,9 @@
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <vector>
 #include <thread>
 
 namespace gtrader::execution_projection {
@@ -41,8 +43,11 @@ enum class Grc2PositionQueryStatusV1 : std::uint8_t {
   UnknownPosition
 };
 enum class Grc2PositionSnapshotScopeV1 : std::uint8_t {
-  SingleIngressGrc2Prefix
+  SingleIngressGrc2Prefix,SingleIngressGrc2WithVerifiedCorrections
 };
+using Grc2PositionCorrectionEvidenceV1=
+    std::vector<risk::DurableCorrectionPublicationEvidenceV1>;
+
 struct Grc2PositionSnapshotV1 {
   Grc2PositionSnapshotScopeV1 scope{
       Grc2PositionSnapshotScopeV1::SingleIngressGrc2Prefix};
@@ -52,6 +57,8 @@ struct Grc2PositionSnapshotV1 {
   trading_sim::Grc1PredecessorCutV1 predecessor{};
   std::uint64_t grc2_sequence{},grc2_byte_size{},grc2_device{},grc2_inode{};
   std::uint32_t grc2_prefix_crc32{};
+  // Immutable, bounded by the recovered source capacity and shared by value.
+  std::shared_ptr<const Grc2PositionCorrectionEvidenceV1> corrections;
 };
 struct Grc2PositionQueryResultV1 {
   Grc2PositionQueryStatusV1 status{
@@ -75,6 +82,7 @@ class Grc2CommitGateV1 {
   trading_sim::Grc1PredecessorCutV1 frozen_predecessor_{};
   std::thread::id owner_{};
   std::optional<Pending> pending_;
+  std::shared_ptr<const Grc2PositionCorrectionEvidenceV1> recovered_corrections_;
   std::uint64_t next_sequence_{1},byte_cut_{},file_device_{},file_inode_{};
   std::uint32_t crc_running_{0xffffffffU};
   bool initialized_{},faulted_{};
