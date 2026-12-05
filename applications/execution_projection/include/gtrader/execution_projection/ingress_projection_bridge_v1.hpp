@@ -2,6 +2,7 @@
 
 #include <gtrader/ems/durable_grc1_route_outbox_v1.hpp>
 #include <gtrader/execution/async_ingress_worker_v1.hpp>
+#include <gtrader/risk/durable_quantity_risk_ledger_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 #include <gtrader/trading_sim/grc2_causal_frame_v1.hpp>
 
@@ -38,10 +39,12 @@ class ResolvedIngressEventV1 {
   friend class AsyncPartitionStorageOwnerV1;
   friend class AppliedIngressProjectionV1;
   friend class OwnedIngressBridgeV1;
+  friend class CausalRecoveryV1;
   execution::AsyncIngressCompletionV1 completion_{};
   std::optional<trading_sim::BoundTradeV1> trade_;
   std::optional<execution::ExecutionCorrectionV2> correction_;
   std::uint64_t correction_risk_token_{},correction_oms_command_{};
+  std::optional<risk::DurableCorrectionPublicationEvidenceV1> correction_publication_;
   [[nodiscard]] bool same_correction(
       const ResolvedIngressEventV1& other) const noexcept;
   std::thread::id resolver_thread_{};

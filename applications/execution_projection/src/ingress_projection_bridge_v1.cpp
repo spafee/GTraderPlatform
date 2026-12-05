@@ -101,7 +101,8 @@ bool ResolvedIngressEventV1::same_correction(
   if (!correction_) return !other.correction_;
   return other.correction_ && correction_->tie()==other.correction_->tie() &&
          correction_risk_token_==other.correction_risk_token_ &&
-         correction_oms_command_==other.correction_oms_command_;
+         correction_oms_command_==other.correction_oms_command_ &&
+         correction_publication_==other.correction_publication_;
 }
 
 bool ResolvedIngressEventV1::same_authority(

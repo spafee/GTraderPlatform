@@ -1586,6 +1586,27 @@ bool DurableQuantityRiskLedgerV1::matches_source_generation(
   }
   return true;
 }
+bool DurableCorrectionPublicationEvidenceV1::matches(
+    const execution::ExecutionCorrectionV2& event,
+    std::uint64_t risk_token,std::uint64_t oms_command_id,
+    execution::IngressFileIdentityV1 source_file,
+    execution::IngressClassifiedPrefixCutV1 source_prefix) const noexcept {
+  return event_.tie()==event.tie() && risk_token_==risk_token &&
+         oms_command_id_==oms_command_id && source_file_.device==source_file.device &&
+         source_file_.inode==source_file.inode &&
+         source_prefix_.sequence==source_prefix.sequence &&
+         source_prefix_.byte_size==source_prefix.byte_size &&
+         source_prefix_.crc32==source_prefix.crc32;
+}
+
+bool DurableCorrectionPublicationEvidenceV1::operator==(
+    const DurableCorrectionPublicationEvidenceV1& other) const noexcept {
+  return matches(other.event_,other.risk_token_,other.oms_command_id_,
+                 other.source_file_,other.source_prefix_) &&
+         correction_==other.correction_ && checkpoint_==other.checkpoint_ &&
+         oms_==other.oms_ && risk_==other.risk_;
+}
+
 std::optional<VerifiedRiskCorrectionBindingV1>
 DurableQuantityRiskLedgerV1::verified_correction_binding(
     const execution::ExecutionCorrectionV2& event,
@@ -1631,11 +1652,18 @@ DurableQuantityRiskLedgerV1::verified_correction_binding(
       !ingress.validates_complete_prefix_cut(*current_prefix) ||
       ingress.last_durable_sequence()!=current_prefix->sequence ||
       !original_fill_source_available(original) ||
+      !bound_prefixes_match(record,paths->second) ||
       !bound_prefixes_match(*current,paths->second) ||
       evidence.oms->journal_position()!=oms_cut ||
       journal_position()!=risk_cut) return std::nullopt;
+  const DurableCorrectionPublicationEvidenceV1 publication(
+      event,record[0],record[1],*source_file,*visibility,
+      {record[30],record[31],record[32],static_cast<std::uint32_t>(record[45])},
+      {record[33],record[34],record[35],static_cast<std::uint32_t>(record[46])},
+      {record[36],record[37],record[38],static_cast<std::uint32_t>(record[47])},
+      {(*risk_cut)[0],(*risk_cut)[1],(*risk_cut)[2],journal_crc_});
   return VerifiedRiskCorrectionBindingV1{
-      record[0],record[1],*source_file,*visibility};
+      record[0],record[1],*source_file,*visibility,publication};
 }
 std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
 DurableQuantityRiskLedgerV1::applied_corrections_snapshot() const {

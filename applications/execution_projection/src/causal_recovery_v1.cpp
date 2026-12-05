@@ -251,6 +251,21 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
       if (!resolved_ok || resolved.size()!=events.size())
         return abort(CausalRecoveryStatusV1::RouteUnavailable);
     }
+    Grc2PositionCorrectionEvidenceV1 correction_evidence;
+    if (!state_.unbound_correction_applied_) {
+      for (const auto& event:resolved) {
+        if (!event.correction_) continue;
+        if (!event.correction_publication_) {
+          correction_evidence.clear();
+          break;
+        }
+        correction_evidence.push_back(*event.correction_publication_);
+      }
+    }
+    std::shared_ptr<const Grc2PositionCorrectionEvidenceV1> correction_publication;
+    if (!correction_evidence.empty())
+      correction_publication=std::make_shared<const Grc2PositionCorrectionEvidenceV1>(
+          std::move(correction_evidence));
     std::vector<std::optional<Grc2RoutePermitV1>> recovered_permits;
     recovered_permits.reserve(causal.size());
     std::size_t applied{};
@@ -312,6 +327,10 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
       return abort(CausalRecoveryStatusV1::ActivationFailed);
     if (capture_settlement && !seal_settlement_evidence(final_cut))
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
+    if (correction_publication) {
+      grc2_gate_.recovered_corrections_=std::move(correction_publication);
+      state_.unbound_correction_applied_=false;
+    }
     recovered_permits_=std::move(recovered_permits);
     completed_=true;
     return CausalRecoveryStatusV1::Ready;

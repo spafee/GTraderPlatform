@@ -22,6 +22,8 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -104,9 +106,40 @@ struct RecoveredEvidenceVerifiersV1 {
   CancelEvidenceVerifierV1 cancel;
   RecoveredCorrectionVerifierV1 correction;
 };
-using RecoveredEvidenceVerifiersFactoryV1=std::function<
-    std::optional<RecoveredEvidenceVerifiersV1>(
-        const execution::ExecutionIngressJournal&)>;
+struct DurableCorrectionRecoveryLocationV1;
+
+// Custom factories can verify replay. Only the durable factory can also
+// authorize publication, using its own live journal readers for each check.
+class RecoveredEvidenceVerifiersFactoryV1 {
+  using Function=std::function<std::optional<RecoveredEvidenceVerifiersV1>(
+      const execution::ExecutionIngressJournal&)>;
+  Function factory_;
+  bool can_publish_{};
+  friend class AsyncPartitionStorageOwnerV1;
+  friend RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
+      const execution_flow::DurableSourceManifestV1&,
+      const execution_flow::DurableIngressSourceRegistry&,
+      std::filesystem::path,std::filesystem::path,
+      std::vector<DurableCorrectionRecoveryLocationV1>);
+  explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish)
+      :factory_(std::move(factory)),can_publish_(can_publish) {}
+
+public:
+  RecoveredEvidenceVerifiersFactoryV1()=default;
+  template <class Factory>
+    requires (!std::is_same_v<std::remove_cvref_t<Factory>,
+                             RecoveredEvidenceVerifiersFactoryV1> &&
+              std::is_constructible_v<Function,Factory>)
+  RecoveredEvidenceVerifiersFactoryV1(Factory&& factory)
+      :factory_(std::forward<Factory>(factory)) {}
+  [[nodiscard]] explicit operator bool() const noexcept {
+    return static_cast<bool>(factory_);
+  }
+  [[nodiscard]] std::optional<RecoveredEvidenceVerifiersV1> operator()(
+      const execution::ExecutionIngressJournal& source) const {
+    return factory_(source);
+  }
+};
 struct PartitionStorageConfigV1 {
   std::filesystem::path ingress_path,grc1_path,grc2_path,anchor_path;
   trading_sim::Grc2JournalBindingV1 binding{};

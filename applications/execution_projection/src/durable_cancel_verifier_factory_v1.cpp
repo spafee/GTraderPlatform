@@ -111,7 +111,7 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,std::filesystem::path oms_path,
     std::vector<DurableCorrectionRecoveryLocationV1> corrections) {
-  return [&manifest,&registry,risk_path=std::move(risk_path),
+  auto factory=[&manifest,&registry,risk_path=std::move(risk_path),
           oms_path=std::move(oms_path),corrections=std::move(corrections)](
       const execution::ExecutionIngressJournal& source)
       -> std::optional<RecoveredEvidenceVerifiersV1> {
@@ -184,6 +184,7 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
           return opened->risk->verified_correction_binding(event,*evidence);
         }};
   };
+  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true);
 }
 
 execution::AsyncIngressCancelVerifierFactoryV1

@@ -723,6 +723,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       }
     }
     RecoveredCorrectionVerifierV1 correction_verifier;
+    bool allow_correction_publication=false;
     if (!ingress.raw_corrections().empty() &&
         config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
         config_.make_recovered_correction_verifier)
@@ -737,6 +738,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       }
       worker_cancel_verifier=std::move(durable->cancel);
       correction_verifier=std::move(durable->correction);
+      allow_correction_publication=config_.make_recovered_evidence_verifiers.can_publish_;
     }
     const auto ingress_file=ingress.file_identity();
     if (!ingress_file || ingress_file->device!=genesis.file.device ||
@@ -801,13 +803,18 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           visibility->crc32!=cut.prefix.crc32 ||
           proof->source_prefix.sequence!=cut.prefix.sequence ||
           proof->source_prefix.byte_size!=cut.prefix.byte_size ||
-          proof->source_prefix.crc32!=cut.prefix.crc32)
+          proof->source_prefix.crc32!=cut.prefix.crc32 ||
+          (allow_correction_publication && (!proof->publication ||
+           !proof->publication->matches(correction,proof->risk_token,
+               proof->oms_command_id,cut.file,cut.prefix))))
         return std::nullopt;
       ResolvedIngressEventV1 result(recovered_completion(recovered,cut),{},
                                     std::this_thread::get_id());
       result.correction_=correction;
       result.correction_risk_token_=proof->risk_token;
       result.correction_oms_command_=proof->oms_command_id;
+      if (allow_correction_publication)
+        result.correction_publication_=proof->publication;
       return result;
     };
     std::sort(recovered_ingress_.begin(),recovered_ingress_.end(),

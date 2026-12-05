@@ -64,6 +64,48 @@ struct RiskCorrectionEvidenceV1 {
   const execution_flow::DurableCorrectionRecoveryV2* recovery{};
   const oms::DurableReservationLedger* oms{};
 };
+struct CorrectionJournalPrefixV1 {
+  std::uint64_t device{},inode{},byte_size{};
+  std::uint32_t crc32{};
+  bool operator==(const CorrectionJournalPrefixV1&) const = default;
+};
+
+// Minted only by the durable Risk ledger after checking all four journals.
+class DurableCorrectionPublicationEvidenceV1 {
+  friend class DurableQuantityRiskLedgerV1;
+  execution::ExecutionCorrectionV2 event_;
+  std::uint64_t risk_token_,oms_command_id_;
+  execution::IngressFileIdentityV1 source_file_;
+  execution::IngressClassifiedPrefixCutV1 source_prefix_;
+  CorrectionJournalPrefixV1 correction_,checkpoint_,oms_,risk_;
+
+  DurableCorrectionPublicationEvidenceV1(
+      const execution::ExecutionCorrectionV2& event,
+      std::uint64_t risk_token,std::uint64_t oms_command_id,
+      execution::IngressFileIdentityV1 source_file,
+      execution::IngressClassifiedPrefixCutV1 source_prefix,
+      CorrectionJournalPrefixV1 correction,CorrectionJournalPrefixV1 checkpoint,
+      CorrectionJournalPrefixV1 oms,CorrectionJournalPrefixV1 risk) noexcept
+      :event_(event),risk_token_(risk_token),oms_command_id_(oms_command_id),
+       source_file_(source_file),source_prefix_(source_prefix),
+       correction_(correction),checkpoint_(checkpoint),oms_(oms),risk_(risk) {}
+public:
+  [[nodiscard]] const auto& event() const noexcept { return event_; }
+  [[nodiscard]] auto risk_token() const noexcept { return risk_token_; }
+  [[nodiscard]] auto oms_command_id() const noexcept { return oms_command_id_; }
+  [[nodiscard]] const auto& source_file() const noexcept { return source_file_; }
+  [[nodiscard]] const auto& source_prefix() const noexcept { return source_prefix_; }
+  [[nodiscard]] const auto& correction_prefix() const noexcept { return correction_; }
+  [[nodiscard]] const auto& checkpoint_prefix() const noexcept { return checkpoint_; }
+  [[nodiscard]] const auto& oms_prefix() const noexcept { return oms_; }
+  [[nodiscard]] const auto& risk_prefix() const noexcept { return risk_; }
+  [[nodiscard]] bool matches(const execution::ExecutionCorrectionV2& event,
+      std::uint64_t risk_token,std::uint64_t oms_command_id,
+      execution::IngressFileIdentityV1 source_file,
+      execution::IngressClassifiedPrefixCutV1 source_prefix) const noexcept;
+  bool operator==(const DurableCorrectionPublicationEvidenceV1& other) const noexcept;
+};
+
 // Observed durable evidence for one correction. The source prefix is the
 // first complete boundary after classification, which can cover later events.
 struct VerifiedRiskCorrectionBindingV1 {
@@ -71,6 +113,7 @@ struct VerifiedRiskCorrectionBindingV1 {
   std::uint64_t oms_command_id{};
   execution::IngressFileIdentityV1 source_file{};
   execution::IngressClassifiedPrefixCutV1 source_prefix{};
+  std::optional<DurableCorrectionPublicationEvidenceV1> publication{};
 };
 struct RiskAppliedCorrectionCheckpointV1 {
   execution::ExecutionTargetKeyV2 target{};

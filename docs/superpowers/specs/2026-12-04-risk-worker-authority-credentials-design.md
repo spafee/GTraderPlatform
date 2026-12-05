@@ -84,8 +84,8 @@ at that boundary. GRC2 commands must reference an exact complete boundary,
 including its recorded byte offset and checksum. An interior event has no
 command cut. The worker supplies durable Risk and OMS evidence and rechecks
 it before activation and subsequent work. The owner checks the Risk token
-against the original execution before applying the correction. Position query
-and settlement publication require their own combined correction cut.
+against the original execution before applying the correction. Position query and settlement publication bind correction evidence
+in addition to the complete Ingress boundary.
 
 The durable recovery factory opens one shared Risk and OMS writer for both
 cancel and correction verification. It recovers each configured GTC2 journal
@@ -104,22 +104,26 @@ when the storage owner is unhealthy, an accepted GRC2 command is pending, the
 requested applied cut is stale, or the position has no recorded source event.
 Unknown position is distinct from a numeric zero.
 
-This API reports an as-of snapshot for this one source chain. It does not claim
-completeness across separate correction streams and does not enable correction
-worker credentials or restart reconstruction. A durable unclassified ingress
-event must hide the snapshot even though the prior applied prefix remains
-available as historical state. Linux TID tracing with an injected `/dev/null`
+This API reports an as-of snapshot for one source chain. A durable
+unclassified ingress event hides the query even though the prior applied
+prefix remains a historical boundary. Linux TID tracing with an injected `/dev/null`
 negative control is required for the new owner query window.
 
-Every available result identifies its scope as `SingleIngressGrc2Prefix`.
+Results with no corrections identify their scope as `SingleIngressGrc2Prefix`.
 Consumers must not treat it as a complete tenant/account Position across the
 registered source manifest. A future cross-source query requires a versioned
 combined source/correction cut and must remain unavailable until that protocol
 is implemented and recovered.
 
-If a volatile owner correction changes the shared position projection outside
-the gate's durable GRC2 prefix, the query becomes unavailable. It stays
-unavailable for that owner projection lifetime because no correction cut is
-currently bound into the GRC2 snapshot identity. The query may be re-enabled
-only by a recovery protocol that reconstructs the correction and source cuts
-before publishing a combined snapshot.
+The recovered query also supports `SingleIngressGrc2WithVerifiedCorrections`.
+Its immutable correction list names each event, the original Risk token and
+OMS command, the first complete source boundary, and the checked GTC2, GTR2,
+OMS and Risk file prefixes. Only the durable recovery factory can authorize
+publication. The worker reopens the journals for each recovery and
+revalidates the evidence before activation and when handling new work. The owner publishes the list only
+after replay has applied every correction and the final Ingress and GRC2
+cuts agree. Snapshot reads copy the shared proof without file I/O. A volatile
+or uncertified correction still makes the query unavailable, as does an
+observed authority revocation. The scope covers one recovered source and
+does not claim cross-source completeness. Direct GRC2 Settlement publishing
+still requires a versioned record for a shared boundary and its corrections.

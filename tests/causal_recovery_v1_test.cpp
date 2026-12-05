@@ -405,6 +405,7 @@ int main() {
   }
   using Recovery=execution_projection::CausalRecoveryStatusV1;
   std::optional<execution::IngressClassifiedPrefixCutV1> recovered_group_cut;
+  std::optional<risk::DurableCorrectionPublicationEvidenceV1> copied_publication;
   const auto run_corrected=[&](bool authorize,std::uint64_t token,
                                unsigned revoke_after_checks,Recovery expected,
                                bool revoke_after_activation=false,
@@ -450,7 +451,8 @@ int main() {
               (revoke_after_checks && verification_calls>revoke_after_checks) ||
               (revoke_before_completion && verification_calls>4) ||
               revoked.load(std::memory_order_acquire)) return std::nullopt;
-          return risk::VerifiedRiskCorrectionBindingV1{token,203,ingress_file,*cut};
+          return risk::VerifiedRiskCorrectionBindingV1{
+              token,203,ingress_file,*cut,copied_publication};
         };
       };
     }
@@ -498,10 +500,37 @@ int main() {
                  (replace_authority_at_check==5 ? 6 : 5));
       if (use_durable_verifier)
         recovered_group_cut=projection.applied_cut()->source.prefix;
-      assert(gate.query_position({1,10,40}).status==
-             execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable);
+      const auto position=gate.query_position({1,10,40});
+      using Query=execution_projection::Grc2PositionQueryStatusV1;
+      if (use_durable_verifier) {
+        assert(position.status==Query::Available && position.snapshot &&
+               position.snapshot->position_lots==1 &&
+               position.snapshot->scope==execution_projection::
+                   Grc2PositionSnapshotScopeV1::SingleIngressGrc2WithVerifiedCorrections &&
+               position.snapshot->corrections &&
+               position.snapshot->corrections->size()==1);
+        const auto& proof=position.snapshot->corrections->front();
+        copied_publication=proof;
+        assert(proof.event().tie()==reverse.tie() &&
+               proof.risk_token()==1 && proof.oms_command_id()==203 &&
+               proof.source_file().device==ingress_file.device &&
+               proof.source_file().inode==ingress_file.inode &&
+               proof.source_prefix().sequence==recovered_group_cut->sequence &&
+               proof.source_prefix().byte_size==recovered_group_cut->byte_size &&
+               proof.source_prefix().crc32==recovered_group_cut->crc32 &&
+               proof.correction_prefix().byte_size && proof.checkpoint_prefix().byte_size &&
+               proof.oms_prefix().byte_size && proof.risk_prefix().byte_size);
+      } else {
+        assert(position.status==Query::SourceUnavailable && !position.snapshot);
+      }
       if (revoke_after_activation || revoke_before_completion ||
           replace_authority_at_check==5) {
+        const auto replaced_journal=dir/"revoked-correction.gtc";
+        if (use_durable_verifier) {
+          assert(revoke_after_activation);
+          std::filesystem::rename(correction_path,replaced_journal);
+          std::filesystem::copy_file(replaced_journal,correction_path);
+        }
         revoked.store(revoke_after_activation,std::memory_order_release);
         assert(storage.try_submit_non_economic({706,1,70,90,6,0,0,1})==
                execution_projection::PartitionStorageSubmitStatusV1::Accepted);
@@ -510,6 +539,12 @@ int main() {
                result->status==
                    execution_projection::PartitionStorageCompletionStatusV1::
                        Unavailable);
+        assert(gate.query_position({1,10,40}).status==Query::SourceUnavailable);
+        if (use_durable_verifier) {
+          storage.stop();
+          std::filesystem::remove(correction_path);
+          std::filesystem::rename(replaced_journal,correction_path);
+        }
       }
     } else {
       assert(!storage.owner_ready() && !projection.applied_cut() &&
@@ -630,6 +665,7 @@ int main() {
     assert(replayed.status==settlement::SettlementInboxStatusV1::Replay &&
            replayed.checkpoint_cut==position_cut);
   }
+  run_corrected(true,1,0,Recovery::Ready,true,false,true);
   run_corrected(true,1,0,Recovery::Ready,true);
   run_corrected(true,1,0,Recovery::Ready,false,true);
   run_corrected(true,1,0,Recovery::Ready,false,false,false,nullptr,5);
