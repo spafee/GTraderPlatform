@@ -70,7 +70,10 @@ void report_verified_query_latency(
 
 }
 
-int main() {
+int main(int argc,char** argv) {
+  const bool pending_cancel=
+      argc==2 && std::string_view(argv[1])=="pending-cancel";
+  assert(argc==1 || pending_cancel);
   char name[]="/tmp/gtrader-causal-recovery-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -393,8 +396,9 @@ int main() {
     assert(oms.request_cancel_external(202,1,502)==oms::Status::Ok);
     assert(risk.register_cancel(2,205,recovered_cancel,oms,ingress));
     assert(oms.confirm_cancel_external_v2(205,recovered_cancel)==oms::Status::Ok);
-    assert(risk.transfer_cancel(2,recovered_cancel,ingress)==
-           risk::CancelStatusV1::Applied);
+    if (!pending_cancel)
+      assert(risk.transfer_cancel(2,recovered_cancel,ingress)==
+             risk::CancelStatusV1::Applied);
     execution::DurableCorrectionJournalV2 corrections(correction_path);
     const auto correction_binding=execution_flow::bind_correction_file(
         {reverse.target,reverse.target_source_key,reverse.source_key,901,203},
@@ -644,6 +648,21 @@ int main() {
     assert(std::filesystem::file_size(correction_path)==0);
   }
   configure_resume(reverse);
+  if (pending_cancel) {
+    const auto risk_size=std::filesystem::file_size(risk_path);
+    const auto oms_size=std::filesystem::file_size(oms_path);
+    const auto source_size=std::filesystem::file_size(ingress_path);
+    const auto checkpoint_size=std::filesystem::file_size(correction_checkpoint_path);
+    run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true,
+                  &resume_config);
+    assert(std::filesystem::file_size(risk_path)==risk_size &&
+           std::filesystem::file_size(oms_path)==oms_size &&
+           std::filesystem::file_size(ingress_path)==source_size &&
+           std::filesystem::file_size(correction_checkpoint_path)==checkpoint_size &&
+           std::filesystem::file_size(correction_path)==0);
+    std::filesystem::remove_all(dir);
+    return 0;
+  }
   if (!tracing) {
     const auto held_outbox=dir/"legacy-route-held.gro2";
     std::filesystem::rename(outbox_path,held_outbox);

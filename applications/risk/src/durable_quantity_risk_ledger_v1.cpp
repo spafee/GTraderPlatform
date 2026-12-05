@@ -2884,11 +2884,22 @@ DurableQuantityRiskLedgerV1::verified_cancel_binding(
     const execution::IngressStreamV1& stream,
     const execution::IngressFileIdentityV1& file,
     const execution::IngressClassifiedPrefixCutV1& prefix) const {
+  if (runtime::HotPathIoScopeV1::active() || !pending_corrections_.empty())
+    return std::nullopt;
+  return verified_cancel_at_classified_cut(fact,oms,source,stream,file,prefix);
+}
+std::optional<PendingExternalCancelV1>
+DurableQuantityRiskLedgerV1::verified_cancel_at_classified_cut(
+    const contracts::ExternalCancelConfirmedV1& fact,
+    const oms::DurableReservationLedger& oms,
+    const execution::ExecutionIngressJournal& source,
+    const execution::IngressStreamV1& stream,
+    const execution::IngressFileIdentityV1& file,
+    const execution::IngressClassifiedPrefixCutV1& prefix) const {
   if (runtime::HotPathIoScopeV1::active() || !fact.valid() ||
       !healthy_ || !source.healthy() || !source.path_identity_matches() ||
       !path_identity_matches() || !oms.path_identity_matches() ||
       !manifest_.matches(registry_) || !correction_evidence_matches() ||
-      !pending_corrections_.empty() ||
       std::tuple{source.stream().tenant_id,source.stream().producer_id,
                  source.stream().partition_key,source.stream().epoch}!=
           std::tie(stream.tenant_id,stream.producer_id,

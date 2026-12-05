@@ -388,6 +388,17 @@ public:
       const execution::IngressStreamV1& stream,
       const execution::IngressFileIdentityV1& file,
       const execution::IngressClassifiedPrefixCutV1& prefix) const;
+  // Verify only this historical effect at its first complete source boundary.
+  // Recovery may use this before a later correction converges. It does not
+  // establish readiness of the current Position or of the full source.
+  [[nodiscard]] std::optional<PendingExternalCancelV1>
+  verified_cancel_at_classified_cut(
+      const contracts::ExternalCancelConfirmedV1& fact,
+      const oms::DurableReservationLedger& oms,
+      const execution::ExecutionIngressJournal& source,
+      const execution::IngressStreamV1& stream,
+      const execution::IngressFileIdentityV1& file,
+      const execution::IngressClassifiedPrefixCutV1& prefix) const;
   [[nodiscard]] RiskSourceDiscoveryOutcomeV1 discover_unreconciled_sources(
       const oms::DurableReservationLedger& oms,
       const std::vector<const execution::ExecutionIngressJournal*>& sources)

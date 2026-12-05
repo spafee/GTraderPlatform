@@ -302,6 +302,16 @@ CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
         ? Status::Applied : Status::Unavailable;
   }
   if (!commit) return Status::Pending;
+  for (const auto& cancel:active.cancel_facts_snapshot()) {
+    if (cancel.envelope.producer_sequence>=event.producer_sequence) continue;
+    const auto file=active.file_identity();
+    const auto cut=active.validated_first_complete_prefix_covering(
+        cancel.envelope.producer_sequence);
+    if (!file || !cut || cut->sequence>=event.producer_sequence ||
+        !opened.risk->verified_cancel_at_classified_cut(
+            cancel,*opened.oms,active,active.stream(),*file,*cut))
+      return Status::Unavailable;
+  }
   const auto status=risk::ExternalCorrectionReconcilerV1::resume_verified(
       *opened.risk,*opened.oms,**source,active,journal,checkpoint,
       auth.risk_token,*original,event);
