@@ -88,6 +88,7 @@ int main() {
            execution::AckLevel::BusinessApplied);
     assert(ingress.last_durable_sequence()==12 &&
            ingress.last_classified_sequence()==10);
+    assert(!ingress.validated_correction_visibility_cut(first));
     assert(ingress.classify_raw_correction(first,corrections)==
            Classification::EvidenceUnavailable);
     assert(corrections.commit(first)==
@@ -184,6 +185,12 @@ int main() {
     assert(recovered.classify_raw_correction(second,corrections)==
            Classification::Classified);
     assert(recovered.last_classified_sequence()==13);
+    const auto first_visible=recovered.validated_correction_visibility_cut(first);
+    const auto second_visible=recovered.validated_correction_visibility_cut(second);
+    assert(first_visible && first_visible->sequence==12);
+    assert(second_visible && second_visible->sequence==13);
+    assert(first_visible->byte_size<second_visible->byte_size);
+    assert(recovered.validates_complete_prefix_cut(*first_visible));
     const auto first_cut=recovered.validated_classification_cut(first);
     const auto latest=corrections.validated_durable_cut(first);
     assert(first_cut && latest && (*first_cut)[2]<(*latest)[2]);
@@ -212,6 +219,34 @@ int main() {
                execution::JournalRecoveryStatus::RecoveredTornTail &&
            recovered.last_durable_sequence()==12 &&
            recovered.last_classified_sequence()==10);
+  }
+  {
+    const auto batch_wal=dir/"classification-batch.gtw";
+    execution::ExecutionIngressJournal ingress(batch_wal,stream);
+    execution::DurableCorrectionJournalV2 corrections(dir/"classification-batch.gtc");
+    assert(ingress.append(report(1,10,500)).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(ingress.commit_raw_correction(first).ack==
+           execution::AckLevel::DurableCommitted);
+    assert(ingress.append(report(3,12,501)).ack==
+           execution::AckLevel::BusinessApplied);
+    assert(ingress.commit_raw_correction(second).ack==
+           execution::AckLevel::DurableCommitted);
+    assert(corrections.commit(second)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    assert(ingress.classify_raw_correction(second,corrections)==
+           Classification::Classified);
+    assert(!ingress.validated_correction_visibility_cut(second));
+    assert(corrections.commit(first)==
+           execution::CorrectionStatusV2::DurableCommitted);
+    assert(ingress.classify_raw_correction(first,corrections)==
+           Classification::Classified);
+    const auto first_visible=ingress.validated_correction_visibility_cut(first);
+    const auto second_visible=ingress.validated_correction_visibility_cut(second);
+    assert(first_visible && second_visible && first_visible->sequence==13 &&
+           second_visible->sequence==13 &&
+           first_visible->byte_size==second_visible->byte_size &&
+           first_visible->crc32==second_visible->crc32);
   }
   for (const auto& invalid:{corrupt,duplicate}) {
     execution::ExecutionIngressJournal rejected(

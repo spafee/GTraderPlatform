@@ -68,6 +68,16 @@ Regression coverage must include revocation during scan and during handoff, sour
 - The source-scoped generation is shared with the Ingress fill fence because both operations use the same `(tenant, producer, partition, epoch, device, inode, manifest, registry cut)` authority. Any source replacement or authorization revocation invalidates both credential kinds. A cancel credential after a revocation must be rescanned and issued under the newly established generation.
 - Until startup reconstruction can prove an exact common classified prefix and Risk/OMS convergence, the owner projection remains unavailable. The volatile cancel state is never treated as a recovery authority or as proof that a durable cancel is complete.
 
+## Recovery boundary for a classified correction
+
+The durable Risk lookup returns the first complete Ingress prefix covering the
+verified correction. A classification marker written after later raw events can
+close a gap and make multiple events visible at the same boundary. This
+boundary is reconstructed from the WAL on restart and remains stable across
+later appends. Recovery must preserve that group when interleaving with GRC2
+commands. It must never invent a separately complete cut at a correction's raw
+sequence inside the group.
+
 ## GRC2 Position Query Slice (2026-12-05)
 
 `Grc2CommitGateV1::query_position` is a read-only, owner-thread query over a

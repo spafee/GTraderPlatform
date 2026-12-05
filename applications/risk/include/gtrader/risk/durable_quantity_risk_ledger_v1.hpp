@@ -64,8 +64,8 @@ struct RiskCorrectionEvidenceV1 {
   const execution_flow::DurableCorrectionRecoveryV2* recovery{};
   const oms::DurableReservationLedger* oms{};
 };
-// Observed durable evidence for one correction. The source prefix may
-// include later events if classification closed an earlier gap.
+// Observed durable evidence for one correction. The source prefix is the
+// first complete boundary after classification, which can cover later events.
 struct VerifiedRiskCorrectionBindingV1 {
   std::uint64_t risk_token{};
   std::uint64_t oms_command_id{};

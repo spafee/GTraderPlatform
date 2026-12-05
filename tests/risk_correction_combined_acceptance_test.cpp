@@ -487,6 +487,12 @@ int main() {
         reverse,{&successor,&corrections,&recovery,&oms}));
     assert(!risk.verified_correction_binding(
         later_correction,{&successor,&corrections,&recovery,&oms}));
+    assert(successor.append_non_economic({705,1,7,90,3,0,0,1}).ack==
+           execution::AckLevel::BusinessApplied);
+    const auto historical_binding=risk.verified_correction_binding(
+        reverse,{&successor,&corrections,&recovery,&oms});
+    assert(successor.last_classified_sequence()==3 && historical_binding &&
+           historical_binding->source_prefix.sequence==2);
     const execution::IngressStreamV1 third_stream{1,80,7,1};
     execution::ExecutionIngressJournal third(dir/"third.gtw",third_stream);
     assert(third.healthy() && registry.register_source(third));
