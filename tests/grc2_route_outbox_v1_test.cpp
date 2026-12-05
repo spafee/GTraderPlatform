@@ -1830,45 +1830,28 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(risk::ExternalFillReconcilerV1::apply(
             risk,oms,ingress,token,command.reservation_id,911,*fill)==
             risk::FillReconcileStatusV1::Applied);
-        assert(ingress.commit_raw_correction(reverse).ack==
-               execution::AckLevel::DurableCommitted);
-        assert(ingress.append(*late_fill).ack==execution::AckLevel::BusinessApplied);
-        assert(ingress.append_non_economic({705,stream.tenant_id,
-            stream.partition_key,stream.producer_id,5,0,0,1}).ack==
-            execution::AckLevel::BusinessApplied);
-        std::optional<execution::CorrectionFileIdentityV2> correction_file;
-        {
-          execution::DurableCorrectionJournalV2 created(correction_path);
-          assert(created.commit(reverse)==
-                 execution::CorrectionStatusV2::DurableCommitted);
-          correction_file=created.file_identity();
-          assert(correction_file);
-        }
-        execution::DurableCorrectionJournalV2 corrections(correction_path,
-            execution::CorrectionJournalOpenModeV2::RecoverExisting,correction_file);
+        execution::DurableCorrectionJournalV2 corrections(correction_path);
         const auto binding=execution_flow::bind_correction_file(
             {reverse.target,reverse.target_source_key,reverse.source_key,
              reverse.correction_id,912},corrections);
         assert(binding);
         execution_flow::DurableCorrectionRecoveryV2 checkpoint(
             correction_checkpoint_path,*binding);
-        assert(risk::ExternalCorrectionReconcilerV1::reconcile(
-            risk,oms,ingress,ingress,corrections,checkpoint,token,*fill,reverse)==
-            risk::CorrectionReconcileStatusV1::Applied);
-        assert(ingress.classify_raw_correction(reverse,corrections)==
-               execution::RawCorrectionClassificationStatusV1::Classified);
-        assert(!ingress.validated_classified_prefix_cut(3) &&
-               !ingress.validated_classified_prefix_cut(4) &&
-               ingress.validated_classified_prefix_cut(5));
-
-        assert(risk::ExternalFillReconcilerV1::apply(
-            risk,oms,ingress,token,command.reservation_id,913,*late_fill)==
-            risk::FillReconcileStatusV1::Applied);
+        assert(checkpoint.healthy() && !checkpoint.checkpointed());
+        assert(ingress.commit_raw_correction(reverse).ack==
+               execution::AckLevel::DurableCommitted);
+        assert(ingress.append(*late_fill).ack==execution::AckLevel::BusinessApplied);
+        assert(ingress.append_non_economic({705,stream.tenant_id,
+            stream.partition_key,stream.producer_id,5,0,0,1}).ack==
+            execution::AckLevel::BusinessApplied);
+        assert(!ingress.validated_classified_prefix_cut(5));
+        using Authorization=execution_projection::
+            DurableCorrectionRecoveryLocationV1::ResumeAuthorization;
         config.recovery_capacity=5;
         config.make_recovered_evidence_verifiers=
             execution_projection::make_durable_recovery_verifiers_factory_v1(
                 *manifest,registry,risk_path,oms_path,
-                {{correction_path,correction_checkpoint_path}});
+                {{correction_path,correction_checkpoint_path,Authorization{reverse,token,912}}});
       };
       strategy_sim::StrategyQuoteEventLoopV1 restarted(
           config.route->decision_path,decision_config,
@@ -1972,6 +1955,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           risk::DurableQuantityRiskLedgerV1 risk(
               dir/"group.grk",*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
               std::vector<const execution::ExecutionIngressJournal*>{&ingress},evidence);
+          const auto late_fill=ingress.ledger().find(
+              {stream.tenant_id,stream.producer_id,stream.partition_key,704});
+          assert(late_fill && risk::ExternalFillReconcilerV1::apply(
+              risk,oms,ingress,routed->plan.risk_token,
+              routed->plan.reservation_id,913,*late_fill)==
+                   risk::FillReconcileStatusV1::Applied);
           assert(risk.healthy() && risk.set_limit({1,10,100},1));
         }
         const auto refreshed=recover_settlement_snapshot(config,registry,*manifest);

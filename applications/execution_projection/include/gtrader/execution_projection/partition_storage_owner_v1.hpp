@@ -111,33 +111,41 @@ struct DurableCorrectionRecoveryLocationV1;
 // Custom factories can verify replay. Only the durable factory can also
 // authorize publication, using its own live journal readers for each check.
 class RecoveredEvidenceVerifiersFactoryV1 {
+  using ResumeRouteCheck=std::function<std::optional<trading_sim::BoundTradeV1>(
+      const execution::TradeReportV1&,const execution::ExecutionIngressJournal&)>;
   using Function=std::function<std::optional<RecoveredEvidenceVerifiersV1>(
-      const execution::ExecutionIngressJournal&)>;
+      execution::ExecutionIngressJournal&,const ResumeRouteCheck&)>;
   Function factory_;
   bool can_publish_{};
+  bool can_resume_{};
   friend class AsyncPartitionStorageOwnerV1;
   friend RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
       const execution_flow::DurableSourceManifestV1&,
       const execution_flow::DurableIngressSourceRegistry&,
       std::filesystem::path,std::filesystem::path,
       std::vector<DurableCorrectionRecoveryLocationV1>);
-  explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish)
-      :factory_(std::move(factory)),can_publish_(can_publish) {}
+  explicit RecoveredEvidenceVerifiersFactoryV1(Function factory,bool can_publish,
+                                                bool can_resume)
+      :factory_(std::move(factory)),can_publish_(can_publish),can_resume_(can_resume) {}
 
 public:
   RecoveredEvidenceVerifiersFactoryV1()=default;
   template <class Factory>
     requires (!std::is_same_v<std::remove_cvref_t<Factory>,
                              RecoveredEvidenceVerifiersFactoryV1> &&
-              std::is_constructible_v<Function,Factory>)
+              std::is_invocable_r_v<std::optional<RecoveredEvidenceVerifiersV1>,
+                                    Factory&,const execution::ExecutionIngressJournal&>)
   RecoveredEvidenceVerifiersFactoryV1(Factory&& factory)
-      :factory_(std::forward<Factory>(factory)) {}
+      :factory_([callback=std::forward<Factory>(factory)](
+          execution::ExecutionIngressJournal& source,const ResumeRouteCheck&) mutable {
+        return callback(source);
+      }) {}
   [[nodiscard]] explicit operator bool() const noexcept {
     return static_cast<bool>(factory_);
   }
   [[nodiscard]] std::optional<RecoveredEvidenceVerifiersV1> operator()(
-      const execution::ExecutionIngressJournal& source) const {
-    return factory_(source);
+      execution::ExecutionIngressJournal& source) const {
+    return factory_(source,{});
   }
 };
 struct PartitionStorageConfigV1 {
@@ -222,6 +230,7 @@ class AsyncPartitionStorageOwnerV1 {
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
   bool rollout_history_only_{};
+  std::filesystem::path recovery_legacy_outbox_path_;
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
       Request request,const TrustedCandidate* live_candidate=nullptr) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 submit_route_ready(

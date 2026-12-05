@@ -181,8 +181,12 @@ instead of adding a second mutation path or a correction-specific owner queue.
   classification. A regression restarts with a raw correction, an empty GTC2
   and an uncheckpointed GTR2. It verifies exact replay and rejects in-place
   GTC2 and GTR2 changes. An incomplete first GTC2 frame remains unavailable.
-  Factory wiring, witness restoration and fault coverage at the remaining
-  boundaries are still open.
+  Partition startup can now take the restart authorization and resume one
+  pending raw correction. Startup verifies the original route, including the
+  Risk token and reservation, before mutation. Legacy and promoted-route
+  grouped fixtures verify classification, replay and the completed source
+  witness. Entering a new correction through the running owner and fault
+  coverage at the remaining boundaries remain open.
 - [ ] Add a bounded correction request and completion to
   `partition_storage_owner_v1.hpp` and its worker. In
   `tests/grc2_causal_flow_v1_test.cpp`, submit a correction after a fill

@@ -5,6 +5,7 @@
 #include <gtrader/risk/external_fill_reconciler_v1.hpp>
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
+#include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -451,20 +452,7 @@ int main() {
              oms.validated_journal_cut()==oms_cut && corrections.records().empty());
       assert(::pwrite(fd,&original_byte,1,12)==1 && ::fsync(fd)==0 && ::close(fd)==0);
     }
-    assert(risk::ExternalCorrectionReconcilerV1::resume_verified(
-        risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
-        *original,reverse)==risk::CorrectionReconcileStatusV1::Applied);
-    const auto applied_cut=risk.journal_position();
-    assert(applied_cut && risk::ExternalCorrectionReconcilerV1::resume_verified(
-        risk,oms,ingress,ingress,corrections,correction_checkpoint,1,
-        *original,reverse)==risk::CorrectionReconcileStatusV1::Replay);
-    assert(risk.journal_position()==applied_cut && corrections.records().size()==1);
-    assert(!ingress.validated_classified_prefix_cut(3));
-    assert(!ingress.validated_classified_prefix_cut(4));
-    assert(ingress.validated_classified_prefix_cut(5));
-    assert(risk::ExternalFillReconcilerV1::apply(
-        risk,oms,ingress,1,501,206,*late_fill)==
-        risk::FillReconcileStatusV1::Applied);
+
   }
   using Recovery=execution_projection::CausalRecoveryStatusV1;
   std::optional<execution::IngressClassifiedPrefixCutV1> recovered_group_cut;
@@ -493,10 +481,11 @@ int main() {
     const auto saved_authority=dir/"correction-replaced-authority";
     if (use_durable_verifier) {
       corrected_config.make_recovered_cancel_verifier={};
-      corrected_config.make_recovered_evidence_verifiers=
-          execution_projection::make_durable_recovery_verifiers_factory_v1(
-              *manifest,registry,risk_path,oms_path,
-              {{correction_path,correction_checkpoint_path}});
+      if (!corrected_config.make_recovered_evidence_verifiers)
+        corrected_config.make_recovered_evidence_verifiers=
+            execution_projection::make_durable_recovery_verifiers_factory_v1(
+                *manifest,registry,risk_path,oms_path,
+                {{correction_path,correction_checkpoint_path}});
     } else if (authorize) {
       corrected_config.make_recovered_correction_verifier=
           [&](const execution::ExecutionIngressJournal& source) {
@@ -635,12 +624,75 @@ int main() {
       std::filesystem::rename(saved_authority,replacement_target);
     }
   };
-  // Trace only the successful durable recovery after setup. A worker sync
-  // from a different restart must not satisfy the marked query's trace.
-  if (std::getenv("GTRADER_TRACE_DURABLE_RISK")) {
-    run_corrected(true,1,0,Recovery::Ready,false,false,true);
+  auto resume_config=valid_config;
+  const auto configure_resume=[&](const execution::ExecutionCorrectionV2& event) {
+    using Authorization=execution_projection::
+        DurableCorrectionRecoveryLocationV1::ResumeAuthorization;
+    resume_config.make_recovered_evidence_verifiers=
+        execution_projection::make_durable_recovery_verifiers_factory_v1(
+            *manifest,registry,risk_path,oms_path,
+            {{correction_path,correction_checkpoint_path,Authorization{event,1,203}}});
+  };
+  const bool tracing=std::getenv("GTRADER_TRACE_DURABLE_RISK");
+  if (!tracing) {
+    run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true);
+    auto wrong=reverse;
+    ++wrong.producer_sequence;
+    configure_resume(wrong);
+    run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true,
+                  &resume_config);
+    assert(std::filesystem::file_size(correction_path)==0);
+  }
+  configure_resume(reverse);
+  if (!tracing) {
+    const auto held_outbox=dir/"legacy-route-held.gro2";
+    std::filesystem::rename(outbox_path,held_outbox);
+    run_corrected(true,1,0,Recovery::SourceUnavailable,false,false,true,
+                  &resume_config);
+    std::filesystem::rename(held_outbox,outbox_path);
+    assert(std::filesystem::file_size(correction_path)==0);
+  }
+  run_corrected(true,1,0,Recovery::Ready,false,false,true,&resume_config);
+  if (tracing) {
     std::filesystem::remove_all(dir);
     return 0;
+  }
+  {
+    trading_sim::Grc2SourceWitnessV1 witness(
+        trading_sim::grc2_source_witness_path_v1(grc1_path),binding,
+        trading_sim::Grc2SourceWitnessOpenModeV1::RecoverExisting);
+    const auto witnessed=witness.high_water();
+    assert(witnessed && recovered_group_cut &&
+           witnessed->sequence==recovered_group_cut->sequence &&
+           witnessed->byte_size==recovered_group_cut->byte_size &&
+           witnessed->prefix_crc32==recovered_group_cut->crc32);
+    execution::ExecutionIngressJournal ingress(
+        ingress_path,stream,{},execution::IngressOpenMode::RecoverExisting,
+        ingress_file);
+    oms::DurableReservationLedger oms(oms_path,
+        oms::DurableReservationOpenMode::RecoverExisting);
+    execution_flow::DurableCorrectionRecoveryV2 recovery(correction_checkpoint_path);
+    execution::DurableCorrectionJournalV2 corrections(
+        correction_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+        recovery.binding().correction_file);
+    const risk::RiskCorrectionEvidenceV1 evidence{&ingress,&corrections,&recovery,&oms};
+    risk::DurableQuantityRiskLedgerV1 risk(
+        risk_path,*manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
+        std::vector<const execution::ExecutionIngressJournal*>{&ingress},{evidence});
+    assert(recovery.checkpointed() && corrections.records().size()==1);
+    assert(!ingress.validated_classified_prefix_cut(3));
+    assert(!ingress.validated_classified_prefix_cut(4));
+    assert(ingress.validated_classified_prefix_cut(5));
+    const auto original=ingress.ledger().find({1,90,70,701});
+    const auto late_fill=ingress.ledger().find({1,90,70,704});
+    assert(original && late_fill);
+    const auto applied_cut=risk.journal_position();
+    assert(applied_cut && risk::ExternalCorrectionReconcilerV1::resume_verified(
+        risk,oms,ingress,ingress,corrections,recovery,1,
+        *original,reverse)==risk::CorrectionReconcileStatusV1::Replay);
+    assert(risk.journal_position()==applied_cut);
+    assert(risk::ExternalFillReconcilerV1::apply(
+        risk,oms,ingress,1,501,206,*late_fill)==risk::FillReconcileStatusV1::Applied);
   }
   auto interior_config=valid_config;
   interior_config.grc2_path=dir/"interior.grc2";

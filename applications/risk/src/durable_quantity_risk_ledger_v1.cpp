@@ -1727,7 +1727,8 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
     std::uint64_t token,const execution::TradeReportV1& original,
     const execution::ExecutionCorrectionV2& correction,
     std::uint64_t oms_command_id,const oms::DurableReservationLedger& oms,
-    const execution::ExecutionIngressJournal& original_ingress) const {
+    const execution::ExecutionIngressJournal& original_ingress,
+    std::optional<std::uint64_t> expected_reservation) const {
   if (runtime::HotPathIoScopeV1::active()) return false;
   const auto risk_cut=journal_position();
   const auto oms_cut=oms.validated_journal_cut();
@@ -1739,6 +1740,8 @@ bool DurableQuantityRiskLedgerV1::correction_eligible(
   const auto file=original_ingress.file_identity();
   const auto source_cut=original_ingress.validated_wal_cut();
   if (fill==fill_bindings_.end() || admission==ledger_.active_.end() ||
+      (expected_reservation &&
+       admission->second.reservation_id!=*expected_reservation) ||
       !file || !source_cut || file->device!=fill->second[20] ||
       file->inode!=fill->second[21] ||
       !same_stream(original_ingress.stream(),original,fill->second[19]) ||

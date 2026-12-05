@@ -3,6 +3,7 @@
 #include <gtrader/execution/durable_correction_journal_v2.hpp>
 #include <gtrader/execution_flow/durable_correction_recovery_v2.hpp>
 #include <gtrader/oms/durable_reservation_ledger.hpp>
+#include <gtrader/risk/external_correction_reconciler_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
@@ -69,18 +70,22 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
     auto checkpoint=
         std::make_unique<execution_flow::DurableCorrectionRecoveryV2>(
             entry.checkpoint_path);
-    if (!checkpoint->healthy() || !checkpoint->checkpointed()) return false;
+    if (!checkpoint->healthy() || (!checkpoint->checkpointed() && !entry.resume))
+      return false;
     const auto expected_file=checkpoint->binding().correction_file;
     if (!expected_file.device || !expected_file.inode) return false;
     auto [journal,inserted]=opened.journals.try_emplace(entry.journal_path);
     if (inserted)
       journal->second=std::make_unique<execution::DurableCorrectionJournalV2>(
-          entry.journal_path,execution::CorrectionJournalOpenModeV2::RecoverExisting,
+          entry.journal_path,entry.resume ?
+              execution::CorrectionJournalOpenModeV2::RecoverPrepared :
+              execution::CorrectionJournalOpenModeV2::RecoverExisting,
           expected_file);
     if (!journal->second->matches_file_identity(expected_file)) return false;
     const auto& binding=checkpoint->binding();
     const auto& records=journal->second->records();
-    if (std::none_of(records.begin(),records.end(),[&](const auto& event) {
+    if (checkpoint->checkpointed() &&
+        std::none_of(records.begin(),records.end(),[&](const auto& event) {
           return event.target.tie()==binding.target.tie() &&
                  event.target_source_key.tie()==binding.original_source.tie() &&
                  event.source_key.tie()==binding.correction_source.tie() &&
@@ -104,6 +109,61 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
   }
   return true;
 }
+
+bool resume_correction(OpenedRecoveryEvidence& opened,
+    execution::ExecutionIngressJournal& active,
+    const DurableCorrectionRecoveryLocationV1::ResumeAuthorization& auth,
+    const risk::RiskCorrectionEvidenceV1& evidence,
+    execution::DurableCorrectionJournalV2& journal,
+    execution_flow::DurableCorrectionRecoveryV2& checkpoint,
+    const auto& verify_route) {
+  const auto& event=auth.event;
+  const auto& binding=checkpoint.binding();
+  if (!auth.risk_token || !auth.oms_command_id ||
+      evidence.correction_ingress!=&active || !verify_route ||
+      binding.oms_command_id!=auth.oms_command_id ||
+      binding.correction_id!=event.correction_id ||
+      binding.target.tie()!=event.target.tie() ||
+      binding.original_source.tie()!=event.target_source_key.tie() ||
+      binding.correction_source.tie()!=event.source_key.tie()) return false;
+  bool found=false;
+  for (const auto* source:opened.source_views) {
+    if (source->gap_state() || source->quarantined_report()) return false;
+    for (const auto& raw:source->raw_corrections()) {
+      if (source==&active && raw.tie()==event.tie()) {
+        found=true;
+      } else if (!source->validated_classification_cut(raw)) {
+        return false;
+      }
+    }
+  }
+  if (!found) return false;
+  if (active.validated_classification_cut(event)) {
+    const auto proof=opened.risk->verified_correction_binding(event,evidence);
+    return proof && proof->risk_token==auth.risk_token &&
+        proof->oms_command_id==auth.oms_command_id;
+  }
+  const auto& key=event.target_source_key;
+  const auto source=std::find_if(opened.source_views.begin(),
+      opened.source_views.end(),[&](const auto* candidate) {
+        return stream_key(candidate->stream())==
+            std::tuple{key.tenant_id,key.producer_id,key.partition_key,key.epoch};
+      });
+  if (source==opened.source_views.end()) return false;
+  const auto original=(*source)->ledger().find(
+      {key.tenant_id,key.producer_id,key.partition_key,key.event_id});
+  if (!original) return false;
+  const auto route=verify_route(*original,**source);
+  if (!route || route->risk_token!=auth.risk_token || !route->reservation_id ||
+      !opened.risk->correction_eligible(auth.risk_token,*original,event,
+          auth.oms_command_id,*opened.oms,**source,route->reservation_id))
+    return false;
+  const auto status=risk::ExternalCorrectionReconcilerV1::resume_verified(
+      *opened.risk,*opened.oms,**source,active,journal,checkpoint,
+      auth.risk_token,*original,event);
+  return status==risk::CorrectionReconcileStatusV1::Applied ||
+      status==risk::CorrectionReconcileStatusV1::Replay;
+}
 }
 
 RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
@@ -111,9 +171,12 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     std::filesystem::path risk_path,std::filesystem::path oms_path,
     std::vector<DurableCorrectionRecoveryLocationV1> corrections) {
+  const bool can_resume=std::any_of(corrections.begin(),corrections.end(),
+      [](const auto& entry) { return entry.resume.has_value(); });
   auto factory=[&manifest,&registry,risk_path=std::move(risk_path),
           oms_path=std::move(oms_path),corrections=std::move(corrections)](
-      const execution::ExecutionIngressJournal& source)
+      execution::ExecutionIngressJournal& source,
+      const RecoveredEvidenceVerifiersFactoryV1::ResumeRouteCheck& verify_route)
       -> std::optional<RecoveredEvidenceVerifiersV1> {
     if (runtime::HotPathIoScopeV1::active() || !manifest.matches(registry) ||
         !source.healthy() || !source.path_identity_matches())
@@ -125,10 +188,16 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
     };
     if (!add_path(risk_path) || !add_path(oms_path)) return std::nullopt;
     std::set<std::filesystem::path> journal_paths;
-    for (const auto& entry:corrections) {
+    std::optional<std::size_t> resume_index;
+    for (std::size_t index=0;index<corrections.size();++index) {
+      const auto& entry=corrections[index];
       if ((journal_paths.insert(entry.journal_path).second &&
            !add_path(entry.journal_path)) || !add_path(entry.checkpoint_path))
         return std::nullopt;
+      if (entry.resume) {
+        if (!verify_route || resume_index) return std::nullopt;
+        resume_index=index;
+      }
     }
 
     auto opened=std::make_shared<OpenedRecoveryEvidence>();
@@ -141,6 +210,14 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
         risk_path,manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
         opened->source_views,opened->corrections);
     if (!opened->risk->healthy()) return std::nullopt;
+    if (resume_index) {
+      const auto index=*resume_index;
+      const auto& entry=corrections[index];
+      if (!resume_correction(*opened,source,*entry.resume,opened->corrections[index],
+                             *opened->journals.at(entry.journal_path),
+                             *opened->checkpoints[index],verify_route))
+        return std::nullopt;
+    }
     if (!corrections.empty()) {
       const auto applied=opened->risk->applied_corrections_snapshot();
       if (!applied || applied->size()!=opened->corrections.size())
@@ -184,7 +261,7 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
           return opened->risk->verified_correction_binding(event,*evidence);
         }};
   };
-  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true);
+  return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true,can_resume);
 }
 
 execution::AsyncIngressCancelVerifierFactoryV1

@@ -313,7 +313,8 @@ public:
       const execution::ExecutionCorrectionV2& correction,
       std::uint64_t oms_command_id,
       const oms::DurableReservationLedger& oms,
-      const execution::ExecutionIngressJournal& original_ingress) const;
+      const execution::ExecutionIngressJournal& original_ingress,
+      std::optional<std::uint64_t> expected_reservation=std::nullopt) const;
   // Fsync a conservative admission barrier before OMS/GTR2 may advance.
   [[nodiscard]] bool register_pending_correction(
       std::uint64_t token,const execution::TradeReportV1& original,

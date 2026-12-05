@@ -711,38 +711,238 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       startup_done_.store(true,std::memory_order_release);
       return;
     }
+    if (config_.mode==PartitionStorageOpenModeV1::CreateNew &&
+        (!ingress.validated_empty_source_cut() || ingress.last_durable_sequence())) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    const bool can_resume=config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
+        config_.make_recovered_evidence_verifiers.can_resume_;
+    if (!source_authority_matches(manifest_,registry_,config_.binding,
+                                  config_.ingress_path)) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
     execution::AsyncIngressCancelVerifierV1 worker_cancel_verifier=
         config_.verify_recovered_cancel;
-    if (config_.make_recovered_cancel_verifier) {
-      worker_cancel_verifier=config_.make_recovered_cancel_verifier(ingress);
-      if (!worker_cancel_verifier) {
-        start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+    RecoveredCorrectionVerifierV1 correction_verifier;
+    bool allow_correction_publication=false;
+    const auto initialize_verifiers=[&](
+        const RecoveredEvidenceVerifiersFactoryV1::ResumeRouteCheck& check_route) {
+      if (config_.make_recovered_cancel_verifier) {
+        worker_cancel_verifier=config_.make_recovered_cancel_verifier(ingress);
+        if (!worker_cancel_verifier) return false;
+      }
+      if (!ingress.raw_corrections().empty() &&
+          config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
+          config_.make_recovered_correction_verifier)
+        correction_verifier=config_.make_recovered_correction_verifier(ingress);
+      if (config_.make_recovered_evidence_verifiers) {
+        auto durable=config_.make_recovered_evidence_verifiers.factory_(ingress,check_route);
+        if (!durable || !durable->cancel || !durable->correction) return false;
+        worker_cancel_verifier=std::move(durable->cancel);
+        correction_verifier=std::move(durable->correction);
+        allow_correction_publication=config_.make_recovered_evidence_verifiers.can_publish_;
+      }
+      return true;
+    };
+    if (!can_resume && !initialize_verifiers({})) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    if (can_resume && ingress.last_durable_sequence()>config_.recovery_capacity) {
+      start_status_.store(PartitionStorageStartStatusV1::CapacityExceeded,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    std::optional<market_reference::TrustedMarketReferenceCutV1>
+        route_reference;
+    std::unique_ptr<strategy_sim::DurableQuoteDecisionV1> route_decisions;
+    std::unique_ptr<Grc2RouteOutboxV1> route_outbox;
+    if (config_.route) {
+      const auto& wiring=*config_.route;
+      route_reference=market_reference::DurableMarketReferenceV1::
+          recover_current(wiring.reference_path,wiring.reference_cut);
+      if (!wiring.live_candidate_bytes)
+        route_decisions=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
+            wiring.decision_path,wiring.decision_config,wiring.reference_path,
+            strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
+      rollout_history_only_=route_decisions && route_decisions->requires_rollout();
+      if (!route_reference || (route_decisions && !route_decisions->healthy())) {
+        start_status_.store(
+            route_decisions && route_decisions->status()==
+                    strategy_sim::DecisionJournalStatusV1::WriterBusy ?
+                PartitionStorageStartStatusV1::WriterBusy :
+                PartitionStorageStartStatusV1::RouteUnavailable,
+            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+    }
+    trading_sim::Grc2SourceWitnessV1 source_witness(
+        trading_sim::grc2_source_witness_path_v1(config_.grc1_path),
+        config_.binding,
+        config_.mode==PartitionStorageOpenModeV1::CreateNew ?
+            trading_sim::Grc2SourceWitnessOpenModeV1::CreateNew :
+            trading_sim::Grc2SourceWitnessOpenModeV1::RecoverExisting);
+    const auto witnessed_source=source_witness.high_water();
+    const auto witnessed_cut_current=[&] {
+      return witnessed_source &&
+          source_cut_state(ingress,*witnessed_source,genesis)!=
+              SourceCutState::Unavailable;
+    };
+    const bool witnessed_before_pending=can_resume && witnessed_source &&
+        ingress.last_classified_sequence()<ingress.last_durable_sequence() &&
+        same_stream(witnessed_source->stream,genesis.stream) &&
+        witnessed_source->file.device==genesis.file.device &&
+        witnessed_source->file.inode==genesis.file.inode &&
+        ingress.validates_complete_prefix_cut(
+            {witnessed_source->sequence,witnessed_source->byte_size,
+             witnessed_source->prefix_crc32});
+    if (!witnessed_cut_current() && !witnessed_before_pending) {
+      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+
+    std::unique_ptr<trading_sim::Grc2CausalJournalV1> grc2;
+    std::unique_ptr<trading_sim::Grc2TransitionAnchorV1> anchor;
+    if (config_.mode==PartitionStorageOpenModeV1::CreateNew) {
+      grc2=std::make_unique<trading_sim::Grc2CausalJournalV1>(
+          config_.grc2_path,config_.binding,config_.recovery_capacity,
+          trading_sim::Grc2JournalOpenModeV1::CreateIfMissing,
+          config_.hooks.grc2);
+      if (grc2->healthy())
+        anchor=std::make_unique<trading_sim::Grc2TransitionAnchorV1>(
+            config_.anchor_path,config_.grc2_path,config_.binding,
+            trading_sim::Grc2AnchorOpenModeV1::PublishNew,
+            *grc2->file_identity(),config_.hooks.anchor);
+    } else {
+      anchor=std::make_unique<trading_sim::Grc2TransitionAnchorV1>(
+          config_.anchor_path,config_.grc2_path,config_.binding,
+          trading_sim::Grc2AnchorOpenModeV1::RecoverExisting);
+      if (anchor->healthy())
+        grc2=std::make_unique<trading_sim::Grc2CausalJournalV1>(
+            config_.grc2_path,config_.binding,config_.recovery_capacity,
+            trading_sim::Grc2JournalOpenModeV1::RecoverExisting,
+            config_.hooks.grc2,anchor->witnessed_cut());
+      if (grc2 && grc2->healthy() &&
+          !anchor->catch_up(grc2->recovered())) {
+        start_status_.store(
+            PartitionStorageStartStatusV1::CausalUnavailable,
+            std::memory_order_release);
+        startup_done_.store(true,std::memory_order_release);
+        return;
+      }
+    }
+    if (!grc2 || !grc2->healthy() || !anchor || !anchor->healthy() ||
+        !predecessor_matches(predecessor.fd,config_.grc1_path,
+                             config_.binding) ||
+        !source_authority_matches(manifest_,registry_,config_.binding,
+                                  config_.ingress_path)) {
+      start_status_.store(PartitionStorageStartStatusV1::CausalUnavailable,
+                          std::memory_order_release);
+      startup_done_.store(true,std::memory_order_release);
+      return;
+    }
+    recovered_grc2_.assign(grc2->recovered().begin(),grc2->recovered().end());
+    if (config_.route) {
+      const auto& wiring=*config_.route;
+      if (wiring.live_candidate_bytes) {
+        route_outbox=std::make_unique<Grc2RouteOutboxV1>(
+            wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
+            Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
+                wiring.decision_config,wiring.live_candidate_bytes,
+                wiring.approved_rollout,wiring.recovered_history,
+                wiring.promotion_path,wiring.promotion_binding,
+                wiring.promotion_recovered_history,
+                wiring.common_path,wiring.common_module_path,
+                wiring.common_helper_path,wiring.common_fence_path,
+                wiring.common_approval_paths,wiring.common_binding,
+                wiring.common_recovered_history},
+            manifest_,registry_,
+            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
+                ems::Gro2WalOpenModeV1::CreateIfMissing :
+                ems::Gro2WalOpenModeV1::RecoverExisting);
+      } else {
+        route_outbox=std::make_unique<Grc2RouteOutboxV1>(
+            wiring.gro2_path,config_.grc2_path,ingress,*anchor,
+            *route_reference,*route_decisions,manifest_,registry_,
+            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
+                ems::Gro2WalOpenModeV1::CreateIfMissing :
+                ems::Gro2WalOpenModeV1::RecoverExisting);
+      }
+      if (!route_outbox->healthy() || !route_outbox->read_recovery_history()) {
+        start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
         return;
       }
     }
-    RecoveredCorrectionVerifierV1 correction_verifier;
-    bool allow_correction_publication=false;
-    if (!ingress.raw_corrections().empty() &&
-        config_.mode==PartitionStorageOpenModeV1::RecoverExisting &&
-        config_.make_recovered_correction_verifier)
-      correction_verifier=config_.make_recovered_correction_verifier(ingress);
-    if (config_.make_recovered_evidence_verifiers) {
-      auto durable=config_.make_recovered_evidence_verifiers(ingress);
-      if (!durable || !durable->cancel || !durable->correction) {
+    if (can_resume) {
+      std::unique_ptr<ems::DurableGrc1RouteOutboxV1> legacy;
+      RecoveredEvidenceVerifiersFactoryV1::ResumeRouteCheck check_route;
+      check_route=[&](const execution::TradeReportV1& report,
+                       const execution::ExecutionIngressJournal& source)
+          -> std::optional<trading_sim::BoundTradeV1> {
+        if (!grc2->healthy() || !anchor->healthy() ||
+            !predecessor_matches(predecessor.fd,config_.grc1_path,config_.binding))
+          return std::nullopt;
+        for (const auto& ack:grc2->recovered()) {
+          const auto& bound=ack.record.ingress;
+          if (bound.sequence==0 ? bound!=genesis :
+              !same_stream(bound.stream,genesis.stream) ||
+              bound.file.device!=genesis.file.device ||
+              bound.file.inode!=genesis.file.inode ||
+              !ingress.validates_complete_prefix_cut(
+                  {bound.sequence,bound.byte_size,bound.prefix_crc32}))
+            return std::nullopt;
+        }
+        const auto file=source.file_identity();
+        const auto cut=source.validated_first_complete_prefix_covering(
+            report.envelope.producer_sequence);
+        if (!file || !cut) return std::nullopt;
+        const auto ingress_event=recovered_completion(
+            {report,true,{}},{source.stream(),*file,*cut});
+        if (route_outbox) {
+          BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_,
+                                                {});
+          const auto resolved=resolver.resolve_recovered(ingress_event);
+          return resolved.event ? resolved.event->trade_ : std::nullopt;
+        }
+        if (recovery_legacy_outbox_path_.empty()) return std::nullopt;
+        recovered_legacy_route_current_=capture_legacy_route_file(recovery_legacy_outbox_path_);
+        if (!recovered_legacy_route_current_) return std::nullopt;
+        legacy=std::make_unique<ems::DurableGrc1RouteOutboxV1>(
+            recovery_legacy_outbox_path_,config_.grc1_path,
+            ems::Gro2WalOpenModeV1::RecoverExisting);
+        BackgroundIngressResolverV1 resolver(*legacy,manifest_,registry_,{});
+        const auto resolved=resolver.resolve_recovered(ingress_event);
+        return legacy->healthy() && recovered_legacy_route_current_() && resolved.event
+            ? resolved.event->trade_ : std::nullopt;
+      };
+      if (!initialize_verifiers(check_route) ||
+          (recovered_legacy_route_current_ && !recovered_legacy_route_current_())) {
         start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
         return;
       }
-      worker_cancel_verifier=std::move(durable->cancel);
-      correction_verifier=std::move(durable->correction);
-      allow_correction_publication=config_.make_recovered_evidence_verifiers.can_publish_;
+      if (route_outbox)
+        route_outbox->recovery_source_sequence_=ingress.last_classified_sequence();
     }
     const auto ingress_file=ingress.file_identity();
     if (!ingress_file || ingress_file->device!=genesis.file.device ||
         ingress_file->inode!=genesis.file.inode ||
+        !witnessed_cut_current() ||
         !source_authority_matches(manifest_,registry_,config_.binding,
                                   config_.ingress_path) ||
         (!ingress.raw_corrections().empty() && !correction_verifier) ||
@@ -947,128 +1147,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       return correction_indices.empty() || !recovered_legacy_route_current_ ||
           recovered_legacy_route_current_();
     };
-    if (config_.mode==PartitionStorageOpenModeV1::CreateNew &&
-        (!recovered_ingress_.empty() || ingress.last_durable_sequence() ||
-         source_cut_state(ingress,genesis,genesis)!=
-             SourceCutState::Exact)) {
-      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
-                          std::memory_order_release);
-      startup_done_.store(true,std::memory_order_release);
-      return;
-    }
-    std::optional<market_reference::TrustedMarketReferenceCutV1>
-        route_reference;
-    std::unique_ptr<strategy_sim::DurableQuoteDecisionV1> route_decisions;
-    std::unique_ptr<Grc2RouteOutboxV1> route_outbox;
-    if (config_.route) {
-      const auto& wiring=*config_.route;
-      route_reference=market_reference::DurableMarketReferenceV1::
-          recover_current(wiring.reference_path,wiring.reference_cut);
-      if (!wiring.live_candidate_bytes)
-        route_decisions=std::make_unique<strategy_sim::DurableQuoteDecisionV1>(
-            wiring.decision_path,wiring.decision_config,wiring.reference_path,
-            strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
-      rollout_history_only_=route_decisions && route_decisions->requires_rollout();
-      if (!route_reference || (route_decisions && !route_decisions->healthy())) {
-        start_status_.store(
-            route_decisions && route_decisions->status()==
-                    strategy_sim::DecisionJournalStatusV1::WriterBusy ?
-                PartitionStorageStartStatusV1::WriterBusy :
-                PartitionStorageStartStatusV1::RouteUnavailable,
-            std::memory_order_release);
-        startup_done_.store(true,std::memory_order_release);
-        return;
-      }
-    }
-    trading_sim::Grc2SourceWitnessV1 source_witness(
-        trading_sim::grc2_source_witness_path_v1(config_.grc1_path),
-        config_.binding,
-        config_.mode==PartitionStorageOpenModeV1::CreateNew ?
-            trading_sim::Grc2SourceWitnessOpenModeV1::CreateNew :
-            trading_sim::Grc2SourceWitnessOpenModeV1::RecoverExisting);
-    const auto witnessed_source=source_witness.high_water();
-    if (!witnessed_source ||
-        source_cut_state(ingress,*witnessed_source,genesis)==
-            SourceCutState::Unavailable) {
-      start_status_.store(PartitionStorageStartStatusV1::SourceUnavailable,
-                          std::memory_order_release);
-      startup_done_.store(true,std::memory_order_release);
-      return;
-    }
-
-    std::unique_ptr<trading_sim::Grc2CausalJournalV1> grc2;
-    std::unique_ptr<trading_sim::Grc2TransitionAnchorV1> anchor;
-    if (config_.mode==PartitionStorageOpenModeV1::CreateNew) {
-      grc2=std::make_unique<trading_sim::Grc2CausalJournalV1>(
-          config_.grc2_path,config_.binding,config_.recovery_capacity,
-          trading_sim::Grc2JournalOpenModeV1::CreateIfMissing,
-          config_.hooks.grc2);
-      if (grc2->healthy())
-        anchor=std::make_unique<trading_sim::Grc2TransitionAnchorV1>(
-            config_.anchor_path,config_.grc2_path,config_.binding,
-            trading_sim::Grc2AnchorOpenModeV1::PublishNew,
-            *grc2->file_identity(),config_.hooks.anchor);
-    } else {
-      anchor=std::make_unique<trading_sim::Grc2TransitionAnchorV1>(
-          config_.anchor_path,config_.grc2_path,config_.binding,
-          trading_sim::Grc2AnchorOpenModeV1::RecoverExisting);
-      if (anchor->healthy())
-        grc2=std::make_unique<trading_sim::Grc2CausalJournalV1>(
-            config_.grc2_path,config_.binding,config_.recovery_capacity,
-            trading_sim::Grc2JournalOpenModeV1::RecoverExisting,
-            config_.hooks.grc2,anchor->witnessed_cut());
-      if (grc2 && grc2->healthy() &&
-          !anchor->catch_up(grc2->recovered())) {
-        start_status_.store(
-            PartitionStorageStartStatusV1::CausalUnavailable,
-            std::memory_order_release);
-        startup_done_.store(true,std::memory_order_release);
-        return;
-      }
-    }
-    if (!grc2 || !grc2->healthy() || !anchor || !anchor->healthy() ||
-        !predecessor_matches(predecessor.fd,config_.grc1_path,
-                             config_.binding) ||
-        !source_authority_matches(manifest_,registry_,config_.binding,
-                                  config_.ingress_path)) {
-      start_status_.store(PartitionStorageStartStatusV1::CausalUnavailable,
-                          std::memory_order_release);
-      startup_done_.store(true,std::memory_order_release);
-      return;
-    }
-    recovered_grc2_.assign(grc2->recovered().begin(),grc2->recovered().end());
-    if (config_.route) {
-      const auto& wiring=*config_.route;
-      if (wiring.live_candidate_bytes) {
-        route_outbox=std::make_unique<Grc2RouteOutboxV1>(
-            wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
-            Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
-                wiring.decision_config,wiring.live_candidate_bytes,
-                wiring.approved_rollout,wiring.recovered_history,
-                wiring.promotion_path,wiring.promotion_binding,
-                wiring.promotion_recovered_history,
-                wiring.common_path,wiring.common_module_path,
-                wiring.common_helper_path,wiring.common_fence_path,
-                wiring.common_approval_paths,wiring.common_binding,
-                wiring.common_recovered_history},
-            manifest_,registry_,
-            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
-                ems::Gro2WalOpenModeV1::CreateIfMissing :
-                ems::Gro2WalOpenModeV1::RecoverExisting);
-      } else {
-        route_outbox=std::make_unique<Grc2RouteOutboxV1>(
-            wiring.gro2_path,config_.grc2_path,ingress,*anchor,
-            *route_reference,*route_decisions,manifest_,registry_,
-            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
-                ems::Gro2WalOpenModeV1::CreateIfMissing :
-                ems::Gro2WalOpenModeV1::RecoverExisting);
-      }
-      if (!route_outbox->healthy() || !route_outbox->read_recovery_history()) {
-        start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
-                            std::memory_order_release);
-        startup_done_.store(true,std::memory_order_release);
-        return;
-      }
+    if (route_outbox) {
       BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_,
           worker_cancel_verifier);
       for (std::size_t i=0;i<recovered_ingress_.size();++i) {
