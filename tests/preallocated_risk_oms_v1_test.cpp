@@ -2,6 +2,7 @@
 #include <gtrader/execution/correction_v2.hpp>
 #include <gtrader/runtime/in_memory_partition_executor_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include "durable_risk_trace_marker.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -9,9 +10,11 @@
 #include <cassert>
 #include <atomic>
 #include <cstdlib>
+#include <fcntl.h>
 #include <limits>
 #include <new>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 thread_local bool count_allocation{};
@@ -574,8 +577,19 @@ int main() {
   assert(replaced.hold_view(1,801)->lots==2);
   assert(replaced.order_view(1,901)->executed==2);
   assert(replaced.position_lots(1,10,99)==2);
-  assert(replaced.apply_correction(replaced.prepare_correction(replace))==
-         trading_sim::CorrectionApplyStatusV1::Applied);
+  trading_sim::CorrectionApplyStatusV1 replace_result{};
+  trace_durable_risk_owner_window("correction_owner",true);
+  {
+    runtime::HotPathIoScopeV1 io_scope;
+    const auto prepared=replaced.prepare_correction(replace);
+    if (std::getenv("GTRADER_TRACE_INJECT_RISK_IO")) {
+      const int injected=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+      assert(injected>=0 && ::close(injected)==0);
+    }
+    replace_result=replaced.apply_correction(prepared);
+  }
+  trace_durable_risk_owner_window("correction_owner",false);
+  assert(replace_result==trading_sim::CorrectionApplyStatusV1::Applied);
   assert(replaced.reserved_lots({1,10,99})==1);
   assert(replaced.hold_view(1,801)->lots==1);
   assert(replaced.order_view(1,901)->executed==3);
