@@ -9,12 +9,17 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -33,6 +38,35 @@ wait_completion(execution_projection::AsyncPartitionStorageOwnerV1& storage) {
   }
   return result;
 }
+void mark_verified_query(bool begin) {
+  constexpr std::string_view begin_marker="GTRADER_RISK_BEGIN:verified_correction_query\n";
+  constexpr std::string_view end_marker="GTRADER_RISK_END:verified_correction_query\n";
+  const auto marker=begin ? begin_marker : end_marker;
+  assert(::write(STDERR_FILENO,marker.data(),marker.size())==
+         static_cast<ssize_t>(marker.size()));
+}
+
+void report_verified_query_latency(
+    const execution_projection::Grc2CommitGateV1& gate) {
+  using Clock=std::chrono::steady_clock;
+  std::array<std::chrono::nanoseconds::rep,10000> samples{};
+  for (auto& sample:samples) {
+    const auto begin=Clock::now();
+    const auto position=gate.query_position({1,10,40});
+    sample=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now()-begin).count();
+    assert(position.status==execution_projection::Grc2PositionQueryStatusV1::Available &&
+           position.snapshot && position.snapshot->position_lots==1);
+  }
+  std::ranges::sort(samples);
+  const auto percentile=[&](std::size_t permille) {
+    return static_cast<long long>(samples[(samples.size()*permille+999)/1000-1]);
+  };
+  std::fprintf(stderr,
+      "verified_correction_query_owner_ns samples=%zu p50=%lld p99=%lld p99_9=%lld\n",
+      samples.size(),percentile(500),percentile(990),percentile(999));
+}
+
 }
 
 int main() {
@@ -406,6 +440,7 @@ int main() {
   using Recovery=execution_projection::CausalRecoveryStatusV1;
   std::optional<execution::IngressClassifiedPrefixCutV1> recovered_group_cut;
   std::optional<risk::DurableCorrectionPublicationEvidenceV1> copied_publication;
+  bool verified_query_seen=false;
   const auto run_corrected=[&](bool authorize,std::uint64_t token,
                                unsigned revoke_after_checks,Recovery expected,
                                bool revoke_after_activation=false,
@@ -469,7 +504,21 @@ int main() {
              projection.applied_cut()->source.prefix.sequence==5);
       if (use_durable_verifier)
         recovered_group_cut=projection.applied_cut()->source.prefix;
+      const bool first_verified_query=use_durable_verifier && !verified_query_seen;
+      const bool trace_query=first_verified_query && std::getenv("GTRADER_TRACE_DURABLE_RISK");
+      const bool inject=trace_query && std::getenv("GTRADER_TRACE_INJECT_RISK_IO");
+      if (trace_query) mark_verified_query(true);
       const auto position=gate.query_position({1,10,40});
+      if (inject) {
+        const int descriptor=::open("/dev/null",O_RDONLY|O_CLOEXEC);
+        assert(descriptor>=0 && ::close(descriptor)==0);
+      }
+      if (trace_query) mark_verified_query(false);
+      if (first_verified_query) {
+        verified_query_seen=true;
+        if (std::getenv("GTRADER_REPORT_CORRECTED_QUERY_LATENCY"))
+          report_verified_query_latency(gate);
+      }
       using Query=execution_projection::Grc2PositionQueryStatusV1;
       if (use_durable_verifier) {
         assert(position.status==Query::Available && position.snapshot &&
@@ -520,6 +569,13 @@ int main() {
     }
     storage.stop();
   };
+  // Trace only the successful durable recovery after setup. A worker sync
+  // from a different restart must not satisfy the marked query's trace.
+  if (std::getenv("GTRADER_TRACE_DURABLE_RISK")) {
+    run_corrected(true,1,0,Recovery::Ready,false,false,true);
+    std::filesystem::remove_all(dir);
+    return 0;
+  }
   auto interior_config=valid_config;
   interior_config.grc2_path=dir/"interior.grc2";
   interior_config.anchor_path=dir/"interior.gra2";

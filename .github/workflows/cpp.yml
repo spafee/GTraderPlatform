@@ -155,11 +155,17 @@ jobs:
             exit 1
           fi
           grep -F 'negative control detected on TID' injected-correction-query-trace.log
+          if python3 tools/check_durable_risk_hotpath_trace.py --binary build/gtrader_causal_recovery_v1_test --inject > injected-verified-correction-query-trace.log 2>&1; then
+            cat injected-verified-correction-query-trace.log
+            exit 1
+          fi
+          grep -F 'negative control detected on TID' injected-verified-correction-query-trace.log
           for fixture in \
             gtrader_risk_cancel_liability_test \
             gtrader_durable_risk_correction_test \
             gtrader_preallocated_risk_oms_v1_test \
             gtrader_grc2_commit_gate_v1_test \
+            gtrader_causal_recovery_v1_test \
             gtrader_current_retirement_view_test \
             gtrader_cumulative_baseline_format_v2_test; do
             python3 tools/check_durable_risk_hotpath_trace.py --binary "build/${fixture}"

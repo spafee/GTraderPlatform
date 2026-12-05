@@ -16,7 +16,7 @@ class TraceViolation(RuntimeError):
 
 
 MARKER = re.compile(
-    r'^write\(2, "GTRADER_RISK_(BEGIN|END):([a-z0-9_]+)\\n", (\d+)\)\s+=\s+(\d+)$'
+    r'^write\(2(?:<[^>]*>)?, "GTRADER_RISK_(BEGIN|END):([a-z0-9_]+)\\n", (\d+)\)\s+=\s+(\d+)$'
 )
 
 
@@ -26,6 +26,7 @@ EXPECTED_WINDOWS = {
     "gtrader_preallocated_risk_oms_v1_test": {"correction_owner"},
     "gtrader_grc2_commit_gate_v1_test": {
         "correction_query", "correction_query_unbound"},
+    "gtrader_causal_recovery_v1_test": {"verified_correction_query"},
     "gtrader_current_retirement_view_test": {"baseline_v1_factory"},
     "gtrader_cumulative_baseline_format_v2_test": {"baseline_v2_factory"},
 }
@@ -93,9 +94,15 @@ def run(binary: Path, inject: bool) -> int:
             "gtrader_cumulative_baseline_format_v2_test",
         }:
             fixture_args.append("--trace-owner-window")
+        trace_filter = "trace=%file,%desc"
+        verified_query = binary.name == "gtrader_causal_recovery_v1_test"
+        trace_options = []
+        if verified_query:
+            trace_filter += ",futex,clock_nanosleep,nanosleep,sched_yield,wait4,waitid"
+            trace_options.append("-y")
         result = subprocess.run(
             [executable, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-             "-e", "trace=%file,%desc", *fixture_args],
+             "-e", trace_filter, *trace_options, *fixture_args],
             env=environment, capture_output=True, text=True, timeout=60,
             check=False,
         )
@@ -105,7 +112,15 @@ def run(binary: Path, inject: bool) -> int:
         expected_windows = EXPECTED_WINDOWS.get(binary.name)
         if expected_windows is None:
             raise TraceViolation(f"unknown fixture binary: {binary.name}")
-        owner_tid, violation = inspect(sorted(prefix.parent.glob("trace.*")), expected_windows)
+        paths = sorted(prefix.parent.glob("trace.*"))
+        owner_tid, violation = inspect(paths, expected_windows)
+        if verified_query and not any(
+            re.search(
+                r"^(?:fsync|fdatasync)\(\d+<[^>]+/correction\.gtc>\)\s+=\s+0$",
+                path.read_text(errors="replace"), re.M)
+            for path in paths if path != owner_tid
+        ):
+            raise TraceViolation("no successful correction journal sync on a non-owner TID")
         if inject:
             if not violation or not is_injected_open(violation[1]):
                 raise TraceViolation("injected open was not detected in owner window")
