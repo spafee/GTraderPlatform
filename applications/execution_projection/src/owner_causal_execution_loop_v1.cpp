@@ -25,6 +25,14 @@ bool valid_command(const CausalSimulationCommandV1& command,
        (intent.side==contracts::Side::Sell &&
         command.fill_price_ticks>=intent.limit_price_ticks));
 }
+bool same_envelope(const runtime::EventEnvelopeV1& candidate,
+                   const runtime::EventEnvelopeV1& event) noexcept {
+  return identity_of(candidate)==identity_of(event) &&
+      candidate.producer_sequence==event.producer_sequence &&
+      candidate.correlation_id==event.correlation_id &&
+      candidate.causation_id==event.causation_id &&
+      candidate.schema_version==event.schema_version;
+}
 }
 
 OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
@@ -33,7 +41,8 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
     AppliedIngressProjectionV1& projection,
     std::optional<runtime::EventEnvelopeV1> initial_source_event,
-    std::span<const CausalSimulationCommandV1> commands)
+    std::span<const CausalSimulationCommandV1> commands,
+    std::span<const CausalSimulationCorrectionV1> corrections)
     :executor_(executor),gate_(gate),storage_(storage),gateway_(gateway),
      projection_(projection),
      stream_(storage.route_source(gateway.claim_queue()).value_or(
@@ -46,7 +55,8 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
            std::array{runtime::CompletionPortV1{this,&advance,&drained},
                       runtime::CompletionPortV1{this,&collect_storage,&drained}}),
      phase_(initial_source_event ? Phase::SubmitSource : Phase::Idle) {
-  if (!stream_.epoch || commands.empty() || commands.size()>commands_.size())
+  if (!stream_.epoch || (commands.empty() && corrections.empty()) ||
+      commands.size()>kMaxCommands || corrections.size()>kMaxCommands-commands.size())
     return;
   if (initial_source_event &&
       (!initial_source_event->valid() ||
@@ -75,20 +85,41 @@ OwnerCausalExecutionLoopV1::OwnerCausalExecutionLoopV1(
     }
     commands_[command_count_++]=command;
   }
+  for (const auto& item:corrections) {
+    const auto& key=item.correction.source_key;
+    if (!item.event.valid() || !item.risk_token ||
+        item.event.tenant_id!=stream_.tenant_id ||
+        item.event.partition_key!=stream_.partition_key ||
+        key.tenant_id!=stream_.tenant_id || key.producer_id!=stream_.producer_id ||
+        key.partition_key!=stream_.partition_key || key.epoch!=stream_.epoch ||
+        !execution::ExecutionCorrectionLedgerV2::valid_event(item.correction))
+      return;
+    const auto conflicts=[&](const auto& other) {
+      return other.event.event_id==item.event.event_id ||
+          other.event.producer_sequence==item.event.producer_sequence;
+    };
+    for (std::size_t i=0;i<command_count_;++i)
+      if (conflicts(commands_[i]) || commands_[i].fill_event_id==key.event_id) return;
+    for (std::size_t i=0;i<correction_count_;++i)
+      if (conflicts(corrections_[i]) ||
+          corrections_[i].correction.source_key.tie()==key.tie()) return;
+    corrections_[correction_count_++]=item;
+  }
   valid_=true;
 }
 
 const CausalSimulationCommandV1* OwnerCausalExecutionLoopV1::find(
     const runtime::EventEnvelopeV1& event) const noexcept {
   for (std::size_t i=0;i<command_count_;++i) {
-    const auto& candidate=commands_[i].event;
-    if (identity_of(candidate)==identity_of(event) &&
-        candidate.producer_sequence==event.producer_sequence &&
-        candidate.correlation_id==event.correlation_id &&
-        candidate.causation_id==event.causation_id &&
-        candidate.schema_version==event.schema_version)
-      return &commands_[i];
+    if (same_envelope(commands_[i].event,event)) return &commands_[i];
   }
+  return nullptr;
+}
+
+const CausalSimulationCorrectionV1* OwnerCausalExecutionLoopV1::find_correction(
+    const runtime::EventEnvelopeV1& event) const noexcept {
+  for (std::size_t i=0;i<correction_count_;++i)
+    if (same_envelope(corrections_[i].event,event)) return &corrections_[i];
   return nullptr;
 }
 
@@ -108,7 +139,8 @@ runtime::PartitionSubmitStatusV1 OwnerCausalExecutionLoopV1::try_submit(
     const runtime::EventEnvelopeV1& event) noexcept {
   using Status=runtime::PartitionSubmitStatusV1;
   if (!valid_) return Status::InvalidConfig;
-  return find(event) ? executor_.try_submit(event) : Status::InvalidEnvelope;
+  return find(event) || find_correction(event) ? executor_.try_submit(event) :
+                                                Status::InvalidEnvelope;
 }
 
 runtime::PartitionPrepareStatusV2 OwnerCausalExecutionLoopV1::prepare(
@@ -117,7 +149,8 @@ runtime::PartitionPrepareStatusV2 OwnerCausalExecutionLoopV1::prepare(
   auto& self=*static_cast<OwnerCausalExecutionLoopV1*>(context);
   if (self.phase_!=Phase::Idle) return Status::RetryLater;
   self.active_=self.find(event);
-  return self.active_ ? Status::Ready : Status::Fatal;
+  self.active_correction_=self.find_correction(event);
+  return self.active_ || self.active_correction_ ? Status::Ready : Status::Fatal;
 }
 
 void OwnerCausalExecutionLoopV1::commit(
@@ -125,7 +158,7 @@ void OwnerCausalExecutionLoopV1::commit(
   auto& self=*static_cast<OwnerCausalExecutionLoopV1*>(context);
   self.current_={};
   self.current_.event_id=event.event_id;
-  self.phase_=Phase::SubmitRisk;
+  self.phase_=self.active_correction_ ? Phase::SubmitCorrection : Phase::SubmitRisk;
 }
 
 Poll OwnerCausalExecutionLoopV1::advance(void* context) noexcept {
@@ -153,6 +186,15 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::SubmitSource:
       return submitted(storage_.try_submit_non_economic(*initial_source_event_,
           projection_.authority_generation()),Phase::WaitSource);
+    case Phase::SubmitCorrection: {
+      const auto result=gate_.submit_correction(
+          active_correction_->correction,active_correction_->risk_token);
+      if (result!=Submit::Invalid) return submitted(result,Phase::WaitCorrection);
+      current_.projection=ApplyIngressResultV1{
+          ApplyIngressStatusV1::Unavailable,{},{}};
+      finish();
+      return Poll::Consumed;
+    }
     case Phase::ApplySource:
     case Phase::ApplyTrade: {
       const bool trade=phase_==Phase::ApplyTrade;
@@ -246,6 +288,20 @@ Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
     return Poll::Fatal;
   }
   switch (phase_) {
+    case Phase::WaitCorrection: {
+      if (done.kind!=Kind::CorrectionIngress ||
+          done.request_id!=active_correction_->correction.source_key.event_id)
+        return Poll::Fatal;
+      const auto applied=gate_.on_correction_completion(done.request_id);
+      if (gate_.faulted() || (applied.status!=ApplyIngressStatusV1::Applied &&
+          applied.status!=ApplyIngressStatusV1::Replay &&
+          done.status!=Done::IngressRejected))
+        return Poll::Fatal;
+      current_.projection=applied;
+      current_.replayed=applied.status==ApplyIngressStatusV1::Replay;
+      finish();
+      break;
+    }
     case Phase::WaitSource:
     case Phase::WaitTrade: {
       const bool trade=phase_==Phase::WaitTrade;
@@ -326,6 +382,8 @@ std::optional<CausalSimulationUnresolvedV1>
 OwnerCausalExecutionLoopV1::unresolved_current() const noexcept {
   if (loop_.state()!=runtime::EventLoopStateV1::Faulted) return std::nullopt;
   if (active_) return CausalSimulationUnresolvedV1{active_->event,phase_};
+  if (active_correction_)
+    return CausalSimulationUnresolvedV1{active_correction_->event,phase_};
   if (phase_==Phase::SubmitSource || phase_==Phase::WaitSource ||
       phase_==Phase::ApplySource)
     return CausalSimulationUnresolvedV1{*initial_source_event_,phase_};
@@ -336,6 +394,7 @@ void OwnerCausalExecutionLoopV1::finish() noexcept {
   last_completion_=current_;
   ++completed_commands_;
   active_=nullptr;
+  active_correction_=nullptr;
   permit_.reset();
   phase_=Phase::Idle;
 }

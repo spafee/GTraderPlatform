@@ -1158,6 +1158,30 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-grouped-recovery
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_active_correction_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-active-correction
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_correction_capacity_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-correction-capacity
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_correction_revoked_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-correction-revoked
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_correction_route_revoked_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-correction-route-revoked
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_correction_anchor_revoked_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-correction-anchor-revoked
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_correction_witness_revoked_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-correction-witness-revoked
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_ingress_tamper_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ingress-tamper
         $<TARGET_FILE:gtrader_quote_plugin_matching>

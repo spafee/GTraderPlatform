@@ -46,7 +46,8 @@ enum class PartitionStorageCompletionStatusV1 : std::uint8_t {
   RouteReady,RouteClaimed,RouteBackpressure,RouteUnavailable,RouteIoError
 };
 enum class PartitionStorageRequestKindV1 : std::uint8_t {
-  EconomicIngress,NonEconomicIngress,CausalCommand,RouteReady,RouteClaim
+  EconomicIngress,NonEconomicIngress,CausalCommand,RouteReady,RouteClaim,
+  CorrectionIngress
 };
 struct PartitionStorageCompletionV1 {
   PartitionStorageRequestKindV1 kind{
@@ -59,6 +60,7 @@ struct PartitionStorageCompletionV1 {
   std::optional<execution::AsyncIngressCompletionV1> ingress;
   std::optional<trading_sim::Grc2JournalAckV1> causal_ack;
   std::optional<ResolvedIngressEventV1> resolved;
+  std::shared_ptr<const CausalCorrectionEvidenceV1> correction_evidence{};
 };
 struct PartitionStorageUnresolvedV1 {
   PartitionStorageRequestKindV1 kind{
@@ -105,6 +107,9 @@ using RecoveredCorrectionVerifierFactoryV1=std::function<
 struct RecoveredEvidenceVerifiersV1 {
   CancelEvidenceVerifierV1 cancel;
   RecoveredCorrectionVerifierV1 correction;
+  std::function<std::optional<risk::VerifiedRiskCorrectionBindingV1>(
+      const execution::ExecutionCorrectionV2&,const trading_sim::BoundTradeV1&)>
+      apply_correction{};
 };
 struct DurableCorrectionRecoveryLocationV1;
 
@@ -182,6 +187,8 @@ class AsyncPartitionStorageOwnerV1 {
     std::uint64_t id{};
     std::uint64_t authority_generation{1};
     execution::TradeReportV1 report{};
+    execution::ExecutionCorrectionV2 correction{};
+    trading_sim::Grc2IngressCutV1 correction_cut{};
     trading_sim::Grc2RecordV1 causal{};
     std::optional<Grc2RoutePermitV1> route_permit;
     std::optional<TrustedCandidate> live_candidate;
@@ -215,6 +222,8 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<std::uint32_t> submit_state_{};
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
+  enum class CorrectionHandoff : std::uint8_t { Idle, Published, Accepted, Revoked };
+  std::atomic<CorrectionHandoff> correction_handoff_{CorrectionHandoff::Idle};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
   std::function<bool()> recovered_legacy_route_current_;
   [[nodiscard]] static std::function<bool()> capture_legacy_route_file(
@@ -229,6 +238,8 @@ class AsyncPartitionStorageOwnerV1 {
   std::thread::id start_thread_{};
   bool owner_bound_{},ever_started_{},valid_{},stop_joined_{},
       causal_pending_{};
+  std::uint64_t correction_pending_{};
+  std::optional<PartitionStorageCompletionV1> correction_polled_;
   bool rollout_history_only_{};
   std::filesystem::path recovery_legacy_outbox_path_;
   [[nodiscard]] PartitionStorageSubmitStatusV1 enqueue(
@@ -242,6 +253,12 @@ class AsyncPartitionStorageOwnerV1 {
       const trading_sim::Grc2IngressCutV1& final_cut,bool capture_settlement) noexcept;
   [[nodiscard]] bool consume_polled_causal(
       const PartitionStorageCompletionV1& completion) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_correction(
+      const execution::ExecutionCorrectionV2& event,
+      const trading_sim::Grc2IngressCutV1& cut,
+      std::uint64_t authority_generation) noexcept;
+  [[nodiscard]] bool finish_correction(std::uint64_t event_id,bool applied) noexcept;
+  [[nodiscard]] bool claim_correction() noexcept;
 public:
   AsyncPartitionStorageOwnerV1(PartitionStorageConfigV1 config,
       const execution_flow::DurableIngressSourceRegistry& registry,
@@ -290,6 +307,9 @@ public:
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_non_economic(
       const runtime::EventEnvelopeV1& envelope,
       std::uint64_t authority_generation=1) noexcept;
+  [[nodiscard]] bool correction_pending() const noexcept {
+    return correction_pending_!=0;
+  }
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_grc2(
       const trading_sim::Grc2RecordV1& record) noexcept;
   [[nodiscard]] PartitionStorageSubmitStatusV1 try_submit_route_ready(

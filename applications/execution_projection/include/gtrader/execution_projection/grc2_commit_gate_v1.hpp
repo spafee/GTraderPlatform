@@ -115,6 +115,10 @@ public:
       std::optional<AppliedIngressCutV1> cut) noexcept;
   [[nodiscard]] Grc2GateCompletionResultV1 on_completion(
       const PartitionStorageCompletionV1& completion) noexcept;
+  [[nodiscard]] PartitionStorageSubmitStatusV1 submit_correction(
+      const execution::ExecutionCorrectionV2& event,std::uint64_t risk_token) noexcept;
+  [[nodiscard]] ApplyIngressResultV1 on_correction_completion(
+      std::uint64_t event_id) noexcept;
   // Owner-only, read-only position at one exact applied Ingress cut and one
   // durable GRC2 command prefix. It is unavailable while either source is
   // uncertain or a command is awaiting its durable completion.

@@ -1045,8 +1045,10 @@ void transfer_stream_trade(const execution::IngressStreamV1& scope,
 enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
   RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim,
-  PromotedReady,PromotedGroupedRecovery,PromotedIngressTamper,
-  PromotedWrongSession,CommonReady,
+  PromotedReady,PromotedGroupedRecovery,PromotedActiveCorrection,PromotedIngressTamper,
+  PromotedWrongSession,PromotedCorrectionCapacity,PromotedCorrectionRevoked,
+  PromotedCorrectionRouteRevoked,PromotedCorrectionAnchorRevoked,
+  PromotedCorrectionWitnessRevoked,CommonReady,
   CommonFenced
 };
 
@@ -1080,8 +1082,19 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::optional<CommonArtifacts> common_artifacts={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   const bool grouped_recovery=candidate_mode==CandidateMode::PromotedGroupedRecovery;
+  const bool correction_capacity=candidate_mode==CandidateMode::PromotedCorrectionCapacity;
+  const bool correction_route_revoked=
+      candidate_mode==CandidateMode::PromotedCorrectionRouteRevoked;
+  const bool correction_anchor_revoked=
+      candidate_mode==CandidateMode::PromotedCorrectionAnchorRevoked;
+  const bool correction_witness_revoked=
+      candidate_mode==CandidateMode::PromotedCorrectionWitnessRevoked;
+  const bool correction_revoked=correction_route_revoked || correction_anchor_revoked ||
+      correction_witness_revoked || candidate_mode==CandidateMode::PromotedCorrectionRevoked;
+  const bool active_correction=candidate_mode==CandidateMode::PromotedActiveCorrection ||
+      correction_capacity || correction_revoked;
   const bool promoted_mode=candidate_mode==CandidateMode::PromotedReady ||
-      grouped_recovery ||
+      grouped_recovery || active_correction ||
       candidate_mode==CandidateMode::PromotedIngressTamper ||
       candidate_mode==CandidateMode::PromotedWrongSession;
   const bool common_mode=candidate_mode==CandidateMode::CommonReady;
@@ -1838,16 +1851,18 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         execution_flow::DurableCorrectionRecoveryV2 checkpoint(
             correction_checkpoint_path,*binding);
         assert(checkpoint.healthy() && !checkpoint.checkpointed());
-        assert(ingress.commit_raw_correction(reverse).ack==
-               execution::AckLevel::DurableCommitted);
-        assert(ingress.append(*late_fill).ack==execution::AckLevel::BusinessApplied);
-        assert(ingress.append_non_economic({705,stream.tenant_id,
-            stream.partition_key,stream.producer_id,5,0,0,1}).ack==
-            execution::AckLevel::BusinessApplied);
-        assert(!ingress.validated_classified_prefix_cut(5));
+        if (grouped_recovery) {
+          assert(ingress.commit_raw_correction(reverse).ack==
+                 execution::AckLevel::DurableCommitted);
+          assert(ingress.append(*late_fill).ack==execution::AckLevel::BusinessApplied);
+          assert(ingress.append_non_economic({705,stream.tenant_id,
+              stream.partition_key,stream.producer_id,5,0,0,1}).ack==
+              execution::AckLevel::BusinessApplied);
+          assert(!ingress.validated_classified_prefix_cut(5));
+        }
         using Authorization=execution_projection::
             DurableCorrectionRecoveryLocationV1::ResumeAuthorization;
-        config.recovery_capacity=5;
+        config.recovery_capacity=correction_capacity ? 2 : 5;
         config.make_recovered_evidence_verifiers=
             execution_projection::make_durable_recovery_verifiers_factory_v1(
                 *manifest,registry,risk_path,oms_path,
@@ -1876,6 +1891,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(before_group && before_group->source_cut().sequence==2 &&
                before_group->corrections().empty());
         append_correction_group();
+      } else if (active_correction) {
+        append_correction_group();
       }
       ems::GatewayClaimQueueV1 recovered_claims(1);
       config.route->gateway_queue=&recovered_claims;
@@ -1895,6 +1912,129 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           recovered_state,recovered_old_gate,recovered_grc1,recovered,
           recovered_projection,recovered_gate,binding,config.route->gro2_path,
           registry,*manifest);
+      if (active_correction) {
+        using Submit=execution_projection::PartitionStorageSubmitStatusV1;
+        using Query=execution_projection::Grc2PositionQueryStatusV1;
+        using Apply=execution_projection::ApplyIngressStatusV1;
+        using Completion=execution_projection::PartitionStorageCompletionV1;
+        assert(recovery.recover()==execution_projection::CausalRecoveryStatusV1::Ready);
+        const auto before=recovered_gate.query_position({1,10,99});
+        assert(before.status==Query::Available && before.snapshot &&
+               before.snapshot->position_lots>0);
+        const auto token=routed->plan.risk_token;
+        assert(recovered_gate.submit_correction(reverse,token+1)==Submit::Invalid);
+        if (correction_capacity || correction_revoked) {
+          assert(recovered_gate.submit_correction(reverse,token)==Submit::Accepted);
+          const auto done=wait_for<Completion>([&] { return recovered.try_poll(); });
+          assert(done);
+          if (correction_capacity) {
+            assert(done->status==execution_projection::
+                PartitionStorageCompletionStatusV1::IngressRejected);
+            assert(recovered_gate.on_correction_completion(done->request_id).status==
+                   Apply::Unavailable);
+            assert(std::filesystem::file_size(dir/"group.gtc")==0);
+          } else {
+            const auto original_journal=dir/"saved-group.gtc";
+            if (correction_witness_revoked) {
+              const auto path=trading_sim::grc2_source_witness_path_v1(grc1_path);
+              std::fstream disk(path,std::ios::in|std::ios::out|std::ios::binary);
+              disk.seekg(12);
+              const int byte=disk.get();
+              assert(byte!=std::char_traits<char>::eof());
+              disk.seekp(12);
+              disk.put(static_cast<char>(byte^1)).flush();
+              assert(disk);
+            } else {
+              const auto active_journal=correction_anchor_revoked ? config.anchor_path :
+                  correction_route_revoked ? config.route->gro2_path : dir/"group.gtc";
+              std::filesystem::rename(active_journal,original_journal);
+              assert(std::filesystem::copy_file(original_journal,active_journal));
+            }
+            assert(wait_for<bool>([&]() -> std::optional<bool> {
+              return recovered.faulted() ? std::optional{true} : std::nullopt;
+            }));
+            assert(recovered_gate.query_position({1,10,99}).status==
+                   Query::SourceUnavailable);
+            recovered.stop();
+            const auto unresolved=recovered.unresolved();
+            assert(unresolved.size()==1 && unresolved.front().request_id==done->request_id);
+            assert(recovered_gate.on_correction_completion(done->request_id).status==
+                   Apply::Unavailable);
+          }
+          assert(recovered_state.position_lots(1,10,99)==before.snapshot->position_lots &&
+                 recovered_projection.applied_cut()->source.prefix.sequence==2);
+          recovered.stop();
+          assert(!restarted.stop());
+          std::filesystem::remove_all(dir);
+          return;
+        }
+        {
+          const auto checkpoint=dir/"group.gtr";
+          const auto saved=dir/"saved-group.gtr";
+          const auto ingress_bytes=std::filesystem::file_size(ingress_path);
+          std::filesystem::rename(checkpoint,saved);
+          assert(std::filesystem::copy_file(saved,checkpoint));
+          assert(recovered_gate.submit_correction(reverse,token)==Submit::Accepted);
+          const auto blocked=wait_for<Completion>([&] { return recovered.try_poll(); });
+          assert(blocked && blocked->status==execution_projection::
+              PartitionStorageCompletionStatusV1::IngressRejected);
+          assert(recovered_gate.on_correction_completion(blocked->request_id).status==
+                 Apply::Unavailable);
+          assert(std::filesystem::file_size(ingress_path)==ingress_bytes &&
+                 std::filesystem::file_size(dir/"group.gtc")==0);
+          std::filesystem::remove(checkpoint);
+          std::filesystem::rename(saved,checkpoint);
+        }
+        gateway_sim::AsyncSimulatedGatewayV1 restarted_gateway(
+            recovered_claims,1,nullptr,nullptr,nullptr,31);
+        assert(restarted_gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+               restarted_gateway.bind_response_owner());
+        runtime::InMemoryPartitionExecutorV1 executor(
+            stream.tenant_id,stream.partition_key,20,1,2);
+        assert(executor.bind_producer());
+        const runtime::EventEnvelopeV1 owner_event{
+            900,stream.tenant_id,stream.partition_key,20,1,0,0,1};
+        const std::array corrections{
+            execution_projection::CausalSimulationCorrectionV1{owner_event,reverse,token}};
+        execution_projection::OwnerCausalExecutionLoopV1 loop(
+            executor,recovered_gate,recovered,restarted_gateway,recovered_projection,
+            std::nullopt,{},corrections);
+        assert(loop.bind_owner());
+        pause_worker.store(true,std::memory_order_release);
+        assert(loop.try_submit(owner_event)==runtime::PartitionSubmitStatusV1::Accepted);
+        assert(wait_for<bool>([&]() -> std::optional<bool> {
+          assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+          return recovered.correction_pending() ? std::optional{true} : std::nullopt;
+        }));
+        assert(recovered_gate.query_position({1,10,99}).status==Query::Pending);
+        assert(recovered_gate.submit_correction(reverse,token)==Submit::Backpressure);
+        pause_worker.store(false,std::memory_order_release);
+        assert(wait_for<bool>([&]() -> std::optional<bool> {
+          assert(loop.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+          return loop.completed_commands()==1 ? std::optional{true} : std::nullopt;
+        }));
+        const auto applied=loop.last_completion()->projection;
+        assert(applied && applied->status==Apply::Applied && applied->cut &&
+               applied->cut->source.prefix.sequence==3);
+        const auto corrected=recovered_gate.query_position({1,10,99});
+        assert(corrected.status==Query::Available && corrected.snapshot &&
+               corrected.snapshot->position_lots==0 &&
+               corrected.snapshot->corrections &&
+               corrected.snapshot->corrections->size()==1 &&
+               corrected.snapshot->corrections->front().event().tie()==reverse.tie());
+        assert(recovered_gate.submit_correction(reverse,token)==Submit::Accepted);
+        const auto replay=wait_for<Completion>([&] { return recovered.try_poll(); });
+        assert(replay && recovered_gate.on_correction_completion(
+            replay->request_id).status==Apply::Replay);
+        recovered.stop();
+        restarted_gateway.stop();
+        const auto settlement_after=recover_settlement_snapshot(config,registry,*manifest);
+        assert(settlement_after && settlement_after->source_cut().sequence==3 &&
+               settlement_after->corrections().size()==1);
+        assert(!restarted.stop());
+        std::filesystem::remove_all(dir);
+        return;
+      }
       if (grouped_recovery) {
         assert(recovery.recover(execution_projection::CausalRecoveryCaptureV1::SettlementEvidence)==
                execution_projection::CausalRecoveryStatusV1::Ready);
@@ -2892,12 +3032,30 @@ int main(int argc,char** argv) {
     else {
       assert(mode=="owner-promoted-ready" ||
              mode=="owner-promoted-grouped-recovery" ||
+             mode=="owner-promoted-active-correction" ||
+             mode=="owner-promoted-correction-capacity" ||
+             mode=="owner-promoted-correction-revoked" ||
+             mode=="owner-promoted-correction-route-revoked" ||
+             mode=="owner-promoted-correction-anchor-revoked" ||
+             mode=="owner-promoted-correction-witness-revoked" ||
              mode=="owner-promoted-ingress-tamper" ||
              mode=="owner-promoted-wrong-session");
       worker_economic_route_flow(WorkerFlow::Manual,{},
           mode=="owner-promoted-ready" ? CandidateMode::PromotedReady :
           mode=="owner-promoted-grouped-recovery" ?
               CandidateMode::PromotedGroupedRecovery :
+          mode=="owner-promoted-active-correction" ?
+              CandidateMode::PromotedActiveCorrection :
+          mode=="owner-promoted-correction-capacity" ?
+              CandidateMode::PromotedCorrectionCapacity :
+          mode=="owner-promoted-correction-revoked" ?
+              CandidateMode::PromotedCorrectionRevoked :
+          mode=="owner-promoted-correction-route-revoked" ?
+              CandidateMode::PromotedCorrectionRouteRevoked :
+          mode=="owner-promoted-correction-anchor-revoked" ?
+              CandidateMode::PromotedCorrectionAnchorRevoked :
+          mode=="owner-promoted-correction-witness-revoked" ?
+              CandidateMode::PromotedCorrectionWitnessRevoked :
           mode=="owner-promoted-ingress-tamper" ?
               CandidateMode::PromotedIngressTamper :
               CandidateMode::PromotedWrongSession,false,

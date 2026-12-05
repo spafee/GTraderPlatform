@@ -326,7 +326,7 @@ ApplyIngressResultV1 AppliedIngressProjectionV1::apply(
         status!=trading_sim::CancelApplyStatusV1::Replay)
       return {ApplyIngressStatusV1::Unavailable,{}, {}};
   } else if (event.correction_) {
-    if (!recovering_ || !event.correction_risk_token_ ||
+    if ((!recovering_ && !event.correction_publication_) || !event.correction_risk_token_ ||
         !event.correction_oms_command_)
       return {ApplyIngressStatusV1::Unavailable,{},{}};
     runtime::HotPathIoScopeV1 owner_scope;

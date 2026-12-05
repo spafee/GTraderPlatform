@@ -1,9 +1,11 @@
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
+#include <span>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,8 +25,8 @@ std::uint64_t get(const Bytes& bytes,std::size_t at,unsigned width) noexcept {
   for (unsigned i=0;i<width;++i) value=(value<<8U)|bytes[at+i];
   return value;
 }
-std::uint32_t crc(const Bytes& bytes,std::size_t size) noexcept {
-  std::uint32_t running=0xffffffffU;
+std::uint32_t crc(std::span<const std::uint8_t> bytes,std::size_t size,
+                 std::uint32_t running=0xffffffffU) noexcept {
   for (std::size_t at=0;at<size;++at) {
     running^=bytes[at];
     for (int bit=0;bit<8;++bit)
@@ -102,7 +104,7 @@ bool same_times(const struct stat& a,const struct stat& b) noexcept {
       a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
 #endif
 }
-bool read_all(int fd,Bytes& bytes,std::uint64_t offset) noexcept {
+bool read_all(int fd,std::span<std::uint8_t> bytes,std::uint64_t offset) noexcept {
   for (std::size_t at=0;at<bytes.size();) {
     const auto count=::pread(fd,bytes.data()+at,bytes.size()-at,
                              static_cast<off_t>(offset+at));
@@ -187,6 +189,7 @@ Grc2SourceWitnessV1::Grc2SourceWitnessV1(
       return;
     }
     byte_cut_=bytes.size();
+    prefix_crc_=crc(bytes,bytes.size());
   } else {
     const auto size=static_cast<std::uint64_t>(before.st_size);
     if (size<Bytes{}.size() || size%Bytes{}.size()) {
@@ -198,12 +201,14 @@ Grc2SourceWitnessV1::Grc2SourceWitnessV1(
       status_=Grc2SourceWitnessStatusV1::BindingMismatch;
       return;
     }
+    prefix_crc_=crc(bytes,bytes.size());
     for (std::uint64_t offset=bytes.size();offset<size;
          offset+=bytes.size()) {
       if (!read_all(descriptor_,bytes,offset) || !valid_frame(bytes)) {
         status_=Grc2SourceWitnessStatusV1::Corrupt;
         return;
       }
+      prefix_crc_=crc(bytes,bytes.size(),~prefix_crc_);
       const auto sequence=get(bytes,4,8);
       const auto byte_size=get(bytes,12,8);
       if (sequence<=high_water_.sequence ||
@@ -223,6 +228,7 @@ Grc2SourceWitnessV1::Grc2SourceWitnessV1(
     }
     byte_cut_=size;
   }
+  durable_file_=after;
   status_=Grc2SourceWitnessStatusV1::Ready;
 }
 
@@ -236,20 +242,48 @@ bool Grc2SourceWitnessV1::append(const Grc2IngressCutV1& cut) noexcept {
       cut.byte_size<=high_water_.byte_size ||
       byte_cut_>static_cast<std::uint64_t>(
           std::numeric_limits<off_t>::max())-Bytes{}.size()) return false;
-  struct stat before{},after{};
+  struct stat before{},after{},confirmed{};
   const auto bytes=frame(cut);
+  Bytes observed{};
   if (!same_file(descriptor_,path_,before) || before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=byte_cut_ ||
+      !same_times(before,durable_file_) ||
       !write_all(descriptor_,bytes,byte_cut_) ||
       ::fsync(descriptor_)!=0 ||
       !same_file(descriptor_,path_,after) || after.st_size<0 ||
-      static_cast<std::uint64_t>(after.st_size)!=byte_cut_+bytes.size()) {
+      static_cast<std::uint64_t>(after.st_size)!=byte_cut_+bytes.size() ||
+      !read_all(descriptor_,observed,byte_cut_) || observed!=bytes ||
+      !same_file(descriptor_,path_,confirmed) ||
+      confirmed.st_size!=after.st_size || !same_times(confirmed,after)) {
     status_=Grc2SourceWitnessStatusV1::IoError;
     return false;
   }
   byte_cut_+=bytes.size();
+  prefix_crc_=crc(bytes,bytes.size(),~prefix_crc_);
   high_water_=cut;
+  durable_file_=confirmed;
   return true;
+}
+
+bool Grc2SourceWitnessV1::durable_state_current() const noexcept {
+  struct stat current{};
+  return healthy() && same_file(descriptor_,path_,current) &&
+      current.st_dev==durable_file_.st_dev && current.st_ino==durable_file_.st_ino &&
+      current.st_size==durable_file_.st_size && same_times(current,durable_file_);
+}
+
+bool Grc2SourceWitnessV1::validates_durable_prefix() const noexcept {
+  if (!durable_state_current()) return false;
+  std::array<std::uint8_t,4096> bytes{};
+  std::uint32_t fingerprint{};
+  for (std::uint64_t offset=0;offset<byte_cut_;) {
+    auto block=std::span(bytes).first(static_cast<std::size_t>(
+        std::min<std::uint64_t>(bytes.size(),byte_cut_-offset)));
+    if (!read_all(descriptor_,block,offset)) return false;
+    fingerprint=crc(block,block.size(),~fingerprint);
+    offset+=block.size();
+  }
+  return fingerprint==prefix_crc_ && durable_state_current();
 }
 
 } // namespace gtrader::trading_sim

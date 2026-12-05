@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <sys/stat.h>
 
 namespace gtrader::trading_sim {
 
@@ -31,7 +32,9 @@ class Grc2SourceWitnessV1 {
   Grc2SourceWitnessStatusV1 status_{
       Grc2SourceWitnessStatusV1::InvalidConfig};
   std::uint64_t byte_cut_{};
+  std::uint32_t prefix_crc_{};
   int descriptor_{-1};
+  struct stat durable_file_{};
 public:
   Grc2SourceWitnessV1(std::filesystem::path path,
       Grc2JournalBindingV1 binding,Grc2SourceWitnessOpenModeV1 mode);
@@ -48,6 +51,10 @@ public:
     return healthy() ? std::optional{high_water_} : std::nullopt;
   }
   [[nodiscard]] bool append(const Grc2IngressCutV1& cut) noexcept;
+  // Check the named file against the descriptor state captured at its last
+  // verified write or recovery. This is a storage-thread operation.
+  [[nodiscard]] bool durable_state_current() const noexcept;
+  [[nodiscard]] bool validates_durable_prefix() const noexcept;
 };
 
 } // namespace gtrader::trading_sim

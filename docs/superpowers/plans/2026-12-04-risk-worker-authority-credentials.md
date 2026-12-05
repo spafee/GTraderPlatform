@@ -185,8 +185,7 @@ instead of adding a second mutation path or a correction-specific owner queue.
   pending raw correction. Startup verifies the original route, including the
   Risk token and reservation, before mutation. Legacy and promoted-route
   grouped fixtures verify classification, replay and the completed source
-  witness. Entering a new correction through the running owner and fault
-  coverage at the remaining boundaries remain open.
+  witness.
 - [ ] Add a bounded correction request and completion to
   `partition_storage_owner_v1.hpp` and its worker. In
   `tests/grc2_causal_flow_v1_test.cpp`, submit a correction after a fill
@@ -194,6 +193,9 @@ instead of adding a second mutation path or a correction-specific owner queue.
   full, confirm backpressure, the unchanged owner cut and unavailable
   Position publication. Verify that the same correction can resume once,
   and that later work cannot overtake it.
+  The running owner FIFO now submits one prepared correction through the
+  same worker ring. Tests cover refusal at recovery capacity, a replaced
+  checkpoint before raw commit, and a paused worker holding a pending query.
 - [ ] Connect the completion to `OwnerCausalExecutionLoopV1`,
   `AppliedIngressProjectionV1` and `Grc2CommitGateV1`. Test wrong scope,
   wrong epoch, out-of-order position, exact replay, conflicting payload,
@@ -203,6 +205,10 @@ instead of adding a second mutation path or a correction-specific owner queue.
   preserves the first proof without reapplying it. Query Position and verify the
   classified source cut and the exact durable evidence. Restart and compare
   the same Position and Settlement facts and receipts.
+  The runtime Reverse and exact replay are exercised through a promoted route.
+  Worker revocation wins over an unclaimed completion, including when GTC2,
+  GRO2, the anchor or the source witness changes. Replace and cumulative
+  publication across different authorized corrections remain to be verified.
 - [ ] Trace the real owner submission, credential application and query
   on Linux using the existing TID checker with its injected-I/O control.
   Verify durable writes run on the worker. Run full local Debug and Release,

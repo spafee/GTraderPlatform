@@ -110,7 +110,9 @@ bool open_corrections(OpenedRecoveryEvidence& opened,
   return true;
 }
 
-bool resume_correction(OpenedRecoveryEvidence& opened,
+enum class CorrectionStartupState { Unavailable, Prepared, Applied };
+
+CorrectionStartupState resume_correction(OpenedRecoveryEvidence& opened,
     execution::ExecutionIngressJournal& active,
     const DurableCorrectionRecoveryLocationV1::ResumeAuthorization& auth,
     const risk::RiskCorrectionEvidenceV1& evidence,
@@ -119,29 +121,42 @@ bool resume_correction(OpenedRecoveryEvidence& opened,
     const auto& verify_route) {
   const auto& event=auth.event;
   const auto& binding=checkpoint.binding();
+  using Status=CorrectionStartupState;
   if (!auth.risk_token || !auth.oms_command_id ||
       evidence.correction_ingress!=&active || !verify_route ||
       binding.oms_command_id!=auth.oms_command_id ||
       binding.correction_id!=event.correction_id ||
       binding.target.tie()!=event.target.tie() ||
       binding.original_source.tie()!=event.target_source_key.tie() ||
-      binding.correction_source.tie()!=event.source_key.tie()) return false;
+      binding.correction_source.tie()!=event.source_key.tie())
+    return Status::Unavailable;
   bool found=false;
   for (const auto* source:opened.source_views) {
-    if (source->gap_state() || source->quarantined_report()) return false;
+    if (source->gap_state() || source->quarantined_report())
+      return Status::Unavailable;
     for (const auto& raw:source->raw_corrections()) {
       if (source==&active && raw.tie()==event.tie()) {
         found=true;
       } else if (!source->validated_classification_cut(raw)) {
-        return false;
+        return Status::Unavailable;
       }
     }
   }
-  if (!found) return false;
+  if (!found) {
+    const auto& records=journal.records();
+    const bool logical_record_seen=std::any_of(records.begin(),records.end(),
+        [&](const auto& record) {
+          return record.source_key.tie()==event.source_key.tie() ||
+              record.target.tie()==event.target.tie();
+        });
+    return !checkpoint.checkpointed() && !logical_record_seen
+        ? Status::Prepared : Status::Unavailable;
+  }
   if (active.validated_classification_cut(event)) {
     const auto proof=opened.risk->verified_correction_binding(event,evidence);
     return proof && proof->risk_token==auth.risk_token &&
-        proof->oms_command_id==auth.oms_command_id;
+        proof->oms_command_id==auth.oms_command_id
+        ? Status::Applied : Status::Unavailable;
   }
   const auto& key=event.target_source_key;
   const auto source=std::find_if(opened.source_views.begin(),
@@ -149,20 +164,21 @@ bool resume_correction(OpenedRecoveryEvidence& opened,
         return stream_key(candidate->stream())==
             std::tuple{key.tenant_id,key.producer_id,key.partition_key,key.epoch};
       });
-  if (source==opened.source_views.end()) return false;
+  if (source==opened.source_views.end()) return Status::Unavailable;
   const auto original=(*source)->ledger().find(
       {key.tenant_id,key.producer_id,key.partition_key,key.event_id});
-  if (!original) return false;
+  if (!original) return Status::Unavailable;
   const auto route=verify_route(*original,**source);
   if (!route || route->risk_token!=auth.risk_token || !route->reservation_id ||
       !opened.risk->correction_eligible(auth.risk_token,*original,event,
           auth.oms_command_id,*opened.oms,**source,route->reservation_id))
-    return false;
+    return Status::Unavailable;
   const auto status=risk::ExternalCorrectionReconcilerV1::resume_verified(
       *opened.risk,*opened.oms,**source,active,journal,checkpoint,
       auth.risk_token,*original,event);
   return status==risk::CorrectionReconcileStatusV1::Applied ||
-      status==risk::CorrectionReconcileStatusV1::Replay;
+      status==risk::CorrectionReconcileStatusV1::Replay
+      ? Status::Applied : Status::Unavailable;
 }
 }
 
@@ -210,18 +226,55 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
         risk_path,manifest,registry,risk::RiskJournalOpenModeV1::RecoverExisting,
         opened->source_views,opened->corrections);
     if (!opened->risk->healthy()) return std::nullopt;
+    bool prepared=false;
     if (resume_index) {
       const auto index=*resume_index;
       const auto& entry=corrections[index];
-      if (!resume_correction(*opened,source,*entry.resume,opened->corrections[index],
-                             *opened->journals.at(entry.journal_path),
-                             *opened->checkpoints[index],verify_route))
-        return std::nullopt;
+      const auto startup=resume_correction(*opened,source,*entry.resume,
+          opened->corrections[index],*opened->journals.at(entry.journal_path),
+          *opened->checkpoints[index],verify_route);
+      if (startup==CorrectionStartupState::Unavailable) return std::nullopt;
+      prepared=startup==CorrectionStartupState::Prepared;
     }
     if (!corrections.empty()) {
       const auto applied=opened->risk->applied_corrections_snapshot();
-      if (!applied || applied->size()!=opened->corrections.size())
+      if (!applied || applied->size()!=opened->corrections.size()-(prepared ? 1 : 0))
         return std::nullopt;
+    }
+
+    decltype(RecoveredEvidenceVerifiersV1::apply_correction) apply;
+    if (resume_index) {
+      const auto index=*resume_index;
+      const auto& entry=corrections[index];
+      auto* journal=opened->journals.at(entry.journal_path).get();
+      auto* checkpoint=opened->checkpoints[index].get();
+      const auto authorization=*entry.resume;
+      apply=[opened,&source,journal,checkpoint,authorization](
+          const execution::ExecutionCorrectionV2& event,
+          const trading_sim::BoundTradeV1& route)
+          -> std::optional<risk::VerifiedRiskCorrectionBindingV1> {
+        if (event.tie()!=authorization.event.tie() ||
+            route.source_key.tie()!=event.target_source_key.tie() ||
+            route.risk_token!=authorization.risk_token || !route.reservation_id ||
+            !opened->risk->correction_eligible(route.risk_token,route.report,event,
+                authorization.oms_command_id,*opened->oms,source,
+                route.reservation_id)) return std::nullopt;
+        if (!source.validated_raw_correction_cut(event)) {
+          const auto logical=journal->journal_position();
+          if (!checkpoint->validated_journal_fingerprint() || checkpoint->checkpointed() ||
+              !journal->matches_file_identity(checkpoint->binding().correction_file) ||
+              !logical || !journal->records().empty() || (*logical)[2]!=0 ||
+              source.commit_raw_correction(event).ack!=execution::AckLevel::DurableCommitted)
+            return std::nullopt;
+        }
+        const auto result=risk::ExternalCorrectionReconcilerV1::resume_verified(
+            *opened->risk,*opened->oms,source,source,*journal,*checkpoint,
+            route.risk_token,route.report,event);
+        if (result!=risk::CorrectionReconcileStatusV1::Applied &&
+            result!=risk::CorrectionReconcileStatusV1::Replay) return std::nullopt;
+        return opened->risk->verified_correction_binding(
+            event,{&source,journal,checkpoint,opened->oms.get()});
+      };
     }
 
     // Risk has reconstructed the durable records. Release sibling Ingress
@@ -259,7 +312,7 @@ RecoveredEvidenceVerifiersFactoryV1 make_durable_recovery_verifiers_factory_v1(
               });
           if (evidence==opened->corrections.end()) return std::nullopt;
           return opened->risk->verified_correction_binding(event,*evidence);
-        }};
+        },std::move(apply)};
   };
   return RecoveredEvidenceVerifiersFactoryV1(std::move(factory),true,can_resume);
 }
