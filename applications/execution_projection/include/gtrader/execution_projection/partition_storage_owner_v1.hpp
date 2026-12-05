@@ -208,6 +208,7 @@ class AsyncPartitionStorageOwnerV1 {
   std::atomic<bool> stop_requested_{},startup_done_{},ready_{},faulted_{};
   std::atomic<bool> recovery_activation_requested_{};
   trading_sim::Grc2IngressCutV1 recovery_activation_cut_{};
+  std::filesystem::path recovery_outbox_path_;
   bool recovery_capture_settlement_{};
   std::optional<trading_sim::Grc2IngressCutV1> settlement_source_;
   std::vector<CausalSettlementFillEvidenceV1> settlement_fills_;
