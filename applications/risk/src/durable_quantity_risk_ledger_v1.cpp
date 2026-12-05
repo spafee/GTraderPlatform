@@ -1601,9 +1601,11 @@ DurableQuantityRiskLedgerV1::verified_correction_binding(
   const auto oms_cut=evidence.oms->journal_position();
   const auto& ingress=*evidence.correction_ingress;
   const auto source_file=ingress.file_identity();
-  const auto prefix=ingress.validated_complete_prefix_cut();
-  if (!risk_cut || !oms_cut || !source_file || !prefix ||
-      prefix->sequence<event.producer_sequence) return std::nullopt;
+  const auto current_prefix=ingress.validated_complete_prefix_cut();
+  const auto visibility=ingress.validated_correction_visibility_cut(event);
+  if (!risk_cut || !oms_cut || !source_file || !current_prefix ||
+      !visibility || visibility->sequence>current_prefix->sequence)
+    return std::nullopt;
 
   const auto& original_key=event.target;
   const auto fill=fill_bindings_.find(std::tuple{original_key.tenant_id,
@@ -1624,14 +1626,14 @@ DurableQuantityRiskLedgerV1::verified_correction_binding(
   if (!logical ||
       !evidence.corrections->validated_durable_cut(event,*logical) ||
       !evidence.recovery->validated_checkpoint_cut() ||
-      !ingress.validates_complete_prefix_cut(*prefix) ||
-      ingress.last_durable_sequence()!=prefix->sequence ||
+      !ingress.validates_complete_prefix_cut(*current_prefix) ||
+      ingress.last_durable_sequence()!=current_prefix->sequence ||
       !original_fill_source_available(original) ||
       !bound_prefixes_match(*current,paths->second) ||
       evidence.oms->journal_position()!=oms_cut ||
       journal_position()!=risk_cut) return std::nullopt;
   return VerifiedRiskCorrectionBindingV1{
-      record[0],record[1],*source_file,*prefix};
+      record[0],record[1],*source_file,*visibility};
 }
 std::optional<std::vector<RiskAppliedCorrectionCheckpointV1>>
 DurableQuantityRiskLedgerV1::applied_corrections_snapshot() const {

@@ -324,6 +324,10 @@ public:
   // Confirm the observed GTW6 marker and return its bound GTC2 cut.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>>
   validated_classification_cut(const ExecutionCorrectionV2& event) const;
+  // Earliest complete WAL prefix containing the exact classified correction.
+  // A late classification can close a gap spanning several raw events.
+  [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
+  validated_correction_visibility_cut(const ExecutionCorrectionV2& event) const;
   // Decoded GTW classification evidence. Pair this callback-free lookup
   // with a held-WAL check before publishing the evidence.
   [[nodiscard]] std::optional<std::array<std::uint64_t,3>>

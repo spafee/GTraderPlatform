@@ -1884,6 +1884,18 @@ ExecutionIngressJournal::validated_classification_cut(
     return std::nullopt;
   return found->second;
 }
+std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_correction_visibility_cut(
+    const ExecutionCorrectionV2& event) const {
+  if (runtime::HotPathIoScopeV1::active() ||
+      !validated_classification_cut(event)) return std::nullopt;
+  // A classified event may have no complete prefix at its own raw
+  // sequence when a marker was committed after later raw events.
+  const auto boundary=complete_prefix_offsets_.lower_bound(
+      event.producer_sequence);
+  if (boundary==complete_prefix_offsets_.end()) return std::nullopt;
+  return validated_classified_prefix_cut(boundary->first);
+}
 std::optional<std::array<std::uint64_t,3>>
 ExecutionIngressJournal::observed_classification_cut(
     std::uint64_t sequence) const noexcept {
