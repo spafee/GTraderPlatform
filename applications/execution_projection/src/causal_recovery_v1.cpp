@@ -144,7 +144,6 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
     grc1_worker_.stop();
     if (!projection_.begin_recovery())
       return abort(CausalRecoveryStatusV1::ReplayMismatch);
-    storage_.recovery_outbox_path_=outbox_path_;
     if (storage_.start()!=PartitionStorageStartStatusV1::RecoveryRequired)
       return abort(CausalRecoveryStatusV1::SourceUnavailable);
     const auto events=storage_.recovered_ingress();
@@ -180,6 +179,12 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
             economic_seen=economic_seen || event.economic;
           std::optional<ems::DurableGrc1RouteOutboxV1> outbox;
           if (economic_seen) {
+            storage_.recovered_legacy_route_current_=
+                storage_.capture_legacy_route_file(outbox_path_);
+            if (!storage_.recovered_legacy_route_current_) {
+              resolved_ok=false;
+              return;
+            }
             outbox.emplace(outbox_path_,storage_.config_.grc1_path,
                 ems::Gro2WalOpenModeV1::RecoverExisting);
             if (!outbox->healthy()) { resolved_ok=false; return; }
@@ -235,6 +240,11 @@ CausalRecoveryStatusV1 CausalRecoveryV1::recover(
             }
             resolved.push_back(*result.event);
           }
+          // The storage worker rechecks this same file at activation. The
+          // resolver's locked WAL must match it throughout route validation.
+          if (outbox && (!outbox->healthy() ||
+                         !storage_.recovered_legacy_route_current_()))
+            resolved_ok=false;
         } catch (...) { resolved_ok=false; }
       });
       resolver_thread.join();
