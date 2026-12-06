@@ -837,12 +837,16 @@ void verify_mutable_continuation(const std::filesystem::path& directory,
     std::ifstream file(source,std::ios::binary);
     old_bytes.assign(std::istreambuf_iterator<char>(file),{});
   }
+  std::optional<Gro2ContinuationCutV1> committed;
   const pid_t child=::fork();
   assert(child>=0);
   if (child==0) {
     Gro2WalV1 writer(*retirement,Gro2WalOpenModeV1::CreateNew);
     assert(writer.healthy() && std::filesystem::file_size(active)==0 &&
            std::filesystem::file_size(marker)==96);
+    const auto empty=writer.capture_continuation_cut();
+    assert(empty && empty->active.byte_cut==0 &&
+           empty->logical_base==2*frame_bytes);
     Gro2WalV1 legacy(active,Gro2WalOpenModeV1::RecoverExisting);
     assert(legacy.status()==Gro2WalStatusV1::Retired);
     Gro2WalV1 busy(*retirement,Gro2WalOpenModeV1::RecoverExisting);
@@ -871,6 +875,9 @@ void verify_mutable_continuation(const std::filesystem::path& directory,
   {
     Gro2WalV1 resumed(*retirement,Gro2WalOpenModeV1::RecoverExisting);
     assert(resumed.healthy() && resumed.ready(third.fields[0])->fields==third.fields);
+    committed=resumed.capture_continuation_cut();
+    assert(committed && committed->active.byte_cut==2*frame_bytes &&
+           committed->logical_base==2*frame_bytes);
     const auto evidence=resumed.capture_unknown(ready.fields[0]);
     assert(evidence && evidence->path==source &&
            evidence->device==retirement->snapshot.archive.source.device &&
@@ -880,6 +887,7 @@ void verify_mutable_continuation(const std::filesystem::path& directory,
     {
       gtrader::runtime::HotPathIoScopeV1 guard;
       assert(!resumed.healthy());
+      assert(!resumed.capture_continuation_cut());
       assert(resumed.append_ready(third)==Gro2ReadyStatusV1::Unavailable);
     }
     const auto historical=retirement->snapshot.archive.path/"0.gro2";
@@ -888,6 +896,71 @@ void verify_mutable_continuation(const std::filesystem::path& directory,
     assert(!resumed.healthy() && resumed.append_ready(third)==Gro2ReadyStatusV1::Unavailable);
     std::filesystem::rename(displaced,historical);
     assert(resumed.healthy());
+  }
+  {
+    Gro2WalV1 confirmed(*retirement,*committed);
+    assert(confirmed.healthy() && confirmed.ready(third.fields[0]));
+  }
+  {
+    auto earlier=*committed;
+    earlier.active.byte_cut=0;
+    earlier.active.sha256.fill(0);
+    Gro2WalV1 extended(*retirement,earlier);
+    assert(extended.healthy() && extended.ready(third.fields[0]));
+  }
+  {
+    auto invalid=*committed;
+    ++invalid.logical_base;
+    Gro2WalV1 denied(*retirement,invalid);
+    assert(denied.status()==Gro2WalStatusV1::Corrupt);
+  }
+  {
+    auto invalid=*committed;
+    ++invalid.activation_marker.inode;
+    Gro2WalV1 denied(*retirement,invalid);
+    assert(denied.status()==Gro2WalStatusV1::Corrupt);
+  }
+  {
+    auto invalid=*committed;
+    ++invalid.active.inode;
+    Gro2WalV1 denied(*retirement,invalid);
+    assert(denied.status()==Gro2WalStatusV1::Corrupt);
+  }
+  Gro2FrameV1 last_frame{};
+  {
+    std::ifstream file(active,std::ios::binary);
+    file.seekg(frame_bytes);
+    file.read(reinterpret_cast<char*>(last_frame.data()),last_frame.size());
+    assert(file);
+  }
+  std::filesystem::resize_file(active,frame_bytes);
+  {
+    Gro2WalV1 rolled_back(*retirement,*committed);
+    assert(rolled_back.status()==Gro2WalStatusV1::Corrupt);
+  }
+  assert(std::filesystem::file_size(active)==frame_bytes);
+  auto rewritten=third;
+  rewritten.fields[0]++;
+  const auto other=encode_gro2(rewritten);
+  assert(other);
+  {
+    std::ofstream file(active,std::ios::binary|std::ios::app);
+    file.write(reinterpret_cast<const char*>(other->data()),other->size());
+    assert(file);
+  }
+  {
+    Gro2WalV1 changed(*retirement,*committed);
+    assert(changed.status()==Gro2WalStatusV1::Corrupt);
+  }
+  {
+    std::fstream file(active,std::ios::binary|std::ios::in|std::ios::out);
+    file.seekp(frame_bytes);
+    file.write(reinterpret_cast<const char*>(last_frame.data()),last_frame.size());
+    assert(file);
+  }
+  {
+    Gro2WalV1 restored(*retirement,*committed);
+    assert(restored.healthy() && restored.ready(third.fields[0]));
   }
   const auto moved=directory/"mutable-displaced.gro2";
   std::filesystem::rename(active,moved);
@@ -1000,8 +1073,10 @@ void verify_mutable_continuation_faults(const std::filesystem::path& directory,
       assert(file);
     }
     bool disturb=false;
+    bool fail_sync=false;
     {
       Gro2WalV1 writer(receipt,Gro2WalOpenModeV1::CreateNew,[&](int fd) {
+        if (fail_sync) return -1;
         const auto result=::fsync(fd);
         if (result==0 && disturb) {
           std::fstream file(historical,std::ios::binary|std::ios::in|std::ios::out);
@@ -1016,6 +1091,18 @@ void verify_mutable_continuation_faults(const std::filesystem::path& directory,
       assert(evidence && evidence->ready_offset==0 &&
              evidence->unknown_offset==Gro2FrameV1{}.size() &&
              evidence->path==root/"source.gro2");
+      fail_sync=true;
+      assert(!writer.capture_continuation_cut() && writer.healthy());
+      fail_sync=false;
+      disturb=true;
+      assert(!writer.capture_continuation_cut() && !writer.healthy());
+      disturb=false;
+      {
+        std::fstream file(historical,std::ios::binary|std::ios::in|std::ios::out);
+        file.put(original);
+        file.flush();
+        assert(file && writer.healthy());
+      }
       disturb=true;
       assert(writer.append_ready(next)==Gro2ReadyStatusV1::IoError &&
              writer.status()==Gro2WalStatusV1::IoError && !writer.healthy());
@@ -1028,8 +1115,16 @@ void verify_mutable_continuation_faults(const std::filesystem::path& directory,
       file.flush();
       assert(file);
     }
-    Gro2WalV1 recover(receipt,Gro2WalOpenModeV1::RecoverExisting);
-    assert(recover.healthy() && recover.append_ready(next)==Gro2ReadyStatusV1::Replay);
+    std::optional<Gro2ContinuationCutV1> before_extension;
+    {
+      Gro2WalV1 recover(receipt,Gro2WalOpenModeV1::RecoverExisting);
+      assert(recover.healthy() && recover.append_ready(next)==Gro2ReadyStatusV1::Replay);
+      before_extension=recover.capture_continuation_cut();
+      assert(before_extension && before_extension->active.byte_cut==Gro2FrameV1{}.size());
+      assert(recover.append_unknown(next.fields[0])==Gro2UnknownStatusV1::Appended);
+    }
+    Gro2WalV1 extended(receipt,*before_extension);
+    assert(extended.healthy() && extended.unknown(next.fields[0])==true);
   }
 }
 

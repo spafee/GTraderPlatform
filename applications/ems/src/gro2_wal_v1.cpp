@@ -394,12 +394,24 @@ Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
 Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
                      Gro2WalOpenModeV1 mode,std::function<int(int)> sync,
                      std::function<ssize_t(int,const void*,std::size_t)> write)
+    :Gro2WalV1(retirement,mode,nullptr,std::move(sync),std::move(write)) {}
+
+Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+                     const Gro2ContinuationCutV1& cutoff,std::function<int(int)> sync,
+                     std::function<ssize_t(int,const void*,std::size_t)> write)
+    :Gro2WalV1(retirement,Gro2WalOpenModeV1::RecoverExisting,&cutoff,
+              std::move(sync),std::move(write)) {}
+
+Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+                     Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff,
+                     std::function<int(int)> sync,
+                     std::function<ssize_t(int,const void*,std::size_t)> write)
     :owner_pid_(::getpid()),
      sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
      write_(write ? std::move(write) :
             std::function<ssize_t(int,const void*,std::size_t)>(::write)) {
   try {
-    open_continuation(retirement,mode);
+    open_continuation(retirement,mode,cutoff);
   } catch (...) {
     status_=Gro2WalStatusV1::IoError;
   }
@@ -425,6 +437,37 @@ std::uint64_t Gro2WalV1::logical_base() const noexcept {
 bool Gro2WalV1::segment_full() const noexcept {
   return continuation_ && journal_bytes_.size()==continuation_->capacity_bytes;
 }
+bool Gro2WalV1::matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
+    const Gro2ArchiveFileIdV1& file) const noexcept {
+  const auto& marker=continuation_->marker;
+  const auto& active=cutoff.active;
+  if (cutoff.activation_marker.device!=marker.device ||
+      cutoff.activation_marker.inode!=marker.inode ||
+      cutoff.logical_base!=logical_base() ||
+      active.device!=file.device || active.inode!=file.inode ||
+      active.byte_cut%kFrameBytes || active.byte_cut>journal_bytes_.size()) return false;
+
+  const auto prefix=std::span(journal_bytes_).first(
+      static_cast<std::size_t>(active.byte_cut));
+  std::array<std::uint8_t,32> digest{};
+  return (prefix.empty() || runtime::plugin_sha256_bytes_v1(prefix,digest)) &&
+         digest==active.sha256;
+}
+
+std::optional<Gro2ContinuationCutV1> Gro2WalV1::capture_continuation_cut() const {
+  struct stat before{},after{};
+  if (!continuation_ || !healthy() || ::fstat(descriptor_,&before)!=0 ||
+      sync_(descriptor_)!=0) return std::nullopt;
+  const auto active=archive_file_id(before);
+  Gro2ContinuationCutV1 cutoff{continuation_->marker,logical_base(),
+      {active.device,active.inode,journal_bytes_.size(),{}}};
+  if ((!journal_bytes_.empty() &&
+       !runtime::plugin_sha256_bytes_v1(journal_bytes_,cutoff.active.sha256)) ||
+      !healthy() || ::fstat(descriptor_,&after)!=0 ||
+      !same_snapshot(before,after)) return std::nullopt;
+  return cutoff;
+}
+
 bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended) const noexcept {
   struct stat before{},after{};
   const auto expected_size=journal_bytes_.size()+(appended ? kFrameBytes : 0);
@@ -702,7 +745,7 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source)
 } // namespace
 
 void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
-    Gro2WalOpenModeV1 mode) {
+    Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff) {
   if (mode!=Gro2WalOpenModeV1::CreateNew &&
       mode!=Gro2WalOpenModeV1::RecoverExisting) return;
   auto lease=acquire_gro2_split_writer_v1(retirement);
@@ -755,7 +798,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   continuation_=std::make_unique<ActiveContinuation>(ActiveContinuation{
       retirement,std::move(*lease),*retirement_image,marker_id,activation,base,capacity});
   descriptor_=file.release();
-  recover();
+  recover(cutoff);
 }
 
 bool Gro2WalV1::continuation_history_matches() const {
@@ -980,7 +1023,7 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
       entry.ready_offset,*entry.unknown_offset,entry.ready,*unknown};
 }
 
-void Gro2WalV1::recover() {
+void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
   struct stat info{},after{};
   if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
       info.st_size<0) return;
@@ -1026,6 +1069,10 @@ void Gro2WalV1::recover() {
       info.st_size!=after.st_size || !same_times(info,after) ||
       ::lseek(descriptor_,0,SEEK_END)<0)
     return;
+  if (cutoff && !matches_continuation_cut(*cutoff,archive_file_id(after))) {
+    status_=Gro2WalStatusV1::Corrupt;
+    return;
+  }
   if (continuation_ && (::fsync(descriptor_)!=0 || !bytes_match())) return;
   status_=Gro2WalStatusV1::Ready;
 }

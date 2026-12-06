@@ -87,6 +87,15 @@ struct Gro2WriterRetirementV1 {
   Gro2ArchiveFileIdV1 marker{};
 };
 
+// A synced prefix on a specific active segment and its G2N1 activation.
+// Keep the latest cut independently for verified recovery. An empty active
+// prefix uses a zero digest.
+struct Gro2ContinuationCutV1 {
+  Gro2ArchiveFileIdV1 activation_marker{};
+  std::uint64_t logical_base{};
+  Gro2PrefixCutV1 active{};
+};
+
 // Exclusive local lock on the original WAL. Each lease belongs to the
 // acquiring process. A forked child cannot use the lease, but its inherited
 // descriptor can keep the lock until it closes the descriptor or exits.
@@ -130,15 +139,20 @@ class Gro2WalV1 {
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   std::unique_ptr<ActiveContinuation> continuation_;
+  Gro2WalV1(const Gro2WriterRetirementV1& retirement,Gro2WalOpenModeV1 mode,
+      const Gro2ContinuationCutV1* cutoff,std::function<int(int)> sync,
+      std::function<ssize_t(int,const void*,std::size_t)> write);
   void open_continuation(const Gro2WriterRetirementV1& retirement,
-      Gro2WalOpenModeV1 mode);
+      Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff);
+  [[nodiscard]] bool matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
+      const Gro2ArchiveFileIdV1& file) const noexcept;
   [[nodiscard]] bool continuation_history_matches() const;
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
-  void recover();
+  void recover(const Gro2ContinuationCutV1* cutoff=nullptr);
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
@@ -169,6 +183,12 @@ public:
   explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
       Gro2WalOpenModeV1 mode,std::function<int(int)> sync={},
       std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Recover under the original writer lease and verify the independently
+  // retained active cut before admitting the writer. Canonical later frames
+  // may extend the cut.
+  explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+      const Gro2ContinuationCutV1& cutoff,std::function<int(int)> sync={},
+      std::function<ssize_t(int,const void*,std::size_t)> write={});
   ~Gro2WalV1();
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;
@@ -177,6 +197,9 @@ public:
   [[nodiscard]] bool healthy() const noexcept {
     return status_==Gro2WalStatusV1::Ready && bytes_match();
   }
+  // Sync and capture a cut on a healthy active continuation. Call on its
+  // serialized owner outside the hot path.
+  [[nodiscard]] std::optional<Gro2ContinuationCutV1> capture_continuation_cut() const;
   [[nodiscard]] Gro2ReadyStatusV1 append_ready(
       const Gro2RecordV1& record);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown(std::uint64_t plan_id);
