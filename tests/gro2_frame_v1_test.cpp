@@ -1,8 +1,17 @@
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
+#include <array>
 #include <cassert>
 
 using namespace gtrader::ems;
+
+namespace {
+std::uint32_t stored_checksum(const Gro2FrameV1& frame) {
+  std::uint32_t value{};
+  for (const auto byte:std::span(frame).subspan<396,4>()) value=(value<<8U)|byte;
+  return value;
+}
+}
 
 int main() {
   Gro2RecordV1 ready;
@@ -86,6 +95,13 @@ int main() {
   assert(recovered_crossing &&
          recovered_crossing->version==kGro2CrossingProofVersion &&
          recovered_crossing->fields==crossing.fields);
+  // Wire values computed independently using reflected IEEE CRC-32.
+  const std::array ready_frames{*encoded,*bound_frame,*causal_frame,*live_frame,
+      *promoted_frame,*common_frame,*crossing_frame};
+  constexpr std::array ready_checksums{0xa501bb4aU,0xfb51e9f6U,0x5699a13dU,0xa10257ceU,
+      0x0c34cb1eU,0x211d1402U,0x57b0c4d9U};
+  for (std::size_t i=0;i<ready_frames.size();++i)
+    assert(stored_checksum(ready_frames[i])==ready_checksums[i]);
   crossing.fields[22]=1;
   assert(!encode_gro2(crossing));
   crossing.fields[22]=0;
@@ -122,28 +138,16 @@ int main() {
   Gro2RecordV1 unknown;
   unknown.kind=Gro2KindV1::Unknown;
   unknown.fields[0]=42;
-  const auto unknown_frame=encode_gro2(unknown);
-  assert(unknown_frame);
-  const auto recovered_unknown=decode_gro2(*unknown_frame);
-  assert(recovered_unknown &&
-         recovered_unknown->kind==Gro2KindV1::Unknown &&
-         recovered_unknown->fields==unknown.fields);
-  unknown.version=2;
-  const auto bound_unknown=encode_gro2(unknown);
-  assert(bound_unknown && decode_gro2(*bound_unknown)->version==2);
-  unknown.version=3;
-  const auto causal_unknown=encode_gro2(unknown);
-  assert(causal_unknown && decode_gro2(*causal_unknown)->version==3);
-  unknown.version=kGro2LiveProofVersion;
-  const auto live_unknown=encode_gro2(unknown);
-  assert(live_unknown &&
-         decode_gro2(*live_unknown)->version==kGro2LiveProofVersion);
-  unknown.version=kGro2PromotedProofVersion;
-  const auto promoted_unknown=encode_gro2(unknown);
-  assert(promoted_unknown &&
-         decode_gro2(*promoted_unknown)->version==kGro2PromotedProofVersion);
-  unknown.version=kGro2CrossingProofVersion;
-  assert(encode_gro2(unknown));
+  constexpr std::array unknown_checksums{0xffbb51d2U,0xd2928eceU,0x7f5ac605U,0x88c130f6U,
+      0x2509783dU,0x0820a721U,0xa5e8efeaU};
+  for (std::size_t i=0;i<unknown_checksums.size();++i) {
+    unknown.version=static_cast<std::uint16_t>(i+1);
+    const auto frame=encode_gro2(unknown);
+    assert(frame && stored_checksum(*frame)==unknown_checksums[i]);
+    const auto recovered=decode_gro2(*frame);
+    assert(recovered && recovered->kind==unknown.kind &&
+           recovered->version==unknown.version && recovered->fields==unknown.fields);
+  }
   unknown.fields[1]=1;
   assert(!encode_gro2(unknown));
   unknown.fields[1]=0;
