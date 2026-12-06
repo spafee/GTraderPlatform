@@ -1522,6 +1522,27 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     change_history.reset();
     assert(::pwrite(sealed_fd,&saved,1,16)==1 && ::close(sealed_fd)==0 && next.healthy());
 
+    auto seal_marker=sealed_path;
+    seal_marker+=".g2r";
+    struct stat seal_info{};
+    assert(::stat(seal_marker.c_str(),&seal_info)==0);
+    archive_reads=ArchiveReadProbe{seal_info.st_dev,seal_info.st_ino,0};
+    assert(next.healthy() && archive_reads->bytes==2*static_cast<std::size_t>(seal_info.st_size));
+    archive_reads.reset();
+
+    // The sealed data read is after the first marker check. A mutation
+    // here must still be detected by the closing marker check.
+    assert(::chmod(seal_marker.c_str(),0600)==0);
+    const auto marker_fd=::open(seal_marker.c_str(),O_RDWR|O_CLOEXEC);
+    std::uint8_t marker_byte{};
+    assert(marker_fd>=0 && ::pread(marker_fd,&marker_byte,1,16)==1);
+    change_history=HistoryMutationProbe{sealed.st_dev,sealed.st_ino,1,marker_fd,
+        static_cast<std::uint8_t>(marker_byte^1U)};
+    assert(!next.healthy() && change_history->remaining_marker_reads==0);
+    change_history.reset();
+    assert(::pwrite(marker_fd,&marker_byte,1,16)==1 && ::fchmod(marker_fd,0400)==0 &&
+           ::close(marker_fd)==0 && next.healthy());
+
     next_store=publish_gro2_continuation_cut_store_v1(
         gro2_manifest_cut_path_v1(manifest_path,1),next);
     assert(next_store && next_store->initial.logical_base==3*frame_bytes);

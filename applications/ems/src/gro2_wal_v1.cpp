@@ -385,6 +385,14 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
 namespace {
 constexpr std::size_t kCutBodyBytes=88;
 using ContinuationCutRecord=std::array<std::uint8_t,kCutBodyBytes+32>;
+using ContinuationSealImage=std::array<std::uint8_t,8+ContinuationCutRecord{}.size()+16>;
+
+struct SealedGeneration {
+  Gro2SealedContinuationV1 receipt;
+  std::filesystem::path name,activation_name,seal_name;
+  ContinuationActivationImage activation;
+  ContinuationSealImage seal;
+};
 
 bool cut_shape_valid(const Gro2ContinuationCutV1& cut) noexcept {
   const auto size=cut.active.byte_cut;
@@ -545,7 +553,9 @@ bool Gro2ContinuationCutStoreV1::retain(const Gro2ContinuationCutV1& cut) {
 
 struct Gro2WalV1::ActiveContinuation {
   Gro2WriterRetirementV1 retirement;
-  std::vector<Gro2SealedContinuationV1> sealed;
+  // Expected names and bytes derived from the retained receipts. Each
+  // observation still reads and verifies the files through their names.
+  std::vector<SealedGeneration> sealed;
   Gro2SplitWriterLeaseV1 lease;
   WriterRetirementImage retirement_image;
   Gro2ArchiveFileIdV1 marker;
@@ -1048,8 +1058,6 @@ bool same_cut(const Gro2ContinuationCutV1& current,
          current.active.sha256==expected.active.sha256;
 }
 
-using ContinuationSealImage=std::array<std::uint8_t,8+ContinuationCutRecord{}.size()+16>;
-
 std::optional<ContinuationSealImage> continuation_seal_image(
     const Gro2SealedContinuationV1& sealed) noexcept {
   const auto cut=encode_cut_record(sealed.cut);
@@ -1064,14 +1072,10 @@ std::optional<ContinuationSealImage> continuation_seal_image(
 }
 
 std::optional<WriterRetirementImage> continuation_binding(
-    const WriterRetirementImage& root,
-    std::span<const Gro2SealedContinuationV1> sealed) noexcept {
-  if (sealed.empty()) return root;
-  const auto prior=continuation_seal_image(sealed.back());
-  if (!prior) return std::nullopt;
+    const WriterRetirementImage& root,const ContinuationSealImage& prior) noexcept {
   std::array<std::uint8_t,WriterRetirementImage{}.size()+ContinuationSealImage{}.size()> input;
   std::copy(root.begin(),root.end(),input.begin());
-  std::copy(prior->begin(),prior->end(),input.begin()+root.size());
+  std::copy(prior.begin(),prior.end(),input.begin()+root.size());
   std::array<std::uint8_t,32> digest;
   if (!runtime::plugin_sha256_bytes_v1(input,digest)) return std::nullopt;
   WriterRetirementImage binding{};
@@ -1079,15 +1083,39 @@ std::optional<WriterRetirementImage> continuation_binding(
   return binding;
 }
 
+struct SealedHistory {
+  std::vector<SealedGeneration> generations;
+  WriterRetirementImage next_binding;
+};
+
+std::optional<SealedHistory> prepare_sealed_history(const Gro2WriterRetirementV1& retirement,
+    const WriterRetirementImage& root,std::span<const Gro2SealedContinuationV1> sealed) {
+  SealedHistory expected{{},root};
+  expected.generations.reserve(sealed.size());
+  const auto frames=active_frame_limit(retirement.snapshot);
+  const auto source=retirement.snapshot.source_path.filename();
+  for (std::size_t index=0;index<sealed.size();++index) {
+    const auto& segment=sealed[index];
+    const auto& cut=segment.cut;
+    const auto seal=continuation_seal_image(segment);
+    const auto next_binding=seal ? continuation_binding(root,*seal) : std::nullopt;
+    if (!next_binding) return std::nullopt;
+    const auto name=gro2_continuation_path_v1(source,index);
+    const auto activation=continuation_activation_image(expected.next_binding,retirement.marker,
+        cut.activation_marker,{cut.active.device,cut.active.inode},frames,index>0);
+    expected.generations.push_back(
+        {segment,name,retirement_marker(name),continuation_seal_path(name),activation,*seal});
+    expected.next_binding=*next_binding;
+  }
+  return expected;
+}
+
 template<class Visit>
-bool visit_verified_sealed(const Gro2WriterRetirementV1& retirement,
-    const WriterRetirementImage& retirement_image,
-    std::span<const Gro2SealedContinuationV1> sealed,Visit visit,
+bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
+    std::span<const SealedGeneration> sealed,Visit visit,
     HistoryCustody* custody=nullptr) {
   if (sealed.empty()) return true;
-  const auto& snapshot=retirement.snapshot;
-  const auto frames=active_frame_limit(snapshot);
-  const auto capacity=frames*kFrameBytes;
+  const auto capacity=active_frame_limit(snapshot)*kFrameBytes;
   const auto parent=snapshot.source_path.parent_path();
   const ScopedDescriptor directory(
       ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
@@ -1095,27 +1123,20 @@ bool visit_verified_sealed(const Gro2WriterRetirementV1& retirement,
   std::vector<std::uint8_t> buffer(capacity);
   std::vector<struct stat> snapshots(sealed.size());
   auto base=snapshot.archive.source.byte_cut+snapshot.continuation_bytes;
-  const auto markers_match=[&](std::size_t index,const std::filesystem::path& name,
+  const auto markers_match=[&](const SealedGeneration& segment,
                                HistoryCustody* remember) {
-    const auto& segment=sealed[index];
-    const auto& cut=segment.cut;
-    const auto seal=continuation_seal_image(segment);
-    const auto binding=continuation_binding(retirement_image,sealed.first(index));
-    if (!seal || !binding) return false;
-    const auto activation=continuation_activation_image(*binding,retirement.marker,
-        cut.activation_marker,{cut.active.device,cut.active.inode},frames,index>0);
-    return retirement_marker_matches(directory.get(),retirement_marker(name),
-               parent,cut.activation_marker,activation,remember) &&
-           retirement_marker_matches(directory.get(),continuation_seal_path(name),
-               parent,segment.marker,*seal,remember);
+    return retirement_marker_matches(directory.get(),segment.activation_name,
+               parent,segment.receipt.cut.activation_marker,segment.activation,remember) &&
+           retirement_marker_matches(directory.get(),segment.seal_name,
+               parent,segment.receipt.marker,segment.seal,remember);
   };
   for (std::size_t index=0;index<sealed.size();++index) {
-    const auto& cut=sealed[index].cut;
-    const auto name=gro2_continuation_path_v1(snapshot.source_path.filename(),index);
+    const auto& segment=sealed[index];
+    const auto& cut=segment.receipt.cut;
     if (cut.logical_base!=base || cut.active.byte_cut!=capacity ||
         base>std::numeric_limits<std::uint64_t>::max()-capacity ||
-        !markers_match(index,name,nullptr) ||
-        !read_archive_file(directory.get(),name.c_str(),{cut.active.device,cut.active.inode},
+        !markers_match(segment,nullptr) ||
+        !read_archive_file(directory.get(),segment.name.c_str(),{cut.active.device,cut.active.inode},
             buffer,snapshots[index],[&](std::span<const std::uint8_t> bytes) {
               std::array<std::uint8_t,32> digest;
               return runtime::plugin_sha256_bytes_v1(bytes,digest) &&
@@ -1124,10 +1145,10 @@ bool visit_verified_sealed(const Gro2WriterRetirementV1& retirement,
     base+=capacity;
   }
   for (std::size_t index=0;index<sealed.size();++index) {
-    const auto name=gro2_continuation_path_v1(snapshot.source_path.filename(),index);
-    if (!markers_match(index,name,custody) ||
-        !archive_entry_matches(directory.get(),name.c_str(),snapshots[index])) return false;
-    if (custody) custody->record(parent/name,snapshots[index]);
+    const auto& segment=sealed[index];
+    if (!markers_match(segment,custody) ||
+        !archive_entry_matches(directory.get(),segment.name.c_str(),snapshots[index])) return false;
+    if (custody) custody->record(parent/segment.name,snapshots[index]);
   }
   return true;
 }
@@ -1150,13 +1171,12 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   const auto parent=snapshot.source_path.parent_path();
   const auto retirement_image=writer_retirement_image(snapshot);
   if (!retirement_image) return;
-  const auto binding=continuation_binding(*retirement_image,sealed);
-  if (!binding) return;
   const auto original=snapshot.archive.source.byte_cut+snapshot.continuation_bytes;
   const auto frames=active_frame_limit(snapshot);
   const auto capacity=frames*kFrameBytes;
-  if (sealed.size()>(std::numeric_limits<std::uint64_t>::max()-original)/capacity ||
-      !visit_verified_sealed(retirement,*retirement_image,sealed,
+  if (sealed.size()>(std::numeric_limits<std::uint64_t>::max()-original)/capacity) return;
+  auto expected=prepare_sealed_history(retirement,*retirement_image,sealed);
+  if (!expected || !visit_verified_sealed(snapshot,expected->generations,
           [](std::uint64_t,std::span<const std::uint8_t>) { return true; })) return;
   const auto base=original+sealed.size()*static_cast<std::uint64_t>(capacity);
   if (base>std::numeric_limits<std::uint64_t>::max()-capacity) return;
@@ -1192,7 +1212,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
       ::fstat(file.get(),&file_info)!=0 || file_info.st_nlink!=1) return;
   const auto marker_id=archive_file_id(marker_info);
   const auto active_id=archive_file_id(file_info);
-  const auto activation=continuation_activation_image(*binding,
+  const auto activation=continuation_activation_image(expected->next_binding,
       retirement.marker,marker_id,active_id,frames,!sealed.empty());
   if (creating) {
     if (file_info.st_size!=0 || ::fsync(file.get())!=0 || ::fsync(directory.get())!=0 ||
@@ -1203,7 +1223,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
         ::fsync(marker.get())!=0 || ::fsync(directory.get())!=0) return;
   }
   continuation_=std::make_unique<ActiveContinuation>(ActiveContinuation{
-      retirement,{sealed.begin(),sealed.end()},std::move(*lease),*retirement_image,
+      retirement,std::move(expected->generations),std::move(*lease),*retirement_image,
       marker_id,active_id,activation,base,capacity});
   descriptor_=file.release();
   recover(cutoff);
@@ -1240,8 +1260,7 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   auto* const custody=historical ? &historical->custody : nullptr;
   if (custody && !sealing) custody->absent_seal=continuation_seal_path(path_);
   const auto sealed_history_matches=[&] {
-    return visit_verified_sealed(active.retirement,active.retirement_image,active.sealed,
-        capture_part,custody);
+    return visit_verified_sealed(snapshot,active.sealed,capture_part,custody);
   };
   const int source=active.lease.descriptor_;
   struct stat before{},after{};
@@ -1314,8 +1333,10 @@ std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
   const Gro2SealedContinuationV1 sealed{*cut,archive_file_id(info)};
   auto history=chain.sealed;
   history.push_back(sealed);
+  const auto expected=prepare_sealed_history(retirement,*image,history);
+  if (!expected) return std::nullopt;
   const auto all_sealed_match=[&] {
-    return visit_verified_sealed(retirement,*image,history,
+    return visit_verified_sealed(snapshot,expected->generations,
         [](std::uint64_t,std::span<const std::uint8_t>) { return true; });
   };
   if (!all_sealed_match() || ::fsync(marker.get())!=0 || ::fsync(directory.get())!=0 ||
@@ -1869,7 +1890,7 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
     }
     const auto& active=*continuation_;
     if (!visit_verified_split(active.retirement.snapshot,replay,[] { return true; }) ||
-        !visit_verified_sealed(active.retirement,active.retirement_image,active.sealed,replay)) {
+        !visit_verified_sealed(active.retirement.snapshot,active.sealed,replay)) {
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
