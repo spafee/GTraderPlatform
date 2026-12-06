@@ -128,10 +128,11 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     const market_reference::TrustedMarketReferenceCutV1& reference,
     const strategy_sim::DurableQuoteDecisionV1& decisions,
     const execution_flow::DurableSourceManifestV1& manifest,
-    const execution_flow::DurableIngressSourceRegistry& registry)
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    std::function<int(int)> sync)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),decisions_(&decisions),manifest_(manifest),
-     registry_(registry),wal_(std::move(continuation)) {}
+     registry_(registry),wal_(std::move(continuation),std::move(sync)) {}
 
 Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     std::filesystem::path gro2_path,std::filesystem::path grc2_path,
@@ -146,6 +147,19 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
      reference_(reference),live_candidates_(std::move(live_candidates)),
      manifest_(manifest),registry_(registry),
      wal_(std::move(gro2_path),mode),
+     recovery_source_sequence_(ingress.last_classified_sequence()) {}
+
+Grc2RouteOutboxV1::Grc2RouteOutboxV1(
+    ems::Gro2ContinuationWriterV1 continuation,std::filesystem::path grc2_path,
+    execution::ExecutionIngressJournal& ingress,
+    trading_sim::Grc2TransitionAnchorV1& anchor,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    Grc2LiveCandidateSourceV1 live_candidates,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry)
+    :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
+     reference_(reference),live_candidates_(std::move(live_candidates)),
+     manifest_(manifest),registry_(registry),wal_(std::move(continuation)),
      recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
 bool Grc2RouteOutboxV1::read_recovery_history() {
