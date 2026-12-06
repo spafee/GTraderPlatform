@@ -8,7 +8,8 @@
 
 Add an SDK group that runs one ADR-0023 Host on each of its owner
 threads. A controller adds up to 16 owner configurations and controls
-one startup and shutdown cycle. Each owner has a visit budget, a cold
+one group startup and shutdown cycle. It can restart a joined owner
+while the group runs. Each owner has a visit budget, a cold
 configuration callback and a bounded owner-side visit callback.
 Application contexts outlive their owner join. Loops outlive their
 own local Host. The group uses fixed registration, partition-key and
@@ -26,11 +27,14 @@ The group exposes the following API in
 - `add_owner(visit_budget, callbacks)` assigns the next owner index.
   The controller calls `start()`, `request_stop()`, `finish()`,
   `state()`, `request_owner_stop(index)`, `finish_owner(index)`,
+  `restart_owner(index, callbacks)`, `owner_submission_ticket(index)`,
   `owner_has_faulted_partition(index)` and `owner_result(index)` on its
   construction thread.
-- Producers use `owner_accepting_submissions(index)` before binding or
-  submitting through an owner endpoint. `accepting_submissions()`
-  reports whether the released group has any owner still accepting.
+- Producers use `owner_accepting_submissions(ticket)` before binding or
+  submitting through an owner endpoint. Each ticket belongs to one owner
+  generation in one group. The index-only gate observes the original
+  registration. `accepting_submissions()` reports whether any owner in
+  the released group still accepts.
 
 The owning application builds thread-affine components in the
 configuration callback and registers loops using the existing Host API.
@@ -87,6 +91,21 @@ owners and joins any remaining threads after the group stop request.
 Its result includes faults from owners joined earlier. Destroy the group
 after joining its threads.
 
+## Owner restart
+
+After the controller has joined an owner, it can start a fresh set of
+callbacks on a new local Host. The local Host verifies the original set
+of partition keys and prepares its workers before the controller releases
+the next generation. A failed configuration or prepare joins the failed
+attempt, preserves the previous joined result and keeps admission closed.
+Peers continue operating during the attempt.
+
+The controller hands the new ticket and endpoints to the next producer.
+Old tickets stay closed across later restarts and group address reuse in
+the same process. The producer quiescence predicate still covers a complete operation that observed
+admission before stop. The group retains an earlier owner's fault when
+the latest generation drains successfully.
+
 ## Verification
 
 Use actual owner threads for global duplicate detection, delayed group
@@ -97,6 +116,10 @@ installed SDK.
 Join the Strategy owner following a journal fault. Verify that Execution
 still accepts work, completes a pending storage command during its own
 drain, and recovers the durable fill after restart.
+In the restart scenario, reload the Strategy journal under a fresh owner
+after the Execution owner has queued a command with paused storage. Replay the
+first Strategy decision without growing the journal, then complete the
+previously unresolved quote once. Verify the old producer ticket is closed.
 Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
 The [offline load procedure](../verification/2026-12-06-trading-host-group-load.md)

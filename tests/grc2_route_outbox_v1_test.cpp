@@ -278,7 +278,7 @@ void trade_report_wire_bytes() {
 enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerGroup,
-  OwnerGroupLoad,OwnerGroupLoadPaused,OwnerGroupProcessCrash,
+  OwnerGroupLoad,OwnerGroupLoadPaused,OwnerGroupProcessCrash,OwnerGroupRestart,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 
@@ -769,8 +769,92 @@ public:
 struct HostGroupCrashCut {
   static constexpr std::uint8_t kWitness=0x6b;
   int writer;
-  std::atomic<bool> execution_pending{},second_quote_recorded{};
+  std::atomic<bool> second_quote_recorded{};
 };
+
+struct HostGroupStrategyRestart {
+  const strategy_sim::StrategyIntentConfigV1& config;
+  const market_reference::TrustedMarketReferenceCutV1& reference;
+};
+
+void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
+    runtime::TradingApplicationOwnerTicketV1 original_ticket,
+    const HostGroupStrategyRestart& recovery,const std::filesystem::path& decision_path,
+    const std::filesystem::path& reference_path,
+    const strategy_sim::NormalizedTopOfBookV1& original_quote,
+    const strategy_sim::NormalizedTopOfBookV1& unresolved_quote,std::uint64_t original_intent) {
+  using Status=runtime::TradingApplicationStatusV1;
+  using Exit=runtime::TradingApplicationExitV1;
+  using Submit=runtime::PartitionSubmitStatusV1;
+  using Durability=strategy_sim::StrategyQuoteDurabilityV1;
+  strategy_sim::StrategyQuoteEventLoopV1 loop(decision_path,recovery.config,reference_path,
+      strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,recovery.reference,2);
+  struct RestartedStrategy {
+    strategy_sim::StrategyQuoteEventLoopV1& loop;
+    std::uint64_t original_intent;
+    std::atomic<std::size_t> completed{};
+    std::atomic<bool> producer_detached{};
+    std::optional<Exit> exit{};
+    std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved{};
+  } owner{loop,original_intent};
+  const auto prepared=group.restart_owner(1,{&owner,
+      [](void* context,runtime::TradingApplicationHostV1& host) noexcept {
+        auto& owner=*static_cast<RestartedStrategy*>(context);
+        return owner.loop.register_with(host,{context,
+            [](void* context) noexcept {
+              return static_cast<RestartedStrategy*>(context)->producer_detached.load(
+                  std::memory_order_acquire);
+            },
+            [](void* context,Exit exit,
+               std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved) noexcept {
+              auto& owner=*static_cast<RestartedStrategy*>(context);
+              owner.exit=exit;
+              owner.unresolved=unresolved;
+            }});
+      },
+      [](void* context,std::span<const runtime::PartitionVisitV1> visits) noexcept {
+        auto& owner=*static_cast<RestartedStrategy*>(context);
+        assert(runtime::HotPathIoScopeV1::active() && visits.size()==1 &&
+               visits[0].tick.status!=runtime::EventLoopTickStatusV1::Faulted);
+        if (const auto done=owner.loop.try_take()) {
+          const auto sequence=owner.completed.load(std::memory_order_relaxed)+1;
+          assert(done->submission_id==sequence && done->quote_sequence==sequence);
+          if (sequence==1)
+            assert(done->durability==Durability::Replay && done->decision.intent &&
+                   done->decision.intent->intent_id==owner.original_intent);
+          else
+            assert(sequence==2 && done->durability==Durability::Recorded);
+          owner.completed.store(sequence,std::memory_order_release);
+        }
+      }});
+  assert(prepared==Status::Ok && !group.owner_accepting_submissions(original_ticket) &&
+         !group.owner_accepting_submissions(1) && group.owner_accepting_submissions(0));
+  const auto ticket=group.owner_submission_ticket(1);
+  assert(ticket && group.owner_accepting_submissions(*ticket) && loop.bind_producer());
+  const auto await_completion=[&](std::size_t expected) {
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (owner.completed.load(std::memory_order_acquire)==expected) return true;
+      return {};
+    }));
+  };
+  const auto original_bytes=std::filesystem::file_size(decision_path);
+  assert(group.owner_accepting_submissions(*ticket) &&
+         loop.try_submit(original_quote,105)==Submit::Accepted);
+  await_completion(1);
+  assert(std::filesystem::file_size(decision_path)==original_bytes);
+  assert(group.owner_accepting_submissions(*ticket) &&
+         loop.try_submit(unresolved_quote,106)==Submit::Accepted);
+  await_completion(2);
+  assert(std::filesystem::file_size(decision_path)>original_bytes);
+  assert(group.request_owner_stop(1)==Status::Ok && !group.owner_accepting_submissions(*ticket));
+  owner.producer_detached.store(true,std::memory_order_release);
+  const auto stopped=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=group.finish_owner(1);
+    if (status==Status::Pending) return {};
+    return status;
+  });
+  assert(stopped==Status::Ok && owner.exit==Exit::Drained && !owner.unresolved);
+}
 
 void owner_group_cross_domain_flow(
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
@@ -781,7 +865,8 @@ void owner_group_cross_domain_flow(
     const strategy_sim::NormalizedTopOfBookV1& quote,
     const std::filesystem::path& decision_path,const HostedStoragePause& pause,
     strategy_sim::StrategyQuoteEventLoopV1* cold_strategy=nullptr,
-    bool measure_paused_load=false,HostGroupCrashCut* crash=nullptr) {
+    bool measure_paused_load=false,HostGroupCrashCut* crash=nullptr,
+    const HostGroupStrategyRestart* restart=nullptr) {
   using namespace execution_projection;
   using Status=runtime::TradingApplicationStatusV1;
   using Exit=runtime::TradingApplicationExitV1;
@@ -811,9 +896,10 @@ void owner_group_cross_domain_flow(
     std::size_t completions{};
     std::uint64_t fill_lots{};
     std::atomic<bool> fill_completed{},producer_detached{},awaiting_producer{};
+    bool observe_pending_storage{};
+    std::atomic<bool> execution_pending{};
     GroupOwnerTraceWindow* trace{};
     test::HostGroupLoad* load{};
-    HostGroupCrashCut* crash{};
     std::size_t round{};
   } execution{storage,gateway,config,executor,source,commands};
   struct StrategyOwner {
@@ -823,6 +909,7 @@ void owner_group_cross_domain_flow(
     std::optional<Exit> exit{};
     std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved{};
     std::size_t completions{};
+    std::uint64_t first_intent{};
     std::atomic<bool> recorded{},producer_detached{};
     GroupOwnerTraceWindow* trace{};
     strategy_sim::StrategyQuoteEventLoopV1* cold{};
@@ -832,7 +919,7 @@ void owner_group_cross_domain_flow(
     bool cold_drained{};
   } peer{strategy,{quote.source.tenant,quote.source.partition}};
   execution.load=measurement;
-  execution.crash=crash;
+  execution.observe_pending_storage=crash || restart;
   peer.load=measurement;
   peer.crash=crash;
   peer.cold=cold_strategy;
@@ -920,8 +1007,8 @@ void owner_group_cross_domain_flow(
             owner.load->execution_backpressured.store(true,std::memory_order_release);
         }
         const auto count=owner.loop->completed_commands();
-        if (owner.crash && count==1 && owner.gate->pending())
-          owner.crash->execution_pending.store(true,std::memory_order_release);
+        if (owner.observe_pending_storage && count==1 && owner.gate->pending())
+          owner.execution_pending.store(true,std::memory_order_release);
         if (count==owner.completions) return;
         assert(count==owner.completions+1 && count<=owner.commands.size());
         owner.completions=count;
@@ -1001,6 +1088,7 @@ void owner_group_cross_domain_flow(
                  done->quote_sequence==owner.completions);
           if (owner.completions==1) {
             assert(done->durability==Durability::Recorded && done->decision.intent);
+            owner.first_intent=done->decision.intent->intent_id;
             owner.recorded.store(true,std::memory_order_release);
           } else if (owner.crash) {
             assert(owner.completions==2 && done->durability==Durability::Recorded);
@@ -1021,6 +1109,8 @@ void owner_group_cross_domain_flow(
   assert(!group.accepting_submissions());
   const auto started=group.start();
   assert(started==Status::Ok && group.accepting_submissions());
+  const auto original_ticket=group.owner_submission_ticket(1);
+  assert(original_ticket && group.owner_accepting_submissions(*original_ticket));
   assert(execution.thread!=peer.thread && execution.thread!=std::this_thread::get_id() &&
          peer.thread!=std::this_thread::get_id());
   assert(executor.bind_producer() && strategy.bind_producer());
@@ -1120,7 +1210,7 @@ void owner_group_cross_domain_flow(
     pause.requested.store(true,std::memory_order_release);
     await(pause.observed);
     assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
-    await(crash->execution_pending);
+    await(execution.execution_pending);
     assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
     await(crash->second_quote_recorded);
     // Notify the parent while the group is live and storage still holds command two.
@@ -1171,6 +1261,12 @@ void owner_group_cross_domain_flow(
   pause.requested.store(true,std::memory_order_release);
   await(pause.observed);
   assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
+  if (restart) {
+    await(execution.execution_pending);
+    std::filesystem::rename(displaced,decision_path);
+    restart_group_strategy(group,*original_ticket,*restart,decision_path,
+        config.route->reference_path,quote,next_quote,peer.first_intent);
+  }
   assert(group.request_owner_stop(0)==Status::Ok && !group.accepting_submissions() &&
          group.state()==runtime::TradingApplicationStateV1::Running &&
          group.finish_owner(0)==Status::Pending);
@@ -1187,13 +1283,13 @@ void owner_group_cross_domain_flow(
     return status;
   });
   assert(execution_finished==Status::Ok && group.owner_result(0)==Status::Ok &&
-         group.owner_result(1)==Status::PartitionFaulted);
+         group.owner_result(1)==(restart ? Status::Ok : Status::PartitionFaulted));
   assert(group.request_stop()==Status::Ok && group.finish()==Status::PartitionFaulted);
   assert(group.owner_has_faulted_partition(0)==false &&
          group.owner_has_faulted_partition(1)==true);
   assert(execution.exit==Exit::Drained && execution.completions==2 &&
          !execution.unresolved && !execution.loop && storage.unresolved().empty());
-  std::filesystem::rename(displaced,decision_path);
+  if (!restart) std::filesystem::rename(displaced,decision_path);
 }
 
 enum class RestartCommandCut { BothCompleted,SecondPending };
@@ -2383,7 +2479,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool owner_group_load_paused=scenario==WorkerFlow::OwnerGroupLoadPaused;
   const bool owner_group_load=owner_group_load_paused || scenario==WorkerFlow::OwnerGroupLoad;
   const bool owner_group_crash=scenario==WorkerFlow::OwnerGroupProcessCrash;
-  const bool owner_group=owner_group_load || owner_group_crash || scenario==WorkerFlow::OwnerGroup;
+  const bool owner_group_restart=scenario==WorkerFlow::OwnerGroupRestart;
+  const bool owner_group=owner_group_load || owner_group_crash || owner_group_restart ||
+      scenario==WorkerFlow::OwnerGroup;
   const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer || hosted_backpressure;
   ems::GatewayClaimQueueV1 claims(1);
   gateway_sim::AsyncSimulatedGatewayV1 gateway(
@@ -2493,9 +2591,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       if (owner_group_load)
         cold.emplace(cold_path,cold_config,config.route->reference_path,
             strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
+      const HostGroupStrategyRestart recovery{peer_config,*reference_cut};
       owner_group_cross_domain_flow(storage,gateway,config,commands,
           peer,peer_quote,peer_path,{pause_worker,pause_observed},cold ? &*cold : nullptr,
-          owner_group_load_paused,crash);
+          owner_group_load_paused,crash,owner_group_restart ? &recovery : nullptr);
     };
     if (owner_group_crash) {
       // Setup workers are stopped above. The child creates all Host workers
@@ -2549,7 +2648,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     if (owner_group_load) {
       check_quote_prefix(peer_path,peer_config,test::HostGroupLoad::kHotCount);
       check_quote_prefix(cold_path,cold_config,test::HostGroupLoad::kColdCount);
-    } else if (owner_group_crash) {
+    } else if (owner_group_crash || owner_group_restart) {
       check_quote_prefix(peer_path,peer_config,2);
     } else {
       const strategy_sim::DurableQuoteDecisionV1 reopened(peer_path,peer_config,
@@ -2560,7 +2659,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              records->front().evaluation_time_ns==105 &&
              records->front().decision.intent);
     }
-    const auto replay_commands=(owner_group_load || owner_group_crash) ?
+    const auto replay_commands=(owner_group_load || owner_group_crash || owner_group_restart) ?
         std::span<const CausalSimulationCommandV1>(commands) : std::span<const CausalSimulationCommandV1>{};
     const auto read_routes=[&] {
       std::ifstream input(config.route->gro2_path,std::ios::binary);
@@ -4645,6 +4744,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerHosted);
     } else if (scenario=="owner-loop-group") {
       worker_economic_route_flow(WorkerFlow::OwnerGroup);
+    } else if (scenario=="owner-loop-group-restart") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupRestart);
     } else if (scenario=="owner-loop-group-process-crash") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrash);
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {
