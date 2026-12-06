@@ -232,6 +232,40 @@ public:
       std::uint16_t version) const;
 };
 
+// Keep this publication receipt outside the cut store. The store must
+// live in a pre-existing durable directory under independent custody.
+struct Gro2ContinuationCutStoreReceiptV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 file{};
+  Gro2ContinuationCutV1 initial{};
+};
+
+// Create a fresh, synced active-cut store from the serialized WAL owner.
+[[nodiscard]] std::optional<Gro2ContinuationCutStoreReceiptV1>
+publish_gro2_continuation_cut_store_v1(const std::filesystem::path& path,
+    const Gro2WalV1& wal);
+
+// Exclusive, process-bound access to the local append-only cut store.
+// Open, read, and retain on the serialized owner outside the hot path.
+// Supply latest() and retain() to Gro2ContinuationWriterV1. A failed append
+// can leave an incomplete record. Recovery refuses an incomplete store.
+class Gro2ContinuationCutStoreV1 {
+  Gro2ContinuationCutStoreReceiptV1 receipt_;
+  Gro2ContinuationCutV1 latest_;
+  std::vector<std::uint8_t> bytes_;
+  int descriptor_{-1};
+  pid_t owner_pid_{};
+  bool failed_{};
+  [[nodiscard]] bool bytes_match() const noexcept;
+public:
+  explicit Gro2ContinuationCutStoreV1(Gro2ContinuationCutStoreReceiptV1 receipt);
+  ~Gro2ContinuationCutStoreV1();
+  Gro2ContinuationCutStoreV1(const Gro2ContinuationCutStoreV1&)=delete;
+  Gro2ContinuationCutStoreV1& operator=(const Gro2ContinuationCutStoreV1&)=delete;
+  [[nodiscard]] std::optional<Gro2ContinuationCutV1> latest() const noexcept;
+  [[nodiscard]] bool retain(const Gro2ContinuationCutV1& cut);
+};
+
 // Cold-path operations on the serialized WAL owner. Publish requires a new
 // absolute, normalized sidecar path. The source name and the sidecar's
 // directory path must already be durable and kept stable by the caller.

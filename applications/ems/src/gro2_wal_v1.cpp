@@ -326,6 +326,160 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
 }
 } // namespace
 
+namespace {
+constexpr std::size_t kCutBodyBytes=88;
+using ContinuationCutRecord=std::array<std::uint8_t,kCutBodyBytes+32>;
+
+bool cut_shape_valid(const Gro2ContinuationCutV1& cut) noexcept {
+  const auto size=cut.active.byte_cut;
+  return cut.logical_base>0 && cut.logical_base%kFrameBytes==0 &&
+         size%kFrameBytes==0 && size<=kMaxArchiveSegmentFrames*kFrameBytes &&
+         cut.logical_base<=std::numeric_limits<std::uint64_t>::max()-size &&
+         (size>0 || cut.active.sha256==std::array<std::uint8_t,32>{});
+}
+
+bool same_cut_segment(const Gro2ContinuationCutV1& a,
+                      const Gro2ContinuationCutV1& b) noexcept {
+  return a.activation_marker.device==b.activation_marker.device &&
+         a.activation_marker.inode==b.activation_marker.inode &&
+         a.logical_base==b.logical_base && a.active.device==b.active.device &&
+         a.active.inode==b.active.inode;
+}
+
+std::optional<ContinuationCutRecord> encode_cut_record(
+    const Gro2ContinuationCutV1& cut) noexcept {
+  if (!cut_shape_valid(cut)) return std::nullopt;
+  ContinuationCutRecord record{'G','2','C','1'};
+  std::size_t offset=8;
+  for (const auto value:{cut.activation_marker.device,cut.activation_marker.inode,
+                        cut.logical_base,cut.active.device,cut.active.inode,
+                        cut.active.byte_cut})
+    for (int shift=56;shift>=0;shift-=8)
+      record[offset++]=static_cast<std::uint8_t>(value>>shift);
+  std::copy(cut.active.sha256.begin(),cut.active.sha256.end(),record.begin()+offset);
+  std::array<std::uint8_t,32> digest;
+  if (!runtime::plugin_sha256_bytes_v1(std::span(record).first(kCutBodyBytes),digest))
+    return std::nullopt;
+  std::copy(digest.begin(),digest.end(),record.begin()+kCutBodyBytes);
+  return record;
+}
+
+std::optional<Gro2ContinuationCutV1> decode_cut_record(
+    std::span<const std::uint8_t,ContinuationCutRecord{}.size()> record) noexcept {
+  Gro2ContinuationCutV1 cut;
+  std::size_t offset=8;
+  for (auto* value:{&cut.activation_marker.device,&cut.activation_marker.inode,
+                   &cut.logical_base,&cut.active.device,&cut.active.inode,
+                   &cut.active.byte_cut}) {
+    for (std::size_t n=0;n<8;++n) *value=(*value<<8)|record[offset++];
+  }
+  std::copy_n(record.begin()+offset,cut.active.sha256.size(),cut.active.sha256.begin());
+  const auto canonical=encode_cut_record(cut);
+  if (!canonical || !std::equal(record.begin(),record.end(),canonical->begin()))
+    return std::nullopt;
+  return cut;
+}
+
+bool cut_store_file_matches(int fd,const Gro2ContinuationCutStoreReceiptV1& receipt,
+                           std::span<const std::uint8_t> expected) noexcept {
+  struct stat before{},after{};
+  if (!same_file(fd,receipt.path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
+      !archive_file_id_matches(before,receipt.file) ||
+      before.st_size!=static_cast<off_t>(expected.size())) return false;
+  std::array<std::uint8_t,kVerificationBlockBytes> block;
+  for (std::size_t offset=0;offset<expected.size();) {
+    const auto size=std::min(block.size(),expected.size()-offset);
+    const auto contents=std::span(block).first(size);
+    if (!read_at(fd,offset,contents) ||
+        !std::equal(contents.begin(),contents.end(),expected.begin()+offset)) return false;
+    offset+=size;
+  }
+  return ::fstat(fd,&after)==0 && same_snapshot(before,after) &&
+         same_file(fd,receipt.path);
+}
+} // namespace
+
+std::optional<Gro2ContinuationCutStoreReceiptV1> publish_gro2_continuation_cut_store_v1(
+    const std::filesystem::path& path,const Gro2WalV1& wal) {
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path))
+    return std::nullopt;
+  const auto cut=wal.capture_continuation_cut();
+  const auto encoded=cut ? encode_cut_record(*cut) : std::nullopt;
+  if (!encoded) return std::nullopt;
+  const ScopedDescriptor fd(::open(path.c_str(),
+      O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+  struct stat info{};
+  if (fd.get()<0 || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
+      ::fstat(fd.get(),&info)!=0) return std::nullopt;
+  const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),*cut};
+  if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
+      ::fsync(fd.get())!=0 || !sync_parent(path) || !wal.healthy() ||
+      !cut_store_file_matches(fd.get(),receipt,*encoded)) return std::nullopt;
+  return receipt;
+}
+
+Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
+    Gro2ContinuationCutStoreReceiptV1 receipt)
+    :receipt_(std::move(receipt)),latest_(receipt_.initial),owner_pid_(::getpid()) {
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(receipt_.path))
+    return;
+  ScopedDescriptor fd(::open(receipt_.path.c_str(),
+      O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  constexpr auto record_size=ContinuationCutRecord{}.size();
+  struct stat info{};
+  if (!same_file(fd.get(),receipt_.path) || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
+      ::fstat(fd.get(),&info)!=0 || info.st_nlink!=1 ||
+      !archive_file_id_matches(info,receipt_.file) || info.st_size<=0) return;
+  const auto size=static_cast<std::uint64_t>(info.st_size);
+  if (size%record_size || size>(kMaxArchiveSegmentFrames+1)*record_size) return;
+  const auto initial=encode_cut_record(receipt_.initial);
+  if (!initial) return;
+  bytes_.resize(static_cast<std::size_t>(size));
+  if (!read_at(fd.get(),0,bytes_) ||
+      !std::equal(initial->begin(),initial->end(),bytes_.begin())) return;
+  for (std::size_t offset=record_size;offset<bytes_.size();offset+=record_size) {
+    const auto cut=decode_cut_record(
+        std::span<const std::uint8_t,record_size>(bytes_.data()+offset,record_size));
+    if (!cut || !same_cut_segment(latest_,*cut) ||
+        cut->active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return;
+    latest_=*cut;
+  }
+  if (::fsync(fd.get())==0 && cut_store_file_matches(fd.get(),receipt_,bytes_))
+    descriptor_=fd.release();
+}
+
+Gro2ContinuationCutStoreV1::~Gro2ContinuationCutStoreV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+
+bool Gro2ContinuationCutStoreV1::bytes_match() const noexcept {
+  return owner_pid_==::getpid() && !runtime::HotPathIoScopeV1::active() && !failed_ &&
+         cut_store_file_matches(descriptor_,receipt_,bytes_);
+}
+
+std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const noexcept {
+  return bytes_match() ? std::optional(latest_) : std::nullopt;
+}
+
+bool Gro2ContinuationCutStoreV1::retain(const Gro2ContinuationCutV1& cut) {
+  if (!bytes_match() || !same_cut_segment(latest_,cut)) return false;
+  if (cut.active.byte_cut==latest_.active.byte_cut)
+    return cut.active.sha256==latest_.active.sha256;
+  if (cut.active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return false;
+  const auto encoded=encode_cut_record(cut);
+  if (!encoded) return false;
+  const auto offset=static_cast<off_t>(bytes_.size());
+  bytes_.insert(bytes_.end(),encoded->begin(),encoded->end());
+  if (::lseek(descriptor_,0,SEEK_END)!=offset ||
+      !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
+      ::fsync(descriptor_)!=0 || !bytes_match()) {
+    failed_=true;
+    return false;
+  }
+  latest_=cut;
+  return true;
+}
+
 struct Gro2WalV1::ActiveContinuation {
   Gro2WriterRetirementV1 retirement;
   Gro2SplitWriterLeaseV1 lease;

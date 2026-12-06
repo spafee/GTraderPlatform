@@ -4842,25 +4842,17 @@ int main(int argc,char** argv) {
         retirement=ems::retire_gro2_writer_v1(*frozen,seed);
         assert(retirement);
       }
-      std::optional<ems::Gro2ContinuationCutV1> committed;
-      {
-        ems::Gro2WalV1 bootstrap(*retirement,ems::Gro2WalOpenModeV1::CreateNew);
-        committed=bootstrap.capture_continuation_cut();
-        assert(committed && committed->active.byte_cut==0);
-      }
-      // A fixture-only store reloaded by the replacement adapter.
-      static_assert(std::is_trivially_copyable_v<ems::Gro2ContinuationCutV1>);
       auto retained_path=root;
       retained_path+=".retained-cut";
-      int retained_fd=::open(retained_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
-      const auto persist=[&](const ems::Gro2ContinuationCutV1& cut) {
-        assert(retained_fd>=0 &&
-               ::pwrite(retained_fd,&cut,sizeof(cut),0)==static_cast<ssize_t>(sizeof(cut)) &&
-               ::fsync(retained_fd)==0);
-      };
-      persist(*committed);
-      const int parent_fd=::open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-      assert(parent_fd>=0 && ::fsync(parent_fd)==0 && ::close(parent_fd)==0);
+      std::optional<ems::Gro2ContinuationCutStoreReceiptV1> retained_receipt;
+      {
+        ems::Gro2WalV1 bootstrap(*retirement,ems::Gro2WalOpenModeV1::CreateNew);
+        retained_receipt=ems::publish_gro2_continuation_cut_store_v1(retained_path,bootstrap);
+        assert(retained_receipt && retained_receipt->initial.active.byte_cut==0);
+      }
+      std::optional<ems::Gro2ContinuationCutStoreV1> cut_store(std::in_place,*retained_receipt);
+      auto committed=cut_store->latest();
+      assert(committed && committed->active.byte_cut==0);
       const auto old_segment=root/"history"/"0.gro2";
       std::optional<std::uint8_t> original_byte;
       if (failure==Failure::RetentionChangesHistory) {
@@ -4899,9 +4891,16 @@ int main(int argc,char** argv) {
           return false;
         if (cut.active.byte_cut==2*frame_bytes) {
           saw_unknown_cut=true;
-          if (failure==Failure::UnknownRetention) return false;
+          if (failure==Failure::UnknownRetention) {
+            auto displaced=retained_path;
+            displaced+=".displaced";
+            std::filesystem::rename(retained_path,displaced);
+            const bool saved=cut_store->retain(cut);
+            std::filesystem::rename(displaced,retained_path);
+            return saved;
+          }
         }
-        persist(cut);
+        if (!cut_store->retain(cut)) return false;
         committed=cut;
         if (cut.active.byte_cut==2*frame_bytes && original_byte &&
             failure==Failure::RetentionChangesHistory)
@@ -4959,13 +4958,9 @@ int main(int argc,char** argv) {
       }
       failure=Failure::None;
       const auto expected_bytes=committed->active.byte_cut;
-      assert(::close(retained_fd)==0);
-      retained_fd=::open(retained_path.c_str(),O_RDWR|O_CLOEXEC);
-      committed.emplace();
-      assert(retained_fd>=0 &&
-             ::pread(retained_fd,&*committed,sizeof(*committed),0)==
-                 static_cast<ssize_t>(sizeof(*committed)) &&
-             committed->active.byte_cut==expected_bytes);
+      cut_store.emplace(*retained_receipt);
+      committed=cut_store->latest();
+      assert(committed && committed->active.byte_cut==expected_bytes);
       execution_projection::Grc2RouteOutboxV1 recovered_successor(
           ems::Gro2ContinuationWriterV1{*retirement,*committed,retain},
           grc2_path,active_ingress,anchor,*recovered_reference,recovered_decisions,
@@ -4983,7 +4978,6 @@ int main(int argc,char** argv) {
                ems::Gro2ClaimStatusV1::AlreadyUnknown);
       }
       continuation_gateway.stop();
-      assert(::close(retained_fd)==0);
     };
     verify_continuation_claim(dir/"continuation-claim-success",Failure::None);
     verify_continuation_claim(dir/"continuation-ready-retention",Failure::ReadyRetention);
