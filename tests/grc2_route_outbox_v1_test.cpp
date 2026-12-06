@@ -2148,16 +2148,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
            reopened.last_durable_sequence()==expected_sequence &&
            reopened.ledger().snapshot().size()==
                (recovered ? 2U : ingress_committed ? 1U : 0U));
-    std::unique_ptr<ems::Gro2WalV1> routes;
+    std::optional<ems::Gro2WalV1> routes;
     if (const auto& retained=config.route->continuation) {
       ems::Gro2ContinuationCutStoreV1 store(retained->store);
       const auto latest=store.latest();
       assert(latest && latest->active.byte_cut==2*ems::Gro2FrameV1{}.size());
-      routes=std::make_unique<ems::Gro2WalV1>(
-          ems::Gro2ContinuationChainV1{retained->retirement,retained->sealed},*latest);
+      routes.emplace(ems::Gro2ContinuationChainV1{retained->retirement,retained->sealed},*latest);
     } else {
-      routes=std::make_unique<ems::Gro2WalV1>(config.route->gro2_path,
-          ems::Gro2WalOpenModeV1::RecoverExisting);
+      routes.emplace(config.route->gro2_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     }
     assert(routes->healthy() && routes->ready(86).has_value()==ingress_committed &&
            (routes->unknown(86)==true)==ingress_committed);
