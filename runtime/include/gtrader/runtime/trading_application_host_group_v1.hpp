@@ -20,12 +20,27 @@ struct TradingApplicationOwnerCallbacksV1 {
   void (*release_configuration)(void*) noexcept{};
 };
 
+// Process-local admission for one owner generation in one group.
+class TradingApplicationOwnerTicketV1 {
+  friend class TradingApplicationHostGroupV1;
+  std::uint64_t group_id_;
+  std::size_t index_;
+  std::uint64_t admission_;
+
+  TradingApplicationOwnerTicketV1(std::uint64_t group_id,
+      std::size_t index,std::uint64_t admission) noexcept
+      :group_id_(group_id),index_(index),admission_(admission) {}
+};
+
 // A fixed group of owner threads in one process. The construction thread
 // controls its lifecycle and destroys the group after its threads are joined.
 // Each owner retains the ADR-0023 Host lifecycle.
 class TradingApplicationHostGroupV1 {
   enum class Phase : std::uint8_t {Launch,Configure,Prepare,Run,Abort,Stop};
+  enum class RestartPhase : std::uint8_t {Preparing,Prepared,Released};
   static constexpr std::size_t kCapacity=16;
+  static constexpr std::uint64_t kAdmissionOpen=1;
+  static constexpr std::uint64_t kAdmissionStep=2;
   using OwnerMask=std::size_t;
   static constexpr OwnerMask owner_bit(std::size_t index) noexcept {
     return OwnerMask{1}<<index;
@@ -38,27 +53,32 @@ class TradingApplicationHostGroupV1 {
     TradingApplicationStatusV1 configured{TradingApplicationStatusV1::Pending};
     TradingApplicationStatusV1 prepared{TradingApplicationStatusV1::Pending};
     std::atomic<TradingApplicationStatusV1> result{TradingApplicationStatusV1::Pending};
+    // Keep the generation and its open bit in one observation.
+    std::atomic<std::uint64_t> admission{};
+    std::atomic<RestartPhase> restart_phase{RestartPhase::Preparing};
     std::atomic<bool> fault_observed{};
     std::thread thread;
   };
   const std::thread::id controller_{std::this_thread::get_id()};
+  const std::uint64_t group_id_;
   std::array<Owner,kCapacity> owners_{};
   std::size_t size_{};
   TradingApplicationStateV1 state_{TradingApplicationStateV1::Configuring};
   std::atomic<Phase> phase_{Phase::Launch};
   std::atomic<std::size_t> configured_{},prepared_{};
   std::atomic<OwnerMask> accepting_owners_{};
+  bool prior_owner_fault_{};
 
   void publish(Phase phase) noexcept;
   [[nodiscard]] Phase wait_for_change(Phase phase) const noexcept;
   [[nodiscard]] TradingApplicationStatusV1 configuration_status() const noexcept;
-  [[nodiscard]] TradingApplicationStatusV1 run_owner(Owner& owner,OwnerMask admission) noexcept;
-  void owner_main(std::size_t owner_index) noexcept;
+  [[nodiscard]] TradingApplicationStatusV1 run_owner(Owner& owner,bool restarting) noexcept;
+  void owner_main(std::size_t owner_index,bool restarting) noexcept;
   void join_owners() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 fail_start(TradingApplicationStatusV1 status) noexcept;
 
 public:
-  TradingApplicationHostGroupV1()=default;
+  TradingApplicationHostGroupV1() noexcept;
   ~TradingApplicationHostGroupV1();
   TradingApplicationHostGroupV1(const TradingApplicationHostGroupV1&)=delete;
   TradingApplicationHostGroupV1& operator=(const TradingApplicationHostGroupV1&)=delete;
@@ -76,25 +96,36 @@ public:
   // detachment and owner cleanup. A controller can join during global shutdown.
   [[nodiscard]] TradingApplicationStatusV1 finish_owner(
       std::size_t owner_index) noexcept;
+  // Start a fresh local Host after this owner has joined. The prepared Host
+  // must register the same partitions and uses the original visit budget.
+  // The new callback context remains valid until the owner joins or this
+  // call returns a terminal startup failure.
+  [[nodiscard]] TradingApplicationStatusV1 restart_owner(
+      std::size_t owner_index,TradingApplicationOwnerCallbacksV1 callbacks) noexcept;
   [[nodiscard]] TradingApplicationStatusV1 request_stop() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 finish() noexcept;
   [[nodiscard]] std::optional<TradingApplicationStateV1> state() const noexcept;
   // Reports whether a scheduled visit on this owner has observed a partition
-  // fault. The flag is set before the visit callback and stays set through
-  // shutdown. Returns nullopt for other threads, unknown indexes, or before
-  // successful startup. Indexes follow add_owner registration order.
+  // fault in any of its generations. The flag is set before the visit callback
+  // and stays set through shutdown. Returns nullopt for other threads, unknown
+  // indexes, or before successful startup. Indexes follow registration order.
   [[nodiscard]] std::optional<bool> owner_has_faulted_partition(
       std::size_t owner_index) const noexcept;
-  // The terminal result becomes available once the controller joins the owner.
+  // The most recent generation's terminal result is available after its join.
   [[nodiscard]] std::optional<TradingApplicationStatusV1> owner_result(
       std::size_t owner_index) const noexcept;
 
   // Observe whether any owner currently admits producers.
   [[nodiscard]] bool accepting_submissions() const noexcept;
-  // Observe successful group release and this owner's admission. A producer
-  // must detach before cleanup, including when a bind or submission races
-  // with an owner or group stop.
+  // Observe admission for the original owner registered at this index.
   [[nodiscard]] bool owner_accepting_submissions(std::size_t owner_index) const noexcept;
+  // The controller acquires a ticket for the current owner and gives it to
+  // the producer for that owner's endpoints.
+  [[nodiscard]] std::optional<TradingApplicationOwnerTicketV1> owner_submission_ticket(
+      std::size_t owner_index) const noexcept;
+  // Producers check their ticket before binding or submitting. Quiescence
+  // covers the complete operation, including a true observation before stop.
+  [[nodiscard]] bool owner_accepting_submissions(TradingApplicationOwnerTicketV1 ticket) const noexcept;
 };
 
 } // namespace gtrader::runtime

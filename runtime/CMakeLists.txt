@@ -349,6 +349,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     endif()
     add_test(NAME "${test_name}" COMMAND gtrader_${test_name}_test)
   endforeach()
+  set_tests_properties(trading_application_host_group_v1 PROPERTIES TIMEOUT 30)
   if(GTRADER_RUNTIME_INSTALL)
     function(add_runtime_consumer_test name stage)
       add_test(NAME "${name}" COMMAND "${CMAKE_COMMAND}"
