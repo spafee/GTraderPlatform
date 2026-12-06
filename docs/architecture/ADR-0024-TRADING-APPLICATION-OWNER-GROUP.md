@@ -86,3 +86,20 @@ Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
 The [offline load procedure](../verification/2026-12-06-trading-host-group-load.md)
 measures per-partition progress, backpressure, and recovery with the installed SDK.
+
+The process-crash acceptance case runs both business owners in a child process.
+It waits for a completed four-lot Execution fill and two recorded Strategy
+quotes. The second Strategy quote completes while the next Execution command
+waits in the storage queue. The controller signals this boundary with the
+storage worker paused before dequeue. The parent sends SIGKILL and waits for
+the child before reopening the business journals. The source registry remains
+open in the fixture parent throughout the crash.
+
+The parent replays both Strategy quote decisions without growing the journal.
+It restarts Execution through the SDK, checks that the completed fill command
+replays, and resubmits the pending command to obtain its first durable stale
+revision outcome. A second restart checks that both Execution commands replay
+with their original statuses, one fill, a four-lot position, unchanged GRO2
+bytes, and no repeated Gateway claim.
+Run `ctest --test-dir build-runtime-consumer -R '^trading_application_host_group_process_crash_v1$' --output-on-failure`.
+This simulates process failure on a running host with the existing filesystem.
