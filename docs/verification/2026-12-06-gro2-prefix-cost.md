@@ -52,3 +52,48 @@ with `release` in place of `debug` passed 196/196 in each configuration.
 This does not measure Linux or isolate fsync,
 read bytes, owner latency, or queueing. The next measurement slice should
 separate those costs before changing the validation algorithm.
+
+## Fixed histories and exact batch comparison
+
+`gtrader_gro2_prefix_cost --fixed <seed-pairs> <sample-count>` seeds a
+temporary file with one Ready and one Unknown per plan and syncs the file
+before measuring. The fixed sample first times a read-only validation of
+the same prefix. Each subsequent sample appends one new Ready and its
+Unknown with the native `fsync` call. Timing the sync callback gives a
+separate component of each append duration. Recovery time is reported
+once and stays outside the timing samples.
+
+The same benchmark source was built against the original and batched WAL
+sources on an Apple M2 using AppleClang 21, C++20, `-O3 -DNDEBUG` and
+temporary files under `/tmp`. Each case used 21 observations. The table
+shows a paired run with the batched binary followed by the original at
+each size. Another run in the opposite order showed the same direction.
+The warm-file measurements include normal worker-side append operations.
+
+| Seed frames | Validation P50 ms, original → batch | Ready append P50 ms | Unknown append P50 ms | Ready fsync P50 ms | Unknown fsync P50 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4.495 → 0.032 | 15.938 → 0.141 | 15.396 → 0.134 | 0.072 → 0.026 | 0.064 → 0.026 |
+| 10,000 | 36.305 → 0.273 | 109.845 → 0.953 | 109.269 → 0.826 | 0.041 → 0.030 | 0.043 → 0.029 |
+| 32,000 | 119.097 → 1.290 | 335.881 → 4.369 | 331.773 → 3.462 | 0.068 → 0.040 | 0.088 → 0.040 |
+
+Example runs use seed-pair counts 500, 5000 and 16000 with sample count
+21. With this sample size, nearest-rank P99 and P99.9 both select the
+maximum observation, so the table focuses on the median.
+
+A separate local probe wrapped only the WAL translation unit's calls to
+`pread`, forwarding each call to the native syscall and counting
+successful bytes and calls. The counter was reset after recovery and read
+after one successful `healthy()` validation.
+
+| Seed frames | Bytes returned by the OS, both variants | Read calls, original → batch |
+| ---: | ---: | ---: |
+| 1,000 | 404,000 | 1,000 → 16 |
+| 10,000 | 4,040,000 | 10,000 → 157 |
+| 32,000 | 12,928,000 | 32,000 → 500 |
+
+Every pass still reads the complete prefix. Physical device reads, queue
+latency and owner compute live at other measurement boundaries. The
+Linux owner/worker trace and the route and crash-recovery fixtures cover
+those correctness boundaries. Timing has no CTest pass/fail threshold.
+The [design record](../superpowers/specs/2026-12-06-gro2-exact-prefix-batches-design.md)
+describes the file observation boundary.
