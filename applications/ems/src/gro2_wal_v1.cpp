@@ -422,6 +422,17 @@ Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
   }
 }
 
+Gro2WalV1::Gro2WalV1(Gro2ContinuationWriterV1 continuation)
+    :Gro2WalV1(continuation.retirement,continuation.committed) {
+  if (status_!=Gro2WalStatusV1::Ready) return;
+  retain_cut_=std::move(continuation.retain);
+  if (!retain_current_cut()) {
+    ::close(descriptor_);
+    descriptor_=-1;
+    continuation_.reset();
+  }
+}
+
 Gro2WalV1::~Gro2WalV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }
@@ -466,6 +477,19 @@ std::optional<Gro2ContinuationCutV1> Gro2WalV1::capture_continuation_cut() const
       !healthy() || ::fstat(descriptor_,&after)!=0 ||
       !same_snapshot(before,after)) return std::nullopt;
   return cutoff;
+}
+
+bool Gro2WalV1::retain_current_cut() noexcept {
+  try {
+    if (retain_cut_) {
+      const auto cutoff=capture_continuation_cut();
+      if (cutoff && retain_cut_(*cutoff) && healthy()) return true;
+    }
+  } catch (...) {
+    // No storage acknowledgement escapes a failed retention callback.
+  }
+  status_=Gro2WalStatusV1::IoError;
+  return false;
 }
 
 bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended) const noexcept {
@@ -1117,6 +1141,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
     status_=Gro2WalStatusV1::IoError;
     return Gro2ReadyStatusV1::IoError;
   }
+  if (retain_cut_ && !retain_current_cut()) return Status::IoError;
   return Gro2ReadyStatusV1::Appended;
 }
 Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
@@ -1146,6 +1171,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
     status_=Gro2WalStatusV1::IoError;
     return Gro2UnknownStatusV1::IoError;
   }
+  if (retain_cut_ && !retain_current_cut()) return Status::IoError;
   return Gro2UnknownStatusV1::Appended;
 }
 Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {
