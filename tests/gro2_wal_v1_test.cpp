@@ -1,13 +1,18 @@
 #include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <new>
 #include <utility>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace gtrader::ems;
@@ -24,6 +29,166 @@ void* operator new(std::size_t bytes) {
 
 void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory,std::size_t) noexcept { std::free(memory); }
+
+namespace {
+void verify_prefix_checkpoint(const std::filesystem::path& directory,
+                              const Gro2RecordV1& ready) {
+  const auto source=directory/"prefix.gro2";
+  const auto checkpoint=directory/"prefix.g2p";
+  std::optional<Gro2PrefixCheckpointV1> receipt;
+  bool fail_sync=false;
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::CreateNew,[&](int fd) {
+      return fail_sync ? -1 : ::fsync(fd);
+    });
+    assert(!publish_gro2_prefix_checkpoint_v1(checkpoint,wal));
+    assert(!std::filesystem::exists(checkpoint));
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const std::array<std::uint8_t,1> probe{1};
+    std::array<std::uint8_t,32> digest;
+    if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) {
+      assert(!publish_gro2_prefix_checkpoint_v1(checkpoint,wal));
+      assert(!std::filesystem::exists(checkpoint));
+      return;
+    }
+    fail_sync=true;
+    assert(!publish_gro2_prefix_checkpoint_v1(checkpoint,wal));
+    assert(!std::filesystem::exists(checkpoint));
+    fail_sync=false;
+    assert(!publish_gro2_prefix_checkpoint_v1(source,wal));
+    receipt=publish_gro2_prefix_checkpoint_v1(checkpoint,wal);
+    assert(receipt && receipt->cut.byte_cut==Gro2FrameV1{}.size());
+    assert(std::filesystem::file_size(checkpoint)==64);
+    assert(std::filesystem::file_size(source)==Gro2FrameV1{}.size());
+    assert(!publish_gro2_prefix_checkpoint_v1(checkpoint,wal));
+    assert(verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+    {
+      gtrader::runtime::HotPathIoScopeV1 guard;
+      const auto denied=directory/"owner-guard.g2p";
+      assert(!publish_gro2_prefix_checkpoint_v1(denied,wal));
+      assert(!verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+      assert(!std::filesystem::exists(denied));
+    }
+    auto invalid=*receipt;
+    ++invalid.cut.byte_cut;
+    assert(!verify_gro2_prefix_checkpoint_v1(invalid,wal));
+    invalid=*receipt;
+    invalid.cut.sha256[0]^=1;
+    assert(!verify_gro2_prefix_checkpoint_v1(invalid,wal));
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+
+    // A cut proves its prefix only. The current WAL must also remain healthy.
+    std::fstream file(source,std::ios::binary|std::ios::in|std::ios::out);
+    const auto suffix_offset=static_cast<std::streamoff>(receipt->cut.byte_cut)+8;
+    file.seekg(suffix_offset);
+    char saved{};
+    file.get(saved);
+    assert(file);
+    file.seekp(suffix_offset);
+    file.put(static_cast<char>(saved^1));
+    file.flush();
+    assert(file && !verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+    file.seekp(suffix_offset);
+    file.put(saved);
+    file.flush();
+    assert(file && verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+  }
+  {
+    const auto incomplete=directory/"incomplete.g2p";
+    // Fail the sidecar write after writing part of its image. The child opens
+    // its own WAL, with no inherited live writer.
+    const pid_t child=::fork();
+    assert(child>=0);
+    if (child==0) {
+      const struct rlimit limit{20,20};
+      if (::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+          ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(2);
+      Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+      if (!wal.healthy() || !verify_gro2_prefix_checkpoint_v1(*receipt,wal))
+        ::_exit(3);
+      ::_exit(publish_gro2_prefix_checkpoint_v1(incomplete,wal) ? 4 : 0);
+    }
+    int status{};
+    assert(::waitpid(child,&status,0)==child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
+    assert(std::filesystem::file_size(incomplete)<64);
+  }
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    assert(verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+    auto unrelated=*receipt;
+    unrelated.path=directory/"incomplete.g2p";
+    assert(!verify_gro2_prefix_checkpoint_v1(unrelated,wal));
+    {
+      std::fstream file(checkpoint,std::ios::binary|std::ios::in|std::ios::out);
+      file.seekp(4);
+      file.put(1);
+      file.flush();
+      assert(file && !verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+      file.seekp(4);
+      file.put(0);
+      file.flush();
+      assert(file && verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+    }
+    std::filesystem::resize_file(checkpoint,63);
+    assert(!verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+  }
+  // Use a new receipt after the deliberate truncation.
+  const auto replacement_checkpoint=directory/"replaced.g2p";
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    receipt=publish_gro2_prefix_checkpoint_v1(replacement_checkpoint,wal);
+    assert(receipt && verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+  }
+  const auto old_checkpoint=directory/"old-checkpoint.g2p";
+  std::filesystem::rename(replacement_checkpoint,old_checkpoint);
+  std::filesystem::copy_file(old_checkpoint,replacement_checkpoint);
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+  }
+  std::filesystem::rename(old_checkpoint,replacement_checkpoint);
+  auto rewritten=ready;
+  ++rewritten.fields[12];
+  const auto frame=encode_gro2(rewritten);
+  assert(frame);
+  {
+    std::fstream file(source,std::ios::binary|std::ios::in|std::ios::out);
+    file.write(reinterpret_cast<const char*>(frame->data()),frame->size());
+    file.flush();
+    assert(file);
+  }
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    assert(wal.healthy() && wal.ready(ready.fields[0])->fields==rewritten.fields);
+    assert(!verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+    receipt=publish_gro2_prefix_checkpoint_v1(directory/"rewritten.g2p",wal);
+    assert(receipt && verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+  }
+  const auto moved_source=directory/"moved-during-sync.gro2";
+  const auto rejected=directory/"rejected.g2p";
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting,[&](int fd) {
+      std::filesystem::rename(source,moved_source);
+      std::filesystem::copy_file(moved_source,source);
+      return ::fsync(fd);
+    });
+    assert(wal.healthy());
+    assert(!publish_gro2_prefix_checkpoint_v1(rejected,wal));
+    assert(!std::filesystem::exists(rejected));
+  }
+  std::filesystem::rename(moved_source,source);
+  const auto old_source=directory/"old-source.gro2";
+  std::filesystem::rename(source,old_source);
+  std::filesystem::copy_file(old_source,source);
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    assert(wal.healthy());
+    assert(!verify_gro2_prefix_checkpoint_v1(*receipt,wal));
+  }
+}
+} // namespace
 
 int main() {
   char directory[]="/tmp/gtrader-gro2-wal-XXXXXX";
@@ -531,5 +696,6 @@ int main() {
                       Gro2WalOpenModeV1::RecoverExisting);
     assert(invalid.status()==Gro2WalStatusV1::Corrupt);
   }
+  verify_prefix_checkpoint(directory,ready);
   std::filesystem::remove_all(directory);
 }
