@@ -1080,7 +1080,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         }
         retained.emplace(ems::Gro2ContinuationWriterV1{
             wiring.continuation->retirement,*latest,
-            [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); }});
+            [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
+            wiring.continuation->sealed});
       }
       const auto wal_mode=config_.mode==PartitionStorageOpenModeV1::CreateNew ?
           ems::Gro2WalOpenModeV1::CreateIfMissing :
@@ -1406,9 +1407,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         correction_authority_files.insert(correction_authority_files.end(),
             {route.gro2_path,route.decision_path,route.reference_path});
         if (route.continuation) {
-          auto active=route.gro2_path;
-          active+=".g2s";
-          correction_authority_files.push_back(std::move(active));
+          correction_authority_files.push_back(ems::gro2_continuation_path_v1(
+              route.gro2_path,route.continuation->sealed.size()));
           correction_authority_files.push_back(route.continuation->store.path);
         }
       }

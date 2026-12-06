@@ -1843,11 +1843,15 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const bool recovered=scenario==WorkerFlow::OwnerRecovery ||
                          scenario==WorkerFlow::OwnerLiveRecovery;
     std::uint64_t historical_bytes{};
+    std::uint64_t active_base{};
     if (retained_continuation) {
       const auto path=config.route->gro2_path;
       std::optional<ems::Gro2WriterRetirementV1> retired;
+      std::optional<ems::Gro2RecordV1> seed;
       {
         ems::Gro2WalV1 writer(path,ems::Gro2WalOpenModeV1::RecoverExisting);
+        seed=writer.ready(86);
+        assert(seed);
         const auto prefix=ems::publish_gro2_prefix_checkpoint_v1(
             dir/"worker-retained.g2p",writer);
         assert(prefix);
@@ -1861,13 +1865,39 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         retired=ems::retire_gro2_writer_v1(*split,writer);
         assert(retired);
       }
+      ems::Gro2ContinuationChainV1 chain{*retired,{}};
+      std::optional<ems::Gro2ContinuationCutStoreReceiptV1> previous;
+      {
+        ems::Gro2WalV1 original(chain,ems::Gro2WalOpenModeV1::CreateNew);
+        previous=ems::publish_gro2_continuation_cut_store_v1(
+            dir/"worker-sealed-cut.g2c",original);
+        assert(previous);
+      }
+      {
+        ems::Gro2ContinuationCutStoreV1 store(*previous);
+        const auto latest=store.latest();
+        assert(latest);
+        ems::Gro2WalV1 original(ems::Gro2ContinuationWriterV1{*retired,*latest,
+            [&](const ems::Gro2ContinuationCutV1& cut) { return store.retain(cut); }});
+        for (std::uint64_t id=100'000;id<100'002;++id) {
+          seed->fields[0]=id;
+          seed->fields[10]=id;
+          assert(original.append_ready(*seed)==ems::Gro2ReadyStatusV1::Appended &&
+                 original.append_unknown(id)==ems::Gro2UnknownStatusV1::Appended);
+        }
+        const auto sealed=ems::seal_gro2_continuation_v1(store,original);
+        assert(sealed);
+        chain.sealed.push_back(*sealed);
+      }
       const auto cut_path=dir/"worker-retained.g2c";
       {
-        ems::Gro2WalV1 active(*retired,ems::Gro2WalOpenModeV1::CreateNew);
+        ems::Gro2WalV1 active(chain,ems::Gro2WalOpenModeV1::CreateNew);
         const auto cut=ems::publish_gro2_continuation_cut_store_v1(cut_path,active);
         assert(cut);
+        active_base=cut->initial.logical_base;
+        assert(active_base==historical_bytes+4*ems::Gro2FrameV1{}.size());
         config.route->continuation=execution_projection::PartitionRouteContinuationV1{
-            *retired,*cut};
+            *retired,*cut,chain.sealed};
       }
       if (!live) {
         const auto hidden=dir/"worker-retained.displaced.g2c";
@@ -2067,7 +2097,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         const auto& appended=second->fills().back().route.gro2;
         assert(std::filesystem::file_size(config.route->gro2_path)==historical_bytes &&
                old.unknown_offset<historical_bytes &&
-               appended.ready_offset==historical_bytes &&
+               appended.ready_offset==active_base &&
                appended.path==old.path && appended.inode==old.inode &&
                appended.device==old.device);
       }
@@ -2123,7 +2153,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       ems::Gro2ContinuationCutStoreV1 store(retained->store);
       const auto latest=store.latest();
       assert(latest && latest->active.byte_cut==2*ems::Gro2FrameV1{}.size());
-      routes=std::make_unique<ems::Gro2WalV1>(retained->retirement,*latest);
+      routes=std::make_unique<ems::Gro2WalV1>(
+          ems::Gro2ContinuationChainV1{retained->retirement,retained->sealed},*latest);
     } else {
       routes=std::make_unique<ems::Gro2WalV1>(config.route->gro2_path,
           ems::Gro2WalOpenModeV1::RecoverExisting);
@@ -2137,7 +2168,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       const auto old=routes->capture_unknown(86);
       const auto appended=routes->capture_unknown(88);
       assert(old && appended && old->unknown_offset<historical_bytes &&
-             appended->ready_offset==historical_bytes && appended->path==old->path &&
+             appended->ready_offset==active_base && appended->path==old->path &&
              appended->inode==old->inode && appended->device==old->device);
     }
     assert(!routes->ready(87) && routes->ready(88).has_value()==recovered &&

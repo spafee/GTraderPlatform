@@ -95,6 +95,7 @@ struct PartitionStorageHooksV1 {
 struct PartitionRouteContinuationV1 {
   ems::Gro2WriterRetirementV1 retirement;
   ems::Gro2ContinuationCutStoreReceiptV1 store;
+  std::vector<ems::Gro2SealedContinuationV1> sealed{};
 };
 
 struct PartitionRouteWiringV1 {

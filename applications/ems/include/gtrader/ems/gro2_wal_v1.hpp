@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sys/types.h>
 #include <vector>
 
@@ -87,7 +88,7 @@ struct Gro2WriterRetirementV1 {
   Gro2ArchiveFileIdV1 marker{};
 };
 
-// A synced prefix on a specific active segment and its G2N1 activation.
+// A synced prefix on a specific active segment and its activation marker.
 // Keep the latest cut independently for verified recovery. An empty active
 // prefix uses a zero digest.
 struct Gro2ContinuationCutV1 {
@@ -95,6 +96,23 @@ struct Gro2ContinuationCutV1 {
   std::uint64_t logical_base{};
   Gro2PrefixCutV1 active{};
 };
+
+// Seal for a full former active segment. The marker binds the exact cut.
+struct Gro2SealedContinuationV1 {
+  Gro2ContinuationCutV1 cut{};
+  Gro2ArchiveFileIdV1 marker{};
+};
+
+// Retain externally in generation order. The empty chain selects the
+// first active continuation.
+struct Gro2ContinuationChainV1 {
+  Gro2WriterRetirementV1 retirement;
+  std::vector<Gro2SealedContinuationV1> sealed;
+};
+
+// Deterministic path for a zero-based active generation.
+[[nodiscard]] std::filesystem::path gro2_continuation_path_v1(
+    std::filesystem::path source,std::size_t generation);
 
 // The non-reentrant retention callback returns success only after durably
 // retaining the cut independently of the active segment. Its store must
@@ -104,7 +122,10 @@ struct Gro2ContinuationWriterV1 {
   Gro2WriterRetirementV1 retirement;
   Gro2ContinuationCutV1 committed;
   std::function<bool(const Gro2ContinuationCutV1&)> retain;
+  std::vector<Gro2SealedContinuationV1> sealed{};
 };
+
+class Gro2ContinuationCutStoreV1;
 
 // Exclusive local lock on the original WAL. Each lease belongs to the
 // acquiring process. A forked child cannot use the lease, but its inherited
@@ -118,6 +139,8 @@ class Gro2SplitWriterLeaseV1 {
   friend class Gro2WalV1;
   friend std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
       const Gro2WriterRetirementV1&);
+  friend std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
+      const Gro2ContinuationChainV1&,const Gro2ContinuationCutStoreV1&);
 public:
   ~Gro2SplitWriterLeaseV1();
   Gro2SplitWriterLeaseV1(const Gro2SplitWriterLeaseV1&)=delete;
@@ -150,14 +173,17 @@ class Gro2WalV1 {
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   std::function<bool(const Gro2ContinuationCutV1&)> retain_cut_;
   std::unique_ptr<ActiveContinuation> continuation_;
-  Gro2WalV1(const Gro2WriterRetirementV1& retirement,Gro2WalOpenModeV1 mode,
+  Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+      std::span<const Gro2SealedContinuationV1> sealed,Gro2WalOpenModeV1 mode,
       const Gro2ContinuationCutV1* cutoff,std::function<int(int)> sync,
       std::function<ssize_t(int,const void*,std::size_t)> write);
   void open_continuation(const Gro2WriterRetirementV1& retirement,
+      std::span<const Gro2SealedContinuationV1> sealed,
       Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff);
   [[nodiscard]] bool matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
       const Gro2ArchiveFileIdV1& file) const noexcept;
-  [[nodiscard]] bool continuation_history_matches() const;
+  [[nodiscard]] bool continuation_history_matches(bool sealing) const;
+  [[nodiscard]] bool read_historical_frame(std::uint64_t offset,Gro2FrameV1& frame) const;
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
   [[nodiscard]] std::optional<Gro2ContinuationCutV1> continuation_cut_image() const noexcept;
@@ -170,7 +196,7 @@ class Gro2WalV1 {
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
-      const Gro2FrameV1* appended=nullptr) const noexcept;
+      const Gro2FrameV1* appended=nullptr,bool sealing=false) const noexcept;
   [[nodiscard]] std::optional<Gro2PrefixCutV1> capture_prefix_cut() const;
   [[nodiscard]] bool matches_prefix_cut(const Gro2PrefixCutV1& cut) const;
   friend std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
@@ -186,6 +212,8 @@ class Gro2WalV1 {
       const Gro2SplitSnapshotV1&,std::uint64_t);
   friend std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
       const Gro2SplitSnapshotV1&,Gro2WalV1&);
+  friend std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
+      const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
@@ -203,6 +231,10 @@ public:
   explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
       const Gro2ContinuationCutV1& cutoff,std::function<int(int)> sync={},
       std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Select the next generation after all sealed segments in the chain.
+  explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,Gro2WalOpenModeV1 mode);
+  explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,
+      const Gro2ContinuationCutV1& cutoff);
   // Require durable retention of the current active cut before admission
   // and before returning success from an append.
   explicit Gro2WalV1(Gro2ContinuationWriterV1 continuation,
@@ -266,6 +298,16 @@ public:
   [[nodiscard]] std::optional<Gro2ContinuationCutV1> latest() const noexcept;
   [[nodiscard]] bool retain(const Gro2ContinuationCutV1& cut);
 };
+
+// Seal a full continuation after its exact cut has been independently retained.
+// Once a seal is reserved, this writer can no longer publish new frames.
+[[nodiscard]] std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
+    const Gro2ContinuationCutStoreV1& store,Gro2WalV1& wal);
+
+// Recover a completed seal for the generation following the chain. A short
+// or missing seal cannot confer admission to a successor.
+[[nodiscard]] std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
+    const Gro2ContinuationChainV1& chain,const Gro2ContinuationCutStoreV1& store);
 
 // Cold-path operations on the serialized WAL owner. Publish requires a new
 // absolute, normalized sidecar path. The source name and the sidecar's
