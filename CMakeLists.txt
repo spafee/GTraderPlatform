@@ -431,7 +431,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_commit_gate_v1_test)
 
   add_executable(gtrader_grc2_route_outbox_v1_test
-    tests/grc2_route_outbox_v1_test.cpp)
+    tests/grc2_route_outbox_v1_test.cpp
+    tests/grc2_owner_allocation_probe.cpp)
   target_link_libraries(gtrader_grc2_route_outbox_v1_test PRIVATE
     gtrader_execution_projection_sim gtrader_gateway_sim gtrader_settlement_handoff)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

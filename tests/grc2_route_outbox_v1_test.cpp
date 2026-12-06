@@ -47,7 +47,6 @@
 #include <functional>
 #include <memory>
 #include <netinet/in.h>
-#include <new>
 #include <poll.h>
 #include <signal.h>
 #include <string_view>
@@ -100,9 +99,15 @@ static_assert(!CanSubmitCommonProof<
 static_assert(!CanSubmitCommonProof<
     const strategy_sim::TrustedPromotedDecisionReceiptV1&,
     const strategy_sim::TrustedDurableQuoteRecordReceiptV1&>);
+namespace gtrader::test {
+extern thread_local bool count_owner_allocations;
+extern thread_local std::size_t owner_allocations;
+}
+
 namespace {
-thread_local bool count_owner_allocations{};
-thread_local std::size_t owner_allocations{};
+using test::count_owner_allocations;
+using test::owner_allocations;
+
 template<class T,class Poll>
 std::optional<T> wait_for(Poll&& poll,bool yield=true) {
   const auto deadline=std::chrono::steady_clock::now()+
@@ -192,19 +197,6 @@ public:
            static_cast<ssize_t>(marker.size()));
   }
 };
-} // namespace
-
-void* operator new(std::size_t size) {
-  if (count_owner_allocations) ++owner_allocations;
-  if (void* value=std::malloc(size)) return value;
-  throw std::bad_alloc();
-}
-void operator delete(void* value) noexcept { std::free(value); }
-void operator delete(void* value,std::size_t) noexcept {
-  std::free(value);
-}
-namespace {
-
 void trade_report_wire_bytes() {
   const execution::TradeReportV1 original{
       {10,20,30,40,50,60,70},2,3,4,5,6,7,8,contracts::Side::Sell,9,-17};
