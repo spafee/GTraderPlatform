@@ -79,6 +79,9 @@ struct Gro2SplitSnapshotV1 {
   Gro2SegmentArchiveV1 archive;
   Gro2ArchiveSegmentV1 continuation{};
   std::uint64_t continuation_bytes{};
+  // Capacity of each new writable segment. Zero inherits archive.segment_frames
+  // and retains the legacy retirement binding.
+  std::size_t active_segment_frames{};
 };
 
 // Independently retained receipt for a completed retirement. The marker is
@@ -211,7 +214,7 @@ class Gro2WalV1 {
       const std::filesystem::path&,std::size_t,const Gro2PrefixCheckpointV1&,
       const Gro2WalV1&);
   friend std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
-      const std::filesystem::path&,const Gro2SegmentArchiveV1&,const Gro2WalV1&);
+      const std::filesystem::path&,const Gro2SegmentArchiveV1&,const Gro2WalV1&,std::size_t);
   friend std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
       const Gro2SplitSnapshotV1&,std::uint64_t);
   friend std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
@@ -412,6 +415,13 @@ public:
 [[nodiscard]] std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
     const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
     const Gro2WalV1& wal);
+
+// Independently limit writable continuation segments to 1 through 16384
+// frames. Zero uses the archive geometry. The frozen suffix keeps the bound
+// described above. The retirement marker binds the explicit active limit.
+[[nodiscard]] std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+    const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
+    const Gro2WalV1& wal,std::size_t active_segment_frames);
 
 // Read every archived and continuation frame under an independently held
 // receipt. Return raw Ready/Unknown evidence at the original WAL coordinates.

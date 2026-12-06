@@ -169,7 +169,7 @@ bool checkpoint_matches(int descriptor,int directory,
          same_file(descriptor,path);
 }
 
-constexpr std::size_t kMaxArchiveSegmentFrames=16384;
+constexpr std::size_t kMaxSegmentFrames=16384;
 constexpr std::size_t kArchiveHeaderBytes=80;
 constexpr std::size_t kArchiveEntryBytes=48;
 constexpr char kArchiveCatalogName[]="catalog.g2a";
@@ -190,7 +190,7 @@ bool archive_file_id_matches(const struct stat& info,
 }
 
 bool archive_shape_valid(std::size_t segment_frames,std::uint64_t byte_cut) noexcept {
-  return segment_frames>0 && segment_frames<=kMaxArchiveSegmentFrames &&
+  return segment_frames>0 && segment_frames<=kMaxSegmentFrames &&
          byte_cut>0 && byte_cut%kFrameBytes==0;
 }
 
@@ -311,8 +311,14 @@ int open_locked_retirement_source(const std::filesystem::path& path) {
 
 using WriterRetirementImage=std::array<std::uint8_t,40>;
 
+std::size_t active_frame_limit(const Gro2SplitSnapshotV1& snapshot) noexcept {
+  return snapshot.active_segment_frames ? snapshot.active_segment_frames :
+                                         snapshot.archive.segment_frames;
+}
+
 std::optional<WriterRetirementImage> writer_retirement_image(
     const Gro2SplitSnapshotV1& snapshot) {
+  if (snapshot.active_segment_frames>kMaxSegmentFrames) return std::nullopt;
   auto binding=archive_catalog(snapshot.archive);
   for (const auto* path:{&snapshot.source_path,&snapshot.archive.path,
                          &snapshot.continuation_path}) {
@@ -328,9 +334,11 @@ std::optional<WriterRetirementImage> writer_retirement_image(
   append_archive_integer(binding,snapshot.continuation_bytes);
   const auto& digest=snapshot.continuation.sha256;
   binding.insert(binding.end(),digest.begin(),digest.end());
+  const bool explicit_limit=snapshot.active_segment_frames!=0;
+  if (explicit_limit) append_archive_integer(binding,snapshot.active_segment_frames);
   std::array<std::uint8_t,32> hash;
   if (!runtime::plugin_sha256_bytes_v1(binding,hash)) return std::nullopt;
-  WriterRetirementImage image{'G','2','W','1'};
+  WriterRetirementImage image{'G','2','W',static_cast<std::uint8_t>(explicit_limit ? '2' : '1')};
   std::copy(hash.begin(),hash.end(),image.begin()+8);
   return image;
 }
@@ -377,7 +385,7 @@ using ContinuationCutRecord=std::array<std::uint8_t,kCutBodyBytes+32>;
 bool cut_shape_valid(const Gro2ContinuationCutV1& cut) noexcept {
   const auto size=cut.active.byte_cut;
   return cut.logical_base>0 && cut.logical_base%kFrameBytes==0 &&
-         size%kFrameBytes==0 && size<=kMaxArchiveSegmentFrames*kFrameBytes &&
+         size%kFrameBytes==0 && size<=kMaxSegmentFrames*kFrameBytes &&
          cut.logical_base<=std::numeric_limits<std::uint64_t>::max()-size &&
          (size>0 || cut.active.sha256==std::array<std::uint8_t,32>{});
 }
@@ -482,7 +490,7 @@ Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
       ::fstat(fd.get(),&info)!=0 || info.st_nlink!=1 ||
       !archive_file_id_matches(info,receipt_.file) || info.st_size<=0) return;
   const auto size=static_cast<std::uint64_t>(info.st_size);
-  if (size%record_size || size>(kMaxArchiveSegmentFrames+1)*record_size) return;
+  if (size%record_size || size>(kMaxSegmentFrames+1)*record_size) return;
   const auto initial=encode_cut_record(receipt_.initial);
   if (!initial) return;
   bytes_.resize(static_cast<std::size_t>(size));
@@ -1074,7 +1082,7 @@ bool visit_verified_sealed(const Gro2WriterRetirementV1& retirement,
     HistoryCustody* custody=nullptr) {
   if (sealed.empty()) return true;
   const auto& snapshot=retirement.snapshot;
-  const auto frames=snapshot.archive.segment_frames;
+  const auto frames=active_frame_limit(snapshot);
   const auto capacity=frames*kFrameBytes;
   const auto parent=snapshot.source_path.parent_path();
   const ScopedDescriptor directory(
@@ -1141,7 +1149,8 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   const auto binding=continuation_binding(*retirement_image,sealed);
   if (!binding) return;
   const auto original=snapshot.archive.source.byte_cut+snapshot.continuation_bytes;
-  const auto capacity=snapshot.archive.segment_frames*kFrameBytes;
+  const auto frames=active_frame_limit(snapshot);
+  const auto capacity=frames*kFrameBytes;
   if (sealed.size()>(std::numeric_limits<std::uint64_t>::max()-original)/capacity ||
       !visit_verified_sealed(retirement,*retirement_image,sealed,
           [](std::uint64_t,std::span<const std::uint8_t>) { return true; })) return;
@@ -1180,7 +1189,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   const auto marker_id=archive_file_id(marker_info);
   const auto active_id=archive_file_id(file_info);
   const auto activation=continuation_activation_image(*binding,
-      retirement.marker,marker_id,active_id,snapshot.archive.segment_frames,!sealed.empty());
+      retirement.marker,marker_id,active_id,frames,!sealed.empty());
   if (creating) {
     if (file_info.st_size!=0 || ::fsync(file.get())!=0 || ::fsync(directory.get())!=0 ||
         !runtime::journal_write_exact_v1(marker.get(),activation.data(),activation.size()) ||
@@ -1476,7 +1485,7 @@ Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
   if (size%record_size || size>bytes_.max_size()) return;
   bytes_.resize(static_cast<std::size_t>(size));
   if (!read_at(fd.get(),0,bytes_)) return;
-  const auto capacity=root.snapshot.archive.segment_frames*kFrameBytes;
+  const auto capacity=active_frame_limit(root.snapshot)*kFrameBytes;
   ManifestDigest prior{};
   for (std::size_t offset=0;offset<bytes_.size();offset+=record_size) {
     const auto index=offset/record_size;
@@ -1573,7 +1582,7 @@ bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
 bool Gro2ContinuationManifestV1::can_advance(const Gro2SealedContinuationV1& sealed,
     const Gro2ContinuationCutStoreReceiptV1& next) const {
   const auto index=selection_.chain.sealed.size()+1;
-  const auto capacity=selection_.chain.retirement.snapshot.archive.segment_frames*kFrameBytes;
+  const auto capacity=active_frame_limit(selection_.chain.retirement.snapshot)*kFrameBytes;
   return next.path==gro2_manifest_cut_path_v1(receipt_.path,index) &&
          manifest_successor_matches(selection_.store,sealed,next,capacity);
 }
@@ -1634,9 +1643,16 @@ bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
 std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
     const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
     const Gro2WalV1& wal) {
+  return publish_gro2_split_snapshot_v1(path,archive,wal,0);
+}
+
+std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+    const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
+    const Gro2WalV1& wal,std::size_t active_segment_frames) {
   struct stat source_before{},source_after{};
   if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
       !valid_checkpoint_path(wal.path_) ||
+      active_segment_frames>kMaxSegmentFrames ||
       !archive_shape_valid(archive.segment_frames,archive.source.byte_cut) ||
       !wal.matches_prefix_cut(archive.source) ||
       ::fstat(wal.descriptor_,&source_before)!=0) return std::nullopt;
@@ -1652,7 +1668,7 @@ std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
       !visit_verified_archive(archive,exact_source,[] { return true; }))
     return std::nullopt;
 
-  Gro2SplitSnapshotV1 receipt{wal.path_,path,archive,{},suffix.size()};
+  Gro2SplitSnapshotV1 receipt{wal.path_,path,archive,{},suffix.size(),active_segment_frames};
   if (!suffix.empty() &&
       !runtime::plugin_sha256_bytes_v1(suffix,receipt.continuation.sha256))
     return std::nullopt;

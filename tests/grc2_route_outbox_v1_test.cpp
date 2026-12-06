@@ -1399,8 +1399,9 @@ strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
 
 constexpr auto kFirstSeededRoute=10'000U;
 
-void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs) {
-  std::ofstream out(path,std::ios::binary);
+void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
+                          std::ios::openmode mode=std::ios::out) {
+  std::ofstream out(path,std::ios::binary|mode);
   for (std::size_t i=0;i<pairs;++i) {
     const auto id=kFirstSeededRoute+i;
     ems::Gro2RecordV1 ready;
@@ -1495,7 +1496,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::optional<std::size_t> history_pairs={},
                                 bool retained_continuation=false,
                                 bool revoke_frozen_correction=false,
-                                RetainedRotation rotation=RetainedRotation::Manual) {
+                                RetainedRotation rotation=RetainedRotation::Manual,
+                                std::size_t archive_segment_frames=4) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   const bool grouped_recovery=candidate_mode==CandidateMode::PromotedGroupedRecovery;
   const bool restart_between_corrections=
@@ -1754,7 +1756,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
   RouteBatchTiming timings;
-  if (history_pairs) {
+  if (history_pairs && !retained_continuation) {
     if (*history_pairs) seed_terminal_routes(config.route->gro2_path,*history_pairs);
     config.hooks.route_timing_context=&timings;
     config.hooks.route_timing=RouteBatchTiming::observe;
@@ -1854,7 +1856,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     std::uint64_t historical_bytes{};
     std::uint64_t expected_ready_offset{};
     if (retained_continuation) {
+      constexpr std::size_t active_segment_frames=4;
       const auto path=config.route->gro2_path;
+      if (history_pairs && *history_pairs)
+        seed_terminal_routes(path,*history_pairs,std::ios::app);
       std::optional<ems::Gro2WriterRetirementV1> retired;
       std::optional<ems::Gro2RecordV1> seed;
       {
@@ -1866,10 +1871,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(prefix);
         historical_bytes=prefix->cut.byte_cut;
         const auto archive=ems::publish_gro2_segment_archive_v1(
-            dir/"worker-sealed",4,*prefix,writer);
+            dir/"worker-sealed",archive_segment_frames,*prefix,writer);
         assert(archive);
-        const auto split=ems::publish_gro2_split_snapshot_v1(
-            dir/"worker-frozen.gro2",*archive,writer);
+        if (history_pairs && *history_pairs)
+          assert(archive->segments.size()>1);
+        const auto tail=dir/"worker-frozen.gro2";
+        const auto split=archive_segment_frames==active_segment_frames ?
+            ems::publish_gro2_split_snapshot_v1(tail,*archive,writer) :
+            ems::publish_gro2_split_snapshot_v1(tail,*archive,writer,active_segment_frames);
         assert(split);
         retired=ems::retire_gro2_writer_v1(*split,writer);
         assert(retired);
@@ -2218,6 +2227,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(old && appended && old->unknown_offset<historical_bytes &&
              appended->ready_offset==expected_ready_offset && appended->path==old->path &&
              appended->inode==old->inode && appended->device==old->device);
+      if (history_pairs && *history_pairs) {
+        const auto first=routes->capture_unknown(kFirstSeededRoute);
+        const auto seed_bytes=2*(*history_pairs)*ems::Gro2FrameV1{}.size();
+        assert(first && first->ready_offset==historical_bytes-seed_bytes &&
+               first->unknown_offset==first->ready_offset+ems::Gro2FrameV1{}.size());
+      }
     }
     assert(!routes->ready(87) && routes->ready(88).has_value()==recovered &&
            (routes->unknown(88)==true)==recovered);
@@ -4023,6 +4038,8 @@ int main(int argc,char** argv) {
               false,{},{},{},true,false,rotation);
         worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,
             true,{},{},{},true,false,RetainedRotation::Unknown);
+        worker_economic_route_flow(WorkerFlow::OwnerRecovery,{},CandidateMode::Historical,
+            false,{},{},128,true,false,RetainedRotation::Ready,128);
       }
     } else if (scenario=="owner-loop-live") {
       worker_economic_route_flow(WorkerFlow::OwnerLive,{},CandidateMode::Live);
