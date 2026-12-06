@@ -99,6 +99,50 @@ int main() {
     Gro2WalV1 retry(path,Gro2WalOpenModeV1::RecoverExisting);
     assert(retry.healthy() && retry.unknown(ready.fields[0])==true);
   }
+  {
+    const auto prewrite_path=std::filesystem::path(directory)/"canonical-prefix-before-write.gro2";
+    std::size_t writes{},syncs{};
+    Gro2WalV1 wal(prewrite_path,Gro2WalOpenModeV1::CreateNew,
+        [&](int fd) { ++syncs; return ::fsync(fd); },
+        [&](int fd,const void* data,std::size_t size) {
+          ++writes;
+          return ::write(fd,data,size);
+        });
+    auto next=ready;
+    ++next.fields[0];
+    ++next.fields[10];
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(wal.append_ready(next)==Gro2ReadyStatusV1::Appended);
+    const auto previous_writes=writes;
+    const auto previous_syncs=syncs;
+    const auto previous_size=std::filesystem::file_size(prewrite_path);
+    auto changed=ready;
+    ++changed.fields[12];
+    const auto canonical=encode_gro2(changed);
+    assert(canonical && decode_gro2(*canonical));
+    {
+      std::fstream file(prewrite_path,std::ios::binary|std::ios::in|std::ios::out);
+      file.write(reinterpret_cast<const char*>(canonical->data()),canonical->size());
+      file.flush();
+      assert(file);
+    }
+
+    auto fresh=next;
+    ++fresh.fields[0];
+    ++fresh.fields[10];
+    auto conflict=next;
+    ++conflict.fields[12];
+    assert(wal.append_ready(fresh)==Gro2ReadyStatusV1::Unavailable);
+    assert(wal.append_ready(next)==Gro2ReadyStatusV1::Unavailable);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Unavailable);
+    assert(wal.append_ready(conflict)==Gro2ReadyStatusV1::Unavailable);
+    assert(wal.append_unknown(next.fields[0])==Gro2UnknownStatusV1::Unavailable);
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Unavailable);
+    assert(wal.append_unknown(fresh.fields[0])==Gro2UnknownStatusV1::Unavailable);
+    assert(writes==previous_writes && syncs==previous_syncs &&
+           std::filesystem::file_size(prewrite_path)==previous_size);
+  }
   for (const auto kind:{Gro2KindV1::Ready,Gro2KindV1::Unknown}) {
     const bool unknown=kind==Gro2KindV1::Unknown;
     const auto failed_append_path=std::filesystem::path(directory)/

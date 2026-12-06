@@ -55,7 +55,8 @@ class Gro2WalV1 {
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   void recover();
-  [[nodiscard]] bool append_frame(const Gro2FrameV1& frame);
+  // Called immediately after a successful full-prefix health check.
+  [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
       const Gro2FrameV1* appended=nullptr) const noexcept;
 public:

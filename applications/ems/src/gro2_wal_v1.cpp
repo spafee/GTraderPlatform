@@ -185,8 +185,8 @@ void Gro2WalV1::recover() {
     return;
   status_=Gro2WalStatusV1::Ready;
 }
-bool Gro2WalV1::append_frame(const Gro2FrameV1& frame) {
-  const auto offset=healthy() ? ::lseek(descriptor_,0,SEEK_END) : static_cast<off_t>(-1);
+bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
+  const auto offset=::lseek(descriptor_,0,SEEK_END);
   if (offset<0 || static_cast<std::uint64_t>(offset)!=journal_bytes_.size() ||
       !write_all(descriptor_,frame,write_) || sync_(descriptor_)!=0 ||
       !bytes_match(&frame)) {
@@ -196,20 +196,25 @@ bool Gro2WalV1::append_frame(const Gro2FrameV1& frame) {
   return true;
 }
 Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
-  if (!healthy()) return Gro2ReadyStatusV1::Unavailable;
+  using Status=Gro2ReadyStatusV1;
+  if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
   const auto frame=record.kind==Gro2KindV1::Ready ? encode_gro2(record) : std::nullopt;
-  if (!frame) return Gro2ReadyStatusV1::Conflict;
   const auto plan_id=record.fields[0];
-  const auto found=entries_.find(plan_id);
-  if (found!=entries_.end())
-    return found->second.unknown_offset ? Gro2ReadyStatusV1::AlreadyUnknown :
-        (found->second.ready.version==record.version &&
-         found->second.ready.fields==record.fields) ?
-        Gro2ReadyStatusV1::Replay : Gro2ReadyStatusV1::Conflict;
   const auto risk_token=record.fields[kReadyRiskTokenField];
-  if (std::binary_search(ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token))
-    return Gro2ReadyStatusV1::Conflict;
-  if (!append_frame(*frame)) return Gro2ReadyStatusV1::IoError;
+  const auto decision=[&] {
+    if (!frame) return Status::Conflict;
+    const auto found=entries_.find(plan_id);
+    if (found!=entries_.end()) {
+      if (found->second.unknown_offset) return Status::AlreadyUnknown;
+      return (found->second.ready.version==record.version &&
+              found->second.ready.fields==record.fields) ? Status::Replay : Status::Conflict;
+    }
+    return std::binary_search(ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token) ?
+        Status::Conflict : Status::Appended;
+  }();
+  if (!healthy()) return Status::Unavailable;
+  if (decision!=Status::Appended) return decision;
+  if (!append_verified_frame(*frame)) return Status::IoError;
   try {
     const auto position=std::lower_bound(
         ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token);
@@ -223,16 +228,20 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
   return Gro2ReadyStatusV1::Appended;
 }
 Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
-  if (!healthy()) return Gro2UnknownStatusV1::Unavailable;
+  using Status=Gro2UnknownStatusV1;
+  if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
   const auto found=entries_.find(plan_id);
-  if (found==entries_.end()) return Gro2UnknownStatusV1::Missing;
-  if (found->second.unknown_offset) return Gro2UnknownStatusV1::AlreadyUnknown;
+  if (found==entries_.end() || found->second.unknown_offset) {
+    const auto decision=found==entries_.end() ? Status::Missing : Status::AlreadyUnknown;
+    return healthy() ? decision : Status::Unavailable;
+  }
   Gro2RecordV1 record;
   record.kind=Gro2KindV1::Unknown;
   record.version=found->second.ready.version;
   record.fields[0]=plan_id;
   const auto frame=encode_gro2(record);
-  if (!frame || !append_frame(*frame)) {
+  if (!healthy()) return Status::Unavailable;
+  if (!frame || !append_verified_frame(*frame)) {
     status_=Gro2WalStatusV1::IoError;
     return Gro2UnknownStatusV1::IoError;
   }
