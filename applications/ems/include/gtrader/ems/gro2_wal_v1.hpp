@@ -341,6 +341,12 @@ class Gro2ContinuationManifestV1 {
   int descriptor_{-1};
   pid_t owner_pid_{};
   bool failed_{};
+  [[nodiscard]] bool can_advance(const Gro2SealedContinuationV1& sealed,
+      const Gro2ContinuationCutStoreReceiptV1& next) const;
+  // The caller holds both cut-store leases and has verified the seal and successor WAL.
+  [[nodiscard]] bool commit_successor(Gro2ContinuationManifestSelectionV1 updated,
+      const Gro2ContinuationCutStoreV1& previous_store,
+      const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal);
 public:
   Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
                             Gro2WriterRetirementV1 retirement);

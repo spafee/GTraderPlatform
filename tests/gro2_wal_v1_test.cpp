@@ -6,7 +6,10 @@
 #include <cassert>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -15,6 +18,7 @@
 #include <utility>
 #include <poll.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -23,6 +27,35 @@ using namespace gtrader::ems;
 namespace {
 thread_local bool reject_next_allocation{};
 thread_local std::size_t allocations_before_rejection{};
+struct ArchiveReadProbe {
+  dev_t device{};
+  ino_t inode{};
+  std::size_t bytes{};
+};
+thread_local std::optional<ArchiveReadProbe> archive_reads;
+}
+
+extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offset) {
+  using Read=ssize_t (*)(int,void*,std::size_t,off_t);
+  static const Read read=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"pread");
+    Read result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  if (!read) {
+    errno=ENOSYS;
+    return -1;
+  }
+  const auto result=read(descriptor,buffer,size,offset);
+  if (result>0 && archive_reads) {
+    struct stat file{};
+    if (::fstat(descriptor,&file)==0 &&
+        file.st_dev==archive_reads->device && file.st_ino==archive_reads->inode)
+      archive_reads->bytes+=static_cast<std::size_t>(result);
+  }
+  return result;
 }
 
 void* operator new(std::size_t bytes) {
@@ -1402,7 +1435,14 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   assert(publisher>=0);
   if (publisher==0) {
     Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    struct stat original{};
+    assert(::stat((root/"archive"/"0.gro2").c_str(),&original)==0);
+    archive_reads=ArchiveReadProbe{original.st_dev,original.st_ino,0};
     if (!manifest.recover_interrupted_rotation()) ::_exit(2);
+    const auto bytes=archive_reads->bytes;
+    archive_reads.reset();
+    std::fprintf(stderr,"rotation archive frames read: %zu\n",bytes/frame_bytes);
+    assert(bytes>=2*frame_bytes && bytes<=12*frame_bytes);
     ::kill(::getpid(),SIGKILL);
     ::_exit(3);
   }
