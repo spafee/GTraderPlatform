@@ -577,8 +577,9 @@ Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
   }
 }
 
-Gro2WalV1::Gro2WalV1(Gro2ContinuationWriterV1 continuation)
-    :Gro2WalV1(continuation.retirement,continuation.committed) {
+Gro2WalV1::Gro2WalV1(Gro2ContinuationWriterV1 continuation,
+                     std::function<int(int)> sync)
+    :Gro2WalV1(continuation.retirement,continuation.committed,std::move(sync)) {
   if (status_!=Gro2WalStatusV1::Ready) return;
   retain_cut_=std::move(continuation.retain);
   if (!retain_current_cut()) {

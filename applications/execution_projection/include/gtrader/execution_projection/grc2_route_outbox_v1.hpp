@@ -120,7 +120,8 @@ public:
       const market_reference::TrustedMarketReferenceCutV1& reference,
       const strategy_sim::DurableQuoteDecisionV1& decisions,
       const execution_flow::DurableSourceManifestV1& manifest,
-      const execution_flow::DurableIngressSourceRegistry& registry);
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      std::function<int(int)> sync={});
   // GRO2 with candidate proofs supplied by the active QD1 writer.
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -131,6 +132,14 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       ems::Gro2WalOpenModeV1 mode=ems::Gro2WalOpenModeV1::CreateNew);
+  Grc2RouteOutboxV1(ems::Gro2ContinuationWriterV1 continuation,
+      std::filesystem::path grc2_path,
+      execution::ExecutionIngressJournal& ingress,
+      trading_sim::Grc2TransitionAnchorV1& anchor,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      Grc2LiveCandidateSourceV1 live_candidates,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept {
     return candidate_source_active() && wal_.healthy();
   }
