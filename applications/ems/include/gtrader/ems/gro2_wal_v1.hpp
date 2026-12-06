@@ -155,6 +155,7 @@ public:
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
   struct ActiveContinuation;
+  struct HistoricalFrameCapture;
   struct Entry {
     Gro2RecordV1 ready;
     std::uint64_t ready_offset{};
@@ -182,8 +183,8 @@ class Gro2WalV1 {
       Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff);
   [[nodiscard]] bool matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
       const Gro2ArchiveFileIdV1& file) const noexcept;
-  [[nodiscard]] bool continuation_history_matches(bool sealing) const;
-  [[nodiscard]] bool read_historical_frame(std::uint64_t offset,Gro2FrameV1& frame) const;
+  [[nodiscard]] bool continuation_history_matches(bool sealing,
+      HistoricalFrameCapture* historical) const;
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
   [[nodiscard]] std::optional<Gro2ContinuationCutV1> continuation_cut_image() const noexcept;
@@ -198,7 +199,8 @@ class Gro2WalV1 {
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
-      const Gro2FrameV1* appended=nullptr,bool sealing=false) const noexcept;
+      const Gro2FrameV1* appended=nullptr,bool sealing=false,
+      HistoricalFrameCapture* historical=nullptr) const noexcept;
   [[nodiscard]] std::optional<Gro2PrefixCutV1> capture_prefix_cut() const;
   [[nodiscard]] bool matches_prefix_cut(const Gro2PrefixCutV1& cut) const;
   friend std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(

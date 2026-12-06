@@ -34,6 +34,14 @@ struct ArchiveReadProbe {
   std::size_t bytes{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
+struct HistoryMutationProbe {
+  dev_t device;
+  ino_t inode;
+  std::size_t remaining_marker_reads;
+  int target;
+  std::uint8_t byte;
+};
+thread_local std::optional<HistoryMutationProbe> change_history;
 }
 
 extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offset) {
@@ -50,11 +58,17 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
     return -1;
   }
   const auto result=read(descriptor,buffer,size,offset);
-  if (result>0 && archive_reads) {
+  if (result>0 && (archive_reads || change_history)) {
     struct stat file{};
-    if (::fstat(descriptor,&file)==0 &&
-        file.st_dev==archive_reads->device && file.st_ino==archive_reads->inode)
-      archive_reads->bytes+=static_cast<std::size_t>(result);
+    if (::fstat(descriptor,&file)==0) {
+      if (archive_reads && file.st_dev==archive_reads->device &&
+          file.st_ino==archive_reads->inode)
+        archive_reads->bytes+=static_cast<std::size_t>(result);
+      if (change_history && file.st_dev==change_history->device &&
+          file.st_ino==change_history->inode && change_history->remaining_marker_reads &&
+          --change_history->remaining_marker_reads==0)
+        assert(::pwrite(change_history->target,&change_history->byte,1,16)==1);
+    }
   }
   return result;
 }
@@ -1122,22 +1136,32 @@ void verify_mutable_continuation_faults(const std::filesystem::path& directory,
         return result;
       });
       assert(writer.healthy());
+      struct stat original_source{};
+      assert(::stat(receipt.snapshot.source_path.c_str(),&original_source)==0);
+      archive_reads=ArchiveReadProbe{original_source.st_dev,original_source.st_ino,0};
       const auto evidence=writer.capture_unknown(ready.fields[0]);
       assert(evidence && evidence->ready_offset==0 &&
              evidence->unknown_offset==Gro2FrameV1{}.size() &&
              evidence->path==root/"source.gro2");
+      assert(archive_reads->bytes==2*static_cast<std::size_t>(original_source.st_size));
+      archive_reads.reset();
       fail_sync=true;
+      assert(!writer.capture_unknown(ready.fields[0]) && writer.healthy());
       assert(!writer.capture_continuation_cut() && writer.healthy());
       fail_sync=false;
-      disturb=true;
-      assert(!writer.capture_continuation_cut() && !writer.healthy());
-      disturb=false;
-      {
+      const auto restore_history=[&] {
+        disturb=false;
         std::fstream file(historical,std::ios::binary|std::ios::in|std::ios::out);
         file.put(original);
         file.flush();
         assert(file && writer.healthy());
-      }
+      };
+      disturb=true;
+      assert(!writer.capture_unknown(ready.fields[0]) && !writer.healthy());
+      restore_history();
+      disturb=true;
+      assert(!writer.capture_continuation_cut() && !writer.healthy());
+      restore_history();
       disturb=true;
       assert(writer.append_ready(next)==Gro2ReadyStatusV1::IoError &&
              writer.status()==Gro2WalStatusV1::IoError && !writer.healthy());
@@ -1396,9 +1420,37 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   {
     Gro2WalV1 next(chain,Gro2WalOpenModeV1::CreateNew);
     assert(next.healthy());
+    struct stat sealed{};
+    const auto sealed_path=gro2_continuation_path_v1(source,0);
+    assert(::stat(sealed_path.c_str(),&sealed)==0);
+    archive_reads=ArchiveReadProbe{sealed.st_dev,sealed.st_ino,0};
     const auto captured=next.capture_unknown(ready.fields[0]);
+    Gro2RecordV1 expected_unknown;
+    expected_unknown.kind=Gro2KindV1::Unknown;
+    expected_unknown.version=ready.version;
+    expected_unknown.fields[0]=ready.fields[0];
     assert(captured && captured->ready_offset==0 &&
-           captured->unknown_offset==frame_bytes && captured->path==source);
+           captured->unknown_offset==frame_bytes && captured->path==source &&
+           captured->unknown.kind==expected_unknown.kind &&
+           captured->unknown.version==expected_unknown.version &&
+           captured->unknown.fields==expected_unknown.fields);
+    assert(archive_reads->bytes==4*frame_bytes);
+    archive_reads.reset();
+
+    // Change a sealed data file during the outer marker reread. The inner
+    // sealed verification has already read and checked this file.
+    struct stat outer_marker{};
+    assert(::stat((root/"source.gro2.g2w").c_str(),&outer_marker)==0);
+    const auto sealed_fd=::open(sealed_path.c_str(),O_RDWR|O_CLOEXEC);
+    std::uint8_t saved{};
+    assert(sealed_fd>=0 && ::pread(sealed_fd,&saved,1,16)==1);
+    change_history=HistoryMutationProbe{outer_marker.st_dev,outer_marker.st_ino,
+        4,sealed_fd,static_cast<std::uint8_t>(saved^1U)};
+    assert(!next.capture_unknown(ready.fields[0]));
+    assert(change_history->remaining_marker_reads==0);
+    change_history.reset();
+    assert(::pwrite(sealed_fd,&saved,1,16)==1 && ::close(sealed_fd)==0 && next.healthy());
+
     next_store=publish_gro2_continuation_cut_store_v1(
         gro2_manifest_cut_path_v1(manifest_path,1),next);
     assert(next_store && next_store->initial.logical_base==3*frame_bytes);
