@@ -13,6 +13,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace gtrader::ems {
 namespace {
@@ -81,6 +82,7 @@ public:
   ScopedDescriptor& operator=(const ScopedDescriptor&)=delete;
   ~ScopedDescriptor() { if (fd_>=0) ::close(fd_); }
   [[nodiscard]] int get() const noexcept { return fd_; }
+  [[nodiscard]] int release() noexcept { return std::exchange(fd_,-1); }
 };
 
 bool same_identity(const struct stat& a,const struct stat& b) noexcept {
@@ -155,23 +157,24 @@ std::uint64_t segment_count(std::uint64_t byte_cut,std::size_t segment_bytes) no
   return (byte_cut-1)/segment_bytes+1;
 }
 
+void append_archive_integer(std::vector<std::uint8_t>& image,std::uint64_t value) {
+  for (int shift=56;shift>=0;shift-=8)
+    image.push_back(static_cast<std::uint8_t>(value>>shift));
+}
+
 std::vector<std::uint8_t> archive_catalog(const Gro2SegmentArchiveV1& archive) {
   std::vector<std::uint8_t> image{'G','2','A','1',0,0,0,0};
   image.reserve(kArchiveHeaderBytes+archive.segments.size()*kArchiveEntryBytes);
-  const auto append_integer=[&](std::uint64_t value) {
-    for (int shift=56;shift>=0;shift-=8)
-      image.push_back(static_cast<std::uint8_t>(value>>shift));
-  };
-  append_integer(archive.segment_frames);
-  append_integer(archive.source.device);
-  append_integer(archive.source.inode);
-  append_integer(archive.source.byte_cut);
-  append_integer(archive.segments.size());
+  append_archive_integer(image,archive.segment_frames);
+  append_archive_integer(image,archive.source.device);
+  append_archive_integer(image,archive.source.inode);
+  append_archive_integer(image,archive.source.byte_cut);
+  append_archive_integer(image,archive.segments.size());
   const auto& source_sha=archive.source.sha256;
   image.insert(image.end(),source_sha.begin(),source_sha.end());
   for (const auto& segment:archive.segments) {
-    append_integer(segment.file.device);
-    append_integer(segment.file.inode);
+    append_archive_integer(image,segment.file.device);
+    append_archive_integer(image,segment.file.inode);
     image.insert(image.end(),segment.sha256.begin(),segment.sha256.end());
   }
   return image;
@@ -229,6 +232,79 @@ bool unique_recovered_tokens(std::vector<std::uint64_t>& tokens) {
   std::sort(tokens.begin(),tokens.end());
   return std::adjacent_find(tokens.begin(),tokens.end())==tokens.end();
 }
+
+std::filesystem::path retirement_marker(std::filesystem::path path) {
+  path+=".g2w";
+  return path;
+}
+
+int open_admission_directory(const std::filesystem::path& path) {
+#ifdef __APPLE__
+  constexpr int flags=O_SEARCH|O_CLOEXEC;
+#elif defined(O_PATH)
+  constexpr int flags=O_PATH|O_DIRECTORY|O_CLOEXEC;
+#else
+  constexpr int flags=O_RDONLY|O_DIRECTORY|O_CLOEXEC;
+#endif
+  return ::open(path.c_str(),flags);
+}
+
+bool legacy_admission_open(int directory,const std::filesystem::path& marker,
+    Gro2WalStatusV1& status) noexcept {
+  struct stat info{};
+  if (::fstatat(directory,marker.c_str(),&info,AT_SYMLINK_NOFOLLOW)==0) {
+    status=Gro2WalStatusV1::Retired;
+    return false;
+  }
+  // This lookup names a single entry. An overlong basename cannot be
+  // created by the retirement publisher on this filesystem either.
+  return errno==ENOENT || errno==ENAMETOOLONG;
+}
+
+int open_locked_retirement_source(const std::filesystem::path& path) {
+  ScopedDescriptor source(::open(path.c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  if (source.get()<0 || !same_file(source.get(),path) ||
+      ::flock(source.get(),LOCK_EX|LOCK_NB)!=0) return -1;
+  return source.release();
+}
+
+using WriterRetirementImage=std::array<std::uint8_t,40>;
+
+std::optional<WriterRetirementImage> writer_retirement_image(
+    const Gro2SplitSnapshotV1& snapshot) {
+  auto binding=archive_catalog(snapshot.archive);
+  for (const auto* path:{&snapshot.source_path,&snapshot.archive.path,
+                         &snapshot.continuation_path}) {
+    const auto& bytes=path->native();
+    append_archive_integer(binding,bytes.size());
+    binding.insert(binding.end(),bytes.begin(),bytes.end());
+  }
+  for (const auto& file:{snapshot.archive.directory,snapshot.archive.catalog,
+                         snapshot.continuation.file}) {
+    append_archive_integer(binding,file.device);
+    append_archive_integer(binding,file.inode);
+  }
+  append_archive_integer(binding,snapshot.continuation_bytes);
+  const auto& digest=snapshot.continuation.sha256;
+  binding.insert(binding.end(),digest.begin(),digest.end());
+  std::array<std::uint8_t,32> hash;
+  if (!runtime::plugin_sha256_bytes_v1(binding,hash)) return std::nullopt;
+  WriterRetirementImage image{'G','2','W','1'};
+  std::copy(hash.begin(),hash.end(),image.begin()+8);
+  return image;
+}
+
+bool retirement_marker_matches(int directory,const std::filesystem::path& name,
+    const std::filesystem::path& parent,const Gro2ArchiveFileIdV1& id,
+    const WriterRetirementImage& expected) {
+  WriterRetirementImage bytes{};
+  struct stat marker{},opened_parent{},named_parent{};
+  return read_archive_file(directory,name.c_str(),id,bytes,marker,
+      [&](std::span<const std::uint8_t>) { return bytes==expected; }) &&
+      ::fstat(directory,&opened_parent)==0 && ::stat(parent.c_str(),&named_parent)==0 &&
+      same_identity(opened_parent,named_parent) &&
+      archive_entry_matches(directory,name.c_str(),marker);
+}
 } // namespace
 
 Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
@@ -238,31 +314,49 @@ Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
      sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
      write_(write ? std::move(write) :
             std::function<ssize_t(int,const void*,std::size_t)>(::write)) {
-  bool created=false;
-  if (mode==Gro2WalOpenModeV1::CreateIfMissing ||
-      mode==Gro2WalOpenModeV1::CreateNew) {
-    descriptor_=::open(path_.c_str(),
-                       O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (descriptor_>=0) created=true;
-    else if (errno!=EEXIST || mode==Gro2WalOpenModeV1::CreateNew) return;
-  }
-  if (descriptor_<0)
-    descriptor_=::open(path_.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
-  if (descriptor_<0) {
-    if (errno==ENOENT) status_=Gro2WalStatusV1::Missing;
-    return;
-  }
-  if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
-    status_=errno==EWOULDBLOCK ? Gro2WalStatusV1::WriterBusy :
-                                Gro2WalStatusV1::IoError;
-    return;
-  }
   try {
-    if (!same_file(descriptor_,path_) || (created && !sync_parent(path_)))
+    if (path_.native().find('\0')!=std::filesystem::path::string_type::npos) return;
+    const auto name=path_.filename();
+    // An empty basename does not name a WAL file.
+    if (name.empty()) return;
+    const auto parent=path_.has_parent_path() ? path_.parent_path() : std::filesystem::path(".");
+    const ScopedDescriptor directory(open_admission_directory(parent));
+    if (directory.get()<0) {
+      if (errno==ENOENT && mode==Gro2WalOpenModeV1::RecoverExisting)
+        status_=Gro2WalStatusV1::Missing;
       return;
+    }
+    const auto marker=retirement_marker(name);
+    if (!legacy_admission_open(directory.get(),marker,status_)) return;
+    bool created=false;
+    if (mode==Gro2WalOpenModeV1::CreateIfMissing ||
+        mode==Gro2WalOpenModeV1::CreateNew) {
+      descriptor_=::openat(directory.get(),name.c_str(),
+                           O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+      if (descriptor_>=0) created=true;
+      else if (errno!=EEXIST || mode==Gro2WalOpenModeV1::CreateNew) return;
+    }
+    if (descriptor_<0)
+      descriptor_=::openat(directory.get(),name.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+    if (descriptor_<0) {
+      if (errno==ENOENT) status_=Gro2WalStatusV1::Missing;
+      return;
+    }
+    if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
+      status_=errno==EWOULDBLOCK ? Gro2WalStatusV1::WriterBusy :
+                                  Gro2WalStatusV1::IoError;
+      return;
+    }
+    if (!same_file(descriptor_,path_)) return;
+    if (!legacy_admission_open(directory.get(),marker,status_)) {
+      ::close(descriptor_);
+      descriptor_=-1;
+      return;
+    }
+    if (created && !sync_parent(path_)) return;
     recover();
   } catch (...) {
-    ::close(descriptor_);
+    if (descriptor_>=0) ::close(descriptor_);
     descriptor_=-1;
     status_=Gro2WalStatusV1::IoError;
   }
@@ -517,6 +611,29 @@ bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
          ::lstat(path.c_str(),&named)==0 && S_ISREG(named.st_mode) &&
          same_snapshot(snapshot,named);
 }
+
+bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source) {
+  const auto cut=snapshot.archive.source.byte_cut;
+  const auto tail=snapshot.continuation_bytes;
+  if (!archive_shape_valid(snapshot.archive.segment_frames,cut) ||
+      tail>snapshot.archive.segment_frames*kFrameBytes ||
+      cut>std::numeric_limits<std::uint64_t>::max()-tail) return false;
+  struct stat before{},after{};
+  if (!same_file(source,snapshot.source_path) ||
+      ::fstat(source,&before)!=0 || before.st_size<0 || before.st_nlink!=1 ||
+      static_cast<std::uint64_t>(before.st_size)!=cut+tail ||
+      archive_file_id(before).device!=snapshot.archive.source.device ||
+      archive_file_id(before).inode!=snapshot.archive.source.inode) return false;
+  std::vector<std::uint8_t> buffer(snapshot.archive.segment_frames*kFrameBytes);
+  const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
+    const auto bytes=std::span(buffer).first(part.size());
+    return read_at(source,offset,bytes) &&
+           std::equal(bytes.begin(),bytes.end(),part.begin());
+  };
+  return visit_verified_split(snapshot,exact_source,[] { return true; }) &&
+         same_file(source,snapshot.source_path) && ::fstat(source,&after)==0 &&
+         same_snapshot(before,after) && after.st_nlink==1;
+}
 } // namespace
 
 bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
@@ -562,6 +679,120 @@ std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
       !wal.path_identity_matches() || ::fstat(wal.descriptor_,&source_after)!=0 ||
       !same_snapshot(source_before,source_after)) return std::nullopt;
   return receipt;
+}
+
+std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
+    const Gro2SplitSnapshotV1& snapshot,Gro2WalV1& wal) {
+  const auto& source_path=snapshot.source_path;
+  const auto source=wal.descriptor_;
+  struct stat before{},after{};
+  if (runtime::HotPathIoScopeV1::active() || source_path!=wal.path_ ||
+      !valid_checkpoint_path(source_path) || !wal.healthy() ||
+      ::fstat(source,&before)!=0 || !split_matches_locked_source(snapshot,source) ||
+      wal.sync_(source)!=0) return std::nullopt;
+
+  const auto image=writer_retirement_image(snapshot);
+  if (!image) return std::nullopt;
+  Gro2WriterRetirementV1 receipt{snapshot,{}};
+  const auto parent=source_path.parent_path();
+  const ScopedDescriptor directory(
+      ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return std::nullopt;
+  const auto name=retirement_marker(source_path.filename());
+  const ScopedDescriptor file(::openat(directory.get(),name.c_str(),
+      O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+  if (file.get()<0) {
+    if (errno==EEXIST) wal.status_=Gro2WalStatusV1::Retired;
+    return std::nullopt;
+  }
+  // Presence alone denies legacy admission, including a partial marker.
+  wal.status_=Gro2WalStatusV1::Retired;
+  struct stat marker{};
+  // Persist the empty intent before modifying its contents. If this sync
+  // fails, its current presence still denies admission without a receipt.
+  if (::fsync(file.get())!=0 || ::fsync(directory.get())!=0 ||
+      !runtime::journal_write_exact_v1(file.get(),image->data(),image->size()) ||
+      ::fchmod(file.get(),0400)!=0 || ::fsync(file.get())!=0 ||
+      ::fstat(file.get(),&marker)!=0) return std::nullopt;
+  receipt.marker=archive_file_id(marker);
+  if (!split_matches_locked_source(snapshot,source) ||
+      !retirement_marker_matches(directory.get(),name,parent,receipt.marker,*image) ||
+      !wal.path_identity_matches() || ::fstat(source,&after)!=0 ||
+      !same_snapshot(before,after))
+    return std::nullopt;
+  return receipt;
+}
+
+std::optional<Gro2WriterRetirementV1> recover_gro2_writer_retirement_v1(
+    const Gro2SplitSnapshotV1& snapshot) {
+  const auto& source_path=snapshot.source_path;
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(source_path))
+    return std::nullopt;
+  const ScopedDescriptor source(open_locked_retirement_source(source_path));
+  struct stat before{},after{},marker{};
+  if (source.get()<0 || ::fstat(source.get(),&before)!=0) return std::nullopt;
+
+  const auto image=writer_retirement_image(snapshot);
+  if (!image) return std::nullopt;
+  const auto parent=source_path.parent_path();
+  const ScopedDescriptor directory(
+      ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return std::nullopt;
+  const auto name=retirement_marker(source_path.filename());
+  const ScopedDescriptor file(::openat(directory.get(),name.c_str(),
+      O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  if (file.get()<0 || ::fstat(file.get(),&marker)!=0 ||
+      !S_ISREG(marker.st_mode)) return std::nullopt;
+  const auto id=archive_file_id(marker);
+  if (!retirement_marker_matches(directory.get(),name,parent,id,*image) ||
+      !split_matches_locked_source(snapshot,source.get()) ||
+      ::fsync(source.get())!=0 || ::fsync(file.get())!=0 || ::fsync(directory.get())!=0 ||
+      !retirement_marker_matches(directory.get(),name,parent,id,*image) ||
+      !same_file(source.get(),source_path) || ::fstat(source.get(),&after)!=0 ||
+      !same_snapshot(before,after)) return std::nullopt;
+  return Gro2WriterRetirementV1{snapshot,id};
+}
+
+Gro2SplitWriterLeaseV1::Gro2SplitWriterLeaseV1(
+    std::filesystem::path source_path,int descriptor)
+    :source_path_(std::move(source_path)),descriptor_(descriptor),owner_pid_(::getpid()) {}
+
+Gro2SplitWriterLeaseV1::~Gro2SplitWriterLeaseV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+
+Gro2SplitWriterLeaseV1::Gro2SplitWriterLeaseV1(Gro2SplitWriterLeaseV1&& other) noexcept
+    :source_path_(std::move(other.source_path_)),
+     descriptor_(std::exchange(other.descriptor_,-1)),owner_pid_(other.owner_pid_) {}
+
+bool Gro2SplitWriterLeaseV1::owns_writer_lock() const noexcept {
+  return owner_pid_==::getpid() && same_file(descriptor_,source_path_);
+}
+
+std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
+    const Gro2WriterRetirementV1& receipt) {
+  const auto& source_path=receipt.snapshot.source_path;
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(source_path))
+    return std::nullopt;
+  ScopedDescriptor source(open_locked_retirement_source(source_path));
+  struct stat before{},after{};
+  if (source.get()<0 || ::fstat(source.get(),&before)!=0) return std::nullopt;
+
+  const auto image=writer_retirement_image(receipt.snapshot);
+  if (!image) return std::nullopt;
+  const auto parent=source_path.parent_path();
+  const ScopedDescriptor directory(
+      ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return std::nullopt;
+  const auto name=retirement_marker(source_path.filename());
+  if (!retirement_marker_matches(directory.get(),name,parent,receipt.marker,*image) ||
+      !split_matches_locked_source(receipt.snapshot,source.get()) ||
+      !retirement_marker_matches(directory.get(),name,parent,receipt.marker,*image) ||
+      !same_file(source.get(),source_path) || ::fstat(source.get(),&after)!=0 ||
+      !same_snapshot(before,after)) return std::nullopt;
+  Gro2SplitWriterLeaseV1 lease(source_path,source.get());
+  (void)source.release();
+  return lease;
 }
 
 bool Gro2WalV1::index_recovered_record(const Gro2RecordV1& record,

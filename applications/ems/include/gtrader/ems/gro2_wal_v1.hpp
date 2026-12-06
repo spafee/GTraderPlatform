@@ -17,7 +17,7 @@ enum class Gro2WalOpenModeV1 : std::uint8_t {
   CreateIfMissing,RecoverExisting,CreateNew
 };
 enum class Gro2WalStatusV1 : std::uint8_t {
-  Ready,Missing,WriterBusy,Corrupt,UncertainTail,IoError
+  Ready,Missing,WriterBusy,Corrupt,UncertainTail,IoError,Retired
 };
 enum class Gro2ReadyStatusV1 : std::uint8_t {
   Appended,Replay,AlreadyUnknown,Conflict,Unavailable,IoError
@@ -79,6 +79,34 @@ struct Gro2SplitSnapshotV1 {
   std::uint64_t continuation_bytes{};
 };
 
+// Independently retained receipt for a completed retirement. The marker is
+// stored at the original WAL name with a .g2w suffix.
+struct Gro2WriterRetirementV1 {
+  Gro2SplitSnapshotV1 snapshot;
+  Gro2ArchiveFileIdV1 marker{};
+};
+
+// Exclusive local lock on the original WAL. Each lease belongs to the
+// acquiring process. A forked child cannot use the lease, but its inherited
+// descriptor can keep the lock until it closes the descriptor or exits.
+class Gro2SplitWriterLeaseV1 {
+  std::filesystem::path source_path_;
+  int descriptor_{-1};
+  pid_t owner_pid_{};
+
+  Gro2SplitWriterLeaseV1(std::filesystem::path source_path,int descriptor);
+  friend std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
+      const Gro2WriterRetirementV1&);
+public:
+  ~Gro2SplitWriterLeaseV1();
+  Gro2SplitWriterLeaseV1(const Gro2SplitWriterLeaseV1&)=delete;
+  Gro2SplitWriterLeaseV1& operator=(const Gro2SplitWriterLeaseV1&)=delete;
+  Gro2SplitWriterLeaseV1(Gro2SplitWriterLeaseV1&& other) noexcept;
+  Gro2SplitWriterLeaseV1& operator=(Gro2SplitWriterLeaseV1&&)=delete;
+
+  [[nodiscard]] bool owns_writer_lock() const noexcept;
+};
+
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
@@ -119,6 +147,8 @@ class Gro2WalV1 {
       const std::filesystem::path&,const Gro2SegmentArchiveV1&,const Gro2WalV1&);
   friend std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
       const Gro2SplitSnapshotV1&,std::uint64_t);
+  friend std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
+      const Gro2SplitSnapshotV1&,Gro2WalV1&);
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
@@ -186,5 +216,24 @@ public:
 // receipt. Return raw Ready/Unknown evidence at the original WAL coordinates.
 [[nodiscard]] std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
     const Gro2SplitSnapshotV1& snapshot,std::uint64_t plan_id);
+
+// Persist retirement on the serialized old owner at its exact split cut.
+// The original file has one stable name in a pre-existing durable directory.
+// A visible intent denies standard admission. Retirement intent is durable
+// after syncing the empty marker and its parent. A sync failure can leave
+// an indeterminate on-disk intent and yields no receipt.
+[[nodiscard]] std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
+    const Gro2SplitSnapshotV1& snapshot,Gro2WalV1& wal);
+
+// Reconstruct a completed marker receipt from a trusted split snapshot.
+// The original source and the fully matching marker are verified and synced.
+[[nodiscard]] std::optional<Gro2WriterRetirementV1> recover_gro2_writer_retirement_v1(
+    const Gro2SplitSnapshotV1& snapshot);
+
+// Lock the original WAL and verify its complete history plus the retirement
+// marker and split receipt. Keep the receipt and reserved marker in trusted
+// custody. The lease covers local cooperating writers.
+[[nodiscard]] std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
+    const Gro2WriterRetirementV1& receipt);
 
 } // namespace gtrader::ems

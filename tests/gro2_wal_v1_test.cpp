@@ -12,6 +12,7 @@
 #include <iterator>
 #include <new>
 #include <utility>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,10 +21,17 @@ using namespace gtrader::ems;
 
 namespace {
 thread_local bool reject_next_allocation{};
+thread_local std::size_t allocations_before_rejection{};
 }
 
 void* operator new(std::size_t bytes) {
-  if (std::exchange(reject_next_allocation,false)) throw std::bad_alloc();
+  if (reject_next_allocation) {
+    if (allocations_before_rejection==0) {
+      reject_next_allocation=false;
+      throw std::bad_alloc();
+    }
+    --allocations_before_rejection;
+  }
   if (auto* memory=std::malloc(bytes ? bytes : 1)) return memory;
   throw std::bad_alloc();
 }
@@ -519,6 +527,270 @@ void verify_split_history(const std::filesystem::path& directory,
   }
 }
 
+void verify_writer_retirement(const std::filesystem::path& directory,
+                              const Gro2RecordV1& ready) {
+  const auto source=directory/"retirement-source.gro2";
+  const auto marker=directory/"retirement-source.gro2.g2w";
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  std::optional<Gro2WriterRetirementV1> receipt;
+  std::optional<Gro2SplitSnapshotV1> stale;
+  {
+    Gro2WalV1 wal(source);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(
+        directory/"retirement-source.g2p",wal);
+    if (!checkpoint) {
+      const std::array<std::uint8_t,1> probe{1};
+      std::array<std::uint8_t,32> digest;
+      assert(!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest));
+      return;
+    }
+    const auto archive=publish_gro2_segment_archive_v1(
+        directory/"retirement-parts",2,*checkpoint,wal);
+    assert(archive);
+    stale=publish_gro2_split_snapshot_v1(directory/"retirement-stale.gro2",*archive,wal);
+    assert(stale && wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(!retire_gro2_writer_v1(*stale,wal) && !std::filesystem::exists(marker));
+    const auto split=publish_gro2_split_snapshot_v1(
+        directory/"retirement-continuation.gro2",*archive,wal);
+    assert(split);
+    const auto alias=directory/"retirement-alias.gro2";
+    std::filesystem::create_hard_link(source,alias);
+    assert(!retire_gro2_writer_v1(*split,wal) && !std::filesystem::exists(marker));
+    assert(std::filesystem::remove(alias));
+    {
+      gtrader::runtime::HotPathIoScopeV1 guard;
+      assert(!retire_gro2_writer_v1(*split,wal));
+    }
+    receipt=retire_gro2_writer_v1(*split,wal);
+    assert(receipt && wal.status()==Gro2WalStatusV1::Retired &&
+           std::filesystem::file_size(marker)==40);
+    assert(!wal.healthy() && wal.append_ready(ready)==Gro2ReadyStatusV1::Unavailable &&
+           wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Unavailable);
+    assert(!acquire_gro2_split_writer_v1(*receipt));
+    Gro2WalV1 blocked(source,Gro2WalOpenModeV1::RecoverExisting);
+    assert(blocked.status()==Gro2WalStatusV1::Retired);
+  }
+  const auto read_source=[&] {
+    std::ifstream file(source,std::ios::binary);
+    assert(file);
+    return std::vector<char>(std::istreambuf_iterator<char>(file),{});
+  };
+  const auto original=read_source();
+  assert(original.size()==2*frame_bytes);
+  for (const auto mode:{Gro2WalOpenModeV1::CreateIfMissing,
+                       Gro2WalOpenModeV1::CreateNew,
+                       Gro2WalOpenModeV1::RecoverExisting}) {
+    Gro2WalV1 blocked(source,mode);
+    assert(blocked.status()==Gro2WalStatusV1::Retired);
+  }
+  auto wrong_receipt=*receipt;
+  wrong_receipt.snapshot=*stale;
+  assert(!acquire_gro2_split_writer_v1(wrong_receipt));
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    assert(!acquire_gro2_split_writer_v1(*receipt));
+  }
+  int witness[2]{};
+  assert(::pipe(witness)==0);
+  const pid_t owner=::fork();
+  assert(owner>=0);
+  if (owner==0) {
+    ::close(witness[0]);
+    const auto lease=acquire_gro2_split_writer_v1(*receipt);
+    if (!lease || !lease->owns_writer_lock()) ::_exit(2);
+    const char okay='L';
+    if (::write(witness[1],&okay,1)!=1) ::_exit(3);
+    for (;;) ::pause();
+  }
+  ::close(witness[1]);
+  struct pollfd readable{witness[0],POLLIN,0};
+  char acquired{};
+  const bool witnessed=::poll(&readable,1,10000)==1 && (readable.revents&POLLIN) &&
+      ::read(witness[0],&acquired,1)==1 && acquired=='L';
+  ::close(witness[0]);
+  const bool denied=witnessed && !acquire_gro2_split_writer_v1(*receipt);
+  const auto killed=::kill(owner,SIGKILL);
+  int status{};
+  const auto reaped=::waitpid(owner,&status,0);
+  assert(witnessed && denied && killed==0 && reaped==owner &&
+         WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  const auto recovered_receipt=recover_gro2_writer_retirement_v1(receipt->snapshot);
+  assert(recovered_receipt && recovered_receipt->marker.device==receipt->marker.device &&
+         recovered_receipt->marker.inode==receipt->marker.inode);
+  {
+    const auto recovered=acquire_gro2_split_writer_v1(*recovered_receipt);
+    assert(recovered && recovered->owns_writer_lock());
+    const pid_t inherited=::fork();
+    assert(inherited>=0);
+    if (inherited==0) ::_exit(recovered->owns_writer_lock() ? 5 : 0);
+    assert(::waitpid(inherited,&status,0)==inherited && WIFEXITED(status) &&
+           WEXITSTATUS(status)==0);
+  }
+  const auto displaced=directory/"retirement-displaced.gro2";
+  std::filesystem::rename(source,displaced);
+  {
+    Gro2WalV1 blocked(source);
+    assert(blocked.status()==Gro2WalStatusV1::Retired &&
+           !std::filesystem::exists(source));
+    assert(!acquire_gro2_split_writer_v1(*receipt));
+  }
+  std::filesystem::rename(displaced,source);
+  {
+    std::fstream file(source,std::ios::binary|std::ios::in|std::ios::out);
+    file.put(static_cast<char>(original.front()^1));
+    file.flush();
+    assert(file && !acquire_gro2_split_writer_v1(*receipt));
+    assert(!recover_gro2_writer_retirement_v1(receipt->snapshot));
+    file.seekp(0);
+    file.put(original.front());
+    file.flush();
+    assert(file && acquire_gro2_split_writer_v1(*receipt));
+  }
+  std::filesystem::permissions(marker,std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+  {
+    std::fstream file(marker,std::ios::binary|std::ios::in|std::ios::out);
+    file.put('X');
+    file.flush();
+    assert(file && !acquire_gro2_split_writer_v1(*receipt) &&
+           !recover_gro2_writer_retirement_v1(receipt->snapshot));
+    file.seekp(0);
+    file.put('G');
+    file.flush();
+    assert(file && acquire_gro2_split_writer_v1(*receipt));
+  }
+  std::filesystem::resize_file(marker,12);
+  assert(!acquire_gro2_split_writer_v1(*receipt) &&
+         !recover_gro2_writer_retirement_v1(receipt->snapshot) &&
+         read_source()==original);
+  Gro2WalV1 blocked(source);
+  assert(blocked.status()==Gro2WalStatusV1::Retired);
+}
+
+void verify_unreturned_retirement(const std::filesystem::path& directory,
+                                  const Gro2RecordV1& ready) {
+  const auto source=directory/"unreturned-retirement.gro2";
+  const auto marker=directory/"unreturned-retirement.gro2.g2w";
+  const auto active=directory/"unreturned-continuation.gro2";
+  bool disturb=false;
+  char first{};
+  std::optional<Gro2SplitSnapshotV1> split;
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::CreateNew,[&](int fd) {
+      const auto synced=::fsync(fd);
+      if (synced==0 && disturb) {
+        std::fstream file(active,std::ios::binary|std::ios::in|std::ios::out);
+        file.put(static_cast<char>(first^1));
+        file.flush();
+        assert(file);
+        disturb=false;
+      }
+      return synced;
+    });
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(
+        directory/"unreturned-retirement.g2p",wal);
+    if (!checkpoint) {
+      const std::array<std::uint8_t,1> probe{1};
+      std::array<std::uint8_t,32> digest;
+      assert(!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest));
+      return;
+    }
+    const auto archive=publish_gro2_segment_archive_v1(
+        directory/"unreturned-parts",2,*checkpoint,wal);
+    assert(archive && wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    split=publish_gro2_split_snapshot_v1(active,*archive,wal);
+    assert(split);
+    std::filesystem::permissions(active,std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+    {
+      std::ifstream file(active,std::ios::binary);
+      file.get(first);
+      assert(file);
+    }
+    disturb=true;
+    assert(!retire_gro2_writer_v1(*split,wal) && !disturb &&
+           wal.status()==Gro2WalStatusV1::Retired &&
+           std::filesystem::file_size(marker)==40);
+  }
+  assert(!recover_gro2_writer_retirement_v1(*split));
+  {
+    std::fstream file(active,std::ios::binary|std::ios::in|std::ios::out);
+    file.put(first);
+    file.flush();
+    assert(file);
+  }
+  const auto recovered=recover_gro2_writer_retirement_v1(*split);
+  assert(recovered && acquire_gro2_split_writer_v1(*recovered));
+  Gro2WalV1 old(source);
+  assert(old.status()==Gro2WalStatusV1::Retired);
+}
+
+void verify_long_legacy_writer_name(const std::filesystem::path& directory,
+                                    const Gro2RecordV1& ready) {
+  const auto limit=::pathconf(directory.c_str(),_PC_NAME_MAX);
+  assert(limit>0);
+  const auto source=directory/std::string(static_cast<std::size_t>(limit),'b');
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::CreateNew);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+  }
+  Gro2WalV1 recovered(source,Gro2WalOpenModeV1::RecoverExisting);
+  assert(recovered.healthy() && recovered.plan_status(ready.fields[0])==Gro2PlanStatusV1::Ready);
+  auto invalid=directory.native();
+  invalid.push_back('\0');
+  invalid+="/nul-writer.gro2";
+  Gro2WalV1 rejected(std::filesystem::path(invalid),Gro2WalOpenModeV1::CreateNew);
+  assert(rejected.status()==Gro2WalStatusV1::IoError &&
+         !std::filesystem::exists(directory/"nul-writer.gro2"));
+}
+
+void verify_partial_retirement(const std::filesystem::path& directory,
+                               const Gro2RecordV1& ready) {
+  const auto source=directory/"partial-retirement-source.gro2";
+  const auto marker=directory/"partial-retirement-source.gro2.g2w";
+  std::optional<Gro2SplitSnapshotV1> split;
+  {
+    Gro2WalV1 wal(source);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(
+        directory/"partial-retirement-source.g2p",wal);
+    if (!checkpoint) {
+      const std::array<std::uint8_t,1> probe{1};
+      std::array<std::uint8_t,32> digest;
+      assert(!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest));
+      return;
+    }
+    const auto archive=publish_gro2_segment_archive_v1(
+        directory/"partial-retirement-parts",2,*checkpoint,wal);
+    assert(archive && wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    split=publish_gro2_split_snapshot_v1(
+        directory/"partial-retirement-continuation.gro2",*archive,wal);
+    assert(split);
+  }
+  const pid_t writer=::fork();
+  assert(writer>=0);
+  if (writer==0) {
+    const struct rlimit limit{12,12};
+    if (::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+        ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(2);
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    if (!wal.healthy()) ::_exit(3);
+    if (retire_gro2_writer_v1(*split,wal) ||
+        wal.status()!=Gro2WalStatusV1::Retired) ::_exit(4);
+    ::_exit(0);
+  }
+  int status{};
+  assert(::waitpid(writer,&status,0)==writer && WIFEXITED(status) &&
+         WEXITSTATUS(status)==0);
+  assert(std::filesystem::file_size(marker)<40 &&
+         std::filesystem::file_size(source)==2*Gro2FrameV1{}.size());
+  assert(!recover_gro2_writer_retirement_v1(*split));
+  Gro2WalV1 rejected(source);
+  assert(rejected.status()==Gro2WalStatusV1::Retired);
+}
+
 } // namespace
 
 int main() {
@@ -588,12 +860,29 @@ int main() {
     assert(recovered.append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
   }
   {
-    auto recovery_path=path;
-    reject_next_allocation=true;
-    Gro2WalV1 failed(std::move(recovery_path),Gro2WalOpenModeV1::RecoverExisting);
-    assert(!reject_next_allocation && failed.status()==Gro2WalStatusV1::IoError);
-    Gro2WalV1 retry(path,Gro2WalOpenModeV1::RecoverExisting);
-    assert(retry.healthy() && retry.unknown(ready.fields[0])==true);
+    // Cover both the admission lookup and the allocations made while the
+    // original writer lock is held during recovery.
+    bool reached_success=false;
+    for (std::size_t allocation=0;allocation<32;++allocation) {
+      auto recovery_path=path;
+      allocations_before_rejection=allocation;
+      reject_next_allocation=true;
+      {
+        Gro2WalV1 reopened(std::move(recovery_path),Gro2WalOpenModeV1::RecoverExisting);
+        const auto injected=!reject_next_allocation;
+        reject_next_allocation=false;
+        allocations_before_rejection=0;
+        if (!injected) {
+          assert(reopened.healthy());
+          reached_success=true;
+          break;
+        }
+        assert(reopened.status()==Gro2WalStatusV1::IoError);
+      }
+      Gro2WalV1 retry(path,Gro2WalOpenModeV1::RecoverExisting);
+      assert(retry.healthy() && retry.unknown(ready.fields[0])==true);
+    }
+    assert(reached_success);
   }
   {
     const auto prewrite_path=std::filesystem::path(directory)/"canonical-prefix-before-write.gro2";
@@ -1030,5 +1319,9 @@ int main() {
   verify_prefix_checkpoint(directory,ready);
   verify_segment_archive(directory,ready);
   verify_split_history(directory,ready);
+  verify_writer_retirement(directory,ready);
+  verify_unreturned_retirement(directory,ready);
+  verify_partial_retirement(directory,ready);
+  verify_long_legacy_writer_name(directory,ready);
   std::filesystem::remove_all(directory);
 }
