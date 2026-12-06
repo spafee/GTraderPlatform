@@ -649,6 +649,31 @@ runtime::PartitionSchedulerStatusV1 StrategyQuoteEventLoopV1::register_with(
   return scheduler.register_loop(loop_);
 }
 
+runtime::TradingApplicationStatusV1 StrategyQuoteEventLoopV1::register_with(
+    runtime::TradingApplicationHostV1& host,
+    StrategyQuoteHostCallbacksV1 callbacks) noexcept {
+  using Status=runtime::TradingApplicationStatusV1;
+  if (hosted_.producer_quiesced || !callbacks.producer_quiesced ||
+      !callbacks.report_stop) return Status::InvalidPartition;
+  const auto status=host.add(loop_,{this,
+      [](void* context) noexcept {
+        auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
+        return self.start()==StrategyQuoteStartStatusV1::Ready && self.bind_owner();
+      },
+      [](void* context) noexcept {
+        const auto& callbacks=static_cast<StrategyQuoteEventLoopV1*>(context)->hosted_;
+        return callbacks.producer_quiesced(callbacks.context);
+      },
+      [](void* context,runtime::TradingApplicationExitV1 exit) noexcept {
+        auto& self=*static_cast<StrategyQuoteEventLoopV1*>(context);
+        const auto unresolved=self.stop();
+        const auto& callbacks=self.hosted_;
+        callbacks.report_stop(callbacks.context,exit,unresolved);
+      }});
+  if (status==Status::Ok) hosted_=callbacks;
+  return status;
+}
+
 runtime::PartitionSubmitStatusV1 StrategyQuoteEventLoopV1::try_submit(
     const NormalizedTopOfBookV1& quote,std::uint64_t evaluation_time_ns) noexcept {
   using Status=runtime::PartitionSubmitStatusV1;

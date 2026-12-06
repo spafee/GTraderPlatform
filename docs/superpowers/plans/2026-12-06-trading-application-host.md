@@ -1,0 +1,75 @@
+# Trading Application Host Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Run real Strategy and causal Execution lifecycles through one public Runtime SDK host type.
+
+**Architecture:** Borrow configured loops and delegate polling to the current
+single-owner scheduler. Put startup, rollback and finalization around that
+poll in explicit cold-path operations.
+
+**Tech Stack:** C++20, CMake, CTest, GitHub Actions, Linux syscall tracing.
+
+**Spec:** [ADR-0023](../../architecture/ADR-0023-TRADING-APPLICATION-HOST.md).
+
+## Global Constraints
+
+- Use one construction thread and a maximum of 16 preconfigured partitions.
+- Preserve the event loop command and asynchronous completion budgets.
+- Run durable worker preparation and teardown outside the owner poll.
+- Preserve Safe mode ACK, Unknown and replay boundaries.
+- Use offline fixtures, installed SDK consumers and the four hosted configurations.
+
+## Review Focus
+
+- A failed preparation opened a worker. Task 1 checks that cleanup covers the failed attempt and the earlier participants.
+- A result is still pending when stop is requested. Task 1 checks that finalization remains unavailable until the result drains.
+- A producer is still submitting when its owner faults. Task 1 checks
+  that finalization waits for producer quiescence before cleanup.
+- An application needs to consume an output while stopping. Task 2 checks that Strategy can take the pending output before finalization.
+- A worker fails in one partition. Tasks 1 and 2 check the second partition still has bounded progress.
+- An execution replay follows a route with a durable Unknown. Task 3 checks the original restart and economic assertions on the hosted path.
+
+### Task 1: Runtime lifecycle
+
+**Files:** `runtime/include/gtrader/runtime/trading_application_host_v1.hpp`,
+`runtime/src/trading_application_host_v1.cpp`,
+`runtime/tests/trading_application_host_v1_test.cpp`,
+`runtime/CMakeLists.txt` and event loop private validation.
+
+**Interfaces:** `TradingApplicationHostV1::add(loop, lifecycle)`, `start()`,
+`run(samples)`, `request_stop()`, `finish()` and `state()`. Each
+partition contributes preparation, producer-quiescence and cleanup callbacks.
+
+- [x] Add the standalone tests for duplicate registration, readiness,
+  reverse rollback, pending completion, peer fault and wrong-owner use.
+- [x] Confirm the new test fails to build with the public API absent.
+- [x] Implement the bounded lifecycle and existing scheduler delegation.
+- [x] Run the standalone suite and check the installed SDK header and target.
+
+### Task 2: Strategy consumer
+
+**Files:** `applications/strategy_sim` owner API/implementation and
+`tests/strategy_quote_event_loop_v1_test.cpp`.
+
+- [x] Replace the test's private lifecycle orchestration with a call to
+  the real Strategy owner registration API for the public host.
+- [x] Bind producers after the host starts. Cover the slow worker,
+  pending output, peer failure and replay with the installed SDK.
+- [ ] Recheck command and completion owner tracing and its injected control.
+
+### Task 3: Causal Execution consumer and acceptance
+
+**Files:** the causal Execution owner API/implementation,
+`tests/grc2_route_outbox_v1_test.cpp` and the current SDK CI workflow.
+
+- [x] Move simulated storage and Gateway readiness, existing recovery
+  checks and owner binding behind host registration callbacks.
+- [x] Complete the first non-economic source cut before admitting a fresh
+  Execution producer. Verify the recovered-source gate on recovered startup.
+- [x] Run existing economic, restart and route-state assertions through
+  the hosted consumer. Keep worker stop dependent on a confirmed drain
+  or an explicitly reported fault.
+- [x] Verify both consumers in a clean install of the Runtime SDK.
+- [ ] Record the fixed-load, queue, latency and owner trace results and run
+  exact-head four-configuration CI. Publish a reviewed Draft PR.

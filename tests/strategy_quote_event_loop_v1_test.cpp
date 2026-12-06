@@ -1,5 +1,6 @@
 #include <gtrader/strategy_sim/strategy_quote_event_loop_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
+#include <gtrader/runtime/trading_application_host_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -145,36 +146,106 @@ int main() {
   constexpr std::size_t first_prefix_bytes=2*276;
   const auto trace=std::getenv("GTRADER_SPSC_TRACE_WINDOW");
   const bool scheduled_trace=trace && std::string_view(trace)=="scheduled_strategy_owner";
-  if (trace && (scheduled_trace || std::string_view(trace)=="strategy_owner")) {
+  const auto run_hosted_strategy=[&](Mode mode) {
+    using HostStatus=runtime::TradingApplicationStatusV1;
+    using HostState=runtime::TradingApplicationStateV1;
+    using HostExit=runtime::TradingApplicationExitV1;
+    struct Lifecycle {
+      bool producer_quiesced{};
+      std::optional<HostExit> exit;
+      std::optional<StrategyQuoteUnresolvedV1> unresolved;
+    } lifecycle;
+    const auto hosted_path=dir/"hosted-decision.gqd";
+    std::atomic<bool> hold_sync{},sync_waiting{};
+    const bool slow_worker=mode==Mode::CreateNew && !scheduled_trace;
+    std::function<int(int)> sync;
+    if (slow_worker) sync=[&](int fd) {
+      if (hold_sync.load(std::memory_order_acquire)) {
+        sync_waiting.store(true,std::memory_order_release);
+        hold_sync.wait(true,std::memory_order_acquire);
+      }
+      return ::fsync(fd);
+    };
+    StrategyQuoteEventLoopV1 loop(hosted_path,config,reference_path,
+        mode,cut,2,std::move(sync));
+    assert(loop.enable_fresh_candidates(proof_budget));
+    runtime::TradingApplicationHostV1 host(1);
+    assert(loop.register_with(host,{&lifecycle,
+        [](void* context) noexcept {
+          return static_cast<Lifecycle*>(context)->producer_quiesced;
+        },
+        [](void* context,HostExit exit,
+           std::optional<StrategyQuoteUnresolvedV1> unresolved) noexcept {
+          auto& observation=*static_cast<Lifecycle*>(context);
+          observation.exit=exit;
+          observation.unresolved=unresolved;
+        }})==HostStatus::Ok);
+    assert(host.start()==HostStatus::Ok && loop.bind_producer());
+    if (mode==Mode::RecoverExisting)
+      assert(loop.recovered_prefix().size()==1 && loop.recovered_prefix().front().quote==first);
+    hold_sync.store(slow_worker,std::memory_order_release);
+    assert(loop.try_submit(first,105)==Submit::Accepted);
+    assert(host.request_stop()==HostStatus::Ok && host.finish()==HostStatus::Pending);
+    assert(loop.try_submit(second,106)==Submit::Closed);
+    if (slow_worker) {
+      until([&] {
+        runtime::PartitionVisitV1 visit;
+        assert(host.run(std::span(&visit,1)).status==HostStatus::Ok);
+        return sync_waiting.load(std::memory_order_acquire);
+      });
+      assert(host.finish()==HostStatus::Pending && !loop.try_take());
+      hold_sync.store(false,std::memory_order_release);
+      hold_sync.notify_one();
+    }
+    const auto take_hosted=[&] {
+      std::optional<StrategyQuoteCompletionV1> result;
+      until([&] {
+        runtime::PartitionVisitV1 visit;
+        measure_allocations=true;
+        const auto run=host.run(std::span(&visit,1));
+        result=loop.try_take();
+        measure_allocations=false;
+        assert(run.status==HostStatus::Ok && run.visited==1);
+        return result.has_value();
+      });
+      return *result;
+    };
+    if (scheduled_trace) traced_candidate(true,take_hosted);
+    else {
+      const auto result=take_hosted();
+      assert(result.durability==(mode==Mode::CreateNew
+          ? Durability::Recorded : Durability::Replay));
+    }
+    until([&] {
+      if (host.state()==HostState::Drained) return true;
+      runtime::PartitionVisitV1 visit;
+      assert(host.run(std::span(&visit,1)).status==HostStatus::Ok);
+      return false;
+    });
+    assert(host.finish()==HostStatus::Pending && !lifecycle.exit);
+    lifecycle.producer_quiesced=true;
+    assert(host.finish()==HostStatus::Ok && lifecycle.exit==HostExit::Drained &&
+           !lifecycle.unresolved && allocations==0);
+  };
+  if (scheduled_trace) {
+    run_hosted_strategy(Mode::CreateNew);
+    fs::remove_all(dir);
+    return 0;
+  }
+  if (trace && std::string_view(trace)=="strategy_owner") {
     StrategyQuoteEventLoopV1 loop(decision_path,config,reference_path,
         Mode::CreateNew,cut,2);
     assert(loop.enable_fresh_candidates(proof_budget));
     assert(loop.start()==Start::Ready);
     assert(loop.bind_producer() && loop.bind_owner());
     assert(loop.try_submit(first,105)==Submit::Accepted);
-    if (scheduled_trace) {
-      runtime::InMemoryPartitionSchedulerV1 scheduler(1);
-      assert(loop.register_with(scheduler)==runtime::PartitionSchedulerStatusV1::Ready);
-      traced_candidate(true,[&] {
-        std::optional<StrategyQuoteCompletionV1> result;
-        until([&] {
-          runtime::PartitionVisitV1 visit;
-          measure_allocations=true;
-          const auto run=scheduler.run(std::span(&visit,1));
-          result=loop.try_take();
-          measure_allocations=false;
-          assert(run.status==runtime::PartitionSchedulerStatusV1::Ready && run.visited==1);
-          return result.has_value();
-        });
-        return *result;
-      });
-    } else {
-      traced_candidate(false,[&] { return take(loop); });
-    }
+    traced_candidate(false,[&] { return take(loop); });
     assert(!loop.stop() && allocations==0);
     fs::remove_all(dir);
     return 0;
   }
+  run_hosted_strategy(Mode::CreateNew);
+  run_hosted_strategy(Mode::RecoverExisting);
   {
     using Scheduler=runtime::PartitionSchedulerStatusV1;
     using Tick=runtime::EventLoopTickStatusV1;
