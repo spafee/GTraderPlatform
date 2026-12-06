@@ -1440,6 +1440,53 @@ std::optional<Gro2ContinuationManifestSelectionV1> Gro2ContinuationManifestV1::l
   return healthy() ? std::optional(selection_) : std::nullopt;
 }
 
+bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
+    const std::function<bool(std::size_t)>& allow_successor) {
+  if (!healthy()) return false;
+  const auto& chain=selection_.chain;
+  const auto& source=chain.retirement.snapshot.source_path;
+  const auto index=chain.sealed.size();
+  const auto marker=continuation_seal_path(gro2_continuation_path_v1(source,index));
+  struct stat info{};
+  if (::lstat(marker.c_str(),&info)!=0) return errno==ENOENT;
+  if (!S_ISREG(info.st_mode) || (allow_successor && !allow_successor(index+1)))
+    return false;
+
+  std::optional<Gro2SealedContinuationV1> sealed;
+  {
+    Gro2ContinuationCutStoreV1 previous(selection_.store);
+    sealed=recover_gro2_continuation_seal_v1(chain,previous);
+    if (!sealed) return false;
+  }
+  auto successor=chain;
+  successor.sealed.push_back(*sealed);
+  const auto wal_path=gro2_continuation_path_v1(source,index+1);
+  const auto cut_path=gro2_manifest_cut_path_v1(receipt_.path,index+1);
+  std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
+  {
+    const bool wal_exists=::lstat(wal_path.c_str(),&info)==0;
+    if (!wal_exists) {
+      if (errno!=ENOENT) return false;
+      if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return false;
+    }
+    Gro2WalV1 wal(successor,wal_exists ? Gro2WalOpenModeV1::RecoverExisting :
+                                       Gro2WalOpenModeV1::CreateNew);
+    const auto cut=wal.capture_continuation_cut();
+    if (!cut || cut->active.byte_cut!=0) return false;
+    if (::lstat(cut_path.c_str(),&info)==0) {
+      if (!S_ISREG(info.st_mode)) return false;
+      receipt=Gro2ContinuationCutStoreReceiptV1{cut_path,archive_file_id(info),*cut};
+      Gro2ContinuationCutStoreV1 store(*receipt);
+      if (!manifest_live_cut_matches(store,wal,*cut) || !sync_parent(cut_path))
+        return false;
+    } else {
+      if (errno!=ENOENT) return false;
+      receipt=publish_gro2_continuation_cut_store_v1(cut_path,wal);
+    }
+  }
+  return receipt && advance(*sealed,*receipt);
+}
+
 bool Gro2ContinuationManifestV1::advance(const Gro2SealedContinuationV1& sealed,
     const Gro2ContinuationCutStoreReceiptV1& next) {
   if (!healthy()) return false;

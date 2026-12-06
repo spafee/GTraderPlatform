@@ -351,6 +351,12 @@ public:
   // The selected writer still verifies the original snapshot, sealed
   // history, and active cut before recovering business records.
   [[nodiscard]] std::optional<Gro2ContinuationManifestSelectionV1> latest() const;
+  // Complete a rotation whose predecessor has a durable seal. If the
+  // selected generation remains active, leave it alone. A staged successor
+  // may be recovered only with an exact empty WAL and cut store. The
+  // caller may reject a successor index reserved by another authority.
+  [[nodiscard]] bool recover_interrupted_rotation(
+      const std::function<bool(std::size_t)>& allow_successor={});
   // Publish a verified sealed predecessor and fresh empty successor.
   // Close both cut stores and the WAL before advancing. Repeating the current
   // record confirms publication. A new writer must verify its active cut.
