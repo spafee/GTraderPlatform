@@ -91,11 +91,13 @@ struct PartitionStorageHooksV1 {
   void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,
                        PartitionRouteTimingStageV1) noexcept{};
 };
-// Both receipts come from the operator's trusted recovery configuration.
+// Use the original retirement with either an explicit cut store and sealed
+// chain or an independently retained manifest receipt.
 struct PartitionRouteContinuationV1 {
   ems::Gro2WriterRetirementV1 retirement;
   ems::Gro2ContinuationCutStoreReceiptV1 store;
   std::vector<ems::Gro2SealedContinuationV1> sealed{};
+  std::optional<ems::Gro2ContinuationManifestReceiptV1> manifest{};
 };
 
 struct PartitionRouteWiringV1 {

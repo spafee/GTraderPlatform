@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <new>
 #include <utility>
 #include <poll.h>
@@ -1263,6 +1264,12 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   const auto root=directory/"rotation";
   assert(std::filesystem::create_directory(root));
   const auto source=root/"source.gro2";
+  const auto manifest_path=root/"generations.g2m";
+  const auto first_cut_name=gro2_manifest_cut_path_v1(manifest_path,0).filename();
+  const auto last_cut_name=gro2_manifest_cut_path_v1(
+      manifest_path,std::numeric_limits<std::size_t>::max()).filename();
+  assert(first_cut_name!=last_cut_name &&
+         first_cut_name.native().size()==last_cut_name.native().size());
   const auto prepare_retired=[&](const std::filesystem::path& parent,
                                   const std::filesystem::path& path) {
     Gro2WalV1 wal(path);
@@ -1282,11 +1289,15 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   std::optional<Gro2ContinuationCutStoreReceiptV1> first_store;
   {
     Gro2WalV1 first(chain,Gro2WalOpenModeV1::CreateNew);
-    first_store=publish_gro2_continuation_cut_store_v1(root/"first.g2c",first);
+    first_store=publish_gro2_continuation_cut_store_v1(
+        gro2_manifest_cut_path_v1(manifest_path,0),first);
     assert(first_store);
     Gro2ContinuationCutStoreV1 store(*first_store);
     assert(!seal_gro2_continuation_v1(store,first) && first.healthy());
   }
+  const auto manifest_receipt=publish_gro2_continuation_manifest_v1(
+      manifest_path,*retirement,*first_store);
+  assert(manifest_receipt);
   auto later=ready;
   ++later.fields[0];
   ++later.fields[10];
@@ -1325,6 +1336,18 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(seal && seal->cut.active.byte_cut==2*frame_bytes);
     chain.sealed.push_back(*seal);
   }
+  {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.empty());
+    Gro2ContinuationCutStoreV1 store(selected->store);
+    const auto latest=store.latest();
+    assert(latest);
+    Gro2WalV1 stale(selected->chain,*latest);
+    assert(stale.status()==Gro2WalStatusV1::Retired);
+    Gro2ContinuationManifestV1 competing(*manifest_receipt,*retirement);
+    assert(!competing.latest());
+  }
   std::optional<Gro2ContinuationCutStoreReceiptV1> next_store;
   {
     Gro2WalV1 next(chain,Gro2WalOpenModeV1::CreateNew);
@@ -1332,8 +1355,34 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     const auto captured=next.capture_unknown(ready.fields[0]);
     assert(captured && captured->ready_offset==0 &&
            captured->unknown_offset==frame_bytes && captured->path==source);
-    next_store=publish_gro2_continuation_cut_store_v1(root/"next.g2c",next);
+    next_store=publish_gro2_continuation_cut_store_v1(
+        gro2_manifest_cut_path_v1(manifest_path,1),next);
     assert(next_store && next_store->initial.logical_base==3*frame_bytes);
+  }
+  {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    auto wrong=chain.sealed.back();
+    ++wrong.marker.inode;
+    assert(!manifest.advance(wrong,*next_store));
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.empty());
+  }
+  const auto publisher=::fork();
+  assert(publisher>=0);
+  if (publisher==0) {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    if (!manifest.advance(chain.sealed.back(),*next_store)) ::_exit(2);
+    ::kill(::getpid(),SIGKILL);
+    ::_exit(3);
+  }
+  assert(::waitpid(publisher,&result,0)==publisher && WIFSIGNALED(result) &&
+         WTERMSIG(result)==SIGKILL);
+  {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.size()==1 &&
+           selected->store.path==next_store->path);
+    assert(manifest.advance(chain.sealed.back(),*next_store));
   }
   auto newest=later;
   ++newest.fields[0];
@@ -1389,8 +1438,36 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     Gro2WalV1 third(chain,Gro2WalOpenModeV1::CreateNew);
     const auto prior=third.capture_unknown(later.fields[0]);
     assert(prior && prior->unknown_offset==3*frame_bytes);
-    third_store=publish_gro2_continuation_cut_store_v1(root/"third.g2c",third);
+    third_store=publish_gro2_continuation_cut_store_v1(
+        gro2_manifest_cut_path_v1(manifest_path,2),third);
     assert(third_store && third_store->initial.logical_base==5*frame_bytes);
+  }
+  const auto committed_size=std::filesystem::file_size(manifest_path);
+  const auto partial_size=static_cast<rlim_t>(committed_size+13);
+  const auto short_append=::fork();
+  assert(short_append>=0);
+  if (short_append==0) {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    const struct rlimit limit{partial_size,partial_size};
+    if (!manifest.latest() || ::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+        ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(2);
+    ::_exit(!manifest.advance(chain.sealed.back(),*third_store) && !manifest.latest() ? 0 : 3);
+  }
+  assert(::waitpid(short_append,&result,0)==short_append &&
+         WIFEXITED(result) && WEXITSTATUS(result)==0);
+  assert(std::filesystem::file_size(manifest_path)==partial_size);
+  {
+    Gro2ContinuationManifestV1 torn_manifest(*manifest_receipt,*retirement);
+    assert(!torn_manifest.latest());
+  }
+  // Restore the test fixture to exercise a separate successful publication.
+  std::filesystem::resize_file(manifest_path,committed_size);
+  {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    assert(manifest.advance(chain.sealed.back(),*third_store));
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.size()==2 &&
+           selected->store.path==third_store->path);
   }
   {
     const auto previous=gro2_continuation_path_v1(source,1);

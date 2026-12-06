@@ -471,7 +471,7 @@ std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::DurableSourceManifestV1& manifest,std::size_t capacity=2,
-    bool remove_retained_cut_before_activation=false) {
+    std::filesystem::path displace_before_activation={}) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -479,6 +479,7 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
   config.mode=PartitionStorageOpenModeV1::RecoverExisting;
   config.hooks={};
   config.route->gateway_queue=&claims;
+  const bool remove_retained_cut_before_activation=!displace_before_activation.empty();
   std::atomic<bool> pause{remove_retained_cut_before_activation},entered{};
   if (remove_retained_cut_before_activation) {
     config.hooks.pause_before_recovery_validation=&pause;
@@ -501,10 +502,9 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
   CausalRecoveryV1 recovery(state,old_gate,grc1,storage,projection,gate,
       binding,config.route->gro2_path,registry,manifest);
   std::thread invalidator;
-  std::filesystem::path cut_path,displaced;
+  std::filesystem::path displaced;
   if (remove_retained_cut_before_activation) {
-    cut_path=config.route->continuation->store.path;
-    displaced=cut_path;
+    displaced=displace_before_activation;
     displaced+=".activation-displaced";
     invalidator=std::thread([&] {
       const auto reached=wait_for<bool>([&]() -> std::optional<bool> {
@@ -512,14 +512,14 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
         return std::nullopt;
       });
       assert(reached);
-      std::filesystem::rename(cut_path,displaced);
+      std::filesystem::rename(displace_before_activation,displaced);
       pause.store(false,std::memory_order_release);
     });
   }
   const auto status=recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence);
   if (remove_retained_cut_before_activation) {
     invalidator.join();
-    std::filesystem::rename(displaced,cut_path);
+    std::filesystem::rename(displaced,displace_before_activation);
     assert(status==CausalRecoveryStatusV1::ActivationFailed && !recovery.settlement_evidence() &&
            claims.pending()==0);
     return std::nullopt;
@@ -1866,13 +1866,17 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(retired);
       }
       ems::Gro2ContinuationChainV1 chain{*retired,{}};
+      const auto generation_path=dir/"worker-retained.g2m";
       std::optional<ems::Gro2ContinuationCutStoreReceiptV1> previous;
       {
         ems::Gro2WalV1 original(chain,ems::Gro2WalOpenModeV1::CreateNew);
         previous=ems::publish_gro2_continuation_cut_store_v1(
-            dir/"worker-sealed-cut.g2c",original);
+            ems::gro2_manifest_cut_path_v1(generation_path,0),original);
         assert(previous);
       }
+      const auto generations=ems::publish_gro2_continuation_manifest_v1(
+          generation_path,*retired,*previous);
+      assert(generations);
       {
         ems::Gro2ContinuationCutStoreV1 store(*previous);
         const auto latest=store.latest();
@@ -1889,16 +1893,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(sealed);
         chain.sealed.push_back(*sealed);
       }
-      const auto cut_path=dir/"worker-retained.g2c";
+      const auto cut_path=ems::gro2_manifest_cut_path_v1(generation_path,1);
+      std::optional<ems::Gro2ContinuationCutStoreReceiptV1> cut;
       {
         ems::Gro2WalV1 active(chain,ems::Gro2WalOpenModeV1::CreateNew);
-        const auto cut=ems::publish_gro2_continuation_cut_store_v1(cut_path,active);
+        cut=ems::publish_gro2_continuation_cut_store_v1(cut_path,active);
         assert(cut);
         active_base=cut->initial.logical_base;
         assert(active_base==historical_bytes+4*ems::Gro2FrameV1{}.size());
-        config.route->continuation=execution_projection::PartitionRouteContinuationV1{
-            *retired,*cut,chain.sealed};
       }
+      {
+        ems::Gro2ContinuationManifestV1 publication(*generations,*retired);
+        assert(publication.advance(chain.sealed.back(),*cut));
+      }
+      config.route->continuation=execution_projection::PartitionRouteContinuationV1{
+          *retired,{}, {},*generations};
       if (!live) {
         const auto hidden=dir/"worker-retained.displaced.g2c";
         std::filesystem::rename(cut_path,hidden);
@@ -1909,7 +1918,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                execution_projection::PartitionStorageStartStatusV1::RouteUnavailable);
         refused.stop();
         std::filesystem::rename(hidden,cut_path);
-        assert(!recover_settlement_snapshot(config,registry,*manifest,2,true));
+        assert(!recover_settlement_snapshot(config,registry,*manifest,2,cut_path));
+        assert(!recover_settlement_snapshot(config,registry,*manifest,2,generation_path));
       }
     }
     if (resume_live) {
@@ -2150,10 +2160,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                (recovered ? 2U : ingress_committed ? 1U : 0U));
     std::optional<ems::Gro2WalV1> routes;
     if (const auto& retained=config.route->continuation) {
-      ems::Gro2ContinuationCutStoreV1 store(retained->store);
+      ems::Gro2ContinuationManifestV1 publication(*retained->manifest,retained->retirement);
+      const auto selected=publication.latest();
+      assert(selected && selected->chain.sealed.size()==1);
+      ems::Gro2ContinuationCutStoreV1 store(selected->store);
       const auto latest=store.latest();
       assert(latest && latest->active.byte_cut==2*ems::Gro2FrameV1{}.size());
-      routes.emplace(ems::Gro2ContinuationChainV1{retained->retirement,retained->sealed},*latest);
+      routes.emplace(selected->chain,*latest);
     } else {
       routes.emplace(config.route->gro2_path,ems::Gro2WalOpenModeV1::RecoverExisting);
     }

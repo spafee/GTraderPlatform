@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <span>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -392,11 +393,11 @@ std::optional<Gro2ContinuationCutV1> decode_cut_record(
   return cut;
 }
 
-bool cut_store_file_matches(int fd,const Gro2ContinuationCutStoreReceiptV1& receipt,
-                           std::span<const std::uint8_t> expected) noexcept {
+bool custodied_file_matches(int fd,const std::filesystem::path& path,
+    const Gro2ArchiveFileIdV1& id,std::span<const std::uint8_t> expected) noexcept {
   struct stat before{},after{};
-  if (!same_file(fd,receipt.path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
-      !archive_file_id_matches(before,receipt.file) ||
+  if (!same_file(fd,path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
+      !archive_file_id_matches(before,id) ||
       before.st_size!=static_cast<off_t>(expected.size())) return false;
   std::array<std::uint8_t,kVerificationBlockBytes> block;
   for (std::size_t offset=0;offset<expected.size();) {
@@ -407,7 +408,7 @@ bool cut_store_file_matches(int fd,const Gro2ContinuationCutStoreReceiptV1& rece
     offset+=size;
   }
   return ::fstat(fd,&after)==0 && same_snapshot(before,after) &&
-         same_file(fd,receipt.path);
+         same_file(fd,path);
 }
 } // namespace
 
@@ -426,7 +427,7 @@ std::optional<Gro2ContinuationCutStoreReceiptV1> publish_gro2_continuation_cut_s
   const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),*cut};
   if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
       ::fsync(fd.get())!=0 || !sync_parent(path) || !wal.healthy() ||
-      !cut_store_file_matches(fd.get(),receipt,*encoded)) return std::nullopt;
+      !custodied_file_matches(fd.get(),receipt.path,receipt.file,*encoded)) return std::nullopt;
   return receipt;
 }
 
@@ -456,7 +457,7 @@ Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
         cut->active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return;
     latest_=*cut;
   }
-  if (::fsync(fd.get())==0 && cut_store_file_matches(fd.get(),receipt_,bytes_))
+  if (::fsync(fd.get())==0 && custodied_file_matches(fd.get(),receipt_.path,receipt_.file,bytes_))
     descriptor_=fd.release();
 }
 
@@ -466,7 +467,7 @@ Gro2ContinuationCutStoreV1::~Gro2ContinuationCutStoreV1() {
 
 bool Gro2ContinuationCutStoreV1::bytes_match() const noexcept {
   return owner_pid_==::getpid() && !runtime::HotPathIoScopeV1::active() && !failed_ &&
-         cut_store_file_matches(descriptor_,receipt_,bytes_);
+         custodied_file_matches(descriptor_,receipt_.path,receipt_.file,bytes_);
 }
 
 std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const noexcept {
@@ -1229,6 +1230,252 @@ std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
                                  parent,retirement.marker,*image)) return std::nullopt;
   const auto current=store.latest();
   return current && same_cut(*cut,*current) ? std::optional(sealed) : std::nullopt;
+}
+
+namespace {
+using ManifestDigest=std::array<std::uint8_t,32>;
+constexpr std::size_t kManifestCutOffset=96;
+constexpr std::size_t kManifestSealOffset=kManifestCutOffset+ContinuationCutRecord{}.size();
+constexpr std::size_t kManifestDigestOffset=kManifestSealOffset+ContinuationSealImage{}.size();
+using ManifestRecord=std::array<std::uint8_t,kManifestDigestOffset+ManifestDigest{}.size()>;
+using ManifestRecordView=std::span<const std::uint8_t,ManifestRecord{}.size()>;
+
+std::optional<ManifestDigest> manifest_root_binding(const Gro2WriterRetirementV1& retirement) {
+  const auto& snapshot=retirement.snapshot;
+  const auto base=snapshot.archive.source.byte_cut;
+  if (!archive_shape_valid(snapshot.archive.segment_frames,base) ||
+      snapshot.continuation_bytes>snapshot.archive.segment_frames*kFrameBytes ||
+      base>std::numeric_limits<std::uint64_t>::max()-snapshot.continuation_bytes)
+    return std::nullopt;
+  const auto original=writer_retirement_image(snapshot);
+  if (!original) return std::nullopt;
+  std::vector<std::uint8_t> input(original->begin(),original->end());
+  append_archive_integer(input,retirement.marker.device);
+  append_archive_integer(input,retirement.marker.inode);
+  ManifestDigest digest;
+  if (!runtime::plugin_sha256_bytes_v1(input,digest)) return std::nullopt;
+  return digest;
+}
+
+std::uint64_t manifest_word(std::span<const std::uint8_t,8> bytes) noexcept {
+  std::uint64_t value{};
+  for (const auto byte:bytes) value=(value<<8)|byte;
+  return value;
+}
+
+bool same_manifest_file(const Gro2ArchiveFileIdV1& a,const Gro2ArchiveFileIdV1& b) noexcept {
+  return a.device==b.device && a.inode==b.inode;
+}
+
+bool same_manifest_store(const Gro2ContinuationCutStoreReceiptV1& a,
+                         const Gro2ContinuationCutStoreReceiptV1& b) noexcept {
+  return a.path==b.path && same_manifest_file(a.file,b.file) && same_cut(a.initial,b.initial);
+}
+
+bool same_manifest_seal(const Gro2SealedContinuationV1& a,
+                        const Gro2SealedContinuationV1& b) noexcept {
+  return same_manifest_file(a.marker,b.marker) && same_cut(a.cut,b.cut);
+}
+
+std::optional<ManifestRecord> manifest_record(const ManifestDigest& root,std::size_t index,
+    const ManifestDigest& prior,const Gro2ContinuationCutStoreReceiptV1& store,
+    const Gro2SealedContinuationV1* sealed) {
+  const auto cut=encode_cut_record(store.initial);
+  if (!cut) return std::nullopt;
+  ManifestRecord record{'G','2','M','1'};
+  std::copy(root.begin(),root.end(),record.begin()+8);
+  std::copy(prior.begin(),prior.end(),record.begin()+48);
+  std::size_t offset=40;
+  for (int shift=56;shift>=0;shift-=8)
+    record[offset++]=static_cast<std::uint8_t>(static_cast<std::uint64_t>(index)>>shift);
+  offset=80;
+  for (const auto value:{store.file.device,store.file.inode})
+    for (int shift=56;shift>=0;shift-=8)
+      record[offset++]=static_cast<std::uint8_t>(value>>shift);
+  std::copy(cut->begin(),cut->end(),record.begin()+kManifestCutOffset);
+  if (sealed) {
+    const auto seal=continuation_seal_image(*sealed);
+    if (!seal) return std::nullopt;
+    std::copy(seal->begin(),seal->end(),record.begin()+kManifestSealOffset);
+  }
+  ManifestDigest digest;
+  if (!runtime::plugin_sha256_bytes_v1(std::span(record).first(kManifestDigestOffset),digest))
+    return std::nullopt;
+  std::copy(digest.begin(),digest.end(),record.begin()+kManifestDigestOffset);
+  return record;
+}
+
+bool valid_manifest_genesis(const Gro2ContinuationManifestReceiptV1& receipt,
+                            const Gro2WriterRetirementV1& retirement) {
+  const auto& snapshot=retirement.snapshot;
+  return valid_checkpoint_path(receipt.path) &&
+         receipt.initial.path==gro2_manifest_cut_path_v1(receipt.path,0) &&
+         receipt.initial.initial.active.byte_cut==0 &&
+         receipt.initial.initial.logical_base==
+             snapshot.archive.source.byte_cut+snapshot.continuation_bytes;
+}
+
+bool manifest_successor_matches(const Gro2ContinuationCutStoreReceiptV1& previous,
+    const Gro2SealedContinuationV1& seal,const Gro2ContinuationCutStoreReceiptV1& next,
+    std::uint64_t capacity) noexcept {
+  const auto& cut=seal.cut;
+  return same_cut_segment(previous.initial,cut) && cut.active.byte_cut==capacity &&
+         cut.logical_base<=std::numeric_limits<std::uint64_t>::max()-capacity &&
+         next.initial.logical_base==cut.logical_base+capacity &&
+         next.initial.active.byte_cut==0 &&
+         !same_manifest_file(next.file,previous.file) &&
+         !same_manifest_file(next.initial.activation_marker,cut.activation_marker) &&
+         !same_manifest_file({next.initial.active.device,next.initial.active.inode},
+                             {cut.active.device,cut.active.inode});
+}
+
+bool manifest_live_cut_matches(const Gro2ContinuationCutStoreV1& store,const Gro2WalV1& wal,
+                               const Gro2ContinuationCutV1& expected) {
+  const auto captured=wal.capture_continuation_cut();
+  const auto retained=store.latest();
+  return captured && retained && same_cut(*captured,expected) && same_cut(*retained,expected);
+}
+} // namespace
+
+std::filesystem::path gro2_manifest_cut_path_v1(std::filesystem::path manifest_path,
+                                               std::size_t generation) {
+  constexpr std::string_view digits="0123456789abcdef";
+  std::string suffix=".0000000000000000.g2c";
+  auto value=static_cast<std::uint64_t>(generation);
+  for (std::size_t index=16;index>0;--index) {
+    suffix[index]=digits[value&0xf];
+    value>>=4;
+  }
+  manifest_path+=suffix;
+  return manifest_path;
+}
+
+std::optional<Gro2ContinuationManifestReceiptV1> publish_gro2_continuation_manifest_v1(
+    const std::filesystem::path& path,const Gro2WriterRetirementV1& retirement,
+    const Gro2ContinuationCutStoreReceiptV1& initial) {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto root=manifest_root_binding(retirement);
+  if (!root || !valid_manifest_genesis({path,{},initial},retirement)) return std::nullopt;
+  const auto encoded=manifest_record(*root,0,{},initial,nullptr);
+  if (!encoded) return std::nullopt;
+  Gro2ContinuationCutStoreV1 store(initial);
+  const auto cut=store.latest();
+  if (!cut) return std::nullopt;
+  Gro2WalV1 wal(retirement,*cut);
+  if (!manifest_live_cut_matches(store,wal,*cut)) return std::nullopt;
+  const ScopedDescriptor fd(::open(path.c_str(),
+      O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+  struct stat info{};
+  if (fd.get()<0 || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
+      ::fstat(fd.get(),&info)!=0) return std::nullopt;
+  const Gro2ContinuationManifestReceiptV1 receipt{path,archive_file_id(info),initial};
+  if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
+      ::fsync(fd.get())!=0 || !sync_parent(path) ||
+      !manifest_live_cut_matches(store,wal,*cut) ||
+      !custodied_file_matches(fd.get(),path,receipt.file,*encoded)) return std::nullopt;
+  return receipt;
+}
+
+Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
+    Gro2ContinuationManifestReceiptV1 receipt,Gro2WriterRetirementV1 retirement)
+    :receipt_(std::move(receipt)),selection_{{std::move(retirement),{}},receipt_.initial},
+     owner_pid_(::getpid()) {
+  if (runtime::HotPathIoScopeV1::active()) return;
+  const auto& root=selection_.chain.retirement;
+  const auto binding=manifest_root_binding(root);
+  if (!binding || !valid_manifest_genesis(receipt_,root)) return;
+  root_binding_=*binding;
+  ScopedDescriptor fd(::open(receipt_.path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  struct stat info{};
+  if (!same_file(fd.get(),receipt_.path) || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
+      ::fstat(fd.get(),&info)!=0 || info.st_nlink!=1 ||
+      !archive_file_id_matches(info,receipt_.file) || info.st_size<=0) return;
+  constexpr auto record_size=ManifestRecord{}.size();
+  const auto size=static_cast<std::uint64_t>(info.st_size);
+  if (size%record_size || size>bytes_.max_size()) return;
+  bytes_.resize(static_cast<std::size_t>(size));
+  if (!read_at(fd.get(),0,bytes_)) return;
+  const auto capacity=root.snapshot.archive.segment_frames*kFrameBytes;
+  ManifestDigest prior{};
+  for (std::size_t offset=0;offset<bytes_.size();offset+=record_size) {
+    const auto index=offset/record_size;
+    const ManifestRecordView image(bytes_.data()+offset,record_size);
+    std::optional<Gro2SealedContinuationV1> seal;
+    auto store=receipt_.initial;
+    if (index>0) {
+      constexpr auto cut_size=ContinuationCutRecord{}.size();
+      constexpr auto seal_cut=kManifestSealOffset+8;
+      constexpr auto seal_id=seal_cut+cut_size;
+      const auto cut=decode_cut_record(image.subspan<kManifestCutOffset,cut_size>());
+      const auto final_cut=decode_cut_record(image.subspan<seal_cut,cut_size>());
+      if (!cut || !final_cut) return;
+      const Gro2ArchiveFileIdV1 store_identity{
+          manifest_word(image.subspan<80,8>()),manifest_word(image.subspan<88,8>())};
+      const Gro2ArchiveFileIdV1 seal_identity{
+          manifest_word(image.subspan<seal_id,8>()),manifest_word(image.subspan<seal_id+8,8>())};
+      store={gro2_manifest_cut_path_v1(receipt_.path,index),store_identity,*cut};
+      seal=Gro2SealedContinuationV1{*final_cut,seal_identity};
+      if (!manifest_successor_matches(selection_.store,*seal,store,capacity)) return;
+    }
+    const auto canonical=manifest_record(root_binding_,index,prior,store,seal ? &*seal : nullptr);
+    if (!canonical || !std::equal(image.begin(),image.end(),canonical->begin())) return;
+    std::copy_n(image.begin()+kManifestDigestOffset,prior.size(),prior.begin());
+    if (seal) selection_.chain.sealed.push_back(*seal);
+    selection_.store=std::move(store);
+  }
+  if (::fsync(fd.get())==0 && custodied_file_matches(fd.get(),receipt_.path,receipt_.file,bytes_))
+    descriptor_=fd.release();
+}
+
+Gro2ContinuationManifestV1::~Gro2ContinuationManifestV1() {
+  if (descriptor_>=0) ::close(descriptor_);
+}
+
+bool Gro2ContinuationManifestV1::healthy() const noexcept {
+  return owner_pid_==::getpid() && !runtime::HotPathIoScopeV1::active() && !failed_ &&
+         custodied_file_matches(descriptor_,receipt_.path,receipt_.file,bytes_);
+}
+
+std::optional<Gro2ContinuationManifestSelectionV1> Gro2ContinuationManifestV1::latest() const {
+  return healthy() ? std::optional(selection_) : std::nullopt;
+}
+
+bool Gro2ContinuationManifestV1::advance(const Gro2SealedContinuationV1& sealed,
+    const Gro2ContinuationCutStoreReceiptV1& next) {
+  if (!healthy()) return false;
+  const auto& history=selection_.chain.sealed;
+  if (!history.empty() && same_manifest_seal(history.back(),sealed) &&
+      same_manifest_store(selection_.store,next)) return true;
+  const auto index=history.size()+1;
+  const auto capacity=selection_.chain.retirement.snapshot.archive.segment_frames*kFrameBytes;
+  if (next.path!=gro2_manifest_cut_path_v1(receipt_.path,index) ||
+      !manifest_successor_matches(selection_.store,sealed,next,capacity)) return false;
+  Gro2ContinuationCutStoreV1 previous_store(selection_.store);
+  const auto verified=recover_gro2_continuation_seal_v1(selection_.chain,previous_store);
+  if (!verified || !same_manifest_seal(sealed,*verified)) return false;
+
+  auto updated=selection_;
+  updated.chain.sealed.push_back(sealed);
+  updated.store=next;
+  Gro2ContinuationCutStoreV1 next_store(next);
+  Gro2WalV1 next_wal(updated.chain,next.initial);
+  if (!manifest_live_cut_matches(next_store,next_wal,next.initial) || !healthy()) return false;
+
+  ManifestDigest prior;
+  std::copy_n(bytes_.end()-prior.size(),prior.size(),prior.begin());
+  const auto encoded=manifest_record(root_binding_,index,prior,next,&sealed);
+  if (!encoded) return false;
+  const auto offset=static_cast<off_t>(bytes_.size());
+  bytes_.insert(bytes_.end(),encoded->begin(),encoded->end());
+  if (::lseek(descriptor_,0,SEEK_END)!=offset ||
+      !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
+      ::fsync(descriptor_)!=0 ||
+      !manifest_live_cut_matches(next_store,next_wal,next.initial) || !healthy()) {
+    failed_=true;
+    return false;
+  }
+  selection_=std::move(updated);
+  return true;
 }
 
 bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
