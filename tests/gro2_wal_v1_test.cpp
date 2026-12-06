@@ -1298,6 +1298,10 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   const auto manifest_receipt=publish_gro2_continuation_manifest_v1(
       manifest_path,*retirement,*first_store);
   assert(manifest_receipt);
+  {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    assert(manifest.recover_interrupted_rotation([](std::size_t) { return false; }));
+  }
   auto later=ready;
   ++later.fields[0];
   ++later.fields[10];
@@ -1340,6 +1344,12 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
     const auto selected=manifest.latest();
     assert(selected && selected->chain.sealed.empty());
+    const auto reserved_successor=[](std::size_t index) {
+      assert(index==1);
+      return false;
+    };
+    assert(!manifest.recover_interrupted_rotation(reserved_successor));
+    assert(!std::filesystem::exists(gro2_continuation_path_v1(source,1)));
     Gro2ContinuationCutStoreV1 store(selected->store);
     const auto latest=store.latest();
     assert(latest);
@@ -1371,7 +1381,7 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   assert(publisher>=0);
   if (publisher==0) {
     Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
-    if (!manifest.advance(chain.sealed.back(),*next_store)) ::_exit(2);
+    if (!manifest.recover_interrupted_rotation()) ::_exit(2);
     ::kill(::getpid(),SIGKILL);
     ::_exit(3);
   }
@@ -1458,7 +1468,7 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   assert(std::filesystem::file_size(manifest_path)==partial_size);
   {
     Gro2ContinuationManifestV1 torn_manifest(*manifest_receipt,*retirement);
-    assert(!torn_manifest.latest());
+    assert(!torn_manifest.recover_interrupted_rotation() && !torn_manifest.latest());
   }
   // Restore the test fixture to exercise a separate successful publication.
   std::filesystem::resize_file(manifest_path,committed_size);
@@ -1526,6 +1536,11 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(!recover_gro2_continuation_seal_v1(chain,store));
     Gro2WalV1 blocked(chain,Gro2WalOpenModeV1::RecoverExisting);
     assert(blocked.status()==Gro2WalStatusV1::Retired);
+  }
+  {
+    Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
+    assert(!manifest.recover_interrupted_rotation());
+    assert(!std::filesystem::exists(gro2_continuation_path_v1(source,3)));
   }
   assert(std::filesystem::file_size(source)==frame_bytes);
   {

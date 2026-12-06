@@ -970,13 +970,39 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     std::filesystem::path active_cut_path;
     std::size_t active_generation{};
     std::unique_ptr<Grc2RouteOutboxV1> route_outbox;
+    std::function<int(int)> route_sync;
     const auto cut_store_current=[&] {
-      return (!route_generation_manifest || route_generation_manifest->healthy()) &&
+      return (!route_generation_manifest ||
+              (route_generation_manifest->healthy() && route_cut_store)) &&
              (!route_cut_store || route_cut_store->latest().has_value());
     };
     const auto retained_route_current=[&] {
-      return !route_cut_store ||
+      return (!route_generation_manifest && !route_cut_store) ||
           (cut_store_current() && route_outbox && route_outbox->healthy());
+    };
+    const auto valid_retained_path=[&](const std::filesystem::path& path) {
+      return valid_route_control_path(config_,path) &&
+             path!=manifest_.path() && path!=registry_.path();
+    };
+    const auto next_retained_paths_valid=[&](std::size_t generation) {
+      const auto& route=*config_.route;
+      return valid_retained_path(ems::gro2_continuation_path_v1(
+                 route.gro2_path,generation)) &&
+             valid_retained_path(ems::gro2_manifest_cut_path_v1(
+                 route.continuation->manifest->path,generation));
+    };
+    const auto open_retained=[&](ems::Gro2ContinuationManifestSelectionV1 selected)
+        -> std::optional<ems::Gro2ContinuationWriterV1> {
+      if (!valid_retained_path(selected.store.path)) return std::nullopt;
+      auto* store=&route_cut_store.emplace(selected.store);
+      const auto latest=store->latest();
+      if (!latest) return std::nullopt;
+      active_cut_path=std::move(selected.store.path);
+      active_generation=selected.chain.sealed.size();
+      return ems::Gro2ContinuationWriterV1{
+          std::move(selected.chain.retirement),*latest,
+          [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
+          std::move(selected.chain.sealed)};
     };
     if (config_.route) {
       const auto& wiring=*config_.route;
@@ -1105,26 +1131,25 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         };
         if (const auto& manifest=continuation->manifest) {
           route_generation_manifest.emplace(*manifest,continuation->retirement);
+          const auto previous=route_generation_manifest->latest();
+          if (!previous || !valid_retained_path(previous->store.path) ||
+              !route_generation_manifest->recover_interrupted_rotation(
+                  next_retained_paths_valid)) {
+            unavailable();
+            return;
+          }
           auto current=route_generation_manifest->latest();
-          if (!current || !valid_route_control_path(config_,current->store.path) ||
-              current->store.path==manifest_.path() || current->store.path==registry_.path()) {
+          if (!current) {
             unavailable();
             return;
           }
           selected=std::move(*current);
         }
-        auto* store=&route_cut_store.emplace(selected.store);
-        const auto latest=store->latest();
-        if (!latest) {
+        retained=open_retained(std::move(selected));
+        if (!retained) {
           unavailable();
           return;
         }
-        active_cut_path=selected.store.path;
-        active_generation=selected.chain.sealed.size();
-        retained.emplace(ems::Gro2ContinuationWriterV1{
-            std::move(selected.chain.retirement),*latest,
-            [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
-            std::move(selected.chain.sealed)});
       }
       const auto wal_mode=config_.mode==PartitionStorageOpenModeV1::CreateNew ?
           ems::Gro2WalOpenModeV1::CreateIfMissing :
@@ -1148,7 +1173,6 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
               std::move(candidates),manifest_,registry_,wal_mode);
       } else {
-        std::function<int(int)> route_sync;
         if (config_.hooks.route_timing) {
           route_sync=[this](int fd) noexcept {
             const auto& hooks=config_.hooks;
@@ -1170,11 +1194,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (retained)
           route_outbox=std::make_unique<Grc2RouteOutboxV1>(
               std::move(*retained),config_.grc2_path,ingress,*anchor,
-              *route_reference,*route_decisions,manifest_,registry_,std::move(route_sync));
+              *route_reference,*route_decisions,manifest_,registry_,route_sync);
         else
           route_outbox=std::make_unique<Grc2RouteOutboxV1>(
               wiring.gro2_path,config_.grc2_path,ingress,*anchor,
-              *route_reference,*route_decisions,manifest_,registry_,wal_mode,std::move(route_sync));
+              *route_reference,*route_decisions,manifest_,registry_,wal_mode,route_sync);
       }
       if (!route_outbox->healthy() || !cut_store_current() ||
           !route_outbox->read_recovery_history()) {
@@ -1421,6 +1445,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       }
     }
     std::vector<std::filesystem::path> correction_authority_files;
+    std::optional<std::size_t> active_route_authority_index;
     CausalCorrectionEvidenceV1 durable_corrections;
     for (const auto index:correction_indices) {
       if (const auto& publication=recovered_correction_resolved_[index]
@@ -1450,6 +1475,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         correction_authority_files.insert(correction_authority_files.end(),
             {route.gro2_path,route.decision_path,route.reference_path});
         if (route.continuation) {
+          active_route_authority_index=correction_authority_files.size();
           correction_authority_files.push_back(ems::gro2_continuation_path_v1(
               route.gro2_path,active_generation));
           correction_authority_files.push_back(active_cut_path);
@@ -1471,6 +1497,36 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             route.common_approval_paths.begin(),route.common_approval_paths.end());
       }
     }
+    const auto rotate_route=[&] {
+      if (!cut_store_current() || !next_retained_paths_valid(active_generation+1))
+        return false;
+      const auto& route=*config_.route;
+      const auto next_cut=ems::gro2_manifest_cut_path_v1(
+          route.continuation->manifest->path,active_generation+1);
+      struct stat info{};
+      if (::lstat(next_cut.c_str(),&info)==0 || errno!=ENOENT ||
+          !ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_))
+        return false;
+      route_outbox->wal_.reset();
+      route_cut_store.reset();
+
+      if (!route_generation_manifest->recover_interrupted_rotation()) return false;
+      auto selected=route_generation_manifest->latest();
+      if (!selected || selected->chain.sealed.size()!=active_generation+1) return false;
+      auto writer=open_retained(std::move(*selected));
+      if (!writer) return false;
+      route_outbox->wal_.emplace(std::move(*writer),route_sync);
+      if (!retained_route_current()) return false;
+      if (active_route_authority_index) {
+        const auto index=*active_route_authority_index;
+        correction_authority_files[index]=ems::gro2_continuation_path_v1(
+            route.gro2_path,active_generation);
+        correction_authority_files[index+1]=active_cut_path;
+      }
+      return true;
+    };
+    if (route_generation_manifest) route_outbox->rotate_for_claim_=rotate_route;
+
     std::vector<struct stat> before_correction_check(correction_authority_files.size());
     std::vector<struct stat> active_route_stamps(correction_authority_files.size());
     std::function<bool()> active_ingress_current;
@@ -1890,23 +1946,28 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!route_outbox || !request.route_permit || !config_.route) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
-          const auto result=request.fenced_common_candidate ?
-              route_outbox->enqueue_fenced_common_plugin_ready(request.id,
-                  *request.route_permit,request.candidate_index,
-                  request.expected_session) :
-              request.common_candidate && request.raw_candidate ?
-              route_outbox->enqueue_common_plugin_ready(request.id,
-                  *request.route_permit,request.candidate_index,
-                  request.expected_session,*request.common_candidate,
-                  *request.raw_candidate) :
-              request.promoted_candidate && request.raw_candidate ?
-              route_outbox->enqueue_promoted_ready(request.id,
-                  *request.route_permit,request.candidate_index,
-                  request.expected_session,*request.promoted_candidate,
-                  *request.raw_candidate) :
-              route_outbox->enqueue_ready(request.id,*request.route_permit,
-                  request.candidate_index,request.expected_session,
-                  request.live_candidate ? &*request.live_candidate : nullptr);
+          const auto enqueue=[&] {
+            return request.fenced_common_candidate ?
+                route_outbox->enqueue_fenced_common_plugin_ready(request.id,
+                    *request.route_permit,request.candidate_index,
+                    request.expected_session) :
+                request.common_candidate && request.raw_candidate ?
+                route_outbox->enqueue_common_plugin_ready(request.id,
+                    *request.route_permit,request.candidate_index,
+                    request.expected_session,*request.common_candidate,
+                    *request.raw_candidate) :
+                request.promoted_candidate && request.raw_candidate ?
+                route_outbox->enqueue_promoted_ready(request.id,
+                    *request.route_permit,request.candidate_index,
+                    request.expected_session,*request.promoted_candidate,
+                    *request.raw_candidate) :
+                route_outbox->enqueue_ready(request.id,*request.route_permit,
+                    request.candidate_index,request.expected_session,
+                    request.live_candidate ? &*request.live_candidate : nullptr);
+          };
+          auto result=enqueue();
+          if (result==ems::Gro2ReadyStatusV1::SegmentFull && route_generation_manifest)
+            result=rotate_route() ? enqueue() : ems::Gro2ReadyStatusV1::IoError;
           done.status=result==ems::Gro2ReadyStatusV1::Appended ||
                               result==ems::Gro2ReadyStatusV1::Replay ?
               PartitionStorageCompletionStatusV1::RouteReady :

@@ -49,7 +49,9 @@ class Grc2RouteOutboxV1 {
   std::optional<Grc2LiveCandidateSourceV1> live_candidates_;
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
-  ems::Gro2WalV1 wal_;
+  std::optional<ems::Gro2WalV1> wal_;
+  // Installed by the storage worker for a manifest-backed continuation.
+  std::function<bool()> rotate_for_claim_;
   std::uint64_t recovery_source_sequence_{};
   std::optional<strategy_sim::RecoveredQuoteHistoryViewV1> recovery_history_;
   std::optional<strategy_sim::RecoveredPluginDecisionHistoryViewV1>
@@ -141,7 +143,7 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept {
-    return candidate_source_active() && wal_.healthy();
+    return candidate_source_active() && wal_ && wal_->healthy();
   }
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
@@ -168,9 +170,9 @@ public:
       ems::GatewayClaimQueueV1& gateway_queue,
       const std::function<bool()>& verify_publication_authority={});
   [[nodiscard]] std::optional<ems::Gro2RecordV1> ready(
-      std::uint64_t plan_id) const { return wal_.ready(plan_id); }
+      std::uint64_t plan_id) const { return wal_ ? wal_->ready(plan_id) : std::nullopt; }
   [[nodiscard]] std::optional<bool> unknown(
-      std::uint64_t plan_id) const { return wal_.unknown(plan_id); }
+      std::uint64_t plan_id) const { return wal_ ? wal_->unknown(plan_id) : std::nullopt; }
   // Persisted route binding for background Ingress resolution only. It
   // never authorizes a fresh Gateway claim.
   [[nodiscard]] std::optional<ems::RoutePlanV1>

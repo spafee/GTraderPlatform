@@ -450,6 +450,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-revoked-handoff)
   add_test(NAME owner_causal_execution_loop_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
+  add_test(NAME gro2_worker_auto_rotation_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-auto-rotation)
   add_test(NAME causal_settlement_wrong_session_v1
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME causal_settlement_live_qd1_v1
