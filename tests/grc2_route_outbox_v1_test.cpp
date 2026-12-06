@@ -806,6 +806,7 @@ decltype(auto) with_group_submission(runtime::TradingApplicationHostGroupV1& gro
 
 void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
     runtime::TradingApplicationOwnerTicketV1 original_ticket,
+    runtime::TradingApplicationOwnerTicketV1 execution_ticket,
     const HostGroupStrategyRestart& recovery,const std::filesystem::path& decision_path,
     const std::filesystem::path& reference_path,
     const strategy_sim::NormalizedTopOfBookV1& original_quote,
@@ -821,12 +822,15 @@ void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
     std::uint64_t original_intent;
     std::atomic<std::size_t> completed{};
     std::atomic<bool> producer_detached{};
+    std::atomic<bool> configuration_entered{},configure_allowed{};
     std::optional<Exit> exit{};
     std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved{};
   } owner{loop,original_intent};
-  const auto prepared=group.restart_owner(1,{&owner,
+  const auto requested=group.request_owner_restart(1,{&owner,
       [](void* context,runtime::TradingApplicationHostV1& host) noexcept {
         auto& owner=*static_cast<RestartedStrategy*>(context);
+        owner.configuration_entered.store(true,std::memory_order_release);
+        owner.configure_allowed.wait(false,std::memory_order_acquire);
         return owner.loop.register_with(host,{context,
             [](void* context) noexcept {
               return static_cast<RestartedStrategy*>(context)->producer_detached.load(
@@ -854,6 +858,19 @@ void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
           owner.completed.store(sequence,std::memory_order_release);
         }
       }});
+  assert(requested==Status::Ok && wait_for<bool>([&]() -> std::optional<bool> {
+    if (owner.configuration_entered.load(std::memory_order_acquire)) return true;
+    return {};
+  }));
+  assert(group.finish_owner_restart(1)==Status::Pending && !group.owner_submission_ticket(1) &&
+         !group.try_begin_submission(original_ticket) && group.owner_submission_ticket(0) &&
+         group.try_begin_submission(execution_ticket));
+  owner.configure_allowed.store(true,std::memory_order_release);
+  owner.configure_allowed.notify_one();
+  const auto prepared=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=group.finish_owner_restart(1);
+    return status==Status::Pending ? std::nullopt : std::optional{status};
+  });
   assert(prepared==Status::Ok && !group.owner_accepting_submissions(original_ticket) &&
          !group.owner_accepting_submissions(1) && group.owner_accepting_submissions(0));
   const auto ticket=group.owner_submission_ticket(1);
@@ -1305,7 +1322,7 @@ void owner_group_cross_domain_flow(
     assert(submit_execution(commands.back())==Submit::Accepted);
     await(execution.execution_pending);
     std::filesystem::rename(displaced,decision_path);
-    restart_group_strategy(group,*original_ticket,*restart,decision_path,
+    restart_group_strategy(group,*original_ticket,*execution_ticket,*restart,decision_path,
         config.route->reference_path,quote,next_quote,peer.first_intent);
     assert(group.request_owner_stop(0)==Status::Ok);
   } else {

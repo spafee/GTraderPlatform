@@ -15,7 +15,7 @@ enum class TradingApplicationStateV1 : std::uint8_t {
 
 enum class TradingApplicationStatusV1 : std::uint8_t {
   Ok,WrongThread,Busy,WrongState,InvalidConfig,InvalidPartition,Duplicate,
-  Full,StartFailed,Pending,PartitionFaulted
+  Full,StartFailed,Pending,PartitionFaulted,Cancelled
 };
 
 enum class TradingApplicationExitV1 : std::uint8_t {

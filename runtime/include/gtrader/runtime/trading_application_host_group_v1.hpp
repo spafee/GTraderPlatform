@@ -55,7 +55,9 @@ public:
 // Each owner retains the ADR-0023 Host lifecycle.
 class TradingApplicationHostGroupV1 {
   enum class Phase : std::uint8_t {Launch,Configure,Prepare,Run,Abort,Stop};
-  enum class RestartPhase : std::uint8_t {Preparing,Prepared,Released};
+  enum class RestartPhase : std::uint8_t {
+    Idle,Preparing,Prepared,Released,CancelRequested,Failed,Cancelled
+  };
   static constexpr std::size_t kCapacity=16;
   static constexpr std::uint64_t kInFlightMask=(std::uint64_t{1}<<16)-1;
   static constexpr std::uint64_t kAdmissionOpen=kInFlightMask+1;
@@ -76,7 +78,7 @@ class TradingApplicationHostGroupV1 {
     // High bits identify the generation, followed by the open bit and the
     // count of admitted operations. One CAS admits an operation or loses to stop.
     std::atomic<std::uint64_t> admission{};
-    std::atomic<RestartPhase> restart_phase{RestartPhase::Preparing};
+    std::atomic<RestartPhase> restart_phase{RestartPhase::Idle};
     std::atomic<bool> fault_observed{};
     std::thread thread;
   };
@@ -95,6 +97,9 @@ class TradingApplicationHostGroupV1 {
   [[nodiscard]] TradingApplicationStatusV1 configuration_status() const noexcept;
   [[nodiscard]] TradingApplicationStatusV1 run_owner(Owner& owner,bool restarting) noexcept;
   void owner_main(std::size_t owner_index,bool restarting) noexcept;
+  [[nodiscard]] static bool restart_pending(RestartPhase phase) noexcept;
+  static void cancel_restart(Owner& owner) noexcept;
+  static void finish_unreleased_restart(Owner& owner) noexcept;
   void join_owners() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 fail_start(TradingApplicationStatusV1 status) noexcept;
 
@@ -120,9 +125,20 @@ public:
   // Start a fresh local Host after this owner has joined. The prepared Host
   // must register the same partitions and uses the original visit budget.
   // The new callback context remains valid until the owner joins or this
-  // call returns a terminal startup failure.
+  // call returns a terminal startup failure. This convenience call waits
+  // for preparation and publication.
   [[nodiscard]] TradingApplicationStatusV1 restart_owner(
       std::size_t owner_index,TradingApplicationOwnerCallbacksV1 callbacks) noexcept;
+  // Launch preparation without waiting for its callbacks. A successful
+  // request keeps admissions closed until finish_owner_restart releases
+  // the generation. Keep the callback context alive until owner join.
+  [[nodiscard]] TradingApplicationStatusV1 request_owner_restart(
+      std::size_t owner_index,TradingApplicationOwnerCallbacksV1 callbacks) noexcept;
+  // Publish a prepared generation, or join a failed or cancelled attempt.
+  // Pending covers preparation and cleanup. Local or group stop cancels an
+  // unreleased attempt. A running callback must return before rollback.
+  [[nodiscard]] TradingApplicationStatusV1 finish_owner_restart(
+      std::size_t owner_index) noexcept;
   [[nodiscard]] TradingApplicationStatusV1 request_stop() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 finish() noexcept;
   [[nodiscard]] std::optional<TradingApplicationStateV1> state() const noexcept;
