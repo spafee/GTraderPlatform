@@ -1146,38 +1146,53 @@ void owner_group_cross_domain_flow(
   assert(group.state()==runtime::TradingApplicationStateV1::Running &&
          group.owner_has_faulted_partition(0)==false && !group.owner_result(1));
   assert(strategy.try_submit(next_quote,106)==Submit::Faulted);
-  peer.producer_detached.store(true,std::memory_order_release);
+  assert(group.request_owner_stop(1)==Status::Ok &&
+         !group.owner_accepting_submissions(1) && group.owner_accepting_submissions(0) &&
+         group.finish_owner(1)==Status::Pending);
 
   if (execution.trace) execution.trace->arm();
-  assert(group.accepting_submissions() &&
+  assert(group.owner_accepting_submissions(0) &&
          execution.loop->try_submit(commands.front().event)==Submit::Accepted);
   await(execution.fill_completed);
   if (execution.trace) execution.trace->close();
+  assert(group.finish_owner(1)==Status::Pending);
+  peer.producer_detached.store(true,std::memory_order_release);
+  const auto peer_finished=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=group.finish_owner(1);
+    if (status==Status::Pending) return {};
+    return status;
+  });
+  assert(peer_finished==Status::PartitionFaulted &&
+         group.owner_result(1)==Status::PartitionFaulted && !group.owner_result(0));
+  assert(peer.exit==Exit::Faulted && peer.completions==2 && peer.unresolved &&
+         peer.unresolved->first==2 && peer.unresolved->last==2);
+  assert(group.state()==runtime::TradingApplicationStateV1::Running &&
+         group.owner_accepting_submissions(0));
   pause.requested.store(true,std::memory_order_release);
   await(pause.observed);
   assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
-  assert(group.request_stop()==Status::Ok && !group.accepting_submissions() &&
-         group.finish()==Status::Pending);
+  assert(group.request_owner_stop(0)==Status::Ok && !group.accepting_submissions() &&
+         group.state()==runtime::TradingApplicationStateV1::Running &&
+         group.finish_owner(0)==Status::Pending);
   pause.requested.store(false,std::memory_order_release);
 
   // Completion drains even while the producer still holds its endpoint.
   await(execution.awaiting_producer);
-  assert(group.finish()==Status::Pending &&
+  assert(group.finish_owner(0)==Status::Pending &&
          execution.loop->try_submit(commands.front().event)==Submit::Closed);
   execution.producer_detached.store(true,std::memory_order_release);
-  const auto stopped=wait_for<Status>([&]() -> std::optional<Status> {
-    const auto status=group.finish();
+  const auto execution_finished=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=group.finish_owner(0);
     if (status==Status::Pending) return {};
     return status;
   });
-  assert(stopped==Status::PartitionFaulted && group.owner_result(0)==Status::Ok &&
+  assert(execution_finished==Status::Ok && group.owner_result(0)==Status::Ok &&
          group.owner_result(1)==Status::PartitionFaulted);
+  assert(group.request_stop()==Status::Ok && group.finish()==Status::PartitionFaulted);
   assert(group.owner_has_faulted_partition(0)==false &&
          group.owner_has_faulted_partition(1)==true);
   assert(execution.exit==Exit::Drained && execution.completions==2 &&
          !execution.unresolved && !execution.loop && storage.unresolved().empty());
-  assert(peer.exit==Exit::Faulted && peer.completions==2 && peer.unresolved &&
-         peer.unresolved->first==2 && peer.unresolved->last==2);
   std::filesystem::rename(displaced,decision_path);
 }
 

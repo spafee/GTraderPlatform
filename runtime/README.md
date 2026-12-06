@@ -67,13 +67,16 @@ installed SDK on Linux and macOS in Debug and Release.
 `TradingApplicationHostV1` manages one owner scheduler. `TradingApplicationHostGroupV1`
 runs separate Hosts on fixed owner threads in one process. A controller
 registers owner callbacks, starts the group and calls stop and finish.
-Owner configuration registers application loops, and `accepting_submissions()`
-publishes the completed group startup to producers. While the group runs,
+Owner configuration registers application loops. A producer calls
+`owner_accepting_submissions(index)` to observe completed group startup
+and admission for its endpoint. While the group runs,
 the controller can query `owner_has_faulted_partition(index)` to see whether an
 owner has observed a partition fault. Healthy partitions continue to run.
 Applications consume completions on their owner threads and confirm
-producer quiescence before the group joins the threads. Terminal
-`owner_result(index)` values become available after the join.
+producer quiescence before cleanup. The controller can stop and join a
+single owner through `request_owner_stop(index)` and `finish_owner(index)`
+while peers keep running. The terminal `owner_result(index)` is available
+after that owner's join.
 
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
