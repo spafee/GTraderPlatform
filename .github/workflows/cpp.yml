@@ -53,7 +53,7 @@ jobs:
             gtrader_grc2_route_outbox_v1_test gtrader_fenced_ingress_simulation_v1_test \
             gtrader_simulated_epoch_fence_v1_test
           ctest --test-dir build-runtime-consumer \
-            -R '^(strategy_quote_event_loop_v1|trading_application_host_(cross_domain|early_producer|backpressure|group_cross_domain)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
+            -R '^(strategy_quote_event_loop_v1|trading_application_host_(cross_domain|early_producer|backpressure|group_cross_domain|group_load)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
@@ -69,6 +69,10 @@ jobs:
           python3 tests/spsc_migration_benchmark_test.py
           python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario bridge --capacity 2 --iterations 1000 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-bridge-smoke.json"
           python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario grc1_claim --capacity 1 --iterations 1 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-grc1-smoke.json"
+      - name: Offline Trading Host group load sampler tests
+        env:
+          GTRADER_HOST_GROUP_BINARY: build-runtime-consumer/gtrader_grc2_route_outbox_v1_test
+        run: python3 -B tests/trading_host_group_benchmark_test.py
       - name: Trace GRC2 business-thread storage syscalls
         if: runner.os == 'Linux'
         run: |
