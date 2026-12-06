@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <exception>
 #include <limits>
+#include <utility>
 
 namespace gtrader::runtime {
 namespace {
@@ -34,6 +35,14 @@ void wait_for_owners(const std::atomic<std::size_t>& arrivals,
     observed=arrivals.load(std::memory_order_acquire);
   }
 }
+}
+
+TradingApplicationSubmissionGuardV1::TradingApplicationSubmissionGuardV1(
+    TradingApplicationSubmissionGuardV1&& other) noexcept
+    :admission_(std::exchange(other.admission_,nullptr)) {}
+
+TradingApplicationSubmissionGuardV1::~TradingApplicationSubmissionGuardV1() noexcept {
+  if (admission_) admission_->fetch_sub(1,std::memory_order_release);
 }
 
 TradingApplicationHostGroupV1::TradingApplicationHostGroupV1() noexcept
@@ -168,8 +177,9 @@ Status TradingApplicationHostGroupV1::run_owner(Owner& owner,bool restarting) no
   std::array<PartitionVisitV1,TradingApplicationHostV1::kCapacity> visits{};
   bool stopping=false;
   bool fault_reported=false;
+  constexpr auto active_admission=kAdmissionOpen|kInFlightMask;
   for (;;) {
-    if (!stopping && !(owner.admission.load(std::memory_order_acquire)&kAdmissionOpen)) {
+    if (!stopping && !(owner.admission.load(std::memory_order_acquire)&active_admission)) {
       if (host.request_stop()!=Status::Ok) std::terminate();
       stopping=true;
     }
@@ -336,14 +346,32 @@ std::optional<TradingApplicationOwnerTicketV1> TradingApplicationHostGroupV1::ow
     return std::nullopt;
   const auto admission=owners_[owner_index].admission.load(std::memory_order_relaxed);
   if (!(admission&kAdmissionOpen)) return std::nullopt;
-  return TradingApplicationOwnerTicketV1{group_id_,owner_index,admission};
+  return TradingApplicationOwnerTicketV1{group_id_,owner_index,admission&~kInFlightMask};
 }
 
 bool TradingApplicationHostGroupV1::owner_accepting_submissions(
     TradingApplicationOwnerTicketV1 ticket) const noexcept {
   return ticket.group_id_==group_id_ && ticket.index_<kCapacity &&
          phase_.load(std::memory_order_acquire)==Phase::Run &&
-         owners_[ticket.index_].admission.load(std::memory_order_acquire)==ticket.admission_;
+         (owners_[ticket.index_].admission.load(std::memory_order_acquire)&~kInFlightMask)==
+             ticket.admission_;
+}
+
+std::optional<TradingApplicationSubmissionGuardV1>
+TradingApplicationHostGroupV1::try_begin_submission(
+    TradingApplicationOwnerTicketV1 ticket) noexcept {
+  if (ticket.group_id_!=group_id_ || ticket.index_>=kCapacity ||
+      phase_.load(std::memory_order_acquire)!=Phase::Run) return std::nullopt;
+  auto& admission=owners_[ticket.index_].admission;
+  auto observed=admission.load(std::memory_order_relaxed);
+  if ((observed&~kInFlightMask)!=ticket.admission_ ||
+      (observed&kInFlightMask)==kInFlightMask ||
+      !admission.compare_exchange_strong(observed,observed+1,
+          std::memory_order_acq_rel,std::memory_order_relaxed)) return std::nullopt;
+  TradingApplicationSubmissionGuardV1 guard(admission);
+  // Group stop closes the shared phase before clearing individual open bits.
+  if (phase_.load(std::memory_order_acquire)!=Phase::Run) return std::nullopt;
+  return guard;
 }
 
 } // namespace gtrader::runtime

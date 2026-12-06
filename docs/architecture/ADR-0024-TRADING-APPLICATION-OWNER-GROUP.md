@@ -30,11 +30,13 @@ The group exposes the following API in
   `restart_owner(index, callbacks)`, `owner_submission_ticket(index)`,
   `owner_has_faulted_partition(index)` and `owner_result(index)` on its
   construction thread.
-- Producers use `owner_accepting_submissions(ticket)` before binding or
-  submitting through an owner endpoint. Each ticket belongs to one owner
-  generation in one group. The index-only gate observes the original
-  registration. `accepting_submissions()` reports whether any owner in
-  the released group still accepts.
+- Producers use `try_begin_submission(ticket)` to hold admission for one
+  endpoint bind or submit call. The move-only guard releases on scope exit.
+  The attempt is bounded and may fail on contention. Applications release
+  guards before waiting for completions, detachment, or shutdown. Each ticket
+  belongs to one owner generation in one group. The observation methods
+  report admission at the point of the call. The index-only gate observes
+  the original registration.
 
 The owning application builds thread-affine components in the
 configuration callback and registers loops using the existing Host API.
@@ -77,10 +79,15 @@ visit. It stays set through shutdown. Healthy partitions keep making progress
 under the existing per-partition admission rules.
 
 The controller clears one owner's admission with `request_owner_stop(index)`
-or closes every owner with `request_stop()`. An earlier true observation can
-race with stop. Each affected owner closes local admission, continues
-draining and waits for producer quiescence, including producers released
-but still binding or submitting. Cleanup and configuration release run on
+or closes every owner with `request_stop()`. Each affected owner continues
+polling while outstanding submission guards exit, then closes its local
+endpoints, drains accepted work and waits for producer quiescence. The guard
+pins the call across shutdown. The endpoint still reports its own admission
+or fault result. Every producer still certifies detachment and quiescence.
+All producer calls, including unsuccessful attempts to acquire a guard,
+must finish before group destruction. Applications using the observation
+methods alone also cover the full endpoint call with the
+producer-quiescence predicate. Cleanup and configuration release run on
 that owner.
 
 `finish_owner(index)` returns Pending while that owner still has work,
@@ -102,8 +109,8 @@ Peers continue operating during the attempt.
 
 The controller hands the new ticket and endpoints to the next producer.
 Old tickets stay closed across later restarts and group address reuse in
-the same process. The producer quiescence predicate still covers a complete operation that observed
-admission before stop. The group retains an earlier owner's fault when
+the same process. Each joined generation has finished all admitted operations
+and released its producers. The group retains an earlier owner's fault when
 the latest generation drains successfully.
 
 ## Verification

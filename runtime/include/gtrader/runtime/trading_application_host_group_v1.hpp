@@ -32,15 +32,35 @@ class TradingApplicationOwnerTicketV1 {
       :group_id_(group_id),index_(index),admission_(admission) {}
 };
 
+// Holds admission for one producer operation in an owner generation. The
+// group stays alive until its owners join, which waits for outstanding guards.
+class TradingApplicationSubmissionGuardV1 {
+  friend class TradingApplicationHostGroupV1;
+  std::atomic<std::uint64_t>* admission_;
+
+  explicit TradingApplicationSubmissionGuardV1(std::atomic<std::uint64_t>& admission) noexcept
+      :admission_(&admission) {}
+
+public:
+  TradingApplicationSubmissionGuardV1(const TradingApplicationSubmissionGuardV1&)=delete;
+  TradingApplicationSubmissionGuardV1& operator=(const TradingApplicationSubmissionGuardV1&)=delete;
+  TradingApplicationSubmissionGuardV1(TradingApplicationSubmissionGuardV1&& other) noexcept;
+  TradingApplicationSubmissionGuardV1& operator=(TradingApplicationSubmissionGuardV1&&)=delete;
+  ~TradingApplicationSubmissionGuardV1() noexcept;
+};
+
 // A fixed group of owner threads in one process. The construction thread
-// controls its lifecycle and destroys the group after its threads are joined.
+// controls its lifecycle and destroys the group after its threads are joined
+// and all producers have finished using it, including admission attempts.
 // Each owner retains the ADR-0023 Host lifecycle.
 class TradingApplicationHostGroupV1 {
   enum class Phase : std::uint8_t {Launch,Configure,Prepare,Run,Abort,Stop};
   enum class RestartPhase : std::uint8_t {Preparing,Prepared,Released};
   static constexpr std::size_t kCapacity=16;
-  static constexpr std::uint64_t kAdmissionOpen=1;
-  static constexpr std::uint64_t kAdmissionStep=2;
+  static constexpr std::uint64_t kInFlightMask=(std::uint64_t{1}<<16)-1;
+  static constexpr std::uint64_t kAdmissionOpen=kInFlightMask+1;
+  static constexpr std::uint64_t kAdmissionStep=kAdmissionOpen*2;
+  static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
   using OwnerMask=std::size_t;
   static constexpr OwnerMask owner_bit(std::size_t index) noexcept {
     return OwnerMask{1}<<index;
@@ -53,7 +73,8 @@ class TradingApplicationHostGroupV1 {
     TradingApplicationStatusV1 configured{TradingApplicationStatusV1::Pending};
     TradingApplicationStatusV1 prepared{TradingApplicationStatusV1::Pending};
     std::atomic<TradingApplicationStatusV1> result{TradingApplicationStatusV1::Pending};
-    // Keep the generation and its open bit in one observation.
+    // High bits identify the generation, followed by the open bit and the
+    // count of admitted operations. One CAS admits an operation or loses to stop.
     std::atomic<std::uint64_t> admission{};
     std::atomic<RestartPhase> restart_phase{RestartPhase::Preparing};
     std::atomic<bool> fault_observed{};
@@ -126,6 +147,12 @@ public:
   // Producers check their ticket before binding or submitting. Quiescence
   // covers the complete operation, including a true observation before stop.
   [[nodiscard]] bool owner_accepting_submissions(TradingApplicationOwnerTicketV1 ticket) const noexcept;
+  // Pin one bind or submit call while its ticket is open. This bounded
+  // attempt can fail on contention. Release the guard before waiting for
+  // work or detaching a producer. The endpoint's own result and the
+  // application's producer-quiescence contract still apply.
+  [[nodiscard]] std::optional<TradingApplicationSubmissionGuardV1> try_begin_submission(
+      TradingApplicationOwnerTicketV1 ticket) noexcept;
 };
 
 } // namespace gtrader::runtime
