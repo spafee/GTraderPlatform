@@ -1128,6 +1128,131 @@ void verify_mutable_continuation_faults(const std::filesystem::path& directory,
   }
 }
 
+void verify_durable_cut_store(const std::filesystem::path& directory,
+                              const Gro2RecordV1& ready) {
+  const std::array<std::uint8_t,1> probe{1};
+  std::array<std::uint8_t,32> digest;
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) return;
+  const auto root=directory/"durable-cut";
+  assert(std::filesystem::create_directory(root));
+  std::optional<Gro2WriterRetirementV1> retirement;
+  {
+    Gro2WalV1 wal(root/"origin.gro2");
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto prefix=publish_gro2_prefix_checkpoint_v1(root/"cut.g2p",wal);
+    assert(prefix);
+    const auto archive=publish_gro2_segment_archive_v1(root/"archive",2,*prefix,wal);
+    assert(archive);
+    const auto split=publish_gro2_split_snapshot_v1(root/"frozen.gro2",*archive,wal);
+    assert(split);
+    retirement=retire_gro2_writer_v1(*split,wal);
+    assert(retirement);
+  }
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  const auto path=directory/"trusted-active-cuts.g2c";
+  std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
+  std::optional<Gro2ContinuationCutV1> first,second;
+  {
+    Gro2WalV1 wal(*retirement,Gro2WalOpenModeV1::CreateNew);
+    receipt=publish_gro2_continuation_cut_store_v1(path,wal);
+    assert(receipt && receipt->initial.active.byte_cut==0);
+    assert(!publish_gro2_continuation_cut_store_v1(path,wal));
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    first=wal.capture_continuation_cut();
+    auto next=ready;
+    ++next.fields[0];
+    ++next.fields[10];
+    assert(wal.append_ready(next)==Gro2ReadyStatusV1::Appended);
+    second=wal.capture_continuation_cut();
+    assert(first && second && first->active.byte_cut==frame_bytes &&
+           second->active.byte_cut==2*frame_bytes);
+  }
+  const auto record_size=std::filesystem::file_size(path);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    Gro2ContinuationCutStoreV1 store(*receipt);
+    if (!store.latest() || store.retain(*second) ||
+        !store.retain(*first) || !store.retain(*first)) ::_exit(2);
+    ::kill(::getpid(),SIGKILL);
+    ::_exit(3);
+  }
+  int result{};
+  assert(::waitpid(child,&result,0)==child && WIFSIGNALED(result) &&
+         WTERMSIG(result)==SIGKILL);
+  assert(std::filesystem::file_size(path)==2*record_size);
+  {
+    Gro2ContinuationCutStoreV1 recovered(*receipt);
+    const auto latest=recovered.latest();
+    assert(latest && latest->active.byte_cut==frame_bytes &&
+           latest->active.sha256==first->active.sha256);
+    auto wrong=*second;
+    ++wrong.active.inode;
+    assert(!recovered.retain(wrong) && !recovered.retain(receipt->initial));
+    wrong=*first;
+    wrong.active.sha256.front()^=1;
+    assert(!recovered.retain(wrong));
+    Gro2ContinuationCutStoreV1 concurrent(*receipt);
+    assert(!concurrent.latest());
+    {
+      gtrader::runtime::HotPathIoScopeV1 hot;
+      assert(!recovered.latest() && !recovered.retain(*second));
+    }
+    const auto inherited=::fork();
+    assert(inherited>=0);
+    if (inherited==0) ::_exit(!recovered.latest() && !recovered.retain(*second) ? 0 : 2);
+    assert(::waitpid(inherited,&result,0)==inherited && WIFEXITED(result) &&
+           WEXITSTATUS(result)==0);
+    assert(recovered.latest()->active.byte_cut==frame_bytes);
+  }
+  const auto moved=directory/"trusted-active-cuts-moved.g2c";
+  std::filesystem::rename(path,moved);
+  std::filesystem::copy_file(moved,path);
+  {
+    Gro2ContinuationCutStoreV1 wrong_file(*receipt);
+    assert(!wrong_file.latest());
+  }
+  std::filesystem::rename(moved,path);
+  {
+    const auto last_byte=static_cast<std::streamoff>(2*record_size-1);
+    std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+    file.seekg(last_byte);
+    char saved{};
+    file.get(saved);
+    assert(file);
+    {
+      Gro2ContinuationCutStoreV1 live(*receipt);
+      assert(live.latest());
+      file.seekp(last_byte);
+      file.put(static_cast<char>(saved^1));
+      file.flush();
+      assert(file && !live.latest() && !live.retain(*second));
+    }
+    {
+      Gro2ContinuationCutStoreV1 unreadable(*receipt);
+      assert(!unreadable.latest());
+    }
+    file.seekp(last_byte);
+    file.put(saved);
+    file.flush();
+    assert(file);
+  }
+  const auto torn=::fork();
+  assert(torn>=0);
+  if (torn==0) {
+    const auto cut=static_cast<rlim_t>(2*record_size+13);
+    const struct rlimit limit{cut,cut};
+    if (::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+        ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(2);
+    Gro2ContinuationCutStoreV1 store(*receipt);
+    ::_exit(store.latest() && !store.retain(*second) && !store.latest() ? 0 : 3);
+  }
+  assert(::waitpid(torn,&result,0)==torn && WIFEXITED(result) &&
+         WEXITSTATUS(result)==0);
+  Gro2ContinuationCutStoreV1 incomplete(*receipt);
+  assert(!incomplete.latest() && std::filesystem::file_size(path)==2*record_size+13);
+}
+
 } // namespace
 
 int main() {
@@ -1662,5 +1787,6 @@ int main() {
   verify_long_legacy_writer_name(directory,ready);
   verify_mutable_continuation(directory,ready);
   verify_mutable_continuation_faults(directory,ready);
+  verify_durable_cut_store(directory,ready);
   std::filesystem::remove_all(directory);
 }
