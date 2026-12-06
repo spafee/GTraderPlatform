@@ -43,6 +43,7 @@ struct TradingApplicationPollV1 {
 // and callback contexts alive through host destruction. Startup and finish
 // can wait on application workers. Call finish before destroying a live host.
 class TradingApplicationHostV1 {
+  friend class TradingApplicationHostGroupV1;
   struct Partition {
     InMemoryPartitionEventLoopV1* loop{};
     TradingApplicationLifecycleV1 lifecycle{};
@@ -54,10 +55,12 @@ class TradingApplicationHostV1 {
   std::size_t size_{};
   std::optional<InMemoryPartitionSchedulerV1> scheduler_;
   TradingApplicationStateV1 state_{TradingApplicationStateV1::Configuring};
-  bool busy_{};
+  bool busy_{},startup_held_{};
 
   [[nodiscard]] TradingApplicationStatusV1 operation_status() const noexcept;
+  [[nodiscard]] TradingApplicationStatusV1 startup_status() const noexcept;
   [[nodiscard]] bool all_terminal() const noexcept;
+  void abort_unreleased_start() noexcept;
   void rollback(std::size_t attempted) noexcept;
 
 public:
