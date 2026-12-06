@@ -193,6 +193,8 @@ class Gro2WalV1 {
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
   void recover(const Gro2ContinuationCutV1* cutoff=nullptr);
+  [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
+                                                Gro2RecordV1* ready) const;
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
@@ -255,6 +257,10 @@ public:
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown(std::uint64_t plan_id);
   // Check the complete journal and distinguish a missing plan from a failed read.
   [[nodiscard]] Gro2PlanStatusV1 plan_status(std::uint64_t plan_id) const;
+  // Observe the Ready record and its state from one complete journal check.
+  // Missing and Unavailable leave the output unchanged.
+  [[nodiscard]] Gro2PlanStatusV1 read_plan(std::uint64_t plan_id,
+                                         Gro2RecordV1& ready) const;
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const;
   // Confirm the exact records and their offsets on the locked descriptor.
   [[nodiscard]] std::optional<Gro2UnknownEvidenceV1> capture_unknown(

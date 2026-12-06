@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -1453,6 +1454,32 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(latest && latest->active.byte_cut==2*frame_bytes);
     Gro2WalV1 resumed(chain,*latest);
     assert(resumed.healthy() && resumed.ready(newest.fields[0]));
+    const auto archive_file=root/"archive"/"0.gro2";
+    struct stat archived{};
+    assert(::stat(archive_file.c_str(),&archived)==0);
+    archive_reads=ArchiveReadProbe{archived.st_dev,archived.st_ino,0};
+    Gro2RecordV1 observed;
+    assert(resumed.read_plan(newest.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+           observed.fields==newest.fields && observed.version==newest.version &&
+           archive_reads->bytes==frame_bytes);
+    assert(resumed.read_plan(later.fields[0],observed)==Gro2PlanStatusV1::Unknown &&
+           observed.fields==later.fields && observed.version==later.version &&
+           archive_reads->bytes==2*frame_bytes);
+    assert(resumed.read_plan(newest.fields[0]+1,observed)==Gro2PlanStatusV1::Missing &&
+           observed.fields==later.fields && archive_reads->bytes==3*frame_bytes);
+    archive_reads.reset();
+
+    assert(::chmod(archive_file.c_str(),0600)==0);
+    const auto archive_fd=::open(archive_file.c_str(),O_RDWR|O_CLOEXEC);
+    std::uint8_t original{};
+    assert(archive_fd>=0 && ::pread(archive_fd,&original,1,16)==1);
+    const auto changed=static_cast<std::uint8_t>(original^1U);
+    assert(::pwrite(archive_fd,&changed,1,16)==1);
+    assert(resumed.read_plan(later.fields[0],observed)==Gro2PlanStatusV1::Unavailable &&
+           observed.fields==later.fields);
+    assert(::pwrite(archive_fd,&original,1,16)==1 && ::fchmod(archive_fd,0400)==0 &&
+           ::close(archive_fd)==0);
+
     const auto captured=resumed.capture_unknown(later.fields[0]);
     assert(captured && captured->ready_offset==2*frame_bytes &&
            captured->unknown_offset==3*frame_bytes && captured->path==source &&
@@ -1462,6 +1489,8 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     std::filesystem::rename(previous,moved);
     std::filesystem::copy_file(moved,previous);
     assert(!resumed.healthy());
+    assert(resumed.read_plan(later.fields[0],observed)==Gro2PlanStatusV1::Unavailable &&
+           observed.fields==later.fields);
     std::filesystem::rename(moved,previous);
     assert(resumed.healthy());
   }

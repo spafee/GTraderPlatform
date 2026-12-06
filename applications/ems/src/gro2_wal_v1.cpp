@@ -1881,10 +1881,19 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
   return Gro2UnknownStatusV1::Appended;
 }
 Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {
+  return read_plan_status(plan_id,nullptr);
+}
+
+Gro2PlanStatusV1 Gro2WalV1::read_plan(std::uint64_t plan_id,Gro2RecordV1& ready) const {
+  return read_plan_status(plan_id,&ready);
+}
+
+Gro2PlanStatusV1 Gro2WalV1::read_plan_status(std::uint64_t plan_id,Gro2RecordV1* ready) const {
   using Status=Gro2PlanStatusV1;
   if (!healthy()) return Status::Unavailable;
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return Status::Missing;
+  if (ready) *ready=found->second.ready;
   return found->second.unknown_offset ? Status::Unknown : Status::Ready;
 }
 std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
