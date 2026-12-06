@@ -68,6 +68,9 @@ struct PartitionStorageUnresolvedV1 {
       PartitionStorageRequestKindV1::EconomicIngress};
   std::uint64_t request_id{};
 };
+enum class PartitionRouteTimingStageV1 : std::uint8_t {
+  RequestPublishing,RequestDequeued,WalSyncStarted,WalSyncFinished,CompletionPublishing
+};
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
   std::atomic<bool>* pause_observed{};
@@ -80,6 +83,12 @@ struct PartitionStorageHooksV1 {
   bool fail_before_fill_reconcile{};
   bool fail_after_fill_intent{};
   std::atomic<bool>* fill_completion_enqueued{};
+  // Offline instrumentation. The owner calls RequestPublishing. The storage
+  // worker calls the remaining stages. WAL sync observations use the
+  // historical decision route adapter. The sink must be nonblocking.
+  void* route_timing_context{};
+  void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,
+                       PartitionRouteTimingStageV1) noexcept{};
 };
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;

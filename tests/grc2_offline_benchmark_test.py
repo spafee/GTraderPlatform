@@ -61,6 +61,34 @@ class BenchmarkContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     tool.parse_sample(invalid)
 
+    def test_route_history_sample_matches_requested_history_and_phase_bounds(self):
+        tool = load_tool()
+        line = (
+            "grc2_route_history_ns seed_pairs=500 "
+            "ready_submit=2 ready_queue=7 ready_service=4 ready_fsync=1 ready_observe=1 "
+            "claim_submit=3 claim_queue=10 claim_service=8 claim_fsync=2 claim_observe=2 "
+            "backpressure_submit=1 batch_ack=24\n"
+        )
+        self.assertEqual(tool.parse_route_history_sample(line, 500), {
+            "ready_submit": 2, "ready_queue": 7, "ready_service": 4, "ready_fsync": 1,
+            "ready_observe": 1, "claim_submit": 3, "claim_queue": 10,
+            "claim_service": 8, "claim_fsync": 2, "claim_observe": 2,
+            "backpressure_submit": 1, "batch_ack": 24,
+        })
+        for invalid in (
+            line + line,
+            line.replace("seed_pairs=500", "seed_pairs=499"),
+            line.replace(" claim_queue=10", ""),
+            line.replace("claim_queue=10", "claim_queue=-7"),
+            line.replace("claim_queue=10", "claim_queue=4"),
+            line.replace("ready_queue=7", "ready_queue=3"),
+            line.replace("ready_fsync=1", "ready_fsync=5"),
+            line.replace("batch_ack=24", "batch_ack=16"),
+            line.replace("batch_ack=24", "batch_ack=0"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                tool.parse_route_history_sample(invalid, 500)
+
     def test_cli_counts_only_successful_measured_runs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -172,6 +200,34 @@ class BenchmarkContractTest(unittest.TestCase):
         self.assertEqual(set(sample), set(FIELDS))
         self.assertGreater(sample["gateway_only"], 0)
         self.assertLessEqual(sample["gateway_only"], sample["gateway"])
+
+
+    @unittest.skipUnless(os.getenv("GTRADER_GRC2_BENCHMARK_BINARY"),
+                         "real fixture binary not supplied")
+    def test_real_route_history_report_uses_full_recovered_seed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "result.json"
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--binary",
+                 os.environ["GTRADER_GRC2_BENCHMARK_BINARY"],
+                 "--scenario", "route-history", "--history-pairs", "256",
+                 "--warmup", "0", "--runs", "2", "--output", str(output)],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(output.read_text())
+            self.assertEqual(report["schema"], "gtrader-grc2-route-history-benchmark-v1")
+            self.assertEqual(report["history_pairs"], 256)
+            self.assertEqual(report["seed_frames"], 512)
+            self.assertEqual(report["request_slots"], 2)
+            self.assertEqual(report["completion_slots"], 1)
+            self.assertEqual(report["measured_runs"], 2)
+            self.assertGreater(report["ack_window_equivalent_pairs_per_second"], 0)
+            for sample in report["samples_ns"]:
+                self.assertGreater(sample["ready_service"], 0)
+                self.assertGreater(sample["ready_fsync"], 0)
+                self.assertGreater(sample["claim_fsync"], 0)
+                self.assertGreaterEqual(sample["claim_queue"], sample["ready_service"])
 
 
 if __name__ == "__main__":
