@@ -842,7 +842,7 @@ void owner_group_cross_domain_flow(
     std::optional<Exit> exit{};
     std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved{};
     std::size_t completions{};
-    std::atomic<bool> recorded{},faulted{},producer_detached{};
+    std::atomic<bool> recorded{},producer_detached{};
     GroupOwnerTraceWindow* trace{};
     strategy_sim::StrategyQuoteEventLoopV1* cold{};
     test::HostGroupLoad* load{};
@@ -1029,8 +1029,6 @@ void owner_group_cross_domain_flow(
                    done->decision.reason==strategy_sim::QuoteDecisionReasonV1::JournalUnavailable);
           }
         }
-        if (visits[0].tick.status==Tick::Faulted)
-          owner.faulted.store(true,std::memory_order_release);
       }})==Status::Ok);
 
   const auto await=[](const std::atomic<bool>& flag) {
@@ -1130,7 +1128,6 @@ void owner_group_cross_domain_flow(
   if (peer.trace) peer.trace->arm();
   assert(strategy.try_submit(quote,105)==Submit::Accepted);
   await(peer.recorded);
-  if (peer.trace) peer.trace->close();
 
   auto next_quote=quote;
   ++next_quote.sequence;
@@ -1160,7 +1157,14 @@ void owner_group_cross_domain_flow(
   displaced+=".displaced";
   std::filesystem::rename(decision_path,displaced);
   assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
-  await(peer.faulted);
+  assert(wait_for<bool>([&]() -> std::optional<bool> {
+    if (group.owner_has_faulted_partition(1)==true) return true;
+    return {};
+  }));
+  if (peer.trace) peer.trace->close();
+  assert(group.state()==runtime::TradingApplicationStateV1::Running &&
+         group.owner_has_faulted_partition(0)==false && !group.owner_result(1));
+  assert(strategy.try_submit(next_quote,106)==Submit::Faulted);
   peer.producer_detached.store(true,std::memory_order_release);
 
   if (execution.trace) execution.trace->arm();
@@ -1187,6 +1191,8 @@ void owner_group_cross_domain_flow(
   });
   assert(stopped==Status::PartitionFaulted && group.owner_result(0)==Status::Ok &&
          group.owner_result(1)==Status::PartitionFaulted);
+  assert(group.owner_has_faulted_partition(0)==false &&
+         group.owner_has_faulted_partition(1)==true);
   assert(execution.exit==Exit::Drained && execution.completions==2 &&
          !execution.unresolved && !execution.loop && storage.unresolved().empty());
   assert(peer.exit==Exit::Faulted && peer.completions==2 && peer.unresolved &&

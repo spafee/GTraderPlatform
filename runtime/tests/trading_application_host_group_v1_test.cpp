@@ -34,7 +34,7 @@ struct Partition {
   std::atomic<bool> prepare_entered{},release_prepare{},prepare_finished{};
   const std::atomic<bool>* peer_prepared{};
   TradingApplicationHostV1* configured_host{};
-  std::atomic<bool> release_completion{},fault_requested{},fault_seen{};
+  std::atomic<bool> release_completion{},fault_requested{};
   std::atomic<bool> producer_quiesced{true},waiting_for_producer{};
   std::atomic<std::size_t> committed{},completed{},cleanups{},released{};
   bool pending{};
@@ -136,8 +136,6 @@ struct Partition {
     assert(visits.size()==1 && visits[0].key==(PartitionKeyV1{1,self.key}));
     assert(self.configured_host->request_stop()==Status::Busy);
     assert(!self.peer_prepared || self.peer_prepared->load(std::memory_order_acquire));
-    if (visits[0].tick.status==Tick::Faulted)
-      self.fault_seen.store(true,std::memory_order_release);
   }
 };
 
@@ -163,6 +161,7 @@ void peer_prepare_failure_rolls_back_the_group() {
   assert(group.add_owner(1,first.callbacks())==Status::Ok);
   assert(group.add_owner(1,failed.callbacks())==Status::Ok);
   assert(group.start()==Status::StartFailed && group.state()==State::Failed);
+  assert(!group.owner_has_faulted_partition(0) && !group.owner_has_faulted_partition(1));
   assert(first.prepare_entered && failed.prepare_entered && !group.accepting_submissions());
   assert(first.exit==Exit::StartupRollback && failed.exit==Exit::StartupRollback);
   assert(first.cleanups==1 && failed.cleanups==1 && first.released==1 && failed.released==1);
@@ -228,8 +227,10 @@ void release_and_shutdown_across_two_owners() {
   TradingApplicationHostGroupV1 group;
   assert(group.add_owner(1,healthy.callbacks())==Status::Ok);
   assert(group.add_owner(1,faulted.callbacks())==Status::Ok);
+  assert(!group.owner_has_faulted_partition(0));
   std::thread observer([&] {
-    assert(group.start()==Status::WrongThread && !group.state());
+    assert(group.start()==Status::WrongThread && !group.state() &&
+           !group.owner_has_faulted_partition(0));
     until([&] {
       return healthy.prepare_entered.load(std::memory_order_acquire) &&
              faulted.prepare_entered.load(std::memory_order_acquire);
@@ -238,12 +239,16 @@ void release_and_shutdown_across_two_owners() {
     faulted.release_prepare.store(true,std::memory_order_release);
   });
   assert(group.start()==Status::Ok && group.accepting_submissions());
+  assert(group.owner_has_faulted_partition(0)==false &&
+         group.owner_has_faulted_partition(1)==false &&
+         !group.owner_has_faulted_partition(2));
   observer.join();
   assert(healthy.owner!=faulted.owner && healthy.owner!=std::this_thread::get_id());
   assert(faulted.owner!=std::this_thread::get_id() && healthy.executor.bind_producer());
 
   std::atomic<bool> detach{};
   std::thread producer([&] {
+    assert(!group.owner_has_faulted_partition(0));
     assert(group.accepting_submissions() && faulted.executor.bind_producer());
     assert(faulted.submit(1)==Submit::Accepted);
     detach.wait(false,std::memory_order_acquire);
@@ -251,11 +256,14 @@ void release_and_shutdown_across_two_owners() {
   });
   until([&] { return faulted.committed.load(std::memory_order_acquire)==1; });
   faulted.fault_requested.store(true,std::memory_order_release);
-  until([&] { return faulted.fault_seen.load(std::memory_order_acquire); });
+  until([&] { return group.owner_has_faulted_partition(1)==true; });
+  assert(group.state()==State::Running && group.accepting_submissions() &&
+         group.owner_has_faulted_partition(0)==false && !group.owner_result(1));
   assert(healthy.submit(1)==Submit::Accepted);
   until([&] { return healthy.committed.load(std::memory_order_acquire)==1; });
   assert(group.request_stop()==Status::Ok && !group.accepting_submissions());
   assert(group.finish()==Status::Pending && !group.owner_result(0));
+  assert(group.owner_has_faulted_partition(1)==true);
   healthy.release_completion.store(true,std::memory_order_release);
   until([&] { return healthy.cleanups.load(std::memory_order_acquire)==1; });
   assert(healthy.completed==1 && faulted.completed==0 && faulted.cleanups==0);
@@ -270,6 +278,8 @@ void release_and_shutdown_across_two_owners() {
   });
   assert(group.state()==State::Failed && group.owner_result(0)==Status::Ok &&
          group.owner_result(1)==Status::PartitionFaulted && !group.owner_result(2));
+  assert(group.owner_has_faulted_partition(0)==false &&
+         group.owner_has_faulted_partition(1)==true);
   assert(healthy.exit==Exit::Drained && faulted.exit==Exit::Faulted && faulted.cleanups==1);
   assert(healthy.released==1 && faulted.released==1);
 }
