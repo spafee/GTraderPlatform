@@ -26,6 +26,10 @@ struct TradingApplicationOwnerCallbacksV1 {
 class TradingApplicationHostGroupV1 {
   enum class Phase : std::uint8_t {Launch,Configure,Prepare,Run,Abort,Stop};
   static constexpr std::size_t kCapacity=16;
+  using OwnerMask=std::size_t;
+  static constexpr OwnerMask owner_bit(std::size_t index) noexcept {
+    return OwnerMask{1}<<index;
+  }
   struct Owner {
     TradingApplicationOwnerCallbacksV1 callbacks{};
     std::size_t budget{};
@@ -33,7 +37,7 @@ class TradingApplicationHostGroupV1 {
     std::size_t key_count{};
     TradingApplicationStatusV1 configured{TradingApplicationStatusV1::Pending};
     TradingApplicationStatusV1 prepared{TradingApplicationStatusV1::Pending};
-    TradingApplicationStatusV1 result{TradingApplicationStatusV1::Pending};
+    std::atomic<TradingApplicationStatusV1> result{TradingApplicationStatusV1::Pending};
     std::atomic<bool> fault_observed{};
     std::thread thread;
   };
@@ -42,13 +46,14 @@ class TradingApplicationHostGroupV1 {
   std::size_t size_{};
   TradingApplicationStateV1 state_{TradingApplicationStateV1::Configuring};
   std::atomic<Phase> phase_{Phase::Launch};
-  std::atomic<std::size_t> configured_{},prepared_{},finished_{};
+  std::atomic<std::size_t> configured_{},prepared_{};
+  std::atomic<OwnerMask> accepting_owners_{};
 
   void publish(Phase phase) noexcept;
   [[nodiscard]] Phase wait_for_change(Phase phase) const noexcept;
   [[nodiscard]] TradingApplicationStatusV1 configuration_status() const noexcept;
-  [[nodiscard]] TradingApplicationStatusV1 run_owner(Owner& owner) noexcept;
-  void owner_main(Owner& owner) noexcept;
+  [[nodiscard]] TradingApplicationStatusV1 run_owner(Owner& owner,OwnerMask admission) noexcept;
+  void owner_main(std::size_t owner_index) noexcept;
   void join_owners() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 fail_start(TradingApplicationStatusV1 status) noexcept;
 
@@ -59,10 +64,18 @@ public:
   TradingApplicationHostGroupV1& operator=(const TradingApplicationHostGroupV1&)=delete;
 
   // Add an owner in configuration order. The callback context remains valid
-  // until finish completes or start returns a terminal failure.
+  // until its owner is joined by finish_owner or finish, or until start fails.
   [[nodiscard]] TradingApplicationStatusV1 add_owner(std::size_t visit_budget,
       TradingApplicationOwnerCallbacksV1 callbacks) noexcept;
   [[nodiscard]] TradingApplicationStatusV1 start() noexcept;
+  // Close admission and request local drain for the owner at this registration
+  // index. The remaining owners keep their existing admission and visit budgets.
+  [[nodiscard]] TradingApplicationStatusV1 request_owner_stop(
+      std::size_t owner_index) noexcept;
+  // Join a stopped owner and return its result. Pending covers drain, producer
+  // detachment and owner cleanup. A controller can join during global shutdown.
+  [[nodiscard]] TradingApplicationStatusV1 finish_owner(
+      std::size_t owner_index) noexcept;
   [[nodiscard]] TradingApplicationStatusV1 request_stop() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 finish() noexcept;
   [[nodiscard]] std::optional<TradingApplicationStateV1> state() const noexcept;
@@ -72,13 +85,16 @@ public:
   // successful startup. Indexes follow add_owner registration order.
   [[nodiscard]] std::optional<bool> owner_has_faulted_partition(
       std::size_t owner_index) const noexcept;
-  // The owner's terminal result becomes available after finish joins the group.
+  // The terminal result becomes available once the controller joins the owner.
   [[nodiscard]] std::optional<TradingApplicationStatusV1> owner_result(
       std::size_t owner_index) const noexcept;
 
-  // A successful observation acquires group release. Producer quiescence
-  // covers any bind or submission that can still race with request_stop.
+  // Observe whether any owner currently admits producers.
   [[nodiscard]] bool accepting_submissions() const noexcept;
+  // Observe successful group release and this owner's admission. A producer
+  // must detach before cleanup, including when a bind or submission races
+  // with an owner or group stop.
+  [[nodiscard]] bool owner_accepting_submissions(std::size_t owner_index) const noexcept;
 };
 
 } // namespace gtrader::runtime

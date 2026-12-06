@@ -31,7 +31,9 @@ struct Partition {
   std::thread::id owner{};
   bool prepare_ok{true};
   bool hold_prepare{};
+  bool hold_release{};
   std::atomic<bool> prepare_entered{},release_prepare{},prepare_finished{};
+  std::atomic<bool> release_entered{},release_allowed{};
   const std::atomic<bool>* peer_prepared{};
   TradingApplicationHostV1* configured_host{};
   std::atomic<bool> release_completion{},fault_requested{};
@@ -94,6 +96,10 @@ struct Partition {
     if (self.prepare_entered && self.prepare_ok) {
       const auto status=self.loop.tick().status;
       assert(status==Tick::Stopped || status==Tick::Faulted);
+    }
+    if (self.hold_release) {
+      self.release_entered.store(true,std::memory_order_release);
+      until([&] { return self.release_allowed.load(std::memory_order_acquire); });
     }
     self.released.fetch_add(1,std::memory_order_release);
   }
@@ -162,6 +168,7 @@ void peer_prepare_failure_rolls_back_the_group() {
   assert(group.add_owner(1,failed.callbacks())==Status::Ok);
   assert(group.start()==Status::StartFailed && group.state()==State::Failed);
   assert(!group.owner_has_faulted_partition(0) && !group.owner_has_faulted_partition(1));
+  assert(!group.owner_accepting_submissions(0) && !group.owner_accepting_submissions(1));
   assert(first.prepare_entered && failed.prepare_entered && !group.accepting_submissions());
   assert(first.exit==Exit::StartupRollback && failed.exit==Exit::StartupRollback);
   assert(first.cleanups==1 && failed.cleanups==1 && first.released==1 && failed.released==1);
@@ -187,7 +194,7 @@ void immediate_stop_joins_healthy_owners() {
   assert(first.cleanups==1 && second.cleanups==1 && !group.accepting_submissions());
 }
 
-void stop_waits_for_a_released_producer_to_bind_and_detach() {
+void stop_waits_for_a_released_producer_to_bind_and_detach(bool stop_owner_first) {
   Partition first(7),second(8);
   first.producer_quiesced.store(false,std::memory_order_relaxed);
   TradingApplicationHostGroupV1 group;
@@ -197,25 +204,107 @@ void stop_waits_for_a_released_producer_to_bind_and_detach() {
 
   std::atomic<bool> observed_release{},bind_now{};
   std::thread producer([&] {
-    assert(group.accepting_submissions());
+    assert(group.owner_accepting_submissions(0));
     observed_release.store(true,std::memory_order_release);
     bind_now.wait(false,std::memory_order_acquire);
     assert(first.executor.bind_producer() && first.submit(1)==Submit::Closed);
     first.producer_quiesced.store(true,std::memory_order_release);
   });
   until([&] { return observed_release.load(std::memory_order_acquire); });
+  if (stop_owner_first) {
+    assert(group.request_owner_stop(0)==Status::Ok &&
+           !group.owner_accepting_submissions(0) && group.owner_accepting_submissions(1));
+    until([&] { return first.waiting_for_producer.load(std::memory_order_acquire); });
+    assert(group.finish_owner(0)==Status::Pending);
+  }
   assert(group.request_stop()==Status::Ok);
   until([&] { return first.waiting_for_producer.load(std::memory_order_acquire); });
   assert(group.finish()==Status::Pending && first.cleanups==0);
   bind_now.store(true,std::memory_order_release);
   bind_now.notify_one();
   producer.join();
+  if (stop_owner_first) {
+    until([&] {
+      const auto status=group.finish_owner(0);
+      assert(status==Status::Pending || status==Status::Ok);
+      return status==Status::Ok;
+    });
+    assert(group.state()==State::Quiescing && group.owner_result(0)==Status::Ok);
+  }
   until([&] {
     const auto status=group.finish();
     assert(status==Status::Pending || status==Status::Ok);
     return status==Status::Ok;
   });
   assert(group.state()==State::Stopped && first.committed==0 && first.cleanups==1);
+}
+
+void drain_and_join_one_owner_while_the_peer_keeps_running() {
+  Partition draining(7),peer(8);
+  draining.hold_release=true;
+  draining.producer_quiesced.store(false,std::memory_order_relaxed);
+  peer.release_completion.store(true,std::memory_order_relaxed);
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,draining.callbacks())==Status::Ok);
+  assert(group.add_owner(1,peer.callbacks())==Status::Ok);
+  assert(!group.owner_accepting_submissions(0) &&
+         group.request_owner_stop(0)==Status::WrongState &&
+         group.finish_owner(0)==Status::WrongState);
+  assert(group.start()==Status::Ok && group.owner_accepting_submissions(0) &&
+         group.owner_accepting_submissions(1) && !group.owner_accepting_submissions(2));
+  assert(group.request_owner_stop(2)==Status::InvalidConfig &&
+         group.finish_owner(2)==Status::InvalidConfig &&
+         group.finish_owner(0)==Status::WrongState);
+  std::thread observer([&] {
+    assert(group.owner_accepting_submissions(0));
+    assert(group.request_owner_stop(0)==Status::WrongThread &&
+           group.finish_owner(0)==Status::WrongThread);
+  });
+  observer.join();
+
+  assert(draining.executor.bind_producer() && peer.executor.bind_producer());
+  assert(draining.submit(1)==Submit::Accepted);
+  until([&] { return draining.committed.load(std::memory_order_acquire)==1; });
+  assert(group.request_owner_stop(0)==Status::Ok);
+  assert(group.state()==State::Running && group.accepting_submissions() &&
+         !group.owner_accepting_submissions(0) && group.owner_accepting_submissions(1));
+  until([&] { return draining.executor.submissions_closed(); });
+  assert(draining.submit(2)==Submit::Closed && group.finish_owner(0)==Status::Pending);
+
+  assert(peer.submit(1)==Submit::Accepted);
+  until([&] { return peer.completed.load(std::memory_order_acquire)==1; });
+  assert(draining.completed==0 && draining.cleanups==0);
+  draining.release_completion.store(true,std::memory_order_release);
+  until([&] { return draining.waiting_for_producer.load(std::memory_order_acquire); });
+  assert(draining.completed==1 && group.finish_owner(0)==Status::Pending &&
+         !group.owner_result(0) && draining.cleanups==0);
+  draining.producer_quiesced.store(true,std::memory_order_release);
+  until([&] { return draining.release_entered.load(std::memory_order_acquire); });
+  assert(draining.cleanups==1 && draining.released==0 &&
+         group.finish_owner(0)==Status::Pending && group.owner_accepting_submissions(1));
+  draining.release_allowed.store(true,std::memory_order_release);
+  until([&] { return draining.released.load(std::memory_order_acquire)==1; });
+  assert(!group.owner_result(0));
+  until([&] {
+    const auto status=group.finish_owner(0);
+    assert(status==Status::Pending || status==Status::Ok);
+    return status==Status::Ok;
+  });
+  assert(group.owner_result(0)==Status::Ok && draining.exit==Exit::Drained &&
+         draining.cleanups==1 && group.finish_owner(0)==Status::Ok &&
+         group.request_owner_stop(0)==Status::Ok);
+  assert(group.state()==State::Running && group.owner_accepting_submissions(1) &&
+         !group.owner_result(1) && peer.submit(2)==Submit::Accepted);
+  until([&] { return peer.completed.load(std::memory_order_acquire)==2; });
+  assert(group.request_stop()==Status::Ok && !group.accepting_submissions() &&
+         !group.owner_accepting_submissions(1));
+  until([&] {
+    const auto status=group.finish();
+    assert(status==Status::Pending || status==Status::Ok);
+    return status==Status::Ok;
+  });
+  assert(group.state()==State::Stopped && group.owner_result(0)==Status::Ok &&
+         group.owner_result(1)==Status::Ok && draining.released==1 && peer.released==1);
 }
 
 void release_and_shutdown_across_two_owners() {
@@ -235,7 +324,8 @@ void release_and_shutdown_across_two_owners() {
       return healthy.prepare_entered.load(std::memory_order_acquire) &&
              faulted.prepare_entered.load(std::memory_order_acquire);
     });
-    assert(!group.accepting_submissions());
+    assert(!group.accepting_submissions() && !group.owner_accepting_submissions(0) &&
+           !group.owner_accepting_submissions(1));
     faulted.release_prepare.store(true,std::memory_order_release);
   });
   assert(group.start()==Status::Ok && group.accepting_submissions());
@@ -289,6 +379,8 @@ int main() {
   duplicate_partition_aborts_before_prepare();
   peer_prepare_failure_rolls_back_the_group();
   immediate_stop_joins_healthy_owners();
-  stop_waits_for_a_released_producer_to_bind_and_detach();
+  stop_waits_for_a_released_producer_to_bind_and_detach(false);
+  stop_waits_for_a_released_producer_to_bind_and_detach(true);
+  drain_and_join_one_owner_while_the_peer_keeps_running();
   release_and_shutdown_across_two_owners();
 }
