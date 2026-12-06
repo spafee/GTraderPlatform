@@ -1,0 +1,284 @@
+#include <gtrader/runtime/trading_application_host_group_v1.hpp>
+
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <thread>
+
+using namespace gtrader::runtime;
+
+namespace {
+using Status=TradingApplicationStatusV1;
+using State=TradingApplicationStateV1;
+using Exit=TradingApplicationExitV1;
+using Tick=EventLoopTickStatusV1;
+using Submit=PartitionSubmitStatusV1;
+
+template<class Predicate>
+void until(Predicate predicate) {
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  while (!predicate()) {
+    assert(std::chrono::steady_clock::now()<deadline);
+    std::this_thread::yield();
+  }
+}
+
+struct Partition {
+  const std::uint64_t key;
+  InMemoryPartitionExecutorV1 executor;
+  InMemoryPartitionEventLoopV1 loop;
+  std::thread::id owner{};
+  bool prepare_ok{true};
+  bool hold_prepare{};
+  std::atomic<bool> prepare_entered{},release_prepare{},prepare_finished{};
+  const std::atomic<bool>* peer_prepared{};
+  TradingApplicationHostV1* configured_host{};
+  std::atomic<bool> release_completion{},fault_requested{},fault_seen{};
+  std::atomic<bool> producer_quiesced{true},waiting_for_producer{};
+  std::atomic<std::size_t> committed{},completed{},cleanups{},released{};
+  bool pending{};
+  Exit exit{};
+
+  explicit Partition(std::uint64_t id)
+      :key(id),executor(1,key,9,1,2),
+       loop(executor,{this,prepare_command,commit},
+            std::array{CompletionPortV1{this,poll,drained}}) {}
+
+  TradingApplicationOwnerCallbacksV1 callbacks() noexcept {
+    return {this,configure,on_visits,release_configuration};
+  }
+
+  Submit submit(std::uint64_t sequence) noexcept {
+    return executor.try_submit({sequence,1,key,9,sequence});
+  }
+
+  static Status configure(void* context,TradingApplicationHostV1& host) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    self.owner=std::this_thread::get_id();
+    self.configured_host=&host;
+    assert(!HotPathIoScopeV1::active());
+    const auto status=host.add(self.loop,{context,prepare,producer_stopped,cleanup});
+    assert(host.start()==Status::Busy);
+    return status;
+  }
+
+  static bool prepare(void* context) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    assert(self.owner==std::this_thread::get_id() && !HotPathIoScopeV1::active());
+    self.prepare_entered.store(true,std::memory_order_release);
+    if (self.hold_prepare)
+      until([&] { return self.release_prepare.load(std::memory_order_acquire); });
+    const bool ready=self.prepare_ok && self.loop.bind_owner();
+    self.prepare_finished.store(ready,std::memory_order_release);
+    return ready;
+  }
+
+  static bool producer_stopped(void* context) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    const bool quiesced=self.producer_quiesced.load(std::memory_order_acquire);
+    if (!quiesced) self.waiting_for_producer.store(true,std::memory_order_release);
+    return quiesced;
+  }
+
+  static void cleanup(void* context,Exit exit) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    assert(self.owner==std::this_thread::get_id() && !HotPathIoScopeV1::active());
+    self.exit=exit;
+    self.cleanups.fetch_add(1,std::memory_order_release);
+  }
+
+  static void release_configuration(void* context) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    assert(self.owner==std::this_thread::get_id() && !HotPathIoScopeV1::active());
+    if (self.prepare_entered && self.prepare_ok) {
+      const auto status=self.loop.tick().status;
+      assert(status==Tick::Stopped || status==Tick::Faulted);
+    }
+    self.released.fetch_add(1,std::memory_order_release);
+  }
+
+  static PartitionPrepareStatusV2 prepare_command(
+      void* context,const EventEnvelopeV1&) noexcept {
+    assert(HotPathIoScopeV1::active());
+    return static_cast<Partition*>(context)->pending ? PartitionPrepareStatusV2::RetryLater
+                                                     : PartitionPrepareStatusV2::Ready;
+  }
+
+  static void commit(void* context,const EventEnvelopeV1&) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    assert(HotPathIoScopeV1::active());
+    self.pending=true;
+    self.committed.fetch_add(1,std::memory_order_release);
+  }
+
+  static CompletionPollStatusV1 poll(void* context) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    assert(HotPathIoScopeV1::active());
+    if (self.fault_requested.load(std::memory_order_acquire))
+      return CompletionPollStatusV1::Fatal;
+    if (!self.pending) return CompletionPollStatusV1::Empty;
+    if (!self.release_completion.load(std::memory_order_acquire))
+      return CompletionPollStatusV1::RetryLater;
+    self.pending=false;
+    self.completed.fetch_add(1,std::memory_order_release);
+    return CompletionPollStatusV1::Consumed;
+  }
+
+  static bool drained(void* context) noexcept {
+    assert(HotPathIoScopeV1::active());
+    return !static_cast<Partition*>(context)->pending;
+  }
+
+  static void on_visits(void* context,std::span<const PartitionVisitV1> visits) noexcept {
+    auto& self=*static_cast<Partition*>(context);
+    assert(HotPathIoScopeV1::active() && self.owner==std::this_thread::get_id());
+    assert(visits.size()==1 && visits[0].key==(PartitionKeyV1{1,self.key}));
+    assert(self.configured_host->request_stop()==Status::Busy);
+    assert(!self.peer_prepared || self.peer_prepared->load(std::memory_order_acquire));
+    if (visits[0].tick.status==Tick::Faulted)
+      self.fault_seen.store(true,std::memory_order_release);
+  }
+};
+
+void duplicate_partition_aborts_before_prepare() {
+  Partition first(7),duplicate(7);
+  TradingApplicationHostGroupV1 group;
+  assert(group.start()==Status::InvalidConfig);
+  assert(group.add_owner(0,first.callbacks())==Status::InvalidConfig);
+  assert(group.add_owner(1,first.callbacks())==Status::Ok);
+  assert(group.add_owner(1,duplicate.callbacks())==Status::Ok);
+  assert(group.start()==Status::Duplicate && group.state()==State::Failed);
+  assert(first.owner!=std::thread::id{} && duplicate.owner!=first.owner);
+  assert(!first.prepare_entered && !duplicate.prepare_entered);
+  assert(first.cleanups==0 && duplicate.cleanups==0 && !group.accepting_submissions());
+  assert(first.released==1 && duplicate.released==1);
+  assert(group.start()==Status::WrongState);
+}
+
+void peer_prepare_failure_rolls_back_the_group() {
+  Partition first(7),failed(8);
+  failed.prepare_ok=false;
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,first.callbacks())==Status::Ok);
+  assert(group.add_owner(1,failed.callbacks())==Status::Ok);
+  assert(group.start()==Status::StartFailed && group.state()==State::Failed);
+  assert(first.prepare_entered && failed.prepare_entered && !group.accepting_submissions());
+  assert(first.exit==Exit::StartupRollback && failed.exit==Exit::StartupRollback);
+  assert(first.cleanups==1 && failed.cleanups==1 && first.released==1 && failed.released==1);
+  assert(first.executor.submissions_closed() && failed.executor.submissions_closed());
+  assert(!group.owner_result(0) && !group.owner_result(1));
+}
+
+void immediate_stop_joins_healthy_owners() {
+  Partition first(7),second(8);
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,first.callbacks())==Status::Ok);
+  assert(group.add_owner(1,second.callbacks())==Status::Ok);
+  assert(group.start()==Status::Ok);
+  assert(group.request_stop()==Status::Ok);
+  until([&] {
+    const auto status=group.finish();
+    assert(status==Status::Pending || status==Status::Ok);
+    return status==Status::Ok;
+  });
+  assert(group.state()==State::Stopped);
+  assert(group.owner_result(0)==Status::Ok && group.owner_result(1)==Status::Ok);
+  assert(first.exit==Exit::Drained && second.exit==Exit::Drained);
+  assert(first.cleanups==1 && second.cleanups==1 && !group.accepting_submissions());
+}
+
+void stop_waits_for_a_released_producer_to_bind_and_detach() {
+  Partition first(7),second(8);
+  first.producer_quiesced.store(false,std::memory_order_relaxed);
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,first.callbacks())==Status::Ok);
+  assert(group.add_owner(1,second.callbacks())==Status::Ok);
+  assert(group.start()==Status::Ok);
+
+  std::atomic<bool> observed_release{},bind_now{};
+  std::thread producer([&] {
+    assert(group.accepting_submissions());
+    observed_release.store(true,std::memory_order_release);
+    bind_now.wait(false,std::memory_order_acquire);
+    assert(first.executor.bind_producer() && first.submit(1)==Submit::Closed);
+    first.producer_quiesced.store(true,std::memory_order_release);
+  });
+  until([&] { return observed_release.load(std::memory_order_acquire); });
+  assert(group.request_stop()==Status::Ok);
+  until([&] { return first.waiting_for_producer.load(std::memory_order_acquire); });
+  assert(group.finish()==Status::Pending && first.cleanups==0);
+  bind_now.store(true,std::memory_order_release);
+  bind_now.notify_one();
+  producer.join();
+  until([&] {
+    const auto status=group.finish();
+    assert(status==Status::Pending || status==Status::Ok);
+    return status==Status::Ok;
+  });
+  assert(group.state()==State::Stopped && first.committed==0 && first.cleanups==1);
+}
+
+void release_and_shutdown_across_two_owners() {
+  Partition healthy(7),faulted(8);
+  faulted.hold_prepare=true;
+  healthy.peer_prepared=&faulted.prepare_finished;
+  faulted.peer_prepared=&healthy.prepare_finished;
+  faulted.producer_quiesced.store(false,std::memory_order_relaxed);
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,healthy.callbacks())==Status::Ok);
+  assert(group.add_owner(1,faulted.callbacks())==Status::Ok);
+  std::thread observer([&] {
+    assert(group.start()==Status::WrongThread && !group.state());
+    until([&] {
+      return healthy.prepare_entered.load(std::memory_order_acquire) &&
+             faulted.prepare_entered.load(std::memory_order_acquire);
+    });
+    assert(!group.accepting_submissions());
+    faulted.release_prepare.store(true,std::memory_order_release);
+  });
+  assert(group.start()==Status::Ok && group.accepting_submissions());
+  observer.join();
+  assert(healthy.owner!=faulted.owner && healthy.owner!=std::this_thread::get_id());
+  assert(faulted.owner!=std::this_thread::get_id() && healthy.executor.bind_producer());
+
+  std::atomic<bool> detach{};
+  std::thread producer([&] {
+    assert(group.accepting_submissions() && faulted.executor.bind_producer());
+    assert(faulted.submit(1)==Submit::Accepted);
+    detach.wait(false,std::memory_order_acquire);
+    faulted.producer_quiesced.store(true,std::memory_order_release);
+  });
+  until([&] { return faulted.committed.load(std::memory_order_acquire)==1; });
+  faulted.fault_requested.store(true,std::memory_order_release);
+  until([&] { return faulted.fault_seen.load(std::memory_order_acquire); });
+  assert(healthy.submit(1)==Submit::Accepted);
+  until([&] { return healthy.committed.load(std::memory_order_acquire)==1; });
+  assert(group.request_stop()==Status::Ok && !group.accepting_submissions());
+  assert(group.finish()==Status::Pending && !group.owner_result(0));
+  healthy.release_completion.store(true,std::memory_order_release);
+  until([&] { return healthy.cleanups.load(std::memory_order_acquire)==1; });
+  assert(healthy.completed==1 && faulted.completed==0 && faulted.cleanups==0);
+  assert(group.finish()==Status::Pending);
+  detach.store(true,std::memory_order_release);
+  detach.notify_one();
+  producer.join();
+  until([&] {
+    const auto status=group.finish();
+    assert(status==Status::Pending || status==Status::PartitionFaulted);
+    return status==Status::PartitionFaulted;
+  });
+  assert(group.state()==State::Failed && group.owner_result(0)==Status::Ok &&
+         group.owner_result(1)==Status::PartitionFaulted && !group.owner_result(2));
+  assert(healthy.exit==Exit::Drained && faulted.exit==Exit::Faulted && faulted.cleanups==1);
+  assert(healthy.released==1 && faulted.released==1);
+}
+}
+
+int main() {
+  duplicate_partition_aborts_before_prepare();
+  peer_prepare_failure_rolls_back_the_group();
+  immediate_stop_joins_healthy_owners();
+  stop_waits_for_a_released_producer_to_bind_and_detach();
+  release_and_shutdown_across_two_owners();
+}

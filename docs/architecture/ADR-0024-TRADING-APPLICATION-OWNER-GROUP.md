@@ -1,0 +1,86 @@
+# ADR-0024: Same-process Trading Application Host group
+
+**Status:** Proposed for offline implementation
+**Date:** 2026-12-06
+**Scope:** Issue #5, fixed assignment on multiple owner threads in one process
+
+## Decision
+
+Add an SDK group that runs one ADR-0023 Host on each of its owner
+threads. A controller adds up to 16 owner configurations and controls
+one startup and shutdown cycle. Each owner has a visit budget, a cold
+configuration callback and a bounded owner-side visit callback.
+Application contexts outlive group completion. Loops outlive their
+own local Host. The group uses fixed registration, partition-key and
+visit arrays.
+
+The group exposes the following API in
+`gtrader/runtime/trading_application_host_group_v1.hpp`.
+
+- `TradingApplicationOwnerCallbacksV1` contains a context pointer, a
+  nonthrowing `configure(void*, TradingApplicationHostV1&)` returning
+  `TradingApplicationStatusV1`, and
+  `on_visits(void*, std::span<const PartitionVisitV1>) noexcept`.
+  An optional nonthrowing owner release callback runs after local Host
+  destruction, including after startup abort.
+- `add_owner(visit_budget, callbacks)` assigns the next owner index.
+  The controller calls `start()`, `request_stop()`, `finish()`,
+  `state()` and `owner_result(index)` on its construction thread.
+- `accepting_submissions()` is an acquire observation of group release
+  for producer threads. Applications use this gate before publishing
+  and binding their existing producer endpoints.
+
+The owning application builds thread-affine components in the
+configuration callback and registers loops using the existing Host API.
+Configuration allocates and registers only and propagates any registration
+failure. The group holds each local Host's startup while configuration
+runs. Applications retain private producer references until group release and certify quiescence using the
+existing per-partition predicate.
+
+## Coordinated startup
+
+1. Create each Host on its permanent owner thread and run configuration
+   there. Publish the resulting keys and configuration status to the
+   controller. A duplicate tenant/partition key, an empty owner or a
+   configuration error aborts before any local Host prepares a worker.
+2. Once all owner registrations pass, release local Host preparation.
+   Each Host starts its workers and validates its recovery gate on its
+   own thread. Preparation callbacks follow the existing synchronous
+   startup contract.
+3. After all preparations succeed, release the group atomically. Owner
+   threads can now poll, and producers can bind through the application
+   handoff. No owner polls its ordinary commands during either barrier.
+4. If a thread cannot launch or any configuration fails, release waiters
+   and join the launched threads. If a preparation fails, its Host
+   rolls back the attempted starts. Other successfully prepared Hosts
+   roll back on their own threads without entering the polling phase.
+   Cleanup reports StartupRollback. A durable non-economic source bootstrap
+   may remain available for later recovery. The group is terminal after
+   failure.
+
+## Polling and stop
+
+Owner threads drive the existing scheduler with fixed visit storage.
+They invoke the visit callback on the same thread inside the Runtime
+hot-path I/O scope. A callback can inspect results and consume its
+application completions. It must be bounded, nonblocking and may not
+drive a Host. An idle owner yields. Faulted partitions report through
+their normal visit results while healthy owners keep making progress.
+
+The controller closes the group gate and requests stop through a shared
+atomic transition. An earlier true observation can race with stop. Each
+owner closes local admission, continues draining and waits for producer
+quiescence, including producers released but still binding or submitting.
+The group `finish()` returns Pending while any owner is draining or
+waiting for producers. After every owner finishes, the controller joins
+all threads and exposes the terminal status per owner. A group with any
+faulted owner returns PartitionFaulted. Destroy the group after joining.
+
+## Verification
+
+Use actual owner threads for global duplicate detection, delayed group
+release, second-owner preparation failure and rollback, fault isolation,
+and producer-quiescence shutdown. Exercise the group with Strategy and
+causal Execution on different owner threads through the installed SDK.
+Preserve durable replay, economy, Gateway and existing syscall trace
+assertions. This design uses an in-process, fixed partition assignment.

@@ -41,14 +41,20 @@ Status TradingApplicationHostV1::add(InMemoryPartitionEventLoopV1& loop,
   return Status::Ok;
 }
 
+Status TradingApplicationHostV1::startup_status() const noexcept {
+  if (state_!=State::Configuring) return Status::WrongState;
+  if (visit_budget_==0 || size_==0) return Status::InvalidConfig;
+  const auto ready=std::all_of(partitions_.begin(),partitions_.begin()+size_,
+      [](const auto& partition) { return partition.loop->host_registration_ready(false); });
+  return ready ? Status::Ok : Status::InvalidPartition;
+}
+
 Status TradingApplicationHostV1::start() noexcept {
   const auto status=operation_status();
   if (status!=Status::Ok) return status;
-  if (state_!=State::Configuring) return Status::WrongState;
-  if (visit_budget_==0 || size_==0) return Status::InvalidConfig;
-  if (!std::all_of(partitions_.begin(),partitions_.begin()+size_,
-      [](const auto& partition) { return partition.loop->host_registration_ready(false); }))
-    return Status::InvalidPartition;
+  if (startup_held_) return Status::Busy;
+  const auto startup=startup_status();
+  if (startup!=Status::Ok) return startup;
 
   busy_=true;
   scheduler_.emplace(visit_budget_);
@@ -64,6 +70,12 @@ Status TradingApplicationHostV1::start() noexcept {
   state_=State::Running;
   busy_=false;
   return Status::Ok;
+}
+
+void TradingApplicationHostV1::abort_unreleased_start() noexcept {
+  busy_=true;
+  rollback(size_);
+  busy_=false;
 }
 
 void TradingApplicationHostV1::rollback(std::size_t attempted) noexcept {

@@ -64,6 +64,15 @@ targets omit the source path and platform-internal fencing headers are absent.
 Platform CI builds and runs Strategy and execution owner tests against the
 installed SDK on Linux and macOS in Debug and Release.
 
+`TradingApplicationHostV1` manages one owner scheduler. `TradingApplicationHostGroupV1`
+runs separate Hosts on fixed owner threads in one process. A controller
+registers owner callbacks, starts the group and calls stop and finish.
+Owner configuration registers application loops, and `accepting_submissions()`
+publishes the completed group startup to producers. Applications consume
+completions on their owner threads and confirm producer quiescence before
+the group joins the threads. See the group header for callback lifetimes
+and owner result reporting.
+
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
 calls the event loop, whose completion and transition callbacks must be
