@@ -44,6 +44,9 @@ class Gro2WalV1 {
   int owner_pid_{};
   Gro2WalStatusV1 status_{Gro2WalStatusV1::IoError};
   std::map<std::uint64_t,Entry> entries_;
+  // Sorted before recovery returns Ready. A route reaching Unknown retains
+  // its Ready token in this index.
+  std::vector<std::uint64_t> ready_risk_tokens_;
   std::vector<std::uint8_t> journal_bytes_;
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;

@@ -14,6 +14,7 @@ namespace gtrader::ems {
 namespace {
 constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
 constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
+constexpr std::size_t kReadyRiskTokenField=10;
 
 bool same_file(int fd,const std::filesystem::path& path) noexcept {
   struct stat opened{},named{};
@@ -160,13 +161,8 @@ void Gro2WalV1::recover() {
       if (entries_.contains(plan_id)) {
         status_=Gro2WalStatusV1::Corrupt; return;
       }
-      for (const auto& [id,other]:entries_) {
-        (void)id;
-        if (other.ready.fields[10]==record->fields[10]) {
-          status_=Gro2WalStatusV1::Corrupt; return;
-        }
-      }
       entries_.emplace(plan_id,Entry{*record,at,{}});
+      ready_risk_tokens_.push_back(record->fields[kReadyRiskTokenField]);
     } else {
       const auto found=entries_.find(plan_id);
       if (found==entries_.end() || found->second.unknown_offset ||
@@ -176,6 +172,12 @@ void Gro2WalV1::recover() {
       found->second.unknown_offset=at;
     }
     journal_bytes_.insert(journal_bytes_.end(),frame.begin(),frame.end());
+  }
+  std::sort(ready_risk_tokens_.begin(),ready_risk_tokens_.end());
+  if (std::adjacent_find(ready_risk_tokens_.begin(),ready_risk_tokens_.end())!=
+      ready_risk_tokens_.end()) {
+    status_=Gro2WalStatusV1::Corrupt;
+    return;
   }
   if (!path_identity_matches() || ::fstat(descriptor_,&after)!=0 ||
       info.st_size!=after.st_size || !same_times(info,after) ||
@@ -204,13 +206,14 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
         (found->second.ready.version==record.version &&
          found->second.ready.fields==record.fields) ?
         Gro2ReadyStatusV1::Replay : Gro2ReadyStatusV1::Conflict;
-  for (const auto& [id,other]:entries_) {
-    (void)id;
-    if (other.ready.fields[10]==record.fields[10])
-      return Gro2ReadyStatusV1::Conflict;
-  }
+  const auto risk_token=record.fields[kReadyRiskTokenField];
+  if (std::binary_search(ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token))
+    return Gro2ReadyStatusV1::Conflict;
   if (!append_frame(*frame)) return Gro2ReadyStatusV1::IoError;
   try {
+    const auto position=std::lower_bound(
+        ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token);
+    ready_risk_tokens_.insert(position,risk_token);
     entries_.emplace(plan_id,Entry{record,journal_bytes_.size(),{}});
     journal_bytes_.insert(journal_bytes_.end(),frame->begin(),frame->end());
   } catch (...) {
