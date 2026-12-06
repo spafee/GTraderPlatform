@@ -85,8 +85,9 @@ struct PartitionStorageHooksV1 {
   bool fail_after_fill_intent{};
   std::atomic<bool>* fill_completion_enqueued{};
   // Offline instrumentation. The owner calls RequestPublishing. The storage
-  // worker calls the remaining stages. WAL sync observations use the
-  // historical decision route adapter. The sink must be nonblocking.
+  // worker calls the remaining stages. The historical decision adapter
+  // reports append fsync here. Rotation still counts toward service time.
+  // The sink must be nonblocking.
   void* route_timing_context{};
   void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,
                        PartitionRouteTimingStageV1) noexcept{};

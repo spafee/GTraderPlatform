@@ -969,6 +969,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     std::optional<ems::Gro2ContinuationCutStoreV1> route_cut_store;
     std::filesystem::path active_cut_path;
     std::size_t active_generation{};
+    bool syncing_route_seal{};
     std::unique_ptr<Grc2RouteOutboxV1> route_outbox;
     std::function<int(int)> route_sync;
     const auto cut_store_current=[&] {
@@ -1174,7 +1175,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               std::move(candidates),manifest_,registry_,wal_mode);
       } else {
         if (config_.hooks.route_timing) {
-          route_sync=[this](int fd) noexcept {
+          route_sync=[this,&syncing_route_seal](int fd) noexcept {
+            if (syncing_route_seal) return ::fsync(fd);
             const auto& hooks=config_.hooks;
             const auto kind=inflight_kind_.load(std::memory_order_relaxed);
             const auto id=inflight_id_.load(std::memory_order_relaxed);
@@ -1504,9 +1506,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto next_cut=ems::gro2_manifest_cut_path_v1(
           route.continuation->manifest->path,active_generation+1);
       struct stat info{};
-      if (::lstat(next_cut.c_str(),&info)==0 || errno!=ENOENT ||
-          !ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_))
-        return false;
+      if (::lstat(next_cut.c_str(),&info)==0 || errno!=ENOENT) return false;
+
+      // Count the sealing sync in the worker's rotation service time.
+      syncing_route_seal=true;
+      const auto sealed=ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_);
+      syncing_route_seal=false;
+      if (!sealed) return false;
       route_outbox->wal_.reset();
       route_cut_store.reset();
 

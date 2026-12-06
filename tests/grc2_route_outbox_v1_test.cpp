@@ -1048,6 +1048,18 @@ resume_causal_execution_flow(
 
   config.mode=PartitionStorageOpenModeV1::RecoverExisting;
   config.hooks={};
+  std::array<unsigned,2> resumed_wal_syncs{};
+  if (config.route->continuation && !config.route->live_candidate_bytes) {
+    config.hooks.route_timing_context=&resumed_wal_syncs;
+    config.hooks.route_timing=[](void* context,PartitionStorageRequestKindV1 kind,
+                                std::uint64_t id,PartitionRouteTimingStageV1 stage) noexcept {
+      using Stage=PartitionRouteTimingStageV1;
+      if (id!=88 || stage!=Stage::WalSyncStarted) return;
+      auto& counts=*static_cast<std::array<unsigned,2>*>(context);
+      const auto index=kind==PartitionStorageRequestKindV1::RouteReady ? 0U : 1U;
+      assert(++counts[index]==1);
+    };
+  }
   const bool interrupt_fill=fill_fixture==DurableFillFixture::Interrupt;
   const bool interrupt_intent=fill_fixture==DurableFillFixture::InterruptIntent;
   const bool missing_hold=fill_fixture==DurableFillFixture::MissingHold;
@@ -1367,6 +1379,8 @@ resume_causal_execution_flow(
     return std::nullopt;
   }));
   const auto completion=loop.last_completion();
+  if (config.hooks.route_timing)
+    assert((resumed_wal_syncs==std::array<unsigned,2>{1,1}));
   assert(loop.completed_commands()==(live ? 1 : 3) && completion &&
          !completion->replayed && completion->event_id==new_event.event_id &&
          completion->fill && completion->fill->execution_id==604 &&
