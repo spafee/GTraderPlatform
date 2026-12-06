@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <thread>
+#include <utility>
 
 using namespace gtrader::runtime;
 
@@ -38,7 +39,7 @@ struct Partition {
   TradingApplicationHostV1* configured_host{};
   std::atomic<bool> release_completion{},fault_requested{};
   std::atomic<bool> producer_quiesced{true},waiting_for_producer{};
-  std::atomic<std::size_t> committed{},completed{},cleanups{},released{};
+  std::atomic<std::size_t> committed{},completed{},cleanups{},released{},visits{};
   bool pending{};
   Exit exit{};
 
@@ -142,6 +143,7 @@ struct Partition {
     assert(visits.size()==1 && visits[0].key==(PartitionKeyV1{1,self.key}));
     assert(self.configured_host->request_stop()==Status::Busy);
     assert(!self.peer_prepared || self.peer_prepared->load(std::memory_order_acquire));
+    self.visits.fetch_add(1,std::memory_order_release);
   }
 };
 
@@ -237,6 +239,57 @@ void stop_waits_for_a_released_producer_to_bind_and_detach(bool stop_owner_first
     return status==Status::Ok;
   });
   assert(group.state()==State::Stopped && first.committed==0 && first.cleanups==1);
+}
+
+void stop_waits_for_admitted_submissions(bool group_stop) {
+  Partition first(7),peer(8);
+  first.release_completion.store(true,std::memory_order_relaxed);
+  peer.release_completion.store(true,std::memory_order_relaxed);
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,first.callbacks())==Status::Ok);
+  assert(group.add_owner(1,peer.callbacks())==Status::Ok && group.start()==Status::Ok);
+  const auto ticket=group.owner_submission_ticket(0);
+  const auto peer_ticket=group.owner_submission_ticket(1);
+  assert(ticket && peer_ticket);
+  auto second_operation=group.try_begin_submission(*ticket);
+  assert(second_operation && group.owner_accepting_submissions(*ticket));
+  std::atomic<bool> admitted{},submit_now{};
+  std::thread producer([&] {
+    auto operation=group.try_begin_submission(*ticket);
+    assert(operation);
+    auto active=std::move(*operation);
+    operation.reset();
+    admitted.store(true,std::memory_order_release);
+    submit_now.wait(false,std::memory_order_acquire);
+    assert(first.executor.bind_producer() && first.submit(1)==Submit::Accepted);
+  });
+  until([&] { return admitted.load(std::memory_order_acquire); });
+  assert((group_stop ? group.request_stop() : group.request_owner_stop(0))==Status::Ok);
+  assert(!group.try_begin_submission(*ticket) && !group.owner_accepting_submissions(*ticket));
+  const auto visits_after_close=first.visits.load(std::memory_order_acquire);
+  until([&] { return first.visits.load(std::memory_order_acquire)>visits_after_close; });
+  assert(group.finish_owner(0)==Status::Pending && first.cleanups==0);
+  if (!group_stop) {
+    {
+      const auto operation=group.try_begin_submission(*peer_ticket);
+      assert(operation && peer.executor.bind_producer() && peer.submit(1)==Submit::Accepted);
+    }
+    until([&] { return peer.completed.load(std::memory_order_acquire)==1; });
+  }
+  submit_now.store(true,std::memory_order_release);
+  submit_now.notify_one();
+  producer.join();
+  until([&] { return first.completed.load(std::memory_order_acquire)==1; });
+  assert(first.committed==1 && group.finish_owner(0)==Status::Pending && first.cleanups==0);
+  second_operation.reset();
+  until([&] {
+    const auto status=group.finish_owner(0);
+    assert(status==Status::Pending || status==Status::Ok);
+    return status==Status::Ok;
+  });
+  assert(first.cleanups==1 && first.exit==Exit::Drained);
+  assert(group.request_stop()==Status::Ok);
+  until([&] { return group.finish()==Status::Ok; });
 }
 
 void drain_and_join_one_owner_while_the_peer_keeps_running() {
@@ -413,7 +466,8 @@ void restart_keeps_partition_assignment_and_invalidates_old_admission() {
   std::thread observer([&] {
     until([&] { return replacement.prepare_entered.load(std::memory_order_acquire); });
     assert(!group.owner_accepting_submissions(*first_ticket) &&
-           !group.owner_accepting_submissions(0) && group.owner_accepting_submissions(*peer_ticket) &&
+           !group.try_begin_submission(*first_ticket) && !group.owner_accepting_submissions(0) &&
+           group.try_begin_submission(*peer_ticket) &&
            !group.owner_submission_ticket(1));
     replacement.release_prepare.store(true,std::memory_order_release);
   });
@@ -422,8 +476,12 @@ void restart_keeps_partition_assignment_and_invalidates_old_admission() {
   const auto second_ticket=group.owner_submission_ticket(0);
   assert(second_ticket && group.owner_accepting_submissions(*second_ticket) &&
          !group.owner_accepting_submissions(*first_ticket) && !group.owner_accepting_submissions(0));
-  assert(group.finish_owner(0)==Status::WrongState && replacement.executor.bind_producer() &&
-         replacement.submit(1)==Submit::Accepted);
+  {
+    const auto operation=group.try_begin_submission(*second_ticket);
+    assert(operation && !group.try_begin_submission(*first_ticket) &&
+           group.finish_owner(0)==Status::WrongState && replacement.executor.bind_producer() &&
+           replacement.submit(1)==Submit::Accepted);
+  }
   until([&] { return replacement.completed.load(std::memory_order_acquire)==1; });
   assert(group.request_owner_stop(0)==Status::Ok);
   until([&] {
@@ -475,7 +533,7 @@ void tickets_stay_closed_when_a_group_is_recreated_at_the_same_address() {
   assert(slot->add_owner(1,replacement.callbacks())==Status::Ok && slot->start()==Status::Ok);
   const auto new_ticket=slot->owner_submission_ticket(0);
   assert(new_ticket && slot->owner_accepting_submissions(*new_ticket) &&
-         !slot->owner_accepting_submissions(*old_ticket));
+         !slot->owner_accepting_submissions(*old_ticket) && !slot->try_begin_submission(*old_ticket));
   assert(slot->request_stop()==Status::Ok);
   until([&] { return slot->finish()==Status::Ok; });
 }
@@ -487,6 +545,8 @@ int main() {
   immediate_stop_joins_healthy_owners();
   stop_waits_for_a_released_producer_to_bind_and_detach(false);
   stop_waits_for_a_released_producer_to_bind_and_detach(true);
+  stop_waits_for_admitted_submissions(false);
+  stop_waits_for_admitted_submissions(true);
   drain_and_join_one_owner_while_the_peer_keeps_running();
   release_and_shutdown_across_two_owners();
   restart_keeps_partition_assignment_and_invalidates_old_admission();

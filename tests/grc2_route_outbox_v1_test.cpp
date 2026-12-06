@@ -796,6 +796,14 @@ struct HostGroupStrategyRestart {
   const market_reference::TrustedMarketReferenceCutV1& reference;
 };
 
+template<class Operation>
+decltype(auto) with_group_submission(runtime::TradingApplicationHostGroupV1& group,
+    runtime::TradingApplicationOwnerTicketV1 ticket,Operation&& operation) {
+  const auto guard=group.try_begin_submission(ticket);
+  assert(guard);
+  return std::forward<Operation>(operation)();
+}
+
 void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
     runtime::TradingApplicationOwnerTicketV1 original_ticket,
     const HostGroupStrategyRestart& recovery,const std::filesystem::path& decision_path,
@@ -849,7 +857,8 @@ void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
   assert(prepared==Status::Ok && !group.owner_accepting_submissions(original_ticket) &&
          !group.owner_accepting_submissions(1) && group.owner_accepting_submissions(0));
   const auto ticket=group.owner_submission_ticket(1);
-  assert(ticket && group.owner_accepting_submissions(*ticket) && loop.bind_producer());
+  assert(ticket && !group.try_begin_submission(original_ticket));
+  assert(with_group_submission(group,*ticket,[&] { return loop.bind_producer(); }));
   const auto await_completion=[&](std::size_t expected) {
     assert(wait_for<bool>([&]() -> std::optional<bool> {
       if (owner.completed.load(std::memory_order_acquire)==expected) return true;
@@ -857,15 +866,17 @@ void restart_group_strategy(runtime::TradingApplicationHostGroupV1& group,
     }));
   };
   const auto original_bytes=std::filesystem::file_size(decision_path);
-  assert(group.owner_accepting_submissions(*ticket) &&
-         loop.try_submit(original_quote,105)==Submit::Accepted);
+  assert(with_group_submission(group,*ticket,[&] {
+    return loop.try_submit(original_quote,105);
+  })==Submit::Accepted);
   await_completion(1);
   assert(std::filesystem::file_size(decision_path)==original_bytes);
-  assert(group.owner_accepting_submissions(*ticket) &&
-         loop.try_submit(unresolved_quote,106)==Submit::Accepted);
+  assert(with_group_submission(group,*ticket,[&] {
+    return loop.try_submit(unresolved_quote,106);
+  })==Submit::Accepted);
   await_completion(2);
   assert(std::filesystem::file_size(decision_path)>original_bytes);
-  assert(group.request_owner_stop(1)==Status::Ok && !group.owner_accepting_submissions(*ticket));
+  assert(group.request_owner_stop(1)==Status::Ok && !group.try_begin_submission(*ticket));
   owner.producer_detached.store(true,std::memory_order_release);
   const auto stopped=wait_for<Status>([&]() -> std::optional<Status> {
     const auto status=group.finish_owner(1);
@@ -1128,13 +1139,23 @@ void owner_group_cross_domain_flow(
   assert(!group.accepting_submissions());
   const auto started=group.start();
   assert(started==Status::Ok && group.accepting_submissions());
+  const auto execution_ticket=group.owner_submission_ticket(0);
   const auto original_ticket=group.owner_submission_ticket(1);
-  assert(original_ticket && group.owner_accepting_submissions(*original_ticket));
+  assert(execution_ticket && original_ticket);
   assert(execution.thread!=peer.thread && execution.thread!=std::this_thread::get_id() &&
          peer.thread!=std::this_thread::get_id());
-  assert(executor.bind_producer() && strategy.bind_producer());
+  assert(with_group_submission(group,*execution_ticket,[&] { return executor.bind_producer(); }));
+  assert(with_group_submission(group,*original_ticket,[&] { return strategy.bind_producer(); }));
+  const auto submit_execution=[&](const auto& command) {
+    return with_group_submission(group,*execution_ticket,[&] {
+      return execution.loop->try_submit(command.event);
+    });
+  };
+  const auto submit_quote=[&](const auto& next,auto now) {
+    return with_group_submission(group,*original_ticket,[&] { return strategy.try_submit(next,now); });
+  };
   if (load) {
-    assert(cold_strategy->bind_producer());
+    assert(with_group_submission(group,*original_ticket,[&] { return cold_strategy->bind_producer(); }));
     if (measure_paused_load) {
       pause.requested.store(true,std::memory_order_release);
       await(pause.observed);
@@ -1142,7 +1163,7 @@ void owner_group_cross_domain_flow(
     const auto pause_started=Clock::now();
     while (!load->execution.submitted_all()) {
       assert(load->execution.offer([&](std::size_t index) {
-        return execution.loop->try_submit(commands[index].event);
+        return submit_execution(commands[index]);
       },[&] { return executor.pending(); }));
     }
     if (measure_paused_load) await(load->execution_backpressured);
@@ -1155,7 +1176,9 @@ void owner_group_cross_domain_flow(
         next.sequence+=index;
         next.exchange_time_ns+=index;
         next.receive_time_ns+=index;
-        return strategy.try_submit(next,105+index);
+        return with_group_submission(group,*original_ticket,[&] {
+          return strategy.try_submit(next,105+index);
+        });
       },[&] { return strategy.pending_commands(); });
     };
     auto& hot=load->hot;
@@ -1216,7 +1239,7 @@ void owner_group_cross_domain_flow(
     return;
   }
   if (peer.trace) peer.trace->arm();
-  assert(strategy.try_submit(quote,105)==Submit::Accepted);
+  assert(submit_quote(quote,105)==Submit::Accepted);
   await(peer.recorded);
 
   auto next_quote=quote;
@@ -1224,13 +1247,13 @@ void owner_group_cross_domain_flow(
   ++next_quote.exchange_time_ns;
   ++next_quote.receive_time_ns;
   if (crash) {
-    assert(execution.loop->try_submit(commands.front().event)==Submit::Accepted);
+    assert(submit_execution(commands.front())==Submit::Accepted);
     await(execution.fill_completed);
     pause.requested.store(true,std::memory_order_release);
     await(pause.observed);
-    assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
+    assert(submit_execution(commands.back())==Submit::Accepted);
     await(execution.execution_pending);
-    assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
+    assert(submit_quote(next_quote,106)==Submit::Accepted);
     await(crash->second_quote_recorded);
     // Notify the parent while the group is live and storage still holds command two.
     // The controller blocks here until SIGKILL. There is no shutdown or drain.
@@ -1246,7 +1269,7 @@ void owner_group_cross_domain_flow(
   auto displaced=decision_path;
   displaced+=".displaced";
   std::filesystem::rename(decision_path,displaced);
-  assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
+  assert(submit_quote(next_quote,106)==Submit::Accepted);
   assert(wait_for<bool>([&]() -> std::optional<bool> {
     if (group.owner_has_faulted_partition(1)==true) return true;
     return {};
@@ -1254,14 +1277,13 @@ void owner_group_cross_domain_flow(
   if (peer.trace) peer.trace->close();
   assert(group.state()==runtime::TradingApplicationStateV1::Running &&
          group.owner_has_faulted_partition(0)==false && !group.owner_result(1));
-  assert(strategy.try_submit(next_quote,106)==Submit::Faulted);
+  assert(submit_quote(next_quote,106)==Submit::Faulted);
   assert(group.request_owner_stop(1)==Status::Ok &&
          !group.owner_accepting_submissions(1) && group.owner_accepting_submissions(0) &&
          group.finish_owner(1)==Status::Pending);
 
   if (execution.trace) execution.trace->arm();
-  assert(group.owner_accepting_submissions(0) &&
-         execution.loop->try_submit(commands.front().event)==Submit::Accepted);
+  assert(submit_execution(commands.front())==Submit::Accepted);
   await(execution.fill_completed);
   if (execution.trace) execution.trace->close();
   assert(group.finish_owner(1)==Status::Pending);
@@ -1279,14 +1301,20 @@ void owner_group_cross_domain_flow(
          group.owner_accepting_submissions(0));
   pause.requested.store(true,std::memory_order_release);
   await(pause.observed);
-  assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
   if (restart) {
+    assert(submit_execution(commands.back())==Submit::Accepted);
     await(execution.execution_pending);
     std::filesystem::rename(displaced,decision_path);
     restart_group_strategy(group,*original_ticket,*restart,decision_path,
         config.route->reference_path,quote,next_quote,peer.first_intent);
+    assert(group.request_owner_stop(0)==Status::Ok);
+  } else {
+    const auto submitting=group.try_begin_submission(*execution_ticket);
+    assert(submitting && group.request_owner_stop(0)==Status::Ok &&
+           !group.try_begin_submission(*execution_ticket) && group.finish_owner(0)==Status::Pending);
+    assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
   }
-  assert(group.request_owner_stop(0)==Status::Ok && !group.accepting_submissions() &&
+  assert(!group.accepting_submissions() &&
          group.state()==runtime::TradingApplicationStateV1::Running &&
          group.finish_owner(0)==Status::Pending);
   pause.requested.store(false,std::memory_order_release);
