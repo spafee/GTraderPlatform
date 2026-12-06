@@ -331,6 +331,7 @@ struct Gro2WalV1::ActiveContinuation {
   Gro2SplitWriterLeaseV1 lease;
   WriterRetirementImage retirement_image;
   Gro2ArchiveFileIdV1 marker;
+  Gro2ArchiveFileIdV1 active;
   ContinuationActivationImage activation_image;
   std::uint64_t base;
   std::size_t capacity_bytes;
@@ -469,20 +470,26 @@ std::optional<Gro2ContinuationCutV1> Gro2WalV1::capture_continuation_cut() const
   struct stat before{},after{};
   if (!continuation_ || !healthy() || ::fstat(descriptor_,&before)!=0 ||
       sync_(descriptor_)!=0) return std::nullopt;
-  const auto active=archive_file_id(before);
+  const auto cutoff=continuation_cut_image();
+  if (!cutoff || !healthy() || ::fstat(descriptor_,&after)!=0 ||
+      !same_snapshot(before,after)) return std::nullopt;
+  return cutoff;
+}
+
+std::optional<Gro2ContinuationCutV1> Gro2WalV1::continuation_cut_image() const noexcept {
+  const auto& active=continuation_->active;
   Gro2ContinuationCutV1 cutoff{continuation_->marker,logical_base(),
       {active.device,active.inode,journal_bytes_.size(),{}}};
-  if ((!journal_bytes_.empty() &&
-       !runtime::plugin_sha256_bytes_v1(journal_bytes_,cutoff.active.sha256)) ||
-      !healthy() || ::fstat(descriptor_,&after)!=0 ||
-      !same_snapshot(before,after)) return std::nullopt;
+  if (!journal_bytes_.empty() &&
+      !runtime::plugin_sha256_bytes_v1(journal_bytes_,cutoff.active.sha256))
+    return std::nullopt;
   return cutoff;
 }
 
 bool Gro2WalV1::retain_current_cut() noexcept {
   try {
     if (retain_cut_) {
-      const auto cutoff=capture_continuation_cut();
+      const auto cutoff=continuation_cut_image();
       if (cutoff && retain_cut_(*cutoff) && healthy()) return true;
     }
   } catch (...) {
@@ -809,8 +816,9 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
       ::flock(file.get(),LOCK_EX|LOCK_NB)!=0 ||
       ::fstat(file.get(),&file_info)!=0 || file_info.st_nlink!=1) return;
   const auto marker_id=archive_file_id(marker_info);
+  const auto active_id=archive_file_id(file_info);
   const auto activation=continuation_activation_image(*retirement_image,
-      retirement.marker,marker_id,archive_file_id(file_info),snapshot.archive.segment_frames);
+      retirement.marker,marker_id,active_id,snapshot.archive.segment_frames);
   if (creating) {
     if (file_info.st_size!=0 || ::fsync(file.get())!=0 || ::fsync(directory.get())!=0 ||
         !runtime::journal_write_exact_v1(marker.get(),activation.data(),activation.size()) ||
@@ -820,7 +828,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
         ::fsync(marker.get())!=0 || ::fsync(directory.get())!=0) return;
   }
   continuation_=std::make_unique<ActiveContinuation>(ActiveContinuation{
-      retirement,std::move(*lease),*retirement_image,marker_id,activation,base,capacity});
+      retirement,std::move(*lease),*retirement_image,marker_id,active_id,activation,base,capacity});
   descriptor_=file.release();
   recover(cutoff);
 }

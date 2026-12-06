@@ -4365,7 +4365,9 @@ int main(int argc,char** argv) {
   assert(gateway.bind_response_owner() && claims.bind_producer());
   {
     constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
-    enum class Failure { None,ReadyRetention,UnknownRetention,PublicationAuthority };
+    enum class Failure {
+      None,ReadyRetention,UnknownRetention,RetentionChangesHistory,PublicationAuthority
+    };
     const auto verify_continuation_claim=[&](const std::filesystem::path& root,
                                               Failure failure) {
       assert(std::filesystem::create_directory(root));
@@ -4409,6 +4411,21 @@ int main(int argc,char** argv) {
       persist(*committed);
       const int parent_fd=::open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
       assert(parent_fd>=0 && ::fsync(parent_fd)==0 && ::close(parent_fd)==0);
+      const auto old_segment=root/"history"/"0.gro2";
+      std::optional<std::uint8_t> original_byte;
+      if (failure==Failure::RetentionChangesHistory) {
+        std::filesystem::permissions(old_segment,std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::add);
+        std::ifstream file(old_segment,std::ios::binary);
+        char first{};
+        file.get(first);
+        assert(file);
+        original_byte=static_cast<std::uint8_t>(first);
+      }
+      const auto change_history=[&](std::uint8_t value) {
+        const int fd=::open(old_segment.c_str(),O_WRONLY|O_CLOEXEC);
+        assert(fd>=0 && ::pwrite(fd,&value,1,0)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+      };
       ems::GatewayClaimQueueV1 continuation_claims(1);
       std::atomic<bool> pause{true};
       gateway_sim::AsyncSimulatedGatewayV1 continuation_gateway(
@@ -4436,6 +4453,9 @@ int main(int argc,char** argv) {
         }
         persist(cut);
         committed=cut;
+        if (cut.active.byte_cut==2*frame_bytes && original_byte &&
+            failure==Failure::RetentionChangesHistory)
+          change_history(static_cast<std::uint8_t>(*original_byte^1));
         return true;
       };
       const bool ready_failure=failure==Failure::ReadyRetention;
@@ -4468,6 +4488,11 @@ int main(int argc,char** argv) {
             assert(result==ems::Gro2ClaimStatusV1::IoError && !successor.healthy() &&
                    continuation_claims.pending()==0 && !verified_authority &&
                    committed->active.byte_cut==frame_bytes);
+          } else if (failure==Failure::RetentionChangesHistory) {
+            assert(result==ems::Gro2ClaimStatusV1::IoError && !successor.healthy() &&
+                   continuation_claims.pending()==0 && !verified_authority &&
+                   committed->active.byte_cut==2*frame_bytes);
+            change_history(*original_byte);
           } else if (failure==Failure::PublicationAuthority) {
             assert(result==ems::Gro2ClaimStatusV1::Unavailable && verified_authority &&
                    continuation_claims.pending()==0);
@@ -4513,6 +4538,7 @@ int main(int argc,char** argv) {
     verify_continuation_claim(dir/"continuation-claim-success",Failure::None);
     verify_continuation_claim(dir/"continuation-ready-retention",Failure::ReadyRetention);
     verify_continuation_claim(dir/"continuation-unknown-retention",Failure::UnknownRetention);
+    verify_continuation_claim(dir/"continuation-history-change",Failure::RetentionChangesHistory);
     verify_continuation_claim(dir/"continuation-publication",Failure::PublicationAuthority);
   }
   execution_projection::Grc2RouteOutboxV1 killed_outbox(
