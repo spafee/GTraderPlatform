@@ -25,7 +25,8 @@ The group exposes the following API in
   destruction, including after startup abort.
 - `add_owner(visit_budget, callbacks)` assigns the next owner index.
   The controller calls `start()`, `request_stop()`, `finish()`,
-  `state()` and `owner_result(index)` on its construction thread.
+  `state()`, `owner_has_faulted_partition(index)` and `owner_result(index)`
+  on its construction thread.
 - `accepting_submissions()` is an acquire observation of group release
   for producer threads. Applications use this gate before publishing
   and binding their existing producer endpoints.
@@ -64,8 +65,11 @@ Owner threads drive the existing scheduler with fixed visit storage.
 They invoke the visit callback on the same thread inside the Runtime
 hot-path I/O scope. A callback can inspect results and consume its
 application completions. It must be bounded, nonblocking and may not
-drive a Host. An idle owner yields. Faulted partitions report through
-their normal visit results while healthy owners keep making progress.
+drive a Host. An idle owner yields. Before the first faulted visit reaches
+the callback, the owner publishes a fault flag that the controller can read.
+The flag records whether any partition on that owner has produced a faulted
+visit. It stays set through shutdown. Healthy partitions keep making progress
+under the existing per-partition admission rules.
 
 The controller closes the group gate and requests stop through a shared
 atomic transition. An earlier true observation can race with stop. Each
