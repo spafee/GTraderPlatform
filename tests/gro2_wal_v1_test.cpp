@@ -791,6 +791,248 @@ void verify_partial_retirement(const std::filesystem::path& directory,
   assert(rejected.status()==Gro2WalStatusV1::Retired);
 }
 
+void verify_mutable_continuation(const std::filesystem::path& directory,
+                                 const Gro2RecordV1& ready) {
+  const auto source=directory/"mutable-origin.gro2";
+  const auto active=directory/"mutable-origin.gro2.g2s";
+  const auto marker=directory/"mutable-origin.gro2.g2s.g2w";
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  std::optional<Gro2WriterRetirementV1> retirement;
+  auto second=ready;
+  ++second.fields[0];
+  ++second.fields[10];
+  auto third=second;
+  ++third.fields[0];
+  ++third.fields[10];
+  {
+    Gro2WalV1 wal(source);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(
+        directory/"mutable-prefix.g2p",wal);
+    if (!checkpoint) {
+      const std::array<std::uint8_t,1> probe{1};
+      std::array<std::uint8_t,32> digest;
+      assert(!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest));
+      return;
+    }
+    const auto archive=publish_gro2_segment_archive_v1(
+        directory/"mutable-archive",2,*checkpoint,wal);
+    assert(archive && wal.append_ready(second)==Gro2ReadyStatusV1::Appended);
+    const auto split=publish_gro2_split_snapshot_v1(
+        directory/"mutable-frozen-tail.gro2",*archive,wal);
+    assert(split);
+    retirement=retire_gro2_writer_v1(*split,wal);
+    assert(retirement);
+    Gro2WalV1 blocked(*retirement,Gro2WalOpenModeV1::CreateNew);
+    assert(!blocked.healthy() && !std::filesystem::exists(active));
+  }
+  {
+    Gro2WalV1 resumed(*retirement,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!resumed.healthy() && !std::filesystem::exists(active));
+    Gro2WalV1 implicit(*retirement,Gro2WalOpenModeV1::CreateIfMissing);
+    assert(!implicit.healthy() && !std::filesystem::exists(active));
+  }
+  std::vector<char> old_bytes;
+  {
+    std::ifstream file(source,std::ios::binary);
+    old_bytes.assign(std::istreambuf_iterator<char>(file),{});
+  }
+  const pid_t child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    Gro2WalV1 writer(*retirement,Gro2WalOpenModeV1::CreateNew);
+    assert(writer.healthy() && std::filesystem::file_size(active)==0 &&
+           std::filesystem::file_size(marker)==96);
+    Gro2WalV1 legacy(active,Gro2WalOpenModeV1::RecoverExisting);
+    assert(legacy.status()==Gro2WalStatusV1::Retired);
+    Gro2WalV1 busy(*retirement,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!busy.healthy());
+    assert(writer.append_ready(second)==Gro2ReadyStatusV1::Replay);
+    assert(writer.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(writer.append_ready(third)==Gro2ReadyStatusV1::Appended);
+    assert(writer.append_unknown(third.fields[0])==Gro2UnknownStatusV1::SegmentFull);
+    auto fourth=third;
+    ++fourth.fields[0];
+    ++fourth.fields[10];
+    assert(writer.append_ready(fourth)==Gro2ReadyStatusV1::SegmentFull);
+    assert(writer.append_ready(third)==Gro2ReadyStatusV1::Replay && writer.healthy());
+    assert(writer.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+    assert(std::filesystem::file_size(active)==2*frame_bytes);
+    ::kill(::getpid(),SIGKILL);
+    ::_exit(2);
+  }
+  int result{};
+  assert(::waitpid(child,&result,0)==child && WIFSIGNALED(result) &&
+         WTERMSIG(result)==SIGKILL);
+  {
+    Gro2WalV1 duplicate(*retirement,Gro2WalOpenModeV1::CreateNew);
+    assert(!duplicate.healthy());
+  }
+  {
+    Gro2WalV1 resumed(*retirement,Gro2WalOpenModeV1::RecoverExisting);
+    assert(resumed.healthy() && resumed.ready(third.fields[0])->fields==third.fields);
+    const auto evidence=resumed.capture_unknown(ready.fields[0]);
+    assert(evidence && evidence->path==source &&
+           evidence->device==retirement->snapshot.archive.source.device &&
+           evidence->inode==retirement->snapshot.archive.source.inode &&
+           evidence->ready_offset==0 && evidence->unknown_offset==2*frame_bytes &&
+           evidence->ready.fields==ready.fields);
+    {
+      gtrader::runtime::HotPathIoScopeV1 guard;
+      assert(!resumed.healthy());
+      assert(resumed.append_ready(third)==Gro2ReadyStatusV1::Unavailable);
+    }
+    const auto historical=retirement->snapshot.archive.path/"0.gro2";
+    const auto displaced=directory/"mutable-displaced-archive.gro2";
+    std::filesystem::rename(historical,displaced);
+    assert(!resumed.healthy() && resumed.append_ready(third)==Gro2ReadyStatusV1::Unavailable);
+    std::filesystem::rename(displaced,historical);
+    assert(resumed.healthy());
+  }
+  const auto moved=directory/"mutable-displaced.gro2";
+  std::filesystem::rename(active,moved);
+  std::filesystem::copy_file(moved,active);
+  {
+    Gro2WalV1 replaced(*retirement,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!replaced.healthy());
+  }
+  std::filesystem::rename(moved,active);
+  const auto moved_marker=directory/"mutable-displaced.g2w";
+  std::filesystem::rename(marker,moved_marker);
+  std::filesystem::copy_file(moved_marker,marker);
+  {
+    Gro2WalV1 replaced(*retirement,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!replaced.healthy());
+  }
+  std::filesystem::rename(moved_marker,marker);
+  {
+    std::ifstream file(source,std::ios::binary);
+    const std::vector<char> bytes(std::istreambuf_iterator<char>(file),{});
+    assert(bytes==old_bytes);
+  }
+  std::filesystem::resize_file(active,frame_bytes+3);
+  Gro2WalV1 incomplete(*retirement,Gro2WalOpenModeV1::RecoverExisting);
+  assert(incomplete.status()==Gro2WalStatusV1::UncertainTail &&
+         std::filesystem::file_size(active)==frame_bytes+3);
+}
+
+void verify_mutable_continuation_faults(const std::filesystem::path& directory,
+                                       const Gro2RecordV1& ready) {
+  const std::array<std::uint8_t,1> probe{1};
+  std::array<std::uint8_t,32> digest;
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) return;
+
+  const auto retire=[&](const std::filesystem::path& root) {
+    assert(std::filesystem::create_directory(root));
+    Gro2WalV1 wal(root/"source.gro2");
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(root/"cut.g2p",wal);
+    assert(checkpoint);
+    const auto archive=publish_gro2_segment_archive_v1(root/"archive",2,*checkpoint,wal);
+    assert(archive && wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto snapshot=publish_gro2_split_snapshot_v1(root/"frozen.gro2",*archive,wal);
+    assert(snapshot);
+    const auto receipt=retire_gro2_writer_v1(*snapshot,wal);
+    assert(receipt);
+    return *receipt;
+  };
+  auto next=ready;
+  ++next.fields[0];
+  ++next.fields[10];
+  {
+    const auto root=directory/"partial-activation";
+    const auto receipt=retire(root);
+    const pid_t child=::fork();
+    assert(child>=0);
+    if (child==0) {
+      const struct rlimit limit{12,12};
+      if (::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+          ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(2);
+      Gro2WalV1 writer(receipt,Gro2WalOpenModeV1::CreateNew);
+      ::_exit(writer.healthy() ? 3 : 0);
+    }
+    int result{};
+    assert(::waitpid(child,&result,0)==child && WIFEXITED(result) &&
+           WEXITSTATUS(result)==0);
+    const auto active=root/"source.gro2.g2s";
+    assert(std::filesystem::file_size(root/"source.gro2.g2s.g2w")==12 &&
+           std::filesystem::file_size(active)==0);
+    Gro2WalV1 legacy(active,Gro2WalOpenModeV1::RecoverExisting);
+    assert(legacy.status()==Gro2WalStatusV1::Retired);
+    Gro2WalV1 retry(receipt,Gro2WalOpenModeV1::CreateNew);
+    assert(!retry.healthy());
+    Gro2WalV1 recover(receipt,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!recover.healthy() && std::filesystem::file_size(active)==0);
+  }
+  {
+    const auto root=directory/"partial-active-frame";
+    const auto receipt=retire(root);
+    const pid_t child=::fork();
+    assert(child>=0);
+    if (child==0) {
+      Gro2WalV1 writer(receipt,Gro2WalOpenModeV1::CreateNew,{},
+          [](int fd,const void* bytes,std::size_t) -> ssize_t {
+            if (::write(fd,bytes,13)!=13) ::_exit(2);
+            ::kill(::getpid(),SIGKILL);
+            ::_exit(3);
+          });
+      if (!writer.healthy()) ::_exit(4);
+      (void)writer.append_ready(next);
+      ::_exit(5);
+    }
+    int result{};
+    assert(::waitpid(child,&result,0)==child && WIFSIGNALED(result) &&
+           WTERMSIG(result)==SIGKILL);
+    Gro2WalV1 recover(receipt,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recover.status()==Gro2WalStatusV1::UncertainTail &&
+           std::filesystem::file_size(root/"source.gro2.g2s")==13);
+  }
+  {
+    const auto root=directory/"post-sync-archive-change";
+    const auto receipt=retire(root);
+    const auto historical=root/"archive"/"0.gro2";
+    std::filesystem::permissions(historical,std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+    char original{};
+    {
+      std::ifstream file(historical,std::ios::binary);
+      file.get(original);
+      assert(file);
+    }
+    bool disturb=false;
+    {
+      Gro2WalV1 writer(receipt,Gro2WalOpenModeV1::CreateNew,[&](int fd) {
+        const auto result=::fsync(fd);
+        if (result==0 && disturb) {
+          std::fstream file(historical,std::ios::binary|std::ios::in|std::ios::out);
+          file.put(static_cast<char>(original^1));
+          file.flush();
+          assert(file);
+        }
+        return result;
+      });
+      assert(writer.healthy());
+      const auto evidence=writer.capture_unknown(ready.fields[0]);
+      assert(evidence && evidence->ready_offset==0 &&
+             evidence->unknown_offset==Gro2FrameV1{}.size() &&
+             evidence->path==root/"source.gro2");
+      disturb=true;
+      assert(writer.append_ready(next)==Gro2ReadyStatusV1::IoError &&
+             writer.status()==Gro2WalStatusV1::IoError && !writer.healthy());
+    }
+    Gro2WalV1 bad_history(receipt,Gro2WalOpenModeV1::RecoverExisting);
+    assert(!bad_history.healthy());
+    {
+      std::fstream file(historical,std::ios::binary|std::ios::in|std::ios::out);
+      file.put(original);
+      file.flush();
+      assert(file);
+    }
+    Gro2WalV1 recover(receipt,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recover.healthy() && recover.append_ready(next)==Gro2ReadyStatusV1::Replay);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1323,5 +1565,7 @@ int main() {
   verify_unreturned_retirement(directory,ready);
   verify_partial_retirement(directory,ready);
   verify_long_legacy_writer_name(directory,ready);
+  verify_mutable_continuation(directory,ready);
+  verify_mutable_continuation_faults(directory,ready);
   std::filesystem::remove_all(directory);
 }
