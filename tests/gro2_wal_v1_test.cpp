@@ -1274,6 +1274,225 @@ void verify_durable_cut_store(const std::filesystem::path& directory,
   assert(!incomplete.latest() && std::filesystem::file_size(path)==2*record_size+13);
 }
 
+void verify_continuation_rotation(const std::filesystem::path& directory,
+                                  const Gro2RecordV1& ready) {
+  const std::array<std::uint8_t,1> probe{1};
+  std::array<std::uint8_t,32> digest;
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) return;
+
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  const auto root=directory/"rotation";
+  assert(std::filesystem::create_directory(root));
+  const auto source=root/"source.gro2";
+  const auto prepare_retired=[&](const std::filesystem::path& parent,
+                                  const std::filesystem::path& path) {
+    Gro2WalV1 wal(path);
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(parent/"root.g2p",wal);
+    assert(checkpoint);
+    const auto archive=publish_gro2_segment_archive_v1(parent/"archive",2,*checkpoint,wal);
+    assert(archive);
+    const auto split=publish_gro2_split_snapshot_v1(parent/"tail.gro2",*archive,wal);
+    assert(split);
+    const auto result=retire_gro2_writer_v1(*split,wal);
+    assert(result);
+    return result;
+  };
+  const auto retirement=prepare_retired(root,source);
+  Gro2ContinuationChainV1 chain{*retirement,{}};
+  std::optional<Gro2ContinuationCutStoreReceiptV1> first_store;
+  {
+    Gro2WalV1 first(chain,Gro2WalOpenModeV1::CreateNew);
+    first_store=publish_gro2_continuation_cut_store_v1(root/"first.g2c",first);
+    assert(first_store);
+    Gro2ContinuationCutStoreV1 store(*first_store);
+    assert(!seal_gro2_continuation_v1(store,first) && first.healthy());
+  }
+  auto later=ready;
+  ++later.fields[0];
+  ++later.fields[10];
+  const auto writer=::fork();
+  assert(writer>=0);
+  if (writer==0) {
+    Gro2ContinuationCutStoreV1 store(*first_store);
+    const auto cut=store.latest();
+    if (!cut) ::_exit(2);
+    Gro2WalV1 first(Gro2ContinuationWriterV1{*retirement,*cut,
+        [&](const Gro2ContinuationCutV1& next) { return store.retain(next); }});
+    if (first.append_unknown(ready.fields[0])!=Gro2UnknownStatusV1::Appended ||
+        first.append_ready(later)!=Gro2ReadyStatusV1::Appended ||
+        first.append_unknown(later.fields[0])!=Gro2UnknownStatusV1::SegmentFull)
+      ::_exit(3);
+    const auto successor=gro2_continuation_path_v1(source,1);
+    {
+      std::ofstream occupied(successor);
+      if (!occupied) ::_exit(4);
+    }
+    if (seal_gro2_continuation_v1(store,first) || !first.healthy() ||
+        !std::filesystem::remove(successor)) ::_exit(5);
+    if (!seal_gro2_continuation_v1(store,first) ||
+        first.status()!=Gro2WalStatusV1::Retired || first.healthy()) ::_exit(6);
+    ::kill(::getpid(),SIGKILL);
+    ::_exit(7);
+  }
+  int result{};
+  assert(::waitpid(writer,&result,0)==writer && WIFSIGNALED(result) &&
+         WTERMSIG(result)==SIGKILL);
+  {
+    Gro2ContinuationCutStoreV1 store(*first_store);
+    Gro2WalV1 stale(chain,Gro2WalOpenModeV1::RecoverExisting);
+    assert(stale.status()==Gro2WalStatusV1::Retired);
+    const auto seal=recover_gro2_continuation_seal_v1(chain,store);
+    assert(seal && seal->cut.active.byte_cut==2*frame_bytes);
+    chain.sealed.push_back(*seal);
+  }
+  std::optional<Gro2ContinuationCutStoreReceiptV1> next_store;
+  {
+    Gro2WalV1 next(chain,Gro2WalOpenModeV1::CreateNew);
+    assert(next.healthy());
+    const auto captured=next.capture_unknown(ready.fields[0]);
+    assert(captured && captured->ready_offset==0 &&
+           captured->unknown_offset==frame_bytes && captured->path==source);
+    next_store=publish_gro2_continuation_cut_store_v1(root/"next.g2c",next);
+    assert(next_store && next_store->initial.logical_base==3*frame_bytes);
+  }
+  auto newest=later;
+  ++newest.fields[0];
+  ++newest.fields[10];
+  {
+    Gro2ContinuationCutStoreV1 store(*next_store);
+    const auto latest=store.latest();
+    assert(latest);
+    Gro2WalV1 next(Gro2ContinuationWriterV1{*retirement,*latest,
+        [&](const Gro2ContinuationCutV1& cut) { return store.retain(cut); },chain.sealed});
+    assert(next.healthy() && next.append_ready(later)==Gro2ReadyStatusV1::Replay);
+    assert(next.append_unknown(later.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(next.append_ready(newest)==Gro2ReadyStatusV1::Appended);
+  }
+  {
+    Gro2ContinuationCutStoreV1 store(*next_store);
+    const auto latest=store.latest();
+    assert(latest && latest->active.byte_cut==2*frame_bytes);
+    Gro2WalV1 resumed(chain,*latest);
+    assert(resumed.healthy() && resumed.ready(newest.fields[0]));
+    const auto captured=resumed.capture_unknown(later.fields[0]);
+    assert(captured && captured->ready_offset==2*frame_bytes &&
+           captured->unknown_offset==3*frame_bytes && captured->path==source &&
+           captured->inode==retirement->snapshot.archive.source.inode);
+    const auto previous=root/"source.gro2.g2s";
+    const auto moved=root/"displaced.gro2";
+    std::filesystem::rename(previous,moved);
+    std::filesystem::copy_file(moved,previous);
+    assert(!resumed.healthy());
+    std::filesystem::rename(moved,previous);
+    assert(resumed.healthy());
+  }
+  {
+    Gro2ContinuationCutStoreV1 store(*next_store);
+    const auto latest=store.latest();
+    assert(latest);
+    auto wrong=chain;
+    ++wrong.sealed.front().marker.inode;
+    Gro2WalV1 blocked(wrong,*latest);
+    assert(!blocked.healthy());
+  }
+  {
+    Gro2ContinuationCutStoreV1 store(*next_store);
+    const auto latest=store.latest();
+    assert(latest);
+    Gro2WalV1 next(chain,*latest);
+    const auto sealed=seal_gro2_continuation_v1(store,next);
+    assert(sealed);
+    chain.sealed.push_back(*sealed);
+  }
+  std::optional<Gro2ContinuationCutStoreReceiptV1> third_store;
+  {
+    Gro2WalV1 third(chain,Gro2WalOpenModeV1::CreateNew);
+    const auto prior=third.capture_unknown(later.fields[0]);
+    assert(prior && prior->unknown_offset==3*frame_bytes);
+    third_store=publish_gro2_continuation_cut_store_v1(root/"third.g2c",third);
+    assert(third_store && third_store->initial.logical_base==5*frame_bytes);
+  }
+  {
+    const auto previous=gro2_continuation_path_v1(source,1);
+    const auto newest_path=gro2_continuation_path_v1(source,2);
+    const std::array originals{previous,
+        std::filesystem::path(previous.string()+".g2w"),
+        std::filesystem::path(previous.string()+".g2r")};
+    const auto saved=[](const auto& path) {
+      return std::filesystem::path(path.string()+".saved");
+    };
+    for (const auto& path:originals) std::filesystem::rename(path,saved(path));
+    const auto newest_guard=std::filesystem::path(newest_path.string()+".g2w");
+    std::filesystem::rename(newest_path,originals[0]);
+    std::filesystem::rename(newest_guard,originals[1]);
+    {
+      auto stale=chain;
+      stale.sealed.pop_back();
+      Gro2WalV1 substituted(stale,Gro2WalOpenModeV1::RecoverExisting);
+      assert(!substituted.healthy());
+    }
+    std::filesystem::rename(originals[0],newest_path);
+    std::filesystem::rename(originals[1],newest_guard);
+    for (const auto& path:originals) std::filesystem::rename(saved(path),path);
+  }
+  {
+    Gro2ContinuationCutStoreV1 store(*third_store);
+    const auto latest=store.latest();
+    assert(latest);
+    Gro2WalV1 third(Gro2ContinuationWriterV1{*retirement,*latest,
+        [&](const Gro2ContinuationCutV1& cut) { return store.retain(cut); },chain.sealed});
+    auto fourth=newest;
+    ++fourth.fields[0];
+    ++fourth.fields[10];
+    assert(third.append_unknown(newest.fields[0])==Gro2UnknownStatusV1::Appended &&
+           third.append_ready(fourth)==Gro2ReadyStatusV1::Appended);
+  }
+  const auto torn=::fork();
+  assert(torn>=0);
+  if (torn==0) {
+    Gro2ContinuationCutStoreV1 store(*third_store);
+    const auto latest=store.latest();
+    if (!latest) ::_exit(2);
+    Gro2WalV1 next(chain,*latest);
+    const struct rlimit limit{13,13};
+    if (!next.healthy() || ::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+        ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(3);
+    ::_exit(!seal_gro2_continuation_v1(store,next) &&
+            next.status()==Gro2WalStatusV1::Retired ? 0 : 4);
+  }
+  assert(::waitpid(torn,&result,0)==torn && WIFEXITED(result) &&
+         WEXITSTATUS(result)==0);
+  {
+    const auto path=root/"source.gro2.g2s.2.g2r";
+    assert(std::filesystem::file_size(path)==13);
+    Gro2ContinuationCutStoreV1 store(*third_store);
+    assert(!recover_gro2_continuation_seal_v1(chain,store));
+    Gro2WalV1 blocked(chain,Gro2WalOpenModeV1::RecoverExisting);
+    assert(blocked.status()==Gro2WalStatusV1::Retired);
+  }
+  assert(std::filesystem::file_size(source)==frame_bytes);
+  {
+    const auto parent=directory/"rotation-long-basename";
+    assert(std::filesystem::create_directory(parent));
+    const auto limit=::pathconf(parent.c_str(),_PC_NAME_MAX);
+    assert(limit>16);
+    const auto path=parent/std::string(static_cast<std::size_t>(limit)-8,'r');
+    const auto long_retired=prepare_retired(parent,path);
+    Gro2WalV1 wal(*long_retired,Gro2WalOpenModeV1::CreateNew);
+    const auto tracked=publish_gro2_continuation_cut_store_v1(parent/"cut.g2c",wal);
+    assert(tracked);
+    Gro2ContinuationCutStoreV1 store(*tracked);
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto first=wal.capture_continuation_cut();
+    assert(first && store.retain(*first));
+    assert(wal.append_ready(later)==Gro2ReadyStatusV1::Appended);
+    const auto full=wal.capture_continuation_cut();
+    assert(full && store.retain(*full));
+    assert(!seal_gro2_continuation_v1(store,wal) && wal.healthy());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1809,5 +2028,6 @@ int main() {
   verify_mutable_continuation(directory,ready);
   verify_mutable_continuation_faults(directory,ready);
   verify_durable_cut_store(directory,ready);
+  verify_continuation_rotation(directory,ready);
   std::filesystem::remove_all(directory);
 }
