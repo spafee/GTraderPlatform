@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <new>
 #include <utility>
 #include <sys/resource.h>
@@ -188,6 +189,167 @@ void verify_prefix_checkpoint(const std::filesystem::path& directory,
     assert(!verify_gro2_prefix_checkpoint_v1(*receipt,wal));
   }
 }
+void verify_segment_archive(const std::filesystem::path& directory,
+                            const Gro2RecordV1& ready) {
+  const auto source=directory/"archive-source.gro2";
+  const auto checkpoint=directory/"archive-source.g2p";
+  const auto archive_path=directory/"sealed";
+  std::optional<Gro2PrefixCheckpointV1> cut;
+  std::optional<Gro2SegmentArchiveV1> archive;
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  constexpr std::size_t sealed_frames=9;
+  constexpr std::size_t segment_frames=4;
+  {
+    Gro2WalV1 wal(source);
+    auto record=ready;
+    for (std::size_t i=0;i<(sealed_frames-1)/2;++i) {
+      assert(wal.append_ready(record)==Gro2ReadyStatusV1::Appended);
+      assert(wal.append_unknown(record.fields[0])==Gro2UnknownStatusV1::Appended);
+      ++record.fields[0];
+      ++record.fields[10];
+    }
+    assert(wal.append_ready(record)==Gro2ReadyStatusV1::Appended);
+    cut=publish_gro2_prefix_checkpoint_v1(checkpoint,wal);
+    if (!cut) {
+      std::array<std::uint8_t,32> digest;
+      const std::array<std::uint8_t,1> probe{1};
+      assert(!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest));
+      Gro2PrefixCheckpointV1 unavailable;
+      unavailable.path=checkpoint;
+      unavailable.cut.byte_cut=sealed_frames*frame_bytes;
+      assert(!publish_gro2_segment_archive_v1(
+          archive_path,segment_frames,unavailable,wal));
+      assert(!std::filesystem::exists(archive_path));
+      return;
+    }
+    assert(wal.append_unknown(record.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(!publish_gro2_segment_archive_v1(archive_path,0,*cut,wal));
+    assert(!publish_gro2_segment_archive_v1(archive_path,16385,*cut,wal));
+    auto forged=*cut;
+    forged.cut.sha256[0]^=1;
+    assert(!publish_gro2_segment_archive_v1(archive_path,segment_frames,forged,wal));
+    {
+      gtrader::runtime::HotPathIoScopeV1 guard;
+      assert(!publish_gro2_segment_archive_v1(archive_path,segment_frames,*cut,wal));
+    }
+    assert(!std::filesystem::exists(archive_path));
+    archive=publish_gro2_segment_archive_v1(archive_path,segment_frames,*cut,wal);
+    assert(archive && archive->segments.size()==3);
+    assert(std::filesystem::file_size(archive_path/"0.gro2")==segment_frames*frame_bytes);
+    assert(std::filesystem::file_size(archive_path/"1.gro2")==segment_frames*frame_bytes);
+    assert(std::filesystem::file_size(archive_path/"2.gro2")==frame_bytes);
+    assert(std::filesystem::file_size(archive_path/"catalog.g2a")==80+3*48);
+    std::ifstream retained(source,std::ios::binary);
+    std::string source_prefix(sealed_frames*frame_bytes,'\0');
+    retained.read(source_prefix.data(),static_cast<std::streamsize>(source_prefix.size()));
+    assert(retained);
+    std::string copied_prefix;
+    for (const auto* name:{"0.gro2","1.gro2","2.gro2"}) {
+      std::ifstream file(archive_path/name,std::ios::binary);
+      assert(file);
+      copied_prefix.append(std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>{});
+    }
+    assert(copied_prefix==source_prefix);
+    assert(!publish_gro2_segment_archive_v1(archive_path,segment_frames,*cut,wal));
+    assert(wal.healthy() && std::filesystem::file_size(source)==(sealed_frames+1)*frame_bytes);
+  }
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    assert(!verify_gro2_segment_archive_v1(*archive));
+  }
+  assert(verify_gro2_segment_archive_v1(*archive));
+  auto reordered=*archive;
+  std::swap(reordered.segments[0],reordered.segments[1]);
+  assert(!verify_gro2_segment_archive_v1(reordered));
+
+  // One cut loses a segment mid-write. The other finishes all segments
+  // and loses the catalog mid-write. Neither can produce a receipt.
+  for (const bool catalog_failure:{false,true}) {
+    const auto incomplete=directory/(catalog_failure ? "partial-catalog" : "partial-seal");
+    const auto limit_bytes=static_cast<rlim_t>(catalog_failure ? frame_bytes : 200);
+    const pid_t child=::fork();
+    assert(child>=0);
+    if (child==0) {
+      if (!verify_gro2_segment_archive_v1(*archive)) ::_exit(2);
+      const struct rlimit limit{limit_bytes,limit_bytes};
+      if (::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+          ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(3);
+      Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+      if (!wal.healthy()) ::_exit(4);
+      ::_exit(publish_gro2_segment_archive_v1(
+          incomplete,catalog_failure ? 1 : segment_frames,*cut,wal) ? 5 : 0);
+    }
+    int status{};
+    assert(::waitpid(child,&status,0)==child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status)==0);
+    if (catalog_failure) {
+      assert(std::filesystem::file_size(incomplete/"8.gro2")==frame_bytes);
+      assert(std::filesystem::file_size(incomplete/"catalog.g2a")<80+sealed_frames*48);
+    } else {
+      assert(std::filesystem::file_size(incomplete/"0.gro2")<segment_frames*frame_bytes);
+      assert(!std::filesystem::exists(incomplete/"catalog.g2a"));
+    }
+  }
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    assert(verify_gro2_prefix_checkpoint_v1(*cut,wal));
+    assert(std::filesystem::file_size(source)==(sealed_frames+1)*frame_bytes);
+  }
+  std::filesystem::rename(source,directory/"retained-archive-source.gro2");
+  std::filesystem::rename(checkpoint,directory/"retained-archive-source.g2p");
+  assert(verify_gro2_segment_archive_v1(*archive));
+
+  const auto segment=archive_path/"0.gro2";
+  const auto displaced=directory/"sealed-displaced.gro2";
+  std::filesystem::rename(segment,displaced);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::copy_file(displaced,segment);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::rename(displaced,segment);
+  assert(verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::permissions(segment,std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+  auto changed=ready;
+  ++changed.fields[12];
+  const auto frame=encode_gro2(changed);
+  const auto original=encode_gro2(ready);
+  assert(frame && original);
+  {
+    std::fstream file(segment,std::ios::binary|std::ios::in|std::ios::out);
+    file.write(reinterpret_cast<const char*>(frame->data()),frame->size());
+    file.flush();
+    assert(file && !verify_gro2_segment_archive_v1(*archive));
+    file.seekp(0);
+    file.write(reinterpret_cast<const char*>(original->data()),original->size());
+    file.flush();
+    assert(file && verify_gro2_segment_archive_v1(*archive));
+  }
+  const auto last=archive_path/"2.gro2";
+  const auto displaced_last=directory/"sealed-displaced-last.gro2";
+  std::filesystem::rename(last,displaced_last);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::rename(displaced_last,last);
+  assert(verify_gro2_segment_archive_v1(*archive));
+
+  const auto catalog=archive_path/"catalog.g2a";
+  std::filesystem::permissions(catalog,std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+  {
+    std::fstream file(catalog,std::ios::binary|std::ios::in|std::ios::out);
+    file.seekp(4);
+    file.put(1);
+    file.flush();
+    assert(file && !verify_gro2_segment_archive_v1(*archive));
+    file.seekp(4);
+    file.put(0);
+    file.flush();
+    assert(file && verify_gro2_segment_archive_v1(*archive));
+  }
+  std::filesystem::resize_file(catalog,80);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+}
+
 } // namespace
 
 int main() {
@@ -697,5 +859,6 @@ int main() {
     assert(invalid.status()==Gro2WalStatusV1::Corrupt);
   }
   verify_prefix_checkpoint(directory,ready);
+  verify_segment_archive(directory,ready);
   std::filesystem::remove_all(directory);
 }

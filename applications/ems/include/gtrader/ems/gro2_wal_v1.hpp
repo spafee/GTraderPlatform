@@ -51,6 +51,24 @@ struct Gro2PrefixCheckpointV1 {
   Gro2PrefixCutV1 cut{};
 };
 
+struct Gro2ArchiveFileIdV1 {
+  std::uint64_t device{},inode{};
+};
+
+struct Gro2ArchiveSegmentV1 {
+  Gro2ArchiveFileIdV1 file{};
+  std::array<std::uint8_t,32> sha256{};
+};
+
+// Independently retained receipt for one locally published archive.
+struct Gro2SegmentArchiveV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 directory{},catalog{};
+  Gro2PrefixCutV1 source{};
+  std::size_t segment_frames{};
+  std::vector<Gro2ArchiveSegmentV1> segments;
+};
+
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
@@ -81,6 +99,9 @@ class Gro2WalV1 {
       const std::filesystem::path&,const Gro2WalV1&);
   friend bool verify_gro2_prefix_checkpoint_v1(
       const Gro2PrefixCheckpointV1&,const Gro2WalV1&);
+  friend std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
+      const std::filesystem::path&,std::size_t,const Gro2PrefixCheckpointV1&,
+      const Gro2WalV1&);
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
@@ -121,5 +142,18 @@ public:
 // A later contiguous append can extend the WAL beyond the recorded cut.
 [[nodiscard]] bool verify_gro2_prefix_checkpoint_v1(
     const Gro2PrefixCheckpointV1& expected,const Gro2WalV1& wal);
+
+// Export the verified prefix into a new directory. Each segment holds at
+// most segment_frames frames, with limits 1 to 16,384. Serialize calls on
+// the WAL owner, use an absolute path under a durable, stable parent and
+// control the target entry exclusively through publication. Partial files
+// can survive a failed publication. The original WAL stays in place.
+[[nodiscard]] std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
+    const std::filesystem::path& path,std::size_t segment_frames,
+    const Gro2PrefixCheckpointV1& checkpoint,const Gro2WalV1& wal);
+
+// Verify the catalog and all ordered segments against a trusted receipt.
+// Cold-path operation. A verified archive records the historical cut.
+[[nodiscard]] bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected);
 
 } // namespace gtrader::ems
