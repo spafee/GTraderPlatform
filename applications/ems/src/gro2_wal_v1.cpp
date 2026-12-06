@@ -246,11 +246,18 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
   }
   return Gro2UnknownStatusV1::Appended;
 }
-std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
-  if (!healthy()) return std::nullopt;
+Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {
+  using Status=Gro2PlanStatusV1;
+  if (!healthy()) return Status::Unavailable;
   const auto found=entries_.find(plan_id);
-  if (found==entries_.end()) return std::nullopt;
-  return found->second.unknown_offset.has_value();
+  if (found==entries_.end()) return Status::Missing;
+  return found->second.unknown_offset ? Status::Unknown : Status::Ready;
+}
+std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
+  const auto status=plan_status(plan_id);
+  if (status==Gro2PlanStatusV1::Ready || status==Gro2PlanStatusV1::Unknown)
+    return status==Gro2PlanStatusV1::Unknown;
+  return std::nullopt;
 }
 std::optional<Gro2UnknownEvidenceV1> Gro2WalV1::capture_unknown(
     std::uint64_t plan_id) const {

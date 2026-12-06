@@ -176,3 +176,31 @@ are outside that rate. The fixture rate in the same report includes
 process startup, seeding and recovery. Neither rate is a sustained trading
 throughput result, and CI uses the fixture as a correctness check without
 a latency threshold.
+
+
+## Claim verification checkpoints
+
+A Claim first checks WAL health and then checks availability of the
+candidate source. After the source check, one full-prefix comparison
+serves both the WAL health gate and the plan status query. The query
+distinguishes a failed read from an absent plan.
+
+The first Ready proof check precedes Gateway reservation. The reserved
+phase checks the Ready proof again before appending Unknown. The append
+checks the old prefix before writing and validates the full prefix and
+new frame after fsync. The post-append Ready proof check ends with an
+exact Unknown state lookup. That lookup covers the same journal state
+as the adjacent reads previously used before the publication pause.
+
+After the independent publication authority callback, the final Ready
+proof check again ends with an exact Unknown state lookup. Gateway
+publication follows that lookup. The Claim performs comparisons across
+each external authority or durability boundary, with no reused result
+across the callback or the native fsync.
+
+The route regression rewrites an unrelated old Ready frame under the
+same file identity and with a valid CRC. It injects the rewrite during
+the Unknown sync and in the final authority callback. Both paths leave
+the Gateway queue empty. After restoring the original historical frame
+and reopening, the fixture verifies durable Unknown for the attempted
+route and rejects its retry.

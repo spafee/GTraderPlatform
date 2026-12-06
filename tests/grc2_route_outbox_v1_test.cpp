@@ -4407,6 +4407,67 @@ int main(int argc,char** argv) {
     assert(status==ems::Gro2ClaimStatusV1::Unavailable &&
            replaced_outbox.unknown(86)==true && claims.pending()==0);
   }
+  // A canonical rewrite of a different Ready must block publication while
+  // the active plan keeps its durable one-way Unknown after reconciliation.
+  for (const bool during_sync:{true,false}) {
+    using Claim=ems::Gro2ClaimStatusV1;
+    const auto prefix_path=dir/(during_sync ? "prefix-changed-during-unknown-sync.gro2" :
+                                             "prefix-changed-during-authority.gro2");
+    constexpr auto frame_size=ems::Gro2FrameV1{}.size();
+    const auto rewrite_second_frame=[](int fd,const ems::Gro2FrameV1& frame) {
+      assert(::pwrite(fd,frame.data(),frame.size(),frame_size)==
+             static_cast<ssize_t>(frame.size()));
+    };
+    ems::Gro2FrameV1 altered{},original{};
+    bool mutate_on_sync=false;
+    {
+      execution_projection::Grc2RouteOutboxV1 protected_outbox(
+          prefix_path,grc2_path,active_ingress,anchor,*recovered_reference,
+          recovered_decisions,*manifest,registry,ems::Gro2WalOpenModeV1::CreateIfMissing,
+          [&](int fd) {
+            if (mutate_on_sync) rewrite_second_frame(fd,altered);
+            return ::fsync(fd);
+          });
+      assert(protected_outbox.enqueue_ready(86,*admitted.route_permit,1,31)==
+             ems::Gro2ReadyStatusV1::Appended);
+      assert(protected_outbox.enqueue_ready(87,*admitted_c.route_permit,2,31)==
+             ems::Gro2ReadyStatusV1::Appended);
+      auto second=protected_outbox.ready(87);
+      assert(second);
+      const auto saved=ems::encode_gro2(*second);
+      ++second->fields[12];
+      const auto changed=ems::encode_gro2(*second);
+      assert(saved && changed && *saved!=*changed && ems::decode_gro2(*changed));
+      original=*saved;
+      altered=*changed;
+
+      const int fd=::open(prefix_path.c_str(),O_WRONLY|O_CLOEXEC);
+      assert(fd>=0);
+      bool checked_at_publication=false;
+      const auto verify_authority=[&] {
+        assert(!during_sync && protected_outbox.unknown(86)==true && claims.pending()==0);
+        checked_at_publication=true;
+        rewrite_second_frame(fd,altered);
+        assert(::fsync(fd)==0);
+        return true;
+      };
+      mutate_on_sync=during_sync;
+      const auto status=protected_outbox.claim_fresh(
+          86,*admitted.route_permit,1,31,claims,verify_authority);
+      assert(checked_at_publication==!during_sync);
+      assert(status==(during_sync ? Claim::IoError : Claim::Unavailable));
+      assert(claims.pending()==0 && !gateway.try_poll());
+      rewrite_second_frame(fd,original);
+      assert(::fsync(fd)==0 && ::close(fd)==0);
+    }
+    assert(std::filesystem::file_size(prefix_path)==3*frame_size);
+    execution_projection::Grc2RouteOutboxV1 reopened(
+        prefix_path,grc2_path,active_ingress,anchor,*recovered_reference,
+        recovered_decisions,*manifest,registry,ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(reopened.unknown(86)==true && reopened.unknown(87)==false);
+    assert(reopened.claim_fresh(86,*admitted.route_permit,1,31,claims)==
+           Claim::AlreadyUnknown && claims.pending()==0);
+  }
   execution_projection::Grc2RouteOutboxV1 wrong_session_outbox(
       dir/"wrong-session.gro2",grc2_path,active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,

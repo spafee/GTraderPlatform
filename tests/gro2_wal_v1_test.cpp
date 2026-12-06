@@ -37,7 +37,9 @@ int main() {
   {
     Gro2WalV1 wal(path);
     assert(wal.healthy());
+    assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Missing);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Ready);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
     assert(wal.unknown(ready.fields[0])==false);
     {
@@ -51,6 +53,8 @@ int main() {
       file.put(static_cast<char>(original^1));
       file.flush();
       assert(file && !wal.healthy() && !wal.ready(ready.fields[0]));
+      assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Unavailable);
+      assert(wal.plan_status(ready.fields[0]+1)==Gro2PlanStatusV1::Unavailable);
       assert(wal.append_unknown(ready.fields[0])==
              Gro2UnknownStatusV1::Unavailable);
       file.seekp(80);
@@ -60,6 +64,7 @@ int main() {
     }
     Gro2WalV1 busy(path,Gro2WalOpenModeV1::RecoverExisting);
     assert(busy.status()==Gro2WalStatusV1::WriterBusy);
+    assert(busy.plan_status(ready.fields[0])==Gro2PlanStatusV1::Unavailable);
     auto conflicting=ready;
     conflicting.fields[12]++;
     assert(wal.append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
@@ -77,6 +82,7 @@ int main() {
   {
     Gro2WalV1 recovered(path,Gro2WalOpenModeV1::RecoverExisting);
     assert(recovered.healthy() && recovered.unknown(ready.fields[0])==true);
+    assert(recovered.plan_status(ready.fields[0])==Gro2PlanStatusV1::Unknown);
     assert(recovered.ready(ready.fields[0])->fields==ready.fields);
     assert(recovered.append_unknown(ready.fields[0])==
            Gro2UnknownStatusV1::AlreadyUnknown);
