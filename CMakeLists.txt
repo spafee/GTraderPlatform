@@ -735,7 +735,7 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME gro2_frame_v1 COMMAND gtrader_gro2_frame_v1_test)
   add_executable(gtrader_gro2_wal_v1_test tests/gro2_wal_v1_test.cpp)
-  target_link_libraries(gtrader_gro2_wal_v1_test PRIVATE gtrader_ems_sim)
+  target_link_libraries(gtrader_gro2_wal_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_gro2_wal_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
