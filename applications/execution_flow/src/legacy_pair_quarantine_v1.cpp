@@ -349,6 +349,7 @@ LegacyPairQuarantineV1::LegacyPairQuarantineV1(
     :path_(std::move(path)),
      after_append_sync_for_test_(std::move(after_append_sync_for_test)),
      before_decision_for_test_(std::move(before_decision_for_test)) {
+  if (!path_.is_absolute() || path_.lexically_normal()!=path_) return;
   descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW,0600);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
