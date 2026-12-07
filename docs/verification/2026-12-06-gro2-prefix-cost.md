@@ -63,6 +63,35 @@ latencies are consistent with the source-level full-prefix work, but this
 sample does not isolate which operation dominates. Keep the integrity contract
 unchanged while measuring those components separately.
 
+### Source-derived logical prefix-read baseline
+
+The current successful append path can be counted from
+`applications/ems/src/gro2_wal_v1.cpp`; these are source-derived logical frame
+reads, not measured physical storage I/O. For either `append_ready` or the
+final `append_unknown`, the path checks `healthy()` before validation, checks
+it again in `append_frame`, then calls `bytes_match` after write and fsync.
+Those checks read the existing prefix once each; the post-write check also
+reads the newly appended frame. With `n` frames already present, one successful
+append therefore validates `3n + 1` frames. For `N` Ready appends followed by
+one Unknown append, the cumulative count is
+`sum(3n + 1, n=0..N-1) + (3N + 1) = 1.5N^2 + 2.5N + 1` frames.
+
+At the current 404-byte frame size, that yields:
+
+| Ready records | Source-derived frames read | Logical bytes passed to `read_at` |
+| ---: | ---: | ---: |
+| 2,000 | 6,005,001 | 2,426,020,404 (2.43 GB) |
+| 5,000 | 37,512,501 | 15,155,050,404 (15.16 GB) |
+| 10,000 | 150,025,001 | 60,610,100,404 (60.61 GB) |
+
+The byte column counts the requested frame payload across repeated prefix
+verification. It does not mean bytes reached the storage device: the operating
+system may serve reads from cache. It also does not count metadata operations,
+fsync writes, partial-read retries, or startup recovery. Instrumented read
+counters are still required to verify the actual call and byte totals; separate
+fsync, worker, queue, and owner timings remain unmeasured. This model does not
+justify reducing the integrity checks.
+
 ## Initial local sample
 
 AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under
