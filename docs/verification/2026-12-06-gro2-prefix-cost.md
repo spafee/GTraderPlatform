@@ -418,3 +418,45 @@ the Unknown sync and in the final authority callback. Both paths leave
 the Gateway queue empty. After restoring the original historical frame
 and reopening, the fixture verifies durable Unknown for the attempted
 route and rejects its retry.
+
+## Retained history with automatic worker rotation
+
+Run the installed or embedded Release fixture with the same history and
+different archive segment sizes. The active segment holds four frames in
+every run. The example keeps the raw reports for both layouts.
+
+```sh
+for archive_frames in 4 128; do
+  python3 tools/benchmark_grc2_offline.py \
+    --binary /path/to/gtrader_grc2_route_outbox_v1_test \
+    --scenario route-retained-history --history-pairs 512 \
+    --archive-segment-frames "$archive_frames" --warmup 2 --runs 40 \
+    --output "/tmp/grc2-retained-1024-${archive_frames}.json"
+done
+```
+
+The fixture archives two frames from an actual simulated route plus the
+requested synthetic terminal pairs. It starts with three frames in the
+active segment. The fresh Ready fills that segment, and the Claim must
+rotate it before writing Unknown. The fixture checks the selected
+generation and both recovered fills, including the new route's logical WAL
+offset, before publishing a sample.
+
+For each request, queue time runs from request publication to worker
+dequeue. Service time runs from dequeue to completion publication. It
+includes the relevant integrity and authority checks. The append fsync
+interval reports only the native Ready or Unknown append fsync. Claim
+rotation is measured separately and includes sealing, manifest publication,
+successor opening and their checks and syncs. The append fsync and rotation
+intervals are disjoint parts of Claim service. Archive creation, initial
+recovery, and the final evidence checks fall outside those intervals.
+
+Reports contain raw nanoseconds, nearest-rank P50, P99 and P99.9, and the
+equivalent rate computed from the measured Ready and Claim service times.
+This represents one request pair on one storage worker. With fewer than
+1,000 observations, P99.9 selects the largest sample. Compare repeated
+runs under similar load before drawing tail-latency conclusions. CI checks
+geometry and phase ordering without applying a timing target.
+The fixture creates its temporary directories under `/tmp`. Compare runs
+on the same filesystem. The harness allows 30 seconds per fixture including
+setup. Large histories split into small files can exceed this limit.
