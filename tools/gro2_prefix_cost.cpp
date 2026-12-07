@@ -131,6 +131,24 @@ struct TemporaryDirectory {
     }
   }
 };
+
+struct SyncMeasurements {
+  std::vector<std::uint64_t> samples;
+
+  int operator()(int descriptor) {
+    const auto start=std::chrono::steady_clock::now();
+    const auto result=::fsync(descriptor);
+    samples.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-start).count());
+    return result;
+  }
+};
+
+std::uint64_t nearest_rank(const std::vector<std::uint64_t>& sorted,
+                           std::uint64_t numerator) {
+  const auto rank=(sorted.size()*numerator+999)/1000;
+  return sorted[rank-1];
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -153,9 +171,14 @@ int main(int argc,char** argv) {
     if (fixed) return measure_fixed(path,count,sample_count);
     std::vector<std::uint64_t> samples;
     samples.reserve(count);
+    SyncMeasurements sync_measurements;
+    sync_measurements.samples.reserve(count+1);
     int result=0;
     {
-      Gro2WalV1 wal(path);
+      Gro2WalV1 wal(path,Gro2WalOpenModeV1::CreateIfMissing,
+          [&sync_measurements](int descriptor) {
+            return sync_measurements(descriptor);
+          });
       if (!wal.healthy()) result=1;
       for (std::uint64_t i=1;result==0 && i<=count;++i) {
         const auto record=ready_record(i);
@@ -177,16 +200,25 @@ int main(int argc,char** argv) {
                <<" complete_frames_read="<<read_stats.complete_frames_read
                <<'\n';
     }
+    if (!sync_measurements.samples.empty()) {
+      std::sort(sync_measurements.samples.begin(),sync_measurements.samples.end());
+      std::uint64_t total{};
+      for (const auto sample:sync_measurements.samples) total+=sample;
+      std::cout<<"wal_sync_calls="<<sync_measurements.samples.size()
+               <<" wal_sync_total_ns="<<total
+               <<" wal_sync_p50_ns="<<nearest_rank(sync_measurements.samples,500)
+               <<" wal_sync_p99_ns="<<nearest_rank(sync_measurements.samples,990)
+               <<" wal_sync_p999_ns="<<nearest_rank(sync_measurements.samples,999)
+               <<" wal_sync_max_ns="<<sync_measurements.samples.back()<<'\n';
+    }
     if (result==0) {
       std::sort(samples.begin(),samples.end());
-      const auto at=[&](std::uint64_t numerator) {
-        const auto rank=(samples.size()*numerator+999)/1000;
-        return samples[rank-1];
-      };
       std::cout<<"ready_count="<<count<<" frame_bytes="<<Gro2FrameV1{}.size()
                <<" file_bytes="<<std::filesystem::file_size(path)
-               <<" ready_p50_ns="<<at(500)<<" ready_p99_ns="<<at(990)
-               <<" ready_p999_ns="<<at(999)<<" ready_max_ns="<<samples.back()
+               <<" ready_p50_ns="<<nearest_rank(samples,500)
+               <<" ready_p99_ns="<<nearest_rank(samples,990)
+               <<" ready_p999_ns="<<nearest_rank(samples,999)
+               <<" ready_max_ns="<<samples.back()
                <<'\n';
     }
     return result;
