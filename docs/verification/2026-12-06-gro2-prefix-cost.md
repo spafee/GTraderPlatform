@@ -42,7 +42,14 @@ These are single runs at each history length, not a stable benchmark or SLO.
 | 10,000 | 49.903 | 97.938 | 105.206 | 202.820 | 97.883 | 4,040,404 |
 
 Command for each row: `/tmp/gro2-prefix-cost-current-release/gtrader_gro2_prefix_cost <count>`.
-The 10,000-record run took about 8 minutes 11 seconds wall time on this host.
+The first 10,000-record run took about 8 minutes 11 seconds wall time. The same Release binary was then run a second time at 10,000 records, serially and without a concurrent probe. It completed in 8 minutes 14.98 seconds (450.50 s user, 42.55 s system) and reported P50/P99/P99.9 of 49.200/97.812/106.213 ms, maximum 219.225 ms, final Unknown 99.463 ms, and 4,040,404 file bytes. The two summaries are shown separately; the executable does not export individual observations, so their distributions are not combined.
+
+| 10,000-record run | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms | final file bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 49.903 | 97.938 | 105.206 | 202.820 | 97.883 | 4,040,404 |
+| 2 | 49.200 | 97.812 | 106.213 | 219.225 | 99.463 | 4,040,404 |
+
+Both runs used AppleClang 21.0.0.21000101, macOS 26.7.3 on Apple M2 (8 GB), Release, `/tmp`, one serial process. They provide two independent runs, each with 10,000 Ready latency observations, but do not constitute a long-duration stability result or SLO.
 The probe still does not expose read-byte/frame counts, fsync duration/count,
 queue wait, worker verification time, or owner compute separately. Its latency
 includes the normal `healthy()` scans, duplicate checks, write/fsync and
