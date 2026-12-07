@@ -22,7 +22,18 @@ int main() {
   {
     Gro2WalV1 wal(path);
     assert(wal.healthy());
+    assert(wal.read_stats().complete_frames_read==0);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(wal.read_stats().complete_frames_read==1);
+    assert(wal.read_stats().bytes_read==Gro2FrameV1{}.size());
+    assert(wal.read_stats().pread_calls==1);
+    auto second=ready;
+    ++second.fields[0];
+    ++second.fields[10];
+    assert(wal.append_ready(second)==Gro2ReadyStatusV1::Appended);
+    assert(wal.read_stats().complete_frames_read==5);
+    assert(wal.read_stats().bytes_read==5*Gro2FrameV1{}.size());
+    assert(wal.read_stats().pread_calls==5);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
     assert(wal.unknown(ready.fields[0])==false);
     {
@@ -60,6 +71,9 @@ int main() {
   }
   {
     Gro2WalV1 recovered(path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.read_stats().complete_frames_read==3);
+    assert(recovered.read_stats().bytes_read==3*Gro2FrameV1{}.size());
+    assert(recovered.read_stats().pread_calls==3);
     assert(recovered.healthy() && recovered.unknown(ready.fields[0])==true);
     assert(recovered.ready(ready.fields[0])->fields==ready.fields);
     assert(recovered.append_unknown(ready.fields[0])==

@@ -77,6 +77,11 @@ int main(int argc,char** argv) {
         else std::cout<<"unknown_ns="<<std::chrono::duration_cast<
             std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()<<'\n';
       }
+      const auto read_stats=wal.read_stats();
+      std::cout<<"pread_calls="<<read_stats.pread_calls
+               <<" bytes_read="<<read_stats.bytes_read
+               <<" complete_frames_read="<<read_stats.complete_frames_read
+               <<'\n';
     }
     if (result==0) {
       std::sort(samples.begin(),samples.end());

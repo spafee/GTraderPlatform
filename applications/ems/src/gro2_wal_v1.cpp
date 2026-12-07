@@ -39,15 +39,19 @@ bool sync_parent(const std::filesystem::path& path) noexcept {
   ::close(fd);
   return okay;
 }
-bool read_at(int fd,std::uint64_t offset,Gro2FrameV1& frame) noexcept {
+bool read_at(int fd,std::uint64_t offset,Gro2FrameV1& frame,
+             Gro2ReadStatsV1& stats) noexcept {
   std::size_t at{};
   while (at<frame.size()) {
+    ++stats.pread_calls;
     const auto n=::pread(fd,frame.data()+at,frame.size()-at,
                          static_cast<off_t>(offset+at));
     if (n<0 && errno==EINTR) continue;
     if (n<=0) return false;
     at+=static_cast<std::size_t>(n);
+    stats.bytes_read+=static_cast<std::uint64_t>(n);
   }
+  ++stats.complete_frames_read;
   return true;
 }
 bool write_all(int fd,const Gro2FrameV1& frame,
@@ -110,11 +114,13 @@ bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended) const noexcept {
   Gro2FrameV1 actual{};
   for (const auto& record:journal_) {
     const auto expected=encode_gro2(record);
-    if (!expected || !read_at(descriptor_,at,actual) || actual!=*expected)
+    if (!expected || !read_at(descriptor_,at,actual,read_stats_) ||
+        actual!=*expected)
       return false;
     at+=actual.size();
   }
-  if (appended && (!read_at(descriptor_,at,actual) || actual!=*appended))
+  if (appended && (!read_at(descriptor_,at,actual,read_stats_) ||
+                   actual!=*appended))
     return false;
   return path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after);
@@ -131,7 +137,7 @@ void Gro2WalV1::recover() {
   }
   for (std::uint64_t at=0;at<size;at+=frame_size) {
     Gro2FrameV1 frame{};
-    if (!read_at(descriptor_,at,frame)) return;
+    if (!read_at(descriptor_,at,frame,read_stats_)) return;
     const auto record=decode_gro2(frame);
     if (!record) { status_=Gro2WalStatusV1::Corrupt; return; }
     journal_.push_back(*record);

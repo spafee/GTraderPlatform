@@ -92,6 +92,48 @@ counters are still required to verify the actual call and byte totals; separate
 fsync, worker, queue, and owner timings remain unmeasured. This model does not
 justify reducing the integrity checks.
 
+### Runtime logical read counters
+
+The GRO2 WAL now exposes per-instance diagnostic counters at the `pread` call
+site: calls, successfully returned bytes, and complete frames. Startup recovery
+and later integrity scans use the same counters. The manual probe reports these
+totals after its Ready sequence and final Unknown append. They measure bytes
+returned to the process, not physical device traffic or cache misses; metadata,
+fsync and queue/worker/owner timing remain outside this instrumentation.
+
+Debug build command:
+
+```text
+cmake -S . -B /tmp/gro2-read-stats-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build /tmp/gro2-read-stats-debug --target gtrader_gro2_wal_v1_test gtrader_gro2_prefix_cost -j 8
+ctest --test-dir /tmp/gro2-read-stats-debug -R '^gro2_wal_v1$' --output-on-failure
+/tmp/gro2-read-stats-debug/gtrader_gro2_prefix_cost 1000
+```
+
+On AppleClang 21.0.0.21000101, macOS 26.7.3, Apple M2, Debug, the focused WAL
+test passed. The 1000 Ready plus one Unknown probe reported:
+
+```text
+unknown_ns=33411875
+pread_calls=1502501 bytes_read=607010404 complete_frames_read=1502501
+ready_count=1000 frame_bytes=404 file_bytes=404404 ready_p50_ns=16193375 ready_p99_ns=33243041 ready_p999_ns=50835708 ready_max_ns=171941125
+```
+
+The observed complete-frame and byte totals equal the source-derived formula
+`1.5N^2 + 2.5N + 1` at `N=1000`; every frame was returned by one `pread` in
+this run. This confirms logical read volume for this probe path, not physical
+storage I/O or broader lifecycle/performance acceptance. The counters are
+diagnostic state and do not affect WAL decisions or integrity checks.
+
+The same Release configuration was independently built in
+`/tmp/gro2-read-stats-release`; `gro2_wal_v1` passed and the 1000 Ready plus one
+Unknown probe again reported `pread_calls=1502501`,
+`bytes_read=607010404`, and `complete_frames_read=1502501`. Its latency summary
+was P50 4.901 ms, P99 9.744 ms, P99.9 10.715 ms, max 17.240 ms, and final
+Unknown 9.719 ms. These are single-run diagnostic values with instrumentation
+enabled and are not directly comparable as an uninstrumented performance
+baseline.
+
 ## Initial local sample
 
 AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under

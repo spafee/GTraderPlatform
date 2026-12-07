@@ -31,6 +31,12 @@ struct Gro2UnknownEvidenceV1 {
   Gro2RecordV1 ready{},unknown{};
 };
 
+struct Gro2ReadStatsV1 {
+  std::uint64_t pread_calls{};
+  std::uint64_t bytes_read{};
+  std::uint64_t complete_frames_read{};
+};
+
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
@@ -44,6 +50,7 @@ class Gro2WalV1 {
   Gro2WalStatusV1 status_{Gro2WalStatusV1::IoError};
   std::map<std::uint64_t,Entry> entries_;
   std::vector<Gro2RecordV1> journal_;
+  mutable Gro2ReadStatsV1 read_stats_{};
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   void recover();
@@ -59,6 +66,9 @@ public:
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;
   [[nodiscard]] Gro2WalStatusV1 status() const noexcept { return status_; }
+  [[nodiscard]] Gro2ReadStatsV1 read_stats() const noexcept {
+    return read_stats_;
+  }
   [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] bool healthy() const noexcept {
     return status_==Gro2WalStatusV1::Ready && bytes_match();
