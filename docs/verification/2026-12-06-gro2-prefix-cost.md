@@ -27,6 +27,30 @@ Five malformed count forms (leading whitespace, leading plus, trailing
 character, zero and out-of-range) were rejected with usage status. No private
 probe directory remained after normal runs.
 
+### Current Release multi-history sample
+
+On 2026-12-08, the corrected source at `c79a3cab58526fb5be454bc2d3d96d8413795f0d`
+was reconfigured and rebuilt in Release in `/tmp/gro2-prefix-cost-current-release`
+from the extant `gro2-percentiles-review-20261207` worktree. One serial process
+was run at each size in a quiet local session; there was no concurrent probe.
+These are single runs at each history length, not a stable benchmark or SLO.
+
+| Ready count | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms | final file bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 9.817 | 19.494 | 20.121 | 20.263 | 19.726 | 808,404 |
+| 5,000 | 24.598 | 48.577 | 50.280 | 51.560 | 48.897 | 2,020,404 |
+| 10,000 | 49.903 | 97.938 | 105.206 | 202.820 | 97.883 | 4,040,404 |
+
+Command for each row: `/tmp/gro2-prefix-cost-current-release/gtrader_gro2_prefix_cost <count>`.
+The 10,000-record run took about 8 minutes 11 seconds wall time on this host.
+The probe still does not expose read-byte/frame counts, fsync duration/count,
+queue wait, worker verification time, or owner compute separately. Its latency
+includes the normal `healthy()` scans, duplicate checks, write/fsync and
+post-write full-prefix verification; no network is present. The increasing
+latencies are consistent with the source-level full-prefix work, but this
+sample does not isolate which operation dominates. Keep the integrity contract
+unchanged while measuring those components separately.
+
 ## Initial local sample
 
 AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under
