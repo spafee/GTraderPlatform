@@ -70,7 +70,8 @@ struct PartitionStorageUnresolvedV1 {
   std::uint64_t request_id{};
 };
 enum class PartitionRouteTimingStageV1 : std::uint8_t {
-  RequestPublishing,RequestDequeued,WalSyncStarted,WalSyncFinished,CompletionPublishing
+  RequestPublishing,RequestDequeued,WalSyncStarted,WalSyncFinished,CompletionPublishing,
+  RotationStarted,RotationFinished
 };
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
@@ -86,7 +87,8 @@ struct PartitionStorageHooksV1 {
   std::atomic<bool>* fill_completion_enqueued{};
   // Offline instrumentation. The owner calls RequestPublishing. The storage
   // worker calls the remaining stages. The historical decision adapter
-  // reports append fsync here. Rotation still counts toward service time.
+  // reports append fsync here. Rotation stages include sealing, selecting and
+  // opening the successor. They are part of worker service time.
   // The sink must be nonblocking.
   void* route_timing_context{};
   void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,

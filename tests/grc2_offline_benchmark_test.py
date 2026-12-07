@@ -126,6 +126,29 @@ class BenchmarkContractTest(unittest.TestCase):
                              {"p50": 7, "p99": 7, "p99_9": 7})
             self.assertGreater(report["fixture_runs_per_second"], 0)
 
+    def test_retained_route_sample_checks_geometry_and_distinct_worker_intervals(self):
+        tool = load_tool()
+        line = (
+            "grc2_retained_route_history_ns seed_pairs=256 archive_segment_frames=128 "
+            "ready_queue=3 ready_service=12 ready_fsync=2 "
+            "claim_queue=4 claim_service=23 claim_fsync=5 claim_rotation=15\n"
+        )
+        self.assertEqual(tool.parse_retained_route_history_sample(line, 256, 128), {
+            "ready_queue": 3, "ready_service": 12, "ready_fsync": 2,
+            "claim_queue": 4, "claim_service": 23, "claim_fsync": 5,
+            "claim_rotation": 15,
+        })
+        for invalid in (
+            line + line,
+            line.replace("seed_pairs=256", "seed_pairs=255"),
+            line.replace("archive_segment_frames=128", "archive_segment_frames=64"),
+            line.replace("ready_fsync=2", "ready_fsync=13"),
+            line.replace("claim_rotation=15", "claim_rotation=0"),
+            line.replace("claim_rotation=15", "claim_rotation=19"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                tool.parse_retained_route_history_sample(invalid, 256, 128)
+
     def test_risk_samples_require_all_named_phases_once(self):
         tool = load_tool()
         line = (
@@ -228,6 +251,27 @@ class BenchmarkContractTest(unittest.TestCase):
                 self.assertGreater(sample["ready_fsync"], 0)
                 self.assertGreater(sample["claim_fsync"], 0)
                 self.assertGreaterEqual(sample["claim_queue"], sample["ready_service"])
+
+    @unittest.skipUnless(os.getenv("GTRADER_GRC2_BENCHMARK_BINARY"),
+                         "real fixture binary not supplied")
+    def test_real_retained_route_history_report_measures_worker_rotation(self):
+        tool = load_tool()
+        report = tool.create_report(
+            Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]), 0, 2,
+            scenario="route-retained-history", history_pairs=256,
+            archive_segment_frames=128,
+        )
+        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v1")
+        self.assertEqual(report["archived_frames"], 514)
+        self.assertEqual(report["archive_segment_frames"], 128)
+        self.assertEqual(report["active_segment_frames"], 4)
+        self.assertEqual(report["temporary_directory"], "/tmp")
+        self.assertEqual(report["measured_runs"], 2)
+        self.assertGreater(report["worker_service_equivalent_pairs_per_second"], 0)
+        for sample in report["samples_ns"]:
+            self.assertGreater(sample["claim_rotation"], 0)
+            self.assertLessEqual(sample["claim_rotation"] + sample["claim_fsync"],
+                                 sample["claim_service"])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,14 @@ ROUTE_HISTORY_SAMPLE = re.compile(
     r"grc2_route_history_ns seed_pairs=(\d+)"
     + "".join(rf" {field}=(\d+)" for field in ROUTE_HISTORY_FIELDS)
 )
+RETAINED_ROUTE_HISTORY_FIELDS = (
+    "ready_queue", "ready_service", "ready_fsync",
+    "claim_queue", "claim_service", "claim_fsync", "claim_rotation",
+)
+RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
+    r"grc2_retained_route_history_ns seed_pairs=(\d+) archive_segment_frames=(\d+)"
+    + "".join(rf" {field}=(\d+)" for field in RETAINED_ROUTE_HISTORY_FIELDS)
+)
 RISK_PHASES = {
     "fill": (
         "live_fill_enqueue", "live_fill_owner", "live_fill_query",
@@ -80,6 +88,21 @@ def parse_route_history_sample(stderr: str, expected_pairs: int) -> dict[str, in
     return sample
 
 
+def parse_retained_route_history_sample(
+    stderr: str, expected_pairs: int, expected_archive_frames: int,
+) -> dict[str, int]:
+    match = RETAINED_ROUTE_HISTORY_SAMPLE.fullmatch(stderr.strip())
+    if (match is None or int(match[1]) != expected_pairs
+            or int(match[2]) != expected_archive_frames):
+        raise ValueError("expected one retained route sample for the requested geometry")
+    sample = dict(zip(RETAINED_ROUTE_HISTORY_FIELDS, map(int, match.groups()[2:])))
+    if (not 0 < sample["ready_fsync"] <= sample["ready_service"]
+            or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
+            or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]):
+        raise ValueError("append fsync and rotation must fit within worker service")
+    return sample
+
+
 def parse_risk_sample(stderr: str, scenario: str) -> dict[str, int]:
     fields = RISK_PHASES[scenario]
     sample = {}
@@ -105,7 +128,8 @@ def nearest_rank(values: list[int], quantile: float) -> int:
 
 
 def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
-                history_pairs: int | None = None) -> dict[str, int]:
+                history_pairs: int | None = None,
+                archive_segment_frames: int | None = None) -> dict[str, int]:
     environment = dict(os.environ)
     for key in (
         "GTRADER_TRACE_HOT_PATH", "GTRADER_TRACE_HOT_PATH_INJECT_IO",
@@ -116,6 +140,8 @@ def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
         environment.pop(key, None)
     if scenario == "route-history":
         fixture_args = ["route-history", str(history_pairs)]
+    elif scenario == "route-retained-history":
+        fixture_args = [scenario, str(history_pairs), str(archive_segment_frames)]
     else:
         measurement = ("GTRADER_GRC2_LATENCY_REPORT" if scenario == "route"
                        else "GTRADER_MEASURE_RISK_OWNER_LATENCY")
@@ -128,6 +154,9 @@ def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
         raise RuntimeError(f"fixture exit {result.returncode}: {result.stderr[-2000:]}")
     if scenario == "route-history":
         return parse_route_history_sample(result.stderr, history_pairs)
+    if scenario == "route-retained-history":
+        return parse_retained_route_history_sample(
+            result.stderr, history_pairs, archive_segment_frames)
     return (parse_sample(result.stderr) if scenario == "route"
             else parse_risk_sample(result.stderr, scenario))
 
@@ -153,27 +182,35 @@ def host_metadata() -> dict[str, object]:
 
 def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
                   fixture_args: list[str] | None = None,
-                  history_pairs: int | None = None) -> dict[str, object]:
+                  history_pairs: int | None = None,
+                  archive_segment_frames: int | None = None) -> dict[str, object]:
     if warmup < 0 or runs < 1:
         raise ValueError("warmup must be nonnegative and runs must be positive")
     if not binary.is_file():
         raise ValueError(f"fixture binary does not exist: {binary}")
     arguments = fixture_args or []
-    if scenario == "route-history":
+    if archive_segment_frames is not None and scenario != "route-retained-history":
+        raise ValueError("archive segment frames require route-retained-history")
+    if scenario in {"route-history", "route-retained-history"}:
         if history_pairs is None or not 0 <= history_pairs <= 50_000 or arguments:
-            raise ValueError("route-history requires 0 to 50000 history pairs and no fixture args")
-        fields = ROUTE_HISTORY_FIELDS
+            raise ValueError(f"{scenario} requires 0 to 50000 history pairs and no fixture args")
+        if scenario == "route-retained-history":
+            if archive_segment_frames is None or not 4 <= archive_segment_frames <= 16_384:
+                raise ValueError("route-retained-history requires 4 to 16384 archive segment frames")
+            fields = RETAINED_ROUTE_HISTORY_FIELDS
+        else:
+            fields = ROUTE_HISTORY_FIELDS
     else:
         if history_pairs is not None:
-            raise ValueError("history pairs require route-history")
+            raise ValueError("history pairs require a route history scenario")
         fields = FIELDS if scenario == "route" else RISK_PHASES[scenario]
     binary_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     for _ in range(warmup):
-        run_fixture(binary, scenario, arguments, history_pairs)
+        run_fixture(binary, scenario, arguments, history_pairs, archive_segment_frames)
     load_before = os.getloadavg() if hasattr(os, "getloadavg") else None
     cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter_ns()
-    samples = [run_fixture(binary, scenario, arguments, history_pairs)
+    samples = [run_fixture(binary, scenario, arguments, history_pairs, archive_segment_frames)
                for _ in range(runs)]
     elapsed_ns = time.perf_counter_ns() - start
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -215,6 +252,20 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
                 runs * 1_000_000_000 / sum(sample["batch_ack"] for sample in samples)
             ),
         )
+    elif scenario == "route-retained-history":
+        report.update(
+            schema="gtrader-grc2-retained-route-history-benchmark-v1",
+            scenario=scenario,
+            history_pairs=history_pairs,
+            archived_frames=2 * history_pairs + 2,
+            archive_segment_frames=archive_segment_frames,
+            active_segment_frames=4,
+            temporary_directory="/tmp",
+            worker_service_equivalent_pairs_per_second=(
+                runs * 1_000_000_000
+                / sum(sample["ready_service"] + sample["claim_service"] for sample in samples)
+            ),
+        )
     elif scenario != "route":
         report.update(
             schema="gtrader-grc2-durable-risk-benchmark-v1",
@@ -228,8 +279,11 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--scenario", choices=["route", "route-history", *RISK_PHASES], default="route")
+    parser.add_argument("--scenario", choices=[
+        "route", "route-history", "route-retained-history", *RISK_PHASES,
+    ], default="route")
     parser.add_argument("--history-pairs", type=int)
+    parser.add_argument("--archive-segment-frames", type=int)
     parser.add_argument("--fixture-arg", action="append", default=[])
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--runs", type=int, default=1000)
@@ -240,7 +294,8 @@ def main() -> int:
     temp_path = None
     try:
         report = create_report(args.binary, args.warmup, args.runs,
-                               args.scenario, args.fixture_arg, args.history_pairs)
+                               args.scenario, args.fixture_arg, args.history_pairs,
+                               args.archive_segment_frames)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=args.output.parent,
