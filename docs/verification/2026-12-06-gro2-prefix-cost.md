@@ -134,6 +134,27 @@ Unknown 9.719 ms. These are single-run diagnostic values with instrumentation
 enabled and are not directly comparable as an uninstrumented performance
 baseline.
 
+### Runtime counter history sweep
+
+On 2026-12-08, the same Release binary was run serially at 2,000, 5,000, and
+10,000 Ready records. No other probe was run concurrently. The 10,000-record
+sample took about eight minutes on this host. All sizes reported the exact
+source-derived cumulative read volume:
+
+| Ready count | `pread` calls | Bytes returned | Complete frames | Ready P50 ms | Ready P99 ms | Ready P99.9 ms | Ready max ms | Final Unknown ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 6,005,001 | 2,426,020,404 | 6,005,001 | 9.968 | 19.519 | 20.503 | 35.314 | 19.526 |
+| 5,000 | 37,512,501 | 15,155,050,404 | 37,512,501 | 24.617 | 48.608 | 50.711 | 51.417 | 48.892 |
+| 10,000 | 150,025,001 | 60,610,100,404 | 150,025,001 | 49.376 | 97.684 | 100.255 | 219.133 | 97.624 |
+
+The larger histories confirm the runtime counters and make the increasing
+logical read payload observable at the probe boundary. Each size is one run;
+the reported percentiles are per-append latency distributions for that run.
+They do not isolate pread, fsync, or CPU verification cost and are not an SLO,
+long-duration stability result, physical-device I/O measurement, or proof of
+worker/queue/owner behavior. The counters are enabled, so these latency numbers
+should not be compared directly with earlier uninstrumented samples.
+
 ## Initial local sample
 
 AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under
