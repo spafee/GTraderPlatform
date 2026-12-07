@@ -1668,8 +1668,13 @@ int main() {
   {
     Gro2WalV1 wal(path);
     assert(wal.healthy());
+    assert(wal.read_stats().complete_frames_read==0);
     assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Missing);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto first_stats=wal.read_stats();
+    assert(first_stats.complete_frames_read>=1);
+    assert(first_stats.bytes_read>=Gro2FrameV1{}.size());
+    assert(first_stats.pread_calls>=1);
     assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Ready);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
     assert(wal.unknown(ready.fields[0])==false);

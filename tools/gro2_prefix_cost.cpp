@@ -171,6 +171,11 @@ int main(int argc,char** argv) {
         if (wal.append_unknown(count)!=Gro2UnknownStatusV1::Appended) result=1;
         else std::cout<<"unknown_ns="<<elapsed_ns(start)<<'\n';
       }
+      const auto read_stats=wal.read_stats();
+      std::cout<<"pread_calls="<<read_stats.pread_calls
+               <<" bytes_read="<<read_stats.bytes_read
+               <<" complete_frames_read="<<read_stats.complete_frames_read
+               <<'\n';
     }
     if (result==0) {
       std::sort(samples.begin(),samples.end());

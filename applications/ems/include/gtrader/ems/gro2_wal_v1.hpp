@@ -38,6 +38,12 @@ struct Gro2UnknownEvidenceV1 {
   Gro2RecordV1 ready{},unknown{};
 };
 
+struct Gro2ReadStatsV1 {
+  std::uint64_t pread_calls{};
+  std::uint64_t bytes_read{};
+  std::uint64_t complete_frames_read{};
+};
+
 // Byte cut on a retained local GRO2 file. Device and inode identify a live
 // filesystem object and are subject to reuse after removal.
 struct Gro2PrefixCutV1 {
@@ -169,6 +175,7 @@ class Gro2WalV1 {
   // its Ready token in this index.
   std::vector<std::uint64_t> ready_risk_tokens_;
   std::vector<std::uint8_t> journal_bytes_;
+  mutable Gro2ReadStatsV1 read_stats_{};
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   std::function<bool(const Gro2ContinuationCutV1&)> retain_cut_;

@@ -62,15 +62,19 @@ bool sync_parent(const std::filesystem::path& path) {
   ::close(fd);
   return okay;
 }
-bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes) noexcept {
+bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes,
+             Gro2ReadStatsV1* stats=nullptr) noexcept {
   std::size_t at{};
   while (at<bytes.size()) {
+    if (stats) ++stats->pread_calls;
     const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
                          static_cast<off_t>(offset+at));
     if (n<0 && errno==EINTR) continue;
     if (n<=0) return false;
     at+=static_cast<std::size_t>(n);
+    if (stats) stats->bytes_read+=static_cast<std::uint64_t>(n);
   }
+  if (stats && bytes.size()==kFrameBytes) ++stats->complete_frames_read;
   return true;
 }
 bool write_all(int fd,const Gro2FrameV1& frame,
@@ -698,14 +702,14 @@ bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended,bool sealing) const noex
   for (std::size_t at=0;at<expected.size();) {
     const auto length=std::min(buffer.size(),expected.size()-at);
     const auto actual=std::span(buffer).first(length);
-    if (!read_at(descriptor_,at,actual) ||
+    if (!read_at(descriptor_,at,actual,&read_stats_) ||
         !std::equal(actual.begin(),actual.end(),expected.subspan(at,length).begin()))
       return false;
     at+=length;
   }
   if (appended) {
     Gro2FrameV1 actual;
-    if (!read_at(descriptor_,expected.size(),actual) || actual!=*appended)
+    if (!read_at(descriptor_,expected.size(),actual,&read_stats_) || actual!=*appended)
       return false;
   }
   if (continuation_) {
@@ -1782,7 +1786,7 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
   }
   for (std::uint64_t at=0;at<size;at+=kFrameBytes) {
     Gro2FrameV1 frame{};
-    if (!read_at(descriptor_,at,frame)) return;
+    if (!read_at(descriptor_,at,frame,&read_stats_)) return;
     const auto record=decode_canonical_frame(frame);
     if (!record ||
         !index_recovered_record(*record,logical_base()+at,entries_,ready_risk_tokens_)) {
