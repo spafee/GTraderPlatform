@@ -56,7 +56,15 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   the real Strategy owner registration API for the public host.
 - [x] Bind producers after the host starts. Cover the slow worker,
   pending output, peer failure and replay with the installed SDK.
-- [ ] Recheck command and completion owner tracing and its injected control.
+- [x] Recheck command and completion owner tracing and its injected control.
+  Exact PR CI [47647405288](https://github.com/spafee/GTraderPlatform/actions/runs/47647405288)
+  ran the Strategy `strategy_owner` and `scheduled_strategy_owner` traces in
+  Ubuntu Debug. Each `/dev/null` injected syscall was detected, and each clean
+  trace passed with one owner window and zero traced storage syscalls. The
+  hosted causal Execution trace's injected syscall was also detected; the
+  clean trace passed with 1,022 owner windows in Debug and 930 in Release.
+  The exact PR matrix completed successfully on Ubuntu 24.04 and macOS 15 in
+  Debug and Release. These counts cover the named fixtures and owner windows.
 
 ### Task 3: Causal Execution consumer and acceptance
 
@@ -71,5 +79,13 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   the hosted consumer. Keep worker stop dependent on a confirmed drain
   or an explicitly reported fault.
 - [x] Verify both consumers in a clean install of the Runtime SDK.
-- [ ] Record the fixed-load, queue, latency and owner trace results and run
-  exact-head four-configuration CI. Publish a reviewed Draft PR.
+- [x] Record fixed-load, queue, latency and owner trace results and run
+  exact-head four-configuration CI. This candidate is [Draft PR #257](https://github.com/spafee/GTraderPlatform/pull/257);
+  its exact-head [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47647405288)
+  and [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47647400526)
+  completed successfully in all four Linux/macOS Debug/Release jobs. The PR
+  records the fixed workload and latency results. The PR description's owner
+  trace counts (962 Debug / 903 Release) differ from the job logs; the logged
+  counts are 1,022 / 930 and are captured above.
+- [ ] Obtain a formal GitHub review before marking the Draft PR ready or
+  merging it. No formal review is recorded as of this plan update.
