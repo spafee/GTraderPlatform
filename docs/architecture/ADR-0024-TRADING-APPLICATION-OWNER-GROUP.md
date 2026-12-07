@@ -142,6 +142,15 @@ owner and ticket. Withhold the GRO2 path during the first attempt and confirm
 recovery rejects it. Restore the journal, replay the earlier fill and stale
 command against unchanged Ingress, GRC2, and GRO2 bytes, then record one new
 simulated fill and recover both fills from the resulting journals.
+
+Repeat the same restart after sealing the original route history and
+publishing a retained manifest and active cut. Removing the active cut store
+must leave Execution admission closed while Strategy continues on its original
+ticket. After restoring it, both replays must preserve the archived and active
+history byte for byte. Give the active segment space for one frame so a new
+simulated fill forces a rollover between its Ready and Unknown frames. Verify
+both plans' logical offsets and original WAL identity across the rollover.
+
 Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
 The [offline load procedure](../verification/2026-12-06-trading-host-group-load.md)
