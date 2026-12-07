@@ -6,6 +6,7 @@
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/ems/gateway_claim_queue_v1.hpp>
+#include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
@@ -68,6 +69,9 @@ struct PartitionStorageUnresolvedV1 {
       PartitionStorageRequestKindV1::EconomicIngress};
   std::uint64_t request_id{};
 };
+enum class PartitionRouteTimingStageV1 : std::uint8_t {
+  RequestPublishing,RequestDequeued,WalSyncStarted,WalSyncFinished,CompletionPublishing
+};
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};
   std::atomic<bool>* pause_observed{};
@@ -80,7 +84,23 @@ struct PartitionStorageHooksV1 {
   bool fail_before_fill_reconcile{};
   bool fail_after_fill_intent{};
   std::atomic<bool>* fill_completion_enqueued{};
+  // Offline instrumentation. The owner calls RequestPublishing. The storage
+  // worker calls the remaining stages. The historical decision adapter
+  // reports append fsync here. Rotation still counts toward service time.
+  // The sink must be nonblocking.
+  void* route_timing_context{};
+  void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,
+                       PartitionRouteTimingStageV1) noexcept{};
 };
+// Use the original retirement with either an explicit cut store and sealed
+// chain or an independently retained manifest receipt.
+struct PartitionRouteContinuationV1 {
+  ems::Gro2WriterRetirementV1 retirement;
+  ems::Gro2ContinuationCutStoreReceiptV1 store;
+  std::vector<ems::Gro2SealedContinuationV1> sealed{};
+  std::optional<ems::Gro2ContinuationManifestReceiptV1> manifest{};
+};
+
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;
   strategy_sim::StrategyIntentConfigV1 decision_config{};
@@ -102,6 +122,7 @@ struct PartitionRouteWiringV1 {
   std::optional<strategy_sim::CommonPluginDecisionHeaderV1> common_binding{};
   std::optional<strategy_sim::RecoveredCommonPluginDecisionHistoryProofV1>
       common_recovered_history{};
+  std::optional<PartitionRouteContinuationV1> continuation{};
 };
 using RecoveredCorrectionVerifierV1=std::function<
     std::optional<risk::VerifiedRiskCorrectionBindingV1>(

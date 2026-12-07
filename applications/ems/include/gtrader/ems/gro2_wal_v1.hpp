@@ -2,11 +2,14 @@
 
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <sys/types.h>
 #include <vector>
 
@@ -16,13 +19,17 @@ enum class Gro2WalOpenModeV1 : std::uint8_t {
   CreateIfMissing,RecoverExisting,CreateNew
 };
 enum class Gro2WalStatusV1 : std::uint8_t {
-  Ready,Missing,WriterBusy,Corrupt,UncertainTail,IoError
+  Ready,Missing,WriterBusy,Corrupt,UncertainTail,IoError,Retired
 };
 enum class Gro2ReadyStatusV1 : std::uint8_t {
-  Appended,Replay,AlreadyUnknown,Conflict,Unavailable,IoError
+  Appended,Replay,AlreadyUnknown,Conflict,Unavailable,IoError,SegmentFull
 };
 enum class Gro2UnknownStatusV1 : std::uint8_t {
-  Appended,AlreadyUnknown,Missing,Unavailable,IoError
+  Appended,AlreadyUnknown,Missing,Unavailable,IoError,SegmentFull
+};
+
+enum class Gro2PlanStatusV1 : std::uint8_t {
+  Unavailable,Missing,Ready,Unknown
 };
 
 struct Gro2UnknownEvidenceV1 {
@@ -31,30 +38,214 @@ struct Gro2UnknownEvidenceV1 {
   Gro2RecordV1 ready{},unknown{};
 };
 
+// Byte cut on a retained local GRO2 file. Device and inode identify a live
+// filesystem object and are subject to reuse after removal.
+struct Gro2PrefixCutV1 {
+  std::uint64_t device{},inode{},byte_cut{};
+  std::array<std::uint8_t,32> sha256{};
+};
+
+// Receipt from successful publication. Retain it independently of the
+// sidecar: reopening the sidecar alone cannot establish a trusted receipt.
+struct Gro2PrefixCheckpointV1 {
+  std::filesystem::path path;
+  std::uint64_t device{},inode{};
+  Gro2PrefixCutV1 cut{};
+};
+
+struct Gro2ArchiveFileIdV1 {
+  std::uint64_t device{},inode{};
+};
+
+struct Gro2ArchiveSegmentV1 {
+  Gro2ArchiveFileIdV1 file{};
+  std::array<std::uint8_t,32> sha256{};
+};
+
+// Independently retained receipt for one locally published archive.
+struct Gro2SegmentArchiveV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 directory{},catalog{};
+  Gro2PrefixCutV1 source{};
+  std::size_t segment_frames{};
+  std::vector<Gro2ArchiveSegmentV1> segments;
+};
+
+// Independently retained receipt for a sealed prefix and a bounded snapshot
+// of the following frames. The source path and identity are logical proof
+// coordinates. The continuation file has its own local identity.
+struct Gro2SplitSnapshotV1 {
+  std::filesystem::path source_path,continuation_path;
+  Gro2SegmentArchiveV1 archive;
+  Gro2ArchiveSegmentV1 continuation{};
+  std::uint64_t continuation_bytes{};
+  // Capacity of each new writable segment. Zero inherits archive.segment_frames
+  // and retains the legacy retirement binding.
+  std::size_t active_segment_frames{};
+};
+
+// Independently retained receipt for a completed retirement. The marker is
+// stored at the original WAL name with a .g2w suffix.
+struct Gro2WriterRetirementV1 {
+  Gro2SplitSnapshotV1 snapshot;
+  Gro2ArchiveFileIdV1 marker{};
+};
+
+// A synced prefix on a specific active segment and its activation marker.
+// Keep the latest cut independently for verified recovery. An empty active
+// prefix uses a zero digest.
+struct Gro2ContinuationCutV1 {
+  Gro2ArchiveFileIdV1 activation_marker{};
+  std::uint64_t logical_base{};
+  Gro2PrefixCutV1 active{};
+};
+
+// Seal for a full former active segment. The marker binds the exact cut.
+struct Gro2SealedContinuationV1 {
+  Gro2ContinuationCutV1 cut{};
+  Gro2ArchiveFileIdV1 marker{};
+};
+
+// Retain externally in generation order. The empty chain selects the
+// first active continuation.
+struct Gro2ContinuationChainV1 {
+  Gro2WriterRetirementV1 retirement;
+  std::vector<Gro2SealedContinuationV1> sealed;
+};
+
+// Deterministic path for a zero-based active generation.
+[[nodiscard]] std::filesystem::path gro2_continuation_path_v1(
+    std::filesystem::path source,std::size_t generation);
+
+// The non-reentrant retention callback returns success only after durably
+// retaining the cut independently of the active segment. Its store must
+// enforce monotonicity, accept a repeat of the current cut and provide
+// the latest cut at the next startup.
+struct Gro2ContinuationWriterV1 {
+  Gro2WriterRetirementV1 retirement;
+  Gro2ContinuationCutV1 committed;
+  std::function<bool(const Gro2ContinuationCutV1&)> retain;
+  std::vector<Gro2SealedContinuationV1> sealed{};
+};
+
+class Gro2ContinuationCutStoreV1;
+
+// Exclusive local lock on the original WAL. Each lease belongs to the
+// acquiring process. A forked child cannot use the lease, but its inherited
+// descriptor can keep the lock until it closes the descriptor or exits.
+class Gro2SplitWriterLeaseV1 {
+  std::filesystem::path source_path_;
+  int descriptor_{-1};
+  pid_t owner_pid_{};
+
+  Gro2SplitWriterLeaseV1(std::filesystem::path source_path,int descriptor);
+  friend class Gro2WalV1;
+  friend std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
+      const Gro2WriterRetirementV1&);
+  friend std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
+      const Gro2ContinuationChainV1&,const Gro2ContinuationCutStoreV1&);
+public:
+  ~Gro2SplitWriterLeaseV1();
+  Gro2SplitWriterLeaseV1(const Gro2SplitWriterLeaseV1&)=delete;
+  Gro2SplitWriterLeaseV1& operator=(const Gro2SplitWriterLeaseV1&)=delete;
+  Gro2SplitWriterLeaseV1(Gro2SplitWriterLeaseV1&& other) noexcept;
+  Gro2SplitWriterLeaseV1& operator=(Gro2SplitWriterLeaseV1&&)=delete;
+
+  [[nodiscard]] bool owns_writer_lock() const noexcept;
+};
+
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
+  struct ActiveContinuation;
+  struct HistoricalFrameCapture;
   struct Entry {
     Gro2RecordV1 ready;
-    bool unknown{};
+    std::uint64_t ready_offset{};
+    std::optional<std::uint64_t> unknown_offset{};
   };
   std::filesystem::path path_;
   int descriptor_{-1};
   int owner_pid_{};
   Gro2WalStatusV1 status_{Gro2WalStatusV1::IoError};
   std::map<std::uint64_t,Entry> entries_;
-  std::vector<Gro2RecordV1> journal_;
+  // Sorted before recovery returns Ready. A route reaching Unknown retains
+  // its Ready token in this index.
+  std::vector<std::uint64_t> ready_risk_tokens_;
+  std::vector<std::uint8_t> journal_bytes_;
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
-  void recover();
-  [[nodiscard]] bool append_frame(const Gro2RecordV1& record);
+  std::function<bool(const Gro2ContinuationCutV1&)> retain_cut_;
+  std::unique_ptr<ActiveContinuation> continuation_;
+  Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+      std::span<const Gro2SealedContinuationV1> sealed,Gro2WalOpenModeV1 mode,
+      const Gro2ContinuationCutV1* cutoff,std::function<int(int)> sync,
+      std::function<ssize_t(int,const void*,std::size_t)> write);
+  void open_continuation(const Gro2WriterRetirementV1& retirement,
+      std::span<const Gro2SealedContinuationV1> sealed,
+      Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff);
+  [[nodiscard]] bool matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
+      const Gro2ArchiveFileIdV1& file) const noexcept;
+  [[nodiscard]] bool continuation_history_matches(bool sealing,
+      HistoricalFrameCapture* historical) const;
+  [[nodiscard]] std::uint64_t logical_base() const noexcept;
+  [[nodiscard]] bool segment_full() const noexcept;
+  [[nodiscard]] std::optional<Gro2ContinuationCutV1> continuation_cut_image() const noexcept;
+  // The caller has just synced and verified the bytes in journal_bytes_.
+  [[nodiscard]] bool retain_current_cut() noexcept;
+  [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
+      std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
+      std::vector<std::uint64_t>& ready_risk_tokens);
+  void recover(const Gro2ContinuationCutV1* cutoff=nullptr);
+  [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
+                                                Gro2RecordV1* ready) const;
+  // Called immediately after a successful full-prefix health check.
+  [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
-      const Gro2FrameV1* appended=nullptr) const noexcept;
+      const Gro2FrameV1* appended=nullptr,bool sealing=false,
+      HistoricalFrameCapture* historical=nullptr) const noexcept;
+  [[nodiscard]] std::optional<Gro2PrefixCutV1> capture_prefix_cut() const;
+  [[nodiscard]] bool matches_prefix_cut(const Gro2PrefixCutV1& cut) const;
+  friend std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
+      const std::filesystem::path&,const Gro2WalV1&);
+  friend bool verify_gro2_prefix_checkpoint_v1(
+      const Gro2PrefixCheckpointV1&,const Gro2WalV1&);
+  friend std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
+      const std::filesystem::path&,std::size_t,const Gro2PrefixCheckpointV1&,
+      const Gro2WalV1&);
+  friend std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+      const std::filesystem::path&,const Gro2SegmentArchiveV1&,const Gro2WalV1&,std::size_t);
+  friend std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
+      const Gro2SplitSnapshotV1&,std::uint64_t);
+  friend std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
+      const Gro2SplitSnapshotV1&,Gro2WalV1&);
+  friend std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
+      const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
       std::function<int(int)> sync={},
       std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Open the bounded local successor at the original WAL's .g2s sibling.
+  // Use CreateNew to publish or RecoverExisting to reopen. Keep the
+  // independently held retirement receipt and reserved names in trusted custody.
+  explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+      Gro2WalOpenModeV1 mode,std::function<int(int)> sync={},
+      std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Recover under the original writer lease and verify the independently
+  // retained active cut before admitting the writer. Canonical later frames
+  // may extend the cut.
+  explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+      const Gro2ContinuationCutV1& cutoff,std::function<int(int)> sync={},
+      std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Select the next generation after all sealed segments in the chain.
+  explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,Gro2WalOpenModeV1 mode);
+  explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,
+      const Gro2ContinuationCutV1& cutoff);
+  // Require durable retention of the current active cut before admission
+  // and before returning success from an append.
+  explicit Gro2WalV1(Gro2ContinuationWriterV1 continuation,
+      std::function<int(int)> sync={});
   ~Gro2WalV1();
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;
@@ -63,9 +254,18 @@ public:
   [[nodiscard]] bool healthy() const noexcept {
     return status_==Gro2WalStatusV1::Ready && bytes_match();
   }
+  // Sync and capture a cut on a healthy active continuation. Call on its
+  // serialized owner outside the hot path.
+  [[nodiscard]] std::optional<Gro2ContinuationCutV1> capture_continuation_cut() const;
   [[nodiscard]] Gro2ReadyStatusV1 append_ready(
       const Gro2RecordV1& record);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown(std::uint64_t plan_id);
+  // Check the complete journal and distinguish a missing plan from a failed read.
+  [[nodiscard]] Gro2PlanStatusV1 plan_status(std::uint64_t plan_id) const;
+  // Observe the Ready record and its state from one complete journal check.
+  // Missing and Unavailable leave the output unchanged.
+  [[nodiscard]] Gro2PlanStatusV1 read_plan(std::uint64_t plan_id,
+                                         Gro2RecordV1& ready) const;
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const;
   // Confirm the exact records and their offsets on the locked descriptor.
   [[nodiscard]] std::optional<Gro2UnknownEvidenceV1> capture_unknown(
@@ -75,5 +275,176 @@ public:
   [[nodiscard]] std::optional<bool> has_ready_version(
       std::uint16_t version) const;
 };
+
+// Keep this publication receipt outside the cut store. The store must
+// live in a pre-existing durable directory under independent custody.
+struct Gro2ContinuationCutStoreReceiptV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 file{};
+  Gro2ContinuationCutV1 initial{};
+};
+
+// Create a fresh, synced active-cut store from the serialized WAL owner.
+[[nodiscard]] std::optional<Gro2ContinuationCutStoreReceiptV1>
+publish_gro2_continuation_cut_store_v1(const std::filesystem::path& path,
+    const Gro2WalV1& wal);
+
+// Exclusive, process-bound access to the local append-only cut store.
+// Open, read, and retain on the serialized owner outside the hot path.
+// Supply latest() and retain() to Gro2ContinuationWriterV1. A failed append
+// can leave an incomplete record. Recovery refuses an incomplete store.
+class Gro2ContinuationCutStoreV1 {
+  Gro2ContinuationCutStoreReceiptV1 receipt_;
+  Gro2ContinuationCutV1 latest_;
+  std::vector<std::uint8_t> bytes_;
+  int descriptor_{-1};
+  pid_t owner_pid_{};
+  bool failed_{};
+  [[nodiscard]] bool bytes_match() const noexcept;
+public:
+  explicit Gro2ContinuationCutStoreV1(Gro2ContinuationCutStoreReceiptV1 receipt);
+  ~Gro2ContinuationCutStoreV1();
+  Gro2ContinuationCutStoreV1(const Gro2ContinuationCutStoreV1&)=delete;
+  Gro2ContinuationCutStoreV1& operator=(const Gro2ContinuationCutStoreV1&)=delete;
+  [[nodiscard]] std::optional<Gro2ContinuationCutV1> latest() const noexcept;
+  [[nodiscard]] bool retain(const Gro2ContinuationCutV1& cut);
+};
+
+// Seal a full continuation after its exact cut has been independently retained.
+// Once a seal is reserved, this writer can no longer publish new frames.
+[[nodiscard]] std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
+    const Gro2ContinuationCutStoreV1& store,Gro2WalV1& wal);
+
+// Recover a completed seal for the generation following the chain. A short
+// or missing seal cannot confer admission to a successor.
+[[nodiscard]] std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
+    const Gro2ContinuationChainV1& chain,const Gro2ContinuationCutStoreV1& store);
+
+// Independently retain this publication receipt and the original retirement.
+struct Gro2ContinuationManifestReceiptV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 file{};
+  Gro2ContinuationCutStoreReceiptV1 initial;
+};
+
+struct Gro2ContinuationManifestSelectionV1 {
+  Gro2ContinuationChainV1 chain;
+  Gro2ContinuationCutStoreReceiptV1 store;
+};
+
+// Derive the cut store name for one generation in the manifest's directory.
+[[nodiscard]] std::filesystem::path gro2_manifest_cut_path_v1(
+    std::filesystem::path manifest_path,std::size_t generation);
+
+// Publish a durable selector for the verified initial continuation. Close
+// the continuation writer and cut store before publication.
+[[nodiscard]] std::optional<Gro2ContinuationManifestReceiptV1>
+publish_gro2_continuation_manifest_v1(const std::filesystem::path& path,
+    const Gro2WriterRetirementV1& retirement,
+    const Gro2ContinuationCutStoreReceiptV1& initial);
+
+// Exclusive cold-path access. A torn manifest denies selection.
+class Gro2ContinuationManifestV1 {
+  Gro2ContinuationManifestReceiptV1 receipt_;
+  Gro2ContinuationManifestSelectionV1 selection_;
+  std::array<std::uint8_t,32> root_binding_{};
+  std::vector<std::uint8_t> bytes_;
+  int descriptor_{-1};
+  pid_t owner_pid_{};
+  bool failed_{};
+  [[nodiscard]] bool can_advance(const Gro2SealedContinuationV1& sealed,
+      const Gro2ContinuationCutStoreReceiptV1& next) const;
+  // The caller holds both cut-store leases and has verified the seal and successor WAL.
+  [[nodiscard]] bool commit_successor(Gro2ContinuationManifestSelectionV1 updated,
+      const Gro2ContinuationCutStoreV1& previous_store,
+      const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal);
+public:
+  Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
+                            Gro2WriterRetirementV1 retirement);
+  ~Gro2ContinuationManifestV1();
+  Gro2ContinuationManifestV1(const Gro2ContinuationManifestV1&)=delete;
+  Gro2ContinuationManifestV1& operator=(const Gro2ContinuationManifestV1&)=delete;
+  [[nodiscard]] bool healthy() const noexcept;
+  // The selected writer still verifies the original snapshot, sealed
+  // history, and active cut before recovering business records.
+  [[nodiscard]] std::optional<Gro2ContinuationManifestSelectionV1> latest() const;
+  // Complete a rotation whose predecessor has a durable seal. If the
+  // selected generation remains active, leave it alone. A staged successor
+  // may be recovered only with an exact empty WAL and cut store. The
+  // caller may reject a successor index reserved by another authority.
+  [[nodiscard]] bool recover_interrupted_rotation(
+      const std::function<bool(std::size_t)>& allow_successor={});
+  // Publish a verified sealed predecessor and fresh empty successor.
+  // Close both cut stores and the WAL before advancing. Repeating the current
+  // record confirms publication. A new writer must verify its active cut.
+  [[nodiscard]] bool advance(const Gro2SealedContinuationV1& sealed,
+      const Gro2ContinuationCutStoreReceiptV1& next);
+};
+
+// Cold-path operations on the serialized WAL owner. Publish requires a new
+// absolute, normalized sidecar path. The source name and the sidecar's
+// directory path must already be durable and kept stable by the caller.
+// Publication uses local fsync semantics. A failed write can leave a sidecar
+// without a receipt. A receipt records bytes and carries no route authority.
+[[nodiscard]] std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
+    const std::filesystem::path& path,const Gro2WalV1& wal);
+
+// Check a retained receipt against the named sidecar and the exact live WAL.
+// A later contiguous append can extend the WAL beyond the recorded cut.
+[[nodiscard]] bool verify_gro2_prefix_checkpoint_v1(
+    const Gro2PrefixCheckpointV1& expected,const Gro2WalV1& wal);
+
+// Export the verified prefix into a new directory. Each segment holds at
+// most segment_frames frames, with limits 1 to 16,384. Serialize calls on
+// the WAL owner, use an absolute path under a durable, stable parent and
+// control the target entry exclusively through publication. Partial files
+// can survive a failed publication. The original WAL stays in place.
+[[nodiscard]] std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
+    const std::filesystem::path& path,std::size_t segment_frames,
+    const Gro2PrefixCheckpointV1& checkpoint,const Gro2WalV1& wal);
+
+// Verify the catalog and all ordered segments against a trusted receipt.
+// Cold-path operation. A verified archive records the historical cut.
+[[nodiscard]] bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected);
+
+// Snapshot the suffix after a verified archive cut into a fresh file, using
+// the archive's segment size as its upper bound. Use a pre-existing durable
+// destination directory with stable ancestors. Serialize the WAL owner and
+// control the destination entry through publication. Failure after creation
+// can leave an unreceipted file, so retry with a fresh name.
+[[nodiscard]] std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+    const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
+    const Gro2WalV1& wal);
+
+// Independently limit writable continuation segments to 1 through 16384
+// frames. Zero uses the archive geometry. The frozen suffix keeps the bound
+// described above. The retirement marker binds the explicit active limit.
+[[nodiscard]] std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+    const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
+    const Gro2WalV1& wal,std::size_t active_segment_frames);
+
+// Read every archived and continuation frame under an independently held
+// receipt. Return raw Ready/Unknown evidence at the original WAL coordinates.
+[[nodiscard]] std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
+    const Gro2SplitSnapshotV1& snapshot,std::uint64_t plan_id);
+
+// Persist retirement on the serialized old owner at its exact split cut.
+// The original file has one stable name in a pre-existing durable directory.
+// A visible intent denies standard admission. Retirement intent is durable
+// after syncing the empty marker and its parent. A sync failure can leave
+// an indeterminate on-disk intent and yields no receipt.
+[[nodiscard]] std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
+    const Gro2SplitSnapshotV1& snapshot,Gro2WalV1& wal);
+
+// Reconstruct a completed marker receipt from a trusted split snapshot.
+// The original source and the fully matching marker are verified and synced.
+[[nodiscard]] std::optional<Gro2WriterRetirementV1> recover_gro2_writer_retirement_v1(
+    const Gro2SplitSnapshotV1& snapshot);
+
+// Lock the original WAL and verify its complete history plus the retirement
+// marker and split receipt. Keep the receipt and reserved marker in trusted
+// custody. The lease covers local cooperating writers.
+[[nodiscard]] std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
+    const Gro2WriterRetirementV1& receipt);
 
 } // namespace gtrader::ems

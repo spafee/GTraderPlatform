@@ -90,13 +90,14 @@ void AsyncGrc1OutboxWorkerV1::run() noexcept {
             journals.manifest(),journals.registry(),journals.sources(),
             evidence.gate(),claims_,request.expected_venue_session_id);
       }
+      const bool healthy_after_request=outbox.healthy();
+      // A caller that acquires the completion must also observe a failed worker.
+      if (!healthy_after_request)
+        faulted_.store(true,std::memory_order_release);
       completions_[completion_tail%completions_.size()]=completion;
       completion_tail_.store(completion_tail+1,std::memory_order_release);
       inflight_plan_id_.store(0,std::memory_order_release);
-      if (!outbox.healthy()) {
-        faulted_.store(true,std::memory_order_release);
-        return;
-      }
+      if (!healthy_after_request) return;
     }
   } catch (...) {
     faulted_.store(true,std::memory_order_release);

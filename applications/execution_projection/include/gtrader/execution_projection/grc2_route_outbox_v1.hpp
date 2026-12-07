@@ -49,7 +49,9 @@ class Grc2RouteOutboxV1 {
   std::optional<Grc2LiveCandidateSourceV1> live_candidates_;
   const execution_flow::DurableSourceManifestV1& manifest_;
   const execution_flow::DurableIngressSourceRegistry& registry_;
-  ems::Gro2WalV1 wal_;
+  std::optional<ems::Gro2WalV1> wal_;
+  // Installed by the storage worker for a manifest-backed continuation.
+  std::function<bool()> rotate_for_claim_;
   std::uint64_t recovery_source_sequence_{};
   std::optional<strategy_sim::RecoveredQuoteHistoryViewV1> recovery_history_;
   std::optional<strategy_sim::RecoveredPluginDecisionHistoryViewV1>
@@ -87,6 +89,12 @@ class Grc2RouteOutboxV1 {
       std::uint64_t report_sequence,
       std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr,
       bool witnessed_pending_fill=false) const;
+  [[nodiscard]] bool candidate_source_active() const noexcept {
+    return !live_candidates_ ||
+           (live_candidates_->max_retained_bytes &&
+            (!live_candidates_->recovered_history ||
+             live_candidates_->recovered_history->writer_active()));
+  }
   [[nodiscard]] bool read_recovery_history();
   void discard_recovery_history() noexcept {
     recovery_history_.reset();
@@ -106,6 +114,16 @@ public:
       std::function<int(int)> sync={},
       std::atomic<bool>* pause_before_gateway_publish=nullptr,
       std::atomic<bool>* entered_before_gateway_publish=nullptr);
+  // Offline adapter for a continuation with a trusted persisted active cut.
+  Grc2RouteOutboxV1(ems::Gro2ContinuationWriterV1 continuation,
+      std::filesystem::path grc2_path,
+      execution::ExecutionIngressJournal& ingress,
+      trading_sim::Grc2TransitionAnchorV1& anchor,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry,
+      std::function<int(int)> sync={});
   // GRO2 with candidate proofs supplied by the active QD1 writer.
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,
@@ -116,12 +134,16 @@ public:
       const execution_flow::DurableSourceManifestV1& manifest,
       const execution_flow::DurableIngressSourceRegistry& registry,
       ems::Gro2WalOpenModeV1 mode=ems::Gro2WalOpenModeV1::CreateNew);
+  Grc2RouteOutboxV1(ems::Gro2ContinuationWriterV1 continuation,
+      std::filesystem::path grc2_path,
+      execution::ExecutionIngressJournal& ingress,
+      trading_sim::Grc2TransitionAnchorV1& anchor,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      Grc2LiveCandidateSourceV1 live_candidates,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry);
   [[nodiscard]] bool healthy() const noexcept {
-    return (!live_candidates_ ||
-            (live_candidates_->max_retained_bytes &&
-             (!live_candidates_->recovered_history ||
-              live_candidates_->recovered_history->writer_active()))) &&
-           wal_.healthy();
+    return candidate_source_active() && wal_ && wal_->healthy();
   }
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
@@ -148,9 +170,9 @@ public:
       ems::GatewayClaimQueueV1& gateway_queue,
       const std::function<bool()>& verify_publication_authority={});
   [[nodiscard]] std::optional<ems::Gro2RecordV1> ready(
-      std::uint64_t plan_id) const { return wal_.ready(plan_id); }
+      std::uint64_t plan_id) const { return wal_ ? wal_->ready(plan_id) : std::nullopt; }
   [[nodiscard]] std::optional<bool> unknown(
-      std::uint64_t plan_id) const { return wal_.unknown(plan_id); }
+      std::uint64_t plan_id) const { return wal_ ? wal_->unknown(plan_id) : std::nullopt; }
   // Persisted route binding for background Ingress resolution only. It
   // never authorizes a fresh Gateway claim.
   [[nodiscard]] std::optional<ems::RoutePlanV1>

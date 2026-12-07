@@ -220,6 +220,27 @@ execution::AsyncIngressCompletionV1 recovered_completion(
                        execution::AppendStatus::Invalid};
   return completion;
 }
+bool valid_route_control_path(const PartitionStorageConfigV1& config,
+                              const std::filesystem::path& path) {
+  const auto& route=*config.route;
+  const std::array reserved{config.ingress_path,config.grc1_path,config.grc2_path,
+      config.anchor_path,trading_sim::grc2_source_witness_path_v1(config.grc1_path),
+      route.gro2_path,route.decision_path,route.reference_path};
+  return path.is_absolute() && path.lexically_normal()==path &&
+         !path.filename().empty() &&
+         std::find(reserved.begin(),reserved.end(),path)==reserved.end();
+}
+
+bool separate_continuation_authority(const PartitionRouteContinuationV1& retained,
+    const std::filesystem::path& source_manifest,const std::filesystem::path& registry) {
+  const auto separate=[&](const std::filesystem::path& path) {
+    return path!=source_manifest && path!=registry;
+  };
+  return retained.manifest ? separate(retained.manifest->path) &&
+                             separate(retained.manifest->initial.path) :
+                             separate(retained.store.path);
+}
+
 bool valid_paths(const PartitionStorageConfigV1& config) {
   const std::array paths{config.ingress_path,config.grc1_path,
                          config.grc2_path,config.anchor_path,
@@ -244,6 +265,18 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
         if (route_path==path) return false;
       for (std::size_t j=i+1;j<route_paths.size();++j)
         if (route_path==route_paths[j]) return false;
+    }
+    if (const auto& retained=config.route->continuation) {
+      if (config.mode!=PartitionStorageOpenModeV1::RecoverExisting ||
+          retained->retirement.snapshot.source_path!=config.route->gro2_path)
+        return false;
+      if (const auto& manifest=retained->manifest) {
+        if (!retained->store.path.empty() || !retained->sealed.empty() ||
+            !valid_route_control_path(config,manifest->path) ||
+            !valid_route_control_path(config,manifest->initial.path)) return false;
+      } else if (!valid_route_control_path(config,retained->store.path)) {
+        return false;
+      }
     }
   }
   return true;
@@ -286,7 +319,10 @@ AsyncPartitionStorageOwnerV1::AsyncPartitionStorageOwnerV1(
               config_.route->decision_path!=manifest_.path() &&
               config_.route->decision_path!=registry_.path() &&
               config_.route->reference_path!=manifest_.path() &&
-              config_.route->reference_path!=registry_.path()))) {
+              config_.route->reference_path!=registry_.path() &&
+              (!config_.route->continuation ||
+               separate_continuation_authority(*config_.route->continuation,
+                                               manifest_.path(),registry_.path()))))) {
   if (!valid_) return;
   requests_.resize(config_.request_capacity);
   completions_.resize(config_.completion_capacity);
@@ -477,6 +513,9 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     handoff_pending_=slot.id;
     handoff_kind_=slot.kind;
   }
+  if (route_request && config_.hooks.route_timing)
+    config_.hooks.route_timing(config_.hooks.route_timing_context,slot.kind,slot.id,
+        PartitionRouteTimingStageV1::RequestPublishing);
   request_tail_.store(tail+1,std::memory_order_release);
   if (request.kind==PartitionStorageRequestKindV1::CausalCommand)
     causal_pending_=true;
@@ -926,7 +965,46 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     std::optional<market_reference::TrustedMarketReferenceCutV1>
         route_reference;
     std::unique_ptr<strategy_sim::DurableQuoteDecisionV1> route_decisions;
+    std::optional<ems::Gro2ContinuationManifestV1> route_generation_manifest;
+    std::optional<ems::Gro2ContinuationCutStoreV1> route_cut_store;
+    std::filesystem::path active_cut_path;
+    std::size_t active_generation{};
+    bool syncing_route_seal{};
     std::unique_ptr<Grc2RouteOutboxV1> route_outbox;
+    std::function<int(int)> route_sync;
+    const auto cut_store_current=[&] {
+      return (!route_generation_manifest ||
+              (route_generation_manifest->healthy() && route_cut_store)) &&
+             (!route_cut_store || route_cut_store->latest().has_value());
+    };
+    const auto retained_route_current=[&] {
+      return (!route_generation_manifest && !route_cut_store) ||
+          (cut_store_current() && route_outbox && route_outbox->healthy());
+    };
+    const auto valid_retained_path=[&](const std::filesystem::path& path) {
+      return valid_route_control_path(config_,path) &&
+             path!=manifest_.path() && path!=registry_.path();
+    };
+    const auto next_retained_paths_valid=[&](std::size_t generation) {
+      const auto& route=*config_.route;
+      return valid_retained_path(ems::gro2_continuation_path_v1(
+                 route.gro2_path,generation)) &&
+             valid_retained_path(ems::gro2_manifest_cut_path_v1(
+                 route.continuation->manifest->path,generation));
+    };
+    const auto open_retained=[&](ems::Gro2ContinuationManifestSelectionV1 selected)
+        -> std::optional<ems::Gro2ContinuationWriterV1> {
+      if (!valid_retained_path(selected.store.path)) return std::nullopt;
+      auto* store=&route_cut_store.emplace(selected.store);
+      const auto latest=store->latest();
+      if (!latest) return std::nullopt;
+      active_cut_path=std::move(selected.store.path);
+      active_generation=selected.chain.sealed.size();
+      return ems::Gro2ContinuationWriterV1{
+          std::move(selected.chain.retirement),*latest,
+          [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
+          std::move(selected.chain.sealed)};
+    };
     if (config_.route) {
       const auto& wiring=*config_.route;
       route_reference=market_reference::DurableMarketReferenceV1::
@@ -1043,31 +1121,89 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     recovered_grc2_.assign(grc2->recovered().begin(),grc2->recovered().end());
     if (config_.route) {
       const auto& wiring=*config_.route;
-      if (wiring.live_candidate_bytes) {
-        route_outbox=std::make_unique<Grc2RouteOutboxV1>(
-            wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
-            Grc2LiveCandidateSourceV1{wiring.decision_path,wiring.reference_path,
-                wiring.decision_config,wiring.live_candidate_bytes,
-                wiring.approved_rollout,wiring.recovered_history,
-                wiring.promotion_path,wiring.promotion_binding,
-                wiring.promotion_recovered_history,
-                wiring.common_path,wiring.common_module_path,
-                wiring.common_helper_path,wiring.common_fence_path,
-                wiring.common_approval_paths,wiring.common_binding,
-                wiring.common_recovered_history},
-            manifest_,registry_,
-            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
-                ems::Gro2WalOpenModeV1::CreateIfMissing :
-                ems::Gro2WalOpenModeV1::RecoverExisting);
-      } else {
-        route_outbox=std::make_unique<Grc2RouteOutboxV1>(
-            wiring.gro2_path,config_.grc2_path,ingress,*anchor,
-            *route_reference,*route_decisions,manifest_,registry_,
-            config_.mode==PartitionStorageOpenModeV1::CreateNew ?
-                ems::Gro2WalOpenModeV1::CreateIfMissing :
-                ems::Gro2WalOpenModeV1::RecoverExisting);
+      std::optional<ems::Gro2ContinuationWriterV1> retained;
+      if (const auto& continuation=wiring.continuation) {
+        auto selected=ems::Gro2ContinuationManifestSelectionV1{
+            {continuation->retirement,continuation->sealed},continuation->store};
+        const auto unavailable=[&] {
+          start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
+                              std::memory_order_release);
+          startup_done_.store(true,std::memory_order_release);
+        };
+        if (const auto& manifest=continuation->manifest) {
+          route_generation_manifest.emplace(*manifest,continuation->retirement);
+          const auto previous=route_generation_manifest->latest();
+          if (!previous || !valid_retained_path(previous->store.path) ||
+              !route_generation_manifest->recover_interrupted_rotation(
+                  next_retained_paths_valid)) {
+            unavailable();
+            return;
+          }
+          auto current=route_generation_manifest->latest();
+          if (!current) {
+            unavailable();
+            return;
+          }
+          selected=std::move(*current);
+        }
+        retained=open_retained(std::move(selected));
+        if (!retained) {
+          unavailable();
+          return;
+        }
       }
-      if (!route_outbox->healthy() || !route_outbox->read_recovery_history()) {
+      const auto wal_mode=config_.mode==PartitionStorageOpenModeV1::CreateNew ?
+          ems::Gro2WalOpenModeV1::CreateIfMissing :
+          ems::Gro2WalOpenModeV1::RecoverExisting;
+      if (wiring.live_candidate_bytes) {
+        Grc2LiveCandidateSourceV1 candidates{wiring.decision_path,wiring.reference_path,
+            wiring.decision_config,wiring.live_candidate_bytes,
+            wiring.approved_rollout,wiring.recovered_history,
+            wiring.promotion_path,wiring.promotion_binding,
+            wiring.promotion_recovered_history,
+            wiring.common_path,wiring.common_module_path,
+            wiring.common_helper_path,wiring.common_fence_path,
+            wiring.common_approval_paths,wiring.common_binding,
+            wiring.common_recovered_history};
+        if (retained)
+          route_outbox=std::make_unique<Grc2RouteOutboxV1>(
+              std::move(*retained),config_.grc2_path,ingress,*anchor,*route_reference,
+              std::move(candidates),manifest_,registry_);
+        else
+          route_outbox=std::make_unique<Grc2RouteOutboxV1>(
+              wiring.gro2_path,config_.grc2_path,ingress,*anchor,*route_reference,
+              std::move(candidates),manifest_,registry_,wal_mode);
+      } else {
+        if (config_.hooks.route_timing) {
+          route_sync=[this,&syncing_route_seal](int fd) noexcept {
+            if (syncing_route_seal) return ::fsync(fd);
+            const auto& hooks=config_.hooks;
+            const auto kind=inflight_kind_.load(std::memory_order_relaxed);
+            const auto id=inflight_id_.load(std::memory_order_relaxed);
+            if (!id || (kind!=PartitionStorageRequestKindV1::RouteReady &&
+                        kind!=PartitionStorageRequestKindV1::RouteClaim))
+              return ::fsync(fd);
+            hooks.route_timing(hooks.route_timing_context,kind,id,
+                PartitionRouteTimingStageV1::WalSyncStarted);
+            const auto result=::fsync(fd);
+            const auto sync_errno=errno;
+            hooks.route_timing(hooks.route_timing_context,kind,id,
+                PartitionRouteTimingStageV1::WalSyncFinished);
+            errno=sync_errno;
+            return result;
+          };
+        }
+        if (retained)
+          route_outbox=std::make_unique<Grc2RouteOutboxV1>(
+              std::move(*retained),config_.grc2_path,ingress,*anchor,
+              *route_reference,*route_decisions,manifest_,registry_,route_sync);
+        else
+          route_outbox=std::make_unique<Grc2RouteOutboxV1>(
+              wiring.gro2_path,config_.grc2_path,ingress,*anchor,
+              *route_reference,*route_decisions,manifest_,registry_,wal_mode,route_sync);
+      }
+      if (!route_outbox->healthy() || !cut_store_current() ||
+          !route_outbox->read_recovery_history()) {
         start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
                             std::memory_order_release);
         startup_done_.store(true,std::memory_order_release);
@@ -1311,6 +1447,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       }
     }
     std::vector<std::filesystem::path> correction_authority_files;
+    std::optional<std::size_t> active_route_authority_index;
     CausalCorrectionEvidenceV1 durable_corrections;
     for (const auto index:correction_indices) {
       if (const auto& publication=recovered_correction_resolved_[index]
@@ -1339,6 +1476,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         const auto& route=*config_.route;
         correction_authority_files.insert(correction_authority_files.end(),
             {route.gro2_path,route.decision_path,route.reference_path});
+        if (route.continuation) {
+          active_route_authority_index=correction_authority_files.size();
+          correction_authority_files.push_back(ems::gro2_continuation_path_v1(
+              route.gro2_path,active_generation));
+          correction_authority_files.push_back(active_cut_path);
+          if (route.continuation->manifest)
+            correction_authority_files.push_back(route.continuation->manifest->path);
+        }
       }
       required_authority_files=correction_authority_files.size();
       if (config_.route) {
@@ -1354,6 +1499,40 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             route.common_approval_paths.begin(),route.common_approval_paths.end());
       }
     }
+    const auto rotate_route=[&] {
+      if (!cut_store_current() || !next_retained_paths_valid(active_generation+1))
+        return false;
+      const auto& route=*config_.route;
+      const auto next_cut=ems::gro2_manifest_cut_path_v1(
+          route.continuation->manifest->path,active_generation+1);
+      struct stat info{};
+      if (::lstat(next_cut.c_str(),&info)==0 || errno!=ENOENT) return false;
+
+      // Count the sealing sync in the worker's rotation service time.
+      syncing_route_seal=true;
+      const auto sealed=ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_);
+      syncing_route_seal=false;
+      if (!sealed) return false;
+      route_outbox->wal_.reset();
+      route_cut_store.reset();
+
+      if (!route_generation_manifest->recover_interrupted_rotation()) return false;
+      auto selected=route_generation_manifest->latest();
+      if (!selected || selected->chain.sealed.size()!=active_generation+1) return false;
+      auto writer=open_retained(std::move(*selected));
+      if (!writer) return false;
+      route_outbox->wal_.emplace(std::move(*writer),route_sync);
+      if (!retained_route_current()) return false;
+      if (active_route_authority_index) {
+        const auto index=*active_route_authority_index;
+        correction_authority_files[index]=ems::gro2_continuation_path_v1(
+            route.gro2_path,active_generation);
+        correction_authority_files[index+1]=active_cut_path;
+      }
+      return true;
+    };
+    if (route_generation_manifest) route_outbox->rotate_for_claim_=rotate_route;
+
     std::vector<struct stat> before_correction_check(correction_authority_files.size());
     std::vector<struct stat> active_route_stamps(correction_authority_files.size());
     std::function<bool()> active_ingress_current;
@@ -1376,7 +1555,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             !path_matches_stamp(correction_authority_files[i],active_route_stamps[i]))
           return false;
       return (!active_ingress_current || active_ingress_current()) &&
-          source_witness.durable_state_current();
+          source_witness.durable_state_current() && retained_route_current();
     };
     const auto correction_authority_current=[&] {
       // A verifier may do I/O outside these journals. Reject any change to
@@ -1407,8 +1586,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!path_matches_stamp(correction_authority_files[i],
                                 before_correction_check[i])) return false;
       }
-      return (durable_corrections.empty() && correction_indices.empty()) ||
-          !recovered_legacy_route_current_ || recovered_legacy_route_current_();
+      return cut_store_current() &&
+          ((durable_corrections.empty() && correction_indices.empty()) ||
+           !recovered_legacy_route_current_ || recovered_legacy_route_current_());
     };
     if (route_outbox) {
       BackgroundIngressResolverV1 resolver(*route_outbox,manifest_,registry_,
@@ -1541,7 +1721,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         faulted_.store(true,std::memory_order_release);
         return;
       }
-      if (!correction_authority_current() ||
+      if (!correction_authority_current() || !retained_route_current() ||
           (correction_indices.empty() && recovered_legacy_route_current_ &&
            !recovered_legacy_route_current_())) {
         faulted_.store(true,std::memory_order_release);
@@ -1552,7 +1732,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       ready_.store(true,std::memory_order_release);
     }
     const std::function<bool()> route_publication_authority=
-        correction_indices.empty() && !apply_correction ? std::function<bool()>{} :
+        correction_indices.empty() && !apply_correction && !route_cut_store ?
+            std::function<bool()>{} :
         std::function<bool()>{[&] {
           const bool current=correction_authority_current();
           if (!current) faulted_.store(true,std::memory_order_release);
@@ -1662,7 +1843,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto current=resolver.resolve(published_fill->completion_);
       return current.event && current.event->same_authority(*published_fill) &&
           verify_fill(*published_fill->trade_) &&
-          source_witness.durable_state_current();
+          source_witness.durable_state_current() && retained_route_current();
     };
     while (!stop_requested_.load(std::memory_order_acquire)) {
       auto pending_handoff=ingress_handoff_.load(std::memory_order_acquire);
@@ -1704,6 +1885,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         continue;
       }
       const auto request=std::move(requests_[head%requests_.size()]);
+      const auto route_timing=
+          request.kind==PartitionStorageRequestKindV1::RouteReady ||
+          request.kind==PartitionStorageRequestKindV1::RouteClaim
+          ? config_.hooks.route_timing : nullptr;
+      if (route_timing)
+        route_timing(config_.hooks.route_timing_context,request.kind,request.id,
+            PartitionRouteTimingStageV1::RequestDequeued);
       inflight_kind_.store(request.kind,std::memory_order_release);
       inflight_id_.store(request.id,std::memory_order_release);
       request_head_.store(head+1,std::memory_order_release);
@@ -1764,23 +1952,28 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!route_outbox || !request.route_permit || !config_.route) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
-          const auto result=request.fenced_common_candidate ?
-              route_outbox->enqueue_fenced_common_plugin_ready(request.id,
-                  *request.route_permit,request.candidate_index,
-                  request.expected_session) :
-              request.common_candidate && request.raw_candidate ?
-              route_outbox->enqueue_common_plugin_ready(request.id,
-                  *request.route_permit,request.candidate_index,
-                  request.expected_session,*request.common_candidate,
-                  *request.raw_candidate) :
-              request.promoted_candidate && request.raw_candidate ?
-              route_outbox->enqueue_promoted_ready(request.id,
-                  *request.route_permit,request.candidate_index,
-                  request.expected_session,*request.promoted_candidate,
-                  *request.raw_candidate) :
-              route_outbox->enqueue_ready(request.id,*request.route_permit,
-                  request.candidate_index,request.expected_session,
-                  request.live_candidate ? &*request.live_candidate : nullptr);
+          const auto enqueue=[&] {
+            return request.fenced_common_candidate ?
+                route_outbox->enqueue_fenced_common_plugin_ready(request.id,
+                    *request.route_permit,request.candidate_index,
+                    request.expected_session) :
+                request.common_candidate && request.raw_candidate ?
+                route_outbox->enqueue_common_plugin_ready(request.id,
+                    *request.route_permit,request.candidate_index,
+                    request.expected_session,*request.common_candidate,
+                    *request.raw_candidate) :
+                request.promoted_candidate && request.raw_candidate ?
+                route_outbox->enqueue_promoted_ready(request.id,
+                    *request.route_permit,request.candidate_index,
+                    request.expected_session,*request.promoted_candidate,
+                    *request.raw_candidate) :
+                route_outbox->enqueue_ready(request.id,*request.route_permit,
+                    request.candidate_index,request.expected_session,
+                    request.live_candidate ? &*request.live_candidate : nullptr);
+          };
+          auto result=enqueue();
+          if (result==ems::Gro2ReadyStatusV1::SegmentFull && route_generation_manifest)
+            result=rotate_route() ? enqueue() : ems::Gro2ReadyStatusV1::IoError;
           done.status=result==ems::Gro2ReadyStatusV1::Appended ||
                               result==ems::Gro2ReadyStatusV1::Replay ?
               PartitionStorageCompletionStatusV1::RouteReady :
@@ -1957,6 +2150,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           std::this_thread::yield();
       }
       using Completion=PartitionStorageCompletionStatusV1;
+      const bool routed_completion=done.status==Completion::RouteReady ||
+          (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
+           done.status==Completion::IngressApplied);
       if ((done.status==Completion::IngressApplied ||
            done.status==Completion::IngressNoEconomic ||
            done.status==Completion::IngressReplay ||
@@ -1967,7 +2163,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             (!done.resolved || !done.resolved->trade_ ||
              !verify_fill(*done.resolved->trade_))) ||
            (request.kind==PartitionStorageRequestKindV1::CorrectionIngress &&
-            done.status==Completion::IngressApplied && !active_route_current()))) {
+            done.status==Completion::IngressApplied && !active_route_current()) ||
+           (routed_completion && !retained_route_current()))) {
         done.status=Completion::Unavailable;
         done.ingress.reset();
         done.resolved.reset();
@@ -1993,6 +2190,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                            done.status==Completion::IngressApplied))
         ingress_handoff_.store(IngressHandoff::Published,std::memory_order_release);
       completions_[completion_tail%completions_.size()]=done;
+      if (route_timing)
+        route_timing(config_.hooks.route_timing_context,request.kind,request.id,
+            PartitionRouteTimingStageV1::CompletionPublishing);
       completion_tail_.store(completion_tail+1,std::memory_order_release);
       if (publish_fill && config_.hooks.fill_completion_enqueued)
         config_.hooks.fill_completion_enqueued->store(true,std::memory_order_release);
