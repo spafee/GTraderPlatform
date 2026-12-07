@@ -33,23 +33,28 @@ On 2026-12-08, the corrected source at `c79a3cab58526fb5be454bc2d3d96d8413795f0d
 was reconfigured and rebuilt in Release in `/tmp/gro2-prefix-cost-current-release`
 from the extant `gro2-percentiles-review-20261207` worktree. One serial process
 was run at each size in a quiet local session; there was no concurrent probe.
-These are single runs at each history length, not a stable benchmark or SLO.
+The first pass used one run per history length; each size was then run once more. These paired runs are diagnostic samples, not a stable benchmark or SLO.
 
-| Ready count | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms | final file bytes |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2,000 | 9.817 | 19.494 | 20.121 | 20.263 | 19.726 | 808,404 |
-| 5,000 | 24.598 | 48.577 | 50.280 | 51.560 | 48.897 | 2,020,404 |
-| 10,000 | 49.903 | 97.938 | 105.206 | 202.820 | 97.883 | 4,040,404 |
+| Ready count | Run | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms | final file bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 1 | 9.817 | 19.494 | 20.121 | 20.263 | 19.726 | 808,404 |
+| 2,000 | 2 | 10.076 | 19.453 | 19.827 | 20.074 | 20.203 | 808,404 |
+| 5,000 | 1 | 24.598 | 48.577 | 50.280 | 51.560 | 48.897 | 2,020,404 |
+| 5,000 | 2 | 26.473 | 48.638 | 50.810 | 56.418 | 48.552 | 2,020,404 |
+| 10,000 | 1 | 49.903 | 97.938 | 105.206 | 202.820 | 97.883 | 4,040,404 |
+| 10,000 | 2 | 49.200 | 97.812 | 106.213 | 219.225 | 99.463 | 4,040,404 |
 
-Command for each row: `/tmp/gro2-prefix-cost-current-release/gtrader_gro2_prefix_cost <count>`.
-The first 10,000-record run took about 8 minutes 11 seconds wall time. The same Release binary was then run a second time at 10,000 records, serially and without a concurrent probe. It completed in 8 minutes 14.98 seconds (450.50 s user, 42.55 s system) and reported P50/P99/P99.9 of 49.200/97.812/106.213 ms, maximum 219.225 ms, final Unknown 99.463 ms, and 4,040,404 file bytes. The two summaries are shown separately; the executable does not export individual observations, so their distributions are not combined.
+Command for each row: `/tmp/gro2-prefix-cost-current-release/gtrader_gro2_prefix_cost <count>`. Run 1 at each history length was measured serially in one process. The same binary was then repeated once each at 2,000, 5,000, and 10,000 records, also serially and with no concurrent probe. The repeat runs took 19.86 seconds, 2 minutes 6.02 seconds, and 8 minutes 14.98 seconds respectively. The 5,000 run used 114.60 s user and 11.09 s system CPU time; the 10,000 run used 450.50 s user and 42.55 s system. The executable reports percentiles but does not export individual observations, so each run is kept separate rather than combining distributions.
 
-| 10,000-record run | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms | final file bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 49.903 | 97.938 | 105.206 | 202.820 | 97.883 | 4,040,404 |
-| 2 | 49.200 | 97.812 | 106.213 | 219.225 | 99.463 | 4,040,404 |
+Second-run console summaries:
 
-Both runs used AppleClang 21.0.0.21000101, macOS 26.7.3 on Apple M2 (8 GB), Release, `/tmp`, one serial process. They provide two independent runs, each with 10,000 Ready latency observations, but do not constitute a long-duration stability result or SLO.
+```text
+2,000: unknown_ns=20202916 ready_count=2000 frame_bytes=404 file_bytes=808404 ready_p50_ns=10075500 ready_p99_ns=19453209 ready_p999_ns=19826500 ready_max_ns=20074083
+5,000: unknown_ns=48552208 ready_count=5000 frame_bytes=404 file_bytes=2020404 ready_p50_ns=26473417 ready_p99_ns=48638125 ready_p999_ns=50809791 ready_max_ns=56417542
+10,000: unknown_ns=99462792 ready_count=10000 frame_bytes=404 file_bytes=4040404 ready_p50_ns=49199791 ready_p99_ns=97811708 ready_p999_ns=106212667 ready_max_ns=219225167
+```
+
+All six runs used AppleClang 21.0.0.21000101, macOS 26.7.3 on Apple M2 (8 GB), Release, `/tmp`, one serial process. Each row has 2,000, 5,000, or 10,000 Ready latency observations. Two runs per size do not constitute a long-duration stability result or SLO.
 The probe still does not expose read-byte/frame counts, fsync duration/count,
 queue wait, worker verification time, or owner compute separately. Its latency
 includes the normal `healthy()` scans, duplicate checks, write/fsync and
