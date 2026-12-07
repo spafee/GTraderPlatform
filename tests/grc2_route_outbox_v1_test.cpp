@@ -645,10 +645,14 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     using Submit=runtime::PartitionSubmitStatusV1;
     gateway_sim::AsyncSimulatedGatewayV1 gateway(claims,1,nullptr,nullptr,nullptr,31);
     struct Startup {
+      AsyncPartitionStorageOwnerV1& storage;
       gateway_sim::AsyncSimulatedGatewayV1& gateway;
       CausalRecoveryV1& recovery;
+      const CausalSimulationCommandV1& command;
       bool require_recovered_route_permit{};
-    } startup{gateway,recovery,hosted_initial_cut==1};
+      bool recovered_route_handoff{};
+    } startup{storage,gateway,recovery,hosted_commands.front(),
+              hosted_initial_cut==1,false};
     const auto& initial=hosted_commands.front().event;
     runtime::InMemoryPartitionExecutorV1 executor(initial.tenant_id,
         initial.partition_key,initial.producer_id,initial.producer_sequence,2);
@@ -662,13 +666,42 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
               !session.gateway.bind_response_owner() ||
               session.recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)!=
                   CausalRecoveryStatusV1::Ready) return false;
-          return !session.require_recovered_route_permit ||
-              session.recovery.recovered_route_permit(1).has_value();
+          if (!session.require_recovered_route_permit) return true;
+          const auto permit=session.recovery.recovered_route_permit(1);
+          if (!permit || session.storage.try_submit_route_ready(
+                  86,*permit,0,31)!=PartitionStorageSubmitStatusV1::Accepted)
+            return false;
+          const auto ready=wait_for<PartitionStorageCompletionV1>(
+              [&] { return session.storage.try_poll(); });
+          if (!ready || ready->status!=PartitionStorageCompletionStatusV1::RouteReady ||
+              session.storage.try_submit_route_claim(86,*permit,0,31)!=
+                  PartitionStorageSubmitStatusV1::Accepted)
+            return false;
+          const auto claimed=wait_for<PartitionStorageCompletionV1>(
+              [&] { return session.storage.try_poll(); });
+          if (!claimed || claimed->status!=PartitionStorageCompletionStatusV1::RouteClaimed)
+            return false;
+          const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+              [&] { return session.gateway.try_poll(); });
+          const auto& command=session.command;
+          const auto& intent=command.command.intent;
+          const ems::RoutePlanV1 expected{command.plan_id,intent.intent_id,
+              intent.tenant_id,intent.account_id,command.command.order_id,
+              command.command.order_revision,command.command.reservation_id,
+              intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
+              permit->admission().token,intent.side,intent.limit_price_ticks,
+              command.venue_session_id};
+          if (!response || response->plan!=expected ||
+              response->status!=gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved)
+            return false;
+          session.recovered_route_handoff=true;
+          return true;
         },[](void*) noexcept { return true; },
         [](void*,Exit exit,std::optional<CausalSimulationUnresolvedV1> unresolved) noexcept {
           assert(exit==Exit::Drained && !unresolved);
         },{}})==Status::Ok);
     assert(host.start()==Status::Ok && executor.bind_producer());
+    assert(startup.recovered_route_handoff==(hosted_initial_cut==1));
     assert(projection.applied_cut() && projection.applied_cut()->source.prefix.sequence==
            hosted_initial_cut);
     std::array<runtime::PartitionVisitV1,1> visits{};
@@ -699,6 +732,7 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
         assert(result->replayed && !result->fill && claims.pending()==0 &&
                !gateway.try_poll() &&
                state.position_lots(1,10,99)==hosted_initial_position &&
+               state.reserved_lots({1,10,99})==(hosted_initial_cut==1 ? 4 : 0) &&
                projection.applied_cut()->source.prefix.sequence==hosted_initial_cut);
       } else {
         assert(!result->replayed && result->fill &&
@@ -712,6 +746,11 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       return std::nullopt;
     }));
     assert(host.finish()==Status::Ok && storage.unresolved().empty());
+    if (hosted_initial_cut==1) {
+      const ems::Gro2WalV1 routes(config.route->gro2_path,
+          ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(routes.healthy() && routes.ready(86) && routes.unknown(86)==true);
+    }
   }
   const auto* evidence=recovery.settlement_evidence();
   assert(evidence && claims.pending()==0);
@@ -2184,14 +2223,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                  scenario==WorkerFlow::OwnerRevokedHandoff ? 2U :
                                  never_started ? 0U :
                                  resumed ? 3U : success ? 2U : 1U;
+    const bool recovered_route=execution_fault;
     assert(reopened.healthy() &&
            reopened.last_durable_sequence()==expected_sequence &&
            reopened.ledger().snapshot().size()==
                (resumed ? 2U : ingress_committed ? 1U : 0U));
     const ems::Gro2WalV1 routes(config.route->gro2_path,
                               ems::Gro2WalOpenModeV1::RecoverExisting);
-    assert(routes.healthy() && routes.ready(86).has_value()==ingress_committed &&
-           (routes.unknown(86)==true)==ingress_committed);
+    assert(routes.healthy() &&
+           routes.ready(86).has_value()==(ingress_committed || recovered_route) &&
+           (routes.unknown(86)==true)==(ingress_committed || recovered_route));
     if (scenario==WorkerFlow::OwnerLive || resume_live)
       assert(routes.ready(86)->version==ems::kGro2LiveProofVersion);
     if (resume_live && recovered) assert(routes.ready(88)->version==ems::kGro2LiveProofVersion);
