@@ -55,13 +55,15 @@ Second-run console summaries:
 ```
 
 All six runs used AppleClang 21.0.0.21000101, macOS 26.7.3 on Apple M2 (8 GB), Release, `/tmp`, one serial process. Each row has 2,000, 5,000, or 10,000 Ready latency observations. Two runs per size do not constitute a long-duration stability result or SLO.
-The probe still does not expose read-byte/frame counts, fsync duration/count,
-queue wait, worker verification time, or owner compute separately. Its latency
-includes the normal `healthy()` scans, duplicate checks, write/fsync and
-post-write full-prefix verification; no network is present. The increasing
-latencies are consistent with the source-level full-prefix work, but this
-sample does not isolate which operation dominates. Keep the integrity contract
-unchanged while measuring those components separately.
+At the time of these pre-instrumentation samples, the probe did not expose
+read-byte/frame counts, fsync duration/count, queue wait, worker verification
+time, or owner compute separately. The later runtime read counters below now
+measure logical `pread` volume. The samples' latency includes the normal
+`healthy()` scans, duplicate checks, write/fsync and post-write full-prefix
+verification; no network is present. The increasing latencies are consistent
+with the source-level full-prefix work, but the pre-instrumentation sample does
+not isolate which operation dominates. Keep the integrity contract unchanged
+while measuring the other components separately.
 
 ### Source-derived logical prefix-read baseline
 
@@ -87,10 +89,11 @@ At the current 404-byte frame size, that yields:
 The byte column counts the requested frame payload across repeated prefix
 verification. It does not mean bytes reached the storage device: the operating
 system may serve reads from cache. It also does not count metadata operations,
-fsync writes, partial-read retries, or startup recovery. Instrumented read
-counters are still required to verify the actual call and byte totals; separate
-fsync, worker, queue, and owner timings remain unmeasured. This model does not
-justify reducing the integrity checks.
+fsync writes, partial-read retries, or startup recovery. At the time this
+source-derived model was recorded, instrumented read counters were still
+needed. The runtime counters below now verify the successful probe's actual
+call and byte totals. Separate fsync, worker, queue, and owner timings remain
+unmeasured. This model does not justify reducing the integrity checks.
 
 ### Runtime logical read counters
 
