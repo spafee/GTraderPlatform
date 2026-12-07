@@ -470,6 +470,7 @@ void hosted_cross_domain_flow(
     execution_projection::Grc2CommitGateV1& gate,
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
     execution_projection::AppliedIngressProjectionV1& projection,
+    ems::GatewayClaimQueueV1& claims,
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
     trading_sim::PreallocatedRiskOmsV1& risk,
     const strategy_sim::StrategyQuoteCompletionV1& candidate,
@@ -593,7 +594,8 @@ void hosted_cross_domain_flow(
            workers.execution_unresolved->stage==CausalSimulationStageV1::WaitReady);
     assert(workers.strategy_exit==Exit::Drained && !workers.strategy_unresolved &&
            risk.position_lots(1,10,99)==0 &&
-           risk.reserved_lots({1,10,99})==4 && !gateway.try_poll());
+           risk.reserved_lots({1,10,99})==4 && claims.pending()==0 &&
+           !gateway.try_poll());
     return;
   }
   assert(drained && saw_strategy_fault && saw_fill && execution.completed_commands()==2);
@@ -1908,7 +1910,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             return -1;
           });
       hosted_cross_domain_flow(
-          gate,storage,projection,gateway,state,candidate,candidate_c,
+          gate,storage,projection,claims,gateway,state,candidate,candidate_c,
           peer,peer_quote,early_producer,execution_fault);
     } else {
       owner_causal_execution_flow(gate,storage,projection,gateway,state,
