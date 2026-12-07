@@ -281,3 +281,13 @@ The WAL regression counts archive reads from publication through writer
 admission. It also checks that a torn staged cut store leaves both writer
 slots closed, that competing opens cannot use either lease after handoff,
 and that the next Unknown and its retained cut survive a process kill.
+
+The storage worker process-failure test fills the original active segment
+with Ready, rotates during Claim, and stops before the reserved Gateway entry
+becomes visible. The test controller waits for a pipe witness from the child
+at that boundary, sends SIGKILL, and reaps it. From the same files, recovery
+verifies the cross-generation Unknown against the independently retained
+active cut. The recovered claim attempt is unavailable with an active
+Gateway session, the Ingress prefix and settlement still contain only the
+original fill, and the unconfirmed order retains its reservation. This case
+exercises a local process failure on a running host.
