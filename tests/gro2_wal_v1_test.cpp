@@ -1409,6 +1409,9 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   {
     Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
     assert(manifest.recover_interrupted_rotation([](std::size_t) { return false; }));
+    std::optional<Gro2ContinuationCutStoreV1> store;
+    std::optional<Gro2WalV1> wal;
+    assert(!manifest.recover_rotated_writer(store,wal) && !store && !wal);
   }
   auto later=ready;
   ++later.fields[0];
@@ -1457,6 +1460,10 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
       return false;
     };
     assert(!manifest.recover_interrupted_rotation(reserved_successor));
+    std::optional<Gro2ContinuationCutStoreV1> candidate_store;
+    std::optional<Gro2WalV1> candidate_wal;
+    assert(!manifest.recover_rotated_writer(candidate_store,candidate_wal,{},reserved_successor) &&
+           !candidate_store && !candidate_wal);
     assert(!std::filesystem::exists(gro2_continuation_path_v1(source,1)));
     Gro2ContinuationCutStoreV1 store(selected->store);
     const auto latest=store.latest();
@@ -1533,6 +1540,19 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(!manifest.advance(wrong,*next_store));
     const auto selected=manifest.latest();
     assert(selected && selected->chain.sealed.empty());
+    const auto cut_size=std::filesystem::file_size(next_store->path);
+    const auto manifest_size=std::filesystem::file_size(manifest_path);
+    {
+      std::ofstream torn(next_store->path,std::ios::app|std::ios::binary);
+      torn.put('!');
+      assert(torn);
+    }
+    std::optional<Gro2ContinuationCutStoreV1> store;
+    std::optional<Gro2WalV1> wal;
+    assert(!manifest.recover_rotated_writer(store,wal) && !store && !wal);
+    assert(std::filesystem::file_size(manifest_path)==manifest_size &&
+           std::filesystem::file_size(next_store->path)==cut_size+1);
+    std::filesystem::resize_file(next_store->path,cut_size);
   }
   const auto publisher=::fork();
   assert(publisher>=0);
@@ -1541,11 +1561,30 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     struct stat original{};
     assert(::stat((root/"archive"/"0.gro2").c_str(),&original)==0);
     archive_reads=ArchiveReadProbe{original.st_dev,original.st_ino,0};
-    if (!manifest.recover_interrupted_rotation()) ::_exit(2);
+    std::optional<Gro2ContinuationCutStoreV1> retained;
+    std::optional<Gro2WalV1> next;
+    unsigned writer_syncs{};
+    if (!manifest.recover_rotated_writer(retained,next,[&](int fd) {
+          ++writer_syncs;
+          return ::fsync(fd);
+        })) ::_exit(2);
     const auto bytes=archive_reads->bytes;
     archive_reads.reset();
     std::fprintf(stderr,"rotation archive frames read: %zu\n",bytes/frame_bytes);
     assert(bytes>=2*frame_bytes && bytes<=12*frame_bytes);
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.size()==1);
+    assert(retained && next && writer_syncs==0 && next->status()==Gro2WalStatusV1::Ready);
+    const auto empty=retained->latest();
+    assert(empty && empty->active.byte_cut==0);
+    Gro2ContinuationCutStoreV1 competing_store(selected->store);
+    Gro2WalV1 competing_wal(selected->chain,*empty);
+    assert(!competing_store.latest() && competing_wal.status()!=Gro2WalStatusV1::Ready);
+    assert(!manifest.recover_rotated_writer(retained,next) && next->healthy());
+    assert(next->append_unknown(later.fields[0])==Gro2UnknownStatusV1::Appended &&
+           writer_syncs==1);
+    const auto advanced=retained->latest();
+    assert(advanced && advanced->active.byte_cut==frame_bytes);
     ::kill(::getpid(),SIGKILL);
     ::_exit(3);
   }
@@ -1564,11 +1603,11 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   {
     Gro2ContinuationCutStoreV1 store(*next_store);
     const auto latest=store.latest();
-    assert(latest);
+    assert(latest && latest->active.byte_cut==frame_bytes);
     Gro2WalV1 next(Gro2ContinuationWriterV1{*retirement,*latest,
         [&](const Gro2ContinuationCutV1& cut) { return store.retain(cut); },chain.sealed});
-    assert(next.healthy() && next.append_ready(later)==Gro2ReadyStatusV1::Replay);
-    assert(next.append_unknown(later.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(next.healthy() && next.append_ready(later)==Gro2ReadyStatusV1::AlreadyUnknown);
+    assert(next.append_unknown(later.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
     assert(next.append_ready(newest)==Gro2ReadyStatusV1::Appended);
   }
   {
@@ -1735,6 +1774,45 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(!std::filesystem::exists(gro2_continuation_path_v1(source,3)));
   }
   assert(std::filesystem::file_size(source)==frame_bytes);
+  {
+    const auto parent=root/"retained-binding";
+    assert(std::filesystem::create_directory(parent));
+    const auto binding=prepare_retired(parent,parent/"source.gro2");
+    const auto generations=parent/"generations.g2m";
+    std::optional<Gro2ContinuationCutStoreReceiptV1> initial;
+    {
+      Gro2WalV1 first(*binding,Gro2WalOpenModeV1::CreateNew);
+      initial=publish_gro2_continuation_cut_store_v1(
+          gro2_manifest_cut_path_v1(generations,0),first);
+      assert(initial);
+    }
+    const auto receipt=publish_gro2_continuation_manifest_v1(generations,*binding,*initial);
+    assert(receipt);
+    {
+      Gro2ContinuationCutStoreV1 cut_store(*initial);
+      Gro2WalV1 first(Gro2ContinuationWriterV1{*binding,initial->initial,
+          [&](const Gro2ContinuationCutV1& cut) { return cut_store.retain(cut); }});
+      assert(first.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended &&
+             first.append_ready(later)==Gro2ReadyStatusV1::Appended);
+      assert(seal_gro2_continuation_v1(cut_store,first));
+    }
+    Gro2ContinuationManifestV1 manifest(*receipt,*binding);
+    std::optional<Gro2ContinuationCutStoreV1> store;
+    std::optional<Gro2WalV1> wal;
+    assert(manifest.recover_rotated_writer(store,wal));
+    const auto selected=manifest.latest();
+    const auto alternate=publish_gro2_continuation_cut_store_v1(parent/"alternate.g2c",*wal);
+    assert(selected && alternate);
+    store.emplace(*alternate);
+    assert(store->latest());
+    assert(wal->append_unknown(later.fields[0])==Gro2UnknownStatusV1::IoError &&
+           !wal->healthy());
+    const Gro2ContinuationCutStoreV1 authoritative(selected->store);
+    const auto official_cut=authoritative.latest();
+    const auto alternate_cut=store->latest();
+    assert(official_cut && official_cut->active.byte_cut==0 &&
+           alternate_cut && alternate_cut->active.byte_cut==0);
+  }
   {
     const auto parent=directory/("rotation-long-basename-"+std::to_string(archive_frames));
     assert(std::filesystem::create_directory(parent));
