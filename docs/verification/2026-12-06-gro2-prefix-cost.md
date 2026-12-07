@@ -184,6 +184,22 @@ This separates the record-sync callback's elapsed time from the full append
 path. It does not isolate CPU spent in duplicate checks or `bytes_match`, and it
 does not measure worker verification, queue wait, owner compute, or network.
 
+The instrumented Release binary was also run once at 5,000 Ready records plus
+one Unknown append. It completed serially in 123.04 seconds (112.37 s user,
+10.43 s system) and reported:
+
+```text
+unknown_ns=48767250
+pread_calls=37512501 bytes_read=15155050404 complete_frames_read=37512501
+wal_sync_calls=5001 wal_sync_total_ns=195570332 wal_sync_p50_ns=36417 wal_sync_p99_ns=82833 wal_sync_p999_ns=113667 wal_sync_max_ns=612042
+ready_count=5000 frame_bytes=404 file_bytes=2020404 ready_p50_ns=24607584 ready_p99_ns=48674416 ready_p999_ns=50553083 ready_max_ns=51569167
+```
+
+The logical read totals match the source-derived formula. The 5,001 sync calls
+cover each Ready append and the final Unknown append; parent-directory sync is
+excluded. This is one instrumented local sample and should not be compared
+directly with the earlier uninstrumented measurements or treated as an SLO.
+
 ## Initial local sample
 
 AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under
