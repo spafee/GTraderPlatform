@@ -737,8 +737,13 @@ LegacyDisposition inspect_legacy_disposition(
     for (;!error && records!=std::filesystem::directory_iterator{};
          records.increment(error)) {
       const auto name=records->path().filename();
-      if (!migration_staging_name(name.native()) && !matched_records.erase(name))
-        return LegacyDisposition{};
+      if (migration_staging_name(name.native())) {
+        struct stat staged_info{};
+        if (::lstat(records->path().c_str(),&staged_info)!=0 ||
+            !S_ISREG(staged_info.st_mode)) return LegacyDisposition{};
+        continue;
+      }
+      if (!matched_records.erase(name)) return LegacyDisposition{};
     }
     if (error || !matched_records.empty() ||
         internal_directory_cut(pair_directory)!=result.pair_cut ||
