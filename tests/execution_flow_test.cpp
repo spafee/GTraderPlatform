@@ -636,6 +636,13 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     std::filesystem::remove(staged_link);
     assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
            Discovery::Ready);
+    const auto staged_fifo=migration_dir/".lpm-pending-10-4";
+    assert(::mkfifo(staged_fifo.c_str(),0600)==0);
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::EvidenceUnavailable);
+    assert(std::filesystem::remove(staged_fifo));
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::Ready);
     std::filesystem::copy_file(record_path,migration_dir/"pair-1-3.lpm");
     assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
            Discovery::EvidenceUnavailable);
