@@ -158,6 +158,32 @@ long-duration stability result, physical-device I/O measurement, or proof of
 worker/queue/owner behavior. The counters are enabled, so these latency numbers
 should not be compared directly with earlier uninstrumented samples.
 
+### WAL file sync callback timing
+
+The probe now times the injected per-record sync callback separately from
+Ready/Unknown append latency. For the current probe path, each Ready append and
+the final Unknown append call it once. It does not include the constructor's
+parent-directory `fsync` when a new WAL is created, because that operation uses
+the separate `sync_parent` path. The counters and timer add small measurement
+overhead; these numbers are diagnostic and are not compared with the earlier
+uninstrumented baseline.
+
+The `gro2_wal_v1` test verifies one callback invocation for a Ready append and
+one additional invocation for the final Unknown append. Focused CTest passed in
+both Debug and Release. At 1,000 Ready records plus one Unknown append, the
+probe reported:
+
+| Build | callback calls | total ms | P50 us | P99 us | P99.9 us | max us |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Debug | 1,001 | 33.696 | 32.041 | 63.833 | 99.000 | 104.334 |
+| Release | 1,001 | 26.229 | 24.833 | 50.708 | 84.875 | 86.291 |
+
+Both configurations also reported the same logical read volume as the prior
+1,000-record probe: 1,502,501 complete frames and 607,010,404 returned bytes.
+This separates the record-sync callback's elapsed time from the full append
+path. It does not isolate CPU spent in duplicate checks or `bytes_match`, and it
+does not measure worker verification, queue wait, owner compute, or network.
+
 ## Initial local sample
 
 AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under
