@@ -1202,6 +1202,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               wiring.gro2_path,config_.grc2_path,ingress,*anchor,
               *route_reference,*route_decisions,manifest_,registry_,wal_mode,route_sync);
       }
+      route_outbox->pause_before_gateway_publish_=config_.hooks.pause_before_gateway_publish;
+      route_outbox->entered_before_gateway_publish_=config_.hooks.gateway_publication_entered;
       if (!route_outbox->healthy() || !cut_store_current() ||
           !route_outbox->read_recovery_history()) {
         start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
