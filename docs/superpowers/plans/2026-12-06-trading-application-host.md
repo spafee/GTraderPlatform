@@ -79,6 +79,7 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   the hosted consumer. Keep worker stop dependent on a confirmed drain
   or an explicitly reported fault.
 - [x] Verify both consumers in a clean install of the Runtime SDK.
+- [x] Exercise an Execution Host fault at `WaitReady` alongside a healthy Strategy peer. The Host reports the interrupted event and stage; Strategy drains its recorded output; the simulated reservation remains held and no Gateway handoff occurs. Local AppleClang Debug CTest passed 3/3 Host scenarios and the new fault case passed 10/10 repetitions. Exact-head hosted CI is pending.
 - [x] Record fixed-load, queue, latency and owner trace results and run
   exact-head four-configuration CI. This candidate is [Draft PR #257](https://github.com/spafee/GTraderPlatform/pull/257);
   its exact-head [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47647405288)

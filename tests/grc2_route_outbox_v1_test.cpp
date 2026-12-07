@@ -240,7 +240,7 @@ void trade_report_wire_bytes() {
 
 enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
-  OwnerHosted,OwnerHostedEarlyProducer,
+  OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedExecutionFault,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 
@@ -475,7 +475,8 @@ void hosted_cross_domain_flow(
     const strategy_sim::StrategyQuoteCompletionV1& candidate,
     const strategy_sim::StrategyQuoteCompletionV1& second_candidate,
     strategy_sim::StrategyQuoteEventLoopV1& strategy,
-    const strategy_sim::NormalizedTopOfBookV1& quote,bool early_producer) {
+    const strategy_sim::NormalizedTopOfBookV1& quote,bool early_producer,
+    bool execution_fault) {
   using namespace execution_projection;
   using Status=runtime::TradingApplicationStatusV1;
   using State=runtime::TradingApplicationStateV1;
@@ -491,18 +492,20 @@ void hosted_cross_domain_flow(
     bool early_producer{};
     std::optional<Exit> execution_exit;
     std::optional<Exit> strategy_exit;
+    std::optional<CausalSimulationUnresolvedV1> execution_unresolved;
     std::optional<strategy_sim::StrategyQuoteUnresolvedV1> strategy_unresolved;
   };
   const runtime::EventEnvelopeV1 source{701,1,7,90,1,86,0,1};
   const runtime::EventEnvelopeV1 first{301,1,7,20,1,301,201,1};
   const runtime::EventEnvelopeV1 second{302,1,7,20,2,302,202,1};
-  const std::array commands{
+  std::array commands{
       CausalSimulationCommandV1{
           first,{1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100},
       CausalSimulationCommandV1{
           second,{2,12,*second_candidate.decision.intent,903,2,803},87,1,31,703,603,4,100}};
+  if (execution_fault) commands[0].candidate_index=1;
   runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
-  Workers workers{storage,gateway,gate,executor,first,early_producer,{},{},{}};
+  Workers workers{storage,gateway,gate,executor,first,early_producer,{},{},{},{}};
   OwnerCausalExecutionLoopV1 execution(executor,gate,storage,gateway,projection,
       source,commands);
   runtime::TradingApplicationHostV1 host(2);
@@ -522,8 +525,9 @@ void hosted_cross_domain_flow(
       },producer_stopped,
       [](void* context,Exit exit,std::optional<CausalSimulationUnresolvedV1> unresolved)
           noexcept {
-        assert(!unresolved);
-        static_cast<Workers*>(context)->execution_exit=exit;
+        auto& state=*static_cast<Workers*>(context);
+        state.execution_exit=exit;
+        state.execution_unresolved=unresolved;
       },std::chrono::seconds(5)})==Status::Ok);
   assert(strategy.register_with(host,{&workers,producer_stopped,
       [](void* context,Exit exit,
@@ -545,10 +549,10 @@ void hosted_cross_domain_flow(
   assert(executor.bind_producer() && strategy.bind_producer());
   assert(strategy.try_submit(quote,105)==Submit::Accepted);
   assert(execution.try_submit(first)==Submit::Accepted);
-  assert(execution.try_submit(second)==Submit::Accepted);
+  if (!execution_fault) assert(execution.try_submit(second)==Submit::Accepted);
   assert(host.request_stop()==Status::Ok);
   assert(execution.try_submit(first)==Submit::Closed);
-  bool saw_strategy_fault=false,saw_fill=false;
+  bool saw_strategy_fault=false,saw_execution_fault=false,saw_fill=false;
   const auto drained=wait_for<bool>([&]() -> std::optional<bool> {
     if (host.state()==State::Drained) return true;
     std::array<runtime::PartitionVisitV1,2> samples{};
@@ -560,10 +564,17 @@ void hosted_cross_domain_flow(
     }();
     count_owner_allocations=false;
     assert(result.status==Status::Ok && result.visited==2 && owner_allocations==0);
-    assert(samples[0].tick.status!=Tick::Faulted);
-    saw_strategy_fault|=samples[1].tick.status==Tick::Faulted;
+    if (execution_fault) {
+      saw_execution_fault|=samples[0].tick.status==Tick::Faulted;
+      assert(samples[1].tick.status!=Tick::Faulted);
+    } else {
+      assert(samples[0].tick.status!=Tick::Faulted);
+      saw_strategy_fault|=samples[1].tick.status==Tick::Faulted;
+    }
     if (const auto completion=strategy.try_take())
-      assert(completion->durability==strategy_sim::StrategyQuoteDurabilityV1::Unresolved);
+      assert(completion->durability==(execution_fault
+          ? strategy_sim::StrategyQuoteDurabilityV1::Recorded
+          : strategy_sim::StrategyQuoteDurabilityV1::Unresolved));
     if (const auto& completion=execution.last_completion();
         completion && completion->event_id==first.event_id) {
       assert(completion->fill && completion->fill->execution_id==602 &&
@@ -572,6 +583,19 @@ void hosted_cross_domain_flow(
     }
     return std::nullopt;
   });
+  if (execution_fault) {
+    assert(drained && saw_execution_fault && !saw_fill &&
+           execution.completed_commands()==0);
+    assert(host.finish()==Status::PartitionFaulted);
+    assert(workers.execution_exit==Exit::Faulted && workers.execution_unresolved &&
+           workers.execution_unresolved->event.event_id==301 &&
+           workers.execution_unresolved->event.producer_sequence==1 &&
+           workers.execution_unresolved->stage==CausalSimulationStageV1::WaitReady);
+    assert(workers.strategy_exit==Exit::Drained && !workers.strategy_unresolved &&
+           risk.position_lots(1,10,99)==0 &&
+           risk.reserved_lots({1,10,99})==4 && !gateway.try_poll());
+    return;
+  }
   assert(drained && saw_strategy_fault && saw_fill && execution.completed_commands()==2);
   assert(host.finish()==Status::PartitionFaulted);
   assert(workers.execution_exit==Exit::Drained && workers.strategy_exit==Exit::Faulted &&
@@ -1766,7 +1790,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       {7,11,*fingerprint},*predecessor,{stream,source_file,0,0,0},
       authority};
   const bool early_producer=scenario==WorkerFlow::OwnerHostedEarlyProducer;
-  const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer;
+  const bool execution_fault=scenario==WorkerFlow::OwnerHostedExecutionFault;
+  const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer ||
+                    execution_fault;
   ems::GatewayClaimQueueV1 claims(1);
   gateway_sim::AsyncSimulatedGatewayV1 gateway(
       claims,1,nullptr,nullptr,nullptr,31);
@@ -1876,13 +1902,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           peer_config,dir/"reference.grf",
           strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2,
           [&](int fd) {
+            if (execution_fault) return ::fsync(fd);
             if (syncs++!=1) return ::fsync(fd);
             errno=EIO;
             return -1;
           });
       hosted_cross_domain_flow(
           gate,storage,projection,gateway,state,candidate,candidate_c,
-          peer,peer_quote,early_producer);
+          peer,peer_quote,early_producer,execution_fault);
     } else {
       owner_causal_execution_flow(gate,storage,projection,gateway,state,
           candidate,candidate_c,pause_worker,pause_observed,
@@ -1900,7 +1927,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       gateway.stop();
     }
     assert(storage.unresolved().empty());
-    if (hosted && !early_producer) {
+    if (scenario==WorkerFlow::OwnerHosted) {
       using execution_projection::CausalSimulationCommandV1;
       assert(candidate_after_restart && candidate_after_restart->decision.intent);
       const std::array commands{
@@ -3894,6 +3921,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerHosted);
     } else if (scenario=="owner-loop-hosted-early-producer") {
       worker_economic_route_flow(WorkerFlow::OwnerHostedEarlyProducer);
+    } else if (scenario=="owner-loop-hosted-execution-fault") {
+      worker_economic_route_flow(WorkerFlow::OwnerHostedExecutionFault);
     } else if (scenario=="owner-loop-recovery") {
       worker_economic_route_flow(WorkerFlow::OwnerRecovery);
     } else if (scenario=="owner-loop-live") {
