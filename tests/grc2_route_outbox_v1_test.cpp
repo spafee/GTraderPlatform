@@ -647,7 +647,8 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     struct Startup {
       gateway_sim::AsyncSimulatedGatewayV1& gateway;
       CausalRecoveryV1& recovery;
-    } startup{gateway,recovery};
+      bool require_recovered_route_permit{};
+    } startup{gateway,recovery,hosted_initial_cut==1};
     const auto& initial=hosted_commands.front().event;
     runtime::InMemoryPartitionExecutorV1 executor(initial.tenant_id,
         initial.partition_key,initial.producer_id,initial.producer_sequence,2);
@@ -657,10 +658,12 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     assert(execution.register_with(host,{&startup,
         [](void* context) noexcept {
           auto& session=*static_cast<Startup*>(context);
-          return session.gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
-              session.gateway.bind_response_owner() &&
-              session.recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)==
-                  CausalRecoveryStatusV1::Ready;
+          if (session.gateway.start()!=gateway_sim::AsyncGatewayStartStatusV1::Ready ||
+              !session.gateway.bind_response_owner() ||
+              session.recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)!=
+                  CausalRecoveryStatusV1::Ready) return false;
+          return !session.require_recovered_route_permit ||
+              session.recovery.recovered_route_permit(1).has_value();
         },[](void*) noexcept { return true; },
         [](void*,Exit exit,std::optional<CausalSimulationUnresolvedV1> unresolved) noexcept {
           assert(exit==Exit::Drained && !unresolved);
