@@ -10,6 +10,16 @@
 
 using namespace gtrader::ems;
 
+namespace {
+void assert_read_stats_match_frames(const Gro2ReadStatsV1& stats,
+                                   std::uint64_t expected_frames,
+                                   const char* scenario) {
+  assert((stats.complete_frames_read==expected_frames) && scenario);
+  assert((stats.bytes_read==expected_frames*Gro2FrameV1{}.size()) && scenario);
+  assert((stats.pread_calls==expected_frames) && scenario);
+}
+} // namespace
+
 int main() {
   char directory[]="/tmp/gtrader-gro2-wal-XXXXXX";
   assert(::mkdtemp(directory));
@@ -22,18 +32,17 @@ int main() {
   {
     Gro2WalV1 wal(path);
     assert(wal.healthy());
-    assert(wal.read_stats().complete_frames_read==0);
+    assert_read_stats_match_frames(wal.read_stats(),0,
+                                   "empty WAL needs no frame reads");
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
-    assert(wal.read_stats().complete_frames_read==1);
-    assert(wal.read_stats().bytes_read==Gro2FrameV1{}.size());
-    assert(wal.read_stats().pread_calls==1);
+    assert_read_stats_match_frames(wal.read_stats(),1,
+                                   "first Ready append reads its written frame");
     auto second=ready;
     ++second.fields[0];
     ++second.fields[10];
     assert(wal.append_ready(second)==Gro2ReadyStatusV1::Appended);
-    assert(wal.read_stats().complete_frames_read==5);
-    assert(wal.read_stats().bytes_read==5*Gro2FrameV1{}.size());
-    assert(wal.read_stats().pread_calls==5);
+    assert_read_stats_match_frames(wal.read_stats(),5,
+                                   "second Ready append verifies the full prefix");
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
     assert(wal.unknown(ready.fields[0])==false);
     {
@@ -71,9 +80,8 @@ int main() {
   }
   {
     Gro2WalV1 recovered(path,Gro2WalOpenModeV1::RecoverExisting);
-    assert(recovered.read_stats().complete_frames_read==3);
-    assert(recovered.read_stats().bytes_read==3*Gro2FrameV1{}.size());
-    assert(recovered.read_stats().pread_calls==3);
+    assert_read_stats_match_frames(recovered.read_stats(),3,
+                                   "recovery reads each persisted frame once");
     assert(recovered.healthy() && recovered.unknown(ready.fields[0])==true);
     assert(recovered.ready(ready.fields[0])->fields==ready.fields);
     assert(recovered.append_unknown(ready.fields[0])==
