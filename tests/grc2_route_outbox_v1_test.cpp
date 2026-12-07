@@ -611,7 +611,8 @@ std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::DurableSourceManifestV1& manifest,std::size_t capacity=2,
-    std::span<const execution_projection::CausalSimulationCommandV1> hosted_commands={}) {
+    std::span<const execution_projection::CausalSimulationCommandV1> hosted_commands={},
+    std::uint64_t hosted_initial_cut=2,std::int64_t hosted_initial_position=4) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -665,7 +666,8 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
           assert(exit==Exit::Drained && !unresolved);
         },{}})==Status::Ok);
     assert(host.start()==Status::Ok && executor.bind_producer());
-    assert(projection.applied_cut() && projection.applied_cut()->source.prefix.sequence==2);
+    assert(projection.applied_cut() && projection.applied_cut()->source.prefix.sequence==
+           hosted_initial_cut);
     std::array<runtime::PartitionVisitV1,1> visits{};
     for (const auto& command:hosted_commands) {
       const auto prior=execution.completed_commands();
@@ -692,11 +694,12 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       assert(result && result->event_id==command.event.event_id);
       if (command.event.producer_sequence<=2) {
         assert(result->replayed && !result->fill && claims.pending()==0 &&
-               !gateway.try_poll() && state.position_lots(1,10,99)==4 &&
-               projection.applied_cut()->source.prefix.sequence==2);
+               !gateway.try_poll() &&
+               state.position_lots(1,10,99)==hosted_initial_position &&
+               projection.applied_cut()->source.prefix.sequence==hosted_initial_cut);
       } else {
-        assert(!result->replayed && result->fill && result->fill->execution_id==604 &&
-               state.position_lots(1,10,99)==8);
+        assert(!result->replayed && result->fill &&
+               result->fill->execution_id==604 && state.position_lots(1,10,99)==8);
       }
     }
     assert(host.request_stop()==Status::Ok);
@@ -1756,7 +1759,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     candidate.decision.intent=historical->decision.intent;
     candidate.quote_sequence=3;
   }
-  if (scenario==WorkerFlow::OwnerRecovery || scenario==WorkerFlow::OwnerHosted) {
+  if (scenario==WorkerFlow::OwnerRecovery || scenario==WorkerFlow::OwnerHosted ||
+      scenario==WorkerFlow::OwnerHostedExecutionFault) {
     candidate_after_restart=record_candidate(strategy,third_quote,107);
   }
   if (promoted_mode || common_mode)
@@ -1929,6 +1933,19 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       gateway.stop();
     }
     assert(storage.unresolved().empty());
+    if (scenario==WorkerFlow::OwnerHostedExecutionFault) {
+      using execution_projection::CausalSimulationCommandV1;
+      assert(candidate_after_restart && candidate_after_restart->decision.intent);
+      const std::array retry{
+          CausalSimulationCommandV1{{301,1,7,20,1,301,201,1},
+              {1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100}};
+      const auto recovered=recover_settlement_snapshot(config,registry,*manifest,2,
+          retry,1,0);
+      assert(recovered && recovered->source_cut().sequence==1 &&
+             recovered->fills().empty());
+      // The replay remains fail-closed: it does not recreate the missing route
+      // continuation or release the durable reservation for another send.
+    }
     if (scenario==WorkerFlow::OwnerHosted) {
       using execution_projection::CausalSimulationCommandV1;
       assert(candidate_after_restart && candidate_after_restart->decision.intent);
