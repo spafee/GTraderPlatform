@@ -473,6 +473,38 @@ admission. It also checks that a torn staged cut store leaves both writer
 slots closed, that competing opens cannot use either lease after handoff,
 and that the next Unknown and its retained cut survive a process kill.
 
+### 2026-12-07 retained-history segment-size sweep
+
+The exact #297 Release fixture (`e1e8b36aaf70465bd66d1d009ebac7fde8a1effb`,
+binary SHA-256 `da6b8be6669c4aee15450f2aa0adf8731c072f1f6513a8d9e6f2c9071263ed72`)
+was sampled with 4,098 archived frames, four active frames, two warmups per
+condition, and 1,024 measured fixture runs per archive segment size. Runs
+alternated order (4 then 128 on even pairs, 128 then 4 on odd pairs). The raw
+report with all 2,048 samples is
+[`grc2-retained-sweep-20261207.json`](data/grc2-retained-sweep-20261207.json)
+(SHA-256 `483cedf21666f1cb5911d3963f31ef0d063c76d812e795bb06d909ddee1a5460`).
+
+Apple M2, macOS 15.6 / Darwin 25.6.0, eight logical CPUs, APFS `/tmp`. The
+volume was 97% used with about 15 GiB available. Load averages were
+2.21/2.80/3.63 before the run and 3.79/4.07/4.01 afterward. The paired order
+and per-quartile medians were stable, but the rising load and low available
+disk space limit these results to an offline comparison on this host.
+
+| Archive segment frames | Archived segments | Ready service P50 / P99 / P99.9 / max (ms) | Claim service P50 / P99 / P99.9 / max (ms) | Claim rotation P50 / P99 / P99.9 / max (ms) | Claim fsync P50 / P99 / P99.9 / max (ms) | Worker service equivalent pairs/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1,025 | 70.597 / 86.204 / 263.697 / 272.405 | 435.451 / 492.731 / 584.256 / 712.562 | 236.183 / 267.368 / 363.599 / 384.323 | 0.242 / 0.271 / 0.281 / 0.285 | 1.95 |
+| 128 | 33 | 7.309 / 8.231 / 10.075 / 13.195 | 54.054 / 59.735 / 76.856 / 103.960 | 32.322 / 35.067 / 42.445 / 48.757 | 0.025 / 0.039 / 0.052 / 0.064 | 16.21 |
+
+At this history length, the 4-frame archive had about 8.05x the median Claim
+service time and 7.31x the median rotation time of the 128-frame archive.
+The per-quartile median Claim-service ratios stayed between 7.91x and 8.35x.
+P99.9 uses nearest rank over 1,024 observations and is reported separately
+from the observed maximum. Child-process peak RSS was 15,187,968 bytes across
+the run; it is a process high-water observation, not memory attributed to a
+specific archive layout. The equivalent rate divides measured runs by summed
+Ready and Claim worker service time; it is not end-to-end trading throughput
+or a service-level target.
+
 The storage worker process-failure test fills the original active segment
 with Ready, rotates during Claim, and stops before the reserved Gateway entry
 becomes visible. The test controller waits for a pipe witness from the child
