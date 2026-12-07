@@ -450,9 +450,21 @@ void test_legacy_pair_requires_independent_route_after_restart() {
         SourceRegistryOpenMode::RecoverExisting);
     const auto manifest=DurableSourceManifestV1::recover(manifest_path);
     assert(manifest);
+    const auto raced_staging=migration_dir/".lpm-pending-10-5";
+    const auto replacement_link=migration_dir/"replacement-link";
+    bool inject_staging_symlink=false,staging_symlink_injected=false;
+    risk::RiskMigrationScanHooksV1 migration_scan_hooks;
+    migration_scan_hooks.after_staging_entry_list=[&](const auto& directory) {
+      if (!inject_staging_symlink || staging_symlink_injected ||
+          directory!=migration_dir) return;
+      std::filesystem::create_symlink(migration_dir/"pair-1-2.lpm",
+                                      replacement_link);
+      std::filesystem::rename(replacement_link,raced_staging);
+      staging_symlink_injected=true;
+    };
     risk::DurableQuantityRiskLedgerV1 risk_ledger(dir/"risk.grk",*manifest,registry,
         risk::RiskJournalOpenModeV1::CreateIfMissing,{},{},admit,
-        pairs,routes,inventory_path,migration_dir);
+        pairs,routes,inventory_path,migration_dir,std::move(migration_scan_hooks));
     assert(risk_ledger.healthy());
     auto buy_wal=open_source(bp,buy_stream,IngressOpenMode::RecoverExisting);
     auto sell_wal=single_source ? nullptr :
@@ -626,6 +638,16 @@ void test_legacy_pair_requires_independent_route_after_restart() {
            position.position_lots(1,20,99)==-30);
     const auto abandoned=migration_dir/".lpm-pending-10-2";
     { std::ofstream staged(abandoned); staged << "incomplete"; }
+    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
+           Discovery::Ready);
+    { std::ofstream staged(raced_staging); staged << "incomplete"; }
+    inject_staging_symlink=true;
+    const auto raced_discovery=risk_ledger.discover_unreconciled_sources(orders,sources);
+    inject_staging_symlink=false;
+    assert(staging_symlink_injected &&
+           raced_discovery.status==Discovery::EvidenceUnavailable);
+    assert(std::filesystem::is_symlink(raced_staging));
+    std::filesystem::remove(raced_staging);
     assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
            Discovery::Ready);
     std::filesystem::remove(abandoned);
