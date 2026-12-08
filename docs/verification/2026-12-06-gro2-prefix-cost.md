@@ -320,7 +320,11 @@ history grows; most measured Claim service time is outside the native append
 fsync interval, and rotation is a separately measured component. This is a
 same-host diagnostic: the six cells ran sequentially under variable host load,
 and the 30-second fixture timeout rules out very large histories with this
-harness. No disk-read byte counter, archive segment count observation,
-owner-compute/network interval, or per-process memory high-water is exposed by
-this fixture. The matrix therefore does not complete the full Issue #4
-measurement request or establish a controlled performance target.
+harness. The verified archive receipt records the logical history byte cut
+and archive segment count; these geometry values are emitted per sample by
+retained-route sampler schema v2. They describe the verification scope, not
+bytes actually returned by kernel read calls. This worker fixture still has
+no GRO2-specific syscall byte counter, owner-compute/network interval, or
+per-process memory high-water. The matrix therefore does not complete the
+full Issue #4 measurement request or establish a controlled performance
+target.

@@ -40,6 +40,7 @@ RETAINED_ROUTE_HISTORY_FIELDS = (
 )
 RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
     r"grc2_retained_route_history_ns seed_pairs=(\d+) archive_segment_frames=(\d+)"
+    r" retained_history_bytes=(\d+) retained_archive_segments=(\d+)"
     + "".join(rf" {field}=(\d+)" for field in RETAINED_ROUTE_HISTORY_FIELDS)
 )
 RISK_PHASES = {
@@ -95,7 +96,18 @@ def parse_retained_route_history_sample(
     if (match is None or int(match[1]) != expected_pairs
             or int(match[2]) != expected_archive_frames):
         raise ValueError("expected one retained route sample for the requested geometry")
-    sample = dict(zip(RETAINED_ROUTE_HISTORY_FIELDS, map(int, match.groups()[2:])))
+    history_frames = 2 * expected_pairs + 2
+    expected_bytes = history_frames * 404
+    expected_segments = (history_frames - 1) // expected_archive_frames + 1
+    sample = {
+        "retained_history_bytes": int(match[3]),
+        "retained_archive_segments": int(match[4]),
+    }
+    if (sample["retained_history_bytes"] != expected_bytes or
+            sample["retained_archive_segments"] != expected_segments):
+        raise ValueError("retained history bytes or segment count do not match the request")
+    sample.update(dict(zip(RETAINED_ROUTE_HISTORY_FIELDS,
+                           map(int, match.groups()[4:]))))
     if (not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
             or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]):
@@ -254,12 +266,16 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         )
     elif scenario == "route-retained-history":
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v1",
+            schema="gtrader-grc2-retained-route-history-benchmark-v2",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,
+            retained_history_bytes=(2 * history_pairs + 2) * 404,
             archive_segment_frames=archive_segment_frames,
             active_segment_frames=4,
+            retained_archive_segments=(
+                (2 * history_pairs + 2 - 1) // archive_segment_frames + 1
+            ),
             temporary_directory="/tmp",
             worker_service_equivalent_pairs_per_second=(
                 runs * 1_000_000_000
