@@ -131,6 +131,7 @@ class BenchmarkContractTest(unittest.TestCase):
         line = (
             "grc2_retained_route_history_ns seed_pairs=256 archive_segment_frames=128 "
             "retained_history_bytes=207656 retained_archive_segments=5 "
+            "fixture_maxrss_bytes=1000000 "
             "ready_gro2_pread_calls=2 ready_gro2_bytes=207656 "
             "ready_queue=3 ready_service=12 ready_fsync=2 "
             "claim_gro2_pread_calls=4 claim_gro2_bytes=207656 "
@@ -138,6 +139,7 @@ class BenchmarkContractTest(unittest.TestCase):
         )
         self.assertEqual(tool.parse_retained_route_history_sample(line, 256, 128), {
             "retained_history_bytes": 207656, "retained_archive_segments": 5,
+            "fixture_maxrss_bytes": 1000000,
             "ready_gro2_pread_calls": 2, "ready_gro2_bytes": 207656,
             "claim_gro2_pread_calls": 4, "claim_gro2_bytes": 207656,
             "ready_queue": 3, "ready_service": 12, "ready_fsync": 2,
@@ -150,6 +152,7 @@ class BenchmarkContractTest(unittest.TestCase):
             line.replace("archive_segment_frames=128", "archive_segment_frames=64"),
             line.replace("retained_archive_segments=5", "retained_archive_segments=4"),
             line.replace("retained_history_bytes=207656", "retained_history_bytes=207655"),
+            line.replace("fixture_maxrss_bytes=1000000", "fixture_maxrss_bytes=0"),
             line.replace("ready_gro2_bytes=207656", "ready_gro2_bytes=0"),
             line.replace("claim_gro2_pread_calls=4", "claim_gro2_pread_calls=0"),
             line.replace("ready_fsync=2", "ready_fsync=13"),

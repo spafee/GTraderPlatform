@@ -38,13 +38,14 @@ RETAINED_ROUTE_HISTORY_FIELDS = (
     "ready_queue", "ready_service", "ready_fsync",
     "claim_queue", "claim_service", "claim_fsync", "claim_rotation",
 )
-RETAINED_ROUTE_HISTORY_READ_FIELDS = (
+RETAINED_ROUTE_HISTORY_METRIC_FIELDS = (
     "ready_gro2_pread_calls", "ready_gro2_bytes",
-    "claim_gro2_pread_calls", "claim_gro2_bytes",
+    "claim_gro2_pread_calls", "claim_gro2_bytes", "fixture_maxrss_bytes",
 )
 RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
     r"grc2_retained_route_history_ns seed_pairs=(\d+) archive_segment_frames=(\d+)"
     r" retained_history_bytes=(\d+) retained_archive_segments=(\d+)"
+    r" fixture_maxrss_bytes=(\d+)"
     r" ready_gro2_pread_calls=(\d+) ready_gro2_bytes=(\d+)"
     r" ready_queue=(\d+) ready_service=(\d+) ready_fsync=(\d+)"
     r" claim_gro2_pread_calls=(\d+) claim_gro2_bytes=(\d+)"
@@ -109,10 +110,11 @@ def parse_retained_route_history_sample(
     sample = {
         "retained_history_bytes": int(match[3]),
         "retained_archive_segments": int(match[4]),
-        "ready_gro2_pread_calls": int(match[5]),
-        "ready_gro2_bytes": int(match[6]),
-        "claim_gro2_pread_calls": int(match[10]),
-        "claim_gro2_bytes": int(match[11]),
+        "fixture_maxrss_bytes": int(match[5]),
+        "ready_gro2_pread_calls": int(match[6]),
+        "ready_gro2_bytes": int(match[7]),
+        "claim_gro2_pread_calls": int(match[11]),
+        "claim_gro2_bytes": int(match[12]),
     }
     if (sample["retained_history_bytes"] != expected_bytes or
             sample["retained_archive_segments"] != expected_segments):
@@ -121,12 +123,13 @@ def parse_retained_route_history_sample(
             sample["claim_gro2_bytes"] < expected_bytes):
         raise ValueError("Ready and Claim reads must cover the retained history prefix")
     sample.update({
-        "ready_queue": int(match[7]), "ready_service": int(match[8]),
-        "ready_fsync": int(match[9]), "claim_queue": int(match[12]),
-        "claim_service": int(match[13]), "claim_fsync": int(match[14]),
-        "claim_rotation": int(match[15]),
+        "ready_queue": int(match[8]), "ready_service": int(match[9]),
+        "ready_fsync": int(match[10]), "claim_queue": int(match[13]),
+        "claim_service": int(match[14]), "claim_fsync": int(match[15]),
+        "claim_rotation": int(match[16]),
     })
-    if (sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
+    if (sample["fixture_maxrss_bytes"] <= 0
+            or sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
             or sample["claim_gro2_pread_calls"] <= 0 or sample["claim_gro2_bytes"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
@@ -229,7 +232,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         if scenario == "route-retained-history":
             if archive_segment_frames is None or not 4 <= archive_segment_frames <= 16_384:
                 raise ValueError("route-retained-history requires 4 to 16384 archive segment frames")
-            fields = RETAINED_ROUTE_HISTORY_READ_FIELDS + RETAINED_ROUTE_HISTORY_FIELDS
+            fields = RETAINED_ROUTE_HISTORY_METRIC_FIELDS + RETAINED_ROUTE_HISTORY_FIELDS
         else:
             fields = ROUTE_HISTORY_FIELDS
     else:
@@ -286,7 +289,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         )
     elif scenario == "route-retained-history":
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v2",
+            schema="gtrader-grc2-retained-route-history-benchmark-v3",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,

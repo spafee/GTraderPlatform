@@ -55,6 +55,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -1986,6 +1987,13 @@ struct RetainedRouteTiming {
   }
 
   void report(std::size_t pairs,std::size_t archive_frames) const {
+    struct rusage usage{};
+    assert(::getrusage(RUSAGE_SELF,&usage)==0 && usage.ru_maxrss>0);
+#ifdef __APPLE__
+    const auto max_rss_bytes=static_cast<std::uint64_t>(usage.ru_maxrss);
+#else
+    const auto max_rss_bytes=static_cast<std::uint64_t>(usage.ru_maxrss)*1024;
+#endif
     assert(ready.rotation_start==Clock::time_point{} &&
            ready.rotation_end==Clock::time_point{} &&
            claim.dequeued<=claim.rotation_start && claim.rotation_start<claim.rotation_end &&
@@ -1997,6 +2005,7 @@ struct RetainedRouteTiming {
     std::fprintf(stderr,
         "grc2_retained_route_history_ns seed_pairs=%zu archive_segment_frames=%zu "
         "retained_history_bytes=%llu retained_archive_segments=%zu "
+        "fixture_maxrss_bytes=%llu "
         "ready_gro2_pread_calls=%llu ready_gro2_bytes=%llu "
         "ready_queue=%lld ready_service=%lld ready_fsync=%lld "
         "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
@@ -2004,6 +2013,7 @@ struct RetainedRouteTiming {
         pairs,archive_frames,
         static_cast<unsigned long long>(retained_history_bytes),
         retained_archive_segments,
+        static_cast<unsigned long long>(max_rss_bytes),
         static_cast<unsigned long long>(ready.gro2_reads.pread_calls),
         static_cast<unsigned long long>(ready.gro2_reads.bytes_returned),
         ns(ready.dequeued-ready.published),
