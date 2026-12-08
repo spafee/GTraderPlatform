@@ -31,7 +31,7 @@ removing historical reads, or setting an SLO before a baseline exists.
   remain inconclusive. Do not infer 7x24 stability from a short soak.
 - [x] Run complete local Debug and Release regressions covering GRO2 replay,
   wrong-session, worker rotation, retained Host recovery and correction recovery.
-- [ ] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
+- [x] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
   the code change validated.
 
 ### Persistent-worker soak evidence, 2026-12-08
@@ -62,8 +62,10 @@ On the current local source snapshot, full Debug CTest passed 209/209 in
 172.19 s and full Release CTest passed 209/209 in 102.75 s. Both include the
 persistent-worker contract, retained Host recovery, GRO2 wrong-session/replay,
 and correction coverage. The worktree is based on
-`71f5779530fe741273d817c5cdc6ecb23031f32b` with task changes uncommitted;
-exact-head hosted Linux/macOS matrices remain outstanding.
+`ecd1a13c0a4f2cd755d1072bfdc7d39fe68306b0`, the exact-head hosted
+Linux/macOS Debug/Release workflow `48030177745` passed all four jobs,
+including platform CTest, standalone Runtime, installed consumer, and Linux
+owner trace steps. Physical device write-byte attribution remains outstanding.
 
 ### Local validation checkpoint, 2026-12-08
 
