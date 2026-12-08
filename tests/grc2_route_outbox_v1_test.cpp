@@ -1283,18 +1283,43 @@ void verify_retained_worker_crash_before_gateway(
   const auto* settlement=recovered.recovery.settlement_evidence();
   assert(settlement && settlement->source_cut().sequence==2 &&
          settlement->fills().size()==1 && settlement->fills().front().report.execution_id==602);
-  const auto replay=recovered.gate.submit(command.command,recovered.projection.applied_cut());
+  const auto applied_cut=recovered.projection.applied_cut();
+  assert(applied_cut);
+  const auto replay=recovered.gate.submit(command.command,applied_cut);
   assert(replay.status==Grc2GateSubmitStatusV1::Replay && replay.business &&
-         replay.business->status==trading_sim::RiskOmsStatusV1::Applied);
+         replay.business->status==trading_sim::RiskOmsStatusV1::Applied &&
+         replay.business->hold && replay.business->hold->lots==4 &&
+         replay.replay_reservation && replay.replay_reservation->hold.lots==4 &&
+         replay.replay_reservation->reservation_id==command.command.reservation_id &&
+         replay.replay_reservation->observed_ingress.sequence==2 &&
+         replay.replay_reservation->grc2_sequence==3);
+  const auto replay_without_cut=recovered.gate.submit(command.command,std::nullopt);
+  assert(replay_without_cut.status==Grc2GateSubmitStatusV1::Replay &&
+         replay_without_cut.business && replay_without_cut.business->hold &&
+         replay_without_cut.business->hold->lots==4 && !replay_without_cut.replay_reservation);
+  auto stale_cut=*applied_cut;
+  ++stale_cut.generation;
+  const auto replay_with_stale_cut=recovered.gate.submit(command.command,stale_cut);
+  assert(replay_with_stale_cut.status==Grc2GateSubmitStatusV1::Replay &&
+         replay_with_stale_cut.business && !replay_with_stale_cut.replay_reservation);
   const auto permit=recovered.recovery.recovered_route_permit(3);
-  assert(permit && gateway.response_owner_ready() && !gateway.stopping() &&
+  const auto older_permit=recovered.recovery.recovered_route_permit(1);
+  assert(permit && older_permit && gateway.response_owner_ready() && !gateway.stopping() &&
          !recovered.claims.admission_closed());
-  assert(recovered.storage.try_submit_route_claim(command.plan_id,*permit,
-         command.candidate_index,command.venue_session_id)==Submit::Accepted);
-  const auto retried=wait_for<PartitionStorageCompletionV1>([&] { return recovered.storage.try_poll(); });
-  assert(retried && retried->kind==PartitionStorageRequestKindV1::RouteClaim &&
-         retried->request_id==command.plan_id && retried->status==Done::RouteUnavailable &&
-         recovered.claims.pending()==0 && !gateway.try_poll());
+  const auto retry=[&](const Grc2RoutePermitV1& supplied,std::size_t index,
+                       std::uint64_t session,Done expected) {
+    assert(recovered.storage.try_submit_route_claim(command.plan_id,supplied,index,session)==
+           Submit::Accepted);
+    const auto retried=wait_for<PartitionStorageCompletionV1>(
+        [&] { return recovered.storage.try_poll(); });
+    assert(retried && retried->kind==PartitionStorageRequestKindV1::RouteClaim &&
+           retried->request_id==command.plan_id && retried->status==expected &&
+           recovered.claims.pending()==0 && !gateway.try_poll());
+  };
+  retry(*permit,command.candidate_index,command.venue_session_id,Done::RouteAlreadyUnknown);
+  retry(*permit,command.candidate_index,command.venue_session_id+1,Done::RouteUnavailable);
+  retry(*permit,command.candidate_index+1,command.venue_session_id,Done::RouteUnavailable);
+  retry(*older_permit,command.candidate_index,command.venue_session_id,Done::RouteUnavailable);
   recovered.storage.stop();
   gateway.stop();
   assert(recovered.claims.pending()==0 && !gateway.try_poll() &&
@@ -1400,8 +1425,19 @@ void restart_group_execution(runtime::TradingApplicationHostGroupV1& group,
                    result->business.status==(count==1 ? RiskStatus::Applied : RiskStatus::StaleRevision) &&
                    data.projection.applied_cut()->source.prefix.sequence==2 &&
                    data.state.position_lots(1,10,99)==4);
+            if (count==1) {
+              assert(result->business.hold && result->business.hold->lots==4 &&
+                     result->replay_reservation && result->replay_reservation->hold.lots==0 &&
+                     result->replay_reservation->reservation_id==
+                         expected.command.reservation_id &&
+                     result->replay_reservation->observed_ingress.sequence==2 &&
+                     result->replay_reservation->grc2_sequence==2);
+            } else {
+              assert(!result->replay_reservation);
+            }
           } else {
-            assert(!result->replayed && result->business.status==RiskStatus::Applied && result->fill &&
+            assert(!result->replayed && !result->replay_reservation &&
+                   result->business.status==RiskStatus::Applied && result->fill &&
                    result->fill->execution_id==expected.execution_id &&
                    result->fill->envelope.producer_sequence==3 &&
                    data.projection.applied_cut()->source.prefix.sequence==3 &&
@@ -7199,6 +7235,8 @@ int main(int argc,char** argv) {
              94,*admitted.route_permit,1,31,claims)==
              ems::Gro2ClaimStatusV1::AlreadyUnknown &&
          claims.pending()==0);
+  assert(killed_outbox.claim_fresh(94,*admitted.route_permit,1,32,claims)==
+         ems::Gro2ClaimStatusV1::Unavailable);
   {
     execution_projection::Grc2RouteOutboxV1 revoked_outbox(
         dir/"revoked-authority.gro2",grc2_path,active_ingress,anchor,

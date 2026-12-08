@@ -30,6 +30,7 @@ struct CausalSimulationCompletionV1 {
   std::optional<execution::TradeReportV1> fill;
   std::optional<ApplyIngressResultV1> projection;
   bool replayed{};
+  std::optional<Grc2ReplayReservationV1> replay_reservation{};
 };
 struct CausalSimulationCorrectionV1 {
   runtime::EventEnvelopeV1 event{};

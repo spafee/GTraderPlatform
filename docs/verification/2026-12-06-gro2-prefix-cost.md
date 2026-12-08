@@ -719,7 +719,18 @@ with Ready, rotates during Claim, and stops before the reserved Gateway entry
 becomes visible. The test controller waits for a pipe witness from the child
 at that boundary, sends SIGKILL, and reaps it. From the same files, recovery
 verifies the cross-generation Unknown against the independently retained
-active cut. The recovered claim attempt is unavailable with an active
-Gateway session, the Ingress prefix and settlement still contain only the
-original fill, and the unconfirmed order retains its reservation. This case
-exercises a local process failure on a running host.
+active cut. The storage worker returns `RouteAlreadyUnknown` for the exact
+command permit, candidate index, and original session. Mismatches return
+`RouteUnavailable`. Neither result publishes to the Gateway. The Ingress
+prefix and settlement still contain only the original fill, and the
+unconfirmed order retains its reservation. This case exercises a local
+process failure on a running host.
+
+Command replay preserves the original business receipt. When the caller
+supplies the current cut issued by the owner projection, replay also reports
+the current external reservation with its Ingress cut and GRC2 sequence. The
+crash fixture observes four lots still reserved. The host restart fixture
+replays a filled order and observes zero remaining lots alongside the
+original four-lot receipt. The reservation observation describes owner state,
+and the Unknown status describes the durable local route. Venue disposition
+requires separate reconciliation.

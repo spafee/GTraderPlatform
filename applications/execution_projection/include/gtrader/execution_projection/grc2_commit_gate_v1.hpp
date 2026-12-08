@@ -22,11 +22,20 @@ enum class Grc2GateSubmitStatusV1 : std::uint8_t {
   TransportAccepted,Busy,Backpressure,Replay,Unrecordable,StaleCut,
   Faulted,WrongThread
 };
+// Owner-side reservation state at the indicated Ingress and GRC2 cuts.
+struct Grc2ReplayReservationV1 {
+  std::uint64_t reservation_id{};
+  oms::ReservationView hold{};
+  trading_sim::Grc2IngressCutV1 observed_ingress{};
+  std::uint64_t grc2_sequence{};
+};
 struct Grc2GateSubmitResultV1 {
   Grc2GateSubmitStatusV1 status{Grc2GateSubmitStatusV1::Faulted};
   trading_sim::RiskOmsStatusV1 prepared_status{
       trading_sim::RiskOmsStatusV1::Invalid};
   std::optional<trading_sim::RiskOmsResultV1> business;
+  // Present on an accepted external replay with a supplied current cut.
+  std::optional<Grc2ReplayReservationV1> replay_reservation{};
 };
 enum class Grc2GateCompletionStatusV1 : std::uint8_t {
   Ignored,BusinessApplied,RetryCut,Faulted,WrongThread
