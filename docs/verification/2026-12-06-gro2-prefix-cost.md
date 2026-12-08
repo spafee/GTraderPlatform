@@ -539,3 +539,32 @@ those loads varied during the runs. Treat the lower 128-frame medians as a
 same-host diagnostic, not a controlled SLO comparison. The p99.9 values use
 nearest-rank over 1,000 samples rather than the maximum of a small sample.
 No WAL validation, Unknown, or ACK behavior changed for this measurement.
+
+### 2026-12-08 retained history by archive segment capacity
+
+A follow-up Release sweep varied retained history and archive segment capacity
+on the same Apple M2/macOS host and binary as the 1,000-sample run above. Each
+cell has two warm-ups and 100 measured fixture processes. Raw reports are in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-history-matrix/`. The table
+shows nearest-rank P50/P99/P99.9 in milliseconds; with 100 observations P99.9
+is the maximum sample. Each archive contains two route frames plus two frames
+per seeded history pair. The active segment remains four frames.
+
+| History pairs | Archived frames | Archive frames | Claim service P50/P99/P99.9 | Claim rotation P50/P99/P99.9 | Claim fsync P50/P99/P99.9 | Ready service P50/P99/P99.9 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 258 | 4 | 43.083 / 103.347 / 227.151 | 24.636 / 51.816 / 63.537 | 0.037 / 0.099 / 0.168 | 5.841 / 11.569 / 13.435 |
+| 128 | 258 | 128 | 14.389 / 27.681 / 31.361 | 8.028 / 15.820 / 22.316 | 0.030 / 0.086 / 0.104 | 1.687 / 4.001 / 6.781 |
+| 512 | 1,026 | 4 | 148.922 / 299.928 / 381.550 | 88.023 / 183.612 / 261.219 | 0.059 / 0.263 / 0.784 | 20.000 / 47.120 / 49.316 |
+| 512 | 1,026 | 128 | 25.989 / 59.164 / 323.734 | 16.250 / 42.680 / 98.351 | 0.040 / 0.107 / 0.116 | 2.880 / 6.950 / 9.076 |
+| 2,048 | 4,098 | 4 | 615.534 / 835.464 / 907.154 | 360.407 / 562.963 / 595.798 | 0.073 / 0.278 / 0.665 | 83.604 / 195.376 / 278.048 |
+| 2,048 | 4,098 | 128 | 72.438 / 86.504 / 114.322 | 49.241 / 56.895 / 76.435 | 0.048 / 0.104 / 0.120 | 7.657 / 12.628 / 13.500 |
+
+The segment-capacity effect is visible in these fixture runs, especially as
+history grows; most measured Claim service time is outside the native append
+fsync interval, and rotation is a separately measured component. This is a
+same-host diagnostic: the six cells ran sequentially under variable host load,
+and the 30-second fixture timeout rules out very large histories with this
+harness. No disk-read byte counter, archive segment count observation,
+owner-compute/network interval, or per-process memory high-water is exposed by
+this fixture. The matrix therefore does not complete the full Issue #4
+measurement request or establish a controlled performance target.
