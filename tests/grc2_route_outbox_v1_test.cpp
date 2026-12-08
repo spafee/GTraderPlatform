@@ -2453,6 +2453,8 @@ enum class DurableFillFixture { Complete,Interrupt,InterruptIntent,MissingHold,R
 struct RetainedRouteTiming {
   using Clock=std::chrono::steady_clock;
   using Stage=execution_projection::PartitionRouteTimingStageV1;
+  std::uint64_t retained_history_bytes{};
+  std::size_t retained_archive_segments{};
   struct Request {
     Clock::time_point published,dequeued,sync_start,sync_end,completed;
     Clock::time_point rotation_start,rotation_end;
@@ -2502,9 +2504,12 @@ struct RetainedRouteTiming {
     };
     std::fprintf(stderr,
         "grc2_retained_route_history_ns seed_pairs=%zu archive_segment_frames=%zu "
+        "retained_history_bytes=%llu retained_archive_segments=%zu "
         "ready_queue=%lld ready_service=%lld ready_fsync=%lld "
         "claim_queue=%lld claim_service=%lld claim_fsync=%lld claim_rotation=%lld\n",
-        pairs,archive_frames,ns(ready.dequeued-ready.published),
+        pairs,archive_frames,
+        static_cast<unsigned long long>(retained_history_bytes),
+        retained_archive_segments,ns(ready.dequeued-ready.published),
         ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
         ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
@@ -4196,6 +4201,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(archive);
         const auto segment_bytes=archive_segment_frames*ems::Gro2FrameV1{}.size();
         assert(archive->segments.size()==1+(historical_bytes-1)/segment_bytes);
+        if (measure_retained_route) {
+          retained_timing.retained_history_bytes=historical_bytes;
+          retained_timing.retained_archive_segments=archive->segments.size();
+        }
         const auto tail=dir/"worker-frozen.gro2";
         const auto split=archive_segment_frames==active_segment_frames ?
             ems::publish_gro2_split_snapshot_v1(tail,*archive,writer) :
