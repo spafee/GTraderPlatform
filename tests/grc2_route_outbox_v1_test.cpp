@@ -1629,7 +1629,10 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     std::uint64_t hosted_initial_cut=2,std::int64_t hosted_initial_position=4,
     bool remove_retained_cut_before_activation=false,
     std::filesystem::path displace_before_activation={},
-    RestartCommandCut cut=RestartCommandCut::BothCompleted) {
+    RestartCommandCut cut=RestartCommandCut::BothCompleted,
+    bool reconcile_recovered_report=false,
+    std::optional<std::int64_t> expected_recovered_position={},
+    std::optional<std::uint64_t> expected_recovered_reservation={}) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -1684,16 +1687,22 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       AsyncPartitionStorageOwnerV1& storage;
       gateway_sim::AsyncSimulatedGatewayV1& gateway;
       CausalRecoveryV1& recovery;
+      OwnerCausalExecutionLoopV1* execution{};
       const CausalSimulationCommandV1& command;
+      execution::IngressStreamV1 stream;
       bool require_recovered_route_permit{};
       bool recovered_route_handoff{};
-    } startup{storage,gateway,recovery,hosted_commands.front(),
-              hosted_initial_cut==1,false};
+      bool reconcile_recovered_report{};
+      runtime::EventEnvelopeV1 recovered_owner_event{};
+      std::optional<execution::TradeReportV1> recovered_report;
+    } startup{storage,gateway,recovery,nullptr,hosted_commands.front(),genesis.stream,
+              hosted_initial_cut==1,false,reconcile_recovered_report,{}, {}};
     const auto& initial=hosted_commands.front().event;
     runtime::InMemoryPartitionExecutorV1 executor(initial.tenant_id,
         initial.partition_key,initial.producer_id,initial.producer_sequence,2);
     OwnerCausalExecutionLoopV1 execution(executor,gate,storage,gateway,projection,
         std::nullopt,hosted_commands);
+    startup.execution=&execution;
     runtime::TradingApplicationHostV1 host(1);
     assert(execution.register_with(host,{&startup,
         [](void* context) noexcept {
@@ -1701,22 +1710,31 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
           if (session.gateway.start()!=gateway_sim::AsyncGatewayStartStatusV1::Ready ||
               !session.gateway.bind_response_owner() ||
               session.recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence)!=
-                  CausalRecoveryStatusV1::Ready) return false;
+                  CausalRecoveryStatusV1::Ready) {
+            std::fprintf(stderr,"Hosted recovery startup failed before permit\n");
+            return false;
+          }
           if (!session.require_recovered_route_permit) return true;
           const auto permit=session.recovery.recovered_route_permit(1);
           if (!permit || session.storage.try_submit_route_ready(
-                  86,*permit,0,31)!=PartitionStorageSubmitStatusV1::Accepted)
+                  86,*permit,0,31)!=PartitionStorageSubmitStatusV1::Accepted) {
+            std::fprintf(stderr,"Hosted recovery Ready submit failed\n");
             return false;
+          }
           const auto ready=wait_for<PartitionStorageCompletionV1>(
               [&] { return session.storage.try_poll(); });
           if (!ready || ready->status!=PartitionStorageCompletionStatusV1::RouteReady ||
               session.storage.try_submit_route_claim(86,*permit,0,31)!=
-                  PartitionStorageSubmitStatusV1::Accepted)
+                  PartitionStorageSubmitStatusV1::Accepted) {
+            std::fprintf(stderr,"Hosted recovery Claim submit failed\n");
             return false;
+          }
           const auto claimed=wait_for<PartitionStorageCompletionV1>(
               [&] { return session.storage.try_poll(); });
-          if (!claimed || claimed->status!=PartitionStorageCompletionStatusV1::RouteClaimed)
+          if (!claimed || claimed->status!=PartitionStorageCompletionStatusV1::RouteClaimed) {
+            std::fprintf(stderr,"Hosted recovery Claim completion failed\n");
             return false;
+          }
           const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
               [&] { return session.gateway.try_poll(); });
           const auto& command=session.command;
@@ -1728,8 +1746,37 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
               permit->admission().token,intent.side,intent.limit_price_ticks,
               command.venue_session_id};
           if (!response || response->plan!=expected ||
-              response->status!=gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved)
+              response->status!=gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved) {
+            std::fprintf(stderr,"Hosted recovery Gateway handoff response failed\n");
             return false;
+          }
+          if (session.reconcile_recovered_report) {
+            const auto report=gateway_sim::SimulatedGatewayV1::fill(
+                response->plan,session.stream,2,command.fill_event_id,
+                command.execution_id,command.venue_session_id,
+                command.fill_lots,command.fill_price_ticks);
+            if (!report) {
+              std::fprintf(stderr,"Recovered report fixture rejected simulated fill\n");
+              return false;
+            }
+            session.recovered_owner_event={304,1,7,20,2,86,702,1};
+            auto wrong_route_report=*report;
+            wrong_route_report.envelope.correlation_id=87;
+            const runtime::EventEnvelopeV1 wrong_route_event{305,1,7,20,2,87,702,1};
+            if (session.execution->accept_recovered_trade(
+                    wrong_route_event,wrong_route_report,*permit)) {
+              std::fprintf(stderr,"Recovered report accepted a different GRC2 route\n");
+              return false;
+            }
+            if (!session.execution->accept_recovered_trade(
+                    session.recovered_owner_event,*report,*permit)) {
+              std::fprintf(stderr,"Recovered report owner staging rejected event=%llu seq=%llu\n",
+                  static_cast<unsigned long long>(report->envelope.event_id),
+                  static_cast<unsigned long long>(report->envelope.producer_sequence));
+              return false;
+            }
+            session.recovered_report=*report;
+          }
           session.recovered_route_handoff=true;
           return true;
         },[](void*) noexcept { return true; },
@@ -1779,6 +1826,39 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
                result->fill->execution_id==604 && state.position_lots(1,10,99)==8);
       }
     }
+    if (reconcile_recovered_report) {
+      assert(startup.recovered_report && startup.recovered_route_handoff);
+      const auto* unresolved=startup.recovery.settlement_evidence();
+      assert(unresolved &&
+             unresolved->source_cut().sequence==hosted_initial_cut &&
+             unresolved->fills().empty() &&
+             state.position_lots(1,10,99)==hosted_initial_position &&
+             state.reserved_lots({1,10,99})==4);
+      const auto prior=execution.completed_commands();
+      const auto report_submit=execution.try_submit(startup.recovered_owner_event);
+      if (report_submit!=Submit::Accepted)
+        std::fprintf(stderr,"Recovered report submit status=%u\n",
+                     static_cast<unsigned>(report_submit));
+      assert(report_submit==Submit::Accepted);
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        const auto step=host.run(visits);
+        assert(step.status==Status::Ok && step.visited==1 &&
+               visits[0].tick.status!=runtime::EventLoopTickStatusV1::Faulted);
+        return execution.completed_commands()!=prior ?
+            std::optional<bool>{true} : std::nullopt;
+      }));
+      const auto& result=execution.last_completion();
+      assert(result && result->event_id==startup.recovered_owner_event.event_id &&
+             !result->replayed && result->fill &&
+             result->fill->execution_id==hosted_commands.front().execution_id &&
+             result->projection && result->projection->cut &&
+             result->projection->cut->source.prefix.sequence==2 &&
+             projection.applied_cut()->source.prefix.sequence==2 &&
+             state.position_lots(1,10,99)==hosted_initial_position+
+                 static_cast<std::int64_t>(startup.recovered_report->quantity_lots) &&
+             state.reserved_lots({1,10,99})==0 && claims.pending()==0 &&
+             !gateway.try_poll());
+    }
     assert(host.request_stop()==Status::Ok);
     assert(wait_for<bool>([&]() -> std::optional<bool> {
       if (host.state()==State::Drained) return true;
@@ -1801,6 +1881,10 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       return std::nullopt;
     }
     assert(status==CausalRecoveryStatusV1::Ready);
+    if (expected_recovered_position)
+      assert(state.position_lots(1,10,99)==*expected_recovered_position);
+    if (expected_recovered_reservation)
+      assert(state.reserved_lots({1,10,99})==*expected_recovered_reservation);
   }
   const auto* evidence=recovery.settlement_evidence();
   assert(evidence && claims.pending()==0);
@@ -3322,12 +3406,19 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       const std::array retry{
           CausalSimulationCommandV1{{301,1,7,20,1,301,201,1},
               {1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100}};
-      const auto recovered=recover_settlement_snapshot(config,registry,*manifest,2,
-          retry,1,0);
-      assert(recovered && recovered->source_cut().sequence==1 &&
-             recovered->fills().empty());
-      // The replay remains fail-closed: it does not recreate the missing route
-      // continuation or release the durable reservation for another send.
+      const auto reconciled=recover_settlement_snapshot(config,registry,*manifest,2,
+          retry,1,0,false,{},RestartCommandCut::BothCompleted,true);
+      assert(reconciled && reconciled->source_cut().sequence==1 &&
+             reconciled->fills().empty());
+      const auto replayed_report=recover_settlement_snapshot(
+          config,registry,*manifest,2,{},2,4,false,{},RestartCommandCut::BothCompleted,
+          false,4,0);
+      assert(replayed_report && replayed_report->source_cut().sequence==2 &&
+             replayed_report->fills().size()==1 &&
+             replayed_report->fills().front().report.execution_id==602);
+      // The original command replay is a no-op. Only the separately supplied
+      // simulated TradeReport advances the source cut and settles the hold;
+      // GRO2 Unknown remains durable to prevent a duplicate Gateway send.
     }
     if (scenario==WorkerFlow::OwnerHosted ||
         scenario==WorkerFlow::OwnerHostedBackpressure) {
@@ -3680,7 +3771,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const bool hosted_success=hosted && !early_producer && !execution_fault;
     const bool success=hosted_success || scenario==WorkerFlow::OwnerSuccess ||
                        scenario==WorkerFlow::OwnerLive || resume_live || recovered;
-    const bool ingress_committed=success ||
+    const bool recovered_report=scenario==WorkerFlow::OwnerHostedExecutionFault;
+    const bool ingress_committed=success || recovered_report ||
         scenario==WorkerFlow::OwnerRevokedHandoff;
     const bool resumed=recovered || hosted_success;
     const bool never_started=scenario==WorkerFlow::OwnerWrongBinding ||
@@ -3688,7 +3780,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const auto expected_sequence=candidate_mode==CandidateMode::LiveDurableFill ? 4U :
                                  scenario==WorkerFlow::OwnerRevokedHandoff ? 2U :
                                  never_started ? 0U :
-                                 resumed ? 3U : success ? 2U : 1U;
+                                 resumed ? 3U :
+                                 recovered_report ? 2U : success ? 2U : 1U;
     const bool recovered_route=execution_fault;
     assert(reopened.healthy() &&
            reopened.last_durable_sequence()==expected_sequence &&

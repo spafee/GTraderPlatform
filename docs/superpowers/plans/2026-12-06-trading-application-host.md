@@ -81,7 +81,7 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
 - [x] Verify both consumers in a clean install of the Runtime SDK.
 - [x] Exercise an Execution Host fault at `WaitReady` alongside a healthy Strategy peer. The Host reports event 301 / sequence 1 / stage `WaitReady`; Strategy drains its recorded quote; the simulated reservation remains held at quantity 4 and no Gateway claim/response occurs. Execution records no completed command, fill, or position change. Local AppleClang Debug CTest passed 3/3 Host scenarios; the fault case passed 10/10 repetitions before the final claim-queue assertion and passed again in the 3/3 set afterward. Exact HEAD `46a877ac5f64b483720432714bc6ee54cf849027` push CI [47868650115](https://github.com/spafee/GTraderPlatform/actions/runs/47868650115) and PR CI [47868668640](https://github.com/spafee/GTraderPlatform/actions/runs/47868668640) passed all four Ubuntu/macOS Debug/Release jobs, including installed Runtime consumer checks. Offline/simulated only.
 - [x] Exercise post-fault route resumption through the application startup callback: after CausalRecovery reconstructs route permit 1, the callback durably writes GRO2 Ready/Unknown and observes the simulated Gateway handoff. Replaying the durable GRC2 business result then produces no duplicate fill, Gateway claim, or position change; source cut remains 1 and reservation 4 stays held. The local AppleClang Debug Host CTest set passed 3/3, including the execution-fault case. Exact HEAD `b2876a606817f9f804973aa6e361f8ba1994bd1c` push CI [47882868701](https://github.com/spafee/GTraderPlatform/actions/runs/47882868701) and PR CI [47882884243](https://github.com/spafee/GTraderPlatform/actions/runs/47882884243) both passed all four Ubuntu/macOS Debug/Release jobs. This establishes the offline route continuation boundary only.
-- [ ] Complete post-handoff economic reconciliation: consume and reconcile the eventual TradeReport/Unknown outcome so the source cut and held reservation reach a verified terminal state. The current test intentionally leaves the simulated handoff Unknown, source cut 1, position 0, and reservation 4 held; do not describe this as completed economic recovery.
+- [x] Complete the offline post-handoff economic reconciliation with an explicit simulated TradeReport. The Host startup callback stages a typed owner-local continuation bound to the recovered GRC2 permit and configured command; the Host owner publishes the report through the existing trade bus, durable ingress and projection. Replaying the original GRC2 command has no economic effect. The report advances source cut 1→2, changes position 0→4 and releases reservation 4→0 exactly once. Restart recovery sees one durable fill and restores position 4/reservation 0. GRO2 Unknown intentionally remains durable as a no-resend fence; the report resolves the economic obligation without rewriting the historical Gateway handoff state. A negative route-correlation assertion rejects a permit/report for a different configured plan. Final local Debug CTest passed 200/200 (155.40 s), and Release CTest passed 200/200 (92.81 s); the focused four Host/owner CTests also passed in both configurations after the permit-binding change.
 - [x] Record fixed-load, queue, latency and owner trace results and run
   exact-head four-configuration CI. This candidate is [Draft PR #257](https://github.com/spafee/GTraderPlatform/pull/257);
   its exact-head [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47647405288)
@@ -92,3 +92,27 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   counts are 1,022 / 930 and are captured above.
 - [ ] Obtain a formal GitHub review before marking the Draft PR ready or
   merging it. No formal review is recorded as of this plan update.
+
+## 2026-12-08 handoff recheck
+
+- Host plan and PR #257 remain at HEAD `be15dbb2755dc063d7f631a16176bd9f05012065`.
+  Its exact-head push run [47892396377](https://github.com/spafee/GTraderPlatform/actions/runs/47892396377)
+  and PR run [47892411333](https://github.com/spafee/GTraderPlatform/actions/runs/47892411333)
+  both passed Ubuntu/macOS Debug/Release. The Host PR remains Draft and has no
+  formal review.
+- Post-handoff reconciliation is implemented in the current Host evidence
+  worktree (not yet committed at this note): a fixture-supplied simulated
+  TradeReport is bound to the recovered command and consumed by the Host owner.
+  The original command replay remains a no-op; report application advances
+  source cut to 2, position to 4, and reservation to 0. A subsequent recovery
+  observes exactly one fill with position 4/reservation 0. GRO2 Unknown stays
+  durable as the no-resend fence. Local Debug and Release CTest each passed
+  200/200 on the final permit-bound implementation; the four focused Host/owner
+  scenarios also passed in both builds. The independent review found no
+  remaining correctness findings. Formal GitHub review and exact-head CI for
+  this Host change remain pending.
+- GRO2 cost-probe follow-up PR #299 is independently at `99f3f835362217c9384b609fd8ac9cd2f26870a9`.
+  Its push run [47892144510](https://github.com/spafee/GTraderPlatform/actions/runs/47892144510)
+  passed all four Ubuntu/macOS Debug/Release jobs. The duplicate PR-triggered
+  run [47892157408](https://github.com/spafee/GTraderPlatform/actions/runs/47892157408)
+  remains queued with no jobs; it is not an additional completed matrix.

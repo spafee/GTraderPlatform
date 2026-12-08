@@ -3,6 +3,7 @@
 #include <gtrader/gateway_sim/simulated_gateway_v1.hpp>
 
 #include <limits>
+#include <tuple>
 
 namespace gtrader::execution_projection {
 namespace {
@@ -32,6 +33,22 @@ bool same_envelope(const runtime::EventEnvelopeV1& candidate,
       candidate.correlation_id==event.correlation_id &&
       candidate.causation_id==event.causation_id &&
       candidate.schema_version==event.schema_version;
+}
+bool same_intent(const contracts::ExecutionIntentV1& a,
+                 const contracts::ExecutionIntentV1& b) noexcept {
+  return std::tie(a.intent_id,a.tenant_id,a.account_id,a.book_id,a.venue_id,
+                  a.instrument_id,a.side,a.limit_price_ticks,a.open_quantity_lots,
+                  a.risk_admission_token)==
+      std::tie(b.intent_id,b.tenant_id,b.account_id,b.book_id,b.venue_id,
+               b.instrument_id,b.side,b.limit_price_ticks,b.open_quantity_lots,
+               b.risk_admission_token);
+}
+bool same_risk_command(const trading_sim::RiskOmsCommandV1& a,
+                       const trading_sim::RiskOmsCommandV1& b) noexcept {
+  return a.risk_command_id==b.risk_command_id &&
+      a.oms_command_id==b.oms_command_id && same_intent(a.intent,b.intent) &&
+      std::tie(a.order_id,a.order_revision,a.reservation_id)==
+          std::tie(b.order_id,b.order_revision,b.reservation_id);
 }
 }
 
@@ -123,6 +140,16 @@ const CausalSimulationCorrectionV1* OwnerCausalExecutionLoopV1::find_correction(
   return nullptr;
 }
 
+const OwnerCausalExecutionLoopV1::RecoveredTradeV1*
+OwnerCausalExecutionLoopV1::find_recovered_trade(
+    const runtime::EventEnvelopeV1& event) const noexcept {
+  for (std::size_t i=0;i<recovered_trade_count_;++i) {
+    if (same_envelope(recovered_trades_[i].owner_event,event))
+      return &recovered_trades_[i];
+  }
+  return nullptr;
+}
+
 bool OwnerCausalExecutionLoopV1::bind_owner() noexcept {
   if (!valid_ || !storage_.owner_ready() || storage_.stopping() ||
       !gateway_.response_owner_ready() || gateway_.stopping())
@@ -206,8 +233,83 @@ runtime::PartitionSubmitStatusV1 OwnerCausalExecutionLoopV1::try_submit(
     const runtime::EventEnvelopeV1& event) noexcept {
   using Status=runtime::PartitionSubmitStatusV1;
   if (!valid_) return Status::InvalidConfig;
-  return find(event) || find_correction(event) ? executor_.try_submit(event) :
-                                                Status::InvalidEnvelope;
+  return find(event) || find_correction(event) || find_recovered_trade(event)
+      ? executor_.try_submit(event) : Status::InvalidEnvelope;
+}
+
+bool OwnerCausalExecutionLoopV1::accept_recovered_trade(
+    const runtime::EventEnvelopeV1& owner_event,
+    const execution::TradeReportV1& report,
+    const Grc2RoutePermitV1& permit) noexcept {
+  if (!valid_ || loop_.state()!=runtime::EventLoopStateV1::NotStarted ||
+      recovered_trade_count_>=recovered_trades_.size() || !owner_event.valid() ||
+      !report.envelope.valid() || owner_event.tenant_id!=stream_.tenant_id ||
+      owner_event.partition_key!=stream_.partition_key ||
+      !command_count_ || owner_event.producer_id!=commands_[0].event.producer_id ||
+      owner_event.correlation_id!=report.envelope.correlation_id ||
+      report.envelope.tenant_id!=stream_.tenant_id ||
+      report.envelope.partition_key!=stream_.partition_key ||
+      report.envelope.producer_id!=stream_.producer_id ||
+      report.envelope.correlation_id==0 || !report.execution_id || !report.order_id ||
+      !report.order_revision || !report.account_id || !report.venue_session_id ||
+      !report.venue_id || !report.instrument_id || !report.quantity_lots ||
+      report.price_ticks<=0) return false;
+  const auto& record=permit.ack().record;
+  const auto& command=record.command;
+  const auto& intent=command.intent;
+  bool permit_belongs_to_owner=false;
+  for (std::size_t i=0;i<command_count_;++i) {
+    if (commands_[i].plan_id==report.envelope.correlation_id &&
+        same_risk_command(commands_[i].command,command)) {
+      permit_belongs_to_owner=true;
+      break;
+    }
+  }
+  if (!permit.admission().token || record.prepared_status!=
+          trading_sim::RiskOmsStatusV1::Ready ||
+      !permit_belongs_to_owner ||
+      permit.admission().command_id!=command.risk_command_id ||
+      !same_intent(permit.admission().intent,intent) ||
+      permit.hold().order!=command.order_id ||
+      permit.hold().revision!=command.order_revision ||
+      command.reservation_id==0 || report.envelope.tenant_id!=intent.tenant_id ||
+      report.account_id!=intent.account_id || report.order_id!=command.order_id ||
+      report.order_revision!=command.order_revision || report.venue_id!=intent.venue_id ||
+      report.instrument_id!=intent.instrument_id || report.side!=intent.side ||
+      report.quantity_lots>intent.open_quantity_lots ||
+      (intent.side==contracts::Side::Buy &&
+       report.price_ticks>intent.limit_price_ticks) ||
+      (intent.side==contracts::Side::Sell &&
+       report.price_ticks<intent.limit_price_ticks)) return false;
+  const auto cut=projection_.applied_cut();
+  if (!cut ||
+      std::tie(cut->source.stream.tenant_id,cut->source.stream.producer_id,
+               cut->source.stream.partition_key,cut->source.stream.epoch)!=
+          std::tie(stream_.tenant_id,stream_.producer_id,
+                   stream_.partition_key,stream_.epoch) ||
+      cut->source.prefix.sequence==std::numeric_limits<std::uint64_t>::max() ||
+      report.envelope.producer_sequence!=cut->source.prefix.sequence+1)
+    return false;
+  for (std::size_t i=0;i<recovered_trade_count_;++i)
+    if (recovered_trades_[i].owner_event.event_id==owner_event.event_id ||
+        recovered_trades_[i].owner_event.producer_sequence==owner_event.producer_sequence ||
+        recovered_trades_[i].report.envelope.event_id==report.envelope.event_id ||
+        recovered_trades_[i].report.execution_id==report.execution_id ||
+        recovered_trades_[i].report.envelope.producer_sequence==
+            report.envelope.producer_sequence) return false;
+  for (std::size_t i=0;i<command_count_;++i)
+    if (commands_[i].event.event_id==owner_event.event_id ||
+        commands_[i].event.producer_sequence==owner_event.producer_sequence)
+      return false;
+  for (std::size_t i=0;i<correction_count_;++i)
+    if (corrections_[i].event.event_id==owner_event.event_id ||
+        corrections_[i].event.producer_sequence==owner_event.producer_sequence)
+      return false;
+  auto& staged=recovered_trades_[recovered_trade_count_++];
+  staged.owner_event=owner_event;
+  staged.report=report;
+  staged.permit=permit;
+  return true;
 }
 
 runtime::PartitionPrepareStatusV2 OwnerCausalExecutionLoopV1::prepare(
@@ -217,7 +319,11 @@ runtime::PartitionPrepareStatusV2 OwnerCausalExecutionLoopV1::prepare(
   if (self.phase_!=Phase::Idle) return Status::RetryLater;
   self.active_=self.find(event);
   self.active_correction_=self.find_correction(event);
-  return self.active_ || self.active_correction_ ? Status::Ready : Status::Fatal;
+  self.active_recovered_trade_=self.find_recovered_trade(event);
+  const auto kinds=static_cast<unsigned>(self.active_!=nullptr)+
+      static_cast<unsigned>(self.active_correction_!=nullptr)+
+      static_cast<unsigned>(self.active_recovered_trade_!=nullptr);
+  return kinds==1 ? Status::Ready : Status::Fatal;
 }
 
 void OwnerCausalExecutionLoopV1::commit(
@@ -225,7 +331,12 @@ void OwnerCausalExecutionLoopV1::commit(
   auto& self=*static_cast<OwnerCausalExecutionLoopV1*>(context);
   self.current_={};
   self.current_.event_id=event.event_id;
-  self.phase_=self.active_correction_ ? Phase::SubmitCorrection : Phase::SubmitRisk;
+  if (self.active_recovered_trade_) {
+    self.current_.fill=self.active_recovered_trade_->report;
+    self.phase_=Phase::PublishTrade;
+  } else {
+    self.phase_=self.active_correction_ ? Phase::SubmitCorrection : Phase::SubmitRisk;
+  }
 }
 
 Poll OwnerCausalExecutionLoopV1::advance(void* context) noexcept {
@@ -265,8 +376,11 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::ApplySource:
     case Phase::ApplyTrade: {
       const bool trade=phase_==Phase::ApplyTrade;
+      const auto fill_event_id=!trade ? 0 : active_recovered_trade_
+          ? active_recovered_trade_->report.envelope.event_id
+          : active_ ? active_->fill_event_id : 0;
       const auto applied=trade && storage_.requires_fill_handoff() ?
-          storage_.apply_polled_fill(projection_,active_->fill_event_id) :
+          storage_.apply_polled_fill(projection_,fill_event_id) :
           projection_.apply(*resolved_,resolved_authority_generation_);
       if (applied.status==ApplyIngressStatusV1::RetryLater) return Poll::RetryLater;
       const auto expected=trade ? ApplyIngressStatusV1::Applied :
@@ -330,9 +444,17 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
       const bool requires_preflight=storage_.requires_fill_handoff();
       if (requires_preflight) {
         const auto& report=*current_.fill;
+        const auto& trade_permit=active_recovered_trade_
+            ? *active_recovered_trade_->permit : *permit_;
+        const auto& record=trade_permit.ack().record;
+        const auto plan_id=active_recovered_trade_
+            ? report.envelope.correlation_id : active_->plan_id;
+        const auto session_id=active_recovered_trade_
+            ? report.venue_session_id : active_->venue_session_id;
+        const auto reservation_id=active_recovered_trade_
+            ? record.command.reservation_id : active_->command.reservation_id;
         const trading_sim::BoundTradeV1 candidate{
-            report,active_->plan_id,active_->venue_session_id,permit_->admission().token,
-            active_->command.reservation_id,
+            report,plan_id,session_id,trade_permit.admission().token,reservation_id,
             {stream_.tenant_id,stream_.producer_id,stream_.partition_key,
              stream_.epoch,report.envelope.event_id}};
         using Trade=trading_sim::TradeApplyStatusV1;
@@ -386,8 +508,13 @@ Poll OwnerCausalExecutionLoopV1::collect_storage() noexcept {
     case Phase::WaitSource:
     case Phase::WaitTrade: {
       const bool trade=phase_==Phase::WaitTrade;
+      const auto event_id=!trade ? initial_source_event_->event_id :
+          active_recovered_trade_
+              ? active_recovered_trade_->report.envelope.event_id
+              : active_ ? active_->fill_event_id : 0;
+      if (!event_id) return Poll::Fatal;
       if ((!done.resolved && !(trade && storage_.requires_fill_handoff())) ||
-          done.request_id!=(trade ? active_->fill_event_id : initial_source_event_->event_id) ||
+          done.request_id!=event_id ||
           done.kind!=(trade ? Kind::EconomicIngress : Kind::NonEconomicIngress) ||
           done.status!=(trade ? Done::IngressApplied : Done::IngressNoEconomic))
         return Poll::Fatal;
@@ -465,6 +592,9 @@ OwnerCausalExecutionLoopV1::unresolved_current() const noexcept {
   if (active_) return CausalSimulationUnresolvedV1{active_->event,phase_};
   if (active_correction_)
     return CausalSimulationUnresolvedV1{active_correction_->event,phase_};
+  if (active_recovered_trade_)
+    return CausalSimulationUnresolvedV1{
+        active_recovered_trade_->report.envelope,phase_};
   if (phase_==Phase::SubmitSource || phase_==Phase::WaitSource ||
       phase_==Phase::ApplySource)
     return CausalSimulationUnresolvedV1{*initial_source_event_,phase_};
@@ -476,6 +606,7 @@ void OwnerCausalExecutionLoopV1::finish() noexcept {
   ++completed_commands_;
   active_=nullptr;
   active_correction_=nullptr;
+  active_recovered_trade_=nullptr;
   permit_.reset();
   phase_=Phase::Idle;
 }

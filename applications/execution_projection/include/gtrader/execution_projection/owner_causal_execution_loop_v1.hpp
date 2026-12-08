@@ -69,6 +69,11 @@ class OwnerCausalExecutionLoopV1 {
   using Phase=CausalSimulationStageV1;
 
   static constexpr std::size_t kMaxCommands=8;
+  struct RecoveredTradeV1 {
+    runtime::EventEnvelopeV1 owner_event{};
+    execution::TradeReportV1 report{};
+    std::optional<Grc2RoutePermitV1> permit;
+  };
   runtime::InMemoryPartitionExecutorV1& executor_;
   Grc2CommitGateV1& gate_;
   AsyncPartitionStorageOwnerV1& storage_;
@@ -80,12 +85,15 @@ class OwnerCausalExecutionLoopV1 {
   std::size_t command_count_{};
   std::array<CausalSimulationCorrectionV1,kMaxCommands> corrections_{};
   std::size_t correction_count_{};
+  std::array<RecoveredTradeV1,kMaxCommands> recovered_trades_{};
+  std::size_t recovered_trade_count_{};
   bool valid_{};
   runtime::InProcessMessageBusV1 trade_bus_;
   runtime::InMemoryPartitionEventLoopV1 loop_;
   Phase phase_;
   const CausalSimulationCommandV1* active_{};
   const CausalSimulationCorrectionV1* active_correction_{};
+  const RecoveredTradeV1* active_recovered_trade_{};
   std::optional<Grc2RoutePermitV1> permit_;
   std::optional<ResolvedIngressEventV1> resolved_;
   std::uint64_t resolved_authority_generation_{1};
@@ -97,6 +105,8 @@ class OwnerCausalExecutionLoopV1 {
   [[nodiscard]] const CausalSimulationCommandV1* find(
       const runtime::EventEnvelopeV1& event) const noexcept;
   [[nodiscard]] const CausalSimulationCorrectionV1* find_correction(
+      const runtime::EventEnvelopeV1& event) const noexcept;
+  [[nodiscard]] const RecoveredTradeV1* find_recovered_trade(
       const runtime::EventEnvelopeV1& event) const noexcept;
   static runtime::PartitionPrepareStatusV2 prepare(
       void* context,const runtime::EventEnvelopeV1& event) noexcept;
@@ -132,6 +142,12 @@ public:
       CausalExecutionHostCallbacksV1 callbacks) noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const runtime::EventEnvelopeV1& event) noexcept;
+  // Stage an explicit durable report for a route reconstructed by recovery.
+  // Call from the host startup callback after recovery and before producers run.
+  [[nodiscard]] bool accept_recovered_trade(
+      const runtime::EventEnvelopeV1& owner_event,
+      const execution::TradeReportV1& report,
+      const Grc2RoutePermitV1& permit) noexcept;
   // Keep ticking through Stopped before joining borrowed workers.
   [[nodiscard]] bool request_stop() noexcept { return loop_.request_stop(); }
   [[nodiscard]] runtime::EventLoopTickResultV1 tick() noexcept {
