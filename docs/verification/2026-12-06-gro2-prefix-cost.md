@@ -395,3 +395,34 @@ between segment capacities are not a worker-only memory comparison: setup and
 recovery allocations are included and the layouts were run sequentially. This
 adds process-level memory evidence to Issue #4, while owner-only memory
 attribution and long-duration growth remain unmeasured.
+
+### 2026-12-08 owner route-submit call duration
+
+In retained-route sampler schema v4, test builds additionally time the
+`OwnerCausalExecutionLoopV1` call to `try_submit_route_ready()` and
+`try_submit_route_claim()`. The interval starts immediately before the storage
+submission call and ends on return. It covers argument validation, request
+construction and publication, but excludes upstream candidate/route decision
+computation and everything after the owner receives the submit result. The
+instrumentation is compiled only when `BUILD_TESTING=ON`.
+
+The same six Release geometries used 100 measured processes each with two
+warm-ups on Darwin 25.6.0/arm64/eight logical CPUs. All reports share binary
+SHA-256 `bbad2ca87a2f8d68735539e3b5d8f90fe1b120fdc5e027b5fc8280dd7f253dd2`.
+Nearest-rank P50/P99/P99.9 owner submit durations are in nanoseconds; with 100
+samples, P99.9 selects the maximum observation.
+
+| History pairs | Archive frames | Ready owner submit P50/P99/P99.9 ns | Claim owner submit P50/P99/P99.9 ns |
+| ---: | ---: | ---: | ---: |
+| 128 | 4 | 542 / 1,416 / 1,833 | 500 / 1,333 / 1,375 |
+| 128 | 128 | 500 / 3,792 / 3,792 | 375 / 3,500 / 8,833 |
+| 512 | 4 | 584 / 1,709 / 6,583 | 667 / 1,666 / 1,750 |
+| 512 | 128 | 500 / 1,334 / 3,708 | 417 / 8,750 / 9,209 |
+| 2,048 | 4 | 666 / 4,375 / 5,250 | 875 / 1,791 / 1,792 |
+| 2,048 | 128 | 583 / 4,416 / 5,083 | 542 / 959 / 1,250 |
+
+The owner submit call is sub-microsecond at the median in these samples, with
+occasional multi-microsecond tails. This does not show total owner compute or
+strategy decision cost. Raw v4 reports, including owner timing, worker phases,
+GRO2 `pread` counts/bytes, and fixture RSS, are in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-owner-submit/`.

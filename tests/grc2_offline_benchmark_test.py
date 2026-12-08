@@ -133,8 +133,10 @@ class BenchmarkContractTest(unittest.TestCase):
             "retained_history_bytes=207656 retained_archive_segments=5 "
             "fixture_maxrss_bytes=1000000 "
             "ready_gro2_pread_calls=2 ready_gro2_bytes=207656 "
+            "ready_owner_submit=3 "
             "ready_queue=3 ready_service=12 ready_fsync=2 "
             "claim_gro2_pread_calls=4 claim_gro2_bytes=207656 "
+            "claim_owner_submit=4 "
             "claim_queue=4 claim_service=23 claim_fsync=5 claim_rotation=15\n"
         )
         self.assertEqual(tool.parse_retained_route_history_sample(line, 256, 128), {
@@ -142,6 +144,7 @@ class BenchmarkContractTest(unittest.TestCase):
             "fixture_maxrss_bytes": 1000000,
             "ready_gro2_pread_calls": 2, "ready_gro2_bytes": 207656,
             "claim_gro2_pread_calls": 4, "claim_gro2_bytes": 207656,
+            "ready_owner_submit": 3, "claim_owner_submit": 4,
             "ready_queue": 3, "ready_service": 12, "ready_fsync": 2,
             "claim_queue": 4, "claim_service": 23, "claim_fsync": 5,
             "claim_rotation": 15,
@@ -155,6 +158,7 @@ class BenchmarkContractTest(unittest.TestCase):
             line.replace("fixture_maxrss_bytes=1000000", "fixture_maxrss_bytes=0"),
             line.replace("ready_gro2_bytes=207656", "ready_gro2_bytes=0"),
             line.replace("claim_gro2_pread_calls=4", "claim_gro2_pread_calls=0"),
+            line.replace("ready_owner_submit=3", "ready_owner_submit=0"),
             line.replace("ready_fsync=2", "ready_fsync=13"),
             line.replace("claim_rotation=15", "claim_rotation=0"),
             line.replace("claim_rotation=15", "claim_rotation=19"),

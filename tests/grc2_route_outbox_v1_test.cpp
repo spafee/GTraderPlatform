@@ -1945,6 +1945,7 @@ struct RetainedRouteTiming {
   std::uint64_t retained_history_bytes{};
   std::size_t retained_archive_segments{};
   struct Request {
+    Clock::time_point owner_submit_start,owner_submit_end;
     Clock::time_point published,dequeued,sync_start,sync_end,completed;
     Clock::time_point rotation_start,rotation_end;
     ems::Gro2ReadMetricsV1 gro2_reads{};
@@ -1961,6 +1962,8 @@ struct RetainedRouteTiming {
       request.gro2_reads=ems::gro2_read_metrics_v1();
     const auto now=Clock::now();
     switch (stage) {
+    case Stage::OwnerSubmitStarted: request.owner_submit_start=now; break;
+    case Stage::OwnerSubmitFinished: request.owner_submit_end=now; break;
     case Stage::RequestPublishing: request.published=now; break;
     case Stage::RequestDequeued: request.dequeued=now; break;
     case Stage::WalSyncStarted:
@@ -1978,12 +1981,16 @@ struct RetainedRouteTiming {
   }
 
   void verify() const {
-    for (const auto* request:{&ready,&claim})
-      assert(request->published!=Clock::time_point{} &&
-             request->published<=request->dequeued &&
-             request->dequeued<=request->sync_start &&
-             request->sync_start<request->sync_end &&
-             request->sync_end<=request->completed);
+    for (const auto* request:{&ready,&claim}) {
+      const bool ordered=request->owner_submit_start!=Clock::time_point{} &&
+          request->owner_submit_start<=request->published &&
+          request->published<=request->owner_submit_end &&
+          request->published<=request->dequeued &&
+          request->dequeued<=request->sync_start &&
+          request->sync_start<request->sync_end &&
+          request->sync_end<=request->completed;
+      assert(ordered);
+    }
   }
 
   void report(std::size_t pairs,std::size_t archive_frames) const {
@@ -2007,19 +2014,22 @@ struct RetainedRouteTiming {
         "retained_history_bytes=%llu retained_archive_segments=%zu "
         "fixture_maxrss_bytes=%llu "
         "ready_gro2_pread_calls=%llu ready_gro2_bytes=%llu "
-        "ready_queue=%lld ready_service=%lld ready_fsync=%lld "
+        "ready_owner_submit=%lld ready_queue=%lld ready_service=%lld ready_fsync=%lld "
         "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
-        "claim_queue=%lld claim_service=%lld claim_fsync=%lld claim_rotation=%lld\n",
+        "claim_owner_submit=%lld claim_queue=%lld claim_service=%lld "
+        "claim_fsync=%lld claim_rotation=%lld\n",
         pairs,archive_frames,
         static_cast<unsigned long long>(retained_history_bytes),
         retained_archive_segments,
         static_cast<unsigned long long>(max_rss_bytes),
         static_cast<unsigned long long>(ready.gro2_reads.pread_calls),
         static_cast<unsigned long long>(ready.gro2_reads.bytes_returned),
+        ns(ready.owner_submit_end-ready.owner_submit_start),
         ns(ready.dequeued-ready.published),
         ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
         static_cast<unsigned long long>(claim.gro2_reads.pread_calls),
         static_cast<unsigned long long>(claim.gro2_reads.bytes_returned),
+        ns(claim.owner_submit_end-claim.owner_submit_start),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
         ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
   }
@@ -2816,6 +2826,8 @@ struct RouteBatchTiming {
     auto& timing=kind==Kind::RouteReady ? batch.ready : batch.claim;
     const auto now=RouteClock::now();
     switch (stage) {
+    case Stage::OwnerSubmitStarted:
+    case Stage::OwnerSubmitFinished: break;
     case Stage::RequestPublishing: timing.published=now; break;
     case Stage::RequestDequeued: timing.dequeued=now; break;
     case Stage::WalSyncStarted:
