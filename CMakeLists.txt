@@ -743,6 +743,8 @@ if(BUILD_TESTING)
     tests/crossing_gro2_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
     gtrader_crossing_recovery gtrader_gateway_sim)
+  target_compile_definitions(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
