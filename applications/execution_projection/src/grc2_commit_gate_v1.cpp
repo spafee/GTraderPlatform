@@ -174,8 +174,22 @@ Grc2GateSubmitResultV1 Grc2CommitGateV1::submit(
   if (pending_)
     return {Grc2GateSubmitStatusV1::Busy,
             pending_->record.prepared_status,{}};
-  if (const auto original=state_.original_result_for(command))
-    return {Grc2GateSubmitStatusV1::Replay,original->status,original};
+  if (const auto original=state_.original_result_for(command)) {
+    Grc2GateSubmitResultV1 replay{
+        Grc2GateSubmitStatusV1::Replay,original->status,original};
+    trading_sim::Grc2IngressCutV1 ingress{};
+    if (cut && original->status==trading_sim::RiskOmsStatusV1::Applied &&
+        original->hold && original->hold->route==oms::Route::External &&
+        !storage_.stopping() && !storage_.ingress_handoff_pending() &&
+        !state_.unbound_correction_applied_ && matches_current_cut(cut,ingress)) {
+      const auto hold=state_.hold_view(command.intent.tenant_id,command.reservation_id);
+      if (hold && hold->route==oms::Route::External &&
+          hold->order==command.order_id && hold->revision==command.order_revision)
+        replay.replay_reservation=Grc2ReplayReservationV1{
+            command.reservation_id,*hold,ingress,next_sequence_-1};
+    }
+    return replay;
+  }
   const auto prepared=state_.prepare_causal(command);
   if (!prepared.recordable())
     return {Grc2GateSubmitStatusV1::Unrecordable,prepared.status(),{}};

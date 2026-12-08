@@ -1,6 +1,8 @@
 #include <gtrader/execution_projection/grc2_route_outbox_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <fcntl.h>
@@ -12,6 +14,23 @@
 
 namespace gtrader::execution_projection {
 namespace {
+std::array<std::uint64_t,24> grc2_route_command_fields(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit) noexcept {
+  const auto& ack=permit.ack();
+  const auto& record=ack.record;
+  const auto& command=record.command;
+  const auto& intent=command.intent;
+  return {plan_id,intent.intent_id,intent.tenant_id,intent.account_id,
+          command.order_id,command.order_revision,command.reservation_id,
+          intent.venue_id,intent.instrument_id,intent.open_quantity_lots,
+          permit.admission().token,static_cast<std::uint8_t>(intent.side),
+          std::bit_cast<std::uint64_t>(intent.limit_price_ticks),
+          record.identity.partition,record.identity.epoch,
+          record.identity.preload_fingerprint,record.sequence,ack.byte_cut,
+          ack.device,ack.inode,ack.frame_crc,ack.prefix_crc,
+          command.risk_command_id,command.oms_command_id};
+}
+
 bool same_intent(const contracts::ExecutionIntentV1& a,
                  const contracts::ExecutionIntentV1& b) noexcept {
   return std::tie(a.intent_id,a.tenant_id,a.account_id,a.book_id,
@@ -386,18 +405,8 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
       promoted ? ems::kGro2PromotedProofVersion :
       live_candidates_ ? ems::kGro2LiveProofVersion : 3;
   auto& f=ready.fields;
-  f[0]=plan_id; f[1]=intent.intent_id; f[2]=intent.tenant_id;
-  f[3]=intent.account_id; f[4]=command.order_id;
-  f[5]=command.order_revision; f[6]=command.reservation_id;
-  f[7]=intent.venue_id; f[8]=intent.instrument_id;
-  f[9]=intent.open_quantity_lots; f[10]=admission.token;
-  f[11]=static_cast<std::uint8_t>(intent.side);
-  f[12]=std::bit_cast<std::uint64_t>(intent.limit_price_ticks);
-  f[13]=record.identity.partition; f[14]=record.identity.epoch;
-  f[15]=record.identity.preload_fingerprint; f[16]=record.sequence;
-  f[17]=ack.byte_cut; f[18]=ack.device; f[19]=ack.inode;
-  f[20]=ack.frame_crc; f[21]=ack.prefix_crc;
-  f[22]=command.risk_command_id; f[23]=command.oms_command_id;
+  const auto command_fields=grc2_route_command_fields(plan_id,permit);
+  std::copy(command_fields.begin(),command_fields.end(),f.begin());
   f[24]=candidate->device; f[25]=candidate->inode;
   f[26]=candidate->record_index; f[27]=candidate->frame_crc;
   f[28]=strategy_sim::candidate_receipt_fingerprint(*candidate);
@@ -590,7 +599,22 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   if (state==PlanStatus::Unavailable) return ems::Gro2ClaimStatusV1::IoError;
   if (!candidate_source_active()) return ems::Gro2ClaimStatusV1::Unavailable;
   if (state==PlanStatus::Missing) return ems::Gro2ClaimStatusV1::Missing;
-  if (state==PlanStatus::Unknown) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
+  if (state==PlanStatus::Unknown) {
+    const auto& fields=first_ready.fields;
+    const auto command_fields=grc2_route_command_fields(plan_id,permit);
+    if (first_ready.version<3 || !fields[26] || fields[26]-1!=candidate_index ||
+        !expected_session || fields[46]!=expected_session ||
+        grc2_path_!=anchor_.journal_path() ||
+        fields[41]!=trading_sim::grc2_path_hash_v1(grc2_path_) ||
+        !std::equal(command_fields.begin(),command_fields.end(),fields.begin()) ||
+        !anchor_.verifies_witnessed_ack(permit.ack()))
+      return ems::Gro2ClaimStatusV1::Unavailable;
+    ems::Gro2RecordV1 current;
+    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+        current.version!=first_ready.version || current.fields!=fields)
+      return ems::Gro2ClaimStatusV1::Unavailable;
+    return ems::Gro2ClaimStatusV1::AlreadyUnknown;
+  }
   const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state) {
     if (persisted.version==ems::kGro2LiveProofVersion && !live_proofs_.contains(plan_id))
       return false;

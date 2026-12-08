@@ -406,6 +406,7 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
       if (result.status==Status::Replay && result.business) {
         current_.business=*result.business;
         current_.replayed=true;
+        current_.replay_reservation=result.replay_reservation;
         finish();
       } else if (result.status==Status::TransportAccepted) {
         phase_=Phase::WaitRisk;

@@ -164,6 +164,8 @@ public:
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_fenced_common_plugin_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session);
+  // An exact retry of a persisted Unknown returns AlreadyUnknown without
+  // publishing a new claim. The session identifies the original route.
   [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
       std::size_t candidate_index,std::uint64_t expected_session,
