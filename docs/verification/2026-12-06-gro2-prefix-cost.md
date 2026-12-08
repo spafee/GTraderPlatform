@@ -700,3 +700,26 @@ history seeding, recovery and worker operations. Their RSS is not owner-only
 memory, and these points do not measure growth during a persistent long-running
 process, network time, physical device reads, or a live trading workload.
 Long-duration growth remains unmeasured.
+
+### 2026-12-08 same-binary Release repeat
+
+The full local candidate at source HEAD
+`ee1a3cb3b78d3b464d2045099b8129606c5d57fa` was independently configured and
+built in Release with AppleClang 21. The same retained-history fixture then ran
+one warm-up and three measured processes at 8,192 pairs / 1,024 archive frames
+and 50,000 pairs / 4,096 frames. Both raw reports are preserved in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-repeat-debug-and-release/`;
+they use the same binary SHA-256 as the prior sample.
+
+| History pairs | Ready service P50 / max ms | Claim service P50 / max ms | Claim rotation P50 / max ms | Claim read bytes | Fixture max RSS P50 / max MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 21.01 / 21.06 | 220.03 / 228.59 | 158.34 / 161.95 | 211,866,064 | 32.03 / 32.16 |
+| 50,000 | 119.09 / 120.43 | 1,262.64 / 1,268.68 | 931.61 / 935.77 | 1,292,853,712 | 122.91 / 122.91 |
+
+P99 and P99.9 are the maximum for these three samples. The 8,192-pair results
+are close to the prior run; the 50,000-pair service and rotation values are
+substantially lower than the earlier sample despite an identical binary SHA.
+The host load, thermal state and cache state were not controlled, so this
+between-run spread is evidence that these short samples are noisy, not evidence
+of a code improvement or a stable latency estimate. They remain isolated
+processes and do not measure persistent-process memory or backlog growth.
