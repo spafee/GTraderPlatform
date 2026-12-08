@@ -1,7 +1,11 @@
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import gro2_persistent_soak
@@ -27,6 +31,45 @@ class ProcessDiskIOTest(unittest.TestCase):
         self.assertEqual(len(counters), 2)
         self.assertTrue(all(isinstance(value, int) and value >= 0
                             for value in counters))
+
+
+@unittest.skipUnless(os.getenv("GTRADER_GRC2_BENCHMARK_BINARY"),
+                     "benchmark fixture binary required")
+class ActiveSegmentGeometryTest(unittest.TestCase):
+    def test_cli_selects_active_segment_capacity_and_reports_rotations(self):
+        with tempfile.TemporaryDirectory() as out:
+            run = subprocess.run(
+                [sys.executable, str(Path(gro2_persistent_soak.__file__)),
+                 "--binary", os.environ["GTRADER_GRC2_BENCHMARK_BINARY"],
+                 "--output-dir", out, "--durations", "1", "2", "--rate", "3",
+                 "--active-segment-frames", "8"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            report = json.loads((Path(out) / "persistent-soak-report.json").read_text())
+            trials = report["trials"]
+            self.assertEqual([trial["active_segment_frames"] for trial in trials], [8, 8])
+            self.assertEqual([trial["archive_segment_frames"] for trial in trials], [1, 1])
+            self.assertEqual([trial["rotations_finished"] for trial in trials], [0, 1])
+            self.assertEqual([trial["gro2_successful_durable_syncs_total"]
+                              for trial in trials], [6, 12])
+
+    def test_reads_final_samples_after_child_exit(self):
+        binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()
+        popen = subprocess.Popen
+
+        def exit_before_reading(args, **kwargs):
+            child = popen(args, **kwargs)
+            if args[0] == str(binary):
+                child.wait(timeout=10)
+            return child
+
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(
+                gro2_persistent_soak.subprocess, "Popen", side_effect=exit_before_reading):
+            report = gro2_persistent_soak.run_trial(
+                binary, Path(out), 1, 2, 0.1, 512 * 1024 * 1024,
+                "test-fixture", "test", active_segment_frames=8)
+            self.assertEqual(report["expected_and_completed_pairs"], 2)
+            self.assertEqual(report["gro2_successful_durable_syncs_total"], 4)
 
 
 if __name__ == "__main__":

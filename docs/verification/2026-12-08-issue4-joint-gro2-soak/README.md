@@ -19,6 +19,14 @@ python3 tools/gro2_persistent_soak.py \
   --revision 173baa8ceb161f7f2521f42faedb6d2c34637b8b
 ```
 
+For an active-segment capacity comparison, use the current checkout's fixture
+and add `--active-segment-frames 64`. Run each capacity in a separate output
+directory. The default active segment is one frame and the archive segment stays
+at one frame across these runs. Both capacities use the same durable frame,
+recovery, and integrity checks. The report records both segment capacities and
+the completed rotation count. The historical measurements below used the
+one-frame active segment.
+
 ## Results
 
 | Planned duration | Completed pairs | Route service P50 / P95 / P99 | First-half to second-half median | Final schedule lag | Peak queue | Final fixture | RSS observed peak | GRO2 pread bytes | GRO2 frame writes / bytes / syncs |
