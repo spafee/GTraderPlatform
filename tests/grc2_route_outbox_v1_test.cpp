@@ -340,7 +340,7 @@ void owner_causal_execution_flow(
     std::span<const strategy_sim::StrategyQuoteCompletionV1>
         additional_candidates={},
     const std::function<void(std::size_t,std::int64_t,std::int64_t,
-        ems::Gro2ReadMetricsV1)>& observe_pair={}) {
+        ems::Gro2ReadMetricsV1,ems::Gro2WriteMetricsV1)>& observe_pair={}) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
   using Tick=runtime::EventLoopTickStatusV1;
@@ -460,6 +460,7 @@ void owner_causal_execution_flow(
         std::this_thread::sleep_until(workload_started+
             std::chrono::milliseconds(g_soak_interval_ms*index));
       ems::reset_gro2_read_metrics_v1();
+      ems::reset_gro2_write_metrics_v1();
       auto command=batched_commands[index];
       if (index==1) command.command.order_revision=1;
       std::optional<CausalSimulationCompletionV1> completion;
@@ -483,7 +484,8 @@ void owner_causal_execution_flow(
         const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now()-workload_started).count();
         observe_pair(index+1,workload_epoch_ms+elapsed,elapsed,
-                     ems::gro2_read_metrics_v1());
+                     ems::gro2_read_metrics_v1(),
+                     ems::gro2_write_metrics_v1());
       }
     }
     assert(loop.completed_commands()==0 &&
@@ -3864,7 +3866,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         pause_worker,pause_observed,pause_ingress_handoff,
         ingress_handoff_entered,scenario,additional_candidates,
         [&](std::size_t completed,std::int64_t utc_ms,std::int64_t elapsed,
-            ems::Gro2ReadMetricsV1 reads) {
+            ems::Gro2ReadMetricsV1 reads,ems::Gro2WriteMetricsV1 writes) {
           std::uint64_t fixture_bytes=0;
           for (const auto& entry:std::filesystem::recursive_directory_iterator(dir))
             if (entry.is_regular_file()) fixture_bytes+=entry.file_size();
@@ -3888,6 +3890,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  claim.owner_end!=zero && claim.published!=zero &&
                  claim.dequeued!=zero && claim.sync_start!=zero &&
                  claim.sync_end!=zero && claim.completed!=zero);
+          assert(writes.bytes_written==2U*ems::Gro2FrameV1{}.size() &&
+                 writes.durable_syncs==2 &&
+                 writes.file_growth_bytes==2U*ems::Gro2FrameV1{}.size() &&
+                 writes.measurement_errors==0);
           const auto ns=[](RouteClock::duration duration) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
           };
@@ -3900,6 +3906,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"logical_route_offset_bytes\":%llu,"
               "\"route_frame_bytes_appended\":%llu,"
               "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
+              "\"gro2_frame_bytes\":%zu,"
+              "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
+              "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
+              "\"gro2_write_measurement_errors\":%llu,"
               "\"ready_queue_ns\":%lld,\"ready_service_ns\":%lld,"
               "\"ready_fsync_ns\":%lld,\"claim_queue_ns\":%lld,"
               "\"claim_service_ns\":%lld,\"claim_fsync_ns\":%lld}\n",
@@ -3913,6 +3923,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(route_frame_bytes),
               static_cast<unsigned long long>(reads.pread_calls),
               static_cast<unsigned long long>(reads.bytes_returned),
+              ems::Gro2FrameV1{}.size(),
+              static_cast<unsigned long long>(writes.write_calls),
+              static_cast<unsigned long long>(writes.bytes_written),
+              static_cast<unsigned long long>(writes.durable_syncs),
+              static_cast<unsigned long long>(writes.file_growth_bytes),
+              static_cast<unsigned long long>(writes.measurement_errors),
               static_cast<long long>(ns(ready.dequeued-ready.published)),
               static_cast<long long>(ns(ready.completed-ready.dequeued)),
               static_cast<long long>(ns(ready.sync_end-ready.sync_start)),
