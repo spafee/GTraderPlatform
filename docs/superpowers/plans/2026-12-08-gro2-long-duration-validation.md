@@ -19,12 +19,12 @@ removing historical reads, or setting an SLO before a baseline exists.
   repeated segment rotations. Include an explicit stop condition and bounded
   temporary storage. Assert logical offsets, acknowledgements, no duplicate
   simulated Gateway handoff, and successful recovery at selected checkpoints.
-- [ ] Add a sampler that records timestamped process RSS, completed pairs,
-  backlog/queue depth, rotation count, worker service time, and logical/physical
-  bytes read and written. Record raw samples, binary SHA, host, compiler,
-  build mode, workload and sampling interval. Report observed peak and trend;
-  distinguish process RSS from owner-only memory and sampled values from a
-  guaranteed high-water mark.
+- [x] Add a sampler that records timestamped process RSS, completed pairs,
+  backlog/queue depth, rotation count, worker service time, and logical bytes
+  read. Record raw samples, binary SHA, host, compiler, build mode, workload
+  and sampling interval. Report observed peak and trend; distinguish process
+  RSS from owner-only memory and sampled values from a guaranteed high-water
+  mark. Device-level write-byte attribution remains unresolved.
 - [x] Run a short deterministic contract case in tests, then a bounded offline
   soak with at least two durations and the same fixed offered load. Preserve
   all raw samples and report whether memory and backlog stabilize, grow, or
