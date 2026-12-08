@@ -288,8 +288,16 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
             ),
         )
     elif scenario == "route-retained-history":
+        report["latency_ns"] = {
+            field: latencies[field] for field in RETAINED_ROUTE_HISTORY_FIELDS
+        }
+        report["metrics"] = {
+            field: latencies[field] for field in RETAINED_ROUTE_HISTORY_METRIC_FIELDS
+        }
+        report["samples"] = samples
+        del report["samples_ns"]
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v3",
+            schema="gtrader-grc2-retained-route-history-benchmark-v4",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,

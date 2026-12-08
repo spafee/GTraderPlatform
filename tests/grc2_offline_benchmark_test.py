@@ -274,17 +274,20 @@ class BenchmarkContractTest(unittest.TestCase):
             scenario="route-retained-history", history_pairs=256,
             archive_segment_frames=128,
         )
-        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v1")
+        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v4")
         self.assertEqual(report["archived_frames"], 514)
         self.assertEqual(report["archive_segment_frames"], 128)
         self.assertEqual(report["active_segment_frames"], 4)
         self.assertEqual(report["temporary_directory"], "/tmp")
         self.assertEqual(report["measured_runs"], 2)
         self.assertGreater(report["worker_service_equivalent_pairs_per_second"], 0)
-        for sample in report["samples_ns"]:
+        self.assertIn("fixture_maxrss_bytes", report["metrics"])
+        self.assertNotIn("fixture_maxrss_bytes", report["latency_ns"])
+        for sample in report["samples"]:
             self.assertGreater(sample["claim_rotation"], 0)
             self.assertLessEqual(sample["claim_rotation"] + sample["claim_fsync"],
                                  sample["claim_service"])
+            self.assertGreater(sample["fixture_maxrss_bytes"], 0)
 
 
 if __name__ == "__main__":
