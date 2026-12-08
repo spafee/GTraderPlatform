@@ -535,13 +535,15 @@ void owner_causal_execution_flow(
     return;
   }
   pause_worker.store(true,std::memory_order_release);
+  // Confirm the worker pause before the owner can enqueue the first request.
   const auto paused=wait_for<bool>([&]() -> std::optional<bool> {
     if (pause_observed.load(std::memory_order_acquire)) return true;
-    const auto status=tick_without_allocations().status;
-    assert(status!=Tick::Stopped && status!=Tick::Faulted);
     return std::nullopt;
   });
-  assert(paused && !projection.applied_cut() && !loop.last_completion() &&
+  assert(paused);
+  const auto paused_status=tick_without_allocations().status;
+  assert(paused_status!=Tick::Stopped && paused_status!=Tick::Faulted);
+  assert(!projection.applied_cut() && !loop.last_completion() &&
          state.position_lots(1,10,99)==0 && state.reserved_lots({1,10,99})==0);
   pause_worker.store(false,std::memory_order_release);
 
