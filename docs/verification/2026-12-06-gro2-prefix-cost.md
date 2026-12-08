@@ -514,3 +514,28 @@ active cut. The recovered claim attempt is unavailable with an active
 Gateway session, the Ingress prefix and settlement still contain only the
 original fill, and the unconfirmed order retains its reservation. This case
 exercises a local process failure on a running host.
+### 2026-12-08 extended retained-segment sample
+
+On Apple M2 / macOS 26.7.3 with the Release binary built at
+`5a7d046e74c61ba22b532e69cd571d2744758a71`, the sampler was extended to
+1,000 measured samples per layout. Both use 512
+history pairs (1,024 synthetic frames plus two retained route frames), the
+same four-frame active segment, and two warm-up runs. Only archive segment
+capacity changes. Raw reports are preserved in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-release/`.
+
+| Archive frames | Claim service P50/P99/P99.9 ms | Claim rotation P50/P99/P99.9 ms | Claim fsync P50/P99/P99.9 ms | Ready service P50/P99/P99.9 ms | Measured wall s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 135.283 / 221.468 / 259.673 | 80.570 / 132.155 / 172.984 | 0.044 / 0.265 / 0.313 | 18.872 / 35.299 / 40.067 | 629.68 |
+| 128 | 25.007 / 65.657 / 210.941 | 15.756 / 37.939 / 123.199 | 0.032 / 0.106 / 0.526 | 2.805 / 6.681 / 30.921 | 141.18 |
+
+The measured Claim rotation and Claim fsync intervals are disjoint parts of
+Claim worker service. Queue, worker service, append fsync and rotation are
+reported separately; there is no standalone owner-compute, network or memory
+high-water metric in this fixture. Each sample seeds and recovers a fresh
+fixture, outside the phase intervals. The two layouts were run sequentially,
+not interleaved; the raw reports retain host load and child CPU metadata, and
+those loads varied during the runs. Treat the lower 128-frame medians as a
+same-host diagnostic, not a controlled SLO comparison. The p99.9 values use
+nearest-rank over 1,000 samples rather than the maximum of a small sample.
+No WAL validation, Unknown, or ACK behavior changed for this measurement.
