@@ -53,14 +53,19 @@ bool seed_history(const std::filesystem::path& path,std::uint64_t pairs) {
   return synced && closed;
 }
 
-void report(std::string_view phase,std::vector<std::uint64_t>& samples) {
+void report(std::string_view phase,std::vector<std::uint64_t>& samples,
+            const Gro2ReadMetricsV1* reads=nullptr) {
   std::sort(samples.begin(),samples.end());
   const auto at=[&](std::size_t numerator) {
     return samples[(samples.size()*numerator-1)/1000];
   };
   std::cout<<"phase="<<phase<<" samples="<<samples.size()
            <<" p50_ns="<<at(500)<<" p99_ns="<<at(990)
-           <<" p999_ns="<<at(999)<<" max_ns="<<samples.back()<<'\n';
+           <<" p999_ns="<<at(999)<<" max_ns="<<samples.back();
+  if (reads)
+    std::cout<<" pread_calls_total="<<reads->pread_calls
+             <<" pread_bytes_total="<<reads->bytes_returned;
+  std::cout<<'\n';
 }
 
 int measure_fixed(const std::filesystem::path& path,std::uint64_t pairs,
@@ -80,31 +85,39 @@ int measure_fixed(const std::filesystem::path& path,std::uint64_t pairs,
   std::vector<std::uint64_t> scan,ready,unknown,ready_sync,unknown_sync;
   for (auto* samples:{&scan,&ready,&unknown,&ready_sync,&unknown_sync})
     samples->reserve(sample_count);
+  reset_gro2_read_metrics_v1();
   for (std::uint64_t i=0;i<sample_count;++i) {
     const auto start=Clock::now();
     if (!wal.healthy()) return 1;
     scan.push_back(elapsed_ns(start));
   }
+  const auto scan_reads=gro2_read_metrics_v1();
+  reset_gro2_read_metrics_v1();
   for (std::uint64_t id=pairs+1;id<=pairs+sample_count;++id) {
     const auto record=ready_record(id);
     const auto ready_start=Clock::now();
     if (wal.append_ready(record)!=Gro2ReadyStatusV1::Appended) return 1;
     ready.push_back(elapsed_ns(ready_start));
     ready_sync.push_back(sync_ns);
+  }
+  const auto ready_reads=gro2_read_metrics_v1();
+  reset_gro2_read_metrics_v1();
+  for (std::uint64_t id=pairs+1;id<=pairs+sample_count;++id) {
     const auto unknown_start=Clock::now();
     if (wal.append_unknown(id)!=Gro2UnknownStatusV1::Appended) return 1;
     unknown.push_back(elapsed_ns(unknown_start));
     unknown_sync.push_back(sync_ns);
   }
+  const auto unknown_reads=gro2_read_metrics_v1();
   std::cout<<"seed_pairs="<<pairs<<" seed_frames="<<2*pairs
            <<" frame_bytes="<<Gro2FrameV1{}.size()
            <<" verified_bytes_per_fixed_scan="<<seeded_bytes
            <<" reopen_ns="<<reopen_ns
            <<" final_file_bytes="<<std::filesystem::file_size(path)<<'\n';
-  report("fixed_prefix_validation",scan);
-  report("ready_append",ready);
+  report("fixed_prefix_validation",scan,&scan_reads);
+  report("ready_append",ready,&ready_reads);
   report("ready_fsync",ready_sync);
-  report("unknown_append",unknown);
+  report("unknown_append",unknown,&unknown_reads);
   report("unknown_fsync",unknown_sync);
   return 0;
 }

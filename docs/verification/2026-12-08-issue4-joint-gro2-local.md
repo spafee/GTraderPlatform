@@ -1,5 +1,9 @@
 # Issue #4 local GRO2 joint-candidate verification
 
+> Follow-up read metrics, repeated fixed-history sweep, and Debug/Release CTest
+> evidence are in
+> [the instrumented GRO2 sweep](2026-12-08-gro2-prefix-cost-instrumented-sweep.md).
+
 This integration candidate combines PR #301's extended GRO2 soak and process
 I/O reporting, PR #297's retained-generation recovery/crash proof, PR #299's
 corrected nearest-rank cost reporting, and PR #300/#303's recovered-trade

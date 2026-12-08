@@ -64,8 +64,10 @@ jobs:
       - name: Offline GRC2 latency sampler tests
         env:
           GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test
+          GTRADER_GRO2_PREFIX_COST_BINARY: build/gtrader_gro2_prefix_cost
         run: |
           python3 tests/grc2_offline_benchmark_test.py
+          python3 tests/gro2_prefix_cost_cli_test.py --binary "$GTRADER_GRO2_PREFIX_COST_BINARY"
           python3 tools/benchmark_grc2_offline.py --binary build/gtrader_grc2_route_outbox_v1_test --warmup 1 --runs 8 --output "${RUNNER_TEMP}/grc2-offline-smoke.json"
           python3 tests/spsc_migration_benchmark_test.py
           python3 tools/benchmark_spsc_migration.py --binary build/gtrader_spsc_migration_benchmark --scenario bridge --capacity 2 --iterations 1000 --warmup 1 --runs 8 --compiler "${{ runner.os }} CMake default" --build-type "${{ matrix.build_type }}" --build-flags "CMAKE_BUILD_TYPE=${{ matrix.build_type }}" --source-revision "${GITHUB_SHA}" --output "${RUNNER_TEMP}/spsc-bridge-smoke.json"
