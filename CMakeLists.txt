@@ -292,6 +292,10 @@ target_include_directories(gtrader_execution_projection_sim PUBLIC
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
   gtrader_gateway_sim gtrader_execution_ingress gtrader_execution_flow
   gtrader_trading_sim)
+if(BUILD_TESTING)
+  target_compile_definitions(gtrader_execution_projection_sim PRIVATE
+    GTRADER_GRO2_READ_METRICS_TESTING)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_execution_projection_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)

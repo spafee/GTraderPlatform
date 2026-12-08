@@ -35,8 +35,9 @@ ROUTE_HISTORY_SAMPLE = re.compile(
     + "".join(rf" {field}=(\d+)" for field in ROUTE_HISTORY_FIELDS)
 )
 RETAINED_ROUTE_HISTORY_FIELDS = (
-    "ready_queue", "ready_service", "ready_fsync",
-    "claim_queue", "claim_service", "claim_fsync", "claim_rotation",
+    "ready_owner_submit", "ready_queue", "ready_service", "ready_fsync",
+    "claim_owner_submit", "claim_queue", "claim_service", "claim_fsync",
+    "claim_rotation",
 )
 RETAINED_ROUTE_HISTORY_METRIC_FIELDS = (
     "ready_gro2_pread_calls", "ready_gro2_bytes",
@@ -47,9 +48,10 @@ RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
     r" retained_history_bytes=(\d+) retained_archive_segments=(\d+)"
     r" fixture_maxrss_bytes=(\d+)"
     r" ready_gro2_pread_calls=(\d+) ready_gro2_bytes=(\d+)"
-    r" ready_queue=(\d+) ready_service=(\d+) ready_fsync=(\d+)"
+    r" ready_owner_submit=(\d+) ready_queue=(\d+) ready_service=(\d+) ready_fsync=(\d+)"
     r" claim_gro2_pread_calls=(\d+) claim_gro2_bytes=(\d+)"
-    r" claim_queue=(\d+) claim_service=(\d+) claim_fsync=(\d+) claim_rotation=(\d+)"
+    r" claim_owner_submit=(\d+) claim_queue=(\d+) claim_service=(\d+)"
+    r" claim_fsync=(\d+) claim_rotation=(\d+)"
 )
 RISK_PHASES = {
     "fill": (
@@ -113,8 +115,8 @@ def parse_retained_route_history_sample(
         "fixture_maxrss_bytes": int(match[5]),
         "ready_gro2_pread_calls": int(match[6]),
         "ready_gro2_bytes": int(match[7]),
-        "claim_gro2_pread_calls": int(match[11]),
-        "claim_gro2_bytes": int(match[12]),
+        "claim_gro2_pread_calls": int(match[12]),
+        "claim_gro2_bytes": int(match[13]),
     }
     if (sample["retained_history_bytes"] != expected_bytes or
             sample["retained_archive_segments"] != expected_segments):
@@ -123,14 +125,16 @@ def parse_retained_route_history_sample(
             sample["claim_gro2_bytes"] < expected_bytes):
         raise ValueError("Ready and Claim reads must cover the retained history prefix")
     sample.update({
-        "ready_queue": int(match[8]), "ready_service": int(match[9]),
-        "ready_fsync": int(match[10]), "claim_queue": int(match[13]),
-        "claim_service": int(match[14]), "claim_fsync": int(match[15]),
-        "claim_rotation": int(match[16]),
+        "ready_owner_submit": int(match[8]), "ready_queue": int(match[9]),
+        "ready_service": int(match[10]), "ready_fsync": int(match[11]),
+        "claim_owner_submit": int(match[14]), "claim_queue": int(match[15]),
+        "claim_service": int(match[16]), "claim_fsync": int(match[17]),
+        "claim_rotation": int(match[18]),
     })
     if (sample["fixture_maxrss_bytes"] <= 0
             or sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
             or sample["claim_gro2_pread_calls"] <= 0 or sample["claim_gro2_bytes"] <= 0
+            or sample["ready_owner_submit"] <= 0 or sample["claim_owner_submit"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
             or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]):
