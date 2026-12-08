@@ -69,6 +69,10 @@ struct PartitionStorageUnresolvedV1 {
       PartitionStorageRequestKindV1::EconomicIngress};
   std::uint64_t request_id{};
 };
+struct PartitionStorageQueueSnapshotV1 {
+  std::size_t requests{},completions{};
+  bool faulted{};
+};
 enum class PartitionRouteTimingStageV1 : std::uint8_t {
   RequestPublishing,RequestDequeued,WalSyncStarted,WalSyncFinished,CompletionPublishing,
   RotationStarted,RotationFinished
@@ -436,6 +440,16 @@ public:
   recovered_grc2() const noexcept;
   [[nodiscard]] std::span<const PartitionStorageUnresolvedV1>
   unresolved() const noexcept;
+  // Read-only approximate SPSC ring depths for diagnostics. Concurrent
+  // snapshots may observe adjacent ring states and are not synchronization.
+  [[nodiscard]] PartitionStorageQueueSnapshotV1 queue_snapshot() const noexcept {
+    const auto request_head=request_head_.load(std::memory_order_acquire);
+    const auto request_tail=request_tail_.load(std::memory_order_acquire);
+    const auto completion_head=completion_head_.load(std::memory_order_acquire);
+    const auto completion_tail=completion_tail_.load(std::memory_order_acquire);
+    return {static_cast<std::size_t>(request_head-request_tail),
+            static_cast<std::size_t>(completion_head-completion_tail),faulted()};
+  }
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);
   }

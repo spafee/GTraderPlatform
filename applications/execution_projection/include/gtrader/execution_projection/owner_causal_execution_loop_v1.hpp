@@ -59,8 +59,9 @@ struct CausalExecutionHostCallbacksV1 {
 };
 
 // In a fresh offline partition the supplied source event establishes the
-// first non-economic cut. After CausalRecoveryV1 has restored an existing
-// source cut, pass std::nullopt to continue from the restored cut.
+// first non-economic cut. Pass std::nullopt when continuing from an already
+// applied source cut on the bound storage/projection owner thread, including
+// after recovery or after a drained bounded owner adapter.
 // Commands reference a recorded QD1 candidate and carry its fresh proof with
 // live storage. Storage checks durable provenance and owns journal writes. Bind worker endpoints and initialize or recover the
 // gate before binding the loop. It exclusively consumes storage and Gateway
