@@ -566,12 +566,12 @@ same-host diagnostic: the six cells ran sequentially under variable host load,
 and the 30-second fixture timeout rules out very large histories with this
 harness. The verified archive receipt records the logical history byte cut
 and archive segment count; these geometry values are emitted per sample by
-retained-route sampler schema v2. They describe the verification scope, not
-bytes actually returned by kernel read calls. This worker fixture still has
-no GRO2-specific syscall byte counter, owner-compute/network interval, or
-per-process memory high-water. The matrix therefore does not complete the
-full Issue #4 measurement request or establish a controlled performance
-target.
+retained-route sampler schema v2. They describe the verification scope. At
+the time of this first matrix there was no GRO2-specific syscall byte counter
+or per-process memory high-water; both were added and measured in follow-up
+sections below. Owner-compute/network intervals and long-duration growth
+remain outside this matrix, which does not complete the full Issue #4
+measurement request or establish a controlled performance target.
 
 ### 2026-12-08 GRO2 `pread` counts by retained segment layout
 
@@ -608,3 +608,34 @@ measure cache misses or device reads. Raw reports are stored in
 `artifacts/gro2-retained-segment-sweep/2026-12-08-read-metrics/`; their timing
 includes the test-only atomic counter check, so compare timing with the earlier
 uninstrumented matrix only as diagnostic, not as a controlled regression.
+
+### 2026-12-08 retained-route fixture process memory
+
+The fixture also records `getrusage(RUSAGE_SELF).ru_maxrss` at the end of each
+isolated process and normalizes it to bytes (Darwin reports bytes; Linux
+reports KiB). This is the high-water mark for the complete fixture process,
+including archive seeding, route setup, recovery, and worker operations. It is
+not an isolated owner/worker allocation measurement. The 2026-12-08 Release
+run used 100 samples and two warm-ups per geometry; the table reports nearest
+rank P50/P99/P99.9 MiB, where P99.9 selects the maximum of 100 observations.
+The reports identify Darwin 25.6.0/arm64/eight logical CPUs and binary SHA-256
+`bd4a0aa195bbf286ddb2f3e0c2ddead6f21d35d4d14ed5caa13aff0bf2abcaa4`.
+Raw samples are in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-read-memory-metrics/`.
+The retained-route report schema is v3 and carries this value beside the
+v2 GRO2 read counters for each fixture process.
+
+| History pairs | Archive frames | Fixture process max RSS P50/P99/P99.9 MiB |
+| ---: | ---: | ---: |
+| 128 | 4 | 8.52 / 8.58 / 8.67 |
+| 128 | 128 | 8.50 / 8.58 / 8.67 |
+| 512 | 4 | 9.77 / 9.86 / 9.88 |
+| 512 | 128 | 9.58 / 9.70 / 9.70 |
+| 2,048 | 4 | 14.08 / 14.36 / 14.42 |
+| 2,048 | 128 | 14.03 / 14.09 / 14.12 |
+
+Peak RSS increases with seeded history in this fixture. The small differences
+between segment capacities are not a worker-only memory comparison: setup and
+recovery allocations are included and the layouts were run sequentially. This
+adds process-level memory evidence to Issue #4, while owner-only memory
+attribution and long-duration growth remain unmeasured.
