@@ -1615,6 +1615,37 @@ std::optional<Gro2ContinuationManifestSelectionV1> Gro2ContinuationManifestV1::l
 
 bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
     const std::function<bool(std::size_t)>& allow_successor) {
+  std::optional<Gro2ContinuationCutStoreV1> store;
+  std::optional<Gro2WalV1> wal;
+  return recover_rotation(allow_successor,store,wal);
+}
+
+bool Gro2ContinuationManifestV1::recover_rotated_writer(
+    std::optional<Gro2ContinuationCutStoreV1>& store,std::optional<Gro2WalV1>& wal,
+    std::function<int(int)> sync,const std::function<bool(std::size_t)>& allow_successor) {
+  if (store || wal) return false;
+  try {
+    if (recover_rotation(allow_successor,store,wal) && wal) {
+      // Publication has already verified and retained this exact empty cut.
+      if (sync) wal->sync_=std::move(sync);
+      wal->retain_cut_=[slot=&store,expected=selection_.store](const Gro2ContinuationCutV1& cut) {
+        return *slot && same_manifest_store((*slot)->receipt_,expected) &&
+               (*slot)->retain(cut);
+      };
+      return true;
+    }
+  } catch (...) {
+    // Leave no usable writer or cut-store lease after an incomplete handoff.
+  }
+  wal.reset();
+  store.reset();
+  return false;
+}
+
+bool Gro2ContinuationManifestV1::recover_rotation(
+    const std::function<bool(std::size_t)>& allow_successor,
+    std::optional<Gro2ContinuationCutStoreV1>& next_store,
+    std::optional<Gro2WalV1>& next_wal) {
   if (!healthy()) return false;
   const auto& chain=selection_.chain;
   const auto& source=chain.retirement.snapshot.source_path;
@@ -1638,8 +1669,8 @@ bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
     if (errno!=ENOENT) return false;
     if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return false;
   }
-  Gro2WalV1 wal(successor,wal_exists ? Gro2WalOpenModeV1::RecoverExisting :
-                                     Gro2WalOpenModeV1::CreateNew);
+  auto& wal=next_wal.emplace(successor,wal_exists ? Gro2WalOpenModeV1::RecoverExisting :
+                                                  Gro2WalOpenModeV1::CreateNew);
   const auto cut=wal.capture_continuation_cut();
   if (!cut || cut->active.byte_cut!=0) return false;
   std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
@@ -1652,14 +1683,14 @@ bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
     receipt=publish_verified_continuation_cut_store(cut_path,wal,*cut);
   }
   if (!receipt || !can_advance(*sealed,*receipt)) return false;
-  Gro2ContinuationCutStoreV1 next_store(*receipt);
+  auto& retained=next_store.emplace(*receipt);
   if (cut_exists) {
     // Only a verified staged store can be made durable by this handoff.
-    const auto retained=next_store.latest();
-    if (!retained || !same_cut(*retained,*cut) || !sync_parent(cut_path)) return false;
+    const auto latest=retained.latest();
+    if (!latest || !same_cut(*latest,*cut) || !sync_parent(cut_path)) return false;
   }
   return commit_successor({std::move(successor),std::move(*receipt)},
-                          previous_store,next_store,wal);
+                          previous_store,retained,wal);
 }
 
 bool Gro2ContinuationManifestV1::can_advance(const Gro2SealedContinuationV1& sealed,

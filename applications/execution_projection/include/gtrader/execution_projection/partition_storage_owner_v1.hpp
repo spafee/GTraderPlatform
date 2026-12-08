@@ -97,6 +97,10 @@ struct PartitionStorageHooksV1 {
   void* route_timing_context{};
   void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,
                        PartitionRouteTimingStageV1) noexcept{};
+  // Offline process-failure injection after verified Unknown retention and
+  // before the reserved Gateway entry becomes visible to its consumer.
+  std::atomic<bool>* pause_before_gateway_publish{};
+  std::atomic<bool>* gateway_publication_entered{};
 };
 // Use the original retirement with either an explicit cut store and sealed
 // chain or an independently retained manifest receipt.

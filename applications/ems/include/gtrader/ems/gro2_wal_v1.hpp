@@ -235,6 +235,7 @@ class Gro2WalV1 {
       const Gro2SplitSnapshotV1&,Gro2WalV1&);
   friend std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
       const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
+  friend class Gro2ContinuationManifestV1;
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
@@ -315,6 +316,7 @@ class Gro2ContinuationCutStoreV1 {
   pid_t owner_pid_{};
   bool failed_{};
   [[nodiscard]] bool bytes_match() const noexcept;
+  friend class Gro2ContinuationManifestV1;
 public:
   explicit Gro2ContinuationCutStoreV1(Gro2ContinuationCutStoreReceiptV1 receipt);
   ~Gro2ContinuationCutStoreV1();
@@ -372,6 +374,10 @@ class Gro2ContinuationManifestV1 {
   [[nodiscard]] bool commit_successor(Gro2ContinuationManifestSelectionV1 updated,
       const Gro2ContinuationCutStoreV1& previous_store,
       const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal);
+  [[nodiscard]] bool recover_rotation(
+      const std::function<bool(std::size_t)>& allow_successor,
+      std::optional<Gro2ContinuationCutStoreV1>& next_store,
+      std::optional<Gro2WalV1>& next_wal);
 public:
   Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
                             Gro2WriterRetirementV1 retirement);
@@ -387,6 +393,17 @@ public:
   // may be recovered only with an exact empty WAL and cut store. The
   // caller may reject a successor index reserved by another authority.
   [[nodiscard]] bool recover_interrupted_rotation(
+      const std::function<bool(std::size_t)>& allow_successor={});
+  // Complete a pending rotation and continue using the verified successor.
+  // Both slots must be empty on entry. A successful handoff keeps both
+  // leases held, and each subsequent append retains its cut in the store.
+  // Keep the store slot at a stable address until the WAL is closed. The
+  // binding is to the manifest-selected store receipt. The optional sync
+  // hook applies to subsequent writer operations. The caller may reject a
+  // successor index reserved by another authority.
+  [[nodiscard]] bool recover_rotated_writer(
+      std::optional<Gro2ContinuationCutStoreV1>& store,std::optional<Gro2WalV1>& wal,
+      std::function<int(int)> sync={},
       const std::function<bool(std::size_t)>& allow_successor={});
   // Publish a verified sealed predecessor and fresh empty successor.
   // Close both cut stores and the WAL before advancing. Repeating the current

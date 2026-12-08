@@ -1202,6 +1202,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               wiring.gro2_path,config_.grc2_path,ingress,*anchor,
               *route_reference,*route_decisions,manifest_,registry_,wal_mode,route_sync);
       }
+      route_outbox->pause_before_gateway_publish_=config_.hooks.pause_before_gateway_publish;
+      route_outbox->entered_before_gateway_publish_=config_.hooks.gateway_publication_entered;
       if (!route_outbox->healthy() || !cut_store_current() ||
           !route_outbox->read_recovery_history()) {
         start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
@@ -1516,12 +1518,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       route_outbox->wal_.reset();
       route_cut_store.reset();
 
-      if (!route_generation_manifest->recover_interrupted_rotation()) return false;
+      if (!route_generation_manifest->recover_rotated_writer(
+              route_cut_store,route_outbox->wal_,route_sync,next_retained_paths_valid)) return false;
       auto selected=route_generation_manifest->latest();
-      if (!selected || selected->chain.sealed.size()!=active_generation+1) return false;
-      auto writer=open_retained(std::move(*selected));
-      if (!writer) return false;
-      route_outbox->wal_.emplace(std::move(*writer),route_sync);
+      if (!selected || selected->chain.sealed.size()!=active_generation+1 ||
+          selected->store.path!=next_cut) return false;
+      active_generation=selected->chain.sealed.size();
+      active_cut_path=std::move(selected->store.path);
       if (!retained_route_current()) return false;
       if (active_route_authority_index) {
         const auto index=*active_route_authority_index;

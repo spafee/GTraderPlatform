@@ -143,13 +143,18 @@ recovery rejects it. Restore the journal, replay the earlier fill and stale
 command against unchanged Ingress, GRC2, and GRO2 bytes, then record one new
 simulated fill and recover both fills from the resulting journals.
 
-Repeat the same restart after sealing the original route history and
-publishing a retained manifest and active cut. Removing the active cut store
-must leave Execution admission closed while Strategy continues on its original
-ticket. After restoring it, both replays must preserve the archived and active
-history byte for byte. Give the active segment space for one frame so a new
-simulated fill forces a rollover between its Ready and Unknown frames. Verify
-both plans' logical offsets and original WAL identity across the rollover.
+Repeat the restart with a retained manifest, two sealed continuations, and
+a full active segment. Test two faults separately. Withhold the selected
+cut store, then substitute different canonically encoded bytes in the oldest
+sealed continuation at the same file identity. Both attempts leave Execution
+admission closed while Strategy continues on its original ticket. Restore
+the fixture and replay both commands with no Gateway handoff or change to
+the existing journal bytes.
+
+The next simulated fill forces one rollover before its Ready and another
+before its Unknown. Verify the four consecutive sealed generations and the
+selected active cut, the original and new fills' logical offsets and original
+WAL identity, and the unchanged bytes of the earlier route history.
 
 Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
