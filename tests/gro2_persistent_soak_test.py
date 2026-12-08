@@ -36,7 +36,7 @@ class ProcessDiskIOTest(unittest.TestCase):
 @unittest.skipUnless(os.getenv("GTRADER_GRC2_BENCHMARK_BINARY"),
                      "benchmark fixture binary required")
 class ActiveSegmentGeometryTest(unittest.TestCase):
-    def test_cli_selects_active_segment_capacity_and_reports_rotations(self):
+    def test_cli_reports_segment_geometry_and_run_totals(self):
         with tempfile.TemporaryDirectory() as out:
             run = subprocess.run(
                 [sys.executable, str(Path(gro2_persistent_soak.__file__)),
@@ -52,6 +52,16 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
             self.assertEqual([trial["rotations_finished"] for trial in trials], [0, 1])
             self.assertEqual([trial["gro2_successful_durable_syncs_total"]
                               for trial in trials], [6, 12])
+            for trial in trials:
+                with self.subTest(duration=trial["duration_seconds"]):
+                    rows = [json.loads(line) for line in
+                            Path(trial["raw_samples"]).read_text().splitlines()]
+                    pair_samples = [row for row in rows if row["type"] == "sample"]
+                    self.assertGreater(len(pair_samples), 1)
+                    self.assertEqual(trial["gro2_pread_calls_total"],
+                                     sum(row["gro2_pread_calls"] for row in pair_samples))
+                    self.assertEqual(trial["gro2_pread_bytes_total"],
+                                     sum(row["gro2_bytes_read"] for row in pair_samples))
 
     def test_reads_final_samples_after_child_exit(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()

@@ -28,9 +28,10 @@ read as a stable tail estimate.
 The 60-second run wrote 48,480 active GRO2 frame bytes over 120 successful
 frame syncs. The 300-second run wrote 242,400 bytes over 600 syncs. In both
 runs, successful frame bytes equalled active-file growth and measurement
-errors were zero. GRO2 read counters reached 1,099,916 and 5,239,436 bytes,
-respectively. These counts describe the sampled WAL worker path, not total
-filesystem or device I/O.
+errors were zero. Summing the per-pair GRO2 reads gives 35,445,124 and
+798,237,124 bytes across the two runs, respectively. The largest single-pair
+reads were 1,099,916 and 5,239,436 bytes. These counts cover the sampled WAL
+worker path.
 
 ## Process-accounted disk I/O
 
