@@ -566,7 +566,7 @@ same-host diagnostic: the six cells ran sequentially under variable host load,
 and the 30-second fixture timeout rules out very large histories with this
 harness. The verified archive receipt records the logical history byte cut
 and archive segment count; these geometry values are emitted per sample by
-retained-route sampler schema v2. They describe the verification scope. At
+retained-route sampler schema v3. They describe the verification scope. At
 the time of this first matrix there was no GRO2-specific syscall byte counter
 or per-process memory high-water; both were added and measured in follow-up
 sections below. Owner-compute/network intervals and long-duration growth
@@ -581,7 +581,7 @@ kernel from the Ready request publication through its completion, then
 separately from Claim publication through completion. Other files and
 components are not included. The callback resets the counters at each request
 publication; it does not add a production API or alter WAL/ACK behavior.
-Sampler schema v2 stores per-sample counts and nearest-rank summaries. These
+Sampler schema v3 stores per-sample counts and nearest-rank summaries. These
 are logical syscall bytes returned, not physical device I/O.
 
 The 2026-12-08 Release sweep used the same six history/segment geometries,
@@ -622,8 +622,8 @@ The reports identify Darwin 25.6.0/arm64/eight logical CPUs and binary SHA-256
 `bd4a0aa195bbf286ddb2f3e0c2ddead6f21d35d4d14ed5caa13aff0bf2abcaa4`.
 Raw samples are in
 `artifacts/gro2-retained-segment-sweep/2026-12-08-read-memory-metrics/`.
-The retained-route report schema is v3 and carries this value beside the
-v2 GRO2 read counters for each fixture process.
+The retained-route report schema is v4 and carries this value beside the
+v3 GRO2 read counters for each fixture process.
 
 | History pairs | Archive frames | Fixture process max RSS P50/P99/P99.9 MiB |
 | ---: | ---: | ---: |
