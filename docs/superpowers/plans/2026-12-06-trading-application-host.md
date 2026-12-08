@@ -100,8 +100,8 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   and PR run [47892411333](https://github.com/spafee/GTraderPlatform/actions/runs/47892411333)
   both passed Ubuntu/macOS Debug/Release. The Host PR remains Draft and has no
   formal review.
-- Post-handoff reconciliation is implemented in the current Host evidence
-  worktree (not yet committed at this note): a fixture-supplied simulated
+- Post-handoff reconciliation is implemented in stacked Draft PR #300 at
+  `44b743a8c57617309c05a1fa686d37ac551d9eee`: a fixture-supplied simulated
   TradeReport is bound to the recovered command and consumed by the Host owner.
   The original command replay remains a no-op; report application advances
   source cut to 2, position to 4, and reservation to 0. A subsequent recovery
@@ -109,8 +109,9 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   durable as the no-resend fence. Local Debug and Release CTest each passed
   200/200 on the final permit-bound implementation; the four focused Host/owner
   scenarios also passed in both builds. The independent review found no
-  remaining correctness findings. Formal GitHub review and exact-head CI for
-  this Host change remain pending.
+  remaining correctness findings. PR #300 targets PR #257's branch and remains
+  Draft. Its exact-head Ubuntu/macOS Debug/Release CI is running; formal GitHub
+  review remains pending.
 - GRO2 cost-probe follow-up PR #299 is independently at `99f3f835362217c9384b609fd8ac9cd2f26870a9`.
   Its push run [47892144510](https://github.com/spafee/GTraderPlatform/actions/runs/47892144510)
   passed all four Ubuntu/macOS Debug/Release jobs. The duplicate PR-triggered
