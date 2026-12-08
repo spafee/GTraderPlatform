@@ -426,3 +426,33 @@ occasional multi-microsecond tails. This does not show total owner compute or
 strategy decision cost. Raw v4 reports, including owner timing, worker phases,
 GRO2 `pread` counts/bytes, and fixture RSS, are in
 `artifacts/gro2-retained-segment-sweep/2026-12-08-owner-submit/`.
+
+### 2026-12-08 extended retained-history fixtures
+
+To extend the retained-prefix range beyond 2,048 history pairs, the Release
+`gtrader_grc2_route_outbox_v1_test` binary built from candidate HEAD
+`b8f60da12f40f988e6d70101b863b4dff40c16bc` ran the existing
+`route-retained-history` fixture with one warm-up and three measured fixture
+processes per geometry. The host was Apple M2 / macOS 26.7.3 / AppleClang 21.
+All four reports use binary SHA-256
+`bbad2ca87a2f8d68735539e3b5d8f90fe1b120fdc5e027b5fc8280dd7f253dd2`. The
+sampler retains each raw sample and host metadata in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-long-history/`.
+
+| History pairs | Retained prefix bytes | Archive frame capacity | Archive segments | Ready service P50/P99 ms | Claim service P50/P99 ms | Claim rotation P50/P99 ms | Claim `pread` calls / bytes | Fixture max RSS P50/P99 MiB | Measured wall s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 6,619,944 | 1,024 | 17 | 20.68 / 21.00 | 226.13 / 226.20 | 158.60 / 164.46 | 589 / 211,866,064 | 31.59 / 32.05 | 3.19 |
+| 16,384 | 13,239,080 | 1,024 | 33 | 41.37 / 111.14 | 546.33 / 567.10 | 390.44 / 407.21 | 1,101 / 423,678,416 | 54.19 / 55.18 | 7.28 |
+| 32,768 | 26,477,352 | 4,096 | 17 | 89.38 / 103.54 | 973.58 / 976.14 | 695.53 / 704.11 | 589 / 847,303,120 | 101.23 / 101.24 | 13.71 |
+| 50,000 | 40,400,808 | 4,096 | 25 | 336.46 / 365.05 | 2,753.15 / 2,994.99 | 1,909.31 / 2,064.88 | 845 / 1,292,853,712 | 116.01 / 121.37 | 38.16 |
+
+The table shows substantial growth in logical prefix bytes, worker reads,
+service time and whole-fixture process RSS at these larger histories. Segment
+capacity changes the number of `pread` calls, while the returned byte count
+still grows with retained history. Each geometry has only three samples, so
+nearest-rank P99 and P99.9 select the maximum; the timing values are diagnostic,
+not stable SLO estimates. The fixtures run in fresh processes and include
+history seeding, recovery and worker operations. Their RSS is not owner-only
+memory, and these points do not measure growth during a persistent long-running
+process, network time, physical device reads, or a live trading workload.
+Long-duration growth remains unmeasured.
