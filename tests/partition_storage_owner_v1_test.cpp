@@ -152,6 +152,8 @@ int main() {
     assert(allocation_count==0);
     assert(owner.try_submit_grc2(record(bound))==
            execution_projection::PartitionStorageSubmitStatusV1::Backpressure);
+    const auto queued=owner.queue_snapshot();
+    assert(queued.requests==1 && queued.completions==0 && !queued.faulted);
     owner.stop();
     assert(owner.unresolved().size()==1 &&
            owner.unresolved()[0].request_id==101 &&
@@ -216,16 +218,19 @@ int main() {
     assert(owner.bind_owner());
     assert(owner.try_submit_grc2(record(bound))==
            execution_projection::PartitionStorageSubmitStatusV1::Accepted);
-    std::optional<execution_projection::PartitionStorageCompletionV1> done;
     const auto deadline=std::chrono::steady_clock::now()+
         std::chrono::seconds(5);
-    while (!done && std::chrono::steady_clock::now()<deadline) {
-      done=owner.try_poll();
-      if (!done) std::this_thread::yield();
-    }
+    while (owner.queue_snapshot().completions==0 &&
+           std::chrono::steady_clock::now()<deadline)
+      std::this_thread::yield();
+    const auto ready=owner.queue_snapshot();
+    assert(ready.requests==0 && ready.completions==1 && !ready.faulted);
+    auto done=owner.try_poll();
     assert(done && done->status==
         execution_projection::PartitionStorageCompletionStatusV1::CausalDurable &&
         done->causal_ack && done->causal_ack->record.sequence==1);
+    const auto drained=owner.queue_snapshot();
+    assert(drained.requests==0 && drained.completions==0 && !drained.faulted);
     const runtime::EventEnvelopeV1 event{701,1,70,90,1,0,0,1};
     assert(owner.try_submit_non_economic(event)==
            execution_projection::PartitionStorageSubmitStatusV1::Accepted);
