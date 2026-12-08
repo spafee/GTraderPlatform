@@ -89,3 +89,22 @@ The 2026-12-08 extended retained-history samples cover 8,192 to 50,000 history
 pairs in fresh processes and report whole-fixture maximum RSS. They establish
 history-size scaling for those fixtures only. They do not cover persistent
 process growth, fixed offered load, queue stability, or long-duration behavior.
+
+### Extended persistent history and process I/O follow-up
+
+The same Debug binary was run at 1 Ready/Claim pair per second for 60- and
+300-second offer windows. Both completed their requested pairs, but the
+300-pair run finished 230.57 seconds behind schedule. Pair service median rose
+from 278 ms at 60 pairs to 1.356 s at 300 pairs; the 300-pair second-half
+median was 2.065 s. The queue stayed empty and sampled RSS was classified
+stable within the sampler's tolerance. See
+[`soak-analysis.md`](../../verification/2026-12-08-gro2-extended-soak/soak-analysis.md)
+and its raw JSONL files for P99/P99.9, disk counters, and scope.
+
+The sampler now records process-accounted disk I/O alongside GRO2 active-frame
+write and growth counters, and reports Ready/Claim service, queue, and fsync
+latency separately. Repeated 60/120-second process read counts varied sharply
+while process write counts matched within each duration; those values include
+other fixture files and are not device-layer write-amplification evidence.
+Owner-only and network timings, longer-duration/load repetitions, and direct
+device-layer attribution remain open.
