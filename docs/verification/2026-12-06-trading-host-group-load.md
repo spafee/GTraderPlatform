@@ -20,6 +20,12 @@ python3 -B tools/benchmark_trading_host_group.py \
 
 Set the build and hardware fields to the environment used for the run. The sampler alternates condition order and keeps individual trials, binary SHA-256, and host metadata. It publishes a fresh report only after every trial and its recovery assertions succeed.
 
+## Retained route publication
+
+Run `ctest --test-dir build-runtime-consumer -R '^trading_application_host_group_retained_gro2_backpressure_v1$' --output-on-failure` to exercise the same hot and cold Strategy load with a different Execution pause. The storage Worker has written Unknown to its first retained successor before the pause. The Gateway consumer is also paused so the test can observe whether a claim becomes visible early.
+
+While the Worker is paused, the Execution owner reports backpressure with the original Ingress cut, a four-lot reservation and no position. Both Strategy partitions finish all 72 decisions while the Gateway queue remains empty. After release and drain, the Gateway has consumed exactly one claim and the cut store still holds the bytes observed during the pause. A fresh recovery verifies those retained offsets, one fill and the four-lot position. Resubmitting the commands preserves the recovered outcome.
+
 ## Read the report
 
 - `dispatch_wait_ns` runs from the start of the successful submission attempt through the Owner callback that first observes dispatch. It includes queueing, the dispatch tick, and callback observation.
