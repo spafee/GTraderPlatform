@@ -27,9 +27,21 @@ removing historical reads, or setting an SLO before a baseline exists.
   soak with at least two durations and the same fixed offered load. Preserve
   all raw samples and report whether memory and backlog stabilize, grow, or
   remain inconclusive. Do not infer 7x24 stability from a short soak.
-- [ ] Repeat Debug and Release focused regressions for replay, wrong-session,
-  rotation and correction recovery. Run exact-head Linux/macOS Debug/Release
-  hosted matrices before marking the code change validated.
+- [x] Run complete local Debug and Release regressions covering GRO2 replay,
+  wrong-session, worker rotation, retained Host recovery and correction recovery.
+- [ ] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
+  the code change validated.
+
+### Local validation checkpoint, 2026-12-08
+
+At source HEAD `ee1a3cb3b78d3b464d2045099b8129606c5d57fa`, AppleClang 21 on
+macOS, the complete project configured and built independently in Debug and
+Release. Full CTest passed 208/208 in Debug (166.65 s) and 208/208 in Release
+(101.15 s). The suite includes GRO2 WAL, worker rotation, retained Host Group
+recovery, wrong-session, correction and broader economic recovery regressions.
+This validates the current local snapshot; it does not provide Linux CI,
+installed SDK external-consumer evidence, hosted matrices, or the sustained
+long-run fixture and memory/backlog measurements defined above.
 
 ## Current evidence
 
