@@ -281,6 +281,7 @@ enum class WorkerFlow {
 };
 constexpr std::size_t kPersistentWorkerPairCount=12;
 std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
+std::size_t g_soak_active_segment_frames=1;
 std::uint64_t g_soak_interval_ms{};
 
 class ScheduledCausalOwner {
@@ -3334,7 +3335,7 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
         directory/"soak-prefix.g2p",writer);
     assert(prefix && prefix->cut.byte_cut==2*ems::Gro2FrameV1{}.size());
     const auto archive=ems::publish_gro2_segment_archive_v1(
-        directory/"soak-archive",active_segment_frames,*prefix,writer);
+        directory/"soak-archive",1,*prefix,writer);
     assert(archive);
     const auto split=ems::publish_gro2_split_snapshot_v1(
         directory/"soak-frozen.gro2",*archive,writer,active_segment_frames);
@@ -3848,7 +3849,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     bootstrap.stop();
 
     config.route->continuation=create_soak_route_history(
-        config.route->gro2_path,1);
+        config.route->gro2_path,g_soak_active_segment_frames);
     RouteRotationCounter rotation_counter(g_persistent_worker_pairs);
     config.hooks.route_timing_context=&rotation_counter;
     config.hooks.route_timing=&RouteRotationCounter::observe;
@@ -3908,6 +3909,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"request_depth\":%zu,\"completion_depth\":%zu,"
               "\"unresolved\":%zu,\"rotations_started\":%zu,"
               "\"rotations_finished\":%zu,\"fixture_bytes\":%llu,"
+              "\"active_segment_frames\":%zu,\"archive_segment_frames\":%zu,"
               "\"logical_route_offset_bytes\":%llu,"
               "\"route_frame_bytes_appended\":%llu,"
               "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
@@ -3924,6 +3926,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               rotation_counter.started.load(std::memory_order_relaxed),
               rotation_counter.finished.load(std::memory_order_relaxed),
               static_cast<unsigned long long>(fixture_bytes),
+              continuation.retirement.snapshot.active_segment_frames,
+              continuation.retirement.snapshot.archive.segment_frames,
               static_cast<unsigned long long>(initial_logical_base+route_frame_bytes),
               static_cast<unsigned long long>(route_frame_bytes),
               static_cast<unsigned long long>(reads.pread_calls),
@@ -3945,21 +3949,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(fixture.storage.owner_ready());
     fixture.storage.stop();
     measured_gateway.stop();
+    const auto expected_rotations=(2*g_persistent_worker_pairs-1)/
+        g_soak_active_segment_frames;
     assert(fixture.storage.unresolved().empty() &&
            fixture.state.position_lots(1,10,99)==
                4*g_persistent_worker_pairs &&
            fixture.storage.queue_snapshot().requests==0 &&
            fixture.storage.queue_snapshot().completions==0 &&
            !fixture.storage.queue_snapshot().faulted &&
-           rotation_counter.started.load(std::memory_order_relaxed)>=
-               g_persistent_worker_pairs &&
-           rotation_counter.started.load(std::memory_order_relaxed)==
-               rotation_counter.finished.load(std::memory_order_relaxed));
+           rotation_counter.started.load(std::memory_order_relaxed)==expected_rotations &&
+           rotation_counter.finished.load(std::memory_order_relaxed)==expected_rotations);
     const auto& retained=*fixture.config.route->continuation;
     ems::Gro2ContinuationManifestV1 publication(
         *retained.manifest,retained.retirement);
     const auto selected=publication.latest();
-    assert(selected && selected->chain.sealed.size()>=2);
+    assert(selected && selected->chain.sealed.size()==expected_rotations);
     ems::Gro2ContinuationCutStoreV1 cut_store(selected->store);
     const auto latest=cut_store.latest();
     assert(latest);
@@ -6300,7 +6304,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 int main(int argc,char** argv) {
   const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
   if (mode=="owner-loop-soak") {
-    if (argc!=4) return 2;
+    if (argc!=4 && argc!=5) return 2;
     std::uint64_t duration_seconds{},rate_pairs_per_second{};
     const std::string_view duration_text=argv[2],rate_text=argv[3];
     const auto duration_parse=std::from_chars(duration_text.data(),
@@ -6314,6 +6318,14 @@ int main(int argc,char** argv) {
         duration_seconds==0 || duration_seconds>3600 ||
         rate_pairs_per_second==0 || rate_pairs_per_second>100 ||
         duration_seconds*rate_pairs_per_second>5000) return 2;
+    if (argc==5) {
+      const std::string_view frames=argv[4];
+      const auto geometry=std::from_chars(
+          frames.data(),frames.data()+frames.size(),g_soak_active_segment_frames);
+      if (geometry.ec!=std::errc{} || geometry.ptr!=frames.data()+frames.size() ||
+          g_soak_active_segment_frames==0 || g_soak_active_segment_frames>16'384)
+        return 2;
+    }
     g_persistent_worker_pairs=static_cast<std::size_t>(
         duration_seconds*rate_pairs_per_second);
     g_soak_interval_ms=1000/rate_pairs_per_second;

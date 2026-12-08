@@ -56,7 +56,6 @@ jobs:
             -R '^(strategy_quote_event_loop_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault|group_cross_domain|group_restart|group_execution_recovery|group_retained_gro2_recovery|group_load|group_process_crash)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|gro2_worker_crash_before_gateway_publish_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
       - name: Hot-path trace parser tests
         run: |
-          python3 tests/gro2_persistent_soak_test.py
           python3 tests/grc2_hot_path_trace_parser_test.py
           python3 tests/spsc_hot_path_trace_parser_test.py
           python3 tests/owner_durable_boundary_trace_parser_test.py
@@ -66,6 +65,7 @@ jobs:
           GTRADER_GRC2_BENCHMARK_BINARY: build/gtrader_grc2_route_outbox_v1_test
           GTRADER_GRO2_PREFIX_COST_BINARY: build/gtrader_gro2_prefix_cost
         run: |
+          python3 tests/gro2_persistent_soak_test.py
           python3 tests/grc2_offline_benchmark_test.py
           python3 tests/gro2_prefix_cost_cli_test.py --binary "$GTRADER_GRO2_PREFIX_COST_BINARY"
           python3 tools/benchmark_grc2_offline.py --binary build/gtrader_grc2_route_outbox_v1_test --warmup 1 --runs 8 --output "${RUNNER_TEMP}/grc2-offline-smoke.json"
