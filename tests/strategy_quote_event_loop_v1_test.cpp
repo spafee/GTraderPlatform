@@ -247,6 +247,61 @@ int main() {
   run_hosted_strategy(Mode::CreateNew);
   run_hosted_strategy(Mode::RecoverExisting);
   {
+    using HostStatus=runtime::TradingApplicationStatusV1;
+    using HostExit=runtime::TradingApplicationExitV1;
+    struct FaultReport {
+      std::optional<HostExit> exit;
+      std::optional<StrategyQuoteUnresolvedV1> unresolved;
+    } report;
+    const auto faulted_path=dir/"hosted-fault-recovery.gqd";
+    unsigned syncs{};
+    StrategyQuoteEventLoopV1 faulted(faulted_path,config,reference_path,
+        Mode::CreateNew,cut,2,[&](int fd) {
+          if (syncs++!=1) return ::fsync(fd);
+          errno=EIO;
+          return -1;
+        });
+    runtime::TradingApplicationHostV1 fault_host(1);
+    assert(faulted.register_with(fault_host,{&report,
+        [](void*) noexcept { return true; },
+        [](void* context,HostExit exit,
+           std::optional<StrategyQuoteUnresolvedV1> unresolved) noexcept {
+          auto& result=*static_cast<FaultReport*>(context);
+          result.exit=exit;
+          result.unresolved=unresolved;
+        }})==HostStatus::Ok);
+    assert(fault_host.start()==HostStatus::Ok && faulted.bind_producer());
+    assert(faulted.try_submit(first,105)==Submit::Accepted);
+    std::optional<StrategyQuoteCompletionV1> unresolved_completion;
+    until([&] {
+      runtime::PartitionVisitV1 visit;
+      assert(fault_host.run(std::span(&visit,1)).status==HostStatus::Ok);
+      if (!unresolved_completion) unresolved_completion=faulted.try_take();
+      return unresolved_completion.has_value();
+    });
+    assert(unresolved_completion && unresolved_completion->durability==Durability::Unresolved);
+    runtime::PartitionVisitV1 fault_visit;
+    assert(fault_host.run(std::span(&fault_visit,1)).status==HostStatus::Ok &&
+           fault_visit.tick.status==runtime::EventLoopTickStatusV1::Faulted);
+    assert(fault_host.request_stop()==HostStatus::Ok &&
+           fault_host.state()==runtime::TradingApplicationStateV1::Drained &&
+           fault_host.finish()==HostStatus::PartitionFaulted);
+    assert(report.exit==HostExit::Faulted && report.unresolved &&
+           report.unresolved->first==1 && report.unresolved->last==1);
+  }
+  {
+    StrategyQuoteEventLoopV1 recovered(dir/"hosted-fault-recovery.gqd",
+        config,reference_path,Mode::RecoverExisting,cut,2);
+    assert(recovered.start()==Start::Ready && recovered.recovered_prefix().size()==1 &&
+           recovered.recovered_prefix().front().quote==first);
+    assert(recovered.bind_owner() && recovered.bind_producer());
+    assert(recovered.try_submit(first,999)==Submit::Accepted);
+    const auto replay=take(recovered);
+    assert(replay.durability==Durability::Replay && replay.evaluation_time_ns==105 &&
+           replay.decision.status==QuoteDecisionStatusV1::ReplayCandidate);
+    assert(!recovered.stop());
+  }
+  {
     using Scheduler=runtime::PartitionSchedulerStatusV1;
     using Tick=runtime::EventLoopTickStatusV1;
     const runtime::PartitionKeyV1 hot_key{source.tenant,source.partition};
