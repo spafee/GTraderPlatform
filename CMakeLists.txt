@@ -457,6 +457,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME owner_causal_execution_loop_batched_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-batched)
   add_test(NAME trading_application_host_cross_domain_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted)
   add_test(NAME trading_application_host_group_cross_domain_v1

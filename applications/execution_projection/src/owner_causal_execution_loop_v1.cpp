@@ -129,7 +129,7 @@ bool OwnerCausalExecutionLoopV1::bind_owner() noexcept {
     return false;
   const bool ready=initial_source_event_
       ? gate_.ready_for(storage_,projection_) && !projection_.applied_cut()
-      : gate_.ready_from_recovered_source(storage_,projection_);
+      : gate_.ready_from_applied_source(storage_,projection_);
   return ready && trade_bus_.bind_producer()==runtime::QueueStatusV1::Ok &&
       trade_bus_.bind_consumer(0)==runtime::QueueStatusV1::Ok &&
       loop_.bind_owner();

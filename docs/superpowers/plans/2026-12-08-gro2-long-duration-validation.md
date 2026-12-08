@@ -10,9 +10,11 @@ durable acknowledgement, Claim and Unknown gates. This plan adds measurement
 and fixture coverage only; it does not authorize changing the WAL trust model,
 removing historical reads, or setting an SLO before a baseline exists.
 
+**Design** See [persistent worker soak design](../specs/2026-12-08-gro2-long-duration-validation-design.md).
+
 ## Implementation and evidence
 
-- [ ] Add a deterministic long-run fixture mode that keeps one worker and its
+- [x] Add a deterministic long-run fixture mode that keeps one worker and its
   route objects alive while submitting a fixed Ready/Claim workload across
   repeated segment rotations. Include an explicit stop condition and bounded
   temporary storage. Assert logical offsets, acknowledgements, no duplicate
@@ -23,7 +25,7 @@ removing historical reads, or setting an SLO before a baseline exists.
   build mode, workload and sampling interval. Report observed peak and trend;
   distinguish process RSS from owner-only memory and sampled values from a
   guaranteed high-water mark.
-- [ ] Run a short deterministic contract case in tests, then a bounded offline
+- [x] Run a short deterministic contract case in tests, then a bounded offline
   soak with at least two durations and the same fixed offered load. Preserve
   all raw samples and report whether memory and backlog stabilize, grow, or
   remain inconclusive. Do not infer 7x24 stability from a short soak.
@@ -31,6 +33,37 @@ removing historical reads, or setting an SLO before a baseline exists.
   wrong-session, worker rotation, retained Host recovery and correction recovery.
 - [ ] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
   the code change validated.
+
+### Persistent-worker soak evidence, 2026-12-08
+
+The new `owner-loop-soak <duration-seconds> <pairs-per-second>` scenario keeps
+one recovered storage worker and simulated Gateway live while replacing only
+the bounded causal adapter. It caps the temporary fixture at 512 MiB, samples
+every completed Ready/Claim pair, records logical route offsets, GRO2 pread
+bytes, queue depths, rotations, service/fsync timings and fixture bytes, and
+checks recovered Ready/Unknown history at shutdown. The external sampler adds
+process RSS, binary SHA, compiler, host, build type and the raw JSONL samples.
+
+Same-rate 60 s and 120 s Debug trials at 1 pair/s completed 60/60 and 120/120
+pairs, with 119 and 239 complete rotations. Queue depth and unresolved counts
+stayed at zero. Sampled RSS peaks were 10.8 MiB and 11.3 MiB; the report marks
+RSS trend inconclusive because both trials are short. Combined Ready+Claim
+service median rose from 149 ms to 420 ms in the first/second halves of the
+60 s trial and from 284 ms to 832 ms in the 120 s trial. The 120 s run ended
+with 7.9 s schedule lag, so this workload does not demonstrate sustained
+1-pair/s throughput as history grows. Retained fixture bytes reached 210,054
+and 417,174 bytes, respectively. Logical route offsets reached 49,288 and
+97,768 bytes. These retained sizes are not device write amplification. GRO2
+read counters report pread bytes returned; physical write byte attribution
+remains outstanding. Raw samples and the generated report are preserved under
+`docs/verification/2026-12-08-gro2-persistent-soak/`.
+
+On the current local source snapshot, full Debug CTest passed 209/209 in
+172.19 s and full Release CTest passed 209/209 in 102.75 s. Both include the
+persistent-worker contract, retained Host recovery, GRO2 wrong-session/replay,
+and correction coverage. The worktree is based on
+`71f5779530fe741273d817c5cdc6ecb23031f32b` with task changes uncommitted;
+exact-head hosted Linux/macOS matrices remain outstanding.
 
 ### Local validation checkpoint, 2026-12-08
 
