@@ -2,6 +2,7 @@
 """Run and sample the offline persistent GRO2 worker soak fixture."""
 
 import argparse
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -61,6 +62,54 @@ def rss_bytes(pid: int) -> int | None:
         return None
 
 
+def parse_linux_process_io(contents: str) -> tuple[int, int] | None:
+    counters: dict[str, int] = {}
+    for line in contents.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key in ("read_bytes", "write_bytes"):
+            try:
+                counters[key] = int(value.strip())
+            except ValueError:
+                return None
+    if "read_bytes" not in counters or "write_bytes" not in counters:
+        return None
+    return counters["read_bytes"], counters["write_bytes"]
+
+
+def process_disk_io_bytes(pid: int) -> tuple[int, int] | None:
+    if platform.system() == "Linux":
+        status = Path(f"/proc/{pid}/io")
+        try:
+            return parse_linux_process_io(status.read_text())
+        except OSError:
+            return None
+    if platform.system() != "Darwin":
+        return None
+
+    class RusageInfoV2(ctypes.Structure):
+        _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
+            (name, ctypes.c_uint64) for name in (
+                "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups",
+                "ri_interrupt_wkups", "ri_pageins", "ri_wired_size",
+                "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime",
+                "ri_proc_exit_abstime", "ri_child_user_time", "ri_child_system_time",
+                "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups",
+                "ri_child_pageins", "ri_child_elapsed_abstime",
+                "ri_diskio_bytesread", "ri_diskio_byteswritten")]
+
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        proc_pid_rusage = libproc.proc_pid_rusage
+        proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        proc_pid_rusage.restype = ctypes.c_int
+        usage = RusageInfoV2()
+        if proc_pid_rusage(pid, 2, ctypes.byref(usage)) != 0:
+            return None
+        return int(usage.ri_diskio_bytesread), int(usage.ri_diskio_byteswritten)
+    except (AttributeError, OSError):
+        return None
+
+
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
               interval: float, storage_cap: int, revision: str,
               build_type: str) -> dict[str, object]:
@@ -69,6 +118,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, bufsize=1)
     assert proc.stdout is not None and proc.stderr is not None
+    process_io_start = process_disk_io_bytes(proc.pid)
     samples_path = output / f"persistent-soak-{duration}s-{rate}pps.jsonl"
     samples: list[dict[str, object]] = []
     latest_completed = 0
@@ -103,10 +153,13 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                     samples.append(record)
                 now = time.monotonic()
                 if now >= next_rss and proc.poll() is None:
+                    process_io = process_disk_io_bytes(proc.pid)
                     record = {
                         "type": "rss_sample",
                         "utc": datetime.now(timezone.utc).isoformat(),
                         "rss_bytes": rss_bytes(proc.pid),
+                        "process_diskio_bytes_read": process_io[0] if process_io else None,
+                        "process_diskio_bytes_written": process_io[1] if process_io else None,
                         "completed_pairs": latest_completed,
                         "steady_window": steady_started,
                     }
@@ -124,9 +177,20 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     rss = [int(s["rss_bytes"]) for s in samples
            if s.get("type") == "rss_sample" and s.get("steady_window")
            and s.get("rss_bytes") is not None]
+    process_io_samples = [s for s in samples
+                          if s.get("type") == "rss_sample" and
+                          s.get("process_diskio_bytes_read") is not None and
+                          s.get("process_diskio_bytes_written") is not None]
+    process_io_last = (
+        (int(process_io_samples[-1]["process_diskio_bytes_read"]),
+         int(process_io_samples[-1]["process_diskio_bytes_written"]))
+        if process_io_samples else None)
     queue_depths = [int(s["request_depth"])+int(s["completion_depth"])+int(s["unresolved"])
                     for s in samples if s.get("type") == "sample"]
     route_samples = [s for s in samples if s.get("type") == "sample"]
+    def latency_quantile(key: str, quantile: float) -> int | None:
+        values = [int(sample[key]) for sample in route_samples]
+        return nearest_rank(values, quantile) if values else None
     for sample in route_samples:
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
         if (int(sample["gro2_bytes_written"]) != expected_route_bytes or
@@ -158,6 +222,27 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "queue_depth_final": queue_depths[-1] if queue_depths else None,
         "route_service_pair_p50_ns": nearest_rank(pair_service, 0.50) if pair_service else None,
         "route_service_pair_p95_ns": nearest_rank(pair_service, 0.95) if pair_service else None,
+        "route_service_pair_p99_ns": nearest_rank(pair_service, 0.99) if pair_service else None,
+        "route_service_pair_p99_9_ns": nearest_rank(pair_service, 0.999) if pair_service else None,
+        "ready_service_p50_ns": latency_quantile("ready_service_ns", 0.50),
+        "ready_service_p99_ns": latency_quantile("ready_service_ns", 0.99),
+        "ready_service_p99_9_ns": latency_quantile("ready_service_ns", 0.999),
+        "claim_service_p50_ns": latency_quantile("claim_service_ns", 0.50),
+        "claim_service_p99_ns": latency_quantile("claim_service_ns", 0.99),
+        "claim_service_p99_9_ns": latency_quantile("claim_service_ns", 0.999),
+        "ready_queue_p50_ns": latency_quantile("ready_queue_ns", 0.50),
+        "ready_queue_p99_ns": latency_quantile("ready_queue_ns", 0.99),
+        "claim_queue_p50_ns": latency_quantile("claim_queue_ns", 0.50),
+        "claim_queue_p99_ns": latency_quantile("claim_queue_ns", 0.99),
+        "ready_fsync_p50_ns": latency_quantile("ready_fsync_ns", 0.50),
+        "ready_fsync_p99_ns": latency_quantile("ready_fsync_ns", 0.99),
+        "claim_fsync_p50_ns": latency_quantile("claim_fsync_ns", 0.50),
+        "claim_fsync_p99_ns": latency_quantile("claim_fsync_ns", 0.99),
+        "gro2_pread_bytes_total": int(route_samples[-1]["gro2_bytes_read"]),
+        "gro2_pread_calls_total": int(route_samples[-1]["gro2_pread_calls"]),
+        "latency_quantile_method": "nearest-rank; p99.9 is the maximum for fewer than 1000 samples",
+        "owner_network_latency_scope": (
+            "not measured by this fixture; worker service, queue wait and fsync are separate"),
         "route_service_first_half_median_ns": first_service_median,
         "route_service_second_half_median_ns": second_service_median,
         "route_service_trend": (
@@ -183,6 +268,20 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
             "GRO2 active WAL frame write syscalls and fstat file-size growth "
             "observed after each successful frame fsync; excludes directory, "
             "manifest, metadata, filesystem and device-layer writes"),
+        "process_diskio_counter_source": (
+            "macOS proc_pid_rusage RUSAGE_INFO_V2" if platform.system() == "Darwin" else
+            "Linux /proc/<pid>/io read_bytes/write_bytes" if platform.system() == "Linux" else
+            "unavailable"),
+        "process_diskio_bytes_read_observed_delta": (
+            max(0, process_io_last[0]-process_io_start[0])
+            if process_io_start and process_io_last else None),
+        "process_diskio_bytes_written_observed_delta": (
+            max(0, process_io_last[1]-process_io_start[1])
+            if process_io_start and process_io_last else None),
+        "process_diskio_counter_scope": (
+            "process-accounted disk I/O for the fixture child across its files; not limited "
+            "to GRO2 and not a device-layer write-amplification measurement"),
+        "process_diskio_sample_count": len(process_io_samples),
         "raw_samples": str(samples_path),
         "stderr": stderr,
         "source_revision": revision,
