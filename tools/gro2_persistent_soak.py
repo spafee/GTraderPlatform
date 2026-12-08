@@ -256,8 +256,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "ready_fsync_p99_ns": latency_quantile("ready_fsync_ns", 0.99),
         "claim_fsync_p50_ns": latency_quantile("claim_fsync_ns", 0.50),
         "claim_fsync_p99_ns": latency_quantile("claim_fsync_ns", 0.99),
-        "gro2_pread_bytes_total": int(route_samples[-1]["gro2_bytes_read"]),
-        "gro2_pread_calls_total": int(route_samples[-1]["gro2_pread_calls"]),
+        # The fixture resets GRO2 read counters before each pair.
+        "gro2_pread_bytes_total": sum(int(s["gro2_bytes_read"]) for s in route_samples),
+        "gro2_pread_calls_total": sum(int(s["gro2_pread_calls"]) for s in route_samples),
         "latency_quantile_method": "nearest-rank; p99.9 is the maximum for fewer than 1000 samples",
         "owner_network_latency_scope": (
             "not measured by this fixture; worker service, queue wait and fsync are separate"),
