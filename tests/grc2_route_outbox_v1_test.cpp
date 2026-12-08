@@ -1768,6 +1768,13 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
               std::fprintf(stderr,"Recovered report accepted a different GRC2 route\n");
               return false;
             }
+            auto wrong_session_report=*report;
+            ++wrong_session_report.venue_session_id;
+            if (session.execution->accept_recovered_trade(
+                    session.recovered_owner_event,wrong_session_report,*permit)) {
+              std::fprintf(stderr,"Recovered report accepted a different venue session\n");
+              return false;
+            }
             if (!session.execution->accept_recovered_trade(
                     session.recovered_owner_event,*report,*permit)) {
               std::fprintf(stderr,"Recovered report owner staging rejected event=%llu seq=%llu\n",
