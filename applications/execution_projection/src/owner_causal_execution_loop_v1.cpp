@@ -298,7 +298,7 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     }
     case Phase::SubmitReady: {
       const auto& command=*active_;
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
       const auto& hooks=storage_.config_.hooks;
       if (hooks.route_timing)
         hooks.route_timing(hooks.route_timing_context,
@@ -311,7 +311,7 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
                 *command.live_candidate)
           : storage_.try_submit_route_ready(command.plan_id,*permit_,
                 command.candidate_index,command.venue_session_id);
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
       if (hooks.route_timing)
         hooks.route_timing(hooks.route_timing_context,
             PartitionStorageRequestKindV1::RouteReady,command.plan_id,
@@ -322,7 +322,7 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
     case Phase::SubmitClaim:
       if (gateway_.stopping()) return Poll::Fatal;
       {
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
         const auto& hooks=storage_.config_.hooks;
         if (hooks.route_timing)
           hooks.route_timing(hooks.route_timing_context,
@@ -331,7 +331,7 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
 #endif
         const auto status=storage_.try_submit_route_claim(active_->plan_id,*permit_,
             active_->candidate_index,active_->venue_session_id);
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
         if (hooks.route_timing)
           hooks.route_timing(hooks.route_timing_context,
               PartitionStorageRequestKindV1::RouteClaim,active_->plan_id,

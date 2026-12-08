@@ -255,7 +255,7 @@ target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_ems_sim PRIVATE
-    GTRADER_GRO2_READ_METRICS_TESTING)
+    GTRADER_GRO2_IO_METRICS_TESTING)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_ems_sim PRIVATE
@@ -294,7 +294,7 @@ target_link_libraries(gtrader_execution_projection_sim PUBLIC
   gtrader_trading_sim)
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_execution_projection_sim PRIVATE
-    GTRADER_GRO2_READ_METRICS_TESTING)
+    GTRADER_GRO2_IO_METRICS_TESTING)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_execution_projection_sim PRIVATE
@@ -444,7 +444,7 @@ if(BUILD_TESTING)
   target_link_libraries(gtrader_grc2_route_outbox_v1_test PRIVATE
     gtrader_execution_projection_sim gtrader_gateway_sim gtrader_settlement_handoff)
   target_compile_definitions(gtrader_grc2_route_outbox_v1_test PRIVATE
-    GTRADER_GRO2_READ_METRICS_TESTING)
+    GTRADER_GRO2_IO_METRICS_TESTING)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_grc2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)

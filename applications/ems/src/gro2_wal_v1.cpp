@@ -33,10 +33,16 @@ namespace {
 constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
 constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
 constexpr std::size_t kReadyRiskTokenField=10;
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 std::atomic<bool> gro2_read_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_pread_calls{};
 std::atomic<std::uint64_t> gro2_bytes_returned{};
+std::atomic<bool> gro2_write_metrics_enabled{};
+std::atomic<std::uint64_t> gro2_write_calls{};
+std::atomic<std::uint64_t> gro2_bytes_written{};
+std::atomic<std::uint64_t> gro2_durable_syncs{};
+std::atomic<std::uint64_t> gro2_file_growth_bytes{};
+std::atomic<std::uint64_t> gro2_write_measurement_errors{};
 #endif
 
 bool same_file(int fd,const std::filesystem::path& path) noexcept {
@@ -74,7 +80,7 @@ std::size_t read_prefix_at(int fd,std::uint64_t offset,
   while (at<bytes.size()) {
     const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
                          static_cast<off_t>(offset+at));
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     if (gro2_read_metrics_enabled.load(std::memory_order_relaxed)) {
       gro2_pread_calls.fetch_add(1,std::memory_order_relaxed);
       if (n>0)
@@ -98,6 +104,14 @@ bool write_all(int fd,const Gro2FrameV1& frame,
   std::size_t at{};
   while (at<frame.size()) {
     const auto n=writer(fd,frame.data()+at,frame.size()-at);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    if (gro2_write_metrics_enabled.load(std::memory_order_relaxed)) {
+      gro2_write_calls.fetch_add(1,std::memory_order_relaxed);
+      if (n>0)
+        gro2_bytes_written.fetch_add(static_cast<std::uint64_t>(n),
+                                     std::memory_order_relaxed);
+    }
+#endif
     if (n<0 && errno==EINTR) continue;
     if (n<=0) return false;
     at+=static_cast<std::size_t>(n);
@@ -392,7 +406,7 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
 }
 } // namespace
 
-#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 void reset_gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
   gro2_pread_calls.store(0,std::memory_order_relaxed);
@@ -404,6 +418,25 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
   return {gro2_pread_calls.load(std::memory_order_relaxed),
           gro2_bytes_returned.load(std::memory_order_relaxed)};
+}
+
+void reset_gro2_write_metrics_v1() noexcept {
+  gro2_write_metrics_enabled.store(false,std::memory_order_relaxed);
+  gro2_write_calls.store(0,std::memory_order_relaxed);
+  gro2_bytes_written.store(0,std::memory_order_relaxed);
+  gro2_durable_syncs.store(0,std::memory_order_relaxed);
+  gro2_file_growth_bytes.store(0,std::memory_order_relaxed);
+  gro2_write_measurement_errors.store(0,std::memory_order_relaxed);
+  gro2_write_metrics_enabled.store(true,std::memory_order_relaxed);
+}
+
+Gro2WriteMetricsV1 gro2_write_metrics_v1() noexcept {
+  gro2_write_metrics_enabled.store(false,std::memory_order_relaxed);
+  return {gro2_write_calls.load(std::memory_order_relaxed),
+          gro2_bytes_written.load(std::memory_order_relaxed),
+          gro2_durable_syncs.load(std::memory_order_relaxed),
+          gro2_file_growth_bytes.load(std::memory_order_relaxed),
+          gro2_write_measurement_errors.load(std::memory_order_relaxed)};
 }
 #endif
 
@@ -1951,9 +1984,35 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
 }
 bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
   const auto offset=::lseek(descriptor_,0,SEEK_END);
-  if (offset<0 || static_cast<std::uint64_t>(offset)!=journal_bytes_.size() ||
-      !write_all(descriptor_,frame,write_) || sync_(descriptor_)!=0 ||
-      !bytes_match(&frame)) {
+  if (offset<0 || static_cast<std::uint64_t>(offset)!=journal_bytes_.size()) {
+    status_=Gro2WalStatusV1::IoError;
+    return false;
+  }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  struct stat before{};
+  const bool measured=gro2_write_metrics_enabled.load(std::memory_order_relaxed);
+  const bool have_before=measured && ::fstat(descriptor_,&before)==0 &&
+                         before.st_size>=0 && before.st_size==offset;
+#endif
+  if (!write_all(descriptor_,frame,write_) || sync_(descriptor_)!=0) {
+    status_=Gro2WalStatusV1::IoError;
+    return false;
+  }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measured) {
+    gro2_durable_syncs.fetch_add(1,std::memory_order_relaxed);
+    struct stat after{};
+    if (have_before && ::fstat(descriptor_,&after)==0 &&
+        after.st_size>=before.st_size) {
+      gro2_file_growth_bytes.fetch_add(
+          static_cast<std::uint64_t>(after.st_size-before.st_size),
+          std::memory_order_relaxed);
+    } else {
+      gro2_write_measurement_errors.fetch_add(1,std::memory_order_relaxed);
+    }
+  }
+#endif
+  if (!bytes_match(&frame)) {
     status_=Gro2WalStatusV1::IoError;
     return false;
   }

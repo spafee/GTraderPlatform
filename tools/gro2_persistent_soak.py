@@ -23,12 +23,18 @@ def run_metadata(command: list[str]) -> str:
 
 def git_diff_sha256() -> str:
     digest = hashlib.sha256()
-    result = subprocess.run(["git", "diff", "--binary", "HEAD"],
+    result = subprocess.run(["git", "diff", "--binary", "HEAD", "--",
+                             "CMakeLists.txt", "applications", "tests", "tools"],
                             capture_output=True, check=False)
     digest.update(result.stdout)
     untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"],
                                capture_output=True, check=False)
     for name in sorted(filter(None, untracked.stdout.decode().split("\0"))):
+        if not (name == "CMakeLists.txt" or name.startswith(
+                ("applications/", "tests/", "tools/"))):
+            continue
+        if "__pycache__" in Path(name).parts or name.endswith(".pyc"):
+            continue
         path = Path(name)
         digest.update(name.encode())
         digest.update(path.read_bytes())
@@ -121,6 +127,15 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     queue_depths = [int(s["request_depth"])+int(s["completion_depth"])+int(s["unresolved"])
                     for s in samples if s.get("type") == "sample"]
     route_samples = [s for s in samples if s.get("type") == "sample"]
+    for sample in route_samples:
+        expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
+        if (int(sample["gro2_bytes_written"]) != expected_route_bytes or
+                int(sample["gro2_durable_syncs"]) != 2 or
+                int(sample["gro2_file_growth_bytes"]) != expected_route_bytes or
+                int(sample["gro2_write_measurement_errors"]) != 0):
+            raise RuntimeError(
+                "GRO2 write attribution mismatch at pair "
+                f"{sample['completed_pairs']}: {sample}")
     pair_service = [int(s["ready_service_ns"])+int(s["claim_service_ns"])
                     for s in route_samples]
     midpoint = len(pair_service)//2
@@ -154,6 +169,20 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                                    if s.get("type") == "sample"), default=None),
         "fixture_bytes_final": next((int(s["fixture_bytes"]) for s in reversed(samples)
                                       if s.get("type") == "sample"), None),
+        "gro2_frame_write_calls_total": sum(int(s["gro2_write_calls"])
+            for s in route_samples),
+        "gro2_frame_bytes_written_total": sum(int(s["gro2_bytes_written"])
+            for s in route_samples),
+        "gro2_successful_durable_syncs_total": sum(int(s["gro2_durable_syncs"])
+            for s in route_samples),
+        "gro2_synced_file_growth_bytes_total": sum(int(s["gro2_file_growth_bytes"])
+            for s in route_samples),
+        "gro2_write_measurement_errors_total": sum(
+            int(s["gro2_write_measurement_errors"]) for s in route_samples),
+        "gro2_write_attribution_scope": (
+            "GRO2 active WAL frame write syscalls and fstat file-size growth "
+            "observed after each successful frame fsync; excludes directory, "
+            "manifest, metadata, filesystem and device-layer writes"),
         "raw_samples": str(samples_path),
         "stderr": stderr,
         "source_revision": revision,

@@ -24,14 +24,16 @@ removing historical reads, or setting an SLO before a baseline exists.
   read. Record raw samples, binary SHA, host, compiler, build mode, workload
   and sampling interval. Report observed peak and trend; distinguish process
   RSS from owner-only memory and sampled values from a guaranteed high-water
-  mark. Device-level write-byte attribution remains unresolved.
+  mark. Per-frame write syscall bytes and active `.gro2` file growth after
+  successful fsync are recorded; filesystem metadata and device-layer writes
+  are outside this measurement.
 - [x] Run a short deterministic contract case in tests, then a bounded offline
   soak with at least two durations and the same fixed offered load. Preserve
   all raw samples and report whether memory and backlog stabilize, grow, or
   remain inconclusive. Do not infer 7x24 stability from a short soak.
 - [x] Run complete local Debug and Release regressions covering GRO2 replay,
   wrong-session, worker rotation, retained Host recovery and correction recovery.
-- [x] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
+- [ ] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
   the code change validated.
 
 ### Persistent-worker soak evidence, 2026-12-08
@@ -46,26 +48,29 @@ process RSS, binary SHA, compiler, host, build type and the raw JSONL samples.
 
 Same-rate 60 s and 120 s Debug trials at 1 pair/s completed 60/60 and 120/120
 pairs, with 119 and 239 complete rotations. Queue depth and unresolved counts
-stayed at zero. Sampled RSS peaks were 10.8 MiB and 11.3 MiB; the report marks
+stayed at zero. Sampled RSS peaks were 11.0 MiB and 11.6 MiB; the report marks
 RSS trend inconclusive because both trials are short. Combined Ready+Claim
-service median rose from 149 ms to 420 ms in the first/second halves of the
-60 s trial and from 284 ms to 832 ms in the 120 s trial. The 120 s run ended
-with 7.9 s schedule lag, so this workload does not demonstrate sustained
+service median rose from 147 ms to 414 ms in the first/second halves of the
+60 s trial and from 285 ms to 814 ms in the 120 s trial. The 120 s run ended
+with 4.5 s schedule lag, so this workload does not demonstrate sustained
 1-pair/s throughput as history grows. Retained fixture bytes reached 210,054
 and 417,174 bytes, respectively. Logical route offsets reached 49,288 and
-97,768 bytes. These retained sizes are not device write amplification. GRO2
-read counters report pread bytes returned; physical write byte attribution
-remains outstanding. Raw samples and the generated report are preserved under
+97,768 bytes. GRO2 read counters report pread bytes returned. Worker counters
+recorded two frame writes and successful fsyncs per pair: 48,480 bytes over
+120 syncs and 96,960 bytes over 240 syncs. Active-file growth matched those
+byte totals with zero attribution errors. This excludes directory/manifest
+metadata and device-layer write amplification. Raw samples and report are in
 `docs/verification/2026-12-08-gro2-persistent-soak/`.
 
 On the current local source snapshot, full Debug CTest passed 209/209 in
-172.19 s and full Release CTest passed 209/209 in 102.75 s. Both include the
+170.17 s and full Release CTest passed 209/209 in 103.29 s. Both include the
 persistent-worker contract, retained Host recovery, GRO2 wrong-session/replay,
-and correction coverage. The worktree is based on
-`ecd1a13c0a4f2cd755d1072bfdc7d39fe68306b0`, the exact-head hosted
-Linux/macOS Debug/Release workflow `48030177745` passed all four jobs,
-including platform CTest, standalone Runtime, installed consumer, and Linux
-owner trace steps. Physical device write-byte attribution remains outstanding.
+and correction coverage. These local runs cover the exact task source snapshot
+identified by the report's source revision and diff fingerprint. The earlier
+implementation commit's hosted workflow `48030177745` passed all four jobs;
+the write-attribution follow-up still needs its own exact-head hosted matrix.
+Active route-frame write attribution is complete; filesystem metadata and
+device-layer write amplification remain unmeasured.
 
 ### Local validation checkpoint, 2026-12-08
 

@@ -40,9 +40,12 @@ growth during one worker's lifetime.
 
 The fixture emits timestamped samples with completed pairs, owner backlog,
 storage request depth, rotations, Ready/Claim worker service and fsync time,
-GRO2 logical offsets, GRO2 read bytes, route WAL bytes appended, and total
-fixture bytes retained. A test-only sync observer attributes the physical
-GRO2 file growth at each durable sync. The external sampler adds process RSS
+GRO2 logical offsets, GRO2 read bytes, successful route-frame write syscall
+bytes, successful frame fsyncs, active `.gro2` file-size growth after each
+successful frame fsync, and total fixture bytes retained. Test-only counters
+attribute active route-frame writes and synced file growth; they do not measure
+directory/manifest writes, filesystem metadata, block-layer traffic, or device
+write amplification. The external sampler adds process RSS
 and records source revision, binary SHA-256, OS, compiler, build type,
 workload, offered rate, duration, pair cap, temporary-storage cap, and sample
 interval. RSS samples are observed resident memory, not owner-only usage or a
@@ -69,10 +72,13 @@ and rotations. The external sampler records process RSS and binary/host/build
 metadata with raw JSONL.
 
 Same-rate 60 s and 120 s trials at 1 pair/s completed with zero storage backlog.
-Combined Ready/Claim service time rose across each trial; the longer trial ended
-with 7.9 s schedule lag. Sampled RSS remains inconclusive at these durations.
-Retained fixture size is not physical device write attribution, which remains
-outstanding alongside exact-hosted platform matrices.
+Each Ready/Claim pair recorded two frame writes, two successful fsyncs, 808
+bytes written and 808 bytes of active-file growth, with zero attribution errors.
+Totals were 48,480 bytes across 120 syncs and 96,960 bytes across 240 syncs;
+these match the logical route-frame bytes. Combined Ready/Claim service time
+rose across each trial; the 120 s trial ended with 4.3 s schedule lag. Sampled
+RSS remains inconclusive. File-level route-frame attribution is now measured;
+metadata and device-layer write amplification remain outside the measurement.
 
 ## Decisions and tradeoffs
 
