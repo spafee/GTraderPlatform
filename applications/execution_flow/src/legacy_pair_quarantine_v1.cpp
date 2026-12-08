@@ -163,7 +163,7 @@ std::optional<LegacyPairQuarantineEntryV1> inspect_file(
   std::error_code error;
   const auto path=std::filesystem::absolute(input,error).lexically_normal();
   if (error) return std::nullopt;
-  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
   if (fd<0) return std::nullopt;
   struct stat opened{},named{};
   if (::fstat(fd,&opened)!=0 || ::lstat(path.c_str(),&named)!=0) {

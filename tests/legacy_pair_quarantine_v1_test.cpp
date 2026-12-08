@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int main() {
@@ -71,6 +72,21 @@ int main() {
     assert(empty_reader.healthy() && empty_reader.entries().empty() &&
            empty_reader.still_valid());
   }
+  // A substituted FIFO must be rejected without waiting for a writer.
+  const auto fifo_path=directory/"legacy-fifo.gtb";
+  assert(::mkfifo(fifo_path.c_str(),0600)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    ::alarm(2);
+    execution_flow::LegacyPairQuarantineV1 writer(empty_inventory_path);
+    const auto status=writer.quarantine(fifo_path);
+    ::_exit(writer.healthy() &&
+        status==execution_flow::LegacyPairQuarantineStatusV1::InvalidLegacyPair ? 0 : 1);
+  }
+  int fifo_status{};
+  assert(::waitpid(child,&fifo_status,0)==child);
+  assert(WIFEXITED(fifo_status) && WEXITSTATUS(fifo_status)==0);
   {
     execution_flow::DurablePairRecovery legacy(pair_path,binding);
     assert(legacy.healthy() && !legacy.route_binding());
