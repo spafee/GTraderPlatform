@@ -572,3 +572,39 @@ no GRO2-specific syscall byte counter, owner-compute/network interval, or
 per-process memory high-water. The matrix therefore does not complete the
 full Issue #4 measurement request or establish a controlled performance
 target.
+
+### 2026-12-08 GRO2 `pread` counts by retained segment layout
+
+The retained-route fixture now has a test-build-only counter at GRO2's sole
+`pread` wrapper. It counts syscall attempts and positive bytes returned by the
+kernel from the Ready request publication through its completion, then
+separately from Claim publication through completion. Other files and
+components are not included. The callback resets the counters at each request
+publication; it does not add a production API or alter WAL/ACK behavior.
+Sampler schema v2 stores per-sample counts and nearest-rank summaries. These
+are logical syscall bytes returned, not physical device I/O.
+
+The 2026-12-08 Release sweep used the same six history/segment geometries,
+with 100 measured samples per cell and two warm-ups. Host metadata was Darwin
+25.6.0, arm64, eight logical CPUs. All six reports used binary SHA-256
+`0ac75f3651e9125246fff891dcd217927426a439d89de0147c5658b257b2751c`. In each
+cell the read counts were identical across all 100 samples:
+
+| History pairs | Archived frames | Archive frames | Logical prefix bytes | Archive segments | Ready `pread` calls / bytes | Claim `pread` calls / bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 258 | 4 | 104,232 | 65 | 339 / 532,368 | 2,125 / 3,363,280 |
+| 128 | 258 | 128 | 104,232 | 3 | 29 / 532,368 | 141 / 3,363,280 |
+| 512 | 1,026 | 4 | 414,504 | 257 | 1,299 / 2,083,728 | 8,269 / 13,291,984 |
+| 512 | 1,026 | 128 | 414,504 | 9 | 59 / 2,083,728 | 333 / 13,291,984 |
+| 2,048 | 4,098 | 4 | 1,655,592 | 1,025 | 5,139 / 8,289,168 | 32,845 / 53,006,800 |
+| 2,048 | 4,098 | 128 | 1,655,592 | 33 | 179 / 8,289,168 | 1,101 / 53,006,800 |
+
+For a fixed history, changing segment capacity left returned byte totals
+unchanged but cut `pread` calls by roughly 12–30 times. The counted bytes are
+several times the retained prefix size because the worker repeats integrity
+checks while processing Ready and Claim/rotation. This is direct evidence of
+GRO2 logical read amplification and syscall fragmentation. It does not
+measure cache misses or device reads. Raw reports are stored in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-read-metrics/`; their timing
+includes the test-only atomic counter check, so compare timing with the earlier
+uninstrumented matrix only as diagnostic, not as a controlled regression.

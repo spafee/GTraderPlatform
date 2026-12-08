@@ -2458,6 +2458,7 @@ struct RetainedRouteTiming {
   struct Request {
     Clock::time_point published,dequeued,sync_start,sync_end,completed;
     Clock::time_point rotation_start,rotation_end;
+    ems::Gro2ReadMetricsV1 gro2_reads{};
   } ready{},claim{};
 
   static void observe(void* context,execution_projection::PartitionStorageRequestKindV1 kind,
@@ -2466,6 +2467,9 @@ struct RetainedRouteTiming {
     auto& sample=*static_cast<RetainedRouteTiming*>(context);
     auto& request=kind==execution_projection::PartitionStorageRequestKindV1::RouteReady ?
         sample.ready : sample.claim;
+    if (stage==Stage::RequestPublishing) ems::reset_gro2_read_metrics_v1();
+    if (stage==Stage::CompletionPublishing)
+      request.gro2_reads=ems::gro2_read_metrics_v1();
     const auto now=Clock::now();
     switch (stage) {
     case Stage::RequestPublishing: request.published=now; break;
@@ -2505,12 +2509,19 @@ struct RetainedRouteTiming {
     std::fprintf(stderr,
         "grc2_retained_route_history_ns seed_pairs=%zu archive_segment_frames=%zu "
         "retained_history_bytes=%llu retained_archive_segments=%zu "
+        "ready_gro2_pread_calls=%llu ready_gro2_bytes=%llu "
         "ready_queue=%lld ready_service=%lld ready_fsync=%lld "
+        "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
         "claim_queue=%lld claim_service=%lld claim_fsync=%lld claim_rotation=%lld\n",
         pairs,archive_frames,
         static_cast<unsigned long long>(retained_history_bytes),
-        retained_archive_segments,ns(ready.dequeued-ready.published),
+        retained_archive_segments,
+        static_cast<unsigned long long>(ready.gro2_reads.pread_calls),
+        static_cast<unsigned long long>(ready.gro2_reads.bytes_returned),
+        ns(ready.dequeued-ready.published),
         ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
+        static_cast<unsigned long long>(claim.gro2_reads.pread_calls),
+        static_cast<unsigned long long>(claim.gro2_reads.bytes_returned),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
         ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
   }

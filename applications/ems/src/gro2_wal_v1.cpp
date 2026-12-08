@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <fcntl.h>
@@ -32,6 +33,11 @@ namespace {
 constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
 constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
 constexpr std::size_t kReadyRiskTokenField=10;
+#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+std::atomic<bool> gro2_read_metrics_enabled{};
+std::atomic<std::uint64_t> gro2_pread_calls{};
+std::atomic<std::uint64_t> gro2_bytes_returned{};
+#endif
 
 bool same_file(int fd,const std::filesystem::path& path) noexcept {
   struct stat opened{},named{};
@@ -70,6 +76,14 @@ std::size_t read_prefix_at(int fd,std::uint64_t offset,
     if (stats) ++stats->pread_calls;
     const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
                          static_cast<off_t>(offset+at));
+#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+    if (gro2_read_metrics_enabled.load(std::memory_order_relaxed)) {
+      gro2_pread_calls.fetch_add(1,std::memory_order_relaxed);
+      if (n>0)
+        gro2_bytes_returned.fetch_add(static_cast<std::uint64_t>(n),
+                                      std::memory_order_relaxed);
+    }
+#endif
     if (n<0 && errno==EINTR) continue;
     if (n<=0) break;
     at+=static_cast<std::size_t>(n);
@@ -381,6 +395,21 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
   return true;
 }
 } // namespace
+
+#if defined(GTRADER_GRO2_READ_METRICS_TESTING)
+void reset_gro2_read_metrics_v1() noexcept {
+  gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
+  gro2_pread_calls.store(0,std::memory_order_relaxed);
+  gro2_bytes_returned.store(0,std::memory_order_relaxed);
+  gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
+}
+
+Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
+  gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
+  return {gro2_pread_calls.load(std::memory_order_relaxed),
+          gro2_bytes_returned.load(std::memory_order_relaxed)};
+}
+#endif
 
 namespace {
 constexpr std::size_t kCutBodyBytes=88;

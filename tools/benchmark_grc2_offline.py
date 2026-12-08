@@ -38,10 +38,17 @@ RETAINED_ROUTE_HISTORY_FIELDS = (
     "ready_queue", "ready_service", "ready_fsync",
     "claim_queue", "claim_service", "claim_fsync", "claim_rotation",
 )
+RETAINED_ROUTE_HISTORY_READ_FIELDS = (
+    "ready_gro2_pread_calls", "ready_gro2_bytes",
+    "claim_gro2_pread_calls", "claim_gro2_bytes",
+)
 RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
     r"grc2_retained_route_history_ns seed_pairs=(\d+) archive_segment_frames=(\d+)"
     r" retained_history_bytes=(\d+) retained_archive_segments=(\d+)"
-    + "".join(rf" {field}=(\d+)" for field in RETAINED_ROUTE_HISTORY_FIELDS)
+    r" ready_gro2_pread_calls=(\d+) ready_gro2_bytes=(\d+)"
+    r" ready_queue=(\d+) ready_service=(\d+) ready_fsync=(\d+)"
+    r" claim_gro2_pread_calls=(\d+) claim_gro2_bytes=(\d+)"
+    r" claim_queue=(\d+) claim_service=(\d+) claim_fsync=(\d+) claim_rotation=(\d+)"
 )
 RISK_PHASES = {
     "fill": (
@@ -102,13 +109,26 @@ def parse_retained_route_history_sample(
     sample = {
         "retained_history_bytes": int(match[3]),
         "retained_archive_segments": int(match[4]),
+        "ready_gro2_pread_calls": int(match[5]),
+        "ready_gro2_bytes": int(match[6]),
+        "claim_gro2_pread_calls": int(match[10]),
+        "claim_gro2_bytes": int(match[11]),
     }
     if (sample["retained_history_bytes"] != expected_bytes or
             sample["retained_archive_segments"] != expected_segments):
         raise ValueError("retained history bytes or segment count do not match the request")
-    sample.update(dict(zip(RETAINED_ROUTE_HISTORY_FIELDS,
-                           map(int, match.groups()[4:]))))
-    if (not 0 < sample["ready_fsync"] <= sample["ready_service"]
+    if (sample["ready_gro2_bytes"] < expected_bytes or
+            sample["claim_gro2_bytes"] < expected_bytes):
+        raise ValueError("Ready and Claim reads must cover the retained history prefix")
+    sample.update({
+        "ready_queue": int(match[7]), "ready_service": int(match[8]),
+        "ready_fsync": int(match[9]), "claim_queue": int(match[12]),
+        "claim_service": int(match[13]), "claim_fsync": int(match[14]),
+        "claim_rotation": int(match[15]),
+    })
+    if (sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
+            or sample["claim_gro2_pread_calls"] <= 0 or sample["claim_gro2_bytes"] <= 0
+            or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
             or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]):
         raise ValueError("append fsync and rotation must fit within worker service")
@@ -209,7 +229,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         if scenario == "route-retained-history":
             if archive_segment_frames is None or not 4 <= archive_segment_frames <= 16_384:
                 raise ValueError("route-retained-history requires 4 to 16384 archive segment frames")
-            fields = RETAINED_ROUTE_HISTORY_FIELDS
+            fields = RETAINED_ROUTE_HISTORY_READ_FIELDS + RETAINED_ROUTE_HISTORY_FIELDS
         else:
             fields = ROUTE_HISTORY_FIELDS
     else:
