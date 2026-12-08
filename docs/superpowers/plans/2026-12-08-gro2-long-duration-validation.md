@@ -33,7 +33,7 @@ removing historical reads, or setting an SLO before a baseline exists.
   remain inconclusive. Do not infer 7x24 stability from a short soak.
 - [x] Run complete local Debug and Release regressions covering GRO2 replay,
   wrong-session, worker rotation, retained Host recovery and correction recovery.
-- [ ] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
+- [x] Run exact-head Linux/macOS Debug/Release hosted matrices before marking
   the code change validated.
 
 ### Persistent-worker soak evidence, 2026-12-08
@@ -62,15 +62,15 @@ byte totals with zero attribution errors. This excludes directory/manifest
 metadata and device-layer write amplification. Raw samples and report are in
 `docs/verification/2026-12-08-gro2-persistent-soak/`.
 
-On the current local source snapshot, full Debug CTest passed 209/209 in
-170.17 s and full Release CTest passed 209/209 in 103.29 s. Both include the
+On commit `2f697292df0285cebb087738e5567154580846f0`, full Debug CTest passed
+209/209 in 170.17 s and full Release CTest passed 209/209 in 103.29 s. Both include the
 persistent-worker contract, retained Host recovery, GRO2 wrong-session/replay,
-and correction coverage. These local runs cover the exact task source snapshot
-identified by the report's source revision and diff fingerprint. The earlier
-implementation commit's hosted workflow `48030177745` passed all four jobs;
-the write-attribution follow-up still needs its own exact-head hosted matrix.
-Active route-frame write attribution is complete; filesystem metadata and
-device-layer write amplification remain unmeasured.
+and correction coverage. The report records the measured source revision,
+task diff fingerprint, binary SHA, compiler and host. Exact-head hosted
+workflow `48045156461` passed Ubuntu 24.04/macOS 15 × Debug/Release, including
+platform tests, standalone Runtime, installed consumer and Linux owner trace
+steps. Active route-frame write attribution is complete; filesystem metadata
+and device-layer write amplification remain unmeasured.
 
 ### Local validation checkpoint, 2026-12-08
 
