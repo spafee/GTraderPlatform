@@ -30,41 +30,41 @@
 
 **Files:** new `schemas/include/gtrader/contracts/execution_correction_v2.hpp`, `applications/execution_facts/include/gtrader/execution/correction_v2.hpp`, `tests/execution_correction_v2_test.cpp`, `docs/architecture/ADR-0007-EXECUTION-CORRECTION-CONTRACT.md`.
 
-- [ ] Add failing tests for Replace total 4→3, price-only 4→4, invalid zero/negative price, missing target, revision gap, fork, and changed payload under same source/correction ID. Test changed account/side at the GTR2 and OMS boundaries in Tasks 3-4, where immutable original metadata is available.
+- [x] Add failing tests for Replace total 4→3, price-only 4→4, invalid zero/negative price, missing target, revision gap, fork, and changed payload under same source/correction ID. Test changed account/side at the GTR2 and OMS boundaries in Tasks 3-4, where immutable original metadata is available. Final PR #16 HEAD `9e791c415d86414caa8ee2bd1a76037d269a16d1` contains the contract and Replace tests; PR evidence records buy 4→3, sell 4→5, price-only, quantity buckets, idempotency and conflicts.
 - [ ] Run `cmake --build /tmp/gtrader-v2-red --target gtrader_execution_correction_v2_test -j4 && ctest --test-dir /tmp/gtrader-v2-red -R '^execution_correction_v2$' --output-on-failure`; confirm RED for new expectations.
-- [ ] Add `contracts::ReplacementTradeV2` in `schemas` with `account_id`, `instrument_id`, `side`, `order_id`, `order_revision`, `quantity_lots`, `price_ticks` and an optional `replacement` in `ExecutionCorrectionV2`; include all fields in equality. `valid_event` requires a complete positive Replace payload with revision 0→1 and no payload for Reverse. `ExecutionCorrectionLedgerV2::apply` sets `effective_lots` to replacement total.
-- [ ] Run the targeted test; record pass. Keep the partial logical layer in this isolated worktree until the durable vertical path is ready for Draft PR review.
+- [x] Add `contracts::ReplacementTradeV2` in `schemas` with `account_id`, `instrument_id`, `side`, `order_id`, `order_revision`, `quantity_lots`, `price_ticks` and an optional `replacement` in `ExecutionCorrectionV2`; include all fields in equality. `valid_event` requires a complete positive Replace payload with revision 0→1 and no payload for Reverse. `ExecutionCorrectionLedgerV2::apply` sets `effective_lots` to replacement total. Implemented in PR #16 commit `4222e52`.
+- [x] Run the targeted test; record pass. Keep the partial logical layer in this isolated worktree until the durable vertical path is ready for Draft PR review. PR #16 advanced beyond the logical layer and merged the durable vertical path; exact-head full CTest passed 16/16 in Debug and Release.
 
 ## Task 2: Durable GTW/GTC2 Replace receipt
 
 **Files:** `applications/execution_ingress/src/ingress_journal.cpp`, `applications/execution_ingress/src/durable_correction_journal_v2.cpp`, corresponding journal tests.
 
-- [ ] Add RED tests that commit/reopen a Replace with every replacement field, replay identical data, reject changed price/quantity under reused IDs, recover a torn final frame, reject complete corrupt frames, and still read legacy Reverse frames.
-- [ ] Add GTW v4 and GTC2 v3 explicit lengths, versions, field encoders and decoders. Reverse may retain old frames; Replace writes the new frames. Keep sequence authority only in GTW.
-- [ ] Run journal tests in Debug and Release; verify CRC/version/length handling and path identity checks. Keep the Draft PR description explicit that no Replace is publishable until Tasks 3-4 pass.
+- [x] Add RED tests that commit/reopen a Replace with every replacement field, replay identical data, reject changed price/quantity under reused IDs, recover a torn final frame, reject complete corrupt frames, and still read legacy Reverse frames. The final PR verification cites repeated-restart, torn/corrupt frame and fsync uncertainty coverage; no original RED transcript is available.
+- [x] Add GTW v4 and GTC2 v3 explicit lengths, versions, field encoders and decoders. Reverse may retain old frames; Replace writes the new frames. Keep sequence authority only in GTW. Implemented in PR #16 final tree.
+- [x] Run journal tests in Debug and Release; verify CRC/version/length handling and path identity checks. Keep the Draft PR description explicit that no Replace is publishable until Tasks 3-4 pass. PR #16 final HEAD passed full Debug/Release CTest 16/16 each; its body records torn/corrupt journals and fsync uncertainty.
 
 ## Task 3: Durable OMS quantity replacement
 
 **Files:** `applications/oms/include/gtrader/oms/reservation_ledger.hpp`, `applications/oms/include/gtrader/oms/durable_reservation_ledger.hpp`, `applications/oms/src/durable_reservation_ledger.cpp`, `tests/oms_durable_commands_test.cpp`.
 
-- [ ] Add RED tests for decrease, increase, price-only, insufficient capacity, cancel pending, cancel confirmed, duplicate command, duplicate correction ID with new command, fsync uncertainty and restart replay. Assert `available + external + internal + executed + cancelled == order.lots` after every successful command.
-- [ ] Add `replace_external_fill_v2(command_id, tenant, venue, session, execution_id, correction_id, original_lots, original_price_ticks, const contracts::ReplacementTradeV2&) -> Status` and `external_replacement_recorded(...) -> bool` proof query over the same fields, with a full command payload rather than a lot-only marker. Store original and replacement prices for audit.
-- [ ] Add OMJ type 16 in v6 140-byte frames with the spec's 15 arguments. Recover mixed v1-v6 frames by explicit length/version; keep old commands writing v5. Persist first rejected result and scoped correction conflict.
-- [ ] Run OMS tests under Debug and Release, including repeated restart; do not mark Replace accepted end to end until Task 4 passes.
+- [x] Add RED tests for decrease, increase, price-only, insufficient capacity, cancel pending, cancel confirmed, duplicate command, duplicate correction ID with new command, fsync uncertainty and restart replay. Assert `available + external + internal + executed + cancelled == order.lots` after every successful command. `oms_durable_test.cpp` includes Replace quantity and replay cases; original RED transcript was not retained.
+- [x] Add `replace_external_fill_v2(command_id, tenant, venue, session, execution_id, correction_id, original_lots, original_price_ticks, const contracts::ReplacementTradeV2&) -> Status` and `external_replacement_recorded(...) -> bool` proof query over the same fields, with a full command payload rather than a lot-only marker. Store original and replacement prices for audit. Implemented in PR #16.
+- [x] Add OMJ type 16 in v6 140-byte frames with the spec's 15 arguments. Recover mixed v1-v6 frames by explicit length/version; keep old commands writing v5. Persist first rejected result and scoped correction conflict. Implemented in PR #16.
+- [x] Run OMS tests under Debug and Release, including repeated restart; do not mark Replace accepted end to end until Task 4 passes. PR #16 final Debug/Release suite passed 16/16 each and covered durable OMS Replace replay.
 
 ## Task 4: GTR2 recovery and position projection
 
 **Files:** `applications/execution_flow/src/durable_correction_recovery_v2.cpp`, `applications/position_projection/src/position_delta_projection_v2.cpp`, `tests/correction_recovery_v2_test.cpp`, `tests/execution_correction_v2_test.cpp`.
 
-- [ ] Add RED end-to-end tests: original 4→replacement 3 yields OMS executed 3 and +3 position; sell 4→5 yields -5 with capacity; replay/restart does not adjust twice. Add crash windows after GTW, GTC2, OMS fsync and uncertain GTR2 marker; mismatched replacement or changed source path remains unavailable.
-- [ ] Branch GTR2 reconciliation by correction kind. Verify full replacement against immutable original, GTC2 and OMS proof; issue stable type-16 OMS command; write consumed marker only after durable success. `OmsRejected` remains unconsumed.
-- [ ] Branch projector OMS proof by kind and use the replacement's total effective lots; retain sequence completeness and file identity gates.
-- [ ] Run targeted tests, then full Debug/Release `cmake --build ... -j4` and `ctest --test-dir ... --output-on-failure`; commit after pass.
+- [x] Add RED end-to-end tests: original 4→replacement 3 yields OMS executed 3 and +3 position; sell 4→5 yields -5 with capacity; replay/restart does not adjust twice. Add crash windows after GTW, GTC2, OMS fsync and uncertain GTR2 marker; mismatched replacement or changed source path remains unavailable. Tests and acceptance are present in PR #16's final tree and PR description; original RED transcript was not retained.
+- [x] Branch GTR2 reconciliation by correction kind. Verify full replacement against immutable original, GTC2 and OMS proof; issue stable type-16 OMS command; write consumed marker only after durable success. `OmsRejected` remains unconsumed. Implemented in PR #16.
+- [x] Branch projector OMS proof by kind and use the replacement's total effective lots; retain sequence completeness and file identity gates. Implemented in PR #16.
+- [x] Run targeted tests, then full Debug/Release `cmake --build ... -j4` and `ctest --test-dir ... --output-on-failure`; commit after pass. Final PR #16 HEAD passed full CTest 16/16 in both Debug and Release; exact-head push and PR workflows passed Ubuntu/macOS Debug/Release.
 
 ## Task 5: Delivery and gate audit
 
 **Files:** ADR-0007 and PR/Issue #5 reports.
 
-- [ ] Review exact diff for unsupported chains, old-format compatibility and quantity invariants. Run `git diff --check` and full local Debug/Release CTest at exact commit.
-- [ ] Push only the scoped feature branch, update Draft PR #16 and Issue #5 with commit SHA, exact commands, CTest counts, CI run and unresolved boundaries.
-- [ ] Inspect exact-head Linux/macOS Debug/Release job steps and review; keep Draft and Goal active if jobs did not run or any acceptance remains open.
+- [ ] Review exact diff for unsupported chains, old-format compatibility and quantity invariants. Run `git diff --check` and full local Debug/Release CTest at exact commit. Full CTest and diff-check evidence exist, but no independent code-review record was found for PR #16.
+- [x] Push only the scoped feature branch, update Draft PR #16 and Issue #5 with commit SHA, exact commands, CTest counts, CI run and unresolved boundaries. PR #16 merged final head `9e791c415d86414caa8ee2bd1a76037d269a16d1`; Issue #5 updates include comments [#7208852758](https://github.com/spafee/GTraderPlatform/issues/5#issuecomment-7208852758) and subsequent correction evidence.
+- [ ] Inspect exact-head Linux/macOS Debug/Release job steps and review; keep Draft and Goal active if jobs did not run or any acceptance remains open. Exact-head CI passed both workflows (runs `45933179097` and `45933185234`), but the PR has no independent review record; downstream Issue #5 boundaries remain open.
