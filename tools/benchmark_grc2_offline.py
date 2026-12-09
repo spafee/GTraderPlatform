@@ -65,6 +65,7 @@ RISK_PHASES = {
         "live_correction_complete", "live_correction_query",
     ),
 }
+QUERY_SAMPLE = re.compile(r"verified_correction_query_sample_ns (\d+)")
 RISK_SAMPLE = re.compile(r"grc2_risk_latency_ns ([a-z_]+)=(\d+)")
 
 
@@ -159,6 +160,20 @@ def parse_risk_sample(stderr: str, scenario: str) -> dict[str, int]:
     return sample
 
 
+def parse_query_samples(stderr: str, expected_samples: int) -> list[int]:
+    samples = []
+    for line in stderr.splitlines():
+        if not line.startswith("verified_correction_query_sample_ns"):
+            continue
+        match = QUERY_SAMPLE.fullmatch(line)
+        if match is None:
+            raise ValueError(f"invalid position query sample: {line}")
+        samples.append(int(match[1]))
+    if len(samples) != expected_samples:
+        raise ValueError(f"expected {expected_samples} position query samples, got {len(samples)}")
+    return samples
+
+
 def nearest_rank(values: list[int], quantile: float) -> int:
     if not values or not 0 < quantile <= 1:
         raise ValueError("nonempty values and quantile in (0,1] required")
@@ -168,7 +183,7 @@ def nearest_rank(values: list[int], quantile: float) -> int:
 
 def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
                 history_pairs: int | None = None,
-                archive_segment_frames: int | None = None) -> dict[str, int]:
+                archive_segment_frames: int | None = None) -> dict[str, int] | list[int]:
     environment = dict(os.environ)
     for key in (
         "GTRADER_TRACE_HOT_PATH", "GTRADER_TRACE_HOT_PATH_INJECT_IO",
@@ -177,7 +192,11 @@ def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
         "GTRADER_GRC2_LATENCY_REPORT", "GTRADER_MEASURE_RISK_OWNER_LATENCY",
     ):
         environment.pop(key, None)
-    if scenario == "route-history":
+    if scenario == "position-query":
+        fixture_args = ["position-query"]
+        environment["GTRADER_TRACE_DURABLE_RISK"] = "1"
+        environment["GTRADER_REPORT_QUERY_SAMPLES"] = "1"
+    elif scenario == "route-history":
         fixture_args = ["route-history", str(history_pairs)]
     elif scenario == "route-retained-history":
         fixture_args = [scenario, str(history_pairs), str(archive_segment_frames)]
@@ -191,6 +210,8 @@ def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
     )
     if result.returncode != 0:
         raise RuntimeError(f"fixture exit {result.returncode}: {result.stderr[-2000:]}")
+    if scenario == "position-query":
+        return parse_query_samples(result.stderr, 10_000)
     if scenario == "route-history":
         return parse_route_history_sample(result.stderr, history_pairs)
     if scenario == "route-retained-history":
@@ -242,7 +263,9 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
     else:
         if history_pairs is not None:
             raise ValueError("history pairs require a route history scenario")
-        fields = FIELDS if scenario == "route" else RISK_PHASES[scenario]
+        fields = (FIELDS if scenario == "route" else
+                  ["verified_correction_query_owner"] if scenario == "position-query" else
+                  RISK_PHASES[scenario])
     binary_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     for _ in range(warmup):
         run_fixture(binary, scenario, arguments, history_pairs, archive_segment_frames)
@@ -254,11 +277,17 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
     elapsed_ns = time.perf_counter_ns() - start
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     load_after = os.getloadavg() if hasattr(os, "getloadavg") else None
+    if scenario == "position-query":
+        raw_query_samples = [value for run_sample in samples for value in run_sample]
+        fields = ["verified_correction_query_owner"]
+        latency_values = {fields[0]: raw_query_samples}
+    else:
+        latency_values = {field: [sample[field] for sample in samples] for field in fields}
     latencies = {
         field: {
-            "p50": nearest_rank([sample[field] for sample in samples], 0.50),
-            "p99": nearest_rank([sample[field] for sample in samples], 0.99),
-            "p99_9": nearest_rank([sample[field] for sample in samples], 0.999),
+            "p50": nearest_rank(latency_values[field], 0.50),
+            "p99": nearest_rank(latency_values[field], 0.99),
+            "p99_9": nearest_rank(latency_values[field], 0.999),
         }
         for field in fields
     }
@@ -277,7 +306,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         "load_average_before": load_before,
         "load_average_after": load_after,
         "latency_ns": latencies,
-        "samples_ns": samples,
+        "samples_ns": (raw_query_samples if scenario == "position-query" else samples),
     }
     if scenario == "route-history":
         report.update(
@@ -331,7 +360,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--scenario", choices=[
-        "route", "route-history", "route-retained-history", *RISK_PHASES,
+        "route", "route-history", "route-retained-history", "position-query", *RISK_PHASES,
     ], default="route")
     parser.add_argument("--history-pairs", type=int)
     parser.add_argument("--archive-segment-frames", type=int)
