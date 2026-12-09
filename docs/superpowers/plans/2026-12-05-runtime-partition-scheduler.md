@@ -64,9 +64,17 @@ existing callers who do not register the loop with a scheduler.
 - [x] Run the causal tests and the installed SDK consumer.
 - [x] Record fixed-load throughput, per-partition P50/P99/P99.9, maximum wait
   and completion rate for the in-memory scheduler.
-- [ ] Capture the Linux owner syscall trace for the actual scheduled path and
+- [x] Capture the Linux owner syscall trace for the actual scheduled path and
   the worker and injected-I/O controls. Verify exact-head four-matrix CI and
-  main after merge under the existing delivery rules.
+  main after merge under the existing delivery rules. Exact head
+  `086bd500c3a9bcd3ac175c550c26f667fc3c1afe` passed push and PR Ubuntu/macOS
+  Debug/Release matrices (4/4 each); both Ubuntu configurations passed the
+  scheduled causal-owner trace, worker-sync proof and injected owner-I/O
+  controls. The post-merge main commit `ef8bc0b74700d73790c3eca7fcd109bf95a30e57`
+  also passed all four configurations. See [PR #244](https://github.com/spafee/GTraderPlatform/pull/244),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47515836960),
+  [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47515841042)
+  and [post-merge main CI](https://github.com/spafee/GTraderPlatform/actions/runs/47518882450).
 
 ## Offline scheduler measurement
 
