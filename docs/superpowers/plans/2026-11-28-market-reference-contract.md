@@ -32,10 +32,10 @@
 
 **Interfaces:** `DecimalV1::valid()`, `CurrencyV1::valid()`, `CalendarV1::valid()`, `TradingDayV1::valid()`, `BookV1::valid()`, `InstrumentV1::valid()`, `MarketReferenceV1::valid()`.
 
-- [ ] Write contract tests for valid values, malformed codes/zones, zero IDs/revisions, cross-reference mismatch, and Gregorian dates.
-- [ ] Run targeted test to observe compilation failure.
-- [ ] Implement header-only constexpr validation where possible; keep date and ASCII rules explicit.
-- [ ] Run targeted test until green.
+- [x] Write contract tests for valid values, malformed codes/zones, zero IDs/revisions, cross-reference mismatch, and Gregorian dates.
+- [ ] Run targeted test to observe compilation failure. Final implementation/test evidence exists, but the original pre-implementation failure output is not retained.
+- [x] Implement header-only constexpr validation where possible; keep date and ASCII rules explicit.
+- [x] Run targeted test until green.
 
 ### Task 2: Bind strategy and quote day
 
@@ -43,8 +43,10 @@
 
 **Interfaces:** `QuoteIntentEvaluatorV1(StrategyIntentConfigV1, contracts::MarketReferenceV1)` pins the snapshot; `NormalizedTopOfBookV1::trading_day` is an adapter assertion.
 
-- [ ] Extend tests for a valid reference/day and invalid or mismatched values; assert no candidate on failure.
-- [ ] Run targeted tests to observe compilation failure.
-- [ ] Implement constructor and quote-day validation, preserving duplicate replay and lock semantics.
-- [ ] Run targeted tests, then full Debug/Release CTest.
-- [ ] Review, commit, push, create Draft PR, verify exact-head CI, merge under existing user authorization, and verify post-merge CI.
+- [x] Extend tests for a valid reference/day and invalid or mismatched values; assert no candidate on failure.
+- [ ] Run targeted tests to observe compilation failure. Final implementation/test evidence exists, but the original pre-implementation failure output is not retained.
+- [x] Implement constructor and quote-day validation, preserving duplicate replay and lock semantics.
+- [x] Run targeted tests, then full Debug/Release CTest.
+- [x] Review, commit, push, create Draft PR, verify exact-head CI, merge under existing user authorization, and verify post-merge CI.
+
+**Completion evidence (2026-12-09 audit):** Logical reference contracts and strategy quote-day binding shipped in PR [#54](https://github.com/spafee/GTraderPlatform/pull/54), head `e419166a800be0bc392d2d0f1c3430c55bb262a6`, merged at `f8383f6d3ca24b2b125daedf19c2e98bf013a61d`. PR #54 records local full CTest 38/38 in Debug/Release and an independent review with no remaining Critical/Important finding; exact-head push/PR Ubuntu/macOS Debug/Release CI and post-merge main run `46091299286` passed. Durable trusted/inspection GRF1 cuts and pinned current-cut evaluation shipped in PR [#68](https://github.com/spafee/GTraderPlatform/pull/68), head `a74cd9452e9101e7f27c2bd091227a7ce8fc375f`, merged at `e8119b70ee3d0471e5bf47dc027490039c6cec92`; it records local full CTest 46/46 in Debug/Release, independent review with no remaining Critical/Important issue, exact-head four-matrix CI, and post-merge main run `46120701499`. PR #53 supplied the preceding deterministic offline quote-to-intent flow and its own passing four-matrix CI. Two original pre-implementation missing-interface outputs were not retained, so those historical procedure items remain open. The reference is an offline logical contract; it does not authenticate a venue calendar/price or prove downstream Risk/route atomicity.
