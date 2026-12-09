@@ -33,7 +33,7 @@
 **Interfaces:** `DurableSuccessorManifestV1::validates_historical_prefix(transition,history)` returns false on any old cut/identity or registration prefix mismatch and never asserts current completeness.
 
 - [x] Add coverage for later registration while preserving historical proof, and reject mutated/replaced old evidence. Current retirement and cumulative-baseline fixtures cover these cases; original standalone RED transcript was not retained.
-- [ ] Run the targeted test RED. The historical RED output was not retained.
+- [x] Retrospectively compile the PR test from `460b79f` against its parent (`f8383f6d3ca2`); it fails because `validates_historical_prefix` is absent. Original targeted-test transcript was not retained.
 - [x] Implement bounded GTM4 frame, registry/OMS/Risk prefix and retained WAL verification.
 - [x] Run the targeted test GREEN; later Debug/Release suites include these fixtures (see `docs/verification/2026-11-29-multi-retired-baseline.md`).
 
@@ -44,7 +44,7 @@
 **Interfaces:** `DurableSourceManifestV1::contains_ancestor(predecessor)` validates lineage membership; `CurrentRetirementViewV1::read_combined(...)` returns a complete local cut or unavailable.
 
 - [x] Add two/three-source restart tests and negative tests for lineage, missing source and stale checkpoints in the cumulative baseline fixture.
-- [ ] Run the targeted test RED. The original RED transcript was not retained.
+- [x] Retrospectively compile the lineaged-view test from `460b79f` against its parent (`f8383f6d3ca2`); it fails because `current_retirement_view_v1.hpp` is absent. Original RED transcript was not retained.
 - [x] Implement exact current manifest/subscription and paired-checkpoint verification around the combined read.
 - [x] Run targeted and complete Debug/Release tests GREEN and complete independent review; see the linked verification record.
 - [x] Commit, push Draft PR, verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI. Integrated in PR #94; exact-head and post-merge evidence is recorded in the verification file.
