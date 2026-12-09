@@ -44,24 +44,33 @@
 
 ## Task 2: Mutual handshake
 
-- [ ] Add loopback tests for ATC1/ATR1/ATF1 success, wrong key/scope, timeout, truncated or wrong-order handshake, and hot-path rejection.
-- [ ] Implement bounded client/server handshake using the exact GTRM kinds, transcript fields and labels in the spec. Return a session key only after both sides finish proof; close the consumed socket on any failure.
-- [ ] Run the handshake test and installed Runtime consumer. Commit the reviewed change.
+- [x] Add loopback tests for ATC1/ATR1/ATF1 success, wrong key/scope, timeout, truncated or wrong-order handshake, and hot-path rejection.
+- [x] Implement bounded client/server handshake using the exact GTRM kinds, transcript fields and labels in the spec. Return a session key only after both sides finish proof; close the consumed socket on any failure.
+- [x] Run the handshake test and installed Runtime consumer. Commit the reviewed change.
 
 ## Task 3: Authenticated message wrapper
 
-- [ ] Add tests for one and multiple valid messages, original payload preservation, wrong envelope, altered MAC, replayed/out-of-order ordinal, maximum size, send backpressure, held receive slot and ordinal overflow.
-- [ ] Implement `AuthenticatedTcpSenderV1::queue_send/poll_send` and `AuthenticatedTcpReceiverV1::poll_receive/release_received` with fixed buffers and no callback into business code. Confirm `Sent` remains local socket acceptance.
-- [ ] Run focused and standalone Debug/Release Runtime suites. Commit the reviewed change.
+- [x] Add tests for one and multiple valid messages, original payload preservation, wrong envelope, altered MAC, replayed/out-of-order ordinal, maximum size, send backpressure, held receive slot and ordinal overflow.
+- [x] Implement `AuthenticatedTcpSenderV1::queue_send/poll_send` and `AuthenticatedTcpReceiverV1::poll_receive/release_received` with fixed buffers and no callback into business code. Confirm `Sent` remains local socket acceptance.
+- [x] Run focused and standalone Debug/Release Runtime suites. Commit the reviewed change.
 
 ## Task 4: GRC2 worker handoff
 
-- [ ] Add a GRC2 loopback test with a valid authenticated TRP1 frame and a separate wrong key, wrong scope and wrong source epoch path; assert that no rejected frame reaches the owner queue or becomes a BusinessApplied fact.
-- [ ] Add `Grc2TradeStreamIngressV1::poll_worker(AuthenticatedTcpReceiverV1&)` using the existing reservation and backpressure implementation. Keep raw TCP overload for explicit offline fixtures.
-- [ ] Run local platform Debug/Release and the installed consumer tests. Commit and push a Draft PR with exact boundary language.
+- [x] Add a GRC2 loopback test with a valid authenticated TRP1 frame and a separate wrong key, wrong scope and wrong source epoch path; assert that no rejected frame reaches the owner queue or becomes a BusinessApplied fact.
+- [x] Add `Grc2TradeStreamIngressV1::poll_worker(AuthenticatedTcpReceiverV1&)` using the existing reservation and backpressure implementation. Keep raw TCP overload for explicit offline fixtures.
+- [x] Run local platform Debug/Release and the installed consumer tests. Commit and push a Draft PR with exact boundary language.
 
 ## Task 5: Exact-head verification and integration
 
-- [ ] Run the full local Debug/Release platform suites and inspect the exact PR-head Linux/macOS Debug/Release CI matrix.
-- [ ] Review the diff for credential disclosure, source identity bypass, uncertain send handling and stale source replay. Fix findings and rerun the affected checks.
-- [ ] Merge only after the tested exact head satisfies the offline acceptance and verify the merged main CI. Keep external authenticated deployment and physical-host HA claims separate.
+- [x] Run the full local Debug/Release platform suites and inspect the exact PR-head Linux/macOS Debug/Release CI matrix.
+- [x] Review the diff for credential disclosure, source identity bypass, uncertain send handling and stale source replay. Fix findings and rerun the affected checks.
+- [x] Merge only after the tested exact head satisfies the offline acceptance and verify the merged main CI. Keep external authenticated deployment and physical-host HA claims separate.
+
+### Completion evidence (2026-12-09)
+
+- PR #202 exact head `8aa1f0030daa496f8fa90f4083ba9e4f4cb049d6` is merged at `46c4b8b2594443c4a937dccf8613c944ad736eb9`; current HEAD contains the handshake, authenticated frame wrapper, GRC2 overload and tests.
+- PR record documents the review finding that exposed the raw port and key, the fix that made both private, and expanded fault injection for payload bounds, partial send, backpressure, held slots, replay, ordinal overflow and GRC2 wrong-scope no-handoff. GitHub has no formal review object; the review record is the PR description.
+- Exact PR-head hosted Linux/macOS Debug/Release matrix passed 4/4 (push run https://github.com/spafee/GTraderPlatform/actions/runs/47211692689; PR run https://github.com/spafee/GTraderPlatform/actions/runs/47211701697).
+- Post-merge main CI passed Ubuntu 24.04 and macOS 15 Debug/Release (4/4): https://github.com/spafee/GTraderPlatform/actions/runs/47214305646.
+- PR records local macOS platform Debug/Release at 144/144 each and installed Runtime consumer coverage. Current HEAD full platform Debug/Release passed 213/213 each; current GRC2 authenticated TCP/Unix focused tests passed in both configurations.
+- Limits remain: opt-in offline transport only; TCP is authenticated but not encrypted; key distribution and physical-host attestation/fencing are outside scope; authenticated delivery does not grant business or durable authority.
