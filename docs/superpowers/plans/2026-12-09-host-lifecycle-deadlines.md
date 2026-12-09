@@ -128,8 +128,8 @@
   - Configure and build `/tmp/gtrader-host-lifecycle-platform-debug`; the final complete CTest rerun used `ctest --test-dir /tmp/gtrader-host-lifecycle-platform-debug --output-on-failure -j2` and passed 213/213. The earlier `-j4` run had three load-sensitive failures, each passed in isolation and in the complete `-j2` rerun.
 - [x] **Step 2: Build and run standalone Runtime SDK tests**
   - Build and run `/tmp/gtrader-host-lifecycle-runtime-debug` including standalone installed-consumer tests.
-- [ ] **Step 3: Repeat both paths in Release and on Linux/macOS CI**
-  - Release local CTest passed 213/213 at `-j2`; final Host Group regression passed in Debug and Release. Exact-head Ubuntu/macOS CI is pending PR submission.
+- [x] **Step 3: Repeat both paths in Release and on Linux/macOS CI**
+  - Release local CTest passed 213/213 at `-j2`; final Host Group regression passed in Debug and Release. Exact implementation HEAD `87064a1966c7c889a911f41989194ae201eb8977` passed push workflow [48242801910](https://github.com/spafee/GTraderPlatform/actions/runs/48242801910) and PR merge-preview workflow [48242808479](https://github.com/spafee/GTraderPlatform/actions/runs/48242808479), Ubuntu 24.04/macOS 15 Debug/Release 4/4 each.
   - Require exact-head Ubuntu 24.04 and macOS 15 Debug/Release checks to pass before reporting PR ready.
 - [x] **Step 4: Preserve integration evidence**
   - Record exact HEAD, CI links, test counts, first-run failures (if any), and unresolved limits in `docs/verification/2026-12-09-host-lifecycle-deadlines/README.md`.
@@ -141,3 +141,7 @@
 - Review focus failures are assigned to Tasks 1–2; no test relies on force-cancelling a thread or releasing a live context.
 - Task 3's zero-owner installed SDK smoke test checks declarations and linkability; runtime semantics are proved by the source SDK lifecycle tests, not misrepresented as an end-to-end installed callback test.
 - Proportion: four tasks separate state machine, diagnostics/restart, public contract, and cross-platform integration without restructuring business domains.
+
+Implementation and verification tasks are complete for the recorded exact HEAD.
+PR #317 remains Draft with formal external review outstanding; merge
+authorization and post-merge main validation remain open integration gates.
