@@ -320,6 +320,25 @@ void configure_failure_is_terminal_and_visible_after_rollback() {
          snapshot->owners[0].thread_exited);
 }
 
+void pending_configure_callback_is_terminal_and_visible_after_rollback() {
+  Partition failed(10);
+  failed.configure_result=Status::Pending;
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,failed.callbacks())==Status::Ok);
+  assert(group.request_start()==Status::Ok);
+  const auto result=group.finish_start_until(std::chrono::steady_clock::now()+
+      std::chrono::seconds(1));
+  assert(result==Status::StartFailed);
+  assert(group.state()==State::Failed && failed.released==1);
+  assert(group.owner_result(0)==Status::StartFailed);
+  const auto snapshot=group.snapshot();
+  assert(snapshot && snapshot->stage==TradingApplicationHostGroupStageV1::Failed &&
+         snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Failed &&
+         snapshot->owners[0].configured==Status::StartFailed &&
+         snapshot->owners[0].result==Status::StartFailed &&
+         snapshot->owners[0].thread_exited);
+}
+
 void immediate_stop_joins_healthy_owners() {
   Partition first(7),second(8);
   TradingApplicationHostGroupV1 group;
@@ -763,6 +782,7 @@ int main() {
   }
   duplicate_partition_aborts_before_prepare();
   configure_failure_is_terminal_and_visible_after_rollback();
+  pending_configure_callback_is_terminal_and_visible_after_rollback();
   peer_prepare_failure_rolls_back_the_group();
   immediate_stop_joins_healthy_owners();
   stop_waits_for_a_released_producer_to_bind_and_detach(false);

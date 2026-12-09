@@ -254,6 +254,15 @@ void TradingApplicationHostGroupV1::owner_main(std::size_t owner_index,bool rest
     const auto configured=owner.configured.load(std::memory_order_acquire);
     const auto prepared=owner.prepared.load(std::memory_order_acquire);
     if (configured!=Status::Pending && configured!=Status::Ok) result=configured;
+    else if (configured==Status::Pending &&
+             owner.stage.load(std::memory_order_acquire)==
+                 TradingApplicationOwnerStageV1::ReleasingConfiguration) {
+      // Pending is the controller's progress sentinel, not a valid
+      // configuration callback result. The callback has returned once this
+      // owner reaches Configured, so make that malformed result terminal.
+      owner.configured.store(Status::StartFailed,std::memory_order_release);
+      result=Status::StartFailed;
+    }
     else if (prepared!=Status::Pending && prepared!=Status::Ok) result=prepared;
   }
   if (result!=Status::Pending) owner.result.store(result,std::memory_order_release);

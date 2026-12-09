@@ -31,3 +31,22 @@ general C++ ABI guarantee.
 The dirty value reflects the tracked SDK identity changes present when these
 local packages were configured. A clean committed CI build will report its
 own clean state. Linux/macOS exact-head CI and external review remain pending.
+
+## Follow-up review fixes
+
+Independent review found that empty manifest values passed the original key
+presence check, and that a configure callback returning the `Pending` sentinel
+was not exposed as a terminal owner result. The consumer now validates required
+values and enum/identity formats and tests rejection of an empty compiler ID.
+The Host regression first failed on the missing `owner_result`, then passed
+after `Pending` was converted to terminal `StartFailed` in the failed owner
+snapshot.
+
+The earlier exact head `27593e3d40e3398a36e731a71df67c6f43120dea` passed two
+push workflows (runs `48239114995` and `48239146742`), each with all four
+Ubuntu/macOS Debug/Release jobs successful. After the review fixes, the local
+platform Debug suite had two timing-sensitive failures and Release had one
+while both configurations were running concurrently alongside each other and
+CI. The three affected tests passed serially in both configurations. This
+contention result is not used as final exact-head acceptance; the revised head
+requires a fresh CI matrix.

@@ -67,6 +67,28 @@ execute_process(COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir
   "${work}/consumer-build" -C "${config}" --output-on-failure
   COMMAND_ERROR_IS_FATAL ANY)
 
+set(identity_path "${prefix}/${package_dir}/GTraderRuntimeBuildIdentity.txt")
+file(READ "${identity_path}" valid_identity)
+string(REGEX REPLACE "compiler_id=[^\n]+" "compiler_id=" invalid_identity
+  "${valid_identity}")
+file(WRITE "${identity_path}" "${invalid_identity}")
+execute_process(COMMAND "${CMAKE_COMMAND}"
+  -S "${prefix}/${consumer_dir}" -B "${work}/invalid-identity" -G "${generator}"
+  "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"
+  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
+  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+  "-DCMAKE_PREFIX_PATH=${prefix}"
+  "-Dexpected_package_dir=${prefix}/${package_dir}"
+  RESULT_VARIABLE invalid_identity_result
+  OUTPUT_VARIABLE invalid_identity_stdout ERROR_VARIABLE invalid_identity_stderr)
+file(WRITE "${identity_path}" "${valid_identity}")
+set(invalid_identity_output "${invalid_identity_stdout}\n${invalid_identity_stderr}")
+if(invalid_identity_result EQUAL 0 OR
+    NOT invalid_identity_output MATCHES "missing or empty compiler_id")
+  message(FATAL_ERROR
+    "The installed consumer accepted an empty compiler identity field:\n${invalid_identity_output}")
+endif()
+
 execute_process(COMMAND "${CMAKE_COMMAND}"
   -S "${prefix}/${consumer_dir}" -B "${work}/wrong-version" -G "${generator}"
   "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"

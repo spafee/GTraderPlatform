@@ -19,23 +19,35 @@ if(NOT identity_is_in_package)
   message(FATAL_ERROR "Runtime build identity resolved outside the relocated package")
 endif()
 file(READ "${GTraderRuntime_BUILD_IDENTITY}" runtime_identity)
-foreach(identity_field IN ITEMS
-    "schema=GTraderRuntimeBuildIdentityV1"
-    "package_version=0.1.0"
-    "source_revision="
-    "source_dirty="
-    "compiler_id="
-    "compiler_version="
-    "target_system="
-    "target_processor="
-    "build_configuration="
-    "package_version_compatibility=EXACT"
-    "cpp_abi_stability=NONE")
-  string(FIND "${runtime_identity}" "${identity_field}" identity_field_at)
-  if(identity_field_at EQUAL -1)
-    message(FATAL_ERROR "Runtime build identity is missing field ${identity_field}")
+foreach(identity_key IN ITEMS schema package_version source_revision source_dirty
+    compiler_id compiler_version target_system target_processor
+    build_configuration package_version_compatibility cpp_abi_stability)
+  string(REGEX MATCH "(^|\n)${identity_key}=([^\n]+)" identity_match
+    "${runtime_identity}")
+  if(NOT identity_match)
+    message(FATAL_ERROR "Runtime build identity has a missing or empty ${identity_key} field")
   endif()
+  set("runtime_identity_${identity_key}" "${CMAKE_MATCH_2}")
 endforeach()
+if(NOT runtime_identity_schema STREQUAL "GTraderRuntimeBuildIdentityV1" OR
+    NOT runtime_identity_package_version STREQUAL "0.1.0" OR
+    NOT runtime_identity_package_version_compatibility STREQUAL "EXACT" OR
+    NOT runtime_identity_cpp_abi_stability STREQUAL "NONE")
+  message(FATAL_ERROR "Runtime build identity has an unsupported schema or compatibility policy")
+endif()
+if(NOT runtime_identity_source_revision STREQUAL "unknown" AND
+    NOT runtime_identity_source_revision MATCHES "^[0-9a-fA-F]+$")
+  message(FATAL_ERROR "Runtime build identity has an invalid source revision")
+endif()
+if(NOT runtime_identity_source_revision STREQUAL "unknown")
+  string(LENGTH "${runtime_identity_source_revision}" revision_length)
+  if(NOT revision_length EQUAL 40 AND NOT revision_length EQUAL 64)
+    message(FATAL_ERROR "Runtime build identity source revision must be a full Git object ID")
+  endif()
+endif()
+if(NOT runtime_identity_source_dirty MATCHES "^(true|false|unknown)$")
+  message(FATAL_ERROR "Runtime build identity has an invalid source dirty state")
+endif()
 if(DEFINED expected_package_dir AND NOT GTraderRuntime_DIR STREQUAL expected_package_dir)
   message(FATAL_ERROR "Runtime package resolved outside the relocated prefix: ${GTraderRuntime_DIR}")
 endif()
