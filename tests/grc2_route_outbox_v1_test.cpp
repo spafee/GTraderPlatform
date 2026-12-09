@@ -4487,6 +4487,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"logical_route_offset_bytes\":%llu,"
               "\"route_frame_bytes_appended\":%llu,"
               "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
+              "\"gro2_archive_bytes_read\":%llu,"
               "\"gro2_frame_bytes\":%zu,"
               "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
               "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
@@ -4506,6 +4507,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(route_frame_bytes),
               static_cast<unsigned long long>(reads.pread_calls),
               static_cast<unsigned long long>(reads.bytes_returned),
+              static_cast<unsigned long long>(reads.archive_bytes_returned),
               ems::Gro2FrameV1{}.size(),
               static_cast<unsigned long long>(writes.write_calls),
               static_cast<unsigned long long>(writes.bytes_written),

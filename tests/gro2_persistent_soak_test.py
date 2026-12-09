@@ -62,6 +62,9 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                                      sum(row["gro2_pread_calls"] for row in pair_samples))
                     self.assertEqual(trial["gro2_pread_bytes_total"],
                                      sum(row["gro2_bytes_read"] for row in pair_samples))
+                    self.assertEqual(trial["gro2_archive_bytes_total"],
+                                     sum(row["gro2_archive_bytes_read"] for row in pair_samples))
+            self.assertGreater(trials[1]["gro2_archive_bytes_total"], 0)
 
     def test_reads_final_samples_after_child_exit(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()

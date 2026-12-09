@@ -37,6 +37,7 @@ constexpr std::size_t kReadyRiskTokenField=10;
 std::atomic<bool> gro2_read_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_pread_calls{};
 std::atomic<std::uint64_t> gro2_bytes_returned{};
+std::atomic<std::uint64_t> gro2_archive_bytes_returned{};
 std::atomic<bool> gro2_write_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_write_calls{};
 std::atomic<std::uint64_t> gro2_bytes_written{};
@@ -281,7 +282,7 @@ bool read_archive_file(int directory,const char* name,
       O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
   const auto fd=file.get();
   struct stat before{};
-  return fd>=0 && ::fstat(fd,&before)==0 && S_ISREG(before.st_mode) &&
+  const bool valid=fd>=0 && ::fstat(fd,&before)==0 && S_ISREG(before.st_mode) &&
          archive_file_id_matches(before,expected) &&
          before.st_size==static_cast<off_t>(buffer.size()) &&
          ::flock(fd,LOCK_SH|LOCK_NB)==0 &&
@@ -289,6 +290,13 @@ bool read_archive_file(int directory,const char* name,
          check_bytes(buffer) &&
          ::fstat(fd,&snapshot)==0 && same_snapshot(before,snapshot) &&
          archive_entry_matches(directory,name,snapshot);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  // Count only complete, validated archive reads. Failed/partial reads are
+  // deliberately excluded from this diagnostic counter.
+  if (valid && gro2_read_metrics_enabled.load(std::memory_order_relaxed))
+    gro2_archive_bytes_returned.fetch_add(buffer.size(),std::memory_order_relaxed);
+#endif
+  return valid;
 }
 
 std::optional<Gro2RecordV1> decode_canonical_frame(
@@ -415,13 +423,15 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
   gro2_pread_calls.store(0,std::memory_order_relaxed);
   gro2_bytes_returned.store(0,std::memory_order_relaxed);
+  gro2_archive_bytes_returned.store(0,std::memory_order_relaxed);
   gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
 Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
   return {gro2_pread_calls.load(std::memory_order_relaxed),
-          gro2_bytes_returned.load(std::memory_order_relaxed)};
+          gro2_bytes_returned.load(std::memory_order_relaxed),
+          gro2_archive_bytes_returned.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
