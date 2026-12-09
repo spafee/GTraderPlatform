@@ -47,6 +47,9 @@ push workflows (runs `48239114995` and `48239146742`), each with all four
 Ubuntu/macOS Debug/Release jobs successful. After the review fixes, the local
 platform Debug suite had two timing-sensitive failures and Release had one
 while both configurations were running concurrently alongside each other and
-CI. The three affected tests passed serially in both configurations. This
-contention result is not used as final exact-head acceptance; the revised head
-requires a fresh CI matrix.
+CI. The three affected tests passed serially in both configurations.
+
+The review-fixed exact head `9598cc3af4da8444e81ebfc805e00d5ede17712b` then
+passed all four Ubuntu/macOS Debug/Release jobs in workflow
+`48240963063`. The full CTest, standalone Runtime, installed consumer, and
+owner/syscall trace steps all completed successfully.
