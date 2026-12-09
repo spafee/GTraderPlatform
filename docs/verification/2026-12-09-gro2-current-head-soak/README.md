@@ -62,6 +62,11 @@ peak. Owner/network latency is not measured.
 - Capacity 64 raw runs: [60 s samples](../2026-12-09-gro2-current-head-soak-active64/persistent-soak-60s-1pps.jsonl),
   [300 s samples](../2026-12-09-gro2-current-head-soak-active64/persistent-soak-300s-1pps.jsonl),
   [report](../2026-12-09-gro2-current-head-soak-active64/persistent-soak-report.json).
+- A later capacity-64 repeat completed a 600 s run (600/600 pairs, 18
+  rotations). Its service median increased from 25.0 ms in the first half to
+  67.7 ms in the second half; see the [repeat analysis](../2026-12-09-gro2-current-head-soak-active64-repeat/README.md),
+  [raw samples](../2026-12-09-gro2-current-head-soak-active64-repeat/persistent-soak-600s-1pps.jsonl),
+  and [report](../2026-12-09-gro2-current-head-soak-active64-repeat/persistent-soak-report.json).
 - Binary: `/tmp/gtr-gro2-soak-87064a1/gtrader_grc2_route_outbox_v1_test`.
 - The report files contain the host/compiler, binary hash, source revision,
   service quantiles, RSS trend, queue high-water, schedule lag, GRO2 read and
