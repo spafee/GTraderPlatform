@@ -65,5 +65,7 @@
 
 - [x] Test a V2 callback that returns RetryLater while a simulated request slot is unavailable, then publishes exactly once in commit; no business apply.
 - [x] Run `git diff --check`, full local Debug/Release CTest and independent review.
-- [ ] Commit only task-owned files; push Draft PR referencing #73; require exact-head Ubuntu/macOS Debug/Release CI before merge.
-- [ ] After authorized merge, verify main CI and update Issue #73; keep it open for worker, gate, Outbox/Gateway, recovery, tracing and performance.
+- [x] Commit only task-owned files; push Draft PR referencing #73; require exact-head Ubuntu/macOS Debug/Release CI before merge.
+- [x] After authorized merge, verify main CI and update Issue #73; keep it open for worker, gate, Outbox/Gateway, recovery, tracing and performance.
+
+**Completion evidence (2026-12-09 audit):** PR [#76](https://github.com/spafee/GTraderPlatform/pull/76), reviewed head `7fa5a21cda29a7e479eabb6cef1d1f6629847cd9`, merged at `0d78d3844c68d13149b00f2cd5916d39fb53a75a`. PR and push workflows each passed Ubuntu/macOS Debug/Release; the PR records local Debug/Release CTest 50/50 and an independent read-only review with no remaining Critical/Important findings. Post-merge main run `46152845204` passed all four jobs. Issue #73 comment `https://github.com/spafee/GTraderPlatform/issues/73#issuecomment-7240445689` records the merge and follow-up scope while the issue was open; Issue #73 was later closed on 2026-12-02 and was not reopened.
