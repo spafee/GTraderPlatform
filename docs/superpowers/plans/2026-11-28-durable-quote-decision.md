@@ -33,7 +33,7 @@
 **Files:** `applications/market_reference/include/gtrader/market_reference/durable_market_reference_v1.hpp`, `applications/market_reference/src/durable_market_reference_v1.cpp`, `tests/durable_market_reference_v1_test.cpp`
 
 - [x] Write a failing test for `recover_historical(path, sequence)`: exact older prefix succeeds after a later publication; zero, missing, torn and replaced files fail.
-- [ ] Run the test and confirm failure. Final test evidence is preserved, but the original expected-red output is not.
+- [x] Retrospectively compile the PR #68 test against its parent (`532323f7753a4e472473c76be13531a891c45449`); it fails because `recover_historical` is absent. Original expected-red transcript was not retained.
 - [x] Implement read-only lookup over fully verified GRF1 frames, returning inspection `MarketReferenceCutV1` only.
 - [x] Run the targeted test and commit this task.
 
@@ -42,7 +42,7 @@
 **Files:** Create `applications/strategy_sim/include/gtrader/strategy_sim/durable_quote_decision_v1.hpp`, `applications/strategy_sim/src/durable_quote_decision_v1.cpp`, `tests/durable_quote_decision_v1_test.cpp`; modify `CMakeLists.txt`.
 
 - [x] Write failing tests for header scope/config/cut binding, candidate/no-signal persistence and exact recovery of quote, timestamp and decision.
-- [ ] Run tests and confirm failure. Final test evidence is preserved, but the original expected-red output is not.
+- [x] Retrospectively compile the GQD1 test from PR #70 against its parent (`527c67ddbfba7ec1dc2df1a260a2decf3e2a8c5d`); it fails because `durable_quote_decision_v1.hpp` is absent. Original expected-red transcript was not retained.
 - [x] Implement fixed bounded frames, CRC/commit, no-follow file identity, local writer lock, separate file and parent sync hooks, and deterministic recovery comparison. Validate all enum/intent fields.
 - [x] Run tests and commit this task.
 
@@ -51,7 +51,7 @@
 **Files:** `applications/strategy_sim/include/gtrader/strategy_sim/durable_quote_decision_v1.hpp`, `applications/strategy_sim/src/durable_quote_decision_v1.cpp`, `tests/durable_quote_decision_v1_test.cpp`, `applications/strategy_sim/include/gtrader/strategy_sim/quote_intent_v1.hpp`.
 
 - [x] Write failing tests for current-cut append, stale historical inspection, fresh generation journal, exact duplicate, durable terminal fault/lock, failed sync/write, torn frame, capacity and inode replacement.
-- [ ] Run tests and confirm failure. Final test evidence is preserved, but the original expected-red output is not.
+- [x] Retrospectively compile the GQD1 failure-path test from PR #70 against the pre-GQD1 baseline (`527c67ddbfba7ec1dc2df1a260a2decf3e2a8c5d`); it fails at the missing GQD1 API/header. The PR grouped the current-cut and failure-path coverage into the same implementation commit, so no separate earlier test-only baseline exists. Original expected-red transcript was not retained.
 - [x] Implement current-cut gate and append-before-return semantics. Add `JournalUnavailable` reason only to the new wrapper's result if changing the existing enum would affect independent users.
 - [x] Run targeted tests, full macOS Debug/Release CTest and commit.
 
