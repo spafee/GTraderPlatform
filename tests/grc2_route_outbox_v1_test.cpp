@@ -1589,6 +1589,159 @@ void restart_group_execution(runtime::TradingApplicationHostGroupV1& group,
   }
 }
 
+struct ParallelExecutionOwner {
+  using Clock=std::chrono::steady_clock;
+  static constexpr std::size_t kCommands=64;
+  runtime::InMemoryPartitionExecutorV1 executor;
+  std::optional<runtime::InMemoryPartitionEventLoopV1> loop;
+  std::array<Clock::time_point,kCommands> submitted{},completed{};
+  std::atomic<std::size_t> count{};
+  std::atomic<bool> producer_detached{};
+  std::thread::id thread{};
+  unsigned partition{};
+
+  explicit ParallelExecutionOwner(unsigned value)
+      :executor(1,value,20,1,kCommands),partition(value) {}
+
+  static runtime::PartitionPrepareStatusV2 prepare_command(
+      void*,const runtime::EventEnvelopeV1&) noexcept {
+    return runtime::PartitionPrepareStatusV2::Ready;
+  }
+  static void commit_command(void* context,
+      const runtime::EventEnvelopeV1&) noexcept {
+    auto& owner=*static_cast<ParallelExecutionOwner*>(context);
+    const auto index=owner.count.fetch_add(1,std::memory_order_relaxed);
+    assert(index<kCommands);
+    owner.completed[index]=Clock::now();
+  }
+  static runtime::CompletionPollStatusV1 poll_empty(void*) noexcept {
+    return runtime::CompletionPollStatusV1::Empty;
+  }
+  static bool port_drained(void*) noexcept { return true; }
+  static runtime::TradingApplicationStatusV1 configure(
+      void* context,runtime::TradingApplicationHostV1& host) noexcept {
+    auto& owner=*static_cast<ParallelExecutionOwner*>(context);
+    owner.thread=std::this_thread::get_id();
+    const runtime::PartitionTransitionV2 command{
+        &owner,&prepare_command,&commit_command};
+    const std::array ports{runtime::CompletionPortV1{
+        nullptr,&poll_empty,&port_drained}};
+    owner.loop.emplace(owner.executor,command,ports);
+    return host.add(*owner.loop,{&owner,
+        [](void* state) noexcept {
+          auto& owner=*static_cast<ParallelExecutionOwner*>(state);
+          return owner.loop->bind_owner();
+        },
+        [](void* state) noexcept {
+          return static_cast<ParallelExecutionOwner*>(state)->producer_detached.load(
+              std::memory_order_acquire);
+        },
+        [](void*,runtime::TradingApplicationExitV1) noexcept {}});
+  }
+  static void on_visits(void* context,
+      std::span<const runtime::PartitionVisitV1> visits) noexcept {
+    auto& owner=*static_cast<ParallelExecutionOwner*>(context);
+    assert(runtime::HotPathIoScopeV1::active() &&
+           owner.thread==std::this_thread::get_id() && visits.size()==1 &&
+           visits[0].key==(runtime::PartitionKeyV1{1,owner.partition}) &&
+           visits[0].tick.status!=runtime::EventLoopTickStatusV1::Faulted);
+  }
+};
+
+void owner_group_parallel_execution_load() {
+  using Clock=ParallelExecutionOwner::Clock;
+  using Status=runtime::TradingApplicationStatusV1;
+  using Submit=runtime::PartitionSubmitStatusV1;
+  ParallelExecutionOwner first(7),second(10);
+  runtime::TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,{&first,&ParallelExecutionOwner::configure,
+      &ParallelExecutionOwner::on_visits})==Status::Ok);
+  assert(group.add_owner(1,{&second,&ParallelExecutionOwner::configure,
+      &ParallelExecutionOwner::on_visits})==Status::Ok);
+  const auto group_started=group.start();
+  if (group_started!=Status::Ok)
+    std::fprintf(stderr,"parallel Execution Host group startup status=%u\n",
+                 static_cast<unsigned>(group_started));
+  assert(group_started==Status::Ok);
+  const auto first_ticket=group.owner_submission_ticket(0);
+  const auto second_ticket=group.owner_submission_ticket(1);
+  assert(first_ticket && second_ticket && first.thread!=second.thread &&
+         first.thread!=std::this_thread::get_id() &&
+         second.thread!=std::this_thread::get_id());
+  assert(with_group_submission(group,*first_ticket,[&] {
+           return first.executor.bind_producer();
+         }) &&
+         with_group_submission(group,*second_ticket,[&] {
+           return second.executor.bind_producer();
+         }));
+  const auto submit=[&](ParallelExecutionOwner& owner,
+                        runtime::TradingApplicationOwnerTicketV1 ticket,
+                        std::size_t index) {
+    owner.submitted[index]=Clock::now();
+    return with_group_submission(group,ticket,[&] {
+      return owner.executor.try_submit({index+1,1,owner.partition,20,index+1,
+                                         index+1});
+    });
+  };
+  for (std::size_t index=0;index<ParallelExecutionOwner::kCommands;++index) {
+    assert(submit(first,*first_ticket,index)==Submit::Accepted);
+    assert(submit(second,*second_ticket,index)==Submit::Accepted);
+  }
+  assert(wait_for<bool>([&]() -> std::optional<bool> {
+    if (first.count.load(std::memory_order_acquire)==ParallelExecutionOwner::kCommands &&
+        second.count.load(std::memory_order_acquire)==ParallelExecutionOwner::kCommands)
+      return true;
+    return {};
+  }));
+  first.producer_detached.store(true,std::memory_order_release);
+  second.producer_detached.store(true,std::memory_order_release);
+  assert(group.request_stop()==Status::Ok);
+  assert(wait_for<Status>([&]() -> std::optional<Status> {
+    const auto result=group.finish();
+    if (result==Status::Pending) return {};
+    return result;
+  })==Status::Ok);
+  assert(group.owner_result(0)==Status::Ok && group.owner_result(1)==Status::Ok);
+  first.loop.reset();
+  second.loop.reset();
+  const auto first_start=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      first.submitted.front().time_since_epoch()).count();
+  const auto first_end=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      first.completed.back().time_since_epoch()).count();
+  const auto second_start=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      second.submitted.front().time_since_epoch()).count();
+  const auto second_end=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      second.completed.back().time_since_epoch()).count();
+  const auto overlap=std::min(first_end,second_end)-std::max(first_start,second_start);
+  assert(overlap>0);
+  std::size_t command_interval_overlaps{};
+  for (std::size_t left=0;left<ParallelExecutionOwner::kCommands;++left)
+    for (std::size_t right=0;right<ParallelExecutionOwner::kCommands;++right)
+      if (first.submitted[left]<second.completed[right] &&
+          second.submitted[right]<first.completed[left])
+        ++command_interval_overlaps;
+  assert(command_interval_overlaps>0);
+  const auto group_start=std::min(first_start,second_start);
+  const auto group_end=std::max(first_end,second_end);
+  const auto first_thread=std::hash<std::thread::id>{}(first.thread);
+  const auto second_thread=std::hash<std::thread::id>{}(second.thread);
+  assert(first_thread!=second_thread);
+  std::printf("{\"owners\":2,\"group_window_start_ns\":%lld,"
+              "\"group_window_end_ns\":%lld,\"execution_window_overlap_ns\":%lld,"
+              "\"parallel_command_interval_overlaps\":%zu,"
+              "\"partitions\":[{\"partition\":7,\"accepted\":%zu,"
+              "\"owner_thread_token\":%zu,\"window_start_ns\":%lld,"
+              "\"window_end_ns\":%lld},{\"partition\":10,\"accepted\":%zu,"
+              "\"owner_thread_token\":%zu,\"window_start_ns\":%lld,"
+              "\"window_end_ns\":%lld}]}\n",
+      static_cast<long long>(group_start),static_cast<long long>(group_end),
+      static_cast<long long>(overlap),command_interval_overlaps,
+      ParallelExecutionOwner::kCommands,
+      first_thread,static_cast<long long>(first_start),static_cast<long long>(first_end),
+      ParallelExecutionOwner::kCommands,second_thread,
+      static_cast<long long>(second_start),static_cast<long long>(second_end));
+}
+
 void owner_group_cross_domain_flow(
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
@@ -6649,6 +6802,8 @@ int main(int argc,char** argv) {
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {
       worker_economic_route_flow(scenario=="owner-loop-group-load" ?
           WorkerFlow::OwnerGroupLoad : WorkerFlow::OwnerGroupLoadPaused);
+    } else if (scenario=="owner-loop-parallel-execution-load") {
+      owner_group_parallel_execution_load();
     } else if (scenario=="owner-loop-group-retained-gro2-backpressure") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupDurableRouteBackpressure);
     } else if (scenario=="owner-loop-hosted-early-producer") {

@@ -19,6 +19,39 @@ WORKLOAD = (("execution", 7, 2, 1), ("strategy_hot", 8, 64, 2),
 STAGES = ("dispatch_wait_ns", "completion_ns", "post_dispatch_ns")
 
 
+def parse_parallel_execution_trial(output: str) -> dict:
+    """Validate two distinct Execution partitions running in one Host group."""
+    trial = json.loads(output)
+    if not isinstance(trial, dict) or trial.get("owners") != 2:
+        raise ValueError("expected two Host group Execution owners")
+    start, end = trial.get("group_window_start_ns"), trial.get("group_window_end_ns")
+    overlap = trial.get("execution_window_overlap_ns")
+    command_overlap = trial.get("parallel_command_interval_overlaps")
+    partitions = trial.get("partitions")
+    if (type(start) is not int or type(end) is not int or start <= 0 or end <= start
+            or type(overlap) is not int or overlap <= 0
+            or type(command_overlap) is not int or not 0 < command_overlap <= 64 * 64
+            or not isinstance(partitions, list) or len(partitions) != 2):
+        raise ValueError("invalid Host group measurement window")
+    if [part.get("partition") if isinstance(part, dict) else None for part in partitions] != [7, 10]:
+        raise ValueError("expected independent Execution partitions 7 and 10")
+    thread_ids = []
+    windows = []
+    for part in partitions:
+        accepted, thread_id = part.get("accepted"), part.get("owner_thread_token")
+        left, right = part.get("window_start_ns"), part.get("window_end_ns")
+        if (type(accepted) is not int or accepted != 64 or type(thread_id) is not int
+                or thread_id <= 0 or type(left) is not int or type(right) is not int
+                or left < start or right > end or right <= left):
+            raise ValueError("invalid Execution partition evidence")
+        thread_ids.append(thread_id)
+        windows.append((left, right))
+    measured_overlap = min(right for _, right in windows) - max(left for left, _ in windows)
+    if thread_ids[0] == thread_ids[1] or measured_overlap <= 0 or overlap != measured_overlap:
+        raise ValueError("Execution owner windows did not overlap on distinct threads")
+    return trial
+
+
 def parse_trial(output: str, paused: bool) -> dict:
     trial = json.loads(output)
     if not isinstance(trial, dict):
@@ -106,6 +139,15 @@ def run_fixture(binary: Path, paused: bool) -> dict:
     return parse_trial(result.stdout, paused)
 
 
+def run_parallel_execution_fixture(binary: Path) -> dict:
+    result = subprocess.run([str(binary), "owner-loop-parallel-execution-load"],
+                            capture_output=True, text=True, check=False, timeout=30)
+    if result.returncode:
+        raise RuntimeError("same-Host-group Execution fixture exited "
+                           f"{result.returncode}: {result.stderr[-2000:]}")
+    return parse_parallel_execution_trial(result.stdout)
+
+
 def run_parallel_fixture(binary: Path, paused: bool, lanes: int) -> dict:
     if lanes < 2:
         raise ValueError("parallel Execution load requires at least two lanes")
@@ -172,6 +214,51 @@ def summarize(trials: list[dict]) -> list[dict]:
     return summary
 
 
+def create_parallel_execution_report(binary: Path, warmup: int, runs: int, *,
+                                     revision: str, compiler: str, build_type: str,
+                                     cpu_model: str, filesystem: str) -> dict:
+    if warmup < 0 or runs < 1:
+        raise ValueError("warmup must be nonnegative and runs must be positive")
+    if not binary.is_file():
+        raise ValueError(f"fixture binary does not exist: {binary}")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    trials = []
+    for index in range(warmup + runs):
+        trial = run_parallel_execution_fixture(binary)
+        if index >= warmup:
+            trials.append(trial)
+    elapsed = sum(trial["group_window_end_ns"] - trial["group_window_start_ns"]
+                  for trial in trials)
+    partitions = []
+    for index in range(2):
+        rows = [trial["partitions"][index] for trial in trials]
+        completions = sum(row["accepted"] for row in rows)
+        partitions.append(dict(
+            partition=rows[0]["partition"], completions=completions,
+            completions_per_second=completions * 1e9 / elapsed,
+            owner_thread_tokens=sorted({row["owner_thread_token"] for row in rows}),
+        ))
+    overlaps = [trial["execution_window_overlap_ns"] for trial in trials]
+    return dict(
+        schema="gtrader-trading-host-group-parallel-execution-v1",
+        timestamp_utc=datetime.now(timezone.utc).isoformat(), source_revision=revision,
+        binary_path=str(binary), binary_sha256=digest,
+        build={"compiler": compiler, "type": build_type},
+        host={**host_metadata(), "cpu_model": cpu_model}, fixture_filesystem=filesystem,
+        warmup_trials=warmup, measured_trials=runs, owners=2,
+        partitions=partitions,
+        execution_window_overlap_ns={
+            "p50": nearest_rank(overlaps, .5), "p99": nearest_rank(overlaps, .99),
+            "min": min(overlaps), "max": max(overlaps),
+        },
+        parallel_command_interval_overlaps={
+            "min": min(trial["parallel_command_interval_overlaps"] for trial in trials),
+            "max": max(trial["parallel_command_interval_overlaps"] for trial in trials),
+        },
+        trials=trials,
+    )
+
+
 def create_report(binary: Path, warmup: int, runs: int, *, revision: str,
                   compiler: str, build_type: str, cpu_model: str, filesystem: str,
                   execution_lanes: int = 1) -> dict:
@@ -214,17 +301,26 @@ def main() -> int:
     parser.add_argument("--filesystem", default="unavailable", help="filesystem of the fixture WALs")
     parser.add_argument("--execution-lanes", default=1, type=int,
                         help="run this many independent Host groups at the same time")
+    parser.add_argument("--parallel-execution-partitions", action="store_true",
+                        help="measure two independent Execution owners in one Host group")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"refusing to overwrite existing report: {args.output}")
     temporary = None
     try:
-        report = create_report(args.binary.resolve(), args.warmup, args.runs,
-                               revision=args.source_revision, compiler=args.compiler,
-                               build_type=args.build_type, cpu_model=args.cpu_model,
-                               filesystem=args.filesystem,
-                               execution_lanes=args.execution_lanes)
+        if args.parallel_execution_partitions:
+            report = create_parallel_execution_report(
+                args.binary.resolve(), args.warmup, args.runs,
+                revision=args.source_revision, compiler=args.compiler,
+                build_type=args.build_type, cpu_model=args.cpu_model,
+                filesystem=args.filesystem)
+        else:
+            report = create_report(args.binary.resolve(), args.warmup, args.runs,
+                                   revision=args.source_revision, compiler=args.compiler,
+                                   build_type=args.build_type, cpu_model=args.cpu_model,
+                                   filesystem=args.filesystem,
+                                   execution_lanes=args.execution_lanes)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent,
                                          prefix=f".{args.output.name}.", delete=False) as stream:
