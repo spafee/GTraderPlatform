@@ -28,5 +28,7 @@
 ## Task 4: Delivery
 
 - [x] Run `git diff --check`, targeted repetition and full Debug/Release CTest; obtain independent code review.
-- [ ] Commit only task-owned files, create Draft PR, verify exact-head Ubuntu/macOS Debug/Release CI and then merge under standing authorization.
-- [ ] Verify post-merge main CI and update Issue #73, leaving it open for `CommitGateV1`, Outbox/Gateway, P0-4/5/6 and production boundaries.
+- [x] Commit only task-owned files, create Draft PR, verify exact-head Ubuntu/macOS Debug/Release CI and then merge under standing authorization.
+- [x] Verify post-merge main CI and update Issue #73, leaving it open for `CommitGateV1`, Outbox/Gateway, P0-4/5/6 and production boundaries.
+
+**Completion evidence (2026-12-09 audit):** PR [#77](https://github.com/spafee/GTraderPlatform/pull/77), head `f48f9b763fbbf67eecf4e2a665b36fcc36fccc24`, merged at `615dbc76578ec09abae8c7ed965f4c2c388c445b`. The PR description and Issue #73 comment record independent review, local macOS Debug/Release full CTest (51/51 each), 50 repeated targeted runs, exact-head push/PR CI (runs `46155711291` and `46155738101`), and post-merge main CI (`46156059859`), all four-matrix workflows passing. Issue #73 was updated while open to document remaining work; it was later closed on 2026-12-02, so the historical “leave it open” condition is no longer current external state and was not reversed.
