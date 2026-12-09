@@ -40,11 +40,11 @@
 - Consumes: `contracts::MarketReferenceV1` and POSIX local file primitives.
 - Produces: inspection-only `MarketReferenceCutV1`, controlled `TrustedMarketReferenceCutV1`, and `DurableMarketReferenceV1` with `publish(sequence,value)`, `current()`, inspection-only `recover_current(path)`, exact-head anchored `recover_current(path,trusted_cut)`, explicit synchronized `recover_trusted(path)`, `reconcile_uncertain(path,trusted_prior)`, `verify_current(trusted_cut)` and `verify_historical(cut)`.
 
-- [ ] **Step 1: Write failing tests.** Generation 1/2 publication and cold synchronized restart; exact replay/conflict; gap, overflow, ID and revision rejection; old-prefix historical verification versus current staleness; corruption, torn first/later frame, same-content replacement on cold recovery, fsync/short-write fault injection, and explicit uncertain-frame reconciliation.
+- [x] **Step 1: Write failing tests.** Generation 1/2 publication and cold synchronized restart; exact replay/conflict; gap, overflow, ID and revision rejection; old-prefix historical verification versus current staleness; corruption, torn first/later frame, same-content replacement on cold recovery, fsync/short-write fault injection, and explicit uncertain-frame reconciliation. The implemented coverage is listed in PR #68 and the test source; the original pre-implementation failure transcript was not retained (see Step 2).
 - [ ] **Step 2: Configure Debug and run the focused test; confirm missing-interface failure.**
-- [ ] **Step 3: Implement bounded GRF1 codec, one-writer lock, path identity guard, fsync publication and fail-closed recovery.** No truncation, no acceptance of a partial tail, no symlink-followed journal path.
-- [ ] **Step 4: Run focused test and full Debug CTest; require PASS.**
-- [ ] **Step 5: Commit only Task 1 files and the design/plan documents.**
+- [x] **Step 3: Implement bounded GRF1 codec, one-writer lock, path identity guard, fsync publication and fail-closed recovery.** No truncation, no acceptance of a partial tail, no symlink-followed journal path.
+- [x] **Step 4: Run focused test and full Debug CTest; require PASS.** PR #68 records macOS Debug and Release full CTest at 46/46 each; its exact-head Ubuntu/macOS Debug/Release CI and post-merge main CI also passed.
+- [x] **Step 5: Commit only Task 1 files and the design/plan documents.** GRF1 implementation shipped in the cohesive feature commit for PR #68 together with Task 2; it is now merged and not split retroactively.
 
 ### Task 2: Pinned strategy entry point
 
@@ -58,11 +58,11 @@
 - Consumes: Task 1 `MarketReferenceCutV1` and `DurableMarketReferenceV1::verify_current`.
 - Produces: explicit `QuoteIntentEvaluatorV1(config, cut)` that uses the cut value and checks currentness before every new observation; a stale cut returns `Unavailable` with a reference-specific reason and locks new decisions. Currentness is a precheck, not an atomic downstream admission guarantee.
 
-- [ ] **Step 1: Write failing tests.** Pinned generation 1 candidate; generation 2 append closes the old evaluator for a new quote; new evaluator on generation 2 succeeds; changed bytes/replaced inode close the old evaluator; restarted inspection verifies the prior prefix without claiming prior strategy decision or route.
+- [x] **Step 1: Write failing tests.** Pinned generation 1 candidate; generation 2 append closes the old evaluator for a new quote; new evaluator on generation 2 succeeds; changed bytes/replaced inode close the old evaluator; restarted inspection verifies the prior prefix without claiming prior strategy decision or route. Implemented coverage is recorded in PR #68; the original pre-implementation failure transcript was not retained (see Step 2).
 - [ ] **Step 2: Run the focused test and confirm failure.**
-- [ ] **Step 3: Implement pinned constructor and current-cut check at the new-observation gate; preserve existing process-local constructor behavior.**
-- [ ] **Step 4: Run full macOS Debug and Release CTest.**
-- [ ] **Step 5: Commit only Task 2 files.**
+- [x] **Step 3: Implement pinned constructor and current-cut check at the new-observation gate; preserve existing process-local constructor behavior.**
+- [x] **Step 4: Run full macOS Debug and Release CTest.** 46/46 passed in both configurations.
+- [x] **Step 5: Commit only Task 2 files.** The pinned evaluator shipped with Task 1 in the cohesive PR #68 feature commit; no historical commit separation is claimed.
 
 ### Task 3: Review and delivery
 
@@ -70,7 +70,7 @@
 
 **Interfaces:** Consumes Tasks 1 and 2; produces reviewable PR and verified merged main.
 
-- [ ] **Step 1: Review full diff and run `git diff --check`; request independent review and fix findings.**
-- [ ] **Step 2: Push a `codex/` branch and open a Draft PR referencing Issue #5.**
-- [ ] **Step 3: Verify exact-head four-matrix CI, merge under standing authorization, and verify post-merge four-matrix main CI.**
-- [ ] **Step 4: Update Issue #5 with SHA, test/CI evidence and remaining limitations.**
+- [x] **Step 1: Review full diff and run `git diff --check`; request independent review and fix findings.** PR #68 records initial recovery/authority findings fixed and final independent re-review with no remaining Critical/Important issue.
+- [x] **Step 2: Push a `codex/` branch and open a Draft PR referencing Issue #5.** PR #68 references #5 and was merged.
+- [x] **Step 3: Verify exact-head four-matrix CI, merge under standing authorization, and verify post-merge four-matrix main CI.** PR head `a74cd9452e9101e7f27c2bd091227a7ce8fc375f` passed exact-head Ubuntu/macOS Debug/Release CI; merge `e8119b70ee3d0471e5bf47dc027490039c6cec92` passed post-merge main CI run `46120701499`.
+- [x] **Step 4: Update Issue #5 with SHA, test/CI evidence and remaining limitations.** Issue comments [#7235897216](https://github.com/spafee/GTraderPlatform/issues/5#issuecomment-7235897216) and [#7547051885](https://github.com/spafee/GTraderPlatform/issues/5#issuecomment-7547051885) contain the integration evidence and boundaries.
