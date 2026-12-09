@@ -228,6 +228,11 @@ void snapshot_reports_restart_deadline_and_safe_drain(Group& group) {
            guarded->progress_sequence>initial_progress_sequence);
   }
   until([&] { return first.waiting_for_producer.load(std::memory_order_acquire); });
+  until([&] {
+    const auto snapshot=group.snapshot();
+    return snapshot && snapshot->owners[0].stage==
+        TradingApplicationOwnerStageV1::ProducerQuiescencePending;
+  });
   auto pending=group.snapshot();
   assert(pending && pending->owners[0].stage==
          TradingApplicationOwnerStageV1::ProducerQuiescencePending &&

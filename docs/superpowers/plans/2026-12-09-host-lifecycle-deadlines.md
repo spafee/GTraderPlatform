@@ -134,6 +134,19 @@
 - [x] **Step 4: Preserve integration evidence**
   - Record exact HEAD, CI links, test counts, first-run failures (if any), and unresolved limits in `docs/verification/2026-12-09-host-lifecycle-deadlines/README.md`.
 
+#### Follow-up: synchronize the drain snapshot assertion
+
+PR workflow `48256096352` at plan-status commit `487de57ad15309823f1f6a74b119360d9aee739c`
+failed the standalone Runtime Release suite in
+`snapshot_reports_restart_deadline_and_safe_drain`. The test observed the
+producer callback's `waiting_for_producer` flag before the owner thread had
+published `ProducerQuiescencePending`, then read the prior snapshot stage.
+The test now waits for the snapshot stage itself before asserting it. Local
+AppleClang Release Host Group CTest passed 25 consecutive repetitions at the
+follow-up source change. Exact-head Ubuntu/macOS Debug/Release CI is pending;
+the plan remains implemented but this follow-up must pass CI before PR #317 is
+considered ready.
+
 ## Self-review
 
 - Spec coverage: startup and restart deadlines are covered by Tasks 1–2; per-owner/group stages, guard counts, and memory ordering by Task 2; installed package, callback/context contract, and ADR by Task 3; Linux/macOS Debug/Release evidence by Task 4.
