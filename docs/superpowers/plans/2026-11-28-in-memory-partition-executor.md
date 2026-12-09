@@ -31,24 +31,26 @@
 
 **Files:** Create `runtime/include/gtrader/runtime/in_memory_partition_executor_v1.hpp`, `runtime/src/in_memory_partition_executor_v1.cpp`, `tests/in_memory_partition_executor_v1_test.cpp`; modify `CMakeLists.txt`.
 
-- [ ] Write failing tests for capacity validation, FIFO, sequence gap/duplicate/exhaustion, partition mismatch, backpressure retry and wrong-thread calls.
-- [ ] Implement preallocated ring, one-time thread binding, SPSC release/acquire head/tail and explicit submission/drain statuses.
-- [ ] Test failed prepare retaining head and atomic Faulted; verify fixed callbacks do not allocate in submit/drain.
-- [ ] Run targeted test and commit.
+- [x] Write failing tests for capacity validation, FIFO, sequence gap/duplicate/exhaustion, partition mismatch, backpressure retry and wrong-thread calls.
+- [x] Implement preallocated ring, one-time thread binding, SPSC release/acquire head/tail and explicit submission/drain statuses.
+- [x] Test failed prepare retaining head and atomic Faulted; verify fixed callbacks do not allocate in submit/drain.
+- [x] Run targeted test and commit.
 
 ### Task 2: Hot-path I/O guard
 
 **Files:** Create `runtime/include/gtrader/runtime/hot_path_io_guard_v1.hpp`, `runtime/src/hot_path_io_guard_v1.cpp`; extend executor and test; modify `CMakeLists.txt`.
 
-- [ ] Write failing test for one forbidden storage attempt inside owner callback, zero downstream calls, and permitted background call outside scope.
-- [ ] Implement thread-local scope and guarded injected port; scope only the owner callback.
-- [ ] Run targeted and full local Debug/Release CTest and commit.
+- [x] Write failing test for one forbidden storage attempt inside owner callback, zero downstream calls, and permitted background call outside scope.
+- [x] Implement thread-local scope and guarded injected port; scope only the owner callback.
+- [x] Run targeted and full local Debug/Release CTest and commit.
 
 ### Task 3: Review and integration
 
 **Files:** Task-owned docs/code/tests only.
 
-- [ ] Independent review and fix important findings.
-- [ ] Push Draft PR linked to #73; verify exact-head Ubuntu/macOS Debug/Release CI.
-- [ ] Merge at reviewed exact HEAD under existing authorization; verify post-merge main CI.
-- [ ] Update #73 with evidence and remaining syscall-trace, business-state, ACK and recovery gaps.
+- [x] Independent review and fix important findings.
+- [x] Push Draft PR linked to #73; verify exact-head Ubuntu/macOS Debug/Release CI.
+- [x] Merge at reviewed exact HEAD under existing authorization; verify post-merge main CI.
+- [x] Update #73 with evidence and remaining syscall-trace, business-state, ACK and recovery gaps.
+
+**Completion evidence (2026-12-09 audit):** Preallocated Risk/OMS state was delivered in PR [#75](https://github.com/spafee/GTraderPlatform/pull/75) and integrated with the bounded executor and hot-path guard in PR [#74](https://github.com/spafee/GTraderPlatform/pull/74), merged at `2e9c3b0d452f315a94b5a89e212a872a53a8f6df`. PR #75 records exact local Debug/Release CTest 50/50 each, 50 targeted repetitions and independent review fixing the generation race; the combined PR #74 tree records independent review and full CTest 50/50 each. Exact-head push/PR matrices for both changes passed Ubuntu/macOS Debug/Release; post-merge main run `46151213644` passed all four jobs. Issue #73 was updated at https://github.com/spafee/GTraderPlatform/issues/73#issuecomment-7240222959 with scope and remaining gaps while open; it was closed on 2026-12-02 and was not reopened. This primitive is process-local offline simulation, not a durable ACK, send authority or live order path.
