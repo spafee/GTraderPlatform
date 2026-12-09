@@ -9,4 +9,6 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/GTraderRuntimeTargets.cmake")
 set(GTraderRuntime_PLUGIN_HELPER_V1
   "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@/gtrader_plugin_helper_v1")
+set(GTraderRuntime_BUILD_IDENTITY
+  "${CMAKE_CURRENT_LIST_DIR}/GTraderRuntimeBuildIdentity.txt")
 check_required_components(GTraderRuntime)
