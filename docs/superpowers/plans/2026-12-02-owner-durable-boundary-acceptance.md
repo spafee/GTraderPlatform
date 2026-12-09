@@ -66,7 +66,7 @@
 - [x] Run `git diff --check`, full local macOS Debug/Release builds and CTest; document commands, passed counts and any baseline failure separately.
 - [x] Request independent whole-branch review; fix all Critical/Important findings with targeted red/green tests. Push exact HEAD to existing Draft PR #101 and wait for both push/PR Ubuntu/macOS Debug/Release CI, including Ubuntu trace gates.
 - [x] After independent review and all exact-head checks pass, use the existing user merge authorization; then verify post-merge main four-matrix CI. Commit the acceptance record.
-- [ ] Update Issue #73 without closing it. The issue is now closed, so this turn does not reopen it or add a post-closure comment.
+- [x] Update Issue #73 without closing it. The merged PR #101 evidence was recorded while the issue was open in [comment #7338081938](https://github.com/spafee/GTraderPlatform/issues/73#issuecomment-7338081938), at 2026-12-02 07:21 UTC; Issue #73 was closed later that day at 11:32 UTC and remains closed. No post-closure comment was added.
 - [x] Leave a clean worktree after committing the acceptance record.
 
 ### Completion evidence reconciliation (2026-12-09)
