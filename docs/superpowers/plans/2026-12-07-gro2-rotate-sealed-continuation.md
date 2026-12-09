@@ -18,4 +18,11 @@ checks that the reserved names for the successor are available.
 - [x] Validate every sealed generation during startup and live checks.
   Preserve the original WAL identity when returning historical evidence.
 - [x] Exercise storage and worker regressions.
-- [ ] Verify the candidate with the independent SDK and hosted matrix.
+- [x] Verify the candidate with the independent SDK and hosted matrix. Exact
+  head `ff2b96ca5c99ad4db5f49bfbccd97d94181622eb` passed local Debug/Release
+  CTest (196 each), the installed Runtime combination with Host PR #265
+  (11 selected tests), and push/PR Ubuntu 24.04 and macOS 15 Debug/Release
+  matrices (4/4 each). See [PR #278](https://github.com/spafee/GTraderPlatform/pull/278),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47690359287)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47690364194).
+  Venue-specific validation remains separate.
