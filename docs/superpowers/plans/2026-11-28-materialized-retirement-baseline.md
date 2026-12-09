@@ -40,11 +40,11 @@
 - Consumes: `execution::ExecutionIngressJournal` for every registered source, GTM3/GTS1, and each classified correction's GTC2 journal. GHA1 does not assign a retired role.
 - Produces: `HistoricalFactArchiveV1::publish(path, registry, manifest, inputs, before_sync)`, `recover(path, expected_cut)`, `bound_cut()`, `sources()` and `facts()`. Each covered cut includes path, device/inode, byte length/CRC and classified sequence-to-frame boundary; correction records bind GTC2 path, device/inode, byte length and CRC. Task 2 supplies the retired-role/terminal proof and defines `HistoricalBaselineReferenceV1`.
 
-- [ ] **Step 1: Write failing archive tests.** Publish one old fill, active fill, cancel and active-epoch revision-linked correction of the old fill; assert recovered facts and per-source covered cuts equal original evidence, without trusting a caller-selected retired role. Pair the byte cut after sequence 1 with a claimed sequence 2 watermark; archive validation rejects. Change active WAL or GTC2 bytes while preserving sequence, replace either inode, or remove either; evidence verification rejects. Assert duplicate key/revision, torn first frame, corrupt checksum, archive inode replacement and failed fsync return unavailable; old WAL bytes/identity unchanged.
-- [ ] **Step 2: Run the archive test target and confirm it fails because the interface is absent.** Use a fresh CMake Debug build directory and `ctest --test-dir <build> -R historical_fact_archive_v1 --output-on-failure` after configuring.
-- [ ] **Step 3: Implement the header, bounded canonical GHA1 codec and sealed publisher/recovery.** Match existing no-follow, CRC and file/parent fsync patterns in source_registry and successor_manifest. Make every fact required by GRK/OMS/Position replay addressable by its scoped key.
-- [ ] **Step 4: Run archive test, then all Debug CTest; require PASS.**
-- [ ] **Step 5: Commit only Task 1 files.**
+- [x] **Step 1: Write failing archive tests.** Publish one old fill, active fill, cancel and active-epoch revision-linked correction of the old fill; assert recovered facts and per-source covered cuts equal original evidence, without trusting a caller-selected retired role. Pair the byte cut after sequence 1 with a claimed sequence 2 watermark; archive validation rejects. Change active WAL or GTC2 bytes while preserving sequence, replace either inode, or remove either; evidence verification rejects. Assert duplicate key/revision, torn first frame, corrupt checksum, archive inode replacement and failed fsync return unavailable; old WAL bytes/identity unchanged.
+- [ ] **Step 2: Run the archive test target and confirm it fails because the interface is absent.** Use a fresh CMake Debug build directory and `ctest --test-dir <build> -R historical_fact_archive_v1 --output-on-failure` after configuring. The original RED transcript was not retained.
+- [x] **Step 3: Implement the header, bounded canonical GHA1 codec and sealed publisher/recovery.** Match existing no-follow, CRC and file/parent fsync patterns in source_registry and successor_manifest. Make every fact required by GRK/OMS/Position replay addressable by its scoped key.
+- [x] **Step 4: Run archive test, then all Debug CTest; require PASS.**
+- [x] **Step 5: Commit only Task 1 files.**
 
 ### Task 2: Combined GHB1 publisher and immutable cut
 
@@ -68,11 +68,11 @@
 - Consumes: Task 1 GHA1, `DurableCurrentLineageAnchorV1`, GRCP1/GPC2, OMS/GRK and source cuts.
 - Produces: `execution_flow::RetiredLineageProofV1::recover(gtrt_path, gtm4_path, gtm5_path, archive, registry, current_manifest)`, `execution_flow::MaterializedBaselineFormatV1::recover(path, expected_cut, lineage_proof)` and `source_retirement::MaterializedBaselineV1::publish(path, retired, anchor, history, current, archive, before_sync)`, `recover(path, expected_cut)`, `reference()`. The lower proof validates retired role and additive lineage without a source_retirement dependency. The core format exposes neutral `lots()`, `risk_liabilities()` and `covered_cuts()`; consumers use its shared verifier and independently check domain evidence.
 
-- [ ] **Step 1: Write failing publication tests.** Independently rebuild GRK/OMS liabilities and Position lots from origin, verify GRCP1/GPC2 bound input cuts, and compare rebuilt values to proposed neutral GHB1 records. Independently recover retired role/GTM4/GTM5 lineage without source_retirement objects. Skewed Risk, Position, OMS, GTM5, active watermark or archive cut rejects. Torn frame, uncertain seal, inode replacement reject. Old WAL bytes remain unchanged.
-- [ ] **Step 2: Run the focused test and observe interface/build failure.**
-- [ ] **Step 3: Extract pure GTRT1/GTM4/GTM5 lineage codec/semantic verification and implement neutral GHB1 codec/verifier in execution_flow; implement sealed coordinator in source_retirement with post-seal input recheck.** Bind original checkpoint cuts and archive; never infer a current result from stored totals alone.
-- [ ] **Step 4: Run focused test and full Debug CTest; require PASS.**
-- [ ] **Step 5: Commit only Task 2 files.**
+- [x] **Step 1: Write failing publication tests.** Independently rebuild GRK/OMS liabilities and Position lots from origin, verify GRCP1/GPC2 bound input cuts, and compare rebuilt values to proposed neutral GHB1 records. Independently recover retired role/GTM4/GTM5 lineage without source_retirement objects. Skewed Risk, Position, OMS, GTM5, active watermark or archive cut rejects. Torn frame, uncertain seal, inode replacement reject. Old WAL bytes remain unchanged.
+- [ ] **Step 2: Run the focused test and observe interface/build failure.** The original RED transcript was not retained.
+- [x] **Step 3: Extract pure GTRT1/GTM4/GTM5 lineage codec/semantic verification and implement neutral GHB1 codec/verifier in execution_flow; implement sealed coordinator in source_retirement with post-seal input recheck.** Bind original checkpoint cuts and archive; never infer a current result from stored totals alone.
+- [x] **Step 4: Run focused test and full Debug CTest; require PASS.**
+- [x] **Step 5: Commit only Task 2 files.**
 
 ### Task 3: Baseline-aware Risk replay and GRCP2
 
@@ -87,11 +87,11 @@
 - Consumes: verified Task 1 archive and Task 2 reference.
 - Produces: explicit `recover_from_baseline(..., HistoricalBaselineReferenceV1)` and GRCP2 capture/verify entry points. Preserve existing constructors and live consume APIs.
 
-- [ ] **Step 1: Add failing tests.** Instrument old Ingress open as forbidden; recover old fill and cancel liabilities through GHA1, append active fill, advance GRCP2 and restart. Duplicate identity, raw late correction, same-watermark changed active prefix, stale/corrupt baseline, mismatched OMS/GRK and identical-content inode replacement must reject admission, route and read.
-- [ ] **Step 2: Run focused tests and confirm failure.**
-- [ ] **Step 3: Refactor internal replay verification to accept a verified fact plus stream; add archive-aware source scan and GRCP2.** Public live `consume_fill` still verifies Ingress. Replay full GRK/OMS; never release capacity from a stored total alone.
-- [ ] **Step 4: Run focused and full Debug CTest; require PASS.**
-- [ ] **Step 5: Commit only Task 3 files.**
+- [x] **Step 1: Add failing tests.** Instrument old Ingress open as forbidden; recover old fill and cancel liabilities through GHA1, append active fill, advance GRCP2 and restart. Duplicate identity, raw late correction, same-watermark changed active prefix, stale/corrupt baseline, mismatched OMS/GRK and identical-content inode replacement must reject admission, route and read.
+- [ ] **Step 2: Run focused tests and confirm failure.** The original RED transcript was not retained.
+- [x] **Step 3: Refactor internal replay verification to accept a verified fact plus stream; add archive-aware source scan and GRCP2.** Public live `consume_fill` still verifies Ingress. Replay full GRK/OMS; never release capacity from a stored total alone.
+- [x] **Step 4: Run focused and full Debug CTest; require PASS.**
+- [x] **Step 5: Commit only Task 3 files.**
 
 ### Task 4: Baseline-aware Position projection and GPC3
 
@@ -106,11 +106,11 @@
 - Consumes: verified Task 1 archive, Task 2 reference and active watermark floor.
 - Produces: explicit `rebuild_from_baseline(..., HistoricalBaselineReferenceV1)` and GPC3 capture/verify entry points. Preserve origin projection and GPC2.
 
-- [ ] **Step 1: Add failing tests.** Prohibit old Ingress open; recover old lots, append active fill and advance GPC3. Reject duplicate scoped identity, unclassified active event, raw old-target correction, same-watermark changed active prefix, stale baseline and replaced inode; compare full-origin lots and identities.
-- [ ] **Step 2: Run focused tests and confirm failure.**
-- [ ] **Step 3: Implement archive-seeded projection and successor checkpoint verification.** Only apply facts after saved active floors; recheck raw active correction targets at read and checkpoint gates.
-- [ ] **Step 4: Run focused and full Debug CTest; require PASS.**
-- [ ] **Step 5: Commit only Task 4 files.**
+- [x] **Step 1: Add failing tests.** Prohibit old Ingress open; recover old lots, append active fill and advance GPC3. Reject duplicate scoped identity, unclassified active event, raw old-target correction, same-watermark changed active prefix, stale baseline and replaced inode; compare full-origin lots and identities.
+- [ ] **Step 2: Run focused tests and confirm failure.** The original RED transcript was not retained.
+- [x] **Step 3: Implement archive-seeded projection and successor checkpoint verification.** Only apply facts after saved active floors; recheck raw active correction targets at read and checkpoint gates.
+- [x] **Step 4: Run focused and full Debug CTest; require PASS.**
+- [x] **Step 5: Commit only Task 4 files.**
 
 ### Task 5: Current combined read and correction rollover
 
@@ -125,11 +125,11 @@
 - Consumes: Task 2 GHB1, Task 3 GRCP2 and Task 4 GPC3.
 - Produces: explicit baseline-aware `read_combined` overload returning the same `CurrentRetirementReadV1` with a shared fenced Risk/Position/manifest/source cut.
 
-- [ ] **Step 1: Add failing end-to-end tests.** Old Ingress open prohibition; compare full origin after active append. Reject all one-sided consumer skew and raw old-target correction before/after GTC2. Reconcile through origin, publish new GHA1/GHB1 covering the active correction and its GTC2/OMS/GRK cuts, advance checkpoint pair, then restart from the new active watermarks without replaying the correction twice.
-- [ ] **Step 2: Run focused test and confirm failure.**
-- [ ] **Step 3: Add baseline-aware historical prefix and combined cut gates.** Never auto-fallback when an expected baseline fails; explicit origin recovery remains available.
-- [ ] **Step 4: Run macOS Debug and Release CTest; require all tests pass.**
-- [ ] **Step 5: Commit only Task 5 files.**
+- [x] **Step 1: Add failing end-to-end tests.** Old Ingress open prohibition; compare full origin after active append. Reject all one-sided consumer skew and raw old-target correction before/after GTC2. Reconcile through origin, publish new GHA1/GHB1 covering the active correction and its GTC2/OMS/GRK cuts, advance checkpoint pair, then restart from the new active watermarks without replaying the correction twice.
+- [ ] **Step 2: Run focused test and confirm failure.** The original RED transcript was not retained.
+- [x] **Step 3: Add baseline-aware historical prefix and combined cut gates.** Never auto-fallback when an expected baseline fails; explicit origin recovery remains available.
+- [x] **Step 4: Run macOS Debug and Release CTest; require all tests pass.**
+- [x] **Step 5: Commit only Task 5 files.**
 
 ### Task 6: Exact-head delivery
 
@@ -137,7 +137,13 @@
 
 **Interfaces:** Consumes all five task commits; produces reviewable Draft PR and verified merged main.
 
-- [ ] **Step 1: Inspect full diff, scope and all local tests; request independent review and resolve findings.**
-- [ ] **Step 2: Push a `codex/` branch and create a Draft PR.**
-- [ ] **Step 3: Verify exact-head Ubuntu/macOS Debug/Release CI, merge under the existing authorization, then verify post-merge main CI.**
-- [ ] **Step 4: Report exact commits, test evidence, Issue updates and remaining offline/live boundaries.**
+- [x] **Step 1: Inspect full diff, scope and all local tests; request independent review and resolve findings.**
+- [x] **Step 2: Push a `codex/` branch and create a Draft PR.**
+- [x] **Step 3: Verify exact-head Ubuntu/macOS Debug/Release CI, merge under the existing authorization, then verify post-merge main CI.**
+- [x] **Step 4: Report exact commits, test evidence, Issue updates and remaining offline/live boundaries.**
+
+## Reconciliation with merged implementation
+
+The implementation plan above was delivered as an evolving sequence of PRs and was extended by the cumulative multi-retired baseline. In particular, PR #94 subsumes the one-retired GHB1/GTM5 path and adds multi-retired GHB2, paired GRCP3/GPC4 checkpoints, correction Refresh, and the current combined read. See `docs/verification/2026-11-29-multi-retired-baseline.md` for source-level scope, local Debug/Release results, independent review, exact-head CI, post-merge CI, and explicit boundaries.
+
+The checked functional, test, review, and delivery items are supported by that merged implementation and its recorded evidence; the unchecked RED-run items remain unchecked because their historical output was not retained. These historical transcript gaps do not indicate an outstanding implementation acceptance gate.
