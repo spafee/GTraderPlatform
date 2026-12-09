@@ -32,10 +32,10 @@
 
 **Interfaces:** `DurableSuccessorManifestV1::validates_historical_prefix(transition,history)` returns false on any old cut/identity or registration prefix mismatch and never asserts current completeness.
 
-- [ ] Write a failing test: add a registered source after GTM4, require old historical proof to hold, then mutate/replace old evidence and require failure.
-- [ ] Run the targeted test RED.
-- [ ] Implement bounded GTM4 frame, registry/OMS/Risk prefix and retained WAL verification.
-- [ ] Run the targeted test GREEN.
+- [x] Add coverage for later registration while preserving historical proof, and reject mutated/replaced old evidence. Current retirement and cumulative-baseline fixtures cover these cases; original standalone RED transcript was not retained.
+- [ ] Run the targeted test RED. The historical RED output was not retained.
+- [x] Implement bounded GTM4 frame, registry/OMS/Risk prefix and retained WAL verification.
+- [x] Run the targeted test GREEN; later Debug/Release suites include these fixtures (see `docs/verification/2026-11-29-multi-retired-baseline.md`).
 
 ### Task 2: Current lineaged consumer view
 
@@ -43,11 +43,11 @@
 
 **Interfaces:** `DurableSourceManifestV1::contains_ancestor(predecessor)` validates lineage membership; `CurrentRetirementViewV1::read_combined(...)` returns a complete local cut or unavailable.
 
-- [ ] Write failing two/three-source restart tests and negative tests for lineage, missing source and stale checkpoints.
-- [ ] Run the targeted test RED.
-- [ ] Implement exact current manifest/subscription and two-checkpoint verification around the combined read.
-- [ ] Run targeted and complete Debug/Release tests GREEN; review the complete diff.
-- [ ] Commit, push Draft PR, verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI.
+- [x] Add two/three-source restart tests and negative tests for lineage, missing source and stale checkpoints in the cumulative baseline fixture.
+- [ ] Run the targeted test RED. The original RED transcript was not retained.
+- [x] Implement exact current manifest/subscription and paired-checkpoint verification around the combined read.
+- [x] Run targeted and complete Debug/Release tests GREEN and complete independent review; see the linked verification record.
+- [x] Commit, push Draft PR, verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI. Integrated in PR #94; exact-head and post-merge evidence is recorded in the verification file.
 
 ### Task 3: Durable GTM5 lineage anchor and correction acceptance
 
@@ -55,7 +55,12 @@
 
 **Interfaces:** GTM5 binds exact GTM4 cut plus later GTM3 cut and source membership, and reopens the old GTM4 only with its saved cut.
 
-- [ ] Test a true close/reopen without retaining the GTM4 object or expected cut in memory; identical-content inode replacement must fail.
-- [ ] Test a late correction from the new epoch against an old fill: pending is unavailable, then OMS/Risk/Position advance once and restart with the corrected quantity.
-- [ ] Implement GTM5 frame publication/recovery with prepared/sealed fsync and exact lineage checks.
-- [ ] Run targeted and full Debug/Release regression, review and remote CI before integration.
+- [x] Test close/reopen without retaining the GTM4 object or expected cut; identical-content inode replacement fails in the cumulative fixture.
+- [x] Test a late correction from a later epoch against old history. Reads remain unavailable through partial reconciliation and reopen only after Refresh and paired checkpoints.
+- [x] Implement GTM5 frame publication/recovery with sealed durability and exact lineage checks.
+- [x] Run targeted and full Debug/Release regression, independent review and exact-head remote CI before integration; evidence is in the verification file and PR #94.
+
+The implementation and acceptance scope of this plan was subsequently integrated
+and extended by the cumulative multi-retired baseline. The remaining unchecked
+RED items are historical process evidence that was not preserved; they are not
+claims of a current code or acceptance gap.
