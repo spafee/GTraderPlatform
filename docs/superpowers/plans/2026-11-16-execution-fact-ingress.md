@@ -43,9 +43,11 @@
 - Consumes: `runtime::EventEnvelopeV1`, `runtime::EventIdentityV1`, and `contracts::Side`.
 - Produces: `execution::TradeReportV1`, `execution::AppendStatus`, and `execution::ExecutionFactLedger::append`, `find`, and `size`.
 
-- [ ] **Step 1: Add contract tests and CTest target before implementation.** Cover valid append/read, exact replay, event-identity collision, venue execution collision, out-of-order stream sequence, validation, and concurrent duplicate append.
-- [ ] **Step 2: Run the new target and confirm it fails because the ledger interface/implementation is absent.**
-- [ ] **Step 3: Implement the minimal report type and mutex-serialized ledger with one ordered fact map.**
-- [ ] **Step 4: Re-run the focused test and confirm all ledger scenarios pass.**
-- [ ] **Step 5: Run complete CMake build and CTest in Debug and Release.**
-- [ ] **Step 6: Review the branch diff, record limitations, commit, push the feature branch, and open a stacked PR targeting `feature/oms-reservation-ledger-v1`.**
+- [x] **Step 1: Add contract tests and CTest target before implementation.** Cover valid append/read, exact replay, event-identity collision, venue execution collision, out-of-order stream sequence, validation, and concurrent duplicate append.
+- [x] **Step 2: Run the new target and confirm it fails because the ledger interface/implementation is absent.**
+- [x] **Step 3: Implement the minimal report type and mutex-serialized ledger with one ordered fact map.**
+- [x] **Step 4: Re-run the focused test and confirm all ledger scenarios pass.**
+- [x] **Step 5: Run complete CMake build and CTest in Debug and Release.**
+- [x] **Step 6: Review the branch diff, record limitations, commit, push the feature branch, and open a stacked PR targeting `feature/oms-reservation-ledger-v1`.**
+
+**Completion evidence (2026-12-09 audit):** Implemented in commit `0b38758` (PR [#3](https://github.com/spafee/GTraderPlatform/pull/3), merged at `8176bf9008efbb105017b2996efa646a03229a54`). PR checks include passing Debug and Release build/test jobs on both the push and PR workflows (runs `43857745928` and `43857784122`). The merged change contains the ledger, contract test, CTest wiring, interface, and ADR named above. The plan's documented process-local and non-durable limitations remain in force.
