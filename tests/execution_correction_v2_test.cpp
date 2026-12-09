@@ -19,6 +19,12 @@ namespace {
 std::atomic<bool> fail_sync{false};
 dev_t sync_device{};
 ino_t sync_inode{};
+std::atomic<bool> replace_source_on_sync{false};
+dev_t replace_sync_device{};
+ino_t replace_sync_inode{};
+std::string replace_source_path;
+std::string replace_source_copy_path;
+std::string replace_source_displaced_path;
 std::atomic<int> short_write_state{0};
 dev_t write_device{};
 ino_t write_inode{};
@@ -45,6 +51,17 @@ extern "C" ssize_t write(int descriptor,const void* bytes,size_t count) {
 }
 extern "C" int fsync(int descriptor) {
   struct stat info{};
+  if (replace_source_on_sync.load() && ::fstat(descriptor,&info)==0 &&
+      info.st_dev==replace_sync_device && info.st_ino==replace_sync_inode) {
+    replace_source_on_sync=false;
+    if (::rename(replace_source_path.c_str(),
+                 replace_source_displaced_path.c_str())!=0 ||
+        ::rename(replace_source_copy_path.c_str(),
+                 replace_source_path.c_str())!=0) {
+      errno=EIO;
+      return -1;
+    }
+  }
   if (fail_sync.load() && ::fstat(descriptor,&info)==0 &&
       info.st_dev==sync_device && info.st_ino==sync_inode) {
     fail_sync=false;
@@ -662,6 +679,51 @@ int main() {
            gtrader::execution_flow::CorrectionFlowStatusV2::OmsRecoveryRequired);
     assert(!oms.healthy() && !checkpoint.checkpointed());
     assert(!fail_sync.load());
+  }
+  const auto raced_ingress=std::filesystem::path(pattern)/"replace-raced.gtw";
+  const auto raced_ingress_copy=std::filesystem::path(pattern)/"replace-raced-copy.gtw";
+  const auto raced_ingress_displaced=std::filesystem::path(pattern)/"replace-raced-old.gtw";
+  const auto raced_corrections=std::filesystem::path(pattern)/"replace-raced.gtc";
+  const auto raced_oms_path=std::filesystem::path(pattern)/"replace-raced.omj";
+  const auto raced_checkpoint=std::filesystem::path(pattern)/"replace-raced.gtr";
+  std::filesystem::copy_file(replace_flow_ingress,raced_ingress);
+  std::filesystem::copy_file(raced_ingress,raced_ingress_copy);
+  std::filesystem::copy_file(replace_flow_corrections,raced_corrections);
+  {
+    ExecutionIngressJournal ingress(raced_ingress,{1,90,7,42});
+    DurableCorrectionJournalV2 corrections(raced_corrections);
+    gtrader::oms::DurableReservationLedger oms(raced_oms_path);
+    assert(oms.add({1,901,1,10,7,99,10,gtrader::contracts::Side::Buy})==
+           gtrader::oms::Status::Ok);
+    assert(oms.reserve_external(701,1,901,1,801,10)==
+           gtrader::oms::Status::Ok);
+    assert(oms.apply_external_fill_v2(702,1,7,4001,801,500,4)==
+           gtrader::oms::Status::Ok);
+    gtrader::execution_flow::DurableCorrectionRecoveryV2 checkpoint(
+        raced_checkpoint,
+        gtrader::execution_flow::CorrectionBindingV2{
+            target,original_source,replace.source_key,replace.correction_id,703});
+    struct stat info{};
+    assert(::stat(raced_oms_path.c_str(),&info)==0);
+    replace_sync_device=info.st_dev;
+    replace_sync_inode=info.st_ino;
+    replace_source_path=raced_ingress.string();
+    replace_source_copy_path=raced_ingress_copy.string();
+    replace_source_displaced_path=raced_ingress_displaced.string();
+    replace_source_on_sync=true;
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Mismatch);
+    assert(!replace_source_on_sync && !checkpoint.checkpointed());
+    assert(oms.snapshot(1,901)->executed==3);
+    assert(!gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint));
+    std::filesystem::remove(raced_ingress);
+    std::filesystem::rename(raced_ingress_displaced,raced_ingress);
+    assert(checkpoint.reconcile(ingress,corrections,oms)==
+           gtrader::execution_flow::CorrectionFlowStatusV2::Replay);
+    const auto projected=gtrader::positions::PositionDeltaProjectionV2::rebuild(
+        ingress,corrections,oms,checkpoint);
+    assert(projected && projected->delta_lots(1,10,99)==3);
   }
   {
     ExecutionIngressJournal ingress(uncertain_oms_ingress,{1,90,7,42});
