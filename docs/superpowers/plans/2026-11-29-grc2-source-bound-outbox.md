@@ -47,10 +47,10 @@
 
 **Interfaces:** `Grc2RouteOutboxV1` owns `ems::Gro2WalV1` on its construction thread and borrows the active `execution::ExecutionIngressJournal`, `trading_sim::Grc2TransitionAnchorV1`, one recovered `strategy_sim::DurableQuoteDecisionV1`, trusted GRF1 cut, manifest and registry. `enqueue_ready(plan_id, permit, candidate_index, expected_session)` returns `ems::Gro2ReadyStatusV1`; `claim_fresh(..., ems::GatewayClaimQueueV1&)` returns `ems::Gro2ClaimStatusV1`; `session_bound_unknown_plan_for_source(plan_id, source_cut)` returns `std::optional<ems::RoutePlanV1>` for background resolution only. That lookup accepts persisted V2 under the existing GRC1 evidence rules and V3 only with GRC2 witness and historical source prefix proof. The queue friends this adapter for reserve/publish/cancel. An injected pause after durable Unknown and before publication supports process-kill testing.
 
-- [ ] Write a standalone fixture with one active GTW source, witnessed GRC2 Ready admission, fixed GQD1/GRF1 pair and GRO2 V3; assert encoded field equality and V1/V2 recovery compatibility. The fixture first stops the storage owner, then reopens the same Ingress and anchor files with exclusive ownership for adapter-only checks; Task 3 keeps them on one worker thread in the running path. Add changed source prefix, file replacement, manifest/registry drift, wrong candidate/reference/session, Unknown fsync failure and full queue cases with zero published claims.
-- [ ] Run the focused Debug test and observe failures before adapter implementation.
-- [ ] Implement exact current classified prefix check before Ready, before Unknown and after Unknown; verify GRC2 witness and all durable evidence each time. Reserve the Gateway slot before Unknown, cancel on every failure, and publish only after durable Unknown.
-- [ ] Run focused Debug/Release tests and `git diff --check`; commit only this adapter and its tests.
+- [x] Write a standalone fixture with one active GTW source, witnessed GRC2 Ready admission, fixed GQD1/GRF1 pair and GRO2 V3; assert encoded field equality and V1/V2 recovery compatibility. The fixture first stops the storage owner, then reopens the same Ingress and anchor files with exclusive ownership for adapter-only checks; Task 3 keeps them on one worker thread in the running path. Add changed source prefix, file replacement, manifest/registry drift, wrong candidate/reference/session, Unknown fsync failure and full queue cases with zero published claims. The final PR #90 acceptance record covers these conditions and the process-kill Unknown window.
+- [x] Run the focused Debug test and observe failures before adapter implementation. Verification record reports the initial test failed on the missing Outbox API.
+- [x] Implement exact current classified prefix check before Ready, before Unknown and after Unknown; verify GRC2 witness and all durable evidence each time. Reserve the Gateway slot before Unknown, cancel on every failure, and publish only after durable Unknown. Implemented and merged in PR #90.
+- [x] Run focused Debug/Release tests and `git diff --check`; commit only this adapter and its tests. Full Debug/Release CTest passed 68/68 each; focused owner and route evidence is recorded in the verification document.
 
 ### Task 3: One storage owner for route requests and V2/V3 resolution
 
@@ -58,9 +58,10 @@
 
 **Interfaces:** `PartitionRouteWiringV1` fixes GRO2 path, GQD1 path and strategy config, GRF1 path/trusted cut, and a borrowed `GatewayClaimQueueV1*` before `start()`; it is optional in `PartitionStorageConfigV1`. The worker recovers the quiesced GQD1/GRF1 pair and owns the GRO2 writer, then accepts preallocated `RouteReady` and `RouteClaim` requests containing a permit, plan ID, candidate index and session. Add `PartitionStorageCompletionStatusV1::{RouteReady,RouteClaimed,RouteBackpressure,RouteUnavailable,RouteIoError}`. Economic Ingress completions carry `std::optional<ResolvedIngressEventV1>` produced by the same worker; the old no-route configuration remains compatible.
 
-- [ ] Add tests for owner-thread submit with injected hot-path I/O/allocation guard, full request/completion rings, wrong producer, GQD1 lock busy, and V2/V3 Unknown source/session binding. Exercise a later Ingress append ahead of the applied cut before route processing.
-- [ ] Run focused Debug tests red; implement bounded request/completion handling and worker-owned GRO2 lookup without reopening the active Ingress WAL or a second GRO2 writer.
-- [ ] Run focused Debug/Release tests, `git diff --check`, and commit.
+- [x] Add tests for owner-thread submit with injected hot-path I/O/allocation guard, full request/completion rings, wrong producer, GQD1 lock busy, and V2/V3 Unknown source/session binding. Exercise a later Ingress append ahead of the applied cut before route processing. The final acceptance record includes these fixtures and the later-source-cut rejection.
+- [ ] Run focused Debug tests red; the pre-implementation failure transcript for this worker task was not retained.
+- [x] Implement bounded request/completion handling and worker-owned GRO2 lookup without reopening the active Ingress WAL or a second GRO2 writer. Implementation and tests are present in PR #90.
+- [x] Run focused Debug/Release tests, `git diff --check`, and commit. PR #90 full Debug/Release CTest passed 68/68 each, and independent review fixes are recorded in its acceptance evidence.
 
 ### Task 4: Interleaved restart and complete simulated route chain
 
@@ -68,9 +69,10 @@
 
 **Interfaces:** Recovery consumes worker-resolved V2/V3 Unknown plans at their classified source cuts and mints a recovered route permit only after replayed Ready GRC2 admission matches its journal ACK and business result. It never reclaims an Unknown.
 
-- [ ] Add admit-A/fill-A/admit-B/Ready-B/Unknown-B/simulated-send-B/fill-B/restart assertions, including exact quantities and no second Gateway publication. Add process-kill after durable Unknown, wrong-session B report, raw source ahead of owner, changed source/manifest/registry, and a recovered Ready claimed only with the reconstructed permit.
-- [ ] Run the focused Debug test red, implement worker resolution/recovery ordering, then pass focused Debug/Release and repeated crash/fault tests.
-- [ ] Run full macOS Debug/Release CMake/CTest, independent read-only review, exact-head four-matrix CI; record actual latency samples separately from durable wait and Gateway response. Keep PR Draft until gates pass, then merge under existing user authorization and verify post-merge main CI.
+- [x] Add admit-A/fill-A/admit-B/Ready-B/Unknown-B/simulated-send-B/fill-B/restart assertions, including exact quantities and no second Gateway publication. Add process-kill after durable Unknown, wrong-session B report, raw source ahead of owner, changed source/manifest/registry, and a recovered Ready claimed only with the reconstructed permit. These are documented in the PR #90 verification record.
+- [ ] Run the focused Debug test red; the original RED transcript for this task was not retained.
+- [x] Implement worker resolution/recovery ordering and pass focused Debug/Release and repeated crash/fault tests. PR #90 records the fault/restart cases and 68/68 full suites in both configurations.
+- [x] Run full macOS Debug/Release CMake/CTest, independent read-only review, exact-head four-matrix CI; record actual latency samples separately from durable wait and Gateway response. Keep PR Draft until gates pass, then merge under existing user authorization and verify post-merge main CI. PR #90 head `5d2f52e2b07b6b0714d091fb11a183356fe2c42d` passed exact-head runs `46228219047` and `46228222366`, with the independent-review findings/fixes and local phase samples recorded above. It merged as `db40bf4e786fa8704e0abfeec48d2f81cc4df67e`; main run `46228626525` passed 4/4. Issue #73 was updated while open at [comment #7251244917](https://github.com/spafee/GTraderPlatform/issues/73#issuecomment-7251244917), then later closed; no after-close update was made. Explicit single-source, offline, no-kernel-trace and no-live-venue boundaries remain.
 
 ## Explicit remaining boundaries
 

@@ -1,7 +1,8 @@
 # GRC2 source-bound simulated Outbox checkpoint
 
-Status: Draft PR #90 checkpoint for Issue #73. This is an offline
-single-source simulation, not an end-to-end or production acceptance.
+Status: PR #90 merged at `db40bf4e786fa8704e0abfeec48d2f81cc4df67e`.
+This is an offline single-source simulation, not a whole-issue or production
+acceptance.
 
 ## Implemented in this checkpoint
 
@@ -100,9 +101,10 @@ single-source simulation, not an end-to-end or production acceptance.
 - `git diff --check`: passed.
 - Independent read-only review found the original GQD1 ownership test gap
   and noncanonical CRC acceptance; both received covering tests and fixes.
-- Draft PR head `28dae35` had successful Ubuntu/macOS Debug/Release CI
-  in both triggered workflow runs. The independent-review fault matrix in
-  this update needs fresh exact-head CI after push.
+- Final PR #90 head `5d2f52e2b07b6b0714d091fb11a183356fe2c42d` passed exact-head
+  Ubuntu/macOS Debug/Release CI in push and PR runs `46228219047` and
+  `46228222366`. Post-merge main run `46228626525` passed all four
+  configurations.
 - Injected Unknown fsync failure returns IoError with no published claim.
   Reopening the bytes produced by this fixture recovers Unknown and a
   subsequent explicit claim returns AlreadyUnknown; no retry is published.
@@ -129,4 +131,7 @@ thread-level storage syscall evidence remains unavailable: local `dtruss`
 cannot initialize because it requires additional privileges. The scoped
 hot-path marker and allocation count do not prove absence of arbitrary
 syscalls. There is no real venue ACK or live trading path.
-Issue #73 remains open.
+Issue #73 was updated while open in
+[comment #7251244917](https://github.com/spafee/GTraderPlatform/issues/73#issuecomment-7251244917)
+and was later closed; it remains closed. This evidence does not claim the
+remaining live venue, multi-source, cross-host or kernel syscall acceptance.
