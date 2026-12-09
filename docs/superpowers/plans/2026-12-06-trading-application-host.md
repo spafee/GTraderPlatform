@@ -117,3 +117,7 @@ partition contributes preparation, producer-quiescence and cleanup callbacks.
   passed all four Ubuntu/macOS Debug/Release jobs. The duplicate PR-triggered
   run [47892157408](https://github.com/spafee/GTraderPlatform/actions/runs/47892157408)
   remains queued with no jobs; it is not an additional completed matrix.
+
+## Historical baseline and Host Group verification
+
+The earlier independent baseline [PR #264](https://github.com/spafee/GTraderPlatform/pull/264) recorded the baseline/paused installed Release workload, partition completion and latency metrics, queue high-water and owner visit gaps. Its exact-head push and PR matrices both passed Ubuntu 24.04/macOS 15 Debug/Release (4/4 each), including platform, standalone Runtime, installed consumer and owner traces. See [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47662695744) and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47662752276).
