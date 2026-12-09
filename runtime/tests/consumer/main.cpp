@@ -2,6 +2,7 @@
 #include <gtrader/runtime/approved_plugin_session_v1.hpp>
 #include <gtrader/runtime/durable_plugin_approval_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
+#include <gtrader/runtime/trading_application_host_group_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
@@ -14,8 +15,29 @@
 #include <array>
 #include <chrono>
 
+template<class Group>
+bool verify_host_group_lifecycle_sdk(Group& host_group) {
+  if constexpr (requires(Group& candidate,std::chrono::steady_clock::time_point deadline) {
+                  candidate.snapshot();
+                  candidate.request_start();
+                  candidate.finish_start_until(deadline);
+                }) {
+    const auto snapshot=host_group.snapshot();
+    return snapshot &&
+        snapshot->stage==gtrader::runtime::TradingApplicationHostGroupStageV1::Configuring &&
+        snapshot->owner_count==0 &&
+        host_group.request_start()==gtrader::runtime::TradingApplicationStatusV1::InvalidConfig &&
+        host_group.finish_start_until(std::chrono::steady_clock::now())==
+            gtrader::runtime::TradingApplicationStatusV1::WrongState;
+  }
+  return false;
+}
+
 int main() {
   using namespace gtrader::runtime;
+
+  TradingApplicationHostGroupV1 host_group;
+  if (!verify_host_group_lifecycle_sdk(host_group)) return 12;
 
   PluginProcessV1 plugin_process;
   std::array<std::uint8_t,32> sample_digest{};

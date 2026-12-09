@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <exception>
 #include <limits>
+#include <thread>
 #include <utility>
 
 namespace gtrader::runtime {
@@ -25,15 +26,6 @@ std::uint64_t allocate_group_id() noexcept {
 void arrive(std::atomic<std::size_t>& arrivals) noexcept {
   arrivals.fetch_add(1,std::memory_order_acq_rel);
   arrivals.notify_one();
-}
-
-void wait_for_owners(const std::atomic<std::size_t>& arrivals,
-                     std::size_t expected) noexcept {
-  auto observed=arrivals.load(std::memory_order_acquire);
-  while (observed!=expected) {
-    arrivals.wait(observed,std::memory_order_acquire);
-    observed=arrivals.load(std::memory_order_acquire);
-  }
 }
 }
 
@@ -65,6 +57,7 @@ Status TradingApplicationHostGroupV1::add_owner(std::size_t visit_budget,
   auto& owner=owners_[size_++];
   owner.callbacks=callbacks;
   owner.budget=visit_budget;
+  progress_sequence_.fetch_add(1,std::memory_order_release);
   return Status::Ok;
 }
 
@@ -84,7 +77,10 @@ Status TradingApplicationHostGroupV1::configuration_status() const noexcept {
   auto end=keys.begin();
   for (std::size_t i=0;i<size_;++i) {
     const auto& owner=owners_[i];
-    if (owner.configured!=Status::Ok) return owner.configured;
+    const auto configured=owner.configured.load(std::memory_order_acquire);
+    if (configured!=Status::Ok ||
+        owner.restart_phase.load(std::memory_order_acquire)==RestartPhase::CancelRequested)
+      return Status::Pending;
     end=std::copy_n(owner.keys.begin(),owner.key_count,end);
   }
   std::sort(keys.begin(),end,[](const auto& left,const auto& right) {
@@ -94,51 +90,167 @@ Status TradingApplicationHostGroupV1::configuration_status() const noexcept {
   return std::adjacent_find(keys.begin(),end)==end ? Status::Ok : Status::Duplicate;
 }
 
-Status TradingApplicationHostGroupV1::start() noexcept {
+void TradingApplicationHostGroupV1::set_group_stage(
+    TradingApplicationHostGroupStageV1 stage) noexcept {
+  group_stage_=stage;
+  progress_sequence_.fetch_add(1,std::memory_order_release);
+}
+
+void TradingApplicationHostGroupV1::set_owner_stage(Owner& owner,
+    TradingApplicationOwnerStageV1 stage) noexcept {
+  owner.stage.store(stage,std::memory_order_release);
+  progress_sequence_.fetch_add(1,std::memory_order_release);
+}
+
+void TradingApplicationHostGroupV1::mark_owner_exited(Owner& owner) noexcept {
+  const auto result=owner.result.load(std::memory_order_relaxed);
+  set_owner_stage(owner,result==Status::Pending || result==Status::Ok
+      ? TradingApplicationOwnerStageV1::Exited
+      : TradingApplicationOwnerStageV1::Failed);
+  owner.thread_exited.store(true,std::memory_order_release);
+  progress_sequence_.fetch_add(1,std::memory_order_release);
+}
+
+Status TradingApplicationHostGroupV1::request_start() noexcept {
   if (controller_!=std::this_thread::get_id()) return Status::WrongThread;
-  if (state_!=State::Configuring) return Status::WrongState;
+  if (state_!=State::Configuring || start_phase_!=StartPhase::NotRequested)
+    return Status::WrongState;
   if (!size_) return Status::InvalidConfig;
   if (!group_id_) return Status::Full;
 
-  try {
-    for (std::size_t i=0;i<size_;++i)
+  start_phase_=StartPhase::Launching;
+  set_group_stage(TradingApplicationHostGroupStageV1::Launching);
+  for (std::size_t i=0;i<size_;++i) {
+    auto& owner=owners_[i];
+    owner.thread_exited.store(false,std::memory_order_relaxed);
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Configuring);
+    try {
       owners_[i].thread=std::thread([this,i] { owner_main(i,false); });
-  } catch (...) {
-    return fail_start(Status::StartFailed);
+      ++launched_;
+    } catch (...) {
+      owner.thread_exited.store(true,std::memory_order_relaxed);
+      set_owner_stage(owner,TradingApplicationOwnerStageV1::NotLaunched);
+      start_result_=Status::StartFailed;
+      start_phase_=StartPhase::RollingBack;
+      set_group_stage(TradingApplicationHostGroupStageV1::RollingBack);
+      publish(Phase::Abort);
+      if (!launched_) {
+        start_phase_=StartPhase::Failed;
+        state_=State::Failed;
+        set_group_stage(TradingApplicationHostGroupStageV1::Failed);
+        return Status::StartFailed;
+      }
+      return Status::Pending;
+    }
   }
-
+  start_phase_=StartPhase::ConfiguringOwners;
+  set_group_stage(TradingApplicationHostGroupStageV1::ConfiguringOwners);
   publish(Phase::Configure);
-  wait_for_owners(configured_,size_);
-  const auto configured=configuration_status();
-  if (configured!=Status::Ok) return fail_start(configured);
-
-  publish(Phase::Prepare);
-  wait_for_owners(prepared_,size_);
-  if (std::any_of(owners_.begin(),owners_.begin()+size_,
-          [](const auto& owner) { return owner.prepared!=Status::Ok; }))
-    return fail_start(Status::StartFailed);
-
-  state_=State::Running;
-  // The successful startup phase publishes the owner admission mask.
-  for (std::size_t i=0;i<size_;++i)
-    owners_[i].admission.store(kAdmissionOpen,std::memory_order_relaxed);
-  accepting_owners_.store(owner_bit(size_)-1,std::memory_order_relaxed);
-  publish(Phase::Run);
   return Status::Ok;
 }
 
+Status TradingApplicationHostGroupV1::finish_start_progress() noexcept {
+  if (start_phase_==StartPhase::Running) return Status::Ok;
+  if (start_phase_==StartPhase::Failed) return start_result_;
+  if (start_phase_==StartPhase::NotRequested || start_phase_==StartPhase::Launching)
+    return Status::WrongState;
+
+  if (start_phase_==StartPhase::ConfiguringOwners &&
+      configured_.load(std::memory_order_acquire)==size_) {
+    const auto configured=configuration_status();
+    if (configured!=Status::Ok) {
+      start_result_=configured;
+      start_phase_=StartPhase::RollingBack;
+      set_group_stage(TradingApplicationHostGroupStageV1::RollingBack);
+      publish(Phase::Abort);
+      return Status::Pending;
+    }
+    start_phase_=StartPhase::PreparingOwners;
+    set_group_stage(TradingApplicationHostGroupStageV1::PreparingOwners);
+    publish(Phase::Prepare);
+    return Status::Pending;
+  }
+
+  if (start_phase_==StartPhase::PreparingOwners &&
+      prepared_.load(std::memory_order_acquire)==size_) {
+    const bool prepared=std::all_of(owners_.begin(),owners_.begin()+size_,
+        [](const auto& owner) {
+          return owner.prepared.load(std::memory_order_acquire)==Status::Ok;
+        });
+    if (!prepared) {
+      start_result_=Status::StartFailed;
+      start_phase_=StartPhase::RollingBack;
+      set_group_stage(TradingApplicationHostGroupStageV1::RollingBack);
+      publish(Phase::Abort);
+      return Status::Pending;
+    }
+
+    state_=State::Running;
+    start_phase_=StartPhase::Running;
+    set_group_stage(TradingApplicationHostGroupStageV1::Running);
+    // The successful startup phase publishes the owner admission mask.
+    for (std::size_t i=0;i<size_;++i)
+      owners_[i].admission.store(kAdmissionOpen,std::memory_order_relaxed);
+    accepting_owners_.store(owner_bit(size_)-1,std::memory_order_relaxed);
+    publish(Phase::Run);
+    return Status::Ok;
+  }
+
+  if (start_phase_==StartPhase::RollingBack) {
+    const bool exited=std::all_of(owners_.begin(),owners_.begin()+launched_,
+        [](const auto& owner) { return owner.thread_exited.load(std::memory_order_acquire); });
+    if (exited) {
+      for (std::size_t i=0;i<launched_;++i)
+        if (owners_[i].thread.joinable()) owners_[i].thread.join();
+      state_=State::Failed;
+      start_phase_=StartPhase::Failed;
+      set_group_stage(TradingApplicationHostGroupStageV1::Failed);
+      return start_result_;
+    }
+  }
+  return Status::Pending;
+}
+
+Status TradingApplicationHostGroupV1::finish_start_until(
+    std::chrono::steady_clock::time_point deadline) noexcept {
+  if (controller_!=std::this_thread::get_id()) return Status::WrongThread;
+  for (;;) {
+    const auto status=finish_start_progress();
+    if (status!=Status::Pending) return status;
+    const auto now=std::chrono::steady_clock::now();
+    if (now>=deadline) return Status::Pending;
+    const auto remaining=deadline-now;
+    const auto poll_interval=std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::microseconds(100));
+    const auto sleep=std::min(remaining,poll_interval);
+    std::this_thread::sleep_for(sleep);
+  }
+}
+
+Status TradingApplicationHostGroupV1::start() noexcept {
+  const auto requested=request_start();
+  if (requested!=Status::Ok && requested!=Status::Pending) return requested;
+  return finish_start_until(std::chrono::steady_clock::time_point::max());
+}
+
 void TradingApplicationHostGroupV1::owner_main(std::size_t owner_index,bool restarting) noexcept {
-  if (!restarting && wait_for_change(Phase::Launch)!=Phase::Configure) return;
   auto& owner=owners_[owner_index];
+  if (!restarting && wait_for_change(Phase::Launch)!=Phase::Configure) {
+    mark_owner_exited(owner);
+    return;
+  }
   if (restarting && owner.restart_phase.load(std::memory_order_acquire)==RestartPhase::CancelRequested) {
     finish_unreleased_restart(owner);
+    mark_owner_exited(owner);
     return;
   }
   const auto result=run_owner(owner,restarting);
+  set_owner_stage(owner,TradingApplicationOwnerStageV1::ReleasingConfiguration);
   if (owner.callbacks.release_configuration)
     owner.callbacks.release_configuration(owner.callbacks.context);
   if (result!=Status::Pending) owner.result.store(result,std::memory_order_release);
   else if (restarting) finish_unreleased_restart(owner);
+  mark_owner_exited(owner);
 }
 
 void TradingApplicationHostGroupV1::finish_unreleased_restart(Owner& owner) noexcept {
@@ -154,24 +266,30 @@ void TradingApplicationHostGroupV1::finish_unreleased_restart(Owner& owner) noex
 Status TradingApplicationHostGroupV1::run_owner(Owner& owner,bool restarting) noexcept {
   TradingApplicationHostV1 host(owner.budget);
   host.startup_held_=true;
-  owner.configured=owner.callbacks.configure(owner.callbacks.context,host);
-  if (owner.configured==Status::Ok) owner.configured=host.startup_status();
+  set_owner_stage(owner,TradingApplicationOwnerStageV1::Configuring);
+  auto configured=owner.callbacks.configure(owner.callbacks.context,host);
+  if (configured==Status::Ok) configured=host.startup_status();
   if (restarting) {
-    if (owner.configured==Status::Ok) {
+    if (configured==Status::Ok) {
       const auto end=owner.keys.begin()+owner.key_count;
       if (host.size_!=owner.key_count ||
           std::any_of(host.partitions_.begin(),host.partitions_.begin()+host.size_,
               [&](const auto& partition) {
                 return std::find(owner.keys.begin(),end,partition.loop->partition_key())==end;
-              })) owner.configured=Status::InvalidPartition;
+              })) configured=Status::InvalidPartition;
     }
-    owner.prepared=owner.configured;
-    if (owner.prepared!=Status::Ok ||
+    owner.configured.store(configured,std::memory_order_release);
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Configured);
+    owner.prepared.store(configured,std::memory_order_release);
+    if (configured!=Status::Ok ||
         owner.restart_phase.load(std::memory_order_acquire)==RestartPhase::CancelRequested)
       return Status::Pending;
     host.startup_held_=false;
-    owner.prepared=host.start();
-    if (owner.prepared!=Status::Ok) return Status::Pending;
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Preparing);
+    const auto prepared=host.start();
+    owner.prepared.store(prepared,std::memory_order_release);
+    if (prepared!=Status::Ok) return Status::Pending;
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Prepared);
     auto preparing=RestartPhase::Preparing;
     if (owner.restart_phase.compare_exchange_strong(preparing,RestartPhase::Prepared,
             std::memory_order_release,std::memory_order_relaxed)) {
@@ -183,7 +301,9 @@ Status TradingApplicationHostGroupV1::run_owner(Owner& owner,bool restarting) no
       return Status::Pending;
     }
   } else {
-    if (owner.configured==Status::Ok) {
+    owner.configured.store(configured,std::memory_order_release);
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Configured);
+    if (configured==Status::Ok) {
       owner.key_count=host.size_;
       for (std::size_t i=0;i<owner.key_count;++i)
         owner.keys[i]=host.partitions_[i].loop->partition_key();
@@ -192,13 +312,17 @@ Status TradingApplicationHostGroupV1::run_owner(Owner& owner,bool restarting) no
     if (wait_for_change(Phase::Configure)!=Phase::Prepare) return Status::Pending;
 
     host.startup_held_=false;
-    owner.prepared=host.start();
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Preparing);
+    owner.prepared.store(host.start(),std::memory_order_release);
     arrive(prepared_);
     if (wait_for_change(Phase::Prepare)==Phase::Abort) {
-      if (owner.prepared==Status::Ok) host.abort_unreleased_start();
+      if (owner.prepared.load(std::memory_order_acquire)==Status::Ok)
+        host.abort_unreleased_start();
       return Status::Pending;
     }
   }
+
+  set_owner_stage(owner,TradingApplicationOwnerStageV1::Running);
 
   std::array<PartitionVisitV1,TradingApplicationHostV1::kCapacity> visits{};
   bool stopping=false;
@@ -208,10 +332,12 @@ Status TradingApplicationHostGroupV1::run_owner(Owner& owner,bool restarting) no
     if (!stopping && !(owner.admission.load(std::memory_order_acquire)&active_admission)) {
       if (host.request_stop()!=Status::Ok) std::terminate();
       stopping=true;
+      set_owner_stage(owner,TradingApplicationOwnerStageV1::Draining);
     }
     if (stopping && host.state()==State::Drained) {
       const auto status=host.finish();
       if (status!=Status::Pending) return status;
+      set_owner_stage(owner,TradingApplicationOwnerStageV1::ProducerQuiescencePending);
       std::this_thread::yield();
       continue;
     }
@@ -243,13 +369,6 @@ void TradingApplicationHostGroupV1::join_owners() noexcept {
     if (owner.thread.joinable()) owner.thread.join();
     owner.restart_phase.store(RestartPhase::Idle,std::memory_order_relaxed);
   }
-}
-
-Status TradingApplicationHostGroupV1::fail_start(Status status) noexcept {
-  publish(Phase::Abort);
-  join_owners();
-  state_=State::Failed;
-  return status;
 }
 
 Status TradingApplicationHostGroupV1::request_owner_stop(std::size_t owner_index) noexcept {
@@ -291,6 +410,7 @@ Status TradingApplicationHostGroupV1::finish_owner(std::size_t owner_index) noex
       return Status::WrongState;
     return Status::Pending;
   }
+  if (!owner.thread_exited.load(std::memory_order_acquire)) return Status::Pending;
   if (owner.thread.joinable()) owner.thread.join();
   owner.restart_phase.store(RestartPhase::Idle,std::memory_order_relaxed);
   return result;
@@ -302,6 +422,21 @@ Status TradingApplicationHostGroupV1::restart_owner(std::size_t owner_index,
   if (requested!=Status::Ok) return requested;
   owners_[owner_index].restart_phase.wait(RestartPhase::Preparing,std::memory_order_acquire);
   return finish_owner_restart(owner_index);
+}
+
+Status TradingApplicationHostGroupV1::restart_owner_until(std::size_t owner_index,
+    TradingApplicationOwnerCallbacksV1 callbacks,
+    std::chrono::steady_clock::time_point deadline) noexcept {
+  const auto requested=request_owner_restart(owner_index,callbacks);
+  if (requested!=Status::Ok) return requested;
+  for (;;) {
+    const auto status=finish_owner_restart(owner_index);
+    if (status!=Status::Pending) return status;
+    const auto now=std::chrono::steady_clock::now();
+    if (now>=deadline) return Status::Pending;
+    std::this_thread::sleep_for(std::min(deadline-now,
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::microseconds(100))));
+  }
 }
 
 Status TradingApplicationHostGroupV1::request_owner_restart(std::size_t owner_index,
@@ -318,10 +453,16 @@ Status TradingApplicationHostGroupV1::request_owner_restart(std::size_t owner_in
   if (admission>std::numeric_limits<std::uint64_t>::max()-advance) return Status::Full;
 
   owner.callbacks=callbacks;
+  owner.configured.store(Status::Pending,std::memory_order_relaxed);
+  owner.prepared.store(Status::Pending,std::memory_order_relaxed);
+  owner.thread_exited.store(false,std::memory_order_relaxed);
+  set_owner_stage(owner,TradingApplicationOwnerStageV1::Configuring);
   owner.restart_phase.store(RestartPhase::Preparing,std::memory_order_relaxed);
   try {
     owner.thread=std::thread([this,owner_index] { owner_main(owner_index,true); });
   } catch (...) {
+    owner.thread_exited.store(true,std::memory_order_relaxed);
+    set_owner_stage(owner,TradingApplicationOwnerStageV1::Exited);
     owner.restart_phase.store(RestartPhase::Idle,std::memory_order_relaxed);
     return Status::StartFailed;
   }
@@ -338,7 +479,8 @@ Status TradingApplicationHostGroupV1::finish_owner_restart(std::size_t owner_ind
     owner.thread.join();
     owner.restart_phase.store(RestartPhase::Idle,std::memory_order_relaxed);
     if (phase==RestartPhase::Cancelled) return Status::Cancelled;
-    return owner.prepared==Status::Pending ? Status::StartFailed : owner.prepared;
+    const auto prepared=owner.prepared.load(std::memory_order_acquire);
+    return prepared==Status::Pending ? Status::StartFailed : prepared;
   }
   if (phase!=RestartPhase::Prepared || state_!=State::Running)
     return restart_pending(phase) ? Status::Pending : Status::WrongState;
@@ -358,6 +500,7 @@ Status TradingApplicationHostGroupV1::request_stop() noexcept {
   if (state_==State::Quiescing) return Status::Ok;
   if (state_!=State::Running) return Status::WrongState;
   state_=State::Quiescing;
+  set_group_stage(TradingApplicationHostGroupStageV1::Quiescing);
   publish(Phase::Stop);
   for (std::size_t i=0;i<size_;++i) {
     owners_[i].admission.fetch_and(~kAdmissionOpen,std::memory_order_release);
@@ -372,18 +515,44 @@ Status TradingApplicationHostGroupV1::finish() noexcept {
   if (state_!=State::Quiescing) return Status::WrongState;
   if (std::any_of(owners_.begin(),owners_.begin()+size_,[](const auto& owner) {
         return restart_pending(owner.restart_phase.load(std::memory_order_acquire)) ||
-               owner.result.load(std::memory_order_acquire)==Status::Pending;
+               owner.result.load(std::memory_order_acquire)==Status::Pending ||
+               !owner.thread_exited.load(std::memory_order_acquire);
       })) return Status::Pending;
   join_owners();
   const bool faulted=prior_owner_fault_ || std::any_of(owners_.begin(),owners_.begin()+size_,
       [](const auto& owner) { return owner.result.load(std::memory_order_relaxed)!=Status::Ok; });
   state_=faulted ? State::Failed : State::Stopped;
+  set_group_stage(faulted ? TradingApplicationHostGroupStageV1::Failed
+                          : TradingApplicationHostGroupStageV1::Stopped);
   return faulted ? Status::PartitionFaulted : Status::Ok;
 }
 
 std::optional<State> TradingApplicationHostGroupV1::state() const noexcept {
   if (controller_!=std::this_thread::get_id()) return std::nullopt;
   return state_;
+}
+
+std::optional<TradingApplicationHostGroupSnapshotV1>
+TradingApplicationHostGroupV1::snapshot() const noexcept {
+  if (controller_!=std::this_thread::get_id()) return std::nullopt;
+  TradingApplicationHostGroupSnapshotV1 result;
+  result.stage=group_stage_;
+  result.owner_count=size_;
+  result.progress_sequence=progress_sequence_.load(std::memory_order_acquire);
+  for (std::size_t i=0;i<size_;++i) {
+    const auto& owner=owners_[i];
+    auto& snapshot=result.owners[i];
+    snapshot.stage=owner.stage.load(std::memory_order_acquire);
+    snapshot.restart_phase=static_cast<TradingApplicationOwnerRestartStageV1>(
+        owner.restart_phase.load(std::memory_order_acquire));
+    snapshot.configured=owner.configured.load(std::memory_order_acquire);
+    snapshot.prepared=owner.prepared.load(std::memory_order_acquire);
+    snapshot.result=owner.result.load(std::memory_order_acquire);
+    const auto admission=owner.admission.load(std::memory_order_acquire);
+    snapshot.submission_guards=static_cast<std::uint16_t>(admission&kInFlightMask);
+    snapshot.thread_exited=owner.thread_exited.load(std::memory_order_acquire);
+  }
+  return result;
 }
 
 std::optional<bool> TradingApplicationHostGroupV1::owner_has_faulted_partition(

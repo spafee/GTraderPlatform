@@ -25,10 +25,15 @@ The group exposes the following API in
   An optional nonthrowing owner release callback runs after local Host
   destruction, including after startup abort.
 - `add_owner(visit_budget, callbacks)` assigns the next owner index.
-  The controller calls `start()`, `request_stop()`, `finish()`,
+  Startup can use `request_start()` followed by repeated
+  `finish_start_until(steady_clock_deadline)` calls. `Pending` means a
+  configuration, preparation, or rollback stage is still running; callback
+  contexts and resources remain alive. The legacy `start()` is a blocking
+  compatibility wrapper. The controller calls `request_stop()`, `finish()`,
   `state()`, `request_owner_stop(index)`, `finish_owner(index)`,
   `request_owner_restart(index, callbacks)`, `finish_owner_restart(index)`,
-  `restart_owner(index, callbacks)`, `owner_submission_ticket(index)`,
+  `restart_owner(index, callbacks)`, `restart_owner_until(index, callbacks, deadline)`,
+  `snapshot()`, `owner_submission_ticket(index)`,
   `owner_has_faulted_partition(index)` and `owner_result(index)` on its
   construction thread.
 - Producers use `try_begin_submission(ticket)` to hold admission for one
@@ -66,6 +71,19 @@ existing per-partition predicate.
    Cleanup reports StartupRollback. A durable non-economic source bootstrap
    may remain available for later recovery. The group is terminal after
    failure.
+
+`request_start()` launches the configured owner threads without waiting for
+their callbacks. `finish_start_until(deadline)` advances completed barriers
+and waits in short bounded intervals for configuration, preparation, or
+rollback progress. It returns `Pending` at the deadline and can be called
+again. A partial thread-launch failure or callback failure publishes Abort,
+but the terminal error is returned only after all launched owners have
+completed owner-thread cleanup and been joined. Timeout does not publish
+Abort, cancel a callback, join a live thread, or release a callback context.
+The deadline is a controller wait budget, not a hard real-time guarantee.
+`snapshot()` reports group and owner stages, callback statuses, restart phase,
+submission guards, and thread-exit state from fixed storage. It is
+controller-thread-only and does not wait or join.
 
 ## Polling and stop
 
@@ -106,7 +124,11 @@ to create a new local Host. The owner verifies the original set of partition
 keys and prepares its workers. The controller polls `finish_owner_restart`
 to publish the prepared generation or reap the attempt after failure or
 cancellation. It can continue managing peers during preparation and cleanup.
-`restart_owner` waits for the same lifecycle as a synchronous convenience.
+`restart_owner_until(index, callbacks, deadline)` requests one restart and
+waits for completion or deadline. Expiry returns `Pending`; the callback
+context remains borrowed and admission remains closed. Continue the same
+attempt with `finish_owner_restart(index)`. `restart_owner()` remains the
+blocking compatibility convenience.
 
 Owner or group stop cancels an unreleased restart. The owner rolls back
 prepared workers and releases configuration on its own thread after any

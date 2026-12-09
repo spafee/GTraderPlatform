@@ -3,6 +3,7 @@
 #include <gtrader/runtime/trading_application_host_v1.hpp>
 
 #include <atomic>
+#include <chrono>
 
 namespace gtrader::runtime {
 
@@ -18,6 +19,38 @@ struct TradingApplicationOwnerCallbacksV1 {
   // Optional owner-side release of configuration resources after the local
   // Host has been destroyed, including on startup abort.
   void (*release_configuration)(void*) noexcept{};
+};
+
+enum class TradingApplicationHostGroupStageV1 : std::uint8_t {
+  Configuring,Launching,ConfiguringOwners,PreparingOwners,Running,Quiescing,
+  RollingBack,Stopped,Failed
+};
+
+enum class TradingApplicationOwnerStageV1 : std::uint8_t {
+  NotLaunched,Configuring,Configured,Preparing,Prepared,Running,Draining,
+  ProducerQuiescencePending,ReleasingConfiguration,Exited,Failed
+};
+
+enum class TradingApplicationOwnerRestartStageV1 : std::uint8_t {
+  Idle,Preparing,Prepared,Released,CancelRequested,Failed,Cancelled
+};
+
+struct TradingApplicationOwnerSnapshotV1 {
+  TradingApplicationOwnerStageV1 stage{TradingApplicationOwnerStageV1::NotLaunched};
+  TradingApplicationOwnerRestartStageV1 restart_phase{TradingApplicationOwnerRestartStageV1::Idle};
+  TradingApplicationStatusV1 configured{TradingApplicationStatusV1::Pending};
+  TradingApplicationStatusV1 prepared{TradingApplicationStatusV1::Pending};
+  TradingApplicationStatusV1 result{TradingApplicationStatusV1::Pending};
+  std::uint16_t submission_guards{};
+  bool thread_exited{};
+};
+
+struct TradingApplicationHostGroupSnapshotV1 {
+  static constexpr std::size_t kCapacity=16;
+  TradingApplicationHostGroupStageV1 stage{TradingApplicationHostGroupStageV1::Configuring};
+  std::size_t owner_count{};
+  std::uint64_t progress_sequence{};
+  std::array<TradingApplicationOwnerSnapshotV1,kCapacity> owners{};
 };
 
 // Process-local admission for one owner generation in one group.
@@ -55,6 +88,9 @@ public:
 // Each owner retains the ADR-0023 Host lifecycle.
 class TradingApplicationHostGroupV1 {
   enum class Phase : std::uint8_t {Launch,Configure,Prepare,Run,Abort,Stop};
+  enum class StartPhase : std::uint8_t {
+    NotRequested,Launching,ConfiguringOwners,PreparingOwners,RollingBack,Running,Failed
+  };
   enum class RestartPhase : std::uint8_t {
     Idle,Preparing,Prepared,Released,CancelRequested,Failed,Cancelled
   };
@@ -72,9 +108,11 @@ class TradingApplicationHostGroupV1 {
     std::size_t budget{};
     std::array<PartitionKeyV1,TradingApplicationHostV1::kCapacity> keys{};
     std::size_t key_count{};
-    TradingApplicationStatusV1 configured{TradingApplicationStatusV1::Pending};
-    TradingApplicationStatusV1 prepared{TradingApplicationStatusV1::Pending};
+    std::atomic<TradingApplicationStatusV1> configured{TradingApplicationStatusV1::Pending};
+    std::atomic<TradingApplicationStatusV1> prepared{TradingApplicationStatusV1::Pending};
     std::atomic<TradingApplicationStatusV1> result{TradingApplicationStatusV1::Pending};
+    std::atomic<TradingApplicationOwnerStageV1> stage{TradingApplicationOwnerStageV1::NotLaunched};
+    std::atomic<bool> thread_exited{true};
     // High bits identify the generation, followed by the open bit and the
     // count of admitted operations. One CAS admits an operation or loses to stop.
     std::atomic<std::uint64_t> admission{};
@@ -86,7 +124,12 @@ class TradingApplicationHostGroupV1 {
   const std::uint64_t group_id_;
   std::array<Owner,kCapacity> owners_{};
   std::size_t size_{};
+  std::size_t launched_{};
   TradingApplicationStateV1 state_{TradingApplicationStateV1::Configuring};
+  TradingApplicationHostGroupStageV1 group_stage_{TradingApplicationHostGroupStageV1::Configuring};
+  StartPhase start_phase_{StartPhase::NotRequested};
+  TradingApplicationStatusV1 start_result_{TradingApplicationStatusV1::Pending};
+  std::atomic<std::uint64_t> progress_sequence_{};
   std::atomic<Phase> phase_{Phase::Launch};
   std::atomic<std::size_t> configured_{},prepared_{};
   std::atomic<OwnerMask> accepting_owners_{};
@@ -95,13 +138,16 @@ class TradingApplicationHostGroupV1 {
   void publish(Phase phase) noexcept;
   [[nodiscard]] Phase wait_for_change(Phase phase) const noexcept;
   [[nodiscard]] TradingApplicationStatusV1 configuration_status() const noexcept;
+  void set_group_stage(TradingApplicationHostGroupStageV1 stage) noexcept;
+  void set_owner_stage(Owner& owner,TradingApplicationOwnerStageV1 stage) noexcept;
+  void mark_owner_exited(Owner& owner) noexcept;
+  [[nodiscard]] TradingApplicationStatusV1 finish_start_progress() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 run_owner(Owner& owner,bool restarting) noexcept;
   void owner_main(std::size_t owner_index,bool restarting) noexcept;
   [[nodiscard]] static bool restart_pending(RestartPhase phase) noexcept;
   static void cancel_restart(Owner& owner) noexcept;
   static void finish_unreleased_restart(Owner& owner) noexcept;
   void join_owners() noexcept;
-  [[nodiscard]] TradingApplicationStatusV1 fail_start(TradingApplicationStatusV1 status) noexcept;
 
 public:
   TradingApplicationHostGroupV1() noexcept;
@@ -109,11 +155,25 @@ public:
   TradingApplicationHostGroupV1(const TradingApplicationHostGroupV1&)=delete;
   TradingApplicationHostGroupV1& operator=(const TradingApplicationHostGroupV1&)=delete;
 
-  // Add an owner in configuration order. The callback context remains valid
-  // until its owner is joined by finish_owner or finish, or until start fails.
+  // Add an owner in configuration order. Keep each callback context alive
+  // until its owner is joined. After partial startup launch failure, retain
+  // contexts until finish_start_until reports terminal rollback completion.
   [[nodiscard]] TradingApplicationStatusV1 add_owner(std::size_t visit_budget,
       TradingApplicationOwnerCallbacksV1 callbacks) noexcept;
+  // Launch each configured owner once and release the coordinated Configure
+  // phase. Ok means all owner threads launched; Pending after a partial launch
+  // failure means rollback remains in progress.
+  [[nodiscard]] TradingApplicationStatusV1 request_start() noexcept;
+  // Advance startup until complete or the steady-clock deadline is observed.
+  // Pending preserves all live resources and callback contexts; retry to
+  // publish Run or collect the terminal rollback failure.
+  [[nodiscard]] TradingApplicationStatusV1 finish_start_until(
+      std::chrono::steady_clock::time_point deadline) noexcept;
+  // Blocking compatibility wrapper over request_start and finish_start_until.
   [[nodiscard]] TradingApplicationStatusV1 start() noexcept;
+  // Controller-thread-only fixed-capacity lifecycle view. Wrong-thread access
+  // returns nullopt. Snapshot construction does not wait or join.
+  [[nodiscard]] std::optional<TradingApplicationHostGroupSnapshotV1> snapshot() const noexcept;
   // Close admission and request local drain for the owner at this registration
   // index. The remaining owners keep their existing admission and visit budgets.
   [[nodiscard]] TradingApplicationStatusV1 request_owner_stop(
@@ -129,6 +189,12 @@ public:
   // for preparation and publication.
   [[nodiscard]] TradingApplicationStatusV1 restart_owner(
       std::size_t owner_index,TradingApplicationOwnerCallbacksV1 callbacks) noexcept;
+  // Start a restart and wait until completion or deadline. Pending retains the
+  // callback context and keeps admission closed; use finish_owner_restart to
+  // continue the same attempt.
+  [[nodiscard]] TradingApplicationStatusV1 restart_owner_until(
+      std::size_t owner_index,TradingApplicationOwnerCallbacksV1 callbacks,
+      std::chrono::steady_clock::time_point deadline) noexcept;
   // Launch preparation without waiting for its callbacks. A successful
   // request keeps admissions closed until finish_owner_restart releases
   // the generation. Keep the callback context alive until owner join.
