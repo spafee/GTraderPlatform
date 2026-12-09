@@ -32,10 +32,10 @@
 
 **Interfaces:** `compare_and_grant_writer(expected_term,writer_id)` returns `SimulatedWriterGrantResultV1` containing distinct `SimulatedWriterFenceTokenV1`; `submit_dual(receiver_token,writer_token,operation_id,payload)` returns `SimulatedFenceSubmitV1`; `exact_snapshot()` adds current writer term/ID.
 
-- [ ] Add tests for writer grant, stale writer replay rejection, cross-term replay/conflict, restart, old v1 recovery, legacy-write rejection after grant, malformed version/kind and duplicate IDs across versions.
-- [ ] Run the targeted test and confirm it fails before implementation.
-- [ ] Add v2 grant/effect frames and state-machine validation under the existing GFE1 lock and sync rules; reject source-bound writer grants, overflow, and legacy effect writes after a writer grant.
-- [ ] Run targeted Debug/Release tests and commit.
+- [x] Add tests for writer grant, stale writer replay rejection, cross-term replay/conflict, restart, old v1 recovery, legacy-write rejection after grant, malformed version/kind and duplicate IDs across versions.
+- [x] Run the targeted test and confirm it fails before implementation.
+- [x] Add v2 grant/effect frames and state-machine validation under the existing GFE1 lock and sync rules; reject source-bound writer grants, overflow, and legacy effect writes after a writer grant.
+- [x] Run targeted Debug/Release tests and commit.
 
 ### Task 2: Receiver adapter and fault matrix
 
@@ -43,8 +43,16 @@
 
 **Interfaces:** `grant_writer(expected_term,writer_id)` returns a durable writer token; `submit(...)` delegates to `submit_dual` and no longer accepts arbitrary nonzero writer tokens. Expected writer term starts at 0; mismatch is distinct from unavailable at the core API.
 
-- [ ] Add adapter tests for interleaved receiver/writer promotions, child-process stale tokens, torn/corrupt log and sync failure.
-- [ ] Confirm tests fail before adapter change.
-- [ ] Implement adapter and document v1 recovery plus local-only authority boundary.
-- [ ] Run targeted and full local Debug/Release tests, review, commit, Draft PR and exact-head four-matrix CI.
-- [ ] Merge after gates and verify post-merge main four-matrix CI.
+- [x] Add adapter tests for interleaved receiver/writer promotions, child-process stale tokens, torn/corrupt log and sync failure.
+- [x] Confirm tests fail before adapter change.
+- [x] Implement adapter and document v1 recovery plus local-only authority boundary.
+- [x] Run targeted and full local Debug/Release tests, review, commit, Draft PR and exact-head four-matrix CI.
+- [x] Merge after gates and verify post-merge main four-matrix CI.
+
+### Completion evidence (2026-12-09)
+
+- PR #197 exact head `a219effe9de79587d5a8e63fcf630052de9b2cb8` added durable writer grants and dual-term effect frames to GFE1, retained V1 recovery, and adapted the simulated receiver authority. Its record notes the independent read-only review and fixes for important test gaps; GitHub has no formal review object.
+- The PR's local macOS Debug/Release suites passed 137/137 each. Exact-head hosted CI passed Ubuntu 24.04/macOS 15 Debug/Release (4/4); its PR description's earlier “pending” note was stale, and the actual status checks are green.
+- PR #197 is merged at `11b55b2d7d2c2513cafea86006b27f15bfea49bd`; post-merge main CI passed all four configurations: https://github.com/spafee/GTraderPlatform/actions/runs/47167351054.
+- The current checkout contains the implementation and fault matrix; current full macOS Debug/Release CTest passed 213/213 each, including `simulated_epoch_fence_v1`.
+- Boundary remains one local simulated authority/effect sink. This is not cross-host quorum, replicated prefix transfer, real external effect fencing, or production deployment; physical-host validation remains deferred.
