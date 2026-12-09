@@ -1,9 +1,11 @@
 {
   "schema": "gtrader-trading-host-group-parallel-execution-v1",
-  "timestamp_utc": "2026-12-09T11:03:49Z",
-  "source_revision": "152d99acb48155467458805c0fb178441122d0bf",
+  "timestamp_utc": "2026-12-09T11:22:37Z",
+  "source_revision": "9996d96941cecdb0bf2a24faf9f01731e5b430e6",
+  "binary_build_revision": "9996d96941cecdb0bf2a24faf9f01731e5b430e6",
   "binary_path": "/private/tmp/gro2-current-head-parallel-execution-debug/gtrader_grc2_route_outbox_v1_test",
-  "binary_sha256": "dcc160e79bd0607e12a62bff5244e9f1cd14e6e2559c6d82285ac82ce8b7f9c7",
+  "binary_sha256": "47f4a32a546e4884f7dd6368a2cb90d7358ddf7b02e26756bfc4256e399acc90",
+  "build_rebuilt_cleanly": true,
   "compiler": "AppleClang 21.0.0",
   "build_type": "Debug",
   "host": {
@@ -28,24 +30,24 @@
   "trials": [
     {
       "owners": 2,
-      "group_window_start_ns": 1396416700501291,
-      "group_window_end_ns": 1396416700888625,
-      "execution_window_overlap_ns": 379250,
-      "parallel_command_interval_overlaps": 4096,
+      "group_window_start_ns": 1397544173493041,
+      "group_window_end_ns": 1397544173532000,
+      "execution_window_overlap_ns": 36542,
+      "parallel_command_interval_overlaps": 4075,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 1566217464472845799,
-          "window_start_ns": 1396416700501291,
-          "window_end_ns": 1396416700888625
+          "owner_thread_token": 282826656517707476,
+          "window_start_ns": 1397544173493041,
+          "window_end_ns": 1397544173532000
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 5233548173176672405,
-          "window_start_ns": 1396416700502708,
-          "window_end_ns": 1396416700881958
+          "owner_thread_token": 5920210592104789607,
+          "window_start_ns": 1397544173493583,
+          "window_end_ns": 1397544173530125
         }
       ],
       "trial": 1,
@@ -53,24 +55,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416720359541,
-      "group_window_end_ns": 1396416720388250,
-      "execution_window_overlap_ns": 27459,
-      "parallel_command_interval_overlaps": 935,
+      "group_window_start_ns": 1397544191250125,
+      "group_window_end_ns": 1397544191300291,
+      "execution_window_overlap_ns": 30375,
+      "parallel_command_interval_overlaps": 1707,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 16078900504514687204,
-          "window_start_ns": 1396416720359541,
-          "window_end_ns": 1396416720388125
+          "owner_thread_token": 13543832335868120345,
+          "window_start_ns": 1397544191250125,
+          "window_end_ns": 1397544191281583
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 17195777088573848462,
-          "window_start_ns": 1396416720360666,
-          "window_end_ns": 1396416720388250
+          "owner_thread_token": 7128631019948092068,
+          "window_start_ns": 1397544191251208,
+          "window_end_ns": 1397544191300291
         }
       ],
       "trial": 2,
@@ -78,24 +80,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416738202666,
-      "group_window_end_ns": 1396416738235958,
-      "execution_window_overlap_ns": 31917,
-      "parallel_command_interval_overlaps": 864,
+      "group_window_start_ns": 1397544209148041,
+      "group_window_end_ns": 1397544209181083,
+      "execution_window_overlap_ns": 31458,
+      "parallel_command_interval_overlaps": 916,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 16022234725324329084,
-          "window_start_ns": 1396416738202666,
-          "window_end_ns": 1396416738235625
+          "owner_thread_token": 11302839077371633007,
+          "window_start_ns": 1397544209148041,
+          "window_end_ns": 1397544209180666
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 7396536149185144828,
-          "window_start_ns": 1396416738203708,
-          "window_end_ns": 1396416738235958
+          "owner_thread_token": 17505650421330144501,
+          "window_start_ns": 1397544209149208,
+          "window_end_ns": 1397544209181083
         }
       ],
       "trial": 3,
@@ -103,24 +105,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416755311958,
-      "group_window_end_ns": 1396416755352958,
-      "execution_window_overlap_ns": 33916,
-      "parallel_command_interval_overlaps": 941,
+      "group_window_start_ns": 1397544226255458,
+      "group_window_end_ns": 1397544226336750,
+      "execution_window_overlap_ns": 30083,
+      "parallel_command_interval_overlaps": 2376,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 4486811968040818952,
-          "window_start_ns": 1396416755311958,
-          "window_end_ns": 1396416755352958
+          "owner_thread_token": 11245696356093570504,
+          "window_start_ns": 1397544226255458,
+          "window_end_ns": 1397544226286291
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 11828311222827826839,
-          "window_start_ns": 1396416755313000,
-          "window_end_ns": 1396416755346916
+          "owner_thread_token": 1722314217963841261,
+          "window_start_ns": 1397544226256208,
+          "window_end_ns": 1397544226336750
         }
       ],
       "trial": 4,
@@ -128,24 +130,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416771424083,
-      "group_window_end_ns": 1396416771457791,
-      "execution_window_overlap_ns": 32334,
-      "parallel_command_interval_overlaps": 897,
+      "group_window_start_ns": 1397544245149916,
+      "group_window_end_ns": 1397544245185041,
+      "execution_window_overlap_ns": 33625,
+      "parallel_command_interval_overlaps": 933,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 13543832335868120345,
-          "window_start_ns": 1396416771424083,
-          "window_end_ns": 1396416771457625
+          "owner_thread_token": 8081020971777725202,
+          "window_start_ns": 1397544245149916,
+          "window_end_ns": 1397544245184708
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 7128631019948092068,
-          "window_start_ns": 1396416771425291,
-          "window_end_ns": 1396416771457791
+          "owner_thread_token": 17236935647044965612,
+          "window_start_ns": 1397544245151083,
+          "window_end_ns": 1397544245185041
         }
       ],
       "trial": 5,
@@ -153,24 +155,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416787336958,
-      "group_window_end_ns": 1396416787370458,
-      "execution_window_overlap_ns": 32541,
-      "parallel_command_interval_overlaps": 1436,
+      "group_window_start_ns": 1397544262862666,
+      "group_window_end_ns": 1397544262896166,
+      "execution_window_overlap_ns": 32041,
+      "parallel_command_interval_overlaps": 945,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 1757985562921191400,
-          "window_start_ns": 1396416787336958,
-          "window_end_ns": 1396416787370458
+          "owner_thread_token": 7908029939017848341,
+          "window_start_ns": 1397544262862666,
+          "window_end_ns": 1397544262895541
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 7994274159221460330,
-          "window_start_ns": 1396416787337875,
-          "window_end_ns": 1396416787370416
+          "owner_thread_token": 8618340777889667675,
+          "window_start_ns": 1397544262863500,
+          "window_end_ns": 1397544262896166
         }
       ],
       "trial": 6,
@@ -178,24 +180,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416803293666,
-      "group_window_end_ns": 1396416803324458,
-      "execution_window_overlap_ns": 29750,
-      "parallel_command_interval_overlaps": 834,
+      "group_window_start_ns": 1397544278793750,
+      "group_window_end_ns": 1397544278827541,
+      "execution_window_overlap_ns": 32834,
+      "parallel_command_interval_overlaps": 821,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 1288598900431908794,
-          "window_start_ns": 1396416803293666,
-          "window_end_ns": 1396416803324291
+          "owner_thread_token": 10062016708878046940,
+          "window_start_ns": 1397544278793750,
+          "window_end_ns": 1397544278827250
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 13319213580214995153,
-          "window_start_ns": 1396416803294541,
-          "window_end_ns": 1396416803324458
+          "owner_thread_token": 9861735971211764624,
+          "window_start_ns": 1397544278794416,
+          "window_end_ns": 1397544278827541
         }
       ],
       "trial": 7,
@@ -203,24 +205,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416820343208,
-      "group_window_end_ns": 1396416820370333,
-      "execution_window_overlap_ns": 25834,
-      "parallel_command_interval_overlaps": 431,
+      "group_window_start_ns": 1397544294757250,
+      "group_window_end_ns": 1397544294814208,
+      "execution_window_overlap_ns": 55792,
+      "parallel_command_interval_overlaps": 545,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 5157923316094594427,
-          "window_start_ns": 1396416820343208,
-          "window_end_ns": 1396416820370125
+          "owner_thread_token": 9441101849023808532,
+          "window_start_ns": 1397544294757250,
+          "window_end_ns": 1397544294813958
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 15577034959288465385,
-          "window_start_ns": 1396416820344291,
-          "window_end_ns": 1396416820370333
+          "owner_thread_token": 4616258203489447177,
+          "window_start_ns": 1397544294758166,
+          "window_end_ns": 1397544294814208
         }
       ],
       "trial": 8,
@@ -228,24 +230,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416836645666,
-      "group_window_end_ns": 1396416836678791,
-      "execution_window_overlap_ns": 32000,
-      "parallel_command_interval_overlaps": 651,
+      "group_window_start_ns": 1397544310087583,
+      "group_window_end_ns": 1397544310120791,
+      "execution_window_overlap_ns": 32125,
+      "parallel_command_interval_overlaps": 1126,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 10905278721989831397,
-          "window_start_ns": 1396416836645666,
-          "window_end_ns": 1396416836678625
+          "owner_thread_token": 5957213806986152114,
+          "window_start_ns": 1397544310087583,
+          "window_end_ns": 1397544310120375
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 5134768906986973784,
-          "window_start_ns": 1396416836646625,
-          "window_end_ns": 1396416836678791
+          "owner_thread_token": 10917984097758738951,
+          "window_start_ns": 1397544310088250,
+          "window_end_ns": 1397544310120791
         }
       ],
       "trial": 9,
@@ -253,24 +255,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416853040625,
-      "group_window_end_ns": 1396416853071875,
-      "execution_window_overlap_ns": 30208,
-      "parallel_command_interval_overlaps": 805,
+      "group_window_start_ns": 1397544325333083,
+      "group_window_end_ns": 1397544325362125,
+      "execution_window_overlap_ns": 28042,
+      "parallel_command_interval_overlaps": 1066,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 9376601566493658575,
-          "window_start_ns": 1396416853040625,
-          "window_end_ns": 1396416853071833
+          "owner_thread_token": 12488613469866187587,
+          "window_start_ns": 1397544325333083,
+          "window_end_ns": 1397544325362000
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 7575321152906999204,
-          "window_start_ns": 1396416853041625,
-          "window_end_ns": 1396416853071875
+          "owner_thread_token": 678629966738851471,
+          "window_start_ns": 1397544325333958,
+          "window_end_ns": 1397544325362125
         }
       ],
       "trial": 10,
@@ -278,24 +280,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416868845625,
-      "group_window_end_ns": 1396416868877916,
-      "execution_window_overlap_ns": 31250,
-      "parallel_command_interval_overlaps": 1037,
+      "group_window_start_ns": 1397544341251375,
+      "group_window_end_ns": 1397544341281750,
+      "execution_window_overlap_ns": 29500,
+      "parallel_command_interval_overlaps": 135,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 7956013515207009633,
-          "window_start_ns": 1396416868845625,
-          "window_end_ns": 1396416868877750
+          "owner_thread_token": 5536697539208120440,
+          "window_start_ns": 1397544341251375,
+          "window_end_ns": 1397544341281666
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 1910083427918873908,
-          "window_start_ns": 1396416868846500,
-          "window_end_ns": 1396416868877916
+          "owner_thread_token": 5178432237717695006,
+          "window_start_ns": 1397544341252166,
+          "window_end_ns": 1397544341281750
         }
       ],
       "trial": 11,
@@ -303,24 +305,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416884492458,
-      "group_window_end_ns": 1396416884526833,
-      "execution_window_overlap_ns": 33042,
-      "parallel_command_interval_overlaps": 355,
+      "group_window_start_ns": 1397544356609291,
+      "group_window_end_ns": 1397544356643083,
+      "execution_window_overlap_ns": 32750,
+      "parallel_command_interval_overlaps": 396,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 13587389329630598417,
-          "window_start_ns": 1396416884492458,
-          "window_end_ns": 1396416884526375
+          "owner_thread_token": 5110185310717320931,
+          "window_start_ns": 1397544356609291,
+          "window_end_ns": 1397544356642750
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 10473655005552092340,
-          "window_start_ns": 1396416884493333,
-          "window_end_ns": 1396416884526833
+          "owner_thread_token": 7285363288447694574,
+          "window_start_ns": 1397544356610000,
+          "window_end_ns": 1397544356643083
         }
       ],
       "trial": 12,
@@ -328,24 +330,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416900013041,
-      "group_window_end_ns": 1396416900046625,
-      "execution_window_overlap_ns": 32417,
-      "parallel_command_interval_overlaps": 364,
+      "group_window_start_ns": 1397544372473708,
+      "group_window_end_ns": 1397544372506666,
+      "execution_window_overlap_ns": 32125,
+      "parallel_command_interval_overlaps": 991,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 6516307363714262822,
-          "window_start_ns": 1396416900013041,
-          "window_end_ns": 1396416900046375
+          "owner_thread_token": 8503005678766466822,
+          "window_start_ns": 1397544372473708,
+          "window_end_ns": 1397544372506583
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 15370955495131233964,
-          "window_start_ns": 1396416900013958,
-          "window_end_ns": 1396416900046625
+          "owner_thread_token": 11423561279681183988,
+          "window_start_ns": 1397544372474458,
+          "window_end_ns": 1397544372506666
         }
       ],
       "trial": 13,
@@ -353,24 +355,24 @@
     },
     {
       "owners": 2,
-      "group_window_start_ns": 1396416915566291,
-      "group_window_end_ns": 1396416915601750,
-      "execution_window_overlap_ns": 30500,
-      "parallel_command_interval_overlaps": 1622,
+      "group_window_start_ns": 1397544387703666,
+      "group_window_end_ns": 1397544387736958,
+      "execution_window_overlap_ns": 32167,
+      "parallel_command_interval_overlaps": 1073,
       "partitions": [
         {
           "partition": 7,
           "accepted": 64,
-          "owner_thread_token": 9627568266715270264,
-          "window_start_ns": 1396416915566291,
-          "window_end_ns": 1396416915601750
+          "owner_thread_token": 9116319779426496120,
+          "window_start_ns": 1397544387703666,
+          "window_end_ns": 1397544387736583
         },
         {
           "partition": 10,
           "accepted": 64,
-          "owner_thread_token": 13764986065615162061,
-          "window_start_ns": 1396416915567250,
-          "window_end_ns": 1396416915597750
+          "owner_thread_token": 9091789512744160109,
+          "window_start_ns": 1397544387704416,
+          "window_end_ns": 1397544387736958
         }
       ],
       "trial": 14,
@@ -382,32 +384,32 @@
     "total_completed": 1536,
     "all_trials_overlapped": true,
     "measured_execution_window_overlap_ns": [
-      25834,
-      29750,
-      30208,
-      30500,
-      31250,
-      31917,
-      32000,
-      32334,
-      32417,
-      32541,
-      33042,
-      33916
+      28042,
+      29500,
+      30083,
+      31458,
+      32041,
+      32125,
+      32125,
+      32167,
+      32750,
+      32834,
+      33625,
+      55792
     ],
     "measured_command_interval_overlaps": [
-      355,
-      364,
-      431,
-      651,
-      805,
-      834,
-      864,
-      897,
-      941,
-      1037,
-      1436,
-      1622
+      135,
+      396,
+      545,
+      821,
+      916,
+      933,
+      945,
+      991,
+      1066,
+      1073,
+      1126,
+      2376
     ]
   }
 }
