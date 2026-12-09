@@ -1,9 +1,8 @@
 # Cumulative materialized retirement baseline, 2026-11-29
 
-Status: local offline implementation on `codex/multi-retired-baseline`. An
-independent read-only review and local tests are complete; exact-head CI and
-main integration are pending. This record covers
-the branch through the manifest-rebase Refresh follow-up.
+Status: PR #94 merged at `7f16cd6a7b050c9c3471394737038a7c02608d88`.
+This offline implementation covers the branch through the manifest-rebase
+Refresh follow-up. It does not establish cross-host or venue behavior.
 
 ## Evidence and behavior
 
@@ -76,5 +75,13 @@ the paired checkpoint restart is covered in the earlier cumulative path.
   Fencing, venue source termination, and physical retention/deletion policy
   remain open under Issue #4.
 - No live Gateway, real order, capital instruction or production deployment
-  was exercised. CI and independent review are separate gates before merge;
-  post-merge main CI is not represented by these local results.
+  was exercised.
+
+Exact PR #94 head `c69d604a5cc1dd29ac5a29c9abe313259575aece` passed
+Ubuntu/macOS Debug/Release CI in PR run `46244528381`; the four jobs all
+executed Configure, Build and Test. The PR merged as
+`7f16cd6a7b050c9c3471394737038a7c02608d88`; post-merge main run
+`46249931570` passed all four configurations. Issue #4 was updated while
+open in [comment #7254276109](https://github.com/spafee/GTraderPlatform/issues/4#issuecomment-7254276109)
+and remains open for cross-host fencing, venue source termination and
+physical retention policy.
