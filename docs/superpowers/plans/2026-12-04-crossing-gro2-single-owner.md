@@ -1,6 +1,6 @@
 # Crossing GRO2 Single Owner Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Route a Crossing residual through GRO2 using its original OMS hold, with one durable route owner across GRO1/GRO2 and fail-closed economic recovery.
 
@@ -34,10 +34,10 @@
 
 **Interfaces:** `DurableReservationLedger::reserve_crossing_external(command_id, tenant, order, revision, reservation, lots, route_kind, plan_id)` atomically holds quantity and fixes the kind/plan in OMJ. `external_route_choice(tenant,reservation)` reads it. `CrossingRouteOwnerV1(path, open_mode, sync)` owns the secondary single-writer CRC WAL. `choose(tenant, reservation, kind, plan_id)` mirrors only the exact OMJ choice; `matches_prefix` verifies its historical witness. A valid CRO1 record alone cannot grant Gateway send authority.
 
-- [ ] Write a failing test for atomic original OMS hold/choice, exact replay, conflicting plan/kind, torn tail, replaced inode, uncertain fsync, restart and two writers.
-- [ ] Build and run `crossing_route_owner_v1` to confirm RED.
-- [ ] Implement the append, recovery and read-only witness contract without changing either route adapter.
-- [ ] Run the targeted test and commit the isolated registry slice.
+- [x] Write a failing test for atomic original OMS hold/choice, exact replay, conflicting plan/kind, torn tail, replaced inode, uncertain fsync, restart and two writers.
+- [x] Build and run `crossing_route_owner_v1` to confirm RED.
+- [x] Implement the append, recovery and read-only witness contract without changing either route adapter.
+- [x] Run the targeted test and commit the isolated registry slice.
 
 ### Task 2: Crossing handoff and GRO1 participation
 
@@ -45,9 +45,9 @@
 
 **Interfaces:** `CrossingHoldHandoffV1::capture/read` binds original OMJ/GRK cuts, Risk admission and route, GTB V3/GIR1 internal pair, exact external stream, manifest/registry and Task 1 owner witness. New typed GRO1 enqueue and Gateway handoff require the exact OMJ choice and CRO1 witness. Legacy GRO1 entry points reject any hold with an OMJ Crossing choice; a bare `RoutePlanV1` is not a send permit.
 
-- [ ] Write RED tests for one original hold, three registered sources, GRO1 versus GRO2 conflict, changed file identity, and legitimate OMJ/GRK advancement after Unknown.
-- [ ] Implement a retained, fsynced handoff with historical prefix verification and current monotonic reconciliation checks.
-- [ ] Implement typed GRO1 participation, then run targeted tests and commit.
+- [x] Write RED tests for one original hold, three registered sources, GRO1 versus GRO2 conflict, changed file identity, and legitimate OMJ/GRK advancement after Unknown.
+- [x] Implement a retained, fsynced handoff with historical prefix verification and current monotonic reconciliation checks.
+- [x] Implement typed GRO1 participation, then run targeted tests and commit.
 
 ### Task 3: GRO2 typed Ready and Gateway claim
 
@@ -55,9 +55,9 @@
 
 **Interfaces:** New GRO2 version and typed outbox take Task 2 handoff and Task 1 owner witness. `enqueue_ready` returns an existing GRO2 status; `claim_fresh/claim_recovered` return `Gro2ClaimStatusV1`. They accept no GRC1 `VerifiedRiskOmsCutV1` and never reserve OMS quantity. Queue access remains private to the typed outbox.
 
-- [ ] Write RED tests for legacy V1–V6 decoding, new Ready replay/conflict, queue backpressure, both sync failures, Unknown recovery, lost result, wrong owner and concurrent plan IDs.
-- [ ] Implement additive frame validation and typed Ready/Unknown claim with pre/post proof checks.
-- [ ] Run targeted old and new GRO2 tests and commit.
+- [x] Write RED tests for legacy V1–V6 decoding, new Ready replay/conflict, queue backpressure, both sync failures, Unknown recovery, lost result, wrong owner and concurrent plan IDs.
+- [x] Implement additive frame validation and typed Ready/Unknown claim with pre/post proof checks.
+- [x] Run targeted old and new GRO2 tests and commit.
 
 ### Task 4: Ingress, joint publication and complete recovery
 
@@ -65,6 +65,15 @@
 
 **Interfaces:** Report verifier takes raw `TradeReportV1`, named external source, GRO2 Unknown evidence, handoff and owner witness; returns false on ambiguity. Joint gate takes the new route evidence and refuses publication if the historical prefix, owner choice, pair proof or current reconciliation fails.
 
-- [ ] Write RED integrated tests for wrong session/source/hold/price, raw pending, two partial fills, cancel-pending late fill, restart, replaced historical prefix and exact four-fact publication.
-- [ ] Implement strict admission and route-aware joint gate; run targeted tests.
-- [ ] Run local full Debug/Release CTest, independent review, exact-head Ubuntu/macOS Debug/Release CI, Draft PR, merge after gates, postmerge main CI, and Issue #5 evidence update.
+- [x] Write RED integrated tests for wrong session/source/hold/price, raw pending, two partial fills, cancel-pending late fill, restart, replaced historical prefix and exact four-fact publication.
+- [x] Implement strict admission and route-aware joint gate; run targeted tests.
+- [x] Run local full Debug/Release CTest, independent review, exact-head Ubuntu/macOS Debug/Release CI, Draft PR, merge after gates, postmerge main CI, and Issue #5 evidence update.
+
+
+### Completion evidence reconciliation (2026-12-09)
+
+- PR #208 exact head `b2eb8815b30b41aaf7cdabe4103fb4a1e7456f00` delivers OMJ V9 route choice, CRO1 witness, CHH1 historical handoff, GRO2 V7 Ready/Unknown and typed claim, strict report verification, and Risk-aware joint publication. PR #206/#207 supply the durable session/source-bound GRO1 route and joint publication gate prerequisites.
+- PR #208 records local macOS Debug/Release CTest at 161/161 each. Exact-head CI passed Ubuntu 24.04/macOS 15 Debug/Release (4/4): https://github.com/spafee/GTraderPlatform/actions/runs/47286900525. Independent review found a post-Unknown authority gap; the fix was re-reviewed with no remaining important finding.
+- PR #208 merged at `179532bb41660c1cbbf2363397dc2447b9e734c5`; post-merge main CI passed all four configurations: https://github.com/spafee/GTraderPlatform/actions/runs/47288229715.
+- Current source full macOS Debug/Release CTest passed 213/213 each. The integrated test covers original-hold uniqueness, wrong route/source/session/price, identity replacement, two partial fills, cancel-pending late fill, restart, and four-fact Position/Settlement publication. Existing generic GRO2 tests retain V1-V6 compatibility and uncertainty cases.
+- Updated [the verification record](../../verification/2026-12-04-crossing-gro2-single-owner.md) and [Issue #5](https://github.com/spafee/GTraderPlatform/issues/5#issuecomment-7546185230). Broader Issue #5 acceptance and independent physical-host validation remain outstanding; no live venue or production claim is made.
