@@ -1994,12 +1994,18 @@ void owner_group_cross_domain_flow(
             cold_overlap==test::HostGroupLoad::kColdCount));
     const auto last=std::max({load->execution.last_completion(),hot.last_completion(),
                              cold.last_completion()});
+    const auto window_start=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        load->execution.first_submission().time_since_epoch()).count();
+    const auto window_end=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        last.time_since_epoch()).count();
     const auto active_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
         last-load->execution.first_submission()).count();
-    std::printf("{\"group_elapsed_ns\":%lld,\"execution_pause_ns\":%lld,"
+    std::printf("{\"group_window_start_ns\":%lld,\"group_window_end_ns\":%lld,"
+                "\"group_elapsed_ns\":%lld,\"execution_pause_ns\":%lld,"
                 "\"execution_fill_lots\":%llu,"
                 "\"strategy_completed_while_paused\":%zu,"
                 "\"strategy_overlapping_execution\":[%zu,%zu],\"partitions\":[",
+        static_cast<long long>(window_start),static_cast<long long>(window_end),
         static_cast<long long>(active_ns),pause_ns,
         static_cast<unsigned long long>(execution.fill_lots),
         paused_strategy_completions,hot_overlap,cold_overlap);

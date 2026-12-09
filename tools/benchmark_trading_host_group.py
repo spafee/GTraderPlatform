@@ -35,6 +35,10 @@ def parse_trial(output: str, paused: bool) -> dict:
     elapsed_ns = trial.get("group_elapsed_ns")
     if type(elapsed_ns) is not int or not 0 < elapsed_ns < (1 << 63):
         raise ValueError("invalid group measurement window")
+    window_start, window_end = trial.get("group_window_start_ns"), trial.get("group_window_end_ns")
+    if (type(window_start) is not int or type(window_end) is not int or window_start <= 0
+            or window_end <= window_start or window_end - window_start != elapsed_ns):
+        raise ValueError("invalid absolute group measurement window")
     overlap = trial.get("strategy_overlapping_execution")
     if (not isinstance(overlap, list) or len(overlap) != 2
             or any(type(value) is not int or value < 0 or value > limit
@@ -71,6 +75,26 @@ def parse_trial(output: str, paused: bool) -> dict:
     return trial
 
 
+def validate_parallel_execution_trials(trials: list[dict]) -> int:
+    """Return the measured overlap between independent Execution owner windows."""
+    if not isinstance(trials, list) or len(trials) < 2:
+        raise ValueError("at least two independent Execution trials are required")
+    starts = []
+    ends = []
+    for trial in trials:
+        if not isinstance(trial, dict):
+            raise ValueError("invalid parallel Execution trial")
+        start, end = trial.get("group_window_start_ns"), trial.get("group_window_end_ns")
+        if type(start) is not int or type(end) is not int or start <= 0 or end <= start:
+            raise ValueError("invalid measured Execution owner window")
+        starts.append(start)
+        ends.append(end)
+    overlap = min(ends) - max(starts)
+    if overlap <= 0:
+        raise ValueError("independent Execution owner windows did not overlap")
+    return overlap
+
+
 def run_fixture(binary: Path, paused: bool) -> dict:
     scenario = "owner-loop-group-load-paused" if paused else "owner-loop-group-load"
     environment = {key: value for key, value in os.environ.items()
@@ -82,11 +106,47 @@ def run_fixture(binary: Path, paused: bool) -> dict:
     return parse_trial(result.stdout, paused)
 
 
+def run_parallel_fixture(binary: Path, paused: bool, lanes: int) -> dict:
+    if lanes < 2:
+        raise ValueError("parallel Execution load requires at least two lanes")
+    scenario = "owner-loop-group-load-paused" if paused else "owner-loop-group-load"
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith("GTRADER_TRACE_")}
+    processes = []
+    trials = []
+    try:
+        for _ in range(lanes):
+            processes.append(subprocess.Popen(
+                [str(binary), scenario], env=environment,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        for lane_index, process in enumerate(processes):
+            stdout, stderr = process.communicate(timeout=30)
+            if process.returncode:
+                raise RuntimeError(f"{scenario} exited {process.returncode}: {stderr[-2000:]}")
+            trial = parse_trial(stdout, paused)
+            trial["execution_lane"] = lane_index
+            trials.append(trial)
+    except Exception:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+        for process in processes:
+            if process.poll() is None:
+                process.communicate()
+        raise
+    return dict(lanes=trials, execution_window_overlap_ns=
+                validate_parallel_execution_trials(trials))
+
+
 def summarize(trials: list[dict]) -> list[dict]:
     summary = []
-    group_elapsed_ns = sum(trial["group_elapsed_ns"] for trial in trials)
+    lane_trials = [lane for trial in trials for lane in trial.get("lanes", [trial])]
+    group_elapsed_ns = sum(
+        max(lane["group_window_end_ns"] for lane in trial.get("lanes", [trial]))
+        - min(lane["group_window_start_ns"] for lane in trial.get("lanes", [trial]))
+        for trial in trials)
     for index, (name, partition, per_trial, _) in enumerate(WORKLOAD):
-        rows = [trial["partitions"][index] for trial in trials]
+        rows = [trial["partitions"][index] for trial in lane_trials]
         completions = len(rows) * per_trial
         intervals = {key: [] for key in STAGES}
         for row in rows:
@@ -104,7 +164,7 @@ def summarize(trials: list[dict]) -> list[dict]:
                      owner_backpressure_visits=sum(row["owner_backpressure_visits"] for row in rows))
         if index:
             entry["commands_overlapping_execution"] = sum(
-                trial["strategy_overlapping_execution"][index - 1] for trial in trials)
+                lane["strategy_overlapping_execution"][index - 1] for lane in lane_trials)
         entry.update({key: {"p50": nearest_rank(values, .5), "p99": nearest_rank(values, .99),
                             "p99_9": nearest_rank(values, .999), "max": max(values)}
                       for key, values in intervals.items()})
@@ -113,24 +173,30 @@ def summarize(trials: list[dict]) -> list[dict]:
 
 
 def create_report(binary: Path, warmup: int, runs: int, *, revision: str,
-                  compiler: str, build_type: str, cpu_model: str, filesystem: str) -> dict:
+                  compiler: str, build_type: str, cpu_model: str, filesystem: str,
+                  execution_lanes: int = 1) -> dict:
     if warmup < 0 or runs < 1:
         raise ValueError("warmup must be nonnegative and runs must be positive")
+    if execution_lanes < 1:
+        raise ValueError("Execution lanes must be positive")
     if not binary.is_file():
         raise ValueError(f"fixture binary does not exist: {binary}")
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     samples = {"baseline": [], "paused": []}
     for index in range(warmup + runs):
         for paused in (False, True) if index % 2 == 0 else (True, False):
-            trial = run_fixture(binary, paused)
+            trial = (run_fixture(binary, paused) if execution_lanes == 1 else
+                     run_parallel_fixture(binary, paused, execution_lanes))
             if index >= warmup:
                 samples["paused" if paused else "baseline"].append(trial)
-    return dict(schema="gtrader-trading-host-group-load-v1",
+    return dict(schema="gtrader-trading-host-group-load-v2" if execution_lanes > 1 else
+                "gtrader-trading-host-group-load-v1",
                 timestamp_utc=datetime.now(timezone.utc).isoformat(), source_revision=revision,
                 binary_path=str(binary), binary_sha256=digest,
                 build={"compiler": compiler, "type": build_type},
                 host={**host_metadata(), "cpu_model": cpu_model}, fixture_filesystem=filesystem,
                 warmup_pairs=warmup, measured_pairs=runs, owners=2,
+                independent_execution_lanes=execution_lanes,
                 command_queue_capacity=2, owner_visit_budget=1,
                 conditions={name: dict(trials=trials, partitions=summarize(trials))
                             for name, trials in samples.items()})
@@ -146,6 +212,8 @@ def main() -> int:
     parser.add_argument("--build-type", default="unavailable")
     parser.add_argument("--cpu-model", default="unavailable")
     parser.add_argument("--filesystem", default="unavailable", help="filesystem of the fixture WALs")
+    parser.add_argument("--execution-lanes", default=1, type=int,
+                        help="run this many independent Host groups at the same time")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.output.exists():
@@ -155,7 +223,8 @@ def main() -> int:
         report = create_report(args.binary.resolve(), args.warmup, args.runs,
                                revision=args.source_revision, compiler=args.compiler,
                                build_type=args.build_type, cpu_model=args.cpu_model,
-                               filesystem=args.filesystem)
+                               filesystem=args.filesystem,
+                               execution_lanes=args.execution_lanes)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.output.parent,
                                          prefix=f".{args.output.name}.", delete=False) as stream:
