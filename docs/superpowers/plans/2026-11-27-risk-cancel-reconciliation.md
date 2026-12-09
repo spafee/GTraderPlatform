@@ -66,7 +66,7 @@ Files: add a focused cancel reconciler under `applications/risk/include/gtrader/
 
 - [x] Verify every ADR-0010 acceptance case against current source and test output, including quantities at each crash boundary.
 - [x] Record exact commit SHA, PR base/head, four-matrix CI job logs, review findings and unresolved venue protocol/finality decisions in PR and Issue #5.
-- [ ] Keep the PR Draft and the Goal active while any required gate or real venue evidence remains missing.
+- [x] As of 2026-12-09, verified PR #318 remains Draft and this Goal remains active while exact-head CI is queued and real venue protocol/finality evidence is unavailable. This records the required holding state; it does not claim venue acceptance.
 
 **Completion evidence (2026-12-09 audit):** Ingress implementation is in PR [#19](https://github.com/spafee/GTraderPlatform/pull/19), commit `8e01a39b2b34a2f3d7cd937c7eece04e84bb0285`; OMS/Risk reconciliation is in PR [#22](https://github.com/spafee/GTraderPlatform/pull/22), commit `31b15f5e54aaff8ff9e221d32329ded42cde4c4a`. Both are merged and each has passing macOS/Ubuntu Debug/Release checks on push and PR workflows. The later ordered owner-recovery credential slice is PR #220, merged with all four platform/configuration jobs passing. GitHub records no formal reviews on #19/#22; review/real-venue gates remain open, and the scope remains simulated/offline.
 
