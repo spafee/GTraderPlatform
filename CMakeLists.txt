@@ -467,6 +467,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-restart)
   add_test(NAME trading_application_host_group_execution_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-execution-recovery)
+  add_test(NAME trading_application_host_group_dual_execution_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-dual-execution)
   add_test(NAME trading_application_host_group_retained_gro2_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-retained-gro2-recovery)
   add_test(NAME trading_application_host_group_load_v1
@@ -480,6 +482,7 @@ if(BUILD_TESTING)
   set_tests_properties(trading_application_host_group_process_crash_v1
     trading_application_host_group_restart_v1
     trading_application_host_group_execution_recovery_v1
+    trading_application_host_group_dual_execution_v1
     trading_application_host_group_retained_gro2_backpressure_v1
     trading_application_host_group_retained_gro2_recovery_v1 PROPERTIES TIMEOUT 30)
   add_test(NAME trading_application_host_early_producer_v1
