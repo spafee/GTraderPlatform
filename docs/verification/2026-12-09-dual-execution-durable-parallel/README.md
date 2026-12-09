@@ -5,10 +5,8 @@
 This is an offline simulated validation of two independent Execution partitions,
 `(1,7)` and `(1,10)`, registered in one `TradingApplicationHostGroupV1`.
 No venue connection or live order was used. The source revision locally tested
-is `14d8e49824f69082a88568ecccab075484927839` plus the uncommitted changes
-listed in the pull request diff; CI evidence for that earlier revision does not
-yet cover these changes. The final pushed commit must replace this revision
-field and trigger exact-head CI.
+and validated by exact-head GitHub Actions is
+`e1927a29b4725d4b4fedadf02882a6b5bd318db4`.
 
 ## Host and binaries
 
@@ -49,10 +47,14 @@ not retry Unknown.
 - Focused dual Execution CTest: 10 consecutive Debug passes.
 - Full Debug CTest: 214/214 passed.
 - Full Release CTest: 214/214 passed (151.71 seconds).
-- `git diff --check`: passed before documentation updates; rerun before commit.
-- Exact-head GitHub CI: pending until this change is committed and pushed. Earlier
-  PR checks were green on the prior head for Ubuntu Debug/Release; both macOS
-  Debug/Release jobs were queued. They are not evidence for this source change.
+- `git diff --check`: passed after all documentation updates.
+- Exact-head GitHub Actions run `48298961358`: all four matrix jobs passed on
+  `e1927a29b4725d4b4fedadf02882a6b5bd318db4`. Ubuntu Debug job `148285800027`,
+  Ubuntu Release `148285800106`, macOS Debug `148285801286`, and macOS Release
+  `148285799585` all completed successfully.
+- The branch had 78 queued workflow runs across superseded commits and duplicate
+  push/PR events. We cancelled obsolete queued runs and retained the PR event for
+  the exact head; GitHub assigned macOS runners and completed both jobs.
 
 ## Limits
 

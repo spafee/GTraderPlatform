@@ -58,4 +58,4 @@
 - [x] Stop both owners, recover each from its own durable paths and assert exact economic state, Unknown route status and no extra Gateway claim or handoff.
 - [x] Run full local Debug/Release CTest and `git diff --check`.
 - [x] Record source revision, binary SHA, host/build mode, per-owner thread/timing, durable identity/path separation and recovery results in the verification README.
-- [ ] Verify exact-head Ubuntu/macOS Debug/Release CI after pushing this change; keep PR Draft and report any runner queue or failure accurately.
+- [x] Verify exact-head Ubuntu/macOS Debug/Release CI; all four jobs passed on `e1927a29b4725d4b4fedadf02882a6b5bd318db4`. PR remains Draft.
