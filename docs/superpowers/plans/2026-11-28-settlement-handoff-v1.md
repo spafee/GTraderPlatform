@@ -33,16 +33,16 @@
 
 **Interfaces:** `SettlementFactHandoffV1::read(manifest,registry,oms,position_checkpoint,correction_locations,sources,opened_corrections)` returns `std::optional<SettlementFactHandoffV1>`. The result owns a validated `PositionSnapshotTokenV2`, GPC2 file cut and sorted `SettlementExecutionLineV1` values.
 
-- [ ] Write a failing integration test using an original partial fill, a later fill and a reconciled Reverse or Replace; assert distinct original identities, effective lots, correction revision and aggregate Position agreement.
+- [x] Write an integration test using an original partial fill, a later fill and a reconciled Reverse or Replace; assert distinct original identities, effective lots, correction revision and aggregate Position agreement. Implemented and reviewed in PR #56; the original pre-implementation failure transcript was not retained (see next item).
 - [ ] Run the targeted Debug test RED.
-- [ ] Implement `read` on top of `PositionDeltaProjectionV2::rebuild_opened` and `DurablePositionCheckpointV2::verify`; enumerate original facts, associate exact correction target/source, check arithmetic and reject duplicates.
-- [ ] Run the targeted Debug test GREEN.
+- [x] Implement `read` on top of `PositionDeltaProjectionV2::rebuild_opened` and `DurablePositionCheckpointV2::verify`; enumerate original facts, associate exact correction target/source, check arithmetic and reject duplicates. PR #56 added the offline per-execution handoff with these boundaries.
+- [x] Run the targeted Debug test GREEN. PR #56's local full Debug/Release CTest passed 40/40 in both configurations.
 
 ### Task 2: Failure and restart acceptance
 
 **Files:** Extend the chosen integration test and the handoff reader only as required by a demonstrated failure.
 
-- [ ] Add rejection cases for pending raw correction, missing/stale GPC2, duplicate target, replaced source/correction file and later registry membership.
-- [ ] Reopen every durable file and assert the same semantic lines and no duplicate correction application.
-- [ ] Run local full Debug/Release CMake/CTest and `git diff --check`.
-- [ ] Obtain independent code review, then commit/push Draft PR linked to Issue #5; verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI.
+- [x] Add rejection cases for pending raw correction, missing/stale GPC2, duplicate target, replaced source/correction file and later registry membership. PR #56 covers the original evidence gates; stacked PR #132 adds pending GTW V7 report rejection and byte-identical GPC2 inode replacement.
+- [x] Reopen every durable file and assert the same semantic lines and no duplicate correction application. Restart/rebuild coverage is included in PR #56; PR #132 verifies the prior checkpoint remains the accepted one until correction and checkpoint reconciliation.
+- [x] Run local full Debug/Release CMake/CTest and `git diff --check`. PR #56 reports 40/40 each; PR #132's focused settlement target passed in Debug and Release.
+- [x] Obtain independent code review, then commit/push Draft PR linked to Issue #5; verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI. PR #56 records independent static review, exact-head four-matrix success (`46095881731`), and post-merge main 4/4 (`46096120680`). Stacked regression PR #132 records independent diff review and passed final PR CI run `46981037156` at `7d2cb91b82acd8b67f8c10331b1e66803252630b`; it merged as `a86b643b30d4c07d4020ff2a7e8170f2a2a9bd53`, whose post-merge main run `46987620712` succeeded. These PRs establish only the offline read-only handoff, not settlement amounts, venue ACK or production readiness.
