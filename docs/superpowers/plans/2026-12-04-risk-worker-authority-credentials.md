@@ -1,6 +1,6 @@
 # Risk worker authority credentials Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Move validated Risk evidence discovery to background workers and apply bounded, revocable credentials through the owner loop without stale or duplicate economic effects.
 
@@ -49,8 +49,8 @@ The full Issue #4 requirement spans independent owner transitions. Do not declar
 3. [x] Add fixed-size bridge messages with the resolved event, source tuple, authority generation, and revocation payload.
 4. [x] Add owner-only authority revocation and validation. Capture the generation before durable resolution and reject publication when it changed before handoff.
 5. [x] Integrate ordered completion consumption into `OwnerDurableSimulationLoopV1`; reject stale-generation credentials and disable the applied cut after source revocation.
-6. [x] Debug and Release full CMake/CTest passed 161/161 each. Linux owner-thread syscall trace was added; local macOS lacks `strace`, so exact-head Linux CI is pending.
-7. [ ] Commit and push a Draft PR stacked on #214; wait for exact-head macOS/Linux Debug/Release CI and trace.
+6. [x] Debug and Release full CMake/CTest passed 161/161 each. Linux owner-thread syscall trace was added. At this checkpoint, exact-head Linux CI was pending; PR #214 later completed its exact four-matrix CI.
+7. [x] Commit and push the Draft PR stacked on #214; wait for exact-head macOS/Linux Debug/Release CI and trace. PR #214 completed both push and PR matrices with Linux owner trace gates.
 
 ### Milestone B: Fixed-capacity cancel transition
 
@@ -60,7 +60,7 @@ The full Issue #4 requirement spans independent owner transitions. Do not declar
 - Modify `applications/execution_projection` credential and worker integration
 - Add focused tests for `ExternalCancelConfirmedV1` semantics, late fills, replay, conflict, and capacity exhaustion
 
-**Current progress:** `PreallocatedRiskOmsV1` now has owner-only `begin_external_cancel` and `apply_external_cancel`. The focused test compares pending-cancel fills, residual confirmation, exact replay, conflicting confirmation, and late-fill consumption against `oms::ReservationLedger`; it also checks wrong-thread rejection and zero allocations in the owner cancel-apply window. The async worker credential, durable recovery, cross-stream cut, queue-full, and storage-syscall trace requirements remain open.
+**Current progress (historical, before PR #220):** `PreallocatedRiskOmsV1` had owner-only `begin_external_cancel` and `apply_external_cancel`; worker credentials and durable recovery were then open. PR #220 and the later #242 grouped recovery supersede this checkpoint, as recorded in the completion addendum below.
 
 **Verified so far:** Debug and Release full CMake builds and CTest each passed 161/161 before the final wrong-thread assertions were added; the updated focused target passed in both configurations afterward. This does not validate the still-unimplemented worker/credential integration.
 
@@ -80,7 +80,7 @@ reconciliation path before accepting new cancel authorizations.
 
 **Verified on this tree:** Full Debug and Release builds completed; Debug and Release CTest each passed 164/164. The new owner credential, durable risk binding, async ingress recovery, and CausalRecovery tests passed; Python SPSC trace parser passed 6/6; `git diff --check` is clean. A code review found and fixed a recovered-completion status mismatch, then the CausalRecovery test passed again. The current branch still needs a fresh full Debug run after that review fix, Linux syscall trace and exact-head macOS/Linux Debug/Release CI. The independent physical-host check remains deferred as requested.
 
-**Remaining Milestone B gates:** No application caller yet wires production Risk/OMS instances into the live and recovery verifier hooks; tests validate the callbacks with deterministic fixtures, while the durable lookup API is tested separately. Cancel-specific queue-full retry and source revocation ordering also need caller-level coverage. Do not claim the full Issue #4 cancel milestone until those wiring and behavior gates pass.
+**Remaining Milestone B gates (historical, before PR #242):** The then-current tree had not wired the verifier hooks through grouped live/recovery paths. PR #242 later added the restart-stable authorization and ordered grouped recovery paths; see the completion addendum. This milestone does not complete all of Issue #4.
 
 1. Add failing tests for exact cancel replay, mismatched residual, stale reservation/order revision, late fill after cancel, and overflow/capacity failure.
 2. Preserve Risk and OMS authority boundaries and prove the preallocated transition matches the durable reconciler outcomes for every supported case.
@@ -108,12 +108,11 @@ Debug tests pass for Reverse/Replace, cancelled-hold restoration, replay,
 conflict, wrong source, old revision, over-authorized replacement, stale
 preflight, and owner-thread access.
 
-This is only the volatile owner projection. The GRC2 worker and startup recovery
-still reject or do not carry correction credentials, and durable Risk/OMS
-convergence is not yet connected to this transition. Query visibility during
-unclassified source intervals, correction ordering across the classified cut,
-restart reconstruction, checkpoint binding, and syscall tracing remain open.
-Do not use this slice as durable acceptance or claim Milestone C complete.
+At this 2026-12-05 checkpoint this was only the volatile owner projection:
+GRC2 worker/recovery credentials and durable Risk/OMS convergence were still
+open. PR #242 later added correction credentials, grouped recovery, and
+running-owner FIFO integration; see the completion addendum. This milestone
+does not complete all of Issue #4.
 
 **Owner-boundary follow-up (2026-12-05):** The existing Linux trace step covers
 durable Risk API rejection in `HotPathIoScopeV1`, but did not trace the new
@@ -128,8 +127,9 @@ existing TID markers. A `/dev/null` open can be injected inside the same window
 to verify the Linux trace checker detects it. Local AppleClang Debug target
 build and `preallocated_risk_oms_v1` CTest passed 1/1; the trace parser's
 positive and injected-I/O controls passed with synthetic syscall records.
-This host has no `strace`, so only exact-head Linux CI can provide the actual
-syscall trace. Independent physical-host validation remains deferred.
+At that checkpoint this host had no `strace`, so only exact-head Linux CI could
+provide the syscall trace. PR #242 later included the actual Ubuntu trace and
+injected-I/O control. Independent physical-host validation remains deferred.
 
 **GRC2 position query slice (2026-12-05):** `Grc2CommitGateV1::query_position`
 returns a read-only position only with a ready storage owner, no pending
@@ -140,10 +140,10 @@ unknown position from zero. Regression coverage proves unclassified durable
 Ingress hides the query even when the prior projection cut remains present,
 pending commands hide the query, stale cuts and wrong-thread reads are
 rejected. Linux TID tracing for the owner query includes a `/dev/null` negative
-control. Local AppleClang Debug focused tests and parser tests pass; full local
-Debug/Release and exact-head CI remain pending. This does not implement the
-multi-source correction worker, correction recovery, or complete Position
-checkpoint.
+control. At this checkpoint local AppleClang Debug focused tests and parser
+tests passed, while full local Debug/Release and exact-head CI remained pending.
+PR #242 later added the multi-source correction worker, correction recovery,
+and Position/Settlement publication checks; see the completion addendum.
 
 **Correction/query cut guard (2026-12-05):** A fresh audit found that the
 volatile correction projection can mutate the same owner position without
@@ -153,8 +153,9 @@ no validated correction cut is currently part of the snapshot identity. A
 regression test applies a Reverse to the recovered owner state and proves the
 old GRC2 cut can no longer return a position. Targeted Debug test passed after
 a test-first failure. AppleClang Debug/Release full build and serial CTest each
-passed 165/165; the trace parser passed 6/6. The exact-head Linux trace and
-macOS/Linux CI remain pending.
+passed 165/165; the trace parser passed 6/6. At that checkpoint the exact-head
+Linux trace and macOS/Linux CI remained pending; PR #242 later completed those
+gates on the integrated correction path.
 
 ### Milestone C follow-up: corrections during a running GRC2 simulation
 
@@ -162,7 +163,7 @@ The existing recovery, Position and Settlement changes are prerequisites.
 Use the current route worker, owner correction preflight and GRC2 recovery
 instead of adding a second mutation path or a correction-specific owner queue.
 
-- [ ] Prove the original routed fill has a durable GRK2/OMJ binding before
+- [x] Prove the original routed fill has a durable GRK2/OMJ binding before
   correction admission. Cover an already converged fill reopened at startup
   and a fresh routed fill through the running worker. For the latter, reuse the
   verified route, existing OMS hold identity and durable fill reconciler. Test
@@ -190,7 +191,7 @@ instead of adding a second mutation path or a correction-specific owner queue.
   resolved credential held until the owner claims it. A deferred apply
   requires worker revalidation. Tests cover full execution capacity before
   GTW and revocation after the fill completion reaches the owner queue.
-- [ ] In the existing durable verifier factory and
+- [x] In the existing durable verifier factory and
   `partition_storage_owner_v1.cpp`, add a worker-only correction operation
   that binds an authorized correction to the exact original fill and the
   active source. Test raw, logical, OMS, Risk and classification interruption
@@ -210,7 +211,7 @@ instead of adding a second mutation path or a correction-specific owner queue.
   Risk token and reservation, before mutation. Legacy and promoted-route
   grouped fixtures verify classification, replay and the completed source
   witness.
-- [ ] Add a bounded correction request and completion to
+- [x] Add a bounded correction request and completion to
   `partition_storage_owner_v1.hpp` and its worker. In
   `tests/grc2_causal_flow_v1_test.cpp`, submit a correction after a fill
   while the owner stays active. With the worker paused and with each ring
@@ -220,7 +221,7 @@ instead of adding a second mutation path or a correction-specific owner queue.
   The running owner FIFO submits prepared corrections through the same
   worker ring. Tests cover refusal at recovery capacity, a replaced
   checkpoint before raw commit, and a paused worker holding a pending query.
-- [ ] Connect the completion to `OwnerCausalExecutionLoopV1`,
+- [x] Connect the completion to `OwnerCausalExecutionLoopV1`,
   `AppliedIngressProjectionV1` and `Grc2CommitGateV1`. Test wrong scope,
   wrong epoch, out-of-order position, exact replay, conflicting payload,
   capacity exhaustion and revocation during handoff. Assert untouched
@@ -238,7 +239,7 @@ instead of adding a second mutation path or a correction-specific owner queue.
   A separate fixture restarts with the second raw correction unclassified.
   Both verify final Position and persisted Settlement replay. Startup
   rejects conflicting authorizations before writing to Ingress or GTC2.
-- [ ] Trace the real owner submission, credential application and query
+- [x] Trace the real owner submission, credential application and query
   on Linux using the existing TID checker with its injected-I/O control.
   Verify durable writes run on the worker. Run full local Debug and Release,
   independent review, exact-head four-matrix CI, and post-merge main CI.
@@ -261,3 +262,11 @@ instead of adding a second mutation path or a correction-specific owner queue.
 3. Reconcile or link each completed daily deliverable; do not count repeated tests as new development.
 4. Keep physical independent-host checks explicitly deferred until the user reports hosts ready.
 5. Do not close Issues or merge a Draft PR while any required CI, review, correctness, or restart evidence remains outstanding.
+
+### Completion evidence reconciliation for worker credential slices (2026-12-09)
+
+- PR #214 completed the source-scoped revocation fence, bounded fill/cancel owner state and owner-I/O trace gates. Its exact push and PR matrices passed Ubuntu 24.04/macOS 15 Debug/Release (4/4 each), including Linux positive and injected-I/O controls.
+- PR #220 added ordered cancel credentials, durable Risk/OMS verification, recovered cancel replay, queue-full retry and owner revocation checks. Its updated exact head `30285281073840e53b3f89fb38006a1af158dfaf` passed hosted Linux/macOS Debug/Release.
+- PR #242 completed the running GRC2 correction/cancel path: route-bound durable fill and correction authorization, startup recovery, bounded owner FIFO, Position query visibility, worker-side durable writes, and no-duplicate replay. The PR records independent review and operation-specific measurements. Exact PR CI passed all four configurations including Ubuntu owner-thread traces and injected owner-I/O controls: https://github.com/spafee/GTraderPlatform/actions/runs/47513699121.
+- PR #242 merged at `cc3a19f1a4fef438d73fdf9a5fe57d1889a20928`; post-merge main CI passed all four configurations: https://github.com/spafee/GTraderPlatform/actions/runs/47515572783. Its local full CTest passed 189/189 each; current full local macOS Debug/Release CTest passed 213/213 each.
+- This closes the specified Milestone A/B/C correction and query slices. The final audit above remains open: Issue #4 has broader acceptance beyond this plan, scheduler/automation invocation evidence still needs a separate audit, Issue #5 remains open, and independent physical-host checks are deferred.
