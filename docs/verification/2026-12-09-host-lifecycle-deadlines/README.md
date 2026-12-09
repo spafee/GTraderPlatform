@@ -47,3 +47,19 @@ PR #316 is open as Draft against `codex/issue4-5-combined-ci-20261209`; its
 macOS 15 and Ubuntu 24.04 Debug/Release CI checks all pass. Those checks are not
 for this change's exact head. No commit or PR for this lifecycle change has been
 created yet.
+
+## Follow-up review regression
+
+A code review found that a completed owner-configuration failure was folded
+into the `Pending` sentinel. This could make a deadline-aware controller retry
+forever and make the blocking `start()` wrapper never return. The fix now
+propagates the callback status only after owner release, thread exit and join;
+the failed owner snapshot reports `Failed` with the terminal status. A new
+regression failed before the fix and passes after it. It also asserts that a
+prepare-failing owner reports `Failed/StartFailed` while its rolled-back peer
+reports `Exited/Pending`.
+
+After this follow-up fix, the complete macOS arm64 matrices passed again:
+Runtime Debug/Release 26/26 each and platform Debug/Release 213/213 each. The
+installed Runtime consumer passed in both configurations. Exact-head Linux and
+macOS CI is still pending the stacked Draft PR.

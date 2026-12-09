@@ -44,6 +44,7 @@ struct Partition {
   std::atomic<std::size_t> committed{},completed{},cleanups{},released{},visits{};
   bool pending{};
   Exit exit{};
+  Status configure_result{Status::Ok};
 
   explicit Partition(std::uint64_t id)
       :key(id),executor(1,key,9,1,2),
@@ -69,7 +70,7 @@ struct Partition {
       self.configure_entered.store(true,std::memory_order_release);
       until([&] { return self.release_configure.load(std::memory_order_acquire); });
     }
-    return status;
+    return status==Status::Ok ? self.configure_result : status;
   }
 
   static bool prepare(void* context) noexcept {
@@ -286,15 +287,37 @@ void peer_prepare_failure_rolls_back_the_group() {
   assert(first.exit==Exit::StartupRollback && failed.exit==Exit::StartupRollback);
   assert(first.cleanups==1 && failed.cleanups==1 && first.released==1 && failed.released==1);
   assert(first.executor.submissions_closed() && failed.executor.submissions_closed());
-  assert(!group.owner_result(0) && !group.owner_result(1));
+  assert(!group.owner_result(0) && group.owner_result(1)==Status::StartFailed);
   const auto failed_snapshot=group.snapshot();
   assert(failed_snapshot && failed_snapshot->stage==TradingApplicationHostGroupStageV1::Failed &&
-         failed_snapshot->owner_count==2 &&
-         failed_snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Exited &&
-         failed_snapshot->owners[1].stage==TradingApplicationOwnerStageV1::Exited &&
-         failed_snapshot->owners[0].thread_exited && failed_snapshot->owners[1].thread_exited &&
-         failed_snapshot->owners[0].prepared==Status::Ok &&
+         failed_snapshot->owner_count==2);
+  assert(failed_snapshot->owners[0].thread_exited && failed_snapshot->owners[1].thread_exited);
+  assert(failed_snapshot->owners[0].prepared==Status::Ok &&
          failed_snapshot->owners[1].prepared==Status::StartFailed);
+  assert(failed_snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Exited &&
+         failed_snapshot->owners[0].result==Status::Pending);
+  assert(failed_snapshot->owners[1].stage==TradingApplicationOwnerStageV1::Failed &&
+         failed_snapshot->owners[1].result==Status::StartFailed);
+}
+
+void configure_failure_is_terminal_and_visible_after_rollback() {
+  Partition failed(9);
+  failed.configure_result=Status::InvalidPartition;
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,failed.callbacks())==Status::Ok);
+  assert(group.request_start()==Status::Ok);
+  until([&] { return failed.owner!=std::thread::id{}; });
+  const auto result=group.finish_start_until(std::chrono::steady_clock::now()+
+      std::chrono::seconds(1));
+  assert(result==Status::InvalidPartition);
+  assert(group.state()==State::Failed && failed.released==1);
+  assert(group.owner_result(0)==Status::InvalidPartition);
+  const auto snapshot=group.snapshot();
+  assert(snapshot && snapshot->stage==TradingApplicationHostGroupStageV1::Failed &&
+         snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Failed &&
+         snapshot->owners[0].configured==Status::InvalidPartition &&
+         snapshot->owners[0].result==Status::InvalidPartition &&
+         snapshot->owners[0].thread_exited);
 }
 
 void immediate_stop_joins_healthy_owners() {
@@ -739,6 +762,7 @@ int main() {
     snapshot_reports_restart_deadline_and_safe_drain(group);
   }
   duplicate_partition_aborts_before_prepare();
+  configure_failure_is_terminal_and_visible_after_rollback();
   peer_prepare_failure_rolls_back_the_group();
   immediate_stop_joins_healthy_owners();
   stop_waits_for_a_released_producer_to_bind_and_detach(false);

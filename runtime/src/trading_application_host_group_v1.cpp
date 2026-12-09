@@ -78,8 +78,9 @@ Status TradingApplicationHostGroupV1::configuration_status() const noexcept {
   for (std::size_t i=0;i<size_;++i) {
     const auto& owner=owners_[i];
     const auto configured=owner.configured.load(std::memory_order_acquire);
-    if (configured!=Status::Ok ||
-        owner.restart_phase.load(std::memory_order_acquire)==RestartPhase::CancelRequested)
+    if (configured==Status::Pending) return Status::StartFailed;
+    if (configured!=Status::Ok) return configured;
+    if (owner.restart_phase.load(std::memory_order_acquire)==RestartPhase::CancelRequested)
       return Status::Pending;
     end=std::copy_n(owner.keys.begin(),owner.key_count,end);
   }
@@ -158,6 +159,7 @@ Status TradingApplicationHostGroupV1::finish_start_progress() noexcept {
   if (start_phase_==StartPhase::ConfiguringOwners &&
       configured_.load(std::memory_order_acquire)==size_) {
     const auto configured=configuration_status();
+    if (configured==Status::Pending) return Status::Pending;
     if (configured!=Status::Ok) {
       start_result_=configured;
       start_phase_=StartPhase::RollingBack;
@@ -244,10 +246,16 @@ void TradingApplicationHostGroupV1::owner_main(std::size_t owner_index,bool rest
     mark_owner_exited(owner);
     return;
   }
-  const auto result=run_owner(owner,restarting);
+  auto result=run_owner(owner,restarting);
   set_owner_stage(owner,TradingApplicationOwnerStageV1::ReleasingConfiguration);
   if (owner.callbacks.release_configuration)
     owner.callbacks.release_configuration(owner.callbacks.context);
+  if (!restarting && result==Status::Pending) {
+    const auto configured=owner.configured.load(std::memory_order_acquire);
+    const auto prepared=owner.prepared.load(std::memory_order_acquire);
+    if (configured!=Status::Pending && configured!=Status::Ok) result=configured;
+    else if (prepared!=Status::Pending && prepared!=Status::Ok) result=prepared;
+  }
   if (result!=Status::Pending) owner.result.store(result,std::memory_order_release);
   else if (restarting) finish_unreleased_restart(owner);
   mark_owner_exited(owner);
