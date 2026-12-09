@@ -41,7 +41,7 @@
 - Produces: `HistoricalFactArchiveV1::publish(path, registry, manifest, inputs, before_sync)`, `recover(path, expected_cut)`, `bound_cut()`, `sources()` and `facts()`. Each covered cut includes path, device/inode, byte length/CRC and classified sequence-to-frame boundary; correction records bind GTC2 path, device/inode, byte length and CRC. Task 2 supplies the retired-role/terminal proof and defines `HistoricalBaselineReferenceV1`.
 
 - [x] **Step 1: Write failing archive tests.** Publish one old fill, active fill, cancel and active-epoch revision-linked correction of the old fill; assert recovered facts and per-source covered cuts equal original evidence, without trusting a caller-selected retired role. Pair the byte cut after sequence 1 with a claimed sequence 2 watermark; archive validation rejects. Change active WAL or GTC2 bytes while preserving sequence, replace either inode, or remove either; evidence verification rejects. Assert duplicate key/revision, torn first frame, corrupt checksum, archive inode replacement and failed fsync return unavailable; old WAL bytes/identity unchanged.
-- [ ] **Step 2: Run the archive test target and confirm it fails because the interface is absent.** Use a fresh CMake Debug build directory and `ctest --test-dir <build> -R historical_fact_archive_v1 --output-on-failure` after configuring. The original RED transcript was not retained.
+- [x] Retrospectively compile the PR that introduced the GHA1 test (`a953a21`) against its parent (`83e6a409be5a`); compilation fails because `historical_fact_archive_v1.hpp` is absent. This reproduces the missing-interface RED; the original CTest transcript was not retained.
 - [x] **Step 3: Implement the header, bounded canonical GHA1 codec and sealed publisher/recovery.** Match existing no-follow, CRC and file/parent fsync patterns in source_registry and successor_manifest. Make every fact required by GRK/OMS/Position replay addressable by its scoped key.
 - [x] **Step 4: Run archive test, then all Debug CTest; require PASS.**
 - [x] **Step 5: Commit only Task 1 files.**
@@ -69,7 +69,7 @@
 - Produces: `execution_flow::RetiredLineageProofV1::recover(gtrt_path, gtm4_path, gtm5_path, archive, registry, current_manifest)`, `execution_flow::MaterializedBaselineFormatV1::recover(path, expected_cut, lineage_proof)` and `source_retirement::MaterializedBaselineV1::publish(path, retired, anchor, history, current, archive, before_sync)`, `recover(path, expected_cut)`, `reference()`. The lower proof validates retired role and additive lineage without a source_retirement dependency. The core format exposes neutral `lots()`, `risk_liabilities()` and `covered_cuts()`; consumers use its shared verifier and independently check domain evidence.
 
 - [x] **Step 1: Write failing publication tests.** Independently rebuild GRK/OMS liabilities and Position lots from origin, verify GRCP1/GPC2 bound input cuts, and compare rebuilt values to proposed neutral GHB1 records. Independently recover retired role/GTM4/GTM5 lineage without source_retirement objects. Skewed Risk, Position, OMS, GTM5, active watermark or archive cut rejects. Torn frame, uncertain seal, inode replacement reject. Old WAL bytes remain unchanged.
-- [ ] **Step 2: Run the focused test and observe interface/build failure.** The original RED transcript was not retained.
+- [x] Retrospectively compile the PR #64 test (`3c854f7`) against its parent (`338ccda7deda`); compilation fails because `materialized_baseline_v1.hpp` is absent. Original focused-test transcript was not retained.
 - [x] **Step 3: Extract pure GTRT1/GTM4/GTM5 lineage codec/semantic verification and implement neutral GHB1 codec/verifier in execution_flow; implement sealed coordinator in source_retirement with post-seal input recheck.** Bind original checkpoint cuts and archive; never infer a current result from stored totals alone.
 - [x] **Step 4: Run focused test and full Debug CTest; require PASS.**
 - [x] **Step 5: Commit only Task 2 files.**
@@ -88,7 +88,7 @@
 - Produces: explicit `recover_from_baseline(..., HistoricalBaselineReferenceV1)` and GRCP2 capture/verify entry points. Preserve existing constructors and live consume APIs.
 
 - [x] **Step 1: Add failing tests.** Instrument old Ingress open as forbidden; recover old fill and cancel liabilities through GHA1, append active fill, advance GRCP2 and restart. Duplicate identity, raw late correction, same-watermark changed active prefix, stale/corrupt baseline, mismatched OMS/GRK and identical-content inode replacement must reject admission, route and read.
-- [ ] **Step 2: Run focused tests and confirm failure.** The original RED transcript was not retained.
+- [x] Retrospectively compile the PR #65 test (`04cc7cd`) against its parent (`3c854f753bd8`); compilation fails because `DurableQuantityRiskLedgerV1::recover_from_baseline` is absent. Original focused-test transcript was not retained.
 - [x] **Step 3: Refactor internal replay verification to accept a verified fact plus stream; add archive-aware source scan and GRCP2.** Public live `consume_fill` still verifies Ingress. Replay full GRK/OMS; never release capacity from a stored total alone.
 - [x] **Step 4: Run focused and full Debug CTest; require PASS.**
 - [x] **Step 5: Commit only Task 3 files.**
@@ -107,7 +107,7 @@
 - Produces: explicit `rebuild_from_baseline(..., HistoricalBaselineReferenceV1)` and GPC3 capture/verify entry points. Preserve origin projection and GPC2.
 
 - [x] **Step 1: Add failing tests.** Prohibit old Ingress open; recover old lots, append active fill and advance GPC3. Reject duplicate scoped identity, unclassified active event, raw old-target correction, same-watermark changed active prefix, stale baseline and replaced inode; compare full-origin lots and identities.
-- [ ] **Step 2: Run focused tests and confirm failure.** The original RED transcript was not retained.
+- [x] Retrospectively compile the PR #66 test (`dc643ed`) against its parent (`04cc7cd88031`); compilation fails because `DurablePositionCheckpointV2::capture_baseline` and `verify_baseline` are absent. Original focused-test transcript was not retained.
 - [x] **Step 3: Implement archive-seeded projection and successor checkpoint verification.** Only apply facts after saved active floors; recheck raw active correction targets at read and checkpoint gates.
 - [x] **Step 4: Run focused and full Debug CTest; require PASS.**
 - [x] **Step 5: Commit only Task 4 files.**
@@ -126,7 +126,7 @@
 - Produces: explicit baseline-aware `read_combined` overload returning the same `CurrentRetirementReadV1` with a shared fenced Risk/Position/manifest/source cut.
 
 - [x] **Step 1: Add failing end-to-end tests.** Old Ingress open prohibition; compare full origin after active append. Reject all one-sided consumer skew and raw old-target correction before/after GTC2. Reconcile through origin, publish new GHA1/GHB1 covering the active correction and its GTC2/OMS/GRK cuts, advance checkpoint pair, then restart from the new active watermarks without replaying the correction twice.
-- [ ] **Step 2: Run focused test and confirm failure.** The original RED transcript was not retained.
+- [x] Retrospectively compile the PR #67 test (`209b8b6`) against its parent (`dc643ed3fd4d`); compilation fails because the baseline has no current combined-read overload with the cumulative evidence arguments. Original focused-test transcript was not retained.
 - [x] **Step 3: Add baseline-aware historical prefix and combined cut gates.** Never auto-fallback when an expected baseline fails; explicit origin recovery remains available.
 - [x] **Step 4: Run macOS Debug and Release CTest; require all tests pass.**
 - [x] **Step 5: Commit only Task 5 files.**
