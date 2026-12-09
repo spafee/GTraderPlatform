@@ -78,6 +78,21 @@ existing callers who do not register the loop with a scheduler.
 
 ## Offline scheduler measurement
 
+### Independent Execution partition concurrency, 2026-12-09
+
+Rebuilt the current checkout's `gtrader_grc2_route_outbox_v1_test` Debug
+target and ran its `owner-loop-parallel-execution-load` scenario for two
+warmups and twelve measured trials. Each trial used two independent Execution
+owners for partitions 7 and 10, with 64 accepted/completed commands per
+partition. Both owners ran on distinct worker threads, all twelve measured
+trials had overlapping Execution windows and overlapping command intervals,
+and the measured window overlap ranged from 25.8 to 33.9 microseconds. The
+complete per-trial timing and owner-token evidence is in
+[`2026-12-09-independent-execution-partition-parallelism.json`](../../verification/2026-12-09-independent-execution-partition-parallelism.json),
+including source revision and binary SHA-256. This confirms real same-host
+parallel execution for the bounded fixture; it does not measure durable
+multi-partition storage throughput or longer-duration contention.
+
 Local AppleClang 21 arm64, C++20 with `-O3 -DNDEBUG`, one owner and eight
 partitions, 1024 slots per executor, three visits per run. Each of 40,000
 batches offered one command to each hot partition and, every 64th batch, one
