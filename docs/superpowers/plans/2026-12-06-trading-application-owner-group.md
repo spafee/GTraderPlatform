@@ -32,5 +32,10 @@ C++20 Runtime SDK, CMake, existing Strategy and causal Execution simulation fixt
 
 ## Integration verification
 
-- [ ] Verify exact-head platform, standalone and installed SDK checks across macOS/Linux Debug/Release. Retain the existing Linux owner trace controls.
-- [ ] Keep the candidate as a Draft on top of the single-owner Host stack. Record owner layout, actual fault and shutdown outcomes and verification scope.
+- [x] Refresh the candidate onto `main` after the single-owner Host stack landed. Preserve the Execution-fault and Host Group coverage in the workflow filter.
+- [ ] Complete the refreshed exact-head GitHub platform, standalone and installed SDK matrix across macOS/Linux Debug/Release. Retain the existing Linux owner trace controls.
+- [x] Record owner layout, actual fault and shutdown outcomes and verification scope in the PR description and verification notes.
+
+### Refreshed candidate evidence
+
+For exact head `73aa2b99e2bcf67bac452b9cf0a7b3bcf5710078`, based on main `c97bddb9ac0c2f5c81237812483973ebf58bd568`, AppleClang Debug and Release builds of the GRC2 route-outbox, Host and Host Group targets succeeded. The seven focused Host, Host Group, cross-domain, early-producer, backpressure and execution-fault tests passed in both configurations. GitHub Ubuntu Debug/Release and macOS Debug passed. The macOS Release job has not completed: one push job was cancelled during build, while the PR job remains queued without a runner. Keep this item open until the refreshed hosted matrix completes.
