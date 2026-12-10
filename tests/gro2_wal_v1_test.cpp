@@ -72,6 +72,7 @@ int main() {
            Gro2UnknownStatusV1::AlreadyUnknown);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::AlreadyUnknown);
     assert(wal.unknown(ready.fields[0])==true);
+    assert(wal.append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
   }
   {
     Gro2WalV1 recovered(path,Gro2WalOpenModeV1::RecoverExisting);
@@ -80,6 +81,9 @@ int main() {
     assert(recovered.append_unknown(ready.fields[0])==
            Gro2UnknownStatusV1::AlreadyUnknown);
     assert(recovered.append_ready(ready)==Gro2ReadyStatusV1::AlreadyUnknown);
+    auto conflicting=ready;
+    ++conflicting.fields[0];
+    assert(recovered.append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
   }
   {
     auto recovery_path=path;
@@ -175,21 +179,53 @@ int main() {
     Gro2WalV1 corrupt(corrupt_path,Gro2WalOpenModeV1::RecoverExisting);
     assert(corrupt.status()==Gro2WalStatusV1::Corrupt);
   }
-  const auto duplicate_path=std::filesystem::path(directory)/"duplicate.gro2";
   {
+    const auto unordered_path=std::filesystem::path(directory)/"unordered-tokens.gro2";
+    auto high=ready,low=ready;
+    high.fields[10]=100;
+    ++low.fields[0];
+    low.fields[10]=20;
+    const auto verify_duplicate_tokens=[&](Gro2WalV1& wal) {
+      for (auto record:{low,high}) {
+        record.fields[0]=low.fields[0]+1;
+        assert(wal.append_ready(record)==Gro2ReadyStatusV1::Conflict);
+      }
+    };
+    {
+      Gro2WalV1 wal(unordered_path);
+      assert(wal.append_ready(high)==Gro2ReadyStatusV1::Appended);
+      assert(wal.append_unknown(high.fields[0])==Gro2UnknownStatusV1::Appended);
+      assert(wal.append_ready(low)==Gro2ReadyStatusV1::Appended);
+      verify_duplicate_tokens(wal);
+    }
+    Gro2WalV1 recovered(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy());
+    verify_duplicate_tokens(recovered);
+  }
+  for (const bool after_unknown:{false,true}) {
+    const auto duplicate_path=std::filesystem::path(directory)/
+        (after_unknown ? "duplicate-after-unknown.gro2" : "duplicate.gro2");
     auto duplicate=ready;
     duplicate.fields[0]++;
     const auto first=encode_gro2(ready);
     const auto second=encode_gro2(duplicate);
     assert(first && second);
-    std::ofstream file(duplicate_path,std::ios::binary);
-    file.write(reinterpret_cast<const char*>(first->data()),first->size());
-    file.write(reinterpret_cast<const char*>(second->data()),second->size());
-    assert(file);
-  }
-  {
-    Gro2WalV1 duplicate(duplicate_path,Gro2WalOpenModeV1::RecoverExisting);
-    assert(duplicate.status()==Gro2WalStatusV1::Corrupt);
+    {
+      std::ofstream file(duplicate_path,std::ios::binary);
+      file.write(reinterpret_cast<const char*>(first->data()),first->size());
+      if (after_unknown) {
+        Gro2RecordV1 unknown;
+        unknown.kind=Gro2KindV1::Unknown;
+        unknown.fields[0]=ready.fields[0];
+        const auto frame=encode_gro2(unknown);
+        assert(frame);
+        file.write(reinterpret_cast<const char*>(frame->data()),frame->size());
+      }
+      file.write(reinterpret_cast<const char*>(second->data()),second->size());
+      assert(file);
+    }
+    Gro2WalV1 reopened(duplicate_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(reopened.status()==Gro2WalStatusV1::Corrupt);
   }
   const auto orphan_path=std::filesystem::path(directory)/"orphan.gro2";
   {

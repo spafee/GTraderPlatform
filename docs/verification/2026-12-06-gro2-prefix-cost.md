@@ -97,3 +97,35 @@ Linux owner/worker trace and the route and crash-recovery fixtures cover
 those correctness boundaries. Timing has no CTest pass/fail threshold.
 The [design record](../superpowers/specs/2026-12-06-gro2-exact-prefix-batches-design.md)
 describes the file observation boundary.
+
+## Recovery at 100,000 frames
+
+A further 21-sample Release run read all 40,400,000 bytes at 100,000
+frames. The batch change reduced native read calls from 100,000 to 1,563
+per fixed-prefix validation. Ready append P50 fell from 1,082 ms to
+16.5 ms. Reopening the batched WAL still took about 29 s in that run.
+
+A native sampling profile pointed to the per-record scan of prior Ready
+records for a duplicate Risk token. The follow-up stores one token per
+Ready in a sorted vector. Recovery validates every frame and then sorts
+and checks duplicate tokens before it declares the WAL usable. Append
+uses binary search to check a token before writing, then inserts only
+after the verified durable append. Unknown keeps the associated token
+in the index. The WAL format, fsync boundaries and exact-byte comparisons
+retain their existing behavior.
+
+Using the same 100,000-frame seed and three append samples per invocation,
+the batch-only control reopened in 13.722 s. Three additional runs with
+the compact index reopened in 0.674–0.682 s. The earlier 29 s control
+illustrates run-to-run variability in the scan-based implementation.
+The token payload is 400,000 bytes at 50,000 Ready frames. Observed maximum
+resident memory for the entire benchmark was 81.0 MB in the batch-only
+control and 120.7 MB with the compact index. A tree index prototype
+reached about 123.1 MB. These process peaks include seeding and WAL
+allocation, with no direct attribution to the index alone.
+
+The tests exercise out-of-order Risk tokens, live duplicate rejection,
+duplicate rejection after reopen, and a duplicate Ready frame following
+an Unknown. A readable journal with duplicate tokens returns Corrupt. A
+later read or allocation failure can surface as IoError before sorting,
+which also leaves the journal unavailable.
