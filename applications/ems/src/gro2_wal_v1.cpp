@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <fcntl.h>
+#include <limits>
 #include <span>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -213,6 +214,21 @@ bool read_archive_file(int directory,const char* name,
          ::fstat(fd,&snapshot)==0 && same_snapshot(before,snapshot) &&
          archive_entry_matches(directory,name,snapshot);
 }
+
+std::optional<Gro2RecordV1> decode_canonical_frame(
+    std::span<const std::uint8_t> bytes) noexcept {
+  const auto record=decode_gro2(bytes);
+  const auto canonical=record ? encode_gro2(*record) : std::nullopt;
+  if (!canonical ||
+      !std::equal(bytes.begin(),bytes.end(),canonical->begin(),canonical->end()))
+    return std::nullopt;
+  return record;
+}
+
+bool unique_recovered_tokens(std::vector<std::uint64_t>& tokens) {
+  std::sort(tokens.begin(),tokens.end());
+  return std::adjacent_find(tokens.begin(),tokens.end())==tokens.end();
+}
 } // namespace
 
 Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
@@ -411,7 +427,10 @@ std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
   return receipt;
 }
 
-bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
+namespace {
+template<class VisitPart,class AfterContent>
+bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
+    VisitPart visit,AfterContent after_content) {
   const auto& path=expected.path;
   const auto cut=expected.source.byte_cut;
   if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
@@ -445,13 +464,15 @@ bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
         std::min<std::uint64_t>(segment_bytes,remaining));
     const auto segment_matches=[&](std::span<const std::uint8_t> bytes) {
       std::array<std::uint8_t,32> digest;
-      return runtime::plugin_sha256_bytes_v1(bytes,digest) && digest==segment.sha256;
+      return runtime::plugin_sha256_bytes_v1(bytes,digest) &&
+             digest==segment.sha256 && visit(cut-remaining,bytes);
     };
     if (!read_archive_file(directory.get(),name.c_str(),segment.file,
                            std::span(buffer).first(length),snapshots[index],
                            segment_matches)) return false;
     remaining-=length;
   }
+  if (!after_content()) return false;
   // Catch changes to earlier files while later segment contents were read.
   for (std::size_t index=0;index<snapshots.size();++index) {
     const auto name=segment_name(index);
@@ -462,6 +483,126 @@ bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
          ::fstat(directory.get(),&after)==0 && same_snapshot(before,after) &&
          ::lstat(path.c_str(),&named)==0 && S_ISDIR(named.st_mode) &&
          same_snapshot(after,named);
+}
+
+template<class VisitPart,class BeforeRecheck>
+bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
+    VisitPart visit,BeforeRecheck before_recheck) {
+  const auto& archive=expected.archive;
+  const auto& path=expected.continuation_path;
+  const auto cut=archive.source.byte_cut;
+  const auto size=expected.continuation_bytes;
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
+      !valid_checkpoint_path(expected.source_path) ||
+      !archive_shape_valid(archive.segment_frames,cut) || size%kFrameBytes ||
+      size>archive.segment_frames*kFrameBytes ||
+      cut>std::numeric_limits<std::uint64_t>::max()-size) return false;
+  const ScopedDescriptor directory(
+      ::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return false;
+  const auto name=path.filename();
+  struct stat snapshot{},named{};
+  const auto read_continuation=[&] {
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    return read_archive_file(directory.get(),name.c_str(),expected.continuation.file,
+        bytes,snapshot,[&](std::span<const std::uint8_t> part) {
+          std::array<std::uint8_t,32> digest{};
+          if (!part.empty() && !runtime::plugin_sha256_bytes_v1(part,digest))
+            return false;
+          return digest==expected.continuation.sha256 && visit(cut,part);
+        }) && before_recheck();
+  };
+  return visit_verified_archive(archive,visit,read_continuation) &&
+         archive_entry_matches(directory.get(),name.c_str(),snapshot) &&
+         ::lstat(path.c_str(),&named)==0 && S_ISREG(named.st_mode) &&
+         same_snapshot(snapshot,named);
+}
+} // namespace
+
+bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
+  return visit_verified_archive(expected,
+      [](std::uint64_t,std::span<const std::uint8_t>) { return true; },
+      [] { return true; });
+}
+
+std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+    const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
+    const Gro2WalV1& wal) {
+  struct stat source_before{},source_after{};
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
+      !valid_checkpoint_path(wal.path_) ||
+      !archive_shape_valid(archive.segment_frames,archive.source.byte_cut) ||
+      !wal.matches_prefix_cut(archive.source) ||
+      ::fstat(wal.descriptor_,&source_before)!=0) return std::nullopt;
+
+  const std::span<const std::uint8_t> image(wal.journal_bytes_);
+  const auto suffix=image.subspan(static_cast<std::size_t>(archive.source.byte_cut));
+  if (suffix.size()>archive.segment_frames*kFrameBytes) return std::nullopt;
+  const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
+    return offset<=image.size() && part.size()<=image.size()-offset &&
+           std::equal(part.begin(),part.end(),image.begin()+static_cast<std::size_t>(offset));
+  };
+  if (wal.sync_(wal.descriptor_)!=0 ||
+      !visit_verified_archive(archive,exact_source,[] { return true; }))
+    return std::nullopt;
+
+  Gro2SplitSnapshotV1 receipt{wal.path_,path,archive,{},suffix.size()};
+  if (!suffix.empty() &&
+      !runtime::plugin_sha256_bytes_v1(suffix,receipt.continuation.sha256))
+    return std::nullopt;
+  const ScopedDescriptor directory(
+      ::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return std::nullopt;
+  const auto name=path.filename();
+  const auto id=write_archive_file(directory.get(),name.c_str(),suffix);
+  if (!id || ::fsync(directory.get())!=0) return std::nullopt;
+  receipt.continuation.file=*id;
+  const auto recheck_source=[&] { return wal.matches_prefix_cut(archive.source); };
+  if (!visit_verified_split(receipt,exact_source,recheck_source) ||
+      !wal.path_identity_matches() || ::fstat(wal.descriptor_,&source_after)!=0 ||
+      !same_snapshot(source_before,source_after)) return std::nullopt;
+  return receipt;
+}
+
+bool Gro2WalV1::index_recovered_record(const Gro2RecordV1& record,
+    std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
+    std::vector<std::uint64_t>& ready_risk_tokens) {
+  const auto plan_id=record.fields[0];
+  if (record.kind==Gro2KindV1::Ready) {
+    if (entries.contains(plan_id)) return false;
+    entries.emplace(plan_id,Entry{record,offset,{}});
+    ready_risk_tokens.push_back(record.fields[kReadyRiskTokenField]);
+  } else {
+    const auto found=entries.find(plan_id);
+    if (found==entries.end() || found->second.unknown_offset ||
+        found->second.ready.version!=record.version) return false;
+    found->second.unknown_offset=offset;
+  }
+  return true;
+}
+
+std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
+    const Gro2SplitSnapshotV1& snapshot,std::uint64_t plan_id) {
+  std::map<std::uint64_t,Gro2WalV1::Entry> entries;
+  std::vector<std::uint64_t> tokens;
+  std::optional<Gro2RecordV1> unknown;
+  const auto replay=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
+    for (std::size_t at=0;at<bytes.size();at+=kFrameBytes) {
+      const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
+      if (!record || !Gro2WalV1::index_recovered_record(*record,offset+at,entries,tokens))
+        return false;
+      if (record->kind==Gro2KindV1::Unknown && record->fields[0]==plan_id)
+        unknown=*record;
+    }
+    return true;
+  };
+  if (!visit_verified_split(snapshot,replay,[] { return true; }) ||
+      !unique_recovered_tokens(tokens) ||
+      !unknown) return std::nullopt;
+  const auto& entry=entries.at(plan_id);
+  const auto& source=snapshot.archive.source;
+  return Gro2UnknownEvidenceV1{snapshot.source_path,source.device,source.inode,
+      entry.ready_offset,*entry.unknown_offset,entry.ready,*unknown};
 }
 
 void Gro2WalV1::recover() {
@@ -476,32 +617,14 @@ void Gro2WalV1::recover() {
   for (std::uint64_t at=0;at<size;at+=kFrameBytes) {
     Gro2FrameV1 frame{};
     if (!read_at(descriptor_,at,frame)) return;
-    const auto record=decode_gro2(frame);
-    const auto canonical=record ? encode_gro2(*record) : std::nullopt;
-    if (!canonical || *canonical!=frame) {
+    const auto record=decode_canonical_frame(frame);
+    if (!record || !index_recovered_record(*record,at,entries_,ready_risk_tokens_)) {
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
-    const auto plan_id=record->fields[0];
-    if (record->kind==Gro2KindV1::Ready) {
-      if (entries_.contains(plan_id)) {
-        status_=Gro2WalStatusV1::Corrupt; return;
-      }
-      entries_.emplace(plan_id,Entry{*record,at,{}});
-      ready_risk_tokens_.push_back(record->fields[kReadyRiskTokenField]);
-    } else {
-      const auto found=entries_.find(plan_id);
-      if (found==entries_.end() || found->second.unknown_offset ||
-          found->second.ready.version!=record->version) {
-        status_=Gro2WalStatusV1::Corrupt; return;
-      }
-      found->second.unknown_offset=at;
-    }
     journal_bytes_.insert(journal_bytes_.end(),frame.begin(),frame.end());
   }
-  std::sort(ready_risk_tokens_.begin(),ready_risk_tokens_.end());
-  if (std::adjacent_find(ready_risk_tokens_.begin(),ready_risk_tokens_.end())!=
-      ready_risk_tokens_.end()) {
+  if (!unique_recovered_tokens(ready_risk_tokens_)) {
     status_=Gro2WalStatusV1::Corrupt;
     return;
   }
