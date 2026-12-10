@@ -1665,11 +1665,32 @@ int main() {
   for (std::size_t i=0;i<46;++i) ready.fields[i]=i+1;
   ready.fields[11]=1;
   ready.fields[26]=0;
+  int sync_callback_calls=0;
+  const auto sync_callback_path=
+      std::filesystem::path(directory)/"sync-callback.gro2";
+  {
+    Gro2WalV1 wal(sync_callback_path,Gro2WalOpenModeV1::CreateIfMissing,
+        [&](int fd) {
+          ++sync_callback_calls;
+          return ::fsync(fd);
+        });
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert((sync_callback_calls==1) &&
+           "one Ready append invokes the sync callback once");
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert((sync_callback_calls==2) &&
+           "one Unknown append adds one sync callback invocation");
+  }
   {
     Gro2WalV1 wal(path);
     assert(wal.healthy());
+    assert(wal.read_stats().complete_frames_read==0);
     assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Missing);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto first_stats=wal.read_stats();
+    assert(first_stats.complete_frames_read>=1);
+    assert(first_stats.bytes_read>=Gro2FrameV1{}.size());
+    assert(first_stats.pread_calls>=1);
     assert(wal.plan_status(ready.fields[0])==Gro2PlanStatusV1::Ready);
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
     assert(wal.unknown(ready.fields[0])==false);
