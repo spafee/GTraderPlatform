@@ -124,6 +124,45 @@ int main() {
       assert(recovered.append_ready(ready)==Gro2ReadyStatusV1::Replay);
     }
   }
+  {
+    auto recovery_path=path;
+    reject_next_allocation=true;
+    Gro2WalV1 failed(std::move(recovery_path),Gro2WalOpenModeV1::RecoverExisting);
+    assert(!reject_next_allocation && failed.status()==Gro2WalStatusV1::IoError);
+    Gro2WalV1 retry(path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(retry.healthy() && retry.unknown(ready.fields[0])==true);
+  }
+  for (const auto kind:{Gro2KindV1::Ready,Gro2KindV1::Unknown}) {
+    const bool unknown=kind==Gro2KindV1::Unknown;
+    const auto failed_append_path=std::filesystem::path(directory)/
+        (unknown ? "unknown-allocation-failed.gro2" : "ready-allocation-failed.gro2");
+    bool reject_allocation=false;
+    {
+      Gro2WalV1 wal(failed_append_path,Gro2WalOpenModeV1::CreateNew,[&](int fd) {
+        const auto result=::fsync(fd);
+        if (result==0 && reject_allocation) reject_next_allocation=true;
+        return result;
+      });
+      if (unknown) assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+      reject_allocation=true;
+      if (unknown) {
+        assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::IoError);
+      } else {
+        assert(wal.append_ready(ready)==Gro2ReadyStatusV1::IoError);
+      }
+      assert(!reject_next_allocation && !wal.healthy() && !wal.ready(ready.fields[0]));
+    }
+    Gro2WalV1 recovered(failed_append_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(recovered.healthy());
+    if (unknown) {
+      assert(recovered.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+      const auto evidence=recovered.capture_unknown(ready.fields[0]);
+      assert(evidence && evidence->ready_offset==0 &&
+             evidence->unknown_offset==Gro2FrameV1{}.size());
+    } else {
+      assert(recovered.append_ready(ready)==Gro2ReadyStatusV1::Replay);
+    }
+  }
   const auto promoted_path=std::filesystem::path(directory)/"promoted.gro2";
   auto promoted=ready;
   promoted.version=kGro2PromotedProofVersion;
