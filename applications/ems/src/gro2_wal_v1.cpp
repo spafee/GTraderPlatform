@@ -410,6 +410,24 @@ bool custodied_file_matches(int fd,const std::filesystem::path& path,
   return ::fstat(fd,&after)==0 && same_snapshot(before,after) &&
          same_file(fd,path);
 }
+// The serialized writer has captured this exact cut on a synced descriptor.
+std::optional<Gro2ContinuationCutStoreReceiptV1> publish_verified_continuation_cut_store(
+    const std::filesystem::path& path,const Gro2WalV1& wal,
+    const Gro2ContinuationCutV1& cut) {
+  if (!valid_checkpoint_path(path)) return std::nullopt;
+  const auto encoded=encode_cut_record(cut);
+  if (!encoded) return std::nullopt;
+  const ScopedDescriptor fd(::open(path.c_str(),
+      O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+  struct stat info{};
+  if (fd.get()<0 || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
+      ::fstat(fd.get(),&info)!=0) return std::nullopt;
+  const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),cut};
+  if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
+      ::fsync(fd.get())!=0 || !sync_parent(path) || !wal.healthy() ||
+      !custodied_file_matches(fd.get(),receipt.path,receipt.file,*encoded)) return std::nullopt;
+  return receipt;
+}
 } // namespace
 
 std::optional<Gro2ContinuationCutStoreReceiptV1> publish_gro2_continuation_cut_store_v1(
@@ -417,18 +435,7 @@ std::optional<Gro2ContinuationCutStoreReceiptV1> publish_gro2_continuation_cut_s
   if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path))
     return std::nullopt;
   const auto cut=wal.capture_continuation_cut();
-  const auto encoded=cut ? encode_cut_record(*cut) : std::nullopt;
-  if (!encoded) return std::nullopt;
-  const ScopedDescriptor fd(::open(path.c_str(),
-      O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
-  struct stat info{};
-  if (fd.get()<0 || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
-      ::fstat(fd.get(),&info)!=0) return std::nullopt;
-  const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),*cut};
-  if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
-      ::fsync(fd.get())!=0 || !sync_parent(path) || !wal.healthy() ||
-      !custodied_file_matches(fd.get(),receipt.path,receipt.file,*encoded)) return std::nullopt;
-  return receipt;
+  return cut ? publish_verified_continuation_cut_store(path,wal,*cut) : std::nullopt;
 }
 
 Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
@@ -1452,39 +1459,49 @@ bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
   if (!S_ISREG(info.st_mode) || (allow_successor && !allow_successor(index+1)))
     return false;
 
-  std::optional<Gro2SealedContinuationV1> sealed;
-  {
-    Gro2ContinuationCutStoreV1 previous(selection_.store);
-    sealed=recover_gro2_continuation_seal_v1(chain,previous);
-    if (!sealed) return false;
-  }
+  Gro2ContinuationCutStoreV1 previous_store(selection_.store);
+  const auto sealed=recover_gro2_continuation_seal_v1(chain,previous_store);
+  if (!sealed) return false;
   auto successor=chain;
   successor.sealed.push_back(*sealed);
   const auto wal_path=gro2_continuation_path_v1(source,index+1);
   const auto cut_path=gro2_manifest_cut_path_v1(receipt_.path,index+1);
-  std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
-  {
-    const bool wal_exists=::lstat(wal_path.c_str(),&info)==0;
-    if (!wal_exists) {
-      if (errno!=ENOENT) return false;
-      if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return false;
-    }
-    Gro2WalV1 wal(successor,wal_exists ? Gro2WalOpenModeV1::RecoverExisting :
-                                       Gro2WalOpenModeV1::CreateNew);
-    const auto cut=wal.capture_continuation_cut();
-    if (!cut || cut->active.byte_cut!=0) return false;
-    if (::lstat(cut_path.c_str(),&info)==0) {
-      if (!S_ISREG(info.st_mode)) return false;
-      receipt=Gro2ContinuationCutStoreReceiptV1{cut_path,archive_file_id(info),*cut};
-      Gro2ContinuationCutStoreV1 store(*receipt);
-      if (!manifest_live_cut_matches(store,wal,*cut) || !sync_parent(cut_path))
-        return false;
-    } else {
-      if (errno!=ENOENT) return false;
-      receipt=publish_gro2_continuation_cut_store_v1(cut_path,wal);
-    }
+
+  const bool wal_exists=::lstat(wal_path.c_str(),&info)==0;
+  if (!wal_exists) {
+    if (errno!=ENOENT) return false;
+    if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return false;
   }
-  return receipt && advance(*sealed,*receipt);
+  Gro2WalV1 wal(successor,wal_exists ? Gro2WalOpenModeV1::RecoverExisting :
+                                     Gro2WalOpenModeV1::CreateNew);
+  const auto cut=wal.capture_continuation_cut();
+  if (!cut || cut->active.byte_cut!=0) return false;
+  std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
+  const bool cut_exists=::lstat(cut_path.c_str(),&info)==0;
+  if (cut_exists) {
+    if (!S_ISREG(info.st_mode)) return false;
+    receipt=Gro2ContinuationCutStoreReceiptV1{cut_path,archive_file_id(info),*cut};
+  } else {
+    if (errno!=ENOENT) return false;
+    receipt=publish_verified_continuation_cut_store(cut_path,wal,*cut);
+  }
+  if (!receipt || !can_advance(*sealed,*receipt)) return false;
+  Gro2ContinuationCutStoreV1 next_store(*receipt);
+  if (cut_exists) {
+    // Only a verified staged store can be made durable by this handoff.
+    const auto retained=next_store.latest();
+    if (!retained || !same_cut(*retained,*cut) || !sync_parent(cut_path)) return false;
+  }
+  return commit_successor({std::move(successor),std::move(*receipt)},
+                          previous_store,next_store,wal);
+}
+
+bool Gro2ContinuationManifestV1::can_advance(const Gro2SealedContinuationV1& sealed,
+    const Gro2ContinuationCutStoreReceiptV1& next) const {
+  const auto index=selection_.chain.sealed.size()+1;
+  const auto capacity=selection_.chain.retirement.snapshot.archive.segment_frames*kFrameBytes;
+  return next.path==gro2_manifest_cut_path_v1(receipt_.path,index) &&
+         manifest_successor_matches(selection_.store,sealed,next,capacity);
 }
 
 bool Gro2ContinuationManifestV1::advance(const Gro2SealedContinuationV1& sealed,
@@ -1493,10 +1510,7 @@ bool Gro2ContinuationManifestV1::advance(const Gro2SealedContinuationV1& sealed,
   const auto& history=selection_.chain.sealed;
   if (!history.empty() && same_manifest_seal(history.back(),sealed) &&
       same_manifest_store(selection_.store,next)) return true;
-  const auto index=history.size()+1;
-  const auto capacity=selection_.chain.retirement.snapshot.archive.segment_frames*kFrameBytes;
-  if (next.path!=gro2_manifest_cut_path_v1(receipt_.path,index) ||
-      !manifest_successor_matches(selection_.store,sealed,next,capacity)) return false;
+  if (!can_advance(sealed,next)) return false;
   Gro2ContinuationCutStoreV1 previous_store(selection_.store);
   const auto verified=recover_gro2_continuation_seal_v1(selection_.chain,previous_store);
   if (!verified || !same_manifest_seal(sealed,*verified)) return false;
@@ -1506,18 +1520,30 @@ bool Gro2ContinuationManifestV1::advance(const Gro2SealedContinuationV1& sealed,
   updated.store=next;
   Gro2ContinuationCutStoreV1 next_store(next);
   Gro2WalV1 next_wal(updated.chain,next.initial);
-  if (!manifest_live_cut_matches(next_store,next_wal,next.initial) || !healthy()) return false;
+  return commit_successor(std::move(updated),previous_store,next_store,next_wal);
+}
+
+bool Gro2ContinuationManifestV1::commit_successor(
+    Gro2ContinuationManifestSelectionV1 updated,const Gro2ContinuationCutStoreV1& previous_store,
+    const Gro2ContinuationCutStoreV1& next_store,const Gro2WalV1& next_wal) {
+  const auto& sealed=updated.chain.sealed.back();
+  const auto& next=updated.store;
+  const auto current=[&] {
+    if (!manifest_live_cut_matches(next_store,next_wal,next.initial)) return false;
+    const auto retained=previous_store.latest();
+    return retained && same_cut(*retained,sealed.cut) && healthy();
+  };
+  if (!current()) return false;
 
   ManifestDigest prior;
   std::copy_n(bytes_.end()-prior.size(),prior.size(),prior.begin());
-  const auto encoded=manifest_record(root_binding_,index,prior,next,&sealed);
+  const auto encoded=manifest_record(root_binding_,updated.chain.sealed.size(),prior,next,&sealed);
   if (!encoded) return false;
   const auto offset=static_cast<off_t>(bytes_.size());
   bytes_.insert(bytes_.end(),encoded->begin(),encoded->end());
   if (::lseek(descriptor_,0,SEEK_END)!=offset ||
       !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
-      ::fsync(descriptor_)!=0 ||
-      !manifest_live_cut_matches(next_store,next_wal,next.initial) || !healthy()) {
+      ::fsync(descriptor_)!=0 || !current()) {
     failed_=true;
     return false;
   }
