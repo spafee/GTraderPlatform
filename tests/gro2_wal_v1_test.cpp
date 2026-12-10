@@ -316,6 +316,12 @@ void verify_segment_archive(const std::filesystem::path& directory,
   assert(!verify_gro2_segment_archive_v1(*archive));
   std::filesystem::rename(displaced,segment);
   assert(verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::rename(segment,displaced);
+  std::filesystem::create_symlink(displaced,segment);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::remove(segment);
+  std::filesystem::rename(displaced,segment);
+  assert(verify_gro2_segment_archive_v1(*archive));
   std::filesystem::permissions(segment,std::filesystem::perms::owner_write,
                                std::filesystem::perm_options::add);
   auto changed=ready;
@@ -341,6 +347,21 @@ void verify_segment_archive(const std::filesystem::path& directory,
   assert(verify_gro2_segment_archive_v1(*archive));
 
   const auto catalog=archive_path/"catalog.g2a";
+  const auto displaced_catalog=directory/"sealed-displaced-catalog.g2a";
+  std::filesystem::rename(catalog,displaced_catalog);
+  std::filesystem::create_symlink(displaced_catalog,catalog);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::remove(catalog);
+  std::filesystem::rename(displaced_catalog,catalog);
+  assert(verify_gro2_segment_archive_v1(*archive));
+  const auto displaced_directory=directory/"sealed-displaced-directory";
+  std::filesystem::rename(archive_path,displaced_directory);
+  std::filesystem::copy(displaced_directory,archive_path,
+                        std::filesystem::copy_options::recursive);
+  assert(!verify_gro2_segment_archive_v1(*archive));
+  std::filesystem::remove_all(archive_path);
+  std::filesystem::rename(displaced_directory,archive_path);
+  assert(verify_gro2_segment_archive_v1(*archive));
   std::filesystem::permissions(catalog,std::filesystem::perms::owner_write,
                                std::filesystem::perm_options::add);
   {
