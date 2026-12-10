@@ -50,6 +50,22 @@ bool InMemoryPartitionEventLoopV1::healthy() const noexcept {
   return valid_ && executor_.healthy() && state_!=EventLoopStateV1::Stopped;
 }
 
+bool InMemoryPartitionEventLoopV1::host_registration_ready(
+    bool prepared) const noexcept {
+  if (!healthy() || scheduled_ || ticking_ || executor_.producer_bound_)
+    return false;
+  const bool owner_ready=prepared
+      ? owner_==std::this_thread::get_id() && state_==EventLoopStateV1::Running
+      : state_==EventLoopStateV1::NotStarted && !executor_.owner_bound_;
+  return owner_ready &&
+      std::all_of(ports_.begin(),ports_.begin()+port_count_,
+                   [](const auto& port) { return port.drained!=nullptr; });
+}
+
+void InMemoryPartitionEventLoopV1::abandon_host_start() noexcept {
+  executor_.latch_fault();
+}
+
 bool InMemoryPartitionEventLoopV1::ports_drained() const noexcept {
   HotPathIoScopeV1 scope;
   return std::all_of(ports_.begin(),ports_.begin()+port_count_,

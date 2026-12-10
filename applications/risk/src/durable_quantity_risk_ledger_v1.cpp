@@ -655,7 +655,8 @@ LegacyDisposition inspect_legacy_disposition(
     const std::filesystem::path& pair_directory,
     const std::filesystem::path& route_directory,
     const std::filesystem::path& inventory_path,
-    const std::filesystem::path& migration_directory) {
+    const std::filesystem::path& migration_directory,
+    const RiskMigrationScanHooksV1* scan_hooks=nullptr) {
   LegacyDisposition result;
   if (pair_directory.empty()) { result.evidence_available=true; return result; }
   const auto directory_cut=directory_identity(pair_directory);
@@ -734,11 +735,21 @@ LegacyDisposition inspect_legacy_disposition(
         })==legacy.end()) return result;
   if (result.migration_cut) {
     std::filesystem::directory_iterator records(migration_directory,error);
+    std::vector<std::filesystem::path> staging_entries;
     for (;!error && records!=std::filesystem::directory_iterator{};
          records.increment(error)) {
       const auto name=records->path().filename();
-      if (!migration_staging_name(name.native()) && !matched_records.erase(name))
-        return LegacyDisposition{};
+      if (migration_staging_name(name.native()))
+        staging_entries.push_back(records->path());
+      else if (!matched_records.erase(name)) return LegacyDisposition{};
+    }
+    if (error) return LegacyDisposition{};
+    if (scan_hooks && scan_hooks->after_staging_entry_list)
+      scan_hooks->after_staging_entry_list(migration_directory);
+    for (const auto& staging_entry:staging_entries) {
+      struct stat staged_info{};
+      if (::lstat(staging_entry.c_str(),&staged_info)!=0 ||
+          !S_ISREG(staged_info.st_mode)) return LegacyDisposition{};
     }
     if (error || !matched_records.empty() ||
         internal_directory_cut(pair_directory)!=result.pair_cut ||
@@ -923,7 +934,8 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
     std::filesystem::path internal_pair_directory,
     std::filesystem::path internal_route_directory,
     std::filesystem::path legacy_quarantine_inventory_path,
-    std::filesystem::path legacy_migration_directory)
+    std::filesystem::path legacy_migration_directory,
+    RiskMigrationScanHooksV1 migration_scan_hooks)
     : path_(std::move(path)),manifest_(manifest),registry_(registry),
       correction_evidence_(std::move(correction_evidence)),
       reconciliation_verifier_(std::move(reconciliation_verifier)),
@@ -932,7 +944,8 @@ DurableQuantityRiskLedgerV1::DurableQuantityRiskLedgerV1(
       internal_route_directory_(std::move(internal_route_directory)),
       legacy_quarantine_inventory_path_(
           std::move(legacy_quarantine_inventory_path)),
-      legacy_migration_directory_(std::move(legacy_migration_directory)) {
+      legacy_migration_directory_(std::move(legacy_migration_directory)),
+      migration_scan_hooks_(std::move(migration_scan_hooks)) {
   if (runtime::HotPathIoScopeV1::active()) {
     status_=RiskJournalStatusV1::SourceUnavailable;
     return;
@@ -3158,7 +3171,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_sources(
   RiskSourceDiscoveryOutcomeV1 result;
   if (runtime::HotPathIoScopeV1::active()) return result;
   const auto legacy=inspect_legacy_disposition(internal_pair_directory_,
-      internal_route_directory_,legacy_quarantine_inventory_path_,legacy_migration_directory_);
+      internal_route_directory_,legacy_quarantine_inventory_path_,legacy_migration_directory_,
+      &migration_scan_hooks_);
   if (!legacy.evidence_available) return result;
   if (!legacy.blockers.empty()) {
     result.status=RiskSourceDiscoveryStatusV1::NeedsReconciliation;
@@ -3204,7 +3218,8 @@ DurableQuantityRiskLedgerV1::discover_unreconciled_sources(
   if (!fills || !cancels) return result;
   const auto after=scan_cut();
   const auto legacy_after=inspect_legacy_disposition(internal_pair_directory_,
-      internal_route_directory_,legacy_quarantine_inventory_path_,legacy_migration_directory_);
+      internal_route_directory_,legacy_quarantine_inventory_path_,legacy_migration_directory_,
+      &migration_scan_hooks_);
   if (!after || *after!=*before || !legacy_after.same_ready_cut(legacy)) return result;
   result.status=RiskSourceDiscoveryStatusV1::Ready;
   result.pending_fills=std::move(*fills);
