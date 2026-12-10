@@ -117,7 +117,7 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     std::atomic<bool>* entered_before_gateway_publish)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),decisions_(&decisions),manifest_(manifest),
-     registry_(registry),wal_(std::move(gro2_path),mode,std::move(sync)),
+     registry_(registry),wal_(std::in_place,std::move(gro2_path),mode,std::move(sync)),
      pause_before_gateway_publish_(pause_before_gateway_publish),
      entered_before_gateway_publish_(entered_before_gateway_publish) {}
 
@@ -132,7 +132,7 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     std::function<int(int)> sync)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),decisions_(&decisions),manifest_(manifest),
-     registry_(registry),wal_(std::move(continuation),std::move(sync)) {}
+     registry_(registry),wal_(std::in_place,std::move(continuation),std::move(sync)) {}
 
 Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     std::filesystem::path gro2_path,std::filesystem::path grc2_path,
@@ -146,7 +146,7 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),live_candidates_(std::move(live_candidates)),
      manifest_(manifest),registry_(registry),
-     wal_(std::move(gro2_path),mode),
+     wal_(std::in_place,std::move(gro2_path),mode),
      recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
 Grc2RouteOutboxV1::Grc2RouteOutboxV1(
@@ -159,10 +159,11 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     const execution_flow::DurableIngressSourceRegistry& registry)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),live_candidates_(std::move(live_candidates)),
-     manifest_(manifest),registry_(registry),wal_(std::move(continuation)),
+     manifest_(manifest),registry_(registry),wal_(std::in_place,std::move(continuation)),
      recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
 bool Grc2RouteOutboxV1::read_recovery_history() {
+  if (!wal_) return false;
   if (!live_candidates_ || !live_candidates_->recovered_history) return true;
   const auto& source=*live_candidates_;
   const auto& proof=*source.recovered_history;
@@ -175,9 +176,9 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
     return false;
   const bool promotion_configured=!source.promotion_path.empty() ||
       source.promotion_binding || source.promotion_recovered_history;
-  const auto promoted_ready=wal_.has_ready_version(
+  const auto promoted_ready=wal_->has_ready_version(
       ems::kGro2PromotedProofVersion);
-  const auto common_ready=wal_.has_ready_version(
+  const auto common_ready=wal_->has_ready_version(
       ems::kGro2CommonPluginProofVersion);
   if (!promoted_ready || (*promoted_ready && !promotion_configured))
     return false;
@@ -469,7 +470,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_promoted_ready(
     return Status::Unavailable;
   const auto [entry,inserted]=promoted_proofs_.try_emplace(
       plan_id,PromotedProofPair{promotion,raw});
-  const auto status=wal_.append_ready(*record);
+  const auto status=wal_->append_ready(*record);
   if (inserted && (status==Status::Appended || status==Status::Replay))
     live_proof_bytes_+=bytes;
   else if (inserted)
@@ -487,12 +488,12 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_ready(
   const auto record=validated_record(
       plan_id,permit,candidate_index,expected_session,proof);
   if (!record) return Status::Unavailable;
-  if (!proof || live_proofs_.contains(plan_id)) return wal_.append_ready(*record);
+  if (!proof || live_proofs_.contains(plan_id)) return wal_->append_ready(*record);
   const auto bytes=proof->prefix_size();
   if (!bytes || bytes>live_candidates_->max_retained_bytes-live_proof_bytes_)
     return Status::Unavailable;
   const auto entry=live_proofs_.emplace(plan_id,*proof).first;
-  const auto status=wal_.append_ready(*record);
+  const auto status=wal_->append_ready(*record);
   if (status==Status::Appended || status==Status::Replay)
     live_proof_bytes_+=bytes;
   else
@@ -537,7 +538,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_common_plugin_ready(
     return Status::Unavailable;
   const auto [entry,inserted]=common_proofs_.try_emplace(
       plan_id,CommonProofPair{common,raw});
-  const auto status=wal_.append_ready(*record);
+  const auto status=wal_->append_ready(*record);
   if (inserted && (status==Status::Appended || status==Status::Replay))
     live_proof_bytes_+=bytes;
   else if (inserted)
@@ -574,7 +575,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_fenced_common_plugin_ready(
   const auto after=read();
   if (!record || !after || !same_common_evidence(*after,*evidence))
     return Status::Unavailable;
-  return wal_.append_ready(*record);
+  return wal_->append_ready(*record);
 }
 
 ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
@@ -582,14 +583,14 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     std::size_t candidate_index,std::uint64_t expected_session,
     ems::GatewayClaimQueueV1& gateway_queue,
     const std::function<bool()>& verify_publication_authority) {
-  if (!wal_.healthy()) return ems::Gro2ClaimStatusV1::IoError;
+  if (!wal_ || !wal_->healthy()) return ems::Gro2ClaimStatusV1::IoError;
   if (!candidate_source_active()) return ems::Gro2ClaimStatusV1::Unavailable;
-  const auto state=wal_.plan_status(plan_id);
+  const auto state=wal_->plan_status(plan_id);
   if (state==ems::Gro2PlanStatusV1::Unavailable) return ems::Gro2ClaimStatusV1::Unavailable;
   if (state==ems::Gro2PlanStatusV1::Missing) return ems::Gro2ClaimStatusV1::Missing;
   if (state==ems::Gro2PlanStatusV1::Unknown) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
   const auto matches_ready=[&](bool expected_unknown=false) {
-    const auto persisted=wal_.ready(plan_id);
+    const auto persisted=ready(plan_id);
     if (!persisted ||
         (persisted->version==ems::kGro2LiveProofVersion &&
          !live_proofs_.contains(plan_id)))
@@ -628,7 +629,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     return expected &&
         expected->version==persisted->version &&
         expected->fields==persisted->fields &&
-        wal_.unknown(plan_id)==expected_unknown;
+        unknown(plan_id)==expected_unknown;
   };
   if (!matches_ready()) return ems::Gro2ClaimStatusV1::Unavailable;
   if (!gateway_queue.active_session_matches(expected_session))
@@ -648,7 +649,13 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     return ems::Gro2ClaimStatusV1::Unavailable;
   ScopeExit cancel{[&] { gateway_queue.cancel_reserved(); }};
   if (!matches_ready()) return ems::Gro2ClaimStatusV1::Unavailable;
-  const auto written=wal_.append_unknown(plan_id);
+  auto written=wal_->append_unknown(plan_id);
+  if (written==ems::Gro2UnknownStatusV1::SegmentFull && rotate_for_claim_) {
+    if (!rotate_for_claim_()) return ems::Gro2ClaimStatusV1::IoError;
+    if (!gateway_queue.active_session_matches(expected_session) || !matches_ready())
+      return ems::Gro2ClaimStatusV1::Unavailable;
+    written=wal_->append_unknown(plan_id);
+  }
   if (written!=ems::Gro2UnknownStatusV1::Appended)
     return written==ems::Gro2UnknownStatusV1::IoError ?
         ems::Gro2ClaimStatusV1::IoError :
@@ -719,8 +726,8 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
        report_sequence-source.prefix.sequence!=1 || !recovery_history_ ||
        source.prefix.sequence!=recovery_source_sequence_))
     return std::nullopt;
-  if (wal_.unknown(plan_id)!=true) return std::nullopt;
-  const auto ready=wal_.ready(plan_id);
+  if (unknown(plan_id)!=true) return std::nullopt;
+  const auto ready=this->ready(plan_id);
   if (!ready) return std::nullopt;
   const bool promoted=ready->version==ems::kGro2PromotedProofVersion;
   const bool common=ready->version==ems::kGro2CommonPluginProofVersion;
@@ -760,9 +767,9 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
         registry_.sources().front().inode!=file->inode ||
         !registry_.verify_cut(*cut,
             execution_flow::SourceCutMatchMode::Exact) ||
-        wal_.unknown(plan_id)!=true)
+        unknown(plan_id)!=true)
       return std::nullopt;
-    const auto current=wal_.ready(plan_id);
+    const auto current=this->ready(plan_id);
     if (!current || current->version!=ready->version ||
         current->fields!=ready->fields) return std::nullopt;
     return ems::RoutePlanV1{f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],
@@ -937,7 +944,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       f[42]!=trading_sim::grc2_path_hash_v1(candidate->path) ||
       f[43]!=trading_sim::grc2_path_hash_v1(reference.path))
     return std::nullopt;
-  if (wal_.unknown(plan_id)!=true ||
+  if (unknown(plan_id)!=true ||
       !ingress_.validates_complete_prefix_cut(source.prefix) ||
       !anchor_.verifies_witnessed_ack(ack))
     return std::nullopt;
@@ -961,13 +968,13 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     if (!after || !same_promoted_evidence(*after,*promoted_evidence))
       return std::nullopt;
   }
-  const auto current=wal_.ready(plan_id);
+  const auto current=this->ready(plan_id);
   if (!current || current->version!=ready->version ||
       current->fields!=ready->fields) return std::nullopt;
   if (evidence) {
     if (!decisions_ && !recovered_candidate && !common)
       return std::nullopt;
-    auto gro2=wal_.capture_unknown(plan_id);
+    auto gro2=wal_->capture_unknown(plan_id);
     if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready->version ||
         !ingress_.validates_complete_prefix_cut(source.prefix) ||
         !anchor_.verifies_witnessed_ack(ack) ||
