@@ -62,21 +62,25 @@ bool sync_parent(const std::filesystem::path& path) {
   ::close(fd);
   return okay;
 }
-bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes,
-             Gro2ReadStatsV1* stats=nullptr) noexcept {
+std::size_t read_prefix_at(int fd,std::uint64_t offset,
+                           std::span<std::uint8_t> bytes,
+                           Gro2ReadStatsV1* stats=nullptr) noexcept {
   std::size_t at{};
   while (at<bytes.size()) {
     if (stats) ++stats->pread_calls;
     const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
                          static_cast<off_t>(offset+at));
     if (n<0 && errno==EINTR) continue;
-    if (n<=0) return false;
+    if (n<=0) break;
     at+=static_cast<std::size_t>(n);
     if (stats) stats->bytes_read+=static_cast<std::uint64_t>(n);
   }
-  if (stats && bytes.size()%kFrameBytes==0)
-    stats->complete_frames_read+=bytes.size()/kFrameBytes;
-  return true;
+  if (stats) stats->complete_frames_read+=at/kFrameBytes;
+  return at;
+}
+bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes,
+             Gro2ReadStatsV1* stats=nullptr) noexcept {
+  return read_prefix_at(fd,offset,bytes,stats)==bytes.size();
 }
 bool write_all(int fd,const Gro2FrameV1& frame,
                const std::function<ssize_t(int,const void*,std::size_t)>&
@@ -1834,19 +1838,19 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
     status_=Gro2WalStatusV1::UncertainTail;
     return;
   }
+  const auto replay=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
+    for (std::size_t at=0;at<bytes.size();at+=kFrameBytes) {
+      const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
+      if (!record || !index_recovered_record(*record,offset+at,entries_,ready_risk_tokens_))
+        return false;
+    }
+    return true;
+  };
   if (continuation_) {
     if (size>continuation_->capacity_bytes) {
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
-    const auto replay=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
-      for (std::size_t at=0;at<bytes.size();at+=kFrameBytes) {
-        const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
-        if (!record || !index_recovered_record(*record,offset+at,entries_,ready_risk_tokens_))
-          return false;
-      }
-      return true;
-    };
     const auto& active=*continuation_;
     if (!visit_verified_split(active.retirement.snapshot,replay,[] { return true; }) ||
         !visit_verified_sealed(active.retirement,active.retirement_image,active.sealed,replay)) {
@@ -1854,16 +1858,19 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
       return;
     }
   }
-  for (std::uint64_t at=0;at<size;at+=kFrameBytes) {
-    Gro2FrameV1 frame{};
-    if (!read_at(descriptor_,at,frame,&read_stats_)) return;
-    const auto record=decode_canonical_frame(frame);
-    if (!record ||
-        !index_recovered_record(*record,logical_base()+at,entries_,ready_risk_tokens_)) {
+  std::array<std::uint8_t,kVerificationBlockBytes> block;
+  for (std::uint64_t at=0;at<size;) {
+    const auto length=static_cast<std::size_t>(std::min<std::uint64_t>(block.size(),size-at));
+    const auto bytes=std::span(block).first(length);
+    const auto transferred=read_prefix_at(descriptor_,at,bytes,&read_stats_);
+    // A complete malformed frame precedes an I/O error in later bytes.
+    if (!replay(logical_base()+at,bytes.first(transferred-transferred%kFrameBytes))) {
       status_=Gro2WalStatusV1::Corrupt;
       return;
     }
-    journal_bytes_.insert(journal_bytes_.end(),frame.begin(),frame.end());
+    if (transferred!=length) return;
+    journal_bytes_.insert(journal_bytes_.end(),bytes.begin(),bytes.end());
+    at+=length;
   }
   if (!unique_recovered_tokens(ready_risk_tokens_)) {
     status_=Gro2WalStatusV1::Corrupt;

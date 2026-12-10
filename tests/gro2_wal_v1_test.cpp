@@ -2,6 +2,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cerrno>
@@ -32,6 +33,11 @@ struct ArchiveReadProbe {
   dev_t device{};
   ino_t inode{};
   std::size_t bytes{};
+  std::size_t calls{};
+  std::size_t max_read{};
+  bool interrupt_next{};
+  std::size_t interrupts{};
+  std::optional<std::uint64_t> error_offset{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
 struct HistoryMutationProbe {
@@ -57,19 +63,34 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
     errno=ENOSYS;
     return -1;
   }
-  const auto result=read(descriptor,buffer,size,offset);
-  if (result>0 && (archive_reads || change_history)) {
-    struct stat file{};
-    if (::fstat(descriptor,&file)==0) {
-      if (archive_reads && file.st_dev==archive_reads->device &&
-          file.st_ino==archive_reads->inode)
-        archive_reads->bytes+=static_cast<std::size_t>(result);
-      if (change_history && file.st_dev==change_history->device &&
-          file.st_ino==change_history->inode && change_history->remaining_marker_reads &&
-          --change_history->remaining_marker_reads==0)
-        assert(::pwrite(change_history->target,&change_history->byte,1,16)==1);
-    }
+  struct stat file{};
+  const bool identified=(archive_reads || change_history) && ::fstat(descriptor,&file)==0;
+  auto* const probe=identified && archive_reads && file.st_dev==archive_reads->device &&
+      file.st_ino==archive_reads->inode ? &*archive_reads : nullptr;
+  if (probe && probe->interrupt_next) {
+    probe->interrupt_next=false;
+    ++probe->interrupts;
+    errno=EINTR;
+    return -1;
   }
+  if (probe && probe->max_read && size>probe->max_read) size=probe->max_read;
+  if (probe && probe->error_offset) {
+    const auto at=static_cast<std::uint64_t>(offset);
+    if (at>=*probe->error_offset) {
+      errno=EIO;
+      return -1;
+    }
+    size=static_cast<std::size_t>(std::min<std::uint64_t>(size,*probe->error_offset-at));
+  }
+  const auto result=read(descriptor,buffer,size,offset);
+  if (result>0 && probe) {
+    probe->bytes+=static_cast<std::size_t>(result);
+    ++probe->calls;
+  }
+  if (result>0 && identified && change_history && file.st_dev==change_history->device &&
+      file.st_ino==change_history->inode && change_history->remaining_marker_reads &&
+      --change_history->remaining_marker_reads==0)
+    assert(::pwrite(change_history->target,&change_history->byte,1,16)==1);
   return result;
 }
 
@@ -1706,6 +1727,59 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   }
 }
 
+void verify_active_recovery_batches(const std::filesystem::path& directory,
+                                    const Gro2RecordV1& ready) {
+  const std::array<std::uint8_t,1> probe{1};
+  std::array<std::uint8_t,32> digest;
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) return;
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  constexpr std::size_t ready_count=66;
+  const auto root=directory/"active-recovery-batches";
+  assert(std::filesystem::create_directory(root));
+  const auto source=root/"source.gro2";
+  std::optional<Gro2WriterRetirementV1> retirement;
+  {
+    Gro2WalV1 original(source);
+    assert(original.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(original.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(root/"prefix.g2p",original);
+    assert(checkpoint);
+    const auto archive=publish_gro2_segment_archive_v1(root/"archive",128,*checkpoint,original);
+    assert(archive);
+    const auto split=publish_gro2_split_snapshot_v1(root/"tail.gro2",*archive,original);
+    assert(split);
+    retirement=retire_gro2_writer_v1(*split,original);
+    assert(retirement);
+  }
+  const auto last_plan=ready.fields[0]+ready_count;
+  std::optional<Gro2ContinuationCutV1> cut;
+  {
+    Gro2WalV1 active(*retirement,Gro2WalOpenModeV1::CreateNew);
+    for (std::size_t i=1;i<=ready_count;++i) {
+      auto next=ready;
+      next.fields[0]+=i;
+      next.fields[10]+=i;
+      assert(active.append_ready(next)==Gro2ReadyStatusV1::Appended);
+    }
+    assert(active.append_unknown(last_plan)==Gro2UnknownStatusV1::Appended);
+    cut=active.capture_continuation_cut();
+    assert(cut && cut->logical_base==2*frame_bytes &&
+           cut->active.byte_cut==(ready_count+1)*frame_bytes);
+  }
+  struct stat active_file{};
+  assert(::stat(gro2_continuation_path_v1(source,0).c_str(),&active_file)==0);
+  archive_reads=ArchiveReadProbe{active_file.st_dev,active_file.st_ino,0};
+  Gro2WalV1 recovered(*retirement,*cut);
+  // Two reads during replay and two reads during post-sync exact verification.
+  assert(archive_reads->calls==4 && archive_reads->bytes==2*(ready_count+1)*frame_bytes);
+  archive_reads.reset();
+  const auto evidence=recovered.capture_unknown(last_plan);
+  assert(evidence && evidence->path==source &&
+         evidence->ready_offset==(ready_count+1)*frame_bytes &&
+         evidence->unknown_offset==(ready_count+2)*frame_bytes &&
+         evidence->unknown.fields[0]==last_plan);
+}
+
 } // namespace
 
 int main() {
@@ -2116,7 +2190,8 @@ int main() {
   }
   {
     constexpr auto frame_bytes=Gro2FrameV1{}.size();
-    constexpr std::size_t boundary=64,ready_count=66;
+    constexpr std::size_t boundary=64,ready_count=130;
+    constexpr auto journal_size=(ready_count+2)*frame_bytes;
     const auto multi_block_path=std::filesystem::path(directory)/"multi-block.gro2";
     auto boundary_ready=ready;
     boundary_ready.fields[0]+=boundary;
@@ -2148,6 +2223,54 @@ int main() {
       assert(wal.append_unknown(boundary_ready.fields[0])==Gro2UnknownStatusV1::Appended);
       verify_offsets(wal);
     }
+    struct stat source{};
+    assert(::stat(multi_block_path.c_str(),&source)==0 &&
+           source.st_size==static_cast<off_t>(journal_size));
+    {
+      archive_reads=ArchiveReadProbe{source.st_dev,source.st_ino,0};
+      archive_reads->max_read=4*frame_bytes+37;
+      archive_reads->interrupt_next=true;
+      Gro2WalV1 short_reads(multi_block_path,Gro2WalOpenModeV1::RecoverExisting);
+      assert(archive_reads->bytes==journal_size && archive_reads->interrupts==1 &&
+             archive_reads->calls>3);
+      archive_reads.reset();
+      assert(short_reads.healthy());
+      verify_offsets(short_reads);
+    }
+    const auto fd=::open(multi_block_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(fd>=0);
+    // Preserve the diagnostic for a complete corrupt frame before a later
+    // I/O error in the same physical batch.
+    std::uint8_t first_byte{};
+    assert(::pread(fd,&first_byte,1,16)==1);
+    for (const bool corrupt_first:{false,true}) {
+      if (corrupt_first) {
+        const auto changed=static_cast<std::uint8_t>(first_byte^1U);
+        assert(::pwrite(fd,&changed,1,16)==1);
+      }
+      archive_reads=ArchiveReadProbe{source.st_dev,source.st_ino,0};
+      archive_reads->error_offset=2*frame_bytes+7;
+      const Gro2WalV1 unreadable(multi_block_path,Gro2WalOpenModeV1::RecoverExisting);
+      assert(unreadable.status()==(corrupt_first ? Gro2WalStatusV1::Corrupt :
+                                                 Gro2WalStatusV1::IoError));
+      archive_reads.reset();
+    }
+    assert(::pwrite(fd,&first_byte,1,16)==1);
+    for (const auto frame:{boundary,ready_count+1}) {
+      const auto offset=static_cast<off_t>(frame*frame_bytes+16);
+      std::uint8_t byte{};
+      assert(::pread(fd,&byte,1,offset)==1);
+      const auto corrupted=static_cast<std::uint8_t>(byte^1U);
+      assert(::pwrite(fd,&corrupted,1,offset)==1);
+      {
+        Gro2WalV1 damaged(multi_block_path,Gro2WalOpenModeV1::RecoverExisting);
+        assert(damaged.status()==Gro2WalStatusV1::Corrupt && !damaged.ready(ready.fields[0]));
+      }
+      assert(::pwrite(fd,&byte,1,offset)==1 &&
+             std::filesystem::file_size(multi_block_path)==journal_size);
+    }
+    assert(::close(fd)==0);
+    archive_reads=ArchiveReadProbe{source.st_dev,source.st_ino,0};
     Gro2WalV1 reopened(multi_block_path,Gro2WalOpenModeV1::RecoverExisting,
         [&](int descriptor) {
           if (change_old_ready) {
@@ -2160,6 +2283,8 @@ int main() {
           }
           return ::fsync(descriptor);
         });
+    assert(archive_reads->bytes==journal_size && archive_reads->calls==3);
+    archive_reads.reset();
     verify_offsets(reopened);
     change_old_ready=true;
     assert(reopened.append_unknown(ready.fields[0]+1)==Gro2UnknownStatusV1::IoError);
@@ -2263,5 +2388,6 @@ int main() {
   verify_mutable_continuation_faults(directory,ready);
   verify_durable_cut_store(directory,ready);
   verify_continuation_rotation(directory,ready);
+  verify_active_recovery_batches(directory,ready);
   std::filesystem::remove_all(directory);
 }

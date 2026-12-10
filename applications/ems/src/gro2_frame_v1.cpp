@@ -1,12 +1,24 @@
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
-#include <cstddef>
+#include <array>
 #include <bit>
+#include <cstddef>
 
 namespace gtrader::ems {
 namespace {
 constexpr std::uint32_t kCommit=0x434f4d54U;
 constexpr std::size_t kPayloadEnd=396;
+// One byte of reflected IEEE CRC-32 using the persisted GRO2 polynomial.
+constexpr auto kCrc32Byte=[] {
+  std::array<std::uint32_t,256> table{};
+  for (std::uint32_t entry=0;entry<table.size();++entry) {
+    auto value=entry;
+    for (int bit=0;bit<8;++bit)
+      value=(value>>1U)^(0xedb88320U&(0U-(value&1U)));
+    table[entry]=value;
+  }
+  return table;
+}();
 
 void put(Gro2FrameV1& frame,std::size_t& at,std::uint64_t value,
          unsigned width) noexcept {
@@ -21,13 +33,8 @@ std::uint64_t get(std::span<const std::uint8_t> frame,std::size_t& at,
 }
 std::uint32_t crc32(std::span<const std::uint8_t> bytes) noexcept {
   std::uint32_t value=0xffffffffU;
-  for (const auto byte:bytes) {
-    value^=byte;
-    for (int bit=0;bit<8;++bit) {
-      const auto mask=0U-(value&1U);
-      value=(value>>1U)^(0xedb88320U&mask);
-    }
-  }
+  for (const auto byte:bytes)
+    value=(value>>8U)^kCrc32Byte[(value^byte)&0xffU];
   return ~value;
 }
 bool valid(const Gro2RecordV1& record) noexcept {
