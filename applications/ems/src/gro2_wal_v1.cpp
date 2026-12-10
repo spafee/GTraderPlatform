@@ -124,6 +124,95 @@ bool checkpoint_matches(int descriptor,int directory,
          S_ISREG(entry.st_mode) && same_snapshot(after,entry) &&
          same_file(descriptor,path);
 }
+
+constexpr std::size_t kMaxArchiveSegmentFrames=16384;
+constexpr std::size_t kArchiveHeaderBytes=80;
+constexpr std::size_t kArchiveEntryBytes=48;
+constexpr char kArchiveCatalogName[]="catalog.g2a";
+
+std::string segment_name(std::size_t index) {
+  return std::to_string(index)+".gro2";
+}
+
+Gro2ArchiveFileIdV1 archive_file_id(const struct stat& info) noexcept {
+  return {static_cast<std::uint64_t>(info.st_dev),
+          static_cast<std::uint64_t>(info.st_ino)};
+}
+
+bool archive_file_id_matches(const struct stat& info,
+    const Gro2ArchiveFileIdV1& expected) noexcept {
+  const auto actual=archive_file_id(info);
+  return actual.device==expected.device && actual.inode==expected.inode;
+}
+
+bool archive_shape_valid(std::size_t segment_frames,std::uint64_t byte_cut) noexcept {
+  return segment_frames>0 && segment_frames<=kMaxArchiveSegmentFrames &&
+         byte_cut>0 && byte_cut%kFrameBytes==0;
+}
+
+std::uint64_t segment_count(std::uint64_t byte_cut,std::size_t segment_bytes) noexcept {
+  return (byte_cut-1)/segment_bytes+1;
+}
+
+std::vector<std::uint8_t> archive_catalog(const Gro2SegmentArchiveV1& archive) {
+  std::vector<std::uint8_t> image{'G','2','A','1',0,0,0,0};
+  image.reserve(kArchiveHeaderBytes+archive.segments.size()*kArchiveEntryBytes);
+  const auto append_integer=[&](std::uint64_t value) {
+    for (int shift=56;shift>=0;shift-=8)
+      image.push_back(static_cast<std::uint8_t>(value>>shift));
+  };
+  append_integer(archive.segment_frames);
+  append_integer(archive.source.device);
+  append_integer(archive.source.inode);
+  append_integer(archive.source.byte_cut);
+  append_integer(archive.segments.size());
+  const auto& source_sha=archive.source.sha256;
+  image.insert(image.end(),source_sha.begin(),source_sha.end());
+  for (const auto& segment:archive.segments) {
+    append_integer(segment.file.device);
+    append_integer(segment.file.inode);
+    image.insert(image.end(),segment.sha256.begin(),segment.sha256.end());
+  }
+  return image;
+}
+
+std::optional<Gro2ArchiveFileIdV1> write_archive_file(int directory,
+    const char* name,std::span<const std::uint8_t> bytes) {
+  const ScopedDescriptor file(::openat(directory,name,
+      O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+  const auto fd=file.get();
+  struct stat info{};
+  if (fd<0 || ::flock(fd,LOCK_EX|LOCK_NB)!=0 ||
+      !runtime::journal_write_exact_v1(fd,bytes.data(),bytes.size()) ||
+      ::fchmod(fd,0400)!=0 || ::fsync(fd)!=0 || ::fstat(fd,&info)!=0)
+    return std::nullopt;
+  return archive_file_id(info);
+}
+
+bool archive_entry_matches(int directory,const char* name,
+    const struct stat& expected) noexcept {
+  struct stat named{};
+  return ::fstatat(directory,name,&named,AT_SYMLINK_NOFOLLOW)==0 &&
+         S_ISREG(named.st_mode) && same_snapshot(expected,named);
+}
+
+template<class CheckBytes>
+bool read_archive_file(int directory,const char* name,
+    const Gro2ArchiveFileIdV1& expected,std::span<std::uint8_t> buffer,
+    struct stat& snapshot,CheckBytes check_bytes) {
+  const ScopedDescriptor file(::openat(directory,name,
+      O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  const auto fd=file.get();
+  struct stat before{};
+  return fd>=0 && ::fstat(fd,&before)==0 && S_ISREG(before.st_mode) &&
+         archive_file_id_matches(before,expected) &&
+         before.st_size==static_cast<off_t>(buffer.size()) &&
+         ::flock(fd,LOCK_SH|LOCK_NB)==0 &&
+         runtime::journal_read_exact_v1(fd,0,buffer.data(),buffer.size()) &&
+         check_bytes(buffer) &&
+         ::fstat(fd,&snapshot)==0 && same_snapshot(before,snapshot) &&
+         archive_entry_matches(directory,name,snapshot);
+}
 } // namespace
 
 Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
@@ -272,6 +361,107 @@ bool verify_gro2_prefix_checkpoint_v1(const Gro2PrefixCheckpointV1& expected,
   return checkpoint_matches(fd,directory.get(),filename,path,snapshot,image) &&
          wal.matches_prefix_cut(expected.cut) &&
          checkpoint_matches(fd,directory.get(),filename,path,snapshot,image);
+}
+
+std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
+    const std::filesystem::path& path,std::size_t segment_frames,
+    const Gro2PrefixCheckpointV1& checkpoint,const Gro2WalV1& wal) {
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
+      !archive_shape_valid(segment_frames,checkpoint.cut.byte_cut) ||
+      !verify_gro2_prefix_checkpoint_v1(checkpoint,wal)) return std::nullopt;
+
+  const auto prefix=std::span(wal.journal_bytes_).first(
+      static_cast<std::size_t>(checkpoint.cut.byte_cut));
+  const auto segment_bytes=segment_frames*kFrameBytes;
+  Gro2SegmentArchiveV1 receipt{path,{},{},checkpoint.cut,segment_frames,{}};
+  receipt.segments.reserve(segment_count(prefix.size(),segment_bytes));
+
+  const ScopedDescriptor parent(
+      ::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  const auto name=path.filename();
+  if (parent.get()<0 || ::mkdirat(parent.get(),name.c_str(),0700)!=0)
+    return std::nullopt;
+  const ScopedDescriptor directory(::openat(parent.get(),name.c_str(),
+      O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+  struct stat opened{},named{};
+  if (directory.get()<0 || ::fstat(directory.get(),&opened)!=0)
+    return std::nullopt;
+  receipt.directory=archive_file_id(opened);
+
+  for (std::size_t at=0;at<prefix.size();) {
+    const auto bytes=prefix.subspan(at,std::min(segment_bytes,prefix.size()-at));
+    Gro2ArchiveSegmentV1 segment;
+    if (!runtime::plugin_sha256_bytes_v1(bytes,segment.sha256)) return std::nullopt;
+    const auto file_name=segment_name(receipt.segments.size());
+    const auto id=write_archive_file(directory.get(),file_name.c_str(),bytes);
+    if (!id) return std::nullopt;
+    segment.file=*id;
+    receipt.segments.push_back(segment);
+    at+=bytes.size();
+  }
+  const auto catalog=archive_catalog(receipt);
+  const auto id=write_archive_file(directory.get(),kArchiveCatalogName,catalog);
+  if (!id) return std::nullopt;
+  receipt.catalog=*id;
+  if (::fsync(directory.get())!=0 || ::fsync(parent.get())!=0 ||
+      !verify_gro2_prefix_checkpoint_v1(checkpoint,wal) ||
+      !verify_gro2_segment_archive_v1(receipt) ||
+      ::fstatat(parent.get(),name.c_str(),&named,AT_SYMLINK_NOFOLLOW)!=0 ||
+      !same_identity(opened,named)) return std::nullopt;
+  return receipt;
+}
+
+bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
+  const auto& path=expected.path;
+  const auto cut=expected.source.byte_cut;
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
+      !archive_shape_valid(expected.segment_frames,cut)) return false;
+  const auto segment_bytes=expected.segment_frames*kFrameBytes;
+  if (expected.segments.size()!=segment_count(cut,segment_bytes)) return false;
+
+  const ScopedDescriptor directory(
+      ::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+  struct stat before{},after{},named{};
+  if (directory.get()<0 || ::fstat(directory.get(),&before)!=0 ||
+      !archive_file_id_matches(before,expected.directory)) return false;
+
+  const auto catalog=archive_catalog(expected);
+  std::vector<std::uint8_t> observed_catalog(catalog.size());
+  const auto catalog_matches=[&](std::span<const std::uint8_t> bytes) {
+    return std::equal(bytes.begin(),bytes.end(),catalog.begin());
+  };
+  struct stat catalog_snapshot{};
+  if (!read_archive_file(directory.get(),kArchiveCatalogName,expected.catalog,
+                         observed_catalog,catalog_snapshot,catalog_matches))
+    return false;
+
+  std::vector<std::uint8_t> buffer(std::min<std::uint64_t>(segment_bytes,cut));
+  std::vector<struct stat> snapshots(expected.segments.size());
+  auto remaining=cut;
+  for (std::size_t index=0;index<expected.segments.size();++index) {
+    const auto& segment=expected.segments[index];
+    const auto name=segment_name(index);
+    const auto length=static_cast<std::size_t>(
+        std::min<std::uint64_t>(segment_bytes,remaining));
+    const auto segment_matches=[&](std::span<const std::uint8_t> bytes) {
+      std::array<std::uint8_t,32> digest;
+      return runtime::plugin_sha256_bytes_v1(bytes,digest) && digest==segment.sha256;
+    };
+    if (!read_archive_file(directory.get(),name.c_str(),segment.file,
+                           std::span(buffer).first(length),snapshots[index],
+                           segment_matches)) return false;
+    remaining-=length;
+  }
+  // Catch changes to earlier files while later segment contents were read.
+  for (std::size_t index=0;index<snapshots.size();++index) {
+    const auto name=segment_name(index);
+    if (!archive_entry_matches(directory.get(),name.c_str(),snapshots[index]))
+      return false;
+  }
+  return archive_entry_matches(directory.get(),kArchiveCatalogName,catalog_snapshot) &&
+         ::fstat(directory.get(),&after)==0 && same_snapshot(before,after) &&
+         ::lstat(path.c_str(),&named)==0 && S_ISDIR(named.st_mode) &&
+         same_snapshot(after,named);
 }
 
 void Gro2WalV1::recover() {
