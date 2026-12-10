@@ -309,6 +309,55 @@ public:
 [[nodiscard]] std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
     const Gro2ContinuationChainV1& chain,const Gro2ContinuationCutStoreV1& store);
 
+// Independently retain this publication receipt and the original retirement.
+struct Gro2ContinuationManifestReceiptV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 file{};
+  Gro2ContinuationCutStoreReceiptV1 initial;
+};
+
+struct Gro2ContinuationManifestSelectionV1 {
+  Gro2ContinuationChainV1 chain;
+  Gro2ContinuationCutStoreReceiptV1 store;
+};
+
+// Derive the cut store name for one generation in the manifest's directory.
+[[nodiscard]] std::filesystem::path gro2_manifest_cut_path_v1(
+    std::filesystem::path manifest_path,std::size_t generation);
+
+// Publish a durable selector for the verified initial continuation. Close
+// the continuation writer and cut store before publication.
+[[nodiscard]] std::optional<Gro2ContinuationManifestReceiptV1>
+publish_gro2_continuation_manifest_v1(const std::filesystem::path& path,
+    const Gro2WriterRetirementV1& retirement,
+    const Gro2ContinuationCutStoreReceiptV1& initial);
+
+// Exclusive cold-path access. A torn manifest denies selection.
+class Gro2ContinuationManifestV1 {
+  Gro2ContinuationManifestReceiptV1 receipt_;
+  Gro2ContinuationManifestSelectionV1 selection_;
+  std::array<std::uint8_t,32> root_binding_{};
+  std::vector<std::uint8_t> bytes_;
+  int descriptor_{-1};
+  pid_t owner_pid_{};
+  bool failed_{};
+public:
+  Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
+                            Gro2WriterRetirementV1 retirement);
+  ~Gro2ContinuationManifestV1();
+  Gro2ContinuationManifestV1(const Gro2ContinuationManifestV1&)=delete;
+  Gro2ContinuationManifestV1& operator=(const Gro2ContinuationManifestV1&)=delete;
+  [[nodiscard]] bool healthy() const noexcept;
+  // The selected writer still verifies the original snapshot, sealed
+  // history, and active cut before recovering business records.
+  [[nodiscard]] std::optional<Gro2ContinuationManifestSelectionV1> latest() const;
+  // Publish a verified sealed predecessor and fresh empty successor.
+  // Close both cut stores and the WAL before advancing. Repeating the current
+  // record confirms publication. A new writer must verify its active cut.
+  [[nodiscard]] bool advance(const Gro2SealedContinuationV1& sealed,
+      const Gro2ContinuationCutStoreReceiptV1& next);
+};
+
 // Cold-path operations on the serialized WAL owner. Publish requires a new
 // absolute, normalized sidecar path. The source name and the sidecar's
 // directory path must already be durable and kept stable by the caller.
