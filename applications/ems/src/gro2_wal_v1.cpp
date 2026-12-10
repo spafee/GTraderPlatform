@@ -74,7 +74,8 @@ bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes,
     at+=static_cast<std::size_t>(n);
     if (stats) stats->bytes_read+=static_cast<std::uint64_t>(n);
   }
-  if (stats && bytes.size()==kFrameBytes) ++stats->complete_frames_read;
+  if (stats && bytes.size()%kFrameBytes==0)
+    stats->complete_frames_read+=bytes.size()/kFrameBytes;
   return true;
 }
 bool write_all(int fd,const Gro2FrameV1& frame,

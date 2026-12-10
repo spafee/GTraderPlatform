@@ -252,6 +252,9 @@ public:
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;
   [[nodiscard]] Gro2WalStatusV1 status() const noexcept { return status_; }
+  [[nodiscard]] Gro2ReadStatsV1 read_stats() const noexcept {
+    return read_stats_;
+  }
   [[nodiscard]] bool path_identity_matches() const noexcept;
   [[nodiscard]] bool healthy() const noexcept {
     return status_==Gro2WalStatusV1::Ready && bytes_match();
