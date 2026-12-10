@@ -84,3 +84,5 @@ and producer-quiescence shutdown. Exercise the group with Strategy and
 causal Execution on different owner threads through the installed SDK.
 Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
+The [offline load procedure](../verification/2026-12-06-trading-host-group-load.md)
+measures per-partition progress, backpressure, and recovery with the installed SDK.

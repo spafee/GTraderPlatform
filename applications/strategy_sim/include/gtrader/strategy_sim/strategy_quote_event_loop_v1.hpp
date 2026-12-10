@@ -182,6 +182,8 @@ public:
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns) noexcept;
+  // Bounded, approximate command-queue occupancy for observation.
+  [[nodiscard]] std::size_t pending_commands() const noexcept { return executor_.pending(); }
   // A transport producer calls this with a message from its authorized source.
   // The message is copied on acceptance and can be retried on backpressure.
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit_message(
