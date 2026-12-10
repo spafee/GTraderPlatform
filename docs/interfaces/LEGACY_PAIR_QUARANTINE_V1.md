@@ -15,7 +15,9 @@ inventory unavailable. Both LPQ1 and the original GTB WAL must remain intact.
 
 The inventory is single-writer, append-only, CRC-framed and fsynced. It never
 rewrites or removes a GTB file and does not convert V1/V2 into V3. Inventory
-records mean NeedsReconciliation. Historical economics remain isolated
+creation requires an absolute, lexically normalized path; invalid paths fail
+before opening or creating a file, matching the read-only reader's path contract.
+Inventory records mean NeedsReconciliation. Historical economics remain isolated
 until the retained evidence supports an LPM1 disposition and the consumers
 revalidate the required cuts. Risk can open an explicitly configured existing
 inventory through a read-only shared-lock reader. The reader validates
