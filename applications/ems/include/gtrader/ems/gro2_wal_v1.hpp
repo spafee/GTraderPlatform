@@ -2,6 +2,7 @@
 
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -35,6 +36,21 @@ struct Gro2UnknownEvidenceV1 {
   Gro2RecordV1 ready{},unknown{};
 };
 
+// Byte cut on a retained local GRO2 file. Device and inode identify a live
+// filesystem object and are subject to reuse after removal.
+struct Gro2PrefixCutV1 {
+  std::uint64_t device{},inode{},byte_cut{};
+  std::array<std::uint8_t,32> sha256{};
+};
+
+// Receipt from successful publication. Retain it independently of the
+// sidecar: reopening the sidecar alone cannot establish a trusted receipt.
+struct Gro2PrefixCheckpointV1 {
+  std::filesystem::path path;
+  std::uint64_t device{},inode{};
+  Gro2PrefixCutV1 cut{};
+};
+
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
@@ -59,6 +75,12 @@ class Gro2WalV1 {
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
       const Gro2FrameV1* appended=nullptr) const noexcept;
+  [[nodiscard]] std::optional<Gro2PrefixCutV1> capture_prefix_cut() const;
+  [[nodiscard]] bool matches_prefix_cut(const Gro2PrefixCutV1& cut) const;
+  friend std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
+      const std::filesystem::path&,const Gro2WalV1&);
+  friend bool verify_gro2_prefix_checkpoint_v1(
+      const Gro2PrefixCheckpointV1&,const Gro2WalV1&);
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
@@ -86,5 +108,18 @@ public:
   [[nodiscard]] std::optional<bool> has_ready_version(
       std::uint16_t version) const;
 };
+
+// Cold-path operations on the serialized WAL owner. Publish requires a new
+// absolute, normalized sidecar path. The source name and the sidecar's
+// directory path must already be durable and kept stable by the caller.
+// Publication uses local fsync semantics. A failed write can leave a sidecar
+// without a receipt. A receipt records bytes and carries no route authority.
+[[nodiscard]] std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
+    const std::filesystem::path& path,const Gro2WalV1& wal);
+
+// Check a retained receipt against the named sidecar and the exact live WAL.
+// A later contiguous append can extend the WAL beyond the recorded cut.
+[[nodiscard]] bool verify_gro2_prefix_checkpoint_v1(
+    const Gro2PrefixCheckpointV1& expected,const Gro2WalV1& wal);
 
 } // namespace gtrader::ems

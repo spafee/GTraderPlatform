@@ -1,4 +1,7 @@
 #include <gtrader/ems/gro2_wal_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -67,6 +70,59 @@ bool write_all(int fd,const Gro2FrameV1& frame,
     at+=static_cast<std::size_t>(n);
   }
   return true;
+}
+
+class ScopedDescriptor {
+  int fd_;
+public:
+  explicit ScopedDescriptor(int fd) noexcept :fd_(fd) {}
+  ScopedDescriptor(const ScopedDescriptor&)=delete;
+  ScopedDescriptor& operator=(const ScopedDescriptor&)=delete;
+  ~ScopedDescriptor() { if (fd_>=0) ::close(fd_); }
+  [[nodiscard]] int get() const noexcept { return fd_; }
+};
+
+bool same_identity(const struct stat& a,const struct stat& b) noexcept {
+  return a.st_dev==b.st_dev && a.st_ino==b.st_ino;
+}
+
+bool same_snapshot(const struct stat& a,const struct stat& b) noexcept {
+  return same_identity(a,b) && a.st_size==b.st_size && same_times(a,b);
+}
+
+using CheckpointImage=std::array<std::uint8_t,64>;
+
+CheckpointImage checkpoint_image(const Gro2PrefixCutV1& cut) noexcept {
+  CheckpointImage image{'G','2','P','1'};
+  std::size_t offset=8;
+  for (const auto value:{cut.device,cut.inode,cut.byte_cut}) {
+    for (int shift=56;shift>=0;shift-=8)
+      image[offset++]=static_cast<std::uint8_t>(value>>shift);
+  }
+  std::copy(cut.sha256.begin(),cut.sha256.end(),image.begin()+offset);
+  return image;
+}
+
+bool valid_checkpoint_path(const std::filesystem::path& path) {
+  return path.is_absolute() && path.has_filename() &&
+         path.native().find('\0')==std::filesystem::path::string_type::npos &&
+         path==path.lexically_normal();
+}
+
+bool checkpoint_matches(int descriptor,int directory,
+    const std::filesystem::path& filename,const std::filesystem::path& path,
+    const struct stat& expected,const CheckpointImage& image) {
+  struct stat before{},after{},entry{};
+  CheckpointImage observed;
+  return S_ISREG(expected.st_mode) &&
+         expected.st_size==static_cast<off_t>(image.size()) &&
+         ::fstat(descriptor,&before)==0 && same_snapshot(expected,before) &&
+         runtime::journal_read_exact_v1(descriptor,0,observed.data(),observed.size()) &&
+         observed==image &&
+         ::fstat(descriptor,&after)==0 && same_snapshot(before,after) &&
+         ::fstatat(directory,filename.c_str(),&entry,AT_SYMLINK_NOFOLLOW)==0 &&
+         S_ISREG(entry.st_mode) && same_snapshot(after,entry) &&
+         same_file(descriptor,path);
 }
 } // namespace
 
@@ -138,6 +194,86 @@ bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended) const noexcept {
   return path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after);
 }
+std::optional<Gro2PrefixCutV1> Gro2WalV1::capture_prefix_cut() const {
+  struct stat before{},after{};
+  if (!healthy() || journal_bytes_.empty() ||
+      ::fstat(descriptor_,&before)!=0 || sync_(descriptor_)!=0) return std::nullopt;
+  Gro2PrefixCutV1 cut{static_cast<std::uint64_t>(before.st_dev),
+                     static_cast<std::uint64_t>(before.st_ino),
+                     journal_bytes_.size(),{}};
+  if (!runtime::plugin_sha256_bytes_v1(journal_bytes_,cut.sha256) ||
+      !healthy() || ::fstat(descriptor_,&after)!=0 ||
+      !same_snapshot(before,after)) return std::nullopt;
+  return cut;
+}
+
+bool Gro2WalV1::matches_prefix_cut(const Gro2PrefixCutV1& cut) const {
+  struct stat info{};
+  if (status_!=Gro2WalStatusV1::Ready || !path_identity_matches() ||
+      cut.byte_cut==0 || cut.byte_cut%kFrameBytes ||
+      cut.byte_cut>journal_bytes_.size() ||
+      ::fstat(descriptor_,&info)!=0 ||
+      static_cast<std::uint64_t>(info.st_dev)!=cut.device ||
+      static_cast<std::uint64_t>(info.st_ino)!=cut.inode) return false;
+  std::array<std::uint8_t,32> digest;
+  const auto prefix=std::span(journal_bytes_).first(
+      static_cast<std::size_t>(cut.byte_cut));
+  return runtime::plugin_sha256_bytes_v1(prefix,digest) &&
+         digest==cut.sha256 && healthy();
+}
+
+std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
+    const std::filesystem::path& path,const Gro2WalV1& wal) {
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path))
+    return std::nullopt;
+  const auto cut=wal.capture_prefix_cut();
+  if (!cut) return std::nullopt;
+  Gro2PrefixCheckpointV1 receipt{path,0,0,*cut};
+  const auto image=checkpoint_image(*cut);
+  const auto filename=path.filename();
+  const ScopedDescriptor directory(
+      ::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return std::nullopt;
+  const ScopedDescriptor file(::openat(directory.get(),filename.c_str(),
+      O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+  const auto fd=file.get();
+  struct stat snapshot{};
+  if (fd<0 || ::flock(fd,LOCK_EX|LOCK_NB)!=0 ||
+      !runtime::journal_write_exact_v1(fd,image.data(),image.size()) ||
+      ::fstat(fd,&snapshot)!=0 || ::fsync(fd)!=0 ||
+      ::fsync(directory.get())!=0 ||
+      !checkpoint_matches(fd,directory.get(),filename,path,snapshot,image) ||
+      !wal.matches_prefix_cut(*cut) ||
+      !checkpoint_matches(fd,directory.get(),filename,path,snapshot,image))
+    return std::nullopt;
+  receipt.device=static_cast<std::uint64_t>(snapshot.st_dev);
+  receipt.inode=static_cast<std::uint64_t>(snapshot.st_ino);
+  return receipt;
+}
+
+bool verify_gro2_prefix_checkpoint_v1(const Gro2PrefixCheckpointV1& expected,
+    const Gro2WalV1& wal) {
+  const auto& path=expected.path;
+  if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path))
+    return false;
+  const auto filename=path.filename();
+  const ScopedDescriptor directory(
+      ::open(path.parent_path().c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+  if (directory.get()<0) return false;
+  const ScopedDescriptor file(::openat(directory.get(),filename.c_str(),
+      O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  const auto fd=file.get();
+  struct stat snapshot{};
+  if (fd<0 || ::fstat(fd,&snapshot)!=0 || !S_ISREG(snapshot.st_mode) ||
+      static_cast<std::uint64_t>(snapshot.st_dev)!=expected.device ||
+      static_cast<std::uint64_t>(snapshot.st_ino)!=expected.inode ||
+      ::flock(fd,LOCK_SH|LOCK_NB)!=0) return false;
+  const auto image=checkpoint_image(expected.cut);
+  return checkpoint_matches(fd,directory.get(),filename,path,snapshot,image) &&
+         wal.matches_prefix_cut(expected.cut) &&
+         checkpoint_matches(fd,directory.get(),filename,path,snapshot,image);
+}
+
 void Gro2WalV1::recover() {
   struct stat info{},after{};
   if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
