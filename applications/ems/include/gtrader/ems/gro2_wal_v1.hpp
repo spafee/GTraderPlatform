@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sys/types.h>
 #include <vector>
@@ -20,10 +21,10 @@ enum class Gro2WalStatusV1 : std::uint8_t {
   Ready,Missing,WriterBusy,Corrupt,UncertainTail,IoError,Retired
 };
 enum class Gro2ReadyStatusV1 : std::uint8_t {
-  Appended,Replay,AlreadyUnknown,Conflict,Unavailable,IoError
+  Appended,Replay,AlreadyUnknown,Conflict,Unavailable,IoError,SegmentFull
 };
 enum class Gro2UnknownStatusV1 : std::uint8_t {
-  Appended,AlreadyUnknown,Missing,Unavailable,IoError
+  Appended,AlreadyUnknown,Missing,Unavailable,IoError,SegmentFull
 };
 
 enum class Gro2PlanStatusV1 : std::uint8_t {
@@ -95,6 +96,7 @@ class Gro2SplitWriterLeaseV1 {
   pid_t owner_pid_{};
 
   Gro2SplitWriterLeaseV1(std::filesystem::path source_path,int descriptor);
+  friend class Gro2WalV1;
   friend std::optional<Gro2SplitWriterLeaseV1> acquire_gro2_split_writer_v1(
       const Gro2WriterRetirementV1&);
 public:
@@ -110,6 +112,7 @@ public:
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
+  struct ActiveContinuation;
   struct Entry {
     Gro2RecordV1 ready;
     std::uint64_t ready_offset{};
@@ -126,6 +129,12 @@ class Gro2WalV1 {
   std::vector<std::uint8_t> journal_bytes_;
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
+  std::unique_ptr<ActiveContinuation> continuation_;
+  void open_continuation(const Gro2WriterRetirementV1& retirement,
+      Gro2WalOpenModeV1 mode);
+  [[nodiscard]] bool continuation_history_matches() const;
+  [[nodiscard]] std::uint64_t logical_base() const noexcept;
+  [[nodiscard]] bool segment_full() const noexcept;
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
@@ -153,6 +162,12 @@ public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
       std::function<int(int)> sync={},
+      std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Open the bounded local successor at the original WAL's .g2s sibling.
+  // Use CreateNew to publish or RecoverExisting to reopen. Keep the
+  // independently held retirement receipt and reserved names in trusted custody.
+  explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
+      Gro2WalOpenModeV1 mode,std::function<int(int)> sync={},
       std::function<ssize_t(int,const void*,std::size_t)> write={});
   ~Gro2WalV1();
   Gro2WalV1(const Gro2WalV1&)=delete;
