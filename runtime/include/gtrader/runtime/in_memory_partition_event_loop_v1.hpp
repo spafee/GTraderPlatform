@@ -49,6 +49,7 @@ struct EventLoopTickResultV1 {
 // once, then attempts exactly one ordinary command. No callback may block.
 class InMemoryPartitionEventLoopV1 {
   friend class InMemoryPartitionSchedulerV1;
+  friend class TradingApplicationHostV1;
   static constexpr std::size_t kMaxPorts=8;
   InMemoryPartitionExecutorV1& executor_;
   PartitionTransitionV2 command_{};
@@ -58,6 +59,8 @@ class InMemoryPartitionEventLoopV1 {
   bool valid_{};
   bool scheduled_{},ticking_{};
   EventLoopStateV1 state_{EventLoopStateV1::NotStarted};
+  [[nodiscard]] bool host_registration_ready(bool prepared) const noexcept;
+  void abandon_host_start() noexcept;
   [[nodiscard]] bool ports_drained() const noexcept;
   [[nodiscard]] bool request_stop_owned() noexcept;
   [[nodiscard]] EventLoopTickResultV1 tick_owned() noexcept;
