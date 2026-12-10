@@ -20,6 +20,20 @@ int main() {
   assert(created);
   const std::filesystem::path directory(created);
   const auto pair_path=directory/"legacy.gtb";
+  const auto noncanonical_inventory=directory/"subdir"/".."/"invalid.lpq";
+  std::filesystem::create_directory(directory/"subdir");
+  {
+    execution_flow::LegacyPairQuarantineV1 writer(noncanonical_inventory);
+    assert(!writer.healthy());
+    assert(!std::filesystem::exists(directory/"invalid.lpq"));
+  }
+  {
+    const auto relative_inventory=std::filesystem::relative(
+        directory/"relative-invalid.lpq");
+    execution_flow::LegacyPairQuarantineV1 writer(relative_inventory);
+    assert(!writer.healthy());
+    assert(!std::filesystem::exists(directory/"relative-invalid.lpq"));
+  }
   const execution::TradeReportV1 buy_report{
       {1,1,7,90,10,800,700,1},501,1001,1,10,4001,7,99,
       contracts::Side::Buy,10,100};
