@@ -343,6 +343,38 @@ void test_new_pair_binding_requires_durable_route_proof() {
   }
 }
 
+void verify_legacy_migration_staging_entries_fail_closed(
+    const std::filesystem::path& migration_dir,
+    const std::filesystem::path& record_path,
+    const std::filesystem::path& raced_staging,
+    const std::function<void()>& inject_staging_symlink,
+    const std::function<risk::RiskSourceDiscoveryStatusV1()>& discover) {
+  using Discovery=risk::RiskSourceDiscoveryStatusV1;
+  const auto abandoned=migration_dir/".lpm-pending-10-2";
+  { std::ofstream staged(abandoned); staged << "incomplete"; }
+  assert(discover()==Discovery::Ready);
+
+  { std::ofstream staged(raced_staging); staged << "incomplete"; }
+  inject_staging_symlink();
+  assert(discover()==Discovery::EvidenceUnavailable);
+  assert(std::filesystem::is_symlink(raced_staging));
+  std::filesystem::remove(raced_staging);
+  assert(discover()==Discovery::Ready);
+  std::filesystem::remove(abandoned);
+
+  const auto staged_link=migration_dir/".lpm-pending-10-3";
+  std::filesystem::create_symlink(record_path,staged_link);
+  assert(discover()==Discovery::EvidenceUnavailable);
+  std::filesystem::remove(staged_link);
+  assert(discover()==Discovery::Ready);
+
+  const auto staged_fifo=migration_dir/".lpm-pending-10-4";
+  assert(::mkfifo(staged_fifo.c_str(),0600)==0);
+  assert(discover()==Discovery::EvidenceUnavailable);
+  assert(std::filesystem::remove(staged_fifo));
+  assert(discover()==Discovery::Ready);
+}
+
 void test_legacy_pair_requires_independent_route_after_restart() {
   using namespace execution;
   using namespace execution_flow;
@@ -450,9 +482,21 @@ void test_legacy_pair_requires_independent_route_after_restart() {
         SourceRegistryOpenMode::RecoverExisting);
     const auto manifest=DurableSourceManifestV1::recover(manifest_path);
     assert(manifest);
+    const auto raced_staging=migration_dir/".lpm-pending-10-5";
+    const auto replacement_link=migration_dir/"replacement-link";
+    bool inject_staging_symlink=false,staging_symlink_injected=false;
+    risk::RiskMigrationScanHooksV1 migration_scan_hooks;
+    migration_scan_hooks.after_staging_entry_list=[&](const auto& directory) {
+      if (!inject_staging_symlink || staging_symlink_injected ||
+          directory!=migration_dir) return;
+      std::filesystem::create_symlink(migration_dir/"pair-1-2.lpm",
+                                      replacement_link);
+      std::filesystem::rename(replacement_link,raced_staging);
+      staging_symlink_injected=true;
+    };
     risk::DurableQuantityRiskLedgerV1 risk_ledger(dir/"risk.grk",*manifest,registry,
         risk::RiskJournalOpenModeV1::CreateIfMissing,{},{},admit,
-        pairs,routes,inventory_path,migration_dir);
+        pairs,routes,inventory_path,migration_dir,std::move(migration_scan_hooks));
     assert(risk_ledger.healthy());
     auto buy_wal=open_source(bp,buy_stream,IngressOpenMode::RecoverExisting);
     auto sell_wal=single_source ? nullptr :
@@ -624,11 +668,12 @@ void test_legacy_pair_requires_independent_route_after_restart() {
     const auto& position=joint->settlement.position_snapshot();
     assert(position.position_lots(1,10,99)==30 &&
            position.position_lots(1,20,99)==-30);
-    const auto abandoned=migration_dir/".lpm-pending-10-2";
-    { std::ofstream staged(abandoned); staged << "incomplete"; }
-    assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
-           Discovery::Ready);
-    std::filesystem::remove(abandoned);
+    verify_legacy_migration_staging_entries_fail_closed(
+        migration_dir,record_path,raced_staging,
+        [&] { inject_staging_symlink=true; },
+        [&] { return risk_ledger.discover_unreconciled_sources(orders,sources).status; });
+    inject_staging_symlink=false;
+    assert(staging_symlink_injected);
     std::filesystem::copy_file(record_path,migration_dir/"pair-1-3.lpm");
     assert(risk_ledger.discover_unreconciled_sources(orders,sources).status==
            Discovery::EvidenceUnavailable);
