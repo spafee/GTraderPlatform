@@ -177,6 +177,29 @@ process startup, seeding and recovery. Neither rate is a sustained trading
 throughput result, and CI uses the fixture as a correctness check without
 a latency threshold.
 
+## Single pre-write comparison
+
+Each fresh Ready or Unknown append builds its candidate frame and checks the
+in-process index before one full comparison immediately preceding the write.
+After fsync, a second full comparison covers the old prefix and the appended
+frame. A replay, conflict, missing plan, or AlreadyUnknown result also
+requires a full comparison. Both entry points check the owning process
+before accessing the cached index.
+
+A failed pre-write comparison returns Unavailable before any write or sync.
+The previous path could report IoError if the first comparison passed and a
+second comparison failed before it reached the write. The new path uses one
+pre-write observation. File-position, write, sync, and post-write validation
+errors latch IoError, including failure to update the in-memory index after a
+durable append.
+
+The direct probe expects three frame-equivalent reads when appending a Ready
+to a one-frame journal and five when appending Unknown to a two-frame journal.
+The previous path read four and seven. Both replay paths read all three
+frames once. The tests also rewrite an old Ready with a valid CRC and require
+fresh appends and in-memory outcomes to return Unavailable with zero writes
+and zero syncs.
+
 
 ## Claim verification checkpoints
 
