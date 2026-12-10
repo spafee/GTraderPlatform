@@ -1,0 +1,131 @@
+# GRO2 append cost baseline (Issue #4)
+
+This is an offline baseline, not a throughput target or permission to weaken
+the full-prefix integrity check introduced by #251. The manual executable
+`gtrader_gro2_prefix_cost` creates and removes only its own temporary WAL.
+It appends distinct Ready records, then one Unknown, with the normal fsync
+and verification path. Run `gtrader_gro2_prefix_cost <ready-count>` in a
+quiet environment. It reports Ready latency percentiles in nanoseconds,
+Unknown latency, frame size, and final file size. It fails if an append does
+not return `Appended`. It is deliberately not a timed CTest gate.
+
+## Initial local sample
+
+AppleClang 21.0.0.21000101, macOS, Debug, temporary filesystem under
+`/tmp`, one process, sequential runs. Command sequence:
+
+```
+cmake -S . -B /tmp/gtrader-gro2-cost-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build /tmp/gtrader-gro2-cost-debug -j 8
+/tmp/gtrader-gro2-cost-debug/gtrader_gro2_prefix_cost 100
+/tmp/gtrader-gro2-cost-debug/gtrader_gro2_prefix_cost 500
+/tmp/gtrader-gro2-cost-debug/gtrader_gro2_prefix_cost 1000
+```
+
+| Ready count | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1.809 | 3.441 | 3.441 | 3.734 | 4.216 |
+| 500 | 8.382 | 16.697 | 17.736 | 17.907 | 16.700 |
+| 1000 | 16.601 | 34.089 | 136.575 | 199.270 | 33.059 |
+
+Each Ready append includes `healthy()` scans, duplicate field checks,
+write/fsync, and post-write `bytes_match()`. This measurement cannot isolate
+prefix scan cost, disk read bytes, worker queue wait, or owner compute; no
+network is present. At 1000 records, the final WAL contains 1001 frames of
+404 bytes, or 404404 bytes. The rising P50 is consistent with the source-level
+linear per-append work, but these single runs do not establish a stable SLO.
+Retain the old-prefix corruption and recovery tests while evaluating any
+bounded scheme. No reliability mechanism or ACK behavior changed here.
+
+Release on the same host, after serial CTest completed, using the same three
+counts and command path `/tmp/gtrader-gro2-cost-release/gtrader_gro2_prefix_cost`:
+
+| Ready count | P50 ms | P99 ms | P99.9 ms | Max ms | final Unknown ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.595 | 1.624 | 1.624 | 1.906 | 1.237 |
+| 500 | 2.561 | 5.215 | 5.746 | 6.536 | 4.971 |
+| 1000 | 5.072 | 10.030 | 10.685 | 11.046 | 9.885 |
+
+Both local full builds succeeded. Serial `ctest --test-dir
+/tmp/gtrader-gro2-cost-debug --output-on-failure -j 1` and the same command
+with `release` in place of `debug` passed 196/196 in each configuration.
+This does not measure Linux or isolate fsync,
+read bytes, owner latency, or queueing. The next measurement slice should
+separate those costs before changing the validation algorithm.
+
+## Fixed histories and exact batch comparison
+
+`gtrader_gro2_prefix_cost --fixed <seed-pairs> <sample-count>` seeds a
+temporary file with one Ready and one Unknown per plan and syncs the file
+before measuring. The fixed sample first times a read-only validation of
+the same prefix. Each subsequent sample appends one new Ready and its
+Unknown with the native `fsync` call. Timing the sync callback gives a
+separate component of each append duration. Recovery time is reported
+once and stays outside the timing samples.
+
+The same benchmark source was built against the original and batched WAL
+sources on an Apple M2 using AppleClang 21, C++20, `-O3 -DNDEBUG` and
+temporary files under `/tmp`. Each case used 21 observations. The table
+shows a paired run with the batched binary followed by the original at
+each size. Another run in the opposite order showed the same direction.
+The warm-file measurements include normal worker-side append operations.
+
+| Seed frames | Validation P50 ms, original → batch | Ready append P50 ms | Unknown append P50 ms | Ready fsync P50 ms | Unknown fsync P50 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4.495 → 0.032 | 15.938 → 0.141 | 15.396 → 0.134 | 0.072 → 0.026 | 0.064 → 0.026 |
+| 10,000 | 36.305 → 0.273 | 109.845 → 0.953 | 109.269 → 0.826 | 0.041 → 0.030 | 0.043 → 0.029 |
+| 32,000 | 119.097 → 1.290 | 335.881 → 4.369 | 331.773 → 3.462 | 0.068 → 0.040 | 0.088 → 0.040 |
+
+Example runs use seed-pair counts 500, 5000 and 16000 with sample count
+21. With this sample size, nearest-rank P99 and P99.9 both select the
+maximum observation, so the table focuses on the median.
+
+A separate local probe wrapped only the WAL translation unit's calls to
+`pread`, forwarding each call to the native syscall and counting
+successful bytes and calls. The counter was reset after recovery and read
+after one successful `healthy()` validation.
+
+| Seed frames | Bytes returned by the OS, both variants | Read calls, original → batch |
+| ---: | ---: | ---: |
+| 1,000 | 404,000 | 1,000 → 16 |
+| 10,000 | 4,040,000 | 10,000 → 157 |
+| 32,000 | 12,928,000 | 32,000 → 500 |
+
+Every pass still reads the complete prefix. Physical device reads, queue
+latency and owner compute live at other measurement boundaries. The
+Linux owner/worker trace and the route and crash-recovery fixtures cover
+those correctness boundaries. Timing has no CTest pass/fail threshold.
+The [design record](../superpowers/specs/2026-12-06-gro2-exact-prefix-batches-design.md)
+describes the file observation boundary.
+
+## Recovery at 100,000 frames
+
+A further 21-sample Release run read all 40,400,000 bytes at 100,000
+frames. The batch change reduced native read calls from 100,000 to 1,563
+per fixed-prefix validation. Ready append P50 fell from 1,082 ms to
+16.5 ms. Reopening the batched WAL still took about 29 s in that run.
+
+A native sampling profile pointed to the per-record scan of prior Ready
+records for a duplicate Risk token. The follow-up stores one token per
+Ready in a sorted vector. Recovery validates every frame and then sorts
+and checks duplicate tokens before it declares the WAL usable. Append
+uses binary search to check a token before writing, then inserts only
+after the verified durable append. Unknown keeps the associated token
+in the index. The WAL format, fsync boundaries and exact-byte comparisons
+retain their existing behavior.
+
+Using the same 100,000-frame seed and three append samples per invocation,
+the batch-only control reopened in 13.722 s. Three additional runs with
+the compact index reopened in 0.674–0.682 s. The earlier 29 s control
+illustrates run-to-run variability in the scan-based implementation.
+The token payload is 400,000 bytes at 50,000 Ready frames. Observed maximum
+resident memory for the entire benchmark was 81.0 MB in the batch-only
+control and 120.7 MB with the compact index. A tree index prototype
+reached about 123.1 MB. These process peaks include seeding and WAL
+allocation, with no direct attribution to the index alone.
+
+The tests exercise out-of-order Risk tokens, live duplicate rejection,
+duplicate rejection after reopen, and a duplicate Ready frame following
+an Unknown. A readable journal with duplicate tokens returns Corrupt. A
+later read or allocation failure can surface as IoError before sorting,
+which also leaves the journal unavailable.

@@ -36,18 +36,22 @@ struct Gro2UnknownEvidenceV1 {
 class Gro2WalV1 {
   struct Entry {
     Gro2RecordV1 ready;
-    bool unknown{};
+    std::uint64_t ready_offset{};
+    std::optional<std::uint64_t> unknown_offset{};
   };
   std::filesystem::path path_;
   int descriptor_{-1};
   int owner_pid_{};
   Gro2WalStatusV1 status_{Gro2WalStatusV1::IoError};
   std::map<std::uint64_t,Entry> entries_;
-  std::vector<Gro2RecordV1> journal_;
+  // Sorted before recovery returns Ready. A route reaching Unknown retains
+  // its Ready token in this index.
+  std::vector<std::uint64_t> ready_risk_tokens_;
+  std::vector<std::uint8_t> journal_bytes_;
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   void recover();
-  [[nodiscard]] bool append_frame(const Gro2RecordV1& record);
+  [[nodiscard]] bool append_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
       const Gro2FrameV1* appended=nullptr) const noexcept;
 public:
