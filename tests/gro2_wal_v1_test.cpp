@@ -1355,13 +1355,15 @@ void verify_durable_cut_store(const std::filesystem::path& directory,
 }
 
 void verify_continuation_rotation(const std::filesystem::path& directory,
-                                  const Gro2RecordV1& ready) {
+                                  const Gro2RecordV1& ready,
+                                  std::size_t archive_frames=2) {
   const std::array<std::uint8_t,1> probe{1};
   std::array<std::uint8_t,32> digest;
   if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) return;
 
   constexpr auto frame_bytes=Gro2FrameV1{}.size();
-  const auto root=directory/"rotation";
+  constexpr std::size_t active_frames=2;
+  const auto root=directory/("rotation-"+std::to_string(archive_frames));
   assert(std::filesystem::create_directory(root));
   const auto source=root/"source.gro2";
   const auto manifest_path=root/"generations.g2m";
@@ -1376,15 +1378,30 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
     const auto checkpoint=publish_gro2_prefix_checkpoint_v1(parent/"root.g2p",wal);
     assert(checkpoint);
-    const auto archive=publish_gro2_segment_archive_v1(parent/"archive",2,*checkpoint,wal);
+    const auto archive=publish_gro2_segment_archive_v1(
+        parent/"archive",archive_frames,*checkpoint,wal);
     assert(archive);
-    const auto split=publish_gro2_split_snapshot_v1(parent/"tail.gro2",*archive,wal);
+    const auto tail=parent/"tail.gro2";
+    assert(!publish_gro2_split_snapshot_v1(tail,*archive,wal,16385));
+    assert(!std::filesystem::exists(tail));
+    const auto split=archive_frames==active_frames ?
+        publish_gro2_split_snapshot_v1(tail,*archive,wal) :
+        publish_gro2_split_snapshot_v1(tail,*archive,wal,active_frames);
     assert(split);
     const auto result=retire_gro2_writer_v1(*split,wal);
     assert(result);
     return result;
   };
   const auto retirement=prepare_retired(root,source);
+  {
+    auto marker=source;
+    marker+=".g2w";
+    std::ifstream file(marker,std::ios::binary);
+    std::array<char,4> magic{};
+    assert(file.read(magic.data(),magic.size()));
+    assert(std::string_view(magic.data(),magic.size())==
+        (archive_frames==active_frames ? "G2W1" : "G2W2"));
+  }
   Gro2ContinuationChainV1 chain{*retirement,{}};
   std::optional<Gro2ContinuationCutStoreReceiptV1> first_store;
   {
@@ -1398,6 +1415,18 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   const auto manifest_receipt=publish_gro2_continuation_manifest_v1(
       manifest_path,*retirement,*first_store);
   assert(manifest_receipt);
+  if (archive_frames!=active_frames) {
+    const auto recovered=recover_gro2_writer_retirement_v1(retirement->snapshot);
+    assert(recovered && recovered->snapshot.active_segment_frames==active_frames);
+    for (const auto wrong:{std::size_t{0},active_frames+1}) {
+      auto forged=*retirement;
+      forged.snapshot.active_segment_frames=wrong;
+      assert(!recover_gro2_writer_retirement_v1(forged.snapshot));
+      assert(!acquire_gro2_split_writer_v1(forged));
+      const Gro2ContinuationManifestV1 manifest(*manifest_receipt,forged);
+      assert(!manifest.healthy());
+    }
+  }
   {
     Gro2ContinuationManifestV1 manifest(*manifest_receipt,*retirement);
     assert(manifest.recover_interrupted_rotation([](std::size_t) { return false; }));
@@ -1707,7 +1736,7 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
   }
   assert(std::filesystem::file_size(source)==frame_bytes);
   {
-    const auto parent=directory/"rotation-long-basename";
+    const auto parent=directory/("rotation-long-basename-"+std::to_string(archive_frames));
     assert(std::filesystem::create_directory(parent));
     const auto limit=::pathconf(parent.c_str(),_PC_NAME_MAX);
     assert(limit>16);
@@ -1725,6 +1754,45 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(full && store.retain(*full));
     assert(!seal_gro2_continuation_v1(store,wal) && wal.healthy());
   }
+}
+
+void verify_frozen_suffix_geometry(const std::filesystem::path& directory,
+                                   const Gro2RecordV1& ready) {
+  const std::array<std::uint8_t,1> probe{1};
+  std::array<std::uint8_t,32> digest;
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest)) return;
+
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  const auto root=directory/"frozen-suffix-geometry";
+  assert(std::filesystem::create_directory(root));
+  auto frozen_ready=ready;
+  ++frozen_ready.fields[0];
+  ++frozen_ready.fields[10];
+  std::optional<Gro2WriterRetirementV1> retirement;
+  {
+    Gro2WalV1 original(root/"source.gro2");
+    assert(original.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    const auto prefix=publish_gro2_prefix_checkpoint_v1(root/"prefix.g2p",original);
+    assert(prefix);
+    assert(original.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(original.append_ready(frozen_ready)==Gro2ReadyStatusV1::Appended);
+    const auto archive=publish_gro2_segment_archive_v1(root/"archive",64,*prefix,original);
+    assert(archive);
+    const auto frozen=publish_gro2_split_snapshot_v1(root/"frozen.gro2",*archive,original,1);
+    assert(frozen && frozen->continuation_bytes==2*frame_bytes);
+    retirement=retire_gro2_writer_v1(*frozen,original);
+    assert(retirement);
+  }
+  Gro2WalV1 active(*retirement,Gro2WalOpenModeV1::CreateNew);
+  const auto cut=active.capture_continuation_cut();
+  assert(cut && cut->logical_base==3*frame_bytes);
+  const auto old=active.capture_unknown(ready.fields[0]);
+  assert(old && old->ready_offset==0 && old->unknown_offset==frame_bytes);
+  auto next=frozen_ready;
+  ++next.fields[0];
+  ++next.fields[10];
+  assert(active.append_ready(next)==Gro2ReadyStatusV1::Appended);
+  assert(active.append_unknown(next.fields[0])==Gro2UnknownStatusV1::SegmentFull);
 }
 
 void verify_active_recovery_batches(const std::filesystem::path& directory,
@@ -2388,6 +2456,9 @@ int main() {
   verify_mutable_continuation_faults(directory,ready);
   verify_durable_cut_store(directory,ready);
   verify_continuation_rotation(directory,ready);
+  verify_continuation_rotation(directory,ready,1);
+  verify_continuation_rotation(directory,ready,64);
+  verify_frozen_suffix_geometry(directory,ready);
   verify_active_recovery_batches(directory,ready);
   std::filesystem::remove_all(directory);
 }
