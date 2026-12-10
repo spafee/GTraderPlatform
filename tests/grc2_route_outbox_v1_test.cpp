@@ -2361,7 +2361,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         refused.stop();
         std::filesystem::rename(hidden,cut_path);
         assert(!recover_settlement_snapshot(config,registry,*manifest,2,{},2,4,false,cut_path));
-        assert(!recover_settlement_snapshot(config,registry,*manifest,2,generation_path));
+        assert(!recover_settlement_snapshot(config,registry,*manifest,2,{},2,4,false,
+                                             generation_path));
       }
     }
     if (resume_live) {
