@@ -27,6 +27,7 @@
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/source_bound_unix_receiver_v1.hpp>
+#include <gtrader/runtime/trading_application_host_group_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -34,6 +35,7 @@
 #include "durable_risk_trace_window.hpp"
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <charconv>
@@ -154,24 +156,29 @@ void with_in_place_change(const std::filesystem::path& path,
 }
 enum class TraceWindowKind : std::size_t {
   ClassifiedProjection,Grc2Submit,Grc2Completion,
-  RouteReady,RouteClaim,RouteBackpressure,ScheduledCausalTick
+  RouteReady,RouteClaim,RouteBackpressure,ScheduledCausalTick,
+  HostGroupExecution,HostGroupStrategy
 };
-constexpr std::array<std::string_view,7> trace_begins{
+constexpr std::array<std::string_view,9> trace_begins{
     "GTRADER_HOT_BEGIN:classified_projection\n",
     "GTRADER_HOT_BEGIN:grc2_submit\n",
     "GTRADER_HOT_BEGIN:grc2_completion\n",
     "GTRADER_HOT_BEGIN:route_ready\n",
     "GTRADER_HOT_BEGIN:route_claim\n",
     "GTRADER_HOT_BEGIN:route_backpressure\n",
-    "GTRADER_HOT_BEGIN:scheduled_causal_tick\n"};
-constexpr std::array<std::string_view,7> trace_ends{
+    "GTRADER_HOT_BEGIN:scheduled_causal_tick\n",
+    "GTRADER_HOT_BEGIN:host_group_execution\n",
+    "GTRADER_HOT_BEGIN:host_group_strategy\n"};
+constexpr std::array<std::string_view,9> trace_ends{
     "GTRADER_HOT_END:classified_projection\n",
     "GTRADER_HOT_END:grc2_submit\n",
     "GTRADER_HOT_END:grc2_completion\n",
     "GTRADER_HOT_END:route_ready\n",
     "GTRADER_HOT_END:route_claim\n",
     "GTRADER_HOT_END:route_backpressure\n",
-    "GTRADER_HOT_END:scheduled_causal_tick\n"};
+    "GTRADER_HOT_END:scheduled_causal_tick\n",
+    "GTRADER_HOT_END:host_group_execution\n",
+    "GTRADER_HOT_END:host_group_strategy\n"};
 class TraceHotWindow {
   bool enabled_{std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr};
   std::size_t index_{};
@@ -235,6 +242,7 @@ void trade_report_wire_bytes() {
 enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
+  OwnerGroup,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 
@@ -706,6 +714,293 @@ void hosted_cross_domain_flow(
          risk.order_view(1,902)->executed==4 && risk.order_view(1,903)->executed==0);
 }
 
+void preload_economic_route_state(trading_sim::PreallocatedRiskOmsV1& state) {
+  assert(state.preload_limit({1,10,99},4));
+  assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
+  assert(state.seal());
+}
+
+// The controller requests a boundary. Only the selected owner writes markers,
+// and acknowledges each boundary before the controller advances the fixture.
+class GroupOwnerTraceWindow {
+  enum class Phase {Idle,Armed,Open,Closing,Closed};
+  const TraceWindowKind kind_;
+  std::atomic<Phase> phase_{Phase::Idle};
+  std::optional<TraceHotWindow> window_;
+
+  void request(Phase phase,Phase acknowledged) {
+    phase_.store(phase,std::memory_order_release);
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (phase_.load(std::memory_order_acquire)==acknowledged) return true;
+      return {};
+    }));
+  }
+public:
+  explicit GroupOwnerTraceWindow(TraceWindowKind kind) noexcept :kind_(kind) {}
+
+  void arm() { request(Phase::Armed,Phase::Open); }
+  void close() { request(Phase::Closing,Phase::Closed); }
+
+  void observe_visit() noexcept {
+    const auto phase=phase_.load(std::memory_order_acquire);
+    if (phase==Phase::Armed) {
+      window_.emplace(kind_);
+      phase_.store(Phase::Open,std::memory_order_release);
+    } else if (phase==Phase::Closing) {
+      window_.reset();
+      phase_.store(Phase::Closed,std::memory_order_release);
+    }
+  }
+};
+
+void owner_group_cross_domain_flow(
+    execution_projection::AsyncPartitionStorageOwnerV1& storage,
+    gateway_sim::AsyncSimulatedGatewayV1& gateway,
+    const execution_projection::PartitionStorageConfigV1& config,
+    std::span<const execution_projection::CausalSimulationCommandV1> commands,
+    strategy_sim::StrategyQuoteEventLoopV1& strategy,
+    const strategy_sim::NormalizedTopOfBookV1& quote,
+    const std::filesystem::path& decision_path,const HostedStoragePause& pause) {
+  using namespace execution_projection;
+  using Status=runtime::TradingApplicationStatusV1;
+  using Exit=runtime::TradingApplicationExitV1;
+  using Submit=runtime::PartitionSubmitStatusV1;
+  using Tick=runtime::EventLoopTickStatusV1;
+  using Durability=strategy_sim::StrategyQuoteDurabilityV1;
+  const runtime::EventEnvelopeV1 source{701,1,7,90,1,86,0,1};
+  runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
+  struct ExecutionOwner {
+    AsyncPartitionStorageOwnerV1& storage;
+    gateway_sim::AsyncSimulatedGatewayV1& gateway;
+    const PartitionStorageConfigV1& config;
+    runtime::InMemoryPartitionExecutorV1& executor;
+    runtime::EventEnvelopeV1 source;
+    std::span<const CausalSimulationCommandV1> commands;
+    std::optional<trading_sim::PreallocatedRiskOmsV1> risk{};
+    std::optional<AppliedIngressProjectionV1> projection{};
+    std::optional<Grc2CommitGateV1> gate{};
+    std::optional<OwnerCausalExecutionLoopV1> loop{};
+    std::thread::id thread{};
+    std::optional<Exit> exit{};
+    std::optional<CausalSimulationUnresolvedV1> unresolved{};
+    std::size_t completions{};
+    std::atomic<bool> fill_completed{},producer_detached{},awaiting_producer{};
+    GroupOwnerTraceWindow* trace{};
+  } execution{storage,gateway,config,executor,source,commands};
+  struct StrategyOwner {
+    strategy_sim::StrategyQuoteEventLoopV1& loop;
+    runtime::PartitionKeyV1 key;
+    std::thread::id thread{};
+    std::optional<Exit> exit{};
+    std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved{};
+    std::size_t completions{};
+    std::atomic<bool> recorded{},faulted{},producer_detached{};
+    GroupOwnerTraceWindow* trace{};
+  } peer{strategy,{quote.source.tenant,quote.source.partition}};
+
+  std::optional<GroupOwnerTraceWindow> trace;
+  if (const auto* selected=std::getenv("GTRADER_TRACE_HOST_GROUP_OWNER");
+      selected && std::getenv("GTRADER_TRACE_HOT_PATH")) {
+    if (std::string_view(selected)=="execution") {
+      execution.trace=&trace.emplace(TraceWindowKind::HostGroupExecution);
+    } else {
+      assert(std::string_view(selected)=="strategy");
+      peer.trace=&trace.emplace(TraceWindowKind::HostGroupStrategy);
+    }
+  }
+
+  runtime::TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,{&execution,
+      [](void* context,runtime::TradingApplicationHostV1& host) noexcept {
+        auto& owner=*static_cast<ExecutionOwner*>(context);
+        owner.thread=std::this_thread::get_id();
+        const auto& binding=owner.config.binding;
+        const auto& genesis=binding.ingress_genesis;
+        owner.risk.emplace(1,2,3,3,5,1,2,1);
+        preload_economic_route_state(*owner.risk);
+        owner.projection.emplace(*owner.risk,genesis.stream,genesis.file);
+        owner.gate.emplace(*owner.risk,*owner.projection,owner.storage,
+                           binding,binding.predecessor);
+        owner.loop.emplace(owner.executor,*owner.gate,owner.storage,owner.gateway,
+                           *owner.projection,owner.source,owner.commands);
+        return owner.loop->register_with(host,{&owner,
+            [](void* context) noexcept {
+              auto& owner=*static_cast<ExecutionOwner*>(context);
+              assert(owner.thread==std::this_thread::get_id());
+              const auto& binding=owner.config.binding;
+              const auto& identity=binding.identity;
+              {
+                trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(owner.config.grc1_path,
+                    {identity.partition,identity.epoch,identity.preload_fingerprint},2,2,4);
+                assert(grc1.start()==trading_sim::Grc1WorkerStartStatusV1::Ready &&
+                       grc1.bind_owner());
+                trading_sim::CommitGateV1 old_gate(*owner.risk,
+                    trading_sim::make_grc1_worker_port(grc1),identity.partition,identity.epoch);
+                assert(old_gate.initialize()==trading_sim::CommitGateInitStatusV1::Ready &&
+                       old_gate.freeze_for_causal()==binding.predecessor);
+              }
+              return owner.gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+                  owner.gateway.bind_response_owner() &&
+                  owner.storage.start()==PartitionStorageStartStatusV1::Ready &&
+                  owner.storage.bind_owner() &&
+                  owner.gate->initialize()==Grc2GateInitStatusV1::Ready;
+            },
+            [](void* context) noexcept {
+              auto& owner=*static_cast<ExecutionOwner*>(context);
+              assert(owner.thread==std::this_thread::get_id());
+              const bool detached=owner.producer_detached.load(std::memory_order_acquire);
+              if (!detached)
+                owner.awaiting_producer.store(true,std::memory_order_release);
+              return detached;
+            },
+            [](void* context,Exit exit,
+               std::optional<CausalSimulationUnresolvedV1> unresolved) noexcept {
+              auto& owner=*static_cast<ExecutionOwner*>(context);
+              assert(owner.thread==std::this_thread::get_id());
+              owner.exit=exit;
+              owner.unresolved=unresolved;
+              if (exit==Exit::Drained) {
+                const auto& risk=*owner.risk;
+                assert(risk.position_lots(1,10,99)==4 &&
+                       risk.reserved_lots({1,10,99})==0 &&
+                       risk.order_view(1,902)->executed==4 &&
+                       risk.order_view(1,903)->executed==0);
+              }
+            },std::chrono::seconds(5)});
+      },
+      [](void* context,std::span<const runtime::PartitionVisitV1> visits) noexcept {
+        auto& owner=*static_cast<ExecutionOwner*>(context);
+        assert(runtime::HotPathIoScopeV1::active() &&
+               owner.thread==std::this_thread::get_id());
+        assert(visits.size()==1 && visits[0].key==(runtime::PartitionKeyV1{1,7}) &&
+               visits[0].tick.status!=Tick::Faulted);
+        if (owner.trace) owner.trace->observe_visit();
+        const auto count=owner.loop->completed_commands();
+        if (count==owner.completions) return;
+        assert(count==owner.completions+1 && count<=owner.commands.size());
+        owner.completions=count;
+        const auto& completion=owner.loop->last_completion();
+        assert(completion && completion->event_id==owner.commands[count-1].event.event_id &&
+               !completion->replayed);
+        if (count==1) {
+          assert(completion->business.status==trading_sim::RiskOmsStatusV1::Applied &&
+                 completion->fill && completion->fill->execution_id==602 &&
+                 completion->fill->envelope.producer_sequence==2 &&
+                 completion->projection && completion->projection->cut &&
+                 completion->projection->cut->source.prefix.sequence==2);
+          owner.fill_completed.store(true,std::memory_order_release);
+        } else {
+          assert(completion->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
+                 !completion->fill && !completion->projection);
+        }
+      },
+      [](void* context) noexcept {
+        auto& owner=*static_cast<ExecutionOwner*>(context);
+        assert(owner.thread==std::this_thread::get_id());
+        owner.loop.reset();
+        owner.gate.reset();
+        owner.projection.reset();
+        owner.risk.reset();
+      }})==Status::Ok);
+  assert(group.add_owner(1,{&peer,
+      [](void* context,runtime::TradingApplicationHostV1& host) noexcept {
+        auto& owner=*static_cast<StrategyOwner*>(context);
+        owner.thread=std::this_thread::get_id();
+        return owner.loop.register_with(host,{&owner,
+            [](void* context) noexcept {
+              return static_cast<StrategyOwner*>(context)->producer_detached.load(
+                  std::memory_order_acquire);
+            },
+            [](void* context,Exit exit,
+               std::optional<strategy_sim::StrategyQuoteUnresolvedV1> unresolved) noexcept {
+              auto& owner=*static_cast<StrategyOwner*>(context);
+              assert(owner.thread==std::this_thread::get_id());
+              owner.exit=exit;
+              owner.unresolved=unresolved;
+            }});
+      },
+      [](void* context,std::span<const runtime::PartitionVisitV1> visits) noexcept {
+        auto& owner=*static_cast<StrategyOwner*>(context);
+        assert(runtime::HotPathIoScopeV1::active() &&
+               owner.thread==std::this_thread::get_id());
+        assert(visits.size()==1 && visits[0].key==owner.key);
+        if (owner.trace) owner.trace->observe_visit();
+        if (const auto done=owner.loop.try_take()) {
+          assert(done->submission_id==++owner.completions &&
+                 done->quote_sequence==owner.completions);
+          if (owner.completions==1) {
+            assert(done->durability==Durability::Recorded && done->decision.intent);
+            owner.recorded.store(true,std::memory_order_release);
+          } else {
+            assert(owner.completions==2 && done->durability==Durability::Unresolved &&
+                   done->decision.reason==strategy_sim::QuoteDecisionReasonV1::JournalUnavailable);
+          }
+        }
+        if (visits[0].tick.status==Tick::Faulted)
+          owner.faulted.store(true,std::memory_order_release);
+      }})==Status::Ok);
+
+  const auto await=[](const std::atomic<bool>& flag) {
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (flag.load(std::memory_order_acquire)) return true;
+      return {};
+    }));
+  };
+  assert(!group.accepting_submissions());
+  const auto started=group.start();
+  assert(started==Status::Ok && group.accepting_submissions());
+  assert(execution.thread!=peer.thread && execution.thread!=std::this_thread::get_id() &&
+         peer.thread!=std::this_thread::get_id());
+  assert(executor.bind_producer() && strategy.bind_producer());
+  if (peer.trace) peer.trace->arm();
+  assert(strategy.try_submit(quote,105)==Submit::Accepted);
+  await(peer.recorded);
+  if (peer.trace) peer.trace->close();
+
+  // Remove the path authority before evaluation, leaving the first durable frame intact.
+  auto displaced=decision_path;
+  displaced+=".displaced";
+  std::filesystem::rename(decision_path,displaced);
+  auto next_quote=quote;
+  ++next_quote.sequence;
+  ++next_quote.exchange_time_ns;
+  ++next_quote.receive_time_ns;
+  assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
+  await(peer.faulted);
+  peer.producer_detached.store(true,std::memory_order_release);
+
+  if (execution.trace) execution.trace->arm();
+  assert(group.accepting_submissions() &&
+         execution.loop->try_submit(commands.front().event)==Submit::Accepted);
+  await(execution.fill_completed);
+  if (execution.trace) execution.trace->close();
+  pause.requested.store(true,std::memory_order_release);
+  await(pause.observed);
+  assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
+  assert(group.request_stop()==Status::Ok && !group.accepting_submissions() &&
+         group.finish()==Status::Pending);
+  pause.requested.store(false,std::memory_order_release);
+
+  // Completion drains even while the producer still holds its endpoint.
+  await(execution.awaiting_producer);
+  assert(group.finish()==Status::Pending &&
+         execution.loop->try_submit(commands.front().event)==Submit::Closed);
+  execution.producer_detached.store(true,std::memory_order_release);
+  const auto stopped=wait_for<Status>([&]() -> std::optional<Status> {
+    const auto status=group.finish();
+    if (status==Status::Pending) return {};
+    return status;
+  });
+  assert(stopped==Status::PartitionFaulted && group.owner_result(0)==Status::Ok &&
+         group.owner_result(1)==Status::PartitionFaulted);
+  assert(execution.exit==Exit::Drained && execution.completions==2 &&
+         !execution.unresolved && !execution.loop && storage.unresolved().empty());
+  assert(peer.exit==Exit::Faulted && peer.completions==2 && peer.unresolved &&
+         peer.unresolved->first==2 && peer.unresolved->last==2);
+  std::filesystem::rename(displaced,decision_path);
+}
+
 std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
@@ -732,10 +1027,7 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     assert(config.route->continuation);
   }
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,capacity,1);
-  assert(state.preload_limit({1,10,99},4));
-  assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
-  assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
-  assert(state.seal());
+  preload_economic_route_state(state);
   trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
       config.grc1_path,{binding.identity.partition,binding.identity.epoch,
                         binding.identity.preload_fingerprint},2,2,4);
@@ -2077,17 +2369,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (promoted_mode || common_mode)
     candidate=record_candidate(strategy,third_quote,107);
 
-  const auto preload=[](trading_sim::PreallocatedRiskOmsV1& state) {
-    assert(state.preload_limit({1,10,99},4));
-    assert(state.preload_order(
-        {1,902,1,10,7,99,8,contracts::Side::Buy}));
-    assert(state.preload_order(
-        {1,903,1,10,7,99,8,contracts::Side::Buy}));
-    assert(state.seal());
-  };
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,
       candidate_mode==CandidateMode::LiveFullExecutionCapacity ? 1 : 2,1);
-  preload(state);
+  preload_economic_route_state(state);
   const auto fingerprint=state.preload_fingerprint(7,11);
   assert(fingerprint);
   trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
@@ -2107,12 +2391,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       {7,11,*fingerprint},*predecessor,{stream,source_file,0,0,0},
       authority};
   const bool early_producer=scenario==WorkerFlow::OwnerHostedEarlyProducer;
+  const bool owner_group=scenario==WorkerFlow::OwnerGroup;
   const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer ||
                     hosted_backpressure || execution_fault;
   ems::GatewayClaimQueueV1 claims(1);
   gateway_sim::AsyncSimulatedGatewayV1 gateway(
       claims,1,nullptr,nullptr,nullptr,31);
-  if (!hosted) {
+  if (!hosted && !owner_group) {
     assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
     assert(gateway.bind_response_owner());
   }
@@ -2189,7 +2474,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         candidate_c.fresh_candidate->receipt.prefix_size();
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
-  if (!hosted) {
+  if (!hosted && !owner_group) {
     const auto storage_start=storage.start();
     if (fenced_mode && storage_start!=
             execution_projection::PartitionStorageStartStatusV1::Ready)
@@ -2197,6 +2482,48 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           static_cast<unsigned>(storage_start));
     assert(storage_start==execution_projection::PartitionStorageStartStatusV1::Ready);
     assert(storage.bind_owner());
+  }
+  if (owner_group) {
+    auto peer_config=writer_config;
+    peer_config.source.partition=8;
+    auto peer_quote=quote;
+    peer_quote.source=peer_config.source;
+    const auto peer_path=dir/"group-peer.gqd";
+    {
+      strategy_sim::StrategyQuoteEventLoopV1 peer(peer_path,peer_config,
+          config.route->reference_path,strategy_sim::DecisionJournalOpenModeV1::CreateNew,
+          reference_cut,2);
+      using execution_projection::CausalSimulationCommandV1;
+      const std::array commands{
+          CausalSimulationCommandV1{{301,1,7,20,1,301,201,1},
+              {1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100},
+          CausalSimulationCommandV1{{302,1,7,20,2,302,202,1},
+              {2,12,*candidate_c.decision.intent,903,2,803},87,1,31,703,603,4,100}};
+      owner_group_cross_domain_flow(storage,gateway,config,commands,
+          peer,peer_quote,peer_path,{pause_worker,pause_observed});
+    }
+    {
+      const strategy_sim::DurableQuoteDecisionV1 reopened(peer_path,peer_config,
+          config.route->reference_path,
+          strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,reference_cut);
+      const auto records=reopened.verified_prefix();
+      assert(records && records->size()==1 && records->front().quote==peer_quote &&
+             records->front().evaluation_time_ns==105 &&
+             records->front().decision.intent);
+    }
+    const auto recovered=recover_settlement_snapshot(config,registry,*manifest);
+    assert(recovered && recovered->source_cut().sequence==2 &&
+           recovered->positions().size()==1 && recovered->fills().size()==1);
+    assert((recovered->positions().front()==
+           execution_projection::CausalSettlementPositionV1{1,10,99,4}));
+    const auto& fill=recovered->fills().front();
+    assert(fill.report.execution_id==602 && fill.report.venue_session_id==31 &&
+           fill.report.quantity_lots==4 && fill.report.price_ticks==100 &&
+           fill.route.gro2.ready.fields[0]==86 &&
+           fill.route.gro2.unknown.fields[0]==86 &&
+           fill.route.decision.intent.intent_id==candidate.decision.intent->intent_id);
+    std::filesystem::remove_all(dir);
+    return;
   }
   auto gate_binding=binding;
   if (scenario==WorkerFlow::OwnerWrongBinding) {
@@ -3079,7 +3406,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                std::filesystem::file_size(dir/"group.gtc")==0);
       }
       trading_sim::PreallocatedRiskOmsV1 recovered_state(1,2,3,3,5,1,2,1);
-      preload(recovered_state);
+      preload_economic_route_state(recovered_state);
       trading_sim::AsyncRiskOmsJournalWorkerV1 recovered_grc1(
           grc1_path,{7,11,*fingerprint},2,2,4);
       trading_sim::CommitGateV1 recovered_old_gate(
@@ -3479,7 +3806,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              strategy_sim::read_recovered_route_evidence_v1(
                  *rollback_qd,*rollback_gqp,decision_config,3));
       trading_sim::PreallocatedRiskOmsV1 rollback_state(1,2,3,3,5,1,2,1);
-      preload(rollback_state);
+      preload_economic_route_state(rollback_state);
       trading_sim::AsyncRiskOmsJournalWorkerV1 rollback_grc1(
           grc1_path,{7,11,*fingerprint},2,2,4);
       trading_sim::CommitGateV1 rollback_old_gate(
@@ -3546,7 +3873,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       ems::GatewayClaimQueueV1 next_claims(1);
       config.route->gateway_queue=&next_claims;
       trading_sim::PreallocatedRiskOmsV1 next_state(1,2,3,3,5,1,2,1);
-      preload(next_state);
+      preload_economic_route_state(next_state);
       trading_sim::AsyncRiskOmsJournalWorkerV1 next_grc1(
           grc1_path,{7,11,*fingerprint},2,2,4);
       trading_sim::CommitGateV1 next_old_gate(
@@ -3662,7 +3989,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       }
       config.route->gateway_queue=&recovered_claims;
       trading_sim::PreallocatedRiskOmsV1 recovered_state(1,2,3,3,5,1,2,1);
-      preload(recovered_state);
+      preload_economic_route_state(recovered_state);
       trading_sim::AsyncRiskOmsJournalWorkerV1 recovered_grc1(
           grc1_path,{7,11,*fingerprint},2,2,4);
       trading_sim::CommitGateV1 recovered_old_gate(
@@ -4455,6 +4782,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
     } else if (scenario=="owner-loop-hosted") {
       worker_economic_route_flow(WorkerFlow::OwnerHosted);
+    } else if (scenario=="owner-loop-group") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroup);
     } else if (scenario=="owner-loop-hosted-early-producer") {
       worker_economic_route_flow(WorkerFlow::OwnerHostedEarlyProducer);
     } else if (scenario=="owner-loop-hosted-backpressure") {

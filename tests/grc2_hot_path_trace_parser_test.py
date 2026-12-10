@@ -25,12 +25,13 @@ def pair(label):
 
 
 class TraceParserTest(unittest.TestCase):
-    def check(self, owner, worker="", expected=WINDOWS, scheduled=False):
+    def check(self, owner, worker="", expected=WINDOWS, scheduled=False, group_owner=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "trace.100").write_text(owner)
             (root / "trace.101").write_text(worker)
-            return check_trace_files(sorted(root.glob("trace.*")), expected, scheduled=scheduled)
+            return check_trace_files(sorted(root.glob("trace.*")), expected,
+                                     scheduled=scheduled, group_owner=group_owner)
 
     def test_worker_storage_is_separate(self):
         self.assertEqual(
@@ -53,6 +54,27 @@ class TraceParserTest(unittest.TestCase):
             self.check(sync + owner, "fsync(4</tmp/other.gtw>) = 0\n", scheduled=True)
         with self.assertRaisesRegex(TraceViolation, "repeated"):
             self.check(pair(label), sync, scheduled=True)
+
+    def test_group_owner_requires_an_in_window_worker_sync(self):
+        for owner, name in (("execution", "fills.gtw"), ("strategy", "group-peer.gqd")):
+            with self.subTest(owner=owner):
+                label = f"host_group_{owner}"
+                begin = "100.000000 " + marker("BEGIN", label) + "\n"
+                end = "101.000000 " + marker("END", label) + "\n"
+                sync = f"fsync(4</tmp/gtrader-worker/{name}>) = 0\n"
+                inside = "100.500000 " + sync
+                self.assertEqual(self.check(begin + end, inside, group_owner=owner), 1)
+                for worker in ("99.990000 " + sync, "101.010000 " + sync,
+                               "100.500000 fsync(4</tmp/other.gtw>) = 0\n"):
+                    with self.assertRaisesRegex(TraceViolation, "non-owner thread"):
+                        self.check(begin + end, worker, group_owner=owner)
+                with self.assertRaisesRegex(TraceViolation, "non-owner thread"):
+                    self.check(inside + begin + end, "", group_owner=owner)
+                with self.assertRaisesRegex(TraceViolation, "timestamp"):
+                    self.check(pair(label), inside, group_owner=owner)
+                with self.assertRaisesRegex(TraceViolation, "forbidden syscall"):
+                    self.check(begin + '100.250000 openat(AT_FDCWD, "/dev/null", O_RDONLY) = 3\n'
+                               + end, inside, group_owner=owner)
 
     def test_scheduled_owner_wait_is_rejected(self):
         label = "scheduled_causal_tick"

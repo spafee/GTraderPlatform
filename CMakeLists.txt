@@ -449,6 +449,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
   add_test(NAME trading_application_host_cross_domain_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted)
+  add_test(NAME trading_application_host_group_cross_domain_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group)
   add_test(NAME trading_application_host_early_producer_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-early-producer)
   add_test(NAME trading_application_host_backpressure_v1
