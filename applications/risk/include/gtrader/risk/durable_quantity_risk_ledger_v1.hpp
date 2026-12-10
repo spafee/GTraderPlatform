@@ -70,6 +70,11 @@ struct RiskCorrectionEvidenceV1 {
   const execution_flow::DurableCorrectionRecoveryV2* recovery{};
   const oms::DurableReservationLedger* oms{};
 };
+// Optional deterministic injection point between staging-name enumeration
+// and the lstat checks performed by the migration inventory scan.
+struct RiskMigrationScanHooksV1 {
+  std::function<void(const std::filesystem::path&)> after_staging_entry_list;
+};
 struct CorrectionJournalPrefixV1 {
   std::uint64_t device{},inode{},byte_size{};
   std::uint32_t crc32{};
@@ -165,6 +170,7 @@ class DurableQuantityRiskLedgerV1 : public RiskAdmissionAuthorityV1,
   std::filesystem::path internal_route_directory_;
   std::filesystem::path legacy_quarantine_inventory_path_;
   std::filesystem::path legacy_migration_directory_;
+  RiskMigrationScanHooksV1 migration_scan_hooks_;
   std::map<std::tuple<std::uint64_t,std::uint64_t,
                       std::uint64_t,std::uint64_t>,CorrectionFields>
       correction_bindings_;
@@ -265,7 +271,8 @@ public:
       std::filesystem::path internal_pair_directory={},
       std::filesystem::path internal_route_directory={},
       std::filesystem::path legacy_quarantine_inventory_path={},
-      std::filesystem::path legacy_migration_directory={});
+      std::filesystem::path legacy_migration_directory={},
+      RiskMigrationScanHooksV1 migration_scan_hooks={});
   [[nodiscard]] bool legacy_migration_enabled() const noexcept {
     return !legacy_migration_directory_.empty();
   }
