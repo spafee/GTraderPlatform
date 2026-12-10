@@ -25,6 +25,10 @@ enum class Gro2UnknownStatusV1 : std::uint8_t {
   Appended,AlreadyUnknown,Missing,Unavailable,IoError
 };
 
+enum class Gro2PlanStatusV1 : std::uint8_t {
+  Unavailable,Missing,Ready,Unknown
+};
+
 struct Gro2UnknownEvidenceV1 {
   std::filesystem::path path;
   std::uint64_t device{},inode{},ready_offset{},unknown_offset{};
@@ -70,6 +74,8 @@ public:
   [[nodiscard]] Gro2ReadyStatusV1 append_ready(
       const Gro2RecordV1& record);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown(std::uint64_t plan_id);
+  // Check the complete journal and distinguish a missing plan from a failed read.
+  [[nodiscard]] Gro2PlanStatusV1 plan_status(std::uint64_t plan_id) const;
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t plan_id) const;
   // Confirm the exact records and their offsets on the locked descriptor.
   [[nodiscard]] std::optional<Gro2UnknownEvidenceV1> capture_unknown(

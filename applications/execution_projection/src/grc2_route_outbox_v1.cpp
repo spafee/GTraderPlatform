@@ -557,10 +557,11 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     ems::GatewayClaimQueueV1& gateway_queue,
     const std::function<bool()>& verify_publication_authority) {
   if (!wal_.healthy()) return ems::Gro2ClaimStatusV1::IoError;
-  if (!healthy()) return ems::Gro2ClaimStatusV1::Unavailable;
-  const auto state=wal_.unknown(plan_id);
-  if (!state) return ems::Gro2ClaimStatusV1::Missing;
-  if (*state) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
+  if (!candidate_source_active()) return ems::Gro2ClaimStatusV1::Unavailable;
+  const auto state=wal_.plan_status(plan_id);
+  if (state==ems::Gro2PlanStatusV1::Unavailable) return ems::Gro2ClaimStatusV1::Unavailable;
+  if (state==ems::Gro2PlanStatusV1::Missing) return ems::Gro2ClaimStatusV1::Missing;
+  if (state==ems::Gro2PlanStatusV1::Unknown) return ems::Gro2ClaimStatusV1::AlreadyUnknown;
   const auto matches_ready=[&](bool expected_unknown=false) {
     const auto persisted=wal_.ready(plan_id);
     if (!persisted ||
@@ -627,10 +628,6 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
         ems::Gro2ClaimStatusV1::IoError :
         ems::Gro2ClaimStatusV1::Unavailable;
   if (!matches_ready(true)) return ems::Gro2ClaimStatusV1::Unavailable;
-  const auto persisted=wal_.ready(plan_id);
-  if (!persisted ||
-      wal_.unknown(plan_id)!=true)
-    return ems::Gro2ClaimStatusV1::Unavailable;
   if (entered_before_gateway_publish_)
     entered_before_gateway_publish_->store(true,std::memory_order_release);
   while (pause_before_gateway_publish_ &&
@@ -644,8 +641,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     if (!verify_publication_authority())
       return ems::Gro2ClaimStatusV1::Unavailable;
   }
-  if (!matches_ready(true) || wal_.unknown(plan_id)!=true)
-    return ems::Gro2ClaimStatusV1::Unavailable;
+  if (!matches_ready(true)) return ems::Gro2ClaimStatusV1::Unavailable;
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;
 }

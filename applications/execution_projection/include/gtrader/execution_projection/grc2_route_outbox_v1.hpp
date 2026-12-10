@@ -87,6 +87,12 @@ class Grc2RouteOutboxV1 {
       std::uint64_t report_sequence,
       std::optional<Grc2SettlementRouteEvidenceV1>* evidence=nullptr,
       bool witnessed_pending_fill=false) const;
+  [[nodiscard]] bool candidate_source_active() const noexcept {
+    return !live_candidates_ ||
+           (live_candidates_->max_retained_bytes &&
+            (!live_candidates_->recovered_history ||
+             live_candidates_->recovered_history->writer_active()));
+  }
   [[nodiscard]] bool read_recovery_history();
   void discard_recovery_history() noexcept {
     recovery_history_.reset();
@@ -117,11 +123,7 @@ public:
       const execution_flow::DurableIngressSourceRegistry& registry,
       ems::Gro2WalOpenModeV1 mode=ems::Gro2WalOpenModeV1::CreateNew);
   [[nodiscard]] bool healthy() const noexcept {
-    return (!live_candidates_ ||
-            (live_candidates_->max_retained_bytes &&
-             (!live_candidates_->recovered_history ||
-              live_candidates_->recovered_history->writer_active()))) &&
-           wal_.healthy();
+    return candidate_source_active() && wal_.healthy();
   }
   [[nodiscard]] ems::Gro2ReadyStatusV1 enqueue_ready(
       std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
