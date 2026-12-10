@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int main() {
@@ -19,6 +20,20 @@ int main() {
   assert(created);
   const std::filesystem::path directory(created);
   const auto pair_path=directory/"legacy.gtb";
+  const auto noncanonical_inventory=directory/"subdir"/".."/"invalid.lpq";
+  std::filesystem::create_directory(directory/"subdir");
+  {
+    execution_flow::LegacyPairQuarantineV1 writer(noncanonical_inventory);
+    assert(!writer.healthy());
+    assert(!std::filesystem::exists(directory/"invalid.lpq"));
+  }
+  {
+    const auto relative_inventory=std::filesystem::relative(
+        directory/"relative-invalid.lpq");
+    execution_flow::LegacyPairQuarantineV1 writer(relative_inventory);
+    assert(!writer.healthy());
+    assert(!std::filesystem::exists(directory/"relative-invalid.lpq"));
+  }
   const execution::TradeReportV1 buy_report{
       {1,1,7,90,10,800,700,1},501,1001,1,10,4001,7,99,
       contracts::Side::Buy,10,100};
@@ -57,6 +72,21 @@ int main() {
     assert(empty_reader.healthy() && empty_reader.entries().empty() &&
            empty_reader.still_valid());
   }
+  // A substituted FIFO must be rejected without waiting for a writer.
+  const auto fifo_path=directory/"legacy-fifo.gtb";
+  assert(::mkfifo(fifo_path.c_str(),0600)==0);
+  const auto child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    ::alarm(2);
+    execution_flow::LegacyPairQuarantineV1 writer(empty_inventory_path);
+    const auto status=writer.quarantine(fifo_path);
+    ::_exit(writer.healthy() &&
+        status==execution_flow::LegacyPairQuarantineStatusV1::InvalidLegacyPair ? 0 : 1);
+  }
+  int fifo_status{};
+  assert(::waitpid(child,&fifo_status,0)==child);
+  assert(WIFEXITED(fifo_status) && WEXITSTATUS(fifo_status)==0);
   {
     execution_flow::DurablePairRecovery legacy(pair_path,binding);
     assert(legacy.healthy() && !legacy.route_binding());
