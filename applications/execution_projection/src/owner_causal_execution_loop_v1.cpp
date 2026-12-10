@@ -143,6 +143,65 @@ runtime::PartitionSchedulerStatusV1 OwnerCausalExecutionLoopV1::register_with(
   return scheduler.register_loop(loop_);
 }
 
+runtime::TradingApplicationStatusV1 OwnerCausalExecutionLoopV1::register_with(
+    runtime::TradingApplicationHostV1& host,
+    CausalExecutionHostCallbacksV1 callbacks) noexcept {
+  using Status=runtime::TradingApplicationStatusV1;
+  const runtime::PartitionKeyV1 source{stream_.tenant_id,stream_.partition_key};
+  if (!valid_ || loop_.partition_key()!=source || hosted_.prepare_workers ||
+      !callbacks.prepare_workers || !callbacks.producer_quiesced ||
+      !callbacks.report_stop ||
+      (initial_source_event_ &&
+       callbacks.source_bootstrap_timeout<=std::chrono::milliseconds::zero()))
+    return Status::InvalidPartition;
+  const auto status=host.add(loop_,{this,
+      [](void* context) noexcept {
+        return static_cast<OwnerCausalExecutionLoopV1*>(context)->prepare_hosted();
+      },
+      [](void* context) noexcept {
+        const auto& callbacks=static_cast<OwnerCausalExecutionLoopV1*>(context)->hosted_;
+        return callbacks.producer_quiesced(callbacks.context);
+      },
+      [](void* context,runtime::TradingApplicationExitV1 exit) noexcept {
+        auto& self=*static_cast<OwnerCausalExecutionLoopV1*>(context);
+        const auto unresolved=self.unresolved_current();
+        self.storage_.stop();
+        self.gateway_.stop();
+        const auto& callbacks=self.hosted_;
+        callbacks.report_stop(callbacks.context,exit,unresolved);
+      }});
+  if (status==Status::Ok) hosted_=callbacks;
+  return status;
+}
+
+bool OwnerCausalExecutionLoopV1::prepare_hosted() noexcept {
+  if (!hosted_.prepare_workers(hosted_.context) || !bind_owner()) return false;
+  // A fresh partition can only move its initial non-economic source record
+  // to the applied cut during preparation. Drive its completion transitions
+  // directly so even an accidentally queued command cannot run before Ready.
+  using Clock=std::chrono::steady_clock;
+  const auto started=Clock::now();
+  while (phase_!=Phase::Idle) {
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started)
+        >=hosted_.source_bootstrap_timeout) return false;
+    const auto progress=[this] {
+      runtime::HotPathIoScopeV1 scope;
+      switch (phase_) {
+        case Phase::SubmitSource:
+        case Phase::ApplySource:
+          return advance();
+        case Phase::WaitSource:
+          return collect_storage();
+        default:
+          return Poll::Fatal;
+      }
+    }();
+    if (progress==Poll::Fatal) return false;
+    if (phase_!=Phase::Idle) std::this_thread::sleep_for(std::chrono::microseconds(50));
+  }
+  return true;
+}
+
 runtime::PartitionSubmitStatusV1 OwnerCausalExecutionLoopV1::try_submit(
     const runtime::EventEnvelopeV1& event) noexcept {
   using Status=runtime::PartitionSubmitStatusV1;
