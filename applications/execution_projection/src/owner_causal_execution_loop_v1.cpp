@@ -258,10 +258,13 @@ bool OwnerCausalExecutionLoopV1::accept_recovered_trade(
   const auto& command=record.command;
   const auto& intent=command.intent;
   bool permit_belongs_to_owner=false;
+  std::uint64_t expected_venue_session_id{};
   for (std::size_t i=0;i<command_count_;++i) {
     if (commands_[i].plan_id==report.envelope.correlation_id &&
-        same_risk_command(commands_[i].command,command)) {
+        same_risk_command(commands_[i].command,command) &&
+        commands_[i].venue_session_id==report.venue_session_id) {
       permit_belongs_to_owner=true;
+      expected_venue_session_id=commands_[i].venue_session_id;
       break;
     }
   }
@@ -308,6 +311,7 @@ bool OwnerCausalExecutionLoopV1::accept_recovered_trade(
   auto& staged=recovered_trades_[recovered_trade_count_++];
   staged.owner_event=owner_event;
   staged.report=report;
+  staged.expected_venue_session_id=expected_venue_session_id;
   staged.permit=permit;
   return true;
 }
@@ -450,7 +454,8 @@ Poll OwnerCausalExecutionLoopV1::advance() noexcept {
         const auto plan_id=active_recovered_trade_
             ? report.envelope.correlation_id : active_->plan_id;
         const auto session_id=active_recovered_trade_
-            ? report.venue_session_id : active_->venue_session_id;
+            ? active_recovered_trade_->expected_venue_session_id
+            : active_->venue_session_id;
         const auto reservation_id=active_recovered_trade_
             ? record.command.reservation_id : active_->command.reservation_id;
         const trading_sim::BoundTradeV1 candidate{

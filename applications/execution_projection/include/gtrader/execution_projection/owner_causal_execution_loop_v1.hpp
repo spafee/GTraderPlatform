@@ -72,6 +72,7 @@ class OwnerCausalExecutionLoopV1 {
   struct RecoveredTradeV1 {
     runtime::EventEnvelopeV1 owner_event{};
     execution::TradeReportV1 report{};
+    std::uint64_t expected_venue_session_id{};
     std::optional<Grc2RoutePermitV1> permit;
   };
   runtime::InMemoryPartitionExecutorV1& executor_;
