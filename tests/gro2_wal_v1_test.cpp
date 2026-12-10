@@ -371,6 +371,175 @@ void verify_segment_archive(const std::filesystem::path& directory,
   assert(!verify_gro2_segment_archive_v1(*archive));
 }
 
+void verify_split_history(const std::filesystem::path& directory,
+                          const Gro2RecordV1& ready) {
+  const auto source=directory/"split-source.gro2";
+  const auto prefix=directory/"split-source.g2p";
+  const auto archive_path=directory/"split-archive";
+  const auto tail=directory/"split-tail.gro2";
+  const auto plan=ready.fields[0];
+  constexpr auto frame_bytes=Gro2FrameV1{}.size();
+  std::optional<Gro2SplitSnapshotV1> snapshot;
+  std::optional<Gro2SegmentArchiveV1> fault_archive;
+  std::optional<Gro2UnknownEvidenceV1> original;
+  auto second=ready;
+  ++second.fields[0];
+  ++second.fields[10];
+  auto third=second;
+  ++third.fields[0];
+  ++third.fields[10];
+  bool fail_source_sync=false;
+  {
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::CreateNew,[&](int fd) {
+      return fail_source_sync ? -1 : ::fsync(fd);
+    });
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Appended);
+    assert(wal.append_ready(second)==Gro2ReadyStatusV1::Appended);
+    assert(wal.append_unknown(second.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto checkpoint=publish_gro2_prefix_checkpoint_v1(prefix,wal);
+    if (!checkpoint) {
+      const std::array<std::uint8_t,1> probe{1};
+      std::array<std::uint8_t,32> digest;
+      assert(!gtrader::runtime::plugin_sha256_bytes_v1(probe,digest));
+      return;
+    }
+    const auto archive=publish_gro2_segment_archive_v1(archive_path,2,*checkpoint,wal);
+    assert(archive && archive->segments.size()==2);
+    fault_archive=publish_gro2_segment_archive_v1(
+        directory/"split-fault-archive",3,*checkpoint,wal);
+    assert(fault_archive);
+    fail_source_sync=true;
+    assert(!publish_gro2_split_snapshot_v1(tail,*archive,wal));
+    assert(!std::filesystem::exists(tail));
+    fail_source_sync=false;
+    const auto empty_path=directory/"split-empty.gro2";
+    const auto empty=publish_gro2_split_snapshot_v1(empty_path,*archive,wal);
+    assert(empty && empty->continuation_bytes==0 &&
+           std::filesystem::file_size(empty_path)==0);
+    assert(!recover_gro2_split_unknown_v1(*empty,plan));
+    const auto in_archive=recover_gro2_split_unknown_v1(*empty,second.fields[0]);
+    assert(in_archive && in_archive->ready_offset==frame_bytes &&
+           in_archive->unknown_offset==2*frame_bytes);
+
+    assert(wal.append_unknown(plan)==Gro2UnknownStatusV1::Appended);
+    assert(wal.append_ready(third)==Gro2ReadyStatusV1::Appended);
+    original=wal.capture_unknown(plan);
+    assert(original && original->ready_offset==0 &&
+           original->unknown_offset==3*frame_bytes);
+    {
+      gtrader::runtime::HotPathIoScopeV1 guard;
+      assert(!publish_gro2_split_snapshot_v1(tail,*archive,wal));
+    }
+    assert(!std::filesystem::exists(tail));
+    snapshot=publish_gro2_split_snapshot_v1(tail,*archive,wal);
+    assert(snapshot && snapshot->continuation_bytes==2*frame_bytes &&
+           std::filesystem::file_size(tail)==2*frame_bytes);
+    assert(!publish_gro2_split_snapshot_v1(tail,*archive,wal));
+
+    assert(wal.append_unknown(third.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto oversized=directory/"split-oversized.gro2";
+    assert(!publish_gro2_split_snapshot_v1(oversized,*archive,wal));
+    assert(!std::filesystem::exists(oversized) &&
+           std::filesystem::file_size(source)==6*frame_bytes &&
+           wal.healthy());
+  }
+  const auto short_path=directory/"split-short.gro2";
+  const pid_t writer=::fork();
+  assert(writer>=0);
+  if (writer==0) {
+    const struct rlimit limit{100,100};
+    if (::signal(SIGXFSZ,SIG_IGN)==SIG_ERR ||
+        ::setrlimit(RLIMIT_FSIZE,&limit)!=0) ::_exit(2);
+    Gro2WalV1 wal(source,Gro2WalOpenModeV1::RecoverExisting);
+    if (!wal.healthy()) ::_exit(3);
+    ::_exit(publish_gro2_split_snapshot_v1(short_path,*fault_archive,wal) ? 4 : 0);
+  }
+  int writer_status{};
+  assert(::waitpid(writer,&writer_status,0)==writer && WIFEXITED(writer_status) &&
+         WEXITSTATUS(writer_status)==0);
+  assert(std::filesystem::file_size(short_path)<3*frame_bytes &&
+         std::filesystem::file_size(source)==6*frame_bytes);
+  std::filesystem::rename(source,directory/"retained-split-source.gro2");
+  std::filesystem::rename(prefix,directory/"retained-split-source.g2p");
+  const auto recovered=recover_gro2_split_unknown_v1(*snapshot,plan);
+  assert(recovered && recovered->path==original->path &&
+         recovered->device==original->device && recovered->inode==original->inode &&
+         recovered->ready_offset==original->ready_offset &&
+         recovered->unknown_offset==original->unknown_offset &&
+         recovered->ready.version==original->ready.version &&
+         recovered->ready.fields==original->ready.fields &&
+         recovered->unknown.version==original->unknown.version &&
+         recovered->unknown.fields==original->unknown.fields);
+  const pid_t child=::fork();
+  assert(child>=0);
+  if (child==0) {
+    const auto replay=recover_gro2_split_unknown_v1(*snapshot,plan);
+    ::_exit(replay && replay->inode==original->inode &&
+            replay->unknown_offset==original->unknown_offset ? 0 : 1);
+  }
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+  const auto archived_pair=recover_gro2_split_unknown_v1(*snapshot,second.fields[0]);
+  assert(archived_pair && archived_pair->ready_offset==frame_bytes &&
+         archived_pair->unknown_offset==2*frame_bytes);
+  assert(!recover_gro2_split_unknown_v1(*snapshot,third.fields[0]));
+  {
+    gtrader::runtime::HotPathIoScopeV1 guard;
+    assert(!recover_gro2_split_unknown_v1(*snapshot,plan));
+  }
+
+  const auto historical=archive_path/"0.gro2";
+  const auto moved=directory/"split-moved-prefix.gro2";
+  std::filesystem::rename(historical,moved);
+  assert(!recover_gro2_split_unknown_v1(*snapshot,plan));
+  std::filesystem::rename(moved,historical);
+  const auto moved_tail=directory/"split-moved-tail.gro2";
+  std::filesystem::rename(tail,moved_tail);
+  std::filesystem::copy_file(moved_tail,tail);
+  assert(!recover_gro2_split_unknown_v1(*snapshot,plan));
+  std::filesystem::rename(moved_tail,tail);
+  assert(recover_gro2_split_unknown_v1(*snapshot,plan));
+
+  std::filesystem::permissions(tail,std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::add);
+  auto invalid=original->unknown;
+  invalid.fields[0]=third.fields[0]+1;
+  const auto invalid_frame=encode_gro2(invalid);
+  assert(invalid_frame);
+  {
+    std::fstream file(tail,std::ios::binary|std::ios::in|std::ios::out);
+    file.seekp(static_cast<std::streamoff>(frame_bytes));
+    file.write(reinterpret_cast<const char*>(invalid_frame->data()),invalid_frame->size());
+    file.flush();
+    assert(file && !recover_gro2_split_unknown_v1(*snapshot,plan));
+
+    // Even a matching digest cannot make an Unknown without a prior Ready
+    // valid. This fixture adjusts the expected digest to reach replay checks.
+    std::array<std::uint8_t,2*frame_bytes> tail_image{};
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(tail_image.data()),tail_image.size());
+    assert(file);
+    auto invalid_receipt=*snapshot;
+    assert(gtrader::runtime::plugin_sha256_bytes_v1(
+        tail_image,invalid_receipt.continuation.sha256));
+    assert(!recover_gro2_split_unknown_v1(invalid_receipt,plan));
+
+    // Duplicate Ready tokens are invalid even across archive and suffix.
+    auto duplicate_token=third;
+    duplicate_token.fields[10]=ready.fields[10];
+    const auto duplicate_frame=encode_gro2(duplicate_token);
+    assert(duplicate_frame);
+    file.seekp(static_cast<std::streamoff>(frame_bytes));
+    file.write(reinterpret_cast<const char*>(duplicate_frame->data()),duplicate_frame->size());
+    file.flush();
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(tail_image.data()),tail_image.size());
+    assert(file && gtrader::runtime::plugin_sha256_bytes_v1(
+        tail_image,invalid_receipt.continuation.sha256));
+    assert(!recover_gro2_split_unknown_v1(invalid_receipt,plan));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -881,5 +1050,6 @@ int main() {
   }
   verify_prefix_checkpoint(directory,ready);
   verify_segment_archive(directory,ready);
+  verify_split_history(directory,ready);
   std::filesystem::remove_all(directory);
 }

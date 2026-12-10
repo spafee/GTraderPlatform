@@ -69,6 +69,16 @@ struct Gro2SegmentArchiveV1 {
   std::vector<Gro2ArchiveSegmentV1> segments;
 };
 
+// Independently retained receipt for a sealed prefix and a bounded snapshot
+// of the following frames. The source path and identity are logical proof
+// coordinates. The continuation file has its own local identity.
+struct Gro2SplitSnapshotV1 {
+  std::filesystem::path source_path,continuation_path;
+  Gro2SegmentArchiveV1 archive;
+  Gro2ArchiveSegmentV1 continuation{};
+  std::uint64_t continuation_bytes{};
+};
+
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
@@ -88,6 +98,9 @@ class Gro2WalV1 {
   std::vector<std::uint8_t> journal_bytes_;
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
+  [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
+      std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
+      std::vector<std::uint64_t>& ready_risk_tokens);
   void recover();
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
@@ -102,6 +115,10 @@ class Gro2WalV1 {
   friend std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
       const std::filesystem::path&,std::size_t,const Gro2PrefixCheckpointV1&,
       const Gro2WalV1&);
+  friend std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+      const std::filesystem::path&,const Gro2SegmentArchiveV1&,const Gro2WalV1&);
+  friend std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
+      const Gro2SplitSnapshotV1&,std::uint64_t);
 public:
   explicit Gro2WalV1(std::filesystem::path path,
       Gro2WalOpenModeV1 mode=Gro2WalOpenModeV1::CreateIfMissing,
@@ -155,5 +172,19 @@ public:
 // Verify the catalog and all ordered segments against a trusted receipt.
 // Cold-path operation. A verified archive records the historical cut.
 [[nodiscard]] bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected);
+
+// Snapshot the suffix after a verified archive cut into a fresh file, using
+// the archive's segment size as its upper bound. Use a pre-existing durable
+// destination directory with stable ancestors. Serialize the WAL owner and
+// control the destination entry through publication. Failure after creation
+// can leave an unreceipted file, so retry with a fresh name.
+[[nodiscard]] std::optional<Gro2SplitSnapshotV1> publish_gro2_split_snapshot_v1(
+    const std::filesystem::path& path,const Gro2SegmentArchiveV1& archive,
+    const Gro2WalV1& wal);
+
+// Read every archived and continuation frame under an independently held
+// receipt. Return raw Ready/Unknown evidence at the original WAL coordinates.
+[[nodiscard]] std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
+    const Gro2SplitSnapshotV1& snapshot,std::uint64_t plan_id);
 
 } // namespace gtrader::ems
