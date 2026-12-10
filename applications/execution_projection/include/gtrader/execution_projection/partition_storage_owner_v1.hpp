@@ -6,6 +6,7 @@
 #include <gtrader/execution_projection/grc2_route_permit_v1.hpp>
 #include <gtrader/execution_projection/ingress_projection_bridge_v1.hpp>
 #include <gtrader/ems/gateway_claim_queue_v1.hpp>
+#include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
 #include <gtrader/market_reference/durable_market_reference_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
@@ -90,6 +91,12 @@ struct PartitionStorageHooksV1 {
   void (*route_timing)(void*,PartitionStorageRequestKindV1,std::uint64_t,
                        PartitionRouteTimingStageV1) noexcept{};
 };
+// Both receipts come from the operator's trusted recovery configuration.
+struct PartitionRouteContinuationV1 {
+  ems::Gro2WriterRetirementV1 retirement;
+  ems::Gro2ContinuationCutStoreReceiptV1 store;
+};
+
 struct PartitionRouteWiringV1 {
   std::filesystem::path gro2_path,decision_path;
   strategy_sim::StrategyIntentConfigV1 decision_config{};
@@ -111,6 +118,7 @@ struct PartitionRouteWiringV1 {
   std::optional<strategy_sim::CommonPluginDecisionHeaderV1> common_binding{};
   std::optional<strategy_sim::RecoveredCommonPluginDecisionHistoryProofV1>
       common_recovered_history{};
+  std::optional<PartitionRouteContinuationV1> continuation{};
 };
 using RecoveredCorrectionVerifierV1=std::function<
     std::optional<risk::VerifiedRiskCorrectionBindingV1>(

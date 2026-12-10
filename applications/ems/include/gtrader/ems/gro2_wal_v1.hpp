@@ -205,7 +205,8 @@ public:
       std::function<ssize_t(int,const void*,std::size_t)> write={});
   // Require durable retention of the current active cut before admission
   // and before returning success from an append.
-  explicit Gro2WalV1(Gro2ContinuationWriterV1 continuation);
+  explicit Gro2WalV1(Gro2ContinuationWriterV1 continuation,
+      std::function<int(int)> sync={});
   ~Gro2WalV1();
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;
