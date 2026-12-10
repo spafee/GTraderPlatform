@@ -14,12 +14,12 @@
 
 Use an absolute normalized new archive directory under an already durable,
 stable parent. The caller controls the target path through publication and
-serializes the WAL owner operations. Segment size is 1 to 16,384 frames. A segment holds that many
-frames except at the final cut. Verification allocates one segment data
-buffer plus catalog and file metadata proportional to the segment count. The
-existing checkpoint input determines the maximum cut, including the current
-macOS SHA-256 limit below 4 GiB. The source WAL retains its full byte image.
-Production continues to use the exact Claim gate.
+serializes the WAL owner operations. Segment size is 1 to 16,384 frames. A
+segment holds that many frames except at the final cut. Verification allocates
+one segment data buffer plus catalog and file metadata proportional to the
+segment count.
+The source WAL retains its full byte image, including cuts beyond the macOS
+one-shot SHA-256 length. Production continues to use the exact Claim gate.
 
 The receipt must be retained independently of the catalog. A new directory
 can contain partial diagnostic files after any failed publication, and a

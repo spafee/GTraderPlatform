@@ -26,9 +26,21 @@ bool plugin_sha256_bytes_v1(std::span<const std::uint8_t> bytes,
 #ifndef GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE
   return false;
 #elif defined(__APPLE__)
-  if (bytes.size()>std::numeric_limits<CC_LONG>::max()) return false;
-  const bool okay=CC_SHA256(bytes.data(),static_cast<CC_LONG>(bytes.size()),
-      digest.data())!=nullptr;
+  bool okay;
+  if (bytes.size()<=std::numeric_limits<CC_LONG>::max()) {
+    okay=CC_SHA256(bytes.data(),static_cast<CC_LONG>(bytes.size()),digest.data())!=nullptr;
+  } else {
+    constexpr std::size_t chunk_limit=1024*1024;
+    CC_SHA256_CTX context{};
+    okay=CC_SHA256_Init(&context)==1;
+    while (okay && !bytes.empty()) {
+      const auto chunk=bytes.first(std::min(bytes.size(),chunk_limit));
+      okay=CC_SHA256_Update(
+          &context,chunk.data(),static_cast<CC_LONG>(chunk.size()))==1;
+      bytes=bytes.subspan(chunk.size());
+    }
+    okay=okay && CC_SHA256_Final(digest.data(),&context)==1;
+  }
   if (!okay) digest.fill(0);
   return okay;
 #else

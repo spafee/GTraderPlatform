@@ -43,8 +43,8 @@ responsibilities. Physical power loss and injected sidecar or directory sync
 failures require separate evidence.
 
 The existing runtime SHA-256 backend is required for publication and
-verification. The one-shot CommonCrypto input is limited to 4 GiB minus one
-byte on macOS, so larger cuts fail closed through this API. The receipt
-checks local device and inode plus the exact contents. Inode numbers can be
-reused after removal, so they cannot attest a file's lifetime or authorize an
-archive. Verifying copied history independently requires archive authority.
+verification. On macOS, inputs beyond CommonCrypto's one-shot length
+stream through one SHA-256 context. The caller still needs the full live
+WAL byte image. The receipt checks local device and inode plus the exact
+contents. Inode numbers can be reused after removal. Verifying copied
+history independently requires archive authority.
