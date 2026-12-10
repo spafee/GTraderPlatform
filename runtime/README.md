@@ -68,10 +68,12 @@ installed SDK on Linux and macOS in Debug and Release.
 runs separate Hosts on fixed owner threads in one process. A controller
 registers owner callbacks, starts the group and calls stop and finish.
 Owner configuration registers application loops, and `accepting_submissions()`
-publishes the completed group startup to producers. Applications consume
-completions on their owner threads and confirm producer quiescence before
-the group joins the threads. See the group header for callback lifetimes
-and owner result reporting.
+publishes the completed group startup to producers. While the group runs,
+the controller can query `owner_has_faulted_partition(index)` to see whether an
+owner has observed a partition fault. Healthy partitions continue to run.
+Applications consume completions on their owner threads and confirm
+producer quiescence before the group joins the threads. Terminal
+`owner_result(index)` values become available after the join.
 
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner

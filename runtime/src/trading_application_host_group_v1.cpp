@@ -134,6 +134,7 @@ Status TradingApplicationHostGroupV1::run_owner(Owner& owner) noexcept {
 
   std::array<PartitionVisitV1,TradingApplicationHostV1::kCapacity> visits{};
   bool stopping=false;
+  bool fault_reported=false;
   for (;;) {
     if (!stopping && phase_.load(std::memory_order_acquire)==Phase::Stop) {
       if (host.request_stop()!=Status::Ok) std::terminate();
@@ -149,16 +150,21 @@ Status TradingApplicationHostGroupV1::run_owner(Owner& owner) noexcept {
     const auto result=host.run(visits);
     if (result.status!=Status::Ok) std::terminate();
     const auto samples=std::span<const PartitionVisitV1>(visits).first(result.visited);
+    bool progressed=false;
+    for (const auto& visit:samples) {
+      progressed|=visit.tick.status==EventLoopTickStatusV1::Progress;
+      if (!fault_reported && visit.tick.status==EventLoopTickStatusV1::Faulted) {
+        owner.fault_observed.store(true,std::memory_order_release);
+        fault_reported=true;
+      }
+    }
     host.busy_=true;
     {
       HotPathIoScopeV1 scope;
       owner.callbacks.on_visits(owner.callbacks.context,samples);
     }
     host.busy_=false;
-    if (std::none_of(samples.begin(),samples.end(),[](const auto& visit) {
-          return visit.tick.status==EventLoopTickStatusV1::Progress;
-        }))
-      std::this_thread::yield();
+    if (!progressed) std::this_thread::yield();
   }
 }
 
@@ -197,6 +203,14 @@ Status TradingApplicationHostGroupV1::finish() noexcept {
 std::optional<State> TradingApplicationHostGroupV1::state() const noexcept {
   if (controller_!=std::this_thread::get_id()) return std::nullopt;
   return state_;
+}
+
+std::optional<bool> TradingApplicationHostGroupV1::owner_has_faulted_partition(
+    std::size_t owner_index) const noexcept {
+  if (controller_!=std::this_thread::get_id() || owner_index>=size_) return std::nullopt;
+  const auto phase=phase_.load(std::memory_order_relaxed);
+  if (phase!=Phase::Run && phase!=Phase::Stop) return std::nullopt;
+  return owners_[owner_index].fault_observed.load(std::memory_order_acquire);
 }
 
 std::optional<Status> TradingApplicationHostGroupV1::owner_result(

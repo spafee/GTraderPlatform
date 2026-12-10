@@ -34,6 +34,7 @@ class TradingApplicationHostGroupV1 {
     TradingApplicationStatusV1 configured{TradingApplicationStatusV1::Pending};
     TradingApplicationStatusV1 prepared{TradingApplicationStatusV1::Pending};
     TradingApplicationStatusV1 result{TradingApplicationStatusV1::Pending};
+    std::atomic<bool> fault_observed{};
     std::thread thread;
   };
   const std::thread::id controller_{std::this_thread::get_id()};
@@ -65,6 +66,12 @@ public:
   [[nodiscard]] TradingApplicationStatusV1 request_stop() noexcept;
   [[nodiscard]] TradingApplicationStatusV1 finish() noexcept;
   [[nodiscard]] std::optional<TradingApplicationStateV1> state() const noexcept;
+  // Reports whether a scheduled visit on this owner has observed a partition
+  // fault. The flag is set before the visit callback and stays set through
+  // shutdown. Returns nullopt for other threads, unknown indexes, or before
+  // successful startup. Indexes follow add_owner registration order.
+  [[nodiscard]] std::optional<bool> owner_has_faulted_partition(
+      std::size_t owner_index) const noexcept;
   // The owner's terminal result becomes available after finish joins the group.
   [[nodiscard]] std::optional<TradingApplicationStatusV1> owner_result(
       std::size_t owner_index) const noexcept;
