@@ -33,6 +33,7 @@ add_library(gtrader_partition_runtime STATIC
   src/plugin_rollout_manifest_v1.cpp
   src/source_bound_unix_receiver_v1.cpp
   src/stream_message_port_v1.cpp
+  src/trading_application_host_v1.cpp
   src/tcp_auth_crypto_v1.cpp)
 add_library(GTraderRuntime::runtime ALIAS gtrader_partition_runtime)
 set_target_properties(gtrader_partition_runtime PROPERTIES
@@ -146,6 +147,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/plugin_rollout_manifest_v1.hpp
     include/gtrader/runtime/single_producer_admission_v1.hpp
     include/gtrader/runtime/stream_message_port_v1.hpp
+    include/gtrader/runtime/trading_application_host_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
   install(TARGETS gtrader_plugin_helper_v1
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -321,6 +323,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
   foreach(test_name IN ITEMS in_memory_partition_executor_v1
                              in_memory_partition_event_loop_v1
                              in_memory_partition_scheduler_v1
+                             trading_application_host_v1
                              bounded_spsc_queue_v1
                              single_producer_admission_v1
                              journal_file_io_v1
