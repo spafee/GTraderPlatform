@@ -85,7 +85,7 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False)
     return len(completed)
 
 
-def run_trace(binary, inject, scheduled=False):
+def run_trace(binary, inject, scheduled=False, hosted=False):
     strace = shutil.which("strace")
     if not strace:
         raise TraceViolation("strace is required; no trace was run")
@@ -99,6 +99,7 @@ def run_trace(binary, inject, scheduled=False):
             environment["GTRADER_TRACE_HOT_PATH_INJECT_IO"] = "1"
         else:
             environment.pop("GTRADER_TRACE_HOT_PATH_INJECT_IO", None)
+        scheduled = scheduled or hosted
         command = [
             strace, "-ff", "-qq", "-s", "256", "-o", str(prefix),
             "-e", "trace=%file,%desc,futex" if scheduled else "trace=%file,%desc",
@@ -106,7 +107,7 @@ def run_trace(binary, inject, scheduled=False):
         ]
         if scheduled:
             command.insert(1, "-yy")
-            command.append("owner-loop")
+            command.append("owner-loop-hosted" if hosted else "owner-loop")
         result = subprocess.run(command, env=environment, capture_output=True,
                                 text=True, timeout=60)
         if result.returncode:
@@ -120,10 +121,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--inject", action="store_true")
-    parser.add_argument("--scheduled", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scheduled", action="store_true")
+    mode.add_argument("--hosted", action="store_true")
     args = parser.parse_args()
     try:
-        windows = run_trace(args.binary, args.inject, args.scheduled)
+        windows = run_trace(args.binary, args.inject, args.scheduled, args.hosted)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1

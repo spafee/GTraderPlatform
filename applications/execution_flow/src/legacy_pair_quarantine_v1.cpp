@@ -163,7 +163,7 @@ std::optional<LegacyPairQuarantineEntryV1> inspect_file(
   std::error_code error;
   const auto path=std::filesystem::absolute(input,error).lexically_normal();
   if (error) return std::nullopt;
-  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
   if (fd<0) return std::nullopt;
   struct stat opened{},named{};
   if (::fstat(fd,&opened)!=0 || ::lstat(path.c_str(),&named)!=0) {
@@ -349,6 +349,7 @@ LegacyPairQuarantineV1::LegacyPairQuarantineV1(
     :path_(std::move(path)),
      after_append_sync_for_test_(std::move(after_append_sync_for_test)),
      before_decision_for_test_(std::move(before_decision_for_test)) {
+  if (!path_.is_absolute() || path_.lexically_normal()!=path_) return;
   descriptor_=::open(path_.c_str(),O_RDWR|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW,0600);
   if (descriptor_<0) return;
   if (::flock(descriptor_,LOCK_EX|LOCK_NB)!=0) {
