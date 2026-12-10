@@ -160,6 +160,8 @@ class Gro2WalV1 {
   [[nodiscard]] bool continuation_history_matches() const;
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
+  [[nodiscard]] std::optional<Gro2ContinuationCutV1> continuation_cut_image() const noexcept;
+  // The caller has just synced and verified the bytes in journal_bytes_.
   [[nodiscard]] bool retain_current_cut() noexcept;
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
