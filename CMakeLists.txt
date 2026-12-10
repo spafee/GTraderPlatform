@@ -446,6 +446,12 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME trading_application_host_cross_domain_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted)
+  add_test(NAME trading_application_host_early_producer_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-early-producer)
+  add_test(NAME trading_application_host_execution_fault_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-execution-fault)
   add_test(NAME owner_causal_execution_loop_revoked_ingress_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-revoked-handoff)
   add_test(NAME owner_causal_execution_loop_recovery_v1
