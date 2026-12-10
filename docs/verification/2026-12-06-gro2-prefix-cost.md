@@ -129,3 +129,50 @@ duplicate rejection after reopen, and a duplicate Ready frame following
 an Unknown. A readable journal with duplicate tokens returns Corrupt. A
 later read or allocation failure can surface as IoError before sorting,
 which also leaves the journal unavailable.
+
+## Worker route history measurement
+
+The historical GRC2 fixture in `tests/grc2_route_outbox_v1_test.cpp`
+can seed terminal Ready/Unknown pairs in a temporary GRO2 WAL before
+starting the actual partition storage owner. The seed consists of valid
+synthetic GRO2 frames with plan IDs and Risk tokens outside the active
+fixture's range. The fixture verifies the recovered seed size and its
+terminal endpoints. It then checks the simulated Gateway handoff,
+economic fill, recovery and wrong-session quarantine as usual.
+
+Use a Release build of `gtrader_grc2_route_outbox_v1_test` and run
+the existing sampler serially. Here, 50,000 pairs seed 100,000 frames.
+
+```sh
+python3 tools/benchmark_grc2_offline.py \
+  --binary /path/to/gtrader_grc2_route_outbox_v1_test \
+  --scenario route-history --history-pairs 50000 \
+  --warmup 2 --runs 25 --output /tmp/grc2-route-history-100000.json
+```
+
+Each sample covers one Ready and one Claim on one partition. The fixture
+starts with storage paused, accepts two requests into the request queue
+and requires a third to return Backpressure. It then releases storage
+and observes the two completions using the one-slot completion queue.
+
+- Submit measures the owner call, including admission and queue publication.
+- Queue measures the interval from request publication to worker retrieval.
+  It includes the deliberate pause. Claim also waits for Ready service and
+  can wait for the owner to take Ready's completion.
+- Service covers worker retrieval through completion publication. It
+  includes authority checks, GRO2 storage and, for Claim, Gateway queue
+  publication. The separate fsync interval within service covers only the
+  native GRO2 fsync. The direct WAL probe above measures full-prefix
+  validation independently.
+- Observe measures completion publication to the owner's successful poll.
+  The batch ACK window covers the first Ready submit through Claim
+  completion observation.
+
+The report stores raw intervals and nearest-rank P50, P99 and P99.9.
+With fewer than 1,000 observations the reported P99.9 is the observed
+maximum. The ACK-window equivalent rate divides observed batches by the
+sum of their ACK windows. Fresh-process seed creation and cold recovery
+are outside that rate. The fixture rate in the same report includes
+process startup, seeding and recovery. Neither rate is a sustained trading
+throughput result, and CI uses the fixture as a correctness check without
+a latency threshold.

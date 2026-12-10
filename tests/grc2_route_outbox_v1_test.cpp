@@ -35,6 +35,7 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1696,12 +1697,100 @@ strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
   return *confirmed;
 }
 
+constexpr auto kFirstSeededRoute=10'000U;
+
+void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs) {
+  std::ofstream out(path,std::ios::binary);
+  for (std::size_t i=0;i<pairs;++i) {
+    const auto id=kFirstSeededRoute+i;
+    ems::Gro2RecordV1 ready;
+    ready.kind=ems::Gro2KindV1::Ready;
+    for (std::size_t field=0;field<46;++field) ready.fields[field]=field+1;
+    ready.fields[0]=id;
+    ready.fields[10]=id;
+    ready.fields[11]=1;
+    ready.fields[26]=0;
+    ems::Gro2RecordV1 unknown;
+    unknown.kind=ems::Gro2KindV1::Unknown;
+    unknown.fields[0]=id;
+    for (const auto& record:{ready,unknown}) {
+      const auto encoded=ems::encode_gro2(record);
+      assert(encoded);
+      out.write(reinterpret_cast<const char*>(encoded->data()),encoded->size());
+    }
+  }
+  out.close();
+  assert(out);
+  const int descriptor=::open(path.c_str(),O_WRONLY|O_CLOEXEC);
+  assert(descriptor>=0 && ::fsync(descriptor)==0 && ::close(descriptor)==0);
+}
+
+using RouteClock=std::chrono::steady_clock;
+struct RouteRequestTiming {
+  RouteClock::time_point owner_start,owner_end,published,dequeued;
+  RouteClock::time_point sync_start,sync_end,completed,observed;
+};
+
+struct RouteBatchTiming {
+  RouteRequestTiming ready{},claim{};
+  RouteClock::duration backpressure_submit{};
+  static void observe(void* context,execution_projection::PartitionStorageRequestKindV1 kind,
+      std::uint64_t id,execution_projection::PartitionRouteTimingStageV1 stage) noexcept {
+    using Kind=execution_projection::PartitionStorageRequestKindV1;
+    using Stage=execution_projection::PartitionRouteTimingStageV1;
+    if (id!=86) return;
+    auto& batch=*static_cast<RouteBatchTiming*>(context);
+    auto& timing=kind==Kind::RouteReady ? batch.ready : batch.claim;
+    const auto now=RouteClock::now();
+    switch (stage) {
+    case Stage::RequestPublishing: timing.published=now; break;
+    case Stage::RequestDequeued: timing.dequeued=now; break;
+    case Stage::WalSyncStarted:
+      assert(timing.sync_start==RouteClock::time_point{});
+      timing.sync_start=now;
+      break;
+    case Stage::WalSyncFinished: timing.sync_end=now; break;
+    case Stage::CompletionPublishing: timing.completed=now; break;
+    }
+  }
+
+  void report(std::size_t pairs) const {
+    const auto ns=[](RouteClock::duration duration) {
+      return static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+    };
+    assert(ready.owner_start<=ready.published && ready.published<=ready.owner_end &&
+           ready.owner_end<=claim.owner_start && claim.owner_start<=claim.published &&
+           claim.published<=claim.owner_end &&
+           claim.owner_end<=ready.dequeued && ready.dequeued<=ready.completed &&
+           ready.completed<=claim.dequeued && claim.dequeued<=claim.completed &&
+           ready.completed<=ready.observed && claim.completed<=claim.observed &&
+           ready.observed<=claim.observed);
+    for (const auto* sample:{&ready,&claim})
+      assert(sample->dequeued<=sample->sync_start && sample->sync_start<=sample->sync_end &&
+             sample->sync_end<=sample->completed);
+    std::fprintf(stderr,
+        "grc2_route_history_ns seed_pairs=%zu "
+        "ready_submit=%lld ready_queue=%lld ready_service=%lld ready_fsync=%lld ready_observe=%lld "
+        "claim_submit=%lld claim_queue=%lld claim_service=%lld claim_fsync=%lld claim_observe=%lld "
+        "backpressure_submit=%lld batch_ack=%lld\n",pairs,
+        ns(ready.owner_end-ready.owner_start),ns(ready.dequeued-ready.published),
+        ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
+        ns(ready.observed-ready.completed),
+        ns(claim.owner_end-claim.owner_start),ns(claim.dequeued-claim.published),
+        ns(claim.completed-claim.dequeued),ns(claim.sync_end-claim.sync_start),
+        ns(claim.observed-claim.completed),
+        ns(backpressure_submit),ns(claim.observed-ready.owner_start));
+  }
+};
+
 void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 std::string_view transport={},
                                 CandidateMode candidate_mode=CandidateMode::Historical,
                                 bool verify_settlement=false,
                                 std::optional<RolloutArtifacts> rollout_artifacts={},
-                                std::optional<CommonArtifacts> common_artifacts={}) {
+                                std::optional<CommonArtifacts> common_artifacts={},
+                                std::optional<std::size_t> history_pairs={}) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   const bool grouped_recovery=candidate_mode==CandidateMode::PromotedGroupedRecovery;
   const bool restart_between_corrections=
@@ -1967,6 +2056,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
+  RouteBatchTiming timings;
+  if (history_pairs) {
+    if (*history_pairs) seed_terminal_routes(config.route->gro2_path,*history_pairs);
+    config.hooks.route_timing_context=&timings;
+    config.hooks.route_timing=RouteBatchTiming::observe;
+  }
   if (promoted_mode) {
     std::array<std::uint8_t,276> qd_header{};
     const int qd_fd=::open(config.route->decision_path.c_str(),O_RDONLY|O_CLOEXEC);
@@ -3572,18 +3667,24 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     count_owner_allocations=true;
     {
       TraceHotWindow trace(TraceWindowKind::RouteReady);
+      if (history_pairs) timings.ready.owner_start=RouteClock::now();
       assert(storage.try_submit_route_ready(86,*admitted.route_permit,0,31)==
              execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+      if (history_pairs) timings.ready.owner_end=RouteClock::now();
     }
     {
       TraceHotWindow trace(TraceWindowKind::RouteClaim);
+      if (history_pairs) timings.claim.owner_start=RouteClock::now();
       assert(storage.try_submit_route_claim(86,*admitted.route_permit,0,31)==
              execution_projection::PartitionStorageSubmitStatusV1::Accepted);
+      if (history_pairs) timings.claim.owner_end=RouteClock::now();
     }
     {
       TraceHotWindow trace(TraceWindowKind::RouteBackpressure);
+      const auto started=history_pairs ? RouteClock::now() : RouteClock::time_point{};
       assert(storage.try_submit_route_ready(87,*admitted.route_permit,0,31)==
              execution_projection::PartitionStorageSubmitStatusV1::Backpressure);
+      if (history_pairs) timings.backpressure_submit=RouteClock::now()-started;
     }
     count_owner_allocations=false;
     assert(owner_allocations==0);
@@ -3591,12 +3692,18 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   pause_worker.store(false,std::memory_order_release);
   const auto ready=wait_for<execution_projection::PartitionStorageCompletionV1>(
       [&] { return storage.try_poll(); });
-  assert(ready && ready->status==
+  if (history_pairs) timings.ready.observed=RouteClock::now();
+  assert(ready && ready->request_id==86 &&
+         ready->kind==execution_projection::PartitionStorageRequestKindV1::RouteReady &&
+         ready->status==
          execution_projection::PartitionStorageCompletionStatusV1::RouteReady);
   const auto claimed=wait_for<
       execution_projection::PartitionStorageCompletionV1>(
           [&] { return storage.try_poll(); });
-  assert(claimed && claimed->status==
+  if (history_pairs) timings.claim.observed=RouteClock::now();
+  assert(claimed && claimed->request_id==86 &&
+         claimed->kind==execution_projection::PartitionStorageRequestKindV1::RouteClaim &&
+         claimed->status==
          execution_projection::PartitionStorageCompletionStatusV1::RouteClaimed);
   const auto handoff=wait_for<gateway_sim::AsyncGatewayResponseV1>(
       [&] { return gateway.try_poll(); });
@@ -3718,6 +3825,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   gateway.stop();
   ems::GatewayClaimQueueV1 replay_claims(1);
   auto replay_config=config;
+  replay_config.hooks.route_timing=nullptr;
+  replay_config.hooks.route_timing_context=nullptr;
   replay_config.mode=
       execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
   replay_config.route->gateway_queue=&replay_claims;
@@ -3733,6 +3842,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     ready_c_record=original.ready(87);
     assert(ready_b && ready_c_record && original.unknown(86)==true &&
            original.unknown(87)==false);
+    if (history_pairs) {
+      assert(std::filesystem::file_size(route_path)==
+             (2*(*history_pairs)+3)*ems::Gro2FrameV1{}.size());
+      if (*history_pairs)
+        assert(original.unknown(kFirstSeededRoute)==true &&
+               original.unknown(kFirstSeededRoute+*history_pairs-1)==true);
+    }
   }
   {
     ems::Gro2WalV1 incomplete(incomplete_path);
@@ -3984,11 +4100,23 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   assert(last_witness && last_witness->sequence==2 &&
          last_witness->byte_size==classified_prefix.byte_size &&
          last_witness->prefix_crc32==classified_prefix.crc32);
+  if (history_pairs) timings.report(*history_pairs);
   std::filesystem::remove_all(dir);
 }
 }
 
 int main(int argc,char** argv) {
+  if (argc>=2 && std::string_view(argv[1])=="route-history") {
+    std::size_t pairs{};
+    if (argc!=3) return 2;
+    const std::string_view value=argv[2];
+    const auto parsed=std::from_chars(value.data(),value.data()+value.size(),pairs);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || pairs>50'000)
+      return 2;
+    worker_economic_route_flow(WorkerFlow::Manual,{},CandidateMode::Historical,
+                              false,{},{},pairs);
+    return 0;
+  }
   if ((argc==12 || argc==13) &&
       std::string_view(argv[1])=="owner-common-fenced") {
     std::vector<std::filesystem::path> approvals{

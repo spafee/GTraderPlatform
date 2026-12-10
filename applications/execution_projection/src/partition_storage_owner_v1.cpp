@@ -477,6 +477,9 @@ PartitionStorageSubmitStatusV1 AsyncPartitionStorageOwnerV1::enqueue(
     handoff_pending_=slot.id;
     handoff_kind_=slot.kind;
   }
+  if (route_request && config_.hooks.route_timing)
+    config_.hooks.route_timing(config_.hooks.route_timing_context,slot.kind,slot.id,
+        PartitionRouteTimingStageV1::RequestPublishing);
   request_tail_.store(tail+1,std::memory_order_release);
   if (request.kind==PartitionStorageRequestKindV1::CausalCommand)
     causal_pending_=true;
@@ -1060,12 +1063,31 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                 ems::Gro2WalOpenModeV1::CreateIfMissing :
                 ems::Gro2WalOpenModeV1::RecoverExisting);
       } else {
+        std::function<int(int)> route_sync;
+        if (config_.hooks.route_timing) {
+          route_sync=[this](int fd) noexcept {
+            const auto& hooks=config_.hooks;
+            const auto kind=inflight_kind_.load(std::memory_order_relaxed);
+            const auto id=inflight_id_.load(std::memory_order_relaxed);
+            if (!id || (kind!=PartitionStorageRequestKindV1::RouteReady &&
+                        kind!=PartitionStorageRequestKindV1::RouteClaim))
+              return ::fsync(fd);
+            hooks.route_timing(hooks.route_timing_context,kind,id,
+                PartitionRouteTimingStageV1::WalSyncStarted);
+            const auto result=::fsync(fd);
+            const auto sync_errno=errno;
+            hooks.route_timing(hooks.route_timing_context,kind,id,
+                PartitionRouteTimingStageV1::WalSyncFinished);
+            errno=sync_errno;
+            return result;
+          };
+        }
         route_outbox=std::make_unique<Grc2RouteOutboxV1>(
             wiring.gro2_path,config_.grc2_path,ingress,*anchor,
             *route_reference,*route_decisions,manifest_,registry_,
             config_.mode==PartitionStorageOpenModeV1::CreateNew ?
                 ems::Gro2WalOpenModeV1::CreateIfMissing :
-                ems::Gro2WalOpenModeV1::RecoverExisting);
+                ems::Gro2WalOpenModeV1::RecoverExisting,std::move(route_sync));
       }
       if (!route_outbox->healthy() || !route_outbox->read_recovery_history()) {
         start_status_.store(PartitionStorageStartStatusV1::RouteUnavailable,
@@ -1704,6 +1726,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         continue;
       }
       const auto request=std::move(requests_[head%requests_.size()]);
+      const auto route_timing=
+          request.kind==PartitionStorageRequestKindV1::RouteReady ||
+          request.kind==PartitionStorageRequestKindV1::RouteClaim
+          ? config_.hooks.route_timing : nullptr;
+      if (route_timing)
+        route_timing(config_.hooks.route_timing_context,request.kind,request.id,
+            PartitionRouteTimingStageV1::RequestDequeued);
       inflight_kind_.store(request.kind,std::memory_order_release);
       inflight_id_.store(request.id,std::memory_order_release);
       request_head_.store(head+1,std::memory_order_release);
@@ -1993,6 +2022,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                            done.status==Completion::IngressApplied))
         ingress_handoff_.store(IngressHandoff::Published,std::memory_order_release);
       completions_[completion_tail%completions_.size()]=done;
+      if (route_timing)
+        route_timing(config_.hooks.route_timing_context,request.kind,request.id,
+            PartitionRouteTimingStageV1::CompletionPublishing);
       completion_tail_.store(completion_tail+1,std::memory_order_release);
       if (publish_fill && config_.hooks.fill_completion_enqueued)
         config_.hooks.fill_completion_enqueued->store(true,std::memory_order_release);

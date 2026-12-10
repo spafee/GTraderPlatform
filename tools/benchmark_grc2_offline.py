@@ -25,6 +25,15 @@ SAMPLE = re.compile(
     r"grc2_route_latency_ns "
     + " ".join(rf"{field}=(\d+)" for field in FIELDS)
 )
+ROUTE_HISTORY_FIELDS = (
+    "ready_submit", "ready_queue", "ready_service", "ready_fsync", "ready_observe",
+    "claim_submit", "claim_queue", "claim_service", "claim_fsync", "claim_observe",
+    "backpressure_submit", "batch_ack",
+)
+ROUTE_HISTORY_SAMPLE = re.compile(
+    r"grc2_route_history_ns seed_pairs=(\d+)"
+    + "".join(rf" {field}=(\d+)" for field in ROUTE_HISTORY_FIELDS)
+)
 RISK_PHASES = {
     "fill": (
         "live_fill_enqueue", "live_fill_owner", "live_fill_query",
@@ -47,6 +56,27 @@ def parse_sample(stderr: str) -> dict[str, int]:
     sample = dict(zip(FIELDS, (int(value) for value in match.groups())))
     if not 0 < sample["gateway_only"] <= sample["gateway"]:
         raise ValueError("gateway-only interval must fit within gateway interval")
+    return sample
+
+
+def parse_route_history_sample(stderr: str, expected_pairs: int) -> dict[str, int]:
+    match = ROUTE_HISTORY_SAMPLE.fullmatch(stderr.strip())
+    if match is None or int(match[1]) != expected_pairs:
+        raise ValueError("expected one complete route sample for the requested history")
+    sample = dict(zip(ROUTE_HISTORY_FIELDS, (int(value) for value in match.groups()[1:])))
+    batch = sample["batch_ack"]
+    worker_round_trips = [
+        sum(sample[f"{kind}_{phase}"] for phase in ("queue", "service", "observe"))
+        for kind in ("ready", "claim")
+    ]
+    backpressure = sample["backpressure_submit"]
+    if (batch <= 0 or sample["claim_queue"] < sample["ready_service"] + backpressure
+            or sample["ready_queue"] < sample["claim_submit"] + backpressure
+            or any(sample[f"{kind}_fsync"] > sample[f"{kind}_service"]
+                   for kind in ("ready", "claim"))
+            or max(*worker_round_trips, sample["ready_submit"],
+                   sample["claim_submit"], backpressure) > batch):
+        raise ValueError("phase intervals must respect the paused route batch order")
     return sample
 
 
@@ -74,7 +104,8 @@ def nearest_rank(values: list[int], quantile: float) -> int:
     return ordered[math.ceil(len(ordered) * quantile) - 1]
 
 
-def run_fixture(binary: Path, scenario: str, fixture_args: list[str]) -> dict[str, int]:
+def run_fixture(binary: Path, scenario: str, fixture_args: list[str],
+                history_pairs: int | None = None) -> dict[str, int]:
     environment = dict(os.environ)
     for key in (
         "GTRADER_TRACE_HOT_PATH", "GTRADER_TRACE_HOT_PATH_INJECT_IO",
@@ -83,15 +114,20 @@ def run_fixture(binary: Path, scenario: str, fixture_args: list[str]) -> dict[st
         "GTRADER_GRC2_LATENCY_REPORT", "GTRADER_MEASURE_RISK_OWNER_LATENCY",
     ):
         environment.pop(key, None)
-    measurement = ("GTRADER_GRC2_LATENCY_REPORT" if scenario == "route"
-                   else "GTRADER_MEASURE_RISK_OWNER_LATENCY")
-    environment[measurement] = "1"
+    if scenario == "route-history":
+        fixture_args = ["route-history", str(history_pairs)]
+    else:
+        measurement = ("GTRADER_GRC2_LATENCY_REPORT" if scenario == "route"
+                       else "GTRADER_MEASURE_RISK_OWNER_LATENCY")
+        environment[measurement] = "1"
     result = subprocess.run(
         [str(binary), *fixture_args], env=environment, capture_output=True, text=True,
         check=False, timeout=30,
     )
     if result.returncode != 0:
         raise RuntimeError(f"fixture exit {result.returncode}: {result.stderr[-2000:]}")
+    if scenario == "route-history":
+        return parse_route_history_sample(result.stderr, history_pairs)
     return (parse_sample(result.stderr) if scenario == "route"
             else parse_risk_sample(result.stderr, scenario))
 
@@ -116,20 +152,29 @@ def host_metadata() -> dict[str, object]:
 
 
 def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
-                  fixture_args: list[str] | None = None) -> dict[str, object]:
+                  fixture_args: list[str] | None = None,
+                  history_pairs: int | None = None) -> dict[str, object]:
     if warmup < 0 or runs < 1:
         raise ValueError("warmup must be nonnegative and runs must be positive")
     if not binary.is_file():
         raise ValueError(f"fixture binary does not exist: {binary}")
     arguments = fixture_args or []
-    fields = FIELDS if scenario == "route" else RISK_PHASES[scenario]
+    if scenario == "route-history":
+        if history_pairs is None or not 0 <= history_pairs <= 50_000 or arguments:
+            raise ValueError("route-history requires 0 to 50000 history pairs and no fixture args")
+        fields = ROUTE_HISTORY_FIELDS
+    else:
+        if history_pairs is not None:
+            raise ValueError("history pairs require route-history")
+        fields = FIELDS if scenario == "route" else RISK_PHASES[scenario]
     binary_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     for _ in range(warmup):
-        run_fixture(binary, scenario, arguments)
+        run_fixture(binary, scenario, arguments, history_pairs)
     load_before = os.getloadavg() if hasattr(os, "getloadavg") else None
     cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter_ns()
-    samples = [run_fixture(binary, scenario, arguments) for _ in range(runs)]
+    samples = [run_fixture(binary, scenario, arguments, history_pairs)
+               for _ in range(runs)]
     elapsed_ns = time.perf_counter_ns() - start
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     load_after = os.getloadavg() if hasattr(os, "getloadavg") else None
@@ -158,7 +203,19 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         "latency_ns": latencies,
         "samples_ns": samples,
     }
-    if scenario != "route":
+    if scenario == "route-history":
+        report.update(
+            schema="gtrader-grc2-route-history-benchmark-v1",
+            scenario=scenario,
+            history_pairs=history_pairs,
+            seed_frames=2 * history_pairs,
+            request_slots=2,
+            completion_slots=1,
+            ack_window_equivalent_pairs_per_second=(
+                runs * 1_000_000_000 / sum(sample["batch_ack"] for sample in samples)
+            ),
+        )
+    elif scenario != "route":
         report.update(
             schema="gtrader-grc2-durable-risk-benchmark-v1",
             scenario=scenario,
@@ -171,7 +228,8 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--scenario", choices=["route", *RISK_PHASES], default="route")
+    parser.add_argument("--scenario", choices=["route", "route-history", *RISK_PHASES], default="route")
+    parser.add_argument("--history-pairs", type=int)
     parser.add_argument("--fixture-arg", action="append", default=[])
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--runs", type=int, default=1000)
@@ -182,7 +240,7 @@ def main() -> int:
     temp_path = None
     try:
         report = create_report(args.binary, args.warmup, args.runs,
-                               args.scenario, args.fixture_arg)
+                               args.scenario, args.fixture_arg, args.history_pairs)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=args.output.parent,
