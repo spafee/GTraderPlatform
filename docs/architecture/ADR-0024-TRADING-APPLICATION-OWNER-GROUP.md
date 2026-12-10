@@ -10,7 +10,7 @@ Add an SDK group that runs one ADR-0023 Host on each of its owner
 threads. A controller adds up to 16 owner configurations and controls
 one startup and shutdown cycle. Each owner has a visit budget, a cold
 configuration callback and a bounded owner-side visit callback.
-Application contexts outlive group completion. Loops outlive their
+Application contexts outlive their owner join. Loops outlive their
 own local Host. The group uses fixed registration, partition-key and
 visit arrays.
 
@@ -25,11 +25,12 @@ The group exposes the following API in
   destruction, including after startup abort.
 - `add_owner(visit_budget, callbacks)` assigns the next owner index.
   The controller calls `start()`, `request_stop()`, `finish()`,
-  `state()`, `owner_has_faulted_partition(index)` and `owner_result(index)`
-  on its construction thread.
-- `accepting_submissions()` is an acquire observation of group release
-  for producer threads. Applications use this gate before publishing
-  and binding their existing producer endpoints.
+  `state()`, `request_owner_stop(index)`, `finish_owner(index)`,
+  `owner_has_faulted_partition(index)` and `owner_result(index)` on its
+  construction thread.
+- Producers use `owner_accepting_submissions(index)` before binding or
+  submitting through an owner endpoint. `accepting_submissions()`
+  reports whether the released group has any owner still accepting.
 
 The owning application builds thread-affine components in the
 configuration callback and registers loops using the existing Host API.
@@ -71,21 +72,31 @@ The flag records whether any partition on that owner has produced a faulted
 visit. It stays set through shutdown. Healthy partitions keep making progress
 under the existing per-partition admission rules.
 
-The controller closes the group gate and requests stop through a shared
-atomic transition. An earlier true observation can race with stop. Each
-owner closes local admission, continues draining and waits for producer
-quiescence, including producers released but still binding or submitting.
-The group `finish()` returns Pending while any owner is draining or
-waiting for producers. After every owner finishes, the controller joins
-all threads and exposes the terminal status per owner. A group with any
-faulted owner returns PartitionFaulted. Destroy the group after joining.
+The controller clears one owner's admission with `request_owner_stop(index)`
+or closes every owner with `request_stop()`. An earlier true observation can
+race with stop. Each affected owner closes local admission, continues
+draining and waits for producer quiescence, including producers released
+but still binding or submitting. Cleanup and configuration release run on
+that owner.
+
+`finish_owner(index)` returns Pending while that owner still has work,
+an attached producer or pending cleanup. Once those steps finish, the
+controller joins the thread and can inspect `owner_result(index)`.
+Healthy peers can continue independently. Group `finish()` waits for all
+owners and joins any remaining threads after the group stop request.
+Its result includes faults from owners joined earlier. Destroy the group
+after joining its threads.
 
 ## Verification
 
 Use actual owner threads for global duplicate detection, delayed group
 release, second-owner preparation failure and rollback, fault isolation,
-and producer-quiescence shutdown. Exercise the group with Strategy and
-causal Execution on different owner threads through the installed SDK.
+independent owner drain and producer-quiescence shutdown. Exercise the group
+with Strategy and causal Execution on different owner threads through the
+installed SDK.
+Join the Strategy owner following a journal fault. Verify that Execution
+still accepts work, completes a pending storage command during its own
+drain, and recovers the durable fill after restart.
 Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
 The [offline load procedure](../verification/2026-12-06-trading-host-group-load.md)
