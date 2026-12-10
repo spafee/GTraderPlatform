@@ -137,6 +137,11 @@ In the restart scenario, reload the Strategy journal under a fresh owner
 after the Execution owner has queued a command with paused storage. Replay the
 first Strategy decision without growing the journal, then complete the
 previously unresolved quote once. Verify the old producer ticket is closed.
+Restart Execution within the same group while Strategy retains its original
+owner and ticket. Withhold the GRO2 path during the first attempt and confirm
+recovery rejects it. Restore the journal, replay the earlier fill and stale
+command against unchanged Ingress, GRC2, and GRO2 bytes, then record one new
+simulated fill and recover both fills from the resulting journals.
 Preserve durable replay, economy, Gateway and existing syscall trace
 assertions. This design uses an in-process, fixed partition assignment.
 The [offline load procedure](../verification/2026-12-06-trading-host-group-load.md)
