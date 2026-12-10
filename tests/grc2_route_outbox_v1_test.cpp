@@ -120,6 +120,35 @@ std::optional<T> wait_for(Poll&& poll,bool yield=true) {
     if (yield) std::this_thread::yield();
   return value;
 }
+
+void kill_at_child_witness(pid_t child,int reader,std::uint8_t expected) {
+  struct pollfd ready{reader,POLLIN,0};
+  using Clock=std::chrono::steady_clock;
+  const auto deadline=Clock::now()+std::chrono::seconds(10);
+  bool readable=false;
+  for (;;) {
+    const auto remaining=std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now());
+    if (remaining.count()<=0) break;
+    const auto observed=::poll(&ready,1,static_cast<int>(remaining.count()));
+    if (observed<0 && errno==EINTR) continue;
+    readable=observed==1 && (ready.revents&POLLIN);
+    break;
+  }
+  ssize_t bytes{};
+  std::uint8_t witness{};
+  if (readable) {
+    do { bytes=::read(reader,&witness,1); } while (bytes<0 && errno==EINTR);
+  }
+  const auto closed=::close(reader);
+  const auto killed=::kill(child,SIGKILL);
+  int status{};
+  pid_t reaped{};
+  do { reaped=::waitpid(child,&status,0); } while (reaped<0 && errno==EINTR);
+  assert(bytes==1 && witness==expected && "child did not reach the selected crash boundary");
+  assert(closed==0 && killed==0 && reaped==child &&
+         WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+}
+
 std::uint32_t frame_crc(const std::uint8_t* data,std::size_t size) {
   std::uint32_t result=0xffffffffU;
   for (std::size_t i=0;i<size;++i) {
@@ -243,7 +272,7 @@ void trade_report_wire_bytes() {
 enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
-  OwnerGroupLoad,OwnerGroupLoadPaused,
+  OwnerGroupLoad,OwnerGroupLoadPaused,OwnerGroupProcessCrash,
   OwnerGroup,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
@@ -756,6 +785,12 @@ public:
   }
 };
 
+struct HostGroupCrashCut {
+  static constexpr std::uint8_t kWitness=0x6b;
+  int writer;
+  std::atomic<bool> execution_pending{},second_quote_recorded{};
+};
+
 void owner_group_cross_domain_flow(
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
@@ -765,7 +800,7 @@ void owner_group_cross_domain_flow(
     const strategy_sim::NormalizedTopOfBookV1& quote,
     const std::filesystem::path& decision_path,const HostedStoragePause& pause,
     strategy_sim::StrategyQuoteEventLoopV1* cold_strategy=nullptr,
-    bool measure_paused_load=false) {
+    bool measure_paused_load=false,HostGroupCrashCut* crash=nullptr) {
   using namespace execution_projection;
   using Status=runtime::TradingApplicationStatusV1;
   using Exit=runtime::TradingApplicationExitV1;
@@ -797,6 +832,7 @@ void owner_group_cross_domain_flow(
     std::atomic<bool> fill_completed{},producer_detached{},awaiting_producer{};
     GroupOwnerTraceWindow* trace{};
     test::HostGroupLoad* load{};
+    HostGroupCrashCut* crash{};
     std::size_t round{};
   } execution{storage,gateway,config,executor,source,commands};
   struct StrategyOwner {
@@ -810,16 +846,19 @@ void owner_group_cross_domain_flow(
     GroupOwnerTraceWindow* trace{};
     strategy_sim::StrategyQuoteEventLoopV1* cold{};
     test::HostGroupLoad* load{};
+    HostGroupCrashCut* crash{};
     std::size_t round{};
     bool cold_drained{};
   } peer{strategy,{quote.source.tenant,quote.source.partition}};
   execution.load=measurement;
+  execution.crash=crash;
   peer.load=measurement;
+  peer.crash=crash;
   peer.cold=cold_strategy;
 
   std::optional<GroupOwnerTraceWindow> trace;
   if (const auto* selected=std::getenv("GTRADER_TRACE_HOST_GROUP_OWNER");
-      !measurement && selected && std::getenv("GTRADER_TRACE_HOT_PATH")) {
+      !measurement && !crash && selected && std::getenv("GTRADER_TRACE_HOT_PATH")) {
     if (std::string_view(selected)=="execution") {
       execution.trace=&trace.emplace(TraceWindowKind::HostGroupExecution);
     } else {
@@ -900,6 +939,8 @@ void owner_group_cross_domain_flow(
             owner.load->execution_backpressured.store(true,std::memory_order_release);
         }
         const auto count=owner.loop->completed_commands();
+        if (owner.crash && count==1 && owner.gate->pending())
+          owner.crash->execution_pending.store(true,std::memory_order_release);
         if (count==owner.completions) return;
         assert(count==owner.completions+1 && count<=owner.commands.size());
         owner.completions=count;
@@ -980,6 +1021,9 @@ void owner_group_cross_domain_flow(
           if (owner.completions==1) {
             assert(done->durability==Durability::Recorded && done->decision.intent);
             owner.recorded.store(true,std::memory_order_release);
+          } else if (owner.crash) {
+            assert(owner.completions==2 && done->durability==Durability::Recorded);
+            owner.crash->second_quote_recorded.store(true,std::memory_order_release);
           } else {
             assert(owner.completions==2 && done->durability==Durability::Unresolved &&
                    done->decision.reason==strategy_sim::QuoteDecisionReasonV1::JournalUnavailable);
@@ -1088,14 +1132,33 @@ void owner_group_cross_domain_flow(
   await(peer.recorded);
   if (peer.trace) peer.trace->close();
 
-  // Remove the path authority before evaluation, leaving the first durable frame intact.
-  auto displaced=decision_path;
-  displaced+=".displaced";
-  std::filesystem::rename(decision_path,displaced);
   auto next_quote=quote;
   ++next_quote.sequence;
   ++next_quote.exchange_time_ns;
   ++next_quote.receive_time_ns;
+  if (crash) {
+    assert(execution.loop->try_submit(commands.front().event)==Submit::Accepted);
+    await(execution.fill_completed);
+    pause.requested.store(true,std::memory_order_release);
+    await(pause.observed);
+    assert(execution.loop->try_submit(commands.back().event)==Submit::Accepted);
+    await(crash->execution_pending);
+    assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
+    await(crash->second_quote_recorded);
+    // Notify the parent while the group is live and storage still holds command two.
+    // The controller blocks here until SIGKILL. There is no shutdown or drain.
+    assert(pause.observed.load(std::memory_order_acquire));
+    const auto witness=HostGroupCrashCut::kWitness;
+    ssize_t bytes{};
+    do { bytes=::write(crash->writer,&witness,1); } while (bytes<0 && errno==EINTR);
+    assert(bytes==1);
+    for (;;) ::pause();
+  }
+
+  // Remove the path authority before evaluation, leaving the first durable frame intact.
+  auto displaced=decision_path;
+  displaced+=".displaced";
+  std::filesystem::rename(decision_path,displaced);
   assert(strategy.try_submit(next_quote,106)==Submit::Accepted);
   await(peer.faulted);
   peer.producer_detached.store(true,std::memory_order_release);
@@ -1131,6 +1194,8 @@ void owner_group_cross_domain_flow(
   std::filesystem::rename(displaced,decision_path);
 }
 
+enum class RestartCommandCut { BothCompleted,SecondPending };
+
 std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
@@ -1138,7 +1203,8 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     std::span<const execution_projection::CausalSimulationCommandV1> hosted_commands={},
     std::uint64_t hosted_initial_cut=2,std::int64_t hosted_initial_position=4,
     bool remove_retained_cut_before_activation=false,
-    std::filesystem::path displace_before_activation={}) {
+    std::filesystem::path displace_before_activation={},
+    RestartCommandCut cut=RestartCommandCut::BothCompleted) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -1274,9 +1340,11 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       const auto& result=execution.last_completion();
       assert(result && result->event_id==command.event.event_id);
       if (command.event.producer_sequence<=2) {
-        const auto expected=command.event.producer_sequence==1 ?
+        const bool first=command.event.producer_sequence==1;
+        const auto expected=first ?
             trading_sim::RiskOmsStatusV1::Applied : trading_sim::RiskOmsStatusV1::StaleRevision;
-        assert(result->replayed && !result->fill && claims.pending()==0 &&
+        const bool expect_replay=first || cut==RestartCommandCut::BothCompleted;
+        assert(result->replayed==expect_replay && !result->fill && claims.pending()==0 &&
                result->business.status==expected && !gateway.try_poll() &&
                state.position_lots(1,10,99)==hosted_initial_position &&
                state.reserved_lots({1,10,99})==(hosted_initial_cut==1 ? 4 : 0) &&
@@ -2525,7 +2593,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool early_producer=scenario==WorkerFlow::OwnerHostedEarlyProducer;
   const bool owner_group_load_paused=scenario==WorkerFlow::OwnerGroupLoadPaused;
   const bool owner_group_load=owner_group_load_paused || scenario==WorkerFlow::OwnerGroupLoad;
-  const bool owner_group=owner_group_load || scenario==WorkerFlow::OwnerGroup;
+  const bool owner_group_crash=scenario==WorkerFlow::OwnerGroupProcessCrash;
+  const bool owner_group=owner_group_load || owner_group_crash || scenario==WorkerFlow::OwnerGroup;
   const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer ||
                     hosted_backpressure || execution_fault;
   ems::GatewayClaimQueueV1 claims(1);
@@ -2634,7 +2703,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             {1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100},
         CausalSimulationCommandV1{{302,1,7,20,2,302,202,1},
             {2,12,*candidate_c.decision.intent,903,2,803},87,1,31,703,603,4,100}};
-    {
+    const auto run_owners=[&](HostGroupCrashCut* crash) {
       strategy_sim::StrategyQuoteEventLoopV1 peer(peer_path,peer_config,
           config.route->reference_path,strategy_sim::DecisionJournalOpenModeV1::CreateNew,
           reference_cut,2);
@@ -2644,27 +2713,62 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
       owner_group_cross_domain_flow(storage,gateway,config,commands,
           peer,peer_quote,peer_path,{pause_worker,pause_observed},cold ? &*cold : nullptr,
-          owner_group_load_paused);
+          owner_group_load_paused,crash);
+    };
+    if (owner_group_crash) {
+      // Setup workers are stopped above. The child creates all Host workers
+      // after the fork and holds the writer endpoints until the parent kills it.
+      int witness_pipe[2]{};
+      assert(::pipe(witness_pipe)==0);
+      const auto child=::fork();
+      assert(child>=0);
+      if (child==0) {
+        assert(::close(witness_pipe[0])==0);
+        HostGroupCrashCut cut{witness_pipe[1]};
+        run_owners(&cut);
+        ::_exit(2);
+      }
+      assert(::close(witness_pipe[1])==0);
+      kill_at_child_witness(child,witness_pipe[0],HostGroupCrashCut::kWitness);
+    } else {
+      run_owners(nullptr);
     }
     const auto check_quote_prefix=[&](const auto& path,const auto& config_for_partition,
         std::size_t expected) {
-      const strategy_sim::DurableQuoteDecisionV1 reopened(path,config_for_partition,
+      strategy_sim::DurableQuoteDecisionV1 reopened(path,config_for_partition,
           config.route->reference_path,strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,
           reference_cut);
       const auto records=reopened.verified_prefix();
       assert(records && records->size()==expected);
+      const auto bytes=std::filesystem::file_size(path);
       auto next=quote;
       next.source=config_for_partition.source;
       for (std::size_t i=0;i<expected;++i) {
-        assert((*records)[i].quote==next && (*records)[i].evaluation_time_ns==105+i);
+        const auto& saved=(*records)[i];
+        assert(saved.quote==next && saved.evaluation_time_ns==105+i);
+        if (owner_group_crash) {
+          using Decision=strategy_sim::QuoteDecisionStatusV1;
+          const auto replay=reopened.evaluate(next,105+i);
+          assert(replay.status==(saved.decision.intent ? Decision::ReplayCandidate :
+                                                       Decision::ReplayNoSignal));
+          assert(replay.reason==saved.decision.reason &&
+                 replay.intent.has_value()==saved.decision.intent.has_value());
+          if (saved.decision.intent)
+            assert(replay.intent->intent_id==saved.decision.intent->intent_id &&
+                   replay.intent->limit_price_ticks==saved.decision.intent->limit_price_ticks &&
+                   replay.intent->open_quantity_lots==saved.decision.intent->open_quantity_lots);
+        }
         ++next.sequence;
         ++next.exchange_time_ns;
         ++next.receive_time_ns;
       }
+      assert(std::filesystem::file_size(path)==bytes);
     };
     if (owner_group_load) {
       check_quote_prefix(peer_path,peer_config,test::HostGroupLoad::kHotCount);
       check_quote_prefix(cold_path,cold_config,test::HostGroupLoad::kColdCount);
+    } else if (owner_group_crash) {
+      check_quote_prefix(peer_path,peer_config,2);
     } else {
       const strategy_sim::DurableQuoteDecisionV1 reopened(peer_path,peer_config,
           config.route->reference_path,
@@ -2674,8 +2778,20 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              records->front().evaluation_time_ns==105 &&
              records->front().decision.intent);
     }
-    const auto replay_commands=owner_group_load ?
+    const auto replay_commands=(owner_group_load || owner_group_crash) ?
         std::span<const CausalSimulationCommandV1>(commands) : std::span<const CausalSimulationCommandV1>{};
+    const auto read_routes=[&] {
+      std::ifstream input(config.route->gro2_path,std::ios::binary);
+      assert(input);
+      return std::vector<char>(std::istreambuf_iterator<char>(input),{});
+    };
+    const auto routes_before=owner_group_crash ? read_routes() : std::vector<char>{};
+    if (owner_group_crash) {
+      assert(!routes_before.empty());
+      const auto resumed=recover_settlement_snapshot(config,registry,*manifest,2,
+          replay_commands,2,4,false,{},RestartCommandCut::SecondPending);
+      assert(resumed && resumed->source_cut().sequence==2 && resumed->fills().size()==1);
+    }
     const auto recovered=recover_settlement_snapshot(config,registry,*manifest,2,replay_commands);
     assert(recovered && recovered->source_cut().sequence==2 &&
            recovered->positions().size()==1 && recovered->fills().size()==1);
@@ -2687,6 +2803,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
            fill.route.gro2.ready.fields[0]==86 &&
            fill.route.gro2.unknown.fields[0]==86 &&
            fill.route.decision.intent.intent_id==candidate.decision.intent->intent_id);
+    if (owner_group_crash) assert(read_routes()==routes_before);
     std::filesystem::remove_all(dir);
     return;
   }
@@ -4949,6 +5066,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerHosted);
     } else if (scenario=="owner-loop-group") {
       worker_economic_route_flow(WorkerFlow::OwnerGroup);
+    } else if (scenario=="owner-loop-group-process-crash") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrash);
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {
       worker_economic_route_flow(scenario=="owner-loop-group-load" ?
           WorkerFlow::OwnerGroupLoad : WorkerFlow::OwnerGroupLoadPaused);
@@ -5367,34 +5486,7 @@ int main(int argc,char** argv) {
     ::_exit(2); // The parent must kill before publication.
   }
   assert(::close(durable_pipe[1])==0);
-  struct pollfd durable_ready{durable_pipe[0],POLLIN,0};
-  const auto durable_deadline=std::chrono::steady_clock::now()+
-      std::chrono::seconds(10);
-  int observed{};
-  for (;;) {
-    const auto remaining=std::chrono::duration_cast<
-        std::chrono::milliseconds>(durable_deadline-
-                                   std::chrono::steady_clock::now()).count();
-    if (remaining<=0) break;
-    observed=::poll(&durable_ready,1,static_cast<int>(remaining));
-    if (observed>=0 || errno!=EINTR) break;
-  }
-  if (observed!=1 || !(durable_ready.revents&POLLIN)) {
-    ::kill(child,SIGKILL);
-    int ignored{};
-    while (::waitpid(child,&ignored,0)<0 && errno==EINTR) {}
-    assert(false && "child did not reach durable Unknown before publication");
-  }
-  std::uint8_t durable{};
-  assert(::read(durable_pipe[0],&durable,1)==1 && durable==0x5a);
-  assert(::close(durable_pipe[0])==0);
-  assert(::kill(child,SIGKILL)==0);
-  int child_status{};
-  pid_t reaped{};
-  do { reaped=::waitpid(child,&child_status,0); }
-  while (reaped<0 && errno==EINTR);
-  assert(reaped==child && WIFSIGNALED(child_status) &&
-         WTERMSIG(child_status)==SIGKILL);
+  kill_at_child_witness(child,durable_pipe[0],0x5a);
   {
     ems::Gro2WalV1 killed_recovered(
         killed_gro2_path,ems::Gro2WalOpenModeV1::RecoverExisting);
