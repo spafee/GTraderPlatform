@@ -53,7 +53,7 @@ jobs:
             gtrader_grc2_route_outbox_v1_test gtrader_fenced_ingress_simulation_v1_test \
             gtrader_simulated_epoch_fence_v1_test
           ctest --test-dir build-runtime-consumer \
-            -R '^(strategy_quote_event_loop_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
+            -R '^(strategy_quote_event_loop_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py
@@ -88,6 +88,15 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' scheduled-injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --scheduled
+      - name: Trace Trading Application Host poll
+        if: runner.os == 'Linux'
+        run: |
+          if python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --hosted --inject > hosted-injected-trace.log 2>&1; then
+            cat hosted-injected-trace.log
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window scheduled_causal_tick.*open(at|at2)?\(.*"/dev/null"' hosted-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --hosted
       - name: Trace migrated bridge owner window
         if: runner.os == 'Linux'
         run: |

@@ -4,8 +4,10 @@
 #include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
+#include <gtrader/runtime/trading_application_host_v1.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -46,6 +48,16 @@ struct CausalSimulationUnresolvedV1 {
   CausalSimulationStageV1 stage;
 };
 
+struct CausalExecutionHostCallbacksV1 {
+  void* context{};
+  // Start and bind the Gateway, then initialize or recover storage and gate.
+  bool (*prepare_workers)(void*) noexcept{};
+  bool (*producer_quiesced)(void*) noexcept{};
+  void (*report_stop)(void*,runtime::TradingApplicationExitV1,
+      std::optional<CausalSimulationUnresolvedV1>) noexcept{};
+  std::chrono::milliseconds source_bootstrap_timeout{};
+};
+
 // In a fresh offline partition the supplied source event establishes the
 // first non-economic cut. After CausalRecoveryV1 has restored an existing
 // source cut, pass std::nullopt to continue from the restored cut.
@@ -80,6 +92,7 @@ class OwnerCausalExecutionLoopV1 {
   CausalSimulationCompletionV1 current_{};
   std::optional<CausalSimulationCompletionV1> last_completion_;
   std::size_t completed_commands_{};
+  CausalExecutionHostCallbacksV1 hosted_{};
 
   [[nodiscard]] const CausalSimulationCommandV1* find(
       const runtime::EventEnvelopeV1& event) const noexcept;
@@ -96,6 +109,7 @@ class OwnerCausalExecutionLoopV1 {
   [[nodiscard]] runtime::CompletionPollStatusV1 advance() noexcept;
   [[nodiscard]] runtime::CompletionPollStatusV1 collect_storage() noexcept;
   [[nodiscard]] runtime::CompletionPollStatusV1 take_gateway() noexcept;
+  [[nodiscard]] bool prepare_hosted() noexcept;
   void finish() noexcept;
 
 public:
@@ -110,6 +124,12 @@ public:
   // Bind the execution owner and its dependencies before borrowing its loop.
   [[nodiscard]] runtime::PartitionSchedulerStatusV1 register_with(
       runtime::InMemoryPartitionSchedulerV1& scheduler) noexcept;
+  // One registration per adapter. Worker lifetime belongs to the host once
+  // preparation is called. Publish
+  // the command producer only after the host reaches Running.
+  [[nodiscard]] runtime::TradingApplicationStatusV1 register_with(
+      runtime::TradingApplicationHostV1& host,
+      CausalExecutionHostCallbacksV1 callbacks) noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const runtime::EventEnvelopeV1& event) noexcept;
   // Keep ticking through Stopped before joining borrowed workers.
