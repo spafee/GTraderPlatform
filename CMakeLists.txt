@@ -450,6 +450,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted)
   add_test(NAME trading_application_host_early_producer_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-early-producer)
+  add_test(NAME trading_application_host_backpressure_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-backpressure)
   add_test(NAME trading_application_host_execution_fault_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-execution-fault)
   add_test(NAME owner_causal_execution_loop_revoked_ingress_v1
@@ -744,8 +746,6 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
-  add_executable(gtrader_gro2_prefix_cost tools/gro2_prefix_cost.cpp)
-  target_link_libraries(gtrader_gro2_prefix_cost PRIVATE gtrader_ems_sim)
   add_executable(gtrader_durable_grc1_route_outbox_v1_test
     tests/durable_grc1_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_durable_grc1_route_outbox_v1_test PRIVATE
