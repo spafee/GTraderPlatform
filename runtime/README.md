@@ -76,7 +76,10 @@ Applications consume completions on their owner threads and confirm
 producer quiescence before cleanup. The controller can stop and join a
 single owner through `request_owner_stop(index)` and `finish_owner(index)`
 while peers keep running. The terminal `owner_result(index)` is available
-after that owner's join.
+after that owner's join. The controller can restart that index with fresh
+callbacks for the same partitions. Producers for a restarted owner use
+`owner_submission_ticket(index)` from the controller and check
+`owner_accepting_submissions(ticket)` before using their new endpoints.
 
 The queue is volatile. Keep its producer and consumer bound to their
 respective threads and stop both before destroying it. The partition owner
