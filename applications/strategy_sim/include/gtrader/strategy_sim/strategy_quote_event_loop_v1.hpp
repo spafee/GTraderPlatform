@@ -3,6 +3,7 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/message_wire_v1.hpp>
+#include <gtrader/runtime/trading_application_host_v1.hpp>
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_plugin_decision_v1.hpp>
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
@@ -85,6 +86,13 @@ struct StrategyQuoteUnresolvedV1 {
   std::uint64_t first{},last{};
 };
 
+struct StrategyQuoteHostCallbacksV1 {
+  void* context{};
+  bool (*producer_quiesced)(void*) noexcept{};
+  void (*report_stop)(void*,runtime::TradingApplicationExitV1,
+      std::optional<StrategyQuoteUnresolvedV1>) noexcept{};
+};
+
 // One producer, one partition owner, one QD1 writer thread. Serialize
 // lifecycle calls. Start completes recovery before endpoint binding.
 // Quiesce both endpoints before stop or destruction. The immutable recovered
@@ -122,6 +130,7 @@ class StrategyQuoteEventLoopV1 {
   std::thread::id producer_,owner_;
   std::uint64_t accepted_{},in_flight_{},observed_{};
   std::optional<StrategyQuoteCompletionV1> output_;
+  StrategyQuoteHostCallbacksV1 hosted_{};
 
   static runtime::PartitionPrepareStatusV2 prepare(
       void* context,const runtime::EventEnvelopeV1& event) noexcept;
@@ -164,6 +173,12 @@ public:
   // Keep the Strategy loop alive until the scheduler has detached it.
   [[nodiscard]] runtime::PartitionSchedulerStatusV1 register_with(
       runtime::InMemoryPartitionSchedulerV1& scheduler) noexcept;
+  // One registration per adapter. The host starts the worker and binds its
+  // owner. Bind the producer only
+  // after host startup and keep both the loop and callbacks alive until finish.
+  [[nodiscard]] runtime::TradingApplicationStatusV1 register_with(
+      runtime::TradingApplicationHostV1& host,
+      StrategyQuoteHostCallbacksV1 callbacks) noexcept;
   [[nodiscard]] runtime::PartitionSubmitStatusV1 try_submit(
       const NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns) noexcept;
