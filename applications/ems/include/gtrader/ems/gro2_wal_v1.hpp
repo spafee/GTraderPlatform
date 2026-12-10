@@ -96,6 +96,16 @@ struct Gro2ContinuationCutV1 {
   Gro2PrefixCutV1 active{};
 };
 
+// The non-reentrant retention callback returns success only after durably
+// retaining the cut independently of the active segment. Its store must
+// enforce monotonicity, accept a repeat of the current cut and provide
+// the latest cut at the next startup.
+struct Gro2ContinuationWriterV1 {
+  Gro2WriterRetirementV1 retirement;
+  Gro2ContinuationCutV1 committed;
+  std::function<bool(const Gro2ContinuationCutV1&)> retain;
+};
+
 // Exclusive local lock on the original WAL. Each lease belongs to the
 // acquiring process. A forked child cannot use the lease, but its inherited
 // descriptor can keep the lock until it closes the descriptor or exits.
@@ -138,6 +148,7 @@ class Gro2WalV1 {
   std::vector<std::uint8_t> journal_bytes_;
   std::function<int(int)> sync_;
   std::function<ssize_t(int,const void*,std::size_t)> write_;
+  std::function<bool(const Gro2ContinuationCutV1&)> retain_cut_;
   std::unique_ptr<ActiveContinuation> continuation_;
   Gro2WalV1(const Gro2WriterRetirementV1& retirement,Gro2WalOpenModeV1 mode,
       const Gro2ContinuationCutV1* cutoff,std::function<int(int)> sync,
@@ -149,6 +160,7 @@ class Gro2WalV1 {
   [[nodiscard]] bool continuation_history_matches() const;
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
+  [[nodiscard]] bool retain_current_cut() noexcept;
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
@@ -189,6 +201,9 @@ public:
   explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
       const Gro2ContinuationCutV1& cutoff,std::function<int(int)> sync={},
       std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Require durable retention of the current active cut before admission
+  // and before returning success from an append.
+  explicit Gro2WalV1(Gro2ContinuationWriterV1 continuation);
   ~Gro2WalV1();
   Gro2WalV1(const Gro2WalV1&)=delete;
   Gro2WalV1& operator=(const Gro2WalV1&)=delete;

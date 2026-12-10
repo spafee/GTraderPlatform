@@ -112,6 +112,15 @@ public:
       std::function<int(int)> sync={},
       std::atomic<bool>* pause_before_gateway_publish=nullptr,
       std::atomic<bool>* entered_before_gateway_publish=nullptr);
+  // Offline adapter for a continuation with a trusted persisted active cut.
+  Grc2RouteOutboxV1(ems::Gro2ContinuationWriterV1 continuation,
+      std::filesystem::path grc2_path,
+      execution::ExecutionIngressJournal& ingress,
+      trading_sim::Grc2TransitionAnchorV1& anchor,
+      const market_reference::TrustedMarketReferenceCutV1& reference,
+      const strategy_sim::DurableQuoteDecisionV1& decisions,
+      const execution_flow::DurableSourceManifestV1& manifest,
+      const execution_flow::DurableIngressSourceRegistry& registry);
   // GRO2 with candidate proofs supplied by the active QD1 writer.
   Grc2RouteOutboxV1(std::filesystem::path gro2_path,
       std::filesystem::path grc2_path,

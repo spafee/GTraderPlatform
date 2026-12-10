@@ -122,6 +122,18 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
      entered_before_gateway_publish_(entered_before_gateway_publish) {}
 
 Grc2RouteOutboxV1::Grc2RouteOutboxV1(
+    ems::Gro2ContinuationWriterV1 continuation,std::filesystem::path grc2_path,
+    execution::ExecutionIngressJournal& ingress,
+    trading_sim::Grc2TransitionAnchorV1& anchor,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry)
+    :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
+     reference_(reference),decisions_(&decisions),manifest_(manifest),
+     registry_(registry),wal_(std::move(continuation)) {}
+
+Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     std::filesystem::path gro2_path,std::filesystem::path grc2_path,
     execution::ExecutionIngressJournal& ingress,
     trading_sim::Grc2TransitionAnchorV1& anchor,

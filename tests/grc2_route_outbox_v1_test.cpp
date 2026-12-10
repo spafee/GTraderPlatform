@@ -25,6 +25,7 @@
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
+#include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/source_bound_unix_receiver_v1.hpp>
 
 #ifdef NDEBUG
@@ -4812,6 +4813,158 @@ int main(int argc,char** argv) {
       claims,2,&pause_gateway,nullptr,nullptr,31);
   assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(gateway.bind_response_owner() && claims.bind_producer());
+  {
+    constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
+    enum class Failure { None,ReadyRetention,UnknownRetention,PublicationAuthority };
+    const auto verify_continuation_claim=[&](const std::filesystem::path& root,
+                                              Failure failure) {
+      assert(std::filesystem::create_directory(root));
+      const auto original=root/"routes.gro2";
+      std::optional<ems::Gro2WriterRetirementV1> retirement;
+      {
+        ems::Gro2WalV1 seed(original);
+        assert(seed.append_ready(*outbox.ready(86))==ems::Gro2ReadyStatusV1::Appended);
+        const auto prefix=ems::publish_gro2_prefix_checkpoint_v1(root/"cut.g2p",seed);
+        if (!prefix) {
+          const std::array<std::uint8_t,1> probe{1};
+          std::array<std::uint8_t,32> digest;
+          assert(!runtime::plugin_sha256_bytes_v1(probe,digest));
+          return;
+        }
+        const auto archive=ems::publish_gro2_segment_archive_v1(
+            root/"history",2,*prefix,seed);
+        assert(archive);
+        const auto frozen=ems::publish_gro2_split_snapshot_v1(
+            root/"frozen.gro2",*archive,seed);
+        assert(frozen);
+        retirement=ems::retire_gro2_writer_v1(*frozen,seed);
+        assert(retirement);
+      }
+      std::optional<ems::Gro2ContinuationCutV1> committed;
+      {
+        ems::Gro2WalV1 bootstrap(*retirement,ems::Gro2WalOpenModeV1::CreateNew);
+        committed=bootstrap.capture_continuation_cut();
+        assert(committed && committed->active.byte_cut==0);
+      }
+      // A fixture-only store reloaded by the replacement adapter.
+      static_assert(std::is_trivially_copyable_v<ems::Gro2ContinuationCutV1>);
+      auto retained_path=root;
+      retained_path+=".retained-cut";
+      int retained_fd=::open(retained_path.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+      const auto persist=[&](const ems::Gro2ContinuationCutV1& cut) {
+        assert(retained_fd>=0 &&
+               ::pwrite(retained_fd,&cut,sizeof(cut),0)==static_cast<ssize_t>(sizeof(cut)) &&
+               ::fsync(retained_fd)==0);
+      };
+      persist(*committed);
+      const int parent_fd=::open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+      assert(parent_fd>=0 && ::fsync(parent_fd)==0 && ::close(parent_fd)==0);
+      ems::GatewayClaimQueueV1 continuation_claims(1);
+      std::atomic<bool> pause{true};
+      gateway_sim::AsyncSimulatedGatewayV1 continuation_gateway(
+          continuation_claims,2,&pause,nullptr,nullptr,31);
+      assert(continuation_gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
+      assert(continuation_gateway.bind_response_owner() && continuation_claims.bind_producer());
+      {
+        execution_projection::Grc2RouteOutboxV1 missing_provider(
+            ems::Gro2ContinuationWriterV1{*retirement,*committed,{}},
+            grc2_path,active_ingress,anchor,*recovered_reference,recovered_decisions,
+            *manifest,registry);
+        assert(!missing_provider.healthy() &&
+               missing_provider.claim_fresh(86,*admitted.route_permit,1,31,
+                   continuation_claims)==ems::Gro2ClaimStatusV1::IoError &&
+               continuation_claims.pending()==0);
+      }
+      bool saw_unknown_cut=false;
+      const auto retain=[&](const ems::Gro2ContinuationCutV1& cut) {
+        assert(continuation_claims.pending()==0);
+        if (cut.active.byte_cut==frame_bytes && failure==Failure::ReadyRetention)
+          return false;
+        if (cut.active.byte_cut==2*frame_bytes) {
+          saw_unknown_cut=true;
+          if (failure==Failure::UnknownRetention) return false;
+        }
+        persist(cut);
+        committed=cut;
+        return true;
+      };
+      const bool ready_failure=failure==Failure::ReadyRetention;
+      {
+        execution_projection::Grc2RouteOutboxV1 successor(
+            ems::Gro2ContinuationWriterV1{*retirement,*committed,retain},
+            grc2_path,active_ingress,anchor,*recovered_reference,recovered_decisions,
+            *manifest,registry);
+        assert(successor.healthy() && successor.unknown(86)==false);
+        const auto ready=successor.enqueue_ready(87,*admitted_c.route_permit,2,31);
+        if (ready_failure) {
+          assert(ready==ems::Gro2ReadyStatusV1::IoError && !successor.healthy() &&
+                 committed->active.byte_cut==0 && continuation_claims.pending()==0);
+        } else {
+          assert(ready==ems::Gro2ReadyStatusV1::Appended &&
+                 committed->active.byte_cut==frame_bytes);
+          assert(successor.claim_fresh(86,*admitted.route_permit,1,32,continuation_claims)==
+                 ems::Gro2ClaimStatusV1::Unavailable && !saw_unknown_cut);
+          bool verified_authority=false;
+          const auto verify_authority=[&] {
+            verified_authority=true;
+            assert(committed->active.byte_cut==2*frame_bytes &&
+                   successor.unknown(86)==true && continuation_claims.pending()==0);
+            return failure!=Failure::PublicationAuthority;
+          };
+          const auto result=successor.claim_fresh(
+              86,*admitted.route_permit,1,31,continuation_claims,verify_authority);
+          assert(saw_unknown_cut);
+          if (failure==Failure::UnknownRetention) {
+            assert(result==ems::Gro2ClaimStatusV1::IoError && !successor.healthy() &&
+                   continuation_claims.pending()==0 && !verified_authority &&
+                   committed->active.byte_cut==frame_bytes);
+          } else if (failure==Failure::PublicationAuthority) {
+            assert(result==ems::Gro2ClaimStatusV1::Unavailable && verified_authority &&
+                   continuation_claims.pending()==0);
+          } else {
+            assert(result==ems::Gro2ClaimStatusV1::Claimed && verified_authority &&
+                   continuation_claims.pending()==1);
+            pause.store(false,std::memory_order_release);
+            const auto sent=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+                [&] { return continuation_gateway.try_poll(); });
+            assert(sent && sent->plan.plan_id==86 &&
+                   sent->plan.expected_venue_session_id==31);
+          }
+        }
+      }
+      failure=Failure::None;
+      const auto expected_bytes=committed->active.byte_cut;
+      assert(::close(retained_fd)==0);
+      retained_fd=::open(retained_path.c_str(),O_RDWR|O_CLOEXEC);
+      committed.emplace();
+      assert(retained_fd>=0 &&
+             ::pread(retained_fd,&*committed,sizeof(*committed),0)==
+                 static_cast<ssize_t>(sizeof(*committed)) &&
+             committed->active.byte_cut==expected_bytes);
+      execution_projection::Grc2RouteOutboxV1 recovered_successor(
+          ems::Gro2ContinuationWriterV1{*retirement,*committed,retain},
+          grc2_path,active_ingress,anchor,*recovered_reference,recovered_decisions,
+          *manifest,registry);
+      assert(recovered_successor.healthy() && recovered_successor.unknown(86)==!ready_failure &&
+             continuation_claims.pending()==0);
+      if (ready_failure) {
+        assert(committed->active.byte_cut==frame_bytes &&
+               recovered_successor.enqueue_ready(87,*admitted_c.route_permit,2,31)==
+               ems::Gro2ReadyStatusV1::Replay);
+      } else {
+        assert(committed->active.byte_cut==2*frame_bytes &&
+               recovered_successor.claim_fresh(
+                   86,*admitted.route_permit,1,31,continuation_claims)==
+               ems::Gro2ClaimStatusV1::AlreadyUnknown);
+      }
+      continuation_gateway.stop();
+      assert(::close(retained_fd)==0);
+    };
+    verify_continuation_claim(dir/"continuation-claim-success",Failure::None);
+    verify_continuation_claim(dir/"continuation-ready-retention",Failure::ReadyRetention);
+    verify_continuation_claim(dir/"continuation-unknown-retention",Failure::UnknownRetention);
+    verify_continuation_claim(dir/"continuation-publication",Failure::PublicationAuthority);
+  }
   execution_projection::Grc2RouteOutboxV1 killed_outbox(
       killed_gro2_path,grc2_path,active_ingress,anchor,
       *recovered_reference,recovered_decisions,*manifest,registry,
