@@ -1,15 +1,20 @@
 #include <gtrader/ems/gro2_wal_v1.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <fcntl.h>
+#include <span>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace gtrader::ems {
 namespace {
+constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
+constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
+
 bool same_file(int fd,const std::filesystem::path& path) noexcept {
   struct stat opened{},named{};
   return fd>=0 && ::fstat(fd,&opened)==0 &&
@@ -30,7 +35,7 @@ bool same_times(const struct stat& a,const struct stat& b) noexcept {
          a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;
 #endif
 }
-bool sync_parent(const std::filesystem::path& path) noexcept {
+bool sync_parent(const std::filesystem::path& path) {
   const auto parent=path.has_parent_path() ? path.parent_path()
                                             : std::filesystem::path(".");
   const int fd=::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -39,10 +44,10 @@ bool sync_parent(const std::filesystem::path& path) noexcept {
   ::close(fd);
   return okay;
 }
-bool read_at(int fd,std::uint64_t offset,Gro2FrameV1& frame) noexcept {
+bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes) noexcept {
   std::size_t at{};
-  while (at<frame.size()) {
-    const auto n=::pread(fd,frame.data()+at,frame.size()-at,
+  while (at<bytes.size()) {
+    const auto n=::pread(fd,bytes.data()+at,bytes.size()-at,
                          static_cast<off_t>(offset+at));
     if (n<0 && errno==EINTR) continue;
     if (n<=0) return false;
@@ -90,9 +95,15 @@ Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
                                 Gro2WalStatusV1::IoError;
     return;
   }
-  if (!same_file(descriptor_,path_) || (created && !sync_parent(path_)))
-    return;
-  recover();
+  try {
+    if (!same_file(descriptor_,path_) || (created && !sync_parent(path_)))
+      return;
+    recover();
+  } catch (...) {
+    ::close(descriptor_);
+    descriptor_=-1;
+    status_=Gro2WalStatusV1::IoError;
+  }
 }
 Gro2WalV1::~Gro2WalV1() {
   if (descriptor_>=0) ::close(descriptor_);
@@ -102,20 +113,27 @@ bool Gro2WalV1::path_identity_matches() const noexcept {
 }
 bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended) const noexcept {
   struct stat before{},after{};
-  const auto frame_count=journal_.size()+(appended ? 1 : 0);
+  const auto expected_size=journal_bytes_.size()+(appended ? kFrameBytes : 0);
   if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
-      before.st_size<0 || static_cast<std::uint64_t>(before.st_size)!=
-          frame_count*Gro2FrameV1{}.size()) return false;
-  std::uint64_t at{};
-  Gro2FrameV1 actual{};
-  for (const auto& record:journal_) {
-    const auto expected=encode_gro2(record);
-    if (!expected || !read_at(descriptor_,at,actual) || actual!=*expected)
-      return false;
-    at+=actual.size();
-  }
-  if (appended && (!read_at(descriptor_,at,actual) || actual!=*appended))
+      before.st_size<0 || static_cast<std::uint64_t>(before.st_size)!=expected_size)
     return false;
+  // The cached encoding is only the expected side. Every scan reads and
+  // compares all old bytes, including the final partial block.
+  std::array<std::uint8_t,kVerificationBlockBytes> buffer;
+  const std::span expected(journal_bytes_);
+  for (std::size_t at=0;at<expected.size();) {
+    const auto length=std::min(buffer.size(),expected.size()-at);
+    const auto actual=std::span(buffer).first(length);
+    if (!read_at(descriptor_,at,actual) ||
+        !std::equal(actual.begin(),actual.end(),expected.subspan(at,length).begin()))
+      return false;
+    at+=length;
+  }
+  if (appended) {
+    Gro2FrameV1 actual;
+    if (!read_at(descriptor_,expected.size(),actual) || actual!=*appended)
+      return false;
+  }
   return path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after);
 }
@@ -123,18 +141,20 @@ void Gro2WalV1::recover() {
   struct stat info{},after{};
   if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
       info.st_size<0) return;
-  constexpr auto frame_size=Gro2FrameV1{}.size();
   const auto size=static_cast<std::uint64_t>(info.st_size);
-  if (size%frame_size) {
+  if (size%kFrameBytes) {
     status_=Gro2WalStatusV1::UncertainTail;
     return;
   }
-  for (std::uint64_t at=0;at<size;at+=frame_size) {
+  for (std::uint64_t at=0;at<size;at+=kFrameBytes) {
     Gro2FrameV1 frame{};
     if (!read_at(descriptor_,at,frame)) return;
     const auto record=decode_gro2(frame);
-    if (!record) { status_=Gro2WalStatusV1::Corrupt; return; }
-    journal_.push_back(*record);
+    const auto canonical=record ? encode_gro2(*record) : std::nullopt;
+    if (!canonical || *canonical!=frame) {
+      status_=Gro2WalStatusV1::Corrupt;
+      return;
+    }
     const auto plan_id=record->fields[0];
     if (record->kind==Gro2KindV1::Ready) {
       if (entries_.contains(plan_id)) {
@@ -146,15 +166,16 @@ void Gro2WalV1::recover() {
           status_=Gro2WalStatusV1::Corrupt; return;
         }
       }
-      entries_.emplace(plan_id,Entry{*record,false});
+      entries_.emplace(plan_id,Entry{*record,at,{}});
     } else {
       const auto found=entries_.find(plan_id);
-      if (found==entries_.end() || found->second.unknown ||
+      if (found==entries_.end() || found->second.unknown_offset ||
           found->second.ready.version!=record->version) {
         status_=Gro2WalStatusV1::Corrupt; return;
       }
-      found->second.unknown=true;
+      found->second.unknown_offset=at;
     }
+    journal_bytes_.insert(journal_bytes_.end(),frame.begin(),frame.end());
   }
   if (!path_identity_matches() || ::fstat(descriptor_,&after)!=0 ||
       info.st_size!=after.st_size || !same_times(info,after) ||
@@ -162,14 +183,11 @@ void Gro2WalV1::recover() {
     return;
   status_=Gro2WalStatusV1::Ready;
 }
-bool Gro2WalV1::append_frame(const Gro2RecordV1& record) {
-  const auto frame=encode_gro2(record);
-  const auto offset=frame && healthy() ?
-      ::lseek(descriptor_,0,SEEK_END) : static_cast<off_t>(-1);
-  if (offset<0 || static_cast<std::uint64_t>(offset)!=
-          journal_.size()*Gro2FrameV1{}.size() ||
-      !write_all(descriptor_,*frame,write_) || sync_(descriptor_)!=0 ||
-      !bytes_match(&*frame)) {
+bool Gro2WalV1::append_frame(const Gro2FrameV1& frame) {
+  const auto offset=healthy() ? ::lseek(descriptor_,0,SEEK_END) : static_cast<off_t>(-1);
+  if (offset<0 || static_cast<std::uint64_t>(offset)!=journal_bytes_.size() ||
+      !write_all(descriptor_,frame,write_) || sync_(descriptor_)!=0 ||
+      !bytes_match(&frame)) {
     status_=Gro2WalStatusV1::IoError;
     return false;
   }
@@ -177,12 +195,12 @@ bool Gro2WalV1::append_frame(const Gro2RecordV1& record) {
 }
 Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
   if (!healthy()) return Gro2ReadyStatusV1::Unavailable;
-  if (record.kind!=Gro2KindV1::Ready || !encode_gro2(record))
-    return Gro2ReadyStatusV1::Conflict;
+  const auto frame=record.kind==Gro2KindV1::Ready ? encode_gro2(record) : std::nullopt;
+  if (!frame) return Gro2ReadyStatusV1::Conflict;
   const auto plan_id=record.fields[0];
   const auto found=entries_.find(plan_id);
   if (found!=entries_.end())
-    return found->second.unknown ? Gro2ReadyStatusV1::AlreadyUnknown :
+    return found->second.unknown_offset ? Gro2ReadyStatusV1::AlreadyUnknown :
         (found->second.ready.version==record.version &&
          found->second.ready.fields==record.fields) ?
         Gro2ReadyStatusV1::Replay : Gro2ReadyStatusV1::Conflict;
@@ -191,10 +209,10 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
     if (other.ready.fields[10]==record.fields[10])
       return Gro2ReadyStatusV1::Conflict;
   }
-  if (!append_frame(record)) return Gro2ReadyStatusV1::IoError;
+  if (!append_frame(*frame)) return Gro2ReadyStatusV1::IoError;
   try {
-    entries_.emplace(plan_id,Entry{record,false});
-    journal_.push_back(record);
+    entries_.emplace(plan_id,Entry{record,journal_bytes_.size(),{}});
+    journal_bytes_.insert(journal_bytes_.end(),frame->begin(),frame->end());
   } catch (...) {
     status_=Gro2WalStatusV1::IoError;
     return Gro2ReadyStatusV1::IoError;
@@ -205,15 +223,20 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
   if (!healthy()) return Gro2UnknownStatusV1::Unavailable;
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return Gro2UnknownStatusV1::Missing;
-  if (found->second.unknown) return Gro2UnknownStatusV1::AlreadyUnknown;
+  if (found->second.unknown_offset) return Gro2UnknownStatusV1::AlreadyUnknown;
   Gro2RecordV1 record;
   record.kind=Gro2KindV1::Unknown;
   record.version=found->second.ready.version;
   record.fields[0]=plan_id;
-  if (!append_frame(record)) return Gro2UnknownStatusV1::IoError;
-  found->second.unknown=true;
+  const auto frame=encode_gro2(record);
+  if (!frame || !append_frame(*frame)) {
+    status_=Gro2WalStatusV1::IoError;
+    return Gro2UnknownStatusV1::IoError;
+  }
   try {
-    journal_.push_back(record);
+    const auto offset=journal_bytes_.size();
+    journal_bytes_.insert(journal_bytes_.end(),frame->begin(),frame->end());
+    found->second.unknown_offset=offset;
   } catch (...) {
     status_=Gro2WalStatusV1::IoError;
     return Gro2UnknownStatusV1::IoError;
@@ -224,30 +247,22 @@ std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
   if (!healthy()) return std::nullopt;
   const auto found=entries_.find(plan_id);
   if (found==entries_.end()) return std::nullopt;
-  return found->second.unknown;
+  return found->second.unknown_offset.has_value();
 }
 std::optional<Gro2UnknownEvidenceV1> Gro2WalV1::capture_unknown(
     std::uint64_t plan_id) const {
   if (!healthy()) return std::nullopt;
   const auto entry=entries_.find(plan_id);
-  if (entry==entries_.end() || !entry->second.unknown) return std::nullopt;
-
-  constexpr auto frame_size=Gro2FrameV1{}.size();
-  const auto ready=std::find_if(journal_.begin(),journal_.end(),[plan_id](const auto& r) {
-    return r.kind==Gro2KindV1::Ready && r.fields[0]==plan_id;
-  });
-  if (ready==journal_.end()) return std::nullopt;
-  const auto unknown=std::find_if(ready+1,journal_.end(),[plan_id](const auto& r) {
-    return r.kind==Gro2KindV1::Unknown && r.fields[0]==plan_id;
-  });
+  if (entry==entries_.end() || !entry->second.unknown_offset) return std::nullopt;
+  const auto& [ready,ready_offset,unknown_offset]=entry->second;
   struct stat info{};
-  if (unknown==journal_.end() || sync_(descriptor_)!=0 ||
-      !healthy() || ::fstat(descriptor_,&info)!=0) return std::nullopt;
+  if (sync_(descriptor_)!=0 || !healthy() || ::fstat(descriptor_,&info)!=0)
+    return std::nullopt;
+  const auto unknown=decode_gro2(std::span(journal_bytes_).subspan(*unknown_offset,kFrameBytes));
+  if (!unknown) return std::nullopt;
   return Gro2UnknownEvidenceV1{path_,static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino),
-      static_cast<std::uint64_t>(ready-journal_.begin())*frame_size,
-      static_cast<std::uint64_t>(unknown-journal_.begin())*frame_size,
-      *ready,*unknown};
+      ready_offset,*unknown_offset,ready,*unknown};
 }
 
 std::optional<Gro2RecordV1> Gro2WalV1::ready(
