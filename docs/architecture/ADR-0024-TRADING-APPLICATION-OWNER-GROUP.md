@@ -27,6 +27,7 @@ The group exposes the following API in
 - `add_owner(visit_budget, callbacks)` assigns the next owner index.
   The controller calls `start()`, `request_stop()`, `finish()`,
   `state()`, `request_owner_stop(index)`, `finish_owner(index)`,
+  `request_owner_restart(index, callbacks)`, `finish_owner_restart(index)`,
   `restart_owner(index, callbacks)`, `owner_submission_ticket(index)`,
   `owner_has_faulted_partition(index)` and `owner_result(index)` on its
   construction thread.
@@ -100,12 +101,21 @@ after joining its threads.
 
 ## Owner restart
 
-After the controller has joined an owner, it can start a fresh set of
-callbacks on a new local Host. The local Host verifies the original set
-of partition keys and prepares its workers before the controller releases
-the next generation. A failed configuration or prepare joins the failed
-attempt, preserves the previous joined result and keeps admission closed.
-Peers continue operating during the attempt.
+After joining an owner, the controller can call `request_owner_restart`
+to create a new local Host. The owner verifies the original set of partition
+keys and prepares its workers. The controller polls `finish_owner_restart`
+to publish the prepared generation or reap the attempt after failure or
+cancellation. It can continue managing peers during preparation and cleanup.
+`restart_owner` waits for the same lifecycle as a synchronous convenience.
+
+Owner or group stop cancels an unreleased restart. The owner rolls back
+prepared workers and releases configuration on its own thread after any
+in-flight callback returns. Cancellation observed before configuration
+skips configuration and its release callback. Poll `finish_owner_restart`
+to collect the attempt's status. `finish_owner` and group `finish` can
+also join an unreleased attempt after cleanup. They report the last
+released generation's result. A failed or cancelled attempt keeps
+admission closed. Retain callback context until the attempt is joined.
 
 The controller hands the new ticket and endpoints to the next producer.
 Old tickets stay closed across later restarts and group address reuse in
