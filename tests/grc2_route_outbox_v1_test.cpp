@@ -1808,6 +1808,7 @@ void owner_group_cross_domain_flow(
     std::atomic<bool> fill_completed{},producer_detached{},awaiting_producer{};
     bool observe_pending_storage{};
     std::atomic<bool> execution_pending{};
+    std::atomic<bool> command_submitted{};
     std::atomic<bool> publication_snapshot{};
     std::atomic<std::int64_t> pending_position{},completed_position{};
     std::atomic<std::uint64_t> pending_reserved{},completed_reserved{};
@@ -1990,7 +1991,8 @@ void owner_group_cross_domain_flow(
           owner.pending_reserved.store(owner.risk->reserved_lots({1,10,99}).value_or(0),
                                        std::memory_order_relaxed);
           owner.execution_pending.store(true,std::memory_order_release);
-          owner.publication_snapshot.store(true,std::memory_order_release);
+          if (owner.command_submitted.load(std::memory_order_acquire))
+            owner.publication_snapshot.store(true,std::memory_order_release);
         }
         if (owner.publication_observed &&
             owner.publication_observed->load(std::memory_order_acquire)) {
@@ -2172,15 +2174,30 @@ void owner_group_cross_domain_flow(
     assert(submit_execution(commands.front())==Submit::Accepted);
     second->submitted_at=Clock::now();
     assert(submit_second_execution(second_execution->commands.front())==Submit::Accepted);
+    second->command_submitted.store(true,std::memory_order_release);
     await(second_execution->pause_observed);
     await(execution.fill_completed);
     await(second->publication_snapshot);
-    assert(second->pending_position.load(std::memory_order_relaxed)==0 &&
-           second->pending_reserved.load(std::memory_order_relaxed)==4 &&
-           second->completed_position.load(std::memory_order_relaxed)==0 &&
-           second_execution->gateway.claim_queue().pending()==0 &&
-           execution.completed_position.load(std::memory_order_relaxed)==4 &&
-           execution.completed_reserved.load(std::memory_order_relaxed)==0);
+    const auto pending_position=second->pending_position.load(std::memory_order_relaxed);
+    const auto pending_reserved=second->pending_reserved.load(std::memory_order_relaxed);
+    const auto completed_position=second->completed_position.load(std::memory_order_relaxed);
+    const auto second_gateway_pending=second_execution->gateway.claim_queue().pending();
+    const auto first_completed_position=execution.completed_position.load(std::memory_order_relaxed);
+    const auto first_completed_reserved=execution.completed_reserved.load(std::memory_order_relaxed);
+    if (pending_position!=0 || pending_reserved!=4 || completed_position!=0 ||
+        second_gateway_pending!=0 || first_completed_position!=4 || first_completed_reserved!=0)
+      std::fprintf(stderr,
+          "dual Execution pause snapshot mismatch: pending_position=%lld "
+          "pending_reserved=%llu completed_position=%lld second_gateway_pending=%zu "
+          "first_completed_position=%lld first_completed_reserved=%llu\n",
+          static_cast<long long>(pending_position),
+          static_cast<unsigned long long>(pending_reserved),
+          static_cast<long long>(completed_position),second_gateway_pending,
+          static_cast<long long>(first_completed_position),
+          static_cast<unsigned long long>(first_completed_reserved));
+    assert(pending_position==0 && pending_reserved==4 && completed_position==0 &&
+           second_gateway_pending==0 && first_completed_position==4 &&
+           first_completed_reserved==0);
     second_execution->pause_requested.store(false,std::memory_order_release);
     await(second->fill_completed);
     const auto first_end=std::chrono::duration_cast<std::chrono::nanoseconds>(
