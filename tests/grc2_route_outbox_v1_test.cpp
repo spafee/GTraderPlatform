@@ -55,6 +55,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
@@ -274,9 +275,13 @@ enum class WorkerFlow {
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
   OwnerGroupLoad,OwnerGroupLoadPaused,OwnerGroupProcessCrash,
   OwnerGroup,OwnerGroupRestart,
+  OwnerBatched,
   OwnerGroupExecutionRecovery,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
+constexpr std::size_t kPersistentWorkerPairCount=12;
+std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
+std::uint64_t g_soak_interval_ms{};
 
 class ScheduledCausalOwner {
   using SchedulerStatus=runtime::PartitionSchedulerStatusV1;
@@ -331,7 +336,11 @@ void owner_causal_execution_flow(
     std::atomic<bool>& pause_worker,std::atomic<bool>& pause_observed,
     std::atomic<bool>& pause_ingress_handoff,
     std::atomic<bool>& ingress_handoff_entered,
-    WorkerFlow scenario) {
+    WorkerFlow scenario,
+    std::span<const strategy_sim::StrategyQuoteCompletionV1>
+        additional_candidates={},
+    const std::function<void(std::size_t,std::int64_t,std::int64_t,
+        ems::Gro2ReadMetricsV1,ems::Gro2WriteMetricsV1)>& observe_pair={}) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
   using Tick=runtime::EventLoopTickStatusV1;
@@ -343,6 +352,9 @@ void owner_causal_execution_flow(
           first,{1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100},
       CausalSimulationCommandV1{
           second,{2,12,*second_candidate.decision.intent,903,2,803},87,1,31,703,603,4,100}};
+  if (scenario==WorkerFlow::OwnerBatched) {
+    commands[1].command.order_revision=1;
+  }
   if (scenario==WorkerFlow::OwnerWrongCandidate) commands[0].candidate_index=1;
   runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
   assert(executor.bind_producer());
@@ -391,6 +403,95 @@ void owner_causal_execution_flow(
     OwnerCausalExecutionLoopV1 premature(executor,gate,storage,gateway,
         projection,std::nullopt,commands);
     assert(!premature.bind_owner() && !storage.try_poll());
+  }
+  if (scenario==WorkerFlow::OwnerBatched) {
+    const auto run_batch=[&](runtime::InMemoryPartitionExecutorV1& batch_executor,
+        const CausalSimulationCommandV1& command,
+        std::optional<runtime::EventEnvelopeV1> initial_source) {
+      const std::array one{command};
+      OwnerCausalExecutionLoopV1 batch(batch_executor,gate,storage,gateway,
+          projection,initial_source,one);
+      assert(batch.bind_owner());
+      ScheduledCausalOwner batch_schedule(batch);
+      assert(batch.tick().status==Tick::Scheduled);
+      assert(batch.try_submit(command.event)==Submit::Accepted);
+      batch_schedule.request_stop();
+      const auto stopped=wait_for<bool>([&]() -> std::optional<bool> {
+        const auto tick=batch_schedule.tick();
+        if (tick.status==Tick::Faulted) {
+          const auto queues=storage.queue_snapshot();
+          std::fprintf(stderr,"persistent owner fault index=%zu event=%llu "
+              "request_depth=%zu completion_depth=%zu unresolved=%zu "
+              "storage_faulted=%d gate_pending=%d\n",
+              static_cast<std::size_t>(command.plan_id-86),
+              static_cast<unsigned long long>(command.event.event_id),
+              queues.requests,queues.completions,storage.unresolved().size(),
+              queues.faulted,
+              gate.pending());
+        }
+        assert(tick.status!=Tick::Faulted);
+        if (tick.status==Tick::Stopped) return true;
+        return std::nullopt;
+      });
+      assert(stopped && batch.completed_commands()==1 &&
+             !batch.unresolved_current());
+      return batch.last_completion() ?
+          std::optional{*batch.last_completion()} :
+          std::optional<CausalSimulationCompletionV1>{};
+    };
+    std::vector<CausalSimulationCommandV1> batched_commands(commands.begin(),
+                                                             commands.end());
+    for (const auto& candidate:additional_candidates) {
+      const auto index=batched_commands.size();
+      const std::uint64_t event_id=301+index;
+      batched_commands.push_back({
+          {event_id,1,7,20,index+1,event_id,201+index,1},
+          {index+1,11+index,*candidate.decision.intent,902+index,1,802+index},
+          86+index,index,31,702+index,602+index,4,100});
+    }
+    const auto workload_started=std::chrono::steady_clock::now();
+    const auto workload_epoch_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::fprintf(stdout,"{\"type\":\"steady_start\",\"utc_ms\":%lld}\n",
+        static_cast<long long>(workload_epoch_ms));
+    std::fflush(stdout);
+    for (std::size_t index=0;index<batched_commands.size();++index) {
+      if (g_soak_interval_ms!=0)
+        std::this_thread::sleep_until(workload_started+
+            std::chrono::milliseconds(g_soak_interval_ms*index));
+      ems::reset_gro2_read_metrics_v1();
+      ems::reset_gro2_write_metrics_v1();
+      auto command=batched_commands[index];
+      if (index==1) command.command.order_revision=1;
+      std::optional<CausalSimulationCompletionV1> completion;
+      if (index==0) {
+        completion=run_batch(executor,command,classified);
+      } else {
+        runtime::InMemoryPartitionExecutorV1 next_executor(
+            1,7,20,index+1,2);
+        assert(next_executor.bind_producer());
+        completion=run_batch(next_executor,command,std::nullopt);
+      }
+      assert(completion && completion->event_id==command.event.event_id &&
+             completion->business.status==trading_sim::RiskOmsStatusV1::Applied &&
+             completion->fill &&
+             completion->fill->execution_id==602+index &&
+             projection.applied_cut() &&
+             projection.applied_cut()->source.prefix.sequence==index+2 &&
+             state.position_lots(1,10,99)==4*(index+1) &&
+             state.order_view(1,902+index)->executed==4);
+      if (observe_pair) {
+        const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-workload_started).count();
+        observe_pair(index+1,workload_epoch_ms+elapsed,elapsed,
+                     ems::gro2_read_metrics_v1(),
+                     ems::gro2_write_metrics_v1());
+      }
+    }
+    assert(loop.completed_commands()==0 &&
+           state.reserved_lots({1,10,99})==0 &&
+           gateway.claim_queue().pending()==0);
+    return;
   }
   assert(loop.bind_owner());
   ScheduledCausalOwner schedule(loop);
@@ -746,10 +847,12 @@ void hosted_cross_domain_flow(
          risk.order_view(1,902)->executed==4 && risk.order_view(1,903)->executed==0);
 }
 
-void preload_economic_route_state(trading_sim::PreallocatedRiskOmsV1& state) {
-  assert(state.preload_limit({1,10,99},4));
-  assert(state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}));
-  assert(state.preload_order({1,903,1,10,7,99,8,contracts::Side::Buy}));
+void preload_economic_route_state(trading_sim::PreallocatedRiskOmsV1& state,
+                                  std::uint64_t max_lots=4,
+                                  std::size_t order_count=2) {
+  assert(state.preload_limit({1,10,99},max_lots));
+  for (std::size_t i=0;i<order_count;++i)
+    assert(state.preload_order({1,902+i,1,10,7,99,8,contracts::Side::Buy}));
   assert(state.seal());
 }
 
@@ -918,13 +1021,15 @@ struct ExecutionRecoveryFixture {
 
   ExecutionRecoveryFixture(Config requested,
       const execution_flow::DurableIngressSourceRegistry& registry,
-      const execution_flow::DurableSourceManifestV1& manifest,std::size_t capacity)
+      const execution_flow::DurableSourceManifestV1& manifest,std::size_t capacity,
+      std::uint64_t max_lots=4,std::size_t order_count=2)
       :config([&] {
          assert(requested.route);
          requested.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
          requested.route->gateway_queue=&claims;
          return std::move(requested);
-       }()),state(1,2,3,3,5,1,capacity,1),
+       }()),state(1,order_count,order_count+1,order_count+1,
+                  2*order_count+1,1,capacity,1),
        grc1(config.grc1_path,{config.binding.identity.partition,config.binding.identity.epoch,
                             config.binding.identity.preload_fingerprint},2,2,4),
        old_gate(state,trading_sim::make_grc1_worker_port(grc1),
@@ -934,7 +1039,7 @@ struct ExecutionRecoveryFixture {
        gate(state,projection,storage,config.binding,config.binding.predecessor),
        recovery(state,old_gate,grc1,storage,projection,gate,config.binding,config.route->gro2_path,
                 registry,manifest) {
-    preload_economic_route_state(state);
+    preload_economic_route_state(state,max_lots,order_count);
   }
 };
 
@@ -2351,9 +2456,13 @@ enum class DurableFillFixture { Complete,Interrupt,InterruptIntent,MissingHold,R
 struct RetainedRouteTiming {
   using Clock=std::chrono::steady_clock;
   using Stage=execution_projection::PartitionRouteTimingStageV1;
+  std::uint64_t retained_history_bytes{};
+  std::size_t retained_archive_segments{};
   struct Request {
+    Clock::time_point owner_submit_start,owner_submit_end;
     Clock::time_point published,dequeued,sync_start,sync_end,completed;
     Clock::time_point rotation_start,rotation_end;
+    ems::Gro2ReadMetricsV1 gro2_reads{};
   } ready{},claim{};
 
   static void observe(void* context,execution_projection::PartitionStorageRequestKindV1 kind,
@@ -2362,8 +2471,13 @@ struct RetainedRouteTiming {
     auto& sample=*static_cast<RetainedRouteTiming*>(context);
     auto& request=kind==execution_projection::PartitionStorageRequestKindV1::RouteReady ?
         sample.ready : sample.claim;
+    if (stage==Stage::RequestPublishing) ems::reset_gro2_read_metrics_v1();
+    if (stage==Stage::CompletionPublishing)
+      request.gro2_reads=ems::gro2_read_metrics_v1();
     const auto now=Clock::now();
     switch (stage) {
+    case Stage::OwnerSubmitStarted: request.owner_submit_start=now; break;
+    case Stage::OwnerSubmitFinished: request.owner_submit_end=now; break;
     case Stage::RequestPublishing: request.published=now; break;
     case Stage::RequestDequeued: request.dequeued=now; break;
     case Stage::WalSyncStarted:
@@ -2381,15 +2495,26 @@ struct RetainedRouteTiming {
   }
 
   void verify() const {
-    for (const auto* request:{&ready,&claim})
-      assert(request->published!=Clock::time_point{} &&
-             request->published<=request->dequeued &&
-             request->dequeued<=request->sync_start &&
-             request->sync_start<request->sync_end &&
-             request->sync_end<=request->completed);
+    for (const auto* request:{&ready,&claim}) {
+      const bool ordered=request->owner_submit_start!=Clock::time_point{} &&
+          request->owner_submit_start<=request->published &&
+          request->published<=request->owner_submit_end &&
+          request->published<=request->dequeued &&
+          request->dequeued<=request->sync_start &&
+          request->sync_start<request->sync_end &&
+          request->sync_end<=request->completed;
+      assert(ordered);
+    }
   }
 
   void report(std::size_t pairs,std::size_t archive_frames) const {
+    struct rusage usage{};
+    assert(::getrusage(RUSAGE_SELF,&usage)==0 && usage.ru_maxrss>0);
+#ifdef __APPLE__
+    const auto max_rss_bytes=static_cast<std::uint64_t>(usage.ru_maxrss);
+#else
+    const auto max_rss_bytes=static_cast<std::uint64_t>(usage.ru_maxrss)*1024;
+#endif
     assert(ready.rotation_start==Clock::time_point{} &&
            ready.rotation_end==Clock::time_point{} &&
            claim.dequeued<=claim.rotation_start && claim.rotation_start<claim.rotation_end &&
@@ -2400,10 +2525,25 @@ struct RetainedRouteTiming {
     };
     std::fprintf(stderr,
         "grc2_retained_route_history_ns seed_pairs=%zu archive_segment_frames=%zu "
-        "ready_queue=%lld ready_service=%lld ready_fsync=%lld "
-        "claim_queue=%lld claim_service=%lld claim_fsync=%lld claim_rotation=%lld\n",
-        pairs,archive_frames,ns(ready.dequeued-ready.published),
+        "retained_history_bytes=%llu retained_archive_segments=%zu "
+        "fixture_maxrss_bytes=%llu "
+        "ready_gro2_pread_calls=%llu ready_gro2_bytes=%llu "
+        "ready_owner_submit=%lld ready_queue=%lld ready_service=%lld ready_fsync=%lld "
+        "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
+        "claim_owner_submit=%lld claim_queue=%lld claim_service=%lld "
+        "claim_fsync=%lld claim_rotation=%lld\n",
+        pairs,archive_frames,
+        static_cast<unsigned long long>(retained_history_bytes),
+        retained_archive_segments,
+        static_cast<unsigned long long>(max_rss_bytes),
+        static_cast<unsigned long long>(ready.gro2_reads.pread_calls),
+        static_cast<unsigned long long>(ready.gro2_reads.bytes_returned),
+        ns(ready.owner_submit_end-ready.owner_submit_start),
+        ns(ready.dequeued-ready.published),
         ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
+        static_cast<unsigned long long>(claim.gro2_reads.pread_calls),
+        static_cast<unsigned long long>(claim.gro2_reads.bytes_returned),
+        ns(claim.owner_submit_end-claim.owner_submit_start),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
         ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
   }
@@ -3182,10 +3322,80 @@ void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
   assert(descriptor>=0 && ::fsync(descriptor)==0 && ::close(descriptor)==0);
 }
 
+execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
+    const std::filesystem::path& routes,std::size_t active_segment_frames) {
+  const auto directory=routes.parent_path();
+  seed_terminal_routes(routes,1);
+  std::optional<ems::Gro2WriterRetirementV1> retired;
+  {
+    ems::Gro2WalV1 writer(routes,ems::Gro2WalOpenModeV1::RecoverExisting);
+    assert(writer.healthy());
+    const auto prefix=ems::publish_gro2_prefix_checkpoint_v1(
+        directory/"soak-prefix.g2p",writer);
+    assert(prefix && prefix->cut.byte_cut==2*ems::Gro2FrameV1{}.size());
+    const auto archive=ems::publish_gro2_segment_archive_v1(
+        directory/"soak-archive",active_segment_frames,*prefix,writer);
+    assert(archive);
+    const auto split=ems::publish_gro2_split_snapshot_v1(
+        directory/"soak-frozen.gro2",*archive,writer,active_segment_frames);
+    assert(split);
+    retired=ems::retire_gro2_writer_v1(*split,writer);
+    assert(retired);
+  }
+  const auto manifest_path=directory/"soak-routes.g2m";
+  std::optional<ems::Gro2ContinuationCutStoreReceiptV1> initial;
+  {
+    ems::Gro2WalV1 active(*retired,ems::Gro2WalOpenModeV1::CreateNew);
+    assert(active.healthy());
+    initial=ems::publish_gro2_continuation_cut_store_v1(
+        ems::gro2_manifest_cut_path_v1(manifest_path,0),active);
+    assert(initial);
+  }
+  const auto manifest=ems::publish_gro2_continuation_manifest_v1(
+      manifest_path,*retired,*initial);
+  assert(manifest);
+  return {*retired,{}, {},*manifest};
+}
+
 using RouteClock=std::chrono::steady_clock;
 struct RouteRequestTiming {
   RouteClock::time_point owner_start,owner_end,published,dequeued;
   RouteClock::time_point sync_start,sync_end,completed,observed;
+};
+struct RouteRotationCounter {
+  std::atomic<std::size_t> started{},finished{};
+  std::vector<RouteRequestTiming> ready,claim;
+  explicit RouteRotationCounter(std::size_t pairs):ready(pairs),claim(pairs) {}
+  static void observe(void* context,
+      execution_projection::PartitionStorageRequestKindV1 kind,
+      std::uint64_t id,
+      execution_projection::PartitionRouteTimingStageV1 stage) noexcept {
+    auto& self=*static_cast<RouteRotationCounter*>(context);
+    using Stage=execution_projection::PartitionRouteTimingStageV1;
+    using Kind=execution_projection::PartitionStorageRequestKindV1;
+    if (stage==Stage::RotationStarted) {
+      self.started.fetch_add(1,std::memory_order_relaxed);
+      return;
+    } else if (stage==Stage::RotationFinished) {
+      self.finished.fetch_add(1,std::memory_order_relaxed);
+      return;
+    }
+    if (id<86 || id-86>=self.ready.size() ||
+        (kind!=Kind::RouteReady && kind!=Kind::RouteClaim)) return;
+    auto& sample=(kind==Kind::RouteReady ? self.ready : self.claim)[id-86];
+    const auto now=RouteClock::now();
+    switch (stage) {
+    case Stage::OwnerSubmitStarted: sample.owner_start=now; break;
+    case Stage::OwnerSubmitFinished: sample.owner_end=now; break;
+    case Stage::RequestPublishing: sample.published=now; break;
+    case Stage::RequestDequeued: sample.dequeued=now; break;
+    case Stage::WalSyncStarted: sample.sync_start=now; break;
+    case Stage::WalSyncFinished: sample.sync_end=now; break;
+    case Stage::CompletionPublishing: sample.completed=now; break;
+    case Stage::RotationStarted:
+    case Stage::RotationFinished: break;
+    }
+  }
 };
 
 struct RouteBatchTiming {
@@ -3200,6 +3410,8 @@ struct RouteBatchTiming {
     auto& timing=kind==Kind::RouteReady ? batch.ready : batch.claim;
     const auto now=RouteClock::now();
     switch (stage) {
+    case Stage::OwnerSubmitStarted:
+    case Stage::OwnerSubmitFinished: break;
     case Stage::RequestPublishing: timing.published=now; break;
     case Stage::RequestDequeued: timing.dequeued=now; break;
     case Stage::WalSyncStarted:
@@ -3329,7 +3541,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const strategy_sim::StrategyIntentConfigV1 decision_config{
       quote_source,10,300,7,99,contracts::Side::Buy,
       (common_mode || fenced_mode) ? 105 : 100,4,
-      (common_mode || fenced_mode) ? 1000ULL : 99ULL,10,10};
+      (common_mode || fenced_mode) ? 1000ULL : 99ULL,
+      scenario==WorkerFlow::OwnerBatched ?
+          static_cast<std::uint64_t>(g_persistent_worker_pairs+1) : 10ULL,10};
   auto writer_config=decision_config;
   if (candidate_mode==CandidateMode::WrongEpoch) ++writer_config.source.epoch;
   const strategy_sim::RolloutScopeV1 rollout_scope{1,20,3,7,7,99};
@@ -3360,7 +3574,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   strategy_sim::StrategyQuoteEventLoopV1 strategy(
       dir/"decision.gqd",writer_config,dir/"reference.grf",
       strategy_sim::DecisionJournalOpenModeV1::CreateNew,reference_cut,2);
-  if (live) assert(strategy.enable_fresh_candidates(4096));
+  if (live) assert(strategy.enable_fresh_candidates(
+      scenario==WorkerFlow::OwnerBatched ? 8U*1024U*1024U : 4096U));
   if (rollout_artifacts)
     assert(strategy.configure_rollout(
         {active_approval_path,rollout_artifacts->plugin,rollout_artifacts->helper,
@@ -3398,6 +3613,20 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     });
     const bool promoted=promoted_mode && top.sequence==3;
     const bool common=common_mode && top.sequence==3;
+    if (!decision || decision->durability!=
+            strategy_sim::StrategyQuoteDurabilityV1::Recorded ||
+        !decision->decision.intent ||
+        decision->fresh_candidate.has_value()!=(live && !promoted && !common) ||
+        decision->promoted_candidate.has_value()!=promoted ||
+        decision->common_candidate.has_value()!=common)
+      std::fprintf(stderr,"persistent candidate rejected sequence=%llu live=%d "
+          "durability=%d intent=%d fresh=%d promoted=%d common=%d\n",
+          static_cast<unsigned long long>(top.sequence),live,
+          decision ? static_cast<int>(decision->durability) : -1,
+          decision && decision->decision.intent.has_value(),
+          decision && decision->fresh_candidate.has_value(),
+          decision && decision->promoted_candidate.has_value(),
+          decision && decision->common_candidate.has_value());
     assert(decision &&
            decision->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded &&
            decision->decision.intent &&
@@ -3424,6 +3653,17 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   second_quote.exchange_time_ns=101;
   second_quote.receive_time_ns=102;
   const auto candidate_c=record_candidate(strategy,second_quote,106);
+  std::vector<strategy_sim::StrategyQuoteCompletionV1> additional_candidates;
+  if (scenario==WorkerFlow::OwnerBatched) {
+    for (std::size_t sequence=3;sequence<=g_persistent_worker_pairs;++sequence) {
+      auto next_quote=quote;
+      next_quote.sequence=sequence;
+      next_quote.exchange_time_ns=99+sequence;
+      next_quote.receive_time_ns=100+sequence;
+      additional_candidates.push_back(record_candidate(
+          strategy,next_quote,104+sequence));
+    }
+  }
   if (initial_approval)
     assert(candidate_c.rollout_status==strategy_sim::StrategyQuoteRolloutStatusV1::CanaryAllowed &&
            candidate_c.fresh_candidate->receipt.matches_rollout(&*initial_approval));
@@ -3471,9 +3711,17 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (promoted_mode || common_mode)
     candidate=record_candidate(strategy,third_quote,107);
 
-  trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,
-      candidate_mode==CandidateMode::LiveFullExecutionCapacity ? 1 : 2,1);
-  preload_economic_route_state(state);
+  const auto batched_pairs=scenario==WorkerFlow::OwnerBatched ?
+      g_persistent_worker_pairs : 2U;
+  trading_sim::PreallocatedRiskOmsV1 state(1,
+      scenario==WorkerFlow::OwnerBatched ? batched_pairs : 2,
+      scenario==WorkerFlow::OwnerBatched ? batched_pairs+1 : 3,
+      scenario==WorkerFlow::OwnerBatched ? batched_pairs+1 : 3,
+      scenario==WorkerFlow::OwnerBatched ? 2*batched_pairs+1 : 5,1,
+      candidate_mode==CandidateMode::LiveFullExecutionCapacity ? 1 : batched_pairs,1);
+  preload_economic_route_state(state,
+      scenario==WorkerFlow::OwnerBatched ? 4*batched_pairs : 4,
+      scenario==WorkerFlow::OwnerBatched ? batched_pairs : 2);
   const auto fingerprint=state.preload_fingerprint(7,11);
   assert(fingerprint);
   trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
@@ -3505,14 +3753,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   ems::GatewayClaimQueueV1 claims(1);
   gateway_sim::AsyncSimulatedGatewayV1 gateway(
       claims,1,nullptr,nullptr,nullptr,31);
-  if (!hosted && !owner_group) {
+  if (!hosted && !owner_group && scenario!=WorkerFlow::OwnerBatched) {
     assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
     assert(gateway.bind_response_owner());
   }
   std::atomic<bool> pause_worker{},pause_observed{};
   std::atomic<bool> pause_ingress_handoff{},ingress_handoff_entered{};
   execution_projection::PartitionStorageConfigV1 config{
-      ingress_path,grc1_path,grc2_path,anchor_path,binding,2,1,4,
+      ingress_path,grc1_path,grc2_path,anchor_path,binding,2,1,
+      scenario==WorkerFlow::OwnerBatched ? g_persistent_worker_pairs+1 :
+                                            std::size_t{4},
       execution_projection::PartitionStorageOpenModeV1::CreateNew};
   config.hooks.pause_before_pop=&pause_worker;
   config.hooks.pause_observed=&pause_observed;
@@ -3579,7 +3829,142 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (live)
     config.route->live_candidate_bytes=(promoted_mode || common_mode || fenced_mode) ?
         8192 : resume_live ? 4096 :
+        scenario==WorkerFlow::OwnerBatched ? 8U*1024U*1024U :
         candidate_c.fresh_candidate->receipt.prefix_size();
+  if (scenario==WorkerFlow::OwnerBatched) {
+    ems::GatewayClaimQueueV1 bootstrap_claims(2);
+    auto bootstrap_config=config;
+    bootstrap_config.route->gateway_queue=&bootstrap_claims;
+    execution_projection::AsyncPartitionStorageOwnerV1 bootstrap(
+        bootstrap_config,registry,*manifest);
+    assert(bootstrap.start()==
+           execution_projection::PartitionStorageStartStatusV1::Ready &&
+           bootstrap.bind_owner());
+    bootstrap.stop();
+
+    config.route->continuation=create_soak_route_history(
+        config.route->gro2_path,1);
+    RouteRotationCounter rotation_counter(g_persistent_worker_pairs);
+    config.hooks.route_timing_context=&rotation_counter;
+    config.hooks.route_timing=&RouteRotationCounter::observe;
+    ExecutionRecoveryFixture fixture(config,registry,*manifest,
+        g_persistent_worker_pairs,4*g_persistent_worker_pairs,
+        g_persistent_worker_pairs);
+    assert(fixture.recovery.recover()==
+           execution_projection::CausalRecoveryStatusV1::Ready &&
+           fixture.storage.owner_ready());
+    const auto initial_queues=fixture.storage.queue_snapshot();
+    assert(initial_queues.requests==0 && initial_queues.completions==0 &&
+           !initial_queues.faulted);
+    gateway_sim::AsyncSimulatedGatewayV1 measured_gateway(
+        fixture.claims,1,nullptr,nullptr,nullptr,31);
+    assert(measured_gateway.start()==
+           gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+           measured_gateway.bind_response_owner());
+    owner_causal_execution_flow(fixture.gate,fixture.storage,
+        fixture.projection,measured_gateway,fixture.state,candidate,candidate_c,
+        pause_worker,pause_observed,pause_ingress_handoff,
+        ingress_handoff_entered,scenario,additional_candidates,
+        [&](std::size_t completed,std::int64_t utc_ms,std::int64_t elapsed,
+            ems::Gro2ReadMetricsV1 reads,ems::Gro2WriteMetricsV1 writes) {
+          std::uint64_t fixture_bytes=0;
+          for (const auto& entry:std::filesystem::recursive_directory_iterator(dir))
+            if (entry.is_regular_file()) fixture_bytes+=entry.file_size();
+          constexpr std::uint64_t storage_cap=512ULL*1024ULL*1024ULL;
+          assert(fixture_bytes<=storage_cap);
+          const auto queues=fixture.storage.queue_snapshot();
+          const auto unresolved=fixture.storage.unresolved().size();
+          const auto& continuation=*fixture.config.route->continuation;
+          const auto initial_logical_base=
+              continuation.retirement.snapshot.archive.source.byte_cut+
+              continuation.retirement.snapshot.continuation_bytes;
+          const auto route_frame_bytes=static_cast<std::uint64_t>(completed)*2U*
+              ems::Gro2FrameV1{}.size();
+          const auto& ready=rotation_counter.ready[completed-1];
+          const auto& claim=rotation_counter.claim[completed-1];
+          const auto zero=RouteClock::time_point{};
+          assert(ready.owner_start!=zero && ready.owner_end!=zero &&
+                 ready.published!=zero && ready.dequeued!=zero &&
+                 ready.sync_start!=zero && ready.sync_end!=zero &&
+                 ready.completed!=zero && claim.owner_start!=zero &&
+                 claim.owner_end!=zero && claim.published!=zero &&
+                 claim.dequeued!=zero && claim.sync_start!=zero &&
+                 claim.sync_end!=zero && claim.completed!=zero);
+          assert(writes.bytes_written==2U*ems::Gro2FrameV1{}.size() &&
+                 writes.durable_syncs==2 &&
+                 writes.file_growth_bytes==2U*ems::Gro2FrameV1{}.size() &&
+                 writes.measurement_errors==0);
+          const auto ns=[](RouteClock::duration duration) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+          };
+          std::fprintf(stdout,
+              "{\"type\":\"sample\",\"utc_ms\":%lld,\"elapsed_ms\":%lld,"
+              "\"offered_pairs\":%zu,\"completed_pairs\":%zu,"
+              "\"request_depth\":%zu,\"completion_depth\":%zu,"
+              "\"unresolved\":%zu,\"rotations_started\":%zu,"
+              "\"rotations_finished\":%zu,\"fixture_bytes\":%llu,"
+              "\"logical_route_offset_bytes\":%llu,"
+              "\"route_frame_bytes_appended\":%llu,"
+              "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
+              "\"gro2_frame_bytes\":%zu,"
+              "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
+              "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
+              "\"gro2_write_measurement_errors\":%llu,"
+              "\"ready_queue_ns\":%lld,\"ready_service_ns\":%lld,"
+              "\"ready_fsync_ns\":%lld,\"claim_queue_ns\":%lld,"
+              "\"claim_service_ns\":%lld,\"claim_fsync_ns\":%lld}\n",
+              static_cast<long long>(utc_ms),static_cast<long long>(elapsed),
+              completed,completed,
+              queues.requests,queues.completions,unresolved,
+              rotation_counter.started.load(std::memory_order_relaxed),
+              rotation_counter.finished.load(std::memory_order_relaxed),
+              static_cast<unsigned long long>(fixture_bytes),
+              static_cast<unsigned long long>(initial_logical_base+route_frame_bytes),
+              static_cast<unsigned long long>(route_frame_bytes),
+              static_cast<unsigned long long>(reads.pread_calls),
+              static_cast<unsigned long long>(reads.bytes_returned),
+              ems::Gro2FrameV1{}.size(),
+              static_cast<unsigned long long>(writes.write_calls),
+              static_cast<unsigned long long>(writes.bytes_written),
+              static_cast<unsigned long long>(writes.durable_syncs),
+              static_cast<unsigned long long>(writes.file_growth_bytes),
+              static_cast<unsigned long long>(writes.measurement_errors),
+              static_cast<long long>(ns(ready.dequeued-ready.published)),
+              static_cast<long long>(ns(ready.completed-ready.dequeued)),
+              static_cast<long long>(ns(ready.sync_end-ready.sync_start)),
+              static_cast<long long>(ns(claim.dequeued-claim.published)),
+              static_cast<long long>(ns(claim.completed-claim.dequeued)),
+              static_cast<long long>(ns(claim.sync_end-claim.sync_start)));
+          std::fflush(stdout);
+        });
+    assert(fixture.storage.owner_ready());
+    fixture.storage.stop();
+    measured_gateway.stop();
+    assert(fixture.storage.unresolved().empty() &&
+           fixture.state.position_lots(1,10,99)==
+               4*g_persistent_worker_pairs &&
+           fixture.storage.queue_snapshot().requests==0 &&
+           fixture.storage.queue_snapshot().completions==0 &&
+           !fixture.storage.queue_snapshot().faulted &&
+           rotation_counter.started.load(std::memory_order_relaxed)>=
+               g_persistent_worker_pairs &&
+           rotation_counter.started.load(std::memory_order_relaxed)==
+               rotation_counter.finished.load(std::memory_order_relaxed));
+    const auto& retained=*fixture.config.route->continuation;
+    ems::Gro2ContinuationManifestV1 publication(
+        *retained.manifest,retained.retirement);
+    const auto selected=publication.latest();
+    assert(selected && selected->chain.sealed.size()>=2);
+    ems::Gro2ContinuationCutStoreV1 cut_store(selected->store);
+    const auto latest=cut_store.latest();
+    assert(latest);
+    ems::Gro2WalV1 persisted(selected->chain,*latest);
+    assert(persisted.healthy());
+    for (std::size_t i=0;i<g_persistent_worker_pairs;++i)
+      assert(persisted.ready(86+i) && persisted.unknown(86+i)==true);
+    std::filesystem::remove_all(dir);
+    return;
+  }
   execution_projection::AsyncPartitionStorageOwnerV1 storage(
       config,registry,*manifest);
   if (!hosted && !owner_group) {
@@ -3865,6 +4250,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(archive);
         const auto segment_bytes=archive_segment_frames*ems::Gro2FrameV1{}.size();
         assert(archive->segments.size()==1+(historical_bytes-1)/segment_bytes);
+        if (measure_retained_route) {
+          retained_timing.retained_history_bytes=historical_bytes;
+          retained_timing.retained_archive_segments=archive->segments.size();
+        }
         const auto tail=dir/"worker-frozen.gro2";
         const auto split=archive_segment_frames==active_segment_frames ?
             ems::publish_gro2_split_snapshot_v1(tail,*archive,writer) :
@@ -4193,6 +4582,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool hosted_success=hosted && !early_producer && !execution_fault;
     const bool success=hosted_success || scenario==WorkerFlow::OwnerSuccess ||
+                       scenario==WorkerFlow::OwnerBatched ||
                        scenario==WorkerFlow::OwnerLive || resume_live || recovered;
     const bool recovered_report=scenario==WorkerFlow::OwnerHostedExecutionFault;
     const bool ingress_committed=success || recovered_report ||
@@ -4200,7 +4590,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const bool resumed=recovered || hosted_success;
     const bool never_started=scenario==WorkerFlow::OwnerWrongBinding ||
                              scenario==WorkerFlow::OwnerWrongLiveScope;
-    const auto expected_sequence=candidate_mode==CandidateMode::LiveDurableFill ? 4U :
+    const auto expected_sequence=scenario==WorkerFlow::OwnerBatched ? 3U :
+                                 candidate_mode==CandidateMode::LiveDurableFill ? 4U :
                                  scenario==WorkerFlow::OwnerRevokedHandoff ? 2U :
                                  never_started ? 0U :
                                  resumed ? 3U :
@@ -4209,12 +4600,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(reopened.healthy() &&
            reopened.last_durable_sequence()==expected_sequence &&
            reopened.ledger().snapshot().size()==
-               (resumed ? 2U : ingress_committed ? 1U : 0U));
+               (resumed ? 2U : scenario==WorkerFlow::OwnerBatched ? 2U :
+                ingress_committed ? 1U : 0U));
     std::optional<ems::Gro2WalV1> routes;
     if (const auto& retained=config.route->continuation) {
       ems::Gro2ContinuationManifestV1 publication(*retained->manifest,retained->retirement);
       const auto selected=publication.latest();
-      assert(selected && selected->chain.sealed.size()==1);
+      assert(selected && (scenario==WorkerFlow::OwnerBatched ||
+                          selected->chain.sealed.size()==1));
       ems::Gro2ContinuationCutStoreV1 store(selected->store);
       const auto latest=store.latest();
       const auto active_frames=rotation==RetainedRotation::Unknown ? 1U : 2U;
@@ -4226,6 +4619,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(routes->healthy() &&
            routes->ready(86).has_value()==(ingress_committed || recovered_route) &&
            (routes->unknown(86)==true)==(ingress_committed || recovered_route));
+    if (scenario==WorkerFlow::OwnerBatched)
+      assert(routes->ready(87) && routes->unknown(87)==true);
     if (scenario==WorkerFlow::OwnerLive || resume_live)
       assert(routes->ready(86)->version==ems::kGro2LiveProofVersion);
     if (resume_live && recovered) assert(routes->ready(88)->version==ems::kGro2LiveProofVersion);
@@ -4242,7 +4637,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                first->unknown_offset==first->ready_offset+ems::Gro2FrameV1{}.size());
       }
     }
-    assert(!routes->ready(87) && routes->ready(88).has_value()==resumed &&
+    assert((scenario==WorkerFlow::OwnerBatched || !routes->ready(87)) &&
+           routes->ready(88).has_value()==resumed &&
            (routes->unknown(88)==true)==resumed);
     if (measure_retained_route) {
       assert(retained_continuation && history_pairs);
@@ -5901,6 +6297,27 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 
 int main(int argc,char** argv) {
   const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
+  if (mode=="owner-loop-soak") {
+    if (argc!=4) return 2;
+    std::uint64_t duration_seconds{},rate_pairs_per_second{};
+    const std::string_view duration_text=argv[2],rate_text=argv[3];
+    const auto duration_parse=std::from_chars(duration_text.data(),
+        duration_text.data()+duration_text.size(),duration_seconds);
+    const auto rate_parse=std::from_chars(rate_text.data(),
+        rate_text.data()+rate_text.size(),rate_pairs_per_second);
+    if (duration_parse.ec!=std::errc{} ||
+        duration_parse.ptr!=duration_text.data()+duration_text.size() ||
+        rate_parse.ec!=std::errc{} ||
+        rate_parse.ptr!=rate_text.data()+rate_text.size() ||
+        duration_seconds==0 || duration_seconds>3600 ||
+        rate_pairs_per_second==0 || rate_pairs_per_second>100 ||
+        duration_seconds*rate_pairs_per_second>5000) return 2;
+    g_persistent_worker_pairs=static_cast<std::size_t>(
+        duration_seconds*rate_pairs_per_second);
+    g_soak_interval_ms=1000/rate_pairs_per_second;
+    worker_economic_route_flow(WorkerFlow::OwnerBatched);
+    return 0;
+  }
   if (mode=="route-history" || mode=="route-retained-history") {
     std::size_t pairs{};
     const bool retained=mode=="route-retained-history";
@@ -6045,6 +6462,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},CandidateMode::Live,true);
     } else if (scenario=="owner-loop") {
       worker_economic_route_flow(WorkerFlow::OwnerSuccess);
+    } else if (scenario=="owner-loop-batched") {
+      worker_economic_route_flow(WorkerFlow::OwnerBatched);
     } else if (scenario=="owner-loop-hosted") {
       worker_economic_route_flow(WorkerFlow::OwnerHosted);
     } else if (scenario=="owner-loop-hosted-auto-rotation") {

@@ -15,6 +15,20 @@
 
 namespace gtrader::ems {
 
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+struct Gro2ReadMetricsV1 {
+  std::uint64_t pread_calls{},bytes_returned{};
+};
+struct Gro2WriteMetricsV1 {
+  std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
+      measurement_errors{};
+};
+void reset_gro2_read_metrics_v1() noexcept;
+[[nodiscard]] Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept;
+void reset_gro2_write_metrics_v1() noexcept;
+[[nodiscard]] Gro2WriteMetricsV1 gro2_write_metrics_v1() noexcept;
+#endif
+
 enum class Gro2WalOpenModeV1 : std::uint8_t {
   CreateIfMissing,RecoverExisting,CreateNew
 };

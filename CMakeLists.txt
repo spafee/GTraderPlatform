@@ -253,6 +253,10 @@ target_include_directories(gtrader_ems_sim PUBLIC
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
+if(BUILD_TESTING)
+  target_compile_definitions(gtrader_ems_sim PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_ems_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -288,6 +292,10 @@ target_include_directories(gtrader_execution_projection_sim PUBLIC
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
   gtrader_gateway_sim gtrader_execution_ingress gtrader_execution_flow
   gtrader_trading_sim)
+if(BUILD_TESTING)
+  target_compile_definitions(gtrader_execution_projection_sim PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_execution_projection_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
@@ -435,6 +443,8 @@ if(BUILD_TESTING)
     tests/grc2_owner_allocation_probe.cpp)
   target_link_libraries(gtrader_grc2_route_outbox_v1_test PRIVATE
     gtrader_execution_projection_sim gtrader_gateway_sim gtrader_settlement_handoff)
+  target_compile_definitions(gtrader_grc2_route_outbox_v1_test PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_grc2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -447,6 +457,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME owner_causal_execution_loop_batched_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-batched)
   add_test(NAME trading_application_host_cross_domain_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted)
   add_test(NAME trading_application_host_group_cross_domain_v1

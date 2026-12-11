@@ -514,3 +514,212 @@ active cut. The recovered claim attempt is unavailable with an active
 Gateway session, the Ingress prefix and settlement still contain only the
 original fill, and the unconfirmed order retains its reservation. This case
 exercises a local process failure on a running host.
+### 2026-12-08 extended retained-segment sample
+
+On Apple M2 / macOS 26.7.3 with the Release binary built at
+`5a7d046e74c61ba22b532e69cd571d2744758a71`, the sampler was extended to
+1,000 measured samples per layout. Both use 512
+history pairs (1,024 synthetic frames plus two retained route frames), the
+same four-frame active segment, and two warm-up runs. Only archive segment
+capacity changes. Raw reports are preserved in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-release/`.
+
+| Archive frames | Claim service P50/P99/P99.9 ms | Claim rotation P50/P99/P99.9 ms | Claim fsync P50/P99/P99.9 ms | Ready service P50/P99/P99.9 ms | Measured wall s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 135.283 / 221.468 / 259.673 | 80.570 / 132.155 / 172.984 | 0.044 / 0.265 / 0.313 | 18.872 / 35.299 / 40.067 | 629.68 |
+| 128 | 25.007 / 65.657 / 210.941 | 15.756 / 37.939 / 123.199 | 0.032 / 0.106 / 0.526 | 2.805 / 6.681 / 30.921 | 141.18 |
+
+The measured Claim rotation and Claim fsync intervals are disjoint parts of
+Claim worker service. Queue, worker service, append fsync and rotation are
+reported separately; there is no standalone owner-compute, network or memory
+high-water metric in this fixture. Each sample seeds and recovers a fresh
+fixture, outside the phase intervals. The two layouts were run sequentially,
+not interleaved; the raw reports retain host load and child CPU metadata, and
+those loads varied during the runs. Treat the lower 128-frame medians as a
+same-host diagnostic, not a controlled SLO comparison. The p99.9 values use
+nearest-rank over 1,000 samples rather than the maximum of a small sample.
+No WAL validation, Unknown, or ACK behavior changed for this measurement.
+
+### 2026-12-08 retained history by archive segment capacity
+
+A follow-up Release sweep varied retained history and archive segment capacity
+on the same Apple M2/macOS host and binary as the 1,000-sample run above. Each
+cell has two warm-ups and 100 measured fixture processes. Raw reports are in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-history-matrix/`. The table
+shows nearest-rank P50/P99/P99.9 in milliseconds; with 100 observations P99.9
+is the maximum sample. Each archive contains two route frames plus two frames
+per seeded history pair. The active segment remains four frames.
+
+| History pairs | Archived frames | Archive frames | Claim service P50/P99/P99.9 | Claim rotation P50/P99/P99.9 | Claim fsync P50/P99/P99.9 | Ready service P50/P99/P99.9 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 258 | 4 | 43.083 / 103.347 / 227.151 | 24.636 / 51.816 / 63.537 | 0.037 / 0.099 / 0.168 | 5.841 / 11.569 / 13.435 |
+| 128 | 258 | 128 | 14.389 / 27.681 / 31.361 | 8.028 / 15.820 / 22.316 | 0.030 / 0.086 / 0.104 | 1.687 / 4.001 / 6.781 |
+| 512 | 1,026 | 4 | 148.922 / 299.928 / 381.550 | 88.023 / 183.612 / 261.219 | 0.059 / 0.263 / 0.784 | 20.000 / 47.120 / 49.316 |
+| 512 | 1,026 | 128 | 25.989 / 59.164 / 323.734 | 16.250 / 42.680 / 98.351 | 0.040 / 0.107 / 0.116 | 2.880 / 6.950 / 9.076 |
+| 2,048 | 4,098 | 4 | 615.534 / 835.464 / 907.154 | 360.407 / 562.963 / 595.798 | 0.073 / 0.278 / 0.665 | 83.604 / 195.376 / 278.048 |
+| 2,048 | 4,098 | 128 | 72.438 / 86.504 / 114.322 | 49.241 / 56.895 / 76.435 | 0.048 / 0.104 / 0.120 | 7.657 / 12.628 / 13.500 |
+
+The segment-capacity effect is visible in these fixture runs, especially as
+history grows; most measured Claim service time is outside the native append
+fsync interval, and rotation is a separately measured component. This is a
+same-host diagnostic: the six cells ran sequentially under variable host load,
+and the 30-second fixture timeout rules out very large histories with this
+harness. The verified archive receipt records the logical history byte cut
+and archive segment count; these geometry values are emitted per sample by
+retained-route sampler schema v3. They describe the verification scope. At
+the time of this first matrix there was no GRO2-specific syscall byte counter
+or per-process memory high-water; both were added and measured in follow-up
+sections below. Owner-compute/network intervals and long-duration growth
+remain outside this matrix, which does not complete the full Issue #4
+measurement request or establish a controlled performance target.
+
+### 2026-12-08 GRO2 `pread` counts by retained segment layout
+
+The retained-route fixture now has a test-build-only counter at GRO2's sole
+`pread` wrapper. It counts syscall attempts and positive bytes returned by the
+kernel from the Ready request publication through its completion, then
+separately from Claim publication through completion. Other files and
+components are not included. The callback resets the counters at each request
+publication; it does not add a production API or alter WAL/ACK behavior.
+Sampler schema v3 stores per-sample counts and nearest-rank summaries. These
+are logical syscall bytes returned, not physical device I/O.
+
+The 2026-12-08 Release sweep used the same six history/segment geometries,
+with 100 measured samples per cell and two warm-ups. Host metadata was Darwin
+25.6.0, arm64, eight logical CPUs. All six reports used binary SHA-256
+`0ac75f3651e9125246fff891dcd217927426a439d89de0147c5658b257b2751c`. In each
+cell the read counts were identical across all 100 samples:
+
+| History pairs | Archived frames | Archive frames | Logical prefix bytes | Archive segments | Ready `pread` calls / bytes | Claim `pread` calls / bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 258 | 4 | 104,232 | 65 | 339 / 532,368 | 2,125 / 3,363,280 |
+| 128 | 258 | 128 | 104,232 | 3 | 29 / 532,368 | 141 / 3,363,280 |
+| 512 | 1,026 | 4 | 414,504 | 257 | 1,299 / 2,083,728 | 8,269 / 13,291,984 |
+| 512 | 1,026 | 128 | 414,504 | 9 | 59 / 2,083,728 | 333 / 13,291,984 |
+| 2,048 | 4,098 | 4 | 1,655,592 | 1,025 | 5,139 / 8,289,168 | 32,845 / 53,006,800 |
+| 2,048 | 4,098 | 128 | 1,655,592 | 33 | 179 / 8,289,168 | 1,101 / 53,006,800 |
+
+For a fixed history, changing segment capacity left returned byte totals
+unchanged but cut `pread` calls by roughly 12–30 times. The counted bytes are
+several times the retained prefix size because the worker repeats integrity
+checks while processing Ready and Claim/rotation. This is direct evidence of
+GRO2 logical read amplification and syscall fragmentation. It does not
+measure cache misses or device reads. Raw reports are stored in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-read-metrics/`; their timing
+includes the test-only atomic counter check, so compare timing with the earlier
+uninstrumented matrix only as diagnostic, not as a controlled regression.
+
+### 2026-12-08 retained-route fixture process memory
+
+The fixture also records `getrusage(RUSAGE_SELF).ru_maxrss` at the end of each
+isolated process and normalizes it to bytes (Darwin reports bytes; Linux
+reports KiB). This is the high-water mark for the complete fixture process,
+including archive seeding, route setup, recovery, and worker operations. It is
+not an isolated owner/worker allocation measurement. The 2026-12-08 Release
+run used 100 samples and two warm-ups per geometry; the table reports nearest
+rank P50/P99/P99.9 MiB, where P99.9 selects the maximum of 100 observations.
+The reports identify Darwin 25.6.0/arm64/eight logical CPUs and binary SHA-256
+`bd4a0aa195bbf286ddb2f3e0c2ddead6f21d35d4d14ed5caa13aff0bf2abcaa4`.
+Raw samples are in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-read-memory-metrics/`.
+The retained-route report schema is v4 and carries this value beside the
+v3 GRO2 read counters for each fixture process.
+
+| History pairs | Archive frames | Fixture process max RSS P50/P99/P99.9 MiB |
+| ---: | ---: | ---: |
+| 128 | 4 | 8.52 / 8.58 / 8.67 |
+| 128 | 128 | 8.50 / 8.58 / 8.67 |
+| 512 | 4 | 9.77 / 9.86 / 9.88 |
+| 512 | 128 | 9.58 / 9.70 / 9.70 |
+| 2,048 | 4 | 14.08 / 14.36 / 14.42 |
+| 2,048 | 128 | 14.03 / 14.09 / 14.12 |
+
+Peak RSS increases with seeded history in this fixture. The small differences
+between segment capacities are not a worker-only memory comparison: setup and
+recovery allocations are included and the layouts were run sequentially. This
+adds process-level memory evidence to Issue #4, while owner-only memory
+attribution and long-duration growth remain unmeasured.
+
+### 2026-12-08 owner route-submit call duration
+
+In retained-route sampler schema v4, test builds additionally time the
+`OwnerCausalExecutionLoopV1` call to `try_submit_route_ready()` and
+`try_submit_route_claim()`. The interval starts immediately before the storage
+submission call and ends on return. It covers argument validation, request
+construction and publication, but excludes upstream candidate/route decision
+computation and everything after the owner receives the submit result. The
+instrumentation is compiled only when `BUILD_TESTING=ON`.
+
+The same six Release geometries used 100 measured processes each with two
+warm-ups on Darwin 25.6.0/arm64/eight logical CPUs. All reports share binary
+SHA-256 `bbad2ca87a2f8d68735539e3b5d8f90fe1b120fdc5e027b5fc8280dd7f253dd2`.
+Nearest-rank P50/P99/P99.9 owner submit durations are in nanoseconds; with 100
+samples, P99.9 selects the maximum observation.
+
+| History pairs | Archive frames | Ready owner submit P50/P99/P99.9 ns | Claim owner submit P50/P99/P99.9 ns |
+| ---: | ---: | ---: | ---: |
+| 128 | 4 | 542 / 1,416 / 1,833 | 500 / 1,333 / 1,375 |
+| 128 | 128 | 500 / 3,792 / 3,792 | 375 / 3,500 / 8,833 |
+| 512 | 4 | 584 / 1,709 / 6,583 | 667 / 1,666 / 1,750 |
+| 512 | 128 | 500 / 1,334 / 3,708 | 417 / 8,750 / 9,209 |
+| 2,048 | 4 | 666 / 4,375 / 5,250 | 875 / 1,791 / 1,792 |
+| 2,048 | 128 | 583 / 4,416 / 5,083 | 542 / 959 / 1,250 |
+
+The owner submit call is sub-microsecond at the median in these samples, with
+occasional multi-microsecond tails. This does not show total owner compute or
+strategy decision cost. Raw v4 reports, including owner timing, worker phases,
+GRO2 `pread` counts/bytes, and fixture RSS, are in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-owner-submit/`.
+
+### 2026-12-08 extended retained-history fixtures
+
+To extend the retained-prefix range beyond 2,048 history pairs, the Release
+`gtrader_grc2_route_outbox_v1_test` binary built from candidate HEAD
+`b8f60da12f40f988e6d70101b863b4dff40c16bc` ran the existing
+`route-retained-history` fixture with one warm-up and three measured fixture
+processes per geometry. The host was Apple M2 / macOS 26.7.3 / AppleClang 21.
+All four reports use binary SHA-256
+`bbad2ca87a2f8d68735539e3b5d8f90fe1b120fdc5e027b5fc8280dd7f253dd2`. The
+sampler retains each raw sample and host metadata in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-long-history/`.
+
+| History pairs | Retained prefix bytes | Archive frame capacity | Archive segments | Ready service P50/P99 ms | Claim service P50/P99 ms | Claim rotation P50/P99 ms | Claim `pread` calls / bytes | Fixture max RSS P50/P99 MiB | Measured wall s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 6,619,944 | 1,024 | 17 | 20.68 / 21.00 | 226.13 / 226.20 | 158.60 / 164.46 | 589 / 211,866,064 | 31.59 / 32.05 | 3.19 |
+| 16,384 | 13,239,080 | 1,024 | 33 | 41.37 / 111.14 | 546.33 / 567.10 | 390.44 / 407.21 | 1,101 / 423,678,416 | 54.19 / 55.18 | 7.28 |
+| 32,768 | 26,477,352 | 4,096 | 17 | 89.38 / 103.54 | 973.58 / 976.14 | 695.53 / 704.11 | 589 / 847,303,120 | 101.23 / 101.24 | 13.71 |
+| 50,000 | 40,400,808 | 4,096 | 25 | 336.46 / 365.05 | 2,753.15 / 2,994.99 | 1,909.31 / 2,064.88 | 845 / 1,292,853,712 | 116.01 / 121.37 | 38.16 |
+
+The table shows substantial growth in logical prefix bytes, worker reads,
+service time and whole-fixture process RSS at these larger histories. Segment
+capacity changes the number of `pread` calls, while the returned byte count
+still grows with retained history. Each geometry has only three samples, so
+nearest-rank P99 and P99.9 select the maximum; the timing values are diagnostic,
+not stable SLO estimates. The fixtures run in fresh processes and include
+history seeding, recovery and worker operations. Their RSS is not owner-only
+memory, and these points do not measure growth during a persistent long-running
+process, network time, physical device reads, or a live trading workload.
+Long-duration growth remains unmeasured.
+
+### 2026-12-08 same-binary Release repeat
+
+The full local candidate at source HEAD
+`ee1a3cb3b78d3b464d2045099b8129606c5d57fa` was independently configured and
+built in Release with AppleClang 21. The same retained-history fixture then ran
+one warm-up and three measured processes at 8,192 pairs / 1,024 archive frames
+and 50,000 pairs / 4,096 frames. Both raw reports are preserved in
+`artifacts/gro2-retained-segment-sweep/2026-12-08-repeat-debug-and-release/`;
+they use the same binary SHA-256 as the prior sample.
+
+| History pairs | Ready service P50 / max ms | Claim service P50 / max ms | Claim rotation P50 / max ms | Claim read bytes | Fixture max RSS P50 / max MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 21.01 / 21.06 | 220.03 / 228.59 | 158.34 / 161.95 | 211,866,064 | 32.03 / 32.16 |
+| 50,000 | 119.09 / 120.43 | 1,262.64 / 1,268.68 | 931.61 / 935.77 | 1,292,853,712 | 122.91 / 122.91 |
+
+P99 and P99.9 are the maximum for these three samples. The 8,192-pair results
+are close to the prior run; the 50,000-pair service and rotation values are
+substantially lower than the earlier sample despite an identical binary SHA.
+The host load, thermal state and cache state were not controlled, so this
+between-run spread is evidence that these short samples are noisy, not evidence
+of a code improvement or a stable latency estimate. They remain isolated
+processes and do not measure persistent-process memory or backlog growth.

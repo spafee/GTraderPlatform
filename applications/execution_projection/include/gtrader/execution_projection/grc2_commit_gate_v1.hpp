@@ -109,6 +109,14 @@ public:
   [[nodiscard]] bool ready_from_recovered_source(
       const AsyncPartitionStorageOwnerV1& storage,
       const AppliedIngressProjectionV1& projection) const noexcept;
+  // A drained owner adapter may be replaced on the same owner thread while
+  // continuing from the source cut already applied through this storage and
+  // projection. A missing cut is never accepted.
+  // @param storage The storage owner already bound to this gate.
+  // @param projection The projection already bound to this gate.
+  [[nodiscard]] bool ready_from_applied_source(
+      const AsyncPartitionStorageOwnerV1& storage,
+      const AppliedIngressProjectionV1& projection) const noexcept;
   [[nodiscard]] Grc2GateSubmitResultV1 submit(
       const trading_sim::RiskOmsCommandV1& command,
       std::optional<AppliedIngressCutV1> cut) noexcept;
