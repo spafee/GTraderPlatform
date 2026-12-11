@@ -1,0 +1,9 @@
+ca378a1beb9e3400c234559ece8b79e6aebc19af2377f3e37cde681bc37d05ee  docs/verification/2026-12-09-gro2-retained-history-sweep/history-256-segment-1024.json
+6ecca3a4d401ac2c959354c2d1735af46421b839be5f787fe2ce2f3e0bfb1f17  docs/verification/2026-12-09-gro2-retained-history-sweep/history-256-segment-128.json
+fa14f7c32c5868d3b309788748b9fb7735760c4b49659346e82ee62fcd9e7a1a  docs/verification/2026-12-09-gro2-retained-history-sweep/history-256-segment-8192.json
+a73bf5b92e411d5c9407f1ec52b9241f5f38fabe28d4ccc9451cc91414c61627  docs/verification/2026-12-09-gro2-retained-history-sweep/history-32768-segment-1024.json
+a8bed43fbccbbe693d2ffadd2f0fe8f058fc2a181d8bc7e1e4f23396b9a1f2c7  docs/verification/2026-12-09-gro2-retained-history-sweep/history-32768-segment-128.json
+031318565fe6b0a564d53914ea1803c8ec14c8f7ea518434d116dd0c0fb9e4a1  docs/verification/2026-12-09-gro2-retained-history-sweep/history-32768-segment-8192.json
+dc40e09d29e17c1988ebb39e89d552dda39c7dfa5bce5eb40fd34a69bd462d58  docs/verification/2026-12-09-gro2-retained-history-sweep/history-4096-segment-1024.json
+079c5d8f502d1f393bff6a335673e6dc74028e9d849ee84632eefe1832c6aa56  docs/verification/2026-12-09-gro2-retained-history-sweep/history-4096-segment-128.json
+5dd7c15aa60e4bf6c5228db52596b3f16cfbc7dc01eac0f0284f6ecc7653bb0d  docs/verification/2026-12-09-gro2-retained-history-sweep/history-4096-segment-8192.json
