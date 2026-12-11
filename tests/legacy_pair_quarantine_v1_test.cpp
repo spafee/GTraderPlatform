@@ -104,6 +104,30 @@ int main() {
   const std::string original((std::istreambuf_iterator<char>(original_input)),
                               std::istreambuf_iterator<char>());
   assert(!original.empty());
+  // Reject a symlink alias without reading or quarantining its regular target.
+  const auto symlink_pair_path=directory/"legacy-link.gtb";
+  std::filesystem::create_symlink(pair_path,symlink_pair_path);
+  const auto symlink_inventory_path=directory/"legacy-symlink-pairs.lpq";
+  {
+    execution_flow::LegacyPairQuarantineV1 symlink_inventory(
+        symlink_inventory_path);
+    assert(symlink_inventory.healthy());
+    assert(symlink_inventory.quarantine(symlink_pair_path)==
+           execution_flow::LegacyPairQuarantineStatusV1::InvalidLegacyPair);
+    assert(symlink_inventory.entries().empty());
+  }
+  {
+    execution_flow::LegacyPairQuarantineReaderV1 symlink_inventory(
+        symlink_inventory_path);
+    assert(symlink_inventory.healthy() && symlink_inventory.entries().empty() &&
+           symlink_inventory.still_valid());
+  }
+  std::ifstream symlink_target_input(pair_path,std::ios::binary);
+  const std::string symlink_target_after(
+      (std::istreambuf_iterator<char>(symlink_target_input)),
+      std::istreambuf_iterator<char>());
+  assert(symlink_target_after==original &&
+         std::filesystem::is_symlink(symlink_pair_path));
   const auto torn_pair_path=directory/"legacy-torn-tail.gtb";
   {
     std::ofstream torn(torn_pair_path,std::ios::binary);
