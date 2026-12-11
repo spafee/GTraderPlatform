@@ -25,6 +25,7 @@ add_library(gtrader_partition_runtime STATIC
   src/in_memory_partition_scheduler_v1.cpp
   src/in_process_message_bus_v1.cpp
   src/hot_path_io_guard_v1.cpp
+  src/journal_commit_v1.cpp
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
   src/message_wire_v1.cpp
@@ -166,6 +167,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/in_memory_partition_scheduler_v1.hpp
     include/gtrader/runtime/in_process_message_bus_v1.hpp
     include/gtrader/runtime/source_bound_unix_receiver_v1.hpp
+    include/gtrader/runtime/journal_commit_v1.hpp
     include/gtrader/runtime/journal_file_io_v1.hpp
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
@@ -360,6 +362,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              trading_application_host_group_v1
                              bounded_spsc_queue_v1
                              single_producer_admission_v1
+                             journal_commit_v1
                              journal_file_io_v1
                              journal_replay_v1
                              message_wire_v1

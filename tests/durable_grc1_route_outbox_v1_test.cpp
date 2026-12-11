@@ -420,15 +420,10 @@ int main() {
   assert(throwing_gateway.start()==
       gateway_sim::AsyncGatewayStartStatusV1::Ready);
   assert(throwing_queue.bind_producer());
-  bool sync_threw{};
-  try {
-    (void)throwing_outbox.claim_fresh(84,*result.cut,*reference_cut,
-        *decisions,*candidate,*manifest,*registry,*sources,*gate,
-        throwing_queue);
-  } catch (const std::runtime_error&) {
-    sync_threw=true;
-  }
-  assert(sync_threw && throwing_queue.pending()==0);
+  assert(throwing_outbox.claim_fresh(84,*result.cut,*reference_cut,
+      *decisions,*candidate,*manifest,*registry,*sources,*gate,
+      throwing_queue)==ems::Gro2ClaimStatusV1::IoError);
+  assert(throwing_queue.pending()==0 && !throwing_outbox.healthy());
   ::alarm(5);
   throwing_gateway.stop();
   ::alarm(0);

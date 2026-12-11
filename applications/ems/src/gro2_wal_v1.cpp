@@ -1,5 +1,6 @@
 #include <gtrader/ems/gro2_wal_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 
@@ -104,25 +105,39 @@ bool read_at(int fd,std::uint64_t offset,std::span<std::uint8_t> bytes,
              Gro2ReadStatsV1* stats=nullptr) noexcept {
   return read_prefix_at(fd,offset,bytes,stats)==bytes.size();
 }
-bool write_all(int fd,const Gro2FrameV1& frame,
-               const std::function<ssize_t(int,const void*,std::size_t)>&
-                   writer) {
-  std::size_t at{};
-  while (at<frame.size()) {
-    const auto n=writer(fd,frame.data()+at,frame.size()-at);
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-    if (gro2_write_metrics_enabled.load(std::memory_order_relaxed)) {
-      gro2_write_calls.fetch_add(1,std::memory_order_relaxed);
-      if (n>0)
-        gro2_bytes_written.fetch_add(static_cast<std::uint64_t>(n),
-                                     std::memory_order_relaxed);
-    }
-#endif
-    if (n<0 && errno==EINTR) continue;
-    if (n<=0) return false;
-    at+=static_cast<std::size_t>(n);
+struct Gro2CommitContextV1 {
+  const std::function<ssize_t(int,const void*,std::size_t)>* write{};
+  const std::function<int(int)>* sync{};
+};
+
+ssize_t gro2_commit_write_v1(void* opaque,int descriptor,
+    const std::uint8_t* bytes,std::size_t size) noexcept {
+  const auto& context=*static_cast<Gro2CommitContextV1*>(opaque);
+  ssize_t result=-1;
+  try {
+    result=(*context.write)(descriptor,bytes,size);
+  } catch (...) {
+    errno=EIO;
   }
-  return true;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (gro2_write_metrics_enabled.load(std::memory_order_relaxed)) {
+    gro2_write_calls.fetch_add(1,std::memory_order_relaxed);
+    if (result>0)
+      gro2_bytes_written.fetch_add(static_cast<std::uint64_t>(result),
+                                   std::memory_order_relaxed);
+  }
+#endif
+  return result;
+}
+
+int gro2_commit_sync_v1(void* opaque,int descriptor) noexcept {
+  const auto& context=*static_cast<Gro2CommitContextV1*>(opaque);
+  try {
+    return (*context.sync)(descriptor);
+  } catch (...) {
+    errno=EIO;
+    return -1;
+  }
 }
 
 class ScopedDescriptor {
@@ -2055,7 +2070,11 @@ bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
   const bool have_before=measured && ::fstat(descriptor_,&before)==0 &&
                          before.st_size>=0 && before.st_size==offset;
 #endif
-  if (!write_all(descriptor_,frame,write_) || sync_(descriptor_)!=0) {
+  Gro2CommitContextV1 commit_context{&write_,&sync_};
+  const runtime::JournalCommitIoV1 commit_io{
+      &commit_context,gro2_commit_write_v1,gro2_commit_sync_v1};
+  if (runtime::journal_commit_bytes_v1(descriptor_,frame,commit_io)!=
+      runtime::JournalCommitStatusV1::Durable) {
     status_=Gro2WalStatusV1::IoError;
     return false;
   }

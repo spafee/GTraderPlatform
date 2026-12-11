@@ -1,4 +1,5 @@
 #include <gtrader/execution/ingress_journal.hpp>
+#include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
@@ -26,6 +27,18 @@ namespace {
 using runtime::journal_read_exact_v1;
 using runtime::journal_write_exact_v1;
 using runtime::JournalFrameStatusV1;
+
+int ingress_commit_sync_v1(void* context,int descriptor) noexcept {
+  const auto& before_sync=*
+      static_cast<const std::function<int(int)>*>(context);
+  try {
+    if (before_sync && before_sync(descriptor)!=0) return -1;
+  } catch (...) {
+    errno=EIO;
+    return -1;
+  }
+  return ::fsync(descriptor);
+}
 
 constexpr std::array<std::uint8_t, 4> kMagic{'G', 'T', 'W', '1'};
 constexpr std::uint16_t kCurrentFormatVersion = 2;
@@ -2306,13 +2319,10 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
-  if (!journal_write_exact_v1(descriptor_, frame.data(), frame.size())) {
-    fail(JournalRecoveryStatus::IoError);
-    return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
-            AppendStatus::Invalid};
-  }
-  if ((before_sync_ && before_sync_(descriptor_) != 0) ||
-      ::fsync(descriptor_) != 0) {
+  const runtime::JournalCommitIoV1 commit_io{
+      &before_sync_,nullptr,ingress_commit_sync_v1};
+  if (runtime::journal_commit_bytes_v1(descriptor_,frame,commit_io)!=
+      runtime::JournalCommitStatusV1::Durable) {
     fail(JournalRecoveryStatus::IoError);
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
