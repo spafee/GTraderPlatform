@@ -469,6 +469,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-execution-recovery)
   add_test(NAME trading_application_host_group_dual_execution_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-dual-execution)
+  add_test(NAME trading_application_host_group_dual_execution_fault_recovery_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-dual-execution-fault-recovery)
   add_test(NAME trading_application_host_group_retained_gro2_recovery_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-retained-gro2-recovery)
   add_test(NAME trading_application_host_group_load_v1
