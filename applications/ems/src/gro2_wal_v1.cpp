@@ -38,6 +38,7 @@ std::atomic<bool> gro2_read_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_pread_calls{};
 std::atomic<std::uint64_t> gro2_bytes_returned{};
 std::atomic<std::uint64_t> gro2_archive_bytes_returned{};
+std::atomic<std::uint64_t> gro2_cut_store_bytes_returned{};
 std::atomic<bool> gro2_write_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_write_calls{};
 std::atomic<std::uint64_t> gro2_bytes_written{};
@@ -424,6 +425,7 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_pread_calls.store(0,std::memory_order_relaxed);
   gro2_bytes_returned.store(0,std::memory_order_relaxed);
   gro2_archive_bytes_returned.store(0,std::memory_order_relaxed);
+  gro2_cut_store_bytes_returned.store(0,std::memory_order_relaxed);
   gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
@@ -431,7 +433,8 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
   return {gro2_pread_calls.load(std::memory_order_relaxed),
           gro2_bytes_returned.load(std::memory_order_relaxed),
-          gro2_archive_bytes_returned.load(std::memory_order_relaxed)};
+          gro2_archive_bytes_returned.load(std::memory_order_relaxed),
+          gro2_cut_store_bytes_returned.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -517,7 +520,8 @@ std::optional<Gro2ContinuationCutV1> decode_cut_record(
 }
 
 bool custodied_file_matches(int fd,const std::filesystem::path& path,
-    const Gro2ArchiveFileIdV1& id,std::span<const std::uint8_t> expected) noexcept {
+    const Gro2ArchiveFileIdV1& id,std::span<const std::uint8_t> expected,
+    bool cut_store=false) noexcept {
   struct stat before{},after{};
   if (!same_file(fd,path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
       !archive_file_id_matches(before,id) ||
@@ -530,8 +534,13 @@ bool custodied_file_matches(int fd,const std::filesystem::path& path,
         !std::equal(contents.begin(),contents.end(),expected.begin()+offset)) return false;
     offset+=size;
   }
-  return ::fstat(fd,&after)==0 && same_snapshot(before,after) &&
-         same_file(fd,path);
+  const bool valid=::fstat(fd,&after)==0 && same_snapshot(before,after) &&
+                   same_file(fd,path);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (valid && cut_store && gro2_read_metrics_enabled.load(std::memory_order_relaxed))
+    gro2_cut_store_bytes_returned.fetch_add(expected.size(),std::memory_order_relaxed);
+#endif
+  return valid;
 }
 // The serialized writer has captured this exact cut on a synced descriptor.
 std::optional<Gro2ContinuationCutStoreReceiptV1> publish_verified_continuation_cut_store(
@@ -548,7 +557,7 @@ std::optional<Gro2ContinuationCutStoreReceiptV1> publish_verified_continuation_c
   const Gro2ContinuationCutStoreReceiptV1 receipt{path,archive_file_id(info),cut};
   if (!runtime::journal_write_exact_v1(fd.get(),encoded->data(),encoded->size()) ||
       ::fsync(fd.get())!=0 || !sync_parent(path) || !wal.healthy() ||
-      !custodied_file_matches(fd.get(),receipt.path,receipt.file,*encoded)) return std::nullopt;
+      !custodied_file_matches(fd.get(),receipt.path,receipt.file,*encoded,true)) return std::nullopt;
   return receipt;
 }
 } // namespace
@@ -587,8 +596,15 @@ Gro2ContinuationCutStoreV1::Gro2ContinuationCutStoreV1(
         cut->active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return;
     latest_=*cut;
   }
-  if (::fsync(fd.get())==0 && custodied_file_matches(fd.get(),receipt_.path,receipt_.file,bytes_))
+  if (::fsync(fd.get())==0 &&
+      custodied_file_matches(fd.get(),receipt_.path,receipt_.file,bytes_,true)) {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    // The initial read_at above is also a complete verified cut-store read.
+    if (gro2_read_metrics_enabled.load(std::memory_order_relaxed))
+      gro2_cut_store_bytes_returned.fetch_add(bytes_.size(),std::memory_order_relaxed);
+#endif
     descriptor_=fd.release();
+  }
 }
 
 Gro2ContinuationCutStoreV1::~Gro2ContinuationCutStoreV1() {
@@ -597,7 +613,7 @@ Gro2ContinuationCutStoreV1::~Gro2ContinuationCutStoreV1() {
 
 bool Gro2ContinuationCutStoreV1::bytes_match() const noexcept {
   return owner_pid_==::getpid() && !runtime::HotPathIoScopeV1::active() && !failed_ &&
-         custodied_file_matches(descriptor_,receipt_.path,receipt_.file,bytes_);
+         custodied_file_matches(descriptor_,receipt_.path,receipt_.file,bytes_,true);
 }
 
 std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const noexcept {

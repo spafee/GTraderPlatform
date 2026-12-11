@@ -1,15 +1,20 @@
 # GRO2 archive read accounting (offline)
 
-The test-only GRO2 read metrics now separate active-file `pread` bytes from
-successfully validated archive-file bytes. The latter includes catalog,
-segment, and retirement-marker reads made by `read_archive_file`. It excludes
-failed or partial archive reads, cut-store reads, metadata calls, and reads in
-other modules. It is therefore a lower bound on archive read traffic, not a
-process-wide physical I/O measure. Existing integrity validation is unchanged.
+The test-only GRO2 read metrics report bytes returned by `pread`, successfully
+validated archive-file bytes, and successfully verified retained cut-store
+bytes. Archive bytes include catalog, segment, and retirement-marker reads
+made by `read_archive_file`, which uses `journal_read_exact_v1` rather than the
+GRO2 `pread` helper. Cut-store bytes are a subset of GRO2 `pread` bytes and
+measure complete content and file-identity validations; do not add them to the
+`pread` total. Failed or partial reads, metadata calls, and reads in other
+modules are excluded from the attributed counters. These are syscall and
+validation counters, not process-wide physical-I/O measurements. Existing
+integrity validation is unchanged.
 
-The persistent-worker fixture emits `gro2_archive_bytes_read` for each pair;
-the soak report sums it as `gro2_archive_bytes_total`. A rotating fixture
-asserts the total is positive. Both metrics are compiled only with
+The persistent-worker fixture emits `gro2_archive_bytes_read` and
+`gro2_cut_store_bytes_read` for each pair; the soak report sums them as
+`gro2_archive_bytes_total` and `gro2_cut_store_bytes_total`. A rotating fixture
+asserts both attributed totals are positive. These metrics are compiled only with
 `GTRADER_GRO2_IO_METRICS_TESTING` and are for offline diagnosis.
 
 Verification commands for this change:

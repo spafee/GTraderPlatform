@@ -259,7 +259,12 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         # The fixture resets GRO2 read counters before each pair.
         "gro2_pread_bytes_total": sum(int(s["gro2_bytes_read"]) for s in route_samples),
         "gro2_archive_bytes_total": sum(int(s["gro2_archive_bytes_read"]) for s in route_samples),
+        "gro2_cut_store_bytes_total": sum(
+            int(s["gro2_cut_store_bytes_read"]) for s in route_samples),
         "gro2_pread_calls_total": sum(int(s["gro2_pread_calls"]) for s in route_samples),
+        "gro2_cut_store_bytes_scope": (
+            "successfully verified retained cut-store content; subset of GRO2 pread bytes; "
+            "excludes failed or partial reads and metadata calls"),
         "latency_quantile_method": "nearest-rank; p99.9 is the maximum for fewer than 1000 samples",
         "owner_network_latency_scope": (
             "not measured by this fixture; worker service, queue wait and fsync are separate"),
