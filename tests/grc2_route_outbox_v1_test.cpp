@@ -942,7 +942,71 @@ struct HostGroupExecutionRecovery {
   const execution_flow::DurableIngressSourceRegistry& registry;
   const execution_flow::DurableSourceManifestV1& manifest;
   execution_projection::CausalSimulationCommandV1 next;
+  bool retain_route_history{};
 };
+
+execution_projection::PartitionRouteContinuationV1 retain_group_route_history(
+    const std::filesystem::path& routes) {
+  constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
+  const auto directory=routes.parent_path();
+  std::optional<ems::Gro2WriterRetirementV1> retired;
+  {
+    ems::Gro2WalV1 writer(routes,ems::Gro2WalOpenModeV1::RecoverExisting);
+    const auto prefix=ems::publish_gro2_prefix_checkpoint_v1(directory/"group-route-prefix.g2p",writer);
+    assert(prefix && prefix->cut.byte_cut==2*frame_bytes);
+    const auto archive=ems::publish_gro2_segment_archive_v1(
+        directory/"group-route-archive",128,*prefix,writer);
+    assert(archive && archive->segments.size()==1);
+    const auto split=ems::publish_gro2_split_snapshot_v1(
+        directory/"group-route-frozen.gro2",*archive,writer,1);
+    assert(split && split->continuation_bytes==0);
+    retired=ems::retire_gro2_writer_v1(*split,writer);
+    assert(retired);
+  }
+  const auto manifest_path=directory/"group-route-history.g2m";
+  std::optional<ems::Gro2ContinuationCutStoreReceiptV1> initial;
+  {
+    ems::Gro2WalV1 active(*retired,ems::Gro2WalOpenModeV1::CreateNew);
+    initial=ems::publish_gro2_continuation_cut_store_v1(
+        ems::gro2_manifest_cut_path_v1(manifest_path,0),active);
+    assert(initial && initial->initial.logical_base==2*frame_bytes &&
+           initial->initial.active.byte_cut==0);
+  }
+  const auto manifest=ems::publish_gro2_continuation_manifest_v1(manifest_path,*retired,*initial);
+  assert(manifest);
+  return {*retired,{},{},*manifest};
+}
+
+void verify_group_route_coordinates(const ems::Gro2SplitSnapshotV1& snapshot,
+    const ems::Gro2UnknownEvidenceV1& previous,const ems::Gro2UnknownEvidenceV1& fresh) {
+  constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
+  assert(previous.ready_offset==0 && previous.unknown_offset==frame_bytes &&
+         fresh.ready_offset==2*frame_bytes && fresh.unknown_offset==3*frame_bytes &&
+         fresh.path==snapshot.source_path && fresh.path==previous.path &&
+         fresh.device==snapshot.archive.source.device && fresh.device==previous.device &&
+         fresh.inode==snapshot.archive.source.inode && fresh.inode==previous.inode);
+}
+
+void verify_group_route_rotation(const execution_projection::PartitionRouteContinuationV1& route,
+    std::uint64_t previous_plan,std::uint64_t fresh_plan) {
+  constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
+  assert(route.manifest);
+  const ems::Gro2ContinuationManifestV1 manifest(*route.manifest,route.retirement);
+  const auto selected=manifest.latest();
+  assert(selected && selected->chain.sealed.size()==1 &&
+         selected->store.path==ems::gro2_manifest_cut_path_v1(route.manifest->path,1) &&
+         selected->chain.sealed.front().cut.logical_base==2*frame_bytes &&
+         selected->chain.sealed.front().cut.active.byte_cut==frame_bytes);
+  const ems::Gro2ContinuationCutStoreV1 store(selected->store);
+  const auto committed=store.latest();
+  assert(committed && committed->logical_base==3*frame_bytes &&
+         committed->active.byte_cut==frame_bytes);
+  const ems::Gro2WalV1 verified(selected->chain,*committed);
+  const auto old=verified.capture_unknown(previous_plan);
+  const auto fresh=verified.capture_unknown(fresh_plan);
+  assert(old && fresh);
+  verify_group_route_coordinates(route.retirement.snapshot,*old,*fresh);
+}
 
 std::vector<char> read_fixture_bytes(const std::filesystem::path& path) {
   std::ifstream input(path,std::ios::binary);
@@ -1082,21 +1146,40 @@ void restart_group_execution(runtime::TradingApplicationHostGroupV1& group,
   };
 
   const auto& routes=config.route->gro2_path;
+  const auto& retained=config.route->continuation;
+  auto recovery_gate=routes;
+  std::vector<std::filesystem::path> paths{config.ingress_path,config.grc2_path,routes};
+  if (retained) {
+    assert(retained->manifest);
+    const auto& manifest=retained->manifest->path;
+    const auto& snapshot=retained->retirement.snapshot;
+    const auto initial_segment=ems::gro2_continuation_path_v1(routes,0);
+    auto retirement_marker=routes;
+    retirement_marker+=".g2w";
+    auto activation_marker=initial_segment;
+    activation_marker+=".g2w";
+    recovery_gate=retained->manifest->initial.path;
+    paths.insert(paths.end(),{manifest,recovery_gate,initial_segment,retirement_marker,
+                              activation_marker,snapshot.archive.path/"catalog.g2a",
+                              snapshot.continuation_path,snapshot.archive.path/"0.gro2"});
+  }
   const auto journals=[&] {
-    return std::array{read_fixture_bytes(config.ingress_path),read_fixture_bytes(config.grc2_path),
-                      read_fixture_bytes(routes)};
+    std::vector<std::vector<char>> bytes;
+    bytes.reserve(paths.size());
+    for (const auto& path:paths) bytes.push_back(read_fixture_bytes(path));
+    return bytes;
   };
   const auto committed=journals();
-  auto displaced=routes;
+  auto displaced=recovery_gate;
   displaced+=".restart-displaced";
-  std::filesystem::rename(routes,displaced);
+  std::filesystem::rename(recovery_gate,displaced);
   RecoveryOwner rejected{config,recovery,commands};
   assert(launch(rejected)==Status::StartFailed &&
          rejected.recovered==CausalRecoveryStatusV1::SourceUnavailable &&
          rejected.exit==Exit::StartupRollback &&
          !rejected.data && rejected.completed==0 && group.owner_result(0)==Status::Ok &&
-         !group.owner_submission_ticket(0) && !std::filesystem::exists(routes));
-  std::filesystem::rename(displaced,routes);
+         !group.owner_submission_ticket(0) && !std::filesystem::exists(recovery_gate));
+  std::filesystem::rename(displaced,recovery_gate);
   assert(journals()==committed);
 
   RecoveryOwner resumed{config,recovery,commands};
@@ -1121,12 +1204,17 @@ void restart_group_execution(runtime::TradingApplicationHostGroupV1& group,
     return status==Status::Pending ? std::nullopt : std::optional{status};
   })==Status::Ok);
   assert(resumed.exit==Exit::Drained && !resumed.data);
+  if (retained) {
+    assert(read_fixture_bytes(routes)==committed[2] &&
+           read_fixture_bytes(paths.back())==committed.back());
+    verify_group_route_rotation(*retained,commands.front().plan_id,commands.back().plan_id);
+  }
 }
 
 void owner_group_cross_domain_flow(
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
-    const execution_projection::PartitionStorageConfigV1& config,
+    execution_projection::PartitionStorageConfigV1& config,
     std::span<const execution_projection::CausalSimulationCommandV1> commands,
     strategy_sim::StrategyQuoteEventLoopV1& strategy,
     const strategy_sim::NormalizedTopOfBookV1& quote,
@@ -1528,6 +1616,8 @@ void owner_group_cross_domain_flow(
     })==Status::Ok);
     assert(execution.completions==2 && execution.exit==Exit::Drained &&
            !execution.unresolved && storage.unresolved().empty());
+    if (execution_recovery->retain_route_history)
+      config.route->continuation=retain_group_route_history(config.route->gro2_path);
     restart_group_execution(group,*execution_ticket,config,commands,*execution_recovery,[&] {
       assert(submit_quote(next_quote,104+next_quote.sequence)==Submit::Accepted);
       await_quote(next_quote.sequence);
@@ -3239,7 +3329,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(candidate_after_restart && candidate_after_restart->decision.intent);
         execution_recovery.emplace(HostGroupExecutionRecovery{registry,*manifest,
             CausalSimulationCommandV1{{303,1,7,20,3,303,203,1},
-                {3,13,*candidate_after_restart->decision.intent,903,1,804},88,2,31,704,604,4,100}});
+                {3,13,*candidate_after_restart->decision.intent,903,1,804},88,2,31,704,604,4,100},
+            retained_continuation});
       }
       owner_group_cross_domain_flow(storage,gateway,config,commands,
           peer,peer_quote,peer_path,{pause_worker,pause_observed},cold ? &*cold : nullptr,
@@ -3340,6 +3431,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              fresh.report.envelope.producer_sequence==3 &&
              fresh.route.gro2.ready.fields[0]==88 && fresh.route.gro2.unknown.fields[0]==88 &&
              fresh.route.decision.intent.intent_id==candidate_after_restart->decision.intent->intent_id);
+      if (retained_continuation) {
+        assert(config.route->continuation);
+        verify_group_route_coordinates(config.route->continuation->retirement.snapshot,
+                                       fill.route.gro2,fresh.route.gro2);
+      }
     }
     if (owner_group_crash) assert(read_routes()==routes_before);
     std::filesystem::remove_all(dir);
@@ -5630,6 +5726,9 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerGroupRestart);
     } else if (scenario=="owner-loop-group-execution-recovery") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupExecutionRecovery);
+    } else if (scenario=="owner-loop-group-retained-gro2-recovery") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupExecutionRecovery,{},CandidateMode::Historical,
+          false,{},{},{},true);
     } else if (scenario=="owner-loop-group-process-crash") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrash);
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {
