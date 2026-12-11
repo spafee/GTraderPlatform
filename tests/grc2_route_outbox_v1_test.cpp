@@ -273,8 +273,8 @@ void trade_report_wire_bytes() {
 enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
-  OwnerGroupLoad,OwnerGroupLoadPaused,OwnerGroupProcessCrash,
-  OwnerGroup,OwnerGroupRestart,
+  OwnerHostedExecutionFaultWithoutReport,OwnerGroupLoad,OwnerGroupLoadPaused,
+  OwnerGroupProcessCrash,OwnerGroup,OwnerGroupRestart,
   OwnerBatched,
   OwnerGroupExecutionRecovery,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
@@ -2163,7 +2163,8 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       runtime::EventEnvelopeV1 recovered_owner_event{};
       std::optional<execution::TradeReportV1> recovered_report;
     } startup{storage,gateway,recovery,nullptr,hosted_commands.front(),genesis.stream,
-              hosted_initial_cut==1,false,reconcile_recovered_report,{}, {}};
+              hosted_initial_cut==1,false,
+              reconcile_recovered_report,{}, {}};
     const auto& initial=hosted_commands.front().event;
     runtime::InMemoryPartitionExecutorV1 executor(initial.tenant_id,
         initial.partition_key,initial.producer_id,initial.producer_sequence,2);
@@ -2190,10 +2191,11 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
           }
           const auto ready=wait_for<PartitionStorageCompletionV1>(
               [&] { return session.storage.try_poll(); });
-          if (!ready || ready->status!=PartitionStorageCompletionStatusV1::RouteReady ||
-              session.storage.try_submit_route_claim(86,*permit,0,31)!=
-                  PartitionStorageSubmitStatusV1::Accepted) {
-            std::fprintf(stderr,"Hosted recovery Claim submit failed\n");
+          if (!ready || ready->status!=PartitionStorageCompletionStatusV1::RouteReady) {
+            return false;
+          }
+          const auto claim_status=session.storage.try_submit_route_claim(86,*permit,0,31);
+          if (claim_status!=PartitionStorageSubmitStatusV1::Accepted) {
             return false;
           }
           const auto claimed=wait_for<PartitionStorageCompletionV1>(
@@ -2341,6 +2343,12 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     }));
     assert(host.finish()==Status::Ok && storage.unresolved().empty() && !gateway.try_poll());
     if (hosted_initial_cut==1) {
+      if (!reconcile_recovered_report) {
+        const auto applied=projection.applied_cut();
+        assert(applied && applied->source.prefix.sequence==hosted_initial_cut &&
+               state.position_lots(1,10,99)==hosted_initial_position &&
+               state.reserved_lots({1,10,99})==4);
+      }
       const ems::Gro2WalV1 routes(config.route->gro2_path,
           ems::Gro2WalOpenModeV1::RecoverExisting);
       assert(routes.healthy() && routes.ready(86) && routes.unknown(86)==true);
@@ -3738,7 +3746,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     candidate.quote_sequence=3;
   }
   const bool hosted_backpressure=scenario==WorkerFlow::OwnerHostedBackpressure;
-  const bool execution_fault=scenario==WorkerFlow::OwnerHostedExecutionFault;
+  const bool reconcile_hosted_report=scenario==WorkerFlow::OwnerHostedExecutionFault;
+  const bool execution_fault=reconcile_hosted_report ||
+      scenario==WorkerFlow::OwnerHostedExecutionFaultWithoutReport;
   if (scenario==WorkerFlow::OwnerRecovery || scenario==WorkerFlow::OwnerHosted ||
       hosted_backpressure || execution_fault ||
       scenario==WorkerFlow::OwnerGroupExecutionRecovery) {
@@ -4219,26 +4229,6 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       gateway.stop();
     }
     assert(storage.unresolved().empty());
-    if (scenario==WorkerFlow::OwnerHostedExecutionFault) {
-      using execution_projection::CausalSimulationCommandV1;
-      assert(candidate_after_restart && candidate_after_restart->decision.intent);
-      const std::array retry{
-          CausalSimulationCommandV1{{301,1,7,20,1,301,201,1},
-              {1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100}};
-      const auto reconciled=recover_settlement_snapshot(config,registry,*manifest,2,
-          retry,1,0,false,{},RestartCommandCut::BothCompleted,true);
-      assert(reconciled && reconciled->source_cut().sequence==1 &&
-             reconciled->fills().empty());
-      const auto replayed_report=recover_settlement_snapshot(
-          config,registry,*manifest,2,{},2,4,false,{},RestartCommandCut::BothCompleted,
-          false,4,0);
-      assert(replayed_report && replayed_report->source_cut().sequence==2 &&
-             replayed_report->fills().size()==1 &&
-             replayed_report->fills().front().report.execution_id==602);
-      // The original command replay is a no-op. Only the separately supplied
-      // simulated TradeReport advances the source cut and settles the hold;
-      // GRO2 Unknown remains durable to prevent a duplicate Gateway send.
-    }
     if (scenario==WorkerFlow::OwnerHosted ||
         scenario==WorkerFlow::OwnerHostedBackpressure) {
       using execution_projection::CausalSimulationCommandV1;
@@ -4614,13 +4604,32 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              reopened.latest_lines()->size()==1 &&
              reopened.latest_lines()->front().original.execution_id==602);
     }
+    if (execution_fault) {
+      using execution_projection::CausalSimulationCommandV1;
+      assert(candidate_after_restart && candidate_after_restart->decision.intent);
+      const std::array retry{
+          CausalSimulationCommandV1{{301,1,7,20,1,301,201,1},
+              {1,11,*candidate.decision.intent,902,1,802},86,0,31,702,602,4,100}};
+      const auto pre_report=recover_settlement_snapshot(config,registry,*manifest,2,
+          retry,1,0,false,{},RestartCommandCut::BothCompleted,reconcile_hosted_report);
+      assert(pre_report && pre_report->source_cut().sequence==1 &&
+             pre_report->fills().empty());
+      if (reconcile_hosted_report) {
+        const auto replayed_report=recover_settlement_snapshot(
+            config,registry,*manifest,2,{},2,4,false,{},RestartCommandCut::BothCompleted,
+            false,4,0);
+        assert(replayed_report && replayed_report->source_cut().sequence==2 &&
+               replayed_report->fills().size()==1 &&
+               replayed_report->fills().front().report.execution_id==602);
+      }
+    }
     const execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
         execution::IngressOpenMode::RecoverExisting,source_file);
     const bool hosted_success=hosted && !early_producer && !execution_fault;
     const bool success=hosted_success || scenario==WorkerFlow::OwnerSuccess ||
                        scenario==WorkerFlow::OwnerBatched ||
                        scenario==WorkerFlow::OwnerLive || resume_live || recovered;
-    const bool recovered_report=scenario==WorkerFlow::OwnerHostedExecutionFault;
+    const bool recovered_report=reconcile_hosted_report;
     const bool ingress_committed=success || recovered_report ||
         scenario==WorkerFlow::OwnerRevokedHandoff;
     const bool resumed=recovered || hosted_success;
@@ -6527,6 +6536,7 @@ int main(int argc,char** argv) {
     } else if (scenario=="owner-loop-hosted-backpressure") {
       worker_economic_route_flow(WorkerFlow::OwnerHostedBackpressure);
     } else if (scenario=="owner-loop-hosted-execution-fault") {
+      worker_economic_route_flow(WorkerFlow::OwnerHostedExecutionFaultWithoutReport);
       worker_economic_route_flow(WorkerFlow::OwnerHostedExecutionFault);
     } else if (scenario=="owner-loop-recovery") {
       worker_economic_route_flow(WorkerFlow::OwnerRecovery);
