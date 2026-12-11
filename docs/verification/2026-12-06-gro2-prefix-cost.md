@@ -460,3 +460,15 @@ geometry and phase ordering without applying a timing target.
 The fixture creates its temporary directories under `/tmp`. Compare runs
 on the same filesystem. The harness allows 30 seconds per fixture including
 setup. Large histories split into small files can exceed this limit.
+
+The worker keeps the verified successor WAL and its cut-store lease through
+manifest publication and into the next append. The publication still checks
+the sealed history, the predecessor cut and the empty successor cut before
+and after syncing the manifest. The handoff retains the existing descriptors
+and recovered index. Each later append verifies the history and retains its
+new cut in the manifest-selected store before acknowledgment.
+
+The WAL regression counts archive reads from publication through writer
+admission. It also checks that a torn staged cut store leaves both writer
+slots closed, that competing opens cannot use either lease after handoff,
+and that the next Unknown and its retained cut survive a process kill.
