@@ -782,6 +782,8 @@ if(BUILD_TESTING)
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
   add_executable(gtrader_gro2_prefix_cost tools/gro2_prefix_cost.cpp)
   target_link_libraries(gtrader_gro2_prefix_cost PRIVATE gtrader_ems_sim)
+  target_compile_definitions(gtrader_gro2_prefix_cost PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
   add_executable(gtrader_durable_grc1_route_outbox_v1_test
     tests/durable_grc1_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_durable_grc1_route_outbox_v1_test PRIVATE
