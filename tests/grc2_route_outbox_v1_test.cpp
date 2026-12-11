@@ -276,11 +276,12 @@ enum class WorkerFlow {
   OwnerHostedExecutionFaultWithoutReport,OwnerGroupLoad,OwnerGroupLoadPaused,
   OwnerGroupProcessCrash,OwnerGroup,OwnerGroupRestart,
   OwnerBatched,
-  OwnerGroupExecutionRecovery,
+  OwnerGroupExecutionRecovery,OwnerGroupDurableRouteBackpressure,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 constexpr std::size_t kPersistentWorkerPairCount=12;
 std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
+std::size_t g_soak_active_segment_frames=1;
 std::uint64_t g_soak_interval_ms{};
 
 class ScheduledCausalOwner {
@@ -534,13 +535,15 @@ void owner_causal_execution_flow(
     return;
   }
   pause_worker.store(true,std::memory_order_release);
+  // Confirm the worker pause before the owner can enqueue the first request.
   const auto paused=wait_for<bool>([&]() -> std::optional<bool> {
     if (pause_observed.load(std::memory_order_acquire)) return true;
-    const auto status=tick_without_allocations().status;
-    assert(status!=Tick::Stopped && status!=Tick::Faulted);
     return std::nullopt;
   });
-  assert(paused && !projection.applied_cut() && !loop.last_completion() &&
+  assert(paused);
+  const auto paused_status=tick_without_allocations().status;
+  assert(paused_status!=Tick::Stopped && paused_status!=Tick::Faulted);
+  assert(!projection.applied_cut() && !loop.last_completion() &&
          state.position_lots(1,10,99)==0 && state.reserved_lots({1,10,99})==0);
   pause_worker.store(false,std::memory_order_release);
 
@@ -1590,6 +1593,8 @@ void owner_group_cross_domain_flow(
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
     gateway_sim::AsyncSimulatedGatewayV1& gateway,
     execution_projection::PartitionStorageConfigV1& config,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
     std::span<const execution_projection::CausalSimulationCommandV1> commands,
     strategy_sim::StrategyQuoteEventLoopV1& strategy,
     const strategy_sim::NormalizedTopOfBookV1& quote,
@@ -1597,7 +1602,8 @@ void owner_group_cross_domain_flow(
     strategy_sim::StrategyQuoteEventLoopV1* cold_strategy=nullptr,
     bool measure_paused_load=false,HostGroupCrashCut* crash=nullptr,
     const HostGroupStrategyRestart* restart=nullptr,
-    const HostGroupExecutionRecovery* execution_recovery=nullptr) {
+    const HostGroupExecutionRecovery* execution_recovery=nullptr,
+    std::atomic<bool>* pause_gateway_consumer=nullptr) {
   using namespace execution_projection;
   using Status=runtime::TradingApplicationStatusV1;
   using Exit=runtime::TradingApplicationExitV1;
@@ -1614,6 +1620,8 @@ void owner_group_cross_domain_flow(
     AsyncPartitionStorageOwnerV1& storage;
     gateway_sim::AsyncSimulatedGatewayV1& gateway;
     const PartitionStorageConfigV1& config;
+    const execution_flow::DurableIngressSourceRegistry& registry;
+    const execution_flow::DurableSourceManifestV1& manifest;
     runtime::InMemoryPartitionExecutorV1& executor;
     runtime::EventEnvelopeV1 source;
     std::span<const CausalSimulationCommandV1> commands;
@@ -1629,10 +1637,11 @@ void owner_group_cross_domain_flow(
     std::atomic<bool> fill_completed{},producer_detached{},awaiting_producer{};
     bool observe_pending_storage{};
     std::atomic<bool> execution_pending{};
+    const std::atomic<bool>* publication_observed{};
     GroupOwnerTraceWindow* trace{};
     test::HostGroupLoad* load{};
     std::size_t round{};
-  } execution{storage,gateway,config,executor,source,commands};
+  } execution{storage,gateway,config,registry,manifest,executor,source,commands};
   struct StrategyOwner {
     strategy_sim::StrategyQuoteEventLoopV1& loop;
     runtime::PartitionKeyV1 key;
@@ -1653,6 +1662,11 @@ void owner_group_cross_domain_flow(
   } peer{strategy,{quote.source.tenant,quote.source.partition}};
   execution.load=measurement;
   execution.observe_pending_storage=crash || restart;
+  if (pause_gateway_consumer) {
+    assert(measurement && measure_paused_load && config.route && config.route->continuation &&
+           config.route->continuation->manifest);
+    execution.publication_observed=&pause.observed;
+  }
   peer.load=measurement;
   peer.crash=crash;
   if (execution_recovery)
@@ -1690,18 +1704,27 @@ void owner_group_cross_domain_flow(
               assert(owner.thread==std::this_thread::get_id());
               const auto& binding=owner.config.binding;
               const auto& identity=binding.identity;
+              const auto start_gateway=[&] {
+                return owner.gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+                       owner.gateway.bind_response_owner();
+              };
               {
                 trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(owner.config.grc1_path,
                     {identity.partition,identity.epoch,identity.preload_fingerprint},2,2,4);
-                assert(grc1.start()==trading_sim::Grc1WorkerStartStatusV1::Ready &&
-                       grc1.bind_owner());
                 trading_sim::CommitGateV1 old_gate(*owner.risk,
                     trading_sim::make_grc1_worker_port(grc1),identity.partition,identity.epoch);
+                if (owner.config.mode==PartitionStorageOpenModeV1::RecoverExisting) {
+                  CausalRecoveryV1 recovery(*owner.risk,old_gate,grc1,owner.storage,
+                      *owner.projection,*owner.gate,binding,owner.config.route->gro2_path,
+                      owner.registry,owner.manifest);
+                  return start_gateway() && recovery.recover()==CausalRecoveryStatusV1::Ready;
+                }
+                assert(grc1.start()==trading_sim::Grc1WorkerStartStatusV1::Ready &&
+                       grc1.bind_owner());
                 assert(old_gate.initialize()==trading_sim::CommitGateInitStatusV1::Ready &&
                        old_gate.freeze_for_causal()==binding.predecessor);
               }
-              return owner.gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
-                  owner.gateway.bind_response_owner() &&
+              return start_gateway() &&
                   owner.storage.start()==PartitionStorageStartStatusV1::Ready &&
                   owner.storage.bind_owner() &&
                   owner.gate->initialize()==Grc2GateInitStatusV1::Ready;
@@ -1738,8 +1761,20 @@ void owner_group_cross_domain_flow(
         if (owner.trace) owner.trace->observe_visit();
         if (owner.load) {
           owner.load->execution.visit(visits[0],++owner.round);
-          if (visits[0].tick.command==runtime::PartitionDrainStatusV1::Backpressure)
+          if (visits[0].tick.command==runtime::PartitionDrainStatusV1::Backpressure &&
+              !owner.load->execution_backpressured.load(std::memory_order_relaxed) &&
+              (!owner.publication_observed ||
+               owner.publication_observed->load(std::memory_order_acquire))) {
+            if (owner.publication_observed) {
+              const auto cut=owner.projection->applied_cut();
+              assert(cut && cut->source.prefix.sequence==1 &&
+                     owner.loop->completed_commands()==0 &&
+                     owner.risk->position_lots(1,10,99)==0 &&
+                     owner.risk->reserved_lots({1,10,99})==4 &&
+                     owner.gateway.claim_queue().pending()==0);
+            }
             owner.load->execution_backpressured.store(true,std::memory_order_release);
+          }
         }
         const auto count=owner.loop->completed_commands();
         if (owner.observe_pending_storage && count==1 && owner.gate->pending())
@@ -1866,13 +1901,35 @@ void owner_group_cross_domain_flow(
     assert(with_group_submission(group,*original_ticket,[&] { return cold_strategy->bind_producer(); }));
     if (measure_paused_load) {
       pause.requested.store(true,std::memory_order_release);
-      await(pause.observed);
+      if (!pause_gateway_consumer) await(pause.observed);
     }
-    const auto pause_started=Clock::now();
+    auto pause_started=Clock::now();
     while (!load->execution.submitted_all()) {
       assert(load->execution.offer([&](std::size_t index) {
         return submit_execution(commands[index]);
       },[&] { return executor.pending(); }));
+    }
+    std::filesystem::path paused_segment;
+    std::vector<char> retained_unknown;
+    std::filesystem::path paused_cut_store;
+    std::vector<char> retained_cut;
+    if (pause_gateway_consumer) {
+      await(pause.observed);
+      pause_started=Clock::now();
+      // The fixture starts with an empty one-frame active segment.
+      // Ready fills it and Unknown is written to the first successor.
+      paused_segment=ems::gro2_continuation_path_v1(config.route->gro2_path,1);
+      paused_cut_store=ems::gro2_manifest_cut_path_v1(
+          config.route->continuation->manifest->path,1);
+      retained_unknown=read_fixture_bytes(paused_segment);
+      retained_cut=read_fixture_bytes(paused_cut_store);
+      const auto unknown=ems::decode_gro2({
+          reinterpret_cast<const std::uint8_t*>(retained_unknown.data()),
+          retained_unknown.size()});
+      assert(retained_unknown.size()==ems::Gro2FrameV1{}.size() &&
+             unknown && unknown->kind==ems::Gro2KindV1::Unknown &&
+             unknown->fields[0]==commands.front().plan_id &&
+             gateway.claim_queue().pending()==0);
     }
     if (measure_paused_load) await(load->execution_backpressured);
 
@@ -1905,6 +1962,11 @@ void owner_group_cross_domain_flow(
     long long pause_ns{};
     if (measure_paused_load) {
       assert(load->execution.completed()==0 && pause.observed.load(std::memory_order_acquire));
+      if (pause_gateway_consumer) {
+        assert(retained_unknown==read_fixture_bytes(paused_segment) &&
+               gateway.claim_queue().pending()==0);
+        pause_gateway_consumer->store(false,std::memory_order_release);
+      }
       pause_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now()-pause_started).count();
       pause.requested.store(false,std::memory_order_release);
@@ -1922,6 +1984,9 @@ void owner_group_cross_domain_flow(
            load->execution.completed_all() && !execution.unresolved &&
            !execution.loop && storage.unresolved().empty() &&
            peer.exit==Exit::Drained && !peer.unresolved && peer.cold_drained);
+    // Recovery subsequently verifies this cut store and its Unknown frame.
+    // Equality ties that verified state to the bytes observed during the pause.
+    if (pause_gateway_consumer) assert(retained_cut==read_fixture_bytes(paused_cut_store));
     const auto hot_overlap=hot.overlapping_commands(load->execution);
     const auto cold_overlap=cold.overlapping_commands(load->execution);
     assert(!measure_paused_load ||
@@ -3378,7 +3443,7 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
         directory/"soak-prefix.g2p",writer);
     assert(prefix && prefix->cut.byte_cut==2*ems::Gro2FrameV1{}.size());
     const auto archive=ems::publish_gro2_segment_archive_v1(
-        directory/"soak-archive",active_segment_frames,*prefix,writer);
+        directory/"soak-archive",1,*prefix,writer);
     assert(archive);
     const auto split=ems::publish_gro2_split_snapshot_v1(
         directory/"soak-frozen.gro2",*archive,writer,active_segment_frames);
@@ -3787,7 +3852,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       {7,11,*fingerprint},*predecessor,{stream,source_file,0,0,0},
       authority};
   const bool early_producer=scenario==WorkerFlow::OwnerHostedEarlyProducer;
-  const bool owner_group_load_paused=scenario==WorkerFlow::OwnerGroupLoadPaused;
+  const bool owner_group_durable_backpressure=
+      scenario==WorkerFlow::OwnerGroupDurableRouteBackpressure;
+  const bool owner_group_load_paused=
+      scenario==WorkerFlow::OwnerGroupLoadPaused || owner_group_durable_backpressure;
   const bool owner_group_load=owner_group_load_paused || scenario==WorkerFlow::OwnerGroupLoad;
   const bool owner_group_crash=scenario==WorkerFlow::OwnerGroupProcessCrash;
   const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer ||
@@ -3797,13 +3865,23 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool owner_group=owner_group_load || owner_group_crash || owner_group_restart ||
       owner_group_execution_recovery || scenario==WorkerFlow::OwnerGroup;
   ems::GatewayClaimQueueV1 claims(1);
+  std::atomic<bool> pause_gateway_consumer{owner_group_durable_backpressure};
+  std::atomic<std::size_t> durable_group_handoffs{};
+  const gateway_sim::AsyncGatewayTraceHookV1 count_handoffs{
+      nullptr,[](void* context,bool consumed) noexcept {
+        if (consumed)
+          static_cast<std::atomic<std::size_t>*>(context)->fetch_add(1,std::memory_order_relaxed);
+      },&durable_group_handoffs};
   gateway_sim::AsyncSimulatedGatewayV1 gateway(
-      claims,1,nullptr,nullptr,nullptr,31);
+      claims,1,owner_group_durable_backpressure ? &pause_gateway_consumer : nullptr,
+      nullptr,nullptr,31,owner_group_durable_backpressure ? count_handoffs :
+                                                           gateway_sim::AsyncGatewayTraceHookV1{});
   if (!hosted && !owner_group && scenario!=WorkerFlow::OwnerBatched) {
     assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
     assert(gateway.bind_response_owner());
   }
   std::atomic<bool> pause_worker{},pause_observed{};
+  std::atomic<bool> pause_publication{},publication_observed{};
   std::atomic<bool> pause_ingress_handoff{},ingress_handoff_entered{};
   execution_projection::PartitionStorageConfigV1 config{
       ingress_path,grc1_path,grc2_path,anchor_path,binding,2,1,
@@ -3818,6 +3896,19 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
+  if (owner_group_durable_backpressure) {
+    ems::GatewayClaimQueueV1 bootstrap_claims(1);
+    auto bootstrap_config=config;
+    bootstrap_config.route->gateway_queue=&bootstrap_claims;
+    execution_projection::AsyncPartitionStorageOwnerV1 bootstrap(
+        bootstrap_config,registry,*manifest);
+    assert(bootstrap.start()==execution_projection::PartitionStorageStartStatusV1::Ready);
+    bootstrap.stop();
+    config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+    config.route->continuation=create_soak_route_history(config.route->gro2_path,1);
+    config.hooks.pause_before_gateway_publish=&pause_publication;
+    config.hooks.gateway_publication_entered=&publication_observed;
+  }
   RouteBatchTiming timings;
   if (history_pairs && !retained_continuation) {
     if (*history_pairs) seed_terminal_routes(config.route->gro2_path,*history_pairs);
@@ -3889,7 +3980,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     bootstrap.stop();
 
     config.route->continuation=create_soak_route_history(
-        config.route->gro2_path,1);
+        config.route->gro2_path,g_soak_active_segment_frames);
     RouteRotationCounter rotation_counter(g_persistent_worker_pairs);
     config.hooks.route_timing_context=&rotation_counter;
     config.hooks.route_timing=&RouteRotationCounter::observe;
@@ -3949,6 +4040,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"request_depth\":%zu,\"completion_depth\":%zu,"
               "\"unresolved\":%zu,\"rotations_started\":%zu,"
               "\"rotations_finished\":%zu,\"fixture_bytes\":%llu,"
+              "\"active_segment_frames\":%zu,\"archive_segment_frames\":%zu,"
               "\"logical_route_offset_bytes\":%llu,"
               "\"route_frame_bytes_appended\":%llu,"
               "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
@@ -3965,6 +4057,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               rotation_counter.started.load(std::memory_order_relaxed),
               rotation_counter.finished.load(std::memory_order_relaxed),
               static_cast<unsigned long long>(fixture_bytes),
+              continuation.retirement.snapshot.active_segment_frames,
+              continuation.retirement.snapshot.archive.segment_frames,
               static_cast<unsigned long long>(initial_logical_base+route_frame_bytes),
               static_cast<unsigned long long>(route_frame_bytes),
               static_cast<unsigned long long>(reads.pread_calls),
@@ -3986,21 +4080,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(fixture.storage.owner_ready());
     fixture.storage.stop();
     measured_gateway.stop();
+    const auto expected_rotations=(2*g_persistent_worker_pairs-1)/
+        g_soak_active_segment_frames;
     assert(fixture.storage.unresolved().empty() &&
            fixture.state.position_lots(1,10,99)==
                4*g_persistent_worker_pairs &&
            fixture.storage.queue_snapshot().requests==0 &&
            fixture.storage.queue_snapshot().completions==0 &&
            !fixture.storage.queue_snapshot().faulted &&
-           rotation_counter.started.load(std::memory_order_relaxed)>=
-               g_persistent_worker_pairs &&
-           rotation_counter.started.load(std::memory_order_relaxed)==
-               rotation_counter.finished.load(std::memory_order_relaxed));
+           rotation_counter.started.load(std::memory_order_relaxed)==expected_rotations &&
+           rotation_counter.finished.load(std::memory_order_relaxed)==expected_rotations);
     const auto& retained=*fixture.config.route->continuation;
     ems::Gro2ContinuationManifestV1 publication(
         *retained.manifest,retained.retirement);
     const auto selected=publication.latest();
-    assert(selected && selected->chain.sealed.size()>=2);
+    assert(selected && selected->chain.sealed.size()==expected_rotations);
     ems::Gro2ContinuationCutStoreV1 cut_store(selected->store);
     const auto latest=cut_store.latest();
     assert(latest);
@@ -4056,10 +4150,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                 {3,13,*candidate_after_restart->decision.intent,903,1,804},88,2,31,704,604,4,100},
             retained_continuation});
       }
-      owner_group_cross_domain_flow(storage,gateway,config,commands,
-          peer,peer_quote,peer_path,{pause_worker,pause_observed},cold ? &*cold : nullptr,
+      owner_group_cross_domain_flow(storage,gateway,config,registry,*manifest,commands,
+          peer,peer_quote,peer_path,
+          owner_group_durable_backpressure ? HostedStoragePause{pause_publication,publication_observed}
+                                          : HostedStoragePause{pause_worker,pause_observed},
+          cold ? &*cold : nullptr,
           owner_group_load_paused,crash,owner_group_restart ? &recovery : nullptr,
-          execution_recovery ? &*execution_recovery : nullptr);
+          execution_recovery ? &*execution_recovery : nullptr,
+          owner_group_durable_backpressure ? &pause_gateway_consumer : nullptr);
     };
     if (owner_group_crash) {
       // Setup workers are stopped above. The child creates all Host workers
@@ -4148,6 +4246,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
            fill.route.gro2.ready.fields[0]==86 &&
            fill.route.gro2.unknown.fields[0]==86 &&
            fill.route.decision.intent.intent_id==candidate.decision.intent->intent_id);
+    if (owner_group_durable_backpressure) {
+      constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
+      assert(durable_group_handoffs.load(std::memory_order_acquire)==1 &&
+             fill.route.gro2.ready_offset==2*frame_bytes &&
+             fill.route.gro2.unknown_offset==3*frame_bytes);
+    }
     if (owner_group_execution_recovery) {
       const auto& fresh=recovered->fills().back();
       assert(fresh.report.execution_id==604 && fresh.report.venue_session_id==31 &&
@@ -6343,7 +6447,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 int main(int argc,char** argv) {
   const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
   if (mode=="owner-loop-soak") {
-    if (argc!=4) return 2;
+    if (argc!=4 && argc!=5) return 2;
     std::uint64_t duration_seconds{},rate_pairs_per_second{};
     const std::string_view duration_text=argv[2],rate_text=argv[3];
     const auto duration_parse=std::from_chars(duration_text.data(),
@@ -6357,6 +6461,14 @@ int main(int argc,char** argv) {
         duration_seconds==0 || duration_seconds>3600 ||
         rate_pairs_per_second==0 || rate_pairs_per_second>100 ||
         duration_seconds*rate_pairs_per_second>5000) return 2;
+    if (argc==5) {
+      const std::string_view frames=argv[4];
+      const auto geometry=std::from_chars(
+          frames.data(),frames.data()+frames.size(),g_soak_active_segment_frames);
+      if (geometry.ec!=std::errc{} || geometry.ptr!=frames.data()+frames.size() ||
+          g_soak_active_segment_frames==0 || g_soak_active_segment_frames>16'384)
+        return 2;
+    }
     g_persistent_worker_pairs=static_cast<std::size_t>(
         duration_seconds*rate_pairs_per_second);
     g_soak_interval_ms=1000/rate_pairs_per_second;
@@ -6531,6 +6643,8 @@ int main(int argc,char** argv) {
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {
       worker_economic_route_flow(scenario=="owner-loop-group-load" ?
           WorkerFlow::OwnerGroupLoad : WorkerFlow::OwnerGroupLoadPaused);
+    } else if (scenario=="owner-loop-group-retained-gro2-backpressure") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupDurableRouteBackpressure);
     } else if (scenario=="owner-loop-hosted-early-producer") {
       worker_economic_route_flow(WorkerFlow::OwnerHostedEarlyProducer);
     } else if (scenario=="owner-loop-hosted-backpressure") {

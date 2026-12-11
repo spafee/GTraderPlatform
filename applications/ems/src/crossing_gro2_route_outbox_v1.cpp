@@ -136,11 +136,10 @@ bool CrossingGro2RouteOutboxV1::verifies_ready(
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::OpenedIngressSourcesV1& sources,
     const CrossingRouteOwnerV1& owner) const {
-  if (!healthy()) return false;
-  const auto ready=wal_.ready(input.plan_id);
-  if (!ready || ready->version!=kGro2CrossingProofVersion ||
-      wal_.unknown(input.plan_id)!=false) return false;
-  const auto plan=decode_plan(*ready);
+  Gro2RecordV1 ready;
+  if (wal_.read_plan(input.plan_id,ready)!=Gro2PlanStatusV1::Ready)
+    return false;
+  const auto plan=decode_plan(ready);
   const RoutePlanV1 expected{input.plan_id,input.intent.intent_id,
       input.intent.tenant_id,input.intent.account_id,input.order_id,
       input.order_revision,input.reservation_id,input.intent.venue_id,
@@ -154,11 +153,11 @@ bool CrossingGro2RouteOutboxV1::verifies_ready(
   const auto payload=capture_payload(input,*plan,oms,risk,manifest,registry,
       sources,owner);
   if (!payload) return false;
-  const auto witness=handoff_witness(*ready);
+  const auto witness=handoff_witness(ready);
   const auto retained=CrossingHoldHandoffV1::read(
       crossing_hold_handoff_path_v1(path_,input.plan_id),witness);
   return retained && CrossingHoldHandoffV1::matches_request(*retained,*payload) &&
-      ready_record(*plan,input.external_stream,witness).fields==ready->fields;
+      ready_record(*plan,input.external_stream,witness).fields==ready.fields;
 }
 
 Gro2ReadyStatusV1 CrossingGro2RouteOutboxV1::enqueue_ready(
@@ -171,11 +170,13 @@ Gro2ReadyStatusV1 CrossingGro2RouteOutboxV1::enqueue_ready(
     const CrossingRouteOwnerV1& owner) {
   if (runtime::HotPathIoScopeV1::active())
     return Gro2ReadyStatusV1::Unavailable;
-  if (!healthy()) return Gro2ReadyStatusV1::IoError;
-  if (const auto old=wal_.ready(input.plan_id)) {
-    if (wal_.unknown(input.plan_id)==true)
-      return Gro2ReadyStatusV1::AlreadyUnknown;
-    return old->version==kGro2CrossingProofVersion &&
+  Gro2RecordV1 old;
+  using PlanStatus=Gro2PlanStatusV1;
+  const auto state=wal_.read_plan(input.plan_id,old);
+  if (state==PlanStatus::Unavailable) return Gro2ReadyStatusV1::IoError;
+  if (state==PlanStatus::Unknown) return Gro2ReadyStatusV1::AlreadyUnknown;
+  if (state==PlanStatus::Ready) {
+    return old.version==kGro2CrossingProofVersion &&
         verifies_ready(input,oms,risk,manifest,registry,sources,owner)
         ? Gro2ReadyStatusV1::Replay : Gro2ReadyStatusV1::Conflict;
   }

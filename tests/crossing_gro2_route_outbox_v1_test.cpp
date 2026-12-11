@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -296,6 +297,30 @@ int main(int argc,char* argv[]) {
       execution_flow::LegacyPairQuarantineV1 inventory(inventory_path);
       assert(inventory.quarantine(unrelated)==
              execution_flow::LegacyPairQuarantineStatusV1::Appended);
+    }
+    ems::reset_gro2_read_metrics_v1();
+    assert(outbox.enqueue_ready(input,risk,oms,*manifest,registry,*sources,
+        route_owner)==ems::Gro2ReadyStatusV1::Replay);
+    const auto replay_reads=ems::gro2_read_metrics_v1();
+    const auto expected_read_bytes=2*std::filesystem::file_size(route_path);
+    if (replay_reads.bytes_returned!=expected_read_bytes)
+      std::fprintf(stderr,"GRO2 Ready replay read %llu bytes, expected %llu\n",
+          static_cast<unsigned long long>(replay_reads.bytes_returned),
+          static_cast<unsigned long long>(expected_read_bytes));
+    assert(replay_reads.bytes_returned==expected_read_bytes);
+    {
+      std::fstream wal(route_path,std::ios::in|std::ios::out|std::ios::binary);
+      char original{};
+      wal.get(original);
+      assert(wal);
+      wal.seekp(0);
+      wal.put(static_cast<char>(original^1)).flush();
+      assert(wal);
+      assert(outbox.enqueue_ready(input,risk,oms,*manifest,registry,*sources,
+          route_owner)==ems::Gro2ReadyStatusV1::IoError);
+      wal.seekp(0);
+      wal.put(original).flush();
+      assert(wal);
     }
     assert(outbox.enqueue_ready(input,risk,oms,*manifest,registry,*sources,
         route_owner)==ems::Gro2ReadyStatusV1::Replay);

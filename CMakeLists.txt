@@ -471,11 +471,14 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-retained-gro2-recovery)
   add_test(NAME trading_application_host_group_load_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-load-paused)
+  add_test(NAME trading_application_host_group_retained_gro2_backpressure_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-retained-gro2-backpressure)
   add_test(NAME trading_application_host_group_process_crash_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-process-crash)
   set_tests_properties(trading_application_host_group_process_crash_v1
     trading_application_host_group_restart_v1
     trading_application_host_group_execution_recovery_v1
+    trading_application_host_group_retained_gro2_backpressure_v1
     trading_application_host_group_retained_gro2_recovery_v1 PROPERTIES TIMEOUT 30)
   add_test(NAME trading_application_host_early_producer_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-hosted-early-producer)
@@ -743,6 +746,8 @@ if(BUILD_TESTING)
     tests/crossing_gro2_route_outbox_v1_test.cpp)
   target_link_libraries(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
     gtrader_crossing_recovery gtrader_gateway_sim)
+  target_compile_definitions(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_crossing_gro2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

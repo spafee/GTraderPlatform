@@ -16,6 +16,7 @@
 #include <gtrader/strategy_sim/durable_common_plugin_decision_v1.hpp>
 #include <gtrader/trading_sim/grc2_transition_anchor_v1.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -443,14 +444,18 @@ public:
   [[nodiscard]] std::span<const PartitionStorageUnresolvedV1>
   unresolved() const noexcept;
   // Read-only approximate SPSC ring depths for diagnostics. Concurrent
-  // snapshots may observe adjacent ring states and are not synchronization.
+  // snapshots may mix ring states, so each estimate is bounded by its capacity.
   [[nodiscard]] PartitionStorageQueueSnapshotV1 queue_snapshot() const noexcept {
     const auto request_head=request_head_.load(std::memory_order_acquire);
     const auto request_tail=request_tail_.load(std::memory_order_acquire);
     const auto completion_head=completion_head_.load(std::memory_order_acquire);
     const auto completion_tail=completion_tail_.load(std::memory_order_acquire);
-    return {static_cast<std::size_t>(request_head-request_tail),
-            static_cast<std::size_t>(completion_head-completion_tail),faulted()};
+    const auto requests=std::min<std::uint64_t>(request_tail-request_head,
+                                                requests_.size());
+    const auto completions=std::min<std::uint64_t>(completion_tail-completion_head,
+                                                   completions_.size());
+    return {static_cast<std::size_t>(requests),
+            static_cast<std::size_t>(completions),faulted()};
   }
   [[nodiscard]] bool faulted() const noexcept {
     return faulted_.load(std::memory_order_acquire);

@@ -112,10 +112,13 @@ def process_disk_io_bytes(pid: int) -> tuple[int, int] | None:
 
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
               interval: float, storage_cap: int, revision: str,
-              build_type: str) -> dict[str, object]:
+              build_type: str, active_segment_frames: int | None = None) -> dict[str, object]:
     expected_pairs = duration * rate
-    proc = subprocess.Popen([str(binary), "owner-loop-soak", str(duration), str(rate)],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    frames = 1 if active_segment_frames is None else active_segment_frames
+    command = [str(binary), "owner-loop-soak", str(duration), str(rate)]
+    if active_segment_frames is not None:
+        command.append(str(active_segment_frames))
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, bufsize=1)
     assert proc.stdout is not None and proc.stderr is not None
     process_io_start = process_disk_io_bytes(proc.pid)
@@ -125,8 +128,23 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     steady_started = False
     deadline = time.monotonic() + duration + 300
     next_rss = time.monotonic()
-    stderr = ""
-    with samples_path.open("w", encoding="utf-8") as raw:
+    with proc.stdout, proc.stderr, samples_path.open("w", encoding="utf-8") as raw:
+        def record_fixture_output(line: str) -> None:
+            nonlocal steady_started, latest_completed
+            record = json.loads(line)
+            if record.get("type") == "steady_start":
+                steady_started = True
+                record["steady_window"] = True
+            elif record.get("type") == "sample":
+                record["steady_window"] = True
+                latest_completed = int(record["completed_pairs"])
+                if int(record["fixture_bytes"]) > storage_cap:
+                    proc.kill()
+                    raise RuntimeError("fixture storage cap exceeded")
+            raw.write(json.dumps(record, sort_keys=True) + "\n")
+            raw.flush()
+            samples.append(record)
+
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             while proc.poll() is None:
@@ -136,21 +154,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                     raise TimeoutError(f"soak timed out after {duration + 300}s")
                 for key, _ in selector.select(min(0.2, max(0.01, next_rss-now))):
                     line = key.fileobj.readline()
-                    if not line:
-                        continue
-                    record = json.loads(line)
-                    if record.get("type") == "steady_start":
-                        steady_started = True
-                        record["steady_window"] = True
-                    elif record.get("type") == "sample":
-                        record["steady_window"] = True
-                        latest_completed = int(record["completed_pairs"])
-                        if int(record["fixture_bytes"]) > storage_cap:
-                            proc.kill()
-                            raise RuntimeError("fixture storage cap exceeded")
-                    raw.write(json.dumps(record, sort_keys=True) + "\n")
-                    raw.flush()
-                    samples.append(record)
+                    if line:
+                        record_fixture_output(line)
                 now = time.monotonic()
                 if now >= next_rss and proc.poll() is None:
                     process_io = process_disk_io_bytes(proc.pid)
@@ -167,6 +172,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                     raw.flush()
                     samples.append(record)
                     next_rss = now + interval
+        # A finished child can still have samples in the pipe or reader buffer.
+        for line in proc.stdout:
+            record_fixture_output(line)
         stderr = proc.stderr.read()
     if proc.wait() != 0:
         raise RuntimeError(f"fixture exited {proc.returncode}: {stderr[-4000:]}")
@@ -192,6 +200,13 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         values = [int(sample[key]) for sample in route_samples]
         return nearest_rank(values, quantile) if values else None
     for sample in route_samples:
+        pair = int(sample["completed_pairs"])
+        expected_rotations = (2 * pair - 1) // frames
+        if (int(sample.get("active_segment_frames", 1)) != frames or
+                int(sample.get("archive_segment_frames", 1)) != 1 or
+                int(sample["rotations_started"]) != expected_rotations or
+                int(sample["rotations_finished"]) != expected_rotations):
+            raise RuntimeError(f"GRO2 segment geometry mismatch at pair {pair}: {sample}")
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
         if (int(sample["gro2_bytes_written"]) != expected_route_bytes or
                 int(sample["gro2_durable_syncs"]) != 2 or
@@ -214,6 +229,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "offered_rate_pairs_per_second": rate,
         "expected_and_completed_pairs": expected_pairs,
+        "active_segment_frames": frames,
+        "archive_segment_frames": 1,
+        "rotations_finished": int(route_samples[-1]["rotations_finished"]),
         "rss_observed_peak_bytes": max(rss) if rss else None,
         "rss_steady_samples": len(rss),
         "rss_first_half_median_bytes": median(rss[:max(1, len(rss)//2)]) if rss else None,
@@ -238,8 +256,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "ready_fsync_p99_ns": latency_quantile("ready_fsync_ns", 0.99),
         "claim_fsync_p50_ns": latency_quantile("claim_fsync_ns", 0.50),
         "claim_fsync_p99_ns": latency_quantile("claim_fsync_ns", 0.99),
-        "gro2_pread_bytes_total": int(route_samples[-1]["gro2_bytes_read"]),
-        "gro2_pread_calls_total": int(route_samples[-1]["gro2_pread_calls"]),
+        # The fixture resets GRO2 read counters before each pair.
+        "gro2_pread_bytes_total": sum(int(s["gro2_bytes_read"]) for s in route_samples),
+        "gro2_pread_calls_total": sum(int(s["gro2_pread_calls"]) for s in route_samples),
         "latency_quantile_method": "nearest-rank; p99.9 is the maximum for fewer than 1000 samples",
         "owner_network_latency_scope": (
             "not measured by this fixture; worker service, queue wait and fsync are separate"),
@@ -322,11 +341,15 @@ def main() -> int:
                         metavar=("SHORT_SECONDS", "LONG_SECONDS"))
     parser.add_argument("--rate", required=True, type=int,
                         help="fixed offered route pairs per second")
+    parser.add_argument("--active-segment-frames", type=int,
+                        help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)
     parser.add_argument("--storage-cap-bytes", type=int, default=512*1024*1024)
     parser.add_argument("--build-type", default="Debug")
     parser.add_argument("--revision", default=run_metadata(["git", "rev-parse", "HEAD"]))
     args = parser.parse_args()
+    if args.active_segment_frames is not None and not 1 <= args.active_segment_frames <= 16_384:
+        parser.error("active segment frames must be in 1..16384")
     binary = args.binary.resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if (len(args.durations) != 2 or args.durations[0] <= 0 or
@@ -336,7 +359,7 @@ def main() -> int:
         parser.error("need increasing positive durations, rate in 1..100, and positive bounds")
     reports = [run_trial(binary, args.output_dir, duration, args.rate,
                          args.sample_interval, args.storage_cap_bytes,
-                         args.revision, args.build_type)
+                         args.revision, args.build_type, args.active_segment_frames)
                for duration in args.durations]
     for report in reports:
         first, second = report["rss_first_half_median_bytes"], report["rss_second_half_median_bytes"]
