@@ -1,0 +1,6 @@
+398f753911a93e4e80cccf4186d63c9de34bc08877662374c34b1cda9ef74723  docs/verification/2026-12-11-issue322-gro2-soak-active64-1pps/persistent-soak-report.json
+f91b6b927167e1c170a9b94edf9be873d74ac55c69ac89811b7d9a89323f1b5a  docs/verification/2026-12-11-issue322-gro2-soak-active64-1pps/persistent-soak-300s-1pps.jsonl
+6c2675803af3f0ecb6b5f8e323c35f4332b8fe86c70ea85a67ab91e5a2fe6421  docs/verification/2026-12-11-issue322-gro2-soak-active64-1pps/persistent-soak-60s-1pps.jsonl
+3a4ba6ce022233e5acf0fc5a1334f9c2bf721b85d412bf0e4f765eeaf32adf8b  docs/verification/2026-12-11-issue322-gro2-soak-active64-20pps/persistent-soak-report.json
+f1aeed5e8c9ad64da64898cda3d6398ab4e1b43635b92ac94765d85831e35469  docs/verification/2026-12-11-issue322-gro2-soak-active64-20pps/persistent-soak-30s-20pps.jsonl
+ee0948defeb849f79ebe3ae8e8ce3f00f7bc5b901ced48240975266308f18a6d  docs/verification/2026-12-11-issue322-gro2-soak-active64-20pps/persistent-soak-60s-20pps.jsonl
