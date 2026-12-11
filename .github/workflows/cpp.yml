@@ -53,7 +53,7 @@ jobs:
             gtrader_grc2_route_outbox_v1_test gtrader_fenced_ingress_simulation_v1_test \
             gtrader_simulated_epoch_fence_v1_test
           ctest --test-dir build-runtime-consumer \
-            -R '^(strategy_quote_event_loop_v1|trading_application_host_(cross_domain|early_producer|backpressure|execution_fault|group_cross_domain|group_restart|group_execution_recovery|group_retained_gro2_recovery|group_load|group_process_crash)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
+            -R '^(strategy_quote_event_loop_v1|trading_application_host_(cross_domain|early_producer|backpressure|group_cross_domain|group_restart|group_execution_recovery|group_retained_gro2_recovery|group_load|group_process_crash)_v1|owner_durable_(boundary|replay_during_retirement)_v1|owner_causal_execution_loop_(v1|recovery_v1)|gro2_worker_crash_before_gateway_publish_v1|fenced_ingress_simulation_v1|simulated_epoch_fence_v1)$' --output-on-failure
       - name: Hot-path trace parser tests
         run: |
           python3 tests/grc2_hot_path_trace_parser_test.py

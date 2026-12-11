@@ -477,6 +477,9 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-recovery)
   add_test(NAME gro2_worker_auto_rotation_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-auto-rotation)
+  add_test(NAME gro2_worker_crash_before_gateway_publish_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-retained-crash-before-gateway)
+  set_tests_properties(gro2_worker_crash_before_gateway_publish_v1 PROPERTIES TIMEOUT 30)
   add_test(NAME causal_settlement_wrong_session_v1
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME causal_settlement_live_qd1_v1
