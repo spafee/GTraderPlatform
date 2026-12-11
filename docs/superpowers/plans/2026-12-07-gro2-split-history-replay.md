@@ -38,8 +38,15 @@ reopening and issuing a second Claim.
   continuation through verified snapshots. Recheck identities and timestamps
   after reading the complete split. Retain the route index and bounded data
   buffers.
-- [ ] Verify Debug and Release WAL, Claim and causal recovery, installed Host
-  combination, and exact Linux/macOS Debug/Release CI.
+- [x] Verify Debug and Release WAL, Claim and causal recovery, installed Host
+  combination, and exact Linux/macOS Debug/Release CI. Exact head
+  `a93097481489a1ca3793d59a0f3cb431ce036177` passed local Debug/Release
+  CTest (196 each), the installed Runtime combination with Host PR #265
+  (8 targeted tests), and push/PR Ubuntu 24.04 and macOS 15 matrices (4/4
+  each). All eight jobs passed platform, Runtime, installed-consumer and
+  GRC2 sampler tests. See [PR #270](https://github.com/spafee/GTraderPlatform/pull/270),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47675483796)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47675493237).
 
 The receipt test covers the provenance and logical byte addresses needed
 for rollover. A future writable continuation must fence the original

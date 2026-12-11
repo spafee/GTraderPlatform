@@ -41,5 +41,12 @@ routing continues to use the existing entry points.
   that lock until the lease is destroyed. A short marker write or changed
   digest cannot confer a lease. Existing programs from before the new
   marker gate require rollout coordination before activation.
-- [ ] Run product WAL, Claim, settlement and installed Host regressions, then
-  verify the hosted Linux/macOS Debug/Release matrix.
+- [x] Run product WAL, Claim, settlement and installed Host regressions, then
+  verify the hosted Linux/macOS Debug/Release matrix. Exact head
+  `5b7477fa11d781acb4731de3a44829bd57f4dc22` passed local Debug/Release CTest
+  (196 each), the installed Runtime combination with Host PR #265 (8 selected
+  cases including process-crash recovery and wrong-session settlement), and
+  push/PR Ubuntu 24.04 and macOS 15 Debug/Release matrices (4/4 each). See
+  [PR #271](https://github.com/spafee/GTraderPlatform/pull/271), [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47678149999)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47678156275).
+  Pre-upgrade rollout coordination and physical power-loss acceptance remain open.

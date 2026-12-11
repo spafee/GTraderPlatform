@@ -16,4 +16,12 @@ completion, and correction handoff.
   maintain the original logical route identity for settlement evidence.
 - [x] Revoke the cut store just before activation and remove a frozen segment
   while a correction is waiting for publication. Refuse both handoffs.
-- [ ] Verify the installed Runtime SDK and the accepted offline matrix.
+- [x] Verify the installed Runtime SDK and the accepted offline matrix. Exact
+  head `a2f0ae1c9d67a169f93e123866948000bf4b394a` passed local serial
+  Debug/Release CTest (196 each), the installed Runtime combination with
+  Host PR #265 (11 selected tests), and push/PR Ubuntu 24.04 and macOS 15
+  Debug/Release matrices (4/4 each). The matrix includes the platform suite,
+  standalone Runtime, installed consumer, and GRC2 sampler cases. See
+  [PR #277](https://github.com/spafee/GTraderPlatform/pull/277), [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47687219592)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47687224553).
+  Real venue and deployment custody acceptance remain separate.

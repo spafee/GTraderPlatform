@@ -42,4 +42,11 @@ Verify that cut before adopting the successor in durable Gateway Claim.
   markers along the normal pre- and post-append storage gates.
 - [x] Test archive mutation, active and marker replacement, torn activation,
   torn active writes, process recovery and the disabled legacy name.
-- [ ] Run the hosted cross-platform checks on the candidate commit.
+- [x] Run the hosted cross-platform checks on the candidate commit. Exact
+  head `ba5c3bde5d8223a205d481085d2dd0232cd93686` passed Ubuntu 24.04 and
+  macOS 15 Debug/Release in both push and PR workflows (4/4 each); local
+  Debug/Release passed 196/196 platform CTests and the installed Runtime
+  combination with Host PR #265 passed 8 targeted cases. See [PR #272](https://github.com/spafee/GTraderPlatform/pull/272),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47680624896)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47680647193).
+  Live Gateway Claim wiring remains separate acceptance.

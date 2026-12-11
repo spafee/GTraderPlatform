@@ -31,23 +31,25 @@
 
 **Files:** `applications/strategy_sim/include/gtrader/strategy_sim/durable_quote_decision_v1.hpp`, `applications/strategy_sim/src/durable_quote_decision_v1.cpp`, `tests/durable_quote_decision_v1_test.cpp`.
 
-- [ ] Add a failing test for receipt issuance only after durable Candidate, recovery, no-signal rejection and file mutation/replacement rejection.
-- [ ] Implement receipt with exact GQD1 file identity, one-based record index, frame CRC, GRF1 cut identity and candidate intent; verify under the owning journal's lock.
-- [ ] Test exact fingerprint over the documented canonical field order and commit the task.
+- [x] Add a failing test for receipt issuance only after durable Candidate, recovery, no-signal rejection and file mutation/replacement rejection.
+- [x] Implement receipt with exact GQD1 file identity, one-based record index, frame CRC, GRF1 cut identity and candidate intent; verify under the owning journal's lock.
+- [x] Test exact fingerprint over the documented canonical field order and commit the task.
 
 ### Task 2: GRO1 type 4 route gate
 
 **Files:** `applications/ems/include/gtrader/ems/durable_route_outbox_v1.hpp`, `applications/ems/src/durable_route_outbox_v1.cpp`, `CMakeLists.txt`, `tests/durable_route_outbox_v1_test.cpp`.
 
-- [ ] Add failing tests for enqueue/claim with receipt, restart, changed receipt/intent/cut, legacy refusal, type 1/2/3 compatibility and torn type 4 tail.
-- [ ] Implement explicit Entry kind, type 4 frame encode/decode and fingerprint match. Verify GQD1 candidate and current GRF1 cut before planning, before Ready append and before claim.
-- [ ] Run targeted tests, full local Debug/Release CTest and commit the task.
+- [x] Add failing tests for enqueue/claim with receipt, restart, changed receipt/intent/cut, legacy refusal, type 1/2/3 compatibility and torn type 4 tail.
+- [x] Implement explicit Entry kind, type 4 frame encode/decode and fingerprint match. Verify GQD1 candidate and current GRF1 cut before planning, before Ready append and before claim.
+- [x] Run targeted tests, full local Debug/Release CTest and commit the task.
 
 ### Task 3: Review and integration
 
 **Files:** Task-owned docs and code/tests only.
 
-- [ ] Independent review and fix Critical/Important findings.
-- [ ] Push Draft PR and verify exact-head Ubuntu/macOS Debug/Release CI.
-- [ ] Merge at exact reviewed HEAD under existing authorization; verify post-merge main CI.
-- [ ] Update Issue #5 with evidence and the remaining Risk/cross-journal boundaries.
+- [x] Independent review and fix Critical/Important findings.
+- [x] Push Draft PR and verify exact-head Ubuntu/macOS Debug/Release CI.
+- [x] Merge at exact reviewed HEAD under existing authorization; verify post-merge main CI.
+- [x] Update Issue #5 with evidence and the remaining Risk/cross-journal boundaries.
+
+**Completion evidence (2026-12-09 audit):** Implemented in PR [#71](https://github.com/spafee/GTraderPlatform/pull/71), reviewed head `e4d0fcf5d55726d3e4846eead7106455e52421c7`, merged at `f7ee7268f71a72d1fdf9d2f86e043ed71ec471db`. The PR records local macOS Debug/Release CTest 48/48 and independent review with no Critical/Important findings. Exact-head push and PR CI each passed Ubuntu/macOS Debug/Release; post-merge main run `46147152697` passed. Issue #5 evidence and remaining offline boundaries were recorded at https://github.com/spafee/GTraderPlatform/issues/5#issuecomment-7546876981. This closes only the plan's offline candidate-to-route provenance slice; it makes no Risk admission, cross-journal atomicity, live send or venue acceptance claim.

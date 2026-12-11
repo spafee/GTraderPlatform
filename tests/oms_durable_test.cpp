@@ -658,6 +658,12 @@ int main() {
     assert(view && view->executed==3 && view->external==7);
     assert(recovered.replace_external_fill_v2(205,1,7,4001,504,904,4,100,
                                               smaller)==Status::Replay);
+    auto changed_success=smaller;
+    changed_success.quantity_lots=2;
+    assert(recovered.replace_external_fill_v2(234,1,7,4001,504,904,4,100,
+                                              changed_success)==
+           Status::IdempotencyConflict);
+    assert(recovered.snapshot(1,904)->executed==3);
     assert(recovered.snapshot(1,905)->executed==5);
     assert(recovered.snapshot(1,906)->cancelled==7);
     assert(recovered.snapshot(1,907)->executed==4);

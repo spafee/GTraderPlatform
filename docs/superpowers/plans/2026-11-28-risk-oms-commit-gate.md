@@ -23,5 +23,7 @@
 
 - [x] Run a real worker integration test with a paused background thread: no cut before ACK, exact ACK then BusinessApplied/cut; verify owner hot calls perform no allocation or guarded storage operation.
 - [x] Run targeted repetition, full local Debug/Release CTest, independent read-only review and `git diff --check`.
-- [ ] Commit task-owned files, push Draft PR, verify exact-head Ubuntu/macOS Debug/Release CI; merge under standing authorization and verify post-merge main CI.
-- [ ] Update Issue #73 and leave it open for Outbox/Gateway, P0-4/5/6 and production boundaries.
+- [x] Commit task-owned files, push Draft PR, verify exact-head Ubuntu/macOS Debug/Release CI; merge under standing authorization and verify post-merge main CI.
+- [x] Update Issue #73 and leave it open for Outbox/Gateway, P0-4/5/6 and production boundaries.
+
+**Completion evidence (2026-12-09 audit):** PR [#78](https://github.com/spafee/GTraderPlatform/pull/78), head `f8001ea0d1d834bf5f429a04015694b4cbaaf4d7`, merged at `16669974b1611a42f5295c6af790400dd066cb4e`. Its PR description records local macOS Debug/Release full CTest (52/52 each), 50 repeated GRC1/CommitGate runs, independent review findings and fixes; exact-head push/PR CI each passed all four Ubuntu/macOS matrices. Post-merge main run `46158791750` passed all four jobs. Issue #73 comment `https://github.com/spafee/GTraderPlatform/issues/73#issuecomment-7241349876` recorded remaining Outbox/Gateway, P0-4/5/6 and production boundaries while the issue was open; the issue was later closed on 2026-12-02 and was not reopened.

@@ -41,6 +41,10 @@ file/descriptor syscalls. macOS trace steps were intentionally skipped.
 
 This covers only the named GRC2 simulation calls. It does not inspect every
 Risk, OMS, Crossing, Gateway or database call path and does not measure
-uninstrumented latency or throughput. This documentation update requires its
-own exact-head CI; PR #91 records that result before merge. Post-merge main
-CI is pending.
+uninstrumented latency or throughput.
+
+The final PR #91 head `50ca168dcf68f10d9bd77f8483b19428533722fa` passed
+exact-head PR and push CI (runs `46230456773` and `46230452526`), including
+all four Ubuntu/macOS Debug/Release CTest jobs and the Ubuntu Debug/Release
+trace steps. PR #91 merged as `d8a1fb185ce4dc92b8da54059da59ddeaaa96cf4`;
+post-merge main run `46230814157` passed all four configurations.

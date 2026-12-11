@@ -17,7 +17,7 @@
 
 ## Acceptance
 
-- [ ] Run Debug and Release tests, product route regressions, and the exact hosted CI matrix. Validate this change in combination with the Host process-crash and wrong-session convergence paths.
+- [x] Run Debug and Release tests, product route regressions, and the exact hosted CI matrix. Validate this change in combination with the Host process-crash and wrong-session convergence paths. Exact head `f67578e3bfcb71844a347464e149437d78e2ddce` passed local Debug/Release platform CTest (196 each), focused product-route/WAL regressions, and the installed Runtime combination with Host PR #265 (8 targeted cases; twelve isolated repetitions of previous and joint trees after an initial overlapping-run timeout). Push and PR Ubuntu 24.04/macOS 15 Debug/Release matrices each passed 4/4; each job passed platform 196/196, Runtime 24/24, installed consumer 7/7 and nine GRC2 sampler tests. Linux owner traces detected injected storage access. See [PR #267](https://github.com/spafee/GTraderPlatform/pull/267), [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47669488675) and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47669497562). Physical power-loss and segmented-storage equivalence remain separate acceptance.
 
 ## Follow-up for segmented storage
 

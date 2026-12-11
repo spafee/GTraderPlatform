@@ -8,6 +8,16 @@ This establishes parallel scheduling and command processing for independent Runt
 
 ## Environment and evidence
 
+### Current stacked candidate `eaf5cc9`
+
+- Source revision: `eaf5cc9c0fa6b5c2e4880bb7351296ea19cdcf7c`
+- Binary SHA-256: `dcc160e79bd0607e12a62bff5244e9f1cd14e6e2559c6d82285ac82ce8b7f9c7`
+- Raw run SHA-256: `8672f9067c9ec911445cdd31eda464828dedd3c0a3c7fadc63809603c0833758`
+- Raw trial data: [same-hostgroup-parallel-execution-eaf5cc9.json](same-hostgroup-parallel-execution-eaf5cc9.json)
+- Environment and method: Apple M2 arm64, macOS 15.6, APFS, AppleClang 21.0.0 Debug; two warmups and 12 measured trials.
+- Every measured trial completed 64 commands on each of partitions 7 and 10, on distinct owner threads. The two execution windows overlapped in every trial (27.708–33.417 microseconds; median 32.417 microseconds), and overlapping cross-partition submit-to-completion interval counts ranged from 350 to 2,775. Across measured trials, each partition completed 768 commands.
+- This is a repeatable same-process/same-HostGroup offline concurrency result for the exact source revision. It does not establish durable GRC1/GRC2, Risk/OMS, Gateway-claim, or production throughput behavior.
+
 - Host: Apple M2, arm64, macOS 15.6; APFS
 - Build: AppleClang 21.0.0, Debug
 - Source revision: `2f7e927ff2bed14ac01577c88de7d5e2ff23025d` plus the current worktree changes

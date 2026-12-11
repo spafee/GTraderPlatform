@@ -54,4 +54,6 @@
 - [x] After claim, create a simulated fill and reconcile Ingress/OMS/Risk/Position; restart and verify economic quantities and Outbox Unknown.
 - [x] Test missing/replaced source, unresolved fact, stale OMS hold and Risk/OMS divergence before claim.
 - [x] Run full local Debug/Release CMake/CTest and diff check; obtain independent review.
-- [ ] Commit, push Draft PR linked to Issue #5; verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI.
+- [x] Commit, push Draft PR linked to Issue #5; verify exact-head four-matrix CI, merge under existing authorization and verify post-merge main CI.
+
+**Completion evidence (2026-12-09 audit):** PR [#57](https://github.com/spafee/GTraderPlatform/pull/57), head `d3f89e9e687b28a3cf10a7661f287137d8564ed8`, merged at `1235fbff9c1f7117cc64c3fc0fb4633ebba37145`. The PR records local macOS Debug/Release CTest 41/41 each and independent review with no remaining Critical/Important findings. Exact-head push/PR Ubuntu/macOS Debug/Release CI passed, and post-merge main run `46098142538` passed all four jobs. Issue #5 evidence and offline scope are recorded at https://github.com/spafee/GTraderPlatform/issues/5#issuecomment-7547092436.

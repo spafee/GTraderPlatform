@@ -64,11 +64,32 @@ existing callers who do not register the loop with a scheduler.
 - [x] Run the causal tests and the installed SDK consumer.
 - [x] Record fixed-load throughput, per-partition P50/P99/P99.9, maximum wait
   and completion rate for the in-memory scheduler.
-- [ ] Capture the Linux owner syscall trace for the actual scheduled path and
+- [x] Capture the Linux owner syscall trace for the actual scheduled path and
   the worker and injected-I/O controls. Verify exact-head four-matrix CI and
-  main after merge under the existing delivery rules.
+  main after merge under the existing delivery rules. Exact head
+  `086bd500c3a9bcd3ac175c550c26f667fc3c1afe` passed push and PR Ubuntu/macOS
+  Debug/Release matrices (4/4 each); both Ubuntu configurations passed the
+  scheduled causal-owner trace, worker-sync proof and injected owner-I/O
+  controls. The post-merge main commit `ef8bc0b74700d73790c3eca7fcd109bf95a30e57`
+  also passed all four configurations. See [PR #244](https://github.com/spafee/GTraderPlatform/pull/244),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47515836960),
+  [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47515841042)
+  and [post-merge main CI](https://github.com/spafee/GTraderPlatform/actions/runs/47518882450).
 
 ## Offline scheduler measurement
+
+### Independent Execution partition concurrency, 2026-12-09
+
+Clean-rebuilt the current checkout's `gtrader_grc2_route_outbox_v1_test` Debug
+target and ran its `owner-loop-parallel-execution-load` scenario for two
+warmups and twelve measured trials. Each trial used two independent Execution
+owners for partitions 7 and 10, with 64 accepted/completed commands per
+partition. Both owners ran on distinct worker threads, all twelve measured
+trials had overlapping Execution windows and overlapping command intervals,
+and the measured window overlap ranged from 28.0 to 55.8 microseconds. The
+complete per-trial timing, binary SHA-256 and exact source revision are in
+[`2026-12-09-independent-execution-partition-parallelism.json`](../../verification/2026-12-09-independent-execution-partition-parallelism.json),
+which records the clean rebuild from source revision `9996d96941cecdb0bf2a24faf9f01731e5b430e6`. This confirms real same-host parallel execution for the bounded fixture; it does not measure durable multi-partition storage throughput or longer-duration contention.
 
 Local AppleClang 21 arm64, C++20 with `-O3 -DNDEBUG`, one owner and eight
 partitions, 1024 slots per executor, three visits per run. Each of 40,000

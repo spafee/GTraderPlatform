@@ -17,4 +17,11 @@ are caller requirements for a future Gateway Claim integration.
 - [x] Capture under the existing lease and fsync gate. Verify the retained cut
   during explicit continuation recovery before returning a usable writer.
 - [x] Run local WAL and installed SDK integration regressions.
-- [ ] Run the hosted cross-platform checks on the candidate commit.
+- [x] Run the hosted cross-platform checks on the candidate commit. Exact
+  head `8f8642491492db07413e60319b036efc4a4dcd71` passed local Debug/Release
+  CTest (196 each), installed Runtime integration, and push/PR Ubuntu 24.04
+  and macOS 15 Debug/Release matrices (4/4 each). Each job passed platform,
+  Runtime, installed-consumer and GRC2 sampler tests. See [PR #273](https://github.com/spafee/GTraderPlatform/pull/273),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47681273296)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47681295194).
+  Independent cut custody remains a caller requirement.

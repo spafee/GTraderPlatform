@@ -61,6 +61,8 @@
 - [x] Add recovery, wrong-thread, source-identity, capacity, backpressure, stop, durable-before-apply restart, unsupported-source, and sync-failure tests. Review follow-up covers rejected stale trade with no phantom replay, unpolled completion at stop, and durable-but-unapplied business conflict.
 - [x] Publish an immutable recovered snapshot before `Ready`; reject unsupported or inconsistent source state. Stop closes submission, joins the worker, and returns IDs accepted without owner-observed completion.
 - [x] Run full local Debug and Release CMake builds and CTest: 58/58 passed in each configuration on AppleClang 21, 2026-11-29.
-- [ ] Commit the isolated worker slice, obtain independent review, and run exact-head Ubuntu/macOS Debug/Release CI before integration.
+- [x] Commit the isolated worker slice, obtain independent review, and run exact-head Ubuntu/macOS Debug/Release CI before integration.
 
 This slice provides a worker contract only. Projection/route integration, live Gateway adaptation, and production readiness remain outside its acceptance.
+
+**Completion evidence (2026-12-09 audit):** PR [#82](https://github.com/spafee/GTraderPlatform/pull/82), reviewed head `385432d82bba0376437783f9285c0c2dbb73a973`, merged at `e883aee308f29ff6d223a34fb7392cca4e66ee71`. The PR records local Debug/Release CTest 58/58 after reviewer fixes and an independent read-only review with no remaining Critical/Important issue. Exact-head push and PR CI each passed Ubuntu/macOS Debug/Release; post-merge main run `46176514728` passed. The contract remains limited to offline/simulated reports; projection/route integration and production readiness were follow-on work, not part of this plan's acceptance.

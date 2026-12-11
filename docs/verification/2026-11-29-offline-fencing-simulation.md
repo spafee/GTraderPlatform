@@ -2,14 +2,13 @@
 
 ## Source and boundary
 
-Task: Issue #4's cross-node ownership/failover contract, modeled with two
-logical nodes and one local durable authority/receiver log. Code commit
-`74d93aef898c6fdae3835321f36318da2e572701` on
-`codex/cross-host-fencing-sim` was the executable source tested below;
-the later documentation commit does not change executable code. The new
-library is separate from live Ingress, Gateway, OMS and retirement writes.
-No venue ACK, order, external effect, WAL deletion or production HA was
-attempted. Local `flock`, device/inode and fsync are not cross-host fencing.
+Task: Issue #4's ownership/epoch failover contract, modeled with two logical
+nodes and one local durable authority/receiver log. PR #96 final head
+`1fdba1294ed681896434cdcd24475dfe83e063b7` merged as
+`65177bcb6ade6807dcaee04fbb86945f863fd2f3`. The library remains separate
+from live Ingress, Gateway, OMS and retirement writes. No venue ACK, order,
+external effect, WAL deletion or production HA was attempted. Local `flock`,
+device/inode and fsync are not cross-host fencing.
 
 ## Local commands and observed results
 
@@ -46,7 +45,7 @@ had closed the object; after the fix, Debug and Release targeted tests passed.
 Inherited objects also refuse operations after fork before touching the
 potentially inherited mutex.
 
-## Independent review and remaining gate
+## Independent review and integration
 
 The independent read-only reviewer found a critical initial parser flaw:
 corrupting a complete latest grant's length could be mistaken for a torn
@@ -59,6 +58,13 @@ the test suite independently. The follow-up reviewer found no Critical or
 Important issue in the object mutex/PID guard patch. Test-only fault hooks
 must not reenter the same object.
 
-Exact-head Ubuntu/macOS × Debug/Release GitHub Actions, PR review gates,
-and post-merge main CI remain required. A CI job rejected before starting
-is not test evidence and does not permit merge.
+The combined PR #96 HEAD `1fdba1294ed681896434cdcd24475dfe83e063b7` passed
+Ubuntu/macOS Debug/Release CI in run `46250231349`; all four Configure,
+Build and Test jobs succeeded. PR #96 merged as
+`65177bcb6ade6807dcaee04fbb86945f863fd2f3`; post-merge main run
+`46250722808` passed all four configurations. Issue #4 was updated while
+open in [comment #7253891738](https://github.com/spafee/GTraderPlatform/issues/4#issuecomment-7253891738)
+and [comment #7254276109](https://github.com/spafee/GTraderPlatform/issues/4#issuecomment-7254276109).
+The simulator proves only the specified single-host logical protocol; real
+cross-host authority, external-effect fencing and venue termination remain
+open.

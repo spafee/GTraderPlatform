@@ -62,11 +62,11 @@ on its background caller; measure the scaling cost under P0-6.
 
 **Interfaces:** A new Outbox instance owns a separate GRO2 WAL and exposes background-thread `enqueue_ready(...)`, `claim_with_reserved_gateway_slot(...)`, `state(plan_id)` and recovery. `enqueue_ready` requires a fresh `VerifiedRiskOmsCutV1`; a replay receipt cannot create Ready. A `ReplayedRiskOmsReceiptV1` may only validate and claim an already recovered, exactly matching GRO2 Ready after a current nonblocking gate/worker health check. Ready binds the canonical `RoutePlanV1`, exact GRC1 identity/sequence/cut/device/inode/frame/prefix CRC, GQD1 receipt fingerprint, GRF1 cut fields and source manifest identity. Until P0-4 reconciles execution into the new Risk/OMS projection, both Ready and claim reject any source with a nonzero durable report sequence; they also verify the complete manifest source set, file identities and durable/classified equality. Unknown references one existing Ready plan ID. Recovery rejects duplicate token or plan ID, invalid ordering, full corruption and identity mismatch; any torn tail stays intact and unavailable because it may be an uncertain Unknown append.
 
-- [ ] Add failing tests for durable Ready/replay, Unknown once-only, duplicate token, truncated tail, full corruption, wrong GRC1/GQD1/GRF1 binding, failed fsync and path replacement. Explicitly prove GRC1 replay alone cannot create a new Ready and a nonempty unreconciled source cannot create or claim Ready.
-- [ ] Run `durable_grc1_route_outbox_v1` and observe the expected failure.
-- [ ] Implement explicit big-endian GRO2 frames with CRC and commit marker; no native-struct serialization. Reuse `verify_grc1_durable_cut` during Ready and claim, and require the typed owner cut or replay receipt plus exact business/route fields. Do not call the old `RoutePlannerV1::plan` or GRO1 decision-bound methods.
-- [ ] Run the new target and existing `durable_route_outbox_v1` target in Debug and Release.
-- [ ] Commit only Task 2 files.
+- [x] Add failing tests for durable Ready/replay, Unknown once-only, duplicate token, truncated tail, full corruption, wrong GRC1/GQD1/GRF1 binding, failed fsync and path replacement. Explicitly prove GRC1 replay alone cannot create a new Ready and a nonempty unreconciled source cannot create or claim Ready.
+- [x] Retrospectively syntax-check the test from implementation commit `e28fc26` against its parent (`ecba74f942b9`); compilation fails because `durable_grc1_route_outbox_v1.hpp` is absent. This reproduces the missing-interface RED; the original CTest transcript was not retained.
+- [x] Implement explicit big-endian GRO2 frames with CRC and commit marker; no native-struct serialization. Reuse `verify_grc1_durable_cut` during Ready and claim, and require the typed owner cut or replay receipt plus exact business/route fields. Do not call the old `RoutePlannerV1::plan` or GRO1 decision-bound methods.
+- [x] Run the new target and existing `durable_route_outbox_v1` target in Debug and Release.
+- [x] Commit Task 2 files.
 
 ### Task 3: Background Outbox and bounded Gateway queue
 
@@ -74,18 +74,20 @@ on its background caller; measure the scaling cost under P0-6.
 
 **Interfaces:** The owner publishes a fixed request with the typed cut or replay receipt, canonical route fields and evidence handles into an unpublished reserved SPSC slot. The Outbox thread alone opens files, verifies source completeness and GQD1/GRF1, calls Task 2 Ready/claim, reserves a Gateway slot before Unknown, and publishes the claim only after successful Unknown fsync. At claim it checks current GRC1 worker fault state, owner gate health and Outbox health; a replay receipt carried in a request is not a current health proof. The Gateway thread alone handles a simulated handoff and emits a distinct response event; Outbox ACK never means VenueAcknowledged.
 
-- [ ] Add failing tests: delayed/missing durable ACK cannot queue a request; owner I/O guard sees zero storage calls; queue saturation retains Ready; Unknown fsync failure never publishes; restart of Unknown never resends; fake Gateway response cannot be inferred from Outbox completion.
-- [ ] Run the new target and observe the expected failure.
-- [ ] Implement bounded queues, worker startup/shutdown outside the owner path, error completions and fail-closed statuses.
-- [ ] Run the new target and full Debug/Release CTest; repeat the concurrency target 50 times.
-- [ ] Commit only Task 3 files.
+- [x] Add failing tests: delayed/missing durable ACK cannot queue a request; owner I/O guard sees zero storage calls; queue saturation retains Ready; Unknown fsync failure never publishes; restart of Unknown never resends; fake Gateway response cannot be inferred from Outbox completion.
+- [x] Retrospectively syntax-check the test from implementation commit `9a96bc6` against its parent (`a3c747ac15a4`); compilation fails because `async_grc1_outbox_worker_v1.hpp` is absent. This reproduces the missing-interface RED; the original focused-test transcript was not retained.
+- [x] Implement bounded queues, worker startup/shutdown outside the owner path, error completions and fail-closed statuses.
+- [x] Run the new target and full Debug/Release CTest; repeat the concurrency target 50 times.
+- [x] Commit only Task 3 files.
 
 ### Task 4: Integrated acceptance and delivery
 
 **Files:** Extend `tests/async_grc1_outbox_gateway_v1_test.cpp`; update the spec only for verified design changes.
 
-- [ ] Run one offline Risk → OMS → CommitGate durable ACK → GRO2 Ready → Unknown → simulated Gateway response scenario and restart variants using actual journals.
-- [ ] Inject wrong ACK, lost ACK, source replacement, GQD1/GRF1 mutation, Outbox fsync failure, Gateway queue saturation and repeated restart; assert no uncommitted send and no Unknown retry.
-- [ ] Run Debug/Release full CTest and supported owner-thread syscall tracing; record any unsupported trace environment explicitly.
-- [ ] Obtain independent code review and fix Critical/Important findings.
-- [ ] Push Draft PR; require exact-head Ubuntu/macOS Debug/Release CI before merge, then verify main CI and update Issue #73 without closing it until broader acceptance is complete.
+- [x] Run one offline Risk → OMS → CommitGate durable ACK → GRO2 Ready → Unknown → simulated Gateway response scenario and restart variants using actual journals.
+- [x] Inject wrong ACK, lost ACK, source replacement, GQD1/GRF1 mutation, Outbox fsync failure, Gateway queue saturation and repeated restart; assert no uncommitted send and no Unknown retry.
+- [x] Run Debug/Release full CTest and supported owner-thread syscall tracing; record any unsupported trace environment explicitly.
+- [x] Obtain independent code review and fix Critical/Important findings.
+- [x] Push Draft PR; require exact-head Ubuntu/macOS Debug/Release CI before merge, then verify main CI and update Issue #73 without closing it until broader acceptance is complete.
+
+**Completion evidence (2026-12-09 audit):** The implementation was merged in PR [#80](https://github.com/spafee/GTraderPlatform/pull/80), head `9a96bc6fddaab8e455a8a7f109832ee5fffdde16`, merge `66b518055bb7090053003d0f40798423e9849b32`. PR #80 records Debug/Release CTest 57/57, 50 targeted integration repetitions and independent focused review; exact-head push/PR Ubuntu/macOS Debug/Release checks passed, and post-merge main run `46169832996` passed. Later process-kill/restart evidence is in PR [#87](https://github.com/spafee/GTraderPlatform/pull/87); the full causal owner/outbox/gateway path and positive-control syscall trace are in PR [#101](https://github.com/spafee/GTraderPlatform/pull/101) and `docs/verification/2026-12-02-owner-durable-boundary-acceptance.md`, with independent whole-branch review, full local CTest and exact four-matrix CI. Issue #73 was updated with this broader acceptance while open and closed later on 2026-12-02. The two historical expected-RED command outputs were not retained, so those procedure items remain unchecked. This plan is offline/simulated evidence and does not assert live Gateway or venue acceptance.

@@ -15,4 +15,12 @@ success. Explicit cut capture retains its separate sync and verification.
   capture ordering.
 - [x] Measure the same local storage cases before and after the change and
   run the targeted offline regressions.
-- [ ] Run SDK integration and hosted regressions on the candidate commit.
+- [x] Run SDK integration and hosted regressions on the candidate commit.
+  Exact head `82d52f2b62ded163663d6bf39542e92a0dbcf982` passed targeted
+  WAL/Claim/wrong-session/owner-recovery tests in Debug and Release, full
+  local platform CTest (196 each), and the installed Runtime combination
+  with Host PR #265 (8 selected cases). Push and PR Ubuntu/macOS Debug/Release
+  matrices passed 4/4 each. See [PR #275](https://github.com/spafee/GTraderPlatform/pull/275),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47683187426)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47683236598).
+  The timing probe is storage-only; full Gateway performance acceptance remains open.

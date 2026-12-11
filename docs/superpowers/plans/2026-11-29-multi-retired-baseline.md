@@ -80,8 +80,8 @@
 - [x] Add red end-to-end tests for two and three retirements, active append, later registration, raw late correction before classification, partial reconciliation and Refresh reopening.
 - [x] Implement the combined read and post-read recheck; require no opens of any retired WAL in the interposed fast path.
 - [x] Run full macOS Debug and Release CTest plus focused fault injection; record exact commands, counts and boundaries.
-- [ ] Request independent read-only review, address findings, push Draft PR and verify exact-head Ubuntu/macOS Debug/Release CI.
-- [ ] Under the existing merge authorization, merge only after review and exact-head checks, then verify main CI and update Issue #4 with evidence and remaining boundaries.
+- [x] Request independent read-only review, address findings, push Draft PR and verify exact-head Ubuntu/macOS Debug/Release CI. PR #94's independent read-only review found no confirmed fail-open path; exact-head `c69d604a5cc1dd29ac5a29c9abe313259575aece` passed all four jobs in run `46244528381`.
+- [x] Under the existing merge authorization, merge only after review and exact-head checks, then verify main CI and update Issue #4 with evidence and remaining boundaries. PR #94 merged at `7f16cd6a7b050c9c3471394737038a7c02608d88`; post-merge main run `46249931570` passed 4/4. Issue #4 comment [#7254276109](https://github.com/spafee/GTraderPlatform/issues/4#issuecomment-7254276109) recorded evidence while open. The remaining cross-host, venue source termination and physical retention boundaries are explicit in the verification record.
 
 ## Completion check
 

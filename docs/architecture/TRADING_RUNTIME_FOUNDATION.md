@@ -15,6 +15,16 @@ Runtime 提供进程内、可复用的运行机制。业务应用定义事件含
 | Journal File I/O V1 | 明确 POSIX 描述符上的完整读取和写入 | 短传输、EOF、偏移越界和故障注入，Ingress 与 OMS 共用 |
 | Journal Replay V1 | 读取带长度、版本和 CRC32 提交尾部的 WAL 帧 | 区分完整帧、未完成尾部、版本不支持、损坏和 I/O 错误，Ingress 恢复、只读扫描与 OMS 共用 |
 
+## Common Strategy 插件的经济证明边界
+
+Common ABI 插件通过 Runtime 的隔离 helper 执行；GPA2 选择链和部署文件身份由 operator-owned 路径约束。Runtime 返回精确的评估 witness，但 witness 只描述插件选择与执行，不能单独授权业务效果。
+
+Strategy 将被接受的 QD1 决策与对应的 GQP2 插件结果写入独立耐久日志。已接受的 QD1 若崩溃前未形成 GQP2 结果，恢复后保持未决，不能补跑插件并假装原结果存在。Rollback 使用 GQF2 固定已验证的 GQP2 历史前缀，避免回滚后改写历史。
+
+GRO2 V6 在 Ready、Claim 和 Settlement 边界重新验证相同的 QD1/GQP2 证明、GPA2 选择链、部署文件身份及适用的 GQF2 前缀。业务存储 owner 才能授予 GRC2 经济路由资格；运行时插件 witness 或 GQP2 receipt 均不等于 Gateway 发送、venue acknowledgement 或耐久业务确认。历史 GQP1 与 GRO2 V3–V5 格式保持独立。
+
+该路径仅验证离线模拟场景，不代表真实交易部署、跨主机身份保证或生产级高可用。独立物理主机验证仍需单独证据。
+
 ## 停机和恢复边界
 
 1. 管理线程关闭接收。准入原语用一次强 CAS 确定提交是否进入。

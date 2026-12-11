@@ -17,4 +17,12 @@ publication in independent custody.
   second publication.
 - [x] Use the verified continuation in the existing offline GRC2 adapter,
   preserving typed proof, reservation and publication gates.
-- [ ] Verify legacy adapters and the installed Runtime SDK.
+- [x] Verify legacy adapters and the installed Runtime SDK. Exact head
+  `416e3d9656dcd2dddd717704ce5ebee9cf5cbb51` passed the local Debug/Release
+  platform suites (196 each), the independent installed Runtime combination
+  with Host PR #265, and push/PR Ubuntu 24.04 and macOS 15 Debug/Release
+  matrices (4/4 each). Legacy recovery, wrong-session and GRC2 sampler cases
+  passed. See [PR #274](https://github.com/spafee/GTraderPlatform/pull/274),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47682141180)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47682218229).
+  Durable cut-store deployment and venue acceptance remain separate.

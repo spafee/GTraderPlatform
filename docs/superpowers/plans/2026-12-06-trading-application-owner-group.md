@@ -39,3 +39,7 @@ C++20 Runtime SDK, CMake, existing Strategy and causal Execution simulation fixt
 ### Refreshed candidate evidence
 
 For exact head `73aa2b99e2bcf67bac452b9cf0a7b3bcf5710078`, based on main `c97bddb9ac0c2f5c81237812483973ebf58bd568`, AppleClang Debug and Release builds of the GRC2 route-outbox, Host and Host Group targets succeeded. The seven focused Host, Host Group, cross-domain, early-producer, backpressure and execution-fault tests passed in both configurations. GitHub Ubuntu Debug/Release and macOS Debug passed. The macOS Release job has not completed: one push job was cancelled during build, while the PR job remains queued without a runner. Keep this item open until the refreshed hosted matrix completes.
+
+### Earlier stacked candidate record
+
+Exact head `66638b1bc7458cff9e4ec6b4d7e0edef575e5e86` passed PR #263 push and PR matrices on Ubuntu 24.04/macOS 15 Debug/Release (4/4 each), with platform CTest 202/202, standalone Runtime 26/26 and installed consumer 11/11. Nine trace-parser tests passed; both Ubuntu jobs exercised separate owner windows and detected injected `/dev/null` reads. PR #263 remained Draft on PR #260 at that time. See [PR #263](https://github.com/spafee/GTraderPlatform/pull/263), [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47660109660) and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47660172531).

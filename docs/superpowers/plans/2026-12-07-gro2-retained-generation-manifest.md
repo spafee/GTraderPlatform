@@ -9,7 +9,14 @@ the original retirement receipt.
   record, the previous seal, and the new generation's initial cut store.
 - [x] Select the active generation through ordinary worker recovery, including
   route evidence and activation checks.
-- [ ] Verify the focused tests, complete suites, and hosted matrix.
+- [x] Verify the focused tests, complete suites, and hosted matrix. Exact
+  head `098e35f5b2b128b7c83544a552fc3e70a95e7a22` passed local Debug/Release
+  CTest (196 each), 12 consecutive Release GRO2 WAL runs, and an installed
+  Runtime combination with Host PR #265 (11 selected tests). Push and PR
+  workflows each passed Ubuntu/macOS Debug/Release (4/4). See [PR #279](https://github.com/spafee/GTraderPlatform/pull/279),
+  [push CI](https://github.com/spafee/GTraderPlatform/actions/runs/47692551155)
+  and [PR CI](https://github.com/spafee/GTraderPlatform/actions/runs/47692572269).
+  Real venue validation remains separate.
 
 
 The manifest is a sequence of fixed-size G2M1 records. Retain the manifest
