@@ -4,6 +4,7 @@
 #include <gtrader/runtime/in_memory_partition_scheduler_v1.hpp>
 #include <gtrader/runtime/trading_application_host_group_v1.hpp>
 #include <gtrader/runtime/in_process_message_bus_v1.hpp>
+#include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/plugin_process_v1.hpp>
@@ -56,6 +57,9 @@ int main() {
   if (!journal_read_exact_v1(-1,0,nullptr,0) ||
       !journal_write_exact_v1(-1,nullptr,0) || journal_crc32_v1({})!=0)
     return 5;
+  constexpr std::array<std::uint8_t,1> uncommitted{1};
+  if (journal_commit_bytes_v1(-1,uncommitted)!=
+      JournalCommitStatusV1::NotAttempted) return 13;
 
   BoundedSpscQueueV1<EventEnvelopeV1> queue(1);
   const EventEnvelopeV1 event{1,1,7,9,1};

@@ -22,9 +22,14 @@ the exact archive bytes independently of the source revision.
 The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
 `HotPathIoScopeV1`, `SingleProducerAdmissionV1`, Journal File I/O and
-framed replay, and the Runtime message framing and stream port. The runtime
-leaves event meanings, business state and
-durability to its caller. POSIX retirement fencing and the simulated epoch
+framed replay, durable byte commit evidence, and the Runtime message framing
+and stream port. `journal_commit_bytes_v1` reports `Durable` only after a full
+write and successful file sync; any attempted write or sync failure returns
+`Unknown` so the caller recovers before retrying an external effect. Calls
+inside `HotPathIoScopeV1` are rejected before storage I/O. The caller still
+owns writer serialization, path identity, frame validation, directory sync
+and business ACK. The runtime leaves event meanings and business state to its
+caller. POSIX retirement fencing and the simulated epoch
 fence are internal to the platform build.
 
 ## Build and install
