@@ -59,6 +59,12 @@ void report_verified_query_latency(
     assert(position.status==execution_projection::Grc2PositionQueryStatusV1::Available &&
            position.snapshot && position.snapshot->position_lots==1);
   }
+  if (std::getenv("GTRADER_REPORT_QUERY_SAMPLES")) {
+    for (const auto sample:samples)
+      std::fprintf(stderr,"verified_correction_query_sample_ns %lld\n",
+                   static_cast<long long>(sample));
+    return;
+  }
   std::ranges::sort(samples);
   const auto percentile=[&](std::size_t permille) {
     return static_cast<long long>(samples[(samples.size()*permille+999)/1000-1]);
@@ -71,6 +77,12 @@ void report_verified_query_latency(
 }
 
 int main(int argc,char** argv) {
+  const bool position_query_mode=
+      argc==2 && std::string_view(argv[1])=="position-query";
+  if (position_query_mode) {
+    assert(::setenv("GTRADER_TRACE_DURABLE_RISK","1",1)==0);
+    assert(::setenv("GTRADER_REPORT_QUERY_SAMPLES","1",1)==0);
+  }
   const bool cancel_already_converged=
       argc==2 && std::string_view(argv[1])=="correction-then-durable-cancel";
   const bool cancel_after_correction=cancel_already_converged ||
@@ -80,7 +92,7 @@ int main(int argc,char** argv) {
   const bool pending_cancel=
       cancel_after_correction || recover_late_fill ||
       (argc==2 && std::string_view(argv[1])=="pending-cancel");
-  assert(argc==1 || pending_cancel);
+  assert(argc==1 || pending_cancel || position_query_mode);
   char name[]="/tmp/gtrader-causal-recovery-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
@@ -585,7 +597,8 @@ int main(int argc,char** argv) {
       if (trace_query) mark_verified_query(false);
       if (first_verified_query) {
         verified_query_seen=true;
-        if (std::getenv("GTRADER_REPORT_CORRECTED_QUERY_LATENCY"))
+        if (position_query_mode ||
+            std::getenv("GTRADER_REPORT_CORRECTED_QUERY_LATENCY"))
           report_verified_query_latency(gate);
       }
       using Query=execution_projection::Grc2PositionQueryStatusV1;

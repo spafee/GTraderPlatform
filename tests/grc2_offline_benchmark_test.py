@@ -33,6 +33,19 @@ def load_tool():
 
 
 class BenchmarkContractTest(unittest.TestCase):
+    def test_position_query_samples_require_exact_positive_sample_count(self):
+        tool = load_tool()
+        lines = "\n".join(
+            f"verified_correction_query_sample_ns {value}" for value in range(1, 5)
+        )
+        self.assertEqual(tool.parse_query_samples(lines, 4), [1, 2, 3, 4])
+        for invalid in (
+            lines + "\nverified_correction_query_sample_ns 0",
+            lines.replace("sample_ns 4", "sample_ns bad"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                tool.parse_query_samples(invalid, 4)
+
     def test_nearest_rank_uses_actual_order_statistics(self):
         tool = load_tool()
         values = list(range(1000, 0, -1))
