@@ -45,7 +45,9 @@ enum class PartitionStorageSubmitStatusV1 : std::uint8_t {
 enum class PartitionStorageCompletionStatusV1 : std::uint8_t {
   IngressApplied,IngressNoEconomic,IngressReplay,IngressRejected,
   CausalDurable,CausalStaleCut,CausalRejected,Unavailable,
-  RouteReady,RouteClaimed,RouteBackpressure,RouteUnavailable,RouteIoError
+  RouteReady,RouteClaimed,RouteBackpressure,RouteUnavailable,RouteIoError,
+  // The exact claim is already recorded as Unknown in the local route WAL.
+  RouteAlreadyUnknown
 };
 enum class PartitionStorageRequestKindV1 : std::uint8_t {
   EconomicIngress,NonEconomicIngress,CausalCommand,RouteReady,RouteClaim,

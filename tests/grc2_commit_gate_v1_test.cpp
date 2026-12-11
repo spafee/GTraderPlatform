@@ -227,7 +227,7 @@ int main() {
          replay.business &&
          replay.business->status==trading_sim::RiskOmsStatusV1::Applied &&
          replay.business->admission &&
-         replay.business->admission->token==601);
+         replay.business->admission->token==601 && !replay.replay_reservation);
   auto changed=command;
   changed.intent.open_quantity_lots=1;
   assert(gate.submit(changed,std::nullopt).status==
@@ -491,9 +491,14 @@ int main() {
            replay_state.reserved_lots({1,10,40})==2 &&
            replay_state.position_lots(1,10,40)==2 &&
            replay_projection.applied_cut() &&
-           replay_projection.applied_cut()->source.prefix.sequence==2 &&
-           replay_gate.submit(lost,*replay_projection.applied_cut()).status==
-               execution_projection::Grc2GateSubmitStatusV1::Replay);
+           replay_projection.applied_cut()->source.prefix.sequence==2);
+    const auto observed=*replay_projection.applied_cut();
+    const auto observed_replay=replay_gate.submit(lost,observed);
+    assert(observed_replay.status==
+               execution_projection::Grc2GateSubmitStatusV1::Replay &&
+           observed_replay.replay_reservation &&
+           observed_replay.replay_reservation->reservation_id==lost.reservation_id &&
+           observed_replay.replay_reservation->hold.lots==lost.intent.open_quantity_lots);
     const auto position_snapshot=replay_gate.query_position(
         {1,10,40},replay_projection.applied_cut());
     assert(position_snapshot.status==
@@ -561,6 +566,12 @@ int main() {
     assert(unbound_correction_position.status==
                execution_projection::Grc2PositionQueryStatusV1::SourceUnavailable &&
            !unbound_correction_position.snapshot);
+    const auto correction_replay=replay_gate.submit(lost,observed);
+    assert(correction_replay.status==
+               execution_projection::Grc2GateSubmitStatusV1::Replay &&
+           correction_replay.business && correction_replay.business->hold &&
+           correction_replay.business->hold->lots==lost.intent.open_quantity_lots &&
+           !correction_replay.replay_reservation);
     recovered_storage.stop();
   }
   auto wrong_binding=binding;

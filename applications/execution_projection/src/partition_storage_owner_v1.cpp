@@ -2002,6 +2002,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               route_publication_authority);
           done.status=result==ems::Gro2ClaimStatusV1::Claimed ?
               PartitionStorageCompletionStatusV1::RouteClaimed :
+              result==ems::Gro2ClaimStatusV1::AlreadyUnknown ?
+              PartitionStorageCompletionStatusV1::RouteAlreadyUnknown :
               result==ems::Gro2ClaimStatusV1::Backpressure ?
               PartitionStorageCompletionStatusV1::RouteBackpressure :
               result==ems::Gro2ClaimStatusV1::IoError ?
@@ -2165,13 +2167,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           std::this_thread::yield();
       }
       using Completion=PartitionStorageCompletionStatusV1;
-      const bool routed_completion=done.status==Completion::RouteReady ||
+      const bool route_observed=done.status==Completion::RouteReady ||
+          done.status==Completion::RouteAlreadyUnknown;
+      const bool routed_completion=route_observed ||
           (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
            done.status==Completion::IngressApplied);
       if ((done.status==Completion::IngressApplied ||
            done.status==Completion::IngressNoEconomic ||
-           done.status==Completion::IngressReplay ||
-           done.status==Completion::RouteReady) &&
+           done.status==Completion::IngressReplay || route_observed) &&
           (!correction_authority_current() ||
            (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
             done.status==Completion::IngressApplied && verify_fill &&
