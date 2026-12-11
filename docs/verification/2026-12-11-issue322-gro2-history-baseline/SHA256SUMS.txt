@@ -1,0 +1,9 @@
+9f35c8f11a6fab7f40e1d5b5eebbb3107966aea7c93a12cb5c138186e2047ffb  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-256-segment-1024.json
+bb374638bf58436165cd780e9691d0be3ddc50f997e8adfe989ddb25828d77d4  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-256-segment-128.json
+7017c35160e0a34e41b963e279af818f62d65d6f5e8c45114e291bbcf975f864  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-256-segment-8192.json
+8795275af53eee255a3e172d7b27a44bbc7dfcc90a749431af012d9185a98a0b  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-32768-segment-1024.json
+4877b7e34575121f4b10ef54f766a1bfe8447984976d1256555a5ed3ae7df697  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-32768-segment-128.json
+cbc1d4608157b085e297b986a86d7eaa0374ae5d02c4ac8326838c39affb3408  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-32768-segment-8192.json
+9325cfc25853e9c6244f7345f288c264454647777bdeb3724e7ed7a93092815e  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-4096-segment-1024.json
+1614f4e8e5c11d8e07367127e777234781825ceda2279232b297c7e8e8e83ff7  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-4096-segment-128.json
+ee91a04c12d98c9eabf47fb5a88e5b281bf98b4b11ff2fd36f3de7fd02852094  docs/verification/2026-12-11-issue322-gro2-history-baseline/history-4096-segment-8192.json
