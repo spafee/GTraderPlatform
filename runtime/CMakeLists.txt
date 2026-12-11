@@ -121,6 +121,36 @@ endif()
 if(GTRADER_RUNTIME_INSTALL)
   include(CMakePackageConfigHelpers)
   set(runtime_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/GTraderRuntime")
+  set(runtime_source_revision unknown)
+  set(runtime_source_dirty unknown)
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --verify HEAD
+      RESULT_VARIABLE runtime_git_revision_result OUTPUT_VARIABLE runtime_git_revision
+      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(runtime_git_revision_result EQUAL 0 AND runtime_git_revision MATCHES "^[0-9a-fA-F]+$")
+      set(runtime_source_revision "${runtime_git_revision}")
+      execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" status --porcelain --untracked-files=no
+        RESULT_VARIABLE runtime_git_status_result OUTPUT_VARIABLE runtime_git_status
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(runtime_git_status_result EQUAL 0)
+        if(runtime_git_status STREQUAL "")
+          set(runtime_source_dirty false)
+        else()
+          set(runtime_source_dirty true)
+        endif()
+      endif()
+    endif()
+  endif()
+  if(CMAKE_CONFIGURATION_TYPES)
+    set(runtime_build_configuration "multi-config")
+  elseif(CMAKE_BUILD_TYPE)
+    set(runtime_build_configuration "${CMAKE_BUILD_TYPE}")
+  else()
+    set(runtime_build_configuration unknown)
+  endif()
+  configure_file(cmake/GTraderRuntimeBuildIdentity.txt.in
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeBuildIdentity.txt" @ONLY)
   install(TARGETS gtrader_partition_runtime gtrader_plugin_sha256_v1
     EXPORT GTraderRuntimeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
@@ -170,6 +200,7 @@ if(GTRADER_RUNTIME_INSTALL)
   install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeConfigVersion.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/GTraderRuntimeBuildIdentity.txt"
     DESTINATION "${runtime_package_dir}")
 endif()
 

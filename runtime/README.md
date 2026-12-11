@@ -6,6 +6,19 @@ directory. It depends on the C++ standard library and the system thread
 library. Authenticated TCP additionally uses CommonCrypto and Security.framework
 on macOS or OpenSSL Crypto and `getrandom` on Linux.
 
+The installed package includes `GTraderRuntimeBuildIdentity.txt`, exposed as
+`GTraderRuntime_BUILD_IDENTITY`. It records the source revision and tracked
+dirty state when Git metadata is available, compiler and target identity, build
+configuration, and the compatibility policy. Source archives without Git
+metadata report the corresponding source fields as `unknown`.
+
+The CMake package accepts only the exact package version requested. This does
+not promise C++ binary ABI stability: consumers should rebuild with a compatible
+compiler and standard library for each SDK build. `GTRADER_PLUGIN_ABI_V1` is a
+separate, explicitly versioned C plugin interface and does not establish ABI
+stability for the C++ API or static library. The CPack SHA-256 sidecar identifies
+the exact archive bytes independently of the source revision.
+
 The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
 `HotPathIoScopeV1`, `SingleProducerAdmissionV1`, Journal File I/O and

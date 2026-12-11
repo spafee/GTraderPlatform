@@ -31,9 +31,11 @@ struct Partition {
   InMemoryPartitionEventLoopV1 loop;
   std::thread::id owner{};
   bool prepare_ok{true};
+  bool hold_configure{};
   bool hold_prepare{};
   bool hold_release{};
   std::atomic<bool> prepare_entered{},release_prepare{},prepare_finished{};
+  std::atomic<bool> configure_entered{},release_configure{};
   std::atomic<bool> release_entered{},release_allowed{};
   const std::atomic<bool>* peer_prepared{};
   TradingApplicationHostV1* configured_host{};
@@ -42,6 +44,7 @@ struct Partition {
   std::atomic<std::size_t> committed{},completed{},cleanups{},released{},visits{};
   bool pending{};
   Exit exit{};
+  Status configure_result{Status::Ok};
 
   explicit Partition(std::uint64_t id)
       :key(id),executor(1,key,9,1,2),
@@ -63,7 +66,11 @@ struct Partition {
     assert(!HotPathIoScopeV1::active());
     const auto status=host.add(self.loop,{context,prepare,producer_stopped,cleanup});
     assert(host.start()==Status::Busy);
-    return status;
+    if (self.hold_configure) {
+      self.configure_entered.store(true,std::memory_order_release);
+      until([&] { return self.release_configure.load(std::memory_order_acquire); });
+    }
+    return status==Status::Ok ? self.configure_result : status;
   }
 
   static bool prepare(void* context) noexcept {
@@ -147,6 +154,30 @@ struct Partition {
   }
 };
 
+template<class Group>
+void startup_deadline_preserves_a_configuring_owner(Group& group,Partition& first) {
+  if constexpr (requires(Group& candidate,std::chrono::steady_clock::time_point deadline) {
+                  candidate.request_start();
+                  candidate.finish_start_until(deadline);
+                }) {
+    first.hold_configure=true;
+    assert(group.add_owner(1,first.callbacks())==Status::Ok);
+    assert(group.request_start()==Status::Ok);
+    until([&] { return first.configure_entered.load(std::memory_order_acquire); });
+    assert(group.finish_start_until(std::chrono::steady_clock::now())==Status::Pending);
+    assert(group.state()==State::Configuring && !group.accepting_submissions());
+    assert(first.owner!=std::thread::id{} && first.configured_host!=nullptr);
+    first.release_configure.store(true,std::memory_order_release);
+    assert(group.finish_start_until(std::chrono::steady_clock::now()+
+        std::chrono::seconds(5))==Status::Ok);
+    assert(group.accepting_submissions());
+    assert(group.request_stop()==Status::Ok);
+    until([&] { return group.finish()==Status::Ok; });
+  } else {
+    assert(false && "resumable startup deadline API is missing");
+  }
+}
+
 void duplicate_partition_aborts_before_prepare() {
   Partition first(7),duplicate(7);
   TradingApplicationHostGroupV1 group;
@@ -162,6 +193,92 @@ void duplicate_partition_aborts_before_prepare() {
   assert(group.start()==Status::WrongState);
 }
 
+template<class Group>
+void snapshot_reports_restart_deadline_and_safe_drain(Group& group) {
+  if constexpr (requires(Group& candidate,std::chrono::steady_clock::time_point deadline,
+                         TradingApplicationOwnerCallbacksV1 callbacks) {
+                  candidate.snapshot();
+                  candidate.restart_owner_until(0,callbacks,deadline);
+                }) {
+  Partition first(70),peer(71),replacement(70);
+  first.producer_quiesced.store(false,std::memory_order_relaxed);
+  replacement.hold_prepare=true;
+  replacement.hold_release=true;
+  peer.release_completion.store(true,std::memory_order_relaxed);
+  assert(group.add_owner(1,first.callbacks())==Status::Ok &&
+         group.add_owner(1,peer.callbacks())==Status::Ok);
+  const auto configuring=group.snapshot();
+  assert(configuring && configuring->stage==TradingApplicationHostGroupStageV1::Configuring &&
+         configuring->owner_count==2 &&
+         configuring->owners[0].stage==TradingApplicationOwnerStageV1::NotLaunched);
+  const auto initial_progress_sequence=configuring->progress_sequence;
+  std::atomic<bool> wrong_thread_rejected{};
+  std::thread observer([&] { wrong_thread_rejected.store(!group.snapshot(),std::memory_order_release); });
+  observer.join();
+  assert(wrong_thread_rejected.load(std::memory_order_acquire));
+
+  assert(group.start()==Status::Ok && group.request_owner_stop(0)==Status::Ok);
+  const auto peer_ticket=group.owner_submission_ticket(1);
+  assert(peer_ticket);
+  {
+    const auto guard=group.try_begin_submission(*peer_ticket);
+    assert(guard);
+    const auto guarded=group.snapshot();
+    assert(guarded && guarded->owners[1].submission_guards==1 &&
+           guarded->progress_sequence>initial_progress_sequence);
+  }
+  until([&] { return first.waiting_for_producer.load(std::memory_order_acquire); });
+  until([&] {
+    const auto snapshot=group.snapshot();
+    return snapshot && snapshot->owners[0].stage==
+        TradingApplicationOwnerStageV1::ProducerQuiescencePending;
+  });
+  auto pending=group.snapshot();
+  assert(pending && pending->owners[0].stage==
+         TradingApplicationOwnerStageV1::ProducerQuiescencePending &&
+         pending->owners[0].thread_exited==false);
+  assert(group.finish_owner(0)==Status::Pending);
+  first.producer_quiesced.store(true,std::memory_order_release);
+  until([&] { return group.finish_owner(0)==Status::Ok; });
+
+  const auto visits_before=peer.visits.load(std::memory_order_acquire);
+  assert(group.restart_owner_until(0,replacement.callbacks(),
+      std::chrono::steady_clock::now())==Status::Pending);
+  until([&] { return replacement.prepare_entered.load(std::memory_order_acquire); });
+  pending=group.snapshot();
+  assert(pending && pending->owners[0].stage==TradingApplicationOwnerStageV1::Preparing &&
+         pending->owners[0].restart_phase==TradingApplicationOwnerRestartStageV1::Preparing &&
+         !pending->owners[0].thread_exited && !group.owner_submission_ticket(0));
+  until([&] { return peer.visits.load(std::memory_order_acquire)>visits_before; });
+  replacement.release_prepare.store(true,std::memory_order_release);
+  until([&] { return group.finish_owner_restart(0)==Status::Ok; });
+  assert(group.owner_submission_ticket(0));
+
+  replacement.producer_quiesced.store(false,std::memory_order_release);
+  assert(group.request_stop()==Status::Ok);
+  until([&] { return replacement.waiting_for_producer.load(std::memory_order_acquire); });
+  assert(group.finish()==Status::Pending);
+  pending=group.snapshot();
+  assert(pending && pending->stage==TradingApplicationHostGroupStageV1::Quiescing &&
+         pending->owners[0].stage==TradingApplicationOwnerStageV1::ProducerQuiescencePending);
+  replacement.producer_quiesced.store(true,std::memory_order_release);
+  until([&] { return replacement.release_entered.load(std::memory_order_acquire); });
+  pending=group.snapshot();
+  assert(pending && pending->owners[0].stage==
+         TradingApplicationOwnerStageV1::ReleasingConfiguration &&
+         !pending->owners[0].thread_exited);
+  assert(group.finish()==Status::Pending);
+  replacement.release_allowed.store(true,std::memory_order_release);
+  until([&] { return group.finish()==Status::Ok; });
+  pending=group.snapshot();
+  assert(pending && pending->stage==TradingApplicationHostGroupStageV1::Stopped &&
+         pending->owners[0].stage==TradingApplicationOwnerStageV1::Exited &&
+         pending->owners[0].thread_exited);
+  } else {
+    assert(false && "lifecycle snapshot and restart deadline API are missing");
+  }
+}
+
 void peer_prepare_failure_rolls_back_the_group() {
   Partition first(7),failed(8);
   failed.prepare_ok=false;
@@ -175,7 +292,56 @@ void peer_prepare_failure_rolls_back_the_group() {
   assert(first.exit==Exit::StartupRollback && failed.exit==Exit::StartupRollback);
   assert(first.cleanups==1 && failed.cleanups==1 && first.released==1 && failed.released==1);
   assert(first.executor.submissions_closed() && failed.executor.submissions_closed());
-  assert(!group.owner_result(0) && !group.owner_result(1));
+  assert(!group.owner_result(0) && group.owner_result(1)==Status::StartFailed);
+  const auto failed_snapshot=group.snapshot();
+  assert(failed_snapshot && failed_snapshot->stage==TradingApplicationHostGroupStageV1::Failed &&
+         failed_snapshot->owner_count==2);
+  assert(failed_snapshot->owners[0].thread_exited && failed_snapshot->owners[1].thread_exited);
+  assert(failed_snapshot->owners[0].prepared==Status::Ok &&
+         failed_snapshot->owners[1].prepared==Status::StartFailed);
+  assert(failed_snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Exited &&
+         failed_snapshot->owners[0].result==Status::Pending);
+  assert(failed_snapshot->owners[1].stage==TradingApplicationOwnerStageV1::Failed &&
+         failed_snapshot->owners[1].result==Status::StartFailed);
+}
+
+void configure_failure_is_terminal_and_visible_after_rollback() {
+  Partition failed(9);
+  failed.configure_result=Status::InvalidPartition;
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,failed.callbacks())==Status::Ok);
+  assert(group.request_start()==Status::Ok);
+  until([&] { return failed.owner!=std::thread::id{}; });
+  const auto result=group.finish_start_until(std::chrono::steady_clock::now()+
+      std::chrono::seconds(1));
+  assert(result==Status::InvalidPartition);
+  assert(group.state()==State::Failed && failed.released==1);
+  assert(group.owner_result(0)==Status::InvalidPartition);
+  const auto snapshot=group.snapshot();
+  assert(snapshot && snapshot->stage==TradingApplicationHostGroupStageV1::Failed &&
+         snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Failed &&
+         snapshot->owners[0].configured==Status::InvalidPartition &&
+         snapshot->owners[0].result==Status::InvalidPartition &&
+         snapshot->owners[0].thread_exited);
+}
+
+void pending_configure_callback_is_terminal_and_visible_after_rollback() {
+  Partition failed(10);
+  failed.configure_result=Status::Pending;
+  TradingApplicationHostGroupV1 group;
+  assert(group.add_owner(1,failed.callbacks())==Status::Ok);
+  assert(group.request_start()==Status::Ok);
+  const auto result=group.finish_start_until(std::chrono::steady_clock::now()+
+      std::chrono::seconds(1));
+  assert(result==Status::StartFailed);
+  assert(group.state()==State::Failed && failed.released==1);
+  assert(group.owner_result(0)==Status::StartFailed);
+  const auto snapshot=group.snapshot();
+  assert(snapshot && snapshot->stage==TradingApplicationHostGroupStageV1::Failed &&
+         snapshot->owners[0].stage==TradingApplicationOwnerStageV1::Failed &&
+         snapshot->owners[0].configured==Status::StartFailed &&
+         snapshot->owners[0].result==Status::StartFailed &&
+         snapshot->owners[0].thread_exited);
 }
 
 void immediate_stop_joins_healthy_owners() {
@@ -610,7 +776,18 @@ void tickets_stay_closed_when_a_group_is_recreated_at_the_same_address() {
 }
 
 int main() {
+  {
+    Partition first(70);
+    TradingApplicationHostGroupV1 group;
+    startup_deadline_preserves_a_configuring_owner(group,first);
+  }
+  {
+    TradingApplicationHostGroupV1 group;
+    snapshot_reports_restart_deadline_and_safe_drain(group);
+  }
   duplicate_partition_aborts_before_prepare();
+  configure_failure_is_terminal_and_visible_after_rollback();
+  pending_configure_callback_is_terminal_and_visible_after_rollback();
   peer_prepare_failure_rolls_back_the_group();
   immediate_stop_joins_healthy_owners();
   stop_waits_for_a_released_producer_to_bind_and_detach(false);
