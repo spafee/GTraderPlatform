@@ -1499,7 +1499,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             route.common_approval_paths.begin(),route.common_approval_paths.end());
       }
     }
-    const auto rotate_route=[&] {
+    const auto rotate_route_unmeasured=[&] {
       if (!cut_store_current() || !next_retained_paths_valid(active_generation+1))
         return false;
       const auto& route=*config_.route;
@@ -1530,6 +1530,18 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         correction_authority_files[index+1]=active_cut_path;
       }
       return true;
+    };
+    const auto rotate_route=[&] {
+      const auto& hooks=config_.hooks;
+      if (!hooks.route_timing) return rotate_route_unmeasured();
+      const auto kind=inflight_kind_.load(std::memory_order_relaxed);
+      const auto id=inflight_id_.load(std::memory_order_relaxed);
+      hooks.route_timing(hooks.route_timing_context,kind,id,
+          PartitionRouteTimingStageV1::RotationStarted);
+      const auto rotated=rotate_route_unmeasured();
+      hooks.route_timing(hooks.route_timing_context,kind,id,
+          PartitionRouteTimingStageV1::RotationFinished);
+      return rotated;
     };
     if (route_generation_manifest) route_outbox->rotate_for_claim_=rotate_route;
 

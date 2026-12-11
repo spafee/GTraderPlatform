@@ -2112,6 +2112,67 @@ void causal_settlement_delivery(const std::filesystem::path& dir,
 
 enum class DurableFillFixture { Complete,Interrupt,InterruptIntent,MissingHold,Revoke,Capacity };
 
+struct RetainedRouteTiming {
+  using Clock=std::chrono::steady_clock;
+  using Stage=execution_projection::PartitionRouteTimingStageV1;
+  struct Request {
+    Clock::time_point published,dequeued,sync_start,sync_end,completed;
+    Clock::time_point rotation_start,rotation_end;
+  } ready{},claim{};
+
+  static void observe(void* context,execution_projection::PartitionStorageRequestKindV1 kind,
+      std::uint64_t id,Stage stage) noexcept {
+    if (id!=88) return;
+    auto& sample=*static_cast<RetainedRouteTiming*>(context);
+    auto& request=kind==execution_projection::PartitionStorageRequestKindV1::RouteReady ?
+        sample.ready : sample.claim;
+    const auto now=Clock::now();
+    switch (stage) {
+    case Stage::RequestPublishing: request.published=now; break;
+    case Stage::RequestDequeued: request.dequeued=now; break;
+    case Stage::WalSyncStarted:
+      assert(request.sync_start==Clock::time_point{});
+      request.sync_start=now;
+      break;
+    case Stage::WalSyncFinished: request.sync_end=now; break;
+    case Stage::CompletionPublishing: request.completed=now; break;
+    case Stage::RotationStarted:
+      assert(request.rotation_start==Clock::time_point{});
+      request.rotation_start=now;
+      break;
+    case Stage::RotationFinished: request.rotation_end=now; break;
+    }
+  }
+
+  void verify() const {
+    for (const auto* request:{&ready,&claim})
+      assert(request->published!=Clock::time_point{} &&
+             request->published<=request->dequeued &&
+             request->dequeued<=request->sync_start &&
+             request->sync_start<request->sync_end &&
+             request->sync_end<=request->completed);
+  }
+
+  void report(std::size_t pairs,std::size_t archive_frames) const {
+    assert(ready.rotation_start==Clock::time_point{} &&
+           ready.rotation_end==Clock::time_point{} &&
+           claim.dequeued<=claim.rotation_start && claim.rotation_start<claim.rotation_end &&
+           claim.rotation_end<=claim.sync_start);
+    const auto ns=[](Clock::duration duration) {
+      return static_cast<long long>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+    };
+    std::fprintf(stderr,
+        "grc2_retained_route_history_ns seed_pairs=%zu archive_segment_frames=%zu "
+        "ready_queue=%lld ready_service=%lld ready_fsync=%lld "
+        "claim_queue=%lld claim_service=%lld claim_fsync=%lld claim_rotation=%lld\n",
+        pairs,archive_frames,ns(ready.dequeued-ready.published),
+        ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
+        ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
+        ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
+  }
+};
+
 std::optional<execution_projection::CausalSettlementEvidenceBatchV1>
 resume_causal_execution_flow(
     execution_projection::PartitionStorageConfigV1 config,
@@ -2124,7 +2185,7 @@ resume_causal_execution_flow(
     settlement::DurableSettlementInboxV1* inbox=nullptr,
     execution_projection::RecoveredEvidenceVerifiersFactoryV1* durable_fill_factory=nullptr,
     DurableFillFixture fill_fixture=DurableFillFixture::Complete,
-    bool revoke_frozen_correction=false) {
+    bool revoke_frozen_correction=false,RetainedRouteTiming* retained_sample=nullptr) {
   using namespace execution_projection;
   using Submit=runtime::PartitionSubmitStatusV1;
   using Tick=runtime::EventLoopTickStatusV1;
@@ -2138,17 +2199,11 @@ resume_causal_execution_flow(
 
   config.mode=PartitionStorageOpenModeV1::RecoverExisting;
   config.hooks={};
-  std::array<unsigned,2> resumed_wal_syncs{};
+  RetainedRouteTiming local_sample;
+  if (!retained_sample) retained_sample=&local_sample;
   if (config.route->continuation && !config.route->live_candidate_bytes) {
-    config.hooks.route_timing_context=&resumed_wal_syncs;
-    config.hooks.route_timing=[](void* context,PartitionStorageRequestKindV1 kind,
-                                std::uint64_t id,PartitionRouteTimingStageV1 stage) noexcept {
-      using Stage=PartitionRouteTimingStageV1;
-      if (id!=88 || stage!=Stage::WalSyncStarted) return;
-      auto& counts=*static_cast<std::array<unsigned,2>*>(context);
-      const auto index=kind==PartitionStorageRequestKindV1::RouteReady ? 0U : 1U;
-      assert(++counts[index]==1);
-    };
+    config.hooks.route_timing_context=retained_sample;
+    config.hooks.route_timing=RetainedRouteTiming::observe;
   }
   const bool interrupt_fill=fill_fixture==DurableFillFixture::Interrupt;
   const bool interrupt_intent=fill_fixture==DurableFillFixture::InterruptIntent;
@@ -2469,8 +2524,6 @@ resume_causal_execution_flow(
     return std::nullopt;
   }));
   const auto completion=loop.last_completion();
-  if (config.hooks.route_timing)
-    assert((resumed_wal_syncs==std::array<unsigned,2>{1,1}));
   assert(loop.completed_commands()==(live ? 1 : 3) && completion &&
          !completion->replayed && completion->event_id==new_event.event_id &&
          completion->fill && completion->fill->execution_id==604 &&
@@ -2524,6 +2577,7 @@ resume_causal_execution_flow(
   }
   storage.stop();
   gateway.stop();
+  if (config.hooks.route_timing) retained_sample->verify();
   assert(storage.unresolved().empty());
   if (verify_durable_fill) {
     execution::ExecutionIngressJournal ingress(config.ingress_path,genesis.stream,{},
@@ -2918,6 +2972,8 @@ struct RouteBatchTiming {
       break;
     case Stage::WalSyncFinished: timing.sync_end=now; break;
     case Stage::CompletionPublishing: timing.completed=now; break;
+    case Stage::RotationStarted:
+    case Stage::RotationFinished: assert(false); break;
     }
   }
 
@@ -2963,7 +3019,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                 bool retained_continuation=false,
                                 bool revoke_frozen_correction=false,
                                 RetainedRotation rotation=RetainedRotation::Manual,
-                                std::size_t archive_segment_frames=4) {
+                                std::size_t archive_segment_frames=4,
+                                bool measure_retained_route=false) {
   const bool live=candidate_mode!=CandidateMode::Historical;
   const bool grouped_recovery=candidate_mode==CandidateMode::PromotedGroupedRecovery;
   const bool restart_between_corrections=
@@ -3545,6 +3602,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                          scenario==WorkerFlow::OwnerLiveRecovery;
     std::uint64_t historical_bytes{};
     std::uint64_t expected_ready_offset{};
+    RetainedRouteTiming retained_timing;
     if (retained_continuation) {
       constexpr std::size_t active_segment_frames=4;
       const auto path=config.route->gro2_path;
@@ -3560,11 +3618,15 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             dir/"worker-retained.g2p",writer);
         assert(prefix);
         historical_bytes=prefix->cut.byte_cut;
+        if (measure_retained_route) {
+          assert(history_pairs &&
+                 historical_bytes==(2+2*(*history_pairs))*ems::Gro2FrameV1{}.size());
+        }
         const auto archive=ems::publish_gro2_segment_archive_v1(
             dir/"worker-sealed",archive_segment_frames,*prefix,writer);
         assert(archive);
-        if (history_pairs && *history_pairs)
-          assert(archive->segments.size()>1);
+        const auto segment_bytes=archive_segment_frames*ems::Gro2FrameV1{}.size();
+        assert(archive->segments.size()==1+(historical_bytes-1)/segment_bytes);
         const auto tail=dir/"worker-frozen.gro2";
         const auto split=archive_segment_frames==active_segment_frames ?
             ems::publish_gro2_split_snapshot_v1(tail,*archive,writer) :
@@ -3835,7 +3897,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       }
     } else if (recovered) {
       const auto first=resume_causal_execution_flow(config,registry,*manifest,candidate,
-          *candidate_c.decision.intent,[&] { return *candidate_after_restart; });
+          *candidate_c.decision.intent,[&] { return *candidate_after_restart; },
+          false,nullptr,nullptr,DurableFillFixture::Complete,false,
+          measure_retained_route ? &retained_timing : nullptr);
       const auto second=recover_settlement_snapshot(config,registry,*manifest);
       assert(first && second && second->fills().size()==2 && second->source_cut().sequence==3);
       if (retained_continuation) {
@@ -3933,6 +3997,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     }
     assert(!routes->ready(87) && routes->ready(88).has_value()==resumed &&
            (routes->unknown(88)==true)==resumed);
+    if (measure_retained_route) {
+      assert(retained_continuation && history_pairs);
+      retained_timing.report(*history_pairs,archive_segment_frames);
+    }
     std::filesystem::remove_all(dir);
     return;
   }
@@ -5585,13 +5653,25 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 }
 
 int main(int argc,char** argv) {
-  if (argc>=2 && std::string_view(argv[1])=="route-history") {
+  const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
+  if (mode=="route-history" || mode=="route-retained-history") {
     std::size_t pairs{};
-    if (argc!=3) return 2;
+    const bool retained=mode=="route-retained-history";
+    if (argc!=(retained ? 4 : 3)) return 2;
     const std::string_view value=argv[2];
     const auto parsed=std::from_chars(value.data(),value.data()+value.size(),pairs);
     if (parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || pairs>50'000)
       return 2;
+    if (retained) {
+      std::size_t frames{};
+      const std::string_view geometry=argv[3];
+      const auto size=std::from_chars(geometry.data(),geometry.data()+geometry.size(),frames);
+      if (size.ec!=std::errc{} || size.ptr!=geometry.data()+geometry.size() ||
+          frames<4 || frames>16'384) return 2;
+      worker_economic_route_flow(WorkerFlow::OwnerRecovery,{},CandidateMode::Historical,
+          false,{},{},pairs,true,false,RetainedRotation::Unknown,frames,true);
+      return 0;
+    }
     worker_economic_route_flow(WorkerFlow::Manual,{},CandidateMode::Historical,
                               false,{},{},pairs);
     return 0;
