@@ -7,6 +7,8 @@ writer is recovered, and `claim_rotation_finalize` covers the remaining
 selection and authority checks. Their sum equals `claim_rotation` for each
 sample. All values are nanoseconds from a monotonic clock; the callback runs
 on the storage worker and does not change the durable protocol.
+The benchmark parser validates their exact sum and emits the retained-route
+report as schema v5, keeping the new fields in raw samples and latency ranks.
 
 Command (macOS AppleClang 21, Release, main `cf26149c` plus this change):
 
