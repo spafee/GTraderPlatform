@@ -2927,7 +2927,7 @@ struct RetainedRouteTiming {
   struct Request {
     Clock::time_point owner_submit_start,owner_submit_end;
     Clock::time_point published,dequeued,sync_start,sync_end,completed;
-    Clock::time_point rotation_start,rotation_end;
+    Clock::time_point rotation_start,rotation_seal_end,rotation_recover_end,rotation_end;
     ems::Gro2ReadMetricsV1 gro2_reads{};
   } ready{},claim{};
 
@@ -2957,6 +2957,8 @@ struct RetainedRouteTiming {
       request.rotation_start=now;
       break;
     case Stage::RotationFinished: request.rotation_end=now; break;
+    case Stage::RotationSealFinished: request.rotation_seal_end=now; break;
+    case Stage::RotationWriterRecovered: request.rotation_recover_end=now; break;
     }
   }
 
@@ -2983,7 +2985,10 @@ struct RetainedRouteTiming {
 #endif
     assert(ready.rotation_start==Clock::time_point{} &&
            ready.rotation_end==Clock::time_point{} &&
-           claim.dequeued<=claim.rotation_start && claim.rotation_start<claim.rotation_end &&
+           claim.dequeued<=claim.rotation_start &&
+           claim.rotation_start<claim.rotation_seal_end &&
+           claim.rotation_seal_end<claim.rotation_recover_end &&
+           claim.rotation_recover_end<=claim.rotation_end &&
            claim.rotation_end<=claim.sync_start);
     const auto ns=[](Clock::duration duration) {
       return static_cast<long long>(
@@ -2997,7 +3002,9 @@ struct RetainedRouteTiming {
         "ready_owner_submit=%lld ready_queue=%lld ready_service=%lld ready_fsync=%lld "
         "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
         "claim_owner_submit=%lld claim_queue=%lld claim_service=%lld "
-        "claim_fsync=%lld claim_rotation=%lld\n",
+        "claim_fsync=%lld claim_rotation=%lld "
+        "claim_rotation_seal=%lld claim_rotation_recover=%lld "
+        "claim_rotation_finalize=%lld\n",
         pairs,archive_frames,
         static_cast<unsigned long long>(retained_history_bytes),
         retained_archive_segments,
@@ -3011,7 +3018,10 @@ struct RetainedRouteTiming {
         static_cast<unsigned long long>(claim.gro2_reads.bytes_returned),
         ns(claim.owner_submit_end-claim.owner_submit_start),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
-        ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
+        ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start),
+        ns(claim.rotation_seal_end-claim.rotation_start),
+        ns(claim.rotation_recover_end-claim.rotation_seal_end),
+        ns(claim.rotation_end-claim.rotation_recover_end));
   }
 };
 
@@ -3859,7 +3869,9 @@ struct RouteRotationCounter {
     case Stage::WalSyncFinished: sample.sync_end=now; break;
     case Stage::CompletionPublishing: sample.completed=now; break;
     case Stage::RotationStarted:
-    case Stage::RotationFinished: break;
+    case Stage::RotationFinished:
+    case Stage::RotationSealFinished:
+    case Stage::RotationWriterRecovered: break;
     }
   }
 };
@@ -3887,7 +3899,9 @@ struct RouteBatchTiming {
     case Stage::WalSyncFinished: timing.sync_end=now; break;
     case Stage::CompletionPublishing: timing.completed=now; break;
     case Stage::RotationStarted:
-    case Stage::RotationFinished: assert(false); break;
+    case Stage::RotationFinished:
+    case Stage::RotationSealFinished:
+    case Stage::RotationWriterRecovered: assert(false); break;
     }
   }
 

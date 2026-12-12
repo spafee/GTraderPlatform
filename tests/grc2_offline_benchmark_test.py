@@ -150,7 +150,9 @@ class BenchmarkContractTest(unittest.TestCase):
             "ready_queue=3 ready_service=12 ready_fsync=2 "
             "claim_gro2_pread_calls=4 claim_gro2_bytes=207656 "
             "claim_owner_submit=4 "
-            "claim_queue=4 claim_service=23 claim_fsync=5 claim_rotation=15\n"
+            "claim_queue=4 claim_service=23 claim_fsync=5 claim_rotation=15 "
+            "claim_rotation_seal=3 claim_rotation_recover=10 "
+            "claim_rotation_finalize=2\n"
         )
         self.assertEqual(tool.parse_retained_route_history_sample(line, 256, 128), {
             "retained_history_bytes": 207656, "retained_archive_segments": 5,
@@ -160,7 +162,8 @@ class BenchmarkContractTest(unittest.TestCase):
             "ready_owner_submit": 3, "claim_owner_submit": 4,
             "ready_queue": 3, "ready_service": 12, "ready_fsync": 2,
             "claim_queue": 4, "claim_service": 23, "claim_fsync": 5,
-            "claim_rotation": 15,
+            "claim_rotation": 15, "claim_rotation_seal": 3,
+            "claim_rotation_recover": 10, "claim_rotation_finalize": 2,
         })
         for invalid in (
             line + line,
@@ -175,6 +178,8 @@ class BenchmarkContractTest(unittest.TestCase):
             line.replace("ready_fsync=2", "ready_fsync=13"),
             line.replace("claim_rotation=15", "claim_rotation=0"),
             line.replace("claim_rotation=15", "claim_rotation=19"),
+            line.replace("claim_rotation_seal=3", "claim_rotation_seal=0"),
+            line.replace("claim_rotation_recover=10", "claim_rotation_recover=9"),
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 tool.parse_retained_route_history_sample(invalid, 256, 128)
@@ -291,7 +296,7 @@ class BenchmarkContractTest(unittest.TestCase):
             scenario="route-retained-history", history_pairs=256,
             archive_segment_frames=128,
         )
-        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v4")
+        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v5")
         self.assertEqual(report["archived_frames"], 514)
         self.assertEqual(report["archive_segment_frames"], 128)
         self.assertEqual(report["active_segment_frames"], 4)
@@ -302,6 +307,11 @@ class BenchmarkContractTest(unittest.TestCase):
         self.assertNotIn("fixture_maxrss_bytes", report["latency_ns"])
         for sample in report["samples"]:
             self.assertGreater(sample["claim_rotation"], 0)
+            self.assertEqual(sample["claim_rotation"], sum(
+                sample[field] for field in (
+                    "claim_rotation_seal", "claim_rotation_recover", "claim_rotation_finalize"
+                )
+            ))
             self.assertLessEqual(sample["claim_rotation"] + sample["claim_fsync"],
                                  sample["claim_service"])
             self.assertGreater(sample["fixture_maxrss_bytes"], 0)
