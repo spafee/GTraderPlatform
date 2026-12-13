@@ -4915,6 +4915,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_archive_validation_ns\":%llu,"
               "\"gro2_archive_hash_ns\":%llu,"
               "\"gro2_cut_store_verify_ns\":%llu,"
+              "\"manifest_commits\":%llu,"
+              "\"manifest_precheck_ns\":%llu,"
+              "\"manifest_encode_write_ns\":%llu,"
+              "\"manifest_fsync_ns\":%llu,"
+              "\"manifest_postcheck_ns\":%llu,"
               "\"gro2_frame_bytes\":%zu,"
               "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
               "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
@@ -4940,6 +4945,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.archive_validation_ns),
               static_cast<unsigned long long>(reads.archive_hash_ns),
               static_cast<unsigned long long>(reads.cut_store_verify_ns),
+              static_cast<unsigned long long>(reads.manifest_commits),
+              static_cast<unsigned long long>(reads.manifest_precheck_ns),
+              static_cast<unsigned long long>(reads.manifest_encode_write_ns),
+              static_cast<unsigned long long>(reads.manifest_fsync_ns),
+              static_cast<unsigned long long>(reads.manifest_postcheck_ns),
               ems::Gro2FrameV1{}.size(),
               static_cast<unsigned long long>(writes.write_calls),
               static_cast<unsigned long long>(writes.bytes_written),

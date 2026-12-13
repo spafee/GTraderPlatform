@@ -44,6 +44,11 @@ std::atomic<std::uint64_t> gro2_cut_store_bytes_returned{};
 std::atomic<std::uint64_t> gro2_archive_validation_ns{};
 std::atomic<std::uint64_t> gro2_archive_hash_ns{};
 std::atomic<std::uint64_t> gro2_cut_store_verify_ns{};
+std::atomic<std::uint64_t> gro2_manifest_commits{};
+std::atomic<std::uint64_t> gro2_manifest_precheck_ns{};
+std::atomic<std::uint64_t> gro2_manifest_encode_write_ns{};
+std::atomic<std::uint64_t> gro2_manifest_fsync_ns{};
+std::atomic<std::uint64_t> gro2_manifest_postcheck_ns{};
 std::atomic<bool> gro2_write_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_write_calls{};
 std::atomic<std::uint64_t> gro2_bytes_written{};
@@ -459,6 +464,11 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_archive_validation_ns.store(0,std::memory_order_relaxed);
   gro2_archive_hash_ns.store(0,std::memory_order_relaxed);
   gro2_cut_store_verify_ns.store(0,std::memory_order_relaxed);
+  gro2_manifest_commits.store(0,std::memory_order_relaxed);
+  gro2_manifest_precheck_ns.store(0,std::memory_order_relaxed);
+  gro2_manifest_encode_write_ns.store(0,std::memory_order_relaxed);
+  gro2_manifest_fsync_ns.store(0,std::memory_order_relaxed);
+  gro2_manifest_postcheck_ns.store(0,std::memory_order_relaxed);
   gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
@@ -470,7 +480,12 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_cut_store_bytes_returned.load(std::memory_order_relaxed),
           gro2_archive_validation_ns.load(std::memory_order_relaxed),
           gro2_archive_hash_ns.load(std::memory_order_relaxed),
-          gro2_cut_store_verify_ns.load(std::memory_order_relaxed)};
+          gro2_cut_store_verify_ns.load(std::memory_order_relaxed),
+          gro2_manifest_commits.load(std::memory_order_relaxed),
+          gro2_manifest_precheck_ns.load(std::memory_order_relaxed),
+          gro2_manifest_encode_write_ns.load(std::memory_order_relaxed),
+          gro2_manifest_fsync_ns.load(std::memory_order_relaxed),
+          gro2_manifest_postcheck_ns.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -1835,8 +1850,15 @@ bool Gro2ContinuationManifestV1::commit_successor(
     const auto retained=previous_store.latest();
     return retained && same_cut(*retained,sealed.cut) && healthy();
   };
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  using Clock=std::chrono::steady_clock;
+  const auto measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+  const auto start=measure ? Clock::now() : Clock::time_point{};
+#endif
   if (!current()) return false;
-
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const auto checked=measure ? Clock::now() : Clock::time_point{};
+#endif
   ManifestDigest prior;
   std::copy_n(bytes_.end()-prior.size(),prior.size(),prior.begin());
   const auto encoded=manifest_record(root_binding_,updated.chain.sealed.size(),prior,next,&sealed);
@@ -1844,11 +1866,37 @@ bool Gro2ContinuationManifestV1::commit_successor(
   const auto offset=static_cast<off_t>(bytes_.size());
   bytes_.insert(bytes_.end(),encoded->begin(),encoded->end());
   if (::lseek(descriptor_,0,SEEK_END)!=offset ||
-      !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
-      ::fsync(descriptor_)!=0 || !current()) {
+      !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size())) {
     failed_=true;
     return false;
   }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const auto written=measure ? Clock::now() : Clock::time_point{};
+#endif
+  if (::fsync(descriptor_)!=0) {
+    failed_=true;
+    return false;
+  }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const auto synced=measure ? Clock::now() : Clock::time_point{};
+#endif
+  if (!current()) {
+    failed_=true;
+    return false;
+  }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measure) {
+    const auto end=Clock::now();
+    const auto ns=[](Clock::duration d) {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+    };
+    gro2_manifest_precheck_ns.fetch_add(ns(checked-start),std::memory_order_relaxed);
+    gro2_manifest_encode_write_ns.fetch_add(ns(written-checked),std::memory_order_relaxed);
+    gro2_manifest_fsync_ns.fetch_add(ns(synced-written),std::memory_order_relaxed);
+    gro2_manifest_postcheck_ns.fetch_add(ns(end-synced),std::memory_order_relaxed);
+    gro2_manifest_commits.fetch_add(1,std::memory_order_relaxed);
+  }
+#endif
   selection_=std::move(updated);
   return true;
 }

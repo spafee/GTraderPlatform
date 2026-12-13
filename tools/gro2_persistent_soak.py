@@ -116,6 +116,35 @@ LAYER_KEYS = ("gro2_archive_validation_ns", "gro2_archive_hash_ns",
                         "ready_fsync_ns", "claim_fsync_ns")
 
 
+MANIFEST_PHASES = ("manifest_precheck_ns", "manifest_encode_write_ns",
+                   "manifest_fsync_ns", "manifest_postcheck_ns")
+
+
+def manifest_summary(samples: list[dict]) -> dict:
+    previous = 0
+    rotating = []
+    for sample in samples:
+        commits = sample.get("manifest_commits")
+        rotations = sample["rotations_finished"]
+        if type(commits) is not int or commits < 0 or commits != rotations - previous:
+            raise RuntimeError("manifest commits mismatch completed rotations")
+        previous = rotations
+        for field in MANIFEST_PHASES:
+            value = sample.get(field)
+            if type(value) is not int or value < 0 or (not commits and value):
+                raise RuntimeError(f"invalid manifest phase: {field}")
+        if commits:
+            rotating.append(sample)
+    result = {"commits": previous, "rotating_pairs": len(rotating),
+              "scope": "per rotating pair; checks include nested archive and cut verification"}
+    for field in MANIFEST_PHASES:
+        values = [s[field] for s in rotating]
+        result[field] = {"total": sum(values), **{
+            name: nearest_rank(values, q) if values else None
+            for name, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}}
+    return result
+
+
 def validate_history_layers(sample: dict) -> None:
     for key in LAYER_KEYS:
         value = sample.get(key)
@@ -258,6 +287,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     report = {
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
+        "manifest_publication": manifest_summary(route_samples),
         "layer_latency_ns": {
             key: {label: latency_quantile(key, q)
                   for label, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}
