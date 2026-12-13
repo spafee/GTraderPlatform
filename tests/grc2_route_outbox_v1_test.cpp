@@ -283,6 +283,8 @@ enum class WorkerFlow {
 constexpr std::size_t kPersistentWorkerPairCount=12;
 std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
 std::size_t g_soak_active_segment_frames=1;
+std::size_t g_soak_history_pairs=1;
+std::size_t g_soak_archive_frames=1;
 std::uint64_t g_soak_interval_ms{};
 
 class ScheduledCausalOwner {
@@ -3811,16 +3813,16 @@ void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
 execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
     const std::filesystem::path& routes,std::size_t active_segment_frames) {
   const auto directory=routes.parent_path();
-  seed_terminal_routes(routes,1);
+  seed_terminal_routes(routes,g_soak_history_pairs);
   std::optional<ems::Gro2WriterRetirementV1> retired;
   {
     ems::Gro2WalV1 writer(routes,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(writer.healthy());
     const auto prefix=ems::publish_gro2_prefix_checkpoint_v1(
         directory/"soak-prefix.g2p",writer);
-    assert(prefix && prefix->cut.byte_cut==2*ems::Gro2FrameV1{}.size());
+    assert(prefix && prefix->cut.byte_cut==2*g_soak_history_pairs*ems::Gro2FrameV1{}.size());
     const auto archive=ems::publish_gro2_segment_archive_v1(
-        directory/"soak-archive",1,*prefix,writer);
+        directory/"soak-archive",g_soak_archive_frames,*prefix,writer);
     assert(archive);
     const auto split=ems::publish_gro2_split_snapshot_v1(
         directory/"soak-frozen.gro2",*archive,writer,active_segment_frames);
@@ -4594,6 +4596,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(latest);
     ems::Gro2WalV1 persisted(selected->chain,*latest);
     assert(persisted.healthy());
+    for (std::size_t i=0;i<g_soak_history_pairs;++i)
+      assert(persisted.ready(kFirstSeededRoute+i) &&
+             persisted.unknown(kFirstSeededRoute+i)==true);
     for (std::size_t i=0;i<g_persistent_worker_pairs;++i)
       assert(persisted.ready(86+i) && persisted.unknown(86+i)==true);
     std::filesystem::remove_all(dir);
@@ -6986,7 +6991,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 int main(int argc,char** argv) {
   const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
   if (mode=="owner-loop-soak") {
-    if (argc!=4 && argc!=5) return 2;
+    if (argc<4 || argc>6) return 2;
     std::uint64_t duration_seconds{},rate_pairs_per_second{};
     const std::string_view duration_text=argv[2],rate_text=argv[3];
     const auto duration_parse=std::from_chars(duration_text.data(),
@@ -7000,7 +7005,15 @@ int main(int argc,char** argv) {
         duration_seconds==0 || duration_seconds>3600 ||
         rate_pairs_per_second==0 || rate_pairs_per_second>100 ||
         duration_seconds*rate_pairs_per_second>5000) return 2;
-    if (argc==5) {
+    if (argc==6) {
+      const std::string_view history=argv[5];
+      const auto end=history.data()+history.size();
+      const auto parsed=std::from_chars(history.data(),end,g_soak_history_pairs);
+      if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
+          g_soak_history_pairs==0 || g_soak_history_pairs>32'768) return 2;
+      g_soak_archive_frames=128;
+    }
+    if (argc>=5) {
       const std::string_view frames=argv[4];
       const auto geometry=std::from_chars(
           frames.data(),frames.data()+frames.size(),g_soak_active_segment_frames);
