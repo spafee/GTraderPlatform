@@ -175,7 +175,21 @@ class BenchmarkContractTest(unittest.TestCase):
             "claim_rotation": 15, "claim_rotation_seal": 3,
             "claim_rotation_recover": 10, "claim_rotation_finalize": 2,
         })
+        for layout, omitted in (
+            ("v5-rotation", ("archive_validation_ns", "archive_hash_ns", "cut_store_verify_ns")),
+            ("v5-cost", ("rotation_seal", "rotation_recover", "rotation_finalize")),
+        ):
+            legacy = " ".join(word for word in line.split()
+                              if not word.split("=")[0].endswith(omitted))
+            actual, sample = tool.parse_archived_retained_sample(legacy, 256, 128)
+            self.assertEqual(actual, layout)
+            self.assertEqual(sample, {k: v for k, v in
+                tool.parse_retained_route_history_sample(line, 256, 128).items()
+                if not k.endswith(omitted)})
+            with self.assertRaises(ValueError):
+                tool.parse_retained_route_history_sample(legacy, 256, 128)
         for invalid in (
+            line.replace("ready_gro2_archive_hash_ns=3", "ready_gro2_archive_hash_ns=11"),
             line + line,
             line.replace("seed_pairs=256", "seed_pairs=255"),
             line.replace("archive_segment_frames=128", "archive_segment_frames=64"),
