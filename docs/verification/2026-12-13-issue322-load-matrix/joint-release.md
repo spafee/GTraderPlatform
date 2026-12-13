@@ -26,3 +26,8 @@ suite also includes plugin_abi_v1 and gro2_loaded_rotation_crash_v1.
 The two consumer selections overlap. These results cover local Release
 simulation. GitHub CI, independent review and post-merge main results must be
 checked at the relevant revisions.
+
+After integrating the locked-source block change at a3c7d0d4, the local
+joint tree `eee3fbf32cc11dd2f25c9cb6576fe7cd4714d05f` passed a fresh
+serial Release CTest run (222/222 in 106.07 s). The standalone and installed
+SDK results above refer to the earlier tree.

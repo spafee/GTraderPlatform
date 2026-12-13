@@ -45,3 +45,25 @@ old-writer, interrupted-seal, pre-ACK crash and duplicate Unknown tests.
 Measure any candidate against the same history, rate and duration matrix
 including resource use and the slowest completion. No cached validation
 result is accepted as permission to publish.
+
+## Matched local check
+
+[Sixteen observations](source-blocks.csv) compare macOS Release trees
+`78cf704e6ca388d84bf21fdb81717e68773bd12a` and
+`eee3fbf32cc11dd2f25c9cb6576fe7cd4714d05f` (blocked). Both combine the
+same dual recovery and file cut candidates. Four rounds alternate which
+binary runs first. Each invocation uses route-retained-history, 4096 pairs,
+8192 archive frames, zero warmups and two measured runs.
+
+| Per fixture | Before | Blocked |
+| --- | ---: | ---: |
+| Counted pread calls, Ready plus Claim | 123 | 4441 |
+| Bytes counted by the pread probe | 112591368 | 112591368 |
+| Median fixture peak RSS in bytes | 24100864 | 20774912 |
+| Median combined Worker service in ms | 101.144 | 92.787 |
+
+The probe covers instrumented reads only. Smaller requests increase syscall
+count substantially. Eight trials per variant on one host do not establish
+a latency improvement or predict throughput on another filesystem. The
+integrity case is the complete read and injected failure test, independent
+of the timing comparison.
