@@ -277,7 +277,7 @@ enum class WorkerFlow {
   OwnerGroupProcessCrash,OwnerGroupProcessCrashLoad,OwnerGroup,OwnerGroupRestart,
   OwnerBatched,
   OwnerGroupExecutionRecovery,OwnerGroupDurableRouteBackpressure,
-  OwnerGroupDualExecution,OwnerGroupDualExecutionFaultRecovery,
+  OwnerGroupDualExecution,OwnerGroupDualExecutionFaultRecovery,OwnerGroupDualRecoveredFill,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
 };
 constexpr std::size_t kPersistentWorkerPairCount=12;
@@ -1783,7 +1783,7 @@ struct HostGroupExecutionPeerV1 {
   std::atomic<bool>& pause_requested;
   std::atomic<bool>& pause_observed;
   std::atomic<std::size_t>& gateway_handoffs;
-  bool inject_decision_path_fault{};
+  bool inject_decision_path_fault{},resume_fill{};
 };
 
 void owner_group_cross_domain_flow(
@@ -1839,6 +1839,8 @@ void owner_group_cross_domain_flow(
     std::atomic<bool> prepare_entered{},prepare_allowed{true};
     std::atomic<bool> stale_completed{};
     std::atomic<bool> recovery_ready{},recovered_route_permit{};
+    bool resume_fill{};
+    runtime::EventEnvelopeV1 report_event{};
     bool observe_pending_storage{};
     std::atomic<bool> execution_pending{};
     std::atomic<bool> command_submitted{};
@@ -1950,6 +1952,37 @@ void owner_group_cross_domain_flow(
                       recovery.recover()!=CausalRecoveryStatusV1::Ready) return false;
                   owner.recovered_route_permit.store(
                       recovery.recovered_route_permit(1).has_value(),std::memory_order_release);
+                  if (owner.resume_fill) {
+                    const auto permit=recovery.recovered_route_permit(1);
+                    const auto& command=owner.commands.front();
+                    if (!permit || owner.risk->reserved_lots({1,10,99})!=4 ||
+                        owner.risk->position_lots(1,10,99)!=0) return false;
+                    // The failed generation never published Ready or handed off.
+                    if (owner.storage.try_submit_route_ready(command.plan_id,*permit,
+                          command.candidate_index,command.venue_session_id)!=
+                        PartitionStorageSubmitStatusV1::Accepted) return false;
+                    const auto ready=wait_for<PartitionStorageCompletionV1>(
+                        [&] { return owner.storage.try_poll(); });
+                    if (!ready || ready->status!=PartitionStorageCompletionStatusV1::RouteReady ||
+                        owner.storage.try_submit_route_claim(command.plan_id,*permit,
+                          command.candidate_index,command.venue_session_id)!=
+                        PartitionStorageSubmitStatusV1::Accepted) return false;
+                    const auto claim=wait_for<PartitionStorageCompletionV1>(
+                        [&] { return owner.storage.try_poll(); });
+                    if (!claim || claim->status!=PartitionStorageCompletionStatusV1::RouteClaimed)
+                      return false;
+                    const auto response=wait_for<gateway_sim::AsyncGatewayResponseV1>(
+                        [&] { return owner.gateway.try_poll(); });
+                    if (!response || response->status!=
+                        gateway_sim::AsyncGatewayResponseStatusV1::HandoffObserved) return false;
+                    const auto fill=gateway_sim::SimulatedGatewayV1::fill(response->plan,
+                        binding.ingress_genesis.stream,2,command.fill_event_id,
+                        command.execution_id,command.venue_session_id,
+                        command.fill_lots,command.fill_price_ticks);
+                    if (!fill || !owner.loop->accept_recovered_trade(owner.report_event,*fill,*permit) ||
+                        owner.loop->accept_recovered_trade(owner.report_event,*fill,*permit))
+                      return false;
+                  }
                   owner.recovery_ready.store(true,std::memory_order_release);
                   return true;
                 }
@@ -2058,14 +2091,18 @@ void owner_group_cross_domain_flow(
         owner.completions=count;
         owner.completed_at=std::chrono::steady_clock::now();
         const auto& completion=owner.loop->last_completion();
-        assert(completion && completion->event_id==owner.commands[count-1].event.event_id &&
+        assert(completion && completion->event_id==(owner.resume_fill ? owner.report_event.event_id :
+               owner.commands[count-1].event.event_id) &&
                !completion->replayed);
         if (count==1) {
-          assert(completion->business.status==trading_sim::RiskOmsStatusV1::Applied &&
-                 completion->fill && completion->fill->execution_id==
+          // A recovered report applies ingress without resubmitting the risk command.
+          if (!owner.resume_fill)
+            assert(completion->business.status==trading_sim::RiskOmsStatusV1::Applied);
+          assert(completion->fill && completion->fill->execution_id==
                      owner.commands[count-1].execution_id &&
                  completion->fill->envelope.producer_sequence==2 &&
                  completion->projection && completion->projection->cut &&
+                 completion->projection->status==ApplyIngressStatusV1::Applied &&
                  completion->projection->cut->source.prefix.sequence==2);
           owner.fill_lots=completion->fill->quantity_lots;
           owner.completed_position.store(owner.risk->position_lots(1,10,99).value_or(0),
@@ -2292,11 +2329,13 @@ void owner_group_cross_domain_flow(
           },&recovered_handoffs};
       gateway_sim::AsyncSimulatedGatewayV1 recovered_gateway(
           recovered_claims,1,nullptr,nullptr,nullptr,31,count_recovered_handoffs);
-      runtime::InMemoryPartitionExecutorV1 recovered_executor(1,10,20,1,2);
+      runtime::InMemoryPartitionExecutorV1 recovered_executor(1,10,20,second_execution->resume_fill ? 2 : 1,2);
       ExecutionOwner recovered_owner{recovered_storage,recovered_gateway,recovered_config,
           second_execution->registry,second_execution->manifest,recovered_executor,
           second->source,second->commands,{1,10}};
-      recovered_owner.allow_reserved_on_drain=true;
+      recovered_owner.resume_fill=second_execution->resume_fill;
+      recovered_owner.report_event={404,1,10,20,2,87,1702,1};
+      recovered_owner.allow_reserved_on_drain=!recovered_owner.resume_fill;
       recovered_owner.use_recovered_source_cut=true;
       recovered_owner.prepare_allowed.store(false,std::memory_order_relaxed);
       assert(group.request_owner_restart(1,execution_owner_callbacks(recovered_owner))==Status::Ok);
@@ -2342,9 +2381,17 @@ void owner_group_cross_domain_flow(
       assert(recovered_owner.recovery_ready.load(std::memory_order_acquire) &&
              recovered_owner.recovered_route_permit.load(std::memory_order_acquire) &&
              recovered_owner.risk && recovered_owner.loop &&
-             recovered_handoffs.load(std::memory_order_acquire)==0 &&
+             recovered_handoffs.load(std::memory_order_acquire)==(recovered_owner.resume_fill ? 1U : 0U) &&
              recovered_claims.pending()==0 &&
              recovered_storage.unresolved().empty());
+      if (recovered_owner.resume_fill) {
+        assert(with_group_submission(group,*recovered_ticket,[&] {
+          return recovered_owner.loop->try_submit(recovered_owner.report_event);
+        })==Submit::Accepted);
+        await(recovered_owner.fill_completed);
+        assert(recovered_owner.completed_position.load()==4 &&
+               recovered_owner.completed_reserved.load()==0);
+      }
       execution.producer_detached.store(true,std::memory_order_release);
       recovered_owner.producer_detached.store(true,std::memory_order_release);
       peer.producer_detached.store(true,std::memory_order_release);
@@ -2357,6 +2404,9 @@ void owner_group_cross_domain_flow(
              group.owner_result(1)==Status::Ok && group.owner_result(2)==Status::Ok &&
              execution.exit==Exit::Drained && recovered_owner.exit==Exit::Drained &&
              peer.exit==Exit::Drained && storage.unresolved().empty() &&
+             recovered_owner.completions==(recovered_owner.resume_fill ? 1U : 0U) &&
+             recovered_handoffs.load()==recovered_owner.completions &&
+             recovered_claims.pending()==0 &&
              recovered_storage.unresolved().empty() &&
              execution.completed_position.load(std::memory_order_relaxed)==4 &&
              execution.completions==2 && peer.completions==2);
@@ -4206,10 +4256,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   execution::IngressFileIdentityV1 second_execution_source_file{};
   std::unique_ptr<execution_flow::DurableIngressSourceRegistry> second_registry;
   std::optional<execution_flow::DurableSourceManifestV1> second_manifest;
-  const bool dual_execution=scenario==WorkerFlow::OwnerGroupDualExecution ||
+  const bool resume_fill=scenario==WorkerFlow::OwnerGroupDualRecoveredFill;
+  const bool dual_execution_fault_recovery=resume_fill ||
       scenario==WorkerFlow::OwnerGroupDualExecutionFaultRecovery;
-  const bool dual_execution_fault_recovery=
-      scenario==WorkerFlow::OwnerGroupDualExecutionFaultRecovery;
+  const bool dual_execution=dual_execution_fault_recovery ||
+      scenario==WorkerFlow::OwnerGroupDualExecution;
   {
     execution::ExecutionIngressJournal ingress(ingress_path,stream);
     execution_flow::DurableIngressSourceRegistry registry(registry_path);
@@ -4901,7 +4952,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             *second_manifest,second_executor,
             {801,1,10,90,1,86,0,1},second_commands,
             second_pause_requested,second_pause_observed,second_handoffs,
-            dual_execution_fault_recovery};
+            dual_execution_fault_recovery,resume_fill};
         execute_group(&second_owner);
       } else {
         execute_group(nullptr);
@@ -5037,7 +5088,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(resumed && resumed->source_cut().sequence==2 && resumed->fills().size()==1);
     }
     if (dual_execution) {
-      if (dual_execution_fault_recovery) {
+      if (dual_execution_fault_recovery && !resume_fill) {
         auto recovery_config=*second_config;
         recovery_config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
         const std::array recovery_commands{CausalSimulationCommandV1{
@@ -5063,7 +5114,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                second_recovered->fills().front().route.gro2.ready.fields[0]==87 &&
                second_recovered->fills().front().route.gro2.unknown.fields[0]==87 &&
                second_claims->pending()==0 &&
-               second_handoffs.load(std::memory_order_acquire)==1);
+               second_handoffs.load(std::memory_order_acquire)==(resume_fill ? 0U : 1U));
       }
     }
     const auto recovered=owner_group_crash_load ?
@@ -7493,6 +7544,8 @@ int main(int argc,char** argv) {
       worker_economic_route_flow(WorkerFlow::OwnerGroupExecutionRecovery);
     } else if (scenario=="owner-loop-group-dual-execution") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupDualExecution);
+    } else if (scenario=="owner-loop-group-dual-recovered-fill") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupDualRecoveredFill);
     } else if (scenario=="owner-loop-group-dual-execution-fault-recovery") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupDualExecutionFaultRecovery);
     } else if (scenario=="owner-loop-group-retained-gro2-recovery") {
