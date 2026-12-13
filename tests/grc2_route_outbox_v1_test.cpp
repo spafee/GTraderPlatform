@@ -2044,8 +2044,6 @@ void owner_group_cross_domain_flow(
           owner.pending_reserved.store(owner.risk->reserved_lots({1,10,99}).value_or(0),
                                        std::memory_order_relaxed);
           owner.execution_pending.store(true,std::memory_order_release);
-          if (owner.command_submitted.load(std::memory_order_acquire))
-            owner.publication_snapshot.store(true,std::memory_order_release);
         }
         if (owner.publication_observed &&
             owner.publication_observed->load(std::memory_order_acquire)) {
@@ -2054,6 +2052,10 @@ void owner_group_cross_domain_flow(
           owner.pending_reserved.store(owner.risk->reserved_lots({1,10,99}).value_or(0),
                                        std::memory_order_relaxed);
           owner.execution_pending.store(true,std::memory_order_release);
+          // A pending command can precede reservation. Publish only after
+          // this owner observes the gateway pause and samples its risk state.
+          if (owner.command_submitted.load(std::memory_order_acquire))
+            owner.publication_snapshot.store(true,std::memory_order_release);
         }
         if (count==owner.completions) return;
         assert(count==owner.completions+1 && count<=owner.commands.size());
