@@ -16,8 +16,8 @@ At 8192 frames the old additional buffer required 3,309,568 bytes.
 This exchanges smaller scratch space for up to 128 source reads per full
 8192-frame segment, before short reads or retries. The archive buffer,
 catalog and identity snapshots are separate. Full verification still scales
-with retained bytes and file count. The published load matrices predate
-this change and give no estimate of the new throughput.
+with retained bytes and file count. The baseline and Owner matrices predate
+this change. See [post-change results](bounded.csv) for the bounded read implementation.
 
 The split visitor runs only after the entire part matches. The original
 path and descriptor checks bracket the scan. Commit ACK, rotation seal,

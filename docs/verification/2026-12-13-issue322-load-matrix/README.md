@@ -108,3 +108,24 @@ replays all 256 quotes and compares the original WAL and quote journal
 bytes. This is a single rotation under concurrent Strategy load. The
 separate gro2_loaded_rotation_crash_v1 exercises three full generations
 and damage to generation zero. Neither case simulates a power failure.
+
+## Full scan with bounded source reads
+
+[Post-change matrix](bounded.csv) uses Release bec1f52097e0f30a2c329fa79a8f372ce0078d84.
+Use the same commands with a fresh output directory and this revision.
+Run `python3 summarize.py bounded` and `shasum -a 256 -c bounded.sha256`
+from this directory. All 2520 pairs include nine layer measurements.
+The 30-second schedule at 20 pairs/s produced these observations.
+
+| Initial pairs | Actual pairs/s | Final lag (s) | Worker median (ms) |
+| ---: | ---: | ---: | ---: |
+| 256 | 10.251 | 28.583 | 48.514 |
+| 4096 | 6.689 | 59.755 | 87.914 |
+| 32768 | 1.583 | 349.183 | 410.221 |
+
+The largest run spent 321.098 s in archive checks including 154.421 s in
+segment hashing. No cell sustained 20 pairs/s over the 30-second schedule.
+Depth at completion remained zero. This serial fixture does not measure
+peak queue occupancy during service. The implementation limits the source
+comparison buffer while preserving the full scan. The three series were
+collected at different times and cannot isolate a causal speedup.
