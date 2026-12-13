@@ -1806,7 +1806,7 @@ void owner_group_cross_domain_flow(
     std::size_t completions{};
     std::uint64_t fill_lots{};
     std::chrono::steady_clock::time_point submitted_at{},completed_at{};
-    bool expect_fault{},allow_reserved_on_drain{};
+    bool expect_fault{},allow_reserved_on_drain{},use_recovered_source_cut{};
     std::atomic<bool> fill_completed{},producer_detached{},awaiting_producer{};
     std::atomic<bool> prepare_entered{},prepare_allowed{true};
     std::atomic<bool> stale_completed{};
@@ -1891,7 +1891,7 @@ void owner_group_cross_domain_flow(
         owner.projection.emplace(*owner.risk,genesis.stream,genesis.file);
         owner.gate.emplace(*owner.risk,*owner.projection,owner.storage,
                            binding,binding.predecessor);
-        const auto initial_source=owner.config.mode==PartitionStorageOpenModeV1::RecoverExisting ?
+        const auto initial_source=owner.use_recovered_source_cut ?
             std::optional<runtime::EventEnvelopeV1>{} :
             std::optional<runtime::EventEnvelopeV1>{owner.source};
         owner.loop.emplace(owner.executor,*owner.gate,owner.storage,owner.gateway,
@@ -2266,6 +2266,7 @@ void owner_group_cross_domain_flow(
           second_execution->registry,second_execution->manifest,recovered_executor,
           second->source,second->commands,{1,10}};
       recovered_owner.allow_reserved_on_drain=true;
+      recovered_owner.use_recovered_source_cut=true;
       recovered_owner.prepare_allowed.store(false,std::memory_order_relaxed);
       assert(group.request_owner_restart(1,execution_owner_callbacks(recovered_owner))==Status::Ok);
       assert(wait_for<bool>([&]() -> std::optional<bool> {
