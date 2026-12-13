@@ -1,0 +1,15 @@
+run=1
+crash witness strategy_records=256 requested=256
+issue322_crash_under_load quote_records=256 quote_journal_bytes=70932 route_journal_bytes=103828 route_history_pairs=128 gro2_torn_tail_bytes=1 recovered_fills=0
+run=2
+crash witness strategy_records=256 requested=256
+issue322_crash_under_load quote_records=256 quote_journal_bytes=70932 route_journal_bytes=103828 route_history_pairs=128 gro2_torn_tail_bytes=1 recovered_fills=0
+run=3
+crash witness strategy_records=256 requested=256
+issue322_crash_under_load quote_records=256 quote_journal_bytes=70932 route_journal_bytes=103828 route_history_pairs=128 gro2_torn_tail_bytes=1 recovered_fills=0
+run=4
+crash witness strategy_records=256 requested=256
+issue322_crash_under_load quote_records=256 quote_journal_bytes=70932 route_journal_bytes=103828 route_history_pairs=128 gro2_torn_tail_bytes=1 recovered_fills=0
+run=5
+crash witness strategy_records=256 requested=256
+issue322_crash_under_load quote_records=256 quote_journal_bytes=70932 route_journal_bytes=103828 route_history_pairs=128 gro2_torn_tail_bytes=1 recovered_fills=0

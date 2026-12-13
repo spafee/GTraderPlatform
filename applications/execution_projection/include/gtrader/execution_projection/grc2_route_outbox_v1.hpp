@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <sys/types.h>
 
 namespace gtrader::execution_projection {
 
@@ -113,7 +114,8 @@ public:
       ems::Gro2WalOpenModeV1 mode=ems::Gro2WalOpenModeV1::RecoverExisting,
       std::function<int(int)> sync={},
       std::atomic<bool>* pause_before_gateway_publish=nullptr,
-      std::atomic<bool>* entered_before_gateway_publish=nullptr);
+      std::atomic<bool>* entered_before_gateway_publish=nullptr,
+      std::function<ssize_t(int,const void*,std::size_t)> write={});
   // Offline adapter for a continuation with a trusted persisted active cut.
   Grc2RouteOutboxV1(ems::Gro2ContinuationWriterV1 continuation,
       std::filesystem::path grc2_path,
