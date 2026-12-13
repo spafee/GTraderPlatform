@@ -957,6 +957,8 @@ if(BUILD_TESTING)
     gtrader_source_retirement_sim)
   add_test(NAME risk_consumer_checkpoint_v1
     COMMAND gtrader_risk_consumer_checkpoint_test)
+  add_test(NAME verified_file_cut_cross_domain_contract_v1
+    COMMAND gtrader_risk_consumer_checkpoint_test)
   add_executable(gtrader_risk_correction_combined_acceptance_test
     tests/risk_correction_combined_acceptance_test.cpp)
   target_link_libraries(gtrader_risk_correction_combined_acceptance_test PRIVATE
