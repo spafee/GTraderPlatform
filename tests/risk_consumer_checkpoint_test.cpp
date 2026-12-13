@@ -6,6 +6,7 @@
 #include <gtrader/source_retirement/retirement_history_v1.hpp>
 #include <gtrader/source_retirement/successor_manifest_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -99,6 +100,21 @@ int main() {
         {&original,&successor},{}));
     assert(early_position.capture(1,*manifest,registry,oms,{},
         {&original,&successor}));
+    const auto verify_runtime_cut=[](
+        const std::filesystem::path& path,
+        const std::optional<std::array<std::uint64_t,4>>& domain_cut) {
+      assert(domain_cut);
+      const auto runtime_cut=runtime::verified_file_cut_v1(path);
+      assert(runtime_cut && runtime_cut->device==(*domain_cut)[0] &&
+             runtime_cut->inode==(*domain_cut)[1] &&
+             runtime_cut->length==(*domain_cut)[2] &&
+             runtime_cut->crc32==(*domain_cut)[3] &&
+             runtime_cut->file_size==(*domain_cut)[2]);
+    };
+    verify_runtime_cut(dir/"early.grcp",
+        early_risk.validated_checkpoint_file_cut());
+    verify_runtime_cut(dir/"early.gpc2",
+        early_position.validated_checkpoint_file_cut());
     source_retirement::RetirementReadinessInputsV1 early_current{
         *manifest,registry,original,*terminal,producer,oms,risk,
         early_risk,early_position,{&original,&successor},{},{}};

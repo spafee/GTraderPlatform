@@ -972,6 +972,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
     bool syncing_route_seal{};
     std::unique_ptr<Grc2RouteOutboxV1> route_outbox;
     std::function<int(int)> route_sync;
+    std::function<ssize_t(int,const void*,std::size_t)> route_write;
+    if (config_.hooks.route_write) {
+      const auto context=config_.hooks.route_write_context;
+      const auto write=config_.hooks.route_write;
+      route_write=[context,write](int descriptor,const void* bytes,
+                                  std::size_t size) noexcept {
+        return write(context,descriptor,bytes,size);
+      };
+    }
     const auto cut_store_current=[&] {
       return (!route_generation_manifest ||
               (route_generation_manifest->healthy() && route_cut_store)) &&
@@ -1200,7 +1209,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         else
           route_outbox=std::make_unique<Grc2RouteOutboxV1>(
               wiring.gro2_path,config_.grc2_path,ingress,*anchor,
-              *route_reference,*route_decisions,manifest_,registry_,wal_mode,route_sync);
+              *route_reference,*route_decisions,manifest_,registry_,wal_mode,
+              route_sync,nullptr,nullptr,route_write);
       }
       route_outbox->pause_before_gateway_publish_=config_.hooks.pause_before_gateway_publish;
       route_outbox->entered_before_gateway_publish_=config_.hooks.gateway_publication_entered;

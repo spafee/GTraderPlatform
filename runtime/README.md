@@ -32,6 +32,16 @@ and business ACK. The runtime leaves event meanings and business state to its
 caller. POSIX retirement fencing and the simulated epoch
 fence are internal to the platform build.
 
+`verified_file_cut_v1` provides a stable regular-file identity and CRC32 cut
+for checkpoint and manifest consumers. It rejects a final-component symlink,
+follows parent-directory symlinks for compatibility with existing consumers,
+checks that the pathname still names the opened inode, and compares file
+identity, size, modification time and change time before and after reading.
+Callers may request a prefix CRC while the full file remains subject to the
+stability check, or require an expected device/inode/file-size tuple. This
+evidence does not replace domain-specific checkpoint formats, writer
+serialization, directory synchronization or recovery policy.
+
 ## Build and install
 
 Use CMake 3.20 or later and a compiler with C++20 support. From this directory,
