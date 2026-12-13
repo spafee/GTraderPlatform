@@ -78,7 +78,10 @@ struct PartitionStorageQueueSnapshotV1 {
 };
 enum class PartitionRouteTimingStageV1 : std::uint8_t {
   OwnerSubmitStarted,RequestPublishing,OwnerSubmitFinished,RequestDequeued,
-  WalSyncStarted,WalSyncFinished,CompletionPublishing,RotationStarted,RotationFinished
+  WalSyncStarted,WalSyncFinished,CompletionPublishing,RotationStarted,RotationFinished,
+  // Successful rotation boundaries; the intervals include nested verification
+  // and sync work and must not be interpreted as exclusive syscall costs.
+  RotationSealFinished,RotationWriterRecovered
 };
 struct PartitionStorageHooksV1 {
   std::atomic<bool>* pause_before_pop{};

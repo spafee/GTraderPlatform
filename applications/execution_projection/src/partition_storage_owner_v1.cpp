@@ -1515,11 +1515,21 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto sealed=ems::seal_gro2_continuation_v1(*route_cut_store,*route_outbox->wal_);
       syncing_route_seal=false;
       if (!sealed) return false;
+      if (config_.hooks.route_timing)
+        config_.hooks.route_timing(config_.hooks.route_timing_context,
+            inflight_kind_.load(std::memory_order_relaxed),
+            inflight_id_.load(std::memory_order_relaxed),
+            PartitionRouteTimingStageV1::RotationSealFinished);
       route_outbox->wal_.reset();
       route_cut_store.reset();
 
       if (!route_generation_manifest->recover_rotated_writer(
               route_cut_store,route_outbox->wal_,route_sync,next_retained_paths_valid)) return false;
+      if (config_.hooks.route_timing)
+        config_.hooks.route_timing(config_.hooks.route_timing_context,
+            inflight_kind_.load(std::memory_order_relaxed),
+            inflight_id_.load(std::memory_order_relaxed),
+            PartitionRouteTimingStageV1::RotationWriterRecovered);
       auto selected=route_generation_manifest->latest();
       if (!selected || selected->chain.sealed.size()!=active_generation+1 ||
           selected->store.path!=next_cut) return false;

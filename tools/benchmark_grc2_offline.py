@@ -37,7 +37,8 @@ ROUTE_HISTORY_SAMPLE = re.compile(
 RETAINED_ROUTE_HISTORY_FIELDS = (
     "ready_owner_submit", "ready_queue", "ready_service", "ready_fsync",
     "claim_owner_submit", "claim_queue", "claim_service", "claim_fsync",
-    "claim_rotation",
+    "claim_rotation", "claim_rotation_seal", "claim_rotation_recover",
+    "claim_rotation_finalize",
 )
 RETAINED_ROUTE_HISTORY_METRIC_FIELDS = (
     "ready_gro2_pread_calls", "ready_gro2_bytes",
@@ -60,6 +61,8 @@ RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
     r" claim_gro2_cut_store_verify_ns=(\d+)"
     r" claim_owner_submit=(\d+) claim_queue=(\d+) claim_service=(\d+)"
     r" claim_fsync=(\d+) claim_rotation=(\d+)"
+    r" claim_rotation_seal=(\d+) claim_rotation_recover=(\d+)"
+    r" claim_rotation_finalize=(\d+)"
 )
 RISK_PHASES = {
     "fill": (
@@ -145,6 +148,9 @@ def parse_retained_route_history_sample(
         "claim_owner_submit": int(match[20]), "claim_queue": int(match[21]),
         "claim_service": int(match[22]), "claim_fsync": int(match[23]),
         "claim_rotation": int(match[24]),
+        "claim_rotation_seal": int(match[25]),
+        "claim_rotation_recover": int(match[26]),
+        "claim_rotation_finalize": int(match[27]),
     })
     if (sample["fixture_maxrss_bytes"] <= 0
             or sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
@@ -156,7 +162,12 @@ def parse_retained_route_history_sample(
             or sample["ready_owner_submit"] <= 0 or sample["claim_owner_submit"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
-            or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]):
+            or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]
+            or min(sample[field] for field in (
+                "claim_rotation_seal", "claim_rotation_recover", "claim_rotation_finalize")) <= 0
+            or sum(sample[field] for field in (
+                "claim_rotation_seal", "claim_rotation_recover", "claim_rotation_finalize"
+            )) != sample["claim_rotation"]):
         raise ValueError("append fsync and rotation must fit within worker service")
     return sample
 
@@ -348,7 +359,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         report["samples"] = samples
         del report["samples_ns"]
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v5",
+            schema="gtrader-grc2-retained-route-history-benchmark-v6",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,
