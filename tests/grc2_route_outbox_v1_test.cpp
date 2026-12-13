@@ -2027,7 +2027,11 @@ void owner_group_cross_domain_flow(
               assert(owner.thread==std::this_thread::get_id());
               owner.exit=exit;
               owner.unresolved=unresolved;
-              if (exit==Exit::Drained && !owner.expect_fault && !owner.allow_reserved_on_drain) {
+              if (exit==Exit::Drained && owner.allow_reserved_on_drain) {
+                assert(owner.risk->position_lots(1,10,99)==0 &&
+                       owner.risk->reserved_lots({1,10,99})==4 &&
+                       owner.risk->order_view(1,902)->executed==0);
+              } else if (exit==Exit::Drained && !owner.expect_fault) {
                 const auto& risk=*owner.risk;
                 assert(risk.position_lots(1,10,99)==(owner.two_orders ? 8 : 4) &&
                        risk.reserved_lots({1,10,99})==0 &&
@@ -2284,22 +2288,22 @@ void owner_group_cross_domain_flow(
     } else {
       second_execution->pause_requested.store(true,std::memory_order_release);
     }
-    execution.submitted_at=Clock::now();
-    assert(submit_execution(commands.front())==Submit::Accepted);
+    const auto submit_healthy_order=[&] {
+      execution.submitted_at=Clock::now();
+      assert(submit_execution(commands.front())==Submit::Accepted);
+    };
+    if (!second_execution->inject_decision_path_fault) submit_healthy_order();
     second->submitted_at=Clock::now();
     assert(submit_second_execution(second_execution->commands.front())==Submit::Accepted);
     second->command_submitted.store(true,std::memory_order_release);
     if (!second_execution->inject_decision_path_fault)
       await(second_execution->pause_observed);
-    await(execution.fill_completed);
     if (second_execution->inject_decision_path_fault) {
       assert(wait_for<bool>([&]() -> std::optional<bool> {
         if (group.owner_has_faulted_partition(1)==true) return true;
         return std::nullopt;
       }));
-      assert(execution.completed_position.load(std::memory_order_relaxed)==4 &&
-             execution.completed_reserved.load(std::memory_order_relaxed)==0 &&
-             execution.gateway.claim_queue().pending()==0 &&
+      assert(!execution.fill_completed.load(std::memory_order_acquire) &&
              second_execution->gateway.claim_queue().pending()==0 &&
              second_execution->gateway_handoffs.load(std::memory_order_acquire)==0 &&
              second->completed_position.load(std::memory_order_relaxed)==0);
@@ -2352,6 +2356,13 @@ void owner_group_cross_domain_flow(
              !group.owner_submission_ticket(1) &&
              !group.try_begin_submission(old_second_ticket) &&
              group.try_begin_submission(*execution_ticket));
+      submit_healthy_order();
+      await(execution.fill_completed);
+      assert(execution.completed_position.load()==4 &&
+             execution.completed_reserved.load()==0 &&
+             execution.gateway.claim_queue().pending()==0 &&
+             !recovered_owner.prepare_allowed.load() &&
+             group.finish_owner_restart(1)==Status::Pending);
       assert(with_group_submission(group,*execution_ticket,[&] {
         return execution.loop->try_submit(commands.back().event);
       })==Submit::Accepted);
@@ -2424,6 +2435,7 @@ void owner_group_cross_domain_flow(
              execution.completions==2 && peer.completions==2);
       return;
     }
+    await(execution.fill_completed);
     await(second->publication_snapshot);
     const auto pending_position=second->pending_position.load(std::memory_order_relaxed);
     const auto pending_reserved=second->pending_reserved.load(std::memory_order_relaxed);
@@ -5118,15 +5130,12 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     }
     if (dual_execution) {
       if (dual_execution_fault_recovery && !resume_fill) {
-        auto recovery_config=*second_config;
-        recovery_config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
-        const std::array recovery_commands{CausalSimulationCommandV1{
-            {401,1,10,20,1,401,211,1},
-            {11,21,*second_candidate->decision.intent,902,1,1802},
-            87,0,31,1702,1602,4,100}};
         const auto recovered_second=recover_settlement_snapshot(
-            recovery_config,*second_registry,*second_manifest,2,
-            recovery_commands,1,0);
+            *second_config,*second_registry,*second_manifest,2,{},1,0,false,{},
+            RestartCommandCut::BothCompleted,false,0,4);
+        const ems::Gro2WalV1 routes(second_config->route->gro2_path,
+            ems::Gro2WalOpenModeV1::RecoverExisting);
+        assert(routes.plan_status(87)==ems::Gro2PlanStatusV1::Missing);
         assert(recovered_second && recovered_second->source_cut().sequence==1 &&
                recovered_second->fills().empty() &&
                second_handoffs.load(std::memory_order_acquire)==0);
