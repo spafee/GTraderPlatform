@@ -233,6 +233,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     GTraderRuntime::runtime)
   target_compile_options(gtrader_verified_file_cut_v1_test PRIVATE -UNDEBUG)
   add_test(NAME verified_file_cut_v1 COMMAND gtrader_verified_file_cut_v1_test)
+  set_tests_properties(verified_file_cut_v1 PROPERTIES TIMEOUT 15)
   add_executable(gtrader_plugin_digest_v1_test tests/plugin_digest_v1_test.cpp)
   target_link_libraries(gtrader_plugin_digest_v1_test PRIVATE
     GTraderRuntime::runtime)

@@ -1,3 +1,4 @@
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #ifdef NDEBUG
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <string>
 #include <unistd.h>
+#include <sys/stat.h>
 
 int main() {
   using namespace gtrader::runtime;
@@ -19,6 +21,16 @@ int main() {
          static_cast<ssize_t>(bytes.size()));
   assert(::close(fd)==0);
   const auto path=std::filesystem::path(name);
+  {
+    HotPathIoScopeV1 scope;
+    assert(!verified_file_cut_v1(path));
+  }
+  assert(!verified_file_cut_v1(path.parent_path()));
+  assert(!verified_file_cut_v1(path.string()+std::string(1,'\0')+"suffix"));
+  const auto fifo=path.string()+"-fifo";
+  assert(::mkfifo(fifo.c_str(),0600)==0);
+  assert(!verified_file_cut_v1(fifo));
+  assert(::unlink(fifo.c_str())==0);
   const auto full=verified_file_cut_v1(path);
   assert(full && full->length==bytes.size() && full->file_size==bytes.size() &&
          full->crc32==0x6f5dc687U);
