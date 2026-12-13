@@ -34,6 +34,7 @@ fence are internal to the platform build.
 
 `verified_file_cut_v1` provides a stable regular-file identity and CRC32 cut
 for checkpoint and manifest consumers. It rejects a final-component symlink,
+follows parent-directory symlinks for compatibility with existing consumers,
 checks that the pathname still names the opened inode, and compares file
 identity, size, modification time and change time before and after reading.
 Callers may request a prefix CRC while the full file remains subject to the

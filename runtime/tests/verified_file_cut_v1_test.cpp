@@ -36,5 +36,11 @@ int main() {
   assert(::symlink(path.c_str(),link.c_str())==0);
   assert(!verified_file_cut_v1(link));
   assert(::unlink(link.c_str())==0);
+  const auto parent_link=path.string()+"-parent-link";
+  assert(::symlink(path.parent_path().c_str(),parent_link.c_str())==0);
+  const auto through_parent_link=
+      std::filesystem::path(parent_link)/path.filename();
+  assert(verified_file_cut_v1(through_parent_link)==full);
+  assert(::unlink(parent_link.c_str())==0);
   assert(::unlink(path.c_str())==0);
 }
