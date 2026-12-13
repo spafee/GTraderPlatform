@@ -1177,11 +1177,19 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
       static_cast<std::uint64_t>(before.st_size)!=cut+tail ||
       archive_file_id(before).device!=snapshot.archive.source.device ||
       archive_file_id(before).inode!=snapshot.archive.source.inode) return false;
-  std::vector<std::uint8_t> buffer(snapshot.archive.segment_frames*kFrameBytes);
+  // Bound the extra source comparison buffer independently of archive
+  // geometry. Expose a part only after every byte matches the locked source.
+  std::array<std::uint8_t,kVerificationBlockBytes> buffer;
   const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
-    const auto bytes=std::span(buffer).first(part.size());
-    return read_at(source,offset,bytes) &&
-           std::equal(bytes.begin(),bytes.end(),part.begin()) && visit(offset,bytes);
+    for (std::size_t at=0;at<part.size();) {
+      const auto size=std::min(buffer.size(),part.size()-at);
+      const auto bytes=std::span(buffer).first(size);
+      if (!read_at(source,offset+at,bytes) ||
+          !std::equal(bytes.begin(),bytes.end(),part.subspan(at,size).begin()))
+        return false;
+      at+=size;
+    }
+    return visit(offset,part);
   };
   if (!visit_verified_split(snapshot,exact_source,after_content,custody) ||
       !same_file(source,snapshot.source_path) || ::fstat(source,&after)!=0 ||

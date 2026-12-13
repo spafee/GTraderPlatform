@@ -46,6 +46,7 @@ struct ArchiveReadProbe {
   bool interrupt_next{};
   std::size_t interrupts{};
   std::optional<std::uint64_t> error_offset{};
+  std::size_t largest_request{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
 struct HistoryMutationProbe {
@@ -104,6 +105,7 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   const bool identified=(archive_reads || change_history) && ::fstat(descriptor,&file)==0;
   auto* const probe=identified && archive_reads && file.st_dev==archive_reads->device &&
       file.st_ino==archive_reads->inode ? &*archive_reads : nullptr;
+  if (probe) probe->largest_request=std::max(probe->largest_request,size);
   if (probe && probe->interrupt_next) {
     probe->interrupt_next=false;
     ++probe->interrupts;
@@ -1487,6 +1489,18 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     assert(observed.fields==expected.fields);
   }
   const auto id=plan(last).fields[0];
+  struct stat original{};
+  assert(::stat(source.c_str(),&original)==0);
+  const auto bytes=static_cast<std::size_t>(original.st_size);
+  assert(bytes==(2*history+1)*Gro2FrameV1{}.size());
+  archive_reads=ArchiveReadProbe{original.st_dev,original.st_ino,0};
+  assert(wal->healthy() && archive_reads->bytes==bytes);
+  assert(archive_reads->largest_request<=64*Gro2FrameV1{}.size());
+  archive_reads->error_offset=bytes-1;
+  assert(wal->plan_status(id)==Gro2PlanStatusV1::Unavailable &&
+         wal->append_unknown(id)==Gro2UnknownStatusV1::Unavailable);
+  archive_reads.reset();
+  assert(wal->plan_status(id)==Gro2PlanStatusV1::Ready);
   // A byte change in generation zero must block the pending claim even
   // though the most recent seal and the active generation are intact.
   const auto oldest=gro2_continuation_path_v1(source,0);
