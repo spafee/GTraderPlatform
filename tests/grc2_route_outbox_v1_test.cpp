@@ -896,15 +896,36 @@ public:
 struct HostGroupCrashCut {
   static constexpr std::uint8_t kWitness=0x6b;
   static constexpr std::size_t kLoadQuoteRecords=256;
-  static constexpr std::size_t kLoadGro2Records=256;
+  static constexpr std::size_t kLoadRouteHistoryPairs=128;
   int writer;
   std::size_t quote_records_before_crash{2};
-  std::filesystem::path gro2_load_path{};
-  bool load_gro2{};
+  bool load_route_wal{};
   std::atomic<bool> quote_load_recorded{};
-  std::atomic<bool> gro2_partial_write_entered{};
-  std::atomic<std::size_t> gro2_durable_records{};
+  std::atomic<bool> route_partial_write_armed{};
+  std::atomic<bool> route_partial_write_entered{};
+  std::atomic<std::size_t> route_write_calls{};
+  std::atomic<std::size_t> route_full_writes_before_torn{};
 };
+
+ssize_t crash_route_wal_write(void* context,int descriptor,
+    const void* bytes,std::size_t size) noexcept {
+  auto* const crash=*static_cast<HostGroupCrashCut**>(context);
+  if (crash) crash->route_write_calls.fetch_add(1,std::memory_order_relaxed);
+  if (!crash || !crash->route_partial_write_armed.load(std::memory_order_acquire))
+    return ::write(descriptor,bytes,size);
+  const auto remaining=crash->route_full_writes_before_torn.load(
+      std::memory_order_relaxed);
+  if (remaining>0) {
+    crash->route_full_writes_before_torn.fetch_sub(1,std::memory_order_relaxed);
+    return ::write(descriptor,bytes,size);
+  }
+  crash->route_partial_write_armed.store(false,std::memory_order_release);
+  if (size==0) { errno=EINVAL; return -1; }
+  const auto written=::write(descriptor,bytes,1);
+  if (written!=1) return written;
+  crash->route_partial_write_entered.store(true,std::memory_order_release);
+  for (;;) ::pause();
+}
 
 struct HostGroupStrategyRestart {
   const strategy_sim::StrategyIntentConfigV1& config;
@@ -2393,64 +2414,37 @@ void owner_group_cross_domain_flow(
   ++next_quote.exchange_time_ns;
   ++next_quote.receive_time_ns;
   if (crash) {
-    assert(submit_execution(commands.front())==Submit::Accepted);
-    await(execution.fill_completed);
-    pause.requested.store(true,std::memory_order_release);
-    await(pause.observed);
-    assert(submit_execution(commands.back())==Submit::Accepted);
-    await(execution.execution_pending);
-    std::thread gro2_load_writer;
-    if (crash->load_gro2) {
-      gro2_load_writer=std::thread([crash] {
-        std::size_t durable_frames{};
-        bool partial_frame_started{};
-        const auto write=[&](int descriptor,const void* bytes,
-                             std::size_t size) -> ssize_t {
-          if (durable_frames<HostGroupCrashCut::kLoadGro2Records) {
-            const auto written=::write(descriptor,bytes,size);
-            if (written==static_cast<ssize_t>(size)) ++durable_frames;
-            return written;
-          }
-          if (!partial_frame_started) {
-            const auto written=::write(descriptor,bytes,1);
-            if (written==1) {
-              partial_frame_started=true;
-              crash->gro2_partial_write_entered.store(true,
-                  std::memory_order_release);
-            }
-            return written;
-          }
-          for (;;) ::pause();
-        };
-        ems::Gro2WalV1 writer(crash->gro2_load_path,
-            ems::Gro2WalOpenModeV1::CreateNew,{},write);
-        assert(writer.healthy());
-        const auto record_for=[](std::size_t sequence) {
-          ems::Gro2RecordV1 record{};
-          record.version=1;
-          record.fields[0]=sequence;
-          for (std::size_t field=1;field<=45;++field)
-            record.fields[field]=sequence+field;
-          record.fields[11]=1;
-          record.fields[12]=100+sequence;
-          return record;
-        };
-        for (std::size_t sequence=1;
-             sequence<=HostGroupCrashCut::kLoadGro2Records;++sequence) {
-          assert(writer.append_ready(record_for(sequence))==
-                 ems::Gro2ReadyStatusV1::Appended);
-          crash->gro2_durable_records.store(sequence,std::memory_order_release);
-        }
-        (void)writer.append_ready(
-            record_for(HostGroupCrashCut::kLoadGro2Records+1));
-        assert(false && "partial GRO2 write should block until process crash");
+    if (crash->load_route_wal) {
+      crash->route_full_writes_before_torn.store(1,std::memory_order_relaxed);
+      crash->route_partial_write_armed.store(true,std::memory_order_release);
+      assert(submit_execution(commands.front())==Submit::Accepted);
+      const auto partial_entered=wait_for<bool>([&]() -> std::optional<bool> {
+        if (crash->route_partial_write_entered.load(std::memory_order_acquire))
+          return true;
+        return {};
       });
+      if (!partial_entered)
+        std::fprintf(stderr,"route WAL partial-write hook was not reached (writes=%zu)\n",
+            crash->route_write_calls.load(std::memory_order_relaxed));
+      assert(partial_entered.has_value());
+      assert(submit_quote(next_quote,106)==Submit::Accepted);
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        if (peer.recorded.load(std::memory_order_acquire)==2) return true;
+        return {};
+      }));
+    } else {
+      assert(submit_execution(commands.front())==Submit::Accepted);
+      await(execution.fill_completed);
+      pause.requested.store(true,std::memory_order_release);
+      await(pause.observed);
+      assert(submit_execution(commands.back())==Submit::Accepted);
+      await(execution.execution_pending);
+      assert(submit_quote(next_quote,106)==Submit::Accepted);
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        if (peer.recorded.load(std::memory_order_acquire)==2) return true;
+        return {};
+      }));
     }
-    assert(submit_quote(next_quote,106)==Submit::Accepted);
-    assert(wait_for<bool>([&]() -> std::optional<bool> {
-      if (peer.recorded.load(std::memory_order_acquire)==2) return true;
-      return {};
-    }));
     for (std::size_t record=3;record<=crash->quote_records_before_crash;++record) {
       ++next_quote.sequence;
       ++next_quote.exchange_time_ns;
@@ -2463,16 +2457,13 @@ void owner_group_cross_domain_flow(
     }
     await(crash->quote_load_recorded);
     assert(peer.completions==crash->quote_records_before_crash);
-    if (crash->load_gro2) {
-      await(crash->gro2_partial_write_entered);
-      assert(crash->gro2_durable_records.load(std::memory_order_acquire)==
-             HostGroupCrashCut::kLoadGro2Records);
-    }
     std::fprintf(stderr,"crash witness strategy_records=%zu requested=%zu\n",
         peer.completions,crash->quote_records_before_crash);
-    // Notify the parent while the group is live and storage still holds command two.
+    // Notify the parent while the group is live and the route write is partial.
     // The controller blocks here until SIGKILL. There is no shutdown or drain.
-    assert(pause.observed.load(std::memory_order_acquire));
+    assert(crash->load_route_wal ?
+        crash->route_partial_write_entered.load(std::memory_order_acquire) :
+        pause.observed.load(std::memory_order_acquire));
     const auto witness=HostGroupCrashCut::kWitness;
     ssize_t bytes{};
     do { bytes=::write(crash->writer,&witness,1); } while (bytes<0 && errno==EINTR);
@@ -2600,7 +2591,8 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     RestartCommandCut cut=RestartCommandCut::BothCompleted,
     bool reconcile_recovered_report=false,
     std::optional<std::int64_t> expected_recovered_position={},
-    std::optional<std::uint64_t> expected_recovered_reservation={}) {
+    std::optional<std::uint64_t> expected_recovered_reservation={},
+    bool expected_route_unknown=true) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -2852,7 +2844,9 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
       }
       const ems::Gro2WalV1 routes(config.route->gro2_path,
           ems::Gro2WalOpenModeV1::RecoverExisting);
-      assert(routes.healthy() && routes.ready(86) && routes.unknown(86)==true);
+      assert(routes.healthy() && routes.ready(86) &&
+             (expected_route_unknown ? routes.unknown(86)==true :
+                                       routes.unknown(86)==false));
     }
   } else {
     const auto status=recovery.recover(CausalRecoveryCaptureV1::SettlementEvidence);
@@ -4379,6 +4373,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool owner_group=owner_group_load || owner_group_crash || owner_group_crash_load ||
       owner_group_restart ||
       owner_group_execution_recovery || dual_execution || scenario==WorkerFlow::OwnerGroup;
+  HostGroupCrashCut* active_crash_context{};
   ems::GatewayClaimQueueV1 claims(1);
   std::atomic<bool> pause_gateway_consumer{owner_group_durable_backpressure};
   std::atomic<std::size_t> durable_group_handoffs{};
@@ -4411,6 +4406,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"routes.gro2",dir/"decision.gqd",decision_config,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
+  if (owner_group_crash_load) {
+    config.hooks.route_write_context=&active_crash_context;
+    config.hooks.route_write=crash_route_wal_write;
+    ems::GatewayClaimQueueV1 bootstrap_claims(1);
+    auto bootstrap_config=config;
+    bootstrap_config.route->gateway_queue=&bootstrap_claims;
+    execution_projection::AsyncPartitionStorageOwnerV1 bootstrap(
+        bootstrap_config,registry,*manifest);
+    assert(bootstrap.start()==
+           execution_projection::PartitionStorageStartStatusV1::Ready);
+    bootstrap.stop();
+    config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
+    seed_terminal_routes(config.route->gro2_path,
+        HostGroupCrashCut::kLoadRouteHistoryPairs,std::ios::app);
+  }
   std::unique_ptr<ems::GatewayClaimQueueV1> second_claims;
   std::optional<execution_projection::PartitionStorageConfigV1> second_config;
   std::atomic<bool> second_pause_requested{};
@@ -4747,8 +4757,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(::close(witness_pipe[0])==0);
         HostGroupCrashCut cut{witness_pipe[1],owner_group_crash_load ?
             HostGroupCrashCut::kLoadQuoteRecords : 2};
-        cut.load_gro2=owner_group_crash_load;
-        cut.gro2_load_path=dir/"crash-under-gro2-load.gro2";
+        cut.load_route_wal=owner_group_crash_load;
+        active_crash_context=&cut;
         run_owners(&cut);
         ::_exit(2);
       }
@@ -4817,50 +4827,51 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         read_routes() : std::vector<char>{};
     const auto quotes_before=owner_group_crash_load ?
         read_fixture_bytes(peer_path) : std::vector<char>{};
-    if (owner_group_crash || owner_group_crash_load) {
-      assert(!routes_before.empty());
-      const auto resumed=recover_settlement_snapshot(config,registry,*manifest,2,
-          replay_commands,2,4,false,{},RestartCommandCut::SecondPending);
-      assert(resumed && resumed->source_cut().sequence==2 && resumed->fills().size()==1);
-    }
+    std::vector<char> routes_after_repair;
     if (owner_group_crash_load) {
-      const auto load_path=dir/"crash-under-gro2-load.gro2";
-      const auto load_bytes=read_fixture_bytes(load_path);
       constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
-      const auto committed_bytes=HostGroupCrashCut::kLoadGro2Records*frame_bytes;
-      assert(load_bytes.size()==committed_bytes+1);
-      for (std::size_t sequence=1;
-           sequence<=HostGroupCrashCut::kLoadGro2Records;++sequence) {
-        const auto begin=sequence*frame_bytes-frame_bytes;
+      assert(!routes_before.empty() && routes_before.size()%frame_bytes==1 &&
+             routes_before.size()>frame_bytes*HostGroupCrashCut::kLoadRouteHistoryPairs*2);
+      const auto committed_bytes=routes_before.size()-1;
+      for (std::size_t offset=0;offset<committed_bytes;offset+=frame_bytes) {
         const auto decoded=ems::decode_gro2(std::span(
-            reinterpret_cast<const std::uint8_t*>(load_bytes.data()+begin),
+            reinterpret_cast<const std::uint8_t*>(routes_before.data()+offset),
             frame_bytes));
-        assert(decoded && decoded->kind==ems::Gro2KindV1::Ready &&
-               decoded->fields[0]==sequence);
+        assert(decoded);
       }
       {
-        ems::Gro2WalV1 interrupted(load_path,
+        ems::Gro2WalV1 interrupted(config.route->gro2_path,
             ems::Gro2WalOpenModeV1::RecoverExisting);
         assert(interrupted.status()==ems::Gro2WalStatusV1::UncertainTail &&
                !interrupted.healthy());
       }
-      std::filesystem::resize_file(load_path,committed_bytes);
+      std::filesystem::resize_file(config.route->gro2_path,committed_bytes);
       {
-        ems::Gro2WalV1 recovered_load(load_path,
+        ems::Gro2WalV1 recovered_route(config.route->gro2_path,
             ems::Gro2WalOpenModeV1::RecoverExisting);
-        assert(recovered_load.healthy());
-        for (std::size_t sequence=1;
-             sequence<=HostGroupCrashCut::kLoadGro2Records;++sequence) {
-          ems::Gro2RecordV1 record{};
-          assert(recovered_load.read_plan(sequence,record)==
-                     ems::Gro2PlanStatusV1::Ready &&
-                 record.fields[0]==sequence);
+        assert(recovered_route.healthy());
+        for (std::size_t i=0;
+             i<HostGroupCrashCut::kLoadRouteHistoryPairs;++i) {
+          const auto plan=kFirstSeededRoute+i;
+          assert(recovered_route.ready(plan) &&
+                 recovered_route.unknown(plan)==true);
         }
-        ems::Gro2RecordV1 absent{};
-        assert(recovered_load.read_plan(
-            HostGroupCrashCut::kLoadGro2Records+1,absent)==
-            ems::Gro2PlanStatusV1::Missing);
+        if (!recovered_route.ready(86) ||
+            recovered_route.unknown(86)!=false)
+          std::fprintf(stderr,"recovered route plan86 ready=%d unknown=%d frames=%zu\n",
+              recovered_route.ready(86).has_value(),
+              recovered_route.unknown(86).value_or(false),
+              committed_bytes/frame_bytes);
+        assert(recovered_route.ready(86) &&
+               recovered_route.unknown(86)==false);
       }
+      routes_after_repair=read_routes();
+    }
+    if (owner_group_crash) {
+      assert(!routes_before.empty());
+      const auto resumed=recover_settlement_snapshot(config,registry,*manifest,2,
+          replay_commands,2,4,false,{},RestartCommandCut::SecondPending);
+      assert(resumed && resumed->source_cut().sequence==2 && resumed->fills().size()==1);
     }
     if (dual_execution) {
       const auto second_recovered=recover_settlement_snapshot(
@@ -4877,23 +4888,34 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              second_claims->pending()==0 &&
              second_handoffs.load(std::memory_order_acquire)==1);
     }
-    const auto recovered=recover_settlement_snapshot(config,registry,*manifest,2,replay_commands);
-    assert(recovered && recovered->source_cut().sequence==(owner_group_execution_recovery ? 3 : 2) &&
-           recovered->positions().size()==1 &&
-           recovered->fills().size()==(owner_group_execution_recovery ? 2 : 1));
-    assert((recovered->positions().front()==
-           execution_projection::CausalSettlementPositionV1{1,10,99,owner_group_execution_recovery ? 8 : 4}));
-    const auto& fill=recovered->fills().front();
-    assert(fill.report.execution_id==602 && fill.report.venue_session_id==31 &&
-           fill.report.quantity_lots==4 && fill.report.price_ticks==100 &&
-           fill.route.gro2.ready.fields[0]==86 &&
-           fill.route.gro2.unknown.fields[0]==86 &&
-           fill.route.decision.intent.intent_id==candidate.decision.intent->intent_id);
-    if (owner_group_durable_backpressure) {
+    const auto recovered=owner_group_crash_load ?
+        recover_settlement_snapshot(config,registry,*manifest,2,{},1,0,false,{},
+            RestartCommandCut::BothCompleted,false,0,4,false) :
+        recover_settlement_snapshot(config,registry,*manifest,2,replay_commands);
+    if (owner_group_crash_load) {
+      assert(recovered && recovered->source_cut().sequence==1 &&
+             recovered->fills().empty());
+    } else {
+      assert(recovered && recovered->source_cut().sequence==
+                 (owner_group_execution_recovery ? 3 : 2) &&
+             recovered->positions().size()==1 &&
+             recovered->fills().size()==(owner_group_execution_recovery ? 2 : 1));
+      assert((recovered->positions().front()==
+             execution_projection::CausalSettlementPositionV1{1,10,99,
+                 owner_group_execution_recovery ? 8 : 4}));
+      const auto& fill=recovered->fills().front();
+      assert(fill.report.execution_id==602 && fill.report.venue_session_id==31 &&
+             fill.report.quantity_lots==4 && fill.report.price_ticks==100 &&
+             fill.route.gro2.ready.fields[0]==86 &&
+             fill.route.gro2.unknown.fields[0]==86 &&
+             fill.route.decision.intent.intent_id==candidate.decision.intent->intent_id);
+    }
+    const auto* fill=owner_group_crash_load ? nullptr : &recovered->fills().front();
+    if (owner_group_durable_backpressure && fill) {
       constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
       assert(durable_group_handoffs.load(std::memory_order_acquire)==1 &&
-             fill.route.gro2.ready_offset==2*frame_bytes &&
-             fill.route.gro2.unknown_offset==3*frame_bytes);
+             fill->route.gro2.ready_offset==2*frame_bytes &&
+             fill->route.gro2.unknown_offset==3*frame_bytes);
     }
     if (owner_group_execution_recovery) {
       const auto& fresh=recovered->fills().back();
@@ -4905,20 +4927,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       if (retained_continuation) {
         assert(config.route->continuation);
         verify_group_route_coordinates(config.route->continuation->retirement.snapshot,
-                                       fill.route.gro2,fresh.route.gro2);
+                                       fill->route.gro2,fresh.route.gro2);
       }
     }
-    if (owner_group_crash || owner_group_crash_load)
+    if (owner_group_crash)
       assert(read_routes()==routes_before);
     if (owner_group_crash_load) {
       assert(!quotes_before.empty() && read_fixture_bytes(peer_path)==quotes_before &&
-             !routes_before.empty() && recovered->fills().size()==1);
+             !routes_before.empty() && read_routes()==routes_after_repair &&
+             recovered->fills().empty());
       std::fprintf(stderr,
           "issue322_crash_under_load quote_records=%zu quote_journal_bytes=%zu "
-          "route_journal_bytes=%zu gro2_durable_ready=%zu "
+          "route_journal_bytes=%zu route_history_pairs=%zu "
           "gro2_torn_tail_bytes=1 recovered_fills=%zu\n",
           HostGroupCrashCut::kLoadQuoteRecords,quotes_before.size(),
-          read_routes().size(),HostGroupCrashCut::kLoadGro2Records,
+          read_routes().size(),HostGroupCrashCut::kLoadRouteHistoryPairs,
           recovered->fills().size());
     }
     std::filesystem::remove_all(dir);

@@ -133,10 +133,12 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     const execution_flow::DurableIngressSourceRegistry& registry,
     ems::Gro2WalOpenModeV1 mode,std::function<int(int)> sync,
     std::atomic<bool>* pause_before_gateway_publish,
-    std::atomic<bool>* entered_before_gateway_publish)
+    std::atomic<bool>* entered_before_gateway_publish,
+    std::function<ssize_t(int,const void*,std::size_t)> write)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),decisions_(&decisions),manifest_(manifest),
-     registry_(registry),wal_(std::in_place,std::move(gro2_path),mode,std::move(sync)),
+     registry_(registry),wal_(std::in_place,std::move(gro2_path),mode,
+                             std::move(sync),std::move(write)),
      pause_before_gateway_publish_(pause_before_gateway_publish),
      entered_before_gateway_publish_(entered_before_gateway_publish) {}
 
