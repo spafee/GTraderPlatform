@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,13 @@
 using namespace gtrader::ems;
 
 namespace {
+// Only armed around one offline seal. Index zero means no injected error.
+struct SealSyncProbe {
+  std::size_t fail_at{},calls{};
+  std::array<std::uint64_t,4> elapsed_ns{};
+  std::array<struct stat,4> files{};
+};
+thread_local SealSyncProbe* seal_sync{};
 thread_local bool reject_next_allocation{};
 thread_local std::size_t allocations_before_rejection{};
 struct ArchiveReadProbe {
@@ -48,6 +56,35 @@ struct HistoryMutationProbe {
   std::uint8_t byte;
 };
 thread_local std::optional<HistoryMutationProbe> change_history;
+}
+
+extern "C" int fsync(int descriptor) {
+  using Sync=int (*)(int);
+  static const auto sync_file=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"fsync");
+    Sync result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  assert(sync_file);
+  if (!seal_sync) return sync_file(descriptor);
+  auto& probe=*seal_sync;
+  const auto index=probe.calls++;
+  assert(index<probe.files.size());
+  assert(::fstat(descriptor,&probe.files[index])==0);
+  if (probe.calls==probe.fail_at) {
+    errno=EIO;
+    return -1;
+  }
+  using Clock=std::chrono::steady_clock;
+  const auto start=Clock::now();
+  const int result=sync_file(descriptor);
+  const int error=errno;
+  probe.elapsed_ns[index]=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      Clock::now()-start).count();
+  errno=error;
+  return result;
 }
 
 extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offset) {
@@ -1795,6 +1832,67 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(!std::filesystem::exists(gro2_continuation_path_v1(source,3)));
   }
   assert(std::filesystem::file_size(source)==frame_bytes);
+  for (std::size_t failure=0;failure<=4;++failure) {
+    const auto parent=root/("seal-sync-"+std::to_string(failure));
+    assert(std::filesystem::create_directory(parent));
+    const auto binding=prepare_retired(parent,parent/"source.gro2");
+    const auto generations=parent/"generations.g2m";
+    std::optional<Gro2ContinuationCutStoreReceiptV1> initial;
+    {
+      Gro2WalV1 first(*binding,Gro2WalOpenModeV1::CreateNew);
+      initial=publish_gro2_continuation_cut_store_v1(
+          gro2_manifest_cut_path_v1(generations,0),first);
+      assert(initial);
+    }
+    const auto receipt=publish_gro2_continuation_manifest_v1(generations,*binding,*initial);
+    assert(receipt);
+    {
+      Gro2ContinuationCutStoreV1 cut_store(*initial);
+      Gro2WalV1 first(Gro2ContinuationWriterV1{*binding,initial->initial,
+          [&](const Gro2ContinuationCutV1& cut) { return cut_store.retain(cut); }});
+      assert(first.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended &&
+             first.append_ready(later)==Gro2ReadyStatusV1::Appended);
+      SealSyncProbe probe{failure};
+      seal_sync=&probe;
+      const auto sealed=seal_gro2_continuation_v1(cut_store,first);
+      seal_sync=nullptr;
+      assert(bool(sealed)==(failure==0));
+      assert(probe.calls==(failure ? failure : 4));
+      assert(first.healthy()==(failure==1));
+      const auto& files=probe.files;
+      assert(S_ISREG(files[0].st_mode) && files[0].st_size==2*frame_bytes);
+      if (probe.calls>=2) assert(S_ISREG(files[1].st_mode) && files[1].st_size==0);
+      if (probe.calls>=3) assert(S_ISDIR(files[2].st_mode));
+      if (probe.calls==4) {
+        assert(files[3].st_dev==files[1].st_dev && files[3].st_ino==files[1].st_ino &&
+               files[3].st_size>0);
+      }
+      if (!failure) {
+        std::printf("seal archive_frames=%zu active_ns=%llu empty_marker_ns=%llu "
+                    "directory_ns=%llu final_marker_ns=%llu\n",archive_frames,
+                    static_cast<unsigned long long>(probe.elapsed_ns[0]),
+                    static_cast<unsigned long long>(probe.elapsed_ns[1]),
+                    static_cast<unsigned long long>(probe.elapsed_ns[2]),
+                    static_cast<unsigned long long>(probe.elapsed_ns[3]));
+      }
+      if (failure==1) assert(seal_gro2_continuation_v1(cut_store,first));
+    }
+    Gro2ContinuationManifestV1 manifest(*receipt,*binding);
+    std::optional<Gro2ContinuationCutStoreV1> store;
+    std::optional<Gro2WalV1> wal;
+    // An empty seal cannot authorize a successor. A complete image still
+    // needs recovery verification and re-sync after the final sync failed.
+    if (failure==2 || failure==3) {
+      assert(!manifest.recover_rotated_writer(store,wal) && !store && !wal);
+      assert(!std::filesystem::exists(gro2_continuation_path_v1(parent/"source.gro2",1)));
+      continue;
+    }
+    assert(manifest.recover_rotated_writer(store,wal));
+    const auto selected=manifest.latest();
+    assert(selected && selected->chain.sealed.size()==1 && wal->healthy());
+    assert(wal->append_unknown(later.fields[0])==Gro2UnknownStatusV1::Appended);
+    assert(wal->append_unknown(later.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+  }
   {
     const auto parent=root/"retained-binding";
     assert(std::filesystem::create_directory(parent));
