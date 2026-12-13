@@ -479,6 +479,9 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-retained-gro2-backpressure)
   add_test(NAME trading_application_host_group_process_crash_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-process-crash)
+  add_test(NAME trading_application_host_group_rotation_crash_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-rotation-crash)
+  set_tests_properties(trading_application_host_group_rotation_crash_v1 PROPERTIES TIMEOUT 120)
   add_test(NAME trading_application_host_group_process_crash_under_load_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-process-crash-under-load)
   set_tests_properties(trading_application_host_group_process_crash_v1

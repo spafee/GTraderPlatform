@@ -296,7 +296,7 @@ enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
   OwnerHostedExecutionFaultWithoutReport,OwnerGroupLoad,OwnerGroupLoadPaused,
-  OwnerGroupProcessCrash,OwnerGroupProcessCrashLoad,OwnerGroup,OwnerGroupRestart,
+  OwnerGroupProcessCrash,OwnerGroupProcessCrashLoad,OwnerGroupRotationCrash,OwnerGroup,OwnerGroupRestart,
   OwnerBatched,
   OwnerGroupExecutionRecovery,OwnerGroupDurableRouteBackpressure,
   OwnerGroupDualExecution,
@@ -923,7 +923,8 @@ struct HostGroupCrashCut {
   static constexpr std::size_t kLoadRouteHistoryPairs=128;
   int writer;
   std::size_t quote_records_before_crash{2};
-  bool load_route_wal{};
+  bool load_route_wal{},rotation_crash{};
+  std::atomic<bool> seal_entered{};
   std::atomic<bool> quote_load_recorded{};
   std::atomic<bool> route_partial_write_armed{};
   std::atomic<bool> route_partial_write_entered{};
@@ -2438,7 +2439,10 @@ void owner_group_cross_domain_flow(
   ++next_quote.exchange_time_ns;
   ++next_quote.receive_time_ns;
   if (crash) {
-    if (crash->load_route_wal) {
+    if (crash->rotation_crash) {
+      assert(submit_execution(commands.front())==Submit::Accepted);
+      await(crash->seal_entered);
+    } else if (crash->load_route_wal) {
       crash->route_full_writes_before_torn.store(1,std::memory_order_relaxed);
       crash->route_partial_write_armed.store(true,std::memory_order_release);
       assert(submit_execution(commands.front())==Submit::Accepted);
@@ -2451,11 +2455,6 @@ void owner_group_cross_domain_flow(
         std::fprintf(stderr,"route WAL partial-write hook was not reached (writes=%zu)\n",
             crash->route_write_calls.load(std::memory_order_relaxed));
       assert(partial_entered.has_value());
-      assert(submit_quote(next_quote,106)==Submit::Accepted);
-      assert(wait_for<bool>([&]() -> std::optional<bool> {
-        if (peer.recorded.load(std::memory_order_acquire)==2) return true;
-        return {};
-      }));
     } else {
       assert(submit_execution(commands.front())==Submit::Accepted);
       await(execution.fill_completed);
@@ -2463,16 +2462,13 @@ void owner_group_cross_domain_flow(
       await(pause.observed);
       assert(submit_execution(commands.back())==Submit::Accepted);
       await(execution.execution_pending);
-      assert(submit_quote(next_quote,106)==Submit::Accepted);
-      assert(wait_for<bool>([&]() -> std::optional<bool> {
-        if (peer.recorded.load(std::memory_order_acquire)==2) return true;
-        return {};
-      }));
     }
-    for (std::size_t record=3;record<=crash->quote_records_before_crash;++record) {
-      ++next_quote.sequence;
-      ++next_quote.exchange_time_ns;
-      ++next_quote.receive_time_ns;
+    for (std::size_t record=2;record<=crash->quote_records_before_crash;++record) {
+      if (record>2) {
+        ++next_quote.sequence;
+        ++next_quote.exchange_time_ns;
+        ++next_quote.receive_time_ns;
+      }
       assert(submit_quote(next_quote,104+next_quote.sequence)==Submit::Accepted);
       assert(wait_for<bool>([&]() -> std::optional<bool> {
         if (peer.recorded.load(std::memory_order_acquire)==record) return true;
@@ -2483,9 +2479,10 @@ void owner_group_cross_domain_flow(
     assert(peer.completions==crash->quote_records_before_crash);
     std::fprintf(stderr,"crash witness strategy_records=%zu requested=%zu\n",
         peer.completions,crash->quote_records_before_crash);
-    // Notify the parent while the group is live and the route write is partial.
+    // Notify the parent while the group is live at the selected crash boundary.
     // The controller blocks here until SIGKILL. There is no shutdown or drain.
-    assert(crash->load_route_wal ?
+    assert(crash->rotation_crash ? crash->seal_entered.load(std::memory_order_acquire) :
+        crash->load_route_wal ?
         crash->route_partial_write_entered.load(std::memory_order_acquire) :
         pause.observed.load(std::memory_order_acquire));
     const auto witness=HostGroupCrashCut::kWitness;
@@ -4413,7 +4410,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       scenario==WorkerFlow::OwnerGroupLoadPaused || owner_group_durable_backpressure;
   const bool owner_group_load=owner_group_load_paused || scenario==WorkerFlow::OwnerGroupLoad;
   const bool owner_group_crash=scenario==WorkerFlow::OwnerGroupProcessCrash;
-  const bool owner_group_crash_load=scenario==WorkerFlow::OwnerGroupProcessCrashLoad;
+  const bool rotation_crash=scenario==WorkerFlow::OwnerGroupRotationCrash;
+  const bool owner_group_crash_load=rotation_crash ||
+      scenario==WorkerFlow::OwnerGroupProcessCrashLoad;
   const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer ||
                     hosted_backpressure || execution_fault;
   const bool owner_group_restart=scenario==WorkerFlow::OwnerGroupRestart;
@@ -4455,8 +4454,6 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       dir/"reference.grf",*reference_cut,&claims};
   config.route->approved_rollout=initial_approval;
   if (owner_group_crash_load) {
-    config.hooks.route_write_context=&active_crash_context;
-    config.hooks.route_write=crash_route_wal_write;
     ems::GatewayClaimQueueV1 bootstrap_claims(1);
     auto bootstrap_config=config;
     bootstrap_config.route->gateway_queue=&bootstrap_claims;
@@ -4466,8 +4463,26 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
            execution_projection::PartitionStorageStartStatusV1::Ready);
     bootstrap.stop();
     config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
-    seed_terminal_routes(config.route->gro2_path,
-        HostGroupCrashCut::kLoadRouteHistoryPairs,std::ios::app);
+    if (rotation_crash) {
+      using namespace execution_projection;
+      g_soak_history_pairs=4096;
+      g_soak_archive_frames=128;
+      config.route->continuation=create_soak_route_history(config.route->gro2_path,1);
+      config.hooks.route_timing_context=&active_crash_context;
+      config.hooks.route_timing=[](void* context,PartitionStorageRequestKindV1 kind,
+          std::uint64_t id,PartitionRouteTimingStageV1 stage) noexcept {
+        if (stage!=PartitionRouteTimingStageV1::RotationSealFinished) return;
+        auto* crash=*static_cast<HostGroupCrashCut**>(context);
+        assert(crash && kind==PartitionStorageRequestKindV1::RouteClaim && id==86);
+        crash->seal_entered.store(true,std::memory_order_release);
+        for (;;) ::pause();
+      };
+    } else {
+      config.hooks.route_write_context=&active_crash_context;
+      config.hooks.route_write=crash_route_wal_write;
+      seed_terminal_routes(config.route->gro2_path,
+          HostGroupCrashCut::kLoadRouteHistoryPairs,std::ios::app);
+    }
   }
   std::unique_ptr<ems::GatewayClaimQueueV1> second_claims;
   std::optional<execution_projection::PartitionStorageConfigV1> second_config;
@@ -4815,7 +4830,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(::close(witness_pipe[0])==0);
         HostGroupCrashCut cut{witness_pipe[1],owner_group_crash_load ?
             HostGroupCrashCut::kLoadQuoteRecords : 2};
-        cut.load_route_wal=owner_group_crash_load;
+        cut.rotation_crash=rotation_crash;
+        cut.load_route_wal=owner_group_crash_load && !rotation_crash;
         active_crash_context=&cut;
         run_owners(&cut);
         ::_exit(2);
@@ -4886,7 +4902,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const auto quotes_before=owner_group_crash_load ?
         read_fixture_bytes(peer_path) : std::vector<char>{};
     std::vector<char> routes_after_repair;
-    if (owner_group_crash_load) {
+    if (rotation_crash) {
+      assert(routes_before.size()==2*g_soak_history_pairs*ems::Gro2FrameV1{}.size());
+      assert(!std::filesystem::exists(ems::gro2_continuation_path_v1(config.route->gro2_path,1)));
+    } else if (owner_group_crash_load) {
       constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
       assert(!routes_before.empty() && routes_before.size()%frame_bytes==1 &&
              routes_before.size()>frame_bytes*HostGroupCrashCut::kLoadRouteHistoryPairs*2);
@@ -4990,7 +5009,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     }
     if (owner_group_crash)
       assert(read_routes()==routes_before);
-    if (owner_group_crash_load) {
+    if (rotation_crash) {
+      assert(!quotes_before.empty() && read_fixture_bytes(peer_path)==quotes_before &&
+             read_routes()==routes_before);
+      const auto& retained=*config.route->continuation;
+      ems::Gro2ContinuationManifestV1 generations(*retained.manifest,retained.retirement);
+      const auto selected=generations.latest();
+      assert(selected && selected->chain.sealed.size()==1);
+      ems::Gro2ContinuationCutStoreV1 store(selected->store);
+      const auto cut=store.latest();
+      assert(cut && cut->active.byte_cut==0);
+      ems::Gro2WalV1 wal(selected->chain,*cut);
+      assert(wal.healthy() && wal.unknown(kFirstSeededRoute)==true &&
+             wal.unknown(kFirstSeededRoute+g_soak_history_pairs-1)==true &&
+             wal.ready(86) && wal.unknown(86)==false);
+    } else if (owner_group_crash_load) {
       assert(!quotes_before.empty() && read_fixture_bytes(peer_path)==quotes_before &&
              !routes_before.empty() && read_routes()==routes_after_repair &&
              recovered->fills().empty());
@@ -7386,6 +7419,8 @@ int main(int argc,char** argv) {
           false,{},{},{},true);
     } else if (scenario=="owner-loop-group-process-crash") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrash);
+    } else if (scenario=="owner-loop-group-rotation-crash") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupRotationCrash);
     } else if (scenario=="owner-loop-group-process-crash-under-load") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrashLoad);
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {

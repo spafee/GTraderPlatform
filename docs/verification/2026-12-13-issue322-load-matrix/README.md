@@ -90,3 +90,21 @@ The largest trial accumulated 344.948 seconds inside archive checks,
 including 159.775 seconds hashing. All three missed the target rate.
 The two binaries ran sequentially. Host variation prevents attributing
 differences between runs solely to the additional output fields.
+
+## Host Group crash during rotation
+
+Run `ctest -R trading_application_host_group_rotation_crash_v1 --output-on-failure`
+from a configured test build. The offline fixture seeds 4096 terminal pairs
+in 128-frame archives. One Ready fills the active one-frame segment. The
+Execution worker stops at RotationSealFinished for the Claim of plan 86.
+The Strategy peer advances from one persisted quote to 256 before the
+parent observes the witness and sends SIGKILL. The successor is absent at
+that point.
+
+Recovery must select one sealed generation and an empty successor. The
+source cut remains at one, four lots remain reserved, and no fill exists.
+The test checks the first and last seeded Unknown and the pending Ready,
+replays all 256 quotes and compares the original WAL and quote journal
+bytes. This is a single rotation under concurrent Strategy load. The
+separate gro2_loaded_rotation_crash_v1 exercises three full generations
+and damage to generation zero. Neither case simulates a power failure.
