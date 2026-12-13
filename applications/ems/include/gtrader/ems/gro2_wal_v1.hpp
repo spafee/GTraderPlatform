@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <sys/types.h>
 #include <vector>
@@ -19,7 +20,7 @@ namespace gtrader::ems {
 struct Gro2ReadMetricsV1 {
   std::uint64_t pread_calls{},bytes_returned{},archive_bytes_returned{},
       cut_store_bytes_returned{},archive_validation_ns{},archive_hash_ns{},
-      cut_store_verify_ns{};
+      cut_store_verify_ns{},archive_compare_bytes{},archive_compare_ns{};
   std::uint64_t manifest_commits{},manifest_precheck_ns{},manifest_encode_write_ns{},
       manifest_fsync_ns{},manifest_postcheck_ns{};
 };
@@ -93,6 +94,9 @@ struct Gro2SegmentArchiveV1 {
   Gro2PrefixCutV1 source{};
   std::size_t segment_frames{};
   std::vector<Gro2ArchiveSegmentV1> segments;
+  // Nonzero only for a G2A2 packed genesis. One physical segment stores
+  // the complete logical prefix. source.byte_cut always uses frame offsets.
+  std::uint64_t packed_bytes{};
 };
 
 // Independently retained receipt for a sealed prefix and a bounded snapshot
@@ -193,9 +197,11 @@ class Gro2WalV1 {
   int owner_pid_{};
   Gro2WalStatusV1 status_{Gro2WalStatusV1::IoError};
   std::map<std::uint64_t,Entry> entries_;
-  // Sorted before recovery returns Ready. A route reaching Unknown retains
-  // its Ready token in this index.
+  // Freeze the sorted replay prefix. Late tokens can precede any prefix
+  // token, so index new Ready records separately without shifting history.
+  // Both indexes retain tokens after a route reaches Unknown.
   std::vector<std::uint64_t> ready_risk_tokens_;
+  std::set<std::uint64_t> appended_risk_tokens_;
   std::vector<std::uint8_t> journal_bytes_;
   mutable Gro2ReadStatsV1 read_stats_{};
   std::function<int(int)> sync_;
@@ -246,6 +252,9 @@ class Gro2WalV1 {
       const Gro2SplitSnapshotV1&,Gro2WalV1&);
   friend std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
       const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
+  friend std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
+    const std::filesystem::path& source,std::span<const std::uint8_t> frames,
+    const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames);
   // Offline assertions inspect replayed entries without changing the read API.
   friend struct Gro2SoakRecoveryAuditV1;
   friend class Gro2ContinuationManifestV1;
@@ -482,6 +491,15 @@ public:
 // an indeterminate on-disk intent and yields no receipt.
 [[nodiscard]] std::optional<Gro2WriterRetirementV1> retire_gro2_writer_v1(
     const Gro2SplitSnapshotV1& snapshot,Gro2WalV1& wal);
+
+// New offline namespace only. The serialized owner provides complete
+// canonical history and an independently trusted SHA-256. The source parent
+// directory must be absent and reserved for this fresh publication. Never
+// repoint a live writer or reuse an incomplete publication. Preserve the
+// returned receipt separately. This function grants no send authority.
+[[nodiscard]] std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
+    const std::filesystem::path& source,std::span<const std::uint8_t> frames,
+    const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames);
 
 // Reconstruct a completed marker receipt from a trusted split snapshot.
 // The original source and the fully matching marker are verified and synced.

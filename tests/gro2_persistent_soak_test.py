@@ -29,6 +29,9 @@ class HistoryLayersTest(unittest.TestCase):
 
     def test_required_layers_and_nested_hash(self):
         sample = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 1)
+        sample["gro2_archive_validation_ns"] = 2
+        with self.assertRaises(RuntimeError):
+            gro2_persistent_soak.validate_history_layers(dict(sample, gro2_archive_hash_ns=0), 2)
         gro2_persistent_soak.validate_history_layers(sample)
         for key in sample:
             incomplete = sample.copy()
@@ -102,6 +105,23 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                                          for row in pair_samples))
             self.assertGreater(trials[1]["gro2_archive_bytes_total"], 0)
             self.assertGreater(trials[1]["gro2_cut_store_bytes_total"], 0)
+
+    def test_packed_and_irregular_archive_round_trip(self):
+        binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()
+        sizes = []
+        for fmt in ("packed", "packed-varied"):
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as out:
+                trial = gro2_persistent_soak.run_trial(
+                    binary, Path(out), 1, 3, .1, 512*1024*1024, "fixture", "test",
+                    active_segment_frames=4, history_pairs=128, history_format=fmt)
+                self.assertEqual(trial["history_format"], fmt)
+                self.assertEqual(trial["rotations_finished"], 1)
+                self.assertEqual(trial["archive_segment_frames"], 256)
+                self.assertGreaterEqual(trial["archive_compare_bytes_total"],
+                                        3*trial["packed_bytes_per_copy"])
+                self.assertEqual(trial["gro2_successful_durable_syncs_total"], 6)
+                sizes.append(trial["packed_bytes_per_copy"])
+        self.assertGreater(sizes[1], sizes[0])
 
     def test_reads_final_samples_after_child_exit(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()

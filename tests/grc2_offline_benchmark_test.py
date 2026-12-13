@@ -147,12 +147,12 @@ class BenchmarkContractTest(unittest.TestCase):
             "fixture_maxrss_bytes=1000000 "
             "ready_gro2_pread_calls=2 ready_gro2_bytes=207656 "
             "ready_gro2_archive_validation_ns=10 ready_gro2_archive_hash_ns=3 "
-            "ready_gro2_cut_store_verify_ns=1 "
+            "ready_gro2_cut_store_verify_ns=1 ready_gro2_archive_compare_bytes=0 ready_gro2_archive_compare_ns=0 "
             "ready_owner_submit=3 "
             "ready_queue=3 ready_service=12 ready_fsync=2 "
             "claim_gro2_pread_calls=4 claim_gro2_bytes=207656 "
             "claim_gro2_archive_validation_ns=20 claim_gro2_archive_hash_ns=6 "
-            "claim_gro2_cut_store_verify_ns=2 "
+            "claim_gro2_cut_store_verify_ns=2 claim_gro2_archive_compare_bytes=0 claim_gro2_archive_compare_ns=0 "
             "claim_owner_submit=4 "
             "claim_queue=4 claim_service=23 claim_fsync=5 claim_rotation=15 "
             "claim_rotation_seal=3 claim_rotation_recover=10 "
@@ -165,10 +165,12 @@ class BenchmarkContractTest(unittest.TestCase):
             "ready_gro2_archive_validation_ns": 10,
             "ready_gro2_archive_hash_ns": 3,
             "ready_gro2_cut_store_verify_ns": 1,
+            "ready_gro2_archive_compare_bytes": 0, "ready_gro2_archive_compare_ns": 0,
             "claim_gro2_pread_calls": 4, "claim_gro2_bytes": 207656,
             "claim_gro2_archive_validation_ns": 20,
             "claim_gro2_archive_hash_ns": 6,
             "claim_gro2_cut_store_verify_ns": 2,
+            "claim_gro2_archive_compare_bytes": 0, "claim_gro2_archive_compare_ns": 0,
             "ready_owner_submit": 3, "claim_owner_submit": 4,
             "ready_queue": 3, "ready_service": 12, "ready_fsync": 2,
             "claim_queue": 4, "claim_service": 23, "claim_fsync": 5,
@@ -177,8 +179,10 @@ class BenchmarkContractTest(unittest.TestCase):
         })
         for layout, omitted in (
             ("v5-rotation", ("archive_validation_ns", "archive_hash_ns", "cut_store_verify_ns")),
+            ("v6", ()),
             ("v5-cost", ("rotation_seal", "rotation_recover", "rotation_finalize")),
         ):
+            omitted += ("compare_bytes", "compare_ns")
             legacy = " ".join(word for word in line.split()
                               if not word.split("=")[0].endswith(omitted))
             actual, sample = tool.parse_archived_retained_sample(legacy, 256, 128)
@@ -321,7 +325,7 @@ class BenchmarkContractTest(unittest.TestCase):
             scenario="route-retained-history", history_pairs=256,
             archive_segment_frames=128,
         )
-        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v6")
+        self.assertEqual(report["schema"], "gtrader-grc2-retained-route-history-benchmark-v7")
         self.assertEqual(report["archived_frames"], 514)
         self.assertEqual(report["archive_segment_frames"], 128)
         self.assertEqual(report["active_segment_frames"], 4)
@@ -346,9 +350,9 @@ class BenchmarkContractTest(unittest.TestCase):
                                  sample["claim_service"])
             self.assertGreater(sample["fixture_maxrss_bytes"], 0)
             for field in (
-                    "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
+                    "ready_gro2_archive_validation_ns", "ready_gro2_archive_compare_ns",
                     "ready_gro2_cut_store_verify_ns", "claim_gro2_archive_validation_ns",
-                    "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns"):
+                    "claim_gro2_archive_compare_ns", "claim_gro2_cut_store_verify_ns"):
                 self.assertGreater(sample[field], 0)
 
 

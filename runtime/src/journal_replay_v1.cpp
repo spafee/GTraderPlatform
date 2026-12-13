@@ -2,8 +2,13 @@
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <utility>
+
+#if defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+#include <arm_acle.h>
+#endif
 
 namespace gtrader::runtime {
 namespace {
@@ -17,13 +22,36 @@ std::uint32_t read_u32(const std::uint8_t* bytes) noexcept {
 }
 
 void JournalCrc32V1::update(std::span<const std::uint8_t> bytes) noexcept {
-  for (const auto byte:bytes) {
-    running_^=byte;
-    for (int bit=0;bit<8;++bit) {
-      const auto mask=0U-(running_&1U);
-      running_=(running_>>1U)^(0xedb88320U&mask);
-    }
+  // The journal uses reflected IEEE CRC-32. Use the non-Castagnoli Arm
+  // instructions only when the target guarantees CRC and little-endian words.
+#if defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+  while (bytes.size()>=sizeof(std::uint64_t)) {
+    std::uint64_t word;
+    std::memcpy(&word,bytes.data(),sizeof(word));
+    running_=__crc32d(running_,word);
+    bytes=bytes.subspan(sizeof(word));
   }
+  if (bytes.size()>=sizeof(std::uint32_t)) {
+    std::uint32_t word;
+    std::memcpy(&word,bytes.data(),sizeof(word));
+    running_=__crc32w(running_,word);
+    bytes=bytes.subspan(sizeof(word));
+  }
+  for (const auto byte:bytes) running_=__crc32b(running_,byte);
+#else
+  static constexpr auto table=[] {
+    std::array<std::uint32_t,256> entries{};
+    for (std::uint32_t i=0;i<entries.size();++i) {
+      auto crc=i;
+      for (int bit=0;bit<8;++bit)
+        crc=(crc>>1U)^(0xedb88320U&(0U-(crc&1U)));
+      entries[i]=crc;
+    }
+    return entries;
+  }();
+  for (const auto byte:bytes)
+    running_=(running_>>8U)^table[(running_^byte)&0xffU];
+#endif
 }
 
 std::uint32_t journal_crc32_v1(std::span<const std::uint8_t> bytes) noexcept {

@@ -244,6 +244,7 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/crossing_hold_handoff_v1.cpp
   applications/ems/src/crossing_pair_evidence.cpp
   applications/ems/src/crossing_gro2_route_outbox_v1.cpp
+  applications/ems/src/gro2_packed_history_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
@@ -449,6 +450,10 @@ if(BUILD_TESTING)
     target_compile_options(gtrader_grc2_route_outbox_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
   endif()
+  add_test(NAME gro2_packed_archive_corruption_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test packed-archive-corruption)
+  add_test(NAME gro2_large_archive_corruption_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test large-archive-corruption)
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
   foreach(transport IN ITEMS unix tcp authenticated-tcp)
@@ -784,6 +789,13 @@ if(BUILD_TESTING)
     COMMAND gtrader_crossing_hold_handoff_v1_test)
   add_executable(gtrader_durable_route_outbox_v1_test
     tests/durable_route_outbox_v1_test.cpp)
+  add_executable(gtrader_gro2_packed_history_v1_test tests/gro2_packed_history_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_packed_history_v1_test PRIVATE gtrader_ems_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_packed_history_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_packed_history_v1 COMMAND gtrader_gro2_packed_history_v1_test)
   add_executable(gtrader_gro2_frame_v1_test
     tests/gro2_frame_v1_test.cpp)
   target_link_libraries(gtrader_gro2_frame_v1_test PRIVATE gtrader_ems_sim)

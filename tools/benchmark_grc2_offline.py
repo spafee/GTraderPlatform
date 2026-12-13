@@ -43,9 +43,11 @@ RETAINED_ROUTE_HISTORY_FIELDS = (
 RETAINED_ROUTE_HISTORY_METRIC_FIELDS = (
     "ready_gro2_pread_calls", "ready_gro2_bytes",
     "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
-    "ready_gro2_cut_store_verify_ns", "claim_gro2_pread_calls",
+    "ready_gro2_cut_store_verify_ns",
+    "ready_gro2_archive_compare_bytes", "ready_gro2_archive_compare_ns", "claim_gro2_pread_calls",
     "claim_gro2_bytes", "claim_gro2_archive_validation_ns",
     "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns",
+    "claim_gro2_archive_compare_bytes", "claim_gro2_archive_compare_ns",
     "fixture_maxrss_bytes",
 )
 RETAINED_SAMPLE_KEYS = (
@@ -59,6 +61,7 @@ RETAINED_SAMPLE_KEYS = (
     "ready_gro2_archive_validation_ns",
     "ready_gro2_archive_hash_ns",
     "ready_gro2_cut_store_verify_ns",
+    "ready_gro2_archive_compare_bytes", "ready_gro2_archive_compare_ns",
     "ready_owner_submit",
     "ready_queue",
     "ready_service",
@@ -68,6 +71,7 @@ RETAINED_SAMPLE_KEYS = (
     "claim_gro2_archive_validation_ns",
     "claim_gro2_archive_hash_ns",
     "claim_gro2_cut_store_verify_ns",
+    "claim_gro2_archive_compare_bytes", "claim_gro2_archive_compare_ns",
     "claim_owner_submit",
     "claim_queue",
     "claim_service",
@@ -129,9 +133,11 @@ def parse_archived_retained_sample(
 ) -> tuple[str, dict[str, int]]:
     """Import either historical v5 layout without fabricating absent timings."""
     fields = RETAINED_SAMPLE_KEYS
+    comparisons = {key for key in fields if "_compare_" in key}
     costs = {key for key in fields if key.endswith(("_validation_ns", "_hash_ns", "_verify_ns"))}
     phases = {key for key in fields if key.startswith("claim_rotation_")}
-    for layout, omitted in (("v5-rotation", costs), ("v5-cost", phases), ("v6", set())):
+    for layout, omitted in (("v5-rotation", costs | comparisons), ("v5-cost", phases | comparisons),
+                            ("v6", comparisons), ("v7", set())):
         keys = [key for key in fields if key not in omitted]
         pattern = "grc2_retained_route_history_ns" + "".join(
             rf" {key}=(\d+)" for key in keys)
@@ -150,7 +156,7 @@ def parse_retained_route_history_sample(
     stderr: str, expected_pairs: int, expected_archive_frames: int,
 ) -> dict[str, int]:
     layout, sample = parse_archived_retained_sample(stderr, expected_pairs, expected_archive_frames)
-    if layout != "v6":
+    if layout != "v7":
         raise ValueError("current fixture must emit all retained route timing fields")
     return sample
 
@@ -162,9 +168,14 @@ def _validate_retained_sample(sample: dict[str, int], expected_pairs: int,
     expected_segments = (history_frames - 1) // expected_archive_frames + 1
     for side in ("ready", "claim"):
         prefix = side + "_gro2_archive_"
+        compared = sample.get(prefix + "compare_bytes", 0)
+        elapsed = sample.get(prefix + "compare_ns", 0)
+        if bool(compared) != bool(elapsed) or (
+                sample.get(prefix + "hash_ns") == 0 and compared < expected_bytes):
+            raise ValueError("incomplete archive comparison evidence")
         if prefix + "hash_ns" in sample and (
-                sample[prefix + "hash_ns"] > sample[prefix + "validation_ns"]):
-            raise ValueError("archive hash time exceeds inclusive validation")
+                sample[prefix + "hash_ns"] + elapsed > sample[prefix + "validation_ns"]):
+            raise ValueError("archive verification time exceeds inclusive validation")
     if (sample["retained_history_bytes"] != expected_bytes or
             sample["retained_archive_segments"] != expected_segments):
         raise ValueError("retained history bytes or segment count do not match the request")
@@ -181,7 +192,7 @@ def _validate_retained_sample(sample: dict[str, int], expected_pairs: int,
             or any(sample[field] <= 0 for field in (
                 "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
                 "ready_gro2_cut_store_verify_ns", "claim_gro2_archive_validation_ns",
-                "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns") if field in sample)
+                "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns") if field in sample and not field.endswith("_hash_ns"))
             or sample["ready_owner_submit"] <= 0 or sample["claim_owner_submit"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
@@ -376,7 +387,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         report["samples"] = samples
         del report["samples_ns"]
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v6",
+            schema="gtrader-grc2-retained-route-history-benchmark-v7",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,

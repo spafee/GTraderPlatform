@@ -1395,10 +1395,67 @@ void verify_durable_cut_store(const std::filesystem::path& directory,
 
 // Exercise the persistent rotation path across a real process boundary.
 // Keep the last Ready pending when the third full generation is sealed.
+void verify_packed_genesis(const std::filesystem::path& root,Gro2RecordV1 ready) {
+  const auto path=root/"fresh"/"routes.gro2";
+  const auto raw=encode_gro2(ready);
+  std::array<std::uint8_t,32> sha{};
+  assert(raw);
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(*raw,sha)) {
+    assert(!publish_gro2_packed_genesis_v1(path,*raw,sha,4));
+    return;
+  }
+  auto wrong=sha;
+  wrong[0]^=1;
+  assert(!publish_gro2_packed_genesis_v1(path,*raw,wrong,4));
+  assert(!publish_gro2_packed_genesis_v1(path,*raw,sha,0));
+  std::vector<std::uint8_t> duplicate(raw->begin(),raw->end());
+  duplicate.insert(duplicate.end(),raw->begin(),raw->end());
+  assert(gtrader::runtime::plugin_sha256_bytes_v1(duplicate,wrong));
+  assert(!publish_gro2_packed_genesis_v1(path,duplicate,wrong,4));
+  assert(!std::filesystem::exists(path.parent_path()));
+  const auto retired=publish_gro2_packed_genesis_v1(path,*raw,sha,4);
+  assert(retired && !publish_gro2_packed_genesis_v1(path,*raw,sha,4));
+  const auto& snapshot=retired->snapshot;
+  assert(snapshot.archive.source.byte_cut==raw->size());
+  assert(verify_gro2_segment_archive_v1(snapshot.archive));
+  auto forged=snapshot;
+  ++forged.archive.packed_bytes;
+  assert(!recover_gro2_writer_retirement_v1(forged));
+  forged=snapshot;
+  forged.archive.source.sha256[0]^=1;
+  assert(!recover_gro2_writer_retirement_v1(forged));
+  {
+    Gro2WalV1 wal(*retired,Gro2WalOpenModeV1::CreateNew);
+    assert(wal.healthy() && !acquire_gro2_split_writer_v1(*retired));
+    const auto copy=snapshot.archive.path/"0.gro2";
+    for (const auto& file:{path,copy}) {
+      struct stat info{};
+      assert(::stat(file.c_str(),&info)==0 && info.st_size>1);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      archive_reads->error_offset=info.st_size-1;
+      assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Unavailable);
+      assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+      archive_reads.reset();
+    }
+    const auto swapped=root/"spare";
+    std::filesystem::rename(copy,swapped);
+    std::filesystem::copy_file(swapped,copy);
+    assert(!wal.healthy());
+    std::filesystem::remove(copy);
+    std::filesystem::rename(swapped,copy);
+    assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Appended);
+    const auto observed=wal.capture_unknown(ready.fields[0]);
+    assert(observed && observed->ready_offset==0 && observed->unknown_offset==raw->size());
+  }
+  Gro2WalV1 reopened(*retired,Gro2WalOpenModeV1::RecoverExisting);
+  assert(reopened.healthy() &&
+      reopened.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+}
+
 void verify_loaded_rotation_crash(const std::filesystem::path& root,
-                                  Gro2RecordV1 ready) {
+                                  Gro2RecordV1 ready,bool packed) {
   constexpr std::size_t history=4096, capacity=8, rotations=3;
-  const auto source=root/"loaded.gro2";
+  const auto source=packed ? root/"packed"/"loaded.gro2" : root/"loaded.gro2";
   const auto manifest_path=root/"loaded.g2m";
   const auto plan=[&](std::size_t index) {
     auto record=ready;
@@ -1407,7 +1464,7 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     return record;
   };
   {
-    std::ofstream seed(source,std::ios::binary);
+    std::ofstream seed(root/"loaded.gro2",std::ios::binary);
     for (std::size_t i=0;i<history;++i) {
       const auto item=plan(i);
       Gro2RecordV1 terminal;
@@ -1421,10 +1478,20 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     }
     seed.close();
     assert(seed);
-    const int fd=::open(source.c_str(),O_RDWR|O_CLOEXEC);
+    const int fd=::open((root/"loaded.gro2").c_str(),O_RDWR|O_CLOEXEC);
     assert(fd>=0 && ::fsync(fd)==0 && ::close(fd)==0);
   }
   const auto retired=[&] {
+    if (packed) {
+      std::ifstream file(root/"loaded.gro2",std::ios::binary);
+      std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
+      const auto last=encode_gro2(plan(history));
+      assert(last);
+      bytes.insert(bytes.end(),last->begin(),last->end());
+      std::array<std::uint8_t,32> digest{};
+      assert(gtrader::runtime::plugin_sha256_bytes_v1(bytes,digest));
+      return publish_gro2_packed_genesis_v1(source,bytes,digest,capacity);
+    }
     Gro2WalV1 original(source,Gro2WalOpenModeV1::RecoverExisting);
     assert(original.append_ready(plan(history))==Gro2ReadyStatusV1::Appended);
     const auto prefix=publish_gro2_prefix_checkpoint_v1(root/"loaded.g2p",original);
@@ -1492,7 +1559,9 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   struct stat original{};
   assert(::stat(source.c_str(),&original)==0);
   const auto bytes=static_cast<std::size_t>(original.st_size);
-  assert(bytes==(2*history+1)*Gro2FrameV1{}.size());
+  assert(retired->snapshot.archive.source.byte_cut==(2*history+1)*Gro2FrameV1{}.size());
+  assert(bytes==(packed ? retired->snapshot.archive.packed_bytes :
+                         (2*history+1)*Gro2FrameV1{}.size()));
   archive_reads=ArchiveReadProbe{original.st_dev,original.st_ino,0};
   assert(wal->healthy() && archive_reads->bytes==bytes);
   assert(archive_reads->largest_request<=64*Gro2FrameV1{}.size());
@@ -2195,7 +2264,10 @@ int main(int argc,char** argv) {
   ready.fields[11]=1;
   ready.fields[26]=0;
   if (argc==2 && std::string_view(argv[1])=="loaded-rotation-crash") {
-    verify_loaded_rotation_crash(directory,ready);
+    verify_loaded_rotation_crash(directory,ready,false);
+    const auto packed=std::filesystem::path(directory)/"second";
+    assert(std::filesystem::create_directory(packed));
+    verify_loaded_rotation_crash(packed,ready,true);
     std::filesystem::remove_all(directory);
     return 0;
   }
@@ -2451,9 +2523,23 @@ int main(int argc,char** argv) {
       assert(wal.append_ready(low)==Gro2ReadyStatusV1::Appended);
       verify_duplicate_tokens(wal);
     }
-    Gro2WalV1 recovered(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
-    assert(recovered.healthy());
-    verify_duplicate_tokens(recovered);
+    auto middle=ready;
+    middle.fields[0]=low.fields[0]+2;
+    middle.fields[10]=55;
+    auto duplicate_middle=middle;
+    ++duplicate_middle.fields[0];
+    {
+      Gro2WalV1 recovered(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
+      assert(recovered.healthy());
+      assert(recovered.append_ready(middle)==Gro2ReadyStatusV1::Appended);
+      assert(recovered.append_unknown(middle.fields[0])==Gro2UnknownStatusV1::Appended);
+      verify_duplicate_tokens(recovered);
+      assert(recovered.append_ready(duplicate_middle)==Gro2ReadyStatusV1::Conflict);
+    }
+    Gro2WalV1 reopened(unordered_path,Gro2WalOpenModeV1::RecoverExisting);
+    assert(reopened.healthy());
+    verify_duplicate_tokens(reopened);
+    assert(reopened.append_ready(duplicate_middle)==Gro2ReadyStatusV1::Conflict);
   }
   for (const bool after_unknown:{false,true}) {
     const auto duplicate_path=std::filesystem::path(directory)/
@@ -2787,6 +2873,7 @@ int main(int argc,char** argv) {
   }
   verify_prefix_checkpoint(directory,ready);
   verify_segment_archive(directory,ready);
+  verify_packed_genesis(directory,ready);
   verify_split_history(directory,ready);
   verify_writer_retirement(directory,ready);
   verify_unreturned_retirement(directory,ready);

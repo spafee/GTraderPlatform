@@ -307,6 +307,7 @@ std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
 std::size_t g_soak_active_segment_frames=1;
 std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
+bool g_packed_history{},g_varied_history{};
 std::uint64_t g_soak_rate_pps{};
 
 class ScheduledCausalOwner {
@@ -3328,10 +3329,12 @@ struct RetainedRouteTiming {
         "ready_gro2_pread_calls=%llu ready_gro2_bytes=%llu "
         "ready_gro2_archive_validation_ns=%llu ready_gro2_archive_hash_ns=%llu "
         "ready_gro2_cut_store_verify_ns=%llu "
+        "ready_gro2_archive_compare_bytes=%llu ready_gro2_archive_compare_ns=%llu "
         "ready_owner_submit=%lld ready_queue=%lld ready_service=%lld ready_fsync=%lld "
         "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
         "claim_gro2_archive_validation_ns=%llu claim_gro2_archive_hash_ns=%llu "
         "claim_gro2_cut_store_verify_ns=%llu "
+        "claim_gro2_archive_compare_bytes=%llu claim_gro2_archive_compare_ns=%llu "
         "claim_owner_submit=%lld claim_queue=%lld claim_service=%lld "
         "claim_fsync=%lld claim_rotation=%lld "
         "claim_rotation_seal=%lld claim_rotation_recover=%lld "
@@ -3345,6 +3348,8 @@ struct RetainedRouteTiming {
         static_cast<unsigned long long>(ready.gro2_reads.archive_validation_ns),
         static_cast<unsigned long long>(ready.gro2_reads.archive_hash_ns),
         static_cast<unsigned long long>(ready.gro2_reads.cut_store_verify_ns),
+        static_cast<unsigned long long>(ready.gro2_reads.archive_compare_bytes),
+        static_cast<unsigned long long>(ready.gro2_reads.archive_compare_ns),
         ns(ready.owner_submit_end-ready.owner_submit_start),
         ns(ready.dequeued-ready.published),
         ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
@@ -3353,6 +3358,8 @@ struct RetainedRouteTiming {
         static_cast<unsigned long long>(claim.gro2_reads.archive_validation_ns),
         static_cast<unsigned long long>(claim.gro2_reads.archive_hash_ns),
         static_cast<unsigned long long>(claim.gro2_reads.cut_store_verify_ns),
+        static_cast<unsigned long long>(claim.gro2_reads.archive_compare_bytes),
+        static_cast<unsigned long long>(claim.gro2_reads.archive_compare_ns),
         ns(claim.owner_submit_end-claim.owner_submit_start),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
         ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start),
@@ -4108,9 +4115,9 @@ strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
 
 constexpr auto kFirstSeededRoute=10'000U;
 
-void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
-                          std::ios::openmode mode=std::ios::out) {
-  std::ofstream out(path,std::ios::binary|mode);
+template<class Emit>
+void terminal_frames(std::size_t pairs,Emit emit) {
+  std::uint64_t random=0x7187fda3a28b3c91ULL;
   for (std::size_t i=0;i<pairs;++i) {
     const auto id=kFirstSeededRoute+i;
     ems::Gro2RecordV1 ready;
@@ -4120,15 +4127,32 @@ void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
     ready.fields[10]=id;
     ready.fields[11]=1;
     ready.fields[26]=0;
+    if (g_varied_history) {
+      // Exercise irregular columns without changing plan or admission IDs.
+      for (auto field:{1,2,3,4,5,13,14,15,16,17,24,25}) {
+        random^=random<<13;
+        random^=random>>7;
+        random^=random<<17;
+        ready.fields[field]=random;
+      }
+    }
     ems::Gro2RecordV1 unknown;
     unknown.kind=ems::Gro2KindV1::Unknown;
     unknown.fields[0]=id;
     for (const auto& record:{ready,unknown}) {
       const auto encoded=ems::encode_gro2(record);
       assert(encoded);
-      out.write(reinterpret_cast<const char*>(encoded->data()),encoded->size());
+      emit(*encoded);
     }
   }
+}
+
+void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
+                          std::ios::openmode mode=std::ios::out) {
+  std::ofstream out(path,std::ios::binary|mode);
+  terminal_frames(pairs,[&](const auto& bytes) {
+    out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+  });
   out.close();
   assert(out);
   const int descriptor=::open(path.c_str(),O_WRONLY|O_CLOEXEC);
@@ -4138,9 +4162,19 @@ void seed_terminal_routes(const std::filesystem::path& path,std::size_t pairs,
 execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
     const std::filesystem::path& routes,std::size_t active_segment_frames) {
   const auto directory=routes.parent_path();
-  seed_terminal_routes(routes,g_soak_history_pairs);
   std::optional<ems::Gro2WriterRetirementV1> retired;
-  {
+  if (g_packed_history) {
+    std::vector<std::uint8_t> frames;
+    frames.reserve(2*g_soak_history_pairs*ems::Gro2FrameV1{}.size());
+    terminal_frames(g_soak_history_pairs,[&](const auto& bytes) {
+      frames.insert(frames.end(),bytes.begin(),bytes.end());
+    });
+    std::array<std::uint8_t,32> digest{};
+    assert(runtime::plugin_sha256_bytes_v1(frames,digest));
+    retired=ems::publish_gro2_packed_genesis_v1(routes,frames,digest,active_segment_frames);
+    assert(retired && retired->snapshot.archive.packed_bytes);
+  } else {
+    seed_terminal_routes(routes,g_soak_history_pairs);
     ems::Gro2WalV1 writer(routes,ems::Gro2WalOpenModeV1::RecoverExisting);
     assert(writer.healthy());
     const auto prefix=ems::publish_gro2_prefix_checkpoint_v1(
@@ -4843,6 +4877,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
            bootstrap.bind_owner());
     bootstrap.stop();
 
+    if (g_packed_history) config.route->gro2_path=dir/"packed"/"routes.gro2";
     config.route->continuation=create_soak_route_history(
         config.route->gro2_path,g_soak_active_segment_frames);
     RouteRotationCounter rotation_counter(g_persistent_worker_pairs);
@@ -4907,6 +4942,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"unresolved\":%zu,\"rotations_started\":%zu,"
               "\"rotations_finished\":%zu,\"fixture_bytes\":%llu,"
               "\"active_segment_frames\":%zu,\"archive_segment_frames\":%zu,"
+              "\"packed_history_bytes\":%llu,\"varied_history\":%s,"
               "\"logical_route_offset_bytes\":%llu,"
               "\"route_frame_bytes_appended\":%llu,"
               "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
@@ -4915,6 +4951,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_archive_validation_ns\":%llu,"
               "\"gro2_archive_hash_ns\":%llu,"
               "\"gro2_cut_store_verify_ns\":%llu,"
+              "\"gro2_archive_compare_bytes\":%llu,\"gro2_archive_compare_ns\":%llu,"
               "\"manifest_commits\":%llu,"
               "\"manifest_precheck_ns\":%llu,"
               "\"manifest_encode_write_ns\":%llu,"
@@ -4936,6 +4973,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(fixture_bytes),
               continuation.retirement.snapshot.active_segment_frames,
               continuation.retirement.snapshot.archive.segment_frames,
+              static_cast<unsigned long long>(continuation.retirement.snapshot.archive.packed_bytes),
+              g_varied_history ? "true" : "false",
               static_cast<unsigned long long>(initial_logical_base+route_frame_bytes),
               static_cast<unsigned long long>(route_frame_bytes),
               static_cast<unsigned long long>(reads.pread_calls),
@@ -4945,6 +4984,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.archive_validation_ns),
               static_cast<unsigned long long>(reads.archive_hash_ns),
               static_cast<unsigned long long>(reads.cut_store_verify_ns),
+              static_cast<unsigned long long>(reads.archive_compare_bytes),
+              static_cast<unsigned long long>(reads.archive_compare_ns),
               static_cast<unsigned long long>(reads.manifest_commits),
               static_cast<unsigned long long>(reads.manifest_precheck_ns),
               static_cast<unsigned long long>(reads.manifest_encode_write_ns),
@@ -7510,8 +7551,51 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 
 int main(int argc,char** argv) {
   const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
+  if (mode=="large-archive-corruption" || mode=="packed-archive-corruption") {
+    g_packed_history=mode=="packed-archive-corruption";
+    const auto dir=std::filesystem::temp_directory_path()/
+        ("gro2-corrupt-"+std::to_string(::getpid()));
+    assert(std::filesystem::create_directory(dir));
+    const auto source=g_packed_history ? dir/"packed"/"routes" : dir/"routes";
+    g_soak_history_pairs=32768;
+    g_soak_archive_frames=1024;
+    {
+      const auto history=create_soak_route_history(source,64);
+      ems::Gro2WalV1 wal(history.retirement,ems::Gro2WalOpenModeV1::RecoverExisting);
+      assert(wal.healthy());
+      const auto replica=g_packed_history ? dir/"packed"/"archive"/"0.gro2" :
+                                          dir/"soak-archive"/"37.gro2";
+      if (g_packed_history) {
+        assert(!ems::Gro2WalV1(source,ems::Gro2WalOpenModeV1::RecoverExisting).healthy());
+        const auto id=kFirstSeededRoute+g_soak_history_pairs-1;
+        const auto evidence=wal.capture_unknown(id);
+        const auto split=ems::recover_gro2_split_unknown_v1(history.retirement.snapshot,id);
+        assert(evidence && split && evidence->unknown_offset==
+               (2*g_soak_history_pairs-1)*ems::Gro2FrameV1{}.size() &&
+               split->unknown_offset==evidence->unknown_offset &&
+               wal.append_unknown(id)==ems::Gro2UnknownStatusV1::AlreadyUnknown);
+      }
+      for (const auto& path:{replica,source}) {
+        struct stat initial_mode{};
+        assert(::stat(path.c_str(),&initial_mode)==0 && ::chmod(path.c_str(),0600)==0);
+        const int fd=::open(path.c_str(),O_RDWR|O_CLOEXEC);
+        assert(::chmod(path.c_str(),initial_mode.st_mode&0777)==0);
+        std::uint8_t original{};
+        assert(fd>=0 && ::pread(fd,&original,1,101)==1);
+        const auto altered=static_cast<std::uint8_t>(original^1U);
+        assert(::pwrite(fd,&altered,1,101)==1 && ::fsync(fd)==0);
+        assert(!wal.healthy());
+        assert(!wal.capture_unknown(kFirstSeededRoute) &&
+               wal.append_unknown(kFirstSeededRoute)==ems::Gro2UnknownStatusV1::Unavailable);
+        assert(::pwrite(fd,&original,1,101)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+        assert(wal.healthy());
+      }
+    }
+    std::filesystem::remove_all(dir);
+    return 0;
+  }
   if (mode=="owner-loop-soak") {
-    if (argc<4 || argc>6) return 2;
+    if (argc<4 || argc>7) return 2;
     std::uint64_t duration_seconds{},rate_pairs_per_second{};
     const std::string_view duration_text=argv[2],rate_text=argv[3];
     const auto duration_parse=std::from_chars(duration_text.data(),
@@ -7525,13 +7609,25 @@ int main(int argc,char** argv) {
         duration_seconds==0 || duration_seconds>3600 ||
         rate_pairs_per_second==0 || rate_pairs_per_second>100 ||
         duration_seconds*rate_pairs_per_second>5000) return 2;
-    if (argc==6) {
+    if (argc>=6) {
       const std::string_view history=argv[5];
       const auto end=history.data()+history.size();
       const auto parsed=std::from_chars(history.data(),end,g_soak_history_pairs);
       if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
           g_soak_history_pairs==0 || g_soak_history_pairs>32'768) return 2;
       g_soak_archive_frames=128;
+      if (argc==7) {
+        const std::string_view frames=argv[6];
+        if (frames=="packed" || frames=="packed-varied") {
+          g_packed_history=true;
+          g_varied_history=frames=="packed-varied";
+        } else {
+          const auto last=frames.data()+frames.size();
+          const auto geometry=std::from_chars(frames.data(),last,g_soak_archive_frames);
+          if (geometry.ec!=std::errc{} || geometry.ptr!=last ||
+              !g_soak_archive_frames || g_soak_archive_frames>16'384) return 2;
+        }
+      }
     }
     if (argc>=5) {
       const std::string_view frames=argv[4];

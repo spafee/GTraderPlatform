@@ -198,6 +198,9 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::map<SourceEventKeyV2,RawCorrectionDiskCut> raw_correction_cuts_;
   std::optional<RawCorrectionDiskCut> observed_wal_cut_;
   std::uint64_t observed_wal_fingerprint_{};
+  // A bounded reference for fresh byte comparisons. Disengaged journals
+  // continue verifying the entire file with the CRC and fingerprint.
+  std::optional<std::vector<std::uint8_t>> observed_wal_image_;
   std::map<std::uint64_t,std::array<std::uint64_t,3>>
       classified_correction_cuts_;
   std::map<std::uint64_t,std::uint64_t> complete_prefix_offsets_;

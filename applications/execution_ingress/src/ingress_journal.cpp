@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <new>
 #include <set>
 #include <string>
 #include <sys/stat.h>
@@ -161,6 +162,44 @@ std::uint32_t checksum(const std::uint8_t* bytes,std::size_t size) noexcept {
 // The framed CRC has a fixed residue for equal-length valid frames.
 // Keep an independent in-memory fingerprint alongside the protocol CRC.
 constexpr std::uint64_t kFingerprintSeed=14695981039346656037ULL;
+constexpr std::size_t kWalImageLimit=8U*1024U*1024U;
+using WalImage=std::optional<std::vector<std::uint8_t>>;
+
+// Allocate before checking an append, so updating the image after its last
+// disk check never calls the allocator. Loss of this optimization is safe
+// because every commit still maintains the independent CRC and fingerprint.
+void prepare_image_space(WalImage& image,std::size_t additional) noexcept {
+  if (!image) return;
+  if (additional>kWalImageLimit-image->size()) {
+    image.reset();
+    return;
+  }
+  const auto required=image->size()+additional;
+  if (required<=image->capacity()) return;
+  try {
+    image->reserve(std::max(required,std::min(kWalImageLimit,2*image->capacity())));
+  } catch (const std::bad_alloc&) {
+    image.reset();
+  }
+}
+
+bool matches_wal_image(int fd,const std::vector<std::uint8_t>& image) {
+  struct stat info{};
+  const auto same_size=[&] {
+    return ::fstat(fd,&info)==0 && info.st_size>=0 &&
+           static_cast<std::uint64_t>(info.st_size)==image.size();
+  };
+  if (!same_size()) return false;
+  std::array<std::uint8_t,64*1024> bytes;
+  for (std::size_t at=0;at<image.size();) {
+    const auto count=std::min(bytes.size(),image.size()-at);
+    if (!journal_read_exact_v1(fd,at,bytes.data(),count) ||
+        !std::equal(bytes.data(),bytes.data()+count,image.data()+at)) return false;
+    at+=count;
+  }
+  return same_size();
+}
+
 void update_fingerprint(std::uint64_t& fingerprint,const std::uint8_t* bytes,
                         std::size_t size) noexcept {
   for (std::size_t i=0;i<size;++i) {
@@ -798,16 +837,22 @@ bool ExecutionIngressJournal::wal_cut_matches() const {
       ::fstat(descriptor_,&info)!=0 || info.st_size<0 ||
       static_cast<std::uint64_t>(info.st_size)!=observed_wal_cut_->size)
     return false;
-  std::uint64_t fingerprint{};
-  const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size,&fingerprint);
-  return crc && *crc==observed_wal_cut_->checksum &&
-         fingerprint==observed_wal_fingerprint_ &&
-         same_file_at_path(descriptor_,path_) &&
+  if (observed_wal_image_) {
+    if (observed_wal_image_->size()!=observed_wal_cut_->size ||
+        !matches_wal_image(descriptor_,*observed_wal_image_)) return false;
+  } else {
+    std::uint64_t fingerprint{};
+    const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size,&fingerprint);
+    if (!crc || *crc!=observed_wal_cut_->checksum ||
+        fingerprint!=observed_wal_fingerprint_) return false;
+  }
+  return same_file_at_path(descriptor_,path_) &&
          ::fstat(descriptor_,&after)==0 && info.st_size==after.st_size;
 }
 
 bool ExecutionIngressJournal::advance_wal_cut(
     const std::vector<std::uint8_t>& expected_frame) {
+  prepare_image_space(observed_wal_image_,expected_frame.size());
   struct stat before{},after{};
   if (!observed_wal_cut_ || descriptor_<0 ||
       !same_file_at_path(descriptor_,path_) ||
@@ -832,6 +877,14 @@ bool ExecutionIngressJournal::advance_wal_cut(
   auto expected_fingerprint=prior_fingerprint;
   update_fingerprint(expected_fingerprint,expected_frame.data(),
                      expected_frame.size());
+  if (observed_wal_image_) {
+    // Bind the returned protocol cut to the same bytes used for subsequent
+    // exact comparisons, including when the disk changed during a read.
+    runtime::JournalCrc32V1 expected_crc;
+    expected_crc.update(*observed_wal_image_);
+    expected_crc.update(expected_frame);
+    if (!full || expected_crc.value()!=*full) return false;
+  }
   if (!full || !prior_after || *prior_after!=*prior ||
       full_fingerprint!=expected_fingerprint ||
       prior_after_fingerprint!=prior_fingerprint ||
@@ -844,6 +897,9 @@ bool ExecutionIngressJournal::advance_wal_cut(
   observed_wal_cut_=RawCorrectionDiskCut{
       static_cast<std::uint64_t>(after.st_size),*full};
   observed_wal_fingerprint_=full_fingerprint;
+  if (observed_wal_image_)
+    observed_wal_image_->insert(observed_wal_image_->end(),
+                                expected_frame.begin(),expected_frame.end());
   return true;
 }
 
@@ -1186,6 +1242,11 @@ void ExecutionIngressJournal::recover() {
   std::uint64_t cursor = 0;
   runtime::JournalCrc32V1 parsed_crc;
   auto parsed_fingerprint=kFingerprintSeed;
+  WalImage parsed_image;
+  if (file_size<=kWalImageLimit) {
+    parsed_image.emplace();
+    prepare_image_space(parsed_image,static_cast<std::size_t>(file_size));
+  }
   bool truncated_tail = false;
   bool legacy_trade_without_admission=false;
 
@@ -1209,6 +1270,8 @@ void ExecutionIngressJournal::recover() {
     const auto frame_size=static_cast<std::uint32_t>(frame.size());
     parsed_crc.update(frame);
     update_fingerprint(parsed_fingerprint,frame.data(),frame.size());
+    if (parsed_image)
+      parsed_image->insert(parsed_image->end(),frame.begin(),frame.end());
 
     if (pending_ && pending_->raw_unclassified &&
         version!=8 && version!=9) {
@@ -1483,6 +1546,7 @@ void ExecutionIngressJournal::recover() {
   }
   observed_wal_cut_=RawCorrectionDiskCut{cursor,parsed_crc.value()};
   observed_wal_fingerprint_=parsed_fingerprint;
+  observed_wal_image_=std::move(parsed_image);
   if (!wal_cut_matches()) {
     fail(JournalRecoveryStatus::IoError); return;
   }

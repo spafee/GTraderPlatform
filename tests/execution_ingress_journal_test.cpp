@@ -122,6 +122,41 @@ void test_exact_durable_report_query_is_read_only_and_fails_closed() {
   }
 }
 
+void test_wal_rechecks_recovered_and_appended_bytes() {
+  TempDirectory temp;
+  const auto path=temp.path/"exact.wal";
+  const auto other=temp.path/"alternate.wal";
+  {
+    ExecutionIngressJournal journal(path,stream),alternate(other,stream);
+    assert(journal.append(report(1,10,500)).ack==AckLevel::BusinessApplied);
+    assert(alternate.append(report(1,10,900)).ack==AckLevel::BusinessApplied);
+  }
+  const auto replacement=read_bytes(other);
+  ExecutionIngressJournal reopened(path,stream);
+  assert(reopened.healthy() && reopened.validated_wal_cut());
+  assert(reopened.append(report(2,11,501)).ack==AckLevel::BusinessApplied);
+  const auto cut=reopened.validated_wal_cut();
+  const auto bytes=read_bytes(path);
+  assert(cut && cut->first==bytes.size() && bytes.size()==2*replacement.size());
+  std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+  const auto write_at=[&](std::size_t offset,const std::uint8_t* data,std::size_t count) {
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.write(reinterpret_cast<const char*>(data),static_cast<std::streamsize>(count));
+    file.flush();
+    assert(file && std::filesystem::file_size(path)==bytes.size());
+  };
+  // Replace an old frame with a different valid record on the same inode.
+  write_at(0,replacement.data(),replacement.size());
+  assert(!reopened.observed_wal_matches_disk(*cut) && !reopened.validated_wal_cut());
+  write_at(0,bytes.data(),replacement.size());
+  assert(reopened.validated_wal_cut()==cut);
+  const auto changed=static_cast<std::uint8_t>(bytes.back()^1U);
+  write_at(bytes.size()-1,&changed,1);
+  assert(!reopened.observed_wal_matches_disk(*cut) && !reopened.validated_wal_cut());
+  write_at(bytes.size()-1,&bytes.back(),1);
+  assert(reopened.validated_wal_cut()==cut);
+}
+
 void test_durable_append_replays_once_after_restart() {
   TempDirectory temp;
   const auto path = temp.path / "ingress.wal";
@@ -1829,6 +1864,7 @@ int main() {
   test_authority_change_after_marker_stays_fail_closed();
   test_complete_raw_and_marker_corruption_fail_closed();
   test_exact_durable_report_query_is_read_only_and_fails_closed();
+  test_wal_rechecks_recovered_and_appended_bytes();
   test_durable_append_replays_once_after_restart();
   test_durable_ack_before_business_apply_is_replayed_after_restart();
   test_process_crash_after_durable_ack_replays_once();

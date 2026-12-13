@@ -3,6 +3,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <array>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -74,6 +75,29 @@ int main() {
     assert(!anchor.verifies_witnessed_ack(bad));
     second=*journal.append(record(2));
     assert(!anchor.verifies_witnessed_ack(second));
+    // Even a correctly framed older witness must still match the exact
+    // witness that became durable for this journal.
+    const auto other_path=dir/"other.gra2";
+    Grc2CausalJournalV1 other_journal(dir/"other.grc2",binding(),4);
+    Grc2TransitionAnchorV1 other(other_path,dir/"other.grc2",binding(),
+        Grc2AnchorOpenModeV1::PublishNew,*other_journal.file_identity());
+    auto alternative=record(1);
+    ++alternative.command.order_id;
+    const auto changed=other_journal.append(alternative);
+    assert(changed && other.witness_write(*changed));
+    const auto tail=other_journal.append(record(2));
+    assert(tail && other.witness_write(*tail) && other.verifies_witnessed_ack(*tail));
+    const int original=::open(anchor_path.c_str(),O_RDONLY);
+    const int replaced=::open(other_path.c_str(),O_RDWR);
+    std::array<std::uint8_t,52> replacement{},saved{};
+    assert(original>=0 && replaced>=0 &&
+           ::pread(original,replacement.data(),52,236)==52 &&
+           ::pread(replaced,saved.data(),52,236)==52 && saved!=replacement);
+    assert(::pwrite(replaced,replacement.data(),52,236)==52 && ::fsync(replaced)==0);
+    assert(!other.verifies_witnessed_ack(*tail));
+    assert(::pwrite(replaced,saved.data(),52,236)==52 && ::fsync(replaced)==0);
+    assert(::close(original)==0 && ::close(replaced)==0);
+    assert(other.verifies_witnessed_ack(*tail));
     // Crash after journal fsync, before witness/owner ACK.
   }
   {
@@ -98,9 +122,11 @@ int main() {
     const char changed=static_cast<char>(saved^1);
     assert(::pwrite(fd,&changed,1,40)==1 && ::fsync(fd)==0);
     assert(!anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    assert(!anchor.verifies_witnessed_ack(second));
     assert(::pwrite(fd,&saved,1,40)==1 && ::fsync(fd)==0);
     ::close(fd);
     assert(anchor.verifies_witnessed_ack(journal.recovered()[0]));
+    assert(anchor.verifies_witnessed_ack(second));
     const auto moved_log=dir/"commands-moved.grc2";
     std::filesystem::rename(log_path,moved_log);
     std::ofstream(log_path).close();

@@ -25,14 +25,14 @@ def run_metadata(command: list[str]) -> str:
 def git_diff_sha256() -> str:
     digest = hashlib.sha256()
     result = subprocess.run(["git", "diff", "--binary", "HEAD", "--",
-                             "CMakeLists.txt", "applications", "tests", "tools"],
+                             "CMakeLists.txt", "applications", "runtime", "tests", "tools"],
                             capture_output=True, check=False)
     digest.update(result.stdout)
     untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"],
                                capture_output=True, check=False)
     for name in sorted(filter(None, untracked.stdout.decode().split("\0"))):
         if not (name == "CMakeLists.txt" or name.startswith(
-                ("applications/", "tests/", "tools/"))):
+                ("applications/", "runtime/", "tests/", "tools/"))):
             continue
         if "__pycache__" in Path(name).parts or name.endswith(".pyc"):
             continue
@@ -110,10 +110,11 @@ def process_disk_io_bytes(pid: int) -> tuple[int, int] | None:
         return None
 
 
-LAYER_KEYS = ("gro2_archive_validation_ns", "gro2_archive_hash_ns",
-                        "gro2_cut_store_verify_ns", "ready_queue_ns", "claim_queue_ns",
-                        "ready_owner_submit_ns", "claim_owner_submit_ns",
-                        "ready_fsync_ns", "claim_fsync_ns")
+LAYER_KEYS = ("gro2_archive_compare_bytes", "gro2_archive_compare_ns",
+              "gro2_archive_validation_ns", "gro2_archive_hash_ns",
+              "gro2_cut_store_verify_ns", "ready_queue_ns", "claim_queue_ns",
+              "ready_owner_submit_ns", "claim_owner_submit_ns",
+              "ready_fsync_ns", "claim_fsync_ns")
 
 
 MANIFEST_PHASES = ("manifest_precheck_ns", "manifest_encode_write_ns",
@@ -145,27 +146,44 @@ def manifest_summary(samples: list[dict]) -> dict:
     return result
 
 
-def validate_history_layers(sample: dict) -> None:
+def validate_history_layers(sample: dict, minimum_bytes: int = 1) -> None:
     for key in LAYER_KEYS:
         value = sample.get(key)
         if type(value) is not int or value < 0:
             raise RuntimeError(f"missing or invalid history timing: {key}")
-    if sample["gro2_archive_hash_ns"] > sample["gro2_archive_validation_ns"]:
+    elapsed = sample["gro2_archive_compare_ns"]
+    compared = sample["gro2_archive_compare_bytes"]
+    if bool(compared) != bool(elapsed) or (
+            not sample["gro2_archive_hash_ns"] and compared < minimum_bytes):
+        raise RuntimeError("incomplete archive comparison evidence")
+    if elapsed + sample["gro2_archive_hash_ns"] > sample["gro2_archive_validation_ns"]:
         raise RuntimeError("hash exceeds inclusive archive time")
 
 
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
               interval: float, storage_cap: int, revision: str,
               build_type: str, active_segment_frames: int | None = None,
-              history_pairs: int | None = None) -> dict[str, object]:
+              history_pairs: int | None = None,
+              archive_segment_frames: int | None = None,
+              history_format: str = "frames") -> dict[str, object]:
+    if history_format not in ("frames", "packed", "packed-varied"):
+        raise ValueError("invalid history format")
+    packed = history_format != "frames"
+    if packed and (not history_pairs or archive_segment_frames is not None):
+        raise ValueError("packed genesis requires history and fixes its own archive geometry")
     expected_pairs = duration * rate
     frames = 1 if active_segment_frames is None else active_segment_frames
     command = [str(binary), "owner-loop-soak", str(duration), str(rate)]
-    archive_frames = 1 if history_pairs is None else 128
+    archive_frames = 1 if history_pairs is None else (archive_segment_frames or 128)
     if active_segment_frames is not None or history_pairs is not None:
         command.append(str(frames))
     if history_pairs is not None:
         command.append(str(history_pairs))
+        if packed:
+            archive_frames = history_pairs * 2
+            command.append(history_format)
+        elif archive_segment_frames is not None:
+            command.append(str(archive_segment_frames))
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, bufsize=1)
     assert proc.stdout is not None and proc.stderr is not None
@@ -251,9 +269,21 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     def latency_quantile(key: str, quantile: float) -> int | None:
         values = [int(sample[key]) for sample in route_samples]
         return nearest_rank(values, quantile) if values else None
+    encoded = route_samples[0].get("packed_history_bytes", 0)
+    if type(encoded) is not int or (not 0 < encoded <= 32*1024*1024 if packed else encoded != 0):
+        raise RuntimeError("unexpected packed history length")
     for sample in route_samples:
+        if (sample.get("packed_history_bytes", 0) != encoded or
+                sample.get("varied_history", False) is not (history_format == "packed-varied") or
+                sample["gro2_frame_bytes"] != 404):
+            raise RuntimeError("inconsistent GRO2 archive format")
         if history_pairs is not None:
-            validate_history_layers(sample)
+            physical = encoded or history_pairs * 808
+            validate_history_layers(sample, physical)
+            compared = sample["gro2_archive_compare_bytes"]
+            if (compared % physical or compared > sample["gro2_archive_bytes_read"] or
+                    compared > sample["gro2_bytes_read"] or (packed and not compared)):
+                raise RuntimeError("incomplete GRO2 prefix reads")
         pair = int(sample["completed_pairs"])
         expected_rotations = (2 * pair - 1) // frames
         if (int(sample.get("active_segment_frames", 1)) != frames or
@@ -287,14 +317,22 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     report = {
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
+        "history_format": history_format,
+        "packed_bytes_per_copy": encoded or None,
+        "completed_per_second": 1000*expected_pairs/max(1, int(route_samples[-1]["elapsed_ms"])),
+        "completed_in_offer_window": sum(s["elapsed_ms"] <= duration*1000 for s in route_samples),
+        "peak_intercompletion_ms": max([int(route_samples[0]["elapsed_ms"])] + [
+            b["elapsed_ms"] - a["elapsed_ms"] for a, b in zip(route_samples, route_samples[1:])]),
         "manifest_publication": manifest_summary(route_samples),
         "layer_latency_ns": {
             key: {label: latency_quantile(key, q)
                   for label, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}
             for key in LAYER_KEYS
-            if all(key in sample for sample in route_samples)
+            if key.endswith("_ns") and all(key in sample for sample in route_samples)
         },
-        "archive_hash_scope": "included in archive validation time",
+        "archive_compare_bytes_total": sum(s["gro2_archive_compare_bytes"] for s in route_samples)
+            if all("gro2_archive_compare_bytes" in s for s in route_samples) else None,
+        "archive_hash_scope": "hash and compare included in summed file validation times",
         "offered_rate_pairs_per_second": rate,
         "expected_and_completed_pairs": expected_pairs,
         "active_segment_frames": frames,
@@ -417,7 +455,10 @@ def main() -> int:
     parser.add_argument("--rate", required=True, type=int,
                         help="fixed offered route pairs per second")
     parser.add_argument("--history-pairs", type=int,
-                        help="seed 1..32768 Ready/Unknown pairs with 128-frame archives")
+                        help="seed 1..32768 Ready/Unknown pairs (default 128 frames per archive)")
+    parser.add_argument("--archive-segment-frames", type=int)
+    parser.add_argument("--history-format", choices=("frames", "packed", "packed-varied"),
+                        default="frames", help="packed-varied varies 12 synthetic Ready fields")
     parser.add_argument("--active-segment-frames", type=int,
                         help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)
@@ -427,8 +468,14 @@ def main() -> int:
     args = parser.parse_args()
     if args.active_segment_frames is not None and not 1 <= args.active_segment_frames <= 16_384:
         parser.error("active segment frames must be in 1..16384")
+    if args.archive_segment_frames is not None and (
+            args.history_pairs is None or not 1 <= args.archive_segment_frames <= 16384):
+        parser.error("archive frames require explicit history and must be in 1..16384")
     if args.history_pairs is not None and not 1 <= args.history_pairs <= 32768:
         parser.error("history pairs must be in 1..32768")
+    if args.history_format != "frames" and (
+            not args.history_pairs or args.archive_segment_frames is not None):
+        parser.error("packed history requires --history-pairs and no --archive-segment-frames")
     binary = args.binary.resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if (len(args.durations) != 2 or args.durations[0] <= 0 or
@@ -438,7 +485,8 @@ def main() -> int:
         parser.error("need increasing positive durations, rate in 1..100, and positive bounds")
     reports = [run_trial(binary, args.output_dir, duration, args.rate,
                          args.sample_interval, args.storage_cap_bytes,
-                         args.revision, args.build_type, args.active_segment_frames, args.history_pairs)
+                         args.revision, args.build_type, args.active_segment_frames, args.history_pairs,
+                         args.archive_segment_frames, args.history_format)
                for duration in args.durations]
     for report in reports:
         first, second = report["rss_first_half_median_bytes"], report["rss_second_half_median_bytes"]

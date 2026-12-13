@@ -1,6 +1,6 @@
 #include <gtrader/ems/gro2_frame_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
-#include <array>
 #include <bit>
 #include <cstddef>
 
@@ -8,17 +8,6 @@ namespace gtrader::ems {
 namespace {
 constexpr std::uint32_t kCommit=0x434f4d54U;
 constexpr std::size_t kPayloadEnd=396;
-// One byte of reflected IEEE CRC-32 using the persisted GRO2 polynomial.
-constexpr auto kCrc32Byte=[] {
-  std::array<std::uint32_t,256> table{};
-  for (std::uint32_t entry=0;entry<table.size();++entry) {
-    auto value=entry;
-    for (int bit=0;bit<8;++bit)
-      value=(value>>1U)^(0xedb88320U&(0U-(value&1U)));
-    table[entry]=value;
-  }
-  return table;
-}();
 
 void put(Gro2FrameV1& frame,std::size_t& at,std::uint64_t value,
          unsigned width) noexcept {
@@ -30,12 +19,6 @@ std::uint64_t get(std::span<const std::uint8_t> frame,std::size_t& at,
   std::uint64_t value{};
   for (unsigned i=0;i<width;++i) value=(value<<8)|frame[at++];
   return value;
-}
-std::uint32_t crc32(std::span<const std::uint8_t> bytes) noexcept {
-  std::uint32_t value=0xffffffffU;
-  for (const auto byte:bytes)
-    value=(value>>8U)^kCrc32Byte[(value^byte)&0xffU];
-  return ~value;
 }
 bool valid(const Gro2RecordV1& record) noexcept {
   const auto& f=record.fields;
@@ -83,7 +66,7 @@ std::optional<Gro2FrameV1> encode_gro2(
   put(frame,at,record.version,2);
   put(frame,at,static_cast<std::uint16_t>(record.kind),2);
   for (const auto field:record.fields) put(frame,at,field,8);
-  put(frame,at,crc32(std::span(frame.data(),kPayloadEnd)),4);
+  put(frame,at,runtime::journal_crc32_v1(std::span(frame.data(),kPayloadEnd)),4);
   put(frame,at,kCommit,4);
   return frame;
 }
@@ -106,7 +89,7 @@ std::optional<Gro2RecordV1> decode_gro2(
   for (auto& field:record.fields) field=get(frame,at,8);
   const auto checksum=get(frame,at,4);
   const auto marker=get(frame,at,4);
-  if (at!=frame.size() || checksum!=crc32(frame.first(kPayloadEnd)) ||
+  if (at!=frame.size() || checksum!=runtime::journal_crc32_v1(frame.first(kPayloadEnd)) ||
       marker!=kCommit || !valid(record)) return std::nullopt;
   return record;
 }
