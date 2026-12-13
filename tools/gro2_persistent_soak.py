@@ -110,6 +110,21 @@ def process_disk_io_bytes(pid: int) -> tuple[int, int] | None:
         return None
 
 
+LAYER_KEYS = ("gro2_archive_validation_ns", "gro2_archive_hash_ns",
+                        "gro2_cut_store_verify_ns", "ready_queue_ns", "claim_queue_ns",
+                        "ready_owner_submit_ns", "claim_owner_submit_ns",
+                        "ready_fsync_ns", "claim_fsync_ns")
+
+
+def validate_history_layers(sample: dict) -> None:
+    for key in LAYER_KEYS:
+        value = sample.get(key)
+        if type(value) is not int or value < 0:
+            raise RuntimeError(f"missing or invalid history timing: {key}")
+    if sample["gro2_archive_hash_ns"] > sample["gro2_archive_validation_ns"]:
+        raise RuntimeError("hash exceeds inclusive archive time")
+
+
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
               interval: float, storage_cap: int, revision: str,
               build_type: str, active_segment_frames: int | None = None,
@@ -208,6 +223,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         values = [int(sample[key]) for sample in route_samples]
         return nearest_rank(values, quantile) if values else None
     for sample in route_samples:
+        if history_pairs is not None:
+            validate_history_layers(sample)
         pair = int(sample["completed_pairs"])
         expected_rotations = (2 * pair - 1) // frames
         if (int(sample.get("active_segment_frames", 1)) != frames or
@@ -244,10 +261,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "layer_latency_ns": {
             key: {label: latency_quantile(key, q)
                   for label, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}
-            for key in ("gro2_archive_validation_ns", "gro2_archive_hash_ns",
-                        "gro2_cut_store_verify_ns", "ready_queue_ns", "claim_queue_ns",
-                        "ready_owner_submit_ns", "claim_owner_submit_ns",
-                        "ready_fsync_ns", "claim_fsync_ns")
+            for key in LAYER_KEYS
             if all(key in sample for sample in route_samples)
         },
         "archive_hash_scope": "included in archive validation time",

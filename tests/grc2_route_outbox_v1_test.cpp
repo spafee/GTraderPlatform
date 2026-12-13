@@ -307,7 +307,7 @@ std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
 std::size_t g_soak_active_segment_frames=1;
 std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
-std::uint64_t g_soak_interval_ms{};
+std::uint64_t g_soak_rate_pps{};
 
 class ScheduledCausalOwner {
   using SchedulerStatus=runtime::PartitionSchedulerStatusV1;
@@ -482,9 +482,9 @@ void owner_causal_execution_flow(
         static_cast<long long>(workload_epoch_ms));
     std::fflush(stdout);
     for (std::size_t index=0;index<batched_commands.size();++index) {
-      if (g_soak_interval_ms!=0)
+      if (g_soak_rate_pps!=0)
         std::this_thread::sleep_until(workload_started+
-            std::chrono::milliseconds(g_soak_interval_ms*index));
+            std::chrono::nanoseconds(1'000'000'000ULL*index/g_soak_rate_pps));
       ems::reset_gro2_read_metrics_v1();
       ems::reset_gro2_write_metrics_v1();
       auto command=batched_commands[index];
@@ -7248,7 +7248,7 @@ int main(int argc,char** argv) {
     }
     g_persistent_worker_pairs=static_cast<std::size_t>(
         duration_seconds*rate_pairs_per_second);
-    g_soak_interval_ms=1000/rate_pairs_per_second;
+    g_soak_rate_pps=rate_pairs_per_second;
     worker_economic_route_flow(WorkerFlow::OwnerBatched);
     return 0;
   }
