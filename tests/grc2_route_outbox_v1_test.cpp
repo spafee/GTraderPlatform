@@ -274,7 +274,7 @@ enum class WorkerFlow {
   Manual,OwnerSuccess,OwnerRecovery,OwnerLive,OwnerLiveRecovery,OwnerLiveRecoveryReplaced,
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
   OwnerHostedExecutionFaultWithoutReport,OwnerGroupLoad,OwnerGroupLoadPaused,
-  OwnerGroupProcessCrash,OwnerGroup,OwnerGroupRestart,
+  OwnerGroupProcessCrash,OwnerGroupProcessCrashLoad,OwnerGroup,OwnerGroupRestart,
   OwnerBatched,
   OwnerGroupExecutionRecovery,OwnerGroupDurableRouteBackpressure,
   OwnerGroupDualExecution,
@@ -895,8 +895,10 @@ public:
 
 struct HostGroupCrashCut {
   static constexpr std::uint8_t kWitness=0x6b;
+  static constexpr std::size_t kLoadQuoteRecords=256;
   int writer;
-  std::atomic<bool> second_quote_recorded{};
+  std::size_t quote_records_before_crash{2};
+  std::atomic<bool> quote_load_recorded{};
 };
 
 struct HostGroupStrategyRestart {
@@ -2093,8 +2095,11 @@ void owner_group_cross_domain_flow(
             owner.first_intent=done->decision.intent->intent_id;
             owner.recorded.store(1,std::memory_order_release);
           } else if (owner.crash) {
-            assert(owner.completions==2 && done->durability==Durability::Recorded);
-            owner.crash->second_quote_recorded.store(true,std::memory_order_release);
+            assert(owner.completions<=owner.crash->quote_records_before_crash &&
+                   done->durability==Durability::Recorded);
+            owner.recorded.store(owner.completions,std::memory_order_release);
+            if (owner.completions==owner.crash->quote_records_before_crash)
+              owner.crash->quote_load_recorded.store(true,std::memory_order_release);
           } else if (owner.recovery_quote_count) {
             assert(owner.completions<=owner.recovery_quote_count && done->durability==Durability::Recorded);
             owner.recorded.store(owner.completions,std::memory_order_release);
@@ -2390,7 +2395,24 @@ void owner_group_cross_domain_flow(
     assert(submit_execution(commands.back())==Submit::Accepted);
     await(execution.execution_pending);
     assert(submit_quote(next_quote,106)==Submit::Accepted);
-    await(crash->second_quote_recorded);
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (peer.recorded.load(std::memory_order_acquire)==2) return true;
+      return {};
+    }));
+    for (std::size_t record=3;record<=crash->quote_records_before_crash;++record) {
+      ++next_quote.sequence;
+      ++next_quote.exchange_time_ns;
+      ++next_quote.receive_time_ns;
+      assert(submit_quote(next_quote,104+next_quote.sequence)==Submit::Accepted);
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        if (peer.recorded.load(std::memory_order_acquire)==record) return true;
+        return {};
+      }));
+    }
+    await(crash->quote_load_recorded);
+    assert(peer.completions==crash->quote_records_before_crash);
+    std::fprintf(stderr,"crash witness strategy_records=%zu requested=%zu\n",
+        peer.completions,crash->quote_records_before_crash);
     // Notify the parent while the group is live and storage still holds command two.
     // The controller blocks here until SIGKILL. There is no shutdown or drain.
     assert(pause.observed.load(std::memory_order_acquire));
@@ -4292,11 +4314,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       scenario==WorkerFlow::OwnerGroupLoadPaused || owner_group_durable_backpressure;
   const bool owner_group_load=owner_group_load_paused || scenario==WorkerFlow::OwnerGroupLoad;
   const bool owner_group_crash=scenario==WorkerFlow::OwnerGroupProcessCrash;
+  const bool owner_group_crash_load=scenario==WorkerFlow::OwnerGroupProcessCrashLoad;
   const bool hosted=scenario==WorkerFlow::OwnerHosted || early_producer ||
                     hosted_backpressure || execution_fault;
   const bool owner_group_restart=scenario==WorkerFlow::OwnerGroupRestart;
   const bool owner_group_execution_recovery=scenario==WorkerFlow::OwnerGroupExecutionRecovery;
-  const bool owner_group=owner_group_load || owner_group_crash || owner_group_restart ||
+  const bool owner_group=owner_group_load || owner_group_crash || owner_group_crash_load ||
+      owner_group_restart ||
       owner_group_execution_recovery || dual_execution || scenario==WorkerFlow::OwnerGroup;
   ems::GatewayClaimQueueV1 claims(1);
   std::atomic<bool> pause_gateway_consumer{owner_group_durable_backpressure};
@@ -4583,6 +4607,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   if (owner_group) {
     auto peer_config=writer_config;
     peer_config.source.partition=8;
+    if (owner_group_crash_load)
+      peer_config.max_sequence=HostGroupCrashCut::kLoadQuoteRecords;
     if (owner_group_load) peer_config.max_sequence=test::HostGroupLoad::kHotCount;
     auto cold_config=peer_config;
     cold_config.source.partition=9;
@@ -4653,7 +4679,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         execute_group(nullptr);
       }
     };
-    if (owner_group_crash) {
+    if (owner_group_crash || owner_group_crash_load) {
       // Setup workers are stopped above. The child creates all Host workers
       // after the fork and holds the writer endpoints until the parent kills it.
       int witness_pipe[2]{};
@@ -4662,7 +4688,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(child>=0);
       if (child==0) {
         assert(::close(witness_pipe[0])==0);
-        HostGroupCrashCut cut{witness_pipe[1]};
+        HostGroupCrashCut cut{witness_pipe[1],owner_group_crash_load ?
+            HostGroupCrashCut::kLoadQuoteRecords : 2};
         run_owners(&cut);
         ::_exit(2);
       }
@@ -4677,6 +4704,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           config.route->reference_path,strategy_sim::DecisionJournalOpenModeV1::RecoverExisting,
           reference_cut);
       const auto records=reopened.verified_prefix();
+      if (!records || records->size()!=expected)
+        std::fprintf(stderr,"quote recovery mismatch path=%s status=%u size=%zu expected=%zu\n",
+            path.c_str(),static_cast<unsigned>(reopened.status()),
+            records ? records->size() : 0,expected);
       assert(records && records->size()==expected);
       const auto bytes=std::filesystem::file_size(path);
       auto next=quote;
@@ -4684,7 +4715,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       for (std::size_t i=0;i<expected;++i) {
         const auto& saved=(*records)[i];
         assert(saved.quote==next && saved.evaluation_time_ns==105+i);
-        if (owner_group_crash) {
+        if (owner_group_crash || owner_group_crash_load) {
           using Decision=strategy_sim::QuoteDecisionStatusV1;
           const auto replay=reopened.evaluate(next,105+i);
           assert(replay.status==(saved.decision.intent ? Decision::ReplayCandidate :
@@ -4707,8 +4738,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       check_quote_prefix(cold_path,cold_config,test::HostGroupLoad::kColdCount);
     } else if (owner_group_execution_recovery) {
       check_quote_prefix(peer_path,peer_config,group_recovery_quote_count(retained_continuation));
-    } else if (owner_group_crash || owner_group_restart) {
-      check_quote_prefix(peer_path,peer_config,2);
+    } else if (owner_group_crash || owner_group_crash_load || owner_group_restart) {
+      check_quote_prefix(peer_path,peer_config,owner_group_crash_load ?
+          HostGroupCrashCut::kLoadQuoteRecords : 2);
     } else {
       const strategy_sim::DurableQuoteDecisionV1 reopened(peer_path,peer_config,
           config.route->reference_path,
@@ -4718,11 +4750,15 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
              records->front().evaluation_time_ns==105 &&
              records->front().decision.intent);
     }
-    const auto replay_commands=(owner_group_load || owner_group_crash || owner_group_restart) ?
+    const auto replay_commands=(owner_group_load || owner_group_crash ||
+        owner_group_crash_load || owner_group_restart) ?
         std::span<const CausalSimulationCommandV1>(commands) : std::span<const CausalSimulationCommandV1>{};
     const auto read_routes=[&] { return read_fixture_bytes(config.route->gro2_path); };
-    const auto routes_before=owner_group_crash ? read_routes() : std::vector<char>{};
-    if (owner_group_crash) {
+    const auto routes_before=(owner_group_crash || owner_group_crash_load) ?
+        read_routes() : std::vector<char>{};
+    const auto quotes_before=owner_group_crash_load ?
+        read_fixture_bytes(peer_path) : std::vector<char>{};
+    if (owner_group_crash || owner_group_crash_load) {
       assert(!routes_before.empty());
       const auto resumed=recover_settlement_snapshot(config,registry,*manifest,2,
           replay_commands,2,4,false,{},RestartCommandCut::SecondPending);
@@ -4774,7 +4810,17 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                                        fill.route.gro2,fresh.route.gro2);
       }
     }
-    if (owner_group_crash) assert(read_routes()==routes_before);
+    if (owner_group_crash || owner_group_crash_load)
+      assert(read_routes()==routes_before);
+    if (owner_group_crash_load) {
+      assert(!quotes_before.empty() && read_fixture_bytes(peer_path)==quotes_before &&
+             !routes_before.empty() && recovered->fills().size()==1);
+      std::fprintf(stderr,
+          "issue322_crash_under_load quote_records=%zu quote_journal_bytes=%zu "
+          "route_journal_bytes=%zu recovered_fills=%zu\n",
+          HostGroupCrashCut::kLoadQuoteRecords,quotes_before.size(),
+          read_routes().size(),recovered->fills().size());
+    }
     std::filesystem::remove_all(dir);
     return;
   }
@@ -7151,6 +7197,8 @@ int main(int argc,char** argv) {
           false,{},{},{},true);
     } else if (scenario=="owner-loop-group-process-crash") {
       worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrash);
+    } else if (scenario=="owner-loop-group-process-crash-under-load") {
+      worker_economic_route_flow(WorkerFlow::OwnerGroupProcessCrashLoad);
     } else if (scenario=="owner-loop-group-load" || scenario=="owner-loop-group-load-paused") {
       worker_economic_route_flow(scenario=="owner-loop-group-load" ?
           WorkerFlow::OwnerGroupLoad : WorkerFlow::OwnerGroupLoadPaused);
