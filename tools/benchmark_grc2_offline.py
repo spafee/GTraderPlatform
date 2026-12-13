@@ -42,19 +42,40 @@ RETAINED_ROUTE_HISTORY_FIELDS = (
 )
 RETAINED_ROUTE_HISTORY_METRIC_FIELDS = (
     "ready_gro2_pread_calls", "ready_gro2_bytes",
-    "claim_gro2_pread_calls", "claim_gro2_bytes", "fixture_maxrss_bytes",
+    "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
+    "ready_gro2_cut_store_verify_ns", "claim_gro2_pread_calls",
+    "claim_gro2_bytes", "claim_gro2_archive_validation_ns",
+    "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns",
+    "fixture_maxrss_bytes",
 )
-RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
-    r"grc2_retained_route_history_ns seed_pairs=(\d+) archive_segment_frames=(\d+)"
-    r" retained_history_bytes=(\d+) retained_archive_segments=(\d+)"
-    r" fixture_maxrss_bytes=(\d+)"
-    r" ready_gro2_pread_calls=(\d+) ready_gro2_bytes=(\d+)"
-    r" ready_owner_submit=(\d+) ready_queue=(\d+) ready_service=(\d+) ready_fsync=(\d+)"
-    r" claim_gro2_pread_calls=(\d+) claim_gro2_bytes=(\d+)"
-    r" claim_owner_submit=(\d+) claim_queue=(\d+) claim_service=(\d+)"
-    r" claim_fsync=(\d+) claim_rotation=(\d+)"
-    r" claim_rotation_seal=(\d+) claim_rotation_recover=(\d+)"
-    r" claim_rotation_finalize=(\d+)"
+RETAINED_SAMPLE_KEYS = (
+    "seed_pairs",
+    "archive_segment_frames",
+    "retained_history_bytes",
+    "retained_archive_segments",
+    "fixture_maxrss_bytes",
+    "ready_gro2_pread_calls",
+    "ready_gro2_bytes",
+    "ready_gro2_archive_validation_ns",
+    "ready_gro2_archive_hash_ns",
+    "ready_gro2_cut_store_verify_ns",
+    "ready_owner_submit",
+    "ready_queue",
+    "ready_service",
+    "ready_fsync",
+    "claim_gro2_pread_calls",
+    "claim_gro2_bytes",
+    "claim_gro2_archive_validation_ns",
+    "claim_gro2_archive_hash_ns",
+    "claim_gro2_cut_store_verify_ns",
+    "claim_owner_submit",
+    "claim_queue",
+    "claim_service",
+    "claim_fsync",
+    "claim_rotation",
+    "claim_rotation_seal",
+    "claim_rotation_recover",
+    "claim_rotation_finalize",
 )
 RISK_PHASES = {
     "fill": (
@@ -103,55 +124,69 @@ def parse_route_history_sample(stderr: str, expected_pairs: int) -> dict[str, in
     return sample
 
 
+def parse_archived_retained_sample(
+    stderr: str, expected_pairs: int, expected_archive_frames: int,
+) -> tuple[str, dict[str, int]]:
+    """Import either historical v5 layout without fabricating absent timings."""
+    fields = RETAINED_SAMPLE_KEYS
+    costs = {key for key in fields if key.endswith(("_validation_ns", "_hash_ns", "_verify_ns"))}
+    phases = {key for key in fields if key.startswith("claim_rotation_")}
+    for layout, omitted in (("v5-rotation", costs), ("v5-cost", phases), ("v6", set())):
+        keys = [key for key in fields if key not in omitted]
+        pattern = "grc2_retained_route_history_ns" + "".join(
+            rf" {key}=(\d+)" for key in keys)
+        match = re.fullmatch(pattern, stderr.strip())
+        if match:
+            data = dict(zip(keys, map(int, match.groups())))
+            if (data.pop("seed_pairs") != expected_pairs or
+                    data.pop("archive_segment_frames") != expected_archive_frames):
+                raise ValueError("unexpected retained sample geometry")
+            _validate_retained_sample(data, expected_pairs, expected_archive_frames)
+            return layout, data
+    raise ValueError("unknown retained sample layout")
+
+
 def parse_retained_route_history_sample(
     stderr: str, expected_pairs: int, expected_archive_frames: int,
 ) -> dict[str, int]:
-    match = RETAINED_ROUTE_HISTORY_SAMPLE.fullmatch(stderr.strip())
-    if (match is None or int(match[1]) != expected_pairs
-            or int(match[2]) != expected_archive_frames):
-        raise ValueError("expected one retained route sample for the requested geometry")
+    layout, sample = parse_archived_retained_sample(stderr, expected_pairs, expected_archive_frames)
+    if layout != "v6":
+        raise ValueError("current fixture must emit all retained route timing fields")
+    return sample
+
+
+def _validate_retained_sample(sample: dict[str, int], expected_pairs: int,
+                              expected_archive_frames: int) -> None:
     history_frames = 2 * expected_pairs + 2
     expected_bytes = history_frames * 404
     expected_segments = (history_frames - 1) // expected_archive_frames + 1
-    sample = {
-        "retained_history_bytes": int(match[3]),
-        "retained_archive_segments": int(match[4]),
-        "fixture_maxrss_bytes": int(match[5]),
-        "ready_gro2_pread_calls": int(match[6]),
-        "ready_gro2_bytes": int(match[7]),
-        "claim_gro2_pread_calls": int(match[12]),
-        "claim_gro2_bytes": int(match[13]),
-    }
+    for side in ("ready", "claim"):
+        prefix = side + "_gro2_archive_"
+        if prefix + "hash_ns" in sample and (
+                sample[prefix + "hash_ns"] > sample[prefix + "validation_ns"]):
+            raise ValueError("archive hash time exceeds inclusive validation")
     if (sample["retained_history_bytes"] != expected_bytes or
             sample["retained_archive_segments"] != expected_segments):
         raise ValueError("retained history bytes or segment count do not match the request")
     if (sample["ready_gro2_bytes"] < expected_bytes or
             sample["claim_gro2_bytes"] < expected_bytes):
         raise ValueError("Ready and Claim reads must cover the retained history prefix")
-    sample.update({
-        "ready_owner_submit": int(match[8]), "ready_queue": int(match[9]),
-        "ready_service": int(match[10]), "ready_fsync": int(match[11]),
-        "claim_owner_submit": int(match[14]), "claim_queue": int(match[15]),
-        "claim_service": int(match[16]), "claim_fsync": int(match[17]),
-        "claim_rotation": int(match[18]),
-        "claim_rotation_seal": int(match[19]),
-        "claim_rotation_recover": int(match[20]),
-        "claim_rotation_finalize": int(match[21]),
-    })
+    if "claim_rotation_seal" in sample:
+        phases = [sample["claim_rotation_" + phase] for phase in ("seal", "recover", "finalize")]
+        if min(phases) <= 0 or sum(phases) != sample["claim_rotation"]:
+            raise ValueError("rotation phases must sum to total rotation time")
     if (sample["fixture_maxrss_bytes"] <= 0
             or sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
             or sample["claim_gro2_pread_calls"] <= 0 or sample["claim_gro2_bytes"] <= 0
+            or any(sample[field] <= 0 for field in (
+                "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
+                "ready_gro2_cut_store_verify_ns", "claim_gro2_archive_validation_ns",
+                "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns") if field in sample)
             or sample["ready_owner_submit"] <= 0 or sample["claim_owner_submit"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
-            or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]
-            or min(sample[field] for field in (
-                "claim_rotation_seal", "claim_rotation_recover", "claim_rotation_finalize")) <= 0
-            or sum(sample[field] for field in (
-                "claim_rotation_seal", "claim_rotation_recover", "claim_rotation_finalize"
-            )) != sample["claim_rotation"]):
+            or sample["claim_fsync"] + sample["claim_rotation"] > sample["claim_service"]):
         raise ValueError("append fsync and rotation must fit within worker service")
-    return sample
 
 
 def parse_risk_sample(stderr: str, scenario: str) -> dict[str, int]:
@@ -341,7 +376,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         report["samples"] = samples
         del report["samples_ns"]
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v5",
+            schema="gtrader-grc2-retained-route-history-benchmark-v6",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,

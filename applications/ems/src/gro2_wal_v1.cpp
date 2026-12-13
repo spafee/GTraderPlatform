@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <fcntl.h>
 #include <limits>
@@ -40,6 +41,9 @@ std::atomic<std::uint64_t> gro2_pread_calls{};
 std::atomic<std::uint64_t> gro2_bytes_returned{};
 std::atomic<std::uint64_t> gro2_archive_bytes_returned{};
 std::atomic<std::uint64_t> gro2_cut_store_bytes_returned{};
+std::atomic<std::uint64_t> gro2_archive_validation_ns{};
+std::atomic<std::uint64_t> gro2_archive_hash_ns{};
+std::atomic<std::uint64_t> gro2_cut_store_verify_ns{};
 std::atomic<bool> gro2_write_metrics_enabled{};
 std::atomic<std::uint64_t> gro2_write_calls{};
 std::atomic<std::uint64_t> gro2_bytes_written{};
@@ -294,6 +298,11 @@ template<class CheckBytes>
 bool read_archive_file(int directory,const char* name,
     const Gro2ArchiveFileIdV1& expected,std::span<std::uint8_t> buffer,
     struct stat& snapshot,CheckBytes check_bytes) {
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+  const auto validation_start=measure ? std::chrono::steady_clock::now() :
+                                        std::chrono::steady_clock::time_point{};
+#endif
   const ScopedDescriptor file(::openat(directory,name,
       O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
   const auto fd=file.get();
@@ -307,6 +316,12 @@ bool read_archive_file(int directory,const char* name,
          ::fstat(fd,&snapshot)==0 && same_snapshot(before,snapshot) &&
          archive_entry_matches(directory,name,snapshot);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measure) {
+    const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-validation_start).count();
+    if (elapsed>0) gro2_archive_validation_ns.fetch_add(
+        static_cast<std::uint64_t>(elapsed),std::memory_order_relaxed);
+  }
   // Count only complete, validated archive reads. Failed/partial reads are
   // deliberately excluded from this diagnostic counter.
   if (valid && gro2_read_metrics_enabled.load(std::memory_order_relaxed))
@@ -441,6 +456,9 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_bytes_returned.store(0,std::memory_order_relaxed);
   gro2_archive_bytes_returned.store(0,std::memory_order_relaxed);
   gro2_cut_store_bytes_returned.store(0,std::memory_order_relaxed);
+  gro2_archive_validation_ns.store(0,std::memory_order_relaxed);
+  gro2_archive_hash_ns.store(0,std::memory_order_relaxed);
+  gro2_cut_store_verify_ns.store(0,std::memory_order_relaxed);
   gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
@@ -449,7 +467,10 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
   return {gro2_pread_calls.load(std::memory_order_relaxed),
           gro2_bytes_returned.load(std::memory_order_relaxed),
           gro2_archive_bytes_returned.load(std::memory_order_relaxed),
-          gro2_cut_store_bytes_returned.load(std::memory_order_relaxed)};
+          gro2_cut_store_bytes_returned.load(std::memory_order_relaxed),
+          gro2_archive_validation_ns.load(std::memory_order_relaxed),
+          gro2_archive_hash_ns.load(std::memory_order_relaxed),
+          gro2_cut_store_verify_ns.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -627,8 +648,24 @@ Gro2ContinuationCutStoreV1::~Gro2ContinuationCutStoreV1() {
 }
 
 bool Gro2ContinuationCutStoreV1::bytes_match() const noexcept {
-  return owner_pid_==::getpid() && !runtime::HotPathIoScopeV1::active() && !failed_ &&
-         custodied_file_matches(descriptor_,receipt_.path,receipt_.file,bytes_,true);
+  if (owner_pid_!=::getpid() || runtime::HotPathIoScopeV1::active() || failed_)
+    return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+  const auto started=measure ? std::chrono::steady_clock::now() :
+                               std::chrono::steady_clock::time_point{};
+#endif
+  const bool matches=custodied_file_matches(
+      descriptor_,receipt_.path,receipt_.file,bytes_,true);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measure) {
+    const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-started).count();
+    if (elapsed>0) gro2_cut_store_verify_ns.fetch_add(
+        static_cast<std::uint64_t>(elapsed),std::memory_order_relaxed);
+  }
+#endif
+  return matches;
 }
 
 std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const noexcept {
@@ -1049,7 +1086,22 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
         std::min<std::uint64_t>(segment_bytes,remaining));
     const auto segment_matches=[&](std::span<const std::uint8_t> bytes) {
       std::array<std::uint8_t,32> digest;
-      return runtime::plugin_sha256_bytes_v1(bytes,digest) &&
+      bool hashed{};
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+      const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+      const auto hash_start=measure ? std::chrono::steady_clock::now() :
+                                     std::chrono::steady_clock::time_point{};
+#endif
+      hashed=runtime::plugin_sha256_bytes_v1(bytes,digest);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+      if (measure) {
+        const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-hash_start).count();
+        if (elapsed>0) gro2_archive_hash_ns.fetch_add(
+            static_cast<std::uint64_t>(elapsed),std::memory_order_relaxed);
+      }
+#endif
+      return hashed &&
              digest==segment.sha256 && visit(cut-remaining,bytes);
     };
     if (!read_archive_file(directory.get(),name.c_str(),segment.file,
@@ -1125,11 +1177,19 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
       static_cast<std::uint64_t>(before.st_size)!=cut+tail ||
       archive_file_id(before).device!=snapshot.archive.source.device ||
       archive_file_id(before).inode!=snapshot.archive.source.inode) return false;
-  std::vector<std::uint8_t> buffer(snapshot.archive.segment_frames*kFrameBytes);
+  // Bound the extra source comparison buffer independently of archive
+  // geometry. Expose a part only after every byte matches the locked source.
+  std::array<std::uint8_t,kVerificationBlockBytes> buffer;
   const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
-    const auto bytes=std::span(buffer).first(part.size());
-    return read_at(source,offset,bytes) &&
-           std::equal(bytes.begin(),bytes.end(),part.begin()) && visit(offset,bytes);
+    for (std::size_t at=0;at<part.size();) {
+      const auto size=std::min(buffer.size(),part.size()-at);
+      const auto bytes=std::span(buffer).first(size);
+      if (!read_at(source,offset+at,bytes) ||
+          !std::equal(bytes.begin(),bytes.end(),part.subspan(at,size).begin()))
+        return false;
+      at+=size;
+    }
+    return visit(offset,part);
   };
   if (!visit_verified_split(snapshot,exact_source,after_content,custody) ||
       !same_file(source,snapshot.source_path) || ::fstat(source,&after)!=0 ||

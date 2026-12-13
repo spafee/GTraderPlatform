@@ -11,6 +11,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import gro2_persistent_soak
 
 
+class HistoryLayersTest(unittest.TestCase):
+    def test_required_layers_and_nested_hash(self):
+        sample = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 1)
+        gro2_persistent_soak.validate_history_layers(sample)
+        for key in sample:
+            incomplete = sample.copy()
+            del incomplete[key]
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                gro2_persistent_soak.validate_history_layers(incomplete)
+        for invalid in (-1, True, 2):
+            with self.subTest(value=invalid), self.assertRaises(RuntimeError):
+                gro2_persistent_soak.validate_history_layers(
+                    dict(sample, gro2_archive_hash_ns=invalid))
+
+
 class ProcessDiskIOTest(unittest.TestCase):
     def test_linux_io_parser_reads_kernel_byte_counters(self):
         self.assertEqual(

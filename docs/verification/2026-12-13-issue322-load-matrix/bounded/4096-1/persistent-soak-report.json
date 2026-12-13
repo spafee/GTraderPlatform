@@ -1,0 +1,256 @@
+{
+  "comparison": {
+    "route_service_trend": [
+      "not_growing",
+      "not_growing"
+    ],
+    "rss_long_vs_short": "inconclusive",
+    "same_offered_rate": true
+  },
+  "host": {
+    "hostname": "huanqingdeMacBook-Pro.local",
+    "logical_cpus": 8
+  },
+  "scope": "bounded offline simulation; does not imply 7x24-hour stability",
+  "trials": [
+    {
+      "active_segment_frames": 64,
+      "archive_hash_scope": "included in archive validation time",
+      "archive_segment_frames": 128,
+      "binary_sha256": "2d03dc45926be7e8a83b49a015d79eaa8d1974b9ac7a07491c764df242114718",
+      "build_type": "Release",
+      "claim_fsync_p50_ns": 49250,
+      "claim_fsync_p99_ns": 52750,
+      "claim_queue_p50_ns": 208,
+      "claim_queue_p99_ns": 15834,
+      "claim_service_p50_ns": 31145042,
+      "claim_service_p99_9_ns": 32834167,
+      "claim_service_p99_ns": 32834167,
+      "compiler": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+      "dirty_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "duration_seconds": 10,
+      "expected_and_completed_pairs": 10,
+      "fixture_bytes_final": 6643662,
+      "fixture_bytes_peak": 6643662,
+      "gro2_archive_bytes_total": 761988160,
+      "gro2_cut_store_bytes_scope": "successfully verified retained cut-store content; subset of GRO2 pread bytes; excludes failed or partial reads and metadata calls",
+      "gro2_cut_store_bytes_total": 186240,
+      "gro2_frame_bytes_written_total": 8080,
+      "gro2_frame_write_calls_total": 20,
+      "gro2_pread_bytes_total": 762400504,
+      "gro2_pread_calls_total": 29931,
+      "gro2_successful_durable_syncs_total": 20,
+      "gro2_synced_file_growth_bytes_total": 8080,
+      "gro2_write_attribution_scope": "GRO2 active WAL frame write syscalls and fstat file-size growth observed after each successful frame fsync; excludes directory, manifest, metadata, filesystem and device-layer writes",
+      "gro2_write_measurement_errors_total": 0,
+      "initial_history_pairs": 4096,
+      "last_completion_ms": 9069,
+      "latency_quantile_method": "nearest-rank; p99.9 is the maximum for fewer than 1000 samples",
+      "layer_latency_ns": {
+        "claim_fsync_ns": {
+          "p50": 49250,
+          "p99": 52750,
+          "p99_9": 52750
+        },
+        "claim_owner_submit_ns": {
+          "p50": 625,
+          "p99": 792,
+          "p99_9": 792
+        },
+        "claim_queue_ns": {
+          "p50": 208,
+          "p99": 15834,
+          "p99_9": 15834
+        },
+        "gro2_archive_hash_ns": {
+          "p50": 31253355,
+          "p99": 31943666,
+          "p99_9": 31943666
+        },
+        "gro2_archive_validation_ns": {
+          "p50": 58029256,
+          "p99": 59899343,
+          "p99_9": 59899343
+        },
+        "gro2_cut_store_verify_ns": {
+          "p50": 81956,
+          "p99": 91625,
+          "p99_9": 91625
+        },
+        "ready_fsync_ns": {
+          "p50": 42416,
+          "p99": 86208,
+          "p99_9": 86208
+        },
+        "ready_owner_submit_ns": {
+          "p50": 584,
+          "p99": 833,
+          "p99_9": 833
+        },
+        "ready_queue_ns": {
+          "p50": 334,
+          "p99": 500,
+          "p99_9": 500
+        }
+      },
+      "offered_rate_pairs_per_second": 1,
+      "os": "macOS-26.7.3-arm64-arm-64bit",
+      "owner_network_latency_scope": "not measured by this fixture; worker service, queue wait and fsync are separate",
+      "process_diskio_bytes_read_observed_delta": 29458432,
+      "process_diskio_bytes_written_observed_delta": 7143424,
+      "process_diskio_counter_scope": "process-accounted disk I/O for the fixture child across its files; not limited to GRO2 and not a device-layer write-amplification measurement",
+      "process_diskio_counter_source": "macOS proc_pid_rusage RUSAGE_INFO_V2",
+      "process_diskio_sample_count": 10,
+      "process_rss_is_sampled_not_guaranteed_peak": true,
+      "producer_schedule_lag_final_ms": 69,
+      "producer_schedule_lag_peak_ms": 76,
+      "queue_depth_final": 0,
+      "queue_depth_peak": 0,
+      "raw_samples": "/tmp/gro2-bec1f520/4096-1/persistent-soak-10s-1pps.jsonl",
+      "ready_fsync_p50_ns": 42416,
+      "ready_fsync_p99_ns": 86208,
+      "ready_queue_p50_ns": 334,
+      "ready_queue_p99_ns": 500,
+      "ready_service_p50_ns": 14636583,
+      "ready_service_p99_9_ns": 15189042,
+      "ready_service_p99_ns": 15189042,
+      "rotations_finished": 0,
+      "route_service_first_half_median_ns": 46322541,
+      "route_service_pair_p50_ns": 45818959,
+      "route_service_pair_p95_ns": 47436750,
+      "route_service_pair_p99_9_ns": 47436750,
+      "route_service_pair_p99_ns": 47436750,
+      "route_service_second_half_median_ns": 45744334,
+      "route_service_trend": "not_growing",
+      "rss_first_half_median_bytes": 17350656,
+      "rss_observed_peak_bytes": 17416192,
+      "rss_second_half_median_bytes": 17383424,
+      "rss_steady_samples": 9,
+      "rss_trend": "inconclusive",
+      "sampling_interval_seconds": 1.0,
+      "source_revision": "bec1f52097e0f30a2c329fa79a8f372ce0078d84",
+      "temporary_storage_cap_bytes": 536870912,
+      "working_tree_status": "?? build-issue322-attribution/"
+    },
+    {
+      "active_segment_frames": 64,
+      "archive_hash_scope": "included in archive validation time",
+      "archive_segment_frames": 128,
+      "binary_sha256": "2d03dc45926be7e8a83b49a015d79eaa8d1974b9ac7a07491c764df242114718",
+      "build_type": "Release",
+      "claim_fsync_p50_ns": 52416,
+      "claim_fsync_p99_ns": 80417,
+      "claim_queue_p50_ns": 250,
+      "claim_queue_p99_ns": 35208,
+      "claim_service_p50_ns": 31707417,
+      "claim_service_p99_9_ns": 34732375,
+      "claim_service_p99_ns": 34732375,
+      "compiler": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+      "dirty_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "duration_seconds": 30,
+      "expected_and_completed_pairs": 30,
+      "fixture_bytes_final": 6682622,
+      "fixture_bytes_peak": 6682622,
+      "gro2_archive_bytes_total": 2285964480,
+      "gro2_cut_store_bytes_scope": "successfully verified retained cut-store content; subset of GRO2 pread bytes; excludes failed or partial reads and metadata calls",
+      "gro2_cut_store_bytes_total": 1566240,
+      "gro2_frame_bytes_written_total": 24240,
+      "gro2_frame_write_calls_total": 60,
+      "gro2_pread_bytes_total": 2293782664,
+      "gro2_pread_calls_total": 89791,
+      "gro2_successful_durable_syncs_total": 60,
+      "gro2_synced_file_growth_bytes_total": 24240,
+      "gro2_write_attribution_scope": "GRO2 active WAL frame write syscalls and fstat file-size growth observed after each successful frame fsync; excludes directory, manifest, metadata, filesystem and device-layer writes",
+      "gro2_write_measurement_errors_total": 0,
+      "initial_history_pairs": 4096,
+      "last_completion_ms": 29090,
+      "latency_quantile_method": "nearest-rank; p99.9 is the maximum for fewer than 1000 samples",
+      "layer_latency_ns": {
+        "claim_fsync_ns": {
+          "p50": 52416,
+          "p99": 80417,
+          "p99_9": 80417
+        },
+        "claim_owner_submit_ns": {
+          "p50": 708,
+          "p99": 958,
+          "p99_9": 958
+        },
+        "claim_queue_ns": {
+          "p50": 250,
+          "p99": 35208,
+          "p99_9": 35208
+        },
+        "gro2_archive_hash_ns": {
+          "p50": 31241326,
+          "p99": 31758633,
+          "p99_9": 31758633
+        },
+        "gro2_archive_validation_ns": {
+          "p50": 57876369,
+          "p99": 67707744,
+          "p99_9": 67707744
+        },
+        "gro2_cut_store_verify_ns": {
+          "p50": 85416,
+          "p99": 107039,
+          "p99_9": 107039
+        },
+        "ready_fsync_ns": {
+          "p50": 46833,
+          "p99": 96708,
+          "p99_9": 96708
+        },
+        "ready_owner_submit_ns": {
+          "p50": 542,
+          "p99": 1500,
+          "p99_9": 1500
+        },
+        "ready_queue_ns": {
+          "p50": 292,
+          "p99": 2750,
+          "p99_9": 2750
+        }
+      },
+      "offered_rate_pairs_per_second": 1,
+      "os": "macOS-26.7.3-arm64-arm-64bit",
+      "owner_network_latency_scope": "not measured by this fixture; worker service, queue wait and fsync are separate",
+      "process_diskio_bytes_read_observed_delta": 36864,
+      "process_diskio_bytes_written_observed_delta": 8454144,
+      "process_diskio_counter_scope": "process-accounted disk I/O for the fixture child across its files; not limited to GRO2 and not a device-layer write-amplification measurement",
+      "process_diskio_counter_source": "macOS proc_pid_rusage RUSAGE_INFO_V2",
+      "process_diskio_sample_count": 30,
+      "process_rss_is_sampled_not_guaranteed_peak": true,
+      "producer_schedule_lag_final_ms": 90,
+      "producer_schedule_lag_peak_ms": 90,
+      "queue_depth_final": 0,
+      "queue_depth_peak": 0,
+      "raw_samples": "/tmp/gro2-bec1f520/4096-1/persistent-soak-30s-1pps.jsonl",
+      "ready_fsync_p50_ns": 46833,
+      "ready_fsync_p99_ns": 96708,
+      "ready_queue_p50_ns": 292,
+      "ready_queue_p99_ns": 2750,
+      "ready_service_p50_ns": 14804833,
+      "ready_service_p99_9_ns": 15485625,
+      "ready_service_p99_ns": 15485625,
+      "rotations_finished": 0,
+      "route_service_first_half_median_ns": 45750833,
+      "route_service_pair_p50_ns": 46501626,
+      "route_service_pair_p95_ns": 48616833,
+      "route_service_pair_p99_9_ns": 50051458,
+      "route_service_pair_p99_ns": 50051458,
+      "route_service_second_half_median_ns": 47382166,
+      "route_service_trend": "not_growing",
+      "rss_first_half_median_bytes": 17457152,
+      "rss_observed_peak_bytes": 17498112,
+      "rss_second_half_median_bytes": 9175040,
+      "rss_steady_samples": 29,
+      "rss_trend": "inconclusive",
+      "sampling_interval_seconds": 1.0,
+      "source_revision": "bec1f52097e0f30a2c329fa79a8f372ce0078d84",
+      "temporary_storage_cap_bytes": 536870912,
+      "working_tree_status": "?? build-issue322-attribution/"
+    }
+  ],
+  "workload": "persistent recovered storage worker, one Ready/Claim pair per offer"
+}

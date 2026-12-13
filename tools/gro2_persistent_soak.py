@@ -110,14 +110,33 @@ def process_disk_io_bytes(pid: int) -> tuple[int, int] | None:
         return None
 
 
+LAYER_KEYS = ("gro2_archive_validation_ns", "gro2_archive_hash_ns",
+                        "gro2_cut_store_verify_ns", "ready_queue_ns", "claim_queue_ns",
+                        "ready_owner_submit_ns", "claim_owner_submit_ns",
+                        "ready_fsync_ns", "claim_fsync_ns")
+
+
+def validate_history_layers(sample: dict) -> None:
+    for key in LAYER_KEYS:
+        value = sample.get(key)
+        if type(value) is not int or value < 0:
+            raise RuntimeError(f"missing or invalid history timing: {key}")
+    if sample["gro2_archive_hash_ns"] > sample["gro2_archive_validation_ns"]:
+        raise RuntimeError("hash exceeds inclusive archive time")
+
+
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
               interval: float, storage_cap: int, revision: str,
-              build_type: str, active_segment_frames: int | None = None) -> dict[str, object]:
+              build_type: str, active_segment_frames: int | None = None,
+              history_pairs: int | None = None) -> dict[str, object]:
     expected_pairs = duration * rate
     frames = 1 if active_segment_frames is None else active_segment_frames
     command = [str(binary), "owner-loop-soak", str(duration), str(rate)]
-    if active_segment_frames is not None:
-        command.append(str(active_segment_frames))
+    archive_frames = 1 if history_pairs is None else 128
+    if active_segment_frames is not None or history_pairs is not None:
+        command.append(str(frames))
+    if history_pairs is not None:
+        command.append(str(history_pairs))
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, bufsize=1)
     assert proc.stdout is not None and proc.stderr is not None
@@ -126,7 +145,10 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     samples: list[dict[str, object]] = []
     latest_completed = 0
     steady_started = False
-    deadline = time.monotonic() + duration + 300
+    # The offer window can end well before the serial worker drains.
+    # Give explicit history trials up to two seconds per pair beyond it.
+    timeout = duration + max(300, 2 * expected_pairs if history_pairs else 0)
+    deadline = time.monotonic() + timeout
     next_rss = time.monotonic()
     with proc.stdout, proc.stderr, samples_path.open("w", encoding="utf-8") as raw:
         def record_fixture_output(line: str) -> None:
@@ -151,7 +173,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                 now = time.monotonic()
                 if now >= deadline:
                     proc.kill()
-                    raise TimeoutError(f"soak timed out after {duration + 300}s")
+                    proc.wait()
+                    raise TimeoutError(f"soak timed out after {timeout}s")
                 for key, _ in selector.select(min(0.2, max(0.01, next_rss-now))):
                     line = key.fileobj.readline()
                     if line:
@@ -180,7 +203,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         raise RuntimeError(f"fixture exited {proc.returncode}: {stderr[-4000:]}")
     completed = [int(s["completed_pairs"]) for s in samples
                  if s.get("type") == "sample"]
-    if not steady_started or len(completed) != expected_pairs or completed[-1] != expected_pairs:
+    if not steady_started or completed != list(range(1, expected_pairs + 1)):
         raise RuntimeError(f"incomplete run: {len(completed)} samples, expected {expected_pairs}; {stderr[-1000:]}")
     rss = [int(s["rss_bytes"]) for s in samples
            if s.get("type") == "rss_sample" and s.get("steady_window")
@@ -200,14 +223,21 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         values = [int(sample[key]) for sample in route_samples]
         return nearest_rank(values, quantile) if values else None
     for sample in route_samples:
+        if history_pairs is not None:
+            validate_history_layers(sample)
         pair = int(sample["completed_pairs"])
         expected_rotations = (2 * pair - 1) // frames
         if (int(sample.get("active_segment_frames", 1)) != frames or
-                int(sample.get("archive_segment_frames", 1)) != 1 or
+                int(sample.get("archive_segment_frames", 1)) != archive_frames or
                 int(sample["rotations_started"]) != expected_rotations or
                 int(sample["rotations_finished"]) != expected_rotations):
             raise RuntimeError(f"GRO2 segment geometry mismatch at pair {pair}: {sample}")
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
+        if history_pairs is not None and (
+                int(sample["route_frame_bytes_appended"]) != pair * expected_route_bytes or
+                int(sample["logical_route_offset_bytes"]) !=
+                (history_pairs + pair) * expected_route_bytes):
+            raise RuntimeError(f"unexpected retained history or append size at pair {pair}")
         if (int(sample["gro2_bytes_written"]) != expected_route_bytes or
                 int(sample["gro2_durable_syncs"]) != 2 or
                 int(sample["gro2_file_growth_bytes"]) != expected_route_bytes or
@@ -227,10 +257,19 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     second_service_median = median(second_service) if second_service else None
     report = {
         "duration_seconds": duration,
+        "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
+        "layer_latency_ns": {
+            key: {label: latency_quantile(key, q)
+                  for label, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}
+            for key in LAYER_KEYS
+            if all(key in sample for sample in route_samples)
+        },
+        "archive_hash_scope": "included in archive validation time",
         "offered_rate_pairs_per_second": rate,
         "expected_and_completed_pairs": expected_pairs,
         "active_segment_frames": frames,
-        "archive_segment_frames": 1,
+        "archive_segment_frames": archive_frames,
+        "initial_history_pairs": history_pairs if history_pairs is not None else 1,
         "rotations_finished": int(route_samples[-1]["rotations_finished"]),
         "rss_observed_peak_bytes": max(rss) if rss else None,
         "rss_steady_samples": len(rss),
@@ -347,6 +386,8 @@ def main() -> int:
                         metavar=("SHORT_SECONDS", "LONG_SECONDS"))
     parser.add_argument("--rate", required=True, type=int,
                         help="fixed offered route pairs per second")
+    parser.add_argument("--history-pairs", type=int,
+                        help="seed 1..32768 Ready/Unknown pairs with 128-frame archives")
     parser.add_argument("--active-segment-frames", type=int,
                         help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)
@@ -356,6 +397,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.active_segment_frames is not None and not 1 <= args.active_segment_frames <= 16_384:
         parser.error("active segment frames must be in 1..16384")
+    if args.history_pairs is not None and not 1 <= args.history_pairs <= 32768:
+        parser.error("history pairs must be in 1..32768")
     binary = args.binary.resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if (len(args.durations) != 2 or args.durations[0] <= 0 or
@@ -365,7 +408,7 @@ def main() -> int:
         parser.error("need increasing positive durations, rate in 1..100, and positive bounds")
     reports = [run_trial(binary, args.output_dir, duration, args.rate,
                          args.sample_interval, args.storage_cap_bytes,
-                         args.revision, args.build_type, args.active_segment_frames)
+                         args.revision, args.build_type, args.active_segment_frames, args.history_pairs)
                for duration in args.durations]
     for report in reports:
         first, second = report["rss_first_half_median_bytes"], report["rss_second_half_median_bytes"]

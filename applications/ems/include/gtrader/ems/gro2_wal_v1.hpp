@@ -18,7 +18,8 @@ namespace gtrader::ems {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 struct Gro2ReadMetricsV1 {
   std::uint64_t pread_calls{},bytes_returned{},archive_bytes_returned{},
-      cut_store_bytes_returned{};
+      cut_store_bytes_returned{},archive_validation_ns{},archive_hash_ns{},
+      cut_store_verify_ns{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
@@ -243,6 +244,8 @@ class Gro2WalV1 {
       const Gro2SplitSnapshotV1&,Gro2WalV1&);
   friend std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
       const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
+  // Offline assertions inspect replayed entries without changing the read API.
+  friend struct Gro2SoakRecoveryAuditV1;
   friend class Gro2ContinuationManifestV1;
 public:
   explicit Gro2WalV1(std::filesystem::path path,

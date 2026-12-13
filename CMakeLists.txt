@@ -483,6 +483,9 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-retained-gro2-backpressure)
   add_test(NAME trading_application_host_group_process_crash_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-process-crash)
+  add_test(NAME trading_application_host_group_rotation_crash_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-rotation-crash)
+  set_tests_properties(trading_application_host_group_rotation_crash_v1 PROPERTIES TIMEOUT 120)
   add_test(NAME trading_application_host_group_process_crash_under_load_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-group-process-crash-under-load)
   set_tests_properties(trading_application_host_group_process_crash_v1
@@ -796,6 +799,9 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
+  add_test(NAME gro2_loaded_rotation_crash_v1
+    COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
+  set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)
   add_executable(gtrader_gro2_prefix_cost tools/gro2_prefix_cost.cpp)
   target_link_libraries(gtrader_gro2_prefix_cost PRIVATE gtrader_ems_sim)
   target_compile_definitions(gtrader_gro2_prefix_cost PRIVATE
