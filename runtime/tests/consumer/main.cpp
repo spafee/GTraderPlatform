@@ -7,6 +7,7 @@
 #include <gtrader/runtime/journal_commit_v1.hpp>
 #include <gtrader/runtime/journal_file_io_v1.hpp>
 #include <gtrader/runtime/journal_replay_v1.hpp>
+#include <gtrader/runtime/verified_file_cut_v1.hpp>
 #include <gtrader/runtime/plugin_process_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/single_producer_admission_v1.hpp>
@@ -36,6 +37,8 @@ bool verify_host_group_lifecycle_sdk(Group& host_group) {
 
 int main() {
   using namespace gtrader::runtime;
+
+  if (!verified_file_cut_v1(__FILE__)) return 13;
 
   TradingApplicationHostGroupV1 host_group;
   if (!verify_host_group_lifecycle_sdk(host_group)) return 12;

@@ -28,6 +28,7 @@ add_library(gtrader_partition_runtime STATIC
   src/journal_commit_v1.cpp
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
+  src/verified_file_cut_v1.cpp
   src/message_wire_v1.cpp
   src/plugin_approval_record_v1.cpp
   src/plugin_process_v1.cpp
@@ -169,6 +170,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/source_bound_unix_receiver_v1.hpp
     include/gtrader/runtime/journal_commit_v1.hpp
     include/gtrader/runtime/journal_file_io_v1.hpp
+    include/gtrader/runtime/verified_file_cut_v1.hpp
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
     include/gtrader/runtime/plugin_abi_v1.h
@@ -225,6 +227,12 @@ if(runtime_standalone AND GTRADER_RUNTIME_INSTALL)
 endif()
 
 if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
+  add_executable(gtrader_verified_file_cut_v1_test
+    tests/verified_file_cut_v1_test.cpp)
+  target_link_libraries(gtrader_verified_file_cut_v1_test PRIVATE
+    GTraderRuntime::runtime)
+  target_compile_options(gtrader_verified_file_cut_v1_test PRIVATE -UNDEBUG)
+  add_test(NAME verified_file_cut_v1 COMMAND gtrader_verified_file_cut_v1_test)
   add_executable(gtrader_plugin_digest_v1_test tests/plugin_digest_v1_test.cpp)
   target_link_libraries(gtrader_plugin_digest_v1_test PRIVATE
     GTraderRuntime::runtime)
