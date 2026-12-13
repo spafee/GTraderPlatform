@@ -18,8 +18,10 @@ decoded SHA-256 digests, paths, activation and active limit to the
 retirement and manifest chain. The active WAL, durable cut store,
 Ready/Unknown protocol and settlement offsets keep their existing meaning.
 Only recovery and historical evidence extraction need to expand the frozen
-prefix. Every dependent verification reads all physical bytes of both
-copies and checks the sealed chain. No cached success authorizes an ACK.
+prefix. Each live WAL check before an ACK reads all physical bytes of
+both copies and checks the sealed chain. Standalone split extraction
+verifies the archive and tail under the snapshot receipt. It cannot grant
+send authority. No cached success authorizes an ACK.
 
 G2Z1 stores columns of two interleaved frame sequences. Constant and
 arithmetic columns need fixed storage. Arbitrary values need more bytes.

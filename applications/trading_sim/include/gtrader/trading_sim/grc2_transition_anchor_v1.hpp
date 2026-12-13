@@ -43,8 +43,10 @@ class Grc2TransitionAnchorV1 {
   std::vector<std::uint8_t> verified_journal_,verified_witnesses_;
   bool file_matches() const noexcept;
   bool journal_matches(std::uint64_t minimum_size,bool exact) const noexcept;
-  bool verify_write(const Grc2JournalAckV1& write,
-                    std::span<std::uint8_t> recovery_image={}) const noexcept;
+  bool verify_write(const Grc2JournalAckV1& write) const noexcept;
+  bool anchor_matches() const noexcept;
+  bool verify_chain(std::span<const Grc2JournalAckV1> recovered={},
+                    std::vector<std::uint8_t>* image=nullptr) const noexcept;
   void fail(Grc2AnchorStatusV1 status) noexcept { status_=status; }
 public:
   Grc2TransitionAnchorV1(std::filesystem::path path,

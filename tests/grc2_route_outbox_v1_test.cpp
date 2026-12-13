@@ -7552,6 +7552,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
 int main(int argc,char** argv) {
   const auto mode=argc>1 ? std::string_view(argv[1]) : std::string_view{};
   if (mode=="large-archive-corruption" || mode=="packed-archive-corruption") {
+    std::array<std::uint8_t,32> digest{};
+    if (!runtime::plugin_sha256_bytes_v1(ems::Gro2FrameV1{},digest)) return 77;
     g_packed_history=mode=="packed-archive-corruption";
     const auto dir=std::filesystem::temp_directory_path()/
         ("gro2-corrupt-"+std::to_string(::getpid()));

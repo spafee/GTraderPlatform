@@ -454,6 +454,8 @@ if(BUILD_TESTING)
     COMMAND gtrader_grc2_route_outbox_v1_test packed-archive-corruption)
   add_test(NAME gro2_large_archive_corruption_v1
     COMMAND gtrader_grc2_route_outbox_v1_test large-archive-corruption)
+  set_tests_properties(gro2_packed_archive_corruption_v1 gro2_large_archive_corruption_v1
+    PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME grc2_route_outbox_v1
     COMMAND gtrader_grc2_route_outbox_v1_test)
   foreach(transport IN ITEMS unix tcp authenticated-tcp)

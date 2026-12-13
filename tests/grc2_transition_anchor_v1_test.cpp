@@ -95,14 +95,31 @@ int main() {
            ::pread(replaced,saved.data(),52,236)==52 && saved!=replacement);
     assert(::pwrite(replaced,replacement.data(),52,236)==52 && ::fsync(replaced)==0);
     assert(!other.verifies_witnessed_ack(*tail));
+    const auto third=other_journal.append(record(3));
+    assert(third && !other.witness_write(*third) && other.witnessed_cut().sequence==2);
     assert(::pwrite(replaced,saved.data(),52,236)==52 && ::fsync(replaced)==0);
-    assert(::close(original)==0 && ::close(replaced)==0);
     assert(other.verifies_witnessed_ack(*tail));
-    // Crash after journal fsync, before witness/owner ACK.
+    // Leave the valid, unrelated first witness in place across restart.
+    assert(::pwrite(replaced,replacement.data(),52,236)==52 && ::fsync(replaced)==0);
+    assert(::close(original)==0 && ::close(replaced)==0);
+  }
+  {
+    Grc2TransitionAnchorV1 anchor(dir/"other.gra2",dir/"other.grc2",binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    assert(anchor.healthy() && anchor.witnessed_cut().sequence==2);
+    Grc2CausalJournalV1 journal(dir/"other.grc2",binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy() && journal.recovered().size()==3);
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[1]));
+    assert(!anchor.catch_up(journal.recovered()) &&
+           anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
+    assert(!anchor.verifies_witnessed_ack(journal.recovered()[1]));
+    assert(std::filesystem::file_size(dir/"other.gra2")==236+2*52);
   }
   {
     Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
         Grc2AnchorOpenModeV1::RecoverExisting);
+    // Crash after journal fsync, before witness/owner ACK.
     assert(anchor.healthy() && anchor.witnessed_cut().sequence==1);
     Grc2CausalJournalV1 journal(log_path,binding(),4,
         Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
@@ -155,6 +172,37 @@ int main() {
            anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
     std::filesystem::remove(anchor_path);
     std::filesystem::rename(moved,anchor_path);
+  }
+  {
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    Grc2CausalJournalV1 journal(log_path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy() && journal.recovered().size()==2);
+    // Replace an older journal frame after replay. It is still a valid
+    // frame, but no longer the command seen by the recovering journal.
+    const int fd=::open(log_path.c_str(),O_RDWR);
+    auto alternative=record(1);
+    ++alternative.command.order_id;
+    const auto changed=encode_grc2(alternative),original=encode_grc2(record(1));
+    assert(fd>=0 && changed && original && *changed!=*original);
+    assert(::pwrite(fd,changed->data(),380,0)==380 && ::fsync(fd)==0);
+    assert(!anchor.catch_up(journal.recovered()) &&
+           anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
+    assert(::pwrite(fd,original->data(),380,0)==380 && ::fsync(fd)==0 && ::close(fd)==0);
+  }
+  {
+    // A caller cannot authorize a changed earlier command by keeping the
+    // cut and checksum fields of the original recovered acknowledgement.
+    Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    Grc2CausalJournalV1 journal(log_path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(journal.healthy() && journal.recovered().size()==2);
+    std::array forged{journal.recovered()[0],journal.recovered()[1]};
+    ++forged[0].record.command.order_id;
+    assert(!anchor.catch_up(forged) &&
+           anchor.status()==Grc2AnchorStatusV1::BindingMismatch);
   }
   {
     auto changed=binding();

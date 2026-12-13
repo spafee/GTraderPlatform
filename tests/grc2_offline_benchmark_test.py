@@ -193,6 +193,8 @@ class BenchmarkContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool.parse_retained_route_history_sample(legacy, 256, 128)
         for invalid in (
+            line.replace("compare_bytes=0", "compare_bytes=1").replace("compare_ns=0", "compare_ns=1"),
+            line.replace("compare_bytes=0", "compare_bytes=415312").replace("compare_ns=0", "compare_ns=1"),
             line.replace("ready_gro2_archive_hash_ns=3", "ready_gro2_archive_hash_ns=11"),
             line + line,
             line.replace("seed_pairs=256", "seed_pairs=255"),

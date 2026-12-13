@@ -131,7 +131,7 @@ def parse_route_history_sample(stderr: str, expected_pairs: int) -> dict[str, in
 def parse_archived_retained_sample(
     stderr: str, expected_pairs: int, expected_archive_frames: int,
 ) -> tuple[str, dict[str, int]]:
-    """Import either historical v5 layout without fabricating absent timings."""
+    """Import v5, v6 or v7 without fabricating absent timings."""
     fields = RETAINED_SAMPLE_KEYS
     comparisons = {key for key in fields if "_compare_" in key}
     costs = {key for key in fields if key.endswith(("_validation_ns", "_hash_ns", "_verify_ns"))}
@@ -170,8 +170,9 @@ def _validate_retained_sample(sample: dict[str, int], expected_pairs: int,
         prefix = side + "_gro2_archive_"
         compared = sample.get(prefix + "compare_bytes", 0)
         elapsed = sample.get(prefix + "compare_ns", 0)
-        if bool(compared) != bool(elapsed) or (
-                sample.get(prefix + "hash_ns") == 0 and compared < expected_bytes):
+        if (bool(compared) != bool(elapsed) or compared % expected_bytes or
+                compared > sample[side + "_gro2_bytes"] or
+                (sample.get(prefix + "hash_ns") == 0 and compared < expected_bytes)):
             raise ValueError("incomplete archive comparison evidence")
         if prefix + "hash_ns" in sample and (
                 sample[prefix + "hash_ns"] + elapsed > sample[prefix + "validation_ns"]):
@@ -190,9 +191,9 @@ def _validate_retained_sample(sample: dict[str, int], expected_pairs: int,
             or sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
             or sample["claim_gro2_pread_calls"] <= 0 or sample["claim_gro2_bytes"] <= 0
             or any(sample[field] <= 0 for field in (
-                "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
-                "ready_gro2_cut_store_verify_ns", "claim_gro2_archive_validation_ns",
-                "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns") if field in sample and not field.endswith("_hash_ns"))
+                "ready_gro2_archive_validation_ns", "ready_gro2_cut_store_verify_ns",
+                "claim_gro2_archive_validation_ns", "claim_gro2_cut_store_verify_ns")
+                   if field in sample)
             or sample["ready_owner_submit"] <= 0 or sample["claim_owner_submit"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0

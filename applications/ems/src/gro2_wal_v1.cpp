@@ -12,9 +12,6 @@
 #include <chrono>
 #include <cstddef>
 #include <fcntl.h>
-#ifdef __APPLE__
-#include <dispatch/dispatch.h>
-#endif
 #include <limits>
 #include <span>
 #include <string_view>
@@ -756,6 +753,9 @@ struct Gro2WalV1::ActiveContinuation {
   std::size_t capacity_bytes;
   // Populated only by SHA-verified recovery. Never substitutes for disk reads.
   std::vector<std::uint8_t> verified_prefix{},verified_seals{};
+  // Writer-local scratch, reused only during serialized live validation.
+  // A successful read must overwrite every byte before any comparison.
+  mutable std::vector<std::uint8_t> scratch{};
 };
 
 struct Gro2WalV1::HistoricalFrameCapture {
@@ -1119,7 +1119,8 @@ std::optional<std::vector<std::uint8_t>> expand_prefix(
 template<class VisitPart,class AfterContent>
 bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
     VisitPart visit,AfterContent after_content,HistoryCustody* custody=nullptr,
-    std::span<const std::uint8_t> verified_prefix={}) {
+    std::span<const std::uint8_t> verified_prefix={},
+    std::span<std::uint8_t> scratch={}) {
   const auto& path=expected.path;
   const auto cut=physical_prefix_size(expected);
   if (runtime::HotPathIoScopeV1::active() || !valid_checkpoint_path(path) ||
@@ -1144,9 +1145,15 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
                          observed_catalog,catalog_snapshot,catalog_matches))
     return false;
 
+  const auto length_limit=std::min<std::uint64_t>(segment_bytes,cut);
+  std::vector<std::uint8_t> local;
+  if (scratch.size()<length_limit) {
+    local.resize(length_limit);
+    scratch=local;
+  }
   std::vector<struct stat> snapshots(expected.segments.size());
-  const auto inspect=[&](std::size_t index,std::span<std::uint8_t> buffer) {
-    const auto remaining=cut-index*segment_bytes;
+  auto remaining=cut;
+  for (std::size_t index=0;index<expected.segments.size();++index) {
     const auto& segment=expected.segments[index];
     const auto name=segment_name(index);
     const auto length=static_cast<std::size_t>(
@@ -1191,36 +1198,9 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
              digest==segment.sha256 && visit(cut-remaining,bytes);
     };
     if (!read_archive_file(directory.get(),name.c_str(),segment.file,
-                           std::span(buffer).first(length),snapshots[index],
+                           scratch.first(length),snapshots[index],
                            segment_matches)) return false;
-    return true;
-  };
-  const auto capacity=std::min<std::uint64_t>(segment_bytes,cut);
-#ifdef __APPLE__
-  // Only the live prefix verifier has a disjoint, offset-addressed visitor.
-  // Replay and all digest-only operations retain strict serial ordering.
-  if (!custody && !verified_prefix.empty() && cut>=8*1024*1024 && snapshots.size()>=8) {
-    constexpr std::size_t lanes=4;
-    std::atomic<bool> valid{true};
-    auto verify_lane=[&](std::size_t lane) noexcept {
-      try {
-        thread_local std::vector<std::uint8_t> data;
-        if (data.size()<capacity) data.resize(capacity);
-        for (auto index=lane;index<snapshots.size();index+=lanes)
-          if (!inspect(index,{data.data(),capacity})) { valid=false; break; }
-      } catch (...) { valid=false; }
-    };
-    dispatch_apply_f(lanes,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),
-        &verify_lane,[](void* context,std::size_t lane) {
-      (*static_cast<decltype(verify_lane)*>(context))(lane);
-    });
-    if (!valid) return false;
-  } else
-#endif
-  {
-    std::vector<std::uint8_t> buffer(capacity);
-    for (std::size_t index=0;index<snapshots.size();++index)
-      if (!inspect(index,buffer)) return false;
+    remaining-=length;
   }
   if (!after_content()) return false;
   // Catch changes to earlier files while later segment contents were read.
@@ -1244,7 +1224,8 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
 template<class VisitPart,class BeforeRecheck>
 bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
     VisitPart visit,BeforeRecheck before_recheck,HistoryCustody* custody=nullptr,
-    std::span<const std::uint8_t> verified_prefix={}) {
+    std::span<const std::uint8_t> verified_prefix={},
+    std::span<std::uint8_t> scratch={}) {
   const auto& archive=expected.archive;
   const auto& path=expected.continuation_path;
   const auto cut=physical_prefix_size(archive);
@@ -1269,7 +1250,7 @@ bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
           return digest==expected.continuation.sha256 && visit(cut,part);
         }) && before_recheck();
   };
-  if (!visit_verified_archive(archive,visit,read_continuation,custody,verified_prefix) ||
+  if (!visit_verified_archive(archive,visit,read_continuation,custody,verified_prefix,scratch) ||
       !archive_entry_matches(directory.get(),name.c_str(),snapshot) ||
       ::lstat(path.c_str(),&named)!=0 || !S_ISREG(named.st_mode) ||
       !same_snapshot(snapshot,named)) return false;
@@ -1280,7 +1261,8 @@ bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
 template<class AfterContent,class VisitPart>
 bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
     AfterContent after_content,VisitPart visit,HistoryCustody* custody=nullptr,
-    std::span<const std::uint8_t> verified_prefix={}) {
+    std::span<const std::uint8_t> verified_prefix={},
+    std::span<std::uint8_t> scratch={}) {
   const auto cut=physical_prefix_size(snapshot.archive);
   const auto tail=snapshot.continuation_bytes;
   if (!split_layout_valid(snapshot) ||
@@ -1306,7 +1288,7 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
     }
     return visit(offset,part);
   };
-  if (!visit_verified_split(snapshot,exact_source,after_content,custody,verified_prefix) ||
+  if (!visit_verified_split(snapshot,exact_source,after_content,custody,verified_prefix,scratch) ||
       !same_file(source,snapshot.source_path) || ::fstat(source,&after)!=0 ||
       !same_snapshot(before,after) || after.st_nlink!=1) return false;
   if (custody) custody->record(snapshot.source_path,after);
@@ -1392,7 +1374,8 @@ template<class Visit>
 bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
     std::span<const SealedGeneration> sealed,Visit visit,
     HistoryCustody* custody=nullptr,
-    std::span<const std::uint8_t> trusted_seals={}) {
+    std::span<const std::uint8_t> trusted_seals={},
+    std::span<std::uint8_t> scratch={}) {
   if (sealed.empty()) return true;
   const auto capacity=active_frame_limit(snapshot)*kFrameBytes;
   if (!trusted_seals.empty() &&
@@ -1402,7 +1385,11 @@ bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
   const ScopedDescriptor directory(
       ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
   if (directory.get()<0) return false;
-  std::vector<std::uint8_t> buffer(capacity);
+  std::vector<std::uint8_t> local;
+  if (scratch.size()<capacity) {
+    local.resize(capacity);
+    scratch=local;
+  }
   std::vector<struct stat> snapshots(sealed.size());
   auto base=snapshot.archive.source.byte_cut+snapshot.continuation_bytes;
   const auto markers_match=[&](const SealedGeneration& segment,
@@ -1419,7 +1406,7 @@ bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
         base>std::numeric_limits<std::uint64_t>::max()-capacity ||
         !markers_match(segment,nullptr) ||
         !read_archive_file(directory.get(),segment.name.c_str(),{cut.active.device,cut.active.inode},
-            buffer,snapshots[index],[&](std::span<const std::uint8_t> bytes) {
+            scratch.first(capacity),snapshots[index],[&](std::span<const std::uint8_t> bytes) {
               if (!trusted_seals.empty()) {
                 const auto expected=trusted_seals.subspan(index*capacity,capacity);
                 return std::equal(bytes.begin(),bytes.end(),expected.begin(),expected.end()) &&
@@ -1554,13 +1541,15 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   auto* const custody=historical ? &historical->custody : nullptr;
   if (custody && !sealing) custody->absent_seal=continuation_seal_path(path_);
   const auto sealed_history_matches=[&] {
-    return visit_verified_sealed(snapshot,active.sealed,capture_part,custody,active.verified_seals);
+    // All archived payload callbacks have returned before the sealed visit.
+    return visit_verified_sealed(snapshot,active.sealed,capture_part,custody,
+                                 active.verified_seals,active.scratch);
   };
   const int source=active.lease.descriptor_;
   struct stat before{},after{};
   return ::fstat(source,&before)==0 && markers_match(nullptr) &&
          split_matches_locked_source(snapshot,source,sealed_history_matches,capture_part,custody,
-                                     active.verified_prefix) &&
+                                     active.verified_prefix,active.scratch) &&
          markers_match(custody) &&
          ::fstat(source,&after)==0 && same_snapshot(before,after);
 }
@@ -2360,6 +2349,10 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
     if (reference.size()==prefix_size)
       continuation_->verified_prefix=std::move(reference);
     if (seals.size()==sealed_bytes) continuation_->verified_seals=std::move(seals);
+    const auto largest=std::max<std::uint64_t>(
+        std::min<std::uint64_t>(prefix_size,archive.segment_frames*kFrameBytes),
+        active.sealed.empty() ? 0 : active.capacity_bytes);
+    if (largest<=8U*1024U*1024U) continuation_->scratch.resize(largest);
   }
   std::array<std::uint8_t,kVerificationBlockBytes> block;
   for (std::uint64_t at=0;at<size;) {
