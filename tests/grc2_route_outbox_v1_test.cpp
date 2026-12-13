@@ -1839,7 +1839,8 @@ void owner_group_cross_domain_flow(
     std::atomic<bool> prepare_entered{},prepare_allowed{true};
     std::atomic<bool> stale_completed{};
     std::atomic<bool> recovery_ready{},recovered_route_permit{};
-    bool resume_fill{};
+    bool resume_fill{},two_orders{};
+    std::atomic<bool> next_fill_completed{};
     runtime::EventEnvelopeV1 report_event{};
     bool observe_pending_storage{};
     std::atomic<bool> execution_pending{};
@@ -1858,7 +1859,8 @@ void owner_group_cross_domain_flow(
         second_execution->storage,second_execution->gateway,
         second_execution->config,second_execution->registry,second_execution->manifest,
         second_execution->executor,
-        second_execution->source,second_execution->commands,{1,10}});
+        second_execution->source,second_execution->commands.first(1),{1,10}});
+    second->two_orders=second_execution->resume_fill;
     second->observe_pending_storage=true;
     second->expect_fault=second_execution->inject_decision_path_fault;
     second->publication_observed=&second_execution->pause_observed;
@@ -1917,7 +1919,7 @@ void owner_group_cross_domain_flow(
         const auto& binding=owner.config.binding;
         const auto& genesis=binding.ingress_genesis;
         owner.risk.emplace(1,2,3,3,5,1,2,1);
-        preload_economic_route_state(*owner.risk);
+        preload_economic_route_state(*owner.risk,owner.two_orders ? 8 : 4);
         owner.projection.emplace(*owner.risk,genesis.stream,genesis.file);
         owner.gate.emplace(*owner.risk,*owner.projection,owner.storage,
                            binding,binding.predecessor);
@@ -2027,10 +2029,10 @@ void owner_group_cross_domain_flow(
               owner.unresolved=unresolved;
               if (exit==Exit::Drained && !owner.expect_fault && !owner.allow_reserved_on_drain) {
                 const auto& risk=*owner.risk;
-                assert(risk.position_lots(1,10,99)==4 &&
+                assert(risk.position_lots(1,10,99)==(owner.two_orders ? 8 : 4) &&
                        risk.reserved_lots({1,10,99})==0 &&
                        risk.order_view(1,902)->executed==4 &&
-                       risk.order_view(1,903)->executed==0);
+                       risk.order_view(1,903)->executed==(owner.two_orders ? 4 : 0));
               }
             },std::chrono::seconds(5)});
         if (registered!=Status::Ok)
@@ -2091,25 +2093,26 @@ void owner_group_cross_domain_flow(
         owner.completions=count;
         owner.completed_at=std::chrono::steady_clock::now();
         const auto& completion=owner.loop->last_completion();
-        assert(completion && completion->event_id==(owner.resume_fill ? owner.report_event.event_id :
+        assert(completion && completion->event_id==(owner.resume_fill && count==1 ? owner.report_event.event_id :
                owner.commands[count-1].event.event_id) &&
                !completion->replayed);
-        if (count==1) {
+        if (count==1 || owner.resume_fill) {
           // A recovered report applies ingress without resubmitting the risk command.
-          if (!owner.resume_fill)
+          if (!owner.resume_fill || count>1)
             assert(completion->business.status==trading_sim::RiskOmsStatusV1::Applied);
           assert(completion->fill && completion->fill->execution_id==
                      owner.commands[count-1].execution_id &&
-                 completion->fill->envelope.producer_sequence==2 &&
+                 completion->fill->envelope.producer_sequence==count+1 &&
                  completion->projection && completion->projection->cut &&
                  completion->projection->status==ApplyIngressStatusV1::Applied &&
-                 completion->projection->cut->source.prefix.sequence==2);
+                 completion->projection->cut->source.prefix.sequence==count+1);
           owner.fill_lots=completion->fill->quantity_lots;
           owner.completed_position.store(owner.risk->position_lots(1,10,99).value_or(0),
                                           std::memory_order_relaxed);
           owner.completed_reserved.store(owner.risk->reserved_lots({1,10,99}).value_or(0),
                                           std::memory_order_relaxed);
-          owner.fill_completed.store(true,std::memory_order_release);
+          (count==1 ? owner.fill_completed : owner.next_fill_completed).store(
+              true,std::memory_order_release);
         } else {
           assert(completion->business.status==trading_sim::RiskOmsStatusV1::StaleRevision &&
                  !completion->fill && !completion->projection);
@@ -2254,7 +2257,7 @@ void owner_group_cross_domain_flow(
   };
   if (second) {
     std::filesystem::path displaced_decision;
-    assert(second_execution->commands.size()==1 && commands.size()==2 &&
+    assert(second_execution->commands.size()==(second_execution->resume_fill ? 2U : 1U) && commands.size()==2 &&
            config.grc2_path!=second_execution->config.grc2_path &&
            config.grc1_path!=second_execution->config.grc1_path &&
            config.route->gro2_path!=second_execution->config.route->gro2_path &&
@@ -2332,7 +2335,8 @@ void owner_group_cross_domain_flow(
       runtime::InMemoryPartitionExecutorV1 recovered_executor(1,10,20,second_execution->resume_fill ? 2 : 1,2);
       ExecutionOwner recovered_owner{recovered_storage,recovered_gateway,recovered_config,
           second_execution->registry,second_execution->manifest,recovered_executor,
-          second->source,second->commands,{1,10}};
+          second->source,second_execution->commands,{1,10}};
+      recovered_owner.two_orders=second_execution->resume_fill;
       recovered_owner.resume_fill=second_execution->resume_fill;
       recovered_owner.report_event={404,1,10,20,2,87,1702,1};
       recovered_owner.allow_reserved_on_drain=!recovered_owner.resume_fill;
@@ -2391,6 +2395,14 @@ void owner_group_cross_domain_flow(
         await(recovered_owner.fill_completed);
         assert(recovered_owner.completed_position.load()==4 &&
                recovered_owner.completed_reserved.load()==0);
+        // Only the new generation may submit the independent order.
+        assert(!group.try_begin_submission(old_second_ticket));
+        assert(with_group_submission(group,*recovered_ticket,[&] {
+          return recovered_owner.loop->try_submit(recovered_owner.commands.back().event);
+        })==Submit::Accepted);
+        await(recovered_owner.next_fill_completed);
+        assert(recovered_owner.completed_position.load()==8 &&
+               recovered_owner.completed_reserved.load()==0);
       }
       execution.producer_detached.store(true,std::memory_order_release);
       recovered_owner.producer_detached.store(true,std::memory_order_release);
@@ -2404,7 +2416,7 @@ void owner_group_cross_domain_flow(
              group.owner_result(1)==Status::Ok && group.owner_result(2)==Status::Ok &&
              execution.exit==Exit::Drained && recovered_owner.exit==Exit::Drained &&
              peer.exit==Exit::Drained && storage.unresolved().empty() &&
-             recovered_owner.completions==(recovered_owner.resume_fill ? 1U : 0U) &&
+             recovered_owner.completions==(recovered_owner.resume_fill ? 2U : 0U) &&
              recovered_handoffs.load()==recovered_owner.completions &&
              recovered_claims.pending()==0 &&
              recovered_storage.unresolved().empty() &&
@@ -2796,7 +2808,7 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     bool reconcile_recovered_report=false,
     std::optional<std::int64_t> expected_recovered_position={},
     std::optional<std::uint64_t> expected_recovered_reservation={},
-    bool expected_route_unknown=true) {
+    bool expected_route_unknown=true,std::uint64_t preload_lots=4) {
   using namespace execution_projection;
   const auto& binding=config.binding;
   const auto& genesis=binding.ingress_genesis;
@@ -2815,7 +2827,7 @@ recover_settlement_snapshot(execution_projection::PartitionStorageConfigV1 confi
     assert(config.route->continuation);
   }
   trading_sim::PreallocatedRiskOmsV1 state(1,2,3,3,5,1,capacity,1);
-  preload_economic_route_state(state);
+  preload_economic_route_state(state,preload_lots);
   trading_sim::AsyncRiskOmsJournalWorkerV1 grc1(
       config.grc1_path,{binding.identity.partition,binding.identity.epoch,
                         binding.identity.preload_fingerprint},2,2,4);
@@ -4436,7 +4448,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(quote_bus.front(0).status==Queue::Empty);
   }
   auto candidate=record_candidate(strategy,quote,105);
-  std::optional<strategy_sim::StrategyQuoteCompletionV1> second_candidate;
+  std::optional<strategy_sim::StrategyQuoteCompletionV1> second_candidate,next_candidate;
   if (dual_execution) {
     strategy_sim::StrategyQuoteEventLoopV1 second_strategy(
         dir/"decision-second.gqd",second_decision_config,dir/"reference.grf",
@@ -4451,8 +4463,21 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       assert(second_strategy.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
       return second_strategy.try_take();
     });
-    assert(second_candidate && second_candidate->decision.intent &&
-           !second_strategy.stop());
+    assert(second_candidate && second_candidate->decision.intent);
+    if (resume_fill) {
+      ++second_quote.sequence;
+      ++second_quote.exchange_time_ns;
+      ++second_quote.receive_time_ns;
+      assert(second_strategy.try_submit(second_quote,106)==
+             runtime::PartitionSubmitStatusV1::Accepted);
+      next_candidate=wait_for<strategy_sim::StrategyQuoteCompletionV1>([&] {
+        assert(second_strategy.tick().status!=runtime::EventLoopTickStatusV1::Faulted);
+        return second_strategy.try_take();
+      });
+      assert(next_candidate && next_candidate->decision.intent &&
+             next_candidate->durability==strategy_sim::StrategyQuoteDurabilityV1::Recorded);
+    }
+    assert(!second_strategy.stop());
   }
   auto second_quote=quote;
   second_quote.sequence=2;
@@ -4545,7 +4570,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   std::optional<trading_sim::Grc2JournalBindingV1> second_binding;
   if (dual_execution) {
     trading_sim::PreallocatedRiskOmsV1 second_state(1,2,3,3,5,1,2,1);
-    preload_economic_route_state(second_state);
+    preload_economic_route_state(second_state,resume_fill ? 8 : 4);
     const auto second_fingerprint=second_state.preload_fingerprint(10,11);
     assert(second_fingerprint);
     trading_sim::AsyncRiskOmsJournalWorkerV1 second_grc1(
@@ -4943,10 +4968,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             *second_claims,1,nullptr,nullptr,nullptr,31,count_second_handoffs);
         runtime::InMemoryPartitionExecutorV1 second_executor(1,10,20,1,2);
         assert(second_candidate && second_candidate->decision.intent);
-        const std::array second_commands{CausalSimulationCommandV1{
+        std::vector second_commands{CausalSimulationCommandV1{
             {401,1,10,20,1,401,211,1},
             {11,21,*second_candidate->decision.intent,902,1,1802},
             87,0,31,1702,1602,4,100}};
+        if (resume_fill) second_commands.push_back({
+            {405,1,10,20,3,405,212,1},
+            {12,22,*next_candidate->decision.intent,903,1,1803},
+            88,1,31,1703,1603,4,100});
         HostGroupExecutionPeerV1 second_owner{
             second_storage,second_gateway,*second_config,*second_registry,
             *second_manifest,second_executor,
@@ -5101,6 +5130,22 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         assert(recovered_second && recovered_second->source_cut().sequence==1 &&
                recovered_second->fills().empty() &&
                second_handoffs.load(std::memory_order_acquire)==0);
+      } else if (resume_fill) {
+        const auto settlement=recover_settlement_snapshot(*second_config,
+            *second_registry,*second_manifest,2,{},2,4,false,{},
+            RestartCommandCut::BothCompleted,false,8,0,true,8);
+        const execution_projection::CausalSettlementPositionV1 position{1,10,99,8};
+        assert(settlement && settlement->source_cut().sequence==3 &&
+               settlement->positions().size()==1 && settlement->positions().front()==position &&
+               settlement->fills().size()==2 && second_claims->pending()==0 &&
+               second_handoffs.load()==0);
+        for (std::size_t i=0;i<2;++i) {
+          const auto& fill=settlement->fills()[i];
+          assert(fill.report.execution_id==1602+i && fill.report.order_id==902+i &&
+                 fill.report.quantity_lots==4 && fill.report.price_ticks==100 &&
+                 fill.report.envelope.producer_sequence==2+i &&
+                 fill.route.gro2.ready.fields[0]==87+i && fill.route.gro2.unknown.fields[0]==87+i);
+        }
       } else {
         const auto second_recovered=recover_settlement_snapshot(
             *second_config,*second_registry,*second_manifest,2);
@@ -5114,7 +5159,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                second_recovered->fills().front().route.gro2.ready.fields[0]==87 &&
                second_recovered->fills().front().route.gro2.unknown.fields[0]==87 &&
                second_claims->pending()==0 &&
-               second_handoffs.load(std::memory_order_acquire)==(resume_fill ? 0U : 1U));
+               second_handoffs.load(std::memory_order_acquire)==1);
       }
     }
     const auto recovered=owner_group_crash_load ?
