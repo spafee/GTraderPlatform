@@ -1,3 +1,4 @@
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 #include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #include <algorithm>
@@ -46,10 +47,17 @@ bool same_snapshot(const struct stat& before,const struct stat& after) {
 std::optional<VerifiedFileCutV1> verified_file_cut_v1(
     const std::filesystem::path& path,
     const VerifiedFileCutOptionsV1& options) {
-  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if (HotPathIoScopeV1::active() || path.empty() ||
+      path.native().find('\0')!=std::string::npos) return std::nullopt;
+  struct stat candidate{};
+  if (::lstat(path.c_str(),&candidate)!=0 || !S_ISREG(candidate.st_mode))
+    return std::nullopt;
+  // A FIFO can replace the checked path before open. Never wait for a writer.
+  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY);
   if (fd<0) return std::nullopt;
   struct stat before{};
   if (::fstat(fd,&before)!=0 || !S_ISREG(before.st_mode) ||
+      candidate.st_dev!=before.st_dev || candidate.st_ino!=before.st_ino ||
       before.st_size<0 || !same_file(fd,path)) {
     ::close(fd);
     return std::nullopt;

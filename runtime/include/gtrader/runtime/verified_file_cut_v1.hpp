@@ -31,6 +31,8 @@ struct VerifiedFileCutV1 {
                          const VerifiedFileCutV1&)=default;
 };
 
+// Returns nullopt before filesystem access in a marked Owner hot path.
+// Rejects embedded NULs and nonregular files. Regular-file reads are synchronous.
 // Opens without following a final-component symlink, verifies that the path
 // still names the same regular file, and rejects changes to identity, size,
 // modification time or change time during the read. Returns nullopt on any
