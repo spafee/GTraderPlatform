@@ -71,3 +71,22 @@ Run the current summarize.py against the baseline directory. The reports
 preserve the original temporary paths. The script locates the corresponding
 raw samples next to each report. From this directory run
 `shasum -a 256 -c baseline.sha256` to verify the archived files.
+
+## Owner instrumented trials
+
+[All 12 trials](owner.csv) from a69bda27 cover another 2520 pairs. Repeat
+the commands above at that revision with a fresh results directory. Run
+the current summary script on that directory, or verify the archived files
+with `shasum -a 256 -c owner.sha256`. The measurements below use 600 pairs
+scheduled over 30 seconds at 20 pairs/s.
+
+| Initial pairs | Ready submit median ns | Claim submit median ns | Worker service median ms | Throughput pairs/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 542 | 458 | 48.958 | 10.232 |
+| 4096 | 708 | 709 | 89.696 | 6.259 |
+| 32768 | 709 | 833 | 426.192 | 1.468 |
+
+The largest trial accumulated 344.948 seconds inside archive checks,
+including 159.775 seconds hashing. All three missed the target rate.
+The two binaries ran sequentially. Host variation prevents attributing
+differences between runs solely to the additional output fields.
