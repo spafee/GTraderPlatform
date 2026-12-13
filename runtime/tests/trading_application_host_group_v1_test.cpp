@@ -227,12 +227,17 @@ void snapshot_reports_restart_deadline_and_safe_drain(Group& group) {
     assert(guarded && guarded->owners[1].submission_guards==1 &&
            guarded->progress_sequence>initial_progress_sequence);
   }
-  until([&] { return first.waiting_for_producer.load(std::memory_order_acquire); });
-  until([&] {
-    const auto snapshot=group.snapshot();
-    return snapshot && snapshot->owners[0].stage==
-        TradingApplicationOwnerStageV1::ProducerQuiescencePending;
-  });
+  // The callback publishes its flag before host.finish() returns Pending.
+  // Wait for the subsequent owner stage publication in both generations.
+  const auto await_pending=[&](const Partition& partition) {
+    until([&] {
+      if (!partition.waiting_for_producer.load(std::memory_order_acquire)) return false;
+      const auto snapshot=group.snapshot();
+      return snapshot && snapshot->owners[0].stage==
+          TradingApplicationOwnerStageV1::ProducerQuiescencePending;
+    });
+  };
+  await_pending(first);
   auto pending=group.snapshot();
   assert(pending && pending->owners[0].stage==
          TradingApplicationOwnerStageV1::ProducerQuiescencePending &&
@@ -256,7 +261,7 @@ void snapshot_reports_restart_deadline_and_safe_drain(Group& group) {
 
   replacement.producer_quiesced.store(false,std::memory_order_release);
   assert(group.request_stop()==Status::Ok);
-  until([&] { return replacement.waiting_for_producer.load(std::memory_order_acquire); });
+  await_pending(replacement);
   assert(group.finish()==Status::Pending);
   pending=group.snapshot();
   assert(pending && pending->stage==TradingApplicationHostGroupStageV1::Quiescing &&
