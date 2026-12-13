@@ -26,6 +26,7 @@
 #include <span>
 #include <thread>
 #include <type_traits>
+#include <sys/types.h>
 #include <utility>
 #include <vector>
 
@@ -107,6 +108,9 @@ struct PartitionStorageHooksV1 {
   // before the reserved Gateway entry becomes visible to its consumer.
   std::atomic<bool>* pause_before_gateway_publish{};
   std::atomic<bool>* gateway_publication_entered{};
+  // Offline route-WAL write injection for deterministic crash recovery tests.
+  void* route_write_context{};
+  ssize_t (*route_write)(void*,int,const void*,std::size_t) noexcept{};
 };
 // Use the original retirement with either an explicit cut store and sealed
 // chain or an independently retained manifest receipt.
