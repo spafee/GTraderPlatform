@@ -4535,6 +4535,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  claim.owner_end!=zero && claim.published!=zero &&
                  claim.dequeued!=zero && claim.sync_start!=zero &&
                  claim.sync_end!=zero && claim.completed!=zero);
+          assert(ready.owner_start<=ready.published && ready.published<=ready.owner_end &&
+                 claim.owner_start<=claim.published && claim.published<=claim.owner_end);
           assert(writes.bytes_written==2U*ems::Gro2FrameV1{}.size() &&
                  writes.durable_syncs==2 &&
                  writes.file_growth_bytes==2U*ems::Gro2FrameV1{}.size() &&
@@ -4561,6 +4563,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
               "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
               "\"gro2_write_measurement_errors\":%llu,"
+              "\"ready_owner_submit_ns\":%lld,\"claim_owner_submit_ns\":%lld,"
               "\"ready_queue_ns\":%lld,\"ready_service_ns\":%lld,"
               "\"ready_fsync_ns\":%lld,\"claim_queue_ns\":%lld,"
               "\"claim_service_ns\":%lld,\"claim_fsync_ns\":%lld}\n",
@@ -4587,6 +4590,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(writes.durable_syncs),
               static_cast<unsigned long long>(writes.file_growth_bytes),
               static_cast<unsigned long long>(writes.measurement_errors),
+              static_cast<long long>(ns(ready.owner_end-ready.owner_start)),
+              static_cast<long long>(ns(claim.owner_end-claim.owner_start)),
               static_cast<long long>(ns(ready.dequeued-ready.published)),
               static_cast<long long>(ns(ready.completed-ready.dequeued)),
               static_cast<long long>(ns(ready.sync_end-ready.sync_start)),

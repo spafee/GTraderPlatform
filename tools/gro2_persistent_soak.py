@@ -246,6 +246,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                   for label, q in (("p50", .5), ("p99", .99), ("p99_9", .999))}
             for key in ("gro2_archive_validation_ns", "gro2_archive_hash_ns",
                         "gro2_cut_store_verify_ns", "ready_queue_ns", "claim_queue_ns",
+                        "ready_owner_submit_ns", "claim_owner_submit_ns",
                         "ready_fsync_ns", "claim_fsync_ns")
             if all(key in sample for sample in route_samples)
         },
