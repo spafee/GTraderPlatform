@@ -21,10 +21,10 @@ int main() {
   const auto path=std::filesystem::path(name);
   const auto full=verified_file_cut_v1(path);
   assert(full && full->length==bytes.size() && full->file_size==bytes.size() &&
-         full->crc32!=0);
+         full->crc32==0x6f5dc687U);
   const auto prefix=verified_file_cut_v1(path,{bytes.size()-1,{}});
   assert(prefix && prefix->length==bytes.size()-1 &&
-         prefix->file_size==bytes.size());
+         prefix->file_size==bytes.size() && prefix->crc32==0xe2db1684U);
   assert(!verified_file_cut_v1(path,{bytes.size()+1,{}}));
   const auto expected=std::array<std::uint64_t,3>{full->device,full->inode,
                                                   full->file_size};
