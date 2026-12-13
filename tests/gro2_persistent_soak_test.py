@@ -12,6 +12,21 @@ import gro2_persistent_soak
 
 
 class HistoryLayersTest(unittest.TestCase):
+    def test_manifest_timing_counts_rotations_not_idle_pairs(self):
+        idle = dict.fromkeys(gro2_persistent_soak.MANIFEST_PHASES, 0)
+        idle.update(manifest_commits=0, rotations_finished=0)
+        busy = dict.fromkeys(gro2_persistent_soak.MANIFEST_PHASES, 12)
+        busy.update(manifest_commits=2, rotations_finished=2)
+        summary = gro2_persistent_soak.manifest_summary
+        self.assertIsNone(summary([idle])["manifest_fsync_ns"]["p50"])
+        report = summary([idle, busy])
+        self.assertEqual((report["commits"], report["rotating_pairs"]), (2, 1))
+        self.assertEqual(report["manifest_fsync_ns"]["p50"], 12)
+        for bad in (dict(idle, manifest_fsync_ns=1), dict(busy, manifest_commits=1),
+                    dict(busy, manifest_postcheck_ns=-1)):
+            with self.assertRaises(RuntimeError):
+                summary([bad])
+
     def test_required_layers_and_nested_hash(self):
         sample = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 1)
         gro2_persistent_soak.validate_history_layers(sample)
@@ -65,6 +80,9 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
             self.assertEqual([trial["active_segment_frames"] for trial in trials], [8, 8])
             self.assertEqual([trial["archive_segment_frames"] for trial in trials], [1, 1])
             self.assertEqual([trial["rotations_finished"] for trial in trials], [0, 1])
+            self.assertEqual([t["manifest_publication"]["commits"] for t in trials], [0, 1])
+            for field in gro2_persistent_soak.MANIFEST_PHASES:
+                self.assertGreater(trials[1]["manifest_publication"][field]["total"], 0)
             self.assertEqual([trial["gro2_successful_durable_syncs_total"]
                               for trial in trials], [6, 12])
             for trial in trials:
