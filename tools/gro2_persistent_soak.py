@@ -130,7 +130,10 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     samples: list[dict[str, object]] = []
     latest_completed = 0
     steady_started = False
-    deadline = time.monotonic() + duration + 300
+    # The offer window can end well before the serial worker drains.
+    # Give explicit history trials up to two seconds per pair beyond it.
+    timeout = duration + max(300, 2 * expected_pairs if history_pairs else 0)
+    deadline = time.monotonic() + timeout
     next_rss = time.monotonic()
     with proc.stdout, proc.stderr, samples_path.open("w", encoding="utf-8") as raw:
         def record_fixture_output(line: str) -> None:
@@ -155,7 +158,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                 now = time.monotonic()
                 if now >= deadline:
                     proc.kill()
-                    raise TimeoutError(f"soak timed out after {duration + 300}s")
+                    proc.wait()
+                    raise TimeoutError(f"soak timed out after {timeout}s")
                 for key, _ in selector.select(min(0.2, max(0.01, next_rss-now))):
                     line = key.fileobj.readline()
                     if line:

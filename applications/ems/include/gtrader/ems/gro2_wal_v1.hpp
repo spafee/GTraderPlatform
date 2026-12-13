@@ -244,6 +244,8 @@ class Gro2WalV1 {
       const Gro2SplitSnapshotV1&,Gro2WalV1&);
   friend std::optional<Gro2SealedContinuationV1> seal_gro2_continuation_v1(
       const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
+  // Offline assertions inspect replayed entries without changing the read API.
+  friend struct Gro2SoakRecoveryAuditV1;
   friend class Gro2ContinuationManifestV1;
 public:
   explicit Gro2WalV1(std::filesystem::path path,

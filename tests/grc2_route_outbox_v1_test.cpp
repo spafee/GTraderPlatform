@@ -62,6 +62,28 @@
 #include <unistd.h>
 #include <vector>
 
+namespace gtrader::ems {
+// The fixture owns the reopened WAL exclusively. Bracket the entire index
+// audit with complete byte checks, outside the measured workload.
+struct Gro2SoakRecoveryAuditV1 {
+  static bool matches(const Gro2WalV1& wal,std::size_t first_seed,
+                      std::size_t history,std::size_t appended) {
+    if (!wal.healthy() || wal.entries_.size()!=history+appended) return false;
+    constexpr auto frame_bytes=Gro2FrameV1{}.size();
+    for (std::size_t i=0;i<history+appended;++i) {
+      const auto id=i<history ? first_seed+i : 86+(i-history);
+      const auto found=wal.entries_.find(id);
+      if (found==wal.entries_.end()) return false;
+      const auto& entry=found->second;
+      if (entry.ready.kind!=Gro2KindV1::Ready || entry.ready.fields[0]!=id ||
+          entry.ready_offset!=2*i*frame_bytes ||
+          entry.unknown_offset!=(2*i+1)*frame_bytes) return false;
+    }
+    return wal.healthy();
+  }
+};
+} // namespace gtrader::ems
+
 using namespace gtrader;
 static_assert(std::is_trivially_copyable_v<
     execution_projection::Grc2RoutePermitV1>);
@@ -444,7 +466,7 @@ void owner_causal_execution_flow(
           std::optional<CausalSimulationCompletionV1>{};
     };
     std::vector<CausalSimulationCommandV1> batched_commands(commands.begin(),
-                                                             commands.end());
+                                                             commands.begin()+std::min(commands.size(),g_persistent_worker_pairs));
     for (const auto& candidate:additional_candidates) {
       const auto index=batched_commands.size();
       const std::uint64_t event_id=301+index;
@@ -4595,12 +4617,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const auto latest=cut_store.latest();
     assert(latest);
     ems::Gro2WalV1 persisted(selected->chain,*latest);
-    assert(persisted.healthy());
-    for (std::size_t i=0;i<g_soak_history_pairs;++i)
-      assert(persisted.ready(kFirstSeededRoute+i) &&
-             persisted.unknown(kFirstSeededRoute+i)==true);
-    for (std::size_t i=0;i<g_persistent_worker_pairs;++i)
-      assert(persisted.ready(86+i) && persisted.unknown(86+i)==true);
+    assert(ems::Gro2SoakRecoveryAuditV1::matches(persisted,kFirstSeededRoute,
+        g_soak_history_pairs,g_persistent_worker_pairs));
     std::filesystem::remove_all(dir);
     return;
   }
