@@ -3,6 +3,7 @@
 #include <gtrader/execution_flow/source_registry.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/verified_file_cut_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -85,50 +86,11 @@ bool sync_parent(const std::filesystem::path& path) {
 }
 std::optional<Cut> file_cut(const std::filesystem::path& path,
                             std::optional<std::uint64_t> prefix_size={}) {
-  const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-  if (fd<0) return std::nullopt;
-  struct stat before{};
-  if (::fstat(fd,&before)!=0 || !S_ISREG(before.st_mode) ||
-      before.st_size<0 || !same_file(fd,path)) {
-    ::close(fd); return std::nullopt;
-  }
-  if (prefix_size && *prefix_size>static_cast<std::uint64_t>(before.st_size)) {
-    ::close(fd); return std::nullopt;
-  }
-  Cut cut{static_cast<std::uint64_t>(before.st_dev),
-          static_cast<std::uint64_t>(before.st_ino),
-          prefix_size.value_or(static_cast<std::uint64_t>(before.st_size)),0};
-  std::array<std::uint8_t,8192> block{};
-  std::uint32_t running=0xffffffffU;
-  for (std::uint64_t at=0;at<cut[2];) {
-    const auto count=static_cast<std::size_t>(
-        std::min<std::uint64_t>(block.size(),cut[2]-at));
-    if (!read_exact(fd,at,block.data(),count)) {
-      ::close(fd); return std::nullopt;
-    }
-    running=crc_update(running,block.data(),count);
-    at+=count;
-  }
-  struct stat after{};
-  const bool stable=::fstat(fd,&after)==0 &&
-      before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
-      before.st_size==after.st_size &&
-#ifdef __APPLE__
-      before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
-      before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
-      before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
-      before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec &&
-#else
-      before.st_mtim.tv_sec==after.st_mtim.tv_sec &&
-      before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
-      before.st_ctim.tv_sec==after.st_ctim.tv_sec &&
-      before.st_ctim.tv_nsec==after.st_ctim.tv_nsec &&
-#endif
-      same_file(fd,path);
-  ::close(fd);
-  if (!stable) return std::nullopt;
-  cut[3]=~running;
-  return cut;
+  runtime::VerifiedFileCutOptionsV1 options;
+  options.prefix_size=prefix_size;
+  const auto verified=runtime::verified_file_cut_v1(path,options);
+  if (!verified) return std::nullopt;
+  return Cut{verified->device,verified->inode,verified->length,verified->crc32};
 }
 bool put_path_cut(Bytes& out,const std::filesystem::path& path,
                   const Cut& cut) {
