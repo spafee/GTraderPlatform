@@ -1,0 +1,9 @@
+98b8433a9bb95803b93ec3a6adf3de6e8f4061457a8c36a9d34a2ead0a58992c  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-256-segment-1024.json
+d209f221f8f69bfeab0c87ebc517607e92b0861aaa8cd08af8acb49b0cfd869c  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-256-segment-128.json
+280b295538adbf6c2485df96a1d62407ba3c29289243d9f838028c3242e7f007  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-256-segment-8192.json
+78634aed379aa7cf350a6ce820966da193c0cd21e42e906d7094d877e22fbc2f  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-32768-segment-1024.json
+d742e1ce4aa089f697a7d8ed0d086ffa4db95f7e1159b8f94b792808c541549f  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-32768-segment-128.json
+b423380469fb0b6c19a9fb6638743a71f2941ea3a919faaaea361d8fed5eb7ed  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-32768-segment-8192.json
+4d1268a26c67c462d7f211d6a6861507516fd870c9bd0a0d3b380b9b4a751b63  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-4096-segment-1024.json
+f68297b9f25fab3ff9ce3b57d2591419a01ec8d106be4ea9a47a3dcbe8fb9d5a  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-4096-segment-128.json
+19547c26f286d040db0902fd03f2777d9c8614989cf0bea5a12875c780aaecf9  docs/verification/2026-12-12-issue322-gro2-cost-attribution/history-4096-segment-8192.json

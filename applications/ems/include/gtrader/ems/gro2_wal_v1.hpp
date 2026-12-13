@@ -18,7 +18,8 @@ namespace gtrader::ems {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 struct Gro2ReadMetricsV1 {
   std::uint64_t pread_calls{},bytes_returned{},archive_bytes_returned{},
-      cut_store_bytes_returned{};
+      cut_store_bytes_returned{},archive_validation_ns{},archive_hash_ns{},
+      cut_store_verify_ns{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},

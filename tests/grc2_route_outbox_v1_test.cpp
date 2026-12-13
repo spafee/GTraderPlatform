@@ -2994,8 +2994,12 @@ struct RetainedRouteTiming {
         "retained_history_bytes=%llu retained_archive_segments=%zu "
         "fixture_maxrss_bytes=%llu "
         "ready_gro2_pread_calls=%llu ready_gro2_bytes=%llu "
+        "ready_gro2_archive_validation_ns=%llu ready_gro2_archive_hash_ns=%llu "
+        "ready_gro2_cut_store_verify_ns=%llu "
         "ready_owner_submit=%lld ready_queue=%lld ready_service=%lld ready_fsync=%lld "
         "claim_gro2_pread_calls=%llu claim_gro2_bytes=%llu "
+        "claim_gro2_archive_validation_ns=%llu claim_gro2_archive_hash_ns=%llu "
+        "claim_gro2_cut_store_verify_ns=%llu "
         "claim_owner_submit=%lld claim_queue=%lld claim_service=%lld "
         "claim_fsync=%lld claim_rotation=%lld\n",
         pairs,archive_frames,
@@ -3004,11 +3008,17 @@ struct RetainedRouteTiming {
         static_cast<unsigned long long>(max_rss_bytes),
         static_cast<unsigned long long>(ready.gro2_reads.pread_calls),
         static_cast<unsigned long long>(ready.gro2_reads.bytes_returned),
+        static_cast<unsigned long long>(ready.gro2_reads.archive_validation_ns),
+        static_cast<unsigned long long>(ready.gro2_reads.archive_hash_ns),
+        static_cast<unsigned long long>(ready.gro2_reads.cut_store_verify_ns),
         ns(ready.owner_submit_end-ready.owner_submit_start),
         ns(ready.dequeued-ready.published),
         ns(ready.completed-ready.dequeued),ns(ready.sync_end-ready.sync_start),
         static_cast<unsigned long long>(claim.gro2_reads.pread_calls),
         static_cast<unsigned long long>(claim.gro2_reads.bytes_returned),
+        static_cast<unsigned long long>(claim.gro2_reads.archive_validation_ns),
+        static_cast<unsigned long long>(claim.gro2_reads.archive_hash_ns),
+        static_cast<unsigned long long>(claim.gro2_reads.cut_store_verify_ns),
         ns(claim.owner_submit_end-claim.owner_submit_start),
         ns(claim.dequeued-claim.published),ns(claim.completed-claim.dequeued),
         ns(claim.sync_end-claim.sync_start),ns(claim.rotation_end-claim.rotation_start));
@@ -4506,6 +4516,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_pread_calls\":%llu,\"gro2_bytes_read\":%llu,"
               "\"gro2_archive_bytes_read\":%llu,"
               "\"gro2_cut_store_bytes_read\":%llu,"
+              "\"gro2_archive_validation_ns\":%llu,"
+              "\"gro2_archive_hash_ns\":%llu,"
+              "\"gro2_cut_store_verify_ns\":%llu,"
               "\"gro2_frame_bytes\":%zu,"
               "\"gro2_write_calls\":%llu,\"gro2_bytes_written\":%llu,"
               "\"gro2_durable_syncs\":%llu,\"gro2_file_growth_bytes\":%llu,"
@@ -4527,6 +4540,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.bytes_returned),
               static_cast<unsigned long long>(reads.archive_bytes_returned),
               static_cast<unsigned long long>(reads.cut_store_bytes_returned),
+              static_cast<unsigned long long>(reads.archive_validation_ns),
+              static_cast<unsigned long long>(reads.archive_hash_ns),
+              static_cast<unsigned long long>(reads.cut_store_verify_ns),
               ems::Gro2FrameV1{}.size(),
               static_cast<unsigned long long>(writes.write_calls),
               static_cast<unsigned long long>(writes.bytes_written),

@@ -41,15 +41,23 @@ RETAINED_ROUTE_HISTORY_FIELDS = (
 )
 RETAINED_ROUTE_HISTORY_METRIC_FIELDS = (
     "ready_gro2_pread_calls", "ready_gro2_bytes",
-    "claim_gro2_pread_calls", "claim_gro2_bytes", "fixture_maxrss_bytes",
+    "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
+    "ready_gro2_cut_store_verify_ns", "claim_gro2_pread_calls",
+    "claim_gro2_bytes", "claim_gro2_archive_validation_ns",
+    "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns",
+    "fixture_maxrss_bytes",
 )
 RETAINED_ROUTE_HISTORY_SAMPLE = re.compile(
     r"grc2_retained_route_history_ns seed_pairs=(\d+) archive_segment_frames=(\d+)"
     r" retained_history_bytes=(\d+) retained_archive_segments=(\d+)"
     r" fixture_maxrss_bytes=(\d+)"
     r" ready_gro2_pread_calls=(\d+) ready_gro2_bytes=(\d+)"
+    r" ready_gro2_archive_validation_ns=(\d+) ready_gro2_archive_hash_ns=(\d+)"
+    r" ready_gro2_cut_store_verify_ns=(\d+)"
     r" ready_owner_submit=(\d+) ready_queue=(\d+) ready_service=(\d+) ready_fsync=(\d+)"
     r" claim_gro2_pread_calls=(\d+) claim_gro2_bytes=(\d+)"
+    r" claim_gro2_archive_validation_ns=(\d+) claim_gro2_archive_hash_ns=(\d+)"
+    r" claim_gro2_cut_store_verify_ns=(\d+)"
     r" claim_owner_submit=(\d+) claim_queue=(\d+) claim_service=(\d+)"
     r" claim_fsync=(\d+) claim_rotation=(\d+)"
 )
@@ -116,8 +124,14 @@ def parse_retained_route_history_sample(
         "fixture_maxrss_bytes": int(match[5]),
         "ready_gro2_pread_calls": int(match[6]),
         "ready_gro2_bytes": int(match[7]),
-        "claim_gro2_pread_calls": int(match[12]),
-        "claim_gro2_bytes": int(match[13]),
+        "ready_gro2_archive_validation_ns": int(match[8]),
+        "ready_gro2_archive_hash_ns": int(match[9]),
+        "ready_gro2_cut_store_verify_ns": int(match[10]),
+        "claim_gro2_pread_calls": int(match[15]),
+        "claim_gro2_bytes": int(match[16]),
+        "claim_gro2_archive_validation_ns": int(match[17]),
+        "claim_gro2_archive_hash_ns": int(match[18]),
+        "claim_gro2_cut_store_verify_ns": int(match[19]),
     }
     if (sample["retained_history_bytes"] != expected_bytes or
             sample["retained_archive_segments"] != expected_segments):
@@ -126,15 +140,19 @@ def parse_retained_route_history_sample(
             sample["claim_gro2_bytes"] < expected_bytes):
         raise ValueError("Ready and Claim reads must cover the retained history prefix")
     sample.update({
-        "ready_owner_submit": int(match[8]), "ready_queue": int(match[9]),
-        "ready_service": int(match[10]), "ready_fsync": int(match[11]),
-        "claim_owner_submit": int(match[14]), "claim_queue": int(match[15]),
-        "claim_service": int(match[16]), "claim_fsync": int(match[17]),
-        "claim_rotation": int(match[18]),
+        "ready_owner_submit": int(match[11]), "ready_queue": int(match[12]),
+        "ready_service": int(match[13]), "ready_fsync": int(match[14]),
+        "claim_owner_submit": int(match[20]), "claim_queue": int(match[21]),
+        "claim_service": int(match[22]), "claim_fsync": int(match[23]),
+        "claim_rotation": int(match[24]),
     })
     if (sample["fixture_maxrss_bytes"] <= 0
             or sample["ready_gro2_pread_calls"] <= 0 or sample["ready_gro2_bytes"] <= 0
             or sample["claim_gro2_pread_calls"] <= 0 or sample["claim_gro2_bytes"] <= 0
+            or any(sample[field] <= 0 for field in (
+                "ready_gro2_archive_validation_ns", "ready_gro2_archive_hash_ns",
+                "ready_gro2_cut_store_verify_ns", "claim_gro2_archive_validation_ns",
+                "claim_gro2_archive_hash_ns", "claim_gro2_cut_store_verify_ns"))
             or sample["ready_owner_submit"] <= 0 or sample["claim_owner_submit"] <= 0
             or not 0 < sample["ready_fsync"] <= sample["ready_service"]
             or sample["claim_fsync"] <= 0 or sample["claim_rotation"] <= 0
@@ -330,7 +348,7 @@ def create_report(binary: Path, warmup: int, runs: int, scenario: str = "route",
         report["samples"] = samples
         del report["samples_ns"]
         report.update(
-            schema="gtrader-grc2-retained-route-history-benchmark-v4",
+            schema="gtrader-grc2-retained-route-history-benchmark-v5",
             scenario=scenario,
             history_pairs=history_pairs,
             archived_frames=2 * history_pairs + 2,
