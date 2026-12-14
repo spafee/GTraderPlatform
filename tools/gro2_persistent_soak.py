@@ -17,6 +17,8 @@ import time
 
 
 MAX_SOAK_PAIRS = 20_000
+# G2Z1 limits the decoded genesis to 32 MiB, with two 404-byte frames per pair.
+MAX_PACKED_HISTORY_PAIRS = (32 * 1024 * 1024) // (2 * 404)
 
 
 def run_metadata(command: list[str]) -> str:
@@ -517,7 +519,8 @@ def main() -> int:
                         help="write both reports and fail if any full rolling second "
                              "(1 ms steps) has fewer than MIN completions")
     parser.add_argument("--history-pairs", type=int,
-                        help="seed 1..32768 Ready/Unknown pairs (default 128 frames per archive)")
+                        help=f"seed up to 32768 pairs for frames or {MAX_PACKED_HISTORY_PAIRS} "
+                             "pairs for packed history")
     parser.add_argument("--archive-segment-frames", type=int)
     parser.add_argument("--history-format", choices=("frames", "packed", "packed-varied"),
                         default="frames", help="packed-varied varies 12 synthetic Ready fields")
@@ -533,8 +536,9 @@ def main() -> int:
     if args.archive_segment_frames is not None and (
             args.history_pairs is None or not 1 <= args.archive_segment_frames <= 16384):
         parser.error("archive frames require explicit history and must be in 1..16384")
-    if args.history_pairs is not None and not 1 <= args.history_pairs <= 32768:
-        parser.error("history pairs must be in 1..32768")
+    history_limit = 32_768 if args.history_format == "frames" else MAX_PACKED_HISTORY_PAIRS
+    if args.history_pairs is not None and not 1 <= args.history_pairs <= history_limit:
+        parser.error(f"history pairs must be in 1..{history_limit}")
     if args.history_format != "frames" and (
             not args.history_pairs or args.archive_segment_frames is not None):
         parser.error("packed history requires --history-pairs and no --archive-segment-frames")

@@ -2208,7 +2208,14 @@ ExecutionIngressJournal::validated_classified_prefix_cuts(
   return cuts;
 }
 bool ExecutionIngressJournal::validates_complete_prefix_cut(
-    const IngressClassifiedPrefixCutV1& cut) const {
+    const IngressClassifiedPrefixCutV1& requested) const {
+  // Bind validation to the caller's original cut, even if an authority
+  // callback also has a mutable reference to that request.
+  const auto cut=requested;
+  const auto unchanged=[&] {
+    return requested.sequence==cut.sequence && requested.byte_size==cut.byte_size &&
+           requested.crc32==cut.crc32;
+  };
   const auto found=complete_prefix_offsets_.find(cut.sequence);
   if ((pending_ && pending_->raw_unclassified) ||
       cut.sequence==0 || cut.byte_size==0 ||
@@ -2221,12 +2228,13 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
   // canonical bytes during replay or append. An exact whole-file comparison
   // proves a full-length cut without an extra scan for its checksum.
   if (observed_wal_image_ && observed_wal_cut_ && cut.byte_size==observed_wal_cut_->size) {
+    if (cut.crc32!=observed_wal_cut_->checksum) return false;
     const auto wal=validated_wal_cut();
-    return wal && wal->first==cut.byte_size && wal->second==cut.crc32;
+    return wal && wal->first==cut.byte_size && wal->second==cut.crc32 && unchanged();
   }
   if (!wal_cut_matches()) return false;
   const auto crc=checksum_prefix(descriptor_,cut.byte_size);
-  return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
+  return crc && *crc==cut.crc32 && validated_wal_cut().has_value() && unchanged();
 }
 
 bool ExecutionIngressJournal::can_append_fresh_trade(const TradeReportV1& report) const {

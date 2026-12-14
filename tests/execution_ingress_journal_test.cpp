@@ -1716,6 +1716,57 @@ void test_exact_current_and_prior_ingress_cuts() {
   }
 }
 
+void test_prefix_cut_validation_brackets_admission() {
+  using gtrader::execution::IngressOpenMode;
+  TempDirectory temp;
+  const auto path=temp.path/"callback-cuts.gtw";
+  gtrader::execution::IngressClassifiedPrefixCutV1 first{},current{};
+  {
+    ExecutionIngressJournal writer(path,stream);
+    assert(writer.append(report(1,1,901)).ack==AckLevel::BusinessApplied);
+    first=writer.validated_complete_prefix_cut().value();
+    assert(writer.append(report(2,2,902)).ack==AckLevel::BusinessApplied);
+    current=writer.validated_complete_prefix_cut().value();
+  }
+  const auto original=read_bytes(path);
+  auto requested=current;
+  unsigned calls{};
+  enum class Action { None, RepairCrc, ReplaceCut, ChangeWal };
+  auto action=Action::None;
+  const auto admit=[&](const TradeReportV1&) {
+    ++calls;
+    if (action==Action::RepairCrc) requested.crc32=current.crc32;
+    if (action==Action::ReplaceCut) requested.sequence=0;
+    if (action==Action::ChangeWal) {
+      std::fstream file(path,std::ios::binary|std::ios::out|std::ios::in);
+      file.put(static_cast<char>(original.front()^1));
+      file.flush();
+      assert(file);
+    }
+    return true;
+  };
+  ExecutionIngressJournal recovered(path,stream,{},
+      IngressOpenMode::RecoverExisting,{},admit);
+  assert(recovered.healthy());
+  for (const auto cut:{first,current}) {
+    calls=0;
+    requested=cut;
+    requested.crc32^=1;
+    action=Action::RepairCrc;
+    assert(!recovered.validates_complete_prefix_cut(requested) && calls==0);
+    requested=cut;
+    action=Action::None;
+    assert(recovered.validates_complete_prefix_cut(requested) && calls>0);
+    calls=0;
+    action=Action::ReplaceCut;
+    assert(!recovered.validates_complete_prefix_cut(requested) && calls>0);
+  }
+  requested=current;
+  calls=0;
+  action=Action::ChangeWal;
+  assert(!recovered.validates_complete_prefix_cut(requested) && calls>0);
+}
+
 void test_pending_raw_revokes_historical_cuts() {
   TempDirectory temp;
   const auto path=temp.path/"pending-cuts.gtw";
@@ -1893,6 +1944,7 @@ int main() {
   test_raw_and_marker_sync_uncertainty_fail_closed();
   test_torn_marker_and_orphan_marker_do_not_create_fact();
   test_exact_current_and_prior_ingress_cuts();
+  test_prefix_cut_validation_brackets_admission();
   test_pending_raw_revokes_historical_cuts();
   test_marker_does_not_skip_unclassified_correction();
   test_authority_change_after_marker_stays_fail_closed();

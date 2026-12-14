@@ -70,6 +70,31 @@ class OfferWindowTest(unittest.TestCase):
                 self.assertEqual([r["fixed_min_1s"] for r in report["trials"]], [2, 2])
                 self.assertEqual([r["rolling_min_1s"] for r in report["trials"]], [2, 1])
 
+    def test_genesis_pair_limit_depends_on_the_encoding(self):
+        self.assertEqual(gro2_persistent_soak.MAX_PACKED_HISTORY_PAIRS, 41_527)
+        for fmt, limit in (("frames", 32_768), ("packed", 41_527), ("packed-varied", 41_527)):
+            for count in (limit, limit + 1):
+                with self.subTest(fmt=fmt, count=count), tempfile.TemporaryDirectory() as out:
+                    argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                            "--durations", "1", "2", "--rate", "1",
+                            "--history-format", fmt, "--history-pairs", str(count)]
+                    with (
+                        mock.patch.object(sys, "argv", argv),
+                        mock.patch.object(gro2_persistent_soak, "run_trial",
+                                          side_effect=RuntimeError("accepted")) as run,
+                        mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                        mock.patch("sys.stderr", new_callable=io.StringIO),
+                    ):
+                        if count == limit:
+                            with self.assertRaisesRegex(RuntimeError, "accepted"):
+                                gro2_persistent_soak.main()
+                            run.assert_called_once()
+                        else:
+                            with self.assertRaises(SystemExit) as error:
+                                gro2_persistent_soak.main()
+                            self.assertEqual(error.exception.code, 2)
+                            run.assert_not_called()
+
     def test_checks_long_trial_and_floor_before_launching_either_process(self):
         with tempfile.TemporaryDirectory() as out:
             for duration, minimum in ((1001, 20), (3601, 1), (300, 0), (300, 21)):

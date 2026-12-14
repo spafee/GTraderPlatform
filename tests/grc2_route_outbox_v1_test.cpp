@@ -4115,6 +4115,9 @@ strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
 
 constexpr auto kFirstSeededRoute=10'000U;
 constexpr std::size_t kMaxSoakPairs=20'000;
+constexpr std::size_t kMaxPackedHistoryPairs=
+    (32U*1024U*1024U)/(2*ems::Gro2FrameV1{}.size());
+static_assert(kMaxPackedHistoryPairs==41'527);
 // Both Risk/OMS states reserve 2*N+1 receipts, the ingress recovery limit
 // is N+1, and both capacities must fit the 65,536-entry protocol ceiling.
 static_assert(2*kMaxSoakPairs+1<=65'536);
@@ -7631,7 +7634,7 @@ int main(int argc,char** argv) {
       const auto end=history.data()+history.size();
       const auto parsed=std::from_chars(history.data(),end,g_soak_history_pairs);
       if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
-          g_soak_history_pairs==0 || g_soak_history_pairs>32'768) return 2;
+          g_soak_history_pairs==0 || g_soak_history_pairs>kMaxPackedHistoryPairs) return 2;
       g_soak_archive_frames=128;
       if (argc==7) {
         const std::string_view frames=argv[6];
@@ -7645,6 +7648,7 @@ int main(int argc,char** argv) {
               !g_soak_archive_frames || g_soak_archive_frames>16'384) return 2;
         }
       }
+      if (!g_packed_history && g_soak_history_pairs>32'768) return 2;
     }
     if (argc>=5) {
       const std::string_view frames=argv[4];
