@@ -73,12 +73,15 @@ class OfferWindowTest(unittest.TestCase):
     def test_genesis_pair_limit_depends_on_the_encoding(self):
         self.assertEqual(gro2_persistent_soak.MAX_PACKED_HISTORY_PAIRS, 41_527)
         for fmt, limit in (("frames", 32_768), ("packed", 41_527), ("packed-varied", 41_527),
-                           ("packed-varied-witness", 41_527), ("packed-varied-process", 41_527)):
+                           ("packed-varied-witness", 41_527), ("packed-varied-process", 41_527),
+                           ("packed-varied-quorum", 41_527)):
             for count in (limit, limit + 1):
                 with self.subTest(fmt=fmt, count=count), tempfile.TemporaryDirectory() as out:
                     argv = ["soak", "--binary", sys.executable, "--output-dir", out,
                             "--durations", "1", "2", "--rate", "1",
                             "--history-format", fmt, "--history-pairs", str(count)]
+                    if fmt == "packed-varied-quorum":
+                        argv += ["--quorum-port", "65535", "--quorum-cluster-id", str(2**64 - 1)]
                     with (
                         mock.patch.object(sys, "argv", argv),
                         mock.patch.object(gro2_persistent_soak, "run_trial",
@@ -95,6 +98,52 @@ class OfferWindowTest(unittest.TestCase):
                                 gro2_persistent_soak.main()
                             self.assertEqual(error.exception.code, 2)
                             run.assert_not_called()
+
+    def test_quorum_cli_validates_before_launching_either_process(self):
+        quorum = "packed-varied-quorum"
+        invalid = [(quorum, None, None), (quorum, "1234", None), (quorum, None, "1"),
+                   ("packed-varied-process", "1234", "1"), ("packed", None, "1"),
+                   ("frames", "1234", None)]
+        invalid += [(quorum, port, "1") for port in ("0", "65536", "-1", "+1", "1_2", "1 ")]
+        invalid += [(quorum, "1", cluster) for cluster in
+                    ("0", "-1", "+1", "1_2", "0xff", "１", " 1", str(2**64))]
+        with tempfile.TemporaryDirectory() as out:
+            for fmt, port, cluster in invalid:
+                argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                        "--durations", "1", "2", "--rate", "1",
+                        "--history-format", fmt, "--history-pairs", "1"]
+                if port is not None:
+                    argv.extend(["--quorum-port", port])
+                if cluster is not None:
+                    argv.extend(["--quorum-cluster-id", cluster])
+                with (
+                    self.subTest(fmt=fmt, port=port, cluster=cluster),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(gro2_persistent_soak, "run_trial") as run,
+                    mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                    mock.patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    gro2_persistent_soak.main()
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
+
+    def test_quorum_cli_passes_only_port_then_cluster_to_fixture(self):
+        with tempfile.TemporaryDirectory() as out:
+            argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                    "--durations", "1", "2", "--rate", "1",
+                    "--history-format", "packed-varied-quorum", "--history-pairs", "41527",
+                    "--quorum-port", "1", "--quorum-cluster-id", str(2**64 - 1)]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                mock.patch.object(subprocess, "Popen", side_effect=RuntimeError("fixture")) as popen,
+                self.assertRaisesRegex(RuntimeError, "fixture"),
+            ):
+                gro2_persistent_soak.main()
+            self.assertEqual(popen.call_args.args[0][1:], [
+                "owner-loop-soak", "1", "1", "1", "41527", "packed-varied-quorum", "1",
+                str(2**64 - 1)])
 
     def test_checks_long_trial_and_floor_before_launching_either_process(self):
         with tempfile.TemporaryDirectory() as out:
@@ -143,6 +192,18 @@ class OfferWindowTest(unittest.TestCase):
 
 
 class HistoryLayersTest(unittest.TestCase):
+    def test_quorum_requires_positive_transaction_count_for_each_pair(self):
+        check = gro2_persistent_soak.validate_quorum_metrics
+        check({}, False)
+        check({"gro2_quorum_transactions": 0}, False)
+        check({"gro2_quorum_transactions": 2}, True)
+        with self.assertRaises(RuntimeError):
+            check({}, True)
+        for enabled in (False, True):
+            for value in (None, True, False, -1, 1.5, "1", 0 if enabled else 1):
+                with self.subTest(enabled=enabled, value=value), self.assertRaises(RuntimeError):
+                    check({"gro2_quorum_transactions": value}, enabled)
+
     def test_storage_child_requires_positive_request_read_cpu_and_sync_metrics(self):
         check = gro2_persistent_soak.validate_process_metrics
         sample = dict(gro2_process_requests=12, gro2_process_ipc_bytes=2200,

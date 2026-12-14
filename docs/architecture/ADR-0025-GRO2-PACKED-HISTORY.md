@@ -170,6 +170,77 @@ process disk counters exclude the worker. Use elapsed completion times
 including IPC and rotation for throughput. This bounded run cannot
 establish continuous service or the cost of unlimited sealed generations.
 
+## Offline quorum commit authority for new G2W4 namespaces
+
+G2W4 adds a required, independently retained quorum creation revision.
+The retirement digest includes the cluster ID, loopback port and unique
+32-byte namespace nonce. G2W1 through G2W3 retain their existing encoding.
+A missing quorum binding, ordinary manifest opener or raw WAL cannot issue
+G2W4 business evidence. A scoped cold audit verifies the remote record and
+the complete local image without returning a writer. No existing directory
+is converted.
+
+The controller runs a dedicated storage child. Its one serialized connection
+to the configured loopback etcd gateway may be reused. No response is reused.
+The head key under `/gtrader/offline/gro2/v1/<nonce-hex>` stores G2Q1,
+the exact G2H1 image and a 32-byte writer token. The key creation revision
+pins the namespace and the key version orders all ownership changes. Writer
+acquisition compares the entire idle head and replaces the token. A pending
+intent excludes both takeover and restart. An audit never takes a writer
+term. Reopening never provisions missing keys.
+
+1. Before writing a WAL frame or creating a seal, conditionally append the
+   change type and canonical frame (empty for a seal) to the remote head.
+   Compare the creation revision, version, previous value including token,
+   and absence of a namespace fault in the same transaction.
+2. Perform the existing local writes, syncs, exact reads and independent cut
+   and witness retention. An incomplete operation leaves the intent blocked.
+3. Compare the exact intent and absent fault. Atomically store the operation
+   under a previously absent `/op/<intent-version>` key and install the
+   new idle head including the updated G2H1 image. Ordinary reads consult a
+   fresh quorum head before the final local observation. Writes recheck
+   quorum and local contents before replying. A lost response stops the
+   session. Cold recovery accepts only agreement on the exact completed
+   state. Never clear an orphan intent or infer success from local files.
+4. The fault reporter serializes with the local Gateway publication fence
+   and commits a namespace-wide `/fault` veto. The active worker also tries
+   to latch any failed full byte comparison at the quorum before failing
+   closed. It cannot take a fence held by its waiting supervisor. A failure
+   to acknowledge a fault does not prove that the fault was persisted.
+   Preserve evidence and keep affected storage offline for reconciliation.
+   There is no API to clear quarantine.
+
+This lab trusts the supervisor, worker, installation, retained receipts,
+quorum endpoints and their administrative control. Only loopback simulation
+is supported. A committed fault covers the entire namespace, including old
+generations. The authority enforces conditional updates to its own records.
+Local file locks are cooperative. This cannot compel a separate process
+with direct write permissions to obey the protocol. The cluster runs on the
+same disk. Coordinated rollback, direct administrative edits and synchronous
+hardware notification of an unread, silently failing byte are outside its
+guarantees. The operation log is additional evidence and never substitutes
+for a byte check. Cross-host Gateway publication is outside this model.
+
+With local etcd and etcdctl binaries in the same directory (tested with
+v3.6.17), use two new private output directories. These commands start
+and stop three disposable members and preserve their data for review.
+
+```sh
+python3 -B tools/gro2_quorum_lab.py --etcd-dir "$ETCD_BIN" --build build \
+  --output-dir /tmp/gro2-quorum-faults
+python3 -B tools/gro2_quorum_lab.py --etcd-dir "$ETCD_BIN" --build build \
+  --soak --history-pairs 41527 --durations 30 300 --rate 20 \
+  --output-dir /tmp/gro2-quorum-acceptance
+```
+
+The lab checks membership and leader agreement, stops two members, confirms
+a failed linearizable read, restores the same identities, and checks loss
+of authority, stale sessions, local rollback, pending recovery, last-byte
+EIO and the simulated Gateway handoff. The separate soak command counts
+quorum transactions per pair. End-to-end times include quorum waits. Local
+read counters exclude internal etcd work. All previous throughput gates and
+full historical reads remain required.
+
 ## Migration and rollback
 
 Use fresh paths under exclusive custody. Persist a blocking marker and

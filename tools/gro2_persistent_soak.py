@@ -18,7 +18,7 @@ import time
 
 MAX_SOAK_PAIRS = 20_000
 HISTORY_FORMATS = ("frames", "packed", "packed-varied", "packed-varied-witness",
-                   "packed-varied-process")
+                   "packed-varied-process", "packed-varied-quorum")
 PROCESS_KEYS = ("gro2_process_requests", "gro2_process_ipc_bytes",
                 "gro2_process_read_bytes", "gro2_process_cpu_ns")
 WITNESS_KEYS = ("gro2_witness_checks", "gro2_witness_bytes_read", "gro2_witness_syncs")
@@ -158,6 +158,30 @@ def manifest_summary(samples: list[dict]) -> dict:
     return result
 
 
+def positive_uint64(value: str) -> int:
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) < 2**64:
+        raise argparse.ArgumentTypeError("expected a positive decimal uint64")
+    return int(value)
+
+
+def quorum_arguments(history_format: str, port: int | None, cluster_id: int | None) -> list[str]:
+    if history_format != "packed-varied-quorum":
+        if port is not None or cluster_id is not None:
+            raise ValueError("quorum options require --history-format packed-varied-quorum")
+        return []
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("packed-varied-quorum requires --quorum-port in 1..65535")
+    if type(cluster_id) is not int or not 1 <= cluster_id < 2**64:
+        raise ValueError("packed-varied-quorum requires a positive uint64 --quorum-cluster-id")
+    return [str(port), str(cluster_id)]
+
+
+def validate_quorum_metrics(sample: dict, enabled: bool) -> None:
+    transactions = sample.get("gro2_quorum_transactions", 0)
+    if type(transactions) is not int or transactions < 0 or (transactions > 0) != enabled:
+        raise RuntimeError("missing or unexpected GRO2 quorum transactions")
+
+
 def validate_process_metrics(sample: dict, enabled: bool) -> None:
     # Historical in-process binaries emit none of these counters. A partial
     # set, a missing remote measurement or a mixed backend is never valid.
@@ -258,11 +282,14 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
               build_type: str, active_segment_frames: int | None = None,
               history_pairs: int | None = None,
               archive_segment_frames: int | None = None,
-              history_format: str = "frames") -> dict[str, object]:
+              history_format: str = "frames", quorum_port: int | None = None,
+              quorum_cluster_id: int | None = None) -> dict[str, object]:
     if history_format not in HISTORY_FORMATS:
         raise ValueError("invalid history format")
     packed = history_format != "frames"
-    process_backend = history_format == "packed-varied-process"
+    quorum_args = quorum_arguments(history_format, quorum_port, quorum_cluster_id)
+    quorum = history_format == "packed-varied-quorum"
+    process_backend = quorum or history_format == "packed-varied-process"
     witness = process_backend or history_format == "packed-varied-witness"
     varied = witness or history_format == "packed-varied"
     if packed and (not history_pairs or not 1 <= history_pairs <= MAX_PACKED_HISTORY_PAIRS or
@@ -281,6 +308,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         if packed:
             archive_frames = history_pairs * 2
             command.append(history_format)
+            command.extend(quorum_args)
         elif archive_segment_frames is not None:
             command.append(str(archive_segment_frames))
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -394,6 +422,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                 int(sample["rotations_finished"]) != expected_rotations):
             raise RuntimeError(f"GRO2 segment geometry mismatch at pair {pair}: {sample}")
         validate_process_metrics(sample, process_backend)
+        validate_quorum_metrics(sample, quorum)
         validate_witness(sample, witness, expected_rotations - previous_rotations)
         previous_rotations = expected_rotations
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
@@ -424,6 +453,14 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
         "history_format": history_format,
+        "gro2_quorum_enabled": quorum,
+        "gro2_quorum_transactions_total": sum(
+            sample.get("gro2_quorum_transactions", 0) for sample in route_samples),
+        "gro2_quorum_endpoint": f"127.0.0.1:{quorum_port}" if quorum else None,
+        "gro2_quorum_cluster_id": str(quorum_cluster_id) if quorum else None,
+        "gro2_quorum_scope": (
+            "Transactions from the storage child over measured pairs. Process CPU, RSS and "
+            "disk I/O metrics exclude the external quorum service." if quorum else None),
         "gro2_process_enabled": process_backend,
         **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
            for key in PROCESS_KEYS},
@@ -593,7 +630,12 @@ def main() -> int:
     parser.add_argument("--history-format", choices=HISTORY_FORMATS, default="frames",
                         help="packed-varied varies 12 synthetic Ready fields, "
                              "packed-varied-witness also retains a separate local witness, "
-                             "packed-varied-process runs that storage in a child process")
+                             "packed-varied-process runs that storage in a child process, "
+                             "packed-varied-quorum also requires fresh quorum checks")
+    parser.add_argument("--quorum-port", type=positive_uint64,
+                        help="127.0.0.1 port (1..65535), required only for packed-varied-quorum")
+    parser.add_argument("--quorum-cluster-id", type=positive_uint64,
+                        help="positive decimal uint64, required only for packed-varied-quorum")
     parser.add_argument("--active-segment-frames", type=int,
                         help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)
@@ -601,6 +643,10 @@ def main() -> int:
     parser.add_argument("--build-type", default="Debug")
     parser.add_argument("--revision", default=run_metadata(["git", "rev-parse", "HEAD"]))
     args = parser.parse_args()
+    try:
+        quorum_arguments(args.history_format, args.quorum_port, args.quorum_cluster_id)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.active_segment_frames is not None and not 1 <= args.active_segment_frames <= 16_384:
         parser.error("active segment frames must be in 1..16384")
     if args.archive_segment_frames is not None and (
@@ -626,7 +672,8 @@ def main() -> int:
     reports = [run_trial(binary, args.output_dir, duration, args.rate,
                          args.sample_interval, args.storage_cap_bytes,
                          args.revision, args.build_type, args.active_segment_frames, args.history_pairs,
-                         args.archive_segment_frames, args.history_format)
+                         args.archive_segment_frames, args.history_format,
+                         args.quorum_port, args.quorum_cluster_id)
                for duration in args.durations]
     for report in reports:
         first, second = report["rss_first_half_median_bytes"], report["rss_second_half_median_bytes"]

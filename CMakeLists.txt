@@ -248,6 +248,7 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
   applications/ems/src/gro2_process_store_v1.cpp
+  applications/ems/src/gro2_quorum_head_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
@@ -255,6 +256,7 @@ target_include_directories(gtrader_ems_sim PUBLIC
 target_link_libraries(gtrader_ems_sim PUBLIC
   gtrader_risk_sim gtrader_oms_durable gtrader_execution_flow
   gtrader_market_reference gtrader_strategy_sim gtrader_trading_sim)
+target_link_libraries(gtrader_ems_sim PRIVATE gtrader_fencing_sim)
 if(BUILD_TESTING)
   target_compile_definitions(gtrader_ems_sim PRIVATE
     GTRADER_GRO2_IO_METRICS_TESTING)
@@ -818,6 +820,17 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
+  add_executable(gtrader_manual_gro2_quorum_store_v1 tests/manual_gro2_quorum_store_v1.cpp)
+  target_link_libraries(gtrader_manual_gro2_quorum_store_v1 PRIVATE gtrader_ems_sim)
+  add_executable(gtrader_gro2_quorum_head_v1_test tests/gro2_quorum_head_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_quorum_head_v1_test PRIVATE gtrader_ems_sim gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(t gtrader_manual_gro2_quorum_store_v1 gtrader_gro2_quorum_head_v1_test)
+      target_compile_options(${t} PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endforeach()
+  endif()
+  add_test(NAME gro2_quorum_head_v1 COMMAND gtrader_gro2_quorum_head_v1_test)
+  set_tests_properties(gro2_quorum_head_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(gtrader_gro2_process_store_v1_test tests/gro2_process_store_v1_test.cpp)
   target_link_libraries(gtrader_gro2_process_store_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

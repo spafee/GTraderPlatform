@@ -4,6 +4,8 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
+#include <sys/random.h>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -141,7 +143,7 @@ struct Fixture {
   }
 };
 
-Fixture publish(const fs::path& root) {
+Fixture publish(const fs::path& root,ems::Gro2QuorumConfigV1 config={}) {
   assert(fs::create_directory(root));
   const auto source=root/"packed"/"routes.gro2";
   const auto manifest=source.parent_path()/"manifest.g2m";
@@ -149,7 +151,7 @@ Fixture publish(const fs::path& root) {
   const auto frame=ems::encode_gro2(plan(1));
   std::array<std::uint8_t,32> digest{};
   assert(frame && gtrader::runtime::plugin_sha256_bytes_v1(*frame,digest));
-  const auto retirement=ems::publish_gro2_packed_genesis_v1(source,*frame,digest,2,witness);
+  const auto retirement=ems::publish_gro2_packed_genesis_v1(source,*frame,digest,2,witness,config);
   assert(retirement);
   const auto initial=[&] {
     ems::Gro2WalV1 active(*retirement,ems::Gro2WalOpenModeV1::CreateNew);
@@ -381,6 +383,34 @@ void verify_uncertain_sync(const Fixture& f) {
   Store blocked(f.retirement,f.receipt);
   assert(!blocked.healthy() && !blocked.retained() && !blocked.capture_unknown(1));
 }
+void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  for (const std::string_view test:{"source","copy","oldest","seal","prepared"}) {
+    ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+    assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+    const auto f=publish(root/test,config);
+    verify_rotation(f);
+    {
+      Store store(f.retirement,f.receipt);
+      assert(store.healthy() && store.unknown(3)==false);
+      auto target=f.active(0);
+      if (test=="source") target=f.retirement.snapshot.source_path;
+      if (test=="copy") target=f.retirement.snapshot.archive.path/"0.gro2";
+      if (test=="seal") target+=".g2r";
+      if (test=="prepared") target=f.receipt.witness->path;
+      // Crash between local sync and quorum commit, or force EIO on the
+      // final byte of an old object while the local image stays intact.
+      Fault fault(store.process_id(),target,test=="prepared" ? "drop-reply" : "pread");
+      reject_unknown(store);
+      assert(!store.healthy() && !store.retained());
+    }
+    assert(fs::file_size(f.active(2))==(test=="prepared" ? frame_size : 0U));
+    // Fault injection has ended. A fresh worker and an audit must both
+    // reject the latched veto or orphan intent even with readable bytes.
+    Store cold(f.retirement,f.receipt);
+    assert(!cold.healthy() && !cold.retained());
+    assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+  }
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -394,6 +424,19 @@ int main(int argc,char** argv) {
   char path[]="/tmp/gro2-process-store-XXXXXX";
   assert(::mkdtemp(path));
   const fs::path root=path;
+  if (argc==4 && std::string_view(argv[1])=="--quorum-faults") {
+    const auto number=[](std::string_view text) {
+      std::uint64_t value{};
+      const auto last=text.data()+text.size();
+      const auto parsed=std::from_chars(text.data(),last,value);
+      assert(parsed.ec==std::errc{} && parsed.ptr==last && value);
+      return value;
+    };
+    verify_quorum_errors(root,number(argv[2]),number(argv[3]));
+    fs::remove_all(root);
+    return 0;
+  }
+  assert(argc==1);
   const auto fixture=publish(root/"rotations");
   verify_rotation(fixture);
   verify_faults(fixture);

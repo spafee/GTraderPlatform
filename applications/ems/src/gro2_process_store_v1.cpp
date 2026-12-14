@@ -59,6 +59,8 @@ struct Bootstrap {
   Gro2ArchiveSegmentV1 segment{},empty{};
   Word segment_frames{},packed_bytes{},active_frames{};
   Cut initial{};
+  Gro2QuorumConfigV1 quorum{};
+  Word quorum_genesis{};
   Digest checksum{};
 };
 struct Request {
@@ -122,6 +124,9 @@ bool encode(Bootstrap& b,const Gro2WriterRetirementV1& r,
   b.store_id=m.initial.file;
   b.witness_id=m.witness->file;
   b.initial=m.initial.initial;
+  b.quorum=s.quorum;
+  b.quorum_genesis=m.quorum_genesis;
+  if (bool(s.quorum.cluster_id)!=bool(m.quorum_genesis)) return false;
   return true;
 }
 bool decode(const Bootstrap& b,Gro2WriterRetirementV1& r,
@@ -139,6 +144,8 @@ bool decode(const Bootstrap& b,Gro2WriterRetirementV1& r,
   r.marker=b.marker;
   m={b.manifest.data(),b.manifest_id,{b.store.data(),b.store_id,b.initial},
      Gro2StorageWitnessReceiptV1{s.witness_path,b.witness_id}};
+  s.quorum=b.quorum;
+  m.quorum_genesis=b.quorum_genesis;
   Bootstrap check{};
   check.session=b.session;
   return encode(check,r,m) && hash(check,check.checksum) && check.checksum==b.checksum;
@@ -258,6 +265,7 @@ std::optional<Gro2RecordV1> record(const Gro2FrameV1& bytes,Word id,Gro2KindV1 k
 struct Worker {
   Gro2ContinuationManifestV1& manifest;
   const std::filesystem::path& manifest_path;
+  bool guarded;
   std::optional<Gro2ContinuationCutStoreV1> store{};
   std::optional<Gro2WalV1> wal{};
   Word generation{},sync_ns{};
@@ -365,7 +373,8 @@ struct Worker {
     const auto owned=[&]{ return static_cast<Word>(::getppid())==session.supervisor; };
     Reply last{};
     last.request=boot.checksum;
-    if (!open() || !retained(last) || !owned() ||
+    if (!open() || (guarded && (!manifest.quorum_current() || !wal->healthy())) ||
+        !retained(last) || !owned() ||
         !send_packet(channel,last,Clock::now()+timeout)) return false;
     for (Word seq=1;seq!=0;++seq) {
       // An idle worker never initiates storage operations.
@@ -387,14 +396,23 @@ struct Worker {
       reset_gro2_read_metrics_v1();
       reset_gro2_write_metrics_v1();
       const auto start=cpu();
+      const auto prior=manifest.quorum_transactions();
       sync_ns=0;
 #endif
-      if (!execute(request,result) || !retained(result) || !owned()) return false;
+      // The local full observation must follow the blocking network read.
+      // A mutation also checks its exact new head before returning success.
+      const auto op=static_cast<Op>(request.operation);
+      const bool mutation=op==Op::Ready || op==Op::Unknown || op==Op::Rotate;
+      if (guarded && !mutation && !manifest.quorum_current()) return false;
+      if (!execute(request,result)) return false;
+      if (guarded && mutation && (!manifest.quorum_current() || !wal->healthy())) return false;
+      if (!retained(result) || !owned()) return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
       result.reads=gro2_read_metrics_v1();
       result.writes=gro2_write_metrics_v1();
       auto& reads=result.reads;
       reads.process_requests=1;
+      reads.quorum_transactions=manifest.quorum_transactions()-prior;
       reads.process_ipc_bytes=sizeof(request)+sizeof(result);
       reads.process_read_bytes=reads.bytes_returned+reads.archive_bytes_returned;
       const auto finish=cpu();
@@ -470,7 +488,7 @@ int run_gro2_storage_child_v1() noexcept {
     const auto path=receipt.path;
     Gro2ContinuationManifestV1 manifest(std::move(receipt),std::move(retirement),lease);
     ::close(lease);
-    Worker worker{manifest,path};
+    Worker worker{manifest,path,boot.quorum_genesis!=0};
     return worker.serve(boot) ? 0 : 1;
   } catch (...) { return 1; }
 }

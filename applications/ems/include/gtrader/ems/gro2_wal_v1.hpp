@@ -26,7 +26,7 @@ struct Gro2ReadMetricsV1 {
       manifest_fsync_ns{},manifest_postcheck_ns{};
   std::uint64_t witness_checks{},witness_bytes_returned{},witness_syncs{};
   // Child reads are a subset of the two aggregate read counters.
-  std::uint64_t process_requests{},process_ipc_bytes{},process_read_bytes{},process_cpu_ns{};
+  std::uint64_t process_requests{},process_ipc_bytes{},process_read_bytes{},process_cpu_ns{},quorum_transactions{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
@@ -106,6 +106,14 @@ struct Gro2SegmentArchiveV1 {
   std::uint64_t packed_bytes{};
 };
 
+// Offline loopback etcd endpoint, expected cluster and unique namespace.
+// The all-zero configuration preserves the original packed format.
+struct Gro2QuorumConfigV1 {
+  std::uint64_t cluster_id{},port{};
+  std::array<std::uint8_t,32> nonce{};
+  bool operator==(const Gro2QuorumConfigV1&) const = default;
+};
+
 // Independently retained receipt for a sealed prefix and a bounded snapshot
 // of the following frames. The source path and identity are logical proof
 // coordinates. The continuation file has its own local identity.
@@ -120,6 +128,7 @@ struct Gro2SplitSnapshotV1 {
   // G2W3 binds the mandatory witness location at immutable genesis.
   // An unbound opener can audit these records but cannot append or seal.
   std::filesystem::path witness_path{};
+  Gro2QuorumConfigV1 quorum{}; // G2W4 requires an independent commit record.
 };
 
 // Independently retained receipt for a completed retirement. The marker is
@@ -248,12 +257,15 @@ class Gro2WalV1 {
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown_impl(
       std::uint64_t plan_id,const Gro2RecordV1* expected);
   void recover(const Gro2ContinuationCutV1* cutoff=nullptr,RotationIndex* index=nullptr);
+  [[nodiscard]] bool observation_allowed() const noexcept;
   [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
                                                 Gro2RecordV1* ready) const;
   // Revoke the shared storage head on any indeterminate append.
   void fail_append() noexcept;
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
+  [[nodiscard]] bool verify_bytes(const Gro2FrameV1* appended,bool sealing,
+                                  HistoricalFrameCapture* historical) const noexcept;
   [[nodiscard]] bool bytes_match(
       const Gro2FrameV1* appended=nullptr,bool sealing=false,
       HistoricalFrameCapture* historical=nullptr) const noexcept;
@@ -277,7 +289,7 @@ class Gro2WalV1 {
   friend std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     const std::filesystem::path& source,std::span<const std::uint8_t> frames,
     const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames,
-    const std::filesystem::path& witness_path);
+    const std::filesystem::path& witness_path,Gro2QuorumConfigV1 quorum);
   // Offline assertions inspect replayed entries without changing the read API.
   friend struct Gro2SoakRecoveryAuditV1;
   friend class Gro2ContinuationManifestV1;
@@ -408,6 +420,7 @@ struct Gro2ContinuationManifestReceiptV1 {
   Gro2ArchiveFileIdV1 file{};
   Gro2ContinuationCutStoreReceiptV1 initial;
   std::optional<Gro2StorageWitnessReceiptV1> witness{};
+  std::uint64_t quorum_genesis{}; // Pinned creation revision, independent of route files.
 };
 
 struct Gro2ContinuationManifestSelectionV1 {
@@ -435,7 +448,7 @@ class Gro2ContinuationManifestV1 {
   // It rechecks the pinned identity and takes the same exclusive flock.
   friend int run_gro2_storage_child_v1() noexcept;
   Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
-                            Gro2WriterRetirementV1 retirement,int inherited);
+                            Gro2WriterRetirementV1 retirement,int inherited,bool audit=false);
   Gro2ContinuationManifestReceiptV1 receipt_;
   Gro2ContinuationManifestSelectionV1 selection_;
   std::shared_ptr<Gro2StorageWitnessV1> witness_;
@@ -462,6 +475,11 @@ public:
   Gro2ContinuationManifestV1(const Gro2ContinuationManifestV1&)=delete;
   Gro2ContinuationManifestV1& operator=(const Gro2ContinuationManifestV1&)=delete;
   [[nodiscard]] bool healthy() const noexcept;
+  // Only the worker can acquire a G2W4 writer term. Audit opens no writer.
+  [[nodiscard]] static std::optional<Gro2ContinuationManifestSelectionV1> audit_quorum_v1(
+      const Gro2ContinuationManifestReceiptV1& receipt,const Gro2WriterRetirementV1& retirement);
+  [[nodiscard]] bool quorum_current() const noexcept;
+  [[nodiscard]] std::uint64_t quorum_transactions() const noexcept;
   // Verify the exact independently stored head. Absent witnesses return false.
   [[nodiscard]] bool witness_matches(const Gro2ContinuationCutV1& cut) const noexcept;
   // Attach the matching current witness before admitting a retained writer.
@@ -561,7 +579,13 @@ public:
 [[nodiscard]] std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     const std::filesystem::path& source,std::span<const std::uint8_t> frames,
     const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames,
-    const std::filesystem::path& witness_path={});
+    const std::filesystem::path& witness_path={},Gro2QuorumConfigV1 quorum={});
+
+// Irreversible veto for the entire namespace, including already sealed data.
+// Success requires a committed quorum acknowledgement. No recovery by reset.
+[[nodiscard]] bool report_gro2_range_fault_v1(
+    const Gro2WriterRetirementV1& retirement,
+    const Gro2ContinuationManifestReceiptV1& receipt) noexcept;
 
 // Reconstruct a completed marker receipt from a trusted split snapshot.
 // The original source and the fully matching marker are verified and synced.
