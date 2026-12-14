@@ -54,5 +54,28 @@ int main() {
       std::filesystem::path(parent_link)/path.filename();
   assert(verified_file_cut_v1(through_parent_link)==full);
   assert(::unlink(parent_link.c_str())==0);
+  // Keep an independent bitwise oracle for the shared streaming CRC.
+  std::array<std::uint8_t,2*8192+17> binary{};
+  for (std::size_t i=0;i<binary.size();++i)
+    binary[i]=static_cast<std::uint8_t>(i*73U+i/251U);
+  const int writer=::open(path.c_str(),O_WRONLY|O_TRUNC);
+  assert(writer>=0);
+  assert(::write(writer,binary.data(),binary.size())==static_cast<ssize_t>(binary.size()));
+  assert(::close(writer)==0);
+  assert(!verified_file_cut_v1(path,{0,expected}));
+  const std::array<std::uint64_t,3> current{full->device,full->inode,binary.size()};
+  for (const auto length:std::array<std::size_t,10>{
+           0,1,7,8,8191,8192,8193,16383,16384,binary.size()}) {
+    std::uint32_t crc=0xffffffffU;
+    for (std::size_t i=0;i<length;++i) {
+      crc^=binary[i];
+      for (int bit=0;bit<8;++bit)
+        crc=(crc>>1U)^((crc&1U) ? 0xedb88320U : 0U);
+    }
+    const auto cut=verified_file_cut_v1(path,{length,current});
+    assert(cut && cut->crc32==~crc && cut->length==length &&
+           cut->file_size==binary.size());
+    if (length==binary.size()) assert(verified_file_cut_v1(path)==cut);
+  }
   assert(::unlink(path.c_str())==0);
 }
