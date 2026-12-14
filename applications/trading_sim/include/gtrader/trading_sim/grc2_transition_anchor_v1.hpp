@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/trading_sim/grc2_causal_journal_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,8 @@ class Grc2TransitionAnchorV1 {
   // Only the serialized writer extends these references. Every verification
   // re-reads the complete requested prefix, including already decoded bytes.
   std::vector<std::uint8_t> verified_journal_,verified_witnesses_;
+  // CRC of exactly verified_journal_. Usable only after a complete byte match.
+  runtime::JournalCrc32V1 verified_crc_;
   bool file_matches() const noexcept;
   bool journal_matches(std::uint64_t minimum_size,bool exact) const noexcept;
   bool verify_write(const Grc2JournalAckV1& write) const noexcept;

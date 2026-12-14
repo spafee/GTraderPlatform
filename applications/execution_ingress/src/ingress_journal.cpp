@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <new>
 #include <set>
+#include <span>
 #include <string>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -183,19 +184,24 @@ void prepare_image_space(WalImage& image,std::size_t additional) noexcept {
   }
 }
 
-bool matches_wal_image(int fd,const std::vector<std::uint8_t>& image) {
+bool matches_wal_image(int fd,std::span<const std::uint8_t> image,
+                       std::uint64_t file_size,std::span<const std::uint8_t> tail={}) {
   struct stat info{};
   const auto same_size=[&] {
     return ::fstat(fd,&info)==0 && info.st_size>=0 &&
-           static_cast<std::uint64_t>(info.st_size)==image.size();
+           static_cast<std::uint64_t>(info.st_size)==file_size;
   };
   if (!same_size()) return false;
   std::array<std::uint8_t,64*1024> bytes;
-  for (std::size_t at=0;at<image.size();) {
-    const auto count=std::min(bytes.size(),image.size()-at);
-    if (!journal_read_exact_v1(fd,at,bytes.data(),count) ||
-        !std::equal(bytes.data(),bytes.data()+count,image.data()+at)) return false;
-    at+=count;
+  std::uint64_t at=0;
+  for (auto part:{image,tail}) {
+    while (!part.empty()) {
+      const auto count=std::min(bytes.size(),part.size());
+      if (!journal_read_exact_v1(fd,at,bytes.data(),count) ||
+          !std::equal(bytes.data(),bytes.data()+count,part.data())) return false;
+      at+=count;
+      part=part.subspan(count);
+    }
   }
   return same_size();
 }
@@ -839,7 +845,8 @@ bool ExecutionIngressJournal::wal_cut_matches() const {
     return false;
   if (observed_wal_image_) {
     if (observed_wal_image_->size()!=observed_wal_cut_->size ||
-        !matches_wal_image(descriptor_,*observed_wal_image_)) return false;
+        !matches_wal_image(descriptor_,*observed_wal_image_,observed_wal_cut_->size))
+      return false;
   } else {
     std::uint64_t fingerprint{};
     const auto crc=checksum_prefix(descriptor_,observed_wal_cut_->size,&fingerprint);
@@ -860,43 +867,45 @@ bool ExecutionIngressJournal::advance_wal_cut(
       static_cast<std::uint64_t>(before.st_size)<observed_wal_cut_->size ||
       static_cast<std::uint64_t>(before.st_size)-observed_wal_cut_->size!=
           expected_frame.size()) return false;
+  const auto size=static_cast<std::uint64_t>(before.st_size);
+  const auto prior_size=observed_wal_cut_->size;
   std::vector<std::uint8_t> written(expected_frame.size());
-  std::uint64_t prior_fingerprint{};
-  const auto prior=checksum_prefix(
-      descriptor_,observed_wal_cut_->size,&prior_fingerprint);
-  if (!prior || *prior!=observed_wal_cut_->checksum ||
-      prior_fingerprint!=observed_wal_fingerprint_ ||
-      !journal_read_exact_v1(descriptor_,observed_wal_cut_->size,
-                  written.data(),written.size()) ||
-      written!=expected_frame) return false;
-  std::uint64_t full_fingerprint{},prior_after_fingerprint{};
-  const auto full=checksum_prefix(
-      descriptor_,static_cast<std::uint64_t>(before.st_size),&full_fingerprint);
-  const auto prior_after=checksum_prefix(
-      descriptor_,observed_wal_cut_->size,&prior_after_fingerprint);
-  auto expected_fingerprint=prior_fingerprint;
-  update_fingerprint(expected_fingerprint,expected_frame.data(),
-                     expected_frame.size());
+  const auto frame_matches=[&] {
+    return journal_read_exact_v1(descriptor_,prior_size,written.data(),written.size()) &&
+           written==expected_frame;
+  };
+  auto expected_fingerprint=observed_wal_fingerprint_;
+  update_fingerprint(expected_fingerprint,expected_frame.data(),expected_frame.size());
+  std::uint32_t full_crc{};
   if (observed_wal_image_) {
-    // Bind the returned protocol cut to the same bytes used for subsequent
-    // exact comparisons, including when the disk changed during a read.
+    // Keep all three independent disk scans and both direct frame reads.
+    const auto& image=*observed_wal_image_;
+    if (image.size()!=prior_size || !matches_wal_image(descriptor_,image,size) ||
+        !frame_matches() || !matches_wal_image(descriptor_,image,size,expected_frame) ||
+        !matches_wal_image(descriptor_,image,size)) return false;
     runtime::JournalCrc32V1 expected_crc;
-    expected_crc.update(*observed_wal_image_);
+    expected_crc.update(image);
+    if (expected_crc.value()!=observed_wal_cut_->checksum) return false;
     expected_crc.update(expected_frame);
-    if (!full || expected_crc.value()!=*full) return false;
+    full_crc=expected_crc.value();
+  } else {
+    std::uint64_t prior_fingerprint{},full_fingerprint{},prior_after_fingerprint{};
+    const auto prior=checksum_prefix(descriptor_,prior_size,&prior_fingerprint);
+    if (!prior || *prior!=observed_wal_cut_->checksum ||
+        prior_fingerprint!=observed_wal_fingerprint_ || !frame_matches()) return false;
+    const auto full=checksum_prefix(descriptor_,size,&full_fingerprint);
+    const auto prior_after=checksum_prefix(descriptor_,prior_size,&prior_after_fingerprint);
+    if (!full || !prior_after || *prior_after!=*prior ||
+        full_fingerprint!=expected_fingerprint ||
+        prior_after_fingerprint!=prior_fingerprint) return false;
+    full_crc=*full;
   }
-  if (!full || !prior_after || *prior_after!=*prior ||
-      full_fingerprint!=expected_fingerprint ||
-      prior_after_fingerprint!=prior_fingerprint ||
-      !journal_read_exact_v1(descriptor_,observed_wal_cut_->size,
-                  written.data(),written.size()) ||
-      written!=expected_frame || !same_file_at_path(descriptor_,path_) ||
+  if (!frame_matches() || !same_file_at_path(descriptor_,path_) ||
       ::fstat(descriptor_,&after)!=0 ||
       before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
       before.st_size!=after.st_size) return false;
-  observed_wal_cut_=RawCorrectionDiskCut{
-      static_cast<std::uint64_t>(after.st_size),*full};
-  observed_wal_fingerprint_=full_fingerprint;
+  observed_wal_cut_=RawCorrectionDiskCut{size,full_crc};
+  observed_wal_fingerprint_=expected_fingerprint;
   if (observed_wal_image_)
     observed_wal_image_->insert(observed_wal_image_->end(),
                                 expected_frame.begin(),expected_frame.end());

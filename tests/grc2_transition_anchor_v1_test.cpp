@@ -49,6 +49,43 @@ int main() {
   const auto anchor_path=dir/"transition.gra2";
   Grc2JournalAckV1 second{};
   {
+    // A freshly verified prefix can accelerate only the exact matching
+    // bytes. Exercise latest, historical and just-appended ACKs after reopen.
+    const auto path=dir/"prefix.grc2";
+    const auto anchor_file=dir/"prefix.gra2";
+    std::array<Grc2JournalAckV1,4> acks{};
+    {
+      Grc2CausalJournalV1 journal(path,binding(),4);
+      Grc2TransitionAnchorV1 anchor(anchor_file,path,binding(),
+          Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+      for (std::size_t i=0;i<3;++i) {
+        acks[i]=*journal.append(record(i+1));
+        assert(anchor.witness_write(acks[i]));
+      }
+    }
+    Grc2TransitionAnchorV1 anchor(anchor_file,path,binding(),
+        Grc2AnchorOpenModeV1::RecoverExisting);
+    Grc2CausalJournalV1 journal(path,binding(),4,
+        Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+    assert(anchor.catch_up(journal.recovered()));
+    acks[3]=*journal.append(record(4));
+    assert(anchor.witness_write(acks[3]));
+    for (auto ack:acks) {
+      assert(anchor.verifies_witnessed_ack(ack));
+      ack.prefix_crc^=1;
+      assert(!anchor.verifies_witnessed_ack(ack));
+    }
+    const int fd=::open(path.c_str(),O_RDWR);
+    auto altered=record(2);
+    ++altered.command.order_id;
+    const auto substitute=encode_grc2(altered);
+    assert(fd>=0 && substitute &&
+           ::pwrite(fd,substitute->data(),substitute->size(),substitute->size())==
+               static_cast<ssize_t>(substitute->size()) &&
+           ::fsync(fd)==0 && ::close(fd)==0);
+    assert(!anchor.verifies_witnessed_ack(acks[3]));
+  }
+  {
     Grc2CausalJournalV1 journal(log_path,binding(),4);
     assert(journal.healthy());
     Grc2TransitionAnchorV1 anchor(anchor_path,log_path,binding(),

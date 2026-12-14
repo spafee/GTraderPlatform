@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <limits>
 #include <memory>
@@ -1883,6 +1884,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           verify_fill(*published_fill->trade_) &&
           source_witness.durable_state_current() && retained_route_current();
     };
+    unsigned empty_polls=0;
     while (!stop_requested_.load(std::memory_order_acquire)) {
       auto pending_handoff=ingress_handoff_.load(std::memory_order_acquire);
       if (pending_handoff==IngressHandoff::Published ||
@@ -1911,9 +1913,16 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const auto head=request_head_.load(std::memory_order_relaxed);
       const auto tail=request_tail_.load(std::memory_order_acquire);
       if (head==tail) {
-        std::this_thread::yield();
+        // Never back off while an ingress handoff is being monitored.
+        if (pending_handoff!=IngressHandoff::Idle || empty_polls<32) {
+          if (empty_polls<32) ++empty_polls;
+          std::this_thread::yield();
+        } else {
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
         continue;
       }
+      empty_polls=0;
       const auto completion_tail=completion_tail_.load(
           std::memory_order_relaxed);
       const auto completion_head=completion_head_.load(

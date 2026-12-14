@@ -357,15 +357,31 @@ bool Grc2TransitionAnchorV1::verify_write(
   // Always decode the target frame and match it to the caller's ACK.
   const auto retained=std::min<std::uint64_t>(
       verified_journal_.size(),write.byte_cut-expected->size());
+  // For the latest witnessed ACK and a fresh append the prefix CRC is
+  // already known. Recheck every byte before using that CRC. A historical
+  // ACK or an incomplete reference still computes the required prefix.
+  const bool full_image=verified_journal_.size()==write.byte_cut;
+  const bool next_frame=verified_journal_.size()==retained;
   if (valid && retained)
-    valid=matches_image(fd,0,std::span(verified_journal_).first(retained),&running);
+    valid=matches_image(fd,0,std::span(verified_journal_).first(retained),
+                        full_image || next_frame ? nullptr : &running);
+  if (valid && next_frame) running=verified_crc_;
   for (std::uint64_t sequence=retained/expected->size()+1;valid &&
        sequence<=write.record.sequence;++sequence) {
     Grc2FrameV1 frame{};
     valid=read_all(fd,frame,(sequence-1)*frame.size()) &&
           decode_grc2(frame,binding_.identity,sequence).has_value();
     if (valid) {
-      running.update(frame);
+      if (full_image) {
+        const auto target=std::span(verified_journal_).last(frame.size());
+        if (!std::equal(frame.begin(),frame.end(),target.begin())) {
+          valid=false;
+          break;
+        }
+        running=verified_crc_;
+      } else {
+        running.update(frame);
+      }
       if (sequence==write.record.sequence) {
         valid=frame==*expected &&
             get(frame,372,4)==write.frame_crc;
@@ -502,7 +518,11 @@ bool Grc2TransitionAnchorV1::witness_write(
   }
   remember(verified_witnesses_,byte_cut_-Header{}.size(),bytes);
   const auto frame=encode_grc2(write.record);
-  if (frame) remember(verified_journal_,write.byte_cut-frame->size(),*frame);
+  if (frame) {
+    const auto before=verified_journal_.size();
+    remember(verified_journal_,write.byte_cut-frame->size(),*frame);
+    if (verified_journal_.size()!=before) verified_crc_.update(*frame);
+  }
   byte_cut_+=bytes.size();
   witness_={{write.device,write.inode},write.record.sequence,
             write.byte_cut,write.prefix_crc,write.frame_crc};
@@ -535,6 +555,8 @@ bool Grc2TransitionAnchorV1::catch_up(
     return false;
   }
   verified_journal_.swap(image);
+  verified_crc_={};
+  verified_crc_.update(verified_journal_);
   for (std::size_t i=static_cast<std::size_t>(witness_.sequence);
        i<recovered.size();++i) {
     if (!witness_write(recovered[i])) {
