@@ -186,6 +186,7 @@ public:
 // authority; the typed Outbox adapter must validate all external evidence.
 class Gro2WalV1 {
   struct ActiveContinuation;
+  struct RotationIndex;
   struct HistoricalFrameCapture;
   struct Entry {
     Gro2RecordV1 ready;
@@ -211,10 +212,10 @@ class Gro2WalV1 {
   Gro2WalV1(const Gro2WriterRetirementV1& retirement,
       std::span<const Gro2SealedContinuationV1> sealed,Gro2WalOpenModeV1 mode,
       const Gro2ContinuationCutV1* cutoff,std::function<int(int)> sync,
-      std::function<ssize_t(int,const void*,std::size_t)> write);
+      std::function<ssize_t(int,const void*,std::size_t)> write,RotationIndex* index=nullptr);
   void open_continuation(const Gro2WriterRetirementV1& retirement,
       std::span<const Gro2SealedContinuationV1> sealed,
-      Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff);
+      Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff,RotationIndex* index);
   [[nodiscard]] bool matches_continuation_cut(const Gro2ContinuationCutV1& cutoff,
       const Gro2ArchiveFileIdV1& file) const noexcept;
   [[nodiscard]] bool continuation_history_matches(bool sealing,
@@ -227,7 +228,7 @@ class Gro2WalV1 {
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
-  void recover(const Gro2ContinuationCutV1* cutoff=nullptr);
+  void recover(const Gro2ContinuationCutV1* cutoff=nullptr,RotationIndex* index=nullptr);
   [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
                                                 Gro2RecordV1* ready) const;
   // Called immediately after a successful full-prefix health check.
@@ -275,6 +276,9 @@ public:
   explicit Gro2WalV1(const Gro2WriterRetirementV1& retirement,
       const Gro2ContinuationCutV1& cutoff,std::function<int(int)> sync={},
       std::function<ssize_t(int,const void*,std::size_t)> write={});
+  // Only the manifest can supply the private, single-use index.
+  explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,Gro2WalOpenModeV1 mode,
+                     RotationIndex& index);
   // Select the next generation after all sealed segments in the chain.
   explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,Gro2WalOpenModeV1 mode);
   explicit Gro2WalV1(const Gro2ContinuationChainV1& chain,
@@ -402,7 +406,7 @@ class Gro2ContinuationManifestV1 {
   [[nodiscard]] bool recover_rotation(
       const std::function<bool(std::size_t)>& allow_successor,
       std::optional<Gro2ContinuationCutStoreV1>& next_store,
-      std::optional<Gro2WalV1>& next_wal);
+      std::optional<Gro2WalV1>& next_wal,Gro2WalV1::RotationIndex* reuse=nullptr);
 public:
   Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
                             Gro2WriterRetirementV1 retirement);
@@ -420,7 +424,9 @@ public:
   [[nodiscard]] bool recover_interrupted_rotation(
       const std::function<bool(std::size_t)>& allow_successor={});
   // Complete a pending rotation and continue using the verified successor.
-  // Both slots must be empty on entry. A successful handoff keeps both
+  // The slots must both be empty, or both belong to the just-sealed writer
+  // identified by live_seal. Only a verified, retired packed writer can
+  // transfer indexes to an empty successor. A successful handoff keeps both
   // leases held, and each subsequent append retains its cut in the store.
   // Keep the store slot at a stable address until the WAL is closed. The
   // binding is to the manifest-selected store receipt. The optional sync
@@ -429,7 +435,8 @@ public:
   [[nodiscard]] bool recover_rotated_writer(
       std::optional<Gro2ContinuationCutStoreV1>& store,std::optional<Gro2WalV1>& wal,
       std::function<int(int)> sync={},
-      const std::function<bool(std::size_t)>& allow_successor={});
+      const std::function<bool(std::size_t)>& allow_successor={},
+      const Gro2SealedContinuationV1* live_seal=nullptr);
   // Publish a verified sealed predecessor and fresh empty successor.
   // Close both cut stores and the WAL before advancing. Repeating the current
   // record confirms publication. A new writer must verify its active cut.

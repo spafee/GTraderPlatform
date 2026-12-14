@@ -30,6 +30,19 @@ expanded pair count for affine histories. Worst-case unstructured data
 still requires linear reads. Seals, recovered indexes and other journals
 have separate costs. Measure the varied case alongside the existing fixture.
 
+## Live rotation
+
+The serialized manifest owner may transfer its plan map, frozen sorted
+token vector and appended token set only from its own full, retired packed
+writer. Verify the root binding, every earlier seal, store receipt, retained
+cut and current bytes before releasing the old writer. Reopen and verify
+the seal independently and require the same receipt. The successor must
+be empty. Read and verify both copies and all seals before installing the
+index. Keep the final sync, byte check and manifest publication fences.
+Any failure after releasing the old leases discards the transferred index.
+Only the in-process handoff can skip decoding the same records. Process
+restart and interrupted rotation always rebuild from authenticated bytes.
+
 ## Migration and rollback
 
 Use fresh paths under exclusive custody. Persist a blocking marker and

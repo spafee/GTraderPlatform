@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -9,6 +10,43 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import gro2_persistent_soak
+
+
+class OfferWindowTest(unittest.TestCase):
+    def test_counts_half_open_windows_and_excludes_drain(self):
+        counts = gro2_persistent_soak.offer_window_counts
+        self.assertEqual(counts([0, 9999, 10000, 20000, 20999, 21000, 24000], 21),
+                         [2, 1, 2])
+        self.assertEqual(counts([10000], 10), [0])
+        for bad in ([-1], [True], [1.5], [22, 21]):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                counts(bad, 1)
+
+    def test_optional_gate_keeps_both_reports_on_a_missed_deadline(self):
+        for strict, completed, status in ((False, [1, 3], 0), (True, [2, 4], 0),
+                                          (True, [1, 4], 1), (True, [2, 3], 1)):
+            with self.subTest(strict=strict, completed=completed), tempfile.TemporaryDirectory() as out:
+                argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                        "--durations", "1", "2", "--rate", "2"]
+                if strict:
+                    argv.append("--require-on-time")
+                reports = [dict(duration_seconds=i, offered_rate_pairs_per_second=2,
+                                completed_in_offer_window=count, expected_and_completed_pairs=i*2,
+                                rss_first_half_median_bytes=None, rss_second_half_median_bytes=None,
+                                route_service_trend="inconclusive")
+                           for i, count in enumerate(completed, 1)]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(gro2_persistent_soak, "run_trial", side_effect=reports),
+                    mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
+                ):
+                    self.assertEqual(gro2_persistent_soak.main(), status)
+                    self.assertEqual(bool(errors.getvalue()), bool(status))
+                report = json.loads((Path(out) / "persistent-soak-report.json").read_text())
+                self.assertEqual([t["completed_in_offer_window"] for t in report["trials"]],
+                                 completed)
 
 
 class HistoryLayersTest(unittest.TestCase):

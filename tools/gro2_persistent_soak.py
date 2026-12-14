@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import selectors
 import subprocess
+import sys
 import time
 
 
@@ -158,6 +159,20 @@ def validate_history_layers(sample: dict, minimum_bytes: int = 1) -> None:
         raise RuntimeError("incomplete archive comparison evidence")
     if elapsed + sample["gro2_archive_hash_ns"] > sample["gro2_archive_validation_ns"]:
         raise RuntimeError("hash exceeds inclusive archive time")
+
+
+def offer_window_counts(elapsed_ms: list[int], duration: int) -> list[int]:
+    """Count completions in consecutive 10s intervals clipped to [0, duration)."""
+    counts = [0] * ((duration + 9) // 10)
+    previous = 0
+    for elapsed in elapsed_ms:
+        if type(elapsed) is not int or elapsed < previous:
+            raise RuntimeError("invalid or decreasing completion timestamp")
+        previous = elapsed
+        # The fixture truncates milliseconds. A sample at the endpoint may be late.
+        if elapsed < duration * 1000:
+            counts[elapsed // 10000] += 1
+    return counts
 
 
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
@@ -309,6 +324,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     midpoint = len(pair_service)//2
     first_service = pair_service[:max(1, midpoint)]
     second_service = pair_service[midpoint:]
+    counts = offer_window_counts([s["elapsed_ms"] for s in route_samples], duration)
     scheduled_lag = [max(0, int(s["elapsed_ms"])-
                          int((int(s["completed_pairs"])-1)*1000/rate))
                      for s in route_samples]
@@ -320,7 +336,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "history_format": history_format,
         "packed_bytes_per_copy": encoded or None,
         "completed_per_second": 1000*expected_pairs/max(1, int(route_samples[-1]["elapsed_ms"])),
-        "completed_in_offer_window": sum(s["elapsed_ms"] <= duration*1000 for s in route_samples),
+        "completed_in_offer_window": sum(counts),
+        "completed_per_10s_in_offer_window": counts,
+        "offer_window_scope": "Consecutive 10s intervals clipped to [0, duration) exclude drain.",
         "peak_intercompletion_ms": max([int(route_samples[0]["elapsed_ms"])] + [
             b["elapsed_ms"] - a["elapsed_ms"] for a, b in zip(route_samples, route_samples[1:])]),
         "manifest_publication": manifest_summary(route_samples),
@@ -454,6 +472,9 @@ def main() -> int:
                         metavar=("SHORT_SECONDS", "LONG_SECONDS"))
     parser.add_argument("--rate", required=True, type=int,
                         help="fixed offered route pairs per second")
+    parser.add_argument("--require-on-time", action="store_true",
+                        help="write both reports and fail if any pair finishes at or after "
+                             "the end of its trial's offer window")
     parser.add_argument("--history-pairs", type=int,
                         help="seed 1..32768 Ready/Unknown pairs (default 128 frames per archive)")
     parser.add_argument("--archive-segment-frames", type=int)
@@ -519,6 +540,17 @@ def main() -> int:
     report_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
                            encoding="utf-8")
     print(report_path)
+    if args.require_on_time:
+        missed = False
+        for duration, report in zip(args.durations, reports):
+            completed = report["completed_in_offer_window"]
+            expected = duration * args.rate
+            if completed != expected:
+                print(f"{duration}s trial completed {completed}/{expected} pairs "
+                      "inside the offer window", file=sys.stderr)
+                missed = True
+        if missed:
+            return 1
     return 0
 
 

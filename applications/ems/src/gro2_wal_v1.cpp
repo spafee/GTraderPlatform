@@ -758,6 +758,15 @@ struct Gro2WalV1::ActiveContinuation {
   mutable std::vector<std::uint8_t> scratch{};
 };
 
+// No persistent or caller-supplied index can enter this path. The manifest
+// moves all three containers out of a sealed writer before releasing its locks.
+struct Gro2WalV1::RotationIndex {
+  Gro2SealedContinuationV1 seal;
+  decltype(entries_) entries;
+  decltype(ready_risk_tokens_) frozen;
+  decltype(appended_risk_tokens_) appended;
+};
+
 struct Gro2WalV1::HistoricalFrameCapture {
   const std::uint64_t offset;
   Gro2FrameV1 frame{};
@@ -831,6 +840,10 @@ Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
     :Gro2WalV1(retirement,{},Gro2WalOpenModeV1::RecoverExisting,&cutoff,
               std::move(sync),std::move(write)) {}
 
+Gro2WalV1::Gro2WalV1(const Gro2ContinuationChainV1& chain,Gro2WalOpenModeV1 mode,
+                     RotationIndex& index)
+    :Gro2WalV1(chain.retirement,chain.sealed,mode,nullptr,{},{},&index) {}
+
 Gro2WalV1::Gro2WalV1(const Gro2ContinuationChainV1& chain,Gro2WalOpenModeV1 mode)
     :Gro2WalV1(chain.retirement,chain.sealed,mode,nullptr,{},{}) {}
 
@@ -843,13 +856,14 @@ Gro2WalV1::Gro2WalV1(const Gro2WriterRetirementV1& retirement,
                      std::span<const Gro2SealedContinuationV1> sealed,
                      Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff,
                      std::function<int(int)> sync,
-                     std::function<ssize_t(int,const void*,std::size_t)> write)
+                     std::function<ssize_t(int,const void*,std::size_t)> write,
+                     RotationIndex* index)
     :owner_pid_(::getpid()),
      sync_(sync ? std::move(sync) : std::function<int(int)>(::fsync)),
      write_(write ? std::move(write) :
             std::function<ssize_t(int,const void*,std::size_t)>(::write)) {
   try {
-    open_continuation(retirement,sealed,mode,cutoff);
+    open_continuation(retirement,sealed,mode,cutoff,index);
   } catch (...) {
     status_=Gro2WalStatusV1::IoError;
   }
@@ -1436,7 +1450,7 @@ bool entry_absent(int directory,const std::filesystem::path& name) noexcept {
 
 void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
     std::span<const Gro2SealedContinuationV1> sealed,
-    Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff) {
+    Gro2WalOpenModeV1 mode,const Gro2ContinuationCutV1* cutoff,RotationIndex* index) {
   if (mode!=Gro2WalOpenModeV1::CreateNew &&
       mode!=Gro2WalOpenModeV1::RecoverExisting) return;
   auto lease=acquire_gro2_split_writer_v1(retirement);
@@ -1500,7 +1514,7 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
       retirement,std::move(expected->generations),std::move(*lease),*retirement_image,
       marker_id,active_id,activation,base,capacity});
   descriptor_=file.release();
-  recover(cutoff);
+  recover(cutoff,index);
 }
 
 bool Gro2WalV1::continuation_history_matches(bool sealing,
@@ -1848,10 +1862,33 @@ bool Gro2ContinuationManifestV1::recover_interrupted_rotation(
 
 bool Gro2ContinuationManifestV1::recover_rotated_writer(
     std::optional<Gro2ContinuationCutStoreV1>& store,std::optional<Gro2WalV1>& wal,
-    std::function<int(int)> sync,const std::function<bool(std::size_t)>& allow_successor) {
-  if (store || wal) return false;
+    std::function<int(int)> sync,const std::function<bool(std::size_t)>& allow_successor,
+    const Gro2SealedContinuationV1* live_seal) {
+  if (!live_seal && (store || wal)) return false;
   try {
-    if (recover_rotation(allow_successor,store,wal) && wal) {
+    std::optional<Gro2WalV1::RotationIndex> reuse;
+    if (live_seal) {
+      if (!healthy() || !wal || !store || !wal->segment_full() ||
+          wal->status_!=Gro2WalStatusV1::Retired || wal->owner_pid_!=owner_pid_ ||
+          !same_manifest_store(store->receipt_,selection_.store)) return false;
+      const auto& active=*wal->continuation_;
+      const auto& prior=selection_.chain.sealed;
+      const auto current=wal->continuation_cut_image();
+      const auto retained=store->latest();
+      if (!current || !retained || !same_cut(*current,live_seal->cut) ||
+          !same_cut(*retained,*current) || manifest_root_binding(active.retirement)!=root_binding_ ||
+          active.sealed.size()!=prior.size() ||
+          !std::equal(active.sealed.begin(),active.sealed.end(),prior.begin(),
+              [](const auto& generation,const auto& receipt) {
+                return same_manifest_seal(generation.receipt,receipt);
+              }) || !wal->bytes_match(nullptr,true)) return false;
+      if (!active.retirement.snapshot.archive.packed_bytes) return false;
+      reuse.emplace(Gro2WalV1::RotationIndex{*live_seal,std::move(wal->entries_),
+          std::move(wal->ready_risk_tokens_),std::move(wal->appended_risk_tokens_)});
+      wal.reset();
+      store.reset();
+    }
+    if (recover_rotation(allow_successor,store,wal,reuse ? &*reuse : nullptr) && wal) {
       // Publication has already verified and retained this exact empty cut.
       if (sync) wal->sync_=std::move(sync);
       wal->retain_cut_=[slot=&store,expected=selection_.store](const Gro2ContinuationCutV1& cut) {
@@ -1871,7 +1908,7 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
 bool Gro2ContinuationManifestV1::recover_rotation(
     const std::function<bool(std::size_t)>& allow_successor,
     std::optional<Gro2ContinuationCutStoreV1>& next_store,
-    std::optional<Gro2WalV1>& next_wal) {
+    std::optional<Gro2WalV1>& next_wal,Gro2WalV1::RotationIndex* reuse) {
   if (!healthy()) return false;
   const auto& chain=selection_.chain;
   const auto& source=chain.retirement.snapshot.source_path;
@@ -1884,7 +1921,7 @@ bool Gro2ContinuationManifestV1::recover_rotation(
 
   Gro2ContinuationCutStoreV1 previous_store(selection_.store);
   const auto sealed=recover_gro2_continuation_seal_v1(chain,previous_store);
-  if (!sealed) return false;
+  if (!sealed || (reuse && !same_manifest_seal(reuse->seal,*sealed))) return false;
   auto successor=chain;
   successor.sealed.push_back(*sealed);
   const auto wal_path=gro2_continuation_path_v1(source,index+1);
@@ -1895,8 +1932,8 @@ bool Gro2ContinuationManifestV1::recover_rotation(
     if (errno!=ENOENT) return false;
     if (::lstat(cut_path.c_str(),&info)==0 || errno!=ENOENT) return false;
   }
-  auto& wal=next_wal.emplace(successor,wal_exists ? Gro2WalOpenModeV1::RecoverExisting :
-                                                  Gro2WalOpenModeV1::CreateNew);
+  const auto mode=wal_exists ? Gro2WalOpenModeV1::RecoverExisting : Gro2WalOpenModeV1::CreateNew;
+  auto& wal=reuse ? next_wal.emplace(successor,mode,*reuse) : next_wal.emplace(successor,mode);
   const auto cut=wal.capture_continuation_cut();
   if (!cut || cut->active.byte_cut!=0) return false;
   std::optional<Gro2ContinuationCutStoreReceiptV1> receipt;
@@ -2290,11 +2327,18 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
       entry.ready_offset,*entry.unknown_offset,entry.ready,*unknown};
 }
 
-void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
+void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index) {
   struct stat info{},after{};
   if (!path_identity_matches() || ::fstat(descriptor_,&info)!=0 ||
       info.st_size<0) return;
   const auto size=static_cast<std::uint64_t>(info.st_size);
+  if (index && (size || cutoff || !continuation_ ||
+                !continuation_->retirement.snapshot.archive.packed_bytes ||
+                continuation_->sealed.empty() ||
+                !same_manifest_seal(index->seal,continuation_->sealed.back().receipt))) {
+    status_=Gro2WalStatusV1::Corrupt;
+    return;
+  }
   if (size%kFrameBytes) {
     status_=Gro2WalStatusV1::UncertainTail;
     return;
@@ -2330,13 +2374,14 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
           return false;
         seals.insert(seals.end(),bytes.begin(),bytes.end());
       }
-      return replay(offset,bytes);
+      return index || replay(offset,bytes);
     };
     const auto replay_split=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
       if (prefix_size<=max_reference && offset<prefix_size) {
         if (reference.size()!=offset || bytes.size()>prefix_size-offset) return false;
         reference.insert(reference.end(),bytes.begin(),bytes.end());
       }
+      if (index) return true;
       if (!archive.packed_bytes || offset) return replay(offset,bytes);
       const auto expanded=expand_prefix(archive,bytes);
       return expanded && replay(0,*expanded);
@@ -2368,7 +2413,14 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff) {
     journal_bytes_.insert(journal_bytes_.end(),bytes.begin(),bytes.end());
     at+=length;
   }
-  if (!unique_recovered_tokens(ready_risk_tokens_)) {
+  // Both physical copies and every sealed generation just passed fresh
+  // verification against the same commitments as the predecessor. Only the
+  // CPU work of decoding, sorting and rebuilding the indexes is elided.
+  if (index) {
+    entries_=std::move(index->entries);
+    ready_risk_tokens_=std::move(index->frozen);
+    appended_risk_tokens_=std::move(index->appended);
+  } else if (!unique_recovered_tokens(ready_risk_tokens_)) {
     status_=Gro2WalStatusV1::Corrupt;
     return;
   }
@@ -2423,7 +2475,8 @@ bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
   }
   return true;
 }
-Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& record) {
+Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
+  const auto record=input; // Bind the index to the encoded value across I/O callbacks.
   using Status=Gro2ReadyStatusV1;
   if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
   const auto frame=record.kind==Gro2KindV1::Ready ? encode_gro2(record) : std::nullopt;

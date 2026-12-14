@@ -1530,11 +1530,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             inflight_kind_.load(std::memory_order_relaxed),
             inflight_id_.load(std::memory_order_relaxed),
             PartitionRouteTimingStageV1::RotationSealFinished);
-      route_outbox->wal_.reset();
-      route_cut_store.reset();
-
+      const bool packed=route.continuation->retirement.snapshot.archive.packed_bytes!=0;
+      if (!packed) {
+        route_outbox->wal_.reset();
+        route_cut_store.reset();
+      }
       if (!route_generation_manifest->recover_rotated_writer(
-              route_cut_store,route_outbox->wal_,route_sync,next_retained_paths_valid)) return false;
+              route_cut_store,route_outbox->wal_,route_sync,next_retained_paths_valid,
+              packed ? &*sealed : nullptr)) return false;
       if (config_.hooks.route_timing)
         config_.hooks.route_timing(config_.hooks.route_timing_context,
             inflight_kind_.load(std::memory_order_relaxed),

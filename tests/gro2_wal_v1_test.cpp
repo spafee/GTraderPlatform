@@ -1527,15 +1527,50 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
         assert(wal->append_ready(plan(index))==Gro2ReadyStatusV1::Appended);
       }
       assert(wal->append_unknown(plan(index).fields[0])==Gro2UnknownStatusV1::SegmentFull);
-      assert(seal_gro2_continuation_v1(*store,*wal));
-      assert(wal->status()==Gro2WalStatusV1::Retired);
+      const auto seal=seal_gro2_continuation_v1(*store,*wal);
+      assert(seal && wal->status()==Gro2WalStatusV1::Retired);
       if (generation+1==rotations) {
+        if (packed) {
+          // Fail the last source byte after the transfer released the old
+          // leases. No successor may escape, even with a complete index.
+          struct stat info{};
+          assert(::stat(source.c_str(),&info)==0 && info.st_size>0);
+          const auto fail_last_byte=[&](std::size_t next) {
+            assert(next==rotations && !wal && !store);
+            archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+            archive_reads->error_offset=info.st_size-1;
+            return true;
+          };
+          assert(!manifest.recover_rotated_writer(store,wal,{},fail_last_byte,&*seal));
+          assert(!wal && !store && archive_reads &&
+                 archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+          archive_reads.reset();
+          const auto selected=manifest.latest();
+          assert(selected && selected->chain.sealed.size()==generation);
+          assert(!std::filesystem::exists(gro2_continuation_path_v1(source,rotations)));
+        }
         ::kill(::getpid(),SIGKILL);
         ::_exit(2);
       }
-      wal.reset();
-      store.reset();
-      assert(manifest.recover_rotated_writer(store,wal));
+      if (packed) {
+        auto wrong=*seal;
+        wrong.cut.active.sha256.front()^=1;
+        assert(!manifest.recover_rotated_writer(store,wal,{},{},&wrong));
+        assert(store && wal && wal->status()==Gro2WalStatusV1::Retired);
+        assert(manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+        for (const auto previous:{std::size_t{0},history,index-1}) {
+          assert(wal->append_unknown(plan(previous).fields[0])==
+                 Gro2UnknownStatusV1::AlreadyUnknown);
+          auto conflicting=plan(index+1);
+          conflicting.fields[10]=plan(previous).fields[10];
+          assert(wal->append_ready(conflicting)==Gro2ReadyStatusV1::Conflict);
+        }
+        assert(wal->append_ready(plan(index))==Gro2ReadyStatusV1::Replay);
+      } else {
+        wal.reset();
+        store.reset();
+        assert(manifest.recover_rotated_writer(store,wal));
+      }
     }
     ::_exit(3);
   }

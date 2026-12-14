@@ -475,6 +475,8 @@ bool Grc2TransitionAnchorV1::verifies_witnessed_ack(
       before.st_size==after.st_size && same_times(before,after);
 }
 
+// The live caller supplies the causal journal's durable ACK after its
+// monotone ingress check. Opening a journal independently checks each step.
 bool Grc2TransitionAnchorV1::witness_write(
     const Grc2JournalAckV1& write) noexcept {
   if (!healthy() || write.device!=witness_.file.device ||
