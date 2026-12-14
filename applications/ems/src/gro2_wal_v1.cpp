@@ -21,6 +21,11 @@
 #include <utility>
 
 namespace gtrader::ems {
+namespace detail {
+// Only the single-threaded storage child supplies a larger, fixed workspace.
+// A read consumes its bytes before entering another verifier or callback.
+thread_local std::span<std::uint8_t> gro2_process_block_v1{};
+} // namespace detail
 
 std::filesystem::path gro2_continuation_path_v1(
     std::filesystem::path source,std::size_t generation) {
@@ -35,6 +40,11 @@ std::filesystem::path gro2_continuation_path_v1(
 namespace {
 constexpr std::size_t kFrameBytes=Gro2FrameV1{}.size();
 constexpr std::size_t kVerificationBlockBytes=64*kFrameBytes;
+std::span<std::uint8_t> verification_block(
+    std::array<std::uint8_t,kVerificationBlockBytes>& local) noexcept {
+  const auto block=detail::gro2_process_block_v1;
+  return block.empty() ? std::span<std::uint8_t>{local} : block;
+}
 constexpr std::size_t kReadyRiskTokenField=10;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 std::atomic<bool> gro2_read_metrics_enabled{};
@@ -59,6 +69,12 @@ std::atomic<std::uint64_t> gro2_bytes_written{};
 std::atomic<std::uint64_t> gro2_durable_syncs{};
 std::atomic<std::uint64_t> gro2_file_growth_bytes{};
 std::atomic<std::uint64_t> gro2_write_measurement_errors{};
+std::atomic<std::uint64_t> gro2_process_requests{};
+std::atomic<std::uint64_t> gro2_process_ipc_bytes{};
+std::atomic<std::uint64_t> gro2_process_read_bytes{};
+std::atomic<std::uint64_t> gro2_process_cpu_ns{};
+std::atomic<std::uint64_t> gro2_ready_sync_ns{};
+std::atomic<std::uint64_t> gro2_unknown_sync_ns{};
 #endif
 
 bool same_file(int fd,const std::filesystem::path& path) noexcept {
@@ -512,6 +528,10 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_manifest_encode_write_ns.store(0,std::memory_order_relaxed);
   gro2_manifest_fsync_ns.store(0,std::memory_order_relaxed);
   gro2_manifest_postcheck_ns.store(0,std::memory_order_relaxed);
+  gro2_process_requests.store(0,std::memory_order_relaxed);
+  gro2_process_ipc_bytes.store(0,std::memory_order_relaxed);
+  gro2_process_read_bytes.store(0,std::memory_order_relaxed);
+  gro2_process_cpu_ns.store(0,std::memory_order_relaxed);
   gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
@@ -533,7 +553,11 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_manifest_postcheck_ns.load(std::memory_order_relaxed),
           gro2_witness_checks.load(std::memory_order_relaxed),
           gro2_witness_bytes.load(std::memory_order_relaxed),
-          gro2_witness_syncs.load(std::memory_order_relaxed)};
+          gro2_witness_syncs.load(std::memory_order_relaxed),
+          gro2_process_requests.load(std::memory_order_relaxed),
+          gro2_process_ipc_bytes.load(std::memory_order_relaxed),
+          gro2_process_read_bytes.load(std::memory_order_relaxed),
+          gro2_process_cpu_ns.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -543,6 +567,8 @@ void reset_gro2_write_metrics_v1() noexcept {
   gro2_durable_syncs.store(0,std::memory_order_relaxed);
   gro2_file_growth_bytes.store(0,std::memory_order_relaxed);
   gro2_write_measurement_errors.store(0,std::memory_order_relaxed);
+  gro2_ready_sync_ns.store(0,std::memory_order_relaxed);
+  gro2_unknown_sync_ns.store(0,std::memory_order_relaxed);
   gro2_write_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
@@ -552,7 +578,48 @@ Gro2WriteMetricsV1 gro2_write_metrics_v1() noexcept {
           gro2_bytes_written.load(std::memory_order_relaxed),
           gro2_durable_syncs.load(std::memory_order_relaxed),
           gro2_file_growth_bytes.load(std::memory_order_relaxed),
-          gro2_write_measurement_errors.load(std::memory_order_relaxed)};
+          gro2_write_measurement_errors.load(std::memory_order_relaxed),
+          gro2_ready_sync_ns.load(std::memory_order_relaxed),
+          gro2_unknown_sync_ns.load(std::memory_order_relaxed)};
+}
+
+// The parent samples the process-backed writer on the same offer boundary
+// as the local writer. Count physical reads once, including repeated scans.
+void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
+                                const Gro2WriteMetricsV1& writes) noexcept {
+  constexpr auto order=std::memory_order_relaxed;
+  if (gro2_read_metrics_enabled.load(order)) {
+    gro2_pread_calls.fetch_add(reads.pread_calls,order);
+    gro2_bytes_returned.fetch_add(reads.bytes_returned,order);
+    gro2_archive_bytes_returned.fetch_add(reads.archive_bytes_returned,order);
+    gro2_cut_store_bytes_returned.fetch_add(reads.cut_store_bytes_returned,order);
+    gro2_archive_validation_ns.fetch_add(reads.archive_validation_ns,order);
+    gro2_archive_hash_ns.fetch_add(reads.archive_hash_ns,order);
+    gro2_cut_store_verify_ns.fetch_add(reads.cut_store_verify_ns,order);
+    gro2_archive_compare_bytes.fetch_add(reads.archive_compare_bytes,order);
+    gro2_archive_compare_ns.fetch_add(reads.archive_compare_ns,order);
+    gro2_manifest_commits.fetch_add(reads.manifest_commits,order);
+    gro2_manifest_precheck_ns.fetch_add(reads.manifest_precheck_ns,order);
+    gro2_manifest_encode_write_ns.fetch_add(reads.manifest_encode_write_ns,order);
+    gro2_manifest_fsync_ns.fetch_add(reads.manifest_fsync_ns,order);
+    gro2_manifest_postcheck_ns.fetch_add(reads.manifest_postcheck_ns,order);
+    gro2_witness_checks.fetch_add(reads.witness_checks,order);
+    gro2_witness_bytes.fetch_add(reads.witness_bytes_returned,order);
+    gro2_witness_syncs.fetch_add(reads.witness_syncs,order);
+    gro2_process_requests.fetch_add(reads.process_requests,order);
+    gro2_process_ipc_bytes.fetch_add(reads.process_ipc_bytes,order);
+    gro2_process_read_bytes.fetch_add(reads.process_read_bytes,order);
+    gro2_process_cpu_ns.fetch_add(reads.process_cpu_ns,order);
+  }
+  if (gro2_write_metrics_enabled.load(order)) {
+    gro2_write_calls.fetch_add(writes.write_calls,order);
+    gro2_bytes_written.fetch_add(writes.bytes_written,order);
+    gro2_durable_syncs.fetch_add(writes.durable_syncs,order);
+    gro2_file_growth_bytes.fetch_add(writes.file_growth_bytes,order);
+    gro2_write_measurement_errors.fetch_add(writes.measurement_errors,order);
+    gro2_ready_sync_ns.fetch_add(writes.ready_sync_ns,order);
+    gro2_unknown_sync_ns.fetch_add(writes.unknown_sync_ns,order);
+  }
 }
 #endif
 
@@ -625,7 +692,8 @@ bool custodied_file_matches(int fd,const std::filesystem::path& path,
   if (!same_file(fd,path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
       !archive_file_id_matches(before,id) ||
       before.st_size!=static_cast<off_t>(expected.size())) return false;
-  std::array<std::uint8_t,kVerificationBlockBytes> block;
+  std::array<std::uint8_t,kVerificationBlockBytes> local;
+  const auto block=verification_block(local);
   for (std::size_t offset=0;offset<expected.size();) {
     const auto size=std::min(block.size(),expected.size()-offset);
     const auto contents=std::span(block).first(size);
@@ -1117,7 +1185,8 @@ bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended,bool sealing,
     return false;
   // The cached encoding is only the expected side. Every scan reads and
   // compares all old bytes, including the final partial block.
-  std::array<std::uint8_t,kVerificationBlockBytes> buffer;
+  std::array<std::uint8_t,kVerificationBlockBytes> local;
+  const auto buffer=verification_block(local);
   const std::span expected(journal_bytes_);
   for (std::size_t at=0;at<expected.size();) {
     const auto length=std::min(buffer.size(),expected.size()-at);
@@ -1448,7 +1517,8 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
   // Bound the extra source comparison buffer independently of archive
   // geometry. Expose a part only after every byte matches the locked source.
   const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
-    std::array<std::uint8_t,kVerificationBlockBytes> buffer;
+    std::array<std::uint8_t,kVerificationBlockBytes> local;
+    const auto buffer=verification_block(local);
     for (std::size_t at=0;at<part.size();) {
       const auto size=std::min(buffer.size(),part.size()-at);
       const auto bytes=std::span(buffer).first(size);
@@ -1695,8 +1765,10 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   // Part bytes have already matched the locked source or the sealed digest.
   const auto capture_part=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
     std::optional<std::vector<std::uint8_t>> expanded;
-    if (historical && !offset && snapshot.archive.packed_bytes &&
-        historical->offset<snapshot.archive.source.byte_cut) {
+    if (historical && !offset && snapshot.archive.packed_bytes) {
+      // Physical encoding can exceed logical size for small prefixes. A
+      // target at the first sealed offset belongs to that segment only.
+      if (historical->offset>=snapshot.archive.source.byte_cut) return true;
       // Recovery validated the entire logical image. This visit matched
       // the complete encoded prefix to that image and the locked source.
       // Only the requested frame needs expansion. The remaining seals and
@@ -2038,6 +2110,10 @@ std::optional<Gro2ContinuationManifestReceiptV1> publish_gro2_continuation_manif
 
 Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
     Gro2ContinuationManifestReceiptV1 receipt,Gro2WriterRetirementV1 retirement)
+    :Gro2ContinuationManifestV1(std::move(receipt),std::move(retirement),-1) {}
+
+Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
+    Gro2ContinuationManifestReceiptV1 receipt,Gro2WriterRetirementV1 retirement,int inherited)
     :receipt_(std::move(receipt)),selection_{{std::move(retirement),{}},receipt_.initial},
      owner_pid_(::getpid()) {
   if (runtime::HotPathIoScopeV1::active()) return;
@@ -2045,7 +2121,9 @@ Gro2ContinuationManifestV1::Gro2ContinuationManifestV1(
   const auto binding=storage_root(root,receipt_);
   if (!binding || !valid_manifest_genesis(receipt_,root)) return;
   root_binding_=*binding;
-  ScopedDescriptor fd(::open(receipt_.path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK));
+  ScopedDescriptor fd(inherited<0 ?
+      ::open(receipt_.path.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK) :
+      ::fcntl(inherited,F_DUPFD_CLOEXEC,4));
   struct stat info{};
   if (!same_file(fd.get(),receipt_.path) || ::flock(fd.get(),LOCK_EX|LOCK_NB)!=0 ||
       ::fstat(fd.get(),&info)!=0 || info.st_nlink!=1 ||

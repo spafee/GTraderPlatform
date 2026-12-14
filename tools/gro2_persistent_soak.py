@@ -17,7 +17,10 @@ import time
 
 
 MAX_SOAK_PAIRS = 20_000
-HISTORY_FORMATS = ("frames", "packed", "packed-varied", "packed-varied-witness")
+HISTORY_FORMATS = ("frames", "packed", "packed-varied", "packed-varied-witness",
+                   "packed-varied-process")
+PROCESS_KEYS = ("gro2_process_requests", "gro2_process_ipc_bytes",
+                "gro2_process_read_bytes", "gro2_process_cpu_ns")
 WITNESS_KEYS = ("gro2_witness_checks", "gro2_witness_bytes_read", "gro2_witness_syncs")
 # G2Z1 limits the decoded genesis to 32 MiB, with two 404-byte frames per pair.
 MAX_PACKED_HISTORY_PAIRS = (32 * 1024 * 1024) // (2 * 404)
@@ -155,6 +158,24 @@ def manifest_summary(samples: list[dict]) -> dict:
     return result
 
 
+def validate_process_metrics(sample: dict, enabled: bool) -> None:
+    # Historical in-process binaries emit none of these counters. A partial
+    # set, a missing remote measurement or a mixed backend is never valid.
+    if not enabled and not any(key in sample for key in PROCESS_KEYS):
+        return
+    values = [sample.get(key) for key in PROCESS_KEYS]
+    if not enabled:
+        if any(type(n) is not int or n != 0 for n in values):
+            raise RuntimeError("unexpected GRO2 process activity")
+        return
+    pread, archive = sample.get("gro2_bytes_read"), sample.get("gro2_archive_bytes_read")
+    syncs = (sample.get("ready_fsync_ns"), sample.get("claim_fsync_ns"))
+    if any(type(n) is not int or n <= 0 for n in (*values, pread, archive, *syncs)):
+        raise RuntimeError("missing or invalid GRO2 process metrics")
+    if sample["gro2_process_read_bytes"] != pread + archive:
+        raise RuntimeError("GRO2 process read attribution mismatch")
+
+
 def validate_witness(sample: dict, enabled: bool, rotations: int) -> None:
     # Older non-witness fixtures have no witness counters. Reject partial sets.
     if not enabled and not any(key in sample for key in WITNESS_KEYS):
@@ -241,8 +262,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     if history_format not in HISTORY_FORMATS:
         raise ValueError("invalid history format")
     packed = history_format != "frames"
-    witness = history_format == "packed-varied-witness"
-    varied = history_format in ("packed-varied", "packed-varied-witness")
+    process_backend = history_format == "packed-varied-process"
+    witness = process_backend or history_format == "packed-varied-witness"
+    varied = witness or history_format == "packed-varied"
     if packed and (not history_pairs or not 1 <= history_pairs <= MAX_PACKED_HISTORY_PAIRS or
                    archive_segment_frames is not None):
         raise ValueError("packed genesis requires history and fixes its own archive geometry")
@@ -371,6 +393,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                 int(sample["rotations_started"]) != expected_rotations or
                 int(sample["rotations_finished"]) != expected_rotations):
             raise RuntimeError(f"GRO2 segment geometry mismatch at pair {pair}: {sample}")
+        validate_process_metrics(sample, process_backend)
         validate_witness(sample, witness, expected_rotations - previous_rotations)
         previous_rotations = expected_rotations
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
@@ -401,6 +424,14 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
         "history_format": history_format,
+        "gro2_process_enabled": process_backend,
+        **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
+           for key in PROCESS_KEYS},
+        "gro2_process_scope": (
+            "Storage child requests, IPC bytes and CPU ns summed over measured pairs. "
+            "Process read bytes equal GRO2 pread plus archive bytes. Frame writes, syncs "
+            "and fsync wall times include the storage child. Do not add remote reads twice."
+            if process_backend else "In-process GRO2 storage."),
         "gro2_witness_enabled": witness,
         **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
            for key in WITNESS_KEYS},
@@ -501,8 +532,13 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
             max(0, process_io_last[1]-process_io_start[1])
             if process_io_start and process_io_last else None),
         "process_diskio_counter_scope": (
+            "Client-only disk I/O across the benchmark client's files. Excludes the separate "
+            "GRO2 storage process. For GRO2 read and frame-write totals use fixture counters."
+            if process_backend else
             "process-accounted disk I/O for the fixture child across its files; not limited "
             "to GRO2 and not a device-layer write-amplification measurement"),
+        "process_rss_scope": ("Client-only RSS excluding the separate GRO2 storage process."
+                              if process_backend else "Fixture process RSS."),
         "process_diskio_sample_count": len(process_io_samples),
         "raw_samples": str(samples_path),
         "stderr": stderr,
@@ -556,7 +592,8 @@ def main() -> int:
     parser.add_argument("--archive-segment-frames", type=int)
     parser.add_argument("--history-format", choices=HISTORY_FORMATS, default="frames",
                         help="packed-varied varies 12 synthetic Ready fields, "
-                             "packed-varied-witness also retains a separate local witness")
+                             "packed-varied-witness also retains a separate local witness, "
+                             "packed-varied-process runs that storage in a child process")
     parser.add_argument("--active-segment-frames", type=int,
                         help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)

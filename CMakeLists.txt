@@ -247,6 +247,7 @@ add_library(gtrader_ems_sim STATIC
   applications/ems/src/gro2_packed_history_v1.cpp
   applications/ems/src/gro2_frame_v1.cpp
   applications/ems/src/gro2_wal_v1.cpp
+  applications/ems/src/gro2_process_store_v1.cpp
   applications/ems/src/durable_grc1_route_outbox_v1.cpp
   applications/ems/src/gateway_claim_queue_v1.cpp)
 target_include_directories(gtrader_ems_sim PUBLIC
@@ -516,6 +517,10 @@ if(BUILD_TESTING)
   add_test(NAME gro2_worker_crash_before_gateway_publish_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-retained-crash-before-gateway)
   set_tests_properties(gro2_worker_crash_before_gateway_publish_v1 PROPERTIES TIMEOUT 30)
+  add_test(NAME gro2_process_witness_before_gateway_publish_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-process-witness-before-gateway)
+  set_tests_properties(gro2_process_witness_before_gateway_publish_v1
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME causal_settlement_wrong_session_v1
     COMMAND gtrader_grc2_route_outbox_v1_test causal-settlement-wrong-session)
   add_test(NAME causal_settlement_live_qd1_v1
@@ -813,6 +818,14 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME gro2_wal_v1 COMMAND gtrader_gro2_wal_v1_test)
+  add_executable(gtrader_gro2_process_store_v1_test tests/gro2_process_store_v1_test.cpp)
+  target_link_libraries(gtrader_gro2_process_store_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_gro2_process_store_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME gro2_process_store_v1 COMMAND gtrader_gro2_process_store_v1_test)
+  set_tests_properties(gro2_process_store_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_test(NAME gro2_loaded_rotation_crash_v1
     COMMAND gtrader_gro2_wal_v1_test loaded-rotation-crash)
   set_tests_properties(gro2_loaded_rotation_crash_v1 PROPERTIES TIMEOUT 120)

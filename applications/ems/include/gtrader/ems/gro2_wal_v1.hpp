@@ -25,15 +25,20 @@ struct Gro2ReadMetricsV1 {
   std::uint64_t manifest_commits{},manifest_precheck_ns{},manifest_encode_write_ns{},
       manifest_fsync_ns{},manifest_postcheck_ns{};
   std::uint64_t witness_checks{},witness_bytes_returned{},witness_syncs{};
+  // Child reads are a subset of the two aggregate read counters.
+  std::uint64_t process_requests{},process_ipc_bytes{},process_read_bytes{},process_cpu_ns{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
       measurement_errors{};
+  std::uint64_t ready_sync_ns{},unknown_sync_ns{};
 };
 void reset_gro2_read_metrics_v1() noexcept;
 [[nodiscard]] Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept;
 void reset_gro2_write_metrics_v1() noexcept;
 [[nodiscard]] Gro2WriteMetricsV1 gro2_write_metrics_v1() noexcept;
+void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
+                                const Gro2WriteMetricsV1& writes) noexcept;
 #endif
 
 enum class Gro2WalOpenModeV1 : std::uint8_t {
@@ -426,6 +431,11 @@ publish_gro2_continuation_manifest_v1(const std::filesystem::path& path,
 
 // Exclusive cold-path access. A torn manifest denies selection.
 class Gro2ContinuationManifestV1 {
+  // Only the dedicated storage child may adopt an inherited description.
+  // It rechecks the pinned identity and takes the same exclusive flock.
+  friend int run_gro2_storage_child_v1() noexcept;
+  Gro2ContinuationManifestV1(Gro2ContinuationManifestReceiptV1 receipt,
+                            Gro2WriterRetirementV1 retirement,int inherited);
   Gro2ContinuationManifestReceiptV1 receipt_;
   Gro2ContinuationManifestSelectionV1 selection_;
   std::shared_ptr<Gro2StorageWitnessV1> witness_;

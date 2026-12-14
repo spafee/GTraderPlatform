@@ -119,6 +119,9 @@ struct PartitionRouteContinuationV1 {
   ems::Gro2ContinuationCutStoreReceiptV1 store;
   std::vector<ems::Gro2SealedContinuationV1> sealed{};
   std::optional<ems::Gro2ContinuationManifestReceiptV1> manifest{};
+  // Offline, witnessed packed history with historical decisions only. The
+  // process reports aggregate rotation timing, without per-frame sync hooks.
+  bool process_backend{};
 };
 
 struct PartitionRouteWiringV1 {

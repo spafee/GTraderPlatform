@@ -108,6 +108,68 @@ python3 -B tools/gro2_persistent_soak.py \
   --require-on-time --require-rolling-pps 20 --output-dir /tmp/gro2-witness-run
 ```
 
+## Isolated writer for offline witnessed stores
+
+The opt-in `process_backend` path gives one storage child the G2W3 writer,
+selected cut store and G2H1 witness. It supports the historical simulation
+adapter. Live proofs, correction verifiers, raw correction records and
+custom route writes are outside this mode. The host must dispatch
+`--gro2-storage-child-v1` before service initialization and call
+`enable_gro2_storage_host_v1()` in the parent. The tested hosts are the
+storage test and the GRC2 offline fixture. There is no listening endpoint.
+
+The supervisor takes an exclusive manifest lock before spawning the same
+executable. A duplicate of that open file description survives in the
+supervisor even if the worker dies. The worker checks the manifest, paths,
+receipt, complete history and witness before admission. A private socket
+carries bounded same-build messages with a random session, process IDs,
+strict sequence and SHA-256 links binding each request to the preceding
+reply and each reply to its request. The supervisor checks the retained
+generation and cut transition, deadline, manifest identity and worker
+liveness. Ready and Unknown use complete canonical frames. Unknown compares
+the supplied Ready, including the session, against the verified record.
+The parent keeps the Gateway reservation, authority rechecks and final
+publication fence. The checksums detect transport corruption and stale
+messages. Both processes, the executable and its installation directory
+must be trusted. This is a cooperative writer lock, with no privilege
+separation against an arbitrary process running as the same user.
+
+A disconnected or failed worker cannot reconnect or retry. Stop the owner
+and recover from the independently retained receipts. Preserve uncertain
+tails for reconciliation. A surviving, verified Unknown prevents resends
+after loss of its reply. A pending seal blocks admission in this mode.
+Use the existing manifest recovery path under exclusive custody with the
+successor path guard before reopening. Never delete the seal to restart.
+
+The worker reads both historical copies, seals, markers, active bytes and
+control files. A 512-frame scratch buffer reduces system calls and never
+serves as a read cache. The supervisor exchanges fixed-size steady-state
+messages. Total work still grows with history. For any skipped byte, an
+I/O error observable only when reading that byte is indistinguishable from
+a healthy store until the next read. An independent process on one APFS
+volume cannot supply synchronous notification of such failures. No
+verified-range exemption or weaker publication rule is enabled.
+
+Run `gro2_process_store_v1` and `gro2_process_witness_before_gateway_publish_v1`
+for child faults, contention, lost replies and publication recovery. For
+the same acceptance gates as above use
+
+```sh
+python3 -B tools/gro2_persistent_soak.py \
+  --binary build/gtrader_grc2_route_outbox_v1_test --build-type Release \
+  --history-format packed-varied-process --history-pairs 41527 \
+  --active-segment-frames 4096 --durations 30 300 --rate 20 \
+  --require-on-time --require-rolling-pps 20 --output-dir /tmp/gro2-process-run
+```
+
+Charge worker GRO2 read bytes, WAL writes, successful syncs and witness
+checks to each completed pair. Worker read bytes are already included in
+the sum of GRO2 pread and archive counters. Worker CPU covers request
+execution and retention checks. IPC counts exclude startup. Host RSS and
+process disk counters exclude the worker. Use elapsed completion times
+including IPC and rotation for throughput. This bounded run cannot
+establish continuous service or the cost of unlimited sealed generations.
+
 ## Migration and rollback
 
 Use fresh paths under exclusive custody. Persist a blocking marker and

@@ -183,8 +183,48 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
      manifest_(manifest),registry_(registry),wal_(std::in_place,std::move(continuation)),
      recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
+Grc2RouteOutboxV1::Grc2RouteOutboxV1(
+    std::unique_ptr<ems::Gro2ProcessStoreV1> process_store,std::filesystem::path grc2_path,
+    execution::ExecutionIngressJournal& ingress,
+    trading_sim::Grc2TransitionAnchorV1& anchor,
+    const market_reference::TrustedMarketReferenceCutV1& reference,
+    const strategy_sim::DurableQuoteDecisionV1& decisions,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const execution_flow::DurableIngressSourceRegistry& registry)
+    :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
+     reference_(reference),decisions_(&decisions),manifest_(manifest),
+     registry_(registry),process_store_(std::move(process_store)) {}
+
+ems::Gro2PlanStatusV1 Grc2RouteOutboxV1::read_plan(
+    std::uint64_t plan_id,ems::Gro2RecordV1& record) const {
+  if (process_store_) return process_store_->read_plan(plan_id,record);
+  return wal_ ? wal_->read_plan(plan_id,record) : ems::Gro2PlanStatusV1::Unavailable;
+}
+
+ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::append_ready(const ems::Gro2RecordV1& record) {
+  if (process_store_) return process_store_->append_ready(record);
+  return wal_ ? wal_->append_ready(record) : ems::Gro2ReadyStatusV1::Unavailable;
+}
+
+ems::Gro2UnknownStatusV1 Grc2RouteOutboxV1::append_unknown_if_ready(
+    const ems::Gro2RecordV1& record) {
+  if (process_store_) return process_store_->append_unknown_if_ready(record);
+  return wal_ ? wal_->append_unknown_if_ready(record) : ems::Gro2UnknownStatusV1::Unavailable;
+}
+
+std::optional<ems::Gro2UnknownEvidenceV1> Grc2RouteOutboxV1::capture_unknown(
+    std::uint64_t plan_id) const {
+  if (process_store_) return process_store_->capture_unknown(plan_id);
+  return wal_ ? wal_->capture_unknown(plan_id) : std::nullopt;
+}
+
+std::optional<bool> Grc2RouteOutboxV1::has_ready_version(std::uint16_t version) const {
+  if (process_store_) return process_store_->has_ready_version(version);
+  return wal_ ? wal_->has_ready_version(version) : std::nullopt;
+}
+
 bool Grc2RouteOutboxV1::read_recovery_history() {
-  if (!wal_) return false;
+  if (!wal_ && !process_store_) return false;
   if (!live_candidates_ || !live_candidates_->recovered_history) return true;
   const auto& source=*live_candidates_;
   const auto& proof=*source.recovered_history;
@@ -197,9 +237,9 @@ bool Grc2RouteOutboxV1::read_recovery_history() {
     return false;
   const bool promotion_configured=!source.promotion_path.empty() ||
       source.promotion_binding || source.promotion_recovered_history;
-  const auto promoted_ready=wal_->has_ready_version(
+  const auto promoted_ready=has_ready_version(
       ems::kGro2PromotedProofVersion);
-  const auto common_ready=wal_->has_ready_version(
+  const auto common_ready=has_ready_version(
       ems::kGro2CommonPluginProofVersion);
   if (!promoted_ready || (*promoted_ready && !promotion_configured))
     return false;
@@ -481,7 +521,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_promoted_ready(
     return Status::Unavailable;
   const auto [entry,inserted]=promoted_proofs_.try_emplace(
       plan_id,PromotedProofPair{promotion,raw});
-  const auto status=wal_->append_ready(*record);
+  const auto status=append_ready(*record);
   if (inserted && (status==Status::Appended || status==Status::Replay))
     live_proof_bytes_+=bytes;
   else if (inserted)
@@ -499,12 +539,12 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_ready(
   const auto record=validated_record(
       plan_id,permit,candidate_index,expected_session,proof);
   if (!record) return Status::Unavailable;
-  if (!proof || live_proofs_.contains(plan_id)) return wal_->append_ready(*record);
+  if (!proof || live_proofs_.contains(plan_id)) return append_ready(*record);
   const auto bytes=proof->prefix_size();
   if (!bytes || bytes>live_candidates_->max_retained_bytes-live_proof_bytes_)
     return Status::Unavailable;
   const auto entry=live_proofs_.emplace(plan_id,*proof).first;
-  const auto status=wal_->append_ready(*record);
+  const auto status=append_ready(*record);
   if (status==Status::Appended || status==Status::Replay)
     live_proof_bytes_+=bytes;
   else
@@ -549,7 +589,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_common_plugin_ready(
     return Status::Unavailable;
   const auto [entry,inserted]=common_proofs_.try_emplace(
       plan_id,CommonProofPair{common,raw});
-  const auto status=wal_->append_ready(*record);
+  const auto status=append_ready(*record);
   if (inserted && (status==Status::Appended || status==Status::Replay))
     live_proof_bytes_+=bytes;
   else if (inserted)
@@ -586,7 +626,7 @@ ems::Gro2ReadyStatusV1 Grc2RouteOutboxV1::enqueue_fenced_common_plugin_ready(
   const auto after=read();
   if (!record || !after || !same_common_evidence(*after,*evidence))
     return Status::Unavailable;
-  return wal_->append_ready(*record);
+  return append_ready(*record);
 }
 
 ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
@@ -595,9 +635,8 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     ems::GatewayClaimQueueV1& gateway_queue,
     const std::function<bool()>& verify_publication_authority) {
   using PlanStatus=ems::Gro2PlanStatusV1;
-  if (!wal_) return ems::Gro2ClaimStatusV1::IoError;
   ems::Gro2RecordV1 first_ready;
-  const auto state=wal_->read_plan(plan_id,first_ready);
+  const auto state=read_plan(plan_id,first_ready);
   if (state==PlanStatus::Unavailable) return ems::Gro2ClaimStatusV1::IoError;
   if (!candidate_source_active()) return ems::Gro2ClaimStatusV1::Unavailable;
   if (state==PlanStatus::Missing) return ems::Gro2ClaimStatusV1::Missing;
@@ -612,7 +651,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
         !anchor_.verifies_witnessed_ack(permit.ack()))
       return ems::Gro2ClaimStatusV1::Unavailable;
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown ||
         current.version!=first_ready.version || current.fields!=fields)
       return ems::Gro2ClaimStatusV1::Unavailable;
     return ems::Gro2ClaimStatusV1::AlreadyUnknown;
@@ -657,12 +696,12 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state) {
     ems::Gro2RecordV1 current;
     return evidence_matches(persisted) &&
-        wal_->read_plan(plan_id,current)==expected_state &&
+        read_plan(plan_id,current)==expected_state &&
         current.version==persisted.version && current.fields==persisted.fields;
   };
   const auto recheck_ready=[&](PlanStatus expected_state) {
     ems::Gro2RecordV1 current;
-    return wal_->read_plan(plan_id,current)==expected_state &&
+    return read_plan(plan_id,current)==expected_state &&
            matches_ready(current,expected_state);
   };
   if (!matches_ready(first_ready,PlanStatus::Ready)) return ems::Gro2ClaimStatusV1::Unavailable;
@@ -687,10 +726,10 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   // checks the resulting Unknown again after sync and durable retention.
   const auto commit_unknown=[&] {
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Ready ||
+    if (read_plan(plan_id,current)!=PlanStatus::Ready ||
         current.version!=first_ready.version || current.fields!=first_ready.fields ||
         !evidence_matches(current)) return ems::Gro2UnknownStatusV1::Unavailable;
-    return wal_->append_unknown_if_ready(current);
+    return append_unknown_if_ready(current);
   };
   auto written=commit_unknown();
   if (written==ems::Gro2UnknownStatusV1::SegmentFull && rotate_for_claim_) {
@@ -774,7 +813,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     return std::nullopt;
   using PlanStatus=ems::Gro2PlanStatusV1;
   ems::Gro2RecordV1 ready;
-  if (!wal_ || wal_->read_plan(plan_id,ready)!=PlanStatus::Unknown) return std::nullopt;
+  if (read_plan(plan_id,ready)!=PlanStatus::Unknown) return std::nullopt;
   const bool promoted=ready.version==ems::kGro2PromotedProofVersion;
   const bool common=ready.version==ems::kGro2CommonPluginProofVersion;
   if (decisions_ && decisions_->requires_rollout() &&
@@ -815,7 +854,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
             execution_flow::SourceCutMatchMode::Exact))
       return std::nullopt;
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown ||
         current.version!=ready.version || current.fields!=ready.fields)
       return std::nullopt;
     return ems::RoutePlanV1{f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],
@@ -1017,7 +1056,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
   if (evidence) {
     if (!decisions_ && !recovered_candidate && !common)
       return std::nullopt;
-    auto gro2=wal_->capture_unknown(plan_id);
+    auto gro2=capture_unknown(plan_id);
     if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready.version ||
         !ingress_.validates_complete_prefix_cut(source.prefix) ||
         !anchor_.verifies_witnessed_ack(ack) ||
@@ -1027,7 +1066,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});
   } else {
     ems::Gro2RecordV1 current;
-    if (wal_->read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown ||
         current.version!=ready.version || current.fields!=ready.fields)
       return std::nullopt;
   }
