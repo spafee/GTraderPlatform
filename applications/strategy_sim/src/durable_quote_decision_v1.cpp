@@ -1,4 +1,5 @@
 #include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
+#include <gtrader/runtime/journal_file_io_v1.hpp>
 
 #include <algorithm>
 #include <array>
@@ -429,12 +430,32 @@ bool DurableQuoteDecisionV1::healthy() const noexcept {
   return status_==DecisionJournalStatusV1::Ready && path_identity_matches();
 }
 bool DurableQuoteDecisionV1::bytes_match() const {
-  struct stat info{};
-  Bytes present(bytes_.size());
-  return path_identity_matches() && ::fstat(descriptor_,&info)==0 &&
-      info.st_size==static_cast<off_t>(bytes_.size()) &&
-      read_all(descriptor_,present) && present==bytes_ &&
-      path_identity_matches();
+  struct stat before{},after{};
+  if (!path_identity_matches() || ::fstat(descriptor_,&before)!=0 ||
+      before.st_size!=static_cast<off_t>(bytes_.size())) return false;
+  // Verify all bytes on every call, with scratch independent of the number
+  // of decisions. Detect a concurrent rewrite of an already-read block.
+  std::array<std::uint8_t,64*1024> block;
+  for (std::size_t at=0;at<bytes_.size();) {
+    const auto n=std::min(block.size(),bytes_.size()-at);
+    if (!runtime::journal_read_exact_v1(descriptor_,at,block.data(),n) ||
+        !std::equal(block.data(),block.data()+n,bytes_.data()+at)) return false;
+    at+=n;
+  }
+  if (::fstat(descriptor_,&after)!=0 || before.st_size!=after.st_size ||
+      before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      !path_identity_matches()) return false;
+#ifdef __APPLE__
+  return before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+         before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
+         before.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
+         before.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec;
+#else
+  return before.st_mtim.tv_sec==after.st_mtim.tv_sec &&
+         before.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+         before.st_ctim.tv_sec==after.st_ctim.tv_sec &&
+         before.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+#endif
 }
 void DurableQuoteDecisionV1::recover() {
   struct stat info{};

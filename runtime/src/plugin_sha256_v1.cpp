@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +19,96 @@
 #endif
 
 namespace gtrader::runtime {
+
+struct Sha256PrefixV1::State {
+  std::uint64_t size{};
+#ifdef GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE
+#ifdef __APPLE__
+  CC_SHA256_CTX context{};
+#else
+  EVP_MD_CTX* context{EVP_MD_CTX_new()};
+  ~State() { EVP_MD_CTX_free(context); }
+#endif
+#endif
+};
+
+Sha256PrefixV1::Sha256PrefixV1() noexcept {
+#ifdef GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE
+  state_.reset(new (std::nothrow) State{});
+  if (!state_) return;
+#ifdef __APPLE__
+  if (CC_SHA256_Init(&state_->context)!=1) state_.reset();
+#else
+  if (!state_->context || EVP_DigestInit_ex(state_->context,EVP_sha256(),nullptr)!=1)
+    state_.reset();
+#endif
+#endif
+}
+
+Sha256PrefixV1::~Sha256PrefixV1()=default;
+Sha256PrefixV1::Sha256PrefixV1(Sha256PrefixV1&&) noexcept=default;
+
+std::uint64_t Sha256PrefixV1::size() const noexcept {
+  return state_ ? state_->size : 0;
+}
+
+bool Sha256PrefixV1::append(std::span<const std::uint8_t> bytes) noexcept {
+#ifndef GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE
+  (void)bytes;
+  return false;
+#else
+  if (!state_) return false;
+  // SHA-256 encodes the input length in bits in one 64-bit word.
+  constexpr auto max_bytes=std::numeric_limits<std::uint64_t>::max()/8;
+  if (bytes.size()>max_bytes-state_->size) {
+    state_.reset();
+    return false;
+  }
+  while (!bytes.empty()) {
+    constexpr std::size_t limit=1024*1024;
+    const auto chunk=bytes.first(std::min(bytes.size(),limit));
+#ifdef __APPLE__
+    const bool okay=CC_SHA256_Update(&state_->context,chunk.data(),
+                                    static_cast<CC_LONG>(chunk.size()))==1;
+#else
+    const bool okay=EVP_DigestUpdate(state_->context,chunk.data(),chunk.size())==1;
+#endif
+    if (!okay) {
+      state_.reset();
+      return false;
+    }
+    state_->size+=chunk.size();
+    bytes=bytes.subspan(chunk.size());
+  }
+  return true;
+#endif
+}
+
+bool Sha256PrefixV1::snapshot(std::uint64_t expected_size,
+    std::array<std::uint8_t,32>& digest) const noexcept {
+  digest.fill(0);
+  if (!state_ || !expected_size || expected_size!=state_->size) return false;
+#ifndef GTRADER_RUNTIME_PLUGIN_SHA256_AVAILABLE
+  return false;
+#else
+  std::array<std::uint8_t,32> result{};
+#ifdef __APPLE__
+  // CommonCrypto exposes the complete value state as fixed-size arrays.
+  auto copy=state_->context;
+  if (CC_SHA256_Final(result.data(),&copy)!=1) return false;
+#else
+  EVP_MD_CTX* copy=EVP_MD_CTX_new();
+  if (!copy) return false;
+  unsigned int size{};
+  const bool okay=EVP_MD_CTX_copy_ex(copy,state_->context)==1 &&
+      EVP_DigestFinal_ex(copy,result.data(),&size)==1 && size==result.size();
+  EVP_MD_CTX_free(copy);
+  if (!okay) return false;
+#endif
+  digest=result;
+  return true;
+#endif
+}
 
 bool plugin_sha256_bytes_v1(std::span<const std::uint8_t> bytes,
     std::array<std::uint8_t,32>& digest) noexcept {

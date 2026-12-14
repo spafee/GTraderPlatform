@@ -1,7 +1,5 @@
 #include "gro2_packed_history_v1.hpp"
 
-#include <gtrader/ems/gro2_frame_v1.hpp>
-
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -117,59 +115,82 @@ std::optional<Bytes> pack_history_v1(View canonical) noexcept try {
   return std::nullopt;
 }
 
-std::optional<Bytes> unpack_history_v1(View packed,std::size_t logical_bytes) noexcept try {
+namespace {
+bool read_layout(View& packed,std::size_t logical_bytes,Columns& columns) noexcept {
   if (!valid_size(logical_bytes) || packed.size()<8 || packed.size()>kLimit ||
-      !std::equal(kMagic.begin(),kMagic.end(),packed.begin())) return std::nullopt;
+      !std::equal(kMagic.begin(),kMagic.end(),packed.begin())) return false;
   const auto count=logical_bytes/kFrame;
-  if (word(packed.subspan<4,4>())!=count) return std::nullopt;
+  if (word(packed.subspan<4,4>())!=count) return false;
   packed=packed.subspan<8>();
-  Columns columns{};
   for (std::size_t lane=0;lane<2 && lane<count;++lane) {
     const auto rows=(count+1-lane)/2;
     for (auto& column:columns[lane]) {
-      if (packed.empty()) return std::nullopt;
+      if (packed.empty()) return false;
       column.mode=static_cast<Mode>(packed.front());
       packed=packed.subspan<1>();
       switch (column.mode) {
         case Mode::Zero: break;
         case Mode::Constant:
-          if (!take(packed,column.base) || !column.base) return std::nullopt;
+          if (!take(packed,column.base) || !column.base) return false;
           break;
         case Mode::Affine:
           if (rows<2 || !take(packed,column.base) ||
-              !take(packed,column.step) || !column.step) return std::nullopt;
+              !take(packed,column.step) || !column.step) return false;
           break;
         case Mode::Raw:
-          if (rows<3) return std::nullopt;
+          if (rows<3) return false;
           break;
-        default: return std::nullopt;
+        default: return false;
       }
     }
   }
   // Count is bounded by the independently supplied logical length.
-  if (packed.size()!=8*raw_word_count(columns,count)) return std::nullopt;
+  return packed.size()==8*raw_word_count(columns,count);
+}
+
+std::optional<Gro2FrameV1> read_frame(const Columns& columns,View& packed,
+                                      std::size_t i,Columns* raw) noexcept {
+  Gro2RecordV1 record;
+  const auto& lane=columns[i%2];
+  for (std::size_t j=0;j<kColumns;++j) {
+    const auto& column=lane[j];
+    auto value=column.base+column.step*(i/2);
+    if (column.mode==Mode::Raw) {
+      if (!take(packed,value)) return std::nullopt;
+      if (raw) (*raw)[i%2][j].observe(i/2,value);
+    }
+    if (j==0) {
+      if (value>std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
+      record.version=static_cast<std::uint16_t>(value>>16);
+      record.kind=static_cast<Gro2KindV1>(value&0xffffU);
+    } else {
+      record.fields[j-1]=value;
+    }
+  }
+  return encode_gro2(record);
+}
+} // namespace
+
+std::optional<Gro2FrameV1> extract_verified_history_frame_v1(
+    View packed,std::size_t logical_bytes,std::size_t frame_index) noexcept {
+  Columns columns{};
+  if (!read_layout(packed,logical_bytes,columns) || frame_index>=logical_bytes/kFrame)
+    return std::nullopt;
+  // Count raw words in the preceding frames using the two parity lanes.
+  // Both counts are bounded by the checked layout, even for odd lengths.
+  packed=packed.subspan(8*raw_word_count(columns,frame_index));
+  return read_frame(columns,packed,frame_index,nullptr);
+}
+
+std::optional<Bytes> unpack_history_v1(View packed,std::size_t logical_bytes) noexcept try {
+  Columns columns{};
+  if (!read_layout(packed,logical_bytes,columns)) return std::nullopt;
+  const auto count=logical_bytes/kFrame;
   Bytes canonical;
   canonical.reserve(logical_bytes);
   Columns raw{};
   for (std::size_t i=0;i<count;++i) {
-    Gro2RecordV1 record;
-    const auto& lane=columns[i%2];
-    for (std::size_t j=0;j<kColumns;++j) {
-      const auto& column=lane[j];
-      auto value=column.base+column.step*(i/2);
-      if (column.mode==Mode::Raw) {
-        if (!take(packed,value)) return std::nullopt;
-        raw[i%2][j].observe(i/2,value);
-      }
-      if (j==0) {
-        if (value>std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
-        record.version=static_cast<std::uint16_t>(value>>16);
-        record.kind=static_cast<Gro2KindV1>(value&0xffffU);
-      } else {
-        record.fields[j-1]=value;
-      }
-    }
-    const auto frame=encode_gro2(record);
+    const auto frame=read_frame(columns,packed,i,&raw);
     if (!frame) return std::nullopt;
     canonical.insert(canonical.end(),frame->begin(),frame->end());
   }

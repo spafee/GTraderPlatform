@@ -553,6 +553,33 @@ int main() {
         strategy_sim::DecisionJournalOpenModeV1::RecoverExisting);
     assert(replaced.status()==strategy_sim::DecisionJournalStatusV1::Corrupt);
   }
+  {
+    // Read a candidate from the first block. Any mismatch, including a
+    // partial final block or the boundary inside a frame, denies the proof.
+    auto many=config;
+    many.max_sequence=260;
+    const auto large=dir/"multi-block.gqd";
+    DurableQuoteDecisionV1 journal(large,many,reference_path,
+        strategy_sim::DecisionJournalOpenModeV1::CreateNew,new_cut);
+    for (std::uint64_t i=0;i<many.max_sequence;++i) {
+      auto item=first;
+      item.sequence+=i;
+      item.exchange_time_ns+=i;
+      item.receive_time_ns+=i;
+      assert(journal.evaluate(item,105+i).intent);
+    }
+    const int fd=::open(large.c_str(),O_RDWR);
+    const auto size=static_cast<off_t>(fs::file_size(large));
+    assert(fd>=0 && size>65536 && journal.candidate_receipt(0));
+    for (off_t position:{off_t{0},off_t{65535},off_t{65536},size-1}) {
+      unsigned char byte{};
+      assert(::pread(fd,&byte,1,position)==1);
+      const unsigned char changed=byte^1;
+      assert(::pwrite(fd,&changed,1,position)==1 && !journal.candidate_receipt(0));
+      assert(::pwrite(fd,&byte,1,position)==1 && journal.candidate_receipt(0));
+    }
+    assert(::close(fd)==0);
+  }
   const auto tamper_path=dir/"tamper.gqd";
   {
     strategy_sim::DurableQuoteDecisionV1 journal(tamper_path,config,

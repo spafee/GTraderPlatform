@@ -1461,6 +1461,11 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     auto record=ready;
     record.fields[0]+=index;
     record.fields[10]+=index;
+    if (packed && index==history+1) {
+      // First seen after recovery, then carried across two live rotations.
+      record.version=2;
+      record.fields[46]=31;
+    }
     return record;
   };
   {
@@ -1520,6 +1525,7 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     wal.emplace(Gro2ContinuationWriterV1{*retired,initial->initial,
         [&](const Gro2ContinuationCutV1& cut) { return store->retain(cut); }});
     std::size_t index=history;
+    assert(wal->has_ready_version(1)==true && wal->has_ready_version(2)==false);
     for (std::size_t generation=0;generation<rotations;++generation) {
       for (std::size_t pair=0;pair<capacity/2;++pair) {
         assert(wal->append_unknown(plan(index).fields[0])==Gro2UnknownStatusV1::Appended);
@@ -1558,6 +1564,9 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
         assert(!manifest.recover_rotated_writer(store,wal,{},{},&wrong));
         assert(store && wal && wal->status()==Gro2WalStatusV1::Retired);
         assert(manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+        assert(wal->has_ready_version(1)==true && wal->has_ready_version(2)==true);
+        const auto prior=wal->capture_unknown(plan(history-1).fields[0]);
+        assert(prior && prior->unknown_offset==(2*history-1)*Gro2FrameV1{}.size());
         for (const auto previous:{std::size_t{0},history,index-1}) {
           assert(wal->append_unknown(plan(previous).fields[0])==
                  Gro2UnknownStatusV1::AlreadyUnknown);
@@ -1583,6 +1592,9 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   const auto selected=manifest.latest();
   assert(selected && selected->chain.sealed.size()==rotations);
   constexpr auto last=history+rotations*capacity/2;
+  assert(wal->has_ready_version(1)==true && wal->has_ready_version(2)==packed);
+  assert(wal->has_ready_version(0)==false &&
+         wal->has_ready_version(std::numeric_limits<std::uint16_t>::max())==false);
   for (const auto i:{std::size_t{0},history-1,history,last-1,last}) {
     Gro2RecordV1 observed;
     const auto expected=plan(i);
@@ -1601,10 +1613,14 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   assert(wal->healthy() && archive_reads->bytes==bytes);
   assert(archive_reads->largest_request<=64*Gro2FrameV1{}.size());
   archive_reads->error_offset=bytes-1;
+  assert(!wal->has_ready_version(1) && !wal->has_ready_version(0));
+  assert(!wal->capture_unknown(plan(0).fields[0]));
   assert(wal->plan_status(id)==Gro2PlanStatusV1::Unavailable &&
          wal->append_unknown(id)==Gro2UnknownStatusV1::Unavailable);
   archive_reads.reset();
   assert(wal->plan_status(id)==Gro2PlanStatusV1::Ready);
+  const auto first=wal->capture_unknown(plan(0).fields[0]);
+  assert(first && first->ready_offset==0 && first->unknown_offset==Gro2FrameV1{}.size());
   // A byte change in generation zero must block the pending claim even
   // though the most recent seal and the active generation are intact.
   const auto oldest=gro2_continuation_path_v1(source,0);
@@ -1617,6 +1633,7 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
   assert(::pwrite(fd,&changed,1,0)==1 && ::fsync(fd)==0);
   assert(wal->plan_status(id)==Gro2PlanStatusV1::Unavailable &&
          wal->append_unknown(id)==Gro2UnknownStatusV1::Unavailable);
+  assert(!wal->has_ready_version(1) && !wal->capture_unknown(plan(0).fields[0]));
   const auto rejected=store->latest();
   assert(rejected && rejected->active.byte_cut==0);
   assert(::pwrite(fd,&byte,1,0)==1 && ::fsync(fd)==0 && ::close(fd)==0);
@@ -2518,6 +2535,7 @@ int main(int argc,char** argv) {
         recovered.ready(common.fields[0])->version==
             kGro2CommonPluginProofVersion &&
         recovered.ready(common.fields[0])->fields[47]==common.fields[47] &&
+        recovered.has_ready_version(kGro2CommonPluginProofVersion)==true &&
         recovered.has_ready_version(kGro2PromotedProofVersion)==false);
   }
   const auto corrupt_path=std::filesystem::path(directory)/"corrupt.gro2";
@@ -2554,7 +2572,18 @@ int main(int argc,char** argv) {
     {
       Gro2WalV1 wal(unordered_path);
       assert(wal.append_ready(high)==Gro2ReadyStatusV1::Appended);
-      assert(wal.append_unknown(high.fields[0])==Gro2UnknownStatusV1::Appended);
+      auto stale=high;
+      ++stale.fields[10];
+      assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+      stale=high;
+      ++stale.version;
+      assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+      stale=high;
+      stale.kind=Gro2KindV1::Unknown;
+      assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+      assert(wal.plan_status(high.fields[0])==Gro2PlanStatusV1::Ready);
+      assert(wal.append_unknown_if_ready(high)==Gro2UnknownStatusV1::Appended);
+      assert(wal.append_unknown_if_ready(high)==Gro2UnknownStatusV1::AlreadyUnknown);
       assert(wal.append_ready(low)==Gro2ReadyStatusV1::Appended);
       verify_duplicate_tokens(wal);
     }

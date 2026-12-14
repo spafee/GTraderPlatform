@@ -617,7 +617,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
       return ems::Gro2ClaimStatusV1::Unavailable;
     return ems::Gro2ClaimStatusV1::AlreadyUnknown;
   }
-  const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state) {
+  const auto evidence_matches=[&](const ems::Gro2RecordV1& persisted) {
     if (persisted.version==ems::kGro2LiveProofVersion && !live_proofs_.contains(plan_id))
       return false;
     std::optional<ems::Gro2RecordV1> expected;
@@ -651,9 +651,12 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
       expected=validated_record(plan_id,permit,candidate_index,
           expected_session);
     }
-    ems::Gro2RecordV1 current;
     return expected && expected->version==persisted.version &&
-        expected->fields==persisted.fields &&
+           expected->fields==persisted.fields;
+  };
+  const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state) {
+    ems::Gro2RecordV1 current;
+    return evidence_matches(persisted) &&
         wal_->read_plan(plan_id,current)==expected_state &&
         current.version==persisted.version && current.fields==persisted.fields;
   };
@@ -679,19 +682,31 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   if (reserved!=ems::GatewayReserveStatusV1::Reserved)
     return ems::Gro2ClaimStatusV1::Unavailable;
   ScopeExit cancel{[&] { gateway_queue.cancel_reserved(); }};
-  if (!recheck_ready(PlanStatus::Ready)) return ems::Gro2ClaimStatusV1::Unavailable;
-  auto written=wal_->append_unknown(plan_id);
+  // Keep a fresh WAL read on both sides of every external evidence
+  // check. The compare-and-append itself performs the second read and
+  // checks the resulting Unknown again after sync and durable retention.
+  const auto commit_unknown=[&] {
+    ems::Gro2RecordV1 current;
+    if (wal_->read_plan(plan_id,current)!=PlanStatus::Ready ||
+        current.version!=first_ready.version || current.fields!=first_ready.fields ||
+        !evidence_matches(current)) return ems::Gro2UnknownStatusV1::Unavailable;
+    return wal_->append_unknown_if_ready(current);
+  };
+  auto written=commit_unknown();
   if (written==ems::Gro2UnknownStatusV1::SegmentFull && rotate_for_claim_) {
     if (!rotate_for_claim_()) return ems::Gro2ClaimStatusV1::IoError;
-    if (!gateway_queue.active_session_matches(expected_session) || !recheck_ready(PlanStatus::Ready))
+    if (!gateway_queue.active_session_matches(expected_session))
       return ems::Gro2ClaimStatusV1::Unavailable;
-    written=wal_->append_unknown(plan_id);
+    written=commit_unknown();
   }
   if (written!=ems::Gro2UnknownStatusV1::Appended)
     return written==ems::Gro2UnknownStatusV1::IoError ?
         ems::Gro2ClaimStatusV1::IoError :
         ems::Gro2ClaimStatusV1::Unavailable;
-  if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
+  // No external code runs between the verified append and this check.
+  // The final publication fence below always starts with a new disk read.
+  if (!matches_ready(first_ready,PlanStatus::Unknown))
+    return ems::Gro2ClaimStatusV1::Unavailable;
   if (entered_before_gateway_publish_)
     entered_before_gateway_publish_->store(true,std::memory_order_release);
   while (pause_before_gateway_publish_ &&

@@ -46,8 +46,15 @@ int main() {
   PluginProcessV1 plugin_process;
   std::array<std::uint8_t,32> sample_digest{};
   const std::array<std::uint8_t,1> sample{1};
-  if (!plugin_sha256_bytes_v1(sample,sample_digest) &&
-      sample_digest!=std::array<std::uint8_t,32>{}) return 10;
+  const bool sha_available=plugin_sha256_bytes_v1(sample,sample_digest);
+  if (!sha_available && sample_digest!=std::array<std::uint8_t,32>{}) return 10;
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  Sha256PrefixV1 stream_sha;
+  std::array<std::uint8_t,32> streamed{};
+  if (stream_sha.append(sample)!=sha_available ||
+      stream_sha.snapshot(sample.size(),streamed)!=sha_available ||
+      streamed!=sample_digest) return 14;
+#endif
   PluginApprovalRecordV1 approval{};
   const auto approval_bytes=encode_plugin_approval_record_v1(approval);
   if (decode_plugin_approval_record_v1(approval_bytes) ||

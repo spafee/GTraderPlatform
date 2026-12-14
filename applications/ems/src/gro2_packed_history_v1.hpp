@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gtrader/ems/gro2_frame_v1.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -15,5 +17,12 @@ namespace gtrader::ems::detail {
     std::span<const std::uint8_t> canonical) noexcept;
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> unpack_history_v1(
     std::span<const std::uint8_t> packed,std::size_t logical_bytes) noexcept;
+
+// Only for a previously decoded and authenticated canonical history whose
+// full encoded contents have just matched. Checks the layout and one frame,
+// without proving the other rows canonical. Not a recovery validator.
+[[nodiscard]] std::optional<Gro2FrameV1> extract_verified_history_frame_v1(
+    std::span<const std::uint8_t> packed,std::size_t logical_bytes,
+    std::size_t frame_index) noexcept;
 
 } // namespace gtrader::ems::detail

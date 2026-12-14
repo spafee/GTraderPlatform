@@ -1,10 +1,12 @@
 #include "../applications/ems/src/gro2_packed_history_v1.hpp"
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
 
 using namespace gtrader::ems;
+using detail::extract_verified_history_frame_v1;
 using detail::pack_history_v1;
 using detail::unpack_history_v1;
 
@@ -45,6 +47,16 @@ Bytes round_trip(const Bytes& canonical) {
   assert(packed);
   const auto restored=unpack_history_v1(*packed,canonical.size());
   assert(restored && *restored==canonical);
+  const auto count=canonical.size()/kFrame;
+  for (std::size_t i=0;i<count;++i) {
+    // Cover every mixed/raw frame and sample both ends of large affine lanes.
+    if (count>1024 && i>=2 && i+2<count && i%1024>1) continue;
+    const auto frame=extract_verified_history_frame_v1(*packed,canonical.size(),i);
+    assert(frame && std::equal(frame->begin(),frame->end(),canonical.data()+i*kFrame));
+  }
+  assert(!extract_verified_history_frame_v1(*packed,canonical.size(),count));
+  assert(!extract_verified_history_frame_v1(*packed,canonical.size(),
+                                             std::numeric_limits<std::size_t>::max()));
   return *packed;
 }
 
@@ -69,8 +81,10 @@ void malformed_input() {
     assert(!pack_history_v1(input));
     input[offset]^=1;
   }
-  for (std::size_t n=0;n<packed.size();++n)
+  for (std::size_t n=0;n<packed.size();++n) {
     assert(!unpack_history_v1(std::span(packed).first(n),kFrame));
+    assert(!extract_verified_history_frame_v1(std::span(packed).first(n),kFrame,0));
+  }
   for (const auto length:{std::size_t{0},kFrame-1,2*kFrame,
                           std::numeric_limits<std::size_t>::max()})
     assert(!unpack_history_v1(packed,length));
@@ -82,6 +96,7 @@ void malformed_input() {
     bad=packed;
     bad[offset]^=0xff;
     assert(!unpack_history_v1(bad,kFrame));
+    assert(!extract_verified_history_frame_v1(bad,kFrame,0));
   }
   constexpr auto oversized=(32U*1024U*1024U/kFrame+1)*kFrame;
   const Bytes huge(oversized,0);
@@ -105,6 +120,7 @@ void variable_history() {
   auto packed=round_trip(records);
   packed.pop_back();
   assert(!unpack_history_v1(packed,records.size()));
+  assert(!extract_verified_history_frame_v1(packed,records.size(),0));
 
   // Only the first parity lane's plan ID is nonaffine. Its three raw
   // words are the final 24 bytes. Rewriting the last to 3 creates a

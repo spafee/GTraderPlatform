@@ -756,13 +756,19 @@ struct Gro2WalV1::ActiveContinuation {
   // Writer-local scratch, reused only during serialized live validation.
   // A successful read must overwrite every byte before any comparison.
   mutable std::vector<std::uint8_t> scratch{};
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  // Expected active bytes only. The next generation starts with a new
+  // accumulator even if it acquires the previous writer's business indexes.
+  runtime::Sha256PrefixV1 active_sha{};
+#endif
 };
 
 // No persistent or caller-supplied index can enter this path. The manifest
-// moves all three containers out of a sealed writer before releasing its locks.
+// moves all indexes out of a sealed writer before releasing its locks.
 struct Gro2WalV1::RotationIndex {
   Gro2SealedContinuationV1 seal;
   decltype(entries_) entries;
+  decltype(ready_versions_) versions;
   decltype(ready_risk_tokens_) frozen;
   decltype(appended_risk_tokens_) appended;
 };
@@ -924,7 +930,10 @@ std::optional<Gro2ContinuationCutV1> Gro2WalV1::capture_continuation_cut() const
   if (!continuation_ || !healthy() || ::fstat(descriptor_,&before)!=0 ||
       sync_(descriptor_)!=0) return std::nullopt;
   const auto cutoff=continuation_cut_image();
-  if (!cutoff || !healthy() || ::fstat(descriptor_,&after)!=0 ||
+  // Explicit captures (including seals) independently hash the entire
+  // active image. A retained append uses its verified incremental digest.
+  if (!cutoff || !matches_continuation_cut(*cutoff,archive_file_id(before)) ||
+      !healthy() || ::fstat(descriptor_,&after)!=0 ||
       !same_snapshot(before,after)) return std::nullopt;
   return cutoff;
 }
@@ -933,9 +942,17 @@ std::optional<Gro2ContinuationCutV1> Gro2WalV1::continuation_cut_image() const n
   const auto& active=continuation_->active;
   Gro2ContinuationCutV1 cutoff{continuation_->marker,logical_base(),
       {active.device,active.inode,journal_bytes_.size(),{}}};
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  const auto& sha=continuation_->active_sha;
+  if (sha.size()!=journal_bytes_.size() ||
+      (!journal_bytes_.empty() && !sha.snapshot(journal_bytes_.size(),cutoff.active.sha256)))
+    return std::nullopt;
+#else
+  // Older installed SDKs use the same canonical digest via the one-shot API.
   if (!journal_bytes_.empty() &&
       !runtime::plugin_sha256_bytes_v1(journal_bytes_,cutoff.active.sha256))
     return std::nullopt;
+#endif
   return cutoff;
 }
 
@@ -1540,6 +1557,19 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
     std::optional<std::vector<std::uint8_t>> expanded;
     if (historical && !offset && snapshot.archive.packed_bytes &&
         historical->offset<snapshot.archive.source.byte_cut) {
+      // Recovery validated the entire logical image. This visit matched
+      // the complete encoded prefix to that image and the locked source.
+      // Only the requested frame needs expansion. The remaining seals and
+      // final custody checks still run before the caller can use it.
+      if (active.verified_prefix.size()==snapshot.archive.packed_bytes) {
+        if (historical->found || historical->offset%kFrameBytes) return false;
+        const auto frame=detail::extract_verified_history_frame_v1(
+            part,snapshot.archive.source.byte_cut,historical->offset/kFrameBytes);
+        if (!frame) return false;
+        historical->frame=*frame;
+        historical->found=true;
+        return true;
+      }
       expanded=expand_prefix(snapshot.archive,part);
       if (!expanded) return false;
       part=*expanded;
@@ -1884,7 +1914,8 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
               }) || !wal->bytes_match(nullptr,true)) return false;
       if (!active.retirement.snapshot.archive.packed_bytes) return false;
       reuse.emplace(Gro2WalV1::RotationIndex{*live_seal,std::move(wal->entries_),
-          std::move(wal->ready_risk_tokens_),std::move(wal->appended_risk_tokens_)});
+          wal->ready_versions_,std::move(wal->ready_risk_tokens_),
+          std::move(wal->appended_risk_tokens_)});
       wal.reset();
       store.reset();
     }
@@ -2348,6 +2379,7 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
       const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
       if (!record || !index_recovered_record(*record,offset+at,entries_,ready_risk_tokens_))
         return false;
+      if (record->kind==Gro2KindV1::Ready) ready_versions_.set(record->version);
     }
     return true;
   };
@@ -2418,6 +2450,7 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
   // CPU work of decoding, sorting and rebuilding the indexes is elided.
   if (index) {
     entries_=std::move(index->entries);
+    ready_versions_=index->versions;
     ready_risk_tokens_=std::move(index->frozen);
     appended_risk_tokens_=std::move(index->appended);
   } else if (!unique_recovered_tokens(ready_risk_tokens_)) {
@@ -2432,6 +2465,9 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
     status_=Gro2WalStatusV1::Corrupt;
     return;
   }
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  if (continuation_ && !continuation_->active_sha.append(journal_bytes_)) return;
+#endif
   if (continuation_ && (::fsync(descriptor_)!=0 || !bytes_match())) return;
   status_=Gro2WalStatusV1::Ready;
 }
@@ -2473,6 +2509,13 @@ bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
     status_=Gro2WalStatusV1::IoError;
     return false;
   }
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  if (continuation_ && (continuation_->active_sha.size()!=journal_bytes_.size() ||
+                        !continuation_->active_sha.append(frame))) {
+    status_=Gro2WalStatusV1::IoError;
+    return false;
+  }
+#endif
   return true;
 }
 Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
@@ -2504,6 +2547,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
       return Status::IoError;
     }
     entries_.emplace(plan_id,Entry{record,logical_base()+journal_bytes_.size(),{}});
+    ready_versions_.set(record.version);
     journal_bytes_.insert(journal_bytes_.end(),frame->begin(),frame->end());
   } catch (...) {
     status_=Gro2WalStatusV1::IoError;
@@ -2513,6 +2557,14 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
   return Gro2ReadyStatusV1::Appended;
 }
 Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
+  return append_unknown_impl(plan_id,nullptr);
+}
+Gro2UnknownStatusV1 Gro2WalV1::append_unknown_if_ready(const Gro2RecordV1& expected) {
+  const auto ready=expected;
+  return append_unknown_impl(ready.fields[0],&ready);
+}
+Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
+    std::uint64_t plan_id,const Gro2RecordV1* expected) {
   using Status=Gro2UnknownStatusV1;
   if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
   const auto found=entries_.find(plan_id);
@@ -2526,6 +2578,9 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
   record.fields[0]=plan_id;
   const auto frame=encode_gro2(record);
   if (!healthy()) return Status::Unavailable;
+  if (expected && (expected->kind!=Gro2KindV1::Ready ||
+                   expected->version!=found->second.ready.version ||
+                   expected->fields!=found->second.ready.fields)) return Status::Unavailable;
   if (segment_full()) return Status::SegmentFull;
   if (!frame || !append_verified_frame(*frame)) {
     status_=Gro2WalStatusV1::IoError;
@@ -2540,6 +2595,9 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
     return Gro2UnknownStatusV1::IoError;
   }
   if (retain_cut_ && !retain_current_cut()) return Status::IoError;
+  // Without a retention callback the final byte check preceded index
+  // publication. Recheck after insertion before attesting the new state.
+  if (expected && !retain_cut_ && !healthy()) return Status::Unavailable;
   return Gro2UnknownStatusV1::Appended;
 }
 Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {
@@ -2608,9 +2666,7 @@ std::optional<Gro2RecordV1> Gro2WalV1::ready(
 std::optional<bool> Gro2WalV1::has_ready_version(
     std::uint16_t version) const {
   if (!healthy()) return std::nullopt;
-  return std::any_of(entries_.begin(),entries_.end(),[version](const auto& item) {
-    return item.second.ready.version==version;
-  });
+  return version<ready_versions_.size() && ready_versions_.test(version);
 }
 
 } // namespace gtrader::ems

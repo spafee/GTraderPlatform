@@ -22,6 +22,73 @@ class OfferWindowTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 counts(bad, 1)
 
+    def test_rolling_minimum_scans_all_full_millisecond_windows(self):
+        windows = gro2_persistent_soak.completion_windows
+        for duration, stamps in (
+            (1, [0, 999, 1000]), (2, [0, 0, 1999, 1999, 2000]),
+            (2, [1, 1000, 1001, 2000]), (4, []),
+            (3, [0, 999, 1000, 1000, 1002, 2000, 3000, 3999]),
+        ):
+            with self.subTest(duration=duration, stamps=stamps):
+                report = windows(stamps, duration)
+                # Independent brute force oracle, including the last permitted start.
+                counts = [sum(t <= x < t + 1000 for x in stamps)
+                          for t in range((duration - 1) * 1000 + 1)]
+                self.assertEqual(report["rolling_min_1s"], min(counts))
+                self.assertEqual(report["rolling_min_1s_start_ms"], counts.index(min(counts)))
+                self.assertEqual(report["fixed_min_1s"], min(counts[::1000]))
+                self.assertEqual(report["completed_in_offer_window"],
+                                 sum(x < 1000 * duration for x in stamps))
+        with self.assertRaises(ValueError):
+            windows([], 0)
+        with self.assertRaises(RuntimeError):
+            windows([1001, 1000], 1)
+
+    def test_rolling_gate_catches_gap_even_when_fixed_counts_and_deadlines_pass(self):
+        for minimum, status in ((1, 0), (2, 1)):
+            with self.subTest(minimum=minimum), tempfile.TemporaryDirectory() as out:
+                argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                        "--durations", "1", "2", "--rate", "2", "--require-on-time",
+                        "--require-rolling-pps", str(minimum)]
+                reports = [dict(duration_seconds=i, offered_rate_pairs_per_second=2,
+                                rss_first_half_median_bytes=None, rss_second_half_median_bytes=None,
+                                route_service_trend="inconclusive",
+                                **gro2_persistent_soak.completion_windows(stamps, i))
+                           for i, stamps in enumerate(([0, 500], [0, 500, 1050, 1550]), 1)]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(gro2_persistent_soak, "run_trial", side_effect=reports),
+                    mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
+                ):
+                    self.assertEqual(gro2_persistent_soak.main(), status)
+                    self.assertEqual(bool(errors.getvalue()), bool(status))
+                report = json.loads((Path(out) / "persistent-soak-report.json").read_text())
+                self.assertEqual(report["require_rolling_pps"], minimum)
+                self.assertTrue(report["require_on_time"])
+                self.assertEqual([r["fixed_min_1s"] for r in report["trials"]], [2, 2])
+                self.assertEqual([r["rolling_min_1s"] for r in report["trials"]], [2, 1])
+
+    def test_checks_long_trial_and_floor_before_launching_either_process(self):
+        with tempfile.TemporaryDirectory() as out:
+            for duration, minimum in ((1001, 20), (3601, 1), (300, 0), (300, 21)):
+                rate = 1 if duration == 3601 else 20
+                argv = ["soak", "--binary", sys.executable, "--output-dir", out,
+                        "--durations", "1", str(duration), "--rate", str(rate),
+                        "--require-rolling-pps", str(minimum)]
+                with (
+                    self.subTest(duration=duration, minimum=minimum),
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(gro2_persistent_soak, "run_trial") as run,
+                    mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
+                    mock.patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    with self.assertRaises(SystemExit) as error:
+                        gro2_persistent_soak.main()
+                    self.assertEqual(error.exception.code, 2)
+                    run.assert_not_called()
+
     def test_optional_gate_keeps_both_reports_on_a_missed_deadline(self):
         for strict, completed, status in ((False, [1, 3], 0), (True, [2, 4], 0),
                                           (True, [1, 4], 1), (True, [2, 3], 1)):
@@ -132,6 +199,8 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                             Path(trial["raw_samples"]).read_text().splitlines()]
                     pair_samples = [row for row in rows if row["type"] == "sample"]
                     self.assertGreater(len(pair_samples), 1)
+                    self.assertEqual(trial["first_seeded_route"], 10_000)
+                    self.assertLessEqual(trial["rolling_min_1s"], trial["fixed_min_1s"])
                     self.assertEqual(trial["gro2_pread_calls_total"],
                                      sum(row["gro2_pread_calls"] for row in pair_samples))
                     self.assertEqual(trial["gro2_pread_bytes_total"],

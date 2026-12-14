@@ -4114,12 +4114,24 @@ strategy_sim::RolloutConfirmationCutV1 approve_rollout_stage(
 }
 
 constexpr auto kFirstSeededRoute=10'000U;
+constexpr std::size_t kMaxSoakPairs=20'000;
+// Both Risk/OMS states reserve 2*N+1 receipts, the ingress recovery limit
+// is N+1, and both capacities must fit the 65,536-entry protocol ceiling.
+static_assert(2*kMaxSoakPairs+1<=65'536);
+
+constexpr std::size_t first_seeded_route(std::size_t offered) {
+  // The original fixture uses 10,000 for both the plan and the risk token.
+  // Keep those bytes for existing trials. New plans start at 86 and tokens at 1.
+  return offered<=5'000 ? kFirstSeededRoute : 1'000'000U;
+}
+static_assert(first_seeded_route(5'000)>85+5'000);
+static_assert(first_seeded_route(kMaxSoakPairs)>85+kMaxSoakPairs);
 
 template<class Emit>
 void terminal_frames(std::size_t pairs,Emit emit) {
   std::uint64_t random=0x7187fda3a28b3c91ULL;
   for (std::size_t i=0;i<pairs;++i) {
-    const auto id=kFirstSeededRoute+i;
+    const auto id=first_seeded_route(g_persistent_worker_pairs)+i;
     ems::Gro2RecordV1 ready;
     ready.kind=ems::Gro2KindV1::Ready;
     for (std::size_t field=0;field<46;++field) ready.fields[field]=field+1;
@@ -4942,6 +4954,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"unresolved\":%zu,\"rotations_started\":%zu,"
               "\"rotations_finished\":%zu,\"fixture_bytes\":%llu,"
               "\"active_segment_frames\":%zu,\"archive_segment_frames\":%zu,"
+              "\"first_seeded_route\":%zu,"
               "\"packed_history_bytes\":%llu,\"varied_history\":%s,"
               "\"logical_route_offset_bytes\":%llu,"
               "\"route_frame_bytes_appended\":%llu,"
@@ -4973,6 +4986,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(fixture_bytes),
               continuation.retirement.snapshot.active_segment_frames,
               continuation.retirement.snapshot.archive.segment_frames,
+              first_seeded_route(g_persistent_worker_pairs),
               static_cast<unsigned long long>(continuation.retirement.snapshot.archive.packed_bytes),
               g_varied_history ? "true" : "false",
               static_cast<unsigned long long>(initial_logical_base+route_frame_bytes),
@@ -5029,8 +5043,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     const auto latest=cut_store.latest();
     assert(latest);
     ems::Gro2WalV1 persisted(selected->chain,*latest);
-    assert(ems::Gro2SoakRecoveryAuditV1::matches(persisted,kFirstSeededRoute,
-        g_soak_history_pairs,g_persistent_worker_pairs));
+    assert(ems::Gro2SoakRecoveryAuditV1::matches(persisted,
+        first_seeded_route(g_persistent_worker_pairs),g_soak_history_pairs,
+        g_persistent_worker_pairs));
     std::filesystem::remove_all(dir);
     return;
   }
@@ -7610,7 +7625,7 @@ int main(int argc,char** argv) {
         rate_parse.ptr!=rate_text.data()+rate_text.size() ||
         duration_seconds==0 || duration_seconds>3600 ||
         rate_pairs_per_second==0 || rate_pairs_per_second>100 ||
-        duration_seconds*rate_pairs_per_second>5000) return 2;
+        duration_seconds*rate_pairs_per_second>kMaxSoakPairs) return 2;
     if (argc>=6) {
       const std::string_view history=argv[5];
       const auto end=history.data()+history.size();

@@ -2,6 +2,7 @@
 """Run and sample the offline persistent GRO2 worker soak fixture."""
 
 import argparse
+from bisect import bisect_left
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -13,6 +14,9 @@ import selectors
 import subprocess
 import sys
 import time
+
+
+MAX_SOAK_PAIRS = 20_000
 
 
 def run_metadata(command: list[str]) -> str:
@@ -175,6 +179,37 @@ def offer_window_counts(elapsed_ms: list[int], duration: int) -> list[int]:
     return counts
 
 
+def completion_windows(elapsed_ms: list[int], duration: int) -> dict:
+    """Measure only full one-second windows inside the scheduled trial."""
+    if type(duration) is not int or duration <= 0:
+        raise ValueError("duration must be positive whole seconds")
+    counts = offer_window_counts(elapsed_ms, duration)  # validates sorted integer timestamps
+    seconds = [0] * duration
+    stop = duration * 1000
+    rolling_min = bisect_left(elapsed_ms, 1000)
+    worst_start = 0
+    for stamp in elapsed_ms:
+        if stamp >= stop:
+            break
+        seconds[stamp // 1000] += 1
+        # The count can only drop when the left edge passes a completion.
+        # Check t=0 above and every such edge, including ties and empty windows.
+        start = stamp + 1
+        if start + 1000 <= stop:
+            n = bisect_left(elapsed_ms, start + 1000) - bisect_left(elapsed_ms, start)
+            if n < rolling_min:
+                rolling_min, worst_start = n, start
+    return {
+        "completed_in_offer_window": sum(counts),
+        "completed_per_10s_in_offer_window": counts,
+        "fixed_min_1s": min(seconds),
+        "rolling_min_1s": rolling_min,
+        "rolling_min_1s_start_ms": worst_start,
+        "offer_window_scope": "Full [t,t+1000) ms windows at fixed 1s and rolling 1ms "
+                              "steps. Consecutive 10s counts clip at the deadline. Excludes drain.",
+    }
+
+
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
               interval: float, storage_cap: int, revision: str,
               build_type: str, active_segment_frames: int | None = None,
@@ -187,6 +222,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     if packed and (not history_pairs or archive_segment_frames is not None):
         raise ValueError("packed genesis requires history and fixes its own archive geometry")
     expected_pairs = duration * rate
+    if not (1 <= duration <= 3600 and 1 <= rate <= 100 and expected_pairs <= MAX_SOAK_PAIRS):
+        raise ValueError("trial exceeds the fixture duration, rate or pair limits")
     frames = 1 if active_segment_frames is None else active_segment_frames
     command = [str(binary), "owner-loop-soak", str(duration), str(rate)]
     archive_frames = 1 if history_pairs is None else (archive_segment_frames or 128)
@@ -287,8 +324,10 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     encoded = route_samples[0].get("packed_history_bytes", 0)
     if type(encoded) is not int or (not 0 < encoded <= 32*1024*1024 if packed else encoded != 0):
         raise RuntimeError("unexpected packed history length")
+    first_seed = 10_000 if expected_pairs <= 5000 else 1_000_000
     for sample in route_samples:
-        if (sample.get("packed_history_bytes", 0) != encoded or
+        if (sample.get("first_seeded_route", 10_000) != first_seed or
+                sample.get("packed_history_bytes", 0) != encoded or
                 sample.get("varied_history", False) is not (history_format == "packed-varied") or
                 sample["gro2_frame_bytes"] != 404):
             raise RuntimeError("inconsistent GRO2 archive format")
@@ -324,7 +363,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     midpoint = len(pair_service)//2
     first_service = pair_service[:max(1, midpoint)]
     second_service = pair_service[midpoint:]
-    counts = offer_window_counts([s["elapsed_ms"] for s in route_samples], duration)
+    windows = completion_windows([s["elapsed_ms"] for s in route_samples], duration)
     scheduled_lag = [max(0, int(s["elapsed_ms"])-
                          int((int(s["completed_pairs"])-1)*1000/rate))
                      for s in route_samples]
@@ -336,9 +375,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "history_format": history_format,
         "packed_bytes_per_copy": encoded or None,
         "completed_per_second": 1000*expected_pairs/max(1, int(route_samples[-1]["elapsed_ms"])),
-        "completed_in_offer_window": sum(counts),
-        "completed_per_10s_in_offer_window": counts,
-        "offer_window_scope": "Consecutive 10s intervals clipped to [0, duration) exclude drain.",
+        "first_seeded_route": first_seed,
+        **windows,
         "peak_intercompletion_ms": max([int(route_samples[0]["elapsed_ms"])] + [
             b["elapsed_ms"] - a["elapsed_ms"] for a, b in zip(route_samples, route_samples[1:])]),
         "manifest_publication": manifest_summary(route_samples),
@@ -475,6 +513,9 @@ def main() -> int:
     parser.add_argument("--require-on-time", action="store_true",
                         help="write both reports and fail if any pair finishes at or after "
                              "the end of its trial's offer window")
+    parser.add_argument("--require-rolling-pps", type=int, metavar="MIN",
+                        help="write both reports and fail if any full rolling second "
+                             "(1 ms steps) has fewer than MIN completions")
     parser.add_argument("--history-pairs", type=int,
                         help="seed 1..32768 Ready/Unknown pairs (default 128 frames per archive)")
     parser.add_argument("--archive-segment-frames", type=int)
@@ -504,6 +545,10 @@ def main() -> int:
             args.rate > 100 or args.sample_interval <= 0 or
             args.storage_cap_bytes <= 0):
         parser.error("need increasing positive durations, rate in 1..100, and positive bounds")
+    if args.durations[-1] > 3600 or args.durations[-1] * args.rate > MAX_SOAK_PAIRS:
+        parser.error(f"each trial allows at most 3600 seconds and {MAX_SOAK_PAIRS} pairs")
+    if args.require_rolling_pps is not None and not 1 <= args.require_rolling_pps <= args.rate:
+        parser.error("rolling minimum must be between 1 and the offered rate")
     reports = [run_trial(binary, args.output_dir, duration, args.rate,
                          args.sample_interval, args.storage_cap_bytes,
                          args.revision, args.build_type, args.active_segment_frames, args.history_pairs,
@@ -523,6 +568,8 @@ def main() -> int:
         "workload": "persistent recovered storage worker, one Ready/Claim pair per offer",
         "host": {"hostname": platform.node(), "logical_cpus": os.cpu_count()},
         "trials": reports,
+        "require_on_time": args.require_on_time,
+        "require_rolling_pps": args.require_rolling_pps,
         "comparison": {
             "same_offered_rate": reports[0]["offered_rate_pairs_per_second"] ==
                                  reports[1]["offered_rate_pairs_per_second"],
@@ -540,18 +587,21 @@ def main() -> int:
     report_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
                            encoding="utf-8")
     print(report_path)
-    if args.require_on_time:
-        missed = False
-        for duration, report in zip(args.durations, reports):
-            completed = report["completed_in_offer_window"]
-            expected = duration * args.rate
-            if completed != expected:
-                print(f"{duration}s trial completed {completed}/{expected} pairs "
-                      "inside the offer window", file=sys.stderr)
-                missed = True
-        if missed:
-            return 1
-    return 0
+    missed = False
+    for duration, report in zip(args.durations, reports):
+        completed = report["completed_in_offer_window"]
+        expected = duration * args.rate
+        if args.require_on_time and completed != expected:
+            print(f"{duration}s trial completed {completed}/{expected} pairs "
+                  "inside the offer window", file=sys.stderr)
+            missed = True
+        if (args.require_rolling_pps is not None and
+                report["rolling_min_1s"] < args.require_rolling_pps):
+            print(f"{duration}s trial completed {report['rolling_min_1s']} pairs "
+                  f"in the second starting at {report['rolling_min_1s_start_ms']} ms "
+                  f"(minimum required {args.require_rolling_pps})", file=sys.stderr)
+            missed = True
+    return int(missed)
 
 
 if __name__ == "__main__":

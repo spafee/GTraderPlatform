@@ -3,6 +3,7 @@
 #include <gtrader/ems/gro2_frame_v1.hpp>
 
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -198,6 +199,8 @@ class Gro2WalV1 {
   int owner_pid_{};
   Gro2WalStatusV1 status_{Gro2WalStatusV1::IoError};
   std::map<std::uint64_t,Entry> entries_;
+  // Unknown retains its Ready proof. Versions only accumulate as the WAL grows.
+  std::bitset<kGro2CrossingProofVersion+1> ready_versions_;
   // Freeze the sorted replay prefix. Late tokens can precede any prefix
   // token, so index new Ready records separately without shifting history.
   // Both indexes retain tokens after a route reaches Unknown.
@@ -228,6 +231,8 @@ class Gro2WalV1 {
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
+  [[nodiscard]] Gro2UnknownStatusV1 append_unknown_impl(
+      std::uint64_t plan_id,const Gro2RecordV1* expected);
   void recover(const Gro2ContinuationCutV1* cutoff=nullptr,RotationIndex* index=nullptr);
   [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
                                                 Gro2RecordV1* ready) const;
@@ -304,6 +309,11 @@ public:
   [[nodiscard]] Gro2ReadyStatusV1 append_ready(
       const Gro2RecordV1& record);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown(std::uint64_t plan_id);
+  // Compare the complete expected Ready at the pre-append disk check.
+  // Appended also witnesses the resulting Unknown at the post-retention
+  // check. Only the serialized caller can use that observation immediately.
+  [[nodiscard]] Gro2UnknownStatusV1 append_unknown_if_ready(
+      const Gro2RecordV1& expected);
   // Check the complete journal and distinguish a missing plan from a failed read.
   [[nodiscard]] Gro2PlanStatusV1 plan_status(std::uint64_t plan_id) const;
   // Observe the Ready record and its state from one complete journal check.
