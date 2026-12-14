@@ -620,7 +620,7 @@ std::optional<Gro2ContinuationCutV1> decode_cut_record(
 
 bool custodied_file_matches(int fd,const std::filesystem::path& path,
     const Gro2ArchiveFileIdV1& id,std::span<const std::uint8_t> expected,
-    bool cut_store=false) noexcept {
+    [[maybe_unused]] bool cut_store=false) noexcept {
   struct stat before{},after{};
   if (!same_file(fd,path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
       !archive_file_id_matches(before,id) ||
