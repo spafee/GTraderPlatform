@@ -24,6 +24,7 @@ struct Gro2ReadMetricsV1 {
       cut_store_verify_ns{},archive_compare_bytes{},archive_compare_ns{};
   std::uint64_t manifest_commits{},manifest_precheck_ns{},manifest_encode_write_ns{},
       manifest_fsync_ns{},manifest_postcheck_ns{};
+  std::uint64_t witness_checks{},witness_bytes_returned{},witness_syncs{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
@@ -111,6 +112,9 @@ struct Gro2SplitSnapshotV1 {
   // Capacity of each new writable segment. Zero inherits archive.segment_frames
   // and retains the legacy retirement binding.
   std::size_t active_segment_frames{};
+  // G2W3 binds the mandatory witness location at immutable genesis.
+  // An unbound opener can audit these records but cannot append or seal.
+  std::filesystem::path witness_path{};
 };
 
 // Independently retained receipt for a completed retirement. The marker is
@@ -146,6 +150,8 @@ struct Gro2ContinuationChainV1 {
 [[nodiscard]] std::filesystem::path gro2_continuation_path_v1(
     std::filesystem::path source,std::size_t generation);
 
+class Gro2StorageWitnessV1;
+
 // The non-reentrant retention callback returns success only after durably
 // retaining the cut independently of the active segment. Its store must
 // enforce monotonicity, accept a repeat of the current cut and provide
@@ -155,6 +161,8 @@ struct Gro2ContinuationWriterV1 {
   Gro2ContinuationCutV1 committed;
   std::function<bool(const Gro2ContinuationCutV1&)> retain;
   std::vector<Gro2SealedContinuationV1> sealed{};
+  // Bound by the manifest on its serialized owner. Never grants a read exemption.
+  std::shared_ptr<Gro2StorageWitnessV1> witness{};
 };
 
 class Gro2ContinuationCutStoreV1;
@@ -212,6 +220,7 @@ class Gro2WalV1 {
   std::function<ssize_t(int,const void*,std::size_t)> write_;
   std::function<bool(const Gro2ContinuationCutV1&)> retain_cut_;
   std::unique_ptr<ActiveContinuation> continuation_;
+  std::shared_ptr<Gro2StorageWitnessV1> witness_;
   Gro2WalV1(const Gro2WriterRetirementV1& retirement,
       std::span<const Gro2SealedContinuationV1> sealed,Gro2WalOpenModeV1 mode,
       const Gro2ContinuationCutV1* cutoff,std::function<int(int)> sync,
@@ -236,6 +245,8 @@ class Gro2WalV1 {
   void recover(const Gro2ContinuationCutV1* cutoff=nullptr,RotationIndex* index=nullptr);
   [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
                                                 Gro2RecordV1* ready) const;
+  // Revoke the shared storage head on any indeterminate append.
+  void fail_append() noexcept;
   // Called immediately after a successful full-prefix health check.
   [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool bytes_match(
@@ -260,7 +271,8 @@ class Gro2WalV1 {
       const Gro2ContinuationCutStoreV1&,Gro2WalV1&);
   friend std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     const std::filesystem::path& source,std::span<const std::uint8_t> frames,
-    const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames);
+    const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames,
+    const std::filesystem::path& witness_path);
   // Offline assertions inspect replayed entries without changing the read API.
   friend struct Gro2SoakRecoveryAuditV1;
   friend class Gro2ContinuationManifestV1;
@@ -349,6 +361,9 @@ publish_gro2_continuation_cut_store_v1(const std::filesystem::path& path,
 // can leave an incomplete record. Recovery refuses an incomplete store.
 class Gro2ContinuationCutStoreV1 {
   Gro2ContinuationCutStoreReceiptV1 receipt_;
+  // The optional witness guards against destruction or replacement of this
+  // exact store slot between a retention callback and its closing check.
+  mutable std::shared_ptr<const int> lifetime_{};
   Gro2ContinuationCutV1 latest_;
   std::vector<std::uint8_t> bytes_;
   int descriptor_{-1};
@@ -375,11 +390,19 @@ public:
 [[nodiscard]] std::optional<Gro2SealedContinuationV1> recover_gro2_continuation_seal_v1(
     const Gro2ContinuationChainV1& chain,const Gro2ContinuationCutStoreV1& store);
 
+// Pin this object separately from the route directory. A local witness
+// detects a rollback of route storage only while its own custody holds.
+struct Gro2StorageWitnessReceiptV1 {
+  std::filesystem::path path;
+  Gro2ArchiveFileIdV1 file{};
+};
+
 // Independently retain this publication receipt and the original retirement.
 struct Gro2ContinuationManifestReceiptV1 {
   std::filesystem::path path;
   Gro2ArchiveFileIdV1 file{};
   Gro2ContinuationCutStoreReceiptV1 initial;
+  std::optional<Gro2StorageWitnessReceiptV1> witness{};
 };
 
 struct Gro2ContinuationManifestSelectionV1 {
@@ -392,21 +415,26 @@ struct Gro2ContinuationManifestSelectionV1 {
     std::filesystem::path manifest_path,std::size_t generation);
 
 // Publish a durable selector for the verified initial continuation. Close
-// the continuation writer and cut store before publication.
+// the continuation writer and cut store before publication. A nonempty
+// witness_path requires a fresh packed genesis and a different directory.
+// Keep the returned receipt and that file under independent custody.
 [[nodiscard]] std::optional<Gro2ContinuationManifestReceiptV1>
 publish_gro2_continuation_manifest_v1(const std::filesystem::path& path,
     const Gro2WriterRetirementV1& retirement,
-    const Gro2ContinuationCutStoreReceiptV1& initial);
+    const Gro2ContinuationCutStoreReceiptV1& initial,
+    const std::filesystem::path& witness_path={});
 
 // Exclusive cold-path access. A torn manifest denies selection.
 class Gro2ContinuationManifestV1 {
   Gro2ContinuationManifestReceiptV1 receipt_;
   Gro2ContinuationManifestSelectionV1 selection_;
+  std::shared_ptr<Gro2StorageWitnessV1> witness_;
   std::array<std::uint8_t,32> root_binding_{};
   std::vector<std::uint8_t> bytes_;
   int descriptor_{-1};
   pid_t owner_pid_{};
   bool failed_{};
+  [[nodiscard]] bool bind_store(const Gro2ContinuationCutStoreV1& store) const;
   [[nodiscard]] bool can_advance(const Gro2SealedContinuationV1& sealed,
       const Gro2ContinuationCutStoreReceiptV1& next) const;
   // The caller holds both cut-store leases and has verified the seal and successor WAL.
@@ -424,6 +452,12 @@ public:
   Gro2ContinuationManifestV1(const Gro2ContinuationManifestV1&)=delete;
   Gro2ContinuationManifestV1& operator=(const Gro2ContinuationManifestV1&)=delete;
   [[nodiscard]] bool healthy() const noexcept;
+  // Verify the exact independently stored head. Absent witnesses return false.
+  [[nodiscard]] bool witness_matches(const Gro2ContinuationCutV1& cut) const noexcept;
+  // Attach the matching current witness before admitting a retained writer.
+  // The manifest must outlive that writer. Legacy manifests need no binding.
+  [[nodiscard]] bool bind_writer(Gro2ContinuationWriterV1& writer,
+                                 const Gro2ContinuationCutStoreV1& store) const;
   // The selected writer still verifies the original snapshot, sealed
   // history, and active cut before recovering business records.
   [[nodiscard]] std::optional<Gro2ContinuationManifestSelectionV1> latest() const;
@@ -516,7 +550,8 @@ public:
 // returned receipt separately. This function grants no send authority.
 [[nodiscard]] std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     const std::filesystem::path& source,std::span<const std::uint8_t> frames,
-    const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames);
+    const std::array<std::uint8_t,32>& trusted_digest,std::size_t active_frames,
+    const std::filesystem::path& witness_path={});
 
 // Reconstruct a completed marker receipt from a trusted split snapshot.
 // The original source and the fully matching marker are verified and synced.

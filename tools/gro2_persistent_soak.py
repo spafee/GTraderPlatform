@@ -17,6 +17,8 @@ import time
 
 
 MAX_SOAK_PAIRS = 20_000
+HISTORY_FORMATS = ("frames", "packed", "packed-varied", "packed-varied-witness")
+WITNESS_KEYS = ("gro2_witness_checks", "gro2_witness_bytes_read", "gro2_witness_syncs")
 # G2Z1 limits the decoded genesis to 32 MiB, with two 404-byte frames per pair.
 MAX_PACKED_HISTORY_PAIRS = (32 * 1024 * 1024) // (2 * 404)
 
@@ -153,6 +155,24 @@ def manifest_summary(samples: list[dict]) -> dict:
     return result
 
 
+def validate_witness(sample: dict, enabled: bool, rotations: int) -> None:
+    # Older non-witness fixtures have no witness counters. Reject partial sets.
+    if not enabled and not any(key in sample for key in WITNESS_KEYS):
+        return
+    values = [sample.get(key) for key in WITNESS_KEYS]
+    if any(type(value) is not int or value < 0 for value in values):
+        raise RuntimeError("missing or invalid GRO2 witness metrics")
+    checks, read, syncs = values
+    if not enabled:
+        if any(values):
+            raise RuntimeError("unexpected GRO2 witness activity")
+        return
+    total = sample.get("gro2_bytes_read")
+    if (not checks or read < 232 * checks or type(total) is not int or read > total or
+            syncs != 2 + rotations):
+        raise RuntimeError("GRO2 witness verification or sync mismatch")
+
+
 def validate_history_layers(sample: dict, minimum_bytes: int = 1) -> None:
     for key in LAYER_KEYS:
         value = sample.get(key)
@@ -218,10 +238,13 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
               history_pairs: int | None = None,
               archive_segment_frames: int | None = None,
               history_format: str = "frames") -> dict[str, object]:
-    if history_format not in ("frames", "packed", "packed-varied"):
+    if history_format not in HISTORY_FORMATS:
         raise ValueError("invalid history format")
     packed = history_format != "frames"
-    if packed and (not history_pairs or archive_segment_frames is not None):
+    witness = history_format == "packed-varied-witness"
+    varied = history_format in ("packed-varied", "packed-varied-witness")
+    if packed and (not history_pairs or not 1 <= history_pairs <= MAX_PACKED_HISTORY_PAIRS or
+                   archive_segment_frames is not None):
         raise ValueError("packed genesis requires history and fixes its own archive geometry")
     expected_pairs = duration * rate
     if not (1 <= duration <= 3600 and 1 <= rate <= 100 and expected_pairs <= MAX_SOAK_PAIRS):
@@ -327,10 +350,11 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     if type(encoded) is not int or (not 0 < encoded <= 32*1024*1024 if packed else encoded != 0):
         raise RuntimeError("unexpected packed history length")
     first_seed = 10_000 if expected_pairs <= 5000 else 1_000_000
+    previous_rotations = 0
     for sample in route_samples:
         if (sample.get("first_seeded_route", 10_000) != first_seed or
                 sample.get("packed_history_bytes", 0) != encoded or
-                sample.get("varied_history", False) is not (history_format == "packed-varied") or
+                sample.get("varied_history", False) is not varied or
                 sample["gro2_frame_bytes"] != 404):
             raise RuntimeError("inconsistent GRO2 archive format")
         if history_pairs is not None:
@@ -347,6 +371,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                 int(sample["rotations_started"]) != expected_rotations or
                 int(sample["rotations_finished"]) != expected_rotations):
             raise RuntimeError(f"GRO2 segment geometry mismatch at pair {pair}: {sample}")
+        validate_witness(sample, witness, expected_rotations - previous_rotations)
+        previous_rotations = expected_rotations
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
         if history_pairs is not None and (
                 int(sample["route_frame_bytes_appended"]) != pair * expected_route_bytes or
@@ -375,6 +401,12 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
         "history_format": history_format,
+        "gro2_witness_enabled": witness,
+        **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
+           for key in WITNESS_KEYS},
+        "gro2_witness_scope": ("Local file outside the packed directory. Witness reads "
+                               "are part of GRO2 pread bytes. Witness sync counts exclude "
+                               "genesis, reopen and active WAL frame syncs."),
         "packed_bytes_per_copy": encoded or None,
         "completed_per_second": 1000*expected_pairs/max(1, int(route_samples[-1]["elapsed_ms"])),
         "first_seeded_route": first_seed,
@@ -522,8 +554,9 @@ def main() -> int:
                         help=f"seed up to 32768 pairs for frames or {MAX_PACKED_HISTORY_PAIRS} "
                              "pairs for packed history")
     parser.add_argument("--archive-segment-frames", type=int)
-    parser.add_argument("--history-format", choices=("frames", "packed", "packed-varied"),
-                        default="frames", help="packed-varied varies 12 synthetic Ready fields")
+    parser.add_argument("--history-format", choices=HISTORY_FORMATS, default="frames",
+                        help="packed-varied varies 12 synthetic Ready fields, "
+                             "packed-varied-witness also retains a separate local witness")
     parser.add_argument("--active-segment-frames", type=int,
                         help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)

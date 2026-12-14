@@ -307,7 +307,7 @@ std::size_t g_persistent_worker_pairs=kPersistentWorkerPairCount;
 std::size_t g_soak_active_segment_frames=1;
 std::size_t g_soak_history_pairs=1;
 std::size_t g_soak_archive_frames=1;
-bool g_packed_history{},g_varied_history{};
+bool g_packed_history{},g_varied_history{},g_soak_witness{};
 std::uint64_t g_soak_rate_pps{};
 
 class ScheduledCausalOwner {
@@ -4178,6 +4178,8 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
     const std::filesystem::path& routes,std::size_t active_segment_frames) {
   const auto directory=routes.parent_path();
   std::optional<ems::Gro2WriterRetirementV1> retired;
+  const auto witness_path=g_soak_witness ?
+      directory.parent_path()/"independent.g2h" : std::filesystem::path{};
   if (g_packed_history) {
     std::vector<std::uint8_t> frames;
     frames.reserve(2*g_soak_history_pairs*ems::Gro2FrameV1{}.size());
@@ -4186,7 +4188,8 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
     });
     std::array<std::uint8_t,32> digest{};
     assert(runtime::plugin_sha256_bytes_v1(frames,digest));
-    retired=ems::publish_gro2_packed_genesis_v1(routes,frames,digest,active_segment_frames);
+    retired=ems::publish_gro2_packed_genesis_v1(
+        routes,frames,digest,active_segment_frames,witness_path);
     assert(retired && retired->snapshot.archive.packed_bytes);
   } else {
     seed_terminal_routes(routes,g_soak_history_pairs);
@@ -4214,8 +4217,9 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
     assert(initial);
   }
   const auto manifest=ems::publish_gro2_continuation_manifest_v1(
-      manifest_path,*retired,*initial);
-  assert(manifest);
+      manifest_path,*retired,*initial,witness_path);
+  assert(manifest && manifest->witness.has_value()==g_soak_witness);
+  if (g_soak_witness) assert(std::filesystem::file_size(witness_path)==232);
   return {*retired,{}, {},*manifest};
 }
 
@@ -4947,6 +4951,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  writes.durable_syncs==2 &&
                  writes.file_growth_bytes==2U*ems::Gro2FrameV1{}.size() &&
                  writes.measurement_errors==0);
+          if (g_soak_witness) {
+            assert(reads.witness_checks>0 &&
+                   reads.witness_bytes_returned/232>=reads.witness_checks &&
+                   reads.witness_bytes_returned<=reads.bytes_returned &&
+                   reads.witness_syncs==2+reads.manifest_commits);
+          } else {
+            assert(!reads.witness_checks && !reads.witness_bytes_returned && !reads.witness_syncs);
+          }
           const auto ns=[](RouteClock::duration duration) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
           };
@@ -4968,6 +4980,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_archive_hash_ns\":%llu,"
               "\"gro2_cut_store_verify_ns\":%llu,"
               "\"gro2_archive_compare_bytes\":%llu,\"gro2_archive_compare_ns\":%llu,"
+              "\"gro2_witness_checks\":%llu,\"gro2_witness_bytes_read\":%llu,"
+              "\"gro2_witness_syncs\":%llu,"
               "\"manifest_commits\":%llu,"
               "\"manifest_precheck_ns\":%llu,"
               "\"manifest_encode_write_ns\":%llu,"
@@ -5003,6 +5017,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.cut_store_verify_ns),
               static_cast<unsigned long long>(reads.archive_compare_bytes),
               static_cast<unsigned long long>(reads.archive_compare_ns),
+              static_cast<unsigned long long>(reads.witness_checks),
+              static_cast<unsigned long long>(reads.witness_bytes_returned),
+              static_cast<unsigned long long>(reads.witness_syncs),
               static_cast<unsigned long long>(reads.manifest_commits),
               static_cast<unsigned long long>(reads.manifest_precheck_ns),
               static_cast<unsigned long long>(reads.manifest_encode_write_ns),
@@ -5044,7 +5061,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     assert(selected && selected->chain.sealed.size()==expected_rotations);
     ems::Gro2ContinuationCutStoreV1 cut_store(selected->store);
     const auto latest=cut_store.latest();
-    assert(latest);
+    assert(latest && retained.manifest->witness.has_value()==g_soak_witness);
+    if (g_soak_witness) assert(publication.witness_matches(*latest));
     ems::Gro2WalV1 persisted(selected->chain,*latest);
     assert(ems::Gro2SoakRecoveryAuditV1::matches(persisted,
         first_seeded_route(g_persistent_worker_pairs),g_soak_history_pairs,
@@ -7638,9 +7656,10 @@ int main(int argc,char** argv) {
       g_soak_archive_frames=128;
       if (argc==7) {
         const std::string_view frames=argv[6];
-        if (frames=="packed" || frames=="packed-varied") {
+        if (frames=="packed" || frames=="packed-varied" || frames=="packed-varied-witness") {
           g_packed_history=true;
-          g_varied_history=frames=="packed-varied";
+          g_varied_history=frames!="packed";
+          g_soak_witness=frames=="packed-varied-witness";
         } else {
           const auto last=frames.data()+frames.size();
           const auto geometry=std::from_chars(frames.data(),last,g_soak_archive_frames);

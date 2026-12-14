@@ -72,7 +72,8 @@ class OfferWindowTest(unittest.TestCase):
 
     def test_genesis_pair_limit_depends_on_the_encoding(self):
         self.assertEqual(gro2_persistent_soak.MAX_PACKED_HISTORY_PAIRS, 41_527)
-        for fmt, limit in (("frames", 32_768), ("packed", 41_527), ("packed-varied", 41_527)):
+        for fmt, limit in (("frames", 32_768), ("packed", 41_527), ("packed-varied", 41_527),
+                           ("packed-varied-witness", 41_527)):
             for count in (limit, limit + 1):
                 with self.subTest(fmt=fmt, count=count), tempfile.TemporaryDirectory() as out:
                     argv = ["soak", "--binary", sys.executable, "--output-dir", out,
@@ -142,6 +143,30 @@ class OfferWindowTest(unittest.TestCase):
 
 
 class HistoryLayersTest(unittest.TestCase):
+    def test_witness_checks_each_pair_and_counts_rotation_syncs(self):
+        check = gro2_persistent_soak.validate_witness
+        sample = dict(gro2_witness_checks=2, gro2_witness_bytes_read=464,
+                      gro2_witness_syncs=2, gro2_bytes_read=1000)
+        check(sample, True, 0)
+        check(dict(sample, gro2_witness_syncs=3), True, 1)
+        check(dict(sample, gro2_witness_syncs=4), True, 2)
+        check({}, False, 0)
+        check(dict.fromkeys(gro2_persistent_soak.WITNESS_KEYS, 0), False, 1)
+        for key in gro2_persistent_soak.WITNESS_KEYS:
+            for value in (True, -1, None, 1.5):
+                with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
+                    check(dict(sample, **{key: value}), True, 0)
+        for bad in ({}, dict(sample, gro2_witness_checks=0),
+                    dict(sample, gro2_witness_bytes_read=463),
+                    dict(sample, gro2_bytes_read=463), dict(sample, gro2_witness_syncs=1)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                check(bad, True, 0)
+        with self.assertRaises(RuntimeError):
+            check(sample, True, 1)
+        with self.assertRaises(RuntimeError):
+            check(sample, False, 0)
+
+
     def test_manifest_timing_counts_rotations_not_idle_pairs(self):
         idle = dict.fromkeys(gro2_persistent_soak.MANIFEST_PHASES, 0)
         idle.update(manifest_commits=0, rotations_finished=0)
@@ -241,7 +266,7 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
     def test_packed_and_irregular_archive_round_trip(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()
         sizes = []
-        for fmt in ("packed", "packed-varied"):
+        for fmt in ("packed", "packed-varied", "packed-varied-witness"):
             with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as out:
                 trial = gro2_persistent_soak.run_trial(
                     binary, Path(out), 1, 3, .1, 512*1024*1024, "fixture", "test",
@@ -252,8 +277,18 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                 self.assertGreaterEqual(trial["archive_compare_bytes_total"],
                                         3*trial["packed_bytes_per_copy"])
                 self.assertEqual(trial["gro2_successful_durable_syncs_total"], 6)
+                witness = fmt == "packed-varied-witness"
+                self.assertEqual(trial["gro2_witness_enabled"], witness)
+                rows = [json.loads(line) for line in Path(trial["raw_samples"]).read_text().splitlines()]
+                samples = [row for row in rows if row["type"] == "sample"]
+                self.assertEqual([s["gro2_witness_syncs"] for s in samples],
+                                 [2, 2, 3] if witness else [0, 0, 0])
+                for key in gro2_persistent_soak.WITNESS_KEYS:
+                    self.assertEqual(trial[key + "_total"], sum(s[key] for s in samples))
+                    self.assertTrue(all(s[key] > 0 if witness else s[key] == 0 for s in samples))
                 sizes.append(trial["packed_bytes_per_copy"])
         self.assertGreater(sizes[1], sizes[0])
+        self.assertEqual(sizes[1], sizes[2])
 
     def test_reads_final_samples_after_child_exit(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()

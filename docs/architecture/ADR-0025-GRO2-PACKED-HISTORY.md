@@ -43,6 +43,71 @@ Any failure after releasing the old leases discards the transferred index.
 Only the in-process handoff can skip decoding the same records. Process
 restart and interrupted rotation always rebuild from authenticated bytes.
 
+## Local rollback witness for new packed stores
+
+Pass the same absolute witness path to packed genesis and manifest publication.
+This selects a G2W3 retirement marker. Its digest includes the path. The
+manifest root additionally binds both file names, devices and inodes. Reserve
+a separate, durable directory outside the source and manifest trees. Keep
+the returned receipt and witness under custody independent of route storage.
+The benchmark places them on the same volume in different directories and
+simulates a rollback of the route files alone. It has no independent fault
+domain.
+
+A witnessed manifest requires an empty initial cut. A writer obtains the
+exclusive manifest and witness locks and binds the selected cut store with
+`bind_writer` on the serialized storage owner. An unbound raw WAL can be
+audited but cannot append or seal. The owner rejects a missing manifest or
+witness for G2W3. A binding is process-local and cannot be reassigned while
+the old writer or a pending binding retains it. Releasing the manifest or
+replacing its store invalidates that writer.
+
+G2H1 stores one 232-byte record. Integers are unsigned big endian.
+
+| Offset | Bytes | Contents |
+| --- | ---: | --- |
+| 0 | 8 | G2H1 and four zero bytes |
+| 8 | 32 | Witness-bound manifest root |
+| 40 | 8 | Generation index |
+| 48 | 32 | Latest chained manifest record digest |
+| 80 | 120 | Canonical active cut including identities, logical base and SHA-256 |
+| 200 | 32 | SHA-256 of bytes 0 through 199 |
+
+A frame sync and exact byte check precede durable cut retention. Recheck the
+manifest and selected store after the callback, advance the witness exactly
+one frame, sync it and verify it before returning success. Rotation instead
+requires a verified predecessor seal and advances one generation to an
+empty successor. Recheck both histories, identities and the selected cut.
+Failure during a write invalidates that binding. A torn record or mismatch
+between the files on restart blocks recovery. Preserve all objects for
+independent reconciliation. Never reinitialize a missing witness, select
+the smaller cut or promote a later cut automatically. If a sync reported
+failure but all complete objects survived, cold recovery can resync, verify
+and recover the durable Unknown.
+
+The witness is a bounded additional check. A coordinated rollback of every
+object including the independent witness is outside this model. There is
+no device guarantee that an unread byte remains available. Both historical
+copies, the seal chain and the local journals retain their exact read checks.
+Only an independently qualified storage system with synchronous full-range
+fault invalidation and writer fencing could replace them. A digest or a
+successful witness check alone never grants Gateway publication.
+
+Use `--history-format packed-varied-witness` with the persistent soak tool
+to include 12 irregular Ready columns and the witness. G2Z1 holds at most
+41,527 complete pairs in a 32 MiB decoded genesis. Count witness reads
+inside GRO2 pread bytes. Account for two separate witness syncs per pair
+plus one per rotation. Check both the offer deadline and rolling one-second
+minimum. The performance acceptance command for a local Release build is
+
+```sh
+python3 -B tools/gro2_persistent_soak.py \
+  --binary build/gtrader_grc2_route_outbox_v1_test --build-type Release \
+  --history-format packed-varied-witness --history-pairs 41527 \
+  --active-segment-frames 4096 --durations 30 300 --rate 20 \
+  --require-on-time --require-rolling-pps 20 --output-dir /tmp/gro2-witness-run
+```
+
 ## Migration and rollback
 
 Use fresh paths under exclusive custody. Persist a blocking marker and

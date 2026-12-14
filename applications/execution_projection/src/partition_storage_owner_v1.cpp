@@ -238,7 +238,9 @@ bool separate_continuation_authority(const PartitionRouteContinuationV1& retaine
     return path!=source_manifest && path!=registry;
   };
   return retained.manifest ? separate(retained.manifest->path) &&
-                             separate(retained.manifest->initial.path) :
+                             separate(retained.manifest->initial.path) &&
+                             (!retained.manifest->witness ||
+                              separate(retained.manifest->witness->path)) :
                              separate(retained.store.path);
 }
 
@@ -271,10 +273,15 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
       if (config.mode!=PartitionStorageOpenModeV1::RecoverExisting ||
           retained->retirement.snapshot.source_path!=config.route->gro2_path)
         return false;
+      const auto& required=retained->retirement.snapshot.witness_path;
+      if (!required.empty() && (!retained->manifest || !retained->manifest->witness ||
+          retained->manifest->witness->path!=required)) return false;
       if (const auto& manifest=retained->manifest) {
         if (!retained->store.path.empty() || !retained->sealed.empty() ||
             !valid_route_control_path(config,manifest->path) ||
-            !valid_route_control_path(config,manifest->initial.path)) return false;
+            !valid_route_control_path(config,manifest->initial.path) ||
+            (manifest->witness && !valid_route_control_path(config,manifest->witness->path)))
+          return false;
       } else if (!valid_route_control_path(config,retained->store.path)) {
         return false;
       }
@@ -983,9 +990,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       };
     }
     const auto cut_store_current=[&] {
-      return (!route_generation_manifest ||
-              (route_generation_manifest->healthy() && route_cut_store)) &&
-             (!route_cut_store || route_cut_store->latest().has_value());
+      if (!route_cut_store) return !route_generation_manifest;
+      const auto latest=route_cut_store->latest();
+      if (!latest) return false;
+      if (!route_generation_manifest) return true;
+      return config_.route->continuation->manifest->witness ?
+          route_generation_manifest->witness_matches(*latest) :
+          route_generation_manifest->healthy();
     };
     const auto retained_route_current=[&] {
       return (!route_generation_manifest && !route_cut_store) ||
@@ -1010,10 +1021,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if (!latest) return std::nullopt;
       active_cut_path=std::move(selected.store.path);
       active_generation=selected.chain.sealed.size();
-      return ems::Gro2ContinuationWriterV1{
+      ems::Gro2ContinuationWriterV1 writer{
           std::move(selected.chain.retirement),*latest,
           [store](const ems::Gro2ContinuationCutV1& cut) { return store->retain(cut); },
           std::move(selected.chain.sealed)};
+      if (route_generation_manifest && config_.route->continuation->manifest->witness &&
+          !route_generation_manifest->bind_writer(writer,*store)) return std::nullopt;
+      return writer;
     };
     if (config_.route) {
       const auto& wiring=*config_.route;
@@ -1494,8 +1508,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           correction_authority_files.push_back(ems::gro2_continuation_path_v1(
               route.gro2_path,active_generation));
           correction_authority_files.push_back(active_cut_path);
-          if (route.continuation->manifest)
+          if (route.continuation->manifest) {
             correction_authority_files.push_back(route.continuation->manifest->path);
+            if (route.continuation->manifest->witness)
+              correction_authority_files.push_back(route.continuation->manifest->witness->path);
+          }
         }
       }
       required_authority_files=correction_authority_files.size();
