@@ -1683,6 +1683,39 @@ void test_torn_marker_and_orphan_marker_do_not_create_fact() {
   }
 }
 
+void test_exact_current_and_prior_ingress_cuts() {
+  TempDirectory temp;
+  const auto path=temp.path/"exact-cuts.gtw";
+  ExecutionIngressJournal journal(path,stream);
+  assert(journal.append(report(1,1,901)).ack==AckLevel::BusinessApplied);
+  const auto first=journal.validated_complete_prefix_cut();
+  assert(first && journal.validates_complete_prefix_cut(*first));
+  assert(journal.append(report(2,2,902)).ack==AckLevel::BusinessApplied);
+  const auto current=journal.validated_complete_prefix_cut();
+  assert(current && journal.validates_complete_prefix_cut(*current));
+  auto forged=*current;
+  forged.crc32^=1;
+  assert(!journal.validates_complete_prefix_cut(forged));
+  forged=*first;
+  forged.byte_size=current->byte_size;
+  forged.crc32=current->crc32;
+  assert(!journal.validates_complete_prefix_cut(forged));
+  const auto original=read_bytes(path);
+  for (auto offset:{std::size_t{0},original.size()-1}) {
+    std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+    file.seekp(offset);
+    file.put(static_cast<char>(original[offset]^1));
+    file.flush();
+    assert(file && !journal.validates_complete_prefix_cut(*current) &&
+           !journal.validates_complete_prefix_cut(*first));
+    file.seekp(offset);
+    file.put(static_cast<char>(original[offset]));
+    file.flush();
+    assert(file && journal.validates_complete_prefix_cut(*current) &&
+           journal.validates_complete_prefix_cut(*first));
+  }
+}
+
 void test_pending_raw_revokes_historical_cuts() {
   TempDirectory temp;
   const auto path=temp.path/"pending-cuts.gtw";
@@ -1859,6 +1892,7 @@ int main() {
   test_marked_raw_requires_strict_recovery_authority();
   test_raw_and_marker_sync_uncertainty_fail_closed();
   test_torn_marker_and_orphan_marker_do_not_create_fact();
+  test_exact_current_and_prior_ingress_cuts();
   test_pending_raw_revokes_historical_cuts();
   test_marker_does_not_skip_unclassified_correction();
   test_authority_change_after_marker_stays_fail_closed();

@@ -221,7 +221,7 @@ std::optional<std::uint32_t> checksum_prefix(int descriptor,
       static_cast<std::uint64_t>(info.st_size)<size) return std::nullopt;
   runtime::JournalCrc32V1 crc;
   if (fingerprint) *fingerprint=kFingerprintSeed;
-  std::array<std::uint8_t,4096> bytes{};
+  std::array<std::uint8_t,64*1024> bytes;
   std::uint64_t at{};
   while (at<size) {
     const auto wanted=static_cast<std::size_t>(
@@ -853,8 +853,20 @@ bool ExecutionIngressJournal::wal_cut_matches() const {
     if (!crc || *crc!=observed_wal_cut_->checksum ||
         fingerprint!=observed_wal_fingerprint_) return false;
   }
-  return same_file_at_path(descriptor_,path_) &&
-         ::fstat(descriptor_,&after)==0 && info.st_size==after.st_size;
+  if (!same_file_at_path(descriptor_,path_) || ::fstat(descriptor_,&after)!=0 ||
+      info.st_dev!=after.st_dev || info.st_ino!=after.st_ino ||
+      info.st_size!=after.st_size) return false;
+#ifdef __APPLE__
+  return info.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+         info.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec &&
+         info.st_ctimespec.tv_sec==after.st_ctimespec.tv_sec &&
+         info.st_ctimespec.tv_nsec==after.st_ctimespec.tv_nsec;
+#else
+  return info.st_mtim.tv_sec==after.st_mtim.tv_sec &&
+         info.st_mtim.tv_nsec==after.st_mtim.tv_nsec &&
+         info.st_ctim.tv_sec==after.st_ctim.tv_sec &&
+         info.st_ctim.tv_nsec==after.st_ctim.tv_nsec;
+#endif
 }
 
 bool ExecutionIngressJournal::advance_wal_cut(
@@ -2010,10 +2022,13 @@ bool ExecutionIngressJournal::reconciliation_authority_matches() const {
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_wal_cut() const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  // External authority callbacks may change storage. Bracket them with
+  // independent scans. With no callbacks a single complete byte comparison
+  // binds both ends of this observation. Keep the original fallback intact.
+  if ((!observed_wal_image_ || recovery_admission_ || !recovered_reconciliations_.empty()) &&
+      (!wal_cut_matches() || !recovery_admission_matches() ||
+       !reconciliation_authority_matches())) return std::nullopt;
   if (!wal_cut_matches()) return std::nullopt;
-  if (!recovery_admission_matches() ||
-      !reconciliation_authority_matches() || !wal_cut_matches())
-    return std::nullopt;
   return std::pair{observed_wal_cut_->size,observed_wal_cut_->checksum};
 }
 bool ExecutionIngressJournal::validates_recovery_admission() const {
@@ -2200,9 +2215,16 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
       found==complete_prefix_offsets_.end() ||
       (found->second!=cut.byte_size &&
        (strict_policy_offset_!=found->second || cut.byte_size<found->second ||
-        cut.byte_size-found->second!=kV10FrameSize)) ||
-      !wal_cut_matches())
+        cut.byte_size-found->second!=kV10FrameSize)))
     return false;
+  // The verified image and its protocol CRC were built from identical
+  // canonical bytes during replay or append. An exact whole-file comparison
+  // proves a full-length cut without an extra scan for its checksum.
+  if (observed_wal_image_ && observed_wal_cut_ && cut.byte_size==observed_wal_cut_->size) {
+    const auto wal=validated_wal_cut();
+    return wal && wal->first==cut.byte_size && wal->second==cut.crc32;
+  }
+  if (!wal_cut_matches()) return false;
   const auto crc=checksum_prefix(descriptor_,cut.byte_size);
   return crc && *crc==cut.crc32 && validated_wal_cut().has_value();
 }

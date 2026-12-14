@@ -1393,8 +1393,6 @@ void verify_durable_cut_store(const std::filesystem::path& directory,
   assert(!incomplete.latest() && std::filesystem::file_size(path)==2*record_size+13);
 }
 
-// Exercise the persistent rotation path across a real process boundary.
-// Keep the last Ready pending when the third full generation is sealed.
 void verify_packed_genesis(const std::filesystem::path& root,Gro2RecordV1 ready) {
   const auto path=root/"fresh"/"routes.gro2";
   const auto raw=encode_gro2(ready);
@@ -1435,6 +1433,9 @@ void verify_packed_genesis(const std::filesystem::path& root,Gro2RecordV1 ready)
       archive_reads->error_offset=info.st_size-1;
       assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Unavailable);
       assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+      archive_reads->bytes=0;
+      assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::Unavailable);
+      assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
       archive_reads.reset();
     }
     const auto swapped=root/"spare";
@@ -1452,6 +1453,53 @@ void verify_packed_genesis(const std::filesystem::path& root,Gro2RecordV1 ready)
       reopened.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
 }
 
+// A durable Unknown that loses its physical authority during retention
+// must not be acknowledged. Restore the old file and prove cold replay
+// still rejects a second Unknown for the same plan.
+void verify_packed_retention_fault(const std::filesystem::path& root,
+                                   const Gro2RecordV1& ready) {
+  const auto frame=encode_gro2(ready);
+  assert(frame);
+  std::array<std::uint8_t,32> digest{};
+  if (!gtrader::runtime::plugin_sha256_bytes_v1(*frame,digest)) return;
+  const auto source=root/"retain-fault"/"routes.gro2";
+  const auto retired=publish_gro2_packed_genesis_v1(source,*frame,digest,4);
+  assert(retired);
+  const auto receipt=[&] {
+    Gro2WalV1 active(*retired,Gro2WalOpenModeV1::CreateNew);
+    return publish_gro2_continuation_cut_store_v1(root/"retain-fault.g2c",active);
+  }();
+  assert(receipt);
+  Gro2ContinuationCutStoreV1 store(*receipt);
+  const auto copy=retired->snapshot.archive.path/"0.gro2";
+  const auto saved=root/"saved-archive";
+  {
+    Gro2WalV1 wal(Gro2ContinuationWriterV1{*retired,receipt->initial,
+        [&](const Gro2ContinuationCutV1& next) {
+          if (!store.retain(next)) return false;
+          if (next.active.byte_cut) std::filesystem::rename(copy,saved);
+          return true;
+        }});
+    assert(wal.healthy());
+    auto stale=ready;
+    ++stale.fields[10];
+    assert(wal.append_unknown_if_ready(stale)==Gro2UnknownStatusV1::Unavailable);
+    const auto empty=store.latest();
+    assert(empty && !empty->active.byte_cut);
+    assert(wal.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::IoError);
+    assert(!wal.healthy() && std::filesystem::exists(saved));
+    std::filesystem::rename(saved,copy);
+    assert(!wal.healthy());
+  }
+  const auto cut=store.latest();
+  assert(cut && cut->active.byte_cut==frame->size());
+  Gro2WalV1 recovered(*retired,*cut);
+  assert(recovered.healthy() &&
+         recovered.append_unknown_if_ready(ready)==Gro2UnknownStatusV1::AlreadyUnknown);
+}
+
+// Exercise the persistent rotation path across a real process boundary.
+// Keep the last Ready pending when the third full generation is sealed.
 void verify_loaded_rotation_crash(const std::filesystem::path& root,
                                   Gro2RecordV1 ready,bool packed) {
   constexpr std::size_t history=4096, capacity=8, rotations=3;
@@ -2938,6 +2986,7 @@ int main(int argc,char** argv) {
   verify_prefix_checkpoint(directory,ready);
   verify_segment_archive(directory,ready);
   verify_packed_genesis(directory,ready);
+  verify_packed_retention_fault(directory,ready);
   verify_split_history(directory,ready);
   verify_writer_retirement(directory,ready);
   verify_unreturned_retirement(directory,ready);
