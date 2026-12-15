@@ -55,20 +55,27 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
       fills{initial_source.event_id},executions;
   std::set<std::uint64_t> unique_orders;
   slots_.reserve(slots.size());
-  for (const auto& slot:slots) {
+  for (auto slot:slots) {
     if (protection && (!unique_orders.insert(slot.order_id).second ||
         std::ranges::none_of(orders,[&](const auto& order) {
           return order.id==slot.order_id && order.revision==slot.order_revision &&
                  order.venue==strategy.venue && order.side==strategy.side;
         }))) return;
-    if (!slot.event_id || !slot.risk_command_id || !slot.oms_command_id ||
-        !slot.order_id || !slot.order_revision || !slot.reservation_id ||
-        !slot.plan_id || !slot.fill_event_id || !slot.execution_id ||
-        !events.insert(slot.event_id).second || !risks.insert(slot.risk_command_id).second ||
-        !oms_commands.insert(slot.oms_command_id).second ||
+    if (!slot.event_id || !slot.order_id || !slot.order_revision ||
+        !slot.reservation_id || !slot.plan_id || !events.insert(slot.event_id).second ||
         !reservations.insert(slot.reservation_id).second ||
-        !plans.insert(slot.plan_id).second || !fills.insert(slot.fill_event_id).second ||
-        !executions.insert(slot.execution_id).second) return;
+        !plans.insert(slot.plan_id).second) return;
+    if (protection) {
+      // Separate local receipt namespaces, one unique command per submit.
+      // Actual fill and execution identities arrive on the report stream.
+      slot.risk_command_id=slot.oms_command_id=slot.event_id;
+      slot.fill_event_id=slot.execution_id=0;
+    } else if (!slot.risk_command_id || !slot.oms_command_id ||
+               !slot.fill_event_id || !slot.execution_id ||
+               !risks.insert(slot.risk_command_id).second ||
+               !oms_commands.insert(slot.oms_command_id).second ||
+               !fills.insert(slot.fill_event_id).second ||
+               !executions.insert(slot.execution_id).second) return;
     slots_.push_back(slot);
   }
   if (!state_.seal() || results_.bind_producer()!=runtime::QueueStatusV1::Ok) return;

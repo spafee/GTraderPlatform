@@ -37,6 +37,8 @@ struct MemoryProtectionV1 {
 
 // Preassigned identifiers only. The next strategy candidate consumes one
 // slot. Its intent, quantity and price are determined from the incoming quote.
+// Only the synchronous comparison uses the four preassigned Risk/OMS and
+// fill/execution IDs. Protected sessions require the other five fields.
 struct InMemoryExecutionSlotV1 {
   std::uint64_t event_id{},risk_command_id{},oms_command_id{},order_id{},
       order_revision{},reservation_id{},plan_id{},fill_event_id{},execution_id{};

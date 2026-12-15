@@ -31,6 +31,7 @@ using Kind=MemoryRouteKindV1;
 using Mode=MemorySidecarOpenModeV1;
 using Step=MemorySidecarStepV1;
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 
 Fact report(const Fact& order,Kind kind,std::uint64_t sequence,
             std::uint64_t lots=0,std::uint64_t cancel=0) {
@@ -80,7 +81,7 @@ void drain_after_stall(const std::filesystem::path& path) {
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
       f.strategy,f.reference,MemoryProtectionV1{20241128,2,0});
   SimulatedCounterV1 counter(scope,12,3,16);
-  assert(counter.fence_and_close({}) && owner.start_empty(counter,99)==MemoryRecoveryV1::Ready);
+  assert(counter.fence_and_close({0,0,1,0,account}) && owner.start_empty(counter,99)==MemoryRecoveryV1::Ready);
   std::array<Fact,13> expected{};
   auto& first=expected[0];
   auto& second=expected[1];

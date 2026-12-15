@@ -2,6 +2,11 @@
 
 #include <gtrader/contracts/market_reference_v1.hpp>
 
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <algorithm>
+#include <new>
+
 namespace gtrader::execution_projection {
 namespace {
 using Kind=MemoryRouteKindV1;
@@ -108,28 +113,72 @@ bool SimulatedCounterV1::apply_report(CounterOrderV1& order,const Fact& fact) no
   }
 }
 
-bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage) noexcept {
-  const auto matches=[&] {
-    return coverage==CounterCoverageV1{order_count_,fact_count_,last_source_,position_,reserved_};
-  };
-  auto expected=State::Open;
-  if (!state_.compare_exchange_strong(expected,State::Busy))
-    return (expected==State::Fenced || expected==State::Claimed) && matches();
-  // A contiguous list can still omit its tail. Compare against the separate
-  // account query before marking any of this simulation's facts immutable.
-  if (!matches()) {
-    state_.store(State::Open);
-    return false;
-  }
+SimulatedCounterV1::State SimulatedCounterV1::compare_cut(CounterCoverageV1 coverage,
+    std::span<const CounterOrderQueryV1> query) const noexcept {
+  using Status=CounterOrderStatusV1;
+  if (coverage.orders!=order_count_ || coverage.facts!=fact_count_ ||
+      coverage.last_source!=last_source_ || query.size()!=order_count_ ||
+      order_count_<required_orders_ || fact_count_<required_facts_ ||
+      last_source_<required_source_) return State::Open;
   for (const auto& order:orders()) {
     if (order.rejected || order.cancelled || order.filled==order.submit.lots) continue;
-    if (order.cancel_request_id || (!order.accepted && !order.filled)) {
-      state_.store(State::Open);
-      return false;
-    }
+    if (order.cancel_request_id || (!order.accepted && !order.filled)) return State::Open;
   }
-  state_.store(State::Fenced);
-  return true;
+  if (coverage.position!=position_) return State::Disputed;
+
+  // Cold only. Keep caller order unchanged. Sorted input needs no scratch.
+  std::vector<CounterOrderQueryV1> sorted;
+  constexpr auto key=&CounterOrderQueryV1::order_ref;
+  if (!std::ranges::is_sorted(query,{},key)) {
+    if (query.size()>sorted.max_size()) return State::Open;
+    try {
+      sorted.assign(query.begin(),query.end());
+    } catch (const std::bad_alloc&) {
+      return State::Open;
+    }
+    std::ranges::sort(sorted,{},key);
+    query=sorted;
+  }
+  std::uint64_t working=0;
+  for (const auto& order:orders()) {
+    const auto& plan=order.submit.plan;
+    const auto remaining=plan.lots-order.filled;
+    const auto status=order.rejected ? Status::Rejected : !remaining ? Status::Filled :
+                      order.cancelled ? Status::Cancelled : Status::Working;
+    // Unique scoped order IDs and equal cardinality imply a bijection.
+    // Cumulative quantities are checks, never incremental fills.
+    const CounterOrderQueryV1 expected{plan.order_id,plan.side,plan.limit_price_ticks,
+        plan.lots,order.filled,status==Status::Working ? remaining : 0,status};
+    const auto row=std::ranges::lower_bound(query,plan.order_id,{},key);
+    if (row==query.end() || *row!=expected || row->working>max_lots_-working)
+      return State::Disputed;
+    working+=row->working;
+  }
+  return working==reserved_ ? State::Fenced : State::Disputed;
+}
+
+bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage,
+    std::span<const CounterOrderQueryV1> query) noexcept {
+  const CounterQueryScopeV1 scope{scope_.tenant_id,scope_.account_id,
+      scope_.venue_id,scope_.instrument_id,scope_.trading_day,scope_.venue_session_id,
+      scope_.producer_id,scope_.partition_key,scope_.epoch};
+  if (runtime::HotPathIoScopeV1::active() || coverage.scope!=scope) return false;
+  auto expected=State::Open;
+  if (state_.compare_exchange_strong(expected,State::Busy)) {
+    required_orders_=std::max(required_orders_,coverage.orders);
+    required_facts_=std::max(required_facts_,coverage.facts);
+    required_source_=std::max(required_source_,coverage.last_source);
+    const auto result=compare_cut(coverage,query);
+    state_.store(result);
+    return result==State::Fenced;
+  }
+  if (expected!=State::Fenced && expected!=State::Claimed) return false;
+  // A conflicting cut and a takeover compete for the same single claim.
+  // Evidence learned after takeover cannot revoke an already running owner.
+  const auto result=compare_cut(coverage,query);
+  if (result==State::Disputed || coverage.orders>order_count_ ||
+      coverage.facts>fact_count_ || coverage.last_source>last_source_) dispute();
+  return result==State::Fenced && !disputed();
 }
 
 bool SimulatedCounterV1::fenced() const noexcept {

@@ -23,7 +23,16 @@ using Fact=MemoryRouteFactV1;
 using Kind=MemoryRouteKindV1;
 using Mode=MemorySidecarOpenModeV1;
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 namespace {
+using Query=CounterOrderQueryV1;
+using State=CounterOrderStatusV1;
+constexpr auto buy=contracts::Side::Buy;
+constexpr Query open_first{902,buy,100,4,0,4,State::Working};
+constexpr Query open_second{903,buy,100,4,0,4,State::Working};
+constexpr Query partial_first{902,buy,100,4,1,3,State::Working};
+constexpr Query rejected_first{902,buy,100,4,0,0,State::Rejected};
+constexpr Query closed_first{902,buy,100,4,3,0,State::Cancelled};
 using Owner=InMemoryExecutionV1;
 struct Fixture : test::MemoryFixture {
   auto session(std::size_t capacity=16,std::size_t high=0,std::size_t low=0) const {
@@ -32,7 +41,7 @@ struct Fixture : test::MemoryFixture {
   }
   void start(Owner& o) const {
     SimulatedCounterV1 initial_counter(::scope,8,2,16);
-    assert(initial_counter.fence_and_close({}));
+    assert(initial_counter.fence_and_close({0,0,1,0,account}));
     assert(o.start_empty(initial_counter,99)==Recovery::Ready);
   }
 };
@@ -181,15 +190,15 @@ void recover_entire_account_even_if_local_tail_is_absent() {
         assert(counter.record(scope,fact) && old.try_report(scope,fact)==Status::ReportApplied);
       };
       assert(old.try_route(f.quote(1),105,first)==Status::HandedOff);
-      assert(counter.record(scope,first) && !counter.fence_and_close({1,1,1,0,4}));
+      assert(counter.record(scope,first) && !counter.fence_and_close({1,1,1,0,account},std::array{open_first}));
       receive(report(first,Kind::Accepted,2));
       receive(report(first,Kind::Fill,3,1));
       assert(old.try_cancel(86,91,request)==Status::CancelRequested);
-      assert(counter.record(scope,request) && !counter.fence_and_close({1,4,3,1,3}));
+      assert(counter.record(scope,request) && !counter.fence_and_close({1,4,3,1,account},std::array{partial_first}));
       receive(report(first,Kind::Cancelled,4,3,91));
       receive(report(first,Kind::Fill,5,2));
       assert(old.try_route(f.quote(2),106,second)==Status::HandedOff);
-      assert(counter.record(scope,second) && !counter.fence_and_close({2,7,5,3,4}));
+      assert(counter.record(scope,second) && !counter.fence_and_close({2,7,5,3,account},std::array{closed_first,open_second}));
       receive(report(second,Kind::Accepted,6));
       assert(old.reserved_lots()==5 && old.position_lots()==3);
       persist(old,storage,Mode::CreateNew,prefix);
@@ -201,7 +210,7 @@ void recover_entire_account_even_if_local_tail_is_absent() {
       assert(cold.healthy() && cold.facts().size()==prefix);
       assert(next.start_empty(counter,102)==Recovery::Incomplete);
       assert(cold.restore_owner(next,counter,102)==Recovery::Incomplete);
-      assert(counter.fence_and_close({2,8,6,3,4}) && !counter.record(scope,second));
+      assert(counter.fence_and_close({2,8,6,3,account},std::array{open_second,closed_first}) && !counter.record(scope,second));
       assert(next.start_empty(counter,102)==Recovery::Incomplete);
       auto tiny=f.session(8);
       if (8-prefix+6>8) {
@@ -257,7 +266,7 @@ void no_signal_tail_does_not_replay_old_decisions() {
     no_signal.ask_ticks=105;
     assert(old.try_route(no_signal,106,out)==Status::NoSignal);
   }
-  assert(counter.fence_and_close({1,2,2,0,0}));
+  assert(counter.fence_and_close({1,2,2,0,account},std::array{rejected_first}));
   MemorySidecarV1 cold(storage.file,scope,Mode::CreateNew);
   auto next=f.session();
   assert(cold.restore_owner(next,counter,102,2)==Recovery::Ready);
@@ -279,10 +288,10 @@ void incomplete_or_incompatible_evidence_stays_closed() {
     ++wrong.epoch;
     assert(counter.record(scope,submit));
     assert(!counter.record(wrong,report(submit,Kind::Fill,2,4)));
-    assert(!counter.fence_and_close({1,1,1,0,4}) && counter.position_lots()==0);
+    assert(!counter.fence_and_close({1,1,1,0,account},std::array{open_first}) && counter.position_lots()==0);
     assert(counter.record(scope,report(submit,Kind::Accepted,2)));
   }
-  assert(counter.fence_and_close({1,2,2,0,4}));
+  assert(counter.fence_and_close({1,2,2,0,account},std::array{open_first}));
   auto next=f.session();
   {
     MemorySidecarV1 missing(storage.file,scope,Mode::RecoverExisting);
@@ -308,7 +317,9 @@ void incomplete_or_incompatible_evidence_stays_closed() {
     if (i==4) ++other.book_id;
     if (i==5) ++other.feed_epoch;
     Counter incorrect(other,i==3 ? 9 : 8,64,512);
-    assert(incorrect.fence_and_close({}));
+    const CounterQueryScopeV1 other_account{1,other.account_id,7,99,other.trading_day,
+        31,90,7,other.epoch};
+    assert(incorrect.fence_and_close({0,0,1,0,other_account}));
     assert(clean.restore_owner(next,incorrect,101)==Recovery::ScopeMismatch);
   }
   {
@@ -320,7 +331,7 @@ void incomplete_or_incompatible_evidence_stays_closed() {
   // Only a new, independently reconciled snapshot can supersede a dispute.
   Counter resolved(scope,8,64,512);
   assert(resolved.record(scope,submit) && resolved.record(scope,report(submit,Kind::Accepted,2)));
-  assert(resolved.fence_and_close({1,2,2,0,4}) && clean.restore_owner(next,resolved,101)==Recovery::Ready);
+  assert(resolved.fence_and_close({1,2,2,0,account},std::array{open_first}) && clean.restore_owner(next,resolved,101)==Recovery::Ready);
   assert(next.reserved_lots()==4 && next.pending()==2);
 }
 
@@ -341,7 +352,7 @@ void cold_rebuild_accounts_for_previous_releases() {
     assert(old.try_route(f.quote(3),107,b)==Status::HandedOff);
     assert(first_cut.record(scope,a) && first_cut.record(scope,b));
     assert(first_cut.record(scope,report(a,Kind::Rejected,2)));
-    assert(first_cut.record(scope,report(b,Kind::Accepted,3)) && first_cut.fence_and_close({2,4,3,0,4}));
+    assert(first_cut.record(scope,report(b,Kind::Accepted,3)) && first_cut.fence_and_close({2,4,3,0,account},std::array{rejected_first,open_second}));
   }
   MemorySidecarV1 cold(storage.file,scope,Mode::CreateNew);
   Counter counter(scope,8,64,512);
@@ -352,7 +363,8 @@ void cold_rebuild_accounts_for_previous_releases() {
     assert(middle.try_route(f.quote(4),108,c)==Status::HandedOff);
     for (const auto& event:first_cut.facts()) assert(counter.record(scope,event));
     assert(counter.record(scope,c) && counter.record(scope,report(c,Kind::Accepted,4)));
-    assert(counter.fence_and_close({3,6,4,0,8}));
+    assert(counter.fence_and_close({3,6,4,0,account},std::array{open_second,rejected_first,
+        Query{905,buy,100,4,0,4,State::Working}}));
   }
   auto next=f.session(32);
   assert(cold.restore_owner(next,counter,104)==Recovery::Ready);
@@ -385,9 +397,46 @@ void out_of_order_reports_remain_in_memory_until_contiguous() {
   assert(o.pending()==6 && o.protected_slots()==2 && o.reserved_lots()==2);
   assert(o.try_route(f.quote(2),106,out)==Status::ReconcileRequired);
 }
+void protected_orders_need_no_synthetic_receipts_or_fills() {
+  Fixture f;
+  for (auto& slot:f.slots) {
+    slot.risk_command_id=slot.oms_command_id=0;
+    slot.execution_id=slot.fill_event_id=0;
+  }
+  assert(!f.make().healthy());
+  Storage storage;
+  Counter counter(scope,8,64,512);
+  Fact first{},second{},out{};
+  {
+    auto old=f.session(24);
+    assert(old.healthy());
+    f.start(old);
+    assert(old.try_route(f.quote(1),105,first)==Status::HandedOff);
+    assert(old.try_route(f.quote(2),106,second)==Status::HandedOff);
+    assert(counter.record(scope,first) && counter.record(scope,second));
+    for (const auto& item:{report(first,Kind::Fill,2,1),report(second,Kind::Accepted,3)}) {
+      assert(counter.record(scope,item) && old.try_report(scope,item)==Status::ReportApplied);
+    }
+  }
+  assert(counter.fence_and_close({2,4,3,1,account},std::array{partial_first,open_second}));
+  MemorySidecarV1 cold(storage.file,scope,Mode::CreateNew);
+  auto next=f.session(24);
+  assert(cold.restore_owner(next,counter,102)==Recovery::Ready);
+  assert(next.position_lots()==1 && next.reserved_lots()==7);
+  auto missing=report(first,Kind::Fill,4,1);
+  missing.execution_id=0;
+  assert(next.try_report(scope,missing)==Status::ReconcileRequired);
+  missing.execution_id=602;
+  assert(next.try_report(scope,missing)==Status::ReconcileRequired);
+  assert(next.position_lots()==1 && next.reserved_lots()==7);
+  assert(next.try_cancel(first.plan.plan_id,91,out)==Status::CancelRequested);
+  assert(next.try_report(scope,report(first,Kind::Fill,4,1))==Status::ReportApplied);
+  assert(next.position_lots()==2 && next.reserved_lots()==6);
+}
 } // namespace
 
 int main() {
+  protected_orders_need_no_synthetic_receipts_or_fills();
   bad_quote_preserves_existing_orders();
   invalid_order_binding_is_rejected_before_any_route();
   recover_entire_account_even_if_local_tail_is_absent();

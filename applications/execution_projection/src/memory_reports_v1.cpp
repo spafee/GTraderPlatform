@@ -324,11 +324,7 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   std::size_t credits=0;
   for (const auto& observed:counter.orders()) {
     auto* route=s.find(observed.submit.plan.plan_id);
-    if (!route || route->order.submit!=observed.submit ||
-        route->order.filled!=observed.filled || route->order.accepted!=observed.accepted ||
-        route->order.cancelled!=observed.cancelled || route->order.rejected!=observed.rejected ||
-        route->order.cancel_request_id!=observed.cancel_request_id ||
-        !reconcile_terminal(*route)) return reject();
+    if (!route || route->order!=observed || !reconcile_terminal(*route)) return reject();
     credits+=route->credits();
   }
   if (state_.reserved_lots(scope_)!=counter.reserved_lots() ||

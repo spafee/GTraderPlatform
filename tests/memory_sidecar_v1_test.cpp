@@ -119,6 +119,10 @@ using Status=InMemoryExecutionStatusV1;
 using Recovery=MemoryRecoveryV1;
 using Fact=MemoryRouteFactV1;
 constexpr MemoryScopeV1 session_scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+
+constexpr std::array working_order{
+    CounterOrderQueryV1{902,contracts::Side::Buy,100,4,0,4,CounterOrderStatusV1::Working}};
 
 struct ProtectedFixture : test::MemoryFixture {
   auto session() const {
@@ -128,7 +132,7 @@ struct ProtectedFixture : test::MemoryFixture {
   Fact submit(InMemoryExecutionV1& owner,const fs::path& path) const {
     SimulatedCounterV1 empty(session_scope,8,2,16);
     MemorySidecarV1 cold(path,session_scope,Mode::CreateNew);
-    assert(empty.fence_and_close({}) && cold.restore_owner(owner,empty,99)==Recovery::Ready);
+    assert(empty.fence_and_close({0,0,1,0,account}) && cold.restore_owner(owner,empty,99)==Recovery::Ready);
     Fact request{};
     assert(owner.try_route(quote(1),105,request)==Status::HandedOff &&
            cold.consume_one(owner)==Step::Unavailable && owner.pending()==1);
@@ -185,7 +189,7 @@ void missing_or_wrong_scope_cannot_downgrade_to_an_empty_prefix(const fs::path& 
   ProtectedFixture f;
   auto owner=f.session();
   SimulatedCounterV1 empty(session_scope,8,2,16);
-  assert(empty.fence_and_close({}));
+  assert(empty.fence_and_close({0,0,1,0,account}));
   MemorySidecarV1 missing(path,session_scope,Mode::RecoverExisting);
   assert(missing.restore_owner(owner,empty,99)==Recovery::Unavailable);
   MemorySidecarV1 wrong(path.string()+".other",scope,Mode::CreateNew);
@@ -213,7 +217,7 @@ void the_first_delivery_checks_the_recovered_prefix(const fs::path& dir) {
     auto owner=f.session();
     SimulatedCounterV1 counter(session_scope,8,2,16);
     assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
-         counter.fence_and_close({1,2,2,0,4}));
+         counter.fence_and_close({1,2,2,0,account},working_order));
     {
       MemorySidecarV1 cold(path,session_scope,Mode::CreateNew);
       assert(cold.append(saved) && cold.restore_owner(owner,counter,105)==Recovery::Ready);
@@ -255,7 +259,7 @@ void a_running_owner_and_writer_cannot_be_swapped(const fs::path& path) {
   assert(first.try_report(session_scope,accepted)==Status::ReportApplied);
   SimulatedCounterV1 counter(session_scope,8,2,16);
   assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
-         counter.fence_and_close({1,2,2,0,4}));
+         counter.fence_and_close({1,2,2,0,account},working_order));
   {
     MemorySidecarV1 cold(path.string()+".second",session_scope,Mode::CreateNew);
     auto saved=order;
@@ -292,7 +296,7 @@ void reusing_an_owner_address_does_not_reuse_a_writer(const fs::path& path) {
   SimulatedCounterV1 counter(session_scope,8,2,16);
   const Fact accepted{0,Kind::Accepted,order.plan,1,2,702};
   assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
-         counter.fence_and_close({1,2,2,0,4}));
+         counter.fence_and_close({1,2,2,0,account},working_order));
   std::binary_semaphore stored{0},replaced{0};
   std::thread consumer([&] {
     MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);

@@ -10,13 +10,36 @@
 
 namespace gtrader::execution_projection {
 
-// Independently supplied account totals at the same simulated cut. An empty
-// account still has the non-economic initial source event at sequence one.
+// Normalized account view. The adapter resolves the broker's composite key
+// to an unambiguous order reference within this scope before reconciliation.
+struct CounterQueryScopeV1 {
+  std::uint64_t tenant_id{},account_id{},venue_id{},instrument_id{},trading_day{};
+  // Supplied once by an authenticated adapter for the stream cut, never
+  // inferred from an order row or a session-local client reference.
+  std::uint64_t venue_session_id{},producer_id{},partition_key{},epoch{};
+  bool operator==(const CounterQueryScopeV1&) const =default;
+};
+
+enum class CounterOrderStatusV1 : std::uint8_t { Working=1,Filled,Cancelled,Rejected };
+
+struct CounterOrderQueryV1 {
+  std::uint64_t order_ref{};
+  contracts::Side side{};
+  std::int64_t limit_price_ticks{};
+  std::uint64_t lots{},filled{},working{};
+  CounterOrderStatusV1 status{};
+  bool operator==(const CounterOrderQueryV1&) const =default;
+};
+
+// Independent evidence at one simulated cut. The order count and position
+// come from the account. The complete request/report stream supplies its
+// own coverage (facts and last_source), including the initial sequence one.
+// No broker query is expected to return an internal risk reservation.
 struct CounterCoverageV1 {
   std::size_t orders{},facts{};
   std::uint64_t last_source{1};
   std::int64_t position{};
-  std::uint64_t reserved{};
+  CounterQueryScopeV1 scope{};
   bool operator==(const CounterCoverageV1&) const =default;
 };
 
@@ -24,6 +47,7 @@ struct CounterOrderV1 {
   MemoryRouteFactV1 submit{};
   std::uint64_t filled{},cancel_request_id{};
   bool accepted{},cancelled{},rejected{};
+  bool operator==(const CounterOrderV1&) const =default;
 };
 
 // A single simulated venue session, kept alive across trading-owner replacement.
@@ -40,6 +64,9 @@ class SimulatedCounterV1 {
   std::size_t order_count_{},fact_count_{};
   std::uint64_t last_source_{1},reserved_{};
   std::int64_t position_{};
+  // A shorter response cannot erase knowledge of an unseen tail.
+  std::size_t required_orders_{},required_facts_{};
+  std::uint64_t required_source_{1};
 
   friend class InMemoryExecutionV1;
   void dispute() noexcept {
@@ -47,6 +74,8 @@ class SimulatedCounterV1 {
     (void)state_.compare_exchange_strong(expected,State::Disputed);
   }
   [[nodiscard]] bool disputed() const noexcept { return state_.load()==State::Disputed; }
+  [[nodiscard]] State compare_cut(CounterCoverageV1 coverage,
+                                  std::span<const CounterOrderQueryV1> query) const noexcept;
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
   [[nodiscard]] bool apply_report(CounterOrderV1& order,
                                   const MemoryRouteFactV1& fact) noexcept;
@@ -55,7 +84,10 @@ public:
                      std::size_t max_orders,std::size_t max_facts);
   // Input has no sidecar delivery sequence. An exact repeat is idempotent.
   [[nodiscard]] bool record(const MemoryScopeV1& source,const MemoryRouteFactV1& fact) noexcept;
-  [[nodiscard]] bool fence_and_close(CounterCoverageV1 expected) noexcept;
+  // Closed only after comparing each order to an independent query at
+  // the same cut. An empty view cannot validate a nonempty account.
+  [[nodiscard]] bool fence_and_close(CounterCoverageV1 expected,
+      std::span<const CounterOrderQueryV1> query={}) noexcept;
   [[nodiscard]] bool fenced() const noexcept;
   [[nodiscard]] bool claim_recovery() noexcept;
   [[nodiscard]] const MemoryScopeV1& scope() const noexcept { return scope_; }

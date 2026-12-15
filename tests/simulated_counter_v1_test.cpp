@@ -4,10 +4,12 @@
 #include <cassert>
 
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <span>
 #include <thread>
 
 namespace {
@@ -15,6 +17,14 @@ using namespace gtrader;
 using namespace execution_projection;
 using Kind=MemoryRouteKindV1;
 using Fact=MemoryRouteFactV1;
+using Query=CounterOrderQueryV1;
+using Status=CounterOrderStatusV1;
+using Side=contracts::Side;
+constexpr CounterQueryScopeV1 account{1,10,7,99,20261215,31,90,7,42};
+constexpr CounterCoverageV1 empty_account{0,0,1,0,account};
+constexpr Query working{902,Side::Buy,100,10,0,10,Status::Working};
+constexpr Query partial{902,Side::Buy,100,10,4,6,Status::Working};
+constexpr Query selling{903,Side::Sell,99,4,0,4,Status::Working};
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20261215,300,20,3,7};
 constexpr ems::RoutePlanV1 buy{86,100,1,10,902,1,802,7,99,10,1,contracts::Side::Buy,100,31};
 constexpr ems::RoutePlanV1 sell{87,101,1,10,903,1,803,7,99,4,2,contracts::Side::Sell,99,31};
@@ -22,32 +32,207 @@ constexpr Fact submit{0,Kind::Submit,buy,1,0,301,0,0,10};
 constexpr Fact accepted{0,Kind::Accepted,buy,1,2,702};
 constexpr Fact next{0,Kind::Submit,sell,2,0,302,0,0,4};
 
+constexpr CounterCoverageV1 accepted_cut{1,2,2,0,account};
+constexpr CounterCoverageV1 partial_cut{1,3,3,4,account};
+constexpr Fact partial_fill{0,Kind::Fill,buy,1,3,703,41,0,4,100};
+
+// A conflicting response cannot be cured by presenting the correct one
+// afterwards. An already claimed recovery cannot be revoked retrospectively.
+void expect_dispute(std::span<const Fact> history,CounterCoverageV1 coverage,
+                    std::span<const Query> rows,CounterCoverageV1 conflict,
+                    std::span<const Query> wrong) {
+  constexpr ems::RoutePlanV1 extra{88,102,1,10,904,1,804,7,99,1,3,Side::Buy,100,31};
+  enum class Phase { Open,Fenced,Claimed };
+  for (auto phase:{Phase::Open,Phase::Fenced,Phase::Claimed}) {
+    SimulatedCounterV1 c(scope,32,3,history.size()+1);
+    for (const auto& fact:history) assert(c.record(scope,fact));
+    if (phase!=Phase::Open) assert(c.fence_and_close(coverage,rows));
+    if (phase==Phase::Claimed) assert(c.claim_recovery());
+    assert(!c.fence_and_close(conflict,wrong));
+    assert(c.fenced() && !c.claim_recovery());
+    // Enough capacity remains for another otherwise valid order.
+    assert(!c.record(scope,{0,Kind::Submit,extra,3,0,303,0,0,1}));
+    assert(c.fence_and_close(coverage,rows)==(phase==Phase::Claimed));
+    assert(!c.claim_recovery() && std::ranges::equal(c.facts(),history));
+  }
+}
+
+void a_position_dispute_freezes_the_session() {
+  expect_dispute(std::array{submit,accepted},accepted_cut,std::array{working},
+                 {1,2,2,1,account},std::array{working});
+  constexpr std::array history{submit,accepted,partial_fill};
+  expect_dispute(history,partial_cut,std::array{partial},{1,3,3,5,account},std::array{partial});
+  expect_dispute(history,partial_cut,std::array{partial},partial_cut,
+                 std::array{Query{902,Side::Buy,100,10,4,7,Status::Working}});
+}
+
+void hot_path_cannot_close_a_session() {
+  SimulatedCounterV1 c(scope,10,1,3);
+  assert(c.record(scope,submit) && c.record(scope,accepted));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!c.fence_and_close(accepted_cut,std::array{working}));
+    assert(!c.fence_and_close(partial_cut,std::array{partial}));
+  }
+  assert(!c.fenced() && c.fence_and_close(accepted_cut,std::array{working}));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!c.fence_and_close(accepted_cut,std::array{working}));
+    assert(!c.fence_and_close(accepted_cut,std::array{partial}));
+  }
+  assert(c.claim_recovery());
+}
+
+void observed_coverage_cannot_be_downgraded() {
+  // Each independent lower bound must block a shorter, self-consistent view.
+  for (auto ahead:{CounterCoverageV1{2,2,2,0,account},{1,3,2,0,account},{1,2,3,0,account}}) {
+    SimulatedCounterV1 c(scope,14,2,4);
+    assert(c.record(scope,submit) && c.record(scope,accepted));
+    assert(!c.fence_and_close(ahead,std::array{working}));
+    assert(!c.fence_and_close(accepted_cut,std::array{working}) && !c.fenced());
+    assert(!c.claim_recovery() && c.record(scope,next));
+    assert(c.record(scope,{0,Kind::Accepted,sell,2,3,703}));
+    assert(c.fence_and_close({2,4,3,0,account},std::array{working,selling}));
+
+    SimulatedCounterV1 frozen(scope,14,2,4);
+    assert(frozen.record(scope,submit) && frozen.record(scope,accepted));
+    assert(frozen.fence_and_close(accepted_cut,std::array{working}));
+    assert(!frozen.fence_and_close(ahead,std::array{working}));
+    assert(frozen.fenced() && !frozen.claim_recovery() && !frozen.record(scope,next));
+    assert(!frozen.fence_and_close(accepted_cut,std::array{working}));
+  }
+}
+
+void account_totals_alone_cannot_close_a_nonempty_session() {
+  SimulatedCounterV1 c(scope,10,1,2);
+  assert(c.record(scope,submit) && c.record(scope,accepted));
+  assert(!c.fence_and_close(accepted_cut) && !c.fenced() && !c.claim_recovery());
+  assert(c.fence_and_close(accepted_cut,std::array{working}));
+  assert(!c.fence_and_close(accepted_cut) && c.claim_recovery());
+}
+
+void an_account_query_must_match_the_session_even_when_empty() {
+  for (auto field:{&CounterQueryScopeV1::tenant_id,&CounterQueryScopeV1::account_id,
+                   &CounterQueryScopeV1::venue_id,&CounterQueryScopeV1::instrument_id,
+                   &CounterQueryScopeV1::trading_day,&CounterQueryScopeV1::venue_session_id,
+                   &CounterQueryScopeV1::producer_id,&CounterQueryScopeV1::partition_key,
+                   &CounterQueryScopeV1::epoch}) {
+    auto wrong=account;
+    ++(wrong.*field);
+    SimulatedCounterV1 empty(scope,10,1,2),active(scope,10,1,2);
+    assert(!empty.fence_and_close({0,0,1,0,wrong}) && !empty.fenced());
+    assert(empty.fence_and_close(empty_account) && !empty.fence_and_close({}));
+    assert(active.record(scope,submit) && active.record(scope,accepted));
+    assert(!active.fence_and_close({1,2,2,0,wrong},std::array{working}) && !active.fenced());
+    // A newer watermark from another session cannot raise this one's floor.
+    assert(!active.fence_and_close({1,3,3,4,wrong},std::array{partial}));
+    assert(active.fence_and_close(accepted_cut,std::array{working}));
+    assert(!active.fence_and_close({1,2,2,0,wrong},std::array{working}));
+    assert(active.claim_recovery());
+  }
+  SimulatedCounterV1 empty(scope,10,1,2);
+  assert(!empty.fence_and_close({}) && !empty.fence_and_close(empty_account,std::array{working}));
+  assert(empty.fence_and_close(empty_account));
+}
+
 void a_contiguous_but_truncated_response_is_not_complete() {
   SimulatedCounterV1 c(scope,10,1,3);
   assert(c.record(scope,submit) && c.record(scope,accepted));
-  // The last visible event is valid, but the separate account query saw a fill.
-  constexpr CounterCoverageV1 authoritative{1,3,3,4,6};
-  assert(!c.fence_and_close(authoritative) && !c.fenced() && !c.claim_recovery());
-  assert(c.record(scope,{0,Kind::Fill,buy,1,3,703,41,0,4,100}));
-  for (auto mismatched:{CounterCoverageV1{2,3,3,4,6},{1,4,3,4,6},{1,3,4,4,6},
-                        {1,3,3,5,6},{1,3,3,4,7}})
-    assert(!c.fence_and_close(mismatched) && !c.fenced());
-  assert(c.fence_and_close(authoritative) && !c.fence_and_close({}));
+  assert(!c.fence_and_close(partial_cut,std::array{partial}) && !c.fenced());
+  assert(!c.fence_and_close(accepted_cut,std::array{working}) && !c.claim_recovery());
+  assert(c.record(scope,partial_fill));
+  assert(!c.fence_and_close(accepted_cut,std::array{working}) && !c.fenced());
+  assert(c.fence_and_close(partial_cut,std::array{partial}));
+  assert(!c.fence_and_close(accepted_cut,std::array{working}) && c.claim_recovery());
 }
+
+void a_missing_final_cancel_request_changes_only_the_fact_count() {
+  SimulatedCounterV1 c(scope,10,1,4);
+  assert(c.record(scope,submit) && c.record(scope,accepted));
+  // Both the position and the external working-order query still match.
+  constexpr CounterCoverageV1 before_ack{1,3,2,0,account};
+  assert(!c.fence_and_close(before_ack,std::array{working}) && !c.claim_recovery());
+  assert(!c.fence_and_close(accepted_cut,std::array{working}) && !c.fenced());
+  assert(c.record(scope,{0,Kind::CancelRequest,buy,1,0,501,0,501}));
+  assert(!c.fence_and_close(before_ack,std::array{working}) && !c.fenced());
+  assert(c.record(scope,{0,Kind::Cancelled,buy,1,3,703,0,501,10}));
+  assert(c.fence_and_close({1,4,3,0,account},
+      std::array{Query{902,Side::Buy,100,10,0,0,Status::Cancelled}}));
+}
+
+void unresolved_requests_take_precedence_over_conflicting_rows() {
+  // The mismatch is on the first order. The pending request is on the second.
+  for (bool pending_cancel:{false,true}) {
+    SimulatedCounterV1 c(scope,14,2,6);
+    assert(c.record(scope,submit) && c.record(scope,accepted) && c.record(scope,next));
+    if (pending_cancel) {
+      assert(c.record(scope,{0,Kind::Accepted,sell,2,3,703}));
+      assert(c.record(scope,{0,Kind::CancelRequest,sell,2,0,501,0,501}));
+      assert(!c.fence_and_close({2,5,3,4,account},std::array{partial,selling}) && !c.fenced());
+      assert(c.record(scope,{0,Kind::Cancelled,sell,2,4,704,0,501,4}));
+      assert(c.fence_and_close({2,6,4,0,account},
+          std::array{working,Query{903,Side::Sell,99,4,0,0,Status::Cancelled}}));
+    } else {
+      assert(!c.fence_and_close({2,3,2,0,account},std::array{partial,selling}) && !c.fenced());
+      assert(c.record(scope,{0,Kind::Accepted,sell,2,3,703}));
+      assert(c.fence_and_close({2,4,3,0,account},std::array{working,selling}));
+    }
+  }
+}
+
+void identical_account_totals_cannot_hide_misattributed_fills() {
+  constexpr ems::RoutePlanV1 other{87,101,1,10,903,1,803,7,99,10,2,Side::Buy,100,31};
+  constexpr std::array history{submit,accepted,
+      Fact{0,Kind::Submit,other,2,0,302,0,0,10},Fact{0,Kind::Accepted,other,2,3,703},
+      Fact{0,Kind::Fill,buy,1,4,704,41,0,2,99},Fact{0,Kind::Fill,other,2,5,705,42,0,6,99}};
+  constexpr CounterCoverageV1 coverage{2,6,5,8,account};
+  constexpr Query first{902,Side::Buy,100,10,2,8,Status::Working};
+  constexpr Query second{903,Side::Buy,100,10,6,4,Status::Working};
+  constexpr std::array correct{second,first};
+  // Either allocation totals eight filled and twelve working.
+  constexpr std::array swapped{Query{902,Side::Buy,100,10,6,4,Status::Working},
+                               Query{903,Side::Buy,100,10,2,8,Status::Working}};
+  expect_dispute(history,coverage,correct,coverage,swapped);
+  expect_dispute(history,coverage,correct,coverage,std::array{first,first});
+  expect_dispute(history,coverage,correct,coverage,std::array{second,second});
+  for (auto wrong:{Query{999,Side::Buy,100,10,2,8,Status::Working},
+                   {0,Side::Buy,100,10,2,8,Status::Working},
+                   {902,Side::Sell,100,10,2,8,Status::Working},
+                   {902,Side::Buy,101,10,2,8,Status::Working},
+                   {902,Side::Buy,100,11,2,9,Status::Working},
+                   {902,Side::Buy,100,10,3,7,Status::Working},
+                   {902,Side::Buy,100,10,2,8,Status::Filled},
+                   {902,Side::Buy,100,10,2,8,static_cast<Status>(255)}})
+    expect_dispute(history,coverage,correct,coverage,std::array{wrong,second});
+
+  for (bool extra:{false,true}) {
+    SimulatedCounterV1 c(scope,20,2,6);
+    for (const auto& fact:history) assert(c.record(scope,fact));
+    if (extra) assert(!c.fence_and_close(coverage,std::array{first,second,first}));
+    else assert(!c.fence_and_close(coverage,std::array{first}));
+    assert(!c.fenced() && !c.claim_recovery());
+    assert(c.fence_and_close(coverage,correct));
+    assert(!c.fence_and_close(coverage) && c.fence_and_close(coverage,std::array{first,second}));
+    assert(c.claim_recovery() && !c.claim_recovery());
+  }
+}
+
 void only_a_closed_session_grants_one_recovery() {
   SimulatedCounterV1 empty(scope,10,2,8);
-  assert(!empty.claim_recovery() && empty.fence_and_close({}) && empty.fenced());
+  assert(!empty.claim_recovery() && empty.fence_and_close(empty_account) && empty.fenced());
   assert(!empty.record(scope,submit) && empty.orders().empty() && empty.facts().empty());
   bool a{},b{};
   std::thread first([&]{ a=empty.claim_recovery(); });
   std::thread second([&]{ b=empty.claim_recovery(); });
   first.join();
   second.join();
-  assert(a!=b && empty.fence_and_close({}) && !empty.claim_recovery());
+  assert(a!=b && empty.fence_and_close(empty_account) && !empty.claim_recovery());
 
   SimulatedCounterV1 active(scope,10,2,8);
-  assert(active.record(scope,submit) && !active.fence_and_close({1,1,1,0,10}) && !active.fenced());
-  assert(active.record(scope,accepted) && active.fence_and_close({1,2,2,0,10}) && active.claim_recovery());
+  assert(active.record(scope,submit) &&
+         !active.fence_and_close({1,1,1,0,account},std::array{working}) && !active.fenced());
+  assert(active.record(scope,accepted) && active.fence_and_close(accepted_cut,std::array{working}) &&
+         active.claim_recovery());
   assert(!active.record(scope,accepted) && !active.record(scope,next));
   assert(active.scope()==scope && active.max_lots()==10 &&
          active.orders().size()==1 && active.orders()[0].submit==submit &&
@@ -66,11 +251,14 @@ void closing_and_arriving_fill_have_one_order() {
       recorded=c.record(scope,fill);
     });
     go.store(true);
-    const bool closed=c.fence_and_close({1,2,2,0,10});
+    const bool closed=c.fence_and_close({1,2,2,0,account},std::array{working});
     const auto at_close=closed ? c.facts().size() : 0;
     writer.join();
-    const auto totals=recorded ? CounterCoverageV1{1,3,3,4,6} : CounterCoverageV1{1,2,2,0,10};
-    assert(c.fence_and_close(totals) && c.claim_recovery() && !c.record(scope,fill));
+    if (recorded)
+      assert(c.fence_and_close({1,3,3,4,account},std::array{partial}));
+    else
+      assert(c.fence_and_close({1,2,2,0,account},std::array{working}));
+    assert(c.claim_recovery() && !c.record(scope,fill));
     assert(!closed || at_close==c.facts().size());
     if (recorded) {
       assert(c.facts().size()==3 && c.facts()[2]==fill && c.orders()[0].filled==4 &&
@@ -91,15 +279,17 @@ void cancelled_order_accepts_only_its_own_late_residual() {
   constexpr Fact late{0,Kind::Fill,buy,1,6,706,43,0,2,99};
   constexpr std::array all{submit,accepted,cancel,fill,next,ack,other,late};
   assert(counter.record(scope,submit) && counter.record(scope,accepted) && counter.record(scope,cancel));
-  assert(!counter.fence_and_close({1,3,2,0,10}) && counter.record(scope,fill) && counter.record(scope,next));
+  assert(!counter.fence_and_close({1,3,2,0,account},std::array{working}) && counter.record(scope,fill) && counter.record(scope,next));
   assert(counter.position_lots()==4 && counter.reserved_lots()==10);
   auto stale=ack;
   stale.lots=10;
-  assert(!counter.record(scope,stale) && !counter.fence_and_close({2,5,3,4,10}));
+  assert(!counter.record(scope,stale) && !counter.fence_and_close({2,5,3,4,account},std::array{partial,selling}));
   stale=ack;
   ++stale.cancel_request_id;
   assert(!counter.record(scope,stale) && counter.record(scope,ack));
-  assert(counter.reserved_lots()==4 && !counter.fence_and_close({2,6,4,4,4}));
+  constexpr Query cancelled{902,Side::Buy,100,10,4,0,Status::Cancelled};
+  assert(counter.reserved_lots()==4 &&
+         !counter.fence_and_close({2,6,4,4,account},std::array{cancelled,selling}));
   assert(counter.record(scope,other) && counter.record(scope,late));
   assert(counter.orders().size()==2 && counter.orders()[0].cancelled &&
          counter.orders()[0].filled==6 && counter.orders()[0].cancel_request_id==501 &&
@@ -107,8 +297,15 @@ void cancelled_order_accepts_only_its_own_late_residual() {
          counter.position_lots()==5 && counter.reserved_lots()==3);
   assert(!counter.record(scope,{0,Kind::Fill,buy,1,7,707,44,0,5,100}));
   for (const auto& fact:all) assert(counter.record(scope,fact));
+  constexpr Query sold_one{903,Side::Sell,99,4,1,3,Status::Working};
+  constexpr Query after_late{902,Side::Buy,100,10,6,0,Status::Cancelled};
+  constexpr CounterCoverageV1 totals{2,8,6,5,account};
+  constexpr std::array confirmed{sold_one,after_late};
+  expect_dispute(all,totals,confirmed,totals,std::array{cancelled,sold_one});
+  expect_dispute(all,totals,confirmed,totals,
+      std::array{Query{902,Side::Buy,100,10,6,4,Status::Cancelled},sold_one});
   assert(std::ranges::equal(all,counter.facts()) && counter.position_lots()==5 &&
-         counter.reserved_lots()==3 && counter.fence_and_close({2,8,6,5,3}));
+         counter.reserved_lots()==3 && counter.fence_and_close(totals,std::array{sold_one,after_late}));
   assert(!counter.record(scope,{0,Kind::Fill,buy,1,7,707,44,0,1,100}));
 }
 
@@ -121,7 +318,17 @@ void rejection_and_full_execution_resolve_pending_requests() {
   assert(!counter.record(scope,{0,Kind::Fill,buy,1,3,703,42,0,1,100}));
   assert(counter.record(scope,next) && counter.record(scope,{0,Kind::CancelRequest,sell,2,0,503,0,503}));
   assert(counter.record(scope,{0,Kind::Fill,sell,2,3,703,42,0,4,99}));
-  assert(counter.fence_and_close({2,6,3,-4,0}) && counter.position_lots()==-4 &&
+  constexpr Query rejected{902,Side::Buy,100,10,0,0,Status::Rejected};
+  constexpr Query filled{903,Side::Sell,99,4,4,0,Status::Filled};
+  constexpr CounterCoverageV1 totals{2,6,3,-4,account};
+  constexpr std::array history{submit,cancel,Fact{0,Kind::Rejected,buy,1,2,702},next,
+      Fact{0,Kind::CancelRequest,sell,2,0,503,0,503},Fact{0,Kind::Fill,sell,2,3,703,42,0,4,99}};
+  constexpr std::array confirmed{rejected,filled};
+  expect_dispute(history,totals,confirmed,totals,
+      std::array{Query{902,Side::Buy,100,10,0,0,Status::Cancelled},filled});
+  expect_dispute(history,totals,confirmed,totals,
+      std::array{rejected,Query{903,Side::Sell,99,4,4,0,Status::Cancelled}});
+  assert(counter.fence_and_close(totals,std::array{rejected,filled}) && counter.position_lots()==-4 &&
          !counter.reserved_lots() && counter.orders()[1].filled==4);
 }
 void requests_and_external_reports_bind_unique_identities() {
@@ -228,6 +435,14 @@ void bounded_storage_never_loses_a_recorded_prefix() {
 } // namespace
 
 int main() {
+  a_position_dispute_freezes_the_session();
+  hot_path_cannot_close_a_session();
+  observed_coverage_cannot_be_downgraded();
+  account_totals_alone_cannot_close_a_nonempty_session();
+  an_account_query_must_match_the_session_even_when_empty();
+  a_missing_final_cancel_request_changes_only_the_fact_count();
+  unresolved_requests_take_precedence_over_conflicting_rows();
+  identical_account_totals_cannot_hide_misattributed_fills();
   a_contiguous_but_truncated_response_is_not_complete();
   requests_and_external_reports_bind_unique_identities();
   invalid_scopes_and_facts_cannot_change_the_counter();
