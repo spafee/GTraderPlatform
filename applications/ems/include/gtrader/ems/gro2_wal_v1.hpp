@@ -27,12 +27,15 @@ struct Gro2ReadMetricsV1 {
   std::uint64_t witness_checks{},witness_bytes_returned{},witness_syncs{};
   // Child reads are a subset of the two aggregate read counters.
   std::uint64_t process_requests{},process_ipc_bytes{},process_read_bytes{},process_cpu_ns{},quorum_transactions{};
+  // Nested elapsed times for completed requests. CPU is a separate measure.
+  std::uint64_t process_roundtrip_ns{},process_service_ns{},quorum_ns{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
       measurement_errors{};
   std::uint64_t ready_sync_ns{},unknown_sync_ns{};
 };
+void account_gro2_quorum_transport_v1(std::uint64_t elapsed) noexcept;
 void reset_gro2_read_metrics_v1() noexcept;
 [[nodiscard]] Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept;
 void reset_gro2_write_metrics_v1() noexcept;

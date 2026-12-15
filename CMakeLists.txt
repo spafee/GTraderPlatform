@@ -832,6 +832,8 @@ if(BUILD_TESTING)
   add_test(NAME gro2_quorum_head_v1 COMMAND gtrader_gro2_quorum_head_v1_test)
   set_tests_properties(gro2_quorum_head_v1 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(gtrader_gro2_process_store_v1_test tests/gro2_process_store_v1_test.cpp)
+  target_compile_definitions(gtrader_gro2_process_store_v1_test PRIVATE
+    GTRADER_GRO2_IO_METRICS_TESTING)
   target_link_libraries(gtrader_gro2_process_store_v1_test PRIVATE gtrader_ems_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_gro2_process_store_v1_test PRIVATE

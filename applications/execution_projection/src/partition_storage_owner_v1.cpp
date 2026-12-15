@@ -1020,7 +1020,12 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           route_generation_manifest->healthy();
     };
     const auto retained_route_current=[&] {
-      return (!process_backend && !route_generation_manifest && !route_cut_store) ||
+      // Every successful process Healthy reply already checks the retained
+      // cut after scanning the WAL. Compare the generation of that same reply.
+      if (process_backend)
+        return route_outbox && route_outbox->process_store_ && route_outbox->healthy() &&
+            route_outbox->process_store_->generation()==active_generation;
+      return (!route_generation_manifest && !route_cut_store) ||
           (cut_store_current() && route_outbox && route_outbox->healthy());
     };
     const auto valid_retained_path=[&](const std::filesystem::path& path) {
@@ -1660,7 +1665,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       return (!active_ingress_current || active_ingress_current()) &&
           source_witness.durable_state_current() && retained_route_current();
     };
-    const auto correction_authority_current=[&] {
+    const auto correction_authority_current=[&](bool verify_process_route=false) {
       // A verifier may do I/O outside these journals. Reject any change to
       // authority already checked by the worker before it publishes Ready,
       // an ingress completion, or a gateway claim.
@@ -1689,6 +1694,11 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         if (!path_matches_stamp(correction_authority_files[i],
                                 before_correction_check[i])) return false;
       }
+      // Process mode excludes corrections and fill verifier callbacks.
+      // At a routed completion the full observation subsumes the cut check.
+      if (verify_process_route)
+        return process_backend && correction_indices.empty() && durable_corrections.empty() &&
+            !verify_fill && retained_route_current();
       return cut_store_current() &&
           ((durable_corrections.empty() && correction_indices.empty()) ||
            !recovered_legacy_route_current_ || recovered_legacy_route_current_());
@@ -2276,14 +2286,14 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if ((done.status==Completion::IngressApplied ||
            done.status==Completion::IngressNoEconomic ||
            done.status==Completion::IngressReplay || route_observed) &&
-          (!correction_authority_current() ||
+          (!correction_authority_current(process_backend && routed_completion) ||
            (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
             done.status==Completion::IngressApplied && verify_fill &&
             (!done.resolved || !done.resolved->trade_ ||
              !verify_fill(*done.resolved->trade_))) ||
            (request.kind==PartitionStorageRequestKindV1::CorrectionIngress &&
             done.status==Completion::IngressApplied && !active_route_current()) ||
-           (routed_completion && !retained_route_current()))) {
+           (routed_completion && !process_backend && !retained_route_current()))) {
         done.status=Completion::Unavailable;
         done.ingress.reset();
         done.resolved.reset();

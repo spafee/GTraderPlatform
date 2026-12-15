@@ -5,6 +5,7 @@
 #include <gtrader/runtime/simulated_etcd_gateway_txn_v1.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <sys/random.h>
 #include <unistd.h>
@@ -103,7 +104,14 @@ std::optional<Gro2QuorumHeadV1::Reply> Gro2QuorumHeadV1::transact(
   if (!check()) return std::nullopt;
   valid_=false;
   ++transactions_;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const auto start=std::chrono::steady_clock::now();
+#endif
   auto reply=transport_->transact(request);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  account_gro2_quorum_transport_v1(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now()-start).count());
+#endif
   if (!reply || reply->cluster_id!=config_.cluster_id || !reply->revision ||
       reply->revision<revision_ || !reply->succeeded ||
       reply->results.size()!=request.success.size()) return std::nullopt;

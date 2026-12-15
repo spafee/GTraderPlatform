@@ -71,6 +71,9 @@ std::atomic<std::uint64_t> gro2_bytes_written{};
 std::atomic<std::uint64_t> gro2_durable_syncs{};
 std::atomic<std::uint64_t> gro2_file_growth_bytes{};
 std::atomic<std::uint64_t> gro2_write_measurement_errors{};
+std::atomic<std::uint64_t> gro2_process_roundtrip_ns{};
+std::atomic<std::uint64_t> gro2_process_service_ns{};
+std::atomic<std::uint64_t> gro2_quorum_ns{};
 std::atomic<std::uint64_t> gro2_process_requests{};
 std::atomic<std::uint64_t> gro2_process_ipc_bytes{};
 std::atomic<std::uint64_t> gro2_process_read_bytes{};
@@ -520,6 +523,13 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
 } // namespace
 
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+void account_gro2_quorum_transport_v1(std::uint64_t elapsed) noexcept {
+  if (gro2_read_metrics_enabled.load(std::memory_order_relaxed)) {
+    gro2_quorum_transactions.fetch_add(1,std::memory_order_relaxed);
+    gro2_quorum_ns.fetch_add(elapsed,std::memory_order_relaxed);
+  }
+}
+
 void reset_gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
   gro2_pread_calls.store(0,std::memory_order_relaxed);
@@ -539,6 +549,9 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_manifest_encode_write_ns.store(0,std::memory_order_relaxed);
   gro2_manifest_fsync_ns.store(0,std::memory_order_relaxed);
   gro2_manifest_postcheck_ns.store(0,std::memory_order_relaxed);
+  gro2_process_roundtrip_ns.store(0,std::memory_order_relaxed);
+  gro2_process_service_ns.store(0,std::memory_order_relaxed);
+  gro2_quorum_ns.store(0,std::memory_order_relaxed);
   gro2_process_requests.store(0,std::memory_order_relaxed);
   gro2_process_ipc_bytes.store(0,std::memory_order_relaxed);
   gro2_process_read_bytes.store(0,std::memory_order_relaxed);
@@ -570,7 +583,10 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_process_ipc_bytes.load(std::memory_order_relaxed),
           gro2_process_read_bytes.load(std::memory_order_relaxed),
           gro2_process_cpu_ns.load(std::memory_order_relaxed),
-          gro2_quorum_transactions.load(std::memory_order_relaxed)};
+          gro2_quorum_transactions.load(std::memory_order_relaxed),
+          gro2_process_roundtrip_ns.load(std::memory_order_relaxed),
+          gro2_process_service_ns.load(std::memory_order_relaxed),
+          gro2_quorum_ns.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -619,6 +635,9 @@ void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
     gro2_witness_checks.fetch_add(reads.witness_checks,order);
     gro2_witness_bytes.fetch_add(reads.witness_bytes_returned,order);
     gro2_witness_syncs.fetch_add(reads.witness_syncs,order);
+    gro2_process_roundtrip_ns.fetch_add(reads.process_roundtrip_ns,order);
+    gro2_process_service_ns.fetch_add(reads.process_service_ns,order);
+    gro2_quorum_ns.fetch_add(reads.quorum_ns,order);
     gro2_process_requests.fetch_add(reads.process_requests,order);
     gro2_process_ipc_bytes.fetch_add(reads.process_ipc_bytes,order);
     gro2_process_read_bytes.fetch_add(reads.process_read_bytes,order);
@@ -898,8 +917,13 @@ class Gro2StorageWitnessV1 {
     if (gro2_read_metrics_enabled.load(std::memory_order_relaxed))
       gro2_witness_syncs.fetch_add(1,std::memory_order_relaxed);
 #endif
-    if (quorum_ && !quorum_->commit(generation==generation_ ? Head::Change::Append :
-        Head::Change::Rotate,bytes_,*next)) return false;
+    if (quorum_) {
+      const auto change=generation==generation_ ? Head::Change::Append : Head::Change::Rotate;
+      if (!quorum_->commit(change,bytes_,*next)) return false;
+      // Read back an append before retain_current_cut's final full scan.
+      // Rotation checks the new head after installing its successor.
+      if (change==Head::Change::Append && !quorum_->current()) return false;
+    }
     tip_=tip;
     generation_=generation;
     cut_=cut;

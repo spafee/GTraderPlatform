@@ -5112,6 +5112,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  claim.owner_end!=zero && claim.published!=zero &&
                  claim.dequeued!=zero && claim.completed!=zero);
           assert((reads.quorum_transactions>0)==g_soak_quorum.has_value());
+          assert((reads.quorum_ns>0)==g_soak_quorum.has_value());
+          assert((reads.process_service_ns>0)==g_soak_process &&
+                 reads.process_roundtrip_ns>=reads.process_service_ns &&
+                 reads.process_service_ns>=reads.quorum_ns);
           if (g_soak_process) {
             assert(ready.sync_start==zero && ready.sync_end==zero &&
                    claim.sync_start==zero && claim.sync_end==zero);
@@ -5164,7 +5168,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_witness_syncs\":%llu,"
               "\"gro2_process_requests\":%llu,\"gro2_process_ipc_bytes\":%llu,"
               "\"gro2_process_read_bytes\":%llu,\"gro2_process_cpu_ns\":%llu,"
-              "\"gro2_quorum_transactions\":%llu,"
+              "\"gro2_quorum_transactions\":%llu,\"gro2_quorum_ns\":%llu,"
+              "\"gro2_process_roundtrip_ns\":%llu,\"gro2_process_service_ns\":%llu,"
               "\"manifest_commits\":%llu,"
               "\"manifest_precheck_ns\":%llu,"
               "\"manifest_encode_write_ns\":%llu,"
@@ -5208,6 +5213,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.process_read_bytes),
               static_cast<unsigned long long>(reads.process_cpu_ns),
               static_cast<unsigned long long>(reads.quorum_transactions),
+              static_cast<unsigned long long>(reads.quorum_ns),
+              static_cast<unsigned long long>(reads.process_roundtrip_ns),
+              static_cast<unsigned long long>(reads.process_service_ns),
               static_cast<unsigned long long>(reads.manifest_commits),
               static_cast<unsigned long long>(reads.manifest_precheck_ns),
               static_cast<unsigned long long>(reads.manifest_encode_write_ns),

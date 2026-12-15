@@ -228,6 +228,45 @@ class HistoryLayersTest(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
                     check(dict(sample, **{key: value}), True)
 
+    def test_process_wall_time_totals_are_nested_per_pair(self):
+        summary = gro2_persistent_soak.process_timing_summary
+        row = dict(gro2_process_roundtrip_ns=120, gro2_process_service_ns=90,
+                   gro2_quorum_ns=30)
+        equal = dict.fromkeys(row, 40)
+        report = summary([row, equal], True, True)
+        self.assertEqual(report["gro2_process_roundtrip_ns_total"], 160)
+        self.assertEqual(report["gro2_process_service_ns_total"], 130)
+        self.assertEqual(report["gro2_quorum_ns_total"], 70)
+        self.assertEqual(report["gro2_process_residual_ns_total"], 30)
+        local = dict(row, gro2_quorum_ns=0)
+        self.assertEqual(summary([local], True, False)["gro2_quorum_ns_total"], 0)
+        self.assertEqual(summary([{}], False, False),
+                         summary([dict.fromkeys(row, 0)], False, False))
+        # Invalid nesting must fail even if the aggregate would look plausible.
+        for bad in (dict(row, gro2_process_service_ns=121),
+                    dict(row, gro2_quorum_ns=91), local):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                summary([row, bad], True, True)
+        with self.assertRaises(RuntimeError):
+            summary([row], True, False)
+        with self.assertRaises(RuntimeError):
+            summary([local], False, False)
+
+    def test_process_wall_time_requires_complete_integer_samples(self):
+        summary = gro2_persistent_soak.process_timing_summary
+        for process, quorum in ((True, True), (True, False), (False, False)):
+            sample = dict(gro2_process_roundtrip_ns=int(process),
+                          gro2_process_service_ns=int(process),
+                          gro2_quorum_ns=int(quorum))
+            for key in sample:
+                with self.subTest(missing=key, process=process, quorum=quorum), \
+                        self.assertRaises(RuntimeError):
+                    summary([{k: v for k, v in sample.items() if k != key}], process, quorum)
+                for value in (True, False, -1, 1.0, None, "1", 1 - sample[key]):
+                    with self.subTest(key=key, value=value, process=process, quorum=quorum), \
+                            self.assertRaises(RuntimeError):
+                        summary([dict(sample, **{key: value})], process, quorum)
+
     def test_witness_checks_each_pair_and_counts_rotation_syncs(self):
         check = gro2_persistent_soak.validate_witness
         sample = dict(gro2_witness_checks=2, gro2_witness_bytes_read=464,
@@ -381,11 +420,22 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                     self.assertEqual(trial[key + "_total"], sum(s[key] for s in samples))
                     self.assertTrue(all(s[key] > 0 if witness else s[key] == 0 for s in samples))
                 self.assertEqual(trial["gro2_process_enabled"], process_backend)
+                for key in ("gro2_process_roundtrip_ns", "gro2_process_service_ns", "gro2_quorum_ns"):
+                    self.assertEqual(trial[key + "_total"], sum(s.get(key, 0) for s in samples))
+                self.assertEqual(trial["gro2_quorum_ns_total"], 0)
+                self.assertEqual(trial["gro2_process_residual_ns_total"],
+                                 trial["gro2_process_roundtrip_ns_total"] -
+                                 trial["gro2_process_service_ns_total"])
                 for key in gro2_persistent_soak.PROCESS_KEYS:
                     self.assertEqual(trial[key + "_total"], sum(s[key] for s in samples))
                     self.assertTrue(all(s[key] > 0 if process_backend else s[key] == 0
                                         for s in samples))
                 if process_backend:
+                    # The first pair includes bootstrap checks, the third rotates.
+                    # A steady pair must not reintroduce redundant retention RPCs.
+                    self.assertLessEqual(samples[1]["gro2_process_requests"], 23)
+                    self.assertEqual(samples[1]["gro2_archive_compare_bytes"],
+                                     21 * trial["packed_bytes_per_copy"])
                     self.assertEqual(trial["gro2_process_read_bytes_total"],
                                      trial["gro2_pread_bytes_total"] + trial["gro2_archive_bytes_total"])
                     self.assertIn("Client-only", trial["process_rss_scope"])

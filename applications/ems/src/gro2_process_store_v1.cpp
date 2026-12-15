@@ -395,6 +395,7 @@ struct Worker {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
       reset_gro2_read_metrics_v1();
       reset_gro2_write_metrics_v1();
+      const auto service_start=Clock::now();
       const auto start=cpu();
       const auto prior=manifest.quorum_transactions();
       sync_ns=0;
@@ -405,14 +406,23 @@ struct Worker {
       const bool mutation=op==Op::Ready || op==Op::Unknown || op==Op::Rotate;
       if (guarded && !mutation && !manifest.quorum_current()) return false;
       if (!execute(request,result)) return false;
-      if (guarded && mutation && (!manifest.quorum_current() || !wal->healthy())) return false;
+      // Successful appends already observed the new authority and then
+      // verified every local byte in retain_current_cut(). A replay, refusal
+      // or rotation cannot rely on that append-only postcondition.
+      const bool appended=(op==Op::Ready && result.status==static_cast<Word>(Ready::Appended)) ||
+          (op==Op::Unknown && result.status==static_cast<Word>(Unknown::Appended));
+      if (guarded && mutation && !appended &&
+          (!manifest.quorum_current() || !wal->healthy())) return false;
       if (!retained(result) || !owned()) return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
       result.reads=gro2_read_metrics_v1();
       result.writes=gro2_write_metrics_v1();
       auto& reads=result.reads;
+      reads.process_service_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+          Clock::now()-service_start).count();
       reads.process_requests=1;
-      reads.quorum_transactions=manifest.quorum_transactions()-prior;
+      if (reads.quorum_transactions!=manifest.quorum_transactions()-prior)
+        ++result.writes.measurement_errors;
       reads.process_ipc_bytes=sizeof(request)+sizeof(result);
       reads.process_read_bytes=reads.bytes_returned+reads.archive_bytes_returned;
       const auto finish=cpu();
@@ -583,14 +593,26 @@ struct Gro2ProcessStoreV1::Client {
     Request q{session,last.checksum,++sequence,static_cast<Word>(op),key,frame};
     Reply r{};
     const auto end=Clock::now()+timeout;
-    if (!sequence || !identity(manifest.value,receipt) ||
-        !send_packet(socket.value,q,end) || !read_packet(socket.value,r,end) ||
-        r.request!=q.checksum || !advances(last,r,op) || !current(end)) {
+    if (!sequence || !identity(manifest.value,receipt)) {
       socket.reset();
       return std::nullopt;
     }
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-    account_gro2_process_io_v1(r.reads,r.writes);
+    const auto sent=Clock::now();
+#endif
+    const bool received=send_packet(socket.value,q,end) && read_packet(socket.value,r,end);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    const auto roundtrip=Clock::now()-sent;
+#endif
+    if (!received || r.request!=q.checksum || !advances(last,r,op) || !current(end)) {
+      socket.reset();
+      return std::nullopt;
+    }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    auto reads=r.reads;
+    reads.process_roundtrip_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        roundtrip).count();
+    account_gro2_process_io_v1(reads,r.writes);
 #endif
     if (op==Op::Unknown && r.status==static_cast<Word>(Unknown::Unavailable)) socket.reset();
     last=r;

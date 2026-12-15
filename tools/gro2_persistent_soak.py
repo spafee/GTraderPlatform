@@ -200,6 +200,34 @@ def validate_process_metrics(sample: dict, enabled: bool) -> None:
         raise RuntimeError("GRO2 process read attribution mismatch")
 
 
+def process_timing_summary(samples: list[dict], process: bool, quorum: bool) -> dict:
+    keys = ("gro2_process_roundtrip_ns", "gro2_process_service_ns", "gro2_quorum_ns")
+    totals = dict.fromkeys(keys, 0)
+    for sample in samples:
+        # Older in-process fixtures omitted all three wall clocks.
+        if not process and not any(key in sample for key in keys):
+            continue
+        for key in keys:
+            value = sample.get(key)
+            if type(value) is not int or value < 0:
+                raise RuntimeError(f"missing or invalid GRO2 process timing: {key}")
+            totals[key] += value
+        trip, service, transport = (sample[key] for key in keys)
+        if (trip < service or service < transport or (trip > 0) != process or
+                (service > 0) != process or (transport > 0) != quorum):
+            raise RuntimeError("inconsistent GRO2 process timing or backend")
+    return {
+        **{key + "_total": value for key, value in totals.items()},
+        "gro2_process_residual_ns_total": (
+            totals["gro2_process_roundtrip_ns"] - totals["gro2_process_service_ns"]),
+        "gro2_process_timing_scope": (
+            "Wall time summed over all requests in measured pairs. Client send through "
+            "reply includes child service, which includes quorum transport. Do not add "
+            "nested times. Roundtrip minus service includes IPC, scheduling and packet handling."
+            if process else None),
+    }
+
+
 def validate_witness(sample: dict, enabled: bool, rotations: int) -> None:
     # Older non-witness fixtures have no witness counters. Reject partial sets.
     if not enabled and not any(key in sample for key in WITNESS_KEYS):
@@ -462,6 +490,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
             "Transactions from the storage child over measured pairs. Process CPU, RSS and "
             "disk I/O metrics exclude the external quorum service." if quorum else None),
         "gro2_process_enabled": process_backend,
+        **process_timing_summary(route_samples, process_backend, quorum),
         **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
            for key in PROCESS_KEYS},
         "gro2_process_scope": (

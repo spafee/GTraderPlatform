@@ -32,6 +32,7 @@ using Unknown=ems::Gro2UnknownStatusV1;
 // injected descriptors or production protocol changes are needed. Each
 // marker is consumed exactly once by the worker reading that particular file.
 bool storage_child{};
+bool witness_synced{};
 using Marker=std::array<char,160>;
 Marker fault_marker(pid_t worker,const struct stat& info,const char* operation) {
   Marker path{};
@@ -46,13 +47,20 @@ Marker fault_marker(pid_t worker,const struct stat& info,const char* operation) 
 class Fault {
   fs::path marker_;
 public:
-  Fault(pid_t worker,const fs::path& target,const char* operation) {
+  Fault(pid_t worker,const fs::path& target,const char* operation,
+        const fs::path& after_sync={}) {
     struct stat info{};
     assert(worker>0 && worker!=::getpid() && ::stat(target.c_str(),&info)==0);
     marker_=fault_marker(worker,info,operation).data();
     assert(::mkdir(marker_.parent_path().c_str(),0700)==0);
     const int fd=::open(marker_.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
     assert(fd>=0 && ::close(fd)==0);
+    if (!after_sync.empty()) {
+      assert(::stat(after_sync.c_str(),&info)==0);
+      const int arm=::open(fault_marker(worker,info,"arm").data(),
+                           O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+      assert(arm>=0 && ::close(arm)==0);
+    }
   }
   ~Fault() {
     // Neither the test driver nor a different inode can satisfy this check.
@@ -77,7 +85,14 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
       info.st_size>0 && offset<info.st_size) {
     const auto remaining=static_cast<std::uint64_t>(info.st_size-offset);
     if (count>=remaining) {
-      const auto marker=fault_marker(::getpid(),info,"pread");
+      const auto marker=fault_marker(::getpid(),info,witness_synced ? "late-pread" : "pread");
+      if (remaining==1 && witness_synced && ::access(marker.data(),F_OK)==0) {
+        // The worker resets counters at request entry. Before consuming the
+        // marker require prepare, commit and a fresh read-back, in that order.
+        // This ends sampling only on the terminal injected failure.
+        const auto counts=ems::gro2_read_metrics_v1();
+        assert(counts.quorum_transactions==3 && counts.quorum_ns>0);
+      }
       if (remaining==1 && ::unlink(marker.data())==0) {
         errno=EIO;
         return -1;
@@ -111,6 +126,9 @@ extern "C" int fsync(int fd) {
   errno=prior;
   const int result=sync_file(fd);
   const int saved=errno;
+  if (storage_child && result==0 &&
+      ::unlink(fault_marker(::getpid(),info,"arm").data())==0)
+    witness_synced=true;
   if (storage_child && result==0 &&
       ::unlink(fault_marker(::getpid(),info,"drop-reply").data())==0)
     ::_exit(83);
@@ -384,11 +402,13 @@ void verify_uncertain_sync(const Fixture& f) {
   assert(!blocked.healthy() && !blocked.retained() && !blocked.capture_unknown(1));
 }
 void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
-  for (const std::string_view test:{"source","copy","oldest","seal","prepared"}) {
+  for (const std::string_view test:{"source","copy","oldest","seal","prepared",
+                                    "late-ready","late-unknown"}) {
     ems::Gro2QuorumConfigV1 config{cluster,port,{}};
     assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
     const auto f=publish(root/test,config);
     verify_rotation(f);
+    const bool late=test=="late-ready" || test=="late-unknown";
     {
       Store store(f.retirement,f.receipt);
       assert(store.healthy() && store.unknown(3)==false);
@@ -399,11 +419,16 @@ void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t 
       if (test=="prepared") target=f.receipt.witness->path;
       // Crash between local sync and quorum commit, or force EIO on the
       // final byte of an old object while the local image stays intact.
-      Fault fault(store.process_id(),target,test=="prepared" ? "drop-reply" : "pread");
-      reject_unknown(store);
+      // The first old-segment read after witness sync must still happen
+      // before success. Its EIO must veto the committed namespace on reopen.
+      Fault fault(store.process_id(),target,
+                  late ? "late-pread" : test=="prepared" ? "drop-reply" : "pread",
+                  late ? f.receipt.witness->path : fs::path{});
+      if (test=="late-ready") assert(store.append_ready(plan(4))==Ready::IoError);
+      else reject_unknown(store);
       assert(!store.healthy() && !store.retained());
     }
-    assert(fs::file_size(f.active(2))==(test=="prepared" ? frame_size : 0U));
+    assert(fs::file_size(f.active(2))==((late || test=="prepared") ? frame_size : 0U));
     // Fault injection has ended. A fresh worker and an audit must both
     // reject the latched veto or orphan intent even with readable bytes.
     Store cold(f.retirement,f.receipt);
