@@ -76,6 +76,7 @@ std::atomic<std::uint64_t> gro2_process_service_ns{};
 std::atomic<std::uint64_t> gro2_quorum_ns{};
 std::atomic<std::uint64_t> gro2_plan_misses{},gro2_token_misses{};
 std::atomic<std::uint64_t> gro2_active_ready_reads{},gro2_historical_ready_reads{};
+std::atomic<std::uint64_t> gro2_tiered_checks{},gro2_audit_runs{},gro2_audit_payload_bytes{};
 void count_lookup(std::atomic<std::uint64_t>& counter) noexcept {
   if (gro2_read_metrics_enabled.load(std::memory_order_relaxed))
     counter.fetch_add(1,std::memory_order_relaxed);
@@ -484,10 +485,15 @@ std::optional<WriterRetirementImage> writer_retirement_image(
     append_archive_integer(binding,quorum.cluster_id);
     append_archive_integer(binding,quorum.port);
     binding.insert(binding.end(),quorum.nonce.begin(),quorum.nonce.end());
+    if (quorum.archive_window_ms) {
+      binding.insert(binding.end(),{'G','2','W','5'});
+      append_archive_integer(binding,quorum.archive_window_ms);
+    }
   }
   std::array<std::uint8_t,32> hash;
   if (!runtime::plugin_sha256_bytes_v1(binding,hash)) return std::nullopt;
-  const auto version=quorum.cluster_id ? '4' : !snapshot.witness_path.empty() ? '3' : (explicit_limit ? '2' : '1');
+  const auto version=quorum.archive_window_ms ? '5' : quorum.cluster_id ? '4' :
+      !snapshot.witness_path.empty() ? '3' : (explicit_limit ? '2' : '1');
   WriterRetirementImage image{'G','2','W',static_cast<std::uint8_t>(version)};
   std::copy(hash.begin(),hash.end(),image.begin()+8);
   return image;
@@ -567,6 +573,9 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_process_read_bytes.store(0,std::memory_order_relaxed);
   gro2_process_cpu_ns.store(0,std::memory_order_relaxed);
   gro2_quorum_transactions.store(0,std::memory_order_relaxed);
+  gro2_tiered_checks.store(0,std::memory_order_relaxed);
+  gro2_audit_runs.store(0,std::memory_order_relaxed);
+  gro2_audit_payload_bytes.store(0,std::memory_order_relaxed);
   gro2_read_metrics_enabled.store(true,std::memory_order_relaxed);
 }
 
@@ -600,7 +609,10 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_plan_misses.load(std::memory_order_relaxed),
           gro2_token_misses.load(std::memory_order_relaxed),
           gro2_active_ready_reads.load(std::memory_order_relaxed),
-          gro2_historical_ready_reads.load(std::memory_order_relaxed)};
+          gro2_historical_ready_reads.load(std::memory_order_relaxed),
+          gro2_tiered_checks.load(std::memory_order_relaxed),
+          gro2_audit_runs.load(std::memory_order_relaxed),
+          gro2_audit_payload_bytes.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -656,6 +668,9 @@ void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
     gro2_token_misses.fetch_add(reads.token_misses,order);
     gro2_active_ready_reads.fetch_add(reads.active_ready_reads,order);
     gro2_historical_ready_reads.fetch_add(reads.historical_ready_reads,order);
+    gro2_tiered_checks.fetch_add(reads.tiered_checks,order);
+    gro2_audit_runs.fetch_add(reads.audit_runs,order);
+    gro2_audit_payload_bytes.fetch_add(reads.audit_payload_bytes,order);
     gro2_process_requests.fetch_add(reads.process_requests,order);
     gro2_process_ipc_bytes.fetch_add(reads.process_ipc_bytes,order);
     gro2_process_read_bytes.fetch_add(reads.process_read_bytes,order);
@@ -891,6 +906,13 @@ class Gro2StorageWitnessV1 {
   const pid_t owner_{::getpid()};
   ScopedDescriptor file_;
   std::function<bool(const Gro2ContinuationCutV1&)> verify_selected_;
+  std::chrono::steady_clock::time_point archive_deadline_{};
+  bool can_advance() noexcept {
+    if (archive_deadline_==std::chrono::steady_clock::time_point{} ||
+        std::chrono::steady_clock::now()<archive_deadline_) return true;
+    quarantine();
+    return false;
+  }
   bool failed_{true};
 
   std::optional<Image> image(const Digest& tip,std::uint64_t generation,
@@ -937,7 +959,7 @@ class Gro2StorageWitnessV1 {
 #endif
     if (quorum_) {
       const auto change=generation==generation_ ? Head::Change::Append : Head::Change::Rotate;
-      if (!quorum_->commit(change,bytes_,*next)) return false;
+      if (!can_advance() || !quorum_->commit(change,bytes_,*next)) return false;
       // Read back an append before retain_current_cut's final full scan.
       // Rotation checks the new head after installing its successor.
       if (change==Head::Change::Append && !quorum_->current()) return false;
@@ -980,11 +1002,17 @@ public:
   std::uint64_t transactions() const noexcept {
     return quorum_ ? quorum_->transactions() : 0;
   }
+  void audit_until(std::chrono::steady_clock::time_point deadline) noexcept {
+    archive_deadline_=deadline;
+  }
   bool prepare(Head::Change action,std::span<const std::uint8_t> frame) noexcept {
     if (!quorum_) return true;
-    if (current() && quorum_->prepare(action,frame)) return true;
+    if (current() && can_advance() && quorum_->prepare(action,frame) && can_advance()) return true;
     failed_=true;
     return false;
+  }
+  void block_reopen() noexcept {
+    if (quorum_) quorum_->block_reopen();
   }
   void quarantine() noexcept {
     if (quorum_) {
@@ -1039,6 +1067,10 @@ struct Gro2WalV1::ActiveContinuation {
   // Writer-local scratch, reused only during serialized live validation.
   // A successful read must overwrite every byte before any comparison.
   mutable std::vector<std::uint8_t> scratch{};
+  // Private to this generation and this writer. A rotation transfers the
+  // fully verified identity indexes but never transfers this observation.
+  std::optional<HistoryCustody> audited{};
+  bool tiered{};
 #ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
   // Expected active bytes only. The next generation starts with a new
   // accumulator even if it acquires the previous writer's business indexes.
@@ -1836,6 +1868,57 @@ void Gro2WalV1::open_continuation(const Gro2WriterRetirementV1& retirement,
   recover(cutoff,index);
 }
 
+void Gro2WalV1::block_archive_reopen() noexcept {
+  if (witness_) witness_->block_reopen();
+}
+
+void Gro2WalV1::quarantine_archive() noexcept {
+  if (witness_) witness_->quarantine();
+  status_=Gro2WalStatusV1::IoError;
+}
+
+bool Gro2WalV1::audit_archive(std::uint64_t generation,std::uint64_t& payload,
+    std::chrono::steady_clock::time_point deadline) {
+  if (!continuation_ || !witness_ || status_!=Gro2WalStatusV1::Ready) return false;
+  auto& active=*continuation_;
+  const auto& snapshot=active.retirement.snapshot;
+  active.tiered=false;
+  if (!snapshot.quorum.archive_window_ms || active.sealed.size()!=generation ||
+      !snapshot.archive.packed_bytes || snapshot.continuation_bytes) return false;
+  // No valid logical frame has this offset. Reuse the full two-copy and
+  // seal-chain verifier and retain its file identities only after all checks.
+  HistoricalFrameCapture audit{UINT64_MAX};
+  const auto cut=continuation_cut_image();
+  if (!cut || !witness_->matches(*cut) || !verify_bytes(nullptr,false,&audit) ||
+      audit.found || audit.custody.files.empty() || !witness_->matches(*cut))
+    return false;
+  // Only the caller can publish an idle audit fault, under the parent fence.
+  active.audited=std::move(audit.custody);
+  witness_->audit_until(deadline);
+  payload=2*snapshot.archive.packed_bytes+active.base-snapshot.archive.source.byte_cut;
+  return true;
+}
+
+bool Gro2WalV1::select_archive_check(std::uint64_t generation,
+    std::uint64_t plan,bool allow_tiered) noexcept {
+  if (!continuation_ || !witness_ || status_!=Gro2WalStatusV1::Ready) return false;
+  auto& active=*continuation_;
+  active.tiered=false;
+  if (!active.audited || generation!=active.sealed.size() ||
+      !active.retirement.snapshot.quorum.archive_window_ms) return false;
+  if (!allow_tiered) return true;
+  // The whole plan/token index came from canonical replay or verified live
+  // rotation. Only this writer advances it, and a failed advance stops it.
+  // Never infer absence from a cache limited to the current segment.
+  const auto cut=continuation_cut_image();
+  if (!cut || !witness_->matches(*cut) ||
+      entries_.size()!=ready_risk_tokens_.size()+appended_risk_tokens_.size())
+    return false;
+  const auto found=entries_.find(plan);
+  active.tiered=found==entries_.end() || found->second.ready_offset>=active.base;
+  return true;
+}
+
 bool Gro2WalV1::continuation_history_matches(bool sealing,
     HistoricalFrameCapture* historical) const {
   const auto& active=*continuation_;
@@ -1854,6 +1937,16 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
            retirement_marker_matches(directory.get(),active_name,parent,
                active.marker,active.activation_image,remember);
   };
+  // Active bytes, the live witness and the exact cut are still observed on
+  // this request. Stamps here can revoke a prior audit but never establish it.
+  if (active.tiered && !historical && !sealing) {
+    if (!active.audited || !markers_match(nullptr) || !active.audited->matches())
+      return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    count_lookup(gro2_tiered_checks);
+#endif
+    return true;
+  }
   // Part bytes have already matched the locked source or the sealed digest.
   const auto capture_part=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
     std::optional<std::vector<std::uint8_t>> expanded;

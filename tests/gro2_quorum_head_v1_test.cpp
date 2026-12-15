@@ -320,6 +320,14 @@ int main() {
   Digest probe{};
   if (!runtime::plugin_sha256_bytes_v1(ems::Gro2FrameV1{},probe)) return 77;
   assert(Head::valid(config) && !Head::valid({}));
+  auto tiered=config;
+  tiered.archive_window_ms=5000;
+  assert(Head::valid(tiered));
+  tiered.archive_window_ms=5001;
+  assert(!Head::valid(tiered));
+  tiered.archive_window_ms=5000;
+  tiered.cluster_id=0;
+  assert(!Head::valid(tiered));
   const History h;
   invalid_initialization(h);
   provisioning_and_replay(h);

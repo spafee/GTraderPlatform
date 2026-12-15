@@ -1,6 +1,12 @@
 #include <gtrader/execution_projection/partition_storage_owner_v1.hpp>
+#include <gtrader/execution_projection/grc2_commit_gate_v1.hpp>
 #include <gtrader/execution_flow/source_manifest.hpp>
+#include <gtrader/gateway_sim/async_simulated_gateway_v1.hpp>
+#include <gtrader/market_reference/durable_market_reference_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/strategy_sim/durable_quote_decision_v1.hpp>
 #include <gtrader/trading_sim/async_risk_oms_journal_v1.hpp>
+#include <gtrader/trading_sim/commit_gate_v1.hpp>
 #include <gtrader/trading_sim/grc2_source_witness_v1.hpp>
 
 #ifdef NDEBUG
@@ -13,6 +19,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <new>
+#include <semaphore>
 #include <thread>
 #include <unistd.h>
 
@@ -51,6 +58,167 @@ trading_sim::Grc2RecordV1 record(
   value.prospective_token=601;
   return value;
 }
+
+// Stop the actual storage worker between writing Unknown and its fsync.
+// Only the owner can release it, so waiting for storage on the owner would
+// trip the watchdog even if the filesystem happened to be fast.
+struct BlockedUnknown {
+  const std::thread::id owner=std::this_thread::get_id();
+  std::binary_semaphore entered{0},resume{0};
+  static ssize_t write_frame(void* context,int fd,const void* data,std::size_t size) noexcept {
+    auto& self=*static_cast<BlockedUnknown*>(context);
+    assert(std::this_thread::get_id()!=self.owner && !runtime::HotPathIoScopeV1::active());
+    const auto written=::write(fd,data,size);
+    if (written==static_cast<ssize_t>(size) && size==ems::Gro2FrameV1{}.size()) {
+      const auto frame=ems::decode_gro2({static_cast<const std::uint8_t*>(data),size});
+      assert(frame);
+      if (frame->kind==ems::Gro2KindV1::Unknown) {
+        self.entered.release();
+        assert(self.resume.try_acquire_for(std::chrono::seconds(5)));
+      }
+    }
+    return written;
+  }
+};
+
+void verify_blocked_unknown(const std::filesystem::path& dir) {
+  using namespace execution_projection;
+  using Submit=PartitionStorageSubmitStatusV1;
+  using Done=PartitionStorageCompletionStatusV1;
+  constexpr std::uint64_t plan=86,session=31;
+  assert(std::filesystem::create_directory(dir));
+  const execution::IngressStreamV1 stream{1,90,7,42};
+  execution::IngressFileIdentityV1 file{};
+  execution_flow::DurableIngressSourceRegistry registry(dir/"sources.gts");
+  {
+    execution::ExecutionIngressJournal ingress(dir/"fills.gtw",stream);
+    assert(ingress.healthy() && registry.register_source(ingress));
+    file=*ingress.file_identity();
+    assert(execution_flow::DurableSourceManifestV1::publish(
+        dir/"sources.gtm",1,registry,{stream}));
+  }
+  const auto manifest=execution_flow::DurableSourceManifestV1::recover(dir/"sources.gtm");
+  assert(manifest && manifest->matches(registry));
+  trading_sim::PreallocatedRiskOmsV1 state(1,1,3,3,5,601,2,1);
+  assert(state.preload_limit({1,10,99},4) &&
+         state.preload_order({1,902,1,10,7,99,8,contracts::Side::Buy}) && state.seal());
+  const auto fingerprint=state.preload_fingerprint(7,11);
+  assert(fingerprint);
+  trading_sim::AsyncRiskOmsJournalWorkerV1 old(dir/"old.grc1",{7,11,*fingerprint},2,2,4);
+  assert(old.start()==trading_sim::Grc1WorkerStartStatusV1::Ready && old.bind_owner());
+  trading_sim::CommitGateV1 prior(state,trading_sim::make_grc1_worker_port(old),7,11);
+  assert(prior.initialize()==trading_sim::CommitGateInitStatusV1::Ready);
+  const auto frozen=prior.freeze_for_causal();
+  assert(frozen);
+  old.stop();
+  const trading_sim::Grc2JournalBindingV1 binding{
+      {7,11,*fingerprint},*frozen,{stream,file,0,0,0},authority(*manifest,registry)};
+  PartitionStorageConfigV1 config{
+      dir/"fills.gtw",dir/"old.grc1",dir/"new.grc2",dir/"anchor.gra2",binding,1,2,4};
+  ems::GatewayClaimQueueV1 claims(1);
+  trading_sim::RiskOmsCommandV1 command{};
+  {
+    const strategy_sim::QuoteSourceV1 feed{1,20,3,7};
+    const strategy_sim::StrategyIntentConfigV1 strategy{
+        feed,10,300,7,99,contracts::Side::Buy,100,4,99,10,10};
+    const contracts::MarketReferenceV1 market{
+        {1,1,"USD",2},{2,1,"America/New_York"},
+        {1,10,300,1},{7,99,1,1,2,{1,2},{1,0},{100,0}}};
+    market_reference::DurableMarketReferenceV1 reference(dir/"reference.grf");
+    assert(reference.publish(1,market)==market_reference::ReferencePublishStatusV1::Published);
+    const auto cut=reference.current();
+    assert(cut);
+    strategy_sim::DurableQuoteDecisionV1 decisions(dir/"decision.gqd",strategy,
+        dir/"reference.grf",strategy_sim::DecisionJournalOpenModeV1::CreateNew,cut);
+    const strategy_sim::NormalizedTopOfBookV1 quote{
+        feed,1,7,99,100,101,{2,1,20241128},98,99,2,4};
+    const auto candidate=decisions.evaluate(quote,105);
+    assert(candidate.intent);
+    command={1,11,*candidate.intent,902,1,802};
+    config.route=PartitionRouteWiringV1{dir/"routes.gro2",dir/"decision.gqd",strategy,
+        dir/"reference.grf",*cut,&claims};
+  }
+  BlockedUnknown stall;
+  config.hooks.route_write_context=&stall;
+  config.hooks.route_write=BlockedUnknown::write_frame;
+  std::atomic<bool> pause_pop{true};
+  gateway_sim::AsyncSimulatedGatewayV1 gateway(claims,1,&pause_pop,nullptr,nullptr,session);
+  assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+         gateway.bind_response_owner());
+  AsyncPartitionStorageOwnerV1 storage(config,registry,*manifest);
+  assert(storage.start()==PartitionStorageStartStatusV1::Ready && storage.bind_owner());
+  AppliedIngressProjectionV1 projection(state,stream,file);
+  Grc2CommitGateV1 gate(state,projection,storage,binding,*frozen);
+  assert(gate.initialize()==Grc2GateInitStatusV1::Ready);
+  const auto take=[&](Done status) {
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    for (;;) {
+      if (auto done=storage.try_poll()) {
+        assert(done->status==status);
+        return *done;
+      }
+      assert(std::chrono::steady_clock::now()<deadline);
+      std::this_thread::yield();
+    }
+  };
+  assert(storage.try_submit_non_economic({701,1,7,90,1,plan,0,1})==Submit::Accepted);
+  const auto initial=take(Done::IngressNoEconomic);
+  assert(initial.resolved);
+  const auto applied=projection.apply(*initial.resolved);
+  assert(applied.cut && gate.submit(command,applied.cut).status==
+         Grc2GateSubmitStatusV1::TransportAccepted);
+  const auto admitted=gate.on_completion(take(Done::CausalDurable));
+  assert(admitted.route_permit);
+  const auto& permit=*admitted.route_permit;
+  assert(storage.try_submit_route_ready(plan,permit,0,session)==Submit::Accepted);
+  assert(take(Done::RouteReady).request_id==plan);
+  const auto claim=[&] { return storage.try_submit_route_claim(plan,permit,0,session); };
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(claim()==Submit::Accepted);
+  }
+  assert(stall.entered.try_acquire_for(std::chrono::seconds(5)));
+
+  // Admit the next source event while Unknown is in flight. That fills
+  // the one-slot ring, so a duplicate claim must receive backpressure.
+  // A paused consumer keeps any premature publication visible in pending().
+  const runtime::EventEnvelopeV1 next{702,1,7,90,2,plan,0,1};
+  const auto prior_allocations=allocation_count;
+  count_allocation=true;
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(storage.try_submit_non_economic(next)==Submit::Accepted);
+    assert(claim()==Submit::Backpressure);
+    const auto depth=storage.queue_snapshot();
+    assert(depth.requests==1 && !depth.completions && !depth.faulted);
+    for (unsigned i=0;i<64;++i) {
+      // A pre-trade hold does not establish a position or grant another send.
+      const auto result=gate.query_position({1,10,99},applied.cut);
+      assert(result.status==Grc2PositionQueryStatusV1::UnknownPosition && !result.snapshot);
+      const auto replay=gate.submit(command,applied.cut);
+      assert(replay.status==Grc2GateSubmitStatusV1::Replay && replay.replay_reservation &&
+             replay.replay_reservation->grc2_sequence==1 &&
+             replay.replay_reservation->hold.lots==4 && state.reserved_lots({1,10,99})==4);
+      assert(!storage.try_poll() && claims.pending()==0 && !gateway.try_poll());
+    }
+  }
+  count_allocation=false;
+  assert(allocation_count==prior_allocations);
+  stall.resume.release();
+  assert(take(Done::RouteClaimed).request_id==plan);
+  const auto resumed=take(Done::IngressNoEconomic);
+  assert(resumed.request_id==next.event_id && resumed.resolved && !storage.faulted());
+  const auto updated=projection.apply(*resumed.resolved);
+  assert(updated.cut && updated.cut->source.prefix.sequence==2);
+  assert(claim()==Submit::Accepted);
+  assert(take(Done::RouteAlreadyUnknown).request_id==plan && claims.pending()==1);
+  storage.stop();
+  gateway.stop();
+  const auto response=gateway.try_poll();
+  assert(response && response->plan.plan_id==plan &&
+         response->plan.risk_token==permit.admission().token &&
+         !gateway.try_poll() && !claims.pending() && storage.unresolved().empty());
+}
 }
 void* operator new(std::size_t size) {
   if (count_allocation) ++allocation_count;
@@ -63,6 +231,7 @@ int main() {
   char name[]="/tmp/gtrader-partition-owner-XXXXXX";
   assert(::mkdtemp(name));
   const std::filesystem::path dir(name);
+  verify_blocked_unknown(dir/"blocked");
   const auto ingress_path=dir/"fills.gtw";
   const auto grc1_path=dir/"old.grc1";
   const auto grc2_path=dir/"new.grc2";

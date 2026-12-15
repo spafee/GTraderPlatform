@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -31,6 +32,8 @@ struct Gro2ReadMetricsV1 {
   std::uint64_t process_roundtrip_ns{},process_service_ns{},quorum_ns{};
   // Logical decisions, including retries. These count no physical bytes.
   std::uint64_t plan_misses{},token_misses{},active_ready_reads{},historical_ready_reads{};
+  // Scheduled archive payload reads are accounted separately from request I/O.
+  std::uint64_t tiered_checks{},audit_runs{},audit_payload_bytes{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
@@ -116,6 +119,8 @@ struct Gro2SegmentArchiveV1 {
 struct Gro2QuorumConfigV1 {
   std::uint64_t cluster_id{},port{};
   std::array<std::uint8_t,32> nonce{};
+  // Zero keeps G2W4. Only the five-second G2W5 offline experiment is defined.
+  std::uint64_t archive_window_ms{};
   bool operator==(const Gro2QuorumConfigV1&) const = default;
 };
 
@@ -212,6 +217,8 @@ public:
 
 // Storage mechanism only. Raw GRO2 records and state() carry no send
 // authority; the typed Outbox adapter must validate all external evidence.
+namespace detail { struct Gro2StorageWorkerV1; }
+
 class Gro2WalV1 {
   struct ActiveContinuation;
   struct RotationIndex;
@@ -300,6 +307,15 @@ class Gro2WalV1 {
     const std::filesystem::path& witness_path,Gro2QuorumConfigV1 quorum);
   // Offline assertions inspect replayed entries without changing the read API.
   friend struct Gro2SoakRecoveryAuditV1;
+  // Only the serialized child can open a bounded observation on its own
+  // recovered writer. Cold readers and raw WAL calls always verify everything.
+  friend struct detail::Gro2StorageWorkerV1;
+  [[nodiscard]] bool audit_archive(std::uint64_t generation,std::uint64_t& payload,
+      std::chrono::steady_clock::time_point deadline);
+  [[nodiscard]] bool select_archive_check(std::uint64_t generation,
+      std::uint64_t plan,bool allow_tiered) noexcept;
+  void block_archive_reopen() noexcept;
+  void quarantine_archive() noexcept;
   friend class Gro2ContinuationManifestV1;
 public:
   explicit Gro2WalV1(std::filesystem::path path,

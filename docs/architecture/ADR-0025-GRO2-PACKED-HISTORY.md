@@ -269,6 +269,43 @@ quorum transactions per pair. End-to-end times include quorum waits. Local
 read counters exclude internal etcd work. All previous throughput gates and
 full historical reads remain required.
 
+## G2W5 offline comparison
+
+A fresh, packed, witnessed quorum namespace can explicitly bind a 5000 ms
+archive audit window. The version marker and retirement digest bind this
+choice. G2W1 through G2W4 retain full validation. The default invocation
+above still runs G2W4. Add `--tiered` to the soak command to run G2W5
+in a separate empty directory. The fault lab exercises both policies.
+
+The worker reconstructs the complete plan and risk-token indexes on open.
+Only this writer advances them. The active generation retains a verified
+inventory of both packed copies, markers, sealed files and directory entries.
+Every ordinary lookup checks the live authority, cut, witness, active bytes,
+markers and retained file identities. A plan in an older segment requires
+full verification. Missing keys rely on the complete indexes. Cold start,
+rotation, explicit evidence reads and patrols verify the full history.
+Inventory checks still scale with file count. Losing the verified generation
+stops the writer.
+
+The same serialized worker schedules full patrols between requests and on
+idle polls, approximately once per second. Each successful scan expires
+five seconds after its start, measured by the same host monotonic clock.
+A late scan cannot renew an expired observation. The reply checksum covers
+the expiry. The supervisor checks freshness and connection state at handoff.
+A failed autonomous scan first tries to record an immutable `/review`
+notice blocking future opens, then shuts down RPC, waits for the publication
+fence and attempts the namespace veto. This order wakes a publisher waiting
+for a reply. A lost notice and an unconfirmed veto require offline review.
+A worker failure before any independent record survives cannot itself prove
+a durable fault.
+
+Request byte counts exclude autonomous patrols. Separate counters report
+completed patrols and their packed and sealed payload bytes. Patrol totals
+are collected on the next successful reply. They exclude metadata, active
+bytes, bootstrap and the final cold audit. A scan can delay the next RPC.
+This experiment cannot establish a production detection window or a
+bounded restart time. See [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md).
+
 ## Migration and rollback
 
 Use fresh paths under exclusive custody. Persist a blocking marker and

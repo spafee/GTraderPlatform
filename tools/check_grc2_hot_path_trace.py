@@ -117,7 +117,7 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
     return len(completed)
 
 
-def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None):
+def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, memory=False):
     strace = shutil.which("strace")
     if not strace:
         raise TraceViolation("strace is required; no trace was run")
@@ -138,9 +138,12 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None):
         scheduled = scheduled or hosted or group_owner is not None
         command = [
             strace, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-            "-e", "trace=%file,%desc,futex" if scheduled else "trace=%file,%desc",
+            "-e", "trace=%file,%desc,futex,%network,%memory" if memory else
+            "trace=%file,%desc,futex" if scheduled else "trace=%file,%desc",
             str(binary),
         ]
+        if memory:
+            command.append("owner-loop-memory-sidecar")
         if scheduled:
             command.insert(1, "-yy")
             if group_owner is not None:
@@ -156,6 +159,7 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None):
                 f"fixture/strace exited {result.returncode}: {result.stderr[-1000:]}"
             )
         return check_trace_files(sorted(prefix.parent.glob("trace.*")),
+                                 expected_windows=("memory_execution",) if memory else EXPECTED_WINDOWS,
                                  scheduled=scheduled, group_owner=group_owner)
 
 
@@ -164,13 +168,14 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--inject", action="store_true")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--memory", action="store_true")
     mode.add_argument("--scheduled", action="store_true")
     mode.add_argument("--hosted", action="store_true")
     mode.add_argument("--group-owner", choices=GROUP_WINDOWS)
     args = parser.parse_args()
     try:
         windows = run_trace(args.binary, args.inject, args.scheduled, args.hosted,
-                            args.group_owner)
+                            args.group_owner, args.memory)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1

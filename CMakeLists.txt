@@ -64,8 +64,39 @@ endif()
 add_subdirectory(examples/remote_fencing_sim)
 
 target_link_libraries(gtrader_fencing_sim PUBLIC GTraderRuntime::runtime)
-add_library(gtrader_trading_sim STATIC
+# The quote-to-fill target has no dependency on a storage adapter. Keep
+# all callers, including the retained reference path, on the same kernels.
+add_library(gtrader_memory_execution_sim STATIC
+  applications/strategy_sim/src/in_memory_quote_evaluator_v1.cpp
+  applications/strategy_sim/src/quote_message_v1.cpp
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
+  applications/gateway_sim/src/simulated_fill_v1.cpp
+  applications/execution_projection/src/in_memory_execution_v1.cpp)
+target_link_libraries(gtrader_memory_execution_sim PUBLIC
+  GTraderRuntime::runtime Threads::Threads)
+target_include_directories(gtrader_memory_execution_sim PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
+foreach(domain IN ITEMS execution_projection strategy_sim trading_sim gateway_sim
+    execution_ingress execution_facts ems oms risk)
+  target_include_directories(gtrader_memory_execution_sim PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/applications/${domain}/include")
+endforeach()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_memory_execution_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+if(BUILD_TESTING)
+  add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
+  target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
+  add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)
+  add_test(NAME in_memory_execution_dependencies_v1
+    COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+      "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
+      "-DPROGRAM=$<TARGET_FILE:gtrader_in_memory_execution_v1_test>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/in_memory_execution_dependencies.cmake")
+endif()
+
+add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
   applications/trading_sim/src/async_risk_oms_journal_worker_v1.cpp
   applications/trading_sim/src/grc2_causal_frame_v1.cpp
@@ -81,6 +112,7 @@ target_include_directories(gtrader_trading_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_ingress/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_flow/include")
 target_link_libraries(gtrader_trading_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_contracts Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_trading_sim PRIVATE
@@ -274,6 +306,7 @@ add_library(gtrader_gateway_sim STATIC
 target_include_directories(gtrader_gateway_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/gateway_sim/include")
 target_link_libraries(gtrader_gateway_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_ems_sim gtrader_execution_ingress)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_gateway_sim PRIVATE
@@ -294,6 +327,7 @@ add_library(gtrader_execution_projection_sim STATIC
 target_include_directories(gtrader_execution_projection_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/execution_projection/include")
 target_link_libraries(gtrader_execution_projection_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_gateway_sim gtrader_execution_ingress gtrader_execution_flow
   gtrader_trading_sim)
 if(BUILD_TESTING)
@@ -321,7 +355,6 @@ target_link_libraries(gtrader_source_retirement_sim PUBLIC
   gtrader_gateway_sim gtrader_position_projection gtrader_risk_sim)
 add_library(gtrader_strategy_sim STATIC
   applications/strategy_sim/src/quote_intent_v1.cpp
-  applications/strategy_sim/src/quote_message_v1.cpp
   applications/strategy_sim/src/quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/common_quote_signal_plugin_v1.cpp
   applications/strategy_sim/src/durable_common_plugin_decision_v1.cpp
@@ -333,6 +366,7 @@ add_library(gtrader_strategy_sim STATIC
 target_include_directories(gtrader_strategy_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
 target_link_libraries(gtrader_strategy_sim PUBLIC
+  gtrader_memory_execution_sim
   gtrader_contracts gtrader_market_reference
   PRIVATE ${CMAKE_DL_LIBS})
 if(GTRADER_PLUGIN_SHA256_AVAILABLE)
@@ -467,6 +501,8 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME owner_causal_execution_loop_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop)
+  add_test(NAME in_memory_execution_comparison_v1
+    COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-memory-sidecar)
   add_test(NAME owner_causal_execution_loop_batched_v1
     COMMAND gtrader_grc2_route_outbox_v1_test owner-loop-batched)
   add_test(NAME trading_application_host_cross_domain_v1
@@ -1392,6 +1428,7 @@ if(BUILD_TESTING)
   target_include_directories(gtrader_strategy_small_capacity PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/applications/strategy_sim/include")
   target_link_libraries(gtrader_strategy_small_capacity PUBLIC
+    gtrader_memory_execution_sim
     gtrader_contracts gtrader_market_reference)
   target_compile_definitions(gtrader_strategy_small_capacity PRIVATE
     GTRADER_GQD_MAX_BYTES=552)

@@ -1,5 +1,6 @@
 #include <gtrader/ems/gro2_process_store_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 
 #include <algorithm>
@@ -73,7 +74,7 @@ struct Request {
 };
 struct Reply {
   Digest request{};
-  Word status{},generation{},ready_offset{},unknown_offset{};
+  Word status{},generation{},ready_offset{},unknown_offset{},audit_expiry_ns{};
   Cut cut{};
   Gro2FrameV1 ready{},unknown{};
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
@@ -262,10 +263,20 @@ std::optional<Gro2RecordV1> record(const Gro2FrameV1& bytes,Word id,Gro2KindV1 k
   return decoded;
 }
 
-struct Worker {
+// Parent and worker share the host monotonic clock. The checksum covers
+// the expiry as well as the generation and committed cut.
+Word clock_ns(Clock::time_point at) noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+}
+} // namespace
+
+struct detail::Gro2StorageWorkerV1 {
   Gro2ContinuationManifestV1& manifest;
   const std::filesystem::path& manifest_path;
   bool guarded;
+  Word window_ms;
+  Clock::time_point expires{},next_audit{};
+  Word audits{},audited_bytes{};
   std::optional<Gro2ContinuationCutStoreV1> store{};
   std::optional<Gro2WalV1> wal{};
   Word generation{},sync_ns{};
@@ -309,12 +320,54 @@ struct Worker {
     ++generation;
     return true;
   }
-  bool retained(Reply& reply) const {
+  bool timely() {
+    if (!window_ms || Clock::now()<expires) return true;
+    wal->quarantine_archive();
+    return false;
+  }
+
+  // Schedule complete scans independently of the request rate. There is
+  // one serialized storage owner, including while the client is idle. A
+  // stale or incomplete scan cannot renew an expired generation.
+  bool audit(bool fresh_generation=false) {
+    if (!window_ms) return true;
+    const auto start=Clock::now();
+    if (!fresh_generation && start<next_audit && start<expires) return true;
+    const auto deadline=start+std::chrono::milliseconds(window_ms);
+    Word payload{};
+    if (!guarded || (!fresh_generation && start>=expires) ||
+        !wal->audit_archive(generation,payload,deadline) ||
+        (!fresh_generation && Clock::now()>=expires) || Clock::now()>=deadline) {
+      // The last Plan may still be under the parent's publication fence.
+      // Closing the RPC channel first wakes a parent waiting for this worker.
+      // A fresh generation is always installed inside a synchronous request.
+      if (!fresh_generation) {
+        // Register the need for offline review before disconnecting. A
+        // crash waiting for the fence must not make an acknowledged
+        // notice disappear on reopen. Lost replies still require review.
+        wal->block_archive_reopen();
+        ::shutdown(channel,SHUT_RDWR);
+        const runtime::RetirementPublicationFenceV1 publication;
+        wal->quarantine_archive();
+      } else wal->quarantine_archive();
+      return false;
+    }
+    expires=deadline;
+    next_audit=start+std::chrono::milliseconds(window_ms/5);
+    if (!fresh_generation) {
+      ++audits;
+      audited_bytes+=payload;
+    }
+    return true;
+  }
+
+  bool retained(Reply& reply) {
     const auto latest=store->latest();
     if (!latest || !manifest.witness_matches(*latest)) return false;
     reply.cut=*latest;
     reply.generation=generation;
-    return true;
+    if (window_ms) reply.audit_expiry_ns=clock_ns(expires);
+    return timely();
   }
   bool execute(const Request& q,Reply& r) {
     switch (static_cast<Op>(q.operation)) {
@@ -374,14 +427,14 @@ struct Worker {
     Reply last{};
     last.request=boot.checksum;
     if (!open() || (guarded && (!manifest.quorum_current() || !wal->healthy())) ||
-        !retained(last) || !owned() ||
+        !audit(true) || !retained(last) || !owned() ||
         !send_packet(channel,last,Clock::now()+timeout)) return false;
     for (Word seq=1;seq!=0;++seq) {
-      // An idle worker never initiates storage operations.
+      // G2W5 continues archive patrols even without incoming requests.
       for (;;) {
-        if (!owned()) return false;
+        if (!owned() || !audit()) return false;
         pollfd pending{channel,POLLIN,0};
-        const int rc=::poll(&pending,1,1000);
+        const int rc=::poll(&pending,1,window_ms ? 100 : 1000);
         if (!rc || (rc<0 && errno==EINTR)) continue;
         if (rc<0 || !(pending.revents&POLLIN)) return false;
         break;
@@ -389,7 +442,7 @@ struct Worker {
       Request request{};
       if (!read_packet(channel,request,Clock::now()+timeout)) return false;
       if (!owned() || request.session!=session || request.sequence!=seq ||
-          request.previous!=last.checksum) return false;
+          request.previous!=last.checksum || !audit()) return false;
       Reply result{};
       result.request=request.checksum;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
@@ -405,9 +458,18 @@ struct Worker {
       const auto op=static_cast<Op>(request.operation);
       const bool mutation=op==Op::Ready || op==Op::Unknown || op==Op::Rotate;
       if (guarded && !mutation && !manifest.quorum_current()) return false;
+      const bool eligible=op==Op::Healthy || op==Op::Plan || op==Op::Ready || op==Op::Unknown;
+      if (window_ms && (!timely() ||
+          !wal->select_archive_check(generation,request.key,eligible))) return false;
       if (!execute(request,result)) return false;
+      if (window_ms) {
+        if (!timely()) return false;
+        if (op==Op::Rotate) {
+          if (!audit(true)) return false;
+        } else if (!wal->select_archive_check(generation,0,false)) return false;
+      }
       // Successful appends already observed the new authority and then
-      // verified every local byte in retain_current_cut(). A replay, refusal
+      // verified the required bytes in retain_current_cut(). A replay, refusal
       // or rotation cannot rely on that append-only postcondition.
       const bool appended=(op==Op::Ready && result.status==static_cast<Word>(Ready::Appended)) ||
           (op==Op::Unknown && result.status==static_cast<Word>(Unknown::Appended));
@@ -421,6 +483,9 @@ struct Worker {
       reads.process_service_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
           Clock::now()-service_start).count();
       reads.process_requests=1;
+      reads.audit_runs=audits;
+      reads.audit_payload_bytes=audited_bytes;
+      audits=audited_bytes=0;
       if (reads.quorum_transactions!=manifest.quorum_transactions()-prior)
         ++result.writes.measurement_errors;
       reads.process_ipc_bytes=sizeof(request)+sizeof(result);
@@ -446,6 +511,7 @@ struct Worker {
   }
 };
 
+namespace {
 bool advances(const Reply& before,const Reply& after,Op op) noexcept {
   const auto& a=before.cut;
   const auto& b=after.cut;
@@ -498,7 +564,7 @@ int run_gro2_storage_child_v1() noexcept {
     const auto path=receipt.path;
     Gro2ContinuationManifestV1 manifest(std::move(receipt),std::move(retirement),lease);
     ::close(lease);
-    Worker worker{manifest,path,boot.quorum_genesis!=0};
+    detail::Gro2StorageWorkerV1 worker{manifest,path,boot.quorum_genesis!=0,boot.quorum.archive_window_ms};
     return worker.serve(boot) ? 0 : 1;
   } catch (...) { return 1; }
 }
@@ -512,7 +578,12 @@ struct Gro2ProcessStoreV1::Client {
   std::filesystem::path source;
   Gro2PrefixCutV1 prefix{};
   Reply last{};
-  Word sequence{};
+  Word sequence{},window_ms{};
+  bool within_window(const Reply& r) const noexcept {
+    if (!window_ms) return !r.audit_expiry_ns;
+    const auto now=clock_ns(Clock::now());
+    return r.audit_expiry_ns>now && r.audit_expiry_ns-now<=window_ms*1000000;
+  }
   std::atomic_flag busy=ATOMIC_FLAG_INIT;
 
   ~Client() {
@@ -520,7 +591,9 @@ struct Gro2ProcessStoreV1::Client {
     if (::getpid()!=owner || child<=0) return;
     int status{};
     // Do not release the supervisor lease before the worker is gone.
-    for (int tries=0;tries<100;++tries) {
+    // A tiered worker may still be latching a disconnected audit fault.
+    const auto reap_deadline=Clock::now()+std::chrono::milliseconds(window_ms ? window_ms : 200);
+    while (Clock::now()<reap_deadline) {
       const auto rc=::waitpid(child,&status,WNOHANG);
       if (rc==child || (rc<0 && errno!=EINTR)) return;
       ::poll(nullptr,0,2);
@@ -547,6 +620,7 @@ struct Gro2ProcessStoreV1::Client {
         !encode(boot,retirement,m) ||
         ::getentropy(session.nonce.data(),session.nonce.size())!=0) return false;
     receipt=m;
+    window_ms=boot.quorum.archive_window_ms;
     source=retirement.snapshot.source_path;
     prefix=retirement.snapshot.archive.source;
     manifest.value=::open(m.path.c_str(),O_NOFOLLOW|O_CLOEXEC|O_RDWR|O_NONBLOCK);
@@ -577,7 +651,7 @@ struct Gro2ProcessStoreV1::Client {
     boot.session=session;
     const auto end=Clock::now()+timeout;
     return send_packet(socket.value,boot,end) && read_packet(socket.value,last,end) &&
-        last.request==boot.checksum && !last.status && current(end) &&
+        last.request==boot.checksum && !last.status && current(end) && within_window(last) &&
         last.cut.logical_base>=prefix.byte_cut && last.cut.active.byte_cut%frame_bytes==0 &&
         last.cut.active.byte_cut<=UINT64_MAX-last.cut.logical_base;
   }
@@ -592,7 +666,7 @@ struct Gro2ProcessStoreV1::Client {
     if (socket.value<0) return std::nullopt;
     Request q{session,last.checksum,++sequence,static_cast<Word>(op),key,frame};
     Reply r{};
-    const auto end=Clock::now()+timeout;
+    const auto end=Clock::now()+(window_ms ? std::chrono::milliseconds(window_ms) : timeout);
     if (!sequence || !identity(manifest.value,receipt)) {
       socket.reset();
       return std::nullopt;
@@ -604,7 +678,7 @@ struct Gro2ProcessStoreV1::Client {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     const auto roundtrip=Clock::now()-sent;
 #endif
-    if (!received || r.request!=q.checksum || !advances(last,r,op) || !current(end)) {
+    if (!received || r.request!=q.checksum || !advances(last,r,op) || !current(end) || !within_window(r)) {
       socket.reset();
       return std::nullopt;
     }
@@ -629,6 +703,13 @@ Gro2ProcessStoreV1::~Gro2ProcessStoreV1()=default;
 
 bool Gro2ProcessStoreV1::healthy() const noexcept {
   return client_ && client_->call(Op::Healthy).has_value();
+}
+bool Gro2ProcessStoreV1::publication_current() const noexcept {
+  if (!client_ || client_->owner!=::getpid()) return false;
+  if (!client_->window_ms) return true;
+  if (client_->socket.value<0 || runtime::HotPathIoScopeV1::active()) return false;
+  pollfd state{client_->socket.value,POLLIN,0};
+  return ::poll(&state,1,0)==0 && client_->within_window(client_->last);
 }
 bool Gro2ProcessStoreV1::retained() const noexcept {
   return client_ && client_->call(Op::Retained).has_value();

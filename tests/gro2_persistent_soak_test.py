@@ -6,10 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import gro2_persistent_soak
+import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
@@ -74,13 +76,13 @@ class OfferWindowTest(unittest.TestCase):
         self.assertEqual(gro2_persistent_soak.MAX_PACKED_HISTORY_PAIRS, 41_527)
         for fmt, limit in (("frames", 32_768), ("packed", 41_527), ("packed-varied", 41_527),
                            ("packed-varied-witness", 41_527), ("packed-varied-process", 41_527),
-                           ("packed-varied-quorum", 41_527)):
+                           ("packed-varied-quorum", 41_527), ("packed-varied-tiered", 41_527)):
             for count in (limit, limit + 1):
                 with self.subTest(fmt=fmt, count=count), tempfile.TemporaryDirectory() as out:
                     argv = ["soak", "--binary", sys.executable, "--output-dir", out,
                             "--durations", "1", "2", "--rate", "1",
                             "--history-format", fmt, "--history-pairs", str(count)]
-                    if fmt == "packed-varied-quorum":
+                    if fmt in ("packed-varied-quorum", "packed-varied-tiered"):
                         argv += ["--quorum-port", "65535", "--quorum-cluster-id", str(2**64 - 1)]
                     with (
                         mock.patch.object(sys, "argv", argv),
@@ -107,6 +109,8 @@ class OfferWindowTest(unittest.TestCase):
         invalid += [(quorum, port, "1") for port in ("0", "65536", "-1", "+1", "1_2", "1 ")]
         invalid += [(quorum, "1", cluster) for cluster in
                     ("0", "-1", "+1", "1_2", "0xff", "１", " 1", str(2**64))]
+        invalid += [("packed-varied-tiered", port, cluster)
+                    for fmt, port, cluster in invalid if fmt == quorum]
         with tempfile.TemporaryDirectory() as out:
             for fmt, port, cluster in invalid:
                 argv = ["soak", "--binary", sys.executable, "--output-dir", out,
@@ -144,6 +148,25 @@ class OfferWindowTest(unittest.TestCase):
             self.assertEqual(popen.call_args.args[0][1:], [
                 "owner-loop-soak", "1", "1", "1", "41527", "packed-varied-quorum", "1",
                 str(2**64 - 1)])
+
+    def test_tiered_quorum_soak_is_explicit_and_keeps_the_same_gate(self):
+        with tempfile.TemporaryDirectory() as out:
+            argv = ["--etcd-dir", out, "--build", out, "--output-dir", out]
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit):
+                gro2_quorum_lab.parse_args(argv + ["--tiered"])
+            self.assertIn("--tiered requires --soak", errors.getvalue())
+            # Exercise the lab's actual arguments without starting an etcd member.
+            cluster = SimpleNamespace(clients=["http://127.0.0.1:1234"], cluster=17,
+                                      root=Path(out), env={}, health=lambda: None)
+            for extra, expected in (([], "packed-varied-quorum"), (["--tiered"], "packed-varied-tiered")):
+                args = gro2_quorum_lab.parse_args(argv + ["--soak", *extra])
+                with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run:
+                    self.assertEqual(gro2_quorum_lab.Cluster.run(cluster, args), 1)
+                command = run.call_args.args[0]
+                self.assertIn("--require-on-time", command)
+                for key, value in (("--history-format", expected), ("--require-rolling-pps", "20"),
+                                   ("--quorum-port", "1234"), ("--quorum-cluster-id", "17")):
+                    self.assertEqual(command[command.index(key)+1], value)
 
     def test_checks_long_trial_and_floor_before_launching_either_process(self):
         with tempfile.TemporaryDirectory() as out:
@@ -192,6 +215,40 @@ class OfferWindowTest(unittest.TestCase):
 
 
 class HistoryLayersTest(unittest.TestCase):
+    def test_tiered_checks_separate_idle_audits_from_fresh_history_reads(self):
+        check = gro2_persistent_soak.validate_archive_reads
+        active = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 0)
+        active.update(gro2_bytes_read=700, gro2_archive_bytes_read=400,
+                      gro2_tiered_checks=2, gro2_historical_ready_reads=0,
+                      gro2_audit_runs=0, gro2_audit_payload_bytes=0)
+        check(active, 100, packed=True, tiered=True, rotations=0)
+        audited = dict(active, gro2_audit_runs=2, gro2_audit_payload_bytes=400)
+        check(audited, 100, packed=True, tiered=True, rotations=0)
+        scanned = dict(active, gro2_archive_compare_bytes=100, gro2_archive_compare_ns=1,
+                       gro2_archive_validation_ns=2)
+        check(scanned, 100, packed=True, tiered=True, rotations=1)
+        check(dict(scanned, gro2_historical_ready_reads=1), 100, packed=True,
+              tiered=True, rotations=0)
+        old = {k: v for k, v in scanned.items()
+               if not k.startswith("gro2_audit") and k != "gro2_tiered_checks"}
+        check(old, 100, packed=True, tiered=False, rotations=0)
+        check(dict(scanned, gro2_tiered_checks=0), 100, packed=True, tiered=False, rotations=0)
+        for row, enabled, rotations in (
+                (scanned, True, 0), (audited, True, 1), (dict(active, gro2_historical_ready_reads=1), True, 0),
+                (dict(active, gro2_archive_hash_ns=1, gro2_archive_validation_ns=1), True, 0),
+                (dict(scanned, gro2_archive_compare_bytes=99), True, 1),
+                (dict(audited, gro2_audit_payload_bytes=399), True, 0),
+                (dict(audited, gro2_audit_runs=0), True, 0),
+                (dict(active, gro2_tiered_checks=0), True, 0), (old, True, 0),
+                (dict(active, gro2_tiered_checks=0), False, 0), (scanned, False, 0)):
+            with self.subTest(row=row, enabled=enabled, rotations=rotations), self.assertRaises(RuntimeError):
+                check(row, 100, packed=True, tiered=enabled, rotations=rotations)
+        for key in ("gro2_audit_runs", "gro2_audit_payload_bytes", "gro2_tiered_checks",
+                    "gro2_historical_ready_reads"):
+            for bad in (None, False, -1, 1.5):
+                with self.subTest(key=key, bad=bad), self.assertRaises(RuntimeError):
+                    check(dict(active, **{key: bad}), 100, packed=True, tiered=True, rotations=0)
+
     def test_quorum_requires_positive_transaction_count_for_each_pair(self):
         check = gro2_persistent_soak.validate_quorum_metrics
         check({}, False)

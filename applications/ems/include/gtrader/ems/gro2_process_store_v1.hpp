@@ -25,6 +25,9 @@ public:
 
   [[nodiscard]] bool healthy() const noexcept;
   [[nodiscard]] bool retained() const noexcept;
+  // Only a final guard under the publication fence after a fresh Plan reply.
+  // A disconnected or expired audit denies handoff. This grants no authority.
+  [[nodiscard]] bool publication_current() const noexcept;
   [[nodiscard]] std::size_t generation() const noexcept;
   [[nodiscard]] pid_t process_id() const noexcept;
   [[nodiscard]] bool rotate();

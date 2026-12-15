@@ -1,7 +1,7 @@
 #pragma once
 
 #include <gtrader/oms/reservation_ledger.hpp>
-#include <gtrader/risk/quantity_risk_ledger_v1.hpp>
+#include <gtrader/risk/quantity_risk_types_v1.hpp>
 #include <gtrader/execution/fact_ledger.hpp>
 #include <gtrader/execution/correction_v2.hpp>
 
@@ -14,6 +14,7 @@
 
 namespace gtrader::execution_projection {
 class Grc2CommitGateV1;
+class InMemoryExecutionV1;
 class CausalRecoveryV1;
 }
 
@@ -128,6 +129,7 @@ public:
 class PreallocatedRiskOmsV1 {
   friend class CommitGateV1;
   friend class execution_projection::Grc2CommitGateV1;
+  friend class execution_projection::InMemoryExecutionV1;
   friend class execution_projection::CausalRecoveryV1;
   static constexpr std::uint32_t kRouteFrozen=1U<<31;
   struct LimitSlot {

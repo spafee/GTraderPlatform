@@ -1,10 +1,12 @@
 #include <gtrader/ems/gro2_process_store_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
+#include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <array>
 #include <cassert>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <sys/random.h>
 #include <csignal>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -62,9 +65,10 @@ public:
       assert(arm>=0 && ::close(arm)==0);
     }
   }
+  bool consumed() const { return !fs::exists(marker_); }
   ~Fault() {
     // Neither the test driver nor a different inode can satisfy this check.
-    assert(!fs::exists(marker_) && fs::remove(marker_.parent_path()));
+    assert(consumed() && fs::remove(marker_.parent_path()));
   }
 };
 } // namespace
@@ -412,7 +416,195 @@ void verify_uncertain_sync(const Fixture& f) {
   Store blocked(f.retirement,f.receipt);
   assert(!blocked.healthy() && !blocked.retained() && !blocked.capture_unknown(1));
 }
+
+// Independent namespaces, identical commands. Neither writer has a Gateway.
+void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  const auto fresh=[&](const char* name,std::uint64_t window) {
+    ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+    config.archive_window_ms=window;
+    assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+    return publish(root/name,config);
+  };
+  const auto full=fresh("full",0);
+  const auto tiered=fresh("tiered",5000);
+  assert(full.retirement.snapshot.quorum.nonce!=tiered.retirement.snapshot.quorum.nonce);
+  for (const auto* f:{&full,&tiered}) {
+    auto changed=f->retirement;
+    changed.snapshot.quorum.archive_window_ms=f==&full ? 5000 : 0;
+    Store wrong(changed,f->receipt);
+    assert(!wrong.healthy() && !wrong.retained());
+  }
+  {
+    auto local=tiered.retirement;
+    auto receipt=tiered.receipt;
+    local.snapshot.quorum={};
+    receipt.quorum_genesis=0;
+    Store downgraded(local,receipt);
+    assert(!downgraded.healthy() && !downgraded.retained());
+  }
+  for (const bool restart:{false,true}) {
+    Store baseline(full.retirement,full.receipt),candidate(tiered.retirement,tiered.receipt);
+    const auto both=[&](auto operation,auto expected) {
+      assert(operation(baseline)==expected);
+      assert(operation(candidate)==expected);
+    };
+    const auto lookup=[&](std::uint64_t id,Plan expected,bool archived) {
+      for (auto* store:{&baseline,&candidate}) {
+        auto observed=plan(99);
+        ems::reset_gro2_read_metrics_v1();
+        assert(store->read_plan(id,observed)==expected);
+        const auto reads=ems::gro2_read_metrics_v1();
+        assert(reads.process_requests==1 && reads.quorum_transactions>0);
+        assert((reads.archive_compare_bytes>0)==(store==&baseline || archived));
+        const auto wanted=plan(expected==Plan::Missing ? 99 : id);
+        assert(observed.kind==wanted.kind && observed.version==wanted.version &&
+               observed.fields==wanted.fields);
+      }
+    };
+    if (!restart) {
+      lookup(2,Plan::Missing,false);
+      lookup(1,Plan::Ready,true);
+      both([](Store& s){ return s.append_unknown_if_ready(plan(1)); },Unknown::Appended);
+      both([](Store& s){ return s.append_ready(plan(2)); },Ready::Appended);
+      lookup(2,Plan::Ready,false);
+      both([](Store& s){ return s.append_ready(plan(2)); },Ready::Replay);
+      auto conflict=plan(2);
+      ++conflict.fields[46];
+      both([&](Store& s){ return s.append_ready(conflict); },Ready::Conflict);
+      both([](Store& s){ return s.append_unknown_if_ready(plan(2)); },Unknown::SegmentFull);
+      both([](Store& s){ return s.rotate(); },true);
+      lookup(2,Plan::Ready,true);
+      both([](Store& s){ return s.append_unknown_if_ready(plan(2)); },Unknown::Appended);
+    }
+    both([](Store& s){ return s.generation(); },std::size_t{1});
+    lookup(3,Plan::Missing,false);
+    for (const auto id:{1ULL,2ULL}) {
+      lookup(id,Plan::Unknown,true);
+      auto reused=plan(3);
+      reused.fields[10]=plan(id).fields[10];
+      both([&](Store& s){ return s.append_ready(reused); },Ready::Conflict);
+      both([&](Store& s){ return s.append_ready(plan(id)); },Ready::AlreadyUnknown);
+      both([&](Store& s){ return s.append_unknown_if_ready(plan(id)); },Unknown::AlreadyUnknown);
+      const auto ready=plan(id);
+      ems::Gro2RecordV1 unknown;
+      unknown.kind=ems::Gro2KindV1::Unknown;
+      unknown.version=ready.version;
+      unknown.fields[0]=id;
+      for (auto* store:{&baseline,&candidate}) {
+        const auto proof=store->capture_unknown(id);
+        assert(proof && proof->ready_offset==(2*id-2)*frame_size &&
+               proof->unknown_offset==(2*id-1)*frame_size &&
+               proof->ready.kind==ready.kind && proof->ready.version==ready.version &&
+               proof->ready.fields==ready.fields && proof->unknown.kind==unknown.kind &&
+               proof->unknown.version==unknown.version && proof->unknown.fields==unknown.fields);
+      }
+    }
+    assert(fs::file_size(full.active(1))==frame_size && fs::file_size(tiered.active(1))==frame_size);
+  }
+
+  // A one-shot EIO on a cold replica must be discovered without any request.
+  // Once the worker latches the veto, even a clean reopen must stay offline.
+  using Manifest=ems::Gro2ContinuationManifestV1;
+  assert(Manifest::audit_quorum_v1(tiered.receipt,tiered.retirement));
+  {
+    Store store(tiered.retirement,tiered.receipt);
+    assert(store.healthy() && store.generation()==1);
+    // Simulate a parent paused after its last Plan reply under the handoff
+    // fence. An idle fault must disconnect first, then wait for that fence.
+    const gtrader::runtime::RetirementPublicationFenceV1 publication;
+    Fault fault(store.process_id(),tiered.retirement.snapshot.archive.path/"0.gro2","pread");
+    const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(8);
+    while (!fault.consumed() && std::chrono::steady_clock::now()<end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    while (store.publication_current() && std::chrono::steady_clock::now()<end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(fault.consumed() && !store.publication_current() && !store.healthy() &&
+           !store.retained());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    siginfo_t child{};
+    assert(::waitid(P_PID,static_cast<id_t>(store.process_id()),&child,
+                    WEXITED|WNOWAIT|WNOHANG)==0 && !child.si_pid);
+  }
+  {
+    Store cold(tiered.retirement,tiered.receipt);
+    assert(!cold.healthy() && !cold.retained() && !cold.capture_unknown(2));
+  }
+  assert(!Manifest::audit_quorum_v1(tiered.receipt,tiered.retirement));
+  assert(Manifest::audit_quorum_v1(full.receipt,full.retirement));
+
+  // Loss of the worker while waiting for the handoff fence must not let
+  // a transient EIO disappear on the next open.
+  const auto interrupted=fresh("idle-fault-before-veto",5000);
+  {
+    Store store(interrupted.retirement,interrupted.receipt);
+    assert(store.healthy() && store.publication_current());
+    const gtrader::runtime::RetirementPublicationFenceV1 publication;
+    Fault fault(store.process_id(),interrupted.retirement.snapshot.archive.path/"0.gro2","pread");
+    const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(4);
+    while (store.publication_current() && std::chrono::steady_clock::now()<end)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(fault.consumed() && !store.publication_current());
+    assert(::kill(store.process_id(),SIGKILL)==0);
+  }
+  assert(!Manifest::audit_quorum_v1(interrupted.receipt,interrupted.retirement));
+  {
+    Store cold(interrupted.retirement,interrupted.receipt);
+    assert(!cold.healthy());
+  }
+
+  // A stopped worker cannot renew a lease by running a late audit.
+  const auto overdue=fresh("expired",5000);
+  {
+    Store store(overdue.retirement,overdue.receipt);
+    assert(store.healthy());
+    const auto worker=store.process_id();
+    assert(worker>0 && ::kill(worker,SIGSTOP)==0);
+    int status{};
+    assert(::waitpid(worker,&status,WUNTRACED)==worker && WIFSTOPPED(status));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    assert(::kill(worker,SIGCONT)==0);
+    assert(store.append_ready(plan(2))==Ready::IoError && !store.healthy());
+    assert(!fs::file_size(overdue.active(0)));
+  }
+  assert(!Manifest::audit_quorum_v1(overdue.receipt,overdue.retirement));
+
+  // Neither a previously verified snapshot nor a fast negative lookup may
+  // hide a visible change to a sealed file, even before the next patrol.
+  const auto changed=fresh("changed",5000);
+  verify_rotation(changed);
+  {
+    Store store(changed.retirement,changed.receipt);
+    assert(store.healthy());
+    const auto sealed=changed.active(0);
+    const int fd=::open(sealed.c_str(),O_RDWR|O_CLOEXEC);
+    std::uint8_t byte{};
+    assert(fd>=0 && ::pread(fd,&byte,1,0)==1);
+    const auto flipped=static_cast<std::uint8_t>(byte^1U);
+    assert(::pwrite(fd,&flipped,1,0)==1 && ::fsync(fd)==0);
+    assert(store.append_ready(plan(4))==Ready::IoError && !store.healthy());
+    assert(!fs::file_size(changed.active(2)));
+    assert(::pwrite(fd,&byte,1,0)==1 && ::fsync(fd)==0 && ::close(fd)==0);
+  }
+  assert(!Manifest::audit_quorum_v1(changed.receipt,changed.retirement));
+
+  // Active byte faults after the witness sync must never wait for a patrol.
+  for (bool claim:{false,true}) {
+    const auto f=fresh(claim ? "active-unknown" : "active-ready",5000);
+    {
+      Store store(f.retirement,f.receipt);
+      assert(store.healthy());
+      if (claim) assert(store.append_ready(plan(2))==Ready::Appended);
+      Fault fault(store.process_id(),f.active(0),"late-pread",f.receipt.witness->path);
+      if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::IoError);
+      else assert(store.append_ready(plan(2))==Ready::IoError);
+      assert(!store.healthy());
+    }
+    assert(!Manifest::audit_quorum_v1(f.receipt,f.retirement));
+  }
+}
+
 void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
+  verify_tiered_history(root,port,cluster);
   for (const std::string_view test:{"source","copy","oldest","seal","prepared",
                                     "late-ready","late-unknown"}) {
     ems::Gro2QuorumConfigV1 config{cluster,port,{}};

@@ -80,7 +80,8 @@ Gro2QuorumHeadV1::Gro2QuorumHeadV1(const Gro2QuorumConfigV1& config,
      valid_(valid(config) && root!=Digest{} && transport_!=nullptr) {}
 
 bool Gro2QuorumHeadV1::valid(const Gro2QuorumConfigV1& config) noexcept {
-  return config.cluster_id && config.port && config.port<=65535 && config.nonce!=Digest{};
+  return config.cluster_id && config.port && config.port<=65535 && config.nonce!=Digest{} &&
+      (!config.archive_window_ms || config.archive_window_ms==5000);
 }
 
 std::unique_ptr<Gro2QuorumHeadV1> Gro2QuorumHeadV1::loopback(
@@ -162,9 +163,12 @@ bool Gro2QuorumHeadV1::open(Word creation,const Image& expected,bool writer) noe
     valid_=false;
     return false;
   }
-  const auto reply=transact({{{Target::CreateRevision,key_,creation,{}},
+  Request request{{{Target::CreateRevision,key_,creation,{}},
       {Target::Version,key_+"/fault",0,{}}},
-      {{Kind::Get,key_,{}}},{{Kind::Get,key_,{}}}});
+      {{Kind::Get,key_,{}}},{{Kind::Get,key_,{}}}};
+  if (config_.archive_window_ms)
+    request.compares.push_back({Target::Version,key_+"/review",0,{}});
+  const auto reply=transact(request);
   if (!reply) return false;
   const auto& record=*reply->results[0].record;
   state_=record.value;
@@ -267,6 +271,14 @@ bool Gro2QuorumHeadV1::commit(Change change,const Image& previous,const Image& n
   pending_=false;
   return true;
 } catch (...) { valid_=false; return false; }
+
+void Gro2QuorumHeadV1::block_reopen() noexcept {
+  if (!check() || !config_.archive_window_ms || !writer_) return;
+  try {
+    (void)transact({{{Target::CreateRevision,key_,creation_,{}}},
+        {{Kind::Put,key_+"/review","G2A1"+bytes(root_)}},{{Kind::Get,key_,{}}}});
+  } catch (...) { valid_=false; }
+}
 
 void Gro2QuorumHeadV1::quarantine() noexcept {
   if (!check() || !writer_) return;

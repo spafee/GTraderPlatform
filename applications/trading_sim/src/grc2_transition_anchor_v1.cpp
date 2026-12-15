@@ -310,6 +310,7 @@ Grc2TransitionAnchorV1::Grc2TransitionAnchorV1(
       return;
     }
   }
+  recovery_sequence_=witness_.sequence;
   status_=Grc2AnchorStatusV1::Ready;
 }
 
@@ -569,6 +570,7 @@ bool Grc2TransitionAnchorV1::catch_up(
     fail(Grc2AnchorStatusV1::BindingMismatch);
     return false;
   }
+  recovery_sequence_=witness_.sequence;
   return true;
 }
 

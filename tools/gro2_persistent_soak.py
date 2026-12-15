@@ -17,8 +17,10 @@ import time
 
 
 MAX_SOAK_PAIRS = 20_000
+QUORUM_FORMATS = ("packed-varied-quorum", "packed-varied-tiered")
 HISTORY_FORMATS = ("frames", "packed", "packed-varied", "packed-varied-witness",
-                   "packed-varied-process", "packed-varied-quorum")
+                   "packed-varied-process", *QUORUM_FORMATS)
+TIERED_KEYS = ("gro2_tiered_checks", "gro2_audit_runs", "gro2_audit_payload_bytes")
 PROCESS_KEYS = ("gro2_process_requests", "gro2_process_ipc_bytes",
                 "gro2_process_read_bytes", "gro2_process_cpu_ns")
 WITNESS_KEYS = ("gro2_witness_checks", "gro2_witness_bytes_read", "gro2_witness_syncs")
@@ -165,14 +167,14 @@ def positive_uint64(value: str) -> int:
 
 
 def quorum_arguments(history_format: str, port: int | None, cluster_id: int | None) -> list[str]:
-    if history_format != "packed-varied-quorum":
+    if history_format not in QUORUM_FORMATS:
         if port is not None or cluster_id is not None:
-            raise ValueError("quorum options require --history-format packed-varied-quorum")
+            raise ValueError("quorum options require packed-varied-quorum or packed-varied-tiered")
         return []
     if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError("packed-varied-quorum requires --quorum-port in 1..65535")
+        raise ValueError(f"{history_format} requires --quorum-port in 1..65535")
     if type(cluster_id) is not int or not 1 <= cluster_id < 2**64:
-        raise ValueError("packed-varied-quorum requires a positive uint64 --quorum-cluster-id")
+        raise ValueError(f"{history_format} requires a positive uint64 --quorum-cluster-id")
     return [str(port), str(cluster_id)]
 
 
@@ -282,6 +284,35 @@ def validate_history_layers(sample: dict, minimum_bytes: int = 1) -> None:
         raise RuntimeError("hash exceeds inclusive archive time")
 
 
+def validate_archive_reads(sample: dict, physical: int, *, packed: bool,
+                           tiered: bool, rotations: int) -> None:
+    # Earlier non-tiered fixtures omitted all three counters.
+    if tiered or any(key in sample for key in TIERED_KEYS):
+        counters = [sample.get(key) for key in TIERED_KEYS]
+        if any(type(n) is not int or n < 0 for n in counters):
+            raise RuntimeError("invalid or partial GRO2 tiered counters")
+        checks, runs, payload = counters
+        if not tiered and any(counters):
+            raise RuntimeError("tiered checks on a full-verification writer")
+        if tiered and (not checks or bool(runs) != bool(payload) or payload < 2 * physical * runs):
+            raise RuntimeError("missing tiered checks or incomplete cold audit")
+    if not physical:
+        return  # No explicit history was seeded.
+    full = True
+    if tiered:
+        historical = sample.get("gro2_historical_ready_reads")
+        if type(historical) is not int or historical < 0:
+            raise RuntimeError("missing or invalid GRO2 historical dependency count")
+        full = bool(rotations or historical)
+    validate_history_layers(sample, physical if full else 0)
+    compared = sample["gro2_archive_compare_bytes"]
+    if not full and (compared or sample["gro2_archive_hash_ns"]):
+        raise RuntimeError("unexpected archive payload scan during an active-only operation")
+    if (compared % physical or compared > sample["gro2_archive_bytes_read"] or
+            compared > sample["gro2_bytes_read"] or (full and packed and not compared)):
+        raise RuntimeError("incomplete GRO2 prefix reads")
+
+
 def offer_window_counts(elapsed_ms: list[int], duration: int) -> list[int]:
     """Count completions in consecutive 10s intervals clipped to [0, duration)."""
     counts = [0] * ((duration + 9) // 10)
@@ -338,7 +369,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         raise ValueError("invalid history format")
     packed = history_format != "frames"
     quorum_args = quorum_arguments(history_format, quorum_port, quorum_cluster_id)
-    quorum = history_format == "packed-varied-quorum"
+    quorum = history_format in QUORUM_FORMATS
+    tiered = history_format == "packed-varied-tiered"
     process_backend = quorum or history_format == "packed-varied-process"
     witness = process_backend or history_format == "packed-varied-witness"
     varied = witness or history_format == "packed-varied"
@@ -450,6 +482,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     if type(encoded) is not int or (not 0 < encoded <= 32*1024*1024 if packed else encoded != 0):
         raise RuntimeError("unexpected packed history length")
     first_seed = 10_000 if expected_pairs <= 5000 else 1_000_000
+    physical = encoded or (history_pairs or 0) * 808
     previous_rotations = 0
     for sample in route_samples:
         if (sample.get("first_seeded_route", 10_000) != first_seed or
@@ -457,13 +490,6 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
                 sample.get("varied_history", False) is not varied or
                 sample["gro2_frame_bytes"] != 404):
             raise RuntimeError("inconsistent GRO2 archive format")
-        if history_pairs is not None:
-            physical = encoded or history_pairs * 808
-            validate_history_layers(sample, physical)
-            compared = sample["gro2_archive_compare_bytes"]
-            if (compared % physical or compared > sample["gro2_archive_bytes_read"] or
-                    compared > sample["gro2_bytes_read"] or (packed and not compared)):
-                raise RuntimeError("incomplete GRO2 prefix reads")
         pair = int(sample["completed_pairs"])
         expected_rotations = (2 * pair - 1) // frames
         if (int(sample.get("active_segment_frames", 1)) != frames or
@@ -473,7 +499,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
             raise RuntimeError(f"GRO2 segment geometry mismatch at pair {pair}: {sample}")
         validate_process_metrics(sample, process_backend)
         validate_quorum_metrics(sample, quorum)
-        validate_witness(sample, witness, expected_rotations - previous_rotations)
+        rotations = expected_rotations - previous_rotations
+        validate_witness(sample, witness, rotations)
+        validate_archive_reads(sample, physical, packed=packed, tiered=tiered, rotations=rotations)
         previous_rotations = expected_rotations
         expected_route_bytes = 2 * int(sample["gro2_frame_bytes"])
         if history_pairs is not None and (
@@ -503,6 +531,13 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
         "history_format": history_format,
+        "gro2_tiered_enabled": tiered,
+        **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
+           for key in TIERED_KEYS},
+        "gro2_tiered_scope": (
+            "Foreground checks exclude periodic audits. Audit payload bytes cover both packed "
+            "copies and sealed generations in completed scans. Report separately from request "
+            "read bytes and archive comparison time." if tiered else None),
         "gro2_quorum_enabled": quorum,
         "gro2_quorum_transactions_total": sum(
             sample.get("gro2_quorum_transactions", 0) for sample in route_samples),
@@ -683,11 +718,12 @@ def main() -> int:
                         help="packed-varied varies 12 synthetic Ready fields, "
                              "packed-varied-witness also retains a separate local witness, "
                              "packed-varied-process runs that storage in a child process, "
-                             "packed-varied-quorum also requires fresh quorum checks")
+                             "packed-varied-quorum also requires fresh quorum checks, "
+                             "packed-varied-tiered uses a fresh G2W5 quorum namespace with periodic audits")
     parser.add_argument("--quorum-port", type=positive_uint64,
-                        help="127.0.0.1 port (1..65535), required only for packed-varied-quorum")
+                        help="127.0.0.1 port (1..65535), required for both quorum modes")
     parser.add_argument("--quorum-cluster-id", type=positive_uint64,
-                        help="positive decimal uint64, required only for packed-varied-quorum")
+                        help="positive decimal uint64, required for both quorum modes")
     parser.add_argument("--active-segment-frames", type=int,
                         help="active GRO2 segment capacity, 1 to 16384 (default 1)")
     parser.add_argument("--sample-interval", type=float, default=1.0)

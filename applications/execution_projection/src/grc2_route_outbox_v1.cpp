@@ -371,6 +371,10 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
     const strategy_sim::TrustedDurableCandidateReceiptV1* proof,
     const strategy_sim::PromotedRouteEvidenceV1* promoted,
     const strategy_sim::CommonPluginRouteEvidenceV1* common) const {
+  // A live copy from the previous writer also expires at restart. An exact
+  // Unknown retry checks persisted identity without deriving a fresh Ready.
+  if (permit.recovered() || permit.ack().record.sequence<=anchor_.recovery_sequence())
+    return std::nullopt;
   if (promoted && common) return std::nullopt;
   if (decisions_ && decisions_->requires_rollout()) return std::nullopt;
   const auto& ack=permit.ack();
@@ -760,6 +764,7 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
       return ems::Gro2ClaimStatusV1::Unavailable;
   }
   if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
+  if (process_store_ && !process_store_->publication_current()) return ems::Gro2ClaimStatusV1::IoError;
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;
 }

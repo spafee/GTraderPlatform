@@ -199,7 +199,7 @@ class Cluster:
             command = [sys.executable, "-B", str(ROOT/"tools/gro2_persistent_soak.py"),
                        "--binary", str(build/"gtrader_grc2_route_outbox_v1_test"),
                        "--build-type", args.build_type,
-                       "--history-format", "packed-varied-quorum",
+                       "--history-format", "packed-varied-tiered" if args.tiered else "packed-varied-quorum",
                        "--history-pairs", str(args.history_pairs),
                        "--active-segment-frames", "4096", "--rate", str(args.rate),
                        "--durations", *map(str,args.durations),
@@ -213,7 +213,8 @@ class Cluster:
         self.check_outage(build)
         for binary, scenario in [
                 ("gtrader_gro2_process_store_v1_test", "--quorum-faults"),
-                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-gateway")]:
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-gateway"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-tiered-fault-before-gateway")]:
             subprocess.run([str(build/binary), scenario, port, str(self.cluster)],
                            cwd=self.root, env=self.env, check=True, timeout=120)
             self.health()
@@ -221,17 +222,26 @@ class Cluster:
         return 0
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--etcd-dir", type=Path, required=True, help="directory with etcd and etcdctl")
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True, help="new private directory")
     parser.add_argument("--soak", action="store_true", help="run two gated trials instead of fault tests")
+    parser.add_argument("--tiered", action="store_true",
+                        help="opt into a fresh G2W5 namespace with periodic archive audits during --soak")
     parser.add_argument("--history-pairs", type=int, default=41527)
     parser.add_argument("--rate", type=int, default=20)
     parser.add_argument("--durations", nargs=2, type=int, default=[30, 300])
     parser.add_argument("--build-type", default="Release")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.tiered and not args.soak:
+        parser.error("--tiered requires --soak")
+    return args
+
+
+def main():
+    args = parse_args()
     os.umask(0o077)
 
     def interrupted(*_):

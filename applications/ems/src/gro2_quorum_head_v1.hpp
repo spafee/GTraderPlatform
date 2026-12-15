@@ -33,6 +33,9 @@ public:
   [[nodiscard]] bool commit(Change change,const Image& previous,const Image& next) noexcept;
   [[nodiscard]] bool fault(Word creation) noexcept;
   // Called only from the serialized worker after a failed local byte check.
+  // Block future opens before waiting for the in-flight publisher. This
+  // notice cannot invalidate an already accepted handoff.
+  void block_reopen() noexcept;
   void quarantine() noexcept;
   [[nodiscard]] Word transactions() const noexcept { return transactions_; }
 
