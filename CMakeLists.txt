@@ -73,6 +73,7 @@ add_library(gtrader_memory_execution_sim STATIC
   applications/gateway_sim/src/simulated_fill_v1.cpp
   applications/execution_projection/src/in_memory_execution_v1.cpp
   applications/execution_projection/src/memory_reports_v1.cpp
+  applications/execution_projection/src/memory_gateway_v1.cpp
   applications/execution_projection/src/simulated_counter_v1.cpp)
 target_link_libraries(gtrader_memory_execution_sim PUBLIC
   GTraderRuntime::runtime Threads::Threads)
@@ -94,9 +95,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_sidecar_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter memory_reports_stall)
+  foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter memory_reports_stall memory_gateway memory_gateway_restart)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
-    if(item MATCHES "^memory_")
+    if(item MATCHES "^memory_" AND NOT item STREQUAL "memory_gateway")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
     else()
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
@@ -107,7 +108,8 @@ if(BUILD_TESTING)
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
   endforeach()
   target_sources(gtrader_memory_reports_stall_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
-  set_tests_properties(memory_reports_stall_v1 PROPERTIES TIMEOUT 30)
+  set_tests_properties(memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
+    PROPERTIES TIMEOUT 30)
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
   add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)

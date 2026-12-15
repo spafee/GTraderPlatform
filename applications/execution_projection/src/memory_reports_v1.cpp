@@ -1,3 +1,4 @@
+#include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/in_memory_execution_v1.hpp>
 #include <gtrader/gateway_sim/simulated_fill_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
@@ -54,7 +55,7 @@ std::optional<Word> InMemoryExecutionV1::reserved_lots() const noexcept {
   return state_.reserved_lots(scope_);
 }
 
-Status InMemoryExecutionV1::try_cancel(Word plan,Word id,Fact& output) noexcept {
+Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
   output={};
   if (owner_!=std::this_thread::get_id()) return Status::WrongThread;
   if (!healthy() || !session_ || !session_->running || !id) return Status::Unavailable;
@@ -166,7 +167,8 @@ Status InMemoryExecutionV1::try_report(const MemoryScopeV1& source,const Fact& f
     s.isolated=true;
     return Status::ReconcileRequired;
   };
-  if (source!=s.scope || f.source_sequence<2) return isolate();
+  if (source!=s.scope || f.source_sequence<2 ||
+      (s.gateway && !s.gateway->confirmed(f))) return isolate();
   if (f.source_sequence-2<s.report_count)
     return s.reports[f.source_sequence-2]==f ? Status::Replay : isolate();
   auto* route=s.find(f.plan.plan_id);

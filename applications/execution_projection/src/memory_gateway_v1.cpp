@@ -1,0 +1,144 @@
+#include "memory_gateway_v1.hpp"
+
+#include <gtrader/execution_projection/in_memory_execution_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+namespace gtrader::execution_projection {
+namespace {
+using Turn=MemoryGatewayV1::Turn;
+using Queue=runtime::QueueStatusV1;
+using Status=InMemoryExecutionStatusV1;
+using Fact=MemoryRouteFactV1;
+}
+
+MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue) {
+  if (runtime::HotPathIoScopeV1::active() || !on_owner_thread() || !healthy() ||
+      !session_ || !session_->fresh || session_->gateway || session_->isolated ||
+      !session_->running || next_slot_ || evaluator_.seen_count() || session_->report_count ||
+      venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum ||
+      venue.orders_.size()<slots_.size() ||
+      venue.facts_.size()<slots_.size()*(session_->strategy.lots+4)) return {};
+  auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
+                                               slots_.size(),session_->reports.size());
+  if (link->requests.bind_producer()!=Queue::Ok) return {};
+  // Complete cold binding before starting the receiver. One venue cannot
+  // grant the outbound capability to two owners, even on the same thread.
+  using State=SimulatedCounterV1::State;
+  auto open=State::Open;
+  if (!venue.state_.compare_exchange_strong(open,State::Busy)) return {};
+  const bool unused=!venue.gateway_ && !venue.fact_count_ && !venue.required_orders_ &&
+                    !venue.required_facts_ && venue.required_source_==1;
+  if (unused) {
+    venue.gateway_=link;
+    session_->gateway=std::move(link);
+  }
+  venue.state_.store(State::Open);
+  return MemoryReceiverPermitV1(unused ? session_id() : 0);
+}
+
+InMemoryExecutionV1::~InMemoryExecutionV1() {
+  if (session_ && session_->gateway) session_->gateway->sender_alive.store(false);
+}
+
+bool SimulatedCounterV1::bind_receiver(MemoryReceiverPermitV1 permit) noexcept {
+  if (!permit || runtime::HotPathIoScopeV1::active()) return false;
+  auto open=State::Open;
+  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  const bool bound=gateway_ && permit.session_==gateway_->identity && !gateway_->receiver &&
+      gateway_->sender!=std::this_thread::get_id() && gateway_->sender_alive.load() &&
+      gateway_->turn.load()!=Turn::Retired && gateway_->requests.bind_consumer()==Queue::Ok;
+  if (bound) {
+    // The first successfully bound session is unique across thread lifetimes.
+    if (!MemoryGatewayV1::local_receiver) MemoryGatewayV1::local_receiver=permit.session_;
+    gateway_->receiver=MemoryGatewayV1::local_receiver;
+  }
+  state_.store(State::Open);
+  return bound;
+}
+
+bool InMemoryExecutionV1::retire_gateway() noexcept {
+  if (!on_owner_thread() || !session_ || !session_->gateway) return false;
+  auto& link=*session_->gateway;
+  auto idle=Turn::Idle;
+  if (!link.turn.compare_exchange_strong(idle,Turn::Offering)) return false;
+  const bool drained=!link.requests.pending() &&
+      link.published.load(std::memory_order_acquire)==session_->report_count;
+  auto offering=Turn::Offering;
+  return link.turn.compare_exchange_strong(offering,drained ? Turn::Retired : Turn::Idle)
+      && drained;
+}
+
+Status InMemoryExecutionV1::try_route(const strategy_sim::NormalizedTopOfBookV1& quote,
+    std::uint64_t now,Fact& request) noexcept {
+  return offer(&quote,now,0,request);
+}
+
+Status InMemoryExecutionV1::try_cancel(std::uint64_t plan,std::uint64_t id,Fact& request) noexcept {
+  return offer(nullptr,plan,id,request);
+}
+
+Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quote,
+    std::uint64_t now_or_plan,std::uint64_t id,Fact& request) noexcept {
+  request={};
+  if (!on_owner_thread()) return Status::WrongThread;
+  const auto execute=[&] {
+    return quote ? decide(*quote,now_or_plan,&request) : cancel(now_or_plan,id,request);
+  };
+  if (!session_ || !session_->gateway) return execute();
+
+  runtime::HotPathIoScopeV1 hot;
+  auto& link=*session_->gateway;
+  auto idle=Turn::Idle;
+  if (!link.turn.compare_exchange_strong(idle,Turn::Offering))
+    return idle==Turn::Reporting ? Status::Backpressure : Status::Unavailable;
+
+  // Reserve before consuming a quote or changing Risk/OMS. The receiver
+  // never waits for this turn. Pending reports must be applied first.
+  Status result=Status::Backpressure;
+  if (link.published.load(std::memory_order_acquire)==session_->report_count &&
+      link.requests.try_reserve()==Queue::Ok) {
+    result=execute();
+    const bool send=result==Status::HandedOff || result==Status::CancelRequested;
+    if (send ? (link.requests.emplace_reserved(request)!=Queue::Ok ||
+                link.requests.publish_reserved()!=Queue::Ok)
+             : link.requests.abort_reserved()!=Queue::Ok) {
+      link.turn.store(Turn::Lost);
+      session_->isolated=true;
+      request={};
+      return Status::Faulted;
+    }
+  }
+  auto offering=Turn::Offering;
+  if (!link.turn.compare_exchange_strong(offering,Turn::Idle)) {
+    session_->isolated=true;
+    request={};
+    return Status::ReconcileRequired;
+  }
+  return result;
+}
+
+SimulatedCounterV1::~SimulatedCounterV1() {
+  if (gateway_) gateway_->turn.store(Turn::Lost);
+}
+
+bool SimulatedCounterV1::try_receive(Fact& received) noexcept {
+  received={};
+  runtime::HotPathIoScopeV1 hot;
+  auto open=State::Open;
+  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
+                   gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
+  if (!item) {
+    state_.store(State::Open);
+    return false;
+  }
+  auto& link=*gateway_;
+  const auto request=*item;
+  const bool accepted=append(request) && link.requests.discard_front()==Queue::Ok;
+  if (accepted) received=request;
+  else link.turn.store(Turn::Lost);
+  state_.store(State::Open);
+  return accepted;
+}
+
+} // namespace gtrader::execution_projection

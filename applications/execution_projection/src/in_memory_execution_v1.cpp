@@ -92,13 +92,6 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::try_quote(
   return decide(quote,evaluation_time_ns,nullptr);
 }
 
-InMemoryExecutionStatusV1 InMemoryExecutionV1::try_route(
-    const strategy_sim::NormalizedTopOfBookV1& quote,
-    std::uint64_t now,MemoryRouteFactV1& request) noexcept {
-  request={};
-  return decide(quote,now,&request);
-}
-
 InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
     const strategy_sim::NormalizedTopOfBookV1& quote,
     std::uint64_t evaluation_time_ns,MemoryRouteFactV1* request) noexcept {

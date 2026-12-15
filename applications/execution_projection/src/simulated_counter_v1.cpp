@@ -1,3 +1,4 @@
+#include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 
 #include <gtrader/contracts/market_reference_v1.hpp>
@@ -31,10 +32,35 @@ SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lot
 }
 
 bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) noexcept {
+  runtime::HotPathIoScopeV1 hot;
   if (source!=scope_) return false;
   auto expected=State::Open;
   if (!state_.compare_exchange_strong(expected,State::Busy)) return false;
-  const bool recorded=append(fact);
+  bool recorded=false;
+  if (!gateway_) {
+    recorded=append(fact);
+  } else if (gateway_->on_receiver() && fact.event_id!=gateway_->initial_event &&
+             fact.source_sequence>=2 && fact.source_sequence-2<gateway_->reports.size()) {
+    // Only the bound receiver may emit reports. Do not let a new report
+    // overtake an already offered request in the exact sidecar history.
+    using Turn=MemoryGatewayV1::Turn;
+    auto& link=*gateway_;
+    auto idle=Turn::Idle;
+    // Retirement stops new outbound requests, not final reports. The venue
+    // state above still serializes recording against closing the account cut.
+    const bool active=link.turn.compare_exchange_strong(idle,Turn::Reporting);
+    if (active || idle==Turn::Retired) {
+      if (link.requests.front().status==runtime::QueueStatusV1::Empty) {
+        const auto previous=last_source_;
+        recorded=append(fact);
+        if (recorded && last_source_!=previous) {
+          link.reports[last_source_-2]=fact;
+          link.published.store(last_source_-1,std::memory_order_release);
+        }
+      }
+      if (active) link.turn.store(Turn::Idle);
+    }
+  }
   state_.store(State::Open);
   return recorded;
 }
@@ -168,7 +194,8 @@ bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage,
     required_orders_=std::max(required_orders_,coverage.orders);
     required_facts_=std::max(required_facts_,coverage.facts);
     required_source_=std::max(required_source_,coverage.last_source);
-    const auto result=compare_cut(coverage,query);
+    const auto result=gateway_ && gateway_->turn.load()!=MemoryGatewayV1::Turn::Retired
+        ? State::Open : compare_cut(coverage,query);
     state_.store(result);
     return result==State::Fenced;
   }

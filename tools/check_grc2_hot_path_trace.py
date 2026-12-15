@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Check GRC2 owner-thread trace windows under Linux strace.
+"""Check GRC2 owner and gateway trace windows under Linux strace.
 
-The fixture writes test-only stderr markers. A separate trace file per thread
-keeps the background journal worker's legitimate storage calls out of the
-business owner's windows.
+Per-thread logs separate the measured operations from storage. In reports
+mode, each stalled sidecar must span the corresponding business windows.
 """
 
 import argparse
@@ -27,7 +26,12 @@ GROUP_WINDOWS = {
     "strategy": ("host_group_strategy", "group-peer.gqd"),
 }
 EPOCH_PREFIX = re.compile(r"^(\d+\.\d+)\s+")
-REPORT_IO = re.compile(r"^(write|fsync|fdatasync)\((\d+<[^>]+/reports\.msf>)")
+REPORT_TIMELINE = (
+    "protected_reports", "gateway_first_receive", "memory_gateway", "gateway_cancel_receive",
+)
+REPORT_IO = re.compile(r"^(write|fsync|fdatasync|close)\((\d+<[^>]+/((?:reports|gateway)\.msf)>)")
+# Sidecar V1 data frame: 10 bytes of header, 23 words, 8 bytes of trailer.
+FULL_WRITE = re.compile(r', "MSF1.*", 202\) = 202$')
 STDERR_DESCRIPTOR = re.compile(r"^write\(2<[^>]*>, ")
 
 
@@ -44,8 +48,6 @@ def marker_line(kind, label):
 def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
                       group_owner=None, reports=False):
     timed = reports or group_owner is not None
-    if reports:
-        expected_windows = ("protected_reports",)
     repeating = scheduled and group_owner is None
     journal = "fills.gtw"
     if group_owner is not None:
@@ -55,13 +57,17 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
                     if scheduled or group_owner is not None else None)
     if not paths:
         raise TraceViolation("missing per-thread trace files")
-    completed = []
-    owner_path = None
+    windows = {"owner": expected_windows}
+    if reports:
+        windows = {"owner": REPORT_TIMELINE[::2], "gateway": REPORT_TIMELINE[1::2]}
+    threads = {}
+    completed = {role: [] for role in windows}
+    intervals = {}
     sync_events = []
     report_commits = []
-    interval = None
     for path in paths:
         writes = {}
+        role = None
         inside = None
         begun = None
         for line_number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
@@ -74,28 +80,32 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
             if sync_pattern and sync_pattern.fullmatch(line):
                 sync_events.append((path, timestamp))
             if reports and (io := REPORT_IO.match(line)):
-                operation, descriptor = io.groups()
-                if operation == "write":
-                    if re.search(r"\) = [1-9]\d*$", line):
-                        writes[descriptor] = timestamp
-                else:
-                    written = writes.pop(descriptor, None)
-                    if written is not None and timestamp is not None and line.endswith(") = 0"):
-                        report_commits.append((path, written, timestamp))
+                operation, descriptor, name = io.groups()
+                # Only a complete data frame counts. An intervening close,
+                # another write or a failed sync invalidates the prior write.
+                written = writes.pop(descriptor, None)
+                if operation == "write" and FULL_WRITE.fullmatch(line, io.end()):
+                    writes[descriptor] = timestamp
+                elif (operation == "fsync" and line[io.end():] == ") = 0"
+                      and written is not None and timestamp is not None):
+                    report_commits.append((name, path, written, timestamp))
             if "GTRADER_HOT_" in line:
                 if timed and timestamp is None:
-                    raise TraceViolation(f"missing owner timestamp at {path}:{line_number}")
+                    raise TraceViolation(f"missing marker timestamp at {path}:{line_number}")
                 line = STDERR_DESCRIPTOR.sub("write(2, ", line)
-                if owner_path is None:
-                    owner_path = path
-                elif owner_path != path:
-                    raise TraceViolation(
-                        f"markers span owner threads {owner_path.name} and {path.name}"
-                    )
                 if inside is None:
-                    if not repeating and len(completed) >= len(expected_windows):
+                    is_gateway = reports and any(
+                        line == marker_line("BEGIN", label) for label in windows["gateway"]
+                    )
+                    role = "gateway" if is_gateway else "owner"
+                    if threads.setdefault(role, path) != path:
+                        raise TraceViolation(f"markers span {role} threads at {path}:{line_number}")
+                    if threads.get("gateway") == threads.get("owner"):
+                        raise TraceViolation(f"owner and gateway share a thread at {path}:{line_number}")
+                    count = len(completed[role])
+                    if not repeating and count >= len(windows[role]):
                         raise TraceViolation(f"unexpected extra window at {path}:{line_number}")
-                    label = SCHEDULED_WINDOWS[0] if repeating else expected_windows[len(completed)]
+                    label = SCHEDULED_WINDOWS[0] if repeating else windows[role][count]
                     if line != marker_line("BEGIN", label):
                         raise TraceViolation(f"malformed or out-of-order begin at {path}:{line_number}: {line}")
                     inside = label
@@ -103,40 +113,52 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
                 else:
                     if line != marker_line("END", inside):
                         raise TraceViolation(f"malformed or mismatched end at {path}:{line_number}: {line}")
-                    completed.append(inside)
+                    completed[role].append(inside)
                     if timed:
                         if timestamp < begun:
-                            raise TraceViolation(f"owner timestamps reversed at {path}:{line_number}")
-                        interval = (begun, timestamp)
+                            raise TraceViolation(f"{role} timestamps reversed at {path}:{line_number}")
+                        intervals[inside] = (begun, timestamp)
                     inside = None
                 continue
             if inside is not None and not line.startswith(("--- SIG", "+++ exited")):
                 raise TraceViolation(
-                    f"forbidden syscall in owner window {inside} "
+                    f"forbidden syscall in {role} window {inside} "
                     f"thread {path.name}:{line_number}: {line}"
                 )
         if inside is not None:
-            raise TraceViolation(f"unfinished owner window in {path}")
-    if repeating and len(completed) < 2:
+            raise TraceViolation(f"unfinished {role} window in {path}")
+    if repeating and len(completed["owner"]) < 2:
         raise TraceViolation("missing repeated scheduled causal owner windows")
-    if not repeating and len(completed) != len(expected_windows):
-        raise TraceViolation(
-            f"expected exact windows {expected_windows}, found {tuple(completed)}"
-        )
+    if not repeating:
+        for role, labels in windows.items():
+            if tuple(completed[role]) != labels:
+                raise TraceViolation(
+                    f"expected exact {role} windows {labels}, found {tuple(completed[role])}"
+                )
+    interval = intervals.get(expected_windows[0]) if group_owner is not None else None
     if sync_pattern and not any(
-        path != owner_path and (interval is None or
-                                (timestamp is not None and interval[0] <= timestamp <= interval[1]))
+        path != threads["owner"] and (interval is None or
+                                      (timestamp is not None and interval[0] <= timestamp <= interval[1]))
         for path, timestamp in sync_events
     ):
         raise TraceViolation(f"missing successful {journal} sync on a non-owner thread")
-    # The first data write precedes the owner window. The matching fsync
-    # must still be outstanding until after the protected work finishes.
-    if reports and not any(
-        path != owner_path and written <= interval[0] and synced >= interval[1]
-        for path, written, synced in report_commits
-    ):
-        raise TraceViolation("missing non-owner reports.msf write and sync spanning the owner window")
-    return len(completed)
+    if reports:
+        for before, after in zip(REPORT_TIMELINE, REPORT_TIMELINE[1:]):
+            if intervals[before][1] > intervals[after][0]:
+                raise TraceViolation(f"out-of-order windows {before} and {after}")
+        # One suspended gateway write covers both receives and the intervening
+        # owner work. Neither measured thread may supply the storage evidence.
+        for name, first, last in (
+            ("reports.msf", "protected_reports", "protected_reports"),
+            ("gateway.msf", "gateway_first_receive", "gateway_cancel_receive"),
+        ):
+            if not any(
+                file == name and path not in threads.values()
+                and written < intervals[first][0] and synced > intervals[last][1]
+                for file, path, written, synced in report_commits
+            ):
+                raise TraceViolation(f"missing non-owner {name} write and fsync spanning {first} to {last}")
+    return len(completed["owner"])
 
 
 def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, memory=False,
@@ -205,7 +227,11 @@ def main():
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1
-    print(f"GRC2 hot-path trace passed: {windows} owner windows, zero traced storage syscalls")
+    if args.reports:
+        print(f"GRC2 hot-path trace passed: {windows} owner windows and 2 gateway windows, "
+              "zero traced syscalls inside these windows")
+    else:
+        print(f"GRC2 hot-path trace passed: {windows} owner windows, zero traced storage syscalls")
     return 0
 
 

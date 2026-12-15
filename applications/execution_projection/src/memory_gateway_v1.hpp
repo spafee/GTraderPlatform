@@ -1,0 +1,43 @@
+#pragma once
+
+#include <gtrader/execution_projection/memory_route_fact_v1.hpp>
+#include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+
+#include <atomic>
+#include <thread>
+#include <vector>
+
+namespace gtrader::execution_projection {
+
+// One shared, volatile endpoint. Shared ownership changes only at cold
+// binding and teardown. The two hot paths never copy a shared_ptr.
+struct MemoryGatewayV1 {
+  enum class Turn : std::uint8_t { Idle,Offering,Reporting,Retired,Lost };
+  static_assert(std::atomic<Turn>::is_always_lock_free);
+  const std::uint64_t identity,initial_event;
+  // A thread that exits loses its cookie even if its OS ID is recycled.
+  inline static thread_local std::uint64_t local_receiver{};
+  std::uint64_t receiver{};
+  std::atomic<bool> sender_alive{true};
+  const std::thread::id sender{std::this_thread::get_id()};
+  runtime::BoundedSpscQueueV1<MemoryRouteFactV1> requests;
+  std::atomic<Turn> turn{Turn::Idle};
+  std::vector<MemoryRouteFactV1> reports;
+  std::atomic<std::size_t> published{};
+
+  MemoryGatewayV1(std::uint64_t session,std::uint64_t initial,
+                  std::size_t orders,std::size_t report_count)
+      :identity(session),initial_event(initial),requests(orders*2),reports(report_count) {}
+
+  [[nodiscard]] bool on_receiver() const noexcept {
+    return receiver && receiver==local_receiver;
+  }
+
+  [[nodiscard]] bool confirmed(const MemoryRouteFactV1& fact) const noexcept {
+    return fact.source_sequence>=2 &&
+           fact.source_sequence-2<published.load(std::memory_order_acquire) &&
+           reports[fact.source_sequence-2]==fact;
+  }
+};
+
+} // namespace gtrader::execution_projection

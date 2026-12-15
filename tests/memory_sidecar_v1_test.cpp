@@ -402,6 +402,42 @@ void replacing_the_name_during_sync_cannot_ack(const fs::path& path) {
   assert(writer.healthy() && !writer.append(events[0]) &&
          !writer.healthy() && writer.facts().empty());
 }
+void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  SimulatedCounterV1 initial(session_scope,8,1,1),venue(session_scope,8,64,512);
+  assert(initial.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(initial,99)==Recovery::Ready);
+  const auto permit=owner.bind_gateway(venue);
+  assert(permit);
+  Fact first{},cancel{},next{};
+  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff);
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::CreateNew,{nullptr,nullptr,
+        [](void*,int) noexcept { errno=EIO; return -1; }});
+    assert(writer.consume_one(owner)==Step::Failed && !writer.healthy());
+  });
+  consumer.join();
+  assert(owner.sidecar_failed() && !owner.delivered());
+  assert(owner.try_route(f.quote(2),106,next)==Status::SidecarFault && next==Fact{});
+  assert(owner.try_cancel(86,91,cancel)==Status::CancelRequested);
+  Fact cancelled{0,Kind::Cancelled,first.plan,1,2,702,0,91,4};
+  Fact late{0,Kind::Fill,first.plan,1,3,703,603,0,1,99};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(permit));
+    Fact item{};
+    assert(venue.try_receive(item) && item==first);
+    assert(venue.try_receive(item) && item==cancel);
+    assert(!venue.try_receive(item) && item==Fact{});
+    assert(venue.record(session_scope,cancelled) && venue.record(session_scope,late));
+  });
+  receiver.join();
+  assert(owner.try_report(session_scope,cancelled)==Status::ReportApplied);
+  assert(owner.try_report(session_scope,late)==Status::ReportApplied);
+  assert(owner.try_report(session_scope,late)==Status::Replay);
+  assert(owner.reserved_lots()==3 && owner.position_lots()==1 && owner.pending()==4);
+  assert(owner.sidecar_failed() && !owner.delivered() && owner.retire_gateway());
+}
 } // namespace
 
 int main() {
@@ -420,6 +456,7 @@ int main() {
   a_forked_copy_cannot_use_the_inherited_writer(dir/"fork");
   replaced_evidence_is_not_exposed(dir/"stale");
   a_failed_store_keeps_the_original_head(dir/"failed-head");
+  a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(dir/"failed-venue");
   missing_or_wrong_scope_cannot_downgrade_to_an_empty_prefix(dir/"empty");
   assert(fs::create_directory(dir/"binding"));
   the_first_delivery_checks_the_recovered_prefix(dir/"binding");

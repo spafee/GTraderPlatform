@@ -5,10 +5,25 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
 namespace gtrader::execution_projection {
+
+struct MemoryGatewayV1;
+
+// Process-local, single-use right to bind the venue's receiver thread.
+// Does not survive owner replacement or authorize network access.
+class MemoryReceiverPermitV1 {
+  friend class InMemoryExecutionV1;
+  friend class SimulatedCounterV1;
+  std::uint64_t session_{};
+  explicit MemoryReceiverPermitV1(std::uint64_t session) :session_(session) {}
+public:
+  MemoryReceiverPermitV1()=default;
+  explicit operator bool() const noexcept { return session_!=0; }
+};
 
 // Normalized account view. The adapter resolves the broker's composite key
 // to an unambiguous order reference within this scope before reconciliation.
@@ -58,6 +73,7 @@ class SimulatedCounterV1 {
   static_assert(std::atomic<State>::is_always_lock_free);
   std::atomic<State> state_{State::Invalid};
   const MemoryScopeV1 scope_;
+  std::shared_ptr<MemoryGatewayV1> gateway_;
   const std::uint64_t max_lots_;
   std::vector<CounterOrderV1> orders_;
   std::vector<MemoryRouteFactV1> facts_;
@@ -82,6 +98,12 @@ class SimulatedCounterV1 {
 public:
   SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lots,
                      std::size_t max_orders,std::size_t max_facts);
+  ~SimulatedCounterV1();
+  // Bind once on the receiving thread before polling. No first-poller claim.
+  [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
+  // Sole counter thread only. Never waits for a command or storage.
+  [[nodiscard]] bool try_receive(MemoryRouteFactV1& received) noexcept;
+  // In bound mode only the receiver may generate reports via record().
   // Input has no sidecar delivery sequence. An exact repeat is idempotent.
   [[nodiscard]] bool record(const MemoryScopeV1& source,const MemoryRouteFactV1& fact) noexcept;
   // Closed only after comparing each order to an independent query at

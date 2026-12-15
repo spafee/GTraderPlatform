@@ -85,7 +85,8 @@ class InMemoryExecutionV1 {
     std::vector<MemoryRouteFactV1> reports;
     std::size_t report_count{};
     std::atomic<bool> running{};
-    bool isolated{};
+    bool isolated{},fresh{};
+    std::shared_ptr<MemoryGatewayV1> gateway;
     // Read-only after startup. Bind the writer to the same verified prefix.
     std::vector<MemoryRouteFactV1> prefix;
     std::optional<MemoryRouteFactV1> first_anomaly;
@@ -97,6 +98,11 @@ class InMemoryExecutionV1 {
   std::optional<Session> session_;
   [[nodiscard]] InMemoryExecutionStatusV1 decide(
       const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1*) noexcept;
+  [[nodiscard]] InMemoryExecutionStatusV1 cancel(
+      std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&) noexcept;
+  [[nodiscard]] InMemoryExecutionStatusV1 offer(
+      const strategy_sim::NormalizedTopOfBookV1* quote,std::uint64_t now_or_plan,
+      std::uint64_t request_id,MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool apply_report(Session::Route&,const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool replay_submit(const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool reconcile_terminal(Session::Route&) noexcept;
@@ -112,6 +118,7 @@ public:
       strategy_sim::StrategyIntentConfigV1 strategy,contracts::MarketReferenceV1 reference,
       std::optional<MemoryProtectionV1> protection={});
 
+  ~InMemoryExecutionV1();
   [[nodiscard]] bool healthy() const noexcept { return healthy_.load(std::memory_order_acquire); }
   // Count successful simulated fills only. Rejections never advance the fill stream.
   [[nodiscard]] std::size_t completed_commands() const noexcept {
@@ -138,7 +145,9 @@ public:
   [[nodiscard]] MemoryRecoveryV1 start_empty(SimulatedCounterV1& counter,
       std::uint64_t quote_barrier_ns) noexcept {
     if (!counter.fenced() || !counter.facts().empty()) return MemoryRecoveryV1::Incomplete;
-    return recover(counter,{},quote_barrier_ns,0);
+    const auto result=recover(counter,{},quote_barrier_ns,0);
+    if (result==MemoryRecoveryV1::Ready) session_->fresh=true;
+    return result;
   }
 private:
   friend class MemorySidecarV1;
@@ -152,6 +161,11 @@ private:
       std::span<const MemoryRouteFactV1> prefix,std::uint64_t quote_barrier_ns,
       std::uint64_t last_quote_sequence) noexcept;
 public:
+  // Cold, exclusive binding of an unused owner and a distinct empty venue.
+  // Once bound, commands are published automatically. Output is observational.
+  [[nodiscard]] MemoryReceiverPermitV1 bind_gateway(SimulatedCounterV1& venue);
+  // Clean stop only. A successful stop permanently closes new commands.
+  [[nodiscard]] bool retire_gateway() noexcept;
   // Protected sessions return only fresh requests. On a non-success result
   // the caller's output is cleared, including replay and capacity refusal.
   [[nodiscard]] InMemoryExecutionStatusV1 try_route(

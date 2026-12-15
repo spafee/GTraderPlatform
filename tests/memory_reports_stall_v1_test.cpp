@@ -8,6 +8,7 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
@@ -167,6 +168,153 @@ void drain_after_stall(const std::filesystem::path& path) {
          owner.position_lots()==12 && owner.reserved_lots()==0 &&
          !owner.throttled() && !owner.sidecar_failed() && owner.healthy());
 }
+
+template<class Action>
+void measured_stage(std::string_view begin,std::string_view end,Action action) {
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
+  test::owner_allocations=test::owner_deallocations=0;
+  test::count_owner_allocations=true;
+  if (trace) marker(begin);
+  {
+    runtime::HotPathIoScopeV1 hot;
+    action();
+  }
+  if (trace) marker(end);
+  test::count_owner_allocations=false;
+  assert(!test::owner_allocations && !test::owner_deallocations);
+}
+
+void gateway_receives_before_first_sync(const std::filesystem::path& path) {
+  test::MemoryFixture f;
+  SimulatedCounterV1 initial(scope,12,3,16),venue(scope,12,64,512);
+  InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,4,0});
+  assert(initial.fence_and_close({0,0,1,0,account}) &&
+         owner.start_empty(initial,99)==MemoryRecoveryV1::Ready);
+  const auto permit=owner.bind_gateway(venue);
+  assert(permit);
+  // The thread starts, semaphores and joins below order every sample.
+  // Capture logical time in memory. Format it only after the last ACK.
+  unsigned tick=0,first_received=0,filled=0,second_received=0,cancel_received=0,first_ack=0;
+  std::array<Fact,9> events{};
+  assert(owner.try_route(f.quote(1),105,events[0])==Status::HandedOff &&
+         events[0].plan.plan_id==86);
+  const auto first_handoff=++tick;
+  Pause pause;
+  std::thread storage([&] {
+    {
+      MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Pause::sync});
+      for (std::size_t i=0;i<events.size();++i) {
+        assert(writer.consume_one(owner)==Step::Stored);
+        if (!i) first_ack=++tick;
+      }
+      assert(writer.consume_one(owner)==Step::Empty && writer.healthy());
+    }
+    MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+    const auto saved=reopened.facts();
+    assert(reopened.healthy() && saved.size()==events.size());
+    for (std::size_t i=0;i<events.size();++i) {
+      auto expected=events[i];
+      expected.delivery_sequence=i+1;
+      assert(saved[i]==expected);
+    }
+  });
+
+  // No receiver runs before the first sidecar sync is suspended. Only the
+  // gateway consumes requests, and only its confirmed reports reach the owner.
+  pause.wait_for_storage();
+  const auto paused=++tick;
+  std::binary_semaphore reports_ready{0},requests_ready{0};
+  std::thread gateway([&] {
+    assert(venue.bind_receiver(permit));
+    // Establish the receiver's thread identity and TLS before tracing.
+    // The first actual dequeue and record still run inside the window.
+    assert(!owner.on_owner_thread() && !runtime::HotPathIoScopeV1::active());
+    Fact first{},second{},cancel{},extra{};
+    measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
+                   "GTRADER_HOT_END:gateway_first_receive\n",[&] {
+      assert(!owner.delivered() && venue.facts().empty());
+      assert(venue.try_receive(first) && first==events[0] &&
+             venue.facts().size()==1 && venue.facts().front()==first);
+      first_received=++tick;
+      events[1]=report(first,Kind::Accepted,2);
+      events[2]=report(first,Kind::Fill,3,1);
+      assert(venue.record(scope,events[1]) && venue.record(scope,events[2]));
+      filled=++tick;
+      assert(venue.position_lots()==1 && venue.reserved_lots()==3 && !owner.delivered());
+    });
+    reports_ready.release();
+    assert(requests_ready.try_acquire_for(std::chrono::seconds(10)));
+
+    // Handoff has enqueued both requests. Neither was recorded at the venue
+    // until this thread dequeues it, and replays must enqueue no extra work.
+    measured_stage("GTRADER_HOT_BEGIN:gateway_cancel_receive\n",
+                   "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
+      assert(venue.facts().size()==3 && !owner.delivered());
+      assert(venue.try_receive(second) && second==events[3] && second.kind==Kind::Submit);
+      second_received=++tick;
+      assert(venue.try_receive(cancel) && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
+             cancel.plan==first.plan && cancel.cancel_request_id==91);
+      cancel_received=++tick;
+      assert(!venue.try_receive(extra) && venue.facts().size()==5);
+      events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
+      events[6]=report(first,Kind::Fill,5,1);
+      events[7]=report(second,Kind::Accepted,6);
+      events[8]=report(second,Kind::Fill,7,4);
+      for (std::size_t i=5;i<events.size();++i) assert(venue.record(scope,events[i]));
+      assert(venue.facts().size()==events.size() && !owner.delivered());
+      for (std::size_t i=0;i<events.size();++i) assert(venue.facts()[i]==events[i]);
+    });
+  });
+
+  assert(reports_ready.try_acquire_for(std::chrono::seconds(10)));
+  Fact refused{};
+  unsigned second_handoff=0,cancel_handoff=0;
+  measured_stage("GTRADER_HOT_BEGIN:memory_gateway\n",
+                 "GTRADER_HOT_END:memory_gateway\n",[&] {
+    assert(owner.try_report(scope,events[1])==Status::ReportApplied);
+    assert(owner.try_report(scope,events[2])==Status::ReportApplied);
+    assert(owner.position_lots()==1 && owner.reserved_lots()==3 && !owner.throttled());
+    assert(owner.try_route(f.quote(2),106,events[3])==Status::HandedOff &&
+           events[3].plan.plan_id==87 && owner.throttled());
+    second_handoff=++tick;
+    assert(owner.try_route(f.quote(3),107,refused)==Status::Backpressure && refused==Fact{});
+    assert(owner.try_cancel(86,91,events[4])==Status::CancelRequested);
+    cancel_handoff=++tick;
+    assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
+    assert(owner.try_report(scope,events[2])==Status::Replay);
+    assert(owner.pending()==5 && !owner.delivered() && owner.reserved_lots()==7);
+  });
+  requests_ready.release();
+  gateway.join();
+  for (std::size_t i=5;i<events.size();++i)
+    assert(owner.try_report(scope,events[i])==Status::ReportApplied);
+  // The owner still protects two cancelled lots against late reports.
+  assert(owner.position_lots()==6 && owner.reserved_lots()==2 && owner.protected_slots()==2 &&
+         owner.pending()==9 && !owner.delivered() && owner.throttled());
+
+  const auto before_resume=++tick;
+  pause.proceed.release();
+  storage.join();
+  const auto all_acked=++tick;
+  assert(first_handoff<paused && paused<first_received && first_received<filled &&
+         filled<second_handoff && second_handoff<cancel_handoff &&
+         cancel_handoff<second_received && second_received<cancel_received &&
+         cancel_received<before_resume && before_resume<first_ack && first_ack<all_acked);
+  std::printf("gateway logical order: handoff1=%u paused=%u receive1=%u fill1=%u "
+              "handoff2=%u cancel=%u receive2=%u receive_cancel=%u "
+              "resume=%u ack1=%u ack9=%u\n",first_handoff,paused,first_received,filled,
+              second_handoff,cancel_handoff,second_received,cancel_received,before_resume,
+              first_ack,all_acked);
+  assert(pause.syncs==9 && owner.delivered()==9 && !owner.pending() &&
+         !owner.sidecar_failed() && !owner.throttled() && owner.healthy());
+  assert(owner.retire_gateway());
+  constexpr std::array orders{
+      CounterOrderQueryV1{902,contracts::Side::Buy,100,4,2,0,CounterOrderStatusV1::Cancelled},
+      CounterOrderQueryV1{903,contracts::Side::Buy,100,4,4,0,CounterOrderStatusV1::Filled}};
+  assert(venue.fence_and_close({2,9,7,6,account},orders) && venue.position_lots()==6 &&
+         venue.reserved_lots()==0);
+}
 } // namespace
 
 int main() {
@@ -174,5 +322,6 @@ int main() {
   char directory[]="/tmp/gtrader-reports-XXXXXX";
   assert(::mkdtemp(directory));
   drain_after_stall(std::filesystem::path(directory)/"reports.msf");
+  gateway_receives_before_first_sync(std::filesystem::path(directory)/"gateway.msf");
   std::filesystem::remove_all(directory);
 }
