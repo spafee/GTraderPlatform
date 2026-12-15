@@ -16,15 +16,15 @@ using Side=contracts::Side;
 } // namespace
 
 SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lots,
-    std::size_t max_orders,std::size_t max_facts)
-    :scope_(scope),max_lots_(max_lots) {
+    std::size_t max_orders,std::size_t max_facts,std::optional<CounterFundingV1> funding)
+    :scope_(scope),funding_(funding),max_lots_(max_lots) {
   // Use the existing calendar date check only. The scope supplies no calendar version.
   if (!scope.tenant_id || !scope.account_id || !scope.venue_id || !scope.instrument_id ||
       !scope.venue_session_id || !scope.producer_id || !scope.partition_key || !scope.epoch ||
       !scope.book_id || !scope.feed_id || !scope.feed_partition || !scope.feed_epoch ||
       scope.trading_day>UINT32_MAX ||
       !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(scope.trading_day)}.valid() ||
-      !max_lots || !max_orders || !max_facts ||
+      (funding && !funding->margin_per_lot) || !max_lots || !max_orders || !max_facts ||
       max_orders>orders_.max_size() || max_facts>facts_.max_size()) return;
   orders_.resize(max_orders);
   facts_.resize(max_facts);
@@ -140,7 +140,7 @@ bool SimulatedCounterV1::apply_report(CounterOrderV1& order,const Fact& fact) no
 }
 
 SimulatedCounterV1::State SimulatedCounterV1::compare_cut(CounterCoverageV1 coverage,
-    std::span<const CounterOrderQueryV1> query) const noexcept {
+    std::span<const CounterOrderQueryV1> query, const CounterAccountProofV1* proof) const noexcept {
   using Status=CounterOrderStatusV1;
   if (coverage.orders!=order_count_ || coverage.facts!=fact_count_ ||
       coverage.last_source!=last_source_ || query.size()!=order_count_ ||
@@ -180,31 +180,77 @@ SimulatedCounterV1::State SimulatedCounterV1::compare_cut(CounterCoverageV1 cove
       return State::Disputed;
     working+=row->working;
   }
-  return working==reserved_ ? State::Fenced : State::Disputed;
+  if (working!=reserved_) return State::Disputed;
+  return compare_account(coverage,proof);
+}
+
+SimulatedCounterV1::State SimulatedCounterV1::compare_account(
+    CounterCoverageV1 coverage,const CounterAccountProofV1* proof) const noexcept {
+  if (!funding_) return proof ? State::Open : State::Fenced;
+  if (!proof) return State::Open;
+  bool incomplete=proof->allocations.size()!=order_count_;
+  for (auto cut:{proof->funds_cut,proof->allocation_cut,proof->position_cut}) {
+    // A different position at the same boundary contradicts the private stream.
+    const auto position=cut.position;
+    cut.position=coverage.position;
+    if (cut!=coverage) incomplete=true;
+    else if (position!=position_) return State::Disputed;
+  }
+  if (incomplete) return State::Open;
+  for (std::size_t i=0;i<order_count_;++i) {
+    const auto& submit=orders_[i].submit;
+    const auto& allocation=proof->allocations[i];
+    if (submit.plan.side!=Side::Buy || allocation.book_id!=scope_.book_id ||
+        allocation.quote_sequence!=submit.quote_sequence || allocation.plan!=submit.plan)
+      return State::Disputed;
+  }
+  // Bound each product by the remaining cash before multiplying.
+  if (position_<0) return State::Disputed;
+  const auto held=static_cast<std::uint64_t>(position_);
+  const auto [opening,margin,fee]=*funding_;
+  if (fee && held>opening/fee) return State::Disputed;
+  const auto balance=opening-held*fee;
+  if (held>balance/margin) return State::Disputed;
+  const auto used=held*margin;
+  if (reserved_>(balance-used)/margin) return State::Disputed;
+  const auto frozen=reserved_*margin;
+  if (proof->balance!=balance || proof->used_margin!=used ||
+      proof->frozen_margin!=frozen || proof->available!=balance-used-frozen)
+    return State::Disputed;
+  return State::Fenced;
 }
 
 bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage,
-    std::span<const CounterOrderQueryV1> query) noexcept {
+    std::span<const CounterOrderQueryV1> query, const CounterAccountProofV1* proof) noexcept {
   const CounterQueryScopeV1 scope{scope_.tenant_id,scope_.account_id,
       scope_.venue_id,scope_.instrument_id,scope_.trading_day,scope_.venue_session_id,
       scope_.producer_id,scope_.partition_key,scope_.epoch};
   if (runtime::HotPathIoScopeV1::active() || coverage.scope!=scope) return false;
+  const bool extended=funding_ && proof;
+  const CounterCoverageV1 cuts[]{coverage,extended ? proof->funds_cut : coverage,
+      extended ? proof->allocation_cut : coverage,extended ? proof->position_cut : coverage};
   auto expected=State::Open;
   if (state_.compare_exchange_strong(expected,State::Busy)) {
-    required_orders_=std::max(required_orders_,coverage.orders);
-    required_facts_=std::max(required_facts_,coverage.facts);
-    required_source_=std::max(required_source_,coverage.last_source);
+    for (const auto& cut:cuts) {
+      if (cut.scope!=scope) continue;
+      required_orders_=std::max(required_orders_,cut.orders);
+      required_facts_=std::max(required_facts_,cut.facts);
+      required_source_=std::max(required_source_,cut.last_source);
+    }
     const auto result=gateway_ && gateway_->turn.load()!=MemoryGatewayV1::Turn::Retired
-        ? State::Open : compare_cut(coverage,query);
+        ? State::Open : compare_cut(coverage,query,proof);
     state_.store(result);
     return result==State::Fenced;
   }
   if (expected!=State::Fenced && expected!=State::Claimed) return false;
   // A conflicting cut and a takeover compete for the same single claim.
   // Evidence learned after takeover cannot revoke an already running owner.
-  const auto result=compare_cut(coverage,query);
-  if (result==State::Disputed || coverage.orders>order_count_ ||
-      coverage.facts>fact_count_ || coverage.last_source>last_source_) dispute();
+  const auto result=compare_cut(coverage,query,proof);
+  if (result==State::Disputed) dispute();
+  for (const auto& cut:cuts) {
+    if (cut.scope==scope && (cut.orders>order_count_ || cut.facts>fact_count_ ||
+                            cut.last_source>last_source_)) dispute();
+  }
   return result==State::Fenced && !disputed();
 }
 

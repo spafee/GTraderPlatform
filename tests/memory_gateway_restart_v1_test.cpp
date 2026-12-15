@@ -32,7 +32,7 @@ using Step=MemorySidecarStepV1;
 using Query=CounterOrderQueryV1;
 using State=CounterOrderStatusV1;
 constexpr auto buy=contracts::Side::Buy;
-// Private simulation, with quantity risk only. No cash or margin evidence.
+constexpr CounterFundingV1 funding{10000,100,2};
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 
@@ -121,7 +121,7 @@ void exercise(const char* self,std::size_t prefix) {
   char directory[]="/tmp/gt337-gateway-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
-  SimulatedCounterV1 counter(scope,8,64,512);
+  SimulatedCounterV1 counter(scope,8,64,512,funding);
   if (!crash(self,path,prefix,counter)) {
     std::filesystem::remove_all(directory);
     assert(false && "failed to observe pending gateway orders and reap the trader");
@@ -159,7 +159,60 @@ void exercise(const char* self,std::size_t prefix) {
     assert(!counter.fence_and_close(cut,rows));
     const Fact late{0,Kind::Fill,second.plan,2,5,705,605,0,1,99};
     assert(counter.record(scope,late) && counter.record(scope,late));
-    assert(counter.fence_and_close(cut,rows));
+    const std::array allocations{CounterAllocationV1{300,1,first.plan},
+                                 CounterAllocationV1{300,2,second.plan}};
+    const CounterAccountProofV1 proof{cut,cut,cut,9990,9190,500,300,allocations};
+    assert(!counter.fence_and_close(cut,rows));
+    auto incomplete=proof;
+    --incomplete.funds_cut.last_source;
+    assert(!counter.fence_and_close(cut,rows,&incomplete));
+    incomplete=proof;
+    ++incomplete.position_cut.scope.account_id;
+    assert(!counter.fence_and_close(cut,rows,&incomplete));
+    incomplete=proof;
+    incomplete.allocations=incomplete.allocations.first(1);
+    assert(!counter.fence_and_close(cut,rows,&incomplete));
+    assert(store.restore_owner(next,counter,102)==Recovery::Incomplete);
+    assert(next.try_route(f.quote(3),107,out)==Status::ReconcileRequired);
+    assert(counter.reserved_lots()==3 && !counter.claim_recovery());
+
+    // Replay the same private stream into isolated counters for sticky failures.
+    auto blocked=[&](CounterAccountProofV1 bad,bool already_closed=false,
+                     CounterFundingV1 policy=funding) {
+      SimulatedCounterV1 shadow(scope,8,64,512,policy);
+      for (const auto& fact:counter.facts()) assert(shadow.record(scope,fact));
+      if (already_closed) assert(shadow.fence_and_close(cut,rows,&proof));
+      assert(!shadow.fence_and_close(cut,rows,&bad));
+      assert(!shadow.fence_and_close(cut,rows,&proof));
+      assert(!shadow.claim_recovery() && shadow.reserved_lots()==3);
+    };
+    auto bad=proof;
+    ++bad.position_cut.position;
+    blocked(bad);
+    bad=proof;
+    ++bad.available;
+    blocked(bad);
+    bad=proof;
+    ++bad.balance;
+    blocked(bad,true);
+    bad=proof;
+    std::swap(bad.used_margin,bad.frozen_margin);
+    blocked(bad);
+    bad=proof;
+    ++bad.funds_cut.facts;
+    blocked(bad);
+    blocked(bad,true);
+    auto wrong=allocations;
+    bad=proof;
+    bad.allocations=wrong;
+    ++wrong[0].book_id;
+    blocked(bad);
+    wrong=allocations;
+    std::swap(wrong[0].plan.risk_token,wrong[1].plan.risk_token);
+    blocked(bad);
+    blocked(proof,false,{10000,UINT64_MAX,2});
+    blocked(proof,false,{10000,100,UINT64_MAX});
+    assert(counter.fence_and_close(cut,rows,&proof));
     assert(counter.position_lots()==5 && counter.reserved_lots()==3);
     assert(store.restore_owner(next,counter,102)==Recovery::Ready);
     assert(next.protected_scope()==scope && next.delivered()==prefix);

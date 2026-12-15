@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <optional>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -58,6 +59,24 @@ struct CounterCoverageV1 {
   bool operator==(const CounterCoverageV1&) const =default;
 };
 
+// Offline long-only account, fixed integer minor units per lot.
+struct CounterFundingV1 {
+  std::uint64_t opening_balance{},margin_per_lot{},fee_per_fill_lot{};
+};
+
+struct CounterAllocationV1 {
+  std::uint64_t book_id{},quote_sequence{};
+  ems::RoutePlanV1 plan{};
+};
+
+struct CounterAccountProofV1 {
+  // Each independent response carries its own authenticated stream boundary.
+  CounterCoverageV1 funds_cut{},allocation_cut{},position_cut{};
+  std::uint64_t balance{},available{},used_margin{},frozen_margin{};
+  // Private allocation journal in submission order.
+  std::span<const CounterAllocationV1> allocations{};
+};
+
 struct CounterOrderV1 {
   MemoryRouteFactV1 submit{};
   std::uint64_t filled{},cancel_request_id{};
@@ -73,6 +92,7 @@ class SimulatedCounterV1 {
   static_assert(std::atomic<State>::is_always_lock_free);
   std::atomic<State> state_{State::Invalid};
   const MemoryScopeV1 scope_;
+  const std::optional<CounterFundingV1> funding_;
   std::shared_ptr<MemoryGatewayV1> gateway_;
   const std::uint64_t max_lots_;
   std::vector<CounterOrderV1> orders_;
@@ -91,13 +111,17 @@ class SimulatedCounterV1 {
   }
   [[nodiscard]] bool disputed() const noexcept { return state_.load()==State::Disputed; }
   [[nodiscard]] State compare_cut(CounterCoverageV1 coverage,
-                                  std::span<const CounterOrderQueryV1> query) const noexcept;
+                                  std::span<const CounterOrderQueryV1> query,
+                                  const CounterAccountProofV1* proof) const noexcept;
+  [[nodiscard]] State compare_account(CounterCoverageV1 coverage,
+      const CounterAccountProofV1* proof) const noexcept;
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
   [[nodiscard]] bool apply_report(CounterOrderV1& order,
                                   const MemoryRouteFactV1& fact) noexcept;
 public:
   SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lots,
-                     std::size_t max_orders,std::size_t max_facts);
+                     std::size_t max_orders,std::size_t max_facts,
+                     std::optional<CounterFundingV1> funding=std::nullopt);
   ~SimulatedCounterV1();
   // Bind once on the receiving thread before polling. No first-poller claim.
   [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
@@ -109,7 +133,8 @@ public:
   // Closed only after comparing each order to an independent query at
   // the same cut. An empty view cannot validate a nonempty account.
   [[nodiscard]] bool fence_and_close(CounterCoverageV1 expected,
-      std::span<const CounterOrderQueryV1> query={}) noexcept;
+      std::span<const CounterOrderQueryV1> query={},
+      const CounterAccountProofV1* proof=nullptr) noexcept;
   [[nodiscard]] bool fenced() const noexcept;
   [[nodiscard]] bool claim_recovery() noexcept;
   [[nodiscard]] const MemoryScopeV1& scope() const noexcept { return scope_; }
