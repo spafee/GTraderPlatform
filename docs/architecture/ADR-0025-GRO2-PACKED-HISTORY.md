@@ -5,8 +5,9 @@ their exact read contracts. Local macOS and Linux files do not attest to
 the readability of unseen bytes. A tree, timestamp or file notification
 alone cannot detect an EIO on a cold block before publication.
 
-See [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md) for the proposed
-division of responsibilities and the offline acceptance boundaries.
+See [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md) for the
+reliability targets and the scope of real-time access. The existing
+formats below retain their full verification requirements.
 
 ## Decision
 
