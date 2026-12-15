@@ -71,7 +71,9 @@ add_library(gtrader_memory_execution_sim STATIC
   applications/strategy_sim/src/quote_message_v1.cpp
   applications/trading_sim/src/preallocated_risk_oms_v1.cpp
   applications/gateway_sim/src/simulated_fill_v1.cpp
-  applications/execution_projection/src/in_memory_execution_v1.cpp)
+  applications/execution_projection/src/in_memory_execution_v1.cpp
+  applications/execution_projection/src/memory_reports_v1.cpp
+  applications/execution_projection/src/simulated_counter_v1.cpp)
 target_link_libraries(gtrader_memory_execution_sim PUBLIC
   GTraderRuntime::runtime Threads::Threads)
 target_include_directories(gtrader_memory_execution_sim PUBLIC
@@ -85,7 +87,27 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_execution_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
 endif()
+add_library(gtrader_memory_sidecar_sim STATIC
+  applications/execution_projection/src/memory_sidecar_v1.cpp)
+target_link_libraries(gtrader_memory_sidecar_sim PUBLIC gtrader_memory_execution_sim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_memory_sidecar_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
 if(BUILD_TESTING)
+  foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter memory_reports_stall)
+    add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
+    if(item MATCHES "^memory_")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
+    else()
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
+  endforeach()
+  target_sources(gtrader_memory_reports_stall_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
+  set_tests_properties(memory_reports_stall_v1 PROPERTIES TIMEOUT 30)
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
   add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)

@@ -1,0 +1,425 @@
+#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cassert>
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <semaphore>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+using namespace gtrader;
+using namespace execution_projection;
+namespace fs=std::filesystem;
+using Mode=MemorySidecarOpenModeV1;
+using Kind=MemoryRouteKindV1;
+constexpr MemoryScopeV1 scope{7,11,5,91,15,60,9,101,20261215,300,20,3,7};
+constexpr ems::RoutePlanV1 plan{28,101,7,11,32,1,72,5,91,4,80,contracts::Side::Buy,321,15};
+constexpr ems::RoutePlanV1 second{29,102,7,11,33,1,73,5,91,5,81,contracts::Side::Sell,333,15};
+constexpr std::array events{
+    MemoryRouteFactV1{1,Kind::Submit,plan,3,0,501,0,0,4,0},
+    MemoryRouteFactV1{2,Kind::Accepted,plan,3,2,901},
+    MemoryRouteFactV1{3,Kind::Fill,plan,3,3,902,771,0,1,320},
+    MemoryRouteFactV1{4,Kind::CancelRequest,plan,3,0,203,0,203},
+    MemoryRouteFactV1{5,Kind::Cancelled,plan,3,4,903,0,203,3},
+    MemoryRouteFactV1{6,Kind::Submit,second,8,0,502,0,0,5,0},
+    MemoryRouteFactV1{7,Kind::Rejected,second,8,5,904}};
+
+void reopen_preserves_the_exact_ordered_prefix(const fs::path& path) {
+  {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+    assert(writer.healthy() && writer.facts().empty());
+    for (std::size_t i=0;i<3;++i) assert(writer.append(events[i]));
+  }
+  {
+    MemorySidecarV1 next(path,scope,Mode::RecoverExisting);
+    assert(next.healthy() && next.facts().size()==3 &&
+           std::ranges::equal(next.facts(),std::span(events).first(3)));
+    for (const auto& fact:std::span(events).subspan(3)) assert(next.append(fact));
+  }
+  MemorySidecarV1 recovered(path,scope,Mode::RecoverExisting);
+  assert(recovered.healthy() && std::ranges::equal(recovered.facts(),events));
+}
+
+void the_route_thread_never_touches_the_store(const fs::path& path) {
+  {
+    runtime::HotPathIoScopeV1 hot;
+    MemorySidecarV1 denied(path,scope,Mode::CreateNew);
+    assert(!denied.healthy() && !denied.append(events[0]));
+  }
+  assert(!fs::exists(path));
+  MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+  assert(writer.append(events[0]));
+  const auto before=fs::file_size(path);
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!writer.healthy() && writer.facts().empty() && !writer.append(events[1]));
+  }
+  std::thread other([&] {
+    assert(!writer.healthy() && writer.facts().empty() && !writer.append(events[1]));
+    assert(!MemorySidecarV1(path,scope,Mode::RecoverExisting).healthy());
+  });
+  other.join();
+  assert(fs::file_size(path)==before && writer.append(events[1]));
+}
+
+void wrong_scope_and_missing_or_malformed_events_cannot_advance(const fs::path& path) {
+  {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+    assert(writer.append(events[0]));
+    const auto before=fs::file_size(path);
+    for (auto invalid:{events[0],events[2],events[1]}) {
+      if (invalid.delivery_sequence==2) ++invalid.plan.account_id;
+      assert(!writer.append(invalid));
+    }
+    auto gap=events[1];
+    ++gap.source_sequence;
+    assert(!writer.append(gap));
+    auto malformed=events[1];
+    malformed.execution_id=34;
+    assert(!writer.append(malformed));
+    assert(fs::file_size(path)==before && writer.append(events[1]));
+  }
+  auto other=scope;
+  ++other.epoch;
+  assert(!MemorySidecarV1(path,other,Mode::RecoverExisting).healthy());
+  other=scope;
+  ++other.feed_epoch;
+  assert(!MemorySidecarV1(path,other,Mode::RecoverExisting).healthy());
+  assert(!MemorySidecarV1(path,scope,Mode::CreateNew).healthy());
+  MemorySidecarV1 recovered(path,scope,Mode::RecoverExisting);
+  assert(recovered.healthy() && recovered.facts().size()==2);
+}
+
+void only_the_same_real_trading_day_can_reopen(const fs::path& path) {
+  auto other=scope;
+  other.trading_day=20260229;
+  assert(!MemorySidecarV1(path,other,Mode::CreateNew).healthy() && !fs::exists(path));
+  other.trading_day=20240229;
+  assert(MemorySidecarV1(path,other,Mode::CreateNew).healthy());
+  assert(!MemorySidecarV1(path,scope,Mode::RecoverExisting).healthy());
+}
+
+using Step=MemorySidecarStepV1;
+using Status=InMemoryExecutionStatusV1;
+using Recovery=MemoryRecoveryV1;
+using Fact=MemoryRouteFactV1;
+constexpr MemoryScopeV1 session_scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+
+struct ProtectedFixture : test::MemoryFixture {
+  auto session() const {
+    return InMemoryExecutionV1(scope,8,stream,31,initial,orders,slots,16,strategy,reference,
+                              MemoryProtectionV1{20241128});
+  }
+  Fact submit(InMemoryExecutionV1& owner,const fs::path& path) const {
+    SimulatedCounterV1 empty(session_scope,8,2,16);
+    MemorySidecarV1 cold(path,session_scope,Mode::CreateNew);
+    assert(empty.fence_and_close({}) && cold.restore_owner(owner,empty,99)==Recovery::Ready);
+    Fact request{};
+    assert(owner.try_route(quote(1),105,request)==Status::HandedOff &&
+           cold.consume_one(owner)==Step::Unavailable && owner.pending()==1);
+    return request;
+  }
+};
+
+void a_stalled_sync_cannot_release_the_queue_head(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  const auto order=f.submit(owner,path);
+  struct Pause {
+    std::binary_semaphore entered{0},resume{0};
+  } state;
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{&state,nullptr,
+        [](void* context,int fd) noexcept {
+          auto& pause=*static_cast<Pause*>(context);
+          pause.entered.release();
+          pause.resume.acquire();
+          return ::fsync(fd);
+        }});
+    {
+      runtime::HotPathIoScopeV1 hot;
+      assert(writer.consume_one(owner)==Step::Unavailable);
+    }
+    assert(writer.consume_one(owner)==Step::Stored &&
+           writer.facts().size()==1 && writer.facts().front().plan==order.plan &&
+           writer.consume_one(owner)==Step::Empty);
+  });
+  assert(state.entered.try_acquire_for(std::chrono::seconds(5)));
+  assert(!owner.delivered() && owner.pending()==1 && !owner.sidecar_failed());
+  state.resume.release();
+  consumer.join();
+  assert(owner.delivered()==1 && !owner.pending());
+}
+
+void a_failed_store_keeps_the_original_head(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  (void)f.submit(owner,path);
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{nullptr,nullptr,
+        [](void*,int) noexcept { errno=EIO; return -1; }});
+    assert(writer.consume_one(owner)==Step::Failed && !writer.healthy());
+  });
+  consumer.join();
+  Fact next{};
+  assert(!owner.delivered() && owner.pending()==1 && owner.sidecar_failed() &&
+         owner.try_route(f.quote(2),106,next)==Status::SidecarFault);
+}
+
+void missing_or_wrong_scope_cannot_downgrade_to_an_empty_prefix(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  SimulatedCounterV1 empty(session_scope,8,2,16);
+  assert(empty.fence_and_close({}));
+  MemorySidecarV1 missing(path,session_scope,Mode::RecoverExisting);
+  assert(missing.restore_owner(owner,empty,99)==Recovery::Unavailable);
+  MemorySidecarV1 wrong(path.string()+".other",scope,Mode::CreateNew);
+  assert(wrong.restore_owner(owner,empty,99)==Recovery::ScopeMismatch);
+  MemorySidecarV1 fresh(path,session_scope,Mode::CreateNew);
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(fresh.restore_owner(owner,empty,99)==Recovery::Unavailable);
+  }
+  assert(fresh.restore_owner(owner,empty,99,2)==Recovery::Ready);
+  Fact request{};
+  assert(owner.try_route(f.quote(2),106,request)==Status::Unavailable &&
+         owner.try_route(f.quote(3),107,request)==Status::HandedOff);
+}
+
+void the_first_delivery_checks_the_recovered_prefix(const fs::path& dir) {
+  ProtectedFixture f;
+  auto old=f.session();
+  const auto order=f.submit(old,dir/"startup");
+  const Fact accepted{0,Kind::Accepted,order.plan,1,2,702};
+  auto saved=order;
+  saved.delivery_sequence=1;
+  for (const auto scenario:{"matching","conflict","watermark","scope"}) {
+    const auto path=dir/scenario;
+    auto owner=f.session();
+    SimulatedCounterV1 counter(session_scope,8,2,16);
+    assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
+         counter.fence_and_close({1,2,2,0,4}));
+    {
+      MemorySidecarV1 cold(path,session_scope,Mode::CreateNew);
+      assert(cold.append(saved) && cold.restore_owner(owner,counter,105)==Recovery::Ready);
+      assert(owner.delivered()==1 && owner.pending()==1);
+    }
+    const bool matching=path.filename()=="matching";
+    std::thread consumer([&] {
+      auto selected=path;
+      auto identity=session_scope;
+      if (!matching) {
+        selected+=".other";
+        if (path.filename()=="scope") ++identity.epoch;
+        MemorySidecarV1 stale(selected,identity,Mode::CreateNew);
+        auto prior=saved;
+        if (path.filename()=="conflict") ++prior.event_id;
+        if (path.filename()!="watermark") assert(stale.append(prior));
+      }
+      MemorySidecarV1 writer(selected,identity,Mode::RecoverExisting);
+      const auto before=fs::file_size(selected);
+      if (matching) {
+        assert(writer.consume_one(owner)==Step::Stored && writer.facts().size()==2 &&
+               writer.facts().back().event_id==accepted.event_id &&
+               writer.consume_one(owner)==Step::Empty);
+      } else {
+        assert(writer.consume_one(owner)==Step::Failed && fs::file_size(selected)==before);
+      }
+    });
+    consumer.join();
+    assert(owner.delivered()==(matching ? 2U : 1U) && owner.pending()==(matching ? 0U : 1U) &&
+           owner.sidecar_failed()!=matching);
+  }
+}
+
+void a_running_owner_and_writer_cannot_be_swapped(const fs::path& path) {
+  ProtectedFixture f;
+  auto first=f.session(),second_owner=f.session();
+  const auto order=f.submit(first,path);
+  const Fact accepted{0,Kind::Accepted,order.plan,1,2,702};
+  assert(first.try_report(session_scope,accepted)==Status::ReportApplied);
+  SimulatedCounterV1 counter(session_scope,8,2,16);
+  assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
+         counter.fence_and_close({1,2,2,0,4}));
+  {
+    MemorySidecarV1 cold(path.string()+".second",session_scope,Mode::CreateNew);
+    auto saved=order;
+    saved.delivery_sequence=1;
+    assert(cold.append(saved) && cold.restore_owner(second_owner,counter,105)==Recovery::Ready);
+    std::thread wrong([&] { assert(cold.consume_one(second_owner)==Step::Unavailable); });
+    wrong.join();
+  }
+  std::thread consumer([&] {
+    {
+      MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);
+      assert(writer.consume_one(first)==Step::Stored);
+      // The other owner has the same scope, prefix, and delivery watermark.
+      assert(first.delivered()==second_owner.delivered() &&
+             writer.consume_one(second_owner)==Step::Failed && writer.facts().size()==1);
+    }
+    MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
+    assert(reopened.consume_one(first)==Step::Failed && reopened.facts().size()==1);
+  });
+  consumer.join();
+  assert(first.sidecar_failed() && second_owner.sidecar_failed() &&
+         first.pending()==1 && second_owner.pending()==1);
+}
+
+void reusing_an_owner_address_does_not_reuse_a_writer(const fs::path& path) {
+  ProtectedFixture f;
+  std::optional<InMemoryExecutionV1> slot;
+  const auto reset=[&] {
+    slot.emplace(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,16,f.strategy,
+                 f.reference,MemoryProtectionV1{20241128});
+  };
+  reset();
+  auto order=f.submit(*slot,path);
+  SimulatedCounterV1 counter(session_scope,8,2,16);
+  const Fact accepted{0,Kind::Accepted,order.plan,1,2,702};
+  assert(counter.record(session_scope,order) && counter.record(session_scope,accepted) &&
+         counter.fence_and_close({1,2,2,0,4}));
+  std::binary_semaphore stored{0},replaced{0};
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);
+    assert(writer.consume_one(*slot)==Step::Stored);
+    stored.release();
+    assert(replaced.try_acquire_for(std::chrono::seconds(5)));
+    assert(writer.consume_one(*slot)==Step::Failed && writer.facts().size()==1);
+  });
+  assert(stored.try_acquire_for(std::chrono::seconds(5)));
+  reset();
+  MemorySidecarV1 cold(path.string()+".second",session_scope,Mode::CreateNew);
+  order.delivery_sequence=1;
+  assert(cold.append(order) && cold.restore_owner(*slot,counter,105)==Recovery::Ready);
+  replaced.release();
+  consumer.join();
+  assert(slot->sidecar_failed() && slot->pending()==1 && slot->delivered()==1);
+}
+
+void a_forked_copy_cannot_use_the_inherited_writer(const fs::path& path) {
+  MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+  assert(writer.append(events[0]));
+  const auto child=::fork();
+  assert(child>=0);
+  if (!child) ::_exit(writer.append(events[1]) ? 1 : 0);
+  int status{};
+  assert(::waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(writer.append(events[1]));
+}
+
+void replaced_evidence_is_not_exposed(const fs::path& path) {
+  MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+  assert(writer.append(events[0]));
+  fs::rename(path,path.string()+".old");
+  assert(fs::copy_file(path.string()+".old",path));
+  assert(writer.facts().empty() && !writer.healthy() && !writer.append(events[1]));
+}
+
+void failed_sync_stops_without_ack_or_retry(const fs::path& path) {
+  {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew,{nullptr,nullptr,
+        [](void*,int) noexcept { errno=EIO; return -1; }});
+    assert(writer.healthy() && !writer.append(events[0]));
+    const auto uncertain=fs::file_size(path);
+    assert(!writer.healthy() && writer.facts().empty() &&
+           !writer.append(events[0]) && fs::file_size(path)==uncertain);
+  }
+  MemorySidecarV1 recovered(path,scope,Mode::RecoverExisting);
+  assert(recovered.healthy() && recovered.facts().size()==1 &&
+         recovered.facts()[0]==events[0] && !recovered.append(events[0]) &&
+         recovered.append(events[1]));
+}
+
+void damaged_history_is_never_repaired_by_discarding_a_tail(const fs::path& dir) {
+  for (const auto damage:{"whole-frame","torn-frame","corrupt","new-inode","lost-head","missing-witness"}) {
+    const auto path=dir/damage;
+    const auto head=path.string()+".head";
+    std::uintmax_t prefix{},witness{};
+    {
+      MemorySidecarV1 writer(path,scope,Mode::CreateNew);
+      assert(writer.append(events[0]));
+      prefix=fs::file_size(path);
+      witness=fs::file_size(head);
+      assert(writer.append(events[1]));
+    }
+    if (path.filename()=="whole-frame") fs::resize_file(path,prefix);
+    else if (path.filename()=="torn-frame") fs::resize_file(path,fs::file_size(path)-1);
+    else if (path.filename()=="corrupt") {
+      std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);
+      file.seekg(static_cast<std::streamoff>(prefix)-12);
+      const auto byte=file.get();
+      assert(byte!=EOF && file.seekp(static_cast<std::streamoff>(prefix)-12).put(
+          static_cast<char>(byte^1)));
+    } else if (path.filename()=="new-inode") {
+      fs::rename(path,dir/"prior");
+      assert(fs::copy_file(dir/"prior",path));
+    } else if (path.filename()=="missing-witness") fs::resize_file(head,witness);
+    else assert(fs::remove(head));
+    const auto size=fs::file_size(path);
+    MemorySidecarV1 failed(path,scope,Mode::RecoverExisting);
+    assert(!failed.healthy() && failed.facts().empty() &&
+           !failed.append(events[2]) && fs::file_size(path)==size);
+  }
+}
+
+void a_different_pair_for_the_same_scope_cannot_replace_the_original(const fs::path& path) {
+  const auto other=path.string()+".other";
+  assert(MemorySidecarV1(path,scope,Mode::CreateNew).append(events[0]));
+  assert(MemorySidecarV1(other,scope,Mode::CreateNew).healthy());
+  fs::rename(other,path);
+  fs::rename(other+".head",path.string()+".head");
+  assert(!MemorySidecarV1(path,scope,Mode::RecoverExisting).healthy());
+}
+
+void replacing_the_name_during_sync_cannot_ack(const fs::path& path) {
+  auto active=path;
+  MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&active,nullptr,
+      [](void* context,int fd) noexcept {
+        const auto& path=*static_cast<fs::path*>(context);
+        fs::rename(path,path.string()+".moved");
+        assert(fs::copy_file(path.string()+".moved",path));
+        return ::fsync(fd);
+      }});
+  assert(writer.healthy() && !writer.append(events[0]) &&
+         !writer.healthy() && writer.facts().empty());
+}
+} // namespace
+
+int main() {
+  char name[]="/tmp/gtrader-sidecar-XXXXXX";
+  assert(::mkdtemp(name));
+  const fs::path dir(name);
+  reopen_preserves_the_exact_ordered_prefix(dir/"facts");
+  the_route_thread_never_touches_the_store(dir/"owner");
+  wrong_scope_and_missing_or_malformed_events_cannot_advance(dir/"scope");
+  failed_sync_stops_without_ack_or_retry(dir/"sync");
+  damaged_history_is_never_repaired_by_discarding_a_tail(dir);
+  replacing_the_name_during_sync_cannot_ack(dir/"rename");
+  only_the_same_real_trading_day_can_reopen(dir/"day");
+  a_stalled_sync_cannot_release_the_queue_head(dir/"blocked");
+  a_different_pair_for_the_same_scope_cannot_replace_the_original(dir/"replaced");
+  a_forked_copy_cannot_use_the_inherited_writer(dir/"fork");
+  replaced_evidence_is_not_exposed(dir/"stale");
+  a_failed_store_keeps_the_original_head(dir/"failed-head");
+  missing_or_wrong_scope_cannot_downgrade_to_an_empty_prefix(dir/"empty");
+  assert(fs::create_directory(dir/"binding"));
+  the_first_delivery_checks_the_recovered_prefix(dir/"binding");
+  a_running_owner_and_writer_cannot_be_swapped(dir/"switch");
+  reusing_an_owner_address_does_not_reuse_a_writer(dir/"reuse");
+  fs::remove_all(dir);
+}

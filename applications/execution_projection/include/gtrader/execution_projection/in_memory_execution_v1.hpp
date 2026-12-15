@@ -1,6 +1,8 @@
 #pragma once
 
 #include <gtrader/ems/route_plan_v1.hpp>
+#include <gtrader/execution_projection/protected_backlog_v1.hpp>
+#include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/execution/ingress_stream_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/event_envelope.hpp>
@@ -18,7 +20,19 @@
 namespace gtrader::execution_projection {
 
 enum class InMemoryExecutionStatusV1 : std::uint8_t {
-  MemoryApplied,NoSignal,Replay,Backpressure,SlotsExhausted,WrongThread,Faulted,RiskRejected
+  MemoryApplied,NoSignal,Replay,Backpressure,SlotsExhausted,WrongThread,Faulted,RiskRejected,
+  HandedOff,ReportApplied,ReportBuffered,CancelRequested,ReconcileRequired,SidecarFault,Unavailable
+};
+
+enum class MemoryRecoveryV1 : std::uint8_t {
+  Ready,Unavailable,Incomplete,ScopeMismatch,PrefixConflict,StateMismatch,Capacity,Claimed
+};
+
+// Supplying this policy selects asynchronous reports and closed startup.
+// One order has one reservation and one optional emergency cancel.
+struct MemoryProtectionV1 {
+  std::uint32_t trading_day{};
+  std::size_t high_water{},low_water{};
 };
 
 // Preassigned identifiers only. The next strategy candidate consumes one
@@ -54,6 +68,36 @@ class InMemoryExecutionV1 {
   strategy_sim::InMemoryQuoteEvaluatorV1 evaluator_;
   trading_sim::PreallocatedRiskOmsV1 state_;
   runtime::BoundedSpscQueueV1<InMemoryExecutionResultV1> results_;
+  struct Session {
+    const std::uint64_t identity;
+    MemoryScopeV1 scope;
+    strategy_sim::StrategyIntentConfigV1 strategy;
+    std::uint64_t maximum{},initial_event{},quote_barrier{},quote_base{};
+    ProtectedBacklogV1<MemoryRouteFactV1> backlog;
+    struct Route {
+      CounterOrderV1 order{};
+      bool final{};
+      [[nodiscard]] std::size_t credits() const noexcept;
+    };
+    std::vector<Route> routes;
+    std::vector<MemoryRouteFactV1> reports;
+    std::size_t report_count{};
+    std::atomic<bool> running{};
+    bool isolated{};
+    // Read-only after startup. Bind the writer to the same verified prefix.
+    std::vector<MemoryRouteFactV1> prefix;
+    std::optional<MemoryRouteFactV1> first_anomaly;
+    Session(MemoryScopeV1 scope,strategy_sim::StrategyIntentConfigV1 strategy,
+            std::uint64_t maximum,std::uint64_t initial_event,
+            std::size_t slots,std::size_t capacity,MemoryProtectionV1 policy);
+    [[nodiscard]] Route* find(std::uint64_t plan) noexcept;
+  };
+  std::optional<Session> session_;
+  [[nodiscard]] InMemoryExecutionStatusV1 decide(
+      const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1*) noexcept;
+  [[nodiscard]] bool apply_report(Session::Route&,const MemoryRouteFactV1&) noexcept;
+  [[nodiscard]] bool replay_submit(const MemoryRouteFactV1&) noexcept;
+  [[nodiscard]] bool reconcile_terminal(Session::Route&) noexcept;
   std::size_t next_slot_{};  // Producer only. A risk rejection also consumes its IDs.
   std::atomic<std::size_t> completed_{};
   std::atomic<bool> healthy_{};
@@ -63,21 +107,96 @@ public:
       execution::IngressStreamV1 stream,std::uint64_t venue_session_id,
       runtime::EventEnvelopeV1 initial_source,std::span<const oms::Order> orders,
       std::span<const InMemoryExecutionSlotV1> slots,std::size_t queue_capacity,
-      strategy_sim::StrategyIntentConfigV1 strategy,contracts::MarketReferenceV1 reference);
+      strategy_sim::StrategyIntentConfigV1 strategy,contracts::MarketReferenceV1 reference,
+      std::optional<MemoryProtectionV1> protection={});
 
   [[nodiscard]] bool healthy() const noexcept { return healthy_.load(std::memory_order_acquire); }
   // Count successful simulated fills only. Rejections never advance the fill stream.
   [[nodiscard]] std::size_t completed_commands() const noexcept {
-    return completed_.load(std::memory_order_acquire);
+    return session_ && !session_->running ? 0 : completed_.load(std::memory_order_acquire);
   }
-  [[nodiscard]] std::size_t pending() const noexcept { return results_.pending(); }
+  [[nodiscard]] std::size_t pending() const noexcept {
+    if (!session_) return results_.pending();
+    return session_->running ? session_->backlog.pending() : 0;
+  }
   // Only the constructing thread may evaluate quotes. Backpressure leaves
   // the new quote unseen, so a retry must pass the current evaluation time.
   [[nodiscard]] InMemoryExecutionStatusV1 try_quote(
       const strategy_sim::NormalizedTopOfBookV1& quote,
       std::uint64_t evaluation_time_ns) noexcept;
 
+  [[nodiscard]] bool on_owner_thread() const noexcept {
+    return owner_==std::this_thread::get_id();
+  }
+  [[nodiscard]] std::optional<MemoryScopeV1> protected_scope() const noexcept {
+    if (!session_) return {};
+    return session_->scope;
+  }
+  // Fresh simulation only. A nonempty account must use the cold storage adapter.
+  [[nodiscard]] MemoryRecoveryV1 start_empty(SimulatedCounterV1& counter,
+      std::uint64_t quote_barrier_ns) noexcept {
+    if (!counter.fenced() || !counter.facts().empty()) return MemoryRecoveryV1::Incomplete;
+    return recover(counter,{},quote_barrier_ns,0);
+  }
+private:
+  friend class MemorySidecarV1;
+  [[nodiscard]] std::uint64_t session_id() const noexcept {
+    return session_ ? session_->identity : 0;
+  }
+  [[nodiscard]] bool matches_prefix(std::span<const MemoryRouteFactV1> prefix) const noexcept;
+  // Cold only. Inputs come from an independently fenced simulated counter
+  // and the verified local sidecar prefix. No recovered request is sent.
+  [[nodiscard]] MemoryRecoveryV1 recover(SimulatedCounterV1& counter,
+      std::span<const MemoryRouteFactV1> prefix,std::uint64_t quote_barrier_ns,
+      std::uint64_t last_quote_sequence) noexcept;
+public:
+  // Protected sessions return only fresh requests. On a non-success result
+  // the caller's output is cleared, including replay and capacity refusal.
+  [[nodiscard]] InMemoryExecutionStatusV1 try_route(
+      const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1& request) noexcept;
+  [[nodiscard]] InMemoryExecutionStatusV1 try_cancel(
+      std::uint64_t plan,std::uint64_t request_id,MemoryRouteFactV1& request) noexcept;
+  [[nodiscard]] InMemoryExecutionStatusV1 try_report(
+      const MemoryScopeV1&,const MemoryRouteFactV1&) noexcept;
+  // One deferred report per call, preserving a bounded owner turn.
+  [[nodiscard]] InMemoryExecutionStatusV1 try_apply_buffered() noexcept;
+  [[nodiscard]] std::optional<std::int64_t> position_lots() const noexcept;
+  [[nodiscard]] std::optional<std::uint64_t> reserved_lots() const noexcept;
+  [[nodiscard]] std::size_t protected_slots() const noexcept {
+    return session_ && session_->running ? session_->backlog.credits() : 0;
+  }
+  [[nodiscard]] bool sidecar_failed() const noexcept {
+    return session_ && session_->backlog.failed();
+  }
+  [[nodiscard]] bool throttled() const noexcept {
+    return session_ && session_->running && session_->backlog.throttled();
+  }
+  [[nodiscard]] std::uint64_t delivered() const noexcept {
+    return session_ && session_->running ? session_->backlog.delivered() : 0;
+  }
+  // The first anomaly is diagnostic only. The source retains ownership of
+  // every rejected report until successful replay or full reconciliation.
+  [[nodiscard]] std::optional<MemoryRouteFactV1> first_anomaly() const noexcept {
+    if (!on_owner_thread() || !session_) return {};
+    return session_->first_anomaly;
+  }
+private:
+  [[nodiscard]] bool bind_sidecar() noexcept {
+    return session_ && session_->running && !on_owner_thread() &&
+           session_->backlog.bind_consumer();
+  }
+  [[nodiscard]] const MemoryRouteFactV1* sidecar_front() noexcept {
+    return session_ ? session_->backlog.front() : nullptr;
+  }
+  [[nodiscard]] bool acknowledge(std::uint64_t sequence) noexcept {
+    return session_ && session_->backlog.acknowledge(sequence);
+  }
+  [[nodiscard]] bool fail_delivery(std::uint64_t sequence) noexcept {
+    return session_ && session_->backlog.fail(sequence);
+  }
+public:
   [[nodiscard]] bool bind_consumer() noexcept {
+    if (session_) return false;
     return (healthy() || pending()) && results_.bind_consumer()==runtime::QueueStatusV1::Ok;
   }
   // A consumer may retain the front item until its downstream work succeeds.

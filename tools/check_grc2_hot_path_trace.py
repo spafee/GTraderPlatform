@@ -27,6 +27,7 @@ GROUP_WINDOWS = {
     "strategy": ("host_group_strategy", "group-peer.gqd"),
 }
 EPOCH_PREFIX = re.compile(r"^(\d+\.\d+)\s+")
+REPORT_IO = re.compile(r"^(write|fsync|fdatasync)\((\d+<[^>]+/reports\.msf>)")
 STDERR_DESCRIPTOR = re.compile(r"^write\(2<[^>]*>, ")
 
 
@@ -41,7 +42,10 @@ def marker_line(kind, label):
 
 
 def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
-                      group_owner=None):
+                      group_owner=None, reports=False):
+    timed = reports or group_owner is not None
+    if reports:
+        expected_windows = ("protected_reports",)
     repeating = scheduled and group_owner is None
     journal = "fills.gtw"
     if group_owner is not None:
@@ -54,22 +58,33 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
     completed = []
     owner_path = None
     sync_events = []
+    report_commits = []
     interval = None
     for path in paths:
+        writes = {}
         inside = None
         begun = None
         for line_number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
             timestamp = None
-            if group_owner is not None:
+            if timed:
                 prefix = EPOCH_PREFIX.match(line)
                 if prefix:
                     timestamp = Decimal(prefix[1])
                     line = line[prefix.end():]
             if sync_pattern and sync_pattern.fullmatch(line):
                 sync_events.append((path, timestamp))
+            if reports and (io := REPORT_IO.match(line)):
+                operation, descriptor = io.groups()
+                if operation == "write":
+                    if re.search(r"\) = [1-9]\d*$", line):
+                        writes[descriptor] = timestamp
+                else:
+                    written = writes.pop(descriptor, None)
+                    if written is not None and timestamp is not None and line.endswith(") = 0"):
+                        report_commits.append((path, written, timestamp))
             if "GTRADER_HOT_" in line:
-                if group_owner is not None and timestamp is None:
-                    raise TraceViolation(f"missing group owner timestamp at {path}:{line_number}")
+                if timed and timestamp is None:
+                    raise TraceViolation(f"missing owner timestamp at {path}:{line_number}")
                 line = STDERR_DESCRIPTOR.sub("write(2, ", line)
                 if owner_path is None:
                     owner_path = path
@@ -89,9 +104,9 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
                     if line != marker_line("END", inside):
                         raise TraceViolation(f"malformed or mismatched end at {path}:{line_number}: {line}")
                     completed.append(inside)
-                    if group_owner is not None:
+                    if timed:
                         if timestamp < begun:
-                            raise TraceViolation(f"group owner timestamps reversed at {path}:{line_number}")
+                            raise TraceViolation(f"owner timestamps reversed at {path}:{line_number}")
                         interval = (begun, timestamp)
                     inside = None
                 continue
@@ -114,10 +129,18 @@ def check_trace_files(paths, expected_windows=EXPECTED_WINDOWS, scheduled=False,
         for path, timestamp in sync_events
     ):
         raise TraceViolation(f"missing successful {journal} sync on a non-owner thread")
+    # The first data write precedes the owner window. The matching fsync
+    # must still be outstanding until after the protected work finishes.
+    if reports and not any(
+        path != owner_path and written <= interval[0] and synced >= interval[1]
+        for path, written, synced in report_commits
+    ):
+        raise TraceViolation("missing non-owner reports.msf write and sync spanning the owner window")
     return len(completed)
 
 
-def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, memory=False):
+def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, memory=False,
+              reports=False):
     strace = shutil.which("strace")
     if not strace:
         raise TraceViolation("strace is required; no trace was run")
@@ -138,19 +161,21 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
         scheduled = scheduled or hosted or group_owner is not None
         command = [
             strace, "-ff", "-qq", "-s", "256", "-o", str(prefix),
-            "-e", "trace=%file,%desc,futex,%network,%memory" if memory else
+            "-e", "trace=all" if reports else
+            "trace=%file,%desc,futex,%network,%memory" if memory else
             "trace=%file,%desc,futex" if scheduled else "trace=%file,%desc",
             str(binary),
         ]
         if memory:
             command.append("owner-loop-memory-sidecar")
-        if scheduled:
+        if reports or scheduled:
             command.insert(1, "-yy")
+        if scheduled:
             if group_owner is not None:
                 command.append("owner-loop-group")
             else:
                 command.append("owner-loop-hosted" if hosted else "owner-loop")
-        if group_owner is not None:
+        if reports or group_owner is not None:
             command.insert(1, "-ttt")
         result = subprocess.run(command, env=environment, capture_output=True,
                                 text=True, timeout=60)
@@ -160,7 +185,7 @@ def run_trace(binary, inject, scheduled=False, hosted=False, group_owner=None, m
             )
         return check_trace_files(sorted(prefix.parent.glob("trace.*")),
                                  expected_windows=("memory_execution",) if memory else EXPECTED_WINDOWS,
-                                 scheduled=scheduled, group_owner=group_owner)
+                                 scheduled=scheduled, group_owner=group_owner, reports=reports)
 
 
 def main():
@@ -169,13 +194,14 @@ def main():
     parser.add_argument("--inject", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--memory", action="store_true")
+    mode.add_argument("--reports", action="store_true")
     mode.add_argument("--scheduled", action="store_true")
     mode.add_argument("--hosted", action="store_true")
     mode.add_argument("--group-owner", choices=GROUP_WINDOWS)
     args = parser.parse_args()
     try:
         windows = run_trace(args.binary, args.inject, args.scheduled, args.hosted,
-                            args.group_owner, args.memory)
+                            args.group_owner, args.memory, args.reports)
     except (TraceViolation, subprocess.TimeoutExpired) as error:
         print(f"GRC2 hot-path trace failed: {error}", file=sys.stderr)
         return 1
