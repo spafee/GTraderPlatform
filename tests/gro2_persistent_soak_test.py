@@ -228,6 +228,17 @@ class HistoryLayersTest(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
                     check(dict(sample, **{key: value}), True)
 
+    def test_dependency_observations_cannot_silently_become_zero(self):
+        summarize = gro2_persistent_soak.dependency_summary
+        row = dict(gro2_plan_value_bytes=32, gro2_plan_misses=1, gro2_token_misses=1,
+                   gro2_active_ready_reads=5, gro2_historical_ready_reads=0)
+        self.assertEqual(summarize([{}, {}]), {})
+        for bad in ({}, dict(row, gro2_plan_value_bytes=48),
+                    dict(row, gro2_historical_ready_reads=False),
+                    dict(row, gro2_token_misses=2), dict(row, gro2_active_ready_reads=-1)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                summarize([row, bad])
+
     def test_process_wall_time_totals_are_nested_per_pair(self):
         summary = gro2_persistent_soak.process_timing_summary
         row = dict(gro2_process_roundtrip_ns=120, gro2_process_service_ns=90,
@@ -404,6 +415,7 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                     binary, Path(out), 1, 3, .1, 512*1024*1024, "fixture", "test",
                     active_segment_frames=4, history_pairs=128, history_format=fmt)
                 self.assertEqual(trial["history_format"], fmt)
+                sizes.append(trial["packed_bytes_per_copy"])
                 self.assertEqual(trial["rotations_finished"], 1)
                 self.assertEqual(trial["archive_segment_frames"], 256)
                 self.assertGreaterEqual(trial["archive_compare_bytes_total"],
@@ -433,7 +445,11 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                 if process_backend:
                     # The first pair includes bootstrap checks, the third rotates.
                     # A steady pair must not reintroduce redundant retention RPCs.
-                    self.assertLessEqual(samples[1]["gro2_process_requests"], 23)
+                    self.assertLessEqual(samples[1]["gro2_process_requests"], 20)
+                    # The full segment rejects a new Ready. The next writer
+                    # must repeat both negative lookups after rotation.
+                    for key in ("gro2_plan_misses", "gro2_token_misses"):
+                        self.assertEqual([s[key] for s in samples], [1, 1, 2])
                     self.assertEqual(samples[1]["gro2_archive_compare_bytes"],
                                      21 * trial["packed_bytes_per_copy"])
                     self.assertEqual(trial["gro2_process_read_bytes_total"],
@@ -443,10 +459,32 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                     for row in samples:
                         self.assertGreater(row["ready_fsync_ns"], 0)
                         self.assertGreater(row["claim_fsync_ns"], 0)
-                sizes.append(trial["packed_bytes_per_copy"])
         self.assertGreater(sizes[1], sizes[0])
         self.assertEqual(sizes[1], sizes[2])
         self.assertEqual(sizes[1], sizes[3])
+
+    def test_plan_index_budget_and_cross_generation_dependencies(self):
+        binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()
+        with tempfile.TemporaryDirectory() as out:
+            trial = gro2_persistent_soak.run_trial(
+                binary, Path(out), 1, 3, .1, 512*1024*1024, "fixture", "test",
+                active_segment_frames=3, history_pairs=128, history_format="packed-varied-process")
+            rows = [json.loads(line) for line in Path(trial["raw_samples"]).read_text().splitlines()]
+            samples = [row for row in rows if row["type"] == "sample"]
+            # A second Ready fills the first segment. Only that pair needs Ready
+            # from a previous generation after rotating to commit its Unknown.
+            for sample in samples:
+                self.assertEqual(sample.get("gro2_plan_misses"), 1)
+                self.assertEqual(sample.get("gro2_token_misses"), 1)
+                self.assertGreater(sample["gro2_active_ready_reads"], 0)
+            self.assertLessEqual(samples[0]["gro2_plan_value_bytes"], 64)
+            self.assertEqual(trial.get("gro2_plan_value_bytes"), samples[0]["gro2_plan_value_bytes"])
+            self.assertEqual(trial.get("gro2_plan_misses_total"), 3)
+            self.assertEqual(trial.get("gro2_token_misses_total"), 3)
+            self.assertEqual(trial.get("gro2_historical_ready_reads_total"),
+                             samples[1]["gro2_historical_ready_reads"])
+            self.assertEqual([s["gro2_historical_ready_reads"] > 0 for s in samples],
+                             [False, True, False])
 
     def test_reads_final_samples_after_child_exit(self):
         binary = Path(os.environ["GTRADER_GRC2_BENCHMARK_BINARY"]).resolve()

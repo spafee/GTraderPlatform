@@ -226,6 +226,17 @@ void verify_rotation(const Fixture& f) {
     assert(store->append_unknown_if_ready(next)==Unknown::SegmentFull);
     assert(store->rotate() && store->generation()==generation+1);
     assert(store->healthy() && store->retained() && store->process_id()==worker);
+    // Both the original token and one transferred across a live rotation
+    // must block a new plan. Only the plan lookup may report a negative.
+    ems::reset_gro2_read_metrics_v1();
+    for (const auto id:{1ULL,2ULL}) {
+      auto reused=plan(10);
+      reused.fields[10]=plan(id).fields[10];
+      assert(store->append_ready(reused)==Ready::Conflict);
+    }
+    const auto conflicts=ems::gro2_read_metrics_v1();
+    assert(conflicts.plan_misses==2 && !conflicts.token_misses &&
+           !conflicts.historical_ready_reads && !conflicts.active_ready_reads);
     const auto saved=store->ready(next.fields[0]);
     assert(saved && saved->fields==next.fields && saved->version==next.version &&
            store->has_ready_version(next.version)==true &&

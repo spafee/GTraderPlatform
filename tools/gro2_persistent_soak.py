@@ -200,6 +200,28 @@ def validate_process_metrics(sample: dict, enabled: bool) -> None:
         raise RuntimeError("GRO2 process read attribution mismatch")
 
 
+def dependency_summary(samples: list[dict]) -> dict:
+    keys = ("gro2_plan_misses", "gro2_token_misses", "gro2_active_ready_reads",
+            "gro2_historical_ready_reads")
+    size = "gro2_plan_value_bytes"
+    # Earlier binaries had no logical counters. Do not report those as zeros.
+    if not any(key in row for row in samples for key in (*keys, size)):
+        return {}
+    for row in samples:
+        if (any(type(row.get(key)) is not int or row[key] < 0 for key in (*keys, size))
+                or not row[size] or row[size] != samples[0][size]
+                or row["gro2_token_misses"] > row["gro2_plan_misses"]):
+            raise RuntimeError("incomplete or inconsistent GRO2 plan observations")
+    return {
+        size: samples[0][size],
+        **{key + "_total": sum(row[key] for row in samples) for key in keys},
+        "gro2_dependency_scope": (
+            "Successful Ready materializations relative to the active segment and negative "
+            "index lookups, including retries and ingress checks. Not unique plans or I/O. "
+            "Value size excludes map keys, links, token indexes and allocator overhead."),
+    }
+
+
 def process_timing_summary(samples: list[dict], process: bool, quorum: bool) -> dict:
     keys = ("gro2_process_roundtrip_ns", "gro2_process_service_ns", "gro2_quorum_ns")
     totals = dict.fromkeys(keys, 0)
@@ -491,6 +513,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
             "disk I/O metrics exclude the external quorum service." if quorum else None),
         "gro2_process_enabled": process_backend,
         **process_timing_summary(route_samples, process_backend, quorum),
+        **dependency_summary(route_samples),
         **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
            for key in PROCESS_KEYS},
         "gro2_process_scope": (

@@ -70,6 +70,8 @@ namespace gtrader::ems {
 // The fixture owns the reopened WAL exclusively. Bracket the entire index
 // audit with complete byte checks, outside the measured workload.
 struct Gro2SoakRecoveryAuditV1 {
+  // Excludes map links, keys, allocator overhead and the separate token index.
+  static constexpr auto plan_value_bytes=sizeof(Gro2WalV1::Entry);
   static bool matches(const Gro2WalV1& wal,std::size_t first_seed,
                       std::size_t history,std::size_t appended) {
     if (!wal.healthy() || wal.entries_.size()!=history+appended) return false;
@@ -79,7 +81,9 @@ struct Gro2SoakRecoveryAuditV1 {
       const auto found=wal.entries_.find(id);
       if (found==wal.entries_.end()) return false;
       const auto& entry=found->second;
-      if (entry.ready.kind!=Gro2KindV1::Ready || entry.ready.fields[0]!=id ||
+      // Cold replay inserts only canonical Ready keys and verifies the
+      // corresponding Unknown version. Check the expected seed/live version.
+      if (entry.ready_version!=(i<history ? 1 : 3) ||
           entry.ready_offset!=2*i*frame_bytes ||
           entry.unknown_offset!=(2*i+1)*frame_bytes) return false;
     }
@@ -4381,6 +4385,34 @@ void verify_process_witness_before_gateway(
   recovered.storage.stop();
   gateway.stop();
   assert(!gateway.try_poll() && recovered.claims.pending()==0 && snapshot()==retained);
+
+  // Replace the witness before the first routed observation. Even an
+  // existing Unknown must not yield a normal replay from a stale session.
+  for (const bool enqueue:{true,false}) {
+    ExecutionRecoveryFixture owner(config,registry,manifest,2);
+    gateway_sim::AsyncSimulatedGatewayV1 paused(
+        owner.claims,1,&pause_pop,nullptr,nullptr,session);
+    assert(paused.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+           paused.bind_response_owner() &&
+           owner.recovery.recover()==CausalRecoveryStatusV1::Ready);
+    const auto original=owner.recovery.recovered_route_permit(1);
+    assert(original);
+    std::filesystem::rename(witness,displaced);
+    assert(std::filesystem::copy_file(displaced,witness));
+    const auto submit=[&] {
+      return enqueue ? owner.storage.try_submit_route_ready(plan,*original,0,session) :
+                       owner.storage.try_submit_route_claim(plan,*original,0,session);
+    };
+    assert(submit()==Submit::Accepted);
+    const auto failed=wait_for<PartitionStorageCompletionV1>(
+        [&] { return owner.storage.try_poll(); });
+    assert(failed && failed->status==Done::RouteIoError && owner.storage.faulted() &&
+           submit()==Submit::NotReady && owner.state.reserved_lots({1,10,99})==4);
+    owner.storage.stop();
+    paused.stop();
+    assert(!paused.try_poll() && !owner.claims.pending() && snapshot()==retained);
+    std::filesystem::rename(displaced,witness);
+  }
 }
 
 using RouteClock=std::chrono::steady_clock;
@@ -5166,6 +5198,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_archive_compare_bytes\":%llu,\"gro2_archive_compare_ns\":%llu,"
               "\"gro2_witness_checks\":%llu,\"gro2_witness_bytes_read\":%llu,"
               "\"gro2_witness_syncs\":%llu,"
+              "\"gro2_plan_value_bytes\":%zu,"
+              "\"gro2_plan_misses\":%llu,\"gro2_token_misses\":%llu,"
+              "\"gro2_active_ready_reads\":%llu,\"gro2_historical_ready_reads\":%llu,"
               "\"gro2_process_requests\":%llu,\"gro2_process_ipc_bytes\":%llu,"
               "\"gro2_process_read_bytes\":%llu,\"gro2_process_cpu_ns\":%llu,"
               "\"gro2_quorum_transactions\":%llu,\"gro2_quorum_ns\":%llu,"
@@ -5208,6 +5243,11 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.witness_checks),
               static_cast<unsigned long long>(reads.witness_bytes_returned),
               static_cast<unsigned long long>(reads.witness_syncs),
+              ems::Gro2SoakRecoveryAuditV1::plan_value_bytes,
+              static_cast<unsigned long long>(reads.plan_misses),
+              static_cast<unsigned long long>(reads.token_misses),
+              static_cast<unsigned long long>(reads.active_ready_reads),
+              static_cast<unsigned long long>(reads.historical_ready_reads),
               static_cast<unsigned long long>(reads.process_requests),
               static_cast<unsigned long long>(reads.process_ipc_bytes),
               static_cast<unsigned long long>(reads.process_read_bytes),

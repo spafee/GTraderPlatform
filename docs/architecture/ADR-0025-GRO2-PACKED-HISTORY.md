@@ -21,9 +21,10 @@ replica. Bind both identities, physical and logical lengths, encoded and
 decoded SHA-256 digests, paths, activation and active limit to the
 retirement and manifest chain. The active WAL, durable cut store,
 Ready/Unknown protocol and settlement offsets keep their existing meaning.
-Only recovery and historical evidence extraction need to expand the frozen
-prefix. Each live WAL check before an ACK reads all physical bytes of
-both copies and checks the sealed chain. Standalone split extraction
+Cold recovery expands the frozen prefix. A live lookup extracts only the
+requested historical frame during verification. Each live WAL check before
+an ACK reads all physical bytes of both copies and checks the sealed chain.
+Standalone split extraction
 verifies the archive and tail under the snapshot receipt. It cannot grant
 send authority. No cached success authorizes an ACK.
 
@@ -33,6 +34,23 @@ The unit of work is the exact physical representation, independent of
 expanded pair count for affine histories. Worst-case unstructured data
 still requires linear reads. Seals, recovered indexes and other journals
 have separate costs. Measure the varied case alongside the existing fixture.
+
+## Plan identity and on-demand payloads
+
+The serialized WAL indexes a plan ID by its Ready version, logical Ready
+offset and optional Unknown offset. These coordinates survive sealing and
+rotation. The independent risk-token indexes still cover all admitted Ready
+records, including plans which reached Unknown. Recovery rejects duplicate
+IDs, reused tokens, missing predecessors and inconsistent versions.
+
+A payload lookup captures the target frame during the existing full read.
+For packed history, the frame index uses the decoded byte position. The
+active frame comes from the exact image just compared to disk. Release a
+Ready only after checking custody, canonical encoding, kind, ID and version.
+An absent plan also needs a successful full read. Capturing a pair still
+requires a fresh check after sync. This removes the per-plan copy of the
+decoded command. The identity indexes and physical verification still grow
+with retained history.
 
 ## Live rotation
 
@@ -133,9 +151,15 @@ generation and cut transition, deadline, manifest identity and worker
 liveness. Ready and Unknown use complete canonical frames. Unknown compares
 the supplied Ready, including the session, against the verified record.
 The parent keeps the Gateway reservation, authority rechecks and final
-publication fence. The checksums detect transport corruption and stale
-messages. Both processes, the executable and its installation directory
-must be trusted. This is a cooperative writer lock, with no privilege
+publication fence. At route entry and under the fence, the next Healthy
+or Plan request includes the retained cut and witness check. A separate
+Retained request would check the same cut immediately before it. The
+parent checks the expected generation and forbids a change in that reply.
+A lost binding at entry now reports RouteIoError through the route request.
+It still faults the owner. Recovery and non-route checks are separate.
+The checksums detect transport corruption and stale messages. Both
+processes, the executable and its installation directory must be trusted.
+This is a cooperative writer lock, with no privilege
 separation against an arbitrary process running as the same user.
 
 A disconnected or failed worker cannot reconnect or retry. Stop the owner

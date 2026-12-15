@@ -1844,11 +1844,22 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                           std::memory_order_release);
       ready_.store(true,std::memory_order_release);
     }
+    // A process-backed enqueue starts with Healthy and a claim starts with
+    // Plan. Publication also starts with Plan under the fence. Each response
+    // checks the retained cut and witness, and advances() forbids a generation
+    // change. Check the expected generation here without a separate Retained
+    // request. No external call may intervene before that fresh observation.
+    const auto before_route_read=[&] {
+      if (!process_backend) return correction_authority_current();
+      return correction_indices.empty() && durable_corrections.empty() &&
+          !apply_correction && !verify_fill && route_outbox && route_outbox->process_store_ &&
+          route_outbox->process_store_->generation()==active_generation;
+    };
     const std::function<bool()> route_publication_authority=
         correction_indices.empty() && !apply_correction && !route_cut_store && !process_backend ?
             std::function<bool()>{} :
         std::function<bool()>{[&] {
-          const bool current=correction_authority_current();
+          const bool current=before_route_read();
           if (!current) faulted_.store(true,std::memory_order_release);
           return current;
         }};
@@ -2006,10 +2017,9 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
         continue;
       }
       const auto request=std::move(requests_[head%requests_.size()]);
-      const auto route_timing=
-          request.kind==PartitionStorageRequestKindV1::RouteReady ||
-          request.kind==PartitionStorageRequestKindV1::RouteClaim
-          ? config_.hooks.route_timing : nullptr;
+      const bool routing=request.kind==PartitionStorageRequestKindV1::RouteReady ||
+          request.kind==PartitionStorageRequestKindV1::RouteClaim;
+      const auto route_timing=routing ? config_.hooks.route_timing : nullptr;
       if (route_timing)
         route_timing(config_.hooks.route_timing_context,request.kind,request.id,
             PartitionRouteTimingStageV1::RequestDequeued);
@@ -2020,7 +2030,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       done.kind=request.kind;
       done.request_id=request.id;
       done.authority_generation=request.authority_generation;
-      if (!correction_authority_current()) {
+      const bool route_read=routing && route_outbox && request.route_permit && config_.route;
+      if (!(route_read ? before_route_read() : correction_authority_current())) {
         done.status=PartitionStorageCompletionStatusV1::Unavailable;
         faulted_.store(true,std::memory_order_release);
       } else if (request.kind==PartitionStorageRequestKindV1::CorrectionIngress) {
@@ -2068,9 +2079,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
             done.causal_ack=*write;
           }
         }
-      } else if (request.kind==PartitionStorageRequestKindV1::RouteReady ||
-                 request.kind==PartitionStorageRequestKindV1::RouteClaim) {
-        if (!route_outbox || !request.route_permit || !config_.route) {
+      } else if (routing) {
+        if (!route_read) {
           done.status=PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else if (request.kind==PartitionStorageRequestKindV1::RouteReady) {
           const auto enqueue=[&] {

@@ -74,6 +74,12 @@ std::atomic<std::uint64_t> gro2_write_measurement_errors{};
 std::atomic<std::uint64_t> gro2_process_roundtrip_ns{};
 std::atomic<std::uint64_t> gro2_process_service_ns{};
 std::atomic<std::uint64_t> gro2_quorum_ns{};
+std::atomic<std::uint64_t> gro2_plan_misses{},gro2_token_misses{};
+std::atomic<std::uint64_t> gro2_active_ready_reads{},gro2_historical_ready_reads{};
+void count_lookup(std::atomic<std::uint64_t>& counter) noexcept {
+  if (gro2_read_metrics_enabled.load(std::memory_order_relaxed))
+    counter.fetch_add(1,std::memory_order_relaxed);
+}
 std::atomic<std::uint64_t> gro2_process_requests{};
 std::atomic<std::uint64_t> gro2_process_ipc_bytes{};
 std::atomic<std::uint64_t> gro2_process_read_bytes{};
@@ -552,6 +558,10 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_process_roundtrip_ns.store(0,std::memory_order_relaxed);
   gro2_process_service_ns.store(0,std::memory_order_relaxed);
   gro2_quorum_ns.store(0,std::memory_order_relaxed);
+  gro2_plan_misses.store(0,std::memory_order_relaxed);
+  gro2_token_misses.store(0,std::memory_order_relaxed);
+  gro2_active_ready_reads.store(0,std::memory_order_relaxed);
+  gro2_historical_ready_reads.store(0,std::memory_order_relaxed);
   gro2_process_requests.store(0,std::memory_order_relaxed);
   gro2_process_ipc_bytes.store(0,std::memory_order_relaxed);
   gro2_process_read_bytes.store(0,std::memory_order_relaxed);
@@ -586,7 +596,11 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_quorum_transactions.load(std::memory_order_relaxed),
           gro2_process_roundtrip_ns.load(std::memory_order_relaxed),
           gro2_process_service_ns.load(std::memory_order_relaxed),
-          gro2_quorum_ns.load(std::memory_order_relaxed)};
+          gro2_quorum_ns.load(std::memory_order_relaxed),
+          gro2_plan_misses.load(std::memory_order_relaxed),
+          gro2_token_misses.load(std::memory_order_relaxed),
+          gro2_active_ready_reads.load(std::memory_order_relaxed),
+          gro2_historical_ready_reads.load(std::memory_order_relaxed)};
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -638,6 +652,10 @@ void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
     gro2_process_roundtrip_ns.fetch_add(reads.process_roundtrip_ns,order);
     gro2_process_service_ns.fetch_add(reads.process_service_ns,order);
     gro2_quorum_ns.fetch_add(reads.quorum_ns,order);
+    gro2_plan_misses.fetch_add(reads.plan_misses,order);
+    gro2_token_misses.fetch_add(reads.token_misses,order);
+    gro2_active_ready_reads.fetch_add(reads.active_ready_reads,order);
+    gro2_historical_ready_reads.fetch_add(reads.historical_ready_reads,order);
     gro2_process_requests.fetch_add(reads.process_requests,order);
     gro2_process_ipc_bytes.fetch_add(reads.process_ipc_bytes,order);
     gro2_process_read_bytes.fetch_add(reads.process_read_bytes,order);
@@ -2828,12 +2846,12 @@ bool Gro2WalV1::index_recovered_record(const Gro2RecordV1& record,
   const auto plan_id=record.fields[0];
   if (record.kind==Gro2KindV1::Ready) {
     if (entries.contains(plan_id)) return false;
-    entries.emplace(plan_id,Entry{record,offset,{}});
+    entries.emplace(plan_id,Entry{record.version,offset,{}});
     ready_risk_tokens.push_back(record.fields[kReadyRiskTokenField]);
   } else {
     const auto found=entries.find(plan_id);
     if (found==entries.end() || found->second.unknown_offset ||
-        found->second.ready.version!=record.version) return false;
+        found->second.ready_version!=record.version) return false;
     found->second.unknown_offset=offset;
   }
   return true;
@@ -2844,14 +2862,16 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
   if (snapshot.quorum!=Gro2QuorumConfigV1{}) return std::nullopt;
   std::map<std::uint64_t,Gro2WalV1::Entry> entries;
   std::vector<std::uint64_t> tokens;
-  std::optional<Gro2RecordV1> unknown;
+  std::optional<Gro2RecordV1> ready,unknown;
   const auto replay=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
     for (std::size_t at=0;at<bytes.size();at+=kFrameBytes) {
       const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
       if (!record || !Gro2WalV1::index_recovered_record(*record,offset+at,entries,tokens))
         return false;
-      if (record->kind==Gro2KindV1::Unknown && record->fields[0]==plan_id)
-        unknown=*record;
+      if (record->fields[0]==plan_id) {
+        if (record->kind==Gro2KindV1::Ready) ready=*record;
+        else unknown=*record;
+      }
     }
     return true;
   };
@@ -2862,11 +2882,11 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
   };
   if (!visit_verified_split(snapshot,replay_split,[] { return true; }) ||
       !unique_recovered_tokens(tokens) ||
-      !unknown) return std::nullopt;
+      !ready || !unknown) return std::nullopt;
   const auto& entry=entries.at(plan_id);
   const auto& source=snapshot.archive.source;
   return Gro2UnknownEvidenceV1{snapshot.source_path,source.device,source.inode,
-      entry.ready_offset,*entry.unknown_offset,entry.ready,*unknown};
+      entry.ready_offset,*entry.unknown_offset,*ready,*unknown};
 }
 
 void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index) {
@@ -3047,20 +3067,22 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
   const auto frame=record.kind==Gro2KindV1::Ready ? encode_gro2(record) : std::nullopt;
   const auto plan_id=record.fields[0];
   const auto risk_token=record.fields[kReadyRiskTokenField];
-  const auto decision=[&] {
-    if (!frame) return Status::Conflict;
-    const auto found=entries_.find(plan_id);
-    if (found!=entries_.end()) {
-      if (found->second.unknown_offset) return Status::AlreadyUnknown;
-      return (found->second.ready.version==record.version &&
-              found->second.ready.fields==record.fields) ? Status::Replay : Status::Conflict;
-    }
-    const bool duplicate=appended_risk_tokens_.contains(risk_token) ||
-        std::binary_search(ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token);
-    return duplicate ? Status::Conflict : Status::Appended;
-  }();
-  if (!healthy()) return Status::Unavailable;
-  if (decision!=Status::Appended) return decision;
+  if (!frame) return healthy() ? Status::Conflict : Status::Unavailable;
+  Gro2RecordV1 prior;
+  switch (read_plan_status(plan_id,&prior)) {
+    case Gro2PlanStatusV1::Unavailable: return Status::Unavailable;
+    case Gro2PlanStatusV1::Unknown: return Status::AlreadyUnknown;
+    case Gro2PlanStatusV1::Ready:
+      return prior.version==record.version && prior.fields==record.fields ?
+          Status::Replay : Status::Conflict;
+    case Gro2PlanStatusV1::Missing: break;
+  }
+  if (appended_risk_tokens_.contains(risk_token) ||
+      std::binary_search(ready_risk_tokens_.begin(),ready_risk_tokens_.end(),risk_token))
+    return Status::Conflict;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  count_lookup(gro2_token_misses);
+#endif
   if (segment_full()) return Status::SegmentFull;
   if (!append_verified_frame(*frame)) return Status::IoError;
   try {
@@ -3068,7 +3090,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
       fail_append();
       return Status::IoError;
     }
-    entries_.emplace(plan_id,Entry{record,logical_base()+journal_bytes_.size(),{}});
+    entries_.emplace(plan_id,Entry{record.version,logical_base()+journal_bytes_.size(),{}});
     ready_versions_.set(record.version);
     journal_bytes_.insert(journal_bytes_.end(),frame->begin(),frame->end());
   } catch (...) {
@@ -3091,20 +3113,21 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
   if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
       (!witness_ || !witness_->retained())) return Status::Unavailable;
   if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
-  const auto found=entries_.find(plan_id);
-  if (found==entries_.end() || found->second.unknown_offset) {
-    const auto decision=found==entries_.end() ? Status::Missing : Status::AlreadyUnknown;
-    return healthy() ? decision : Status::Unavailable;
+  Gro2RecordV1 ready;
+  switch (read_plan_status(plan_id,&ready)) {
+    case Gro2PlanStatusV1::Unavailable: return Status::Unavailable;
+    case Gro2PlanStatusV1::Missing: return Status::Missing;
+    case Gro2PlanStatusV1::Unknown: return Status::AlreadyUnknown;
+    case Gro2PlanStatusV1::Ready: break;
   }
+  if (expected && (expected->kind!=Gro2KindV1::Ready ||
+                   expected->version!=ready.version ||
+                   expected->fields!=ready.fields)) return Status::Unavailable;
   Gro2RecordV1 record;
   record.kind=Gro2KindV1::Unknown;
-  record.version=found->second.ready.version;
+  record.version=ready.version;
   record.fields[0]=plan_id;
   const auto frame=encode_gro2(record);
-  if (!healthy()) return Status::Unavailable;
-  if (expected && (expected->kind!=Gro2KindV1::Ready ||
-                   expected->version!=found->second.ready.version ||
-                   expected->fields!=found->second.ready.fields)) return Status::Unavailable;
   if (segment_full()) return Status::SegmentFull;
   if (!frame || !append_verified_frame(*frame)) {
     fail_append();
@@ -3113,7 +3136,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
   try {
     const auto offset=logical_base()+journal_bytes_.size();
     journal_bytes_.insert(journal_bytes_.end(),frame->begin(),frame->end());
-    found->second.unknown_offset=offset;
+    entries_.at(plan_id).unknown_offset=offset;
   } catch (...) {
     fail_append();
     return Gro2UnknownStatusV1::IoError;
@@ -3131,20 +3154,56 @@ bool Gro2WalV1::observation_allowed() const noexcept {
 }
 
 Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {
+  if (!observation_allowed()) return Gro2PlanStatusV1::Unavailable;
   return read_plan_status(plan_id,nullptr);
 }
 
 Gro2PlanStatusV1 Gro2WalV1::read_plan(std::uint64_t plan_id,Gro2RecordV1& ready) const {
+  if (!observation_allowed()) return Gro2PlanStatusV1::Unavailable;
   return read_plan_status(plan_id,&ready);
+}
+
+// Capture an archived frame during full verification. The active image is
+// already held for comparison and may be decoded only after it matches.
+std::optional<Gro2RecordV1> Gro2WalV1::verified_frame_at(std::uint64_t offset) const {
+  if (status_!=Gro2WalStatusV1::Ready || offset%kFrameBytes) return std::nullopt;
+  if (offset<logical_base()) {
+    HistoricalFrameCapture historical{offset};
+    if (!bytes_match(nullptr,false,&historical) || !historical.found) return std::nullopt;
+    return decode_canonical_frame(historical.frame);
+  }
+  const auto at=offset-logical_base();
+  if (!healthy() || at>journal_bytes_.size() || journal_bytes_.size()-at<kFrameBytes)
+    return std::nullopt;
+  return decode_canonical_frame(std::span(journal_bytes_).subspan(at,kFrameBytes));
 }
 
 Gro2PlanStatusV1 Gro2WalV1::read_plan_status(std::uint64_t plan_id,Gro2RecordV1* ready) const {
   using Status=Gro2PlanStatusV1;
-  if (!observation_allowed() || !healthy()) return Status::Unavailable;
+  // Public reads check observation authority. Appends have already checked
+  // the stricter writer binding. Reject a fork or hot path before index access.
+  if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready ||
+      (continuation_ && runtime::HotPathIoScopeV1::active())) return Status::Unavailable;
   const auto found=entries_.find(plan_id);
-  if (found==entries_.end()) return Status::Missing;
-  if (ready) *ready=found->second.ready;
-  return found->second.unknown_offset ? Status::Unknown : Status::Ready;
+  if (found==entries_.end()) {
+    if (!healthy()) return Status::Unavailable;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    count_lookup(gro2_plan_misses);
+#endif
+    return Status::Missing;
+  }
+  const auto& entry=found->second;
+  if (ready) {
+    const auto record=verified_frame_at(entry.ready_offset);
+    if (!record || record->kind!=Gro2KindV1::Ready || record->fields[0]!=plan_id ||
+        record->version!=entry.ready_version) return Status::Unavailable;
+    *ready=*record;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    count_lookup(entry.ready_offset<logical_base() ? gro2_historical_ready_reads :
+                                                    gro2_active_ready_reads);
+#endif
+  } else if (!healthy()) return Status::Unavailable;
+  return entry.unknown_offset ? Status::Unknown : Status::Ready;
 }
 std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
   const auto status=plan_status(plan_id);
@@ -3155,42 +3214,35 @@ std::optional<bool> Gro2WalV1::unknown(std::uint64_t plan_id) const {
 
 std::optional<Gro2UnknownEvidenceV1> Gro2WalV1::capture_unknown(
     std::uint64_t plan_id) const {
-  if (!observation_allowed() || !healthy()) return std::nullopt;
-  const auto entry=entries_.find(plan_id);
-  if (entry==entries_.end() || !entry->second.unknown_offset) return std::nullopt;
-  const auto& [ready,ready_offset,unknown_offset]=entry->second;
-  if (sync_(descriptor_)!=0 || status_!=Gro2WalStatusV1::Ready) return std::nullopt;
-  std::optional<Gro2RecordV1> unknown;
-  if (*unknown_offset<logical_base()) {
-    HistoricalFrameCapture historical{*unknown_offset};
-    if (!bytes_match(nullptr,false,&historical) || !historical.found) return std::nullopt;
-    unknown=decode_canonical_frame(historical.frame);
-  } else {
-    if (!bytes_match()) return std::nullopt;
-    unknown=decode_gro2(std::span(journal_bytes_).subspan(
-        *unknown_offset-logical_base(),kFrameBytes));
-  }
+  Gro2RecordV1 ready;
+  if (read_plan(plan_id,ready)!=Gro2PlanStatusV1::Unknown) return std::nullopt;
+  const auto& entry=entries_.at(plan_id);
+  const auto ready_offset=entry.ready_offset;
+  const auto unknown_offset=*entry.unknown_offset;
+  if (sync_(descriptor_)!=0) return std::nullopt;
+  const auto unknown=verified_frame_at(unknown_offset);
   if (!unknown || unknown->kind!=Gro2KindV1::Unknown ||
       unknown->version!=ready.version || unknown->fields[0]!=plan_id) return std::nullopt;
   if (continuation_) {
     const auto& snapshot=continuation_->retirement.snapshot;
     const auto& source=snapshot.archive.source;
     return Gro2UnknownEvidenceV1{snapshot.source_path,source.device,source.inode,
-        ready_offset,*unknown_offset,ready,*unknown};
+        ready_offset,unknown_offset,ready,*unknown};
   }
   struct stat info{};
   if (::fstat(descriptor_,&info)!=0) return std::nullopt;
   return Gro2UnknownEvidenceV1{path_,static_cast<std::uint64_t>(info.st_dev),
       static_cast<std::uint64_t>(info.st_ino),
-      ready_offset,*unknown_offset,ready,*unknown};
+      ready_offset,unknown_offset,ready,*unknown};
 }
 
 std::optional<Gro2RecordV1> Gro2WalV1::ready(
     std::uint64_t plan_id) const {
-  if (!observation_allowed() || !healthy()) return std::nullopt;
-  const auto found=entries_.find(plan_id);
-  if (found==entries_.end()) return std::nullopt;
-  return found->second.ready;
+  Gro2RecordV1 record;
+  const auto status=read_plan(plan_id,record);
+  if (status==Gro2PlanStatusV1::Ready || status==Gro2PlanStatusV1::Unknown)
+    return record;
+  return std::nullopt;
 }
 
 std::optional<bool> Gro2WalV1::has_ready_version(

@@ -1426,12 +1426,22 @@ void verify_packed_genesis(const std::filesystem::path& root,Gro2RecordV1 ready)
   {
     Gro2WalV1 wal(*retired,Gro2WalOpenModeV1::CreateNew);
     assert(wal.healthy() && !acquire_gro2_split_writer_v1(*retired));
+    auto changed=ready;
+    ++changed.fields[1];
+    assert(wal.append_ready(ready)==Gro2ReadyStatusV1::Replay);
+    assert(wal.append_ready(changed)==Gro2ReadyStatusV1::Conflict);
+    assert(wal.append_unknown_if_ready(changed)==Gro2UnknownStatusV1::Unavailable);
     const auto copy=snapshot.archive.path/"0.gro2";
     for (const auto& file:{path,copy}) {
       struct stat info{};
       assert(::stat(file.c_str(),&info)==0 && info.st_size>1);
       archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
       archive_reads->error_offset=info.st_size-1;
+      auto untouched=changed;
+      assert(wal.read_plan(ready.fields[0],untouched)==Gro2PlanStatusV1::Unavailable &&
+             untouched.fields==changed.fields);
+      assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
+      archive_reads->bytes=0;
       assert(wal.append_unknown(ready.fields[0])==Gro2UnknownStatusV1::Unavailable);
       assert(archive_reads->bytes==static_cast<std::size_t>(info.st_size-1));
       archive_reads->bytes=0;
@@ -2307,6 +2317,16 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     const auto sealed_fd=::open(sealed_path.c_str(),O_RDWR|O_CLOEXEC);
     std::uint8_t saved{};
     assert(sealed_fd>=0 && ::pread(sealed_fd,&saved,1,16)==1);
+    // Ready has been extracted but a later seal changes before return.
+    // No partially checked payload may escape the caller's output parameter.
+    change_history=HistoryMutationProbe{outer_marker.st_dev,outer_marker.st_ino,
+        2,sealed_fd,static_cast<std::uint8_t>(saved^1U)};
+    auto untouched=expected_unknown;
+    assert(next.read_plan(ready.fields[0],untouched)==Gro2PlanStatusV1::Unavailable &&
+           untouched.kind==expected_unknown.kind && untouched.fields==expected_unknown.fields &&
+           change_history->remaining_marker_reads==0);
+    change_history.reset();
+    assert(::pwrite(sealed_fd,&saved,1,16)==1 && next.healthy());
     change_history=HistoryMutationProbe{outer_marker.st_dev,outer_marker.st_ino,
         4,sealed_fd,static_cast<std::uint8_t>(saved^1U)};
     assert(!next.capture_unknown(ready.fields[0]));
@@ -2733,6 +2753,9 @@ void verify_frozen_suffix_geometry(const std::filesystem::path& directory,
   assert(cut && cut->logical_base==3*frame_bytes);
   const auto old=active.capture_unknown(ready.fields[0]);
   assert(old && old->ready_offset==0 && old->unknown_offset==frame_bytes);
+  const auto saved=active.ready(frozen_ready.fields[0]);
+  assert(saved && saved->fields==frozen_ready.fields &&
+         active.append_ready(frozen_ready)==Gro2ReadyStatusV1::Replay);
   auto next=frozen_ready;
   ++next.fields[0];
   ++next.fields[10];

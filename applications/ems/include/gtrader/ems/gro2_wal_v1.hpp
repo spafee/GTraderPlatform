@@ -29,6 +29,8 @@ struct Gro2ReadMetricsV1 {
   std::uint64_t process_requests{},process_ipc_bytes{},process_read_bytes{},process_cpu_ns{},quorum_transactions{};
   // Nested elapsed times for completed requests. CPU is a separate measure.
   std::uint64_t process_roundtrip_ns{},process_service_ns{},quorum_ns{};
+  // Logical decisions, including retries. These count no physical bytes.
+  std::uint64_t plan_misses{},token_misses{},active_ready_reads{},historical_ready_reads{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
@@ -215,7 +217,9 @@ class Gro2WalV1 {
   struct RotationIndex;
   struct HistoricalFrameCapture;
   struct Entry {
-    Gro2RecordV1 ready;
+    // Keep only replay coordinates. Materialize Ready from the same exact
+    // read that validates the plan. Offsets remain logical across rotation.
+    std::uint16_t ready_version{};
     std::uint64_t ready_offset{};
     std::optional<std::uint64_t> unknown_offset{};
   };
@@ -261,6 +265,7 @@ class Gro2WalV1 {
       std::uint64_t plan_id,const Gro2RecordV1* expected);
   void recover(const Gro2ContinuationCutV1* cutoff=nullptr,RotationIndex* index=nullptr);
   [[nodiscard]] bool observation_allowed() const noexcept;
+  [[nodiscard]] std::optional<Gro2RecordV1> verified_frame_at(std::uint64_t offset) const;
   [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
                                                 Gro2RecordV1* ready) const;
   // Revoke the shared storage head on any indeterminate append.
