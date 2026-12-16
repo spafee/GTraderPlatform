@@ -66,6 +66,38 @@ void a_position_dispute_freezes_the_session() {
                  std::array{Query{902,Side::Buy,100,10,4,7,Status::Working}});
 }
 
+void independent_evidence_cannot_mask_a_known_conflict() {
+  constexpr std::array rows{partial};
+  std::array allocations{CounterAllocationV1{300,1,buy}};
+  const CounterAccountProofV1 proof{partial_cut,partial_cut,partial_cut,992,892,40,60,allocations};
+  enum Case { MissingAllocation,ShortFunds,ShortOrders,StaleCut,WrongPosition,LongSource };
+  for (bool sealed:{false,true})
+    for (auto change:{MissingAllocation,ShortFunds,ShortOrders,StaleCut,WrongPosition,LongSource}) {
+      SimulatedCounterV1 counter(scope,10,1,3,CounterFundingV1{1000,10,2});
+      for (auto fact:{submit,accepted,partial_fill}) assert(counter.record(scope,fact));
+      if (sealed) assert(counter.fence_and_close(partial_cut,rows,&proof));
+      auto bad=proof;
+      auto cut=partial_cut;
+      auto wrong=allocations;
+      std::span<const Query> orders=rows;
+      switch (change) {
+        case MissingAllocation: ++bad.available; bad.allocations={}; break;
+        case ShortFunds:
+          --bad.funds_cut.last_source;
+          ++wrong[0].book_id;
+          bad.allocations=wrong;
+          break;
+        case ShortOrders: ++bad.frozen_margin; orders={}; break;
+        case StaleCut: ++bad.balance; --cut.facts; break;
+        case WrongPosition: ++bad.position_cut.position; orders={}; break;
+        case LongSource: ++bad.allocation_cut.last_source; break;
+      }
+      assert(!counter.fence_and_close(cut,orders,&bad));
+      assert(!counter.fence_and_close(partial_cut,rows,&proof));
+      assert(!counter.claim_recovery());
+    }
+}
+
 void hot_path_cannot_close_a_session() {
   SimulatedCounterV1 c(scope,10,1,3);
   assert(c.record(scope,submit) && c.record(scope,accepted));
@@ -435,6 +467,7 @@ void bounded_storage_never_loses_a_recorded_prefix() {
 } // namespace
 
 int main() {
+  independent_evidence_cannot_mask_a_known_conflict();
   a_position_dispute_freezes_the_session();
   hot_path_cannot_close_a_session();
   observed_coverage_cannot_be_downgraded();

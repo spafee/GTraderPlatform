@@ -1,3 +1,4 @@
+#include "counter_cash_v1.hpp"
 #include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
@@ -98,20 +99,13 @@ std::optional<Word> budget(const CounterAuthorityV1& a,const CounterSnapshotV1& 
   const bool buy=a.strategy.side==contracts::Side::Buy;
   if (p.long_prior || p.short_prior || p.long_frozen || p.short_frozen ||
       p.long_today!=(buy?fills:0) || p.short_today!=(buy?0:fills) ||
-      !a.margin_per_lot || a.fee_per_lot>UINT64_MAX-a.margin_per_lot ||
-      fills>UINT64_MAX/(a.margin_per_lot+a.fee_per_lot) ||
-      working>UINT64_MAX/(a.margin_per_lot+a.fee_per_lot)) return {};
-  if (p.used_margin!=fills*a.margin_per_lot || p.frozen_margin!=working*a.margin_per_lot ||
-      f.current_margin!=p.used_margin || f.frozen_margin!=p.frozen_margin ||
-      f.commission!=fills*a.fee_per_lot || f.frozen_commission!=working*a.fee_per_lot ||
-      f.frozen_cash || f.commission>a.opening_balance ||
-      f.balance!=a.opening_balance-f.commission) return {};
-  auto expected=f.balance;
-  for (auto hold:{f.current_margin,f.frozen_margin,f.frozen_commission}) {
-    if (hold>expected) return {};
-    expected-=hold;
-  }
-  if (f.available!=expected) return {};
+      a.fee_per_lot>UINT64_MAX-a.margin_per_lot) return {};
+  const auto cash=detail::counter_cash({a.opening_balance,a.margin_per_lot,a.fee_per_lot},
+                                       fills,working,detail::PendingFees::ReserveWorking);
+  if (!cash || p.used_margin!=cash->used || p.frozen_margin!=cash->frozen ||
+      f.current_margin!=cash->used || f.frozen_margin!=cash->frozen ||
+      f.commission!=cash->commission || f.frozen_commission!=cash->frozen_commission ||
+      f.frozen_cash || f.balance!=cash->balance || f.available!=cash->available) return {};
   return f.available/(a.margin_per_lot+a.fee_per_lot)/a.strategy.lots;
 }
 
@@ -456,7 +450,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (authority_.claimed_.test_and_set()) return Result::Claimed;
   const auto& a=authority_;
   auto& session=*owner.session_;
-  if (q.account!=a.account || session.scope!=a.scope ||
+  // An issuer-bound endpoint must not carry a second, private fee policy.
+  if ((gateway && gateway->funding_) || q.account!=a.account || session.scope!=a.scope ||
       session.maximum!=a.max_lots || session.strategy!=a.strategy ||
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;

@@ -86,6 +86,118 @@ CounterReferenceRangeV1 numbering() {
   return {scope,73,100000000000ULL,64,65,301,902,1,802,86};
 }
 
+// The private stream and the four account queries describe the same fills
+// and working lots. Neither path supplies the expected figures for the other.
+void compare_recovery_contracts() {
+  constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+  constexpr CounterCoverageV1 cut{2,6,5,5,account};
+  constexpr std::array rows{CounterOrderQueryV1{904,buy,100,4,1,3,State::Working},
+                            CounterOrderQueryV1{902,buy,100,4,4,0,State::Filled}};
+  constexpr ems::RoutePlanV1 first{86,100,1,10,902,1,802,7,99,4,1,buy,100,31};
+  constexpr ems::RoutePlanV1 second{88,102,1,10,904,1,804,7,99,4,2,buy,100,31};
+  constexpr std::array facts{
+      Fact{0,Kind::Submit,first,1,0,301,0,0,4},
+      Fact{0,Kind::Submit,second,3,0,303,0,0,4},
+      Fact{0,Kind::Fill,first,1,2,701,0x35,0,1,98},
+      Fact{0,Kind::Fill,first,1,3,702,0x303033,0,3,99},
+      Fact{0,Kind::Accepted,second,3,4,703},
+      Fact{0,Kind::Fill,second,3,5,704,0x2035,0,1,99}};
+  constexpr std::array ledger{CounterAllocationV1{300,1,first},CounterAllocationV1{300,3,second}};
+  enum Case { Normal,NoFees,PrivateCash,QueryCash,Balance,Used,Frozen,Position,
+              FundsCut,Book,Quote,Plan,Token,Overflow,Insufficient,DuplicateQuote,Exact,FeeShort };
+  for (auto change:{Normal,NoFees,PrivateCash,QueryCash,Balance,Used,Frozen,Position,
+                    FundsCut,Book,Quote,Plan,Token,Overflow,Insufficient,DuplicateQuote,Exact,FeeShort}) {
+    Fixture f;
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    CounterFundingV1 terms{10000,100,2};
+    auto allocations=ledger;
+    CounterAccountProofV1 proof{cut,cut,cut,9990,9190,500,300,allocations};
+    q.position=CounterPositionV1{5,0,0,0,0,0,500,300};
+    q.funds=CounterFundsV1{9990,9184,500,300,0,6,10};
+    switch (change) {
+      case Normal: break;
+      case NoFees:
+        terms.fee_per_fill_lot=0;
+        proof.balance=10000;
+        proof.available=9200;
+        q.funds=CounterFundsV1{10000,9200,500,300,0,0,0};
+        break;
+      case Exact:
+      case FeeShort:
+        terms.opening_balance=change==Exact ? 816 : 815;
+        proof.balance=terms.opening_balance-10;
+        proof.available=change==Exact ? 6 : 5;
+        q.funds=CounterFundsV1{proof.balance,0,500,300,0,6,10};
+        break;
+      case PrivateCash: q.funds->available=9190; break;
+      case QueryCash: proof.available=9184; break;
+      case Balance: ++proof.balance; ++q.funds->balance; break;
+      case Used: ++proof.used_margin; ++q.funds->current_margin; ++q.position->used_margin; break;
+      case Frozen: ++proof.frozen_margin; ++q.funds->frozen_margin; ++q.position->frozen_margin; break;
+      case Position: ++proof.position_cut.position; ++q.position->long_today; break;
+      case FundsCut: --proof.funds_cut.last_source; --q.ends[3].cut; break;
+      case Book: ++allocations.back().book_id; ++a.scope.book_id; break;
+      case Quote: ++allocations.back().quote_sequence; ++a.requests.back().quote_sequence; break;
+      case DuplicateQuote: allocations.back().quote_sequence=a.requests.back().quote_sequence=1; break;
+      case Plan: ++allocations.back().plan.plan_id; ++a.requests.back().plan_id; break;
+      case Token: std::swap(allocations[0].plan.risk_token,allocations[1].plan.risk_token); break;
+      case Overflow: terms.margin_per_lot=UINT64_MAX; break;
+      case Insufficient: terms.opening_balance=809; break;
+    }
+    a.opening_balance=terms.opening_balance;
+    a.margin_per_lot=terms.margin_per_lot;
+    a.fee_per_lot=terms.fee_per_fill_lot;
+    SimulatedCounterV1 stream(scope,12,2,6,terms);
+    for (const auto& fact:facts) assert(stream.record(scope,fact));
+    const bool accepted=change==Normal || change==NoFees || change==Exact;
+    const bool private_ok=accepted || change==PrivateCash || change==FeeShort;
+    assert(stream.fence_and_close(cut,rows,&proof)==private_ok);
+    assert(stream.claim_recovery()==private_ok);
+    if (private_ok) {
+      assert(stream.position_lots()==5 && stream.reserved_lots()==3);
+      ++proof.balance;
+      assert(!stream.fence_and_close(cut,rows,&proof) && !stream.claim_recovery());
+    }
+
+    auto owner=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,42);
+    CounterRecoveryV1 claim(a,sender);
+    // A query has no private risk token. It must derive both tokens from
+    // the independent issued order sequence, even if query rows are reversed.
+    const bool query_ok=accepted || change==QueryCash || change==Token || change==Quote;
+    assert((claim.restore(owner,q,nullptr,&venue)==Recovery::Ready)==query_ok);
+    assert(bool(claim.receiver_permit())==query_ok);
+    if (!query_ok) {
+      Fact out{};
+      assert(!owner.healthy() && venue.facts().empty());
+      assert(owner.try_route(f.quote(5),109,out)!=Status::HandedOff && out==Fact{});
+      continue;
+    }
+    assert(owner.position_lots()==5 && owner.reserved_lots()==3);
+    if (change==Exact) {
+      Fact out{};
+      assert(owner.try_route(f.quote(5),109,out)==Status::RiskRejected && out==Fact{});
+    }
+    assert(venue.orders().size()==ledger.size());
+    for (std::size_t i=0;i<ledger.size();++i) {
+      const auto& order=venue.orders()[i].submit;
+      auto expected=ledger[i];
+      if (change==Quote && i==1) {
+        // A first handoff trusts the issuer's mapping. The venue alone
+        // cannot distinguish a valid gap from a different signal.
+        expected.quote_sequence=4;
+        expected.plan.intent_id=103;
+      }
+      assert(venue.scope().book_id==expected.book_id &&
+             order.quote_sequence==expected.quote_sequence && order.plan==expected.plan);
+    }
+    assert(owner.retire_gateway());
+    assert(!venue.claim_recovery());
+  }
+}
+
 void numbered_queries_recover_slots_and_quote_gaps() {
   Fixture f;
   auto layout=numbering();
@@ -1016,8 +1128,28 @@ void previously_verified_local_evidence_cannot_disappear() {
   std::filesystem::remove_all(path);
 }
 
+void private_terms_cannot_override_query_authority() {
+  Fixture f;
+  CounterSendFenceV1 sender(scope,42);
+  SimulatedCounterV1 wrong(scope,12,64,512,CounterFundingV1{1,100,2});
+  auto owner=f.session();
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(owner,f.snapshot,nullptr,&wrong)==Recovery::ScopeMismatch);
+  assert(!owner.healthy() && !claim.receiver_permit() && wrong.facts().empty());
+
+  Fixture retry,changed;
+  auto next=retry.session();
+  SimulatedCounterV1 clean(scope,12,64,512);
+  CounterRecoveryV1 valid(retry.control,sender);
+  assert(valid.restore(next,retry.snapshot,nullptr,&clean)==Recovery::Ready);
+  assert(next.retire_gateway());
+  advance(changed);
+  ++changed.requests.back().quote_sequence;
+  deny_successor(changed,sender);
+}
+
 void inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch() {
-  for (int scenario=0;scenario<4;++scenario) {
+  for (int scenario=0;scenario<6;++scenario) {
     Fixture f,b;
     if (!scenario) {
       for (auto* a:{&f,&b}) {
@@ -1055,8 +1187,15 @@ void inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch() {
                                 CounterOrderQueryV1{904,buy,100,4,1,3,State::Working}};
       const auto facts=one.facts();
       const CounterCoverageV1 cut{2,facts.size()+(scenario==2),facts.back().source_sequence,
-                                  scenario==2 ? 5 : 6,account};
-      assert(!one.fence_and_close(cut,rows));
+                                  scenario==3 ? 6 : 5,account};
+      if (scenario<4) assert(!one.fence_and_close(cut,rows));
+      else {
+        CounterAccountProofV1 proof{cut,cut,cut};
+        if (scenario==4) ++proof.funds_cut.facts;
+        if (scenario==5) ++proof.position_cut.position;
+        assert(!one.fence_and_close(cut,rows,&proof));
+      }
+      assert(!one.claim_recovery());
     }
     advance(b);
     deny_successor(b,sender);
@@ -1288,6 +1427,7 @@ void cold_start_only() {
 }
 } // namespace
 int main() {
+  compare_recovery_contracts();
   numbered_queries_recover_slots_and_quote_gaps();
   ordinary_queries_rebuild_without_a_report_stream();
   external_identifiers_are_not_numbers_or_truncated_strings();
@@ -1308,6 +1448,7 @@ int main() {
   retain_late_fills_and_external_identity_until_handoff();
   settled_cancellation_and_extended_keys_survive_relogin();
   previously_verified_local_evidence_cannot_disappear();
+  private_terms_cannot_override_query_authority();
   inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch();
   confirmed_cancel_rejection_preserves_the_request();
   reject_unmatched_cancel_outcomes();
