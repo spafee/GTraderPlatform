@@ -208,6 +208,31 @@ bool Gro2QuorumHeadV1::replace(std::string value) {
 
 bool Gro2QuorumHeadV1::current() noexcept try {
   if (!check() || !creation_ || pending_) return false;
+  if (config_.archive_window_ms) {
+    // Read the head and veto at one fresh linearizable revision. The NUL
+    // makes /fault inclusive. /op/ and the reopen-only /review sort later.
+    // Reject extra keys as well as partial, stale or cross-cluster replies.
+    valid_=false;
+    ++transactions_;
+    const runtime::QuorumRangeRequestV1 request{key_,key_+"/fault"+'\0',0,2};
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    const auto start=std::chrono::steady_clock::now();
+#endif
+    const auto reply=transport_->range(request);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    account_gro2_quorum_transport_v1(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-start).count());
+#endif
+    if (!reply || reply->cluster_id!=config_.cluster_id || reply->revision<revision_ ||
+        reply->more || reply->count!=1 || reply->records.size()!=1) return false;
+    const auto& record=reply->records.front();
+    if (record.key!=key_ || record.create_revision!=creation_ ||
+        record.version!=version_ || record.mod_revision!=modified_ ||
+        record.value!=state_) return false;
+    revision_=reply->revision;
+    valid_=true;
+    return true;
+  }
   const auto reply=transact({{{Target::Version,key_+"/fault",0,{}}},
       {{Kind::Get,key_,{}}},{{Kind::Get,key_,{}}}});
   if (!reply) return false;

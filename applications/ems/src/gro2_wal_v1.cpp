@@ -1025,6 +1025,11 @@ public:
     verify_selected_=std::move(verify);
   }
   bool retained() const noexcept {
+    // The bound manifest's healthy() starts with current() on this exact
+    // witness. In an audited worker there is no intervening I/O to bracket.
+    // Revocation must still stop us before following the manifest pointer.
+    if (archive_deadline_!=std::chrono::steady_clock::time_point{})
+      return !failed_ && verify_selected_ && verify_selected_(cut_);
     return current() && verify_selected_ && verify_selected_(cut_);
   }
   bool current() const noexcept {
@@ -3242,8 +3247,12 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
 }
 bool Gro2WalV1::observation_allowed() const noexcept {
   // Raw cold verification and genesis construction confer no route evidence.
+  // For an active-only lookup the worker has just validated this writer
+  // and generation. Index lookup does no I/O. All successful and missing
+  // paths still read the entire cut before and after comparing the active
+  // WAL, then once more before the worker publishes its reply.
   return !continuation_ || !continuation_->retirement.snapshot.quorum.cluster_id ||
-         (witness_ && witness_->retained());
+         (witness_ && (continuation_->tiered || witness_->retained()));
 }
 
 Gro2PlanStatusV1 Gro2WalV1::plan_status(std::uint64_t plan_id) const {

@@ -47,24 +47,31 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
         slots.size(),queue_capacity,*protection);
     if (!session_id() || !session_->backlog.valid() || !session_->backlog.bind_producer()) return;
   }
-  for (const auto& order:orders)
+  for (const auto& order:orders) {
     if (order.tenant!=scope.tenant_id || order.account!=scope.account_id ||
         order.instrument!=scope.instrument_id || !state_.preload_order(order)) return;
+  }
 
   std::set<std::uint64_t> events,risks,oms_commands,reservations,plans,
       fills{initial_source.event_id},executions;
   std::set<std::uint64_t> unique_orders;
   slots_.reserve(slots.size());
   for (auto slot:slots) {
-    if (protection && (!unique_orders.insert(slot.order_id).second ||
-        std::ranges::none_of(orders,[&](const auto& order) {
-          return order.id==slot.order_id && order.revision==slot.order_revision &&
-                 order.venue==strategy.venue && order.side==strategy.side;
-        }))) return;
+    if (protection) {
+      const auto i=state_.order_index_.find({scope.tenant_id,slot.order_id});
+      if (!i || !unique_orders.insert(slot.order_id).second) return;
+      const auto& order=state_.orders_[*i].view.order;
+      if (order.revision!=slot.order_revision || order.venue!=strategy.venue ||
+          order.side!=strategy.side) return;
+    }
     if (!slot.event_id || !slot.order_id || !slot.order_revision ||
-        !slot.reservation_id || !slot.plan_id || !events.insert(slot.event_id).second ||
-        !reservations.insert(slot.reservation_id).second ||
-        !plans.insert(slot.plan_id).second) return;
+        !slot.reservation_id || !slot.plan_id ||
+        !reservations.insert(slot.reservation_id).second) return;
+    if (session_) {
+      if (!session_->plan_slots.insert({slot.plan_id},slots_.size()) ||
+          !session_->command_events.insert({slot.event_id},slots_.size())) return;
+    } else if (!events.insert(slot.event_id).second || !plans.insert(slot.plan_id).second)
+      return;
     if (protection) {
       // Separate local receipt namespaces, one unique command per submit.
       // Actual fill and execution identities arrive on the report stream.
@@ -149,6 +156,14 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
     return Status::ReconcileRequired;
   }
 
+  // The broker's available balance already excludes current holds. A
+  // final-cut recovery can budget only whole, fixed-size future commands.
+  // Never add back a cancellation or a fill without a fresh funds cut.
+  if (session_ && session_->funded_submissions==0) {
+    if (!abort()) return fail();
+    ++next_slot_;
+    return Status::RiskRejected;
+  }
   const auto& slot=slots_[next_slot_];
   if (session_) decision.intent->intent_id+=session_->quote_base;
   const auto& intent=*decision.intent;
@@ -179,6 +194,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
                         slot.event_id,0,0,plan.lots,0};
     if (state_.apply(prepared).status!=Risk::Applied ||
         !session_->backlog.publish(route.order.submit)) return fail();
+    if (session_->funded_submissions) --*session_->funded_submissions;
     *request=route.order.submit;
     ++next_slot_;
     return Status::HandedOff;

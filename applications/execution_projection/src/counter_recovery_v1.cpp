@@ -1,0 +1,325 @@
+#include <gtrader/execution_projection/counter_recovery_v1.hpp>
+#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <utility>
+
+namespace gtrader::execution_projection {
+namespace {
+using Word=std::uint64_t;
+using Fact=MemoryRouteFactV1;
+using Kind=MemoryRouteKindV1;
+using State=CounterOrderStatusV1;
+using Result=MemoryRecoveryV1;
+
+bool identifier(const std::string& id,std::size_t limit=SIZE_MAX) {
+  return id.size()<=limit && id.find_first_not_of(' ')!=std::string::npos &&
+         id.find('\0')==std::string::npos;
+}
+
+bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
+  const auto& k=a.account;
+  for (const auto* name:{&k.broker,&k.investor,&k.unit,&k.exchange,&k.instrument,
+                         &k.cash_account,&k.currency,&k.business})
+    if (!identifier(*name)) return false;
+  if (a.parent_orders!=0 || a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
+      q.login!=a.login || a.login.broker!=k.broker || a.login.trading_day!=k.trading_day ||
+      !a.login.front || !a.login.session || !identifier(a.login.maximum_ref,12)) return false;
+  if (!a.old_sender_isolated || !a.exclusive || !a.zero_opening || !a.final_cut ||
+      !a.retired_epoch || a.retired_epoch>=a.exclusive_epoch ||
+      a.retired_epoch!=a.scope.epoch || !a.cut || !a.config_version || !a.strategy.lots ||
+      !a.quote_barrier || a.last_quote>a.strategy.max_sequence ||
+      k.trading_day!=a.scope.trading_day || !q.position || !q.funds ||
+      q.orders.size()!=a.order_count) return false;
+  std::set<Word> seen;
+  for (std::size_t i=0;i<q.ends.size();++i) {
+    const auto& end=q.ends[i];
+    if (!end.complete || end.error || end.cut!=a.cut || !end.request_id ||
+        end.request_id!=a.query_requests[i] || !seen.insert(end.request_id).second) return false;
+  }
+  if (!a.detail_request) return !q.detail_end && q.open_lots.empty();
+  return !seen.contains(a.detail_request) && q.detail_end && q.detail_end->complete &&
+         !q.detail_end->error && q.detail_end->request_id==a.detail_request &&
+         q.detail_end->cut==a.cut;
+}
+
+// Fixed minor units, a single open-only direction and no other cash flows.
+// The broker's available amount already includes the existing freezes.
+std::optional<Word> budget(const CounterAuthorityV1& a,const CounterSnapshotV1& q,
+                           Word fills,Word working) {
+  const auto& p=*q.position;
+  const auto& f=*q.funds;
+  const bool buy=a.strategy.side==contracts::Side::Buy;
+  if (p.long_prior || p.short_prior || p.long_frozen || p.short_frozen ||
+      p.long_today!=(buy?fills:0) || p.short_today!=(buy?0:fills) ||
+      !a.margin_per_lot || a.fee_per_lot>UINT64_MAX-a.margin_per_lot ||
+      fills>UINT64_MAX/(a.margin_per_lot+a.fee_per_lot) ||
+      working>UINT64_MAX/(a.margin_per_lot+a.fee_per_lot)) return {};
+  if (p.used_margin!=fills*a.margin_per_lot || p.frozen_margin!=working*a.margin_per_lot ||
+      f.current_margin!=p.used_margin || f.frozen_margin!=p.frozen_margin ||
+      f.commission!=fills*a.fee_per_lot || f.frozen_commission!=working*a.fee_per_lot ||
+      f.frozen_cash || f.commission>a.opening_balance ||
+      f.balance!=a.opening_balance-f.commission) return {};
+  auto expected=f.balance;
+  for (auto hold:{f.current_margin,f.frozen_margin,f.frozen_commission}) {
+    if (hold>expected) return {};
+    expected-=hold;
+  }
+  if (f.available!=expected) return {};
+  return f.available/(a.margin_per_lot+a.fee_per_lot)/a.strategy.lots;
+}
+
+// Short keys are packed byte for byte. Longer keys need a stable external
+// mapping. Exact collision checks cover both spaces in this closed cut.
+Word execution_id(const CounterAuthorityV1& a,const std::string& key) {
+  if (!identifier(key,20)) return 0;
+  if (key.size()>8) {
+    const auto it=a.extended_trade_ids.find(key);
+    // A raw short key contains no NUL. Reserve a trailing zero byte for
+    // authority-assigned IDs so a later cut cannot alias a prior short key.
+    return it!=a.extended_trade_ids.end() && !(it->second&0xff) ? it->second : 0;
+  }
+  Word id=0;
+  for (unsigned char byte:key) id=(id<<8)|byte;
+  return id;
+}
+
+struct Route {
+  Fact submit;
+  Word cancel{};
+  CounterOrderQueryV1 query;
+  std::map<Word,const CounterTradeV1*> trades;
+};
+
+struct Projection {
+  const CounterAuthorityV1& a;
+  std::vector<Route> routes;
+  std::map<Word,const CounterTradeV1*> trades;
+  std::vector<CounterOrderQueryV1> rows;
+  Word filled{},working{};
+
+  Result join(const CounterSnapshotV1& q,const std::vector<CounterRequestV1>& requests) {
+    std::map<CounterClientKeyV1,const CounterOrderRowV1*> by_client;
+    std::map<std::string,std::size_t> by_venue;
+    for (const auto& row:q.orders)
+      if (!by_client.emplace(row.client,&row).second) return Result::StateMismatch;
+    const auto& s=a.scope;
+    Word previous=0,commands=0;
+    for (const auto& r:requests) {
+      const auto found=by_client.find(r.client);
+      if (found==by_client.end()) return Result::Incomplete;
+      const auto& o=*found->second;
+      by_client.erase(found);
+      if (!o.confirmed || bool(r.cancel_request_id)!=(o.status==State::Cancelled))
+        return Result::Incomplete;
+      if (!r.client.front || !r.client.session || !identifier(r.client.order_ref,12) ||
+          !o.day_limit_open_speculative || o.side!=a.strategy.side ||
+          o.limit_ticks!=a.strategy.threshold_ticks || o.lots!=a.strategy.lots ||
+          r.quote_sequence<=previous || r.quote_sequence>a.last_quote ||
+          r.quote_sequence>UINT64_MAX-a.strategy.intent_id_base ||
+          o.filled>o.lots || o.working>o.lots-o.filled) return Result::StateMismatch;
+      if (!o.order_sys_id.empty() || o.status!=State::Rejected) {
+        if (!identifier(o.order_sys_id,20) ||
+            !by_venue.emplace(o.order_sys_id,routes.size()).second)
+          return Result::StateMismatch;
+      }
+      previous=r.quote_sequence;
+      commands+=1+bool(r.cancel_request_id);
+      // The single simulation Risk kernel starts at one and consumes a
+      // token only on successful submit. replay_submit verifies each token.
+      const ems::RoutePlanV1 plan{r.plan_id,a.strategy.intent_id_base+r.quote_sequence,
+          s.tenant_id,s.account_id,r.order_id,r.revision,r.reservation_id,s.venue_id,
+          s.instrument_id,o.lots,routes.size()+1,o.side,o.limit_ticks,s.venue_session_id};
+      const Fact submit{0,Kind::Submit,plan,r.quote_sequence,0,r.event_id,0,0,o.lots};
+      rows.push_back({r.order_id,o.side,o.limit_ticks,o.lots,o.filled,o.working,o.status});
+      routes.push_back({submit,r.cancel_request_id,rows.back(),{}});
+      if (o.filled>INT64_MAX-filled || o.working>UINT64_MAX-working) return Result::StateMismatch;
+      filled+=o.filled;
+      working+=o.working;
+    }
+    if (commands!=a.request_count || !by_client.empty()) return Result::Incomplete;
+    std::size_t extended=0;
+    for (const auto& t:q.trades) {
+      const auto id=execution_id(a,t.trade_id);
+      const auto venue=by_venue.find(t.order_sys_id);
+      if (!id || venue==by_venue.end() || !t.regular_open_speculative ||
+          t.order_ref!=requests[venue->second].client.order_ref ||
+          t.side!=a.strategy.side) return Result::StateMismatch;
+      auto [it,inserted]=trades.emplace(id,&t);
+      if (!inserted && *it->second!=t) return Result::StateMismatch;
+      if (inserted && t.trade_id.size()>8) ++extended;
+      routes[venue->second].trades.emplace(id,&t);
+    }
+    if (extended!=a.extended_trade_ids.size()) return Result::StateMismatch;
+    if (a.detail_request) {
+      if (q.open_lots.size()!=trades.size()) return Result::Incomplete;
+      std::set<Word> lots;
+      for (const auto& detail:q.open_lots) {
+        const auto id=execution_id(a,detail.trade_id);
+        const auto it=trades.find(id);
+        if (it==trades.end() || !lots.insert(id).second ||
+            it->second->trade_id!=detail.trade_id || it->second->lots!=detail.lots ||
+            it->second->price_ticks!=detail.price_ticks) return Result::StateMismatch;
+      }
+    }
+    return trades.size()==a.trade_count ? Result::Ready : Result::Incomplete;
+  }
+
+  // Preserve every verified local byte's logical value and ordering. No
+  // inference from quantity and price may substitute for a trade identity.
+  bool prefix(SimulatedCounterV1& counter,std::span<const Fact> local) {
+    std::map<Word,std::size_t> by_plan;
+    for (std::size_t i=0;i<routes.size();++i)
+      if (!by_plan.emplace(routes[i].submit.plan.plan_id,i).second) return false;
+    for (auto f:local) {
+      if (f.delivery_sequence!=counter.facts().size()+1) return false;
+      const auto delivery=f.delivery_sequence;
+      f.delivery_sequence=0;
+      const auto plan=by_plan.find(f.plan.plan_id);
+      if (plan==by_plan.end()) return false;
+      auto& route=routes[plan->second];
+      if (f.kind==Kind::Submit) {
+        if (counter.orders().size()!=plan->second || route.submit!=f) return false;
+      } else if (f.kind==Kind::Fill) {
+        const auto match=route.trades.find(f.execution_id);
+        if (match==route.trades.end() || match->second->lots!=f.lots ||
+            match->second->price_ticks!=f.price_ticks) return false;
+        route.trades.erase(match);
+      } else if (f.kind==Kind::Cancelled || f.kind==Kind::CancelRequest) {
+        if (route.cancel!=f.cancel_request_id) return false;
+      } else if ((f.kind==Kind::Rejected)!=(route.query.status==State::Rejected)) {
+        return false;
+      }
+      if (!counter.record(a.scope,f) || counter.facts().size()!=delivery) return false;
+    }
+    return true;
+  }
+
+  // Emit deterministic local projection events for the missing suffix.
+  // These IDs and sequence positions do not attest historical packet order.
+  bool complete(SimulatedCounterV1& counter,Word initial) const {
+    Word sequence=1,event=UINT64_MAX;
+    std::set<Word> used{initial};
+    for (const auto& f:counter.facts()) if (f.source_sequence) {
+      sequence=f.source_sequence;
+      used.insert(f.event_id);
+    }
+    for (std::size_t i=0;i<routes.size();++i) {
+      const auto& r=routes[i];
+      const auto& order=r.submit;
+      if (i>=counter.orders().size() && !counter.record(a.scope,order)) return false;
+      const auto& current=counter.orders()[i];
+      const auto emit=[&](Kind kind,Word lots=0,Word execution=0,std::int64_t price=0) {
+        while (used.contains(event)) --event;
+        return counter.record(a.scope,{0,kind,order.plan,order.quote_sequence,++sequence,
+              event--,execution,kind==Kind::Cancelled ? r.cancel : 0,lots,price});
+      };
+      if (r.query.status==State::Working && !current.accepted && !emit(Kind::Accepted))
+        return false;
+      for (const auto& [id,t]:r.trades)
+        if (!emit(Kind::Fill,t->lots,id,t->price_ticks)) return false;
+      if (r.query.status==State::Rejected && !current.rejected && !emit(Kind::Rejected))
+        return false;
+      if (r.cancel && !current.cancelled) {
+        if (!current.cancel_request_id &&
+            !counter.record(a.scope,{0,Kind::CancelRequest,order.plan,
+                 order.quote_sequence,0,r.cancel,0,r.cancel})) return false;
+        if (!emit(Kind::Cancelled,order.lots-current.filled)) return false;
+      }
+    }
+    const auto& s=a.scope;
+    const CounterQueryScopeV1 account{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,
+        s.trading_day,s.venue_session_id,s.producer_id,s.partition_key,s.epoch};
+    const auto position=static_cast<std::int64_t>(filled);
+    return counter.fence_and_close({rows.size(),counter.facts().size(),sequence,
+        a.strategy.side==contracts::Side::Buy ? position : -position,account},rows);
+  }
+};
+} // namespace
+
+MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
+    const CounterSnapshotV1& q,MemorySidecarV1* local,SimulatedCounterV1* gateway) noexcept try {
+  if (runtime::HotPathIoScopeV1::active() || !owner.on_owner_thread() ||
+      !owner.healthy() || !owner.session_ || owner.session_->running) return Result::Unavailable;
+  // Once a cold owner enters reconciliation it must never fall through
+  // to an empty startup or a weaker recovery, including on allocation failure.
+  struct Attempt {
+    std::atomic<bool>& healthy;
+    std::atomic<bool>& running;
+    bool accepted{};
+    ~Attempt() {
+      if (!accepted) {
+        healthy.store(false,std::memory_order_release);
+        running.store(false,std::memory_order_release);
+      }
+    }
+  } attempt{owner.healthy_,owner.session_->running};
+  if (authority_.claimed_.test_and_set()) return Result::Claimed;
+  const auto& a=authority_;
+  auto& session=*owner.session_;
+  if (q.account!=a.account || session.scope!=a.scope ||
+      session.maximum!=a.max_lots || session.strategy!=a.strategy ||
+      session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
+      a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
+  if (!covered(a,q) || a.requests.size()!=a.order_count) return Result::Incomplete;
+  if (local && !local->healthy()) return Result::PrefixConflict;
+  if (a.minimum_local_delivery && (!local || local->facts().size()<*a.minimum_local_delivery))
+    return Result::PrefixConflict;
+  if (a.requests.size()>owner.slots_.size() || a.trade_count>session.reports.size())
+    return Result::Capacity;
+  auto requests=a.requests;
+  std::ranges::sort(requests,{},&CounterRequestV1::quote_sequence);
+  Projection model{a,{},{},{}};
+  const auto joined=model.join(q,requests);
+  if (joined!=Result::Ready) return joined;
+  const auto allowance=budget(a,q,model.filled,model.working);
+  if (!allowance) return Result::StateMismatch;
+  SimulatedCounterV1 counter(a.scope,a.max_lots,std::max<std::size_t>(1,a.order_count),
+      std::max<std::size_t>(1,a.order_count*4+a.trade_count));
+  if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
+  if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
+  account_=a.account;
+  for (const auto& f:counter.facts()) if (f.kind==Kind::Fill) {
+    const auto it=model.trades.find(f.execution_id);
+    if (it==model.trades.end()) return Result::StateMismatch;
+    fills_.emplace(it->second->trade_id,Fill{*it->second,f});
+  }
+  session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
+  const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
+                            owner.recover(counter,{},a.quote_barrier,a.last_quote);
+  if (result==Result::Ready && gateway) {
+    permit_=owner.connect_gateway(*gateway,&counter);
+    if (!permit_) return Result::Unavailable;
+  }
+  owner_id_=owner.session_id();
+  attempt.accepted=result==Result::Ready;
+  ready_.store(attempt.accepted);
+  return result;
+} catch (const std::bad_alloc&) {
+  return Result::Capacity;
+}
+
+InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& owner,
+    const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
+  using Status=InMemoryExecutionStatusV1;
+  if (!owner.on_owner_thread()) return Status::WrongThread;
+  if (!ready_.load() || owner.session_id()!=owner_id_) return Status::Unavailable;
+  const auto fact=known_fill(account,trade);
+  if (fact) return owner.try_report(owner.session_->scope,*fact);
+  // This entry point is only for a purported replay at or below the
+  // closed cut. A new execution above the cut uses the live report path.
+  owner.session_->isolated=true;
+  return Status::ReconcileRequired;
+}
+
+std::optional<MemoryRouteFactV1> CounterRecoveryV1::known_fill(
+    const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
+  if (!ready_.load() || account!=account_) return {};
+  const auto it=fills_.find(trade.trade_id);
+  if (it!=fills_.end() && it->second.trade==trade) return it->second.fact;
+  return {};
+}
+} // namespace gtrader::execution_projection

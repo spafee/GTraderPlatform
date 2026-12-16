@@ -29,12 +29,12 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
     std::size_t slots,std::size_t capacity,MemoryProtectionV1 policy)
     :identity(next_session()),scope(identity),strategy(configuration),maximum(max_lots),initial_event(initial),
      backlog(capacity,policy.high_water,policy.low_water),routes(slots),
-     reports(slots*(strategy.lots+2)) {}
+     reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
+     report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version) {}
 
 InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id) noexcept {
-  if (id) for (auto& route:routes)
-    if (route.order.submit.plan.plan_id==id) return &route;
-  return nullptr;
+  const auto slot=plan_slots.find({id});
+  return slot && routes[*slot].order.submit.plan.plan_id==id ? &routes[*slot] : nullptr;
 }
 
 std::size_t InMemoryExecutionV1::Session::Route::credits() const noexcept {
@@ -66,9 +66,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
   auto& order=route->order;
   if (order.cancel_request_id==id) return Status::Replay;
   if (order.cancel_request_id || !route->credits()) return Status::Unavailable;
-  for (const auto& slot:slots_) if (slot.event_id==id) return Status::Unavailable;
-  for (const auto& other:s.routes)
-    if (other.order.cancel_request_id==id) return Status::Unavailable;
+  if (s.command_events.find({id})) return Status::Unavailable;
   const auto& p=order.submit.plan;
   Fact request{0,Kind::CancelRequest,p,order.submit.quote_sequence,0,id,0,id};
   if (!s.backlog.reserve_protected(1)) {
@@ -82,7 +80,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
     return Status::ReconcileRequired;
   }
   order.cancel_request_id=id;
-  if (!s.backlog.publish(request)) {
+  if (!s.command_events.insert({id},s.report_count) || !s.backlog.publish(request)) {
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
   }
@@ -101,11 +99,8 @@ bool InMemoryExecutionV1::apply_report(Session::Route& route,const Fact& f) noex
       s.report_count>=s.reports.size() || !f.source_sequence ||
       !valid_memory_route_fact_v1(f,s.scope,0,s.report_count+2) ||
       (o.cancelled && f.kind!=Kind::Fill)) return false;
-  for (std::size_t i=0;i<s.report_count;++i) {
-    const auto& prior=s.reports[i];
-    if (prior.event_id==f.event_id ||
-        (f.execution_id && f.execution_id==prior.execution_id)) return false;
-  }
+  if (s.report_events.find({f.event_id}) ||
+      (f.execution_id && s.executions.find({f.execution_id}))) return false;
   switch (f.kind) {
     case Kind::Accepted:
       if (o.accepted) return false;
@@ -143,6 +138,8 @@ bool InMemoryExecutionV1::apply_report(Session::Route& route,const Fact& f) noex
     }
     default: return false;
   }
+  if (!s.report_events.insert({f.event_id},s.report_count) ||
+      (f.execution_id && !s.executions.insert({f.execution_id},s.report_count))) return false;
   s.reports[s.report_count++]=f;
   return true;
 }
@@ -215,8 +212,9 @@ bool InMemoryExecutionV1::replay_submit(const Fact& f) noexcept {
       p.intent_id!=s.strategy.intent_id_base+f.quote_sequence ||
       p.side!=s.strategy.side || p.lots!=s.strategy.lots ||
       p.limit_price_ticks!=s.strategy.threshold_ticks) return false;
-  while (next_slot_<slots_.size() && slots_[next_slot_].plan_id!=p.plan_id) ++next_slot_;
-  if (next_slot_==slots_.size() || next_slot_>=f.quote_sequence) return false;
+  const auto index=s.plan_slots.find({p.plan_id});
+  if (!index || *index<next_slot_ || *index>=f.quote_sequence) return false;
+  next_slot_=*index;
   const auto& slot=slots_[next_slot_];
   if (slot.event_id!=f.event_id || slot.order_id!=p.order_id ||
       slot.order_revision!=p.order_revision || slot.reservation_id!=p.reservation_id)
@@ -243,26 +241,22 @@ bool InMemoryExecutionV1::reconcile_terminal(Session::Route& route) noexcept {
   auto& limit=state_.limits_.front();
   const auto release=p.lots-o.filled;
   if (release>limit.reserved) return false;
-  for (auto& entry:state_.holds_) {
-    if (!entry.used || entry.reservation!=p.reservation_id) continue;
-    auto& h=entry.view;
-    if (h.order!=p.order_id || h.revision!=p.order_revision ||
-        h.lots+h.cancelled_lots!=release || h.cancel_confirmed!=o.cancelled) return false;
-    if (o.rejected) {
-      for (auto& slot:state_.orders_) {
-        if (!slot.used || slot.view.order.id!=p.order_id) continue;
-        if (slot.view.external!=release) return false;
-        slot.view.external=0;
-      }
-      h.cancel_pending=false;
-    }
-    h.lots=h.cancelled_lots=0;
-    limit.reserved-=release;
-    route.final=true;
-    ++state_.generation_;
-    return true;
+  const auto hold=state_.hold_index_.find({p.tenant_id,p.reservation_id});
+  if (!hold) return false;
+  auto& h=state_.holds_[*hold].view;
+  if (h.order!=p.order_id || h.revision!=p.order_revision ||
+      h.lots+h.cancelled_lots!=release || h.cancel_confirmed!=o.cancelled) return false;
+  if (o.rejected) {
+    const auto order=state_.order_index_.find({p.tenant_id,p.order_id});
+    if (!order || state_.orders_[*order].view.external!=release) return false;
+    state_.orders_[*order].view.external=0;
+    h.cancel_pending=false;
   }
-  return false;
+  h.lots=h.cancelled_lots=0;
+  limit.reserved-=release;
+  route.final=true;
+  ++state_.generation_;
+  return true;
 }
 
 bool InMemoryExecutionV1::matches_prefix(std::span<const Fact> prefix) const noexcept {
@@ -304,7 +298,7 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
     auto* route=s.find(fact.plan.plan_id);
     if (!route) return reject();
     if (fact.kind==Kind::CancelRequest) {
-      for (const auto& slot:slots_) if (slot.event_id==fact.cancel_request_id) return reject();
+      if (!s.command_events.insert({fact.cancel_request_id},s.report_count)) return reject();
       if (state_.begin_external_cancel(fact.plan.tenant_id,fact.plan.reservation_id,
               fact.cancel_request_id)!=trading_sim::CancelRequestStatusV1::Accepted)
         return reject();
@@ -314,12 +308,10 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
       // The cut is immutable. Release only after its last known late fill,
       // so later orders may reuse risk released in an earlier recovery.
       if (route->order.cancelled || route->order.rejected) {
-        for (const auto& observed:counter.orders()) {
-          if (observed.submit!=route->order.submit) continue;
-          if (observed.filled==route->order.filled && !reconcile_terminal(*route))
-            return reject();
-          break;
-        }
+        const auto i=counter.plans_.find({fact.plan.plan_id});
+        if (!i || counter.orders()[*i].submit!=route->order.submit) return reject();
+        if (counter.orders()[*i].filled==route->order.filled && !reconcile_terminal(*route))
+          return reject();
       }
     }
   }

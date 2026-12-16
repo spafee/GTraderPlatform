@@ -1,0 +1,147 @@
+#pragma once
+
+#include <gtrader/execution_projection/in_memory_execution_v1.hpp>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace gtrader::execution_projection {
+
+class MemorySidecarV1;
+
+// All four normalized responses must cover the same authenticated single
+// account, instrument and investment unit. Keep external strings verbatim.
+struct CounterAccountV1 {
+  std::string broker,investor,unit,exchange,instrument,cash_account,currency,business;
+  std::uint64_t trading_day{};
+  bool operator==(const CounterAccountV1&) const =default;
+};
+struct CounterClientKeyV1 {
+  std::uint64_t front{},session{};
+  std::string order_ref;
+  auto operator<=>(const CounterClientKeyV1&) const =default;
+};
+struct CounterOrderRowV1 {
+  CounterClientKeyV1 client;
+  std::string order_sys_id;
+  contracts::Side side{};
+  std::int64_t limit_ticks{};
+  std::uint64_t lots{},filled{},working{};
+  CounterOrderStatusV1 status{};
+  bool confirmed{},day_limit_open_speculative{};
+};
+struct CounterTradeV1 {
+  std::string order_sys_id,order_ref,trade_id;
+  contracts::Side side{};
+  std::uint64_t lots{};
+  std::int64_t price_ticks{};
+  bool regular_open_speculative{};
+  bool operator==(const CounterTradeV1&) const =default;
+};
+struct CounterPositionV1 {
+  std::uint64_t long_today{},short_today{},long_prior{},short_prior{},
+      long_frozen{},short_frozen{},used_margin{},frozen_margin{};
+};
+struct CounterFundsV1 {
+  std::uint64_t balance{},available{},current_margin{},frozen_margin{},
+      frozen_cash{},frozen_commission{},commission{};
+};
+struct CounterQueryEndV1 {
+  std::uint64_t request_id{},cut{};
+  bool complete{};
+  int error{};
+};
+// Unique login and trading-day binding of this query set. Reference strings
+// are never parsed as integers or used as stand-alone evidence of fencing.
+struct CounterLoginV1 {
+  std::uint64_t front{},session{},trading_day{};
+  std::string broker,maximum_ref;
+  bool operator==(const CounterLoginV1&) const =default;
+};
+
+struct CounterOpenLotV1 {
+  std::string trade_id;
+  std::uint64_t lots{};
+  std::int64_t price_ticks{};
+};
+
+struct CounterSnapshotV1 {
+  CounterLoginV1 login;
+  // Only required when independently priced lots need reconciliation.
+  std::optional<CounterQueryEndV1> detail_end;
+  std::vector<CounterOpenLotV1> open_lots;
+  CounterAccountV1 account;
+  // Order, trade, position, funds. Complete includes every page and delta.
+  std::array<CounterQueryEndV1,4> ends{};
+  std::vector<CounterOrderRowV1> orders;
+  std::vector<CounterTradeV1> trades;
+  std::optional<CounterPositionV1> position;
+  std::optional<CounterFundsV1> funds;
+};
+
+// Independent outbound identity map, one row per possible submit. A nonzero
+// cancel ID denotes a second request, independently counted in the proof.
+struct CounterRequestV1 {
+  CounterClientKeyV1 client;
+  std::uint64_t event_id{},order_id{},revision{},reservation_id{},plan_id{},
+      quote_sequence{},cancel_request_id{};
+};
+
+// A single-use simulated handoff attested by the independent authority.
+// The issuer must keep it alive and immutable throughout the attempt.
+struct CounterAuthorityV1 {
+  MemoryScopeV1 scope;
+  CounterAccountV1 account;
+  strategy_sim::StrategyIntentConfigV1 strategy;
+  contracts::MarketReferenceV1 reference;
+  CounterLoginV1 login;
+  std::uint64_t detail_request{};
+  // Explicit cutoff evidence for responsibilities outside this model.
+  // Missing coverage and nonzero obligations both prohibit takeover.
+  std::optional<std::uint64_t> parent_orders,unsettled_adjustments,missing_originals;
+  // The authority owns the mapping at the same cut. Never join a separate
+  // caller-supplied vector just because the number of rows is the same.
+  std::vector<CounterRequestV1> requests;
+  std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
+  std::array<std::uint64_t,4> query_requests{};
+  // Independent reversible mappings for this cut's 9..20 byte keys.
+  std::map<std::string,std::uint64_t> extended_trade_ids;
+  bool old_sender_isolated{},exclusive{},zero_opening{},final_cut{};
+  std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
+  std::optional<std::uint64_t> minimum_local_delivery;
+  std::uint64_t max_lots{},opening_balance{},margin_per_lot{},fee_per_lot{};
+private:
+  friend class CounterRecoveryV1;
+  std::atomic_flag claimed_{};
+};
+
+class CounterRecoveryV1 {
+  CounterAuthorityV1& authority_;
+  MemoryReceiverPermitV1 permit_;
+  std::uint64_t owner_id_{};
+  struct Fill { CounterTradeV1 trade; MemoryRouteFactV1 fact; };
+  CounterAccountV1 account_;
+  std::map<std::string,Fill> fills_;
+  std::atomic<bool> ready_{};
+public:
+  explicit CounterRecoveryV1(CounterAuthorityV1& authority) :authority_(authority) {}
+  // A missing file is a caller-declared absence of local evidence. An
+  // existing but invalid sidecar must be passed through and will fail.
+  [[nodiscard]] MemoryRecoveryV1 restore(InMemoryExecutionV1& owner,
+      const CounterSnapshotV1& snapshot,MemorySidecarV1* local=nullptr,
+      SimulatedCounterV1* new_gateway=nullptr) noexcept;
+  // Only a successful, explicitly connected recovery has a receiver permit.
+  [[nodiscard]] MemoryReceiverPermitV1 receiver_permit() const noexcept {
+    return ready_.load() ? permit_ : MemoryReceiverPermitV1{};
+  }
+  [[nodiscard]] InMemoryExecutionStatusV1 replay_fill(InMemoryExecutionV1& owner,
+      const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
+  [[nodiscard]] std::optional<MemoryRouteFactV1> known_fill(
+      const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
+};
+} // namespace gtrader::execution_projection

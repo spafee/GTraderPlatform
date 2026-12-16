@@ -25,9 +25,14 @@ SimulatedCounterV1::SimulatedCounterV1(MemoryScopeV1 scope,std::uint64_t max_lot
       scope.trading_day>UINT32_MAX ||
       !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(scope.trading_day)}.valid() ||
       !max_lots || !max_orders || !max_facts ||
-      max_orders>orders_.max_size() || max_facts>facts_.max_size()) return;
+      max_orders>orders_.max_size() || max_facts>std::vector<Fact>{}.max_size()) return;
   orders_.resize(max_orders);
-  facts_.resize(max_facts);
+  storage_=std::make_shared<std::vector<Fact>>(max_facts);
+  facts_=*storage_;
+  events_=runtime::FixedIndexV1<2>(max_facts);
+  executions_=runtime::FixedIndexV1<1>(max_facts);
+  for (auto* index:{&plans_,&intents_,&order_ids_,&reservations_,&tokens_,&quotes_})
+    *index=runtime::FixedIndexV1<1>(max_orders);
   state_.store(State::Open);
 }
 
@@ -40,7 +45,7 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
   if (!gateway_) {
     recorded=append(fact);
   } else if (gateway_->on_receiver() && fact.event_id!=gateway_->initial_event &&
-             fact.source_sequence>=2 && fact.source_sequence-2<gateway_->reports.size()) {
+             fact.source_sequence>=2 && fact.source_sequence-2<gateway_->report_slots.size()) {
     // Only the bound receiver may emit reports. Do not let a new report
     // overtake an already offered request in the exact sidecar history.
     using Turn=MemoryGatewayV1::Turn;
@@ -54,7 +59,7 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
         const auto previous=last_source_;
         recorded=append(fact);
         if (recorded && last_source_!=previous) {
-          link.reports[last_source_-2]=fact;
+          link.report_slots[last_source_-2]=fact_count_-1;
           link.published.store(last_source_-1,std::memory_order_release);
         }
       }
@@ -68,31 +73,35 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
 bool SimulatedCounterV1::append(const Fact& fact) noexcept {
   // Local commands and external reports have distinct producer namespaces.
   // A retry must match the original fact even after later reports or a full log.
-  for (const auto& prior:facts()) {
-    if (prior.event_id==fact.event_id && (!prior.source_sequence)==(!fact.source_sequence))
-      return prior==fact;
-    if (fact.execution_id && prior.execution_id==fact.execution_id) return false;
-  }
-  if (fact_count_==facts_.size() ||
+  const runtime::FixedIndexV1<2>::Key event{fact.source_sequence!=0,fact.event_id};
+  if (const auto prior=events_.find(event)) return facts_[*prior]==fact;
+  if ((fact.execution_id && executions_.find({fact.execution_id})) ||
+      fact_count_==facts_.size() ||
       !valid_memory_route_fact_v1(fact,scope_,0,last_source_+1)) return false;
   const auto& plan=fact.plan;
   if (fact.kind==Kind::Submit) {
     if (order_count_==orders_.size() || plan.lots>max_lots_-reserved_) return false;
-    for (const auto& order:orders()) {
-      const auto& old=order.submit.plan;
-      if (old.plan_id==plan.plan_id || old.intent_id==plan.intent_id ||
-          old.order_id==plan.order_id || old.reservation_id==plan.reservation_id ||
-          old.risk_token==plan.risk_token || order.submit.quote_sequence==fact.quote_sequence)
-        return false;
-    }
+    // Validate every identity first. Each index owns one entry per order
+    // and has exactly the capacity of orders_, so no insert can evict a key.
+    if (plans_.find({plan.plan_id}) || intents_.find({plan.intent_id}) ||
+        order_ids_.find({plan.order_id}) || reservations_.find({plan.reservation_id}) ||
+        tokens_.find({plan.risk_token}) || quotes_.find({fact.quote_sequence})) return false;
+    if (!plans_.insert({plan.plan_id},order_count_) ||
+        !intents_.insert({plan.intent_id},order_count_) ||
+        !order_ids_.insert({plan.order_id},order_count_) ||
+        !reservations_.insert({plan.reservation_id},order_count_) ||
+        !tokens_.insert({plan.risk_token},order_count_) ||
+        !quotes_.insert({fact.quote_sequence},order_count_)) return false;
     orders_[order_count_++].submit=fact;
     reserved_+=plan.lots;
   } else {
-    std::size_t i=0;
-    while (i<order_count_ && orders_[i].submit.plan!=plan) ++i;
-    if (i==order_count_ || orders_[i].submit.quote_sequence!=fact.quote_sequence ||
-        !apply_report(orders_[i],fact)) return false;
+    const auto i=plans_.find({plan.plan_id});
+    if (!i || orders_[*i].submit.plan!=plan ||
+        orders_[*i].submit.quote_sequence!=fact.quote_sequence ||
+        !apply_report(orders_[*i],fact)) return false;
   }
+  if (!events_.insert(event,fact_count_) ||
+      (fact.execution_id && !executions_.insert({fact.execution_id},fact_count_))) return false;
   if (fact.source_sequence) last_source_=fact.source_sequence;
   facts_[fact_count_++]=fact;
   return true;

@@ -70,6 +70,9 @@ public:
   // Call before the first evaluation for a fixed-capacity quote stream.
   // Existing journal users retain their incremental history allocation.
   [[nodiscard]] bool preallocate_history() noexcept;
+  [[nodiscard]] const contracts::MarketReferenceV1& reference() const noexcept {
+    return reference_;
+  }
   [[nodiscard]] std::size_t seen_count() const noexcept { return seen_.size(); }
   [[nodiscard]] bool healthy() const noexcept { return valid_ && !locked_; }
   [[nodiscard]] QuoteDecisionV1 evaluate(

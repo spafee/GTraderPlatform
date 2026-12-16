@@ -4,6 +4,7 @@
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -22,12 +23,15 @@ struct MemoryGatewayV1 {
   const std::thread::id sender{std::this_thread::get_id()};
   runtime::BoundedSpscQueueV1<MemoryRouteFactV1> requests;
   std::atomic<Turn> turn{Turn::Idle};
-  std::vector<MemoryRouteFactV1> reports;
+  // Acquire published before reading either the reference or its payload.
+  // No slot is reused within a session.
+  std::shared_ptr<const std::vector<MemoryRouteFactV1>> facts;
+  std::vector<std::size_t> report_slots;
   std::atomic<std::size_t> published{};
 
   MemoryGatewayV1(std::uint64_t session,std::uint64_t initial,
                   std::size_t orders,std::size_t report_count)
-      :identity(session),initial_event(initial),requests(orders*2),reports(report_count) {}
+      :identity(session),initial_event(initial),requests(orders*2),report_slots(report_count) {}
 
   [[nodiscard]] bool on_receiver() const noexcept {
     return receiver && receiver==local_receiver;
@@ -36,7 +40,7 @@ struct MemoryGatewayV1 {
   [[nodiscard]] bool confirmed(const MemoryRouteFactV1& fact) const noexcept {
     return fact.source_sequence>=2 &&
            fact.source_sequence-2<published.load(std::memory_order_acquire) &&
-           reports[fact.source_sequence-2]==fact;
+           (*facts)[report_slots[fact.source_sequence-2]]==fact;
   }
 };
 

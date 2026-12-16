@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/oms/reservation_ledger.hpp>
+#include <gtrader/runtime/fixed_index_v1.hpp>
 #include <gtrader/risk/quantity_risk_types_v1.hpp>
 #include <gtrader/execution/fact_ledger.hpp>
 #include <gtrader/execution/correction_v2.hpp>
@@ -73,12 +74,22 @@ struct RiskOmsResultV1 {
 
 class PreallocatedRiskOmsV1;
 
+namespace detail {
+// A gate may freeze admissions without advancing the business generation.
+// These fields are private preparation evidence, never journal payload.
+struct PreparationOriginV1 {
+  std::uint64_t instance{},generation{};
+  const PreallocatedRiskOmsV1* owner{};
+  bool causal_frozen{};
+  bool operator==(const PreparationOriginV1&) const noexcept =default;
+};
+}
+
 class PreparedTradeV1 {
   friend class PreallocatedRiskOmsV1;
-  const PreallocatedRiskOmsV1* owner_{};
+  detail::PreparationOriginV1 origin_{};
   BoundTradeV1 trade_{};
   TradeApplyStatusV1 status_{TradeApplyStatusV1::Invalid};
-  std::uint64_t generation_{};
   std::size_t limit_slot_{},order_slot_{},hold_slot_{},
       position_slot_{},execution_slot_{};
 public:
@@ -87,12 +98,10 @@ public:
 
 class PreparedRiskOmsV1 {
   friend class PreallocatedRiskOmsV1;
-  const PreallocatedRiskOmsV1* owner_{};
+  detail::PreparationOriginV1 origin_{};
   RiskOmsCommandV1 command_{};
   RiskOmsResultV1 result_{};
-  std::uint64_t generation_{};
-  std::size_t limit_slot_{},order_slot_{},admission_slot_{},
-      hold_slot_{},receipt_slot_{};
+  std::size_t limit_slot_{},order_slot_{},hold_slot_{},receipt_slot_{};
   bool recordable_{};
   std::optional<std::uint64_t> prospective_token_;
 public:
@@ -110,10 +119,10 @@ public:
 
 class PreparedCorrectionV1 {
   friend class PreallocatedRiskOmsV1;
-  const PreallocatedRiskOmsV1* owner_{};
+  detail::PreparationOriginV1 origin_{};
   execution::ExecutionCorrectionV2 correction_{};
   CorrectionApplyStatusV1 status_{CorrectionApplyStatusV1::Invalid};
-  std::uint64_t generation_{},effective_lots_{};
+  std::uint64_t effective_lots_{};
   std::size_t limit_slot_{},order_slot_{},hold_slot_{},position_slot_{},
       execution_slot_{};
   std::uint64_t consume_active_{},consume_cancelled_{},restore_lots_{};
@@ -141,20 +150,16 @@ class PreallocatedRiskOmsV1 {
     oms::View view{};
     bool used{};
   };
-  struct AdmissionSlot {
-    risk::AdmissionV1 admission{};
-    bool used{};
-  };
   struct HoldSlot {
     std::uint64_t tenant{},reservation{};
     oms::ReservationView view{};
     std::optional<contracts::ExternalCancelConfirmedV1> cancel_fact;
+    std::size_t receipt_slot{};
     bool used{};
   };
   struct ReceiptSlot {
     RiskOmsCommandV1 command{};
     RiskOmsResultV1 result{};
-    bool used{};
   };
   struct PositionSlot {
     std::uint64_t tenant{},account{},instrument{};
@@ -165,23 +170,38 @@ class PreallocatedRiskOmsV1 {
     BoundTradeV1 trade{};
     std::optional<execution::ExecutionCorrectionV2> correction;
     std::uint64_t effective_lots{};
-    bool used{};
   };
   std::vector<LimitSlot> limits_;
   std::vector<OrderSlot> orders_;
-  std::vector<AdmissionSlot> admissions_;
+  const std::size_t admission_capacity_;
   std::vector<HoldSlot> holds_;
   std::vector<ReceiptSlot> receipts_;
   std::vector<PositionSlot> positions_;
   std::vector<ExecutionSlot> executions_;
+  // Slot identities survive terminal status and corrections. Each table
+  // has space for at most one entry per source slot, including rejections.
+  runtime::FixedIndexV1<3> limit_index_,position_index_;
+  runtime::FixedIndexV1<2> order_index_,hold_index_,risk_command_index_,
+      oms_command_index_,intent_index_,cancel_request_index_;
+  runtime::FixedIndexV1<4> execution_index_,trade_event_index_,
+      cancel_ack_index_,cancel_event_index_,correction_index_;
+  runtime::FixedIndexV1<5> correction_source_index_;
   std::thread::id owner_{};
+  const std::uint64_t instance_;
   std::uint64_t generation_{1},next_token_{1},first_token_{1};
-  bool valid_{},sealed_{},token_exhausted_{},grc1_pending_{},
+  std::atomic<bool> valid_{};
+  bool sealed_{},token_exhausted_{},grc1_pending_{},
       causal_transition_frozen_{},unbound_correction_applied_{};
   // Low bits count in-flight Outbox claims; high bit permanently revokes
   // GRC1 route authority before the first applied fill.
   std::atomic<std::uint32_t> route_claim_state_{};
   [[nodiscard]] bool on_owner() const noexcept;
+  [[nodiscard]] detail::PreparationOriginV1 preparation_origin() const noexcept {
+    return {instance_,generation_,this,causal_transition_frozen_};
+  }
+  [[nodiscard]] const ReceiptSlot* admission_receipt(std::uint64_t token) const noexcept;
+  [[nodiscard]] CancelApplyStatusV1 apply_cancel_impl(
+      const contracts::ExternalCancelConfirmedV1& fact,bool credential) noexcept;
   [[nodiscard]] PreparedRiskOmsV1 prepare_impl(
       const RiskOmsCommandV1& command,bool causal) const noexcept;
   [[nodiscard]] PreparedRiskOmsV1 prepare_causal(

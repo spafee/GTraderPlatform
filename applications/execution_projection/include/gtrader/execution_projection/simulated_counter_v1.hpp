@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
+#include <gtrader/runtime/fixed_index_v1.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -76,7 +77,13 @@ class SimulatedCounterV1 {
   std::shared_ptr<MemoryGatewayV1> gateway_;
   const std::uint64_t max_lots_;
   std::vector<CounterOrderV1> orders_;
-  std::vector<MemoryRouteFactV1> facts_;
+  // Immutable slots after publication. The gateway holds the allocation
+  // alive for outstanding reports even after the venue stops.
+  std::shared_ptr<std::vector<MemoryRouteFactV1>> storage_;
+  std::span<MemoryRouteFactV1> facts_;
+  // Keys select a slot, never replace the full payload comparison.
+  runtime::FixedIndexV1<2> events_;
+  runtime::FixedIndexV1<1> executions_,plans_,intents_,order_ids_,reservations_,tokens_,quotes_;
   std::size_t order_count_{},fact_count_{};
   std::uint64_t last_source_{1},reserved_{};
   std::int64_t position_{};

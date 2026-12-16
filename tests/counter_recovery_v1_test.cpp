@@ -1,0 +1,447 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/counter_recovery_v1.hpp>
+#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <thread>
+#include <type_traits>
+#include <unistd.h>
+
+namespace {
+using namespace gtrader;
+using namespace execution_projection;
+using Status=InMemoryExecutionStatusV1;
+using Recovery=MemoryRecoveryV1;
+using Mode=MemorySidecarOpenModeV1;
+using Kind=MemoryRouteKindV1;
+using Fact=MemoryRouteFactV1;
+using State=CounterOrderStatusV1;
+constexpr auto buy=contracts::Side::Buy;
+constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
+static_assert(!std::is_copy_constructible_v<CounterRecoveryV1>);
+static_assert(!std::is_copy_constructible_v<CounterAuthorityV1>);
+static_assert(!std::is_move_constructible_v<CounterRecoveryV1>);
+
+struct Fixture : test::MemoryFixture {
+  // A single simulated account, two original sessions reusing a reference,
+  // and a skipped slot. External identifiers have significant padding.
+  CounterAuthorityV1 control{};
+  std::vector<CounterRequestV1>& requests=control.requests;
+  void issue() {
+    requests={
+      {{21,19,"007"},301,902,1,802,86,1,0},
+      {{21,28,"007"},303,904,1,804,88,3,0}};
+  }
+  CounterSnapshotV1 snapshot{};
+  Fixture() {
+    issue();
+    control.reference=reference;
+    control.scope=::scope;
+    control.account={"SIM","investor","unit","EX","F","cash","USD","futures",20241128};
+    control.login={52,77,20241128,"SIM","009"};
+    snapshot.login=control.login;
+    control.parent_orders=control.unsettled_adjustments=control.missing_originals=0;
+    control.cut=91;
+    control.retired_epoch=42;
+    control.exclusive_epoch=43;
+    control.query_requests={11,12,13,14};
+    control.config_version=73;
+    control.strategy=strategy;
+    control.old_sender_isolated=control.exclusive=control.zero_opening=control.final_cut=true;
+    control.request_count=control.order_count=2;
+    control.trade_count=3;
+    control.last_quote=4;
+    control.quote_barrier=104;
+    control.max_lots=12;
+    control.opening_balance=132;
+    control.margin_per_lot=10;
+    control.fee_per_lot=1;
+    snapshot.account=control.account;
+    snapshot.ends={{{11,91,true,0},{12,91,true,0},{13,91,true,0},{14,91,true,0}}};
+    snapshot.orders={
+        {requests[1].client," 7",buy,100,4,1,3,State::Working,true,true},
+        {requests[0].client,"7",buy,100,4,4,0,State::Filled,true,true}};
+    snapshot.trades={{" 7","007"," 5",buy,1,99,true},
+                     {"7","007","5",buy,1,98,true},
+                     {"7","007","003",buy,3,99,true}};
+    snapshot.position=CounterPositionV1{5,0,0,0,0,0,50,30};
+    snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
+  }
+  auto session(std::size_t capacity=32) const {
+    return InMemoryExecutionV1(this->scope,12,stream,31,initial,orders,slots,capacity,
+                               strategy,reference,MemoryProtectionV1{20241128,0,0,73});
+  }
+};
+
+void ordinary_queries_rebuild_without_a_report_stream() {
+  Fixture f;
+  auto next=f.session();
+  f.snapshot.trades.push_back(f.snapshot.trades.front());
+  CounterRecoveryV1 claim(f.control);
+  assert(claim.restore(next,f.snapshot)==Recovery::Ready);
+  assert(next.position_lots()==5 && next.reserved_lots()==3);
+  assert(next.delivered()==0 && next.pending()>=5);
+  const auto late=claim.known_fill(f.snapshot.account,f.snapshot.trades.front());
+  assert(late && late->plan.plan_id==88 && late->lots==1 && late->price_ticks==99);
+  assert(next.try_report(scope,*late)==Status::Replay && next.position_lots()==5);
+  Fact out{};
+  assert(next.try_route(f.quote(4),108,out)==Status::Unavailable && out==Fact{});
+  assert(next.try_route(f.quote(5),109,out)==Status::HandedOff);
+  assert(out.plan.plan_id==90 && out.quote_sequence==5 && next.reserved_lots()==7);
+  assert(next.try_route(f.quote(6),110,out)==Status::RiskRejected && out==Fact{});
+  assert(next.reserved_lots()==7);
+  auto other=f.session();
+  assert(claim.restore(other,f.snapshot)==Recovery::Claimed);
+  assert(!other.reserved_lots());
+  CounterRecoveryV1 alias(f.control);
+  auto third=f.session();
+  assert(alias.restore(third,f.snapshot)==Recovery::Claimed);
+  assert(!other.healthy() && !third.healthy());
+  auto changed=f.snapshot.trades[0];
+  ++changed.lots;
+  assert(!claim.known_fill(f.snapshot.account,changed));
+  auto mismatch=f.snapshot.account;
+  mismatch.unit="X";
+  assert(!claim.known_fill(mismatch,f.snapshot.trades[0]));
+  f.control.account=mismatch;
+  assert(claim.known_fill(f.snapshot.account,f.snapshot.trades[0])==late);
+  assert(!claim.known_fill(mismatch,f.snapshot.trades[0]));
+  auto quiet=f.quote(7);
+  quiet.ask_ticks=105;
+  assert(next.try_route(quiet,111,out)==Status::NoSignal && out==Fact{});
+  assert(next.try_cancel(88,991,out)==Status::CancelRequested);
+  const Fact residual{0,Kind::Fill,late->plan,3,6,204,239,0,1,99};
+  assert(next.try_report(scope,residual)==Status::ReportApplied);
+  assert(next.try_report(scope,residual)==Status::Replay);
+  assert(next.position_lots()==6 && next.reserved_lots()==6);
+  assert(next.try_route(f.quote(8),112,out)==Status::RiskRejected && out==Fact{});
+
+}
+void terminal_orders_only_release_after_independent_confirmation() {
+  Fixture f;
+  auto& last=f.snapshot.orders.front();
+  last.status=State::Cancelled;
+  last.working=0;
+  f.requests.back().cancel_request_id=951;
+  f.control.request_count=3;
+  f.snapshot.position->frozen_margin=0;
+  f.snapshot.funds=CounterFundsV1{127,77,50,0,0,0,5};
+  auto next=f.session();
+  CounterRecoveryV1 claim(f.control);
+  assert(claim.restore(next,f.snapshot)==Recovery::Ready);
+  assert(next.position_lots()==5 && next.reserved_lots()==0 && !next.protected_slots());
+  const auto late=claim.known_fill(f.snapshot.account,f.snapshot.trades[0]);
+  assert(late && next.try_report(scope,*late)==Status::Replay);
+  assert(next.position_lots()==5 && next.reserved_lots()==0);
+
+  Fixture rejected;
+  rejected.snapshot.orders[0].status=State::Rejected;
+  rejected.snapshot.orders[0].order_sys_id.clear();
+  rejected.snapshot.orders[0].filled=rejected.snapshot.orders[0].working=0;
+  rejected.snapshot.trades.erase(rejected.snapshot.trades.begin());
+  rejected.control.trade_count=2;
+  rejected.snapshot.position=CounterPositionV1{4,0,0,0,0,0,40,0};
+  rejected.snapshot.funds=CounterFundsV1{128,88,40,0,0,0,4};
+  auto other=rejected.session();
+  CounterRecoveryV1 refused(rejected.control);
+  assert(refused.restore(other,rejected.snapshot)==Recovery::Ready);
+  assert(other.position_lots()==4 && other.reserved_lots()==0);
+}
+
+void external_identifiers_are_not_numbers_or_truncated_strings() {
+  Fixture f;
+  auto& trades=f.snapshot.trades;
+  trades[0].trade_id="00000Abcd";
+  trades[1].trade_id="00000Abcd123456789AZ";
+  trades[2].trade_id="00000Abcd123456789AY";
+  f.control.extended_trade_ids={{trades[0].trade_id,256},{trades[1].trade_id,512},
+                                {trades[2].trade_id,768}};
+  std::ranges::reverse(f.requests);
+  std::ranges::reverse(f.snapshot.orders);
+  auto next=f.session();
+  CounterRecoveryV1 claim(f.control);
+  assert(claim.restore(next,f.snapshot)==Recovery::Ready && next.position_lots()==5);
+  constexpr std::array ids{256U,512U,768U};
+  for (std::size_t i=0;i<3;++i) {
+    auto mapped=claim.known_fill(f.snapshot.account,trades[i]);
+    assert(mapped && mapped->execution_id==ids[i] && next.try_report(scope,*mapped)==Status::Replay);
+  }
+}
+
+void verified_prefix_is_preserved_even_in_a_different_report_order() {
+  for (std::size_t prefix:{0,1,3}) {
+    char directory[]="/tmp/gt337-adapter-XXXXXX";
+    assert(::mkdtemp(directory));
+    const auto path=std::filesystem::path(directory)/"prefix";
+    Fixture f;
+    auto prior=f.session();
+    SimulatedCounterV1 empty(scope,12,1,1);
+    constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+    assert(empty.fence_and_close({0,0,1,0,account}));
+    assert(prior.start_empty(empty,99)==Recovery::Ready);
+    Fact first{};
+    assert(prior.try_route(f.quote(1),105,first)==Status::HandedOff);
+    const Fact fill{0,Kind::Fill,first.plan,1,2,1720,'5',0,1,98};
+    assert(prior.try_report(scope,fill)==Status::ReportApplied);
+    assert(prior.try_report(scope,{0,Kind::Accepted,first.plan,1,3,776})==Status::ReportApplied);
+    std::thread writer([&] {
+      MemorySidecarV1 log(path,scope,Mode::CreateNew);
+      assert(log.healthy());
+      for (std::size_t i=0;i<prefix;++i)
+        assert(log.consume_one(prior)==MemorySidecarStepV1::Stored);
+    });
+    writer.join();
+    auto next=f.session();
+    f.control.minimum_local_delivery=prefix;
+    CounterRecoveryV1 claim(f.control);
+    {
+      MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+      Fixture shorter;
+      shorter.control.minimum_local_delivery=prefix+1;
+      CounterRecoveryV1 missing(shorter.control);
+      auto held=shorter.session();
+      assert(missing.restore(held,shorter.snapshot,&log)==Recovery::PrefixConflict);
+      assert(!held.healthy());
+      assert(claim.restore(next,f.snapshot,&log)==Recovery::Ready);
+      assert(next.delivered()==prefix && next.position_lots()==5 && next.reserved_lots()==3);
+      if (prefix==3) {
+        assert(claim.known_fill(f.snapshot.account,f.snapshot.trades[1])==fill);
+        assert(next.try_report(scope,fill)==Status::Replay);
+        Fixture mismatch;
+        mismatch.snapshot.trades[1].price_ticks=97;
+        CounterRecoveryV1 bad(mismatch.control);
+        auto blocked=mismatch.session();
+        assert(bad.restore(blocked,mismatch.snapshot,&log)==Recovery::PrefixConflict);
+        assert(!blocked.reserved_lots() && !blocked.pending());
+      }
+    }
+    std::thread drain([&] {
+      MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+      while (next.pending()) assert(log.consume_one(next)==MemorySidecarStepV1::Stored);
+      assert(log.facts().size()==(prefix==3?7:6));
+    });
+    drain.join();
+    Fixture restart;
+    auto again=restart.session();
+    CounterRecoveryV1 restored(restart.control);
+    {
+      MemorySidecarV1 full(path,scope,Mode::RecoverExisting);
+      assert(restored.restore(again,restart.snapshot,&full)==Recovery::Ready);
+      assert(!again.pending() && again.position_lots()==5 && again.reserved_lots()==3);
+      Fixture changed;
+      changed.control.minimum_local_delivery=full.facts().size();
+      changed.snapshot.trades[1].trade_id="000000005";
+      changed.control.extended_trade_ids={{"000000005",'5'}};
+      auto unsafe=changed.session();
+      CounterRecoveryV1 alias(changed.control);
+      assert(alias.restore(unsafe,changed.snapshot,&full)!=Recovery::Ready);
+    }
+    std::filesystem::remove_all(directory);
+  }
+}
+
+void insufficient_evidence_never_opens_admission() {
+  const auto refuses=[](auto alter) {
+    Fixture f;
+    auto next=f.session();
+    alter(f.control,f.requests,f.snapshot);
+    CounterRecoveryV1 claim(f.control);
+    assert(claim.restore(next,f.snapshot)!=Recovery::Ready);
+    assert(!next.healthy() && !next.reserved_lots() && !next.position_lots() && !next.pending());
+    Fact out{};
+    assert(next.try_route(f.quote(5),109,out)!=Status::HandedOff && out==Fact{});
+    assert(!claim.known_fill(f.snapshot.account,f.snapshot.trades[0]));
+  };
+  using A=CounterAuthorityV1;
+  using R=std::vector<CounterRequestV1>;
+  using Q=CounterSnapshotV1;
+  refuses([](A& a,R&,Q&){a.minimum_local_delivery=1;});
+  refuses([](A& a,R&,Q&){a.parent_orders.reset();});
+  refuses([](A& a,R&,Q&){a.parent_orders=1;});
+  refuses([](A& a,R&,Q&){a.unsettled_adjustments=1;});
+  refuses([](A& a,R&,Q&){a.missing_originals=1;});
+  refuses([](A&,R&,Q& q){++q.login.session;});
+  refuses([](A&,R&,Q& q){++q.login.trading_day;});
+  refuses([](A& a,R&,Q& q){a.login.broker=q.login.broker="wrong";});
+  refuses([](A& a,R&,Q& q){a.login.maximum_ref=q.login.maximum_ref="";});
+  refuses([](A& a,R&,Q&){a.detail_request=15;});
+  refuses([](A& a,R&,Q&){a.old_sender_isolated=false;});
+  refuses([](A& a,R&,Q&){a.exclusive=false;});
+  refuses([](A& a,R&,Q&){a.exclusive_epoch=a.retired_epoch;});
+  refuses([](A& a,R&,Q&){a.zero_opening=false;});
+  refuses([](A& a,R&,Q&){a.final_cut=false;});
+  refuses([](A& a,R&,Q&){a.last_quote=2;});
+  refuses([](A& a,R&,Q&){a.quote_barrier=0;});
+  refuses([](A& a,R&,Q&){a.config_version=0;});
+  refuses([](A& a,R&,Q&){++a.scope.book_id;});
+  refuses([](A& a,R&,Q&){++a.strategy.intent_id_base;});
+  refuses([](A& a,R&,Q&){a.strategy.lots=0;});
+  refuses([](A& a,R&,Q&){++a.request_count;}); // Missing final cancel request.
+  refuses([](A& a,R& r,Q&){++a.request_count;r.back().cancel_request_id=951;});
+  refuses([](A&,R& r,Q&){r.pop_back();});
+  refuses([](A&,R& r,Q&){r.back().plan_id=888;});
+  refuses([](A&,R& r,Q&){r.back().client=r.front().client;});
+  refuses([](A&,R&,Q& q){q.account.currency="JPY";});
+  refuses([](A&,R&,Q& q){q.account.cash_account="investor";});
+  refuses([](A&,R&,Q& q){q.ends[0].complete=false;});
+  refuses([](A&,R&,Q& q){q.ends[1].request_id=990;});
+  refuses([](A&,R&,Q& q){++q.ends[2].cut;});
+  refuses([](A&,R&,Q& q){q.ends[3].error=7;});
+  refuses([](A&,R&,Q& q){q.orders.pop_back();});
+  refuses([](A&,R&,Q& q){q.orders[0].confirmed=false;});
+  refuses([](A&,R&,Q& q){q.orders[0].order_sys_id="7";});
+  refuses([](A&,R&,Q& q){q.orders[0].day_limit_open_speculative=false;});
+  refuses([](A&,R&,Q& q){q.orders[0].status=State::Filled;});
+  refuses([](A&,R&,Q& q){q.orders[0].status=State::Rejected;});
+  refuses([](A&,R&,Q& q){q.orders[0].status=State::Cancelled;});
+  refuses([](A& a,R& r,Q& q){
+    ++a.request_count;
+    r.front().cancel_request_id=951;
+    q.orders.back().status=State::Cancelled; // No residual after a full fill.
+  });
+  refuses([](A&,R&,Q& q){q.trades[0].order_sys_id="7";});
+  refuses([](A&,R&,Q& q){q.trades[0].regular_open_speculative=false;});
+  refuses([](A&,R&,Q& q){q.trades[0].trade_id="5";});
+  refuses([](A&,R&,Q& q){q.trades[0].trade_id="00000Abcd";});
+  refuses([](A& a,R&,Q& q){
+    q.trades[0].trade_id="00000Abcd";
+    a.extended_trade_ids={{"00000Abcd",'5'}};
+  });
+  refuses([](A&,R&,Q& q){q.trades.pop_back();});
+  refuses([](A&,R&,Q& q){q.trades[0].price_ticks=101;});
+  refuses([](A&,R&,Q& q){q.position.reset();});
+  refuses([](A&,R&,Q& q){++q.position->long_today;++q.position->short_today;});
+  refuses([](A&,R&,Q& q){++q.position->long_prior;});
+  refuses([](A&,R&,Q& q){++q.position->frozen_margin;});
+  refuses([](A&,R&,Q& q){q.funds.reset();});
+  refuses([](A&,R&,Q& q){q.funds->available-=33;}); // Already frozen.
+  refuses([](A&,R&,Q& q){++q.funds->frozen_commission;});
+  refuses([](A&,R&,Q& q){++q.funds->commission;});
+  refuses([](A& a,R&,Q&){a.margin_per_lot=UINT64_MAX;});
+}
+
+void an_unresolved_attempt_cannot_fall_back_to_an_empty_start() {
+  Fixture f;
+  ++f.control.request_count;
+  f.requests[1].cancel_request_id=991;
+  auto next=f.session();
+  CounterRecoveryV1 pending(f.control);
+  assert(pending.restore(next,f.snapshot)==Recovery::Incomplete);
+  assert(!next.reserved_lots() && !next.position_lots());
+  SimulatedCounterV1 empty(scope,12,1,1);
+  constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+  assert(empty.fence_and_close({0,0,1,0,account}));
+  assert(next.start_empty(empty,104)!=Recovery::Ready);
+  char directory[]="/tmp/gt337-held-XXXXXX";
+  assert(::mkdtemp(directory));
+  {
+    MemorySidecarV1 local(std::filesystem::path(directory)/"facts",scope,Mode::CreateNew);
+    assert(local.healthy() && local.restore_owner(next,empty,104)!=Recovery::Ready);
+  }
+  std::filesystem::remove_all(directory);
+  Fact out{};
+  assert(next.try_route(f.quote(5),109,out)!=Status::HandedOff && out==Fact{});
+}
+
+void empty_queries_cannot_reset_the_quote_or_skip_funds() {
+  Fixture f;
+  f.control.order_count=f.control.request_count=f.control.trade_count=0;
+  f.snapshot.orders.clear();
+  f.snapshot.trades.clear();
+  f.snapshot.position=CounterPositionV1{};
+  f.snapshot.funds=CounterFundsV1{43,43,0,0,0,0,0};
+  f.control.opening_balance=43;
+  auto next=f.session();
+  f.requests.clear();
+  CounterRecoveryV1 claim(f.control);
+  assert(claim.restore(next,f.snapshot)==Recovery::Ready);
+  assert(next.healthy() && next.position_lots()==0 && next.reserved_lots()==0);
+  assert(claim.restore(next,f.snapshot)==Recovery::Unavailable && next.healthy());
+  Fact out{};
+  assert(next.try_route(f.quote(4),108,out)==Status::Unavailable && out==Fact{});
+  assert(next.try_route(f.quote(5),109,out)==Status::RiskRejected && out==Fact{});
+  assert(next.reserved_lots()==0 && !next.pending());
+}
+
+void a_recovered_account_must_match_the_pinned_currency_and_rules() {
+  for (int change=0;change<5;++change) {
+    Fixture f;
+    if (change==0) f.reference.currency.code="JPY";
+    if (change==1) f.reference.currency.minor_units=0;
+    if (change==2) ++f.reference.currency.revision;
+    if (change==3) ++f.reference.instrument.price_tick.coefficient;
+    if (change==4) ++f.control.config_version;
+    auto next=f.session();
+    CounterRecoveryV1 claim(f.control);
+    assert(next.healthy() && claim.restore(next,f.snapshot)==Recovery::ScopeMismatch);
+    assert(!next.healthy());
+  }
+}
+
+void detail_matches_each_open_trade_and_cost() {
+  for (int change=0;change<=5;++change) {
+    Fixture f;
+    f.control.detail_request=15;
+    f.snapshot.detail_end=CounterQueryEndV1{15,91,true,0};
+    f.snapshot.open_lots={{"003",3,99},{" 5",1,99},{"5",1,98}};
+    if (change==1) f.snapshot.open_lots[1].price_ticks=98;
+    if (change==2) f.snapshot.open_lots[1].trade_id="5";
+    if (change==3) f.snapshot.open_lots[0].lots=4;
+    if (change==4) f.snapshot.detail_end->cut=90;
+    if (change==5) f.snapshot.open_lots.pop_back();
+    auto owner=f.session();
+    CounterRecoveryV1 claim(f.control);
+    assert((claim.restore(owner,f.snapshot)==Recovery::Ready)==(change==0));
+  }
+}
+
+void mismatched_replays_block_new_risk_but_preserve_emergency_cancels() {
+  Fixture f;
+  auto next=f.session();
+  CounterRecoveryV1 claim(f.control);
+  assert(claim.restore(next,f.snapshot)==Recovery::Ready);
+  auto trade=f.snapshot.trades.front();
+  assert(claim.replay_fill(next,f.snapshot.account,trade)==Status::Replay);
+  ++trade.lots;
+  assert(claim.replay_fill(next,f.snapshot.account,trade)==Status::ReconcileRequired);
+  Fact out{};
+  assert(next.try_route(f.quote(5),109,out)==Status::ReconcileRequired && out==Fact{});
+  assert(next.try_cancel(88,3341,out)==Status::CancelRequested);
+  assert(next.position_lots()==5 && next.reserved_lots()==3);
+}
+
+void cold_start_only() {
+  Fixture f;
+  auto next=f.session(8);
+  CounterRecoveryV1 claim(f.control);
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(claim.restore(next,f.snapshot)==Recovery::Unavailable);
+  }
+  std::thread other([&] {assert(claim.restore(next,f.snapshot)==Recovery::Unavailable);});
+  other.join();
+  assert(next.healthy());
+  assert(claim.restore(next,f.snapshot)==Recovery::Capacity);
+  assert(!next.position_lots() && !next.reserved_lots() && !next.pending());
+}
+} // namespace
+int main() {
+  ordinary_queries_rebuild_without_a_report_stream();
+  external_identifiers_are_not_numbers_or_truncated_strings();
+  terminal_orders_only_release_after_independent_confirmation();
+  verified_prefix_is_preserved_even_in_a_different_report_order();
+  insufficient_evidence_never_opens_admission();
+  an_unresolved_attempt_cannot_fall_back_to_an_empty_start();
+  empty_queries_cannot_reset_the_quote_or_skip_funds();
+  a_recovered_account_must_match_the_pinned_currency_and_rules();
+  detail_matches_each_open_trade_and_cost();
+  mismatched_replays_block_new_risk_but_preserve_emergency_cancels();
+  cold_start_only();
+}

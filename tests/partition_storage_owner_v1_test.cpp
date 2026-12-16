@@ -138,6 +138,42 @@ void verify_blocked_unknown(const std::filesystem::path& dir) {
     config.route=PartitionRouteWiringV1{dir/"routes.gro2",dir/"decision.gqd",strategy,
         dir/"reference.grf",*cut,&claims};
   }
+  // Reject inconsistent storage bindings before starting a worker. In
+  // particular, a pinned quorum must never open with a local-only writer.
+  {
+    auto trial=config;
+    trial.mode=PartitionStorageOpenModeV1::RecoverExisting;
+    auto& continuation=trial.route->continuation.emplace();
+    auto& snapshot=continuation.retirement.snapshot;
+    snapshot.source_path=trial.route->gro2_path;
+    snapshot.archive.packed_bytes=128;
+    snapshot.witness_path=dir/"witness.g2h";
+    snapshot.quorum={1,2379,{0x23}};
+    auto& receipt=continuation.manifest.emplace();
+    receipt.path=dir/"manifest.g2m";
+    receipt.initial.path=dir/"cut.g2c";
+    receipt.witness=ems::Gro2StorageWitnessReceiptV1{snapshot.witness_path,{}};
+    receipt.quorum_genesis=3;
+    const auto reject=[&] {
+      AsyncPartitionStorageOwnerV1 invalid(trial,registry,*manifest);
+      assert(invalid.start()==PartitionStorageStartStatusV1::InvalidConfig);
+      assert(!invalid.bind_owner() && !std::filesystem::exists(receipt.path));
+    };
+    reject();  // No child selected for a quorum-bound genesis.
+    continuation.process_backend=true;
+    receipt.quorum_genesis=0;
+    reject();  // Missing independent revision.
+    receipt.quorum_genesis=3;
+    snapshot.quorum={};
+    reject();  // Lost cluster binding.
+    receipt.quorum_genesis=0;
+    snapshot.quorum.port=2379;
+    reject();  // Partial configuration may not silently select local mode.
+    snapshot.quorum={};
+    receipt.witness->path=receipt.initial.path;
+    snapshot.witness_path=receipt.initial.path;
+    reject();  // A cut file cannot witness itself.
+  }
   BlockedUnknown stall;
   config.hooks.route_write_context=&stall;
   config.hooks.route_write=BlockedUnknown::write_frame;

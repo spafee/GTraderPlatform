@@ -273,7 +273,15 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
       if (config.mode!=PartitionStorageOpenModeV1::RecoverExisting ||
           retained->retirement.snapshot.source_path!=config.route->gro2_path)
         return false;
-      const auto& required=retained->retirement.snapshot.witness_path;
+      const auto& snapshot=retained->retirement.snapshot;
+      const auto& required=snapshot.witness_path;
+      // The pinned receipt and genesis must agree before starting any
+      // worker. A quorum-bound root has no local-only writer, even if
+      // the caller cleared the process option. A witness alone is local.
+      const bool quorum=snapshot.quorum!=ems::Gro2QuorumConfigV1{};
+      const bool pinned=retained->manifest && retained->manifest->quorum_genesis;
+      if (quorum!=pinned || (quorum && (!retained->process_backend ||
+          !snapshot.quorum.cluster_id))) return false;
       // A process may own a witnessed packed writer only. The live proof
       // and correction protocols and raw descriptor hooks are local-only.
       if (retained->process_backend &&
@@ -285,6 +293,9 @@ bool valid_paths(const PartitionStorageConfigV1& config) {
           retained->manifest->witness->path!=required)) return false;
       if (const auto& manifest=retained->manifest) {
         if (!retained->store.path.empty() || !retained->sealed.empty() ||
+            manifest->initial.path==manifest->path ||
+            (manifest->witness && (manifest->witness->path==manifest->path ||
+                                   manifest->witness->path==manifest->initial.path)) ||
             !valid_route_control_path(config,manifest->path) ||
             !valid_route_control_path(config,manifest->initial.path) ||
             (manifest->witness && !valid_route_control_path(config,manifest->witness->path)))

@@ -2,12 +2,15 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <limits.h>
@@ -32,16 +35,23 @@ using Step=MemorySidecarStepV1;
 using Query=CounterOrderQueryV1;
 using State=CounterOrderStatusV1;
 constexpr auto buy=contracts::Side::Buy;
-// Private simulation, with quantity risk only. No cash or margin evidence.
+// The legacy comparison sends full facts. The query variant exports only
+// the venue-visible terms and a client reference under its source session.
+struct VisibleOrder {
+  std::uint64_t ref,lots;
+  std::int64_t limit;
+  contracts::Side side;
+};
+using VisibleOrders=std::array<VisibleOrder,2>;
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 
 auto session(const test::MemoryFixture& f) {
   return InMemoryExecutionV1(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,
-                             f.strategy,f.reference,MemoryProtectionV1{20241128});
+                             f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5});
 }
 
-[[noreturn]] void trader(const char* path,std::size_t prefix,int channel) {
+[[noreturn]] void trader(const char* path,std::size_t prefix,int channel,bool query_only) {
   ::alarm(15);
   test::MemoryFixture f;
   SimulatedCounterV1 empty(scope,8,64,512),receiver(scope,8,64,512);
@@ -72,7 +82,18 @@ auto session(const test::MemoryFixture& f) {
     // Only observations made by the venue thread cross the process boundary.
     static_assert(std::is_trivially_copyable_v<Orders> && sizeof(Orders)<=_POSIX_PIPE_BUF);
     assert(!runtime::HotPathIoScopeV1::active());
-    assert(::write(channel,&received,sizeof received)==sizeof received);
+    if (query_only) {
+      VisibleOrders rows{};
+      for (std::size_t i=0;i<rows.size();++i) {
+        const auto& p=received[i].plan;
+        // Preassigned reversible client references 001 and 002.
+        rows[i]={p.order_id-901,p.lots,p.limit_price_ticks,p.side};
+      }
+      static_assert(std::is_trivially_copyable_v<VisibleOrders> && sizeof(rows)<=_POSIX_PIPE_BUF);
+      assert(::write(channel,&rows,sizeof rows)==sizeof rows);
+    } else {
+      assert(::write(channel,&received,sizeof received)==sizeof received);
+    }
   });
   venue.join();
   for (;;) ::pause();
@@ -89,8 +110,10 @@ bool still_unresolved(SimulatedCounterV1& counter,const Orders& sent) {
          !counter.fenced() && !counter.claim_recovery() && counter.reserved_lots()==8;
 }
 
+using Clock=std::chrono::steady_clock;
+template<class Observation=Orders>
 bool crash(const char* self,const std::filesystem::path& path,std::size_t prefix,
-           SimulatedCounterV1& counter) {
+           auto observe,Clock::time_point& fault) {
   int channel[2]{};
   assert(::pipe(channel)==0);
   const auto fd=std::to_string(channel[1]);
@@ -100,15 +123,17 @@ bool crash(const char* self,const std::filesystem::path& path,std::size_t prefix
   assert(child>=0);
   if (!child) {
     ::close(channel[0]);
-    ::execl(self,self,"--trader",file,prefix?"1":"0",descriptor,static_cast<char*>(nullptr));
+    ::execl(self,self,std::is_same_v<Observation,Orders>?"--trader":"--query",
+            file,prefix?"1":"0",descriptor,static_cast<char*>(nullptr));
     ::_exit(127);
   }
   ::close(channel[1]);
   pollfd ready{channel[0],POLLIN,0};
-  Orders sent{};
+  Observation sent{};
   const bool observed=::poll(&ready,1,10000)==1 && (ready.revents&POLLIN) &&
-      ::read(channel[0],&sent,sizeof sent)==sizeof sent && still_unresolved(counter,sent);
+      ::read(channel[0],&sent,sizeof sent)==sizeof sent && observe(sent);
   ::close(channel[0]);
+  fault=Clock::now();
   const auto killed=::kill(child,SIGKILL);
   int status{};
   pid_t reaped{};
@@ -122,7 +147,10 @@ void exercise(const char* self,std::size_t prefix) {
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
   SimulatedCounterV1 counter(scope,8,64,512);
-  if (!crash(self,path,prefix,counter)) {
+  Clock::time_point fault;
+  if (!crash(self,path,prefix,[&](const Orders& sent) {
+        return still_unresolved(counter,sent);
+      },fault)) {
     std::filesystem::remove_all(directory);
     assert(false && "failed to observe pending gateway orders and reap the trader");
   }
@@ -188,13 +216,114 @@ void exercise(const char* self,std::size_t prefix) {
   storage.join();
   std::filesystem::remove_all(directory);
 }
+// Only normalized query rows cross the recovery boundary. The independent
+// preassigned map survives the child. No original plan, risk token, report
+// stream, packet order or sender permit is supplied to the replacement.
+void query_restart(const char* self,std::size_t prefix) {
+  char directory[]="/tmp/gtrader-query-restart-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory)/"facts";
+  test::MemoryFixture f;
+  CounterAuthorityV1 authority;
+  authority.scope=scope;
+  authority.account={"sim","account","unit","exchange","contract","cash","USD","futures",20241128};
+  authority.strategy=f.strategy;
+  authority.login={21,52,20241128,"sim","002"};
+  authority.parent_orders=authority.unsettled_adjustments=authority.missing_originals=0;
+  authority.cut=204;
+  authority.retired_epoch=42;
+  authority.exclusive_epoch=43;
+  authority.config_version=5;
+  authority.query_requests={11,12,13,14};
+  authority.zero_opening=true;
+  authority.request_count=authority.order_count=2;
+  authority.last_quote=2;
+  authority.quote_barrier=102;
+  authority.minimum_local_delivery=prefix;
+  authority.max_lots=8;
+  authority.opening_balance=132;
+  authority.margin_per_lot=10;
+  authority.fee_per_lot=1;
+  authority.reference=f.reference;
+  auto& mapping=authority.requests;
+  mapping={
+      {{3,7,"001"},301,902,1,802,86,1,0},{{3,7,"002"},302,903,1,803,87,2,0}};
+  CounterSnapshotV1 snapshot;
+  snapshot.account=authority.account;
+  snapshot.login=authority.login;
+  Clock::time_point fault;
+  assert(crash<VisibleOrders>(self,path,prefix,[&](const VisibleOrders& sent) {
+    for (std::size_t i=0;i<sent.size();++i) {
+      const auto& row=sent[i];
+      if (row.ref!=i+1 || row.lots!=4) return false;
+      snapshot.orders.push_back({{3,7,"00"+std::to_string(row.ref)},i?"EX2":"EX1",
+          row.side,row.limit,row.lots,0,row.lots,State::Working,true,true});
+    }
+    return true;
+  },fault));
+  // kill + waitpid is the old-sender fence in this process-only simulation.
+  authority.old_sender_isolated=authority.exclusive=authority.final_cut=true;
+  authority.trade_count=2;
+  snapshot.ends={{{11,204,true,0},{12,204,true,0},{13,204,true,0},{14,204,true,0}}};
+  snapshot.orders[0].status=State::Filled;
+  snapshot.orders[0].filled=4;
+  snapshot.orders[0].working=0;
+  snapshot.orders[1].filled=1;
+  snapshot.orders[1].working=3;
+  snapshot.trades={{"EX2","002","B",buy,1,99,true},{"EX1","001","A",buy,4,99,true}};
+  snapshot.position=CounterPositionV1{5,0,0,0,0,0,50,30};
+  snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
+  auto owner=session(f);
+  SimulatedCounterV1 gateway(scope,8,64,512);
+  CounterRecoveryV1 claim(authority);
+  MemoryReceiverPermitV1 permit;
+  {
+    MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+    assert(log.healthy() && log.facts().size()==prefix);
+    assert(claim.restore(owner,snapshot,&log,&gateway)==Recovery::Ready);
+    permit=claim.receiver_permit();
+    assert(permit);
+  }
+  assert(owner.position_lots()==5 && owner.reserved_lots()==3);
+  const auto repeated=claim.known_fill(snapshot.account,snapshot.trades[0]);
+  assert(repeated && owner.try_report(scope,*repeated)==Status::Replay);
+  Fact request{},fill{};
+  assert(owner.try_route(f.quote(2),106,request)==Status::Unavailable);
+  assert(owner.try_route(f.quote(3),107,request)==Status::HandedOff);
+  assert(request.plan.order_id==904 && owner.delivered()==prefix);
+  std::thread receive([&] {
+    assert(gateway.bind_receiver(permit));
+    Fact item{};
+    assert(gateway.try_receive(item) && item==request && !gateway.try_receive(item));
+    assert(gateway.position_lots()==5 && gateway.reserved_lots()==7);
+    fill={0,Kind::Fill,request.plan,3,5,1004,1005,0,4,99};
+    assert(gateway.record(scope,fill));
+  });
+  receive.join();
+  assert(owner.try_report(scope,fill)==Status::ReportApplied);
+  assert(owner.try_report(scope,fill)==Status::Replay && owner.position_lots()==9);
+  assert(owner.retire_gateway() && owner.reserved_lots()==3);
+  std::thread storage([&] {
+    MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+    while (owner.pending()) assert(log.consume_one(owner)==Step::Stored);
+    assert(log.facts().size()==7 && log.facts().back().execution_id==1005);
+  });
+  storage.join();
+  const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-fault);
+  assert(owner.delivered()==7 && gateway.facts().size()==7);
+  std::printf("process restart prefix=%zu fault_to_local_ack_us=%lld position=9 held=3\n",
+              prefix,static_cast<long long>(elapsed.count()));
+  std::filesystem::remove_all(directory);
+}
 } // namespace
 
 int main(int argc,char** argv) {
-  if (argc==5 && std::string(argv[1])=="--trader")
-    trader(argv[2],std::string(argv[3])=="1",std::atoi(argv[4]));
+  if (argc==5 && (std::string(argv[1])=="--trader" || std::string(argv[1])=="--query"))
+    trader(argv[2],std::string(argv[3])=="1",std::atoi(argv[4]),std::string(argv[1])=="--query");
   assert(argc==1);
   ::alarm(30);
   exercise(argv[0],0);
   exercise(argv[0],1);
+  query_restart(argv[0],0);
+  query_restart(argv[0],1);
 }

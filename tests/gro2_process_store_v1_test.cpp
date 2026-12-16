@@ -456,6 +456,15 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
         const auto reads=ems::gro2_read_metrics_v1();
         assert(reads.process_requests==1 && reads.quorum_transactions>0);
         assert((reads.archive_compare_bytes>0)==(store==&baseline || archived));
+        if (store==&candidate && !archived) {
+          // One complete cut-store read on either side of active WAL verification
+          // plus the final reply check. Entering an index lookup needs no fourth pass.
+          const auto cut=ems::gro2_manifest_cut_path_v1(tiered.receipt.path,store->generation());
+          assert(reads.cut_store_bytes_returned==3*fs::file_size(cut));
+          // Two around manifest selection, two bracketing active bytes,
+          // then two around the final manifest observation.
+          assert(reads.witness_checks==6);
+        }
         const auto wanted=plan(expected==Plan::Missing ? 99 : id);
         assert(observed.kind==wanted.kind && observed.version==wanted.version &&
                observed.fields==wanted.fields);

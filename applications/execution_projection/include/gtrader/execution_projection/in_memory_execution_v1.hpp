@@ -6,6 +6,7 @@
 #include <gtrader/execution/ingress_stream_v1.hpp>
 #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
 #include <gtrader/runtime/event_envelope.hpp>
+#include <gtrader/runtime/fixed_index_v1.hpp>
 #include <gtrader/strategy_sim/in_memory_quote_evaluator_v1.hpp>
 #include <gtrader/trading_sim/preallocated_risk_oms_v1.hpp>
 
@@ -33,6 +34,8 @@ enum class MemoryRecoveryV1 : std::uint8_t {
 struct MemoryProtectionV1 {
   std::uint32_t trading_day{};
   std::size_t high_water{},low_water{};
+  // Zero is reserved for legacy simulations without account-query recovery.
+  std::uint64_t config_version{};
 };
 
 // Preassigned identifiers only. The next strategy candidate consumes one
@@ -83,6 +86,11 @@ class InMemoryExecutionV1 {
     };
     std::vector<Route> routes;
     std::vector<MemoryRouteFactV1> reports;
+    // Plans and all prospective submit event IDs are seeded at startup.
+    // Receipts and cancellations are indexed only after admission.
+    runtime::FixedIndexV1<1> plan_slots,command_events,report_events,executions;
+    const std::uint64_t config_version;
+    std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
     bool isolated{},fresh{};
@@ -151,6 +159,9 @@ public:
   }
 private:
   friend class MemorySidecarV1;
+  friend class CounterRecoveryV1;
+  [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(
+      SimulatedCounterV1& venue,const SimulatedCounterV1* claimed);
   [[nodiscard]] std::uint64_t session_id() const noexcept {
     return session_ ? session_->identity : 0;
   }

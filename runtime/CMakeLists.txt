@@ -162,6 +162,7 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/bounded_spsc_queue_v1.hpp
     include/gtrader/runtime/authenticated_tcp_port_v1.hpp
     include/gtrader/runtime/event_envelope.hpp
+    include/gtrader/runtime/fixed_index_v1.hpp
     include/gtrader/runtime/hot_path_io_guard_v1.hpp
     include/gtrader/runtime/in_memory_partition_event_loop_v1.hpp
     include/gtrader/runtime/in_memory_partition_executor_v1.hpp

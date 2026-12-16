@@ -87,10 +87,15 @@ enum class Fault {
 // Every head gets its own transport but operates on one shared authority.
 // Distinguish a request that never reached quorum from a committed Put whose
 // response is lost. The durable state of those two failures is different.
+enum class RangeFault {
+  None,Unavailable,Partial,CountMismatch,WrongCluster,OldRevision,
+  WrongKey,WrongVersion,WrongCreation,WrongModification,WrongToken
+};
 struct Authority {
   runtime::InMemoryQuorumTxnStoreV1 store{cluster_id};
   Fault fault{};
   std::size_t calls{},writes{};
+  RangeFault range_fault{};
 };
 class Proxy final : public Head::Transport {
   Authority& authority_;
@@ -129,7 +134,24 @@ public:
   }
   std::optional<runtime::QuorumRangeReplyV1> range(
       const runtime::QuorumRangeRequestV1& request) override {
-    return authority_.store.range(request);
+    ++authority_.calls;
+    auto reply=authority_.store.range(request);
+    assert(reply && !reply->records.empty());
+    auto& row=reply->records.front();
+    switch (authority_.range_fault) {
+      case RangeFault::None: break;
+      case RangeFault::Unavailable: return std::nullopt;
+      case RangeFault::Partial: reply->more=true; break;
+      case RangeFault::CountMismatch: ++reply->count; break;
+      case RangeFault::WrongCluster: ++reply->cluster_id; break;
+      case RangeFault::OldRevision: --reply->revision; break;
+      case RangeFault::WrongKey: row.key+="/other"; break;
+      case RangeFault::WrongVersion: ++row.version; break;
+      case RangeFault::WrongCreation: ++row.create_revision; break;
+      case RangeFault::WrongModification: ++row.mod_revision; break;
+      case RangeFault::WrongToken: row.value.back()^=1; break;
+    }
+    return reply;
   }
 };
 
@@ -267,6 +289,31 @@ void fault_during_prepare(const History& h) {
   assert(!head(a).create(h.genesis) && a.writes==writes);
 }
 
+void tiered_observation_cannot_mask_a_fault(const History& h) {
+  auto policy=config;
+  policy.archive_window_ms=5000;
+  for (auto fault:{RangeFault::None,RangeFault::Unavailable,RangeFault::Partial,
+                   RangeFault::CountMismatch,RangeFault::WrongCluster,RangeFault::OldRevision,
+                   RangeFault::WrongKey,RangeFault::WrongVersion,RangeFault::WrongCreation,
+                   RangeFault::WrongModification,RangeFault::WrongToken}) {
+    Authority a;
+    Head creator(policy,root,std::make_unique<Proxy>(a));
+    const auto creation=creator.create(h.genesis);
+    Head writer(policy,root,std::make_unique<Proxy>(a));
+    assert(creation && writer.open(creation,h.genesis,true) && writer.current());
+    // /op/ entries coexist with a healthy head. A later veto must be seen
+    // even though it leaves that exact head, including the token, unchanged.
+    assert(writer.prepare(Change::Append,h.frame) &&
+           writer.commit(Change::Append,h.genesis,h.appended) && writer.current());
+    if (fault==RangeFault::None) assert(head(a).fault(creation));
+    a.range_fault=fault;
+    assert(!writer.current());
+    const auto calls=a.calls;
+    a.range_fault=RangeFault::None;
+    assert(!writer.current() && !writer.prepare(Change::Append,h.frame) && a.calls==calls);
+  }
+}
+
 void failed_observation(const History& h,Fault fault) {
   Authority a;
   const auto creation=provision(a,h);
@@ -329,6 +376,7 @@ int main() {
   tiered.cluster_id=0;
   assert(!Head::valid(tiered));
   const History h;
+  tiered_observation_cannot_mask_a_fault(h);
   invalid_initialization(h);
   provisioning_and_replay(h);
   blocked_write(h);

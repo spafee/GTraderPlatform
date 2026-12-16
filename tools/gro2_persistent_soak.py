@@ -202,6 +202,39 @@ def validate_process_metrics(sample: dict, enabled: bool) -> None:
         raise RuntimeError("GRO2 process read attribution mismatch")
 
 
+def storage_profile(samples: list[dict], history_format: str) -> dict:
+    """GRO2 boundaries traversed by a Ready/Claim pair, including rotation."""
+    if not samples or history_format not in HISTORY_FORMATS:
+        raise RuntimeError("missing or unsupported GRO2 workload")
+    quorum = history_format in QUORUM_FORMATS
+    process = quorum or history_format == "packed-varied-process"
+
+    def counts(key, enabled):
+        values = [row.get(key) for row in samples]
+        if not enabled and not any(key in row for row in samples):
+            return None  # Older binaries did not measure this boundary.
+        if any(type(n) is not int or n < 0 or (n > 0) != enabled for n in values):
+            raise RuntimeError(f"inconsistent GRO2 activity for {key}")
+        return {"mean": sum(values) / len(values), "max": max(values),
+                "p50": median(values), "p99": nearest_rank(values, .99)}
+
+    steps = ["worker"]
+    if process:
+        steps.append("storage_process")
+    if quorum:
+        steps.append("quorum")
+    return {
+        "steps": steps,
+        "ipc_per_pair": counts("gro2_process_requests", process),
+        "quorum_per_pair": counts("gro2_quorum_transactions", quorum),
+        # Fixture layout. A witness and the quorum head are not additional
+        # complete, independently recoverable copies of the active payload.
+        "active_wal_payload_copies": 1,
+        "packed_archive_copies": 2 if history_format != "frames" else None,
+        "independent_host_recovery_verified": False,
+    }
+
+
 def dependency_summary(samples: list[dict]) -> dict:
     keys = ("gro2_plan_misses", "gro2_token_misses", "gro2_active_ready_reads",
             "gro2_historical_ready_reads")
@@ -531,6 +564,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
         "history_format": history_format,
+        "storage_profile": storage_profile(route_samples, history_format),
         "gro2_tiered_enabled": tiered,
         **{key + "_total": sum(sample.get(key, 0) for sample in route_samples)
            for key in TIERED_KEYS},

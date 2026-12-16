@@ -15,6 +15,33 @@ import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
+    def test_storage_boundaries_count_real_calls_without_claiming_replication(self):
+        def pair(ipc, remote):
+            return {"gro2_process_requests": ipc, "gro2_quorum_transactions": remote}
+
+        profile = gro2_persistent_soak.storage_profile
+        local = profile([pair(0, 0)], "packed-varied-witness")
+        self.assertEqual(local["steps"], ["worker"])
+        self.assertEqual(local["ipc_per_pair"]["max"], 0)
+        child = profile([pair(20, 0), pair(21, 0)], "packed-varied-process")
+        self.assertEqual(child["steps"], ["worker", "storage_process"])
+        self.assertEqual(child["ipc_per_pair"]["mean"], 20.5)
+        guarded = profile([pair(20, 24), pair(24, 28)], "packed-varied-tiered")
+        self.assertEqual(guarded["steps"], ["worker", "storage_process", "quorum"])
+        self.assertEqual(guarded["quorum_per_pair"]["max"], 28)
+        self.assertEqual(guarded["quorum_per_pair"]["mean"], 26)
+        self.assertFalse(guarded["independent_host_recovery_verified"])
+        self.assertEqual(guarded["active_wal_payload_copies"], 1)
+        self.assertEqual(guarded["packed_archive_copies"], 2)
+        self.assertIsNone(profile([{}], "frames")["ipc_per_pair"])
+        for rows, mode in (([pair(2, 0)], "packed-varied-witness"),
+                           ([pair(0, 0)], "packed-varied-process"),
+                           ([pair(1, 0)], "packed-varied-quorum"),
+                           ([pair(0, 0), {}], "packed"),
+                           ([], "packed-varied-process")):
+            with self.subTest(mode=mode), self.assertRaises(RuntimeError):
+                profile(rows, mode)
+
     def test_counts_half_open_windows_and_excludes_drain(self):
         counts = gro2_persistent_soak.offer_window_counts
         self.assertEqual(counts([0, 9999, 10000, 20000, 20999, 21000, 24000], 21),
@@ -489,6 +516,9 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                     self.assertEqual(trial[key + "_total"], sum(s[key] for s in samples))
                     self.assertTrue(all(s[key] > 0 if witness else s[key] == 0 for s in samples))
                 self.assertEqual(trial["gro2_process_enabled"], process_backend)
+                self.assertEqual(trial["storage_profile"]["ipc_per_pair"]["max"],
+                                 max(s["gro2_process_requests"] for s in samples))
+                self.assertEqual(trial["storage_profile"]["quorum_per_pair"]["max"], 0)
                 for key in ("gro2_process_roundtrip_ns", "gro2_process_service_ns", "gro2_quorum_ns"):
                     self.assertEqual(trial[key + "_total"], sum(s.get(key, 0) for s in samples))
                 self.assertEqual(trial["gro2_quorum_ns_total"], 0)

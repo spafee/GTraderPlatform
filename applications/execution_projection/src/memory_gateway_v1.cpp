@@ -12,9 +12,19 @@ using Fact=MemoryRouteFactV1;
 }
 
 MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue) {
+  return connect_gateway(venue,nullptr);
+}
+
+MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
+    SimulatedCounterV1& venue,const SimulatedCounterV1* claimed) {
+  using State=SimulatedCounterV1::State;
   if (runtime::HotPathIoScopeV1::active() || !on_owner_thread() || !healthy() ||
-      !session_ || !session_->fresh || session_->gateway || session_->isolated ||
-      !session_->running || next_slot_ || evaluator_.seen_count() || session_->report_count ||
+      !session_ || session_->gateway || session_->isolated ||
+      !session_->running || evaluator_.seen_count() ||
+      (!claimed && (!session_->fresh || next_slot_ || session_->report_count)) ||
+      (claimed && (claimed->state_.load()!=State::Claimed || session_->fresh ||
+          claimed->scope_!=session_->scope || !session_->funded_submissions ||
+          claimed->last_source_-1!=session_->report_count)) ||
       venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum ||
       venue.orders_.size()<slots_.size() ||
       venue.facts_.size()<slots_.size()*(session_->strategy.lots+4)) return {};
@@ -23,12 +33,25 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& ven
   if (link->requests.bind_producer()!=Queue::Ok) return {};
   // Complete cold binding before starting the receiver. One venue cannot
   // grant the outbound capability to two owners, even on the same thread.
-  using State=SimulatedCounterV1::State;
   auto open=State::Open;
   if (!venue.state_.compare_exchange_strong(open,State::Busy)) return {};
   const bool unused=!venue.gateway_ && !venue.fact_count_ && !venue.required_orders_ &&
                     !venue.required_facts_ && venue.required_source_==1;
   if (unused) {
+    if (claimed) {
+      // Initialize the replacement's read model directly. No historic
+      // request enters the outbound queue. Report slots remain immutable.
+      for (const auto& fact:claimed->facts()) {
+        if (!venue.append(fact)) {
+          venue.state_.store(State::Invalid);
+          return {};
+        }
+        if (fact.source_sequence)
+          link->report_slots[fact.source_sequence-2]=venue.fact_count_-1;
+      }
+      link->published.store(session_->report_count,std::memory_order_release);
+    }
+    link->facts=venue.storage_;
     venue.gateway_=link;
     session_->gateway=std::move(link);
   }
