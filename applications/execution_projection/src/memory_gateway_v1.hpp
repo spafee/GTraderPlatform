@@ -14,7 +14,7 @@ namespace gtrader::execution_projection {
 // One shared, volatile endpoint. Shared ownership changes only at cold
 // binding and teardown. The two hot paths never copy a shared_ptr.
 struct MemoryGatewayV1 {
-  enum class Turn : std::uint8_t { Idle,Offering,Reporting,Retired,Lost };
+  enum class Turn : std::uint8_t { Idle,Offering,Reporting,Retired,FinalReport,Closed,Lost,Gone };
   static_assert(std::atomic<Turn>::is_always_lock_free);
   const std::uint64_t identity,initial_event;
   // A thread that exits loses its cookie even if its OS ID is recycled.
@@ -24,6 +24,8 @@ struct MemoryGatewayV1 {
   const std::thread::id sender{std::this_thread::get_id()};
   runtime::BoundedSpscQueueV1<MemoryRouteFactV1> requests;
   std::atomic<Turn> turn{Turn::Idle};
+  // Single writer under Offering. Read only after retirement or shutdown.
+  std::uint64_t last_quote{},quote_barrier{};
   // Acquire published before reading either the reference or its payload.
   // No slot is reused within a session.
   std::shared_ptr<const std::vector<MemoryRouteFactV1>> facts;
@@ -31,6 +33,8 @@ struct MemoryGatewayV1 {
   std::atomic<std::size_t> published{};
   // Receiver and owner use their exclusive turn. A rejected post-cut
   // report stays with its source and never occupies a publication slot.
+  bool query_bound{};
+  std::atomic<bool> disputed{};
   std::size_t recovered_facts{};
   std::optional<MemoryRouteFactV1> conflict;
 

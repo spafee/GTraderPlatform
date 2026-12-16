@@ -198,7 +198,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
       *prepared.prospective_token(),intent.side,intent.limit_price_ticks,
       venue_session_id_};
   if (session_) {
-    auto& route=session_->routes[next_slot_];
+    auto& route=(*session_->routes)[next_slot_];
     route.order.submit={0,MemoryRouteKindV1::Submit,plan,quote.sequence,0,
                         slot.event_id,0,0,plan.lots,0};
     if (state_.apply(prepared).status!=Risk::Applied ||

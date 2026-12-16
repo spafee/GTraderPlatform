@@ -92,6 +92,7 @@ struct Route {
   Fact submit;
   Word cancel{};
   CounterOrderQueryV1 query;
+  const CounterOrderRowV1* row;
   std::map<Word,const CounterTradeV1*> trades;
 };
 
@@ -136,7 +137,7 @@ struct Projection {
           s.instrument_id,o.lots,routes.size()+1,o.side,o.limit_ticks,s.venue_session_id};
       const Fact submit{0,Kind::Submit,plan,r.quote_sequence,0,r.event_id,0,0,o.lots};
       rows.push_back({r.order_id,o.side,o.limit_ticks,o.lots,o.filled,o.working,o.status});
-      routes.push_back({submit,r.cancel_request_id,rows.back(),{}});
+      routes.push_back({submit,r.cancel_request_id,rows.back(),&o,{}});
       if (o.filled>INT64_MAX-filled || o.working>UINT64_MAX-working) return Result::StateMismatch;
       filled+=o.filled;
       working+=o.working;
@@ -241,6 +242,125 @@ struct Projection {
 };
 } // namespace
 
+// The preceding grant is a lower bound, never a source of send permission.
+// Retain one generation of existing slots, not another journal. Only external
+// identifiers and sealed quantities absent from those slots need a cold copy.
+struct CounterSendFenceV1::Grant {
+  using Session=InMemoryExecutionV1::Session;
+  struct Identity {
+    CounterClientKeyV1 client;
+    std::string venue;
+    State status;
+    Word filled;
+  };
+  std::shared_ptr<MemoryGatewayV1> link;
+  std::shared_ptr<const std::vector<Session::Route>> routes;
+  CounterAccountV1 account;
+  strategy_sim::StrategyIntentConfigV1 strategy;
+  contracts::MarketReferenceV1 reference;
+  Word cut,version,maximum,opening,margin,fee;
+  std::optional<std::size_t> verified_prefix;
+  std::vector<Identity> identities;
+  std::map<std::string,Word> extended;
+
+  Grant(const Projection& model,const Session& session)
+      :routes(session.routes),account(model.a.account),strategy(model.a.strategy),
+       reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
+       maximum(model.a.max_lots),opening(model.a.opening_balance),
+       margin(model.a.margin_per_lot),fee(model.a.fee_per_lot),
+       extended(model.a.extended_trade_ids) {
+    identities.reserve(model.routes.size());
+    for (const auto& r:model.routes)
+      identities.push_back({r.row->client,r.row->order_sys_id,r.query.status,r.query.filled});
+  }
+
+  bool prefix_matches(const Session& next,bool supplied) const {
+    if (!verified_prefix) return true;
+    if (!supplied || next.prefix.size()<*verified_prefix) return false;
+    for (std::size_t i=0;i<*verified_prefix;++i) {
+      auto expected=(*link->facts)[i];
+      expected.delivery_sequence=i+1;
+      if (expected!=next.prefix[i]) return false;
+    }
+    return true;
+  }
+
+  bool covered_by(const Projection& model,const Session& next) const {
+    const auto& a=model.a;
+    if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
+        a.config_version!=version || a.max_lots!=maximum || a.opening_balance!=opening ||
+        a.margin_per_lot!=margin || a.fee_per_lot!=fee || a.cut<cut ||
+        a.last_quote<link->last_quote || a.quote_barrier<link->quote_barrier ||
+        link->conflict || link->disputed.load() || identities.size()>model.routes.size()) return false;
+    for (const auto& [key,id]:extended) {
+      const auto it=a.extended_trade_ids.find(key);
+      if (it==a.extended_trade_ids.end() || it->second!=id) return false;
+    }
+    for (std::size_t i=0;i<identities.size();++i) {
+      const auto& old=identities[i];
+      const auto& row=*model.routes[i].row;
+      if (old.client!=row.client || old.venue!=row.order_sys_id ||
+          ((cut==a.cut || old.status!=State::Working) &&
+           (old.status!=row.status || old.filled!=row.filled))) return false;
+    }
+    if (cut==a.cut && identities.size()!=model.routes.size()) return false;
+
+    // The sender's own slots include commands still in transit. The receiver
+    // might never have seen them. No command field can change after retirement.
+    std::size_t count=0;
+    for (const auto& route:*routes) {
+      const auto& old=route.order;
+      if (!old.submit.event_id) continue;
+      if (count>=model.routes.size()) return false;
+      const auto& r=model.routes[count++];
+      if (old.submit!=r.submit || old.cancel_request_id!=r.cancel) return false;
+    }
+    if (count!=model.routes.size()) return false;
+
+    // Include reports published even after retire_gateway, whether the owner
+    // applied them or not. Reconstructed source ordinals and event numbers
+    // need not match, but the complete economic identity of each fill must.
+    const auto reports=link->published.load(std::memory_order_acquire);
+    for (std::size_t i=0;i<reports;++i) {
+      const auto& old=(*link->facts)[link->report_slots[i]];
+      if (!old.plan.risk_token || old.plan.risk_token>model.routes.size()) return false;
+      const auto& r=model.routes[old.plan.risk_token-1];
+      if (old.plan!=r.submit.plan || old.quote_sequence!=r.submit.quote_sequence ||
+          (old.kind==Kind::Rejected)!=(r.query.status==State::Rejected) ||
+          (old.kind==Kind::Cancelled && old.cancel_request_id!=r.cancel)) return false;
+      if (old.kind!=Kind::Fill) continue;
+      const auto slot=next.executions.find({old.execution_id});
+      if (!slot) return false;
+      const auto& fill=next.reports[*slot];
+      if (fill.plan!=old.plan || fill.lots!=old.lots || fill.price_ticks!=old.price_ticks)
+        return false;
+    }
+    return true;
+  }
+};
+
+// Hold retirement across comparison and binding. If either fails, a late
+// report can still arrive at the old receiver. Destruction of both endpoints
+// also closes their publication streams but never erases the retained proof.
+namespace {
+struct Handoff {
+  using Turn=MemoryGatewayV1::Turn;
+  MemoryGatewayV1* link{};
+  explicit Handoff(MemoryGatewayV1* prior) :link(prior) {}
+  bool close() {
+    if (!link) return true;
+    auto retired=Turn::Retired;
+    if (link->turn.compare_exchange_strong(retired,Turn::Closed)) return true;
+    const bool gone=retired==Turn::Gone && !link->sender_alive.load();
+    link=nullptr;
+    return gone;
+  }
+  ~Handoff() {
+    if (link) link->turn.store(Turn::Retired);
+  }
+};
+} // namespace
+
 MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     const CounterSnapshotV1& q,MemorySidecarV1* local,SimulatedCounterV1* gateway) noexcept try {
   if (runtime::HotPathIoScopeV1::active() || !owner.on_owner_thread() ||
@@ -294,19 +414,20 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (result==Result::Ready && gateway) {
     if (!sender_ || sender_->scope_!=a.scope) return Result::ScopeMismatch;
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
-    if (!guard || sender_->last_!=a.retired_epoch || a.cut<sender_->cut_ ||
-        a.last_quote<sender_->quote_ || a.quote_barrier<sender_->barrier_)
-      return Result::Claimed;
-    if (const auto prior=sender_->current_.lock();
-        prior && prior->turn.load()!=MemoryGatewayV1::Turn::Retired)
-      return Result::Claimed;
+    if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
+    const auto& prior=sender_->current_;
+    auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session);
+    if (local) grant->verified_prefix=session.prefix.size();
+    if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
+    Handoff handoff(prior ? prior->link.get() : nullptr);
+    if (!handoff.close()) return Result::Claimed;
+    if (prior && !prior->covered_by(model,session)) return Result::StateMismatch;
     permit_=owner.connect_gateway(*gateway,&counter);
     if (!permit_) return Result::Unavailable;
     sender_->last_=a.exclusive_epoch;
-    sender_->cut_=a.cut;
-    sender_->quote_=a.last_quote;
-    sender_->barrier_=a.quote_barrier;
-    sender_->current_=session.gateway;
+    grant->link=session.gateway;
+    handoff.link=nullptr;
+    sender_->current_=std::move(grant);
   }
   owner_id_=owner.session_id();
   attempt.accepted=result==Result::Ready;
@@ -328,6 +449,7 @@ InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& ow
   if (fact) return owner.try_report(owner.session_->scope,*fact);
   // This entry point is only for a purported replay at or below the
   // closed cut. A new execution above the cut uses the live report path.
+  if (owner.session_->gateway) owner.session_->gateway->disputed.store(true);
   owner.session_->isolated=true;
   return Status::ReconcileRequired;
 }

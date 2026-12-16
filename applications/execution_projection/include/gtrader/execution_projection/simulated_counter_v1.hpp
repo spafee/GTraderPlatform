@@ -115,6 +115,8 @@ public:
   [[nodiscard]] bool record(const MemoryScopeV1& source,const MemoryRouteFactV1& fact) noexcept;
   // Closed only after comparing each order to an independent query at
   // the same cut. An empty view cannot validate a nonempty account.
+  // An endpoint seeded by normalized account queries cannot grant a
+  // private-stream claim. Its successor must reconcile through the issuer.
   [[nodiscard]] bool fence_and_close(CounterCoverageV1 expected,
       std::span<const CounterOrderQueryV1> query={}) noexcept;
   [[nodiscard]] bool fenced() const noexcept;

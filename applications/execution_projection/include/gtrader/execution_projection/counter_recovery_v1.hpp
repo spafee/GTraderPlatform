@@ -128,8 +128,9 @@ class CounterSendFenceV1 {
   friend class CounterRecoveryV1;
   std::mutex lock_;
   const MemoryScopeV1 scope_;
-  std::uint64_t last_,cut_{},quote_{},barrier_{};
-  std::weak_ptr<MemoryGatewayV1> current_;
+  struct Grant;
+  std::uint64_t last_;
+  std::shared_ptr<Grant> current_;
 public:
   CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender)
       :scope_(scope),last_(last_sender) {}

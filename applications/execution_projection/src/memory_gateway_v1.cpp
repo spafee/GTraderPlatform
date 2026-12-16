@@ -51,6 +51,9 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
         if (fact.source_sequence)
           link->report_slots[fact.source_sequence-2]=venue.fact_count_-1;
       }
+      link->query_bound=true;
+      link->last_quote=session_->quote_base;
+      link->quote_barrier=session_->quote_barrier;
       link->recovered_facts=venue.fact_count_;
       link->published.store(session_->report_count,std::memory_order_release);
     }
@@ -70,9 +73,11 @@ bool SimulatedCounterV1::bind_receiver(MemoryReceiverPermitV1 permit) noexcept {
   if (!permit || runtime::HotPathIoScopeV1::active()) return false;
   auto open=State::Open;
   if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  const auto turn=gateway_ ? gateway_->turn.load() : Turn::Lost;
   const bool bound=gateway_ && permit.session_==gateway_->identity && !gateway_->receiver &&
       gateway_->sender!=std::this_thread::get_id() && gateway_->sender_alive.load() &&
-      gateway_->turn.load()!=Turn::Retired && gateway_->requests.bind_consumer()==Queue::Ok;
+      (turn==Turn::Idle || turn==Turn::Offering) &&
+      gateway_->requests.bind_consumer()==Queue::Ok;
   if (bound) {
     // The first successfully bound session is unique across thread lifetimes.
     if (!MemoryGatewayV1::local_receiver) MemoryGatewayV1::local_receiver=permit.session_;
@@ -128,6 +133,11 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
   if (link.published.load(std::memory_order_acquire)==session_->report_count &&
       link.requests.try_reserve()==Queue::Ok) {
     result=execute();
+    if (quote && (result==Status::HandedOff || result==Status::NoSignal ||
+                  result==Status::RiskRejected)) {
+      link.last_quote=quote->sequence;
+      link.quote_barrier=quote->receive_time_ns;
+    }
     const bool send=result==Status::HandedOff || result==Status::CancelRequested;
     if (send ? (link.requests.emplace_reserved(request)!=Queue::Ok ||
                 link.requests.publish_reserved()!=Queue::Ok)
@@ -148,7 +158,11 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
 }
 
 SimulatedCounterV1::~SimulatedCounterV1() {
-  if (gateway_) gateway_->turn.store(Turn::Lost);
+  if (!gateway_) return;
+  // A retired link may be under cold comparison. Do not disturb its turn.
+  auto turn=gateway_->turn.load();
+  while (turn!=Turn::Retired && turn!=Turn::Closed &&
+         !gateway_->turn.compare_exchange_weak(turn,Turn::Gone)) {}
 }
 
 bool SimulatedCounterV1::try_receive(Fact& received) noexcept {

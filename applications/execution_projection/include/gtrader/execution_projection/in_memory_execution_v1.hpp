@@ -84,7 +84,9 @@ class InMemoryExecutionV1 {
       bool final{};
       [[nodiscard]] std::size_t credits() const noexcept;
     };
-    std::vector<Route> routes;
+    // A cold handoff may retain this allocation after either endpoint exits.
+    // Only submit and cancel identity are inspected after outbound retirement.
+    std::shared_ptr<std::vector<Route>> routes;
     std::vector<MemoryRouteFactV1> reports;
     // Plans and all prospective submit event IDs are seeded at startup.
     // Receipts and cancellations are indexed only after admission.
@@ -160,6 +162,7 @@ public:
 private:
   friend class MemorySidecarV1;
   friend class CounterRecoveryV1;
+  friend class CounterSendFenceV1;
   [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(
       SimulatedCounterV1& venue,const SimulatedCounterV1* claimed);
   [[nodiscard]] std::uint64_t session_id() const noexcept {

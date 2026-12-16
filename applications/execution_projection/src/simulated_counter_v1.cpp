@@ -54,17 +54,19 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
     // Retirement stops new outbound requests, not final reports. The venue
     // state above still serializes recording against closing the account cut.
     const bool active=link.turn.compare_exchange_strong(idle,Turn::Reporting);
-    if (active || idle==Turn::Retired) {
+    // A late report and the next cold handoff compete for one turn.
+    if (active || (idle==Turn::Retired &&
+                   link.turn.compare_exchange_strong(idle,Turn::FinalReport))) {
       if (link.requests.front().status==runtime::QueueStatusV1::Empty) {
         const auto previous=last_source_;
         recorded=append(fact);
-        if (!recorded && link.recovered_facts && !link.conflict) link.conflict=fact;
+        if (!recorded && link.query_bound && !link.conflict) link.conflict=fact;
         if (recorded && last_source_!=previous) {
           link.report_slots[last_source_-2]=fact_count_-1;
           link.published.store(last_source_-1,std::memory_order_release);
         }
       }
-      if (active) link.turn.store(Turn::Idle);
+      link.turn.store(active ? Turn::Idle : Turn::Retired);
     }
   }
   state_.store(State::Open);
@@ -207,6 +209,21 @@ bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage,
   if (runtime::HotPathIoScopeV1::active() || coverage.scope!=scope) return false;
   auto expected=State::Open;
   if (state_.compare_exchange_strong(expected,State::Busy)) {
+    if (gateway_ && gateway_->query_bound) {
+      // A query projection contains synthetic events. It cannot become an
+      // independent private stream or grant an alternative recovery claim.
+      // Still preserve contradictory evidence presented before replacement.
+      using Turn=MemoryGatewayV1::Turn;
+      auto retired=Turn::Retired;
+      if (gateway_->turn.compare_exchange_strong(retired,Turn::FinalReport)) {
+        if (coverage.orders>order_count_ || coverage.facts>fact_count_ ||
+            coverage.last_source>last_source_ || compare_cut(coverage,query)==State::Disputed)
+          gateway_->disputed.store(true);
+        gateway_->turn.store(Turn::Retired);
+      }
+      state_.store(State::Open);
+      return false;
+    }
     required_orders_=std::max(required_orders_,coverage.orders);
     required_facts_=std::max(required_facts_,coverage.facts);
     required_source_=std::max(required_source_,coverage.last_source);

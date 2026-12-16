@@ -28,13 +28,13 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
     strategy_sim::StrategyIntentConfigV1 configuration,Word max_lots,Word initial,
     std::size_t slots,std::size_t capacity,MemoryProtectionV1 policy)
     :identity(next_session()),scope(identity),strategy(configuration),maximum(max_lots),initial_event(initial),
-     backlog(capacity,policy.high_water,policy.low_water),routes(slots),
+     backlog(capacity,policy.high_water,policy.low_water),routes(std::make_shared<std::vector<Route>>(slots)),
      reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
      report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version) {}
 
 InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id) noexcept {
   const auto slot=plan_slots.find({id});
-  return slot && routes[*slot].order.submit.plan.plan_id==id ? &routes[*slot] : nullptr;
+  return slot && (*routes)[*slot].order.submit.plan.plan_id==id ? &(*routes)[*slot] : nullptr;
 }
 
 std::size_t InMemoryExecutionV1::Session::Route::credits() const noexcept {
@@ -226,7 +226,7 @@ bool InMemoryExecutionV1::replay_submit(const Fact& f) noexcept {
   if (prepared.status()!=trading_sim::RiskOmsStatusV1::Ready ||
       prepared.prospective_token()!=p.risk_token ||
       state_.apply(prepared).status!=trading_sim::RiskOmsStatusV1::Applied) return false;
-  s.routes[next_slot_++].order.submit=f;
+  (*s.routes)[next_slot_++].order.submit=f;
   s.quote_base=f.quote_sequence;
   return true;
 }
