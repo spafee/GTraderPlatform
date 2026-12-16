@@ -23,10 +23,21 @@
 #include <thread>
 #include <unistd.h>
 
+#include "observed_pread.hpp"
+
 using namespace gtrader;
 namespace {
 thread_local bool count_allocation{};
 thread_local std::size_t allocation_count{};
+// The factory runs once on the storage thread. These fixtures never submit
+// cancels. Arm the probe only while the request and completion rings are idle.
+void observe_worker(execution_projection::PartitionStorageConfigV1& config,
+                    ObservedRead& scan) {
+  config.make_recovered_cancel_verifier=[&scan](execution::ExecutionIngressJournal&) {
+    observed_read=&scan;
+    return [](const auto&,const auto&) { return false; };
+  };
+}
 trading_sim::Grc2SourceAuthorityV1 authority(
     const execution_flow::DurableSourceManifestV1& manifest,
     const execution_flow::DurableIngressSourceRegistry& registry) {
@@ -416,8 +427,13 @@ int main() {
   assert(std::filesystem::remove(
       trading_sim::grc2_source_witness_path_v1(grc1_path)));
   {
+    struct stat source{};
+    assert(::stat(ingress_path.c_str(),&source)==0);
+    ObservedRead scan{source.st_dev,source.st_ino};
+    auto sampled=config;
+    observe_worker(sampled,scan);
     execution_projection::AsyncPartitionStorageOwnerV1 owner(
-        config,registry,*manifest);
+        sampled,registry,*manifest);
     assert(owner.start()==
            execution_projection::PartitionStorageStartStatusV1::Ready);
     assert(owner.bind_owner());
@@ -472,6 +488,7 @@ int main() {
                   applied_source.prefix.sequence,
                   applied_source.prefix.byte_size,
                   applied_source.prefix.crc32};
+    scan.bytes=0;
     assert(owner.try_submit_grc2(next)==
            execution_projection::PartitionStorageSubmitStatusV1::Accepted);
     done.reset();
@@ -483,6 +500,8 @@ int main() {
         execution_projection::PartitionStorageCompletionStatusV1::CausalDurable &&
         done->causal_ack && done->causal_ack->record.sequence==2 &&
         done->causal_ack->record.ingress.sequence==1);
+    // One whole ingress read before the causal write, one after its witness.
+    assert(scan.bytes==2*applied_source.prefix.byte_size);
     owner.stop();
   }
   config.mode=execution_projection::PartitionStorageOpenModeV1::RecoverExisting;
@@ -502,10 +521,12 @@ int main() {
     assert(!restarted.bind_owner());
     restarted.stop();
   }
-  {
-    const auto bad_ingress=dir/"corrupt-fills.gtw";
-    const auto bad_registry_path=dir/"corrupt-sources.gts";
-    const auto bad_manifest_path=dir/"corrupt-sources.gtm";
+  for (const bool after_write:{false,true}) {
+    const auto fixture=dir/(after_write ? "after" : "before");
+    assert(std::filesystem::create_directory(fixture));
+    const auto bad_ingress=fixture/"corrupt-fills.gtw";
+    const auto bad_registry_path=fixture/"corrupt-sources.gts";
+    const auto bad_manifest_path=fixture/"corrupt-sources.gtm";
     execution::IngressFileIdentityV1 bad_file{};
     {
       execution::ExecutionIngressJournal journal(bad_ingress,stream);
@@ -523,7 +544,7 @@ int main() {
         bad_manifest_path);
     assert(bad_manifest && bad_manifest->matches(sources));
     auto bad_bound=bound;
-    const auto bad_grc1_path=dir/"corrupt-old.grc1";
+    const auto bad_grc1_path=fixture/"corrupt-old.grc1";
     {
       trading_sim::AsyncRiskOmsJournalWorkerV1 bad_grc1(
           bad_grc1_path,{7,11,13},2,2,4);
@@ -537,10 +558,12 @@ int main() {
     auto bad_config=config;
     bad_config.ingress_path=bad_ingress;
     bad_config.grc1_path=bad_grc1_path;
-    bad_config.grc2_path=dir/"corrupt.grc2";
-    bad_config.anchor_path=dir/"corrupt.gra2";
+    bad_config.grc2_path=fixture/"corrupt.grc2";
+    bad_config.anchor_path=fixture/"corrupt.gra2";
     bad_config.binding=bad_bound;
     bad_config.mode=execution_projection::PartitionStorageOpenModeV1::CreateNew;
+    ObservedRead trigger{},tail{};
+    if (after_write) observe_worker(bad_config,trigger);
     execution_projection::AsyncPartitionStorageOwnerV1 owner(
         bad_config,sources,*bad_manifest);
     assert(owner.start()==
@@ -558,13 +581,26 @@ int main() {
     }
     assert(done && done->ingress && done->ingress->cut);
     const auto cut=*done->ingress->cut;
-    const int fd=::open(bad_ingress.c_str(),O_RDWR);
-    assert(fd>=0);
-    char byte{};
-    assert(::pread(fd,&byte,1,20)==1);
-    byte^=1;
-    assert(::pwrite(fd,&byte,1,20)==1 && ::fsync(fd)==0);
-    ::close(fd);
+    struct stat anchor{};
+    assert(::stat(bad_config.anchor_path.c_str(),&anchor)==0);
+    int marker=-1;
+    if (after_write) {
+      // Arm the ingress last-byte fault only once the anchor is read.
+      // The trigger retouches a separate scratch file, not any journal.
+      marker=::open((fixture/"marker").c_str(),O_CREAT|O_EXCL|O_RDWR,0600);
+      struct stat wal{};
+      assert(marker>=0 && ::stat(bad_ingress.c_str(),&wal)==0 && wal.st_size>0);
+      tail={wal.st_dev,wal.st_ino,-1,wal.st_size-1};
+      trigger={anchor.st_dev,anchor.st_ino,marker,-1,0,false,&tail};
+    } else {
+      const int fd=::open(bad_ingress.c_str(),O_RDWR);
+      assert(fd>=0);
+      char byte{};
+      assert(::pread(fd,&byte,1,20)==1);
+      byte^=1;
+      assert(::pwrite(fd,&byte,1,20)==1 && ::fsync(fd)==0);
+      ::close(fd);
+    }
     auto command=record(bad_bound);
     command.ingress={cut.stream,cut.file,cut.prefix.sequence,
                      cut.prefix.byte_size,cut.prefix.crc32};
@@ -579,6 +615,12 @@ int main() {
         execution_projection::PartitionStorageCompletionStatusV1::Unavailable &&
         !done->causal_ack && owner.faulted());
     owner.stop();
+    const auto advanced=std::filesystem::file_size(bad_config.anchor_path)>
+        static_cast<std::uint64_t>(anchor.st_size);
+    assert(advanced==after_write);
+    if (after_write)
+      assert(trigger.fired && tail.fired && tail.bytes==cut.prefix.byte_size-1 &&
+             ::close(marker)==0);
   }
   {
     const auto capacity_ingress=dir/"capacity-fills.gtw";

@@ -487,7 +487,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_partition_storage_owner_v1_test
     tests/partition_storage_owner_v1_test.cpp)
   target_link_libraries(gtrader_partition_storage_owner_v1_test PRIVATE
-    gtrader_execution_projection_sim)
+    gtrader_execution_projection_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_partition_storage_owner_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)

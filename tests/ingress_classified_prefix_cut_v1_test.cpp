@@ -112,6 +112,31 @@ int main() {
     assert(ingress.validates_complete_prefix_cut(*second));
     struct stat source{};
     assert(::stat(wal.c_str(),&source)==0 && source.st_size>0);
+    ObservedRead exact{source.st_dev,source.st_ino};
+    observed_read=&exact;
+    const auto head=ingress.validated_head_for_prefix(*second);
+    observed_read=nullptr;
+    assert(head && head->sequence==second->sequence && head->byte_size==second->byte_size &&
+           head->crc32==second->crc32 && exact.bytes==second->byte_size);
+    // A valid earlier boundary still classifies as stale after a fresh scan.
+    ObservedRead prior{source.st_dev,source.st_ino};
+    observed_read=&prior;
+    const auto stale=ingress.validated_head_for_prefix(first_cut);
+    observed_read=nullptr;
+    assert(stale && stale->sequence==second->sequence && prior.bytes==2*second->byte_size);
+    auto invalid=*second;
+    invalid.crc32^=1;
+    assert(!ingress.validated_head_for_prefix(invalid));
+    invalid=*second;
+    ++invalid.sequence;
+    assert(!ingress.validated_head_for_prefix(invalid));
+    assert(!ingress.validated_head_for_prefix(false_second));
+    assert(!ingress.validated_head_for_prefix({}));
+    ObservedRead tail{source.st_dev,source.st_ino,-1,source.st_size-1};
+    observed_read=&tail;
+    assert(!ingress.validated_head_for_prefix(*second));
+    observed_read=nullptr;
+    assert(tail.fired && tail.bytes==second->byte_size-1);
     ObservedRead scan{source.st_dev,source.st_ino};
     observed_read=&scan;
     assert(ingress.validates_complete_prefix_cut(first_cut));
@@ -156,6 +181,7 @@ int main() {
     const auto changed=static_cast<std::uint8_t>(saved^1);
     assert(::pwrite(fd,&changed,1,10)==1 && ::fsync(fd)==0);
     assert(!ingress.validates_complete_prefix_cut(first_cut));
+    assert(!ingress.validated_head_for_prefix(cuts->back()));
     assert(!ingress.validated_classified_prefix_cuts());
     assert(::pwrite(fd,&saved,1,10)==1 && ::fsync(fd)==0);
     assert(::close(fd)==0);
@@ -186,6 +212,7 @@ int main() {
       assert(ingress.append_non_economic({12,1,7,90,12,1,1,1}).ack==
              execution::AckLevel::BusinessApplied);
       assert(!ingress.validated_complete_prefix_cut());
+      assert(!ingress.validated_head_for_prefix(original_cut));
       assert(corrections.commit(reverse)==
              execution::CorrectionStatusV2::DurableCommitted);
       assert(ingress.classify_raw_correction(reverse,corrections)==
@@ -194,6 +221,7 @@ int main() {
       assert(complete && complete->sequence==12 &&
              complete->byte_size>original->byte_size);
       corrected_cut=*complete;
+      assert(ingress.validated_head_for_prefix(corrected_cut));
       assert(ingress.validates_complete_prefix_cut(*original));
       assert(ingress.validates_complete_prefix_cut(*complete));
       auto false_complete=*original;
@@ -256,13 +284,29 @@ int main() {
     }
     int checks=0;
     bool revoke_during_scan=false;
+    execution::IngressClassifiedPrefixCutV1 request{};
+    int mutate_at=0;
     execution::ExecutionIngressJournal changing(strict_wal,stream,{},
         execution::IngressOpenMode::RecoverExisting,{},
         [&](const execution::TradeReportV1&) {
+          if (mutate_at && ++checks==mutate_at) request.crc32^=1;
           return !revoke_during_scan || ++checks<2;
         });
     assert(changing.healthy());
+    const auto policy_cut=changing.validated_complete_prefix_cut();
+    assert(policy_cut);
+    for (int phase:{1,2}) {
+      request=*policy_cut;
+      checks=0;
+      mutate_at=phase;
+      assert(!changing.validated_head_for_prefix(request));
+      assert(checks==phase && request.crc32!=policy_cut->crc32);
+    }
+    mutate_at=0;
     revoke_during_scan=true;
+    checks=0;
+    assert(!changing.validated_head_for_prefix(*policy_cut));
+    assert(checks==2);
     checks=0;
     assert(!changing.validated_classified_prefix_cuts());
     assert(checks==2);

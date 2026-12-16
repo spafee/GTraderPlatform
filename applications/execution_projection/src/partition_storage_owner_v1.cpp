@@ -187,12 +187,10 @@ SourceCutState source_cut_state(
     return journal.validated_complete_prefix_cut() ?
         SourceCutState::Stale:SourceCutState::Unavailable;
   }
-  const auto actual=journal.validated_complete_prefix_cut();
-  if (!actual) return SourceCutState::Unavailable;
-  if (actual->sequence<cut.sequence ||
-      !journal.validates_complete_prefix_cut(
-          {cut.sequence,cut.byte_size,cut.prefix_crc32}))
-    return SourceCutState::Unavailable;
+  const auto original=cut;
+  const auto actual=journal.validated_head_for_prefix(
+      {cut.sequence,cut.byte_size,cut.prefix_crc32});
+  if (!actual || cut!=original) return SourceCutState::Unavailable;
   return actual->sequence==cut.sequence ?
       SourceCutState::Exact:SourceCutState::Stale;
 }

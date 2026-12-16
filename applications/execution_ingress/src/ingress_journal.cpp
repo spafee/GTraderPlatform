@@ -2109,6 +2109,22 @@ ExecutionIngressJournal::validated_complete_prefix_cut() const {
       last_durable_sequence_,wal->first,wal->second};
 }
 std::optional<IngressClassifiedPrefixCutV1>
+ExecutionIngressJournal::validated_head_for_prefix(
+    const IngressClassifiedPrefixCutV1& requested) const {
+  const auto prefix=requested;
+  const auto head=validated_complete_prefix_cut();
+  if (!head || prefix!=requested || head->sequence<prefix.sequence) return std::nullopt;
+  // The complete-cut read just matched every WAL byte and checked its
+  // identity on both sides. Only this exact, callback-free boundary can
+  // share that observation. Keep independent reads across all callbacks.
+  if (healthy_ && observed_wal_image_ && !pending_ && !gap_state_ &&
+      !strict_trade_history_ && !strict_policy_offset_ && raw_corrections_.empty() &&
+      !before_sync_ && !recovery_admission_ && !reconciliation_verifier_ &&
+      recovered_reconciliations_.empty() && *head==prefix)
+    return head;
+  return validates_complete_prefix_cut(requested) ? head : std::nullopt;
+}
+std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_first_complete_prefix_covering(
     std::uint64_t sequence) const {
   if (!sequence || runtime::HotPathIoScopeV1::active()) return std::nullopt;
@@ -2212,8 +2228,7 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
   // callback also has a mutable reference to that request.
   const auto cut=requested;
   const auto unchanged=[&] {
-    return requested.sequence==cut.sequence && requested.byte_size==cut.byte_size &&
-           requested.crc32==cut.crc32;
+    return requested==cut;
   };
   const auto found=complete_prefix_offsets_.find(cut.sequence);
   if ((pending_ && pending_->raw_unclassified) ||

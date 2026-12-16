@@ -105,6 +105,7 @@ using IngressReconciliationVerifierV1=
 // A fully classified raw-sequence boundary at a committed GTW6 frame end.
 // It is a WAL byte prefix, not a consumer checkpoint or a correction proof.
 struct IngressClassifiedPrefixCutV1 {
+  bool operator==(const IngressClassifiedPrefixCutV1&) const = default;
   std::uint64_t sequence{};
   std::uint64_t byte_size{};
   std::uint32_t crc32{};
@@ -359,6 +360,10 @@ public:
   // unrelated byte prefix.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
   validated_complete_prefix_cut() const;
+  // Return the current complete cut only if the supplied nonempty prefix
+  // is valid. A higher returned sequence identifies a stale request.
+  [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
+  validated_head_for_prefix(const IngressClassifiedPrefixCutV1& requested) const;
   // First complete classified boundary covering the given producer sequence.
   // Recovery uses this when a late correction marker closes a group.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
