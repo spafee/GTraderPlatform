@@ -442,6 +442,57 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
     assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
     return publish(root/name,config);
   };
+  // Both appends must retain three WAL observations and all quorum phases.
+  // Compare active G2W5 with the full policy and an archived dependency.
+  for (const bool tiered:{false,true}) {
+    const auto f=fresh(tiered ? "active-appends" : "full-appends",tiered ? 5000 : 0);
+    Store store(f.retirement,f.receipt);
+    assert(store.healthy());
+    for (const bool claim:{false,true}) {
+      const auto& cut=f.receipt.initial.path;
+      const auto before=fs::file_size(cut);
+      ems::reset_gro2_read_metrics_v1();
+      ems::reset_gro2_write_metrics_v1();
+      if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::Appended);
+      else assert(store.append_ready(plan(2))==Ready::Appended);
+      const auto reads=ems::gro2_read_metrics_v1();
+      const auto writes=ems::gro2_write_metrics_v1();
+      const auto after=fs::file_size(cut);
+      assert(after>before && reads.process_requests==1 && reads.quorum_transactions==3 &&
+             reads.witness_syncs==1 && writes.durable_syncs==1 &&
+             writes.bytes_written==frame_size && !writes.measurement_errors);
+      using Phase=ems::detail::Gro2QuorumPhaseV1;
+      for (const auto phase:{Phase::Prepare,Phase::Commit,Phase::Observe})
+        assert(reads.quorum_phases[static_cast<std::size_t>(phase)].calls==1);
+      if (tiered) assert(reads.tiered_checks==3 && !reads.archive_compare_bytes &&
+                         reads.witness_checks==16);
+      else assert(!reads.tiered_checks && reads.archive_compare_bytes);
+      // Only the old cut loses a redundant entry read. The new cut must
+      // still be checked after sync, on witness advance and at the reply.
+      assert(reads.cut_store_bytes_returned==(tiered ? 6 : 7)*before+5*after);
+    }
+  }
+  for (const bool claim:{false,true}) {
+    for (const bool after:{false,true}) {
+      const auto f=fresh(claim ? (after ? "claim-after" : "claim-before") :
+                                (after ? "ready-after" : "ready-before"),5000);
+      const auto& cut=f.receipt.initial.path;
+      {
+        Store store(f.retirement,f.receipt);
+        assert(store.healthy() && store.append_ready(plan(2))==Ready::Appended);
+        const auto original=fs::file_size(cut);
+        // Force a short read and last-byte EIO on either side of the
+        // existing active frame. Neither failure can advance the writer.
+        Fault fault(store.process_id(),cut,after ? "after-wal" : "pread",
+                    after ? f.active(0) : fs::path{},"wal-read");
+        if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::IoError);
+        else assert(store.append_ready(plan(3))==Ready::IoError);
+        assert(fault.consumed() && !store.healthy() && !store.retained() &&
+               fs::file_size(f.active(0))==frame_size && fs::file_size(cut)==original);
+      }
+      assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+    }
+  }
   // Exercise Healthy, an active hit and a missing lookup. None may
   // escape with stale custody, including an unchanged inode and size.
   for (const std::string_view phase:{"cut-stamp","wal-stamp","cut-start","cut-end"}) {
@@ -522,7 +573,14 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
     if (!restart) {
       lookup(2,Plan::Missing,false);
       lookup(1,Plan::Ready,true);
-      both([](Store& s){ return s.append_unknown_if_ready(plan(1)); },Unknown::Appended);
+      const auto& cut=tiered.receipt.initial.path;
+      const auto prior=fs::file_size(cut);
+      assert(baseline.append_unknown_if_ready(plan(1))==Unknown::Appended);
+      ems::reset_gro2_read_metrics_v1();
+      assert(candidate.append_unknown_if_ready(plan(1))==Unknown::Appended);
+      const auto archived=ems::gro2_read_metrics_v1();
+      assert(!archived.tiered_checks && archived.archive_compare_bytes &&
+             archived.cut_store_bytes_returned==7*prior+5*fs::file_size(cut));
       both([](Store& s){ return s.append_ready(plan(2)); },Ready::Appended);
       lookup(2,Plan::Ready,false);
       both([](Store& s){ return s.append_ready(plan(2)); },Ready::Replay);

@@ -1122,7 +1122,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_durable_quote_decision_v1_test
     tests/durable_quote_decision_v1_test.cpp)
   target_link_libraries(gtrader_durable_quote_decision_v1_test PRIVATE
-    gtrader_strategy_sim)
+    gtrader_strategy_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_durable_quote_decision_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -1525,7 +1525,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_ingress_classified_prefix_cut_v1_test
     tests/ingress_classified_prefix_cut_v1_test.cpp)
   target_link_libraries(gtrader_ingress_classified_prefix_cut_v1_test PRIVATE
-    gtrader_execution_ingress)
+    gtrader_execution_ingress ${CMAKE_DL_LIBS})
   add_test(NAME ingress_classified_prefix_cut_v1
     COMMAND gtrader_ingress_classified_prefix_cut_v1_test)
   target_link_libraries(gtrader_execution_ingress_journal_test PRIVATE

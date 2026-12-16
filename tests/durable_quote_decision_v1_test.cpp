@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <unistd.h>
 
+#include "observed_pread.hpp"
+
 namespace {
 using namespace gtrader;
 using strategy_sim::DurableCandidateReceiptV1;
@@ -339,6 +341,20 @@ int main() {
            WEXITSTATUS(child_status)==0);
     const auto receipt=journal.candidate_receipt(0);
     assert(receipt && journal.verifies_candidate(*receipt));
+    struct stat reference_file{};
+    const auto fd=::open(decision_path.c_str(),O_RDWR|O_CLOEXEC);
+    assert(fd>=0 && ::stat(reference_path.c_str(),&reference_file)==0);
+    ObservedRead retouch{reference_file.st_dev,reference_file.st_ino,fd};
+    struct stat decision_file{};
+    assert(::fstat(fd,&decision_file)==0 && decision_file.st_size>0);
+    ObservedRead final_scan{decision_file.st_dev,decision_file.st_ino};
+    retouch.next=&final_scan;
+    observed_read=&retouch;
+    const auto stale=journal.candidate_receipt(0);
+    observed_read=nullptr;
+    assert(retouch.fired && !stale);
+    assert(final_scan.bytes==static_cast<std::size_t>(decision_file.st_size));
+    assert(::close(fd)==0 && journal.verifies_candidate(*receipt));
     historical_proof=journal.trusted_candidate_receipt(0);
     assert(historical_proof && !journal.trusted_candidate_receipt(1));
     assert(!journal.candidate_receipt(1));

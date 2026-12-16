@@ -11,6 +11,9 @@
 #include <string>
 #include <unistd.h>
 
+#include "fail_append_allocation.hpp"
+#include "observed_pread.hpp"
+
 int main() {
   namespace fs=std::filesystem;
   using namespace gtrader;
@@ -19,6 +22,73 @@ int main() {
   const fs::path dir(pattern);
   const auto wal=dir/"source.gtw";
   const execution::IngressStreamV1 stream{1,90,7,42};
+  // Once the sync hook runs, loss of the optional byte image may slow
+  // verification but must not strand an otherwise durable, valid trade.
+  for (int point=0;point!=3;++point) {
+    const auto path=dir/("commit-"+std::to_string(point)+".gtw");
+    const execution::TradeReportV1 trade{
+        {10,1,7,90,10,800,700,1},500,101,3,10,4001,
+        7,99,contracts::Side::Buy,4,12345};
+    {
+      bool armed=false;
+      execution::ExecutionIngressJournal journal(path,stream,[&](int) {
+        armed=true;
+        fail_after=point;
+        return 0;
+      });
+      try {
+        const auto committed=journal.commit_durable(trade);
+        fail_after=-1;
+        assert(armed && committed.ack==execution::AckLevel::DurableCommitted);
+      } catch (const std::bad_alloc&) {
+        fail_after=-1;
+        assert(false && "allocation after trade sync");
+      }
+      assert(journal.healthy() && journal.last_durable_sequence()==10);
+      assert(!journal.ledger().size() && !journal.validated_complete_prefix_cut());
+      assert(journal.apply_committed().ack==execution::AckLevel::BusinessApplied);
+      assert(journal.ledger().size()==1 && journal.validated_complete_prefix_cut());
+    }
+    execution::ExecutionIngressJournal reopened(
+        path,stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(reopened.healthy() && reopened.ledger().size()==1);
+    assert(reopened.append(trade).status==execution::IngressAppendStatus::Replay);
+  }
+  // A durable trade is still pending until both its economic fact and
+  // the complete source boundary can be published together.
+  for (int point=0; ; ++point) {
+    const auto path=dir/("apply-"+std::to_string(point)+".gtw");
+    const execution::TradeReportV1 trade{
+        {10,1,7,90,10,800,700,1},500,101,3,10,4001,
+        7,99,contracts::Side::Buy,4,12345};
+    bool failed=false;
+    {
+      execution::ExecutionIngressJournal journal(path,stream);
+      assert(journal.commit_durable(trade).ack==execution::AckLevel::DurableCommitted);
+      const auto size=fs::file_size(path);
+      fail_after=point;
+      try {
+        const auto applied=journal.apply_committed();
+        fail_after=-1;
+        assert(applied.ack==execution::AckLevel::BusinessApplied);
+      } catch (const std::bad_alloc&) {
+        fail_after=-1;
+        failed=true;
+        assert(journal.healthy() && !journal.quarantined_report());
+        assert(!journal.ledger().size() && !journal.last_classified_sequence());
+        assert(journal.last_durable_sequence()==10 && !journal.validated_complete_prefix_cut());
+        assert(journal.apply_committed().ack==execution::AckLevel::BusinessApplied);
+      }
+      assert(journal.ledger().size()==1 && journal.validated_complete_prefix_cut());
+      assert(journal.append(trade).status==execution::IngressAppendStatus::Replay);
+      assert(fs::file_size(path)==size);
+    }
+    execution::ExecutionIngressJournal reopened(
+        path,stream,{},execution::IngressOpenMode::RecoverExisting);
+    assert(reopened.healthy() && reopened.ledger().size()==1);
+    assert(reopened.last_classified_sequence()==10 && reopened.validated_complete_prefix_cut());
+    if (!failed) {assert(point>0);break;}
+  }
   execution::IngressClassifiedPrefixCutV1 first_cut{};
   {
     execution::ExecutionIngressJournal ingress(wal,stream);
@@ -40,6 +110,24 @@ int main() {
     assert(second && second->sequence==2 &&
            second->byte_size>first_cut.byte_size);
     assert(ingress.validates_complete_prefix_cut(*second));
+    struct stat source{};
+    assert(::stat(wal.c_str(),&source)==0 && source.st_size>0);
+    ObservedRead scan{source.st_dev,source.st_ino};
+    observed_read=&scan;
+    assert(ingress.validates_complete_prefix_cut(first_cut));
+    observed_read=nullptr;
+    assert(scan.bytes==second->byte_size);
+    // Even a request for the first cut must detect a short read followed
+    // by an error on the last byte of the later, unrelated frame.
+    ObservedRead failed{source.st_dev,source.st_ino,-1,source.st_size-1};
+    observed_read=&failed;
+    assert(!ingress.validates_complete_prefix_cut(first_cut));
+    observed_read=nullptr;
+    assert(failed.fired && failed.bytes==second->byte_size-1);
+    auto wrong_crc=first_cut;
+    wrong_crc.crc32^=1;
+    assert(!ingress.validates_complete_prefix_cut(wrong_crc));
+    assert(ingress.validates_complete_prefix_cut(first_cut));
     std::uint64_t scanned_bytes{};
     const auto cuts=ingress.validated_classified_prefix_cuts(&scanned_bytes);
     assert(cuts && cuts->size()==2 && (*cuts)[0].sequence==1 &&

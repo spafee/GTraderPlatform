@@ -819,11 +819,7 @@ void ExecutionIngressJournal::fail(JournalRecoveryStatus status) noexcept {
   if ((!healthy_ && (status==JournalRecoveryStatus::IoError ||
                      status==JournalRecoveryStatus::SourceMismatch)) ||
       (pending_ && pending_->raw_unclassified)) {
-    {
-      std::lock_guard lock(ledger_.mutex_);
-      ledger_.facts_.clear();
-      ledger_.cancel_facts_.clear();
-    }
+    ledger_.clear();
     non_economic_.clear();
     complete_prefix_offsets_.clear();
     last_classified_sequence_=0;
@@ -881,10 +877,13 @@ bool ExecutionIngressJournal::advance_wal_cut(
           expected_frame.size()) return false;
   const auto size=static_cast<std::uint64_t>(before.st_size);
   const auto prior_size=observed_wal_cut_->size;
-  std::vector<std::uint8_t> written(expected_frame.size());
+  // The journal layout already bounds every legal frame. Both post-sync
+  // reads must also work when reserving an optional WAL image has failed.
+  std::array<std::uint8_t,kJournalLayout.max_frame_size> written;
+  if (expected_frame.size()>written.size()) return false;
   const auto frame_matches=[&] {
-    return journal_read_exact_v1(descriptor_,prior_size,written.data(),written.size()) &&
-           written==expected_frame;
+    return journal_read_exact_v1(descriptor_,prior_size,written.data(),expected_frame.size()) &&
+           std::equal(expected_frame.begin(),expected_frame.end(),written.begin());
   };
   auto expected_fingerprint=observed_wal_fingerprint_;
   update_fingerprint(expected_fingerprint,expected_frame.data(),expected_frame.size());
@@ -2232,6 +2231,18 @@ bool ExecutionIngressJournal::validates_complete_prefix_cut(
     const auto wal=validated_wal_cut();
     return wal && wal->first==cut.byte_size && wal->second==cut.crc32 && unchanged();
   }
+  // A complete byte comparison also proves a shorter classified prefix.
+  // Compute its CRC from the same bounded image, then check every byte
+  // through the end of the named WAL. Retain separate scans across
+  // external callbacks and when no complete reference image is available.
+  if (observed_wal_image_ && observed_wal_cut_ && !recovery_admission_ &&
+      recovered_reconciliations_.empty() &&
+      observed_wal_image_->size()==observed_wal_cut_->size &&
+      cut.byte_size<observed_wal_image_->size()) {
+    const auto prefix=std::span(*observed_wal_image_).first(cut.byte_size);
+    return runtime::journal_crc32_v1(prefix)==cut.crc32 &&
+           validated_wal_cut().has_value() && unchanged();
+  }
   if (!wal_cut_matches()) return false;
   const auto crc=checksum_prefix(descriptor_,cut.byte_size);
   return crc && *crc==cut.crc32 && validated_wal_cut().has_value() && unchanged();
@@ -2245,11 +2256,7 @@ bool ExecutionIngressJournal::can_append_fresh_trade(const TradeReportV1& report
       event.producer_sequence<=last_durable_sequence_ ||
       (last_durable_sequence_ && event.producer_sequence-last_durable_sequence_!=1) ||
       event_sequences_.contains(event.event_id)) return false;
-  const auto execution=ExecutionFactLedger::execution_key(report);
-  std::lock_guard lock(ledger_.mutex_);
-  return std::none_of(ledger_.facts_.begin(),ledger_.facts_.end(),[&](const auto& fact) {
-    return ExecutionFactLedger::execution_key(fact.second)==execution;
-  });
+  return !ledger_.has_execution(report);
 }
 
 IngressAppendResult ExecutionIngressJournal::commit_durable(
@@ -2422,6 +2429,10 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
     return {IngressAppendStatus::IoError, AckLevel::TransportAccepted,
             AppendStatus::Invalid};
   }
+  // Reserve the event node before the durable write. A failed allocation
+  // can then be retried without an untracked frame at the end of the WAL.
+  decltype(event_sequences_) staged;
+  staged.emplace(report.envelope.event_id,sequence);
   const runtime::JournalCommitIoV1 commit_io{
       &before_sync_,nullptr,ingress_commit_sync_v1};
   if (runtime::journal_commit_bytes_v1(descriptor_,frame,commit_io)!=
@@ -2441,11 +2452,23 @@ IngressAppendResult ExecutionIngressJournal::commit_record(const Record& record)
             AppendStatus::Invalid};
   }
   last_durable_sequence_ = sequence;
-  event_sequences_.emplace(report.envelope.event_id, sequence);
-  if (gap_state_ && gap_state_->expected_sequence == sequence && !clear_gap()) {
-    fail(JournalRecoveryStatus::IoError);
-    return {IngressAppendStatus::IoError, AckLevel::DurableCommitted,
-            AppendStatus::Invalid};
+  if (!event_sequences_.insert(staged.extract(staged.begin())).inserted) {
+    fail(JournalRecoveryStatus::BusinessConflict);
+    return {IngressAppendStatus::IdentityConflict,AckLevel::DurableCommitted,
+            AppendStatus::IdentityConflict};
+  }
+  if (gap_state_ && gap_state_->expected_sequence==sequence) {
+    bool cleared=false;
+    try {
+      cleared=clear_gap();
+    } catch (const std::bad_alloc&) {
+      // File removal may already have happened. Require fresh recovery.
+    }
+    if (!cleared) {
+      fail(JournalRecoveryStatus::IoError);
+      return {IngressAppendStatus::IoError,AckLevel::DurableCommitted,
+              AppendStatus::Invalid};
+    }
   }
   pending_ = record;
   if (record.raw_unclassified) {
@@ -2573,7 +2596,18 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
   if (pending_->raw_unclassified)
     return {IngressAppendStatus::AdmissionUnavailable,
             AckLevel::DurableCommitted,AppendStatus::Invalid};
-  if (pending_->economic) {
+  // Allocate the boundary before applying the fact. A failed allocation
+  // must not turn a retry of a durable pending report into a false replay.
+  const auto& envelope=pending_->report.envelope;
+  const auto sequence=envelope.producer_sequence;
+  const bool advance=(last_classified_sequence_==0 && raw_corrections_.empty()) ||
+      sequence==last_classified_sequence_+1;
+  decltype(complete_prefix_offsets_) boundary;
+  if (advance && sequence==last_durable_sequence_ && observed_wal_cut_)
+    boundary.emplace(sequence,observed_wal_cut_->size);
+
+  const bool economic=pending_->economic;
+  if (economic) {
     const auto applied = ledger_.append_internal(pending_->report, false);
     if (applied != AppendStatus::Added) {
       quarantined_report_ = pending_->report;
@@ -2593,28 +2627,20 @@ IngressAppendResult ExecutionIngressJournal::apply_committed() {
       }
       return {status_for(applied), AckLevel::DurableCommitted, applied};
     }
-    const auto sequence=pending_->report.envelope.producer_sequence;
-    if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
-        sequence==last_classified_sequence_+1)
-      last_classified_sequence_=sequence;
-    if (last_classified_sequence_==last_durable_sequence_ &&
-        observed_wal_cut_)
-      complete_prefix_offsets_[sequence]=observed_wal_cut_->size;
-    pending_.reset();
-    return {IngressAppendStatus::BusinessApplied, AckLevel::BusinessApplied,
-            applied};
+  } else {
+    non_economic_.emplace(sequence,envelope);
   }
-  const auto& envelope = pending_->report.envelope;
-  non_economic_.emplace(envelope.producer_sequence, envelope);
-  if ((last_classified_sequence_==0 && raw_corrections_.empty()) ||
-      envelope.producer_sequence==last_classified_sequence_+1)
-    last_classified_sequence_=envelope.producer_sequence;
-  if (last_classified_sequence_==last_durable_sequence_ && observed_wal_cut_)
-    complete_prefix_offsets_[envelope.producer_sequence]=
-        observed_wal_cut_->size;
+  // Both maps use the same allocator and integral keys. Transfer the node
+  // without any further allocation once the ledger has accepted the fact.
+  if (!boundary.empty()) {
+    auto inserted=complete_prefix_offsets_.insert(boundary.extract(boundary.begin()));
+    if (!inserted.inserted) inserted.position->second=inserted.node.mapped();
+  }
+  if (advance) last_classified_sequence_=sequence;
   pending_.reset();
-  return {IngressAppendStatus::ClassifiedNonEconomic,
-          AckLevel::BusinessApplied, AppendStatus::Invalid};
+  return {economic ? IngressAppendStatus::BusinessApplied :
+                     IngressAppendStatus::ClassifiedNonEconomic,
+          AckLevel::BusinessApplied, economic ? AppendStatus::Added : AppendStatus::Invalid};
 }
 
 std::uint64_t ExecutionIngressJournal::last_durable_sequence() const noexcept {

@@ -1054,6 +1054,14 @@ public:
       return !failed_ && verify_selected_ && verify_selected_(cut_);
     return current() && verify_selected_ && verify_selected_(cut_);
   }
+  bool append_entry(bool active) const noexcept {
+    if (!active) return retained();
+    // Only the audited G2W5 worker selects an active append. Keep the
+    // binding and live witness check. Before prepare, every hit or miss
+    // in read_plan_status brackets the full WAL read with retained(),
+    // including the selected store's lifetime, manifest and exact cut.
+    return quorum_ && verify_selected_ && current();
+  }
   bool current() const noexcept {
     return !failed_ && owner_==::getpid() && !runtime::HotPathIoScopeV1::active() &&
            verify(bytes_);
@@ -3214,7 +3222,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
   const auto record=input; // Bind the index to the encoded value across I/O callbacks.
   using Status=Gro2ReadyStatusV1;
   if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
-      (!witness_ || !witness_->retained())) return Status::Unavailable;
+      (!witness_ || !witness_->append_entry(active_read_selected()))) return Status::Unavailable;
   if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
   const auto frame=record.kind==Gro2KindV1::Ready ? encode_gro2(record) : std::nullopt;
   const auto plan_id=record.fields[0];
@@ -3263,7 +3271,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
     std::uint64_t plan_id,const Gro2RecordV1* expected) {
   using Status=Gro2UnknownStatusV1;
   if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
-      (!witness_ || !witness_->retained())) return Status::Unavailable;
+      (!witness_ || !witness_->append_entry(active_read_selected()))) return Status::Unavailable;
   if (owner_pid_!=::getpid() || status_!=Gro2WalStatusV1::Ready) return Status::Unavailable;
   Gro2RecordV1 ready;
   switch (read_plan_status(plan_id,&ready)) {

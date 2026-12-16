@@ -328,11 +328,10 @@ std::optional<strategy_sim::DurableCandidateReceiptV1>
 Grc2RouteOutboxV1::candidate_receipt(
     std::uint64_t plan_id,std::size_t candidate_index,
     const strategy_sim::TrustedDurableCandidateReceiptV1* proof) const {
-  if (decisions_) {
-    auto receipt=decisions_->candidate_receipt(candidate_index);
-    if (receipt && decisions_->verifies_candidate(*receipt)) return receipt;
-    return std::nullopt;
-  }
+  // A fresh owner receipt already checks the full decision file and
+  // historical reference. Keep independent checks across evidence reads,
+  // queue reservation and publication, and for any caller-supplied proof.
+  if (decisions_) return decisions_->candidate_receipt(candidate_index);
   if (!proof) {
     const auto found=live_proofs_.find(plan_id);
     if (found==live_proofs_.end()) return std::nullopt;
