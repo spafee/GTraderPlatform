@@ -1,0 +1,5 @@
+series,duration,first_pair,last_pair,remaining_ms,quorum_ms,delta_ms,process_ms,min_delta_ms,max_delta_ms,same_order_gaps,same_order_breaks_under_50ms
+previous,30,600,600,50.0,27.44425,-22.55575,31.435039,30,166,275,176
+gate,30,600,600,50.0,32.316041,-17.683959,38.640707,28,66,270,209
+previous,300,4288,6000,85650.0,87084.338499,1434.338499,100518.72924,28,32642,3250,383
+gate,300,6000,6000,50.0,34.817128,-15.182872,40.797208,29,217,2789,663
