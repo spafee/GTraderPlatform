@@ -882,6 +882,215 @@ void inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch() {
   }
 }
 
+// The same complete trade set can follow a rejected cancellation or a
+// successful cancellation with late fills. A full order is not a cancel ACK.
+void fully_filled_after_cancel(Fixture& f) {
+  f.requests.back().cancel_request_id=991;
+  ++f.control.request_count;
+  auto& row=f.snapshot.orders.front();
+  row.filled=4;
+  row.working=0;
+  row.status=State::Filled;
+  f.snapshot.trades.push_back({row.order_sys_id,"007","x",buy,3,99,true});
+  ++f.control.trade_count;
+  f.snapshot.position=CounterPositionV1{8,0,0,0,0,0,80,0};
+  f.snapshot.funds=CounterFundsV1{124,44,80,0,0,0,8};
+  f.control.final_cancel_rejections.emplace(991,CounterCancelRejectionV1{
+      f.requests.back().client,row.order_sys_id});
+}
+
+void confirmed_cancel_rejection_preserves_the_request() {
+  Fixture f;
+  fully_filled_after_cancel(f);
+  std::ranges::reverse(f.requests);
+  std::ranges::reverse(f.snapshot.trades);
+  auto next=f.session();
+  CounterSendFenceV1 sender(scope,42);
+  SimulatedCounterV1 venue(scope,12,64,512);
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(next,f.snapshot,nullptr,&venue)==Recovery::Ready);
+  assert(next.position_lots()==8 && next.reserved_lots()==0 && !next.protected_slots());
+  assert(next.completed_commands()==2 && venue.orders().size()==2);
+  const auto& order=venue.orders().back();
+  assert(order.cancel_request_id==991 && !order.cancelled && !order.rejected && order.filled==4);
+  const auto history=venue.facts();
+  assert(std::ranges::count(history,Kind::CancelRequest,&Fact::kind)==1);
+  assert(std::ranges::count(history,Kind::Cancelled,&Fact::kind)==0);
+  assert(std::ranges::count(history,Kind::Rejected,&Fact::kind)==0);
+  const auto queued=next.pending();
+  Fact out{};
+  assert(next.try_cancel(88,991,out)==Status::Replay && out==Fact{});
+  assert(next.try_cancel(88,992,out)==Status::Unavailable && out==Fact{});
+  assert(claim.replay_fill(next,f.snapshot.account,f.snapshot.trades.front())==Status::Replay);
+  assert(next.pending()==queued && next.position_lots()==8);
+  assert(next.try_route(f.quote(5),109,out)==Status::HandedOff);
+  const Fact fresh=out;
+  assert(next.try_cancel(fresh.plan.plan_id,991,out)==Status::Unavailable);
+  assert(next.try_cancel(fresh.plan.plan_id,992,out)==Status::CancelRequested);
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    Fact item{};
+    assert(venue.try_receive(item) && item==fresh);
+    assert(venue.try_receive(item) && item==out && !venue.try_receive(item));
+  });
+  receiver.join();
+  assert(next.retire_gateway());
+}
+
+void reject_unmatched_cancel_outcomes() {
+  for (int change=0;change<11;++change) {
+    Fixture f;
+    fully_filled_after_cancel(f);
+    auto& rejected=f.control.final_cancel_rejections;
+    switch (change) {
+      case 0: rejected.clear(); break;
+      case 1: rejected.at(991).client=f.requests.front().client; break; // same ref
+      case 2: rejected.at(991).order_sys_id="7"; break; // significant padding
+      case 3: f.requests.back().cancel_request_id=992; break;
+      case 4: rejected.emplace(992,rejected.at(991)); break;
+      case 5: f.requests.back().cancel_request_id=0; --f.control.request_count; break;
+      case 6:
+        f.snapshot.orders.front().status=State::Working;
+        f.snapshot.orders.front().filled=1;
+        f.snapshot.orders.front().working=3;
+        --f.control.trade_count;
+        f.snapshot.trades.pop_back();
+        f.snapshot.position=CounterPositionV1{5,0,0,0,0,0,50,30};
+        f.snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
+        break;
+      case 7:
+        f.snapshot.orders.front().status=State::Cancelled;
+        f.snapshot.orders.front().filled=1;
+        --f.control.trade_count;
+        f.snapshot.trades.pop_back();
+        f.snapshot.position=CounterPositionV1{5,0,0,0,0,0,50,0};
+        f.snapshot.funds=CounterFundsV1{127,77,50,0,0,0,5};
+        break;
+      case 8: f.snapshot.orders.front().confirmed=false; break;
+      case 9: ++f.snapshot.funds->available; break;
+      case 10: f.requests.front().cancel_request_id=991; ++f.control.request_count; break;
+    }
+    CounterSendFenceV1 sender(scope,42);
+    deny_successor(f,sender);
+  }
+}
+
+// Both histories end with the same fills and balances. A confirmed cancel
+// for the remaining three lots must never be relabelled as a rejection.
+void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
+  enum class History { AttemptOnly,Confirmed,NoAttempt };
+  for (auto outcome:{History::AttemptOnly,History::Confirmed,History::NoAttempt}) {
+    Fixture a;
+    CounterSendFenceV1 sender(scope,42);
+    auto first=a.session();
+    SimulatedCounterV1 one(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+    const auto original=one.orders().back().submit;
+    const auto before=one.facts().size();
+    auto sequence=one.facts().back().source_sequence+1;
+    Fact request{},confirmation{},last{};
+    if (outcome!=History::NoAttempt)
+      assert(first.try_cancel(88,991,request)==Status::CancelRequested);
+    std::thread receiver([&] {
+      assert(one.bind_receiver(claim.receiver_permit()));
+      Fact observed{};
+      if (outcome!=History::NoAttempt)
+        assert(one.try_receive(observed) && observed==request);
+      assert(!one.try_receive(observed));
+      if (outcome==History::Confirmed) {
+        confirmation={0,Kind::Cancelled,original.plan,3,sequence++,801,0,991,3};
+        assert(one.record(scope,confirmation));
+      }
+      last={0,Kind::Fill,original.plan,3,sequence,802,'x',0,3,99};
+      assert(one.record(scope,last));
+    });
+    receiver.join();
+    if (outcome==History::Confirmed)
+      assert(first.try_report(scope,confirmation)==Status::ReportApplied);
+    assert(first.try_report(scope,last)==Status::ReportApplied);
+    assert(first.position_lots()==8 && first.reserved_lots()==0 && first.retire_gateway());
+
+    // Use only the retired receiver evidence on one path. The other path
+    // starts from a new issuer with a verified disk prefix, no prior link.
+    Fixture b;
+    advance(b);
+    fully_filled_after_cancel(b);
+    auto next=b.session();
+    SimulatedCounterV1 two(scope,12,64,512);
+    CounterRecoveryV1 successor(b.control,sender);
+    const bool accepted=outcome==History::AttemptOnly;
+    const auto restored=successor.restore(next,b.snapshot,nullptr,&two);
+    assert((restored==Recovery::Ready)==accepted);
+    assert(bool(successor.receiver_permit())==accepted);
+    if (accepted) {
+      assert(next.position_lots()==8 && !next.protected_slots() && next.retire_gateway());
+      for (bool omit_request:{true,false}) {
+        Fixture c;
+        fully_filled_after_cancel(c);
+        advance(c);
+        c.control.retired_epoch=44;
+        c.control.exclusive_epoch=45;
+        c.control.final_cancel_rejections.clear();
+        if (omit_request) {
+          c.requests.back().cancel_request_id=0;
+          --c.control.request_count;
+        }
+        deny_successor(c,sender);
+      }
+    } else assert(!next.healthy() && !next.pending() && two.facts().empty());
+
+    char directory[]="/tmp/gt337-cancel-rejection-XXXXXX";
+    assert(::mkdtemp(directory));
+    const auto path=std::filesystem::path(directory)/"sidecar";
+    const auto count=first.pending();
+    {
+      std::thread writer([&] {
+        MemorySidecarV1 log(path,scope,Mode::CreateNew);
+        for (std::size_t i=0;i<count;++i)
+          assert(log.consume_one(first)==MemorySidecarStepV1::Stored);
+      });
+      writer.join();
+    }
+    assert(first.delivered()==one.facts().size());
+    // Short valid prefixes stop before the attempt or before the final fill.
+    // Negative prefixes must include the contradictory observation itself.
+    const auto first_prefix=accepted ? before :
+        outcome==History::Confirmed ? before+2 : one.facts().size();
+    MemorySidecarV1 disk(path,scope,Mode::RecoverExisting);
+    assert(disk.healthy() && disk.facts().size()==one.facts().size());
+    MemorySidecarV1 local(std::filesystem::path(directory)/"copy",scope,Mode::CreateNew);
+    for (std::size_t prefix=first_prefix;prefix<=one.facts().size();++prefix) {
+      Fixture q;
+      advance(q);
+      fully_filled_after_cancel(q);
+      q.control.minimum_local_delivery=prefix;
+      auto cold=q.session();
+      SimulatedCounterV1 venue(scope,12,64,512);
+      CounterSendFenceV1 issuer(scope,43);
+      CounterRecoveryV1 recovered(q.control,issuer);
+      for (std::size_t i=local.facts().size();i<prefix;++i) assert(local.append(disk.facts()[i]));
+      const auto status=recovered.restore(cold,q.snapshot,&local,&venue);
+      const auto expected=accepted ? Recovery::Ready :
+          outcome==History::Confirmed ? Recovery::PrefixConflict : Recovery::StateMismatch;
+      assert(status==expected);
+      if (!accepted) {
+        assert(!cold.healthy() && !cold.pending() && !recovered.receiver_permit());
+        assert(venue.facts().empty());
+      } else {
+        assert(cold.position_lots()==8 && cold.reserved_lots()==0 && cold.delivered()==prefix);
+        assert(venue.orders().back().cancel_request_id==991);
+        for (std::size_t i=0;i<prefix;++i) {
+          auto fact=venue.facts()[i];
+          fact.delivery_sequence=i+1;
+          assert(local.facts()[i]==fact);
+        }
+      }
+    }
+    std::filesystem::remove_all(directory);
+  }
+}
+
 void cold_start_only() {
   Fixture f;
   auto next=f.session(8);
@@ -917,5 +1126,8 @@ int main() {
   settled_cancellation_and_extended_keys_survive_relogin();
   previously_verified_local_evidence_cannot_disappear();
   inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch();
+  confirmed_cancel_rejection_preserves_the_request();
+  reject_unmatched_cancel_outcomes();
+  cancel_outcome_must_match_the_sidecar_and_the_retired_gateway();
   cold_start_only();
 }

@@ -110,13 +110,24 @@ struct Projection {
       if (!by_client.emplace(row.client,&row).second) return Result::StateMismatch;
     const auto& s=a.scope;
     Word previous=0,commands=0;
+    std::size_t denials=0;
     for (const auto& r:requests) {
       const auto found=by_client.find(r.client);
       if (found==by_client.end()) return Result::Incomplete;
       const auto& o=*found->second;
       by_client.erase(found);
-      if (!o.confirmed || bool(r.cancel_request_id)!=(o.status==State::Cancelled))
+      if (!o.confirmed) return Result::Incomplete;
+      if (r.cancel_request_id && o.status==State::Filled) {
+        // A full fill cannot distinguish a rejected cancel from a successful
+        // cancel followed by late executions. Require independent finality.
+        const auto it=a.final_cancel_rejections.find(r.cancel_request_id);
+        if (it==a.final_cancel_rejections.end()) return Result::Incomplete;
+        if (it->second.client!=r.client || it->second.order_sys_id!=o.order_sys_id ||
+            o.filled!=o.lots || o.working) return Result::StateMismatch;
+        ++denials;
+      } else if (bool(r.cancel_request_id)!=(o.status==State::Cancelled)) {
         return Result::Incomplete;
+      }
       if (!r.client.front || !r.client.session || !identifier(r.client.order_ref,12) ||
           !o.day_limit_open_speculative || o.side!=a.strategy.side ||
           o.limit_ticks!=a.strategy.threshold_ticks || o.lots!=a.strategy.lots ||
@@ -143,6 +154,7 @@ struct Projection {
       working+=o.working;
     }
     if (commands!=a.request_count || !by_client.empty()) return Result::Incomplete;
+    if (denials!=a.final_cancel_rejections.size()) return Result::StateMismatch;
     std::size_t extended=0;
     for (const auto& t:q.trades) {
       const auto id=execution_id(a,t.trade_id);
@@ -191,7 +203,8 @@ struct Projection {
             match->second->price_ticks!=f.price_ticks) return false;
         route.trades.erase(match);
       } else if (f.kind==Kind::Cancelled || f.kind==Kind::CancelRequest) {
-        if (route.cancel!=f.cancel_request_id) return false;
+        if (route.cancel!=f.cancel_request_id ||
+            (f.kind==Kind::Cancelled && route.query.status!=State::Cancelled)) return false;
       } else if ((f.kind==Kind::Rejected)!=(route.query.status==State::Rejected)) {
         return false;
       }
@@ -219,18 +232,22 @@ struct Projection {
         return counter.record(a.scope,{0,kind,order.plan,order.quote_sequence,++sequence,
               event--,execution,kind==Kind::Cancelled ? r.cancel : 0,lots,price});
       };
+      const auto restore_cancel=[&] {
+        return current.cancel_request_id==r.cancel ||
+            counter.record(a.scope,{0,Kind::CancelRequest,order.plan,
+                 order.quote_sequence,0,r.cancel,0,r.cancel});
+      };
+      // Restore the attempted cancel before missing fills consume the last
+      // lot. Never move a recorded fill or synthesize a Cancelled report.
+      if (r.cancel && r.query.status==State::Filled && !restore_cancel()) return false;
       if (r.query.status==State::Working && !current.accepted && !emit(Kind::Accepted))
         return false;
       for (const auto& [id,t]:r.trades)
         if (!emit(Kind::Fill,t->lots,id,t->price_ticks)) return false;
       if (r.query.status==State::Rejected && !current.rejected && !emit(Kind::Rejected))
         return false;
-      if (r.cancel && !current.cancelled) {
-        if (!current.cancel_request_id &&
-            !counter.record(a.scope,{0,Kind::CancelRequest,order.plan,
-                 order.quote_sequence,0,r.cancel,0,r.cancel})) return false;
-        if (!emit(Kind::Cancelled,order.lots-current.filled)) return false;
-      }
+      if (r.query.status==State::Cancelled && !current.cancelled &&
+          (!restore_cancel() || !emit(Kind::Cancelled,order.lots-current.filled))) return false;
     }
     const auto& s=a.scope;
     const CounterQueryScopeV1 account{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,
@@ -327,7 +344,8 @@ struct CounterSendFenceV1::Grant {
       const auto& r=model.routes[old.plan.risk_token-1];
       if (old.plan!=r.submit.plan || old.quote_sequence!=r.submit.quote_sequence ||
           (old.kind==Kind::Rejected)!=(r.query.status==State::Rejected) ||
-          (old.kind==Kind::Cancelled && old.cancel_request_id!=r.cancel)) return false;
+          (old.kind==Kind::Cancelled && (r.query.status!=State::Cancelled ||
+                                        old.cancel_request_id!=r.cancel))) return false;
       if (old.kind!=Kind::Fill) continue;
       const auto slot=next.executions.find({old.execution_id});
       if (!slot) return false;
@@ -411,6 +429,19 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
+  if (result==Result::Ready && !a.final_cancel_rejections.empty()) {
+    for (const auto& r:model.routes) {
+      if (!r.cancel || r.query.status!=State::Filled) continue;
+      if (!owner.close_rejected_cancel(r.submit,r.cancel)) return Result::StateMismatch;
+      // A flat position or a zero hold alone cannot prove the OMS left
+      // cancel-pending. Check its public projection before issuing a grant.
+      const auto& p=r.submit.plan;
+      const auto hold=owner.state_.hold_view(p.tenant_id,p.reservation_id);
+      if (!hold || hold->cancel_pending || hold->cancel_confirmed ||
+          hold->cancel_request_id!=r.cancel || hold->lots || hold->cancelled_lots)
+        return Result::StateMismatch;
+    }
+  }
   if (result==Result::Ready && gateway) {
     if (!sender_ || sender_->scope_!=a.scope) return Result::ScopeMismatch;
     std::unique_lock guard(sender_->lock_,std::try_to_lock);

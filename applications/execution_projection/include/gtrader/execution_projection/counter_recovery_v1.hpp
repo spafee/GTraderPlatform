@@ -93,6 +93,13 @@ struct CounterRequestV1 {
       quote_sequence{},cancel_request_id{};
 };
 
+// Final rejection of a specific cancel attempt at the authority's account
+// and cut. An order status or a missing response cannot supply this proof.
+struct CounterCancelRejectionV1 {
+  CounterClientKeyV1 client;
+  std::string order_sys_id;
+};
+
 // A single-use simulated handoff attested by the independent authority.
 // The issuer must keep it alive and immutable throughout the attempt.
 struct CounterAuthorityV1 {
@@ -108,6 +115,8 @@ struct CounterAuthorityV1 {
   // The authority owns the mapping at the same cut. Never join a separate
   // caller-supplied vector just because the number of rows is the same.
   std::vector<CounterRequestV1> requests;
+  // Indexed by the independently recorded cancel request ID.
+  std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
   std::array<std::uint64_t,4> query_requests{};
   // Independent reversible mappings for this cut's 9..20 byte keys.

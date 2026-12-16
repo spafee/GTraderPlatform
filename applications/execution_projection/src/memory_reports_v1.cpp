@@ -259,6 +259,28 @@ bool InMemoryExecutionV1::reconcile_terminal(Session::Route& route) noexcept {
   return true;
 }
 
+// Cold only. The query adapter has checked an independent rejection of the
+// exact request. Keep its identity consumed and do not release quantity twice.
+bool InMemoryExecutionV1::close_rejected_cancel(const Fact& submit,Word request) noexcept {
+  const auto& plan=submit.plan;
+  auto* route=session_->find(plan.plan_id);
+  if (session_->running || !request || !route || route->final ||
+      route->order.submit!=submit || route->order.filled!=plan.lots ||
+      route->order.cancel_request_id!=request || route->order.cancelled ||
+      route->order.rejected || state_.generation_==UINT64_MAX) return false;
+  const auto hold=state_.hold_index_.find({plan.tenant_id,plan.reservation_id});
+  if (!hold || state_.cancel_request_index_.find({plan.tenant_id,request})!=hold) return false;
+  auto& slot=state_.holds_[*hold];
+  auto& h=slot.view;
+  if (!h.cancel_pending || h.cancel_confirmed || slot.cancel_fact ||
+      h.cancel_request_id!=request || h.order!=plan.order_id ||
+      h.revision!=plan.order_revision || h.lots || h.cancelled_lots) return false;
+  h.cancel_pending=false;
+  route->final=true;
+  ++state_.generation_;
+  return true;
+}
+
 bool InMemoryExecutionV1::matches_prefix(std::span<const Fact> prefix) const noexcept {
   return session_ && session_->running && delivered()==session_->prefix.size() &&
          std::ranges::equal(prefix,session_->prefix);

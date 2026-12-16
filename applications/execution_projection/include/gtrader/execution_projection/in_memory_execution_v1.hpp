@@ -116,6 +116,8 @@ class InMemoryExecutionV1 {
   [[nodiscard]] bool apply_report(Session::Route&,const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool replay_submit(const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool reconcile_terminal(Session::Route&) noexcept;
+  [[nodiscard]] bool close_rejected_cancel(const MemoryRouteFactV1& submit,
+                                            std::uint64_t request) noexcept;
   std::size_t next_slot_{};  // Producer only. A risk rejection also consumes its IDs.
   std::atomic<std::size_t> completed_{};
   std::atomic<bool> healthy_{};
