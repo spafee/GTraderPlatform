@@ -58,6 +58,7 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
       if (link.requests.front().status==runtime::QueueStatusV1::Empty) {
         const auto previous=last_source_;
         recorded=append(fact);
+        if (!recorded && link.recovered_facts && !link.conflict) link.conflict=fact;
         if (recorded && last_source_!=previous) {
           link.report_slots[last_source_-2]=fact_count_-1;
           link.published.store(last_source_-1,std::memory_order_release);
@@ -132,6 +133,12 @@ bool SimulatedCounterV1::apply_report(CounterOrderV1& order,const Fact& fact) no
       return true;
     case Kind::Fill: {
       if (fact.lots>left || fact.lots>static_cast<std::uint64_t>(INT64_MAX)) return false;
+      if (order.cancelled && gateway_ && gateway_->recovered_facts) {
+        // Recovery accepts only confirmed cancellations. A cancellation
+        // issued later on the same working order still permits late fills.
+        const auto cancel=events_.find({0,order.cancel_request_id});
+        if (!cancel || *cancel<gateway_->recovered_facts) return false;
+      }
       const auto quantity=static_cast<std::int64_t>(fact.lots);
       if (fact.plan.side==Side::Buy) {
         if (position_>INT64_MAX-quantity) return false;
@@ -203,7 +210,8 @@ bool SimulatedCounterV1::fence_and_close(CounterCoverageV1 coverage,
     required_orders_=std::max(required_orders_,coverage.orders);
     required_facts_=std::max(required_facts_,coverage.facts);
     required_source_=std::max(required_source_,coverage.last_source);
-    const auto result=gateway_ && gateway_->turn.load()!=MemoryGatewayV1::Turn::Retired
+    const auto result=gateway_ && (gateway_->turn.load()!=MemoryGatewayV1::Turn::Retired ||
+                                   gateway_->conflict)
         ? State::Open : compare_cut(coverage,query);
     state_.store(result);
     return result==State::Fenced;

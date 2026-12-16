@@ -125,6 +125,15 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   // reserve downstream space before the evaluator can remember the quote.
   const bool next=input.sequence==evaluator_.seen_count()+1;
   if (next && next_slot_==slots_.size()) return Status::SlotsExhausted;
+  // All three times use the simulation clock. A fresh delivery can carry
+  // an old book. Only new observations expire, never an exact replay.
+  if (session_ && next &&
+      (quote.exchange_time_ns<session_->quote_barrier ||
+       quote.exchange_time_ns>evaluation_time_ns ||
+       evaluation_time_ns-quote.exchange_time_ns>session_->strategy.max_age_ns)) {
+    session_->isolated=true;
+    return Status::ReconcileRequired;
+  }
   const auto abort=[&] {
     return session_ ? session_->backlog.abort() : results_.abort_reserved()==Queue::Ok;
   };

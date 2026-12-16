@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -120,8 +121,23 @@ private:
   std::atomic_flag claimed_{};
 };
 
+// One cold-start authority per simulated scope, held across handoffs.
+// Only the independent issuer knows the last outbound grant. The report
+// stream's epoch may remain fixed through multiple sender replacements.
+class CounterSendFenceV1 {
+  friend class CounterRecoveryV1;
+  std::mutex lock_;
+  const MemoryScopeV1 scope_;
+  std::uint64_t last_,cut_{},quote_{},barrier_{};
+  std::weak_ptr<MemoryGatewayV1> current_;
+public:
+  CounterSendFenceV1(MemoryScopeV1 scope,std::uint64_t last_sender)
+      :scope_(scope),last_(last_sender) {}
+};
+
 class CounterRecoveryV1 {
   CounterAuthorityV1& authority_;
+  CounterSendFenceV1* sender_{};
   MemoryReceiverPermitV1 permit_;
   std::uint64_t owner_id_{};
   struct Fill { CounterTradeV1 trade; MemoryRouteFactV1 fact; };
@@ -130,6 +146,10 @@ class CounterRecoveryV1 {
   std::atomic<bool> ready_{};
 public:
   explicit CounterRecoveryV1(CounterAuthorityV1& authority) :authority_(authority) {}
+  // Required for binding a new endpoint. A query-only projection never
+  // receives a permit or consumes a sender generation.
+  CounterRecoveryV1(CounterAuthorityV1& authority,CounterSendFenceV1& sender)
+      :authority_(authority),sender_(&sender) {}
   // A missing file is a caller-declared absence of local evidence. An
   // existing but invalid sidecar must be passed through and will fail.
   [[nodiscard]] MemoryRecoveryV1 restore(InMemoryExecutionV1& owner,

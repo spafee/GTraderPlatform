@@ -1,3 +1,4 @@
+#include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
@@ -30,7 +31,7 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
       !a.login.front || !a.login.session || !identifier(a.login.maximum_ref,12)) return false;
   if (!a.old_sender_isolated || !a.exclusive || !a.zero_opening || !a.final_cut ||
       !a.retired_epoch || a.retired_epoch>=a.exclusive_epoch ||
-      a.retired_epoch!=a.scope.epoch || !a.cut || !a.config_version || !a.strategy.lots ||
+      !a.cut || !a.config_version || !a.strategy.lots ||
       !a.quote_barrier || a.last_quote>a.strategy.max_sequence ||
       k.trading_day!=a.scope.trading_day || !q.position || !q.funds ||
       q.orders.size()!=a.order_count) return false;
@@ -291,11 +292,27 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
   if (result==Result::Ready && gateway) {
+    if (!sender_ || sender_->scope_!=a.scope) return Result::ScopeMismatch;
+    std::unique_lock guard(sender_->lock_,std::try_to_lock);
+    if (!guard || sender_->last_!=a.retired_epoch || a.cut<sender_->cut_ ||
+        a.last_quote<sender_->quote_ || a.quote_barrier<sender_->barrier_)
+      return Result::Claimed;
+    if (const auto prior=sender_->current_.lock();
+        prior && prior->turn.load()!=MemoryGatewayV1::Turn::Retired)
+      return Result::Claimed;
     permit_=owner.connect_gateway(*gateway,&counter);
     if (!permit_) return Result::Unavailable;
+    sender_->last_=a.exclusive_epoch;
+    sender_->cut_=a.cut;
+    sender_->quote_=a.last_quote;
+    sender_->barrier_=a.quote_barrier;
+    sender_->current_=session.gateway;
   }
   owner_id_=owner.session_id();
   attempt.accepted=result==Result::Ready;
+  // Publish the complete handoff only after the last fallible bind. A
+  // concurrently polling sidecar must never consume a failed projection.
+  if (attempt.accepted) session.running.store(true,std::memory_order_release);
   ready_.store(attempt.accepted);
   return result;
 } catch (const std::bad_alloc&) {

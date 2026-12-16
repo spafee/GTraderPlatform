@@ -20,9 +20,11 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   using State=SimulatedCounterV1::State;
   if (runtime::HotPathIoScopeV1::active() || !on_owner_thread() || !healthy() ||
       !session_ || session_->gateway || session_->isolated ||
-      !session_->running || evaluator_.seen_count() ||
-      (!claimed && (!session_->fresh || next_slot_ || session_->report_count)) ||
-      (claimed && (claimed->state_.load()!=State::Claimed || session_->fresh ||
+      evaluator_.seen_count() ||
+      (!claimed && (!session_->running || !session_->fresh || next_slot_ ||
+                    session_->report_count)) ||
+      (claimed && (session_->running || claimed->state_.load()!=State::Claimed ||
+          session_->fresh ||
           claimed->scope_!=session_->scope || !session_->funded_submissions ||
           claimed->last_source_-1!=session_->report_count)) ||
       venue.scope_!=session_->scope || venue.max_lots_!=session_->maximum ||
@@ -49,6 +51,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
         if (fact.source_sequence)
           link->report_slots[fact.source_sequence-2]=venue.fact_count_-1;
       }
+      link->recovered_facts=venue.fact_count_;
       link->published.store(session_->report_count,std::memory_order_release);
     }
     link->facts=venue.storage_;
@@ -117,6 +120,10 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
 
   // Reserve before consuming a quote or changing Risk/OMS. The receiver
   // never waits for this turn. Pending reports must be applied first.
+  if (link.conflict) {
+    if (!session_->first_anomaly) session_->first_anomaly=link.conflict;
+    session_->isolated=true;
+  }
   Status result=Status::Backpressure;
   if (link.published.load(std::memory_order_acquire)==session_->report_count &&
       link.requests.try_reserve()==Queue::Ok) {

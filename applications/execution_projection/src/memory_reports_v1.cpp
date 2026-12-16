@@ -340,7 +340,9 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
     return reject(Recovery::Capacity);
   if (!counter.claim_recovery()) return reject(Recovery::Claimed);
   s.quote_barrier=barrier;
-  s.running=true;
+  // Funded query recovery also needs to validate the replacement sender.
+  // Its caller publishes running once the whole handoff has succeeded.
+  if (!s.funded_submissions) s.running=true;
   return Recovery::Ready;
 }
 } // namespace gtrader::execution_projection

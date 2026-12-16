@@ -219,7 +219,7 @@ void exercise(const char* self,std::size_t prefix) {
 // Only normalized query rows cross the recovery boundary. The independent
 // preassigned map survives the child. No original plan, risk token, report
 // stream, packet order or sender permit is supplied to the replacement.
-void query_restart(const char* self,std::size_t prefix) {
+void query_restart(const char* self,std::size_t prefix,bool delayed_source=false) {
   char directory[]="/tmp/gtrader-query-restart-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
@@ -275,7 +275,8 @@ void query_restart(const char* self,std::size_t prefix) {
   snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
   auto owner=session(f);
   SimulatedCounterV1 gateway(scope,8,64,512);
-  CounterRecoveryV1 claim(authority);
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 claim(authority,sender);
   MemoryReceiverPermitV1 permit;
   {
     MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
@@ -289,6 +290,25 @@ void query_restart(const char* self,std::size_t prefix) {
   assert(repeated && owner.try_report(scope,*repeated)==Status::Replay);
   Fact request{},fill{};
   assert(owner.try_route(f.quote(2),106,request)==Status::Unavailable);
+  if (delayed_source) {
+    auto delayed=f.quote(3);
+    delayed.exchange_time_ns=1;
+    delayed.receive_time_ns=105;
+    const auto pending=owner.pending();
+    const auto result=owner.try_route(delayed,109,request);
+    std::thread receive([&] {
+      assert(gateway.bind_receiver(permit));
+      Fact item{};
+      assert(!gateway.try_receive(item) && item==Fact{});
+    });
+    receive.join();
+    assert(result==Status::ReconcileRequired && request==Fact{});
+    assert(owner.reserved_lots()==3 && owner.position_lots()==5 && owner.pending()==pending);
+    assert(owner.try_route(f.quote(3),109,request)==Status::ReconcileRequired);
+    assert(owner.retire_gateway() && gateway.orders().size()==2);
+    std::filesystem::remove_all(directory);
+    return;
+  }
   assert(owner.try_route(f.quote(3),107,request)==Status::HandedOff);
   assert(request.plan.order_id==904 && owner.delivered()==prefix);
   std::thread receive([&] {
@@ -315,6 +335,38 @@ void query_restart(const char* self,std::size_t prefix) {
               prefix,static_cast<long long>(elapsed.count()));
   std::filesystem::remove_all(directory);
 }
+
+void protected_source_age_and_replay_boundaries() {
+  test::MemoryFixture f;
+  SimulatedCounterV1 empty(scope,8,1,1);
+  auto owner=session(f);
+  assert(empty.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(empty,104)==Recovery::Ready);
+  auto fresh=f.quote(1);
+  fresh.exchange_time_ns=104;
+  fresh.receive_time_ns=105;
+  Fact first{},out{};
+  // A source exactly on the barrier and at the maximum age is eligible.
+  assert(owner.try_route(fresh,114,first)==Status::HandedOff);
+  assert(owner.try_route(fresh,116,out)==Status::Replay && out==Fact{});
+  auto delayed=f.quote(2);
+  delayed.exchange_time_ns=106;
+  delayed.receive_time_ns=115;
+  assert(owner.try_route(delayed,117,out)==Status::ReconcileRequired && out==Fact{});
+  assert(owner.reserved_lots()==4 && owner.pending()==1);
+  assert(owner.try_cancel(first.plan.plan_id,991,out)==Status::CancelRequested);
+  const Fact late{0,Kind::Fill,first.plan,1,2,703,603,0,1,99};
+  assert(owner.try_report(scope,late)==Status::ReportApplied);
+  assert(owner.position_lots()==1 && owner.reserved_lots()==3);
+
+  SimulatedCounterV1 prior(scope,8,1,1);
+  auto other=session(f);
+  assert(prior.fence_and_close({0,0,1,0,account}));
+  assert(other.start_empty(prior,104)==Recovery::Ready);
+  fresh.exchange_time_ns=103;
+  assert(other.try_route(fresh,109,out)==Status::ReconcileRequired && out==Fact{});
+  assert(other.reserved_lots()==0 && !other.pending());
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -322,6 +374,8 @@ int main(int argc,char** argv) {
     trader(argv[2],std::string(argv[3])=="1",std::atoi(argv[4]),std::string(argv[1])=="--query");
   assert(argc==1);
   ::alarm(30);
+  query_restart(argv[0],0,true);
+  protected_source_age_and_replay_boundaries();
   exercise(argv[0],0);
   exercise(argv[0],1);
   query_restart(argv[0],0);

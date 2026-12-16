@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -28,6 +29,10 @@ struct MemoryGatewayV1 {
   std::shared_ptr<const std::vector<MemoryRouteFactV1>> facts;
   std::vector<std::size_t> report_slots;
   std::atomic<std::size_t> published{};
+  // Receiver and owner use their exclusive turn. A rejected post-cut
+  // report stays with its source and never occupies a publication slot.
+  std::size_t recovered_facts{};
+  std::optional<MemoryRouteFactV1> conflict;
 
   MemoryGatewayV1(std::uint64_t session,std::uint64_t initial,
                   std::size_t orders,std::size_t report_count)

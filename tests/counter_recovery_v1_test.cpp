@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
+#include <semaphore>
 #include <filesystem>
 #include <thread>
 #include <type_traits>
@@ -417,6 +419,126 @@ void mismatched_replays_block_new_risk_but_preserve_emergency_cancels() {
   assert(next.position_lots()==5 && next.reserved_lots()==3);
 }
 
+void sealed_cancellation_does_not_block_a_different_live_cancel() {
+  Fixture f;
+  // The first order traded one lot, then cancelled three before the cut.
+  f.snapshot.orders.back().status=State::Cancelled;
+  f.snapshot.orders.back().filled=1;
+  f.snapshot.trades.pop_back();
+  f.control.trade_count=2;
+  f.requests.front().cancel_request_id=951;
+  f.control.request_count=3;
+  f.snapshot.position=CounterPositionV1{2,0,0,0,0,0,20,30};
+  f.snapshot.funds=CounterFundsV1{130,77,20,30,0,3,2};
+  auto next=f.session();
+  SimulatedCounterV1 venue(scope,12,64,512);
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(next,f.snapshot,nullptr,&venue)==Recovery::Ready);
+  const auto old=claim.known_fill(f.snapshot.account,f.snapshot.trades.back());
+  assert(old && next.try_report(scope,*old)==Status::Replay);
+  const auto count=venue.facts().size();
+  const auto seq=venue.facts().back().source_sequence+1;
+  const Fact conflict{0,Kind::Fill,old->plan,1,seq,871,872,0,1,99};
+  Fact cancel{},confirm{},late{};
+  std::binary_semaphore ready{0},resume{0};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    assert(venue.record(scope,*old));
+    assert(!venue.record(scope,conflict));
+    assert(venue.facts().size()==count && venue.position_lots()==2);
+    ready.release();
+    assert(resume.try_acquire_for(std::chrono::seconds(5)));
+    Fact received{};
+    assert(venue.try_receive(received) && received==cancel);
+    confirm={0,Kind::Cancelled,cancel.plan,3,seq,881,0,991,3};
+    assert(venue.record(scope,confirm));
+    // The live cancellation is still exposed to genuine late fills.
+    late={0,Kind::Fill,cancel.plan,3,seq+1,882,883,0,1,99};
+    assert(venue.record(scope,late));
+  });
+  assert(ready.try_acquire_for(std::chrono::seconds(5)));
+  Fact out{};
+  assert(next.try_route(f.quote(5),109,out)==Status::ReconcileRequired && out==Fact{});
+  assert(next.first_anomaly()==conflict);
+  assert(next.try_cancel(88,991,cancel)==Status::CancelRequested);
+  resume.release();
+  receiver.join();
+  assert(next.try_report(scope,confirm)==Status::ReportApplied);
+  assert(next.try_report(scope,late)==Status::ReportApplied);
+  assert(next.position_lots()==3 && next.reserved_lots()==2);
+  assert(next.retire_gateway());
+  constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+  constexpr std::array rows{CounterOrderQueryV1{902,buy,100,4,1,0,State::Cancelled},
+                            CounterOrderQueryV1{904,buy,100,4,2,0,State::Cancelled}};
+  assert(!venue.fence_and_close({2,count+3,seq+1,3,account},rows));
+}
+
+void sell_recovery_checks_price_and_short_bucket() {
+  constexpr auto sell=contracts::Side::Sell;
+  for (int bad=0;bad<3;++bad) {
+    Fixture f;
+    f.strategy.side=f.control.strategy.side=sell;
+    for (auto& order:f.orders) order.side=sell;
+    for (auto& order:f.snapshot.orders) order.side=sell;
+    for (auto& trade:f.snapshot.trades) {
+      trade.side=sell;
+      trade.price_ticks=101;
+    }
+    if (bad!=1) f.snapshot.position=CounterPositionV1{0,5,0,0,0,0,50,30};
+    if (bad==2) f.snapshot.trades[0].price_ticks=99;
+    auto next=f.session();
+    CounterRecoveryV1 claim(f.control);
+    assert((claim.restore(next,f.snapshot)==Recovery::Ready)==!bad);
+    if (!bad) assert(next.position_lots()==-5 && next.reserved_lots()==3);
+  }
+}
+
+void consecutive_takeovers_do_not_reuse_a_send_epoch() {
+  Fixture a,b;
+  auto first=a.session(),second=b.session();
+  SimulatedCounterV1 one(scope,12,64,512),two(scope,12,64,512);
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 claim(a.control,sender);
+  assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+  const auto reject=[&](std::uint64_t previous,std::uint64_t grant) {
+    Fixture replay;
+    replay.control.retired_epoch=previous;
+    replay.control.exclusive_epoch=grant;
+    CounterRecoveryV1 duplicate(replay.control,sender);
+    auto denied=replay.session();
+    assert(duplicate.restore(denied,replay.snapshot,nullptr,&two)==Recovery::Claimed);
+    assert(!denied.healthy() && !denied.pending() && !duplicate.receiver_permit());
+    assert(two.facts().empty());
+  };
+  reject(43,44); // First sender is still live.
+  assert(first.retire_gateway());
+  reject(42,43); // New proof object with a previously consumed grant.
+  reject(42,44); // A larger target does not fix an old predecessor.
+  b.control.retired_epoch=43;
+  b.control.exclusive_epoch=44;
+  CounterRecoveryV1 successor(b.control,sender);
+  assert(successor.restore(second,b.snapshot,nullptr,&two)==Recovery::Ready);
+  assert(second.protected_scope()==scope && second.position_lots()==5);
+  Fact sent{};
+  assert(first.try_route(a.quote(5),109,sent)==Status::Unavailable && sent==Fact{});
+  assert(second.try_route(b.quote(5),109,sent)==Status::HandedOff);
+  std::thread receiver([&] {
+    assert(!two.bind_receiver(claim.receiver_permit()));
+    assert(two.bind_receiver(successor.receiver_permit()));
+    Fact observed{};
+    assert(two.try_receive(observed) && observed==sent && !two.try_receive(observed));
+  });
+  receiver.join();
+  assert(second.retire_gateway());
+  Fixture missing;
+  CounterRecoveryV1 projection(missing.control);
+  auto blocked=missing.session();
+  SimulatedCounterV1 unused(scope,12,64,512);
+  assert(projection.restore(blocked,missing.snapshot,nullptr,&unused)==Recovery::ScopeMismatch);
+  assert(!blocked.pending() && !blocked.healthy() && !projection.receiver_permit());
+}
+
 void cold_start_only() {
   Fixture f;
   auto next=f.session(8);
@@ -443,5 +565,8 @@ int main() {
   a_recovered_account_must_match_the_pinned_currency_and_rules();
   detail_matches_each_open_trade_and_cost();
   mismatched_replays_block_new_risk_but_preserve_emergency_cancels();
+  sell_recovery_checks_price_and_short_bucket();
+  sealed_cancellation_does_not_block_a_different_live_cancel();
+  consecutive_takeovers_do_not_reuse_a_send_epoch();
   cold_start_only();
 }
