@@ -675,6 +675,72 @@ void a_silent_quote_also_advances_the_handoff_barrier() {
   }
 }
 
+void extra_lot(Fixture& f,char id='x') {
+  ++f.control.trade_count;
+  f.snapshot.orders.front().filled=2;
+  f.snapshot.orders.front().working=2;
+  f.snapshot.trades.push_back({" 7","007",std::string(1,id),buy,1,99,true});
+  f.snapshot.position=CounterPositionV1{6,0,0,0,0,0,60,20};
+  f.snapshot.funds=CounterFundsV1{126,44,60,20,0,2,6};
+}
+
+void verified_fills_survive_a_failed_endpoint_bind() {
+  for (bool previous:{true,false}) {
+    CounterSendFenceV1 sender(scope,previous ? 42 : 43);
+    Fixture a;
+    auto first=a.session();
+    SimulatedCounterV1 one(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    if (previous) {
+      assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+      assert(first.retire_gateway());
+    }
+    {
+      Fixture b;
+      advance(b);
+      extra_lot(b);
+      b.control.last_quote=5;
+      b.control.quote_barrier=105;
+      auto next=b.session();
+      SimulatedCounterV1 tiny(scope,12,1,1);
+      CounterRecoveryV1 attempt(b.control,sender);
+      assert(attempt.restore(next,b.snapshot,nullptr,&tiny)==Recovery::Unavailable);
+      assert(!attempt.receiver_permit() && !next.healthy() && tiny.facts().empty());
+    }
+    // Losing the endpoint cannot turn six verified lots back into five.
+    Fixture old;
+    advance(old,false);
+    deny_successor(old,sender);
+    for (int variant=0;variant<6;++variant) {
+      Fixture retry;
+      advance(retry);
+      retry.control.last_quote=5;
+      retry.control.quote_barrier=105;
+      if (variant!=0) extra_lot(retry,variant==1 ? 'y' : 'x');
+      if (variant==2) --retry.snapshot.trades.back().price_ticks;
+      if (variant==3) --retry.control.last_quote;
+      if (variant==4) --retry.control.quote_barrier;
+      if (variant==5) {
+        ++retry.control.cut;
+        for (auto& end:retry.snapshot.ends) ++end.cut;
+        retry.snapshot.trades.back().trade_id="y";
+      }
+      deny_successor(retry,sender);
+    }
+    Fixture good;
+    advance(good);
+    extra_lot(good);
+    good.control.last_quote=5;
+    good.control.quote_barrier=105;
+    auto next=good.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 retry(good.control,sender);
+    assert(retry.restore(next,good.snapshot,nullptr,&venue)==Recovery::Ready);
+    assert(next.position_lots()==6 && next.reserved_lots()==2);
+    assert(next.retire_gateway());
+  }
+}
+
 void retain_late_fills_and_external_identity_until_handoff() {
   Fixture f;
   auto first=f.session();
@@ -712,14 +778,17 @@ void retain_late_fills_and_external_identity_until_handoff() {
   Fixture missing;
   advance(missing);
   deny_successor(missing,sender);
+  // A later report cannot rewrite the already validated cut. The new
+  // snapshot must cover it at a strictly later cut, even after bind failure.
+  Fixture same_cut;
+  advance(same_cut);
+  extra_lot(same_cut);
+  deny_successor(same_cut,sender);
   const auto add_fill=[](Fixture& b) {
     advance(b);
-    ++b.control.trade_count;
-    b.snapshot.orders.front().filled=2;
-    b.snapshot.orders.front().working=2;
-    b.snapshot.trades.push_back({" 7","007","x",buy,1,99,true});
-    b.snapshot.position=CounterPositionV1{6,0,0,0,0,0,60,20};
-    b.snapshot.funds=CounterFundsV1{126,44,60,20,0,2,6};
+    ++b.control.cut;
+    for (auto& end:b.snapshot.ends) ++end.cut;
+    extra_lot(b);
   };
   for (int i=0;i<6;++i) {
     Fixture b;
@@ -806,6 +875,20 @@ void previously_verified_local_evidence_cannot_disappear() {
       }
     });
     writer.join();
+  }
+  // Even the first failed bind has to remember an observed local prefix.
+  CounterSendFenceV1 retry(scope,42);
+  for (int i=0;i<4;++i) {
+    Fixture a;
+    auto next=a.session();
+    SimulatedCounterV1 venue(scope,12,i==0?1:64,512);
+    CounterRecoveryV1 attempt(a.control,retry);
+    MemorySidecarV1 log(path/(i==2?"substitute":"original"),scope,Mode::RecoverExisting);
+    const auto result=attempt.restore(next,a.snapshot,i==1?nullptr:&log,&venue);
+    assert(result==(i==0 ? Recovery::Unavailable :
+                    i==3 ? Recovery::Ready : Recovery::PrefixConflict));
+    assert(bool(attempt.receiver_permit())==(i==3));
+    if (i==3) assert(next.retire_gateway());
   }
   CounterSendFenceV1 sender(scope,42);
   {
@@ -1122,6 +1205,7 @@ int main() {
   consecutive_takeovers_do_not_reuse_a_send_epoch();
   every_handoff_covers_the_previous_outbound_requests();
   a_silent_quote_also_advances_the_handoff_barrier();
+  verified_fills_survive_a_failed_endpoint_bind();
   retain_late_fills_and_external_identity_until_handoff();
   settled_cancellation_and_extended_keys_survive_relogin();
   previously_verified_local_evidence_cannot_disappear();

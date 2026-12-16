@@ -270,7 +270,13 @@ struct CounterSendFenceV1::Grant {
     State status;
     Word filled;
   };
+  // A verified cut survives a failed final endpoint bind. In that case
+  // keep the sealed projection's existing allocation, and the separately
+  // retired link (if any) for reports which can still arrive there.
   std::shared_ptr<MemoryGatewayV1> link;
+  std::shared_ptr<const std::vector<Fact>> unbound;
+  std::size_t unbound_count{};
+  Word last_quote,barrier;
   std::shared_ptr<const std::vector<Session::Route>> routes;
   CounterAccountV1 account;
   strategy_sim::StrategyIntentConfigV1 strategy;
@@ -281,7 +287,8 @@ struct CounterSendFenceV1::Grant {
   std::map<std::string,Word> extended;
 
   Grant(const Projection& model,const Session& session)
-      :routes(session.routes),account(model.a.account),strategy(model.a.strategy),
+      :last_quote(session.quote_base),barrier(session.quote_barrier),
+       routes(session.routes),account(model.a.account),strategy(model.a.strategy),
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
        maximum(model.a.max_lots),opening(model.a.opening_balance),
        margin(model.a.margin_per_lot),fee(model.a.fee_per_lot),
@@ -295,7 +302,7 @@ struct CounterSendFenceV1::Grant {
     if (!verified_prefix) return true;
     if (!supplied || next.prefix.size()<*verified_prefix) return false;
     for (std::size_t i=0;i<*verified_prefix;++i) {
-      auto expected=(*link->facts)[i];
+      auto expected=unbound ? (*unbound)[i] : (*link->facts)[i];
       expected.delivery_sequence=i+1;
       if (expected!=next.prefix[i]) return false;
     }
@@ -307,8 +314,10 @@ struct CounterSendFenceV1::Grant {
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
         a.config_version!=version || a.max_lots!=maximum || a.opening_balance!=opening ||
         a.margin_per_lot!=margin || a.fee_per_lot!=fee || a.cut<cut ||
-        a.last_quote<link->last_quote || a.quote_barrier<link->quote_barrier ||
-        link->conflict || link->disputed.load() || identities.size()>model.routes.size()) return false;
+        a.last_quote<last_quote || a.quote_barrier<barrier ||
+        identities.size()>model.routes.size()) return false;
+    if (link && (a.last_quote<link->last_quote || a.quote_barrier<link->quote_barrier ||
+                 link->conflict || link->disputed.load())) return false;
     for (const auto& [key,id]:extended) {
       const auto it=a.extended_trade_ids.find(key);
       if (it==a.extended_trade_ids.end() || it->second!=id) return false;
@@ -337,21 +346,27 @@ struct CounterSendFenceV1::Grant {
     // Include reports published even after retire_gateway, whether the owner
     // applied them or not. Reconstructed source ordinals and event numbers
     // need not match, but the complete economic identity of each fill must.
-    const auto reports=link->published.load(std::memory_order_acquire);
-    for (std::size_t i=0;i<reports;++i) {
-      const auto& old=(*link->facts)[link->report_slots[i]];
+    const auto matches=[&](const Fact& old) {
       if (!old.plan.risk_token || old.plan.risk_token>model.routes.size()) return false;
       const auto& r=model.routes[old.plan.risk_token-1];
       if (old.plan!=r.submit.plan || old.quote_sequence!=r.submit.quote_sequence ||
           (old.kind==Kind::Rejected)!=(r.query.status==State::Rejected) ||
           (old.kind==Kind::Cancelled && (r.query.status!=State::Cancelled ||
                                         old.cancel_request_id!=r.cancel))) return false;
-      if (old.kind!=Kind::Fill) continue;
+      if (old.kind!=Kind::Fill) return true;
       const auto slot=next.executions.find({old.execution_id});
       if (!slot) return false;
       const auto& fill=next.reports[*slot];
-      if (fill.plan!=old.plan || fill.lots!=old.lots || fill.price_ticks!=old.price_ticks)
-        return false;
+      return fill.plan==old.plan && fill.lots==old.lots && fill.price_ticks==old.price_ticks;
+    };
+    for (std::size_t i=0;i<unbound_count;++i) {
+      const auto& old=(*unbound)[i];
+      if (old.source_sequence && !matches(old)) return false;
+    }
+    if (link) {
+      const auto reports=link->published.load(std::memory_order_acquire);
+      for (std::size_t i=0;i<reports;++i)
+        if (!matches((*link->facts)[link->report_slots[i]])) return false;
     }
     return true;
   }
@@ -446,19 +461,26 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     if (!sender_ || sender_->scope_!=a.scope) return Result::ScopeMismatch;
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
-    const auto& prior=sender_->current_;
+    const auto prior=sender_->current_;
     auto grant=std::make_shared<CounterSendFenceV1::Grant>(model,session);
     if (local) grant->verified_prefix=session.prefix.size();
     if (prior && !prior->prefix_matches(session,local!=nullptr)) return Result::PrefixConflict;
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
     if (prior && !prior->covered_by(model,session)) return Result::StateMismatch;
+    // Commit the verified lower bound first, without consuming the send
+    // epoch. A bind failure or allocation failure cannot undo accounting.
+    grant->unbound=counter.storage_;
+    grant->unbound_count=counter.facts().size();
+    if (prior) grant->link=prior->link;
+    sender_->current_=grant;
     permit_=owner.connect_gateway(*gateway,&counter);
     if (!permit_) return Result::Unavailable;
     sender_->last_=a.exclusive_epoch;
     grant->link=session.gateway;
     handoff.link=nullptr;
-    sender_->current_=std::move(grant);
+    grant->unbound.reset();
+    grant->unbound_count=0;
   }
   owner_id_=owner.session_id();
   attempt.accepted=result==Result::Ready;

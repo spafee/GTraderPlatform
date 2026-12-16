@@ -92,6 +92,7 @@ class SimulatedCounterV1 {
   std::uint64_t required_source_{1};
 
   friend class InMemoryExecutionV1;
+  friend class CounterRecoveryV1;
   void dispute() noexcept {
     auto expected=State::Fenced;
     (void)state_.compare_exchange_strong(expected,State::Disputed);
