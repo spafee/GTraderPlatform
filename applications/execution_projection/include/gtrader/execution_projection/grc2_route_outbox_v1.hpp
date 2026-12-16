@@ -21,6 +21,14 @@
 
 namespace gtrader::execution_projection {
 
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+namespace detail {
+// Deterministic fault injection before either group of closing checks.
+enum class Grc2PlanPauseV1 { Off,Binding,Resolution,Entered };
+inline std::atomic<Grc2PlanPauseV1> grc2_plan_pause{Grc2PlanPauseV1::Off};
+}
+#endif
+
 struct Grc2LiveCandidateSourceV1 {
   std::filesystem::path decision_path,reference_path;
   strategy_sim::StrategyIntentConfigV1 config{};

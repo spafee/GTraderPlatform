@@ -4363,6 +4363,11 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
   return {*retired,{}, {},*manifest};
 }
 
+using PlanPause=execution_projection::detail::Grc2PlanPauseV1;
+PlanPause g_ingress_pause{PlanPause::Off};
+enum class PlanFault { Revocation,Unknown,Anchor,AnchorAndUnknown };
+PlanFault g_plan_fault{PlanFault::Revocation};
+
 // A successful Plan read during fill resolution cannot authorize a later
 // completion across a pause. Keep the plan in the active generation so this
 // exercises the same tiered checks as an ordinary, non-rotating request.
@@ -4386,8 +4391,14 @@ void verify_tiered_fault_before_ingress_completion(
   };
   std::atomic<bool> pause{true},entered{};
   config.hooks={};
-  config.hooks.pause_after_ingress_resolution=&pause;
-  config.hooks.ingress_resolution_entered=&entered;
+  const bool completion=g_ingress_pause==PlanPause::Off;
+  const bool binding=g_ingress_pause==PlanPause::Binding;
+  auto& plan_pause=execution_projection::detail::grc2_plan_pause;
+  plan_pause.store(g_ingress_pause,std::memory_order_release);
+  if (completion) {
+    config.hooks.pause_after_ingress_resolution=&pause;
+    config.hooks.ingress_resolution_entered=&entered;
+  }
   {
     ExecutionRecoveryFixture data(config,registry,manifest,2);
     gateway_sim::AsyncSimulatedGatewayV1 gateway(data.claims,1,nullptr,nullptr,nullptr,31);
@@ -4403,31 +4414,66 @@ void verify_tiered_fault_before_ingress_completion(
                                      data.projection,initial,commands);
     assert(owner.bind_owner());
     ScheduledCausalOwner schedule(owner);
+    ems::reset_gro2_read_metrics_v1();
     assert(owner.tick().status==Tick::Scheduled &&
            owner.try_submit(commands[0].event)==runtime::PartitionSubmitStatusV1::Accepted);
     schedule.request_stop();
     assert(wait_for<bool>([&]() -> std::optional<bool> {
-      if (entered.load(std::memory_order_acquire)) return true;
+      if (entered.load(std::memory_order_acquire) ||
+          plan_pause.load(std::memory_order_acquire)==PlanPause::Entered) return true;
       const auto status=schedule.tick().status;
       assert(status!=Tick::Faulted && status!=Tick::Stopped);
       return {};
     }));
+    // The first pair includes two extra retained checks for bootstrap.
+    const auto reads=ems::gro2_read_metrics_v1();
+    const auto remaining=completion ? 0u : binding ? 3u : 1u;
+    assert(reads.process_requests==18-remaining && reads.quorum_transactions==22-remaining &&
+           reads.tiered_checks==17-remaining && reads.active_ready_reads==11-remaining);
     const auto cut=data.projection.applied_cut();
     assert(cut && cut->source.prefix.sequence==1 && data.projection.authority_generation()==1 &&
            !data.storage.queue_snapshot().completions && !owner.last_completion() &&
            !data.claims.pending() && data.state.reserved_lots({1,10,99})==4);
     const auto durable=snapshot();
     assert(durable.front().size()==2*ems::Gro2FrameV1{}.size() &&
-           durable.back().size()>cut->source.prefix.byte_size);
-    assert(ems::report_gro2_range_fault_v1(history.retirement,*history.manifest));
-    assert(snapshot()==durable && !data.storage.queue_snapshot().completions);
-    pause.store(false,std::memory_order_release);
-    // Wait for the revocation itself before polling, not just the fault bit.
-    assert(wait_for<bool>([&]() -> std::optional<bool> {
-      if (data.storage.queue_snapshot().completions==1) return true;
-      return {};
-    }));
-    assert(data.storage.faulted() && schedule.tick().status==Tick::Faulted);
+           (binding ? durable.back().size()==cut->source.prefix.byte_size :
+                      durable.back().size()>cut->source.prefix.byte_size));
+    const auto release=[&] {
+      assert(!data.storage.queue_snapshot().completions);
+      plan_pause.store(PlanPause::Off,std::memory_order_release);
+      pause.store(false,std::memory_order_release);
+      // Wait for the revocation itself before polling, not just the fault bit.
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        if (data.storage.queue_snapshot().completions==1) return true;
+        return {};
+      }));
+      assert(data.storage.faulted() && schedule.tick().status==Tick::Faulted);
+    };
+    const auto damage_unknown=[&] {
+      // The Unknown frame, outside the Ready record returned by Plan.
+      with_in_place_change(active,durable.front().size()-1,false,release);
+    };
+    switch (g_plan_fault) {
+      case PlanFault::Revocation:
+        assert(ems::report_gro2_range_fault_v1(history.retirement,*history.manifest));
+        assert(snapshot()==durable);
+        release();
+        break;
+      case PlanFault::Unknown:
+        damage_unknown();
+        break;
+      case PlanFault::Anchor: {
+        ems::reset_gro2_read_metrics_v1();
+        with_in_place_change(config.anchor_path,0,false,release);
+        const auto closing=ems::gro2_read_metrics_v1();
+        assert(closing.process_requests==1 && closing.quorum_transactions==1 &&
+               closing.tiered_checks==1 && closing.active_ready_reads==1);
+        break;
+      }
+      case PlanFault::AnchorAndUnknown:
+        with_in_place_change(config.anchor_path,0,false,damage_unknown);
+        break;
+    }
     const auto unresolved=owner.unresolved_current();
     assert(unresolved && unresolved->event.event_id==commands[0].event.event_id &&
            unresolved->stage==CausalSimulationStageV1::WaitTrade &&
@@ -4437,9 +4483,26 @@ void verify_tiered_fault_before_ingress_completion(
            data.state.reserved_lots({1,10,99})==4);
     data.storage.stop();
     gateway.stop();
-    assert(!data.claims.pending() && !gateway.try_poll() && snapshot()==durable);
+    assert(!data.claims.pending() && !gateway.try_poll());
+    auto after=snapshot();
+    if (binding) {
+      assert(after.back().size()>durable.back().size());
+      after.back().resize(durable.back().size()); // verify the raw suffix on reopen
+    }
+    assert(after==durable);
   }
-  assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement));
+  if (binding) {
+    const auto& genesis=config.binding.ingress_genesis;
+    execution::ExecutionIngressJournal reopened(config.ingress_path,genesis.stream,{},
+        execution::IngressOpenMode::RecoverExisting,genesis.file);
+    const auto raw=reopened.validated_unclassified_raw_cut();
+    assert(reopened.recovery_status()==execution::JournalRecoveryStatus::UnclassifiedRaw &&
+           raw && raw->sequence==2 && raw->event_id==702 && reopened.ledger().snapshot().empty());
+  }
+  // Anchor-only damage cannot grant a completion or quarantine a healthy
+  // GRO2 range. A simultaneous Unknown fault must remain latched after repair.
+  assert(ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement).has_value()==
+         (g_plan_fault==PlanFault::Anchor));
 }
 
 // Exercise the actual owner publication fence after the process has synced
@@ -5351,12 +5414,13 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  ready.completed!=zero && claim.owner_start!=zero &&
                  claim.owner_end!=zero && claim.published!=zero &&
                  claim.dequeued!=zero && claim.completed!=zero);
-          // Ordinary G2W5 pairs share only adjacent completion checks.
+          // Each fresh V3 fill retains two Plan reads on each side of commit.
           // Bootstrap and rotation deliberately perform extra observations.
           if (g_soak_quorum && g_soak_quorum->archive_window_ms && completed>1 &&
               !reads.manifest_commits && !reads.historical_ready_reads) {
-            assert(reads.process_requests==18 && reads.quorum_transactions==22);
-            assert(reads.quorum_phases[0].calls==18 &&
+            assert(reads.process_requests==16 && reads.quorum_transactions==20 &&
+                   reads.tiered_checks==17 && reads.active_ready_reads==11);
+            assert(reads.quorum_phases[0].calls==16 &&
                    reads.quorum_phases[1].calls==2 &&
                    reads.quorum_phases[2].calls==2 &&
                    reads.quorum_phases[3].calls==0);
@@ -8162,6 +8226,18 @@ int main(int argc,char** argv) {
     g_soak_active_segment_frames=ingress_fault ? 4 : 1;
     worker_economic_route_flow(ingress_fault ? WorkerFlow::OwnerTieredFaultBeforeIngressCompletion :
                                               WorkerFlow::OwnerProcessFaultBeforeGateway);
+    if (ingress_fault) {
+      for (const auto stage:{PlanPause::Binding,PlanPause::Resolution}) {
+        for (const auto fault:{PlanFault::Revocation,PlanFault::Unknown,
+                               PlanFault::AnchorAndUnknown,PlanFault::Anchor}) {
+          if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
+          g_soak_quorum->archive_window_ms=5000;
+          g_ingress_pause=stage;
+          g_plan_fault=fault;
+          worker_economic_route_flow(WorkerFlow::OwnerTieredFaultBeforeIngressCompletion);
+        }
+      }
+    }
     return 0;
   }
   if (mode=="owner-loop-soak") {

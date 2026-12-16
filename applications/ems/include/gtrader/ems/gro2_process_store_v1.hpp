@@ -37,6 +37,10 @@ public:
   [[nodiscard]] Gro2ReadyStatusV1 append_ready(const Gro2RecordV1& ready);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown_if_ready(const Gro2RecordV1& expected);
   [[nodiscard]] Gro2PlanStatusV1 read_plan(std::uint64_t id,Gro2RecordV1& ready) const;
+  // True only for a validated G2W5 Unknown with both frames in the
+  // selected active segment. This describes this read, never a future one.
+  [[nodiscard]] Gro2PlanStatusV1 read_plan(std::uint64_t id,Gro2RecordV1& ready,
+                                           bool& active_unknown) const;
   [[nodiscard]] std::optional<Gro2RecordV1> ready(std::uint64_t id) const;
   [[nodiscard]] std::optional<bool> unknown(std::uint64_t id) const;
   [[nodiscard]] std::optional<bool> has_ready_version(std::uint16_t version) const;

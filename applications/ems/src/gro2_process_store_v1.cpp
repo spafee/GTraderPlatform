@@ -394,6 +394,13 @@ struct detail::Gro2StorageWorkerV1 {
         const auto encoded=encode_gro2(ready);
         if (!encoded) return false;
         r.ready=*encoded;
+        if (window_ms && state==Plan::Unknown && wal->active_read_selected()) {
+          // Bind the scope of this exact Plan read into its checked reply.
+          const auto found=wal->entries_.find(q.key);
+          if (found==wal->entries_.end() || !found->second.unknown_offset) return false;
+          r.ready_offset=found->second.ready_offset;
+          r.unknown_offset=*found->second.unknown_offset;
+        }
         return true;
       }
       case Op::Version: {
@@ -559,6 +566,11 @@ bool advances(const Reply& before,const Reply& after,Op op) noexcept {
   } else if (op==Op::Plan) {
     if (after.status<static_cast<Word>(Plan::Missing) ||
         after.status>static_cast<Word>(Plan::Unknown)) return false;
+    if ((after.ready_offset || after.unknown_offset) &&
+        (!after.audit_expiry_ns || after.status!=static_cast<Word>(Plan::Unknown) ||
+         after.ready_offset<b.logical_base || after.ready_offset%frame_bytes ||
+         after.unknown_offset<=after.ready_offset || after.unknown_offset%frame_bytes ||
+         after.unknown_offset>=b.logical_base+b.active.byte_cut)) return false;
   } else if (after.status>(op==Op::Version ? 1U : 0U)) return false;
   return equal(a,b);
 }
@@ -764,6 +776,11 @@ Unknown Gro2ProcessStoreV1::append_unknown_if_ready(const Gro2RecordV1& expected
   return reply ? static_cast<Unknown>(reply->status) : Unknown::IoError;
 }
 Plan Gro2ProcessStoreV1::read_plan(Word id,Gro2RecordV1& ready) const {
+  bool active_unknown{};
+  return read_plan(id,ready,active_unknown);
+}
+Plan Gro2ProcessStoreV1::read_plan(Word id,Gro2RecordV1& ready,bool& active_unknown) const {
+  active_unknown=false;
   if (!client_) return Plan::Unavailable;
   const auto r=client_->call(Op::Plan,id);
   if (!r) return Plan::Unavailable;
@@ -772,6 +789,7 @@ Plan Gro2ProcessStoreV1::read_plan(Word id,Gro2RecordV1& ready) const {
   const auto decoded=record(r->ready,id,Gro2KindV1::Ready);
   if (!decoded) { client_->socket.reset(); return Plan::Unavailable; }
   ready=*decoded;
+  active_unknown=r->unknown_offset!=0;
   return status;
 }
 std::optional<Gro2RecordV1> Gro2ProcessStoreV1::ready(Word id) const {

@@ -470,6 +470,10 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       // Only the old cut loses a redundant entry read. The new cut must
       // still be checked after sync, on witness advance and at the reply.
       assert(reads.cut_store_bytes_returned==(tiered ? 6 : 7)*before+5*after);
+      auto observed=plan(99);
+      bool active=!(claim && tiered);
+      assert(store.read_plan(2,observed,active)==(claim ? Plan::Unknown : Plan::Ready));
+      assert(active==(claim && tiered) && observed.fields==plan(2).fields);
     }
   }
   for (const bool claim:{false,true}) {
@@ -556,7 +560,9 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       for (auto* store:{&baseline,&candidate}) {
         auto observed=plan(99);
         ems::reset_gro2_read_metrics_v1();
-        assert(store->read_plan(id,observed)==expected);
+        bool active=true;
+        assert(store->read_plan(id,observed,active)==expected);
+        assert(active==(store==&candidate && !archived && expected==Plan::Unknown));
         const auto reads=ems::gro2_read_metrics_v1();
         assert(reads.process_requests==1 && reads.quorum_transactions>0);
         assert((reads.archive_compare_bytes>0)==(store==&baseline || archived));

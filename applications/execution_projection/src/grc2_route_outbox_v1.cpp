@@ -193,7 +193,8 @@ Grc2RouteOutboxV1::Grc2RouteOutboxV1(
     const execution_flow::DurableIngressSourceRegistry& registry)
     :grc2_path_(std::move(grc2_path)),ingress_(ingress),anchor_(anchor),
      reference_(reference),decisions_(&decisions),manifest_(manifest),
-     registry_(registry),process_store_(std::move(process_store)) {}
+     registry_(registry),process_store_(std::move(process_store)),
+     recovery_source_sequence_(ingress.last_classified_sequence()) {}
 
 ems::Gro2PlanStatusV1 Grc2RouteOutboxV1::read_plan(
     std::uint64_t plan_id,ems::Gro2RecordV1& record) const {
@@ -817,7 +818,10 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     return std::nullopt;
   using PlanStatus=ems::Gro2PlanStatusV1;
   ems::Gro2RecordV1 ready;
-  if (read_plan(plan_id,ready)!=PlanStatus::Unknown) return std::nullopt;
+  bool active_unknown{};
+  const auto state=process_store_ ? process_store_->read_plan(plan_id,ready,active_unknown) :
+                                   read_plan(plan_id,ready);
+  if (state!=PlanStatus::Unknown) return std::nullopt;
   const bool promoted=ready.version==ems::kGro2PromotedProofVersion;
   const bool common=ready.version==ems::kGro2CommonPluginProofVersion;
   if (decisions_ && decisions_->requires_rollout() &&
@@ -1033,10 +1037,29 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
       f[42]!=trading_sim::grc2_path_hash_v1(candidate->path) ||
       f[43]!=trading_sim::grc2_path_hash_v1(reference.path))
     return std::nullopt;
-  if (unknown(plan_id)!=true ||
-      !ingress_.validates_complete_prefix_cut(source.prefix) ||
-      !anchor_.verifies_witnessed_ack(ack))
-    return std::nullopt;
+  // In the private process-backed V3 path there is no callback, write
+  // or handoff between these two full Plan reads. Keep all intervening
+  // source and anchor checks. Only the final matching Unknown may release
+  // this result. Candidate binding and committed resolution run separately.
+  const bool active_report=active_unknown && ready.version==3 && decisions_ &&
+      !live_candidates_ && !evidence && !witnessed_pending_fill && !recovery_history_ &&
+      report_sequence>recovery_source_sequence_ && record->sequence>anchor_.recovery_sequence();
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  using Pause=detail::Grc2PlanPauseV1;
+  if (active_report && detail::grc2_plan_pause.load(std::memory_order_acquire)==
+      (report_sequence>source.prefix.sequence ? Pause::Binding : Pause::Resolution)) {
+    detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+    while (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Entered)
+      std::this_thread::yield();
+  }
+#endif
+  const bool verified=(active_report ? process_store_->completion_link_current() :
+                                       unknown(plan_id)==true) &&
+      ingress_.validates_complete_prefix_cut(source.prefix) &&
+      anchor_.verifies_witnessed_ack(ack);
+  // An active report must still do its closing Plan on a failed cross-check.
+  // Otherwise concurrent WAL damage could escape range quarantine.
+  if (!verified && !active_report) return std::nullopt;
   if (common) {
     const auto after=read_common();
     if (!after || !same_common_evidence(*after,*common_evidence))
@@ -1070,7 +1093,7 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});
   } else {
     ems::Gro2RecordV1 current;
-    if (read_plan(plan_id,current)!=PlanStatus::Unknown ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown || !verified ||
         current.version!=ready.version || current.fields!=ready.fields)
       return std::nullopt;
   }
