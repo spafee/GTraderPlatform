@@ -363,8 +363,8 @@ struct detail::Gro2StorageWorkerV1 {
 
   bool retained(Reply& reply,const Gro2WalV1::ActiveRead* read=nullptr) {
     if (read) {
-      // Only a successful active Plan/Healthy reaches here. Its full WAL
-      // comparison was bracketed by two complete, selected cut reads.
+      // An active Plan, Healthy or committed append arrives with its full WAL
+      // comparison bracketed by two complete, selected cut reads.
       // No callback, mutation or other request intervenes before this reply.
       // Still read witness / manifest / witness and check both files last.
       if (!manifest.witness_matches(read->cut)) return false;
@@ -380,7 +380,7 @@ struct detail::Gro2StorageWorkerV1 {
     if (window_ms) reply.audit_expiry_ns=clock_ns(expires);
     return timely();
   }
-  bool execute(const Request& q,Reply& r) {
+  bool execute(const Request& q,Reply& r,Gro2WalV1::ActiveAppend* closing) {
     switch (static_cast<Op>(q.operation)) {
       case Op::Healthy: return wal->healthy();
       case Op::Retained: return true; // retained() runs before sending any reply
@@ -425,14 +425,14 @@ struct detail::Gro2StorageWorkerV1 {
       case Op::Ready: {
         const auto ready=record(q.frame,q.key,Gro2KindV1::Ready);
         if (!ready) return false;
-        const auto result=wal->append_ready(*ready);
+        const auto result=wal->append_ready_impl(*ready,closing);
         r.status=static_cast<Word>(result);
         return result!=Ready::IoError && result!=Ready::Unavailable;
       }
       case Op::Unknown: {
         const auto ready=record(q.frame,q.key,Gro2KindV1::Ready);
         if (!ready) return false;
-        const auto result=wal->append_unknown_if_ready(*ready);
+        const auto result=wal->append_unknown_impl(q.key,&*ready,closing);
         r.status=static_cast<Word>(result);
         return result!=Unknown::IoError;
       }
@@ -487,7 +487,10 @@ struct detail::Gro2StorageWorkerV1 {
           return false;
         }
       }
-      if (!execute(request,result)) return false;
+      std::optional<Gro2WalV1::ActiveAppend> closing;
+      if (window_ms && (op==Op::Ready || op==Op::Unknown) && wal->active_read_selected())
+        closing.emplace(Gro2WalV1::ActiveAppend{*store,generation,observation});
+      if (!execute(request,result,closing ? &*closing : nullptr)) return false;
       if (window_ms) {
         if (!timely()) return false;
         if (op==Op::Rotate) {
@@ -501,6 +504,10 @@ struct detail::Gro2StorageWorkerV1 {
           (op==Op::Unknown && result.status==static_cast<Word>(Unknown::Appended));
       if (guarded && mutation && !appended &&
           (!manifest.quorum_current() || !wal->healthy())) return false;
+      if (closing && appended && !observation) {
+        wal->quarantine_archive();
+        return false;
+      }
       if (!retained(result,observation ? &*observation : nullptr)) {
         if (observation) wal->quarantine_archive();
         return false;

@@ -35,7 +35,7 @@ using Unknown=ems::Gro2UnknownStatusV1;
 // injected descriptors or production protocol changes are needed. Each
 // marker is consumed exactly once by the worker reading that particular file.
 bool storage_child{};
-bool witness_synced{};
+int synced_witness=-1;
 using Marker=std::array<char,160>;
 Marker fault_marker(pid_t worker,const struct stat& info,const char* operation) {
   Marker path{};
@@ -97,17 +97,21 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
       static unsigned witness_reads{};
       static bool after_wal{};
       const auto worker=::getpid();
-      if (::unlink(fault_marker(worker,info,"retouch").data())==0) retouch=fd;
+      if (::unlink(fault_marker(worker,info,"retouch").data())==0 ||
+          (synced_witness>=0 && ::unlink(fault_marker(worker,info,"post-retouch").data())==0))
+        retouch=fd;
       const auto closing=fault_marker(worker,info,"closing");
-      if (retouch>=0 && ::access(closing.data(),F_OK)==0 && ++witness_reads==2) {
+      if (retouch>=0 && (fd==synced_witness || ::access(closing.data(),F_OK)==0) &&
+          ++witness_reads==2) {
         const struct timespec stamps[2]{{0,UTIME_OMIT},{1,0}};
-        assert(::futimens(retouch,stamps)==0 && ::unlink(closing.data())==0);
+        assert(::futimens(retouch,stamps)==0 &&
+               (fd==synced_witness || ::unlink(closing.data())==0));
         retouch=-1;
       }
       if (::unlink(fault_marker(worker,info,"wal-read").data())==0) after_wal=true;
       const auto marker=fault_marker(worker,info,after_wal ? "after-wal" :
-          witness_synced ? "late-pread" : "pread");
-      if (remaining==1 && witness_synced && ::access(marker.data(),F_OK)==0) {
+          synced_witness>=0 ? "late-pread" : "pread");
+      if (remaining==1 && synced_witness>=0 && ::access(marker.data(),F_OK)==0) {
         // The worker resets counters at request entry. Before consuming the
         // marker require prepare, commit and a fresh read-back, in that order.
         // This ends sampling only on the terminal injected failure.
@@ -148,8 +152,9 @@ extern "C" int fsync(int fd) {
   const int result=sync_file(fd);
   const int saved=errno;
   if (storage_child && result==0 &&
-      ::unlink(fault_marker(::getpid(),info,"arm").data())==0)
-    witness_synced=true;
+      ::unlink(fault_marker(::getpid(),info,"arm").data())==0) {
+    synced_witness=fd;
+  }
   if (storage_child && result==0 &&
       ::unlink(fault_marker(::getpid(),info,"drop-reply").data())==0)
     ::_exit(83);
@@ -442,6 +447,28 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
     assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
     return publish(root/name,config);
   };
+  // The closing check must retain custody through the reply, including
+  // the manifest read after the last full post-commit WAL and cut reads.
+  for (const bool claim:{false,true}) {
+    for (const bool cut:{false,true}) {
+      for (const bool stamp:{false,true}) {
+        const auto name=std::string(claim ? "unknown-" : "ready-")+
+            (cut ? "cut-" : "wal-")+(stamp ? "post-stamp" : "post-read");
+        const auto f=fresh(name.c_str(),5000);
+        {
+          Store store(f.retirement,f.receipt);
+          assert(store.healthy());
+          if (claim) assert(store.append_ready(plan(2))==Ready::Appended);
+          Fault fault(store.process_id(),cut ? f.receipt.initial.path : f.active(0),
+                      stamp ? "post-retouch" : "late-pread",f.receipt.witness->path);
+          if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::IoError);
+          else assert(store.append_ready(plan(2))==Ready::IoError);
+          assert(fault.consumed() && !store.healthy() && !store.retained());
+        }
+        assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+      }
+    }
+  }
   // Both appends must retain three WAL observations and all quorum phases.
   // Compare active G2W5 with the full policy and an archived dependency.
   for (const bool tiered:{false,true}) {
@@ -467,9 +494,9 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       if (tiered) assert(reads.tiered_checks==3 && !reads.archive_compare_bytes &&
                          reads.witness_checks==16);
       else assert(!reads.tiered_checks && reads.archive_compare_bytes);
-      // Only the old cut loses a redundant entry read. The new cut must
-      // still be checked after sync, on witness advance and at the reply.
-      assert(reads.cut_store_bytes_returned==(tiered ? 6 : 7)*before+5*after);
+      // New cut: after sync, at witness advance, and on both sides
+      // of the final WAL comparison. Full verification modes are unchanged.
+      assert(reads.cut_store_bytes_returned==(tiered ? 6 : 7)*before+(tiered ? 4 : 5)*after);
       auto observed=plan(99);
       bool active=!(claim && tiered);
       assert(store.read_plan(2,observed,active)==(claim ? Plan::Unknown : Plan::Ready));

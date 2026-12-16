@@ -273,14 +273,18 @@ class Gro2WalV1 {
   [[nodiscard]] std::uint64_t logical_base() const noexcept;
   [[nodiscard]] bool segment_full() const noexcept;
   [[nodiscard]] std::optional<Gro2ContinuationCutV1> continuation_cut_image() const noexcept;
+  struct ActiveAppend;
   // The caller has just synced and verified the bytes in journal_bytes_.
-  [[nodiscard]] bool retain_current_cut() noexcept;
+  [[nodiscard]] bool retain_current_cut(ActiveAppend* closing=nullptr) noexcept;
+  [[nodiscard]] Gro2ReadyStatusV1 append_ready_impl(
+      const Gro2RecordV1& record,ActiveAppend* closing);
   [[nodiscard]] static bool index_recovered_record(const Gro2RecordV1& record,
       std::uint64_t offset,std::map<std::uint64_t,Entry>& entries,
       std::vector<std::uint64_t>& ready_risk_tokens);
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown_impl(
-      std::uint64_t plan_id,const Gro2RecordV1* expected);
+      std::uint64_t plan_id,const Gro2RecordV1* expected,ActiveAppend* closing=nullptr);
   void recover(const Gro2ContinuationCutV1* cutoff=nullptr,RotationIndex* index=nullptr);
+  [[nodiscard]] bool writer_context_current() const noexcept;
   [[nodiscard]] bool observation_allowed() const noexcept;
   [[nodiscard]] std::optional<Gro2RecordV1> verified_frame_at(std::uint64_t offset) const;
   [[nodiscard]] Gro2PlanStatusV1 read_plan_status(std::uint64_t plan_id,
@@ -331,6 +335,12 @@ class Gro2WalV1 {
     Gro2ContinuationCutV1 cut{};
     struct stat wal{},store{};
     [[nodiscard]] bool matches(const ActiveRead& other) const noexcept;
+  };
+  // Borrow the serialized worker's reply slot for one append only.
+  struct ActiveAppend {
+    const Gro2ContinuationCutStoreV1& store;
+    std::uint64_t generation;
+    std::optional<ActiveRead>& observation;
   };
   [[nodiscard]] bool active_read_selected() const noexcept;
   [[nodiscard]] std::optional<ActiveRead> active_read_custody(

@@ -1251,11 +1251,14 @@ Gro2WalV1::Gro2WalV1(Gro2ContinuationWriterV1 continuation,
 Gro2WalV1::~Gro2WalV1() {
   if (descriptor_>=0) ::close(descriptor_);
 }
-bool Gro2WalV1::path_identity_matches() const noexcept {
+bool Gro2WalV1::writer_context_current() const noexcept {
   if (continuation_ &&
       (runtime::HotPathIoScopeV1::active() || !continuation_->lease.owns_writer_lock()))
     return false;
-  return owner_pid_==::getpid() && same_file(descriptor_,path_);
+  return owner_pid_==::getpid();
+}
+bool Gro2WalV1::path_identity_matches() const noexcept {
+  return writer_context_current() && same_file(descriptor_,path_);
 }
 std::uint64_t Gro2WalV1::logical_base() const noexcept {
   return continuation_ ? continuation_->base : 0;
@@ -1311,12 +1314,20 @@ std::optional<Gro2ContinuationCutV1> Gro2WalV1::continuation_cut_image() const n
   return cutoff;
 }
 
-bool Gro2WalV1::retain_current_cut() noexcept {
+bool Gro2WalV1::retain_current_cut(ActiveAppend* closing) noexcept {
   try {
     if (retain_cut_) {
       const auto cutoff=continuation_cut_image();
       if (cutoff && (!witness_ || witness_->retained()) && retain_cut_(*cutoff) &&
-          (!witness_ || witness_->retain(*cutoff)) && healthy()) return true;
+          (!witness_ || witness_->retain(*cutoff))) {
+        // Start custody only after all writes, callbacks, witness advance and
+        // quorum read-back. The following full WAL check reads the new cut
+        // on both sides. The worker must close custody before replying.
+        if (closing)
+          closing->observation=active_read_custody(closing->store,closing->generation);
+        if (closing && !closing->observation) quarantine_archive();
+        else if (healthy()) return true;
+      }
     }
   } catch (...) {
     // No storage acknowledgement escapes a failed retention callback.
@@ -1968,7 +1979,10 @@ std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
   if (!continuation_ || !continuation_->audited || !witness_ ||
       generation!=continuation_->sealed.size() || status_!=Gro2WalStatusV1::Ready ||
       store.failed_ || !store.lifetime_ || store.owner_pid_!=owner_pid_ ||
-      !path_identity_matches()) return std::nullopt;
+      !writer_context_current()) return std::nullopt;
+  // Keep the separate source lease above. For the active WAL, capture
+  // below already checks the descriptor and name against the expected
+  // inode, length and timestamps at each end of this observation.
   const auto expected=continuation_cut_image();
   if (!expected || !same_cut(*expected,store.latest_)) return std::nullopt;
   ActiveRead stamp{generation,*expected};
@@ -3219,6 +3233,10 @@ bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
   return true;
 }
 Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
+  return append_ready_impl(input,nullptr);
+}
+Gro2ReadyStatusV1 Gro2WalV1::append_ready_impl(
+    const Gro2RecordV1& input,ActiveAppend* closing) {
   const auto record=input; // Bind the index to the encoded value across I/O callbacks.
   using Status=Gro2ReadyStatusV1;
   if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
@@ -3257,7 +3275,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready(const Gro2RecordV1& input) {
     fail_append();
     return Gro2ReadyStatusV1::IoError;
   }
-  if (retain_cut_ && !retain_current_cut()) return Status::IoError;
+  if (retain_cut_ && !retain_current_cut(closing)) return Status::IoError;
   return Gro2ReadyStatusV1::Appended;
 }
 Gro2UnknownStatusV1 Gro2WalV1::append_unknown(std::uint64_t plan_id) {
@@ -3268,7 +3286,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_if_ready(const Gro2RecordV1& expec
   return append_unknown_impl(ready.fields[0],&ready);
 }
 Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
-    std::uint64_t plan_id,const Gro2RecordV1* expected) {
+    std::uint64_t plan_id,const Gro2RecordV1* expected,ActiveAppend* closing) {
   using Status=Gro2UnknownStatusV1;
   if (continuation_ && !continuation_->retirement.snapshot.witness_path.empty() &&
       (!witness_ || !witness_->append_entry(active_read_selected()))) return Status::Unavailable;
@@ -3301,7 +3319,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
     fail_append();
     return Gro2UnknownStatusV1::IoError;
   }
-  if (retain_cut_ && !retain_current_cut()) return Status::IoError;
+  if (retain_cut_ && !retain_current_cut(closing)) return Status::IoError;
   // Without a retention callback the final byte check preceded index
   // publication. Recheck after insertion before attesting the new state.
   if (expected && !retain_cut_ && !healthy()) return Status::Unavailable;
