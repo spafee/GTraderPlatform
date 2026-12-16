@@ -28,6 +28,9 @@ public:
   // Only a final guard under the publication fence after a fresh Plan reply.
   // A disconnected or expired audit denies handoff. This grants no authority.
   [[nodiscard]] bool publication_current() const noexcept;
+  // Negative guard at the end of one uninterrupted G2W5 response.
+  // Cannot replace the response, authorize an operation or span a pause.
+  [[nodiscard]] bool completion_link_current() const noexcept;
   [[nodiscard]] std::size_t generation() const noexcept;
   [[nodiscard]] pid_t process_id() const noexcept;
   [[nodiscard]] bool rotate();

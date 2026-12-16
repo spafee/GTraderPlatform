@@ -361,10 +361,21 @@ struct detail::Gro2StorageWorkerV1 {
     return true;
   }
 
-  bool retained(Reply& reply) {
-    const auto latest=store->latest();
-    if (!latest || !manifest.witness_matches(*latest)) return false;
-    reply.cut=*latest;
+  bool retained(Reply& reply,const Gro2WalV1::ActiveRead* read=nullptr) {
+    if (read) {
+      // Only a successful active Plan/Healthy reaches here. Its full WAL
+      // comparison was bracketed by two complete, selected cut reads.
+      // No callback, mutation or other request intervenes before this reply.
+      // Still read witness / manifest / witness and check both files last.
+      if (!manifest.witness_matches(read->cut)) return false;
+      const auto final=wal->active_read_custody(*store,generation);
+      if (!final || !read->matches(*final)) return false;
+      reply.cut=read->cut;
+    } else {
+      const auto latest=store->latest();
+      if (!latest || !manifest.witness_matches(*latest)) return false;
+      reply.cut=*latest;
+    }
     reply.generation=generation;
     if (window_ms) reply.audit_expiry_ns=clock_ns(expires);
     return timely();
@@ -461,6 +472,14 @@ struct detail::Gro2StorageWorkerV1 {
       const bool eligible=op==Op::Healthy || op==Op::Plan || op==Op::Ready || op==Op::Unknown;
       if (window_ms && (!timely() ||
           !wal->select_archive_check(generation,request.key,eligible))) return false;
+      std::optional<Gro2WalV1::ActiveRead> observation;
+      if (window_ms && (op==Op::Plan || op==Op::Healthy) && wal->active_read_selected()) {
+        observation=wal->active_read_custody(*store,generation);
+        if (!observation) {
+          wal->quarantine_archive();
+          return false;
+        }
+      }
       if (!execute(request,result)) return false;
       if (window_ms) {
         if (!timely()) return false;
@@ -475,7 +494,11 @@ struct detail::Gro2StorageWorkerV1 {
           (op==Op::Unknown && result.status==static_cast<Word>(Unknown::Appended));
       if (guarded && mutation && !appended &&
           (!manifest.quorum_current() || !wal->healthy())) return false;
-      if (!retained(result) || !owned()) return false;
+      if (!retained(result,observation ? &*observation : nullptr)) {
+        if (observation) wal->quarantine_archive();
+        return false;
+      }
+      if (!owned()) return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
       result.reads=gro2_read_metrics_v1();
       result.writes=gro2_write_metrics_v1();
@@ -710,6 +733,11 @@ bool Gro2ProcessStoreV1::publication_current() const noexcept {
   if (client_->socket.value<0 || runtime::HotPathIoScopeV1::active()) return false;
   pollfd state{client_->socket.value,POLLIN,0};
   return ::poll(&state,1,0)==0 && client_->within_window(client_->last);
+}
+bool Gro2ProcessStoreV1::completion_link_current() const noexcept {
+  return client_ && client_->window_ms && client_->owner==::getpid() &&
+         !runtime::HotPathIoScopeV1::active() && client_->socket.value>=0 &&
+         client_->current(Clock::now()+timeout) && publication_current();
 }
 bool Gro2ProcessStoreV1::retained() const noexcept {
   return client_ && client_->call(Op::Retained).has_value();

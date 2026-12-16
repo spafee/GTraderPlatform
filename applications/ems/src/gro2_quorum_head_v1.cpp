@@ -101,7 +101,7 @@ bool Gro2QuorumHeadV1::check() const noexcept {
 }
 
 std::optional<Gro2QuorumHeadV1::Reply> Gro2QuorumHeadV1::transact(
-    const Request& request) {
+    const Request& request,[[maybe_unused]] Phase phase) {
   if (!check()) return std::nullopt;
   valid_=false;
   ++transactions_;
@@ -110,7 +110,7 @@ std::optional<Gro2QuorumHeadV1::Reply> Gro2QuorumHeadV1::transact(
 #endif
   auto reply=transport_->transact(request);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-  account_gro2_quorum_transport_v1(std::chrono::duration_cast<std::chrono::nanoseconds>(
+  account_gro2_quorum_transport_v1(phase,std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now()-start).count());
 #endif
   if (!reply || reply->cluster_id!=config_.cluster_id || !reply->revision ||
@@ -198,7 +198,8 @@ bool Gro2QuorumHeadV1::replace(std::string value) {
   const auto reply=transact({{{Target::CreateRevision,key_,creation_,{}},
       {Target::Version,key_,version_,{}},{Target::Value,key_,0,state_},
       {Target::Version,key_+"/fault",0,{}}},
-      {{Kind::Put,key_,value}},{{Kind::Get,key_,{}}}});
+      {{Kind::Put,key_,value}},{{Kind::Get,key_,{}}}},
+      writer_ ? Phase::Prepare : Phase::Other);
   if (!reply) return false;
   ++version_;
   modified_=reply->revision;
@@ -220,7 +221,7 @@ bool Gro2QuorumHeadV1::current() noexcept try {
 #endif
     const auto reply=transport_->range(request);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-    account_gro2_quorum_transport_v1(std::chrono::duration_cast<std::chrono::nanoseconds>(
+    account_gro2_quorum_transport_v1(Phase::Observe,std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-start).count());
 #endif
     if (!reply || reply->cluster_id!=config_.cluster_id || reply->revision<revision_ ||
@@ -234,7 +235,7 @@ bool Gro2QuorumHeadV1::current() noexcept try {
     return true;
   }
   const auto reply=transact({{{Target::Version,key_+"/fault",0,{}}},
-      {{Kind::Get,key_,{}}},{{Kind::Get,key_,{}}}});
+      {{Kind::Get,key_,{}}},{{Kind::Get,key_,{}}}},Phase::Observe);
   if (!reply) return false;
   const auto& record=*reply->results[0].record;
   valid_=record.value==state_ && record.version==version_ &&
@@ -288,7 +289,7 @@ bool Gro2QuorumHeadV1::commit(Change change,const Image& previous,const Image& n
       {Target::Version,key_,version_,{}},{Target::Value,key_,0,state_},
       {Target::Version,key_+"/fault",0,{}},{Target::Version,entry,0,{}}},
       {{Kind::Put,entry,state_+bytes(next)},{Kind::Put,key_,updated}},
-      {{Kind::Get,key_,{}}}});
+      {{Kind::Get,key_,{}}}},Phase::Commit);
   if (!reply) return false;
   ++version_;
   modified_=reply->revision;

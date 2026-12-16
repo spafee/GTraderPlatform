@@ -183,16 +183,25 @@ class OfferWindowTest(unittest.TestCase):
                 gro2_quorum_lab.parse_args(argv + ["--tiered"])
             self.assertIn("--tiered requires --soak", errors.getvalue())
             # Exercise the lab's actual arguments without starting an etcd member.
-            cluster = SimpleNamespace(clients=["http://127.0.0.1:1234"], cluster=17,
-                                      root=Path(out), env={}, health=lambda: None)
+            cluster = gro2_quorum_lab.Cluster.__new__(gro2_quorum_lab.Cluster)
+            cluster.clients = ["http://127.0.0.1:1234", "http://127.0.0.1:2345", "http://127.0.0.1:3456"]
+            cluster.cluster, cluster.ids, cluster.election = 17, [12, 13, 14], (13, 8)
+            cluster.root, cluster.env, cluster.health = Path(out), {}, mock.Mock()
             for extra, expected in (([], "packed-varied-quorum"), (["--tiered"], "packed-varied-tiered")):
                 args = gro2_quorum_lab.parse_args(argv + ["--soak", *extra])
-                with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run:
+                with (mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=1)) as run,
+                      mock.patch("sys.stdout", new_callable=io.StringIO) as stdout):
                     self.assertEqual(gro2_quorum_lab.Cluster.run(cluster, args), 1)
+                run.assert_called_once()
+                logs = [json.loads(row) for row in stdout.getvalue().splitlines()]
+                self.assertEqual([(row["phase"], row["member_id"], row["leader"], row["role"])
+                                  for row in logs if row["event"] == "soak_endpoint"],
+                                 [("start", "12", "13", "follower"), ("end", "12", "13", "follower")])
                 command = run.call_args.args[0]
                 self.assertIn("--require-on-time", command)
                 for key, value in (("--history-format", expected), ("--require-rolling-pps", "20"),
-                                   ("--quorum-port", "1234"), ("--quorum-cluster-id", "17")):
+                                   ("--quorum-port", "1234"), ("--quorum-cluster-id", "17"),
+                                   ("--output-dir", str(Path(out)/"soak"))):
                     self.assertEqual(command[command.index(key)+1], value)
 
     def test_checks_long_trial_and_floor_before_launching_either_process(self):
@@ -241,7 +250,154 @@ class OfferWindowTest(unittest.TestCase):
                                  completed)
 
 
+class QuorumEndpointTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.argv = ["--etcd-dir", tmp.name, "--build", tmp.name, "--output-dir", tmp.name,
+                     "--compare-endpoints"]
+        self.cluster = c = gro2_quorum_lab.Cluster.__new__(gro2_quorum_lab.Cluster)
+        c.clients = [f"http://127.0.0.1:{port}" for port in (1111, 2222, 3333)]
+        c.cluster = c.ids = None
+        c.root, c.env = Path(tmp.name), {}
+        c.procs = [mock.Mock(**{"poll.return_value": None}) for _ in c.clients]
+        self.nodes = [{"Endpoint": url, "Status": {"leader": 13, "raftTerm": 8,
+                       "header": {"member_id": 12+i, "cluster_id": 17, "raft_term": 8}}}
+                      for i, url in enumerate(c.clients)]
+        self.failed = False
+
+        def ctl(urls, command, kind):
+            self.assertEqual((urls, command), (c.clients, "endpoint"))
+            return SimpleNamespace(returncode=int(self.failed), stderr="unavailable",
+                                   stdout=json.dumps(self.nodes[::-1]) if kind == "status" else "")
+
+        c.ctl = mock.Mock(side_effect=ctl)
+
+    def compare(self, launch):
+        args = gro2_quorum_lab.parse_args(self.argv + ["--soak", "--tiered", "--durations", "2", "5"])
+        with (mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+              mock.patch.object(subprocess, "run", side_effect=launch)):
+            self.cluster.health()
+            code = self.cluster.run(args)
+        return code, [json.loads(row) for row in output.getvalue().splitlines()]
+
+    def test_diagnostic_requires_soak(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit):
+            gro2_quorum_lab.parse_args(self.argv)
+        self.assertIn("--compare-endpoints requires --soak", errors.getvalue())
+
+    def test_faults_include_the_final_ingress_check_on_the_original_endpoint(self):
+        args = gro2_quorum_lab.parse_args(self.argv[:-1])
+        with (mock.patch("sys.stdout", new_callable=io.StringIO),
+              mock.patch.object(self.cluster, "check_outage"),
+              mock.patch.object(subprocess, "run") as run):
+            self.cluster.health()
+            self.assertEqual(self.cluster.run(args), 0)
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list],
+                         [[probe, "1111", "17"] for probe in ("--quorum-faults",
+                             "owner-loop-quorum-fault-before-gateway",
+                             "owner-loop-tiered-fault-before-gateway",
+                             "owner-loop-tiered-fault-before-ingress-completion")])
+        self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+
+    def test_same_cluster_abba_uses_distinct_outputs_and_retains_gate_failure(self):
+        paths = []
+
+        def launch(cmd, **kwargs):
+            arg = lambda flag: cmd[cmd.index(flag)+1]
+            path = Path(arg("--output-dir"))
+            self.assertEqual(path.parent, self.cluster.root)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(list(path.iterdir()), [])
+            paths.append(path.name)
+            self.assertEqual(arg("--history-format"), "packed-varied-tiered")
+            self.assertIn("--require-on-time", cmd)
+            self.assertEqual(arg("--require-rolling-pps"), "20")
+            self.assertEqual(arg("--quorum-cluster-id"), "17")
+            self.assertEqual(arg("--quorum-port"), ("2222", "1111", "1111", "2222")[len(paths)-1])
+            miss = len(paths) == 2
+            trials = [dict(duration_seconds=d, gro2_quorum_cluster_id="17",
+                           gro2_quorum_endpoint="127.0.0.1:"+arg("--quorum-port"),
+                           completed_in_offer_window=20*d, rolling_min_1s=19 if miss else 20)
+                      for d in (2, 5)]
+            (path/"persistent-soak-report.json").write_text(json.dumps(dict(
+                trials=trials, require_on_time=True, require_rolling_pps=20)), encoding="utf-8")
+            return SimpleNamespace(returncode=int(miss))
+
+        code, logs = self.compare(launch)
+        self.assertEqual(code, 1)
+        self.assertEqual(paths, ["soak-1-leader", "soak-2-follower", "soak-3-follower", "soak-4-leader"])
+        events = [r for r in logs if r["event"] == "soak_endpoint"]
+        self.assertEqual([r["phase"] for r in events], ["start", "end"]*4)
+        self.assertEqual([r["member_id"] for r in events], ["13"]*2+["12"]*4+["13"]*2)
+        self.assertTrue(all(r["leader"] == "13" and r["raft_term"] == "8" for r in events))
+        self.assertEqual([r["exit_code"] for r in events[1::2]], [0, 1, 0, 0])
+
+    def test_changed_leader_term_identity_or_failed_probe_stops_without_retry(self):
+        for fault in ("leader", "term", "member", "health", "missing-report", "partial-report"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as out:
+                self.cluster.root = Path(out)
+                self.failed = False
+                for i, node in enumerate(self.nodes):
+                    node["Status"].update(leader=13, raftTerm=8,
+                        header={"member_id": 12+i, "cluster_id": 17, "raft_term": 8})
+
+                def launch(cmd, **kwargs):
+                    if fault == "health":
+                        self.failed = True
+                    if fault == "member":
+                        self.nodes[0]["Status"]["header"]["member_id"] = 19
+                    if fault == "partial-report":
+                        path = Path(cmd[cmd.index("--output-dir")+1])
+                        trial = dict(gro2_quorum_endpoint="127.0.0.1:2222", gro2_quorum_cluster_id="17")
+                        rows = [dict(trial, duration_seconds=2, completed_in_offer_window=40, rolling_min_1s=19),
+                                dict(trial, duration_seconds=5)]
+                        (path/"persistent-soak-report.json").write_text(json.dumps(dict(
+                            trials=rows, require_on_time=True, require_rolling_pps=20)), encoding="utf-8")
+                    for node in self.nodes:
+                        if fault == "leader":
+                            node["Status"]["leader"] = 12
+                        if fault == "term":
+                            node["Status"]["raftTerm"] = node["Status"]["header"]["raft_term"] = 9
+                    return SimpleNamespace(returncode=1)
+
+                run = mock.Mock(side_effect=launch)
+                with mock.patch.object(gro2_quorum_lab.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(RuntimeError, {
+                            "health": "unavailable", "member": "identity", "missing-report": "report",
+                            "partial-report": "report",
+                            }.get(fault, "election")):
+                        self.compare(run)
+                    sleep.assert_not_called()
+                run.assert_called_once()
+
+
 class HistoryLayersTest(unittest.TestCase):
+    def test_quorum_phase_attribution_does_not_add_nested_clocks(self):
+        summary = gro2_persistent_soak.quorum_phase_summary
+        legacy = dict(gro2_quorum_transactions=22, gro2_quorum_ns=270)
+        self.assertIsNone(summary([legacy], True))
+        sample = dict(legacy, gro2_observe_calls=18, gro2_observe_ns=180,
+                      gro2_prepare_calls=2, gro2_prepare_ns=40,
+                      gro2_commit_calls=2, gro2_commit_ns=50,
+                      gro2_other_calls=0, gro2_other_ns=0)
+        rotated = dict(sample, gro2_other_calls=2, gro2_other_ns=30,
+                       gro2_quorum_transactions=24, gro2_quorum_ns=300)
+        stats = summary([sample, rotated], True)
+        self.assertEqual(stats["observe"]["calls"], 36)
+        self.assertEqual(stats["other"]["total_ns"], 30)
+        self.assertEqual(stats["commit"]["mean_ns_per_call"], 25)
+        self.assertEqual(stats["other"]["p99_ns_per_pair"], 30)
+        self.assertIsNone(summary([dict.fromkeys(sample, 0)], False))
+        for bad in (legacy, dict(sample, gro2_observe_calls=17),
+                    dict(sample, gro2_prepare_ns=42), dict(sample, gro2_other_calls=False),
+                    dict(sample, gro2_commit_ns=-1), dict(sample, gro2_prepare_calls=0),
+                    dict(sample, gro2_observe_ns=180.0)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                summary([sample, bad], True)
+        with self.assertRaises(RuntimeError):
+            summary([sample], False)
+
     def test_tiered_checks_separate_idle_audits_from_fresh_history_reads(self):
         check = gro2_persistent_soak.validate_archive_reads
         active = dict.fromkeys(gro2_persistent_soak.LAYER_KEYS, 0)

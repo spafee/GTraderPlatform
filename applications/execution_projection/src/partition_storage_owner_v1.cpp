@@ -1874,6 +1874,13 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           if (!current) faulted_.store(true,std::memory_order_release);
           return current;
         }};
+    // Only the serialized historical adapter can finish directly from a
+    // verified reply. No live proof, correction, callback or gateway claim
+    // can share this observation. Keep all other storage modes unchanged.
+    const bool tiered_completion=process_backend &&
+        config_.route->continuation->retirement.snapshot.quorum.archive_window_ms &&
+        route_outbox && route_outbox->process_store_ && !route_outbox->live_candidates_ &&
+        correction_authority_files.empty() && !verify_fill && !apply_fill;
     const auto refresh_correction_prefixes=[&](
         std::optional<risk::CorrectionJournalPrefixV1> new_prefix) {
       if (durable_corrections.empty()) return true;
@@ -2041,6 +2048,8 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       done.kind=request.kind;
       done.request_id=request.id;
       done.authority_generation=request.authority_generation;
+      // Request-local only. Never carry authority into the next command.
+      bool observed_completion=false;
       const bool route_read=routing && route_outbox && request.route_permit && config_.route;
       if (!(route_read ? before_route_read() : correction_authority_current())) {
         done.status=PartitionStorageCompletionStatusV1::Unavailable;
@@ -2114,6 +2123,10 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
                     request.live_candidate ? &*request.live_candidate : nullptr);
           };
           auto result=enqueue();
+          // Appended includes a fresh post-commit quorum read followed by
+          // complete active WAL, cut and witness validation. Replay and
+          // rotation still take the separate completion path.
+          observed_completion=tiered_completion && result==ems::Gro2ReadyStatusV1::Appended;
           if (result==ems::Gro2ReadyStatusV1::SegmentFull && can_rotate)
             result=rotate_route() ? enqueue() : ems::Gro2ReadyStatusV1::IoError;
           done.status=result==ems::Gro2ReadyStatusV1::Appended ||
@@ -2282,6 +2295,12 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           if (resolved.status==ResolveStatusV1::Resolved &&
               resolved.event) {
             done.resolved=*resolved.event;
+            // For a process-owned economic report, the resolver ends in a
+            // fresh Unknown Plan check after external evidence. Matching
+            // the trade and constructing the completion are value-only.
+            observed_completion=tiered_completion && ingress_done.economic &&
+                done.status==PartitionStorageCompletionStatusV1::IngressApplied &&
+                done.resolved->trade_.has_value();
           } else {
             done.status=PartitionStorageCompletionStatusV1::Unavailable;
             faulted_.store(true,std::memory_order_release);
@@ -2291,12 +2310,18 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       if ((request.kind==PartitionStorageRequestKindV1::EconomicIngress ||
            request.kind==PartitionStorageRequestKindV1::CorrectionIngress) &&
           done.resolved && config_.hooks.pause_after_ingress_resolution) {
+        // Sample before notifying the injector. It may finish changing
+        // authority and release the pause before our first loop test.
+        if (config_.hooks.pause_after_ingress_resolution->load(std::memory_order_acquire))
+          observed_completion=false;
         if (config_.hooks.ingress_resolution_entered)
           config_.hooks.ingress_resolution_entered->store(
               true,std::memory_order_release);
         while (config_.hooks.pause_after_ingress_resolution->load(
-                   std::memory_order_acquire))
+                   std::memory_order_acquire)) {
+          observed_completion=false;
           std::this_thread::yield();
+        }
       }
       using Completion=PartitionStorageCompletionStatusV1;
       const bool route_observed=done.status==Completion::RouteReady ||
@@ -2304,10 +2329,17 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
       const bool routed_completion=route_observed ||
           (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
            done.status==Completion::IngressApplied);
+      const auto completion_current=[&] {
+        if (!observed_completion)
+          return correction_authority_current(process_backend && routed_completion);
+        return routed_completion && before_route_read() &&
+            route_outbox->candidate_source_active() &&
+            route_outbox->process_store_->completion_link_current();
+      };
       if ((done.status==Completion::IngressApplied ||
            done.status==Completion::IngressNoEconomic ||
            done.status==Completion::IngressReplay || route_observed) &&
-          (!correction_authority_current(process_backend && routed_completion) ||
+          (!completion_current() ||
            (request.kind==PartitionStorageRequestKindV1::EconomicIngress &&
             done.status==Completion::IngressApplied && verify_fill &&
             (!done.resolved || !done.resolved->trade_ ||

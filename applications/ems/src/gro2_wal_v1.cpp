@@ -74,6 +74,11 @@ std::atomic<std::uint64_t> gro2_write_measurement_errors{};
 std::atomic<std::uint64_t> gro2_process_roundtrip_ns{};
 std::atomic<std::uint64_t> gro2_process_service_ns{};
 std::atomic<std::uint64_t> gro2_quorum_ns{};
+struct QuorumTiming {
+  std::atomic<std::uint64_t> calls{},ns{};
+};
+std::array<QuorumTiming,static_cast<std::size_t>(
+    detail::Gro2QuorumPhaseV1::Count)> gro2_quorum_phases{};
 std::atomic<std::uint64_t> gro2_plan_misses{},gro2_token_misses{};
 std::atomic<std::uint64_t> gro2_active_ready_reads{},gro2_historical_ready_reads{};
 std::atomic<std::uint64_t> gro2_tiered_checks{},gro2_audit_runs{},gro2_audit_payload_bytes{};
@@ -535,10 +540,15 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
 } // namespace
 
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-void account_gro2_quorum_transport_v1(std::uint64_t elapsed) noexcept {
+void account_gro2_quorum_transport_v1(detail::Gro2QuorumPhaseV1 phase,
+                                       std::uint64_t elapsed) noexcept {
   if (gro2_read_metrics_enabled.load(std::memory_order_relaxed)) {
     gro2_quorum_transactions.fetch_add(1,std::memory_order_relaxed);
     gro2_quorum_ns.fetch_add(elapsed,std::memory_order_relaxed);
+    if (const auto i=static_cast<std::size_t>(phase);i<gro2_quorum_phases.size()) {
+      gro2_quorum_phases[i].calls.fetch_add(1,std::memory_order_relaxed);
+      gro2_quorum_phases[i].ns.fetch_add(elapsed,std::memory_order_relaxed);
+    }
   }
 }
 
@@ -564,6 +574,10 @@ void reset_gro2_read_metrics_v1() noexcept {
   gro2_process_roundtrip_ns.store(0,std::memory_order_relaxed);
   gro2_process_service_ns.store(0,std::memory_order_relaxed);
   gro2_quorum_ns.store(0,std::memory_order_relaxed);
+  for (auto& phase:gro2_quorum_phases) {
+    phase.calls.store(0,std::memory_order_relaxed);
+    phase.ns.store(0,std::memory_order_relaxed);
+  }
   gro2_plan_misses.store(0,std::memory_order_relaxed);
   gro2_token_misses.store(0,std::memory_order_relaxed);
   gro2_active_ready_reads.store(0,std::memory_order_relaxed);
@@ -581,7 +595,7 @@ void reset_gro2_read_metrics_v1() noexcept {
 
 Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
   gro2_read_metrics_enabled.store(false,std::memory_order_relaxed);
-  return {gro2_pread_calls.load(std::memory_order_relaxed),
+  Gro2ReadMetricsV1 result{gro2_pread_calls.load(std::memory_order_relaxed),
           gro2_bytes_returned.load(std::memory_order_relaxed),
           gro2_archive_bytes_returned.load(std::memory_order_relaxed),
           gro2_cut_store_bytes_returned.load(std::memory_order_relaxed),
@@ -613,6 +627,10 @@ Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept {
           gro2_tiered_checks.load(std::memory_order_relaxed),
           gro2_audit_runs.load(std::memory_order_relaxed),
           gro2_audit_payload_bytes.load(std::memory_order_relaxed)};
+  for (std::size_t i=0;i<gro2_quorum_phases.size();++i)
+    result.quorum_phases[i]={gro2_quorum_phases[i].calls.load(std::memory_order_relaxed),
+                            gro2_quorum_phases[i].ns.load(std::memory_order_relaxed)};
+  return result;
 }
 
 void reset_gro2_write_metrics_v1() noexcept {
@@ -664,6 +682,10 @@ void account_gro2_process_io_v1(const Gro2ReadMetricsV1& reads,
     gro2_process_roundtrip_ns.fetch_add(reads.process_roundtrip_ns,order);
     gro2_process_service_ns.fetch_add(reads.process_service_ns,order);
     gro2_quorum_ns.fetch_add(reads.quorum_ns,order);
+    for (std::size_t i=0;i<gro2_quorum_phases.size();++i) {
+      gro2_quorum_phases[i].calls.fetch_add(reads.quorum_phases[i].calls,order);
+      gro2_quorum_phases[i].ns.fetch_add(reads.quorum_phases[i].ns,order);
+    }
     gro2_plan_misses.fetch_add(reads.plan_misses,order);
     gro2_token_misses.fetch_add(reads.token_misses,order);
     gro2_active_ready_reads.fetch_add(reads.active_ready_reads,order);
@@ -1922,6 +1944,38 @@ bool Gro2WalV1::select_archive_check(std::uint64_t generation,
   const auto found=entries_.find(plan);
   active.tiered=found==entries_.end() || found->second.ready_offset>=active.base;
   return true;
+}
+
+bool Gro2WalV1::active_read_selected() const noexcept {
+  return continuation_ && continuation_->tiered;
+}
+
+bool Gro2WalV1::ActiveRead::matches(const ActiveRead& other) const noexcept {
+  return generation==other.generation && same_cut(cut,other.cut) &&
+         same_snapshot(wal,other.wal) && same_snapshot(store,other.store);
+}
+
+std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
+    const Gro2ContinuationCutStoreV1& store,std::uint64_t generation) const noexcept {
+  if (!continuation_ || !continuation_->audited || !witness_ ||
+      generation!=continuation_->sealed.size() || status_!=Gro2WalStatusV1::Ready ||
+      store.failed_ || !store.lifetime_ || store.owner_pid_!=owner_pid_ ||
+      !path_identity_matches()) return std::nullopt;
+  const auto expected=continuation_cut_image();
+  if (!expected || !same_cut(*expected,store.latest_)) return std::nullopt;
+  ActiveRead stamp{generation,*expected};
+  const auto capture=[](int fd,const std::filesystem::path& path,
+                        const Gro2ArchiveFileIdV1& id,std::size_t size,struct stat& out) {
+    struct stat named{};
+    return ::fstat(fd,&out)==0 && S_ISREG(out.st_mode) && out.st_nlink==1 &&
+           archive_file_id_matches(out,id) && out.st_size==static_cast<off_t>(size) &&
+           ::lstat(path.c_str(),&named)==0 && S_ISREG(named.st_mode) &&
+           named.st_nlink==1 && same_snapshot(out,named);
+  };
+  if (!capture(descriptor_,path_,continuation_->active,journal_bytes_.size(),stamp.wal) ||
+      !capture(store.descriptor_,store.receipt_.path,store.receipt_.file,
+               store.bytes_.size(),stamp.store)) return std::nullopt;
+  return stamp;
 }
 
 bool Gro2WalV1::continuation_history_matches(bool sealing,
@@ -3250,7 +3304,7 @@ bool Gro2WalV1::observation_allowed() const noexcept {
   // For an active-only lookup the worker has just validated this writer
   // and generation. Index lookup does no I/O. All successful and missing
   // paths still read the entire cut before and after comparing the active
-  // WAL, then once more before the worker publishes its reply.
+  // WAL. The worker checks custody again after the final witness read.
   return !continuation_ || !continuation_->retirement.snapshot.quorum.cluster_id ||
          (witness_ && (continuation_->tiered || witness_->retained()));
 }

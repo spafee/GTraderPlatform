@@ -257,6 +257,36 @@ def dependency_summary(samples: list[dict]) -> dict:
     }
 
 
+def quorum_phase_summary(samples: list[dict], enabled: bool) -> dict | None:
+    """Split the existing transport clock. Percentiles are per pair, not per RPC."""
+    phases = ("observe", "prepare", "commit", "other")
+    keys = tuple(f"gro2_{p}_{k}" for p in phases for k in ("calls", "ns"))
+    if not any(key in row for row in samples for key in keys):
+        return None  # Legacy binaries have only the aggregate transport time.
+    for row in samples:
+        if any(type(row.get(k)) is not int or row[k] < 0 for k in keys):
+            raise RuntimeError("incomplete GRO2 quorum phase measurements")
+        calls = sum(row[f"gro2_{p}_calls"] for p in phases)
+        ns = sum(row[f"gro2_{p}_ns"] for p in phases)
+        if (calls != row.get("gro2_quorum_transactions") or ns != row.get("gro2_quorum_ns")
+                or (calls > 0) != enabled
+                or any(bool(row[f"gro2_{p}_calls"]) != bool(row[f"gro2_{p}_ns"])
+                       for p in phases)):
+            raise RuntimeError("inconsistent GRO2 quorum phase totals")
+    if not enabled:
+        return None
+    result = {}
+    for p in phases:
+        calls = sum(row[f"gro2_{p}_calls"] for row in samples)
+        times = [row[f"gro2_{p}_ns"] for row in samples]
+        result[p] = dict(calls=calls, total_ns=sum(times),
+                         mean_ns_per_call=sum(times)/calls if calls else None,
+                         p50_ns_per_pair=median(times),
+                         p99_ns_per_pair=nearest_rank(times, .99),
+                         p999_ns_per_pair=nearest_rank(times, .999))
+    return result
+
+
 def process_timing_summary(samples: list[dict], process: bool, quorum: bool) -> dict:
     keys = ("gro2_process_roundtrip_ns", "gro2_process_service_ns", "gro2_quorum_ns")
     totals = dict.fromkeys(keys, 0)
@@ -573,6 +603,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
             "copies and sealed generations in completed scans. Report separately from request "
             "read bytes and archive comparison time." if tiered else None),
         "gro2_quorum_enabled": quorum,
+        "gro2_quorum_phases": quorum_phase_summary(route_samples, quorum),
         "gro2_quorum_transactions_total": sum(
             sample.get("gro2_quorum_transactions", 0) for sample in route_samples),
         "gro2_quorum_endpoint": f"127.0.0.1:{quorum_port}" if quorum else None,

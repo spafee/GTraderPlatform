@@ -51,16 +51,16 @@ class Fault {
   fs::path marker_;
 public:
   Fault(pid_t worker,const fs::path& target,const char* operation,
-        const fs::path& after_sync={}) {
+        const fs::path& trigger={},const char* phase="arm") {
     struct stat info{};
     assert(worker>0 && worker!=::getpid() && ::stat(target.c_str(),&info)==0);
     marker_=fault_marker(worker,info,operation).data();
     assert(::mkdir(marker_.parent_path().c_str(),0700)==0);
     const int fd=::open(marker_.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
     assert(fd>=0 && ::close(fd)==0);
-    if (!after_sync.empty()) {
-      assert(::stat(after_sync.c_str(),&info)==0);
-      const int arm=::open(fault_marker(worker,info,"arm").data(),
+    if (!trigger.empty()) {
+      assert(::stat(trigger.c_str(),&info)==0);
+      const int arm=::open(fault_marker(worker,info,phase).data(),
                            O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
       assert(arm>=0 && ::close(arm)==0);
     }
@@ -89,7 +89,24 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
       info.st_size>0 && offset<info.st_size) {
     const auto remaining=static_cast<std::uint64_t>(info.st_size-offset);
     if (count>=remaining) {
-      const auto marker=fault_marker(::getpid(),info,witness_synced ? "late-pread" : "pread");
+      // Single-request probes in the storage child. A stamp-only change
+      // leaves every byte intact, and the next cold opener must still see
+      // the veto. Read the witness twice after the first cut / active read:
+      // the second one opens the final manifest check before replying.
+      static int retouch=-1;
+      static unsigned witness_reads{};
+      static bool after_wal{};
+      const auto worker=::getpid();
+      if (::unlink(fault_marker(worker,info,"retouch").data())==0) retouch=fd;
+      const auto closing=fault_marker(worker,info,"closing");
+      if (retouch>=0 && ::access(closing.data(),F_OK)==0 && ++witness_reads==2) {
+        const struct timespec stamps[2]{{0,UTIME_OMIT},{1,0}};
+        assert(::futimens(retouch,stamps)==0 && ::unlink(closing.data())==0);
+        retouch=-1;
+      }
+      if (::unlink(fault_marker(worker,info,"wal-read").data())==0) after_wal=true;
+      const auto marker=fault_marker(worker,info,after_wal ? "after-wal" :
+          witness_synced ? "late-pread" : "pread");
       if (remaining==1 && witness_synced && ::access(marker.data(),F_OK)==0) {
         // The worker resets counters at request entry. Before consuming the
         // marker require prepare, commit and a fresh read-back, in that order.
@@ -425,6 +442,30 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
     assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
     return publish(root/name,config);
   };
+  // Exercise Healthy, an active hit and a missing lookup. None may
+  // escape with stale custody, including an unchanged inode and size.
+  for (const std::string_view phase:{"cut-stamp","wal-stamp","cut-start","cut-end"}) {
+    for (unsigned request=0;request<3;++request) {
+      const auto f=fresh((std::string(phase)+std::to_string(request)).c_str(),5000);
+      {
+        Store store(f.retirement,f.receipt);
+        assert(store.healthy() && store.append_ready(plan(2))==Ready::Appended);
+        const auto active=f.active(0);
+        const auto& cut=f.receipt.initial.path;
+        const auto stamp=phase=="cut-stamp" || phase=="wal-stamp";
+        Fault fault(store.process_id(),phase=="wal-stamp" ? active : cut,
+            stamp ? "retouch" : phase=="cut-end" ? "after-wal" : "pread",
+            stamp ? f.receipt.witness->path : phase=="cut-end" ? active : fs::path{},
+            stamp ? "closing" : "wal-read");
+        auto output=plan(99);
+        if (!request) assert(!store.healthy());
+        else assert(store.read_plan(request==1 ? 2 : 3,output)==Plan::Unavailable &&
+                    output.fields==plan(99).fields);
+        assert(fault.consumed() && !store.retained() && !store.healthy());
+      }
+      assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+    }
+  }
   const auto full=fresh("full",0);
   const auto tiered=fresh("tiered",5000);
   assert(full.retirement.snapshot.quorum.nonce!=tiered.retirement.snapshot.quorum.nonce);
@@ -448,6 +489,18 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       assert(operation(baseline)==expected);
       assert(operation(candidate)==expected);
     };
+    const auto check_active=[&](const ems::Gro2ReadMetricsV1& reads) {
+      const auto generation=candidate.generation();
+      const auto cut=ems::gro2_manifest_cut_path_v1(tiered.receipt.path,generation);
+      const auto active=fs::file_size(tiered.active(generation));
+      // A full cut read on each side of the entire active WAL. Independent
+      // witness checks still surround both manifest selection and reply.
+      assert(reads.process_requests==1 && reads.quorum_transactions==1 &&
+             reads.tiered_checks==1 && !reads.archive_compare_bytes &&
+             reads.cut_store_bytes_returned==2*fs::file_size(cut) &&
+             reads.bytes_returned>=active+reads.cut_store_bytes_returned &&
+             reads.witness_checks==6);
+    };
     const auto lookup=[&](std::uint64_t id,Plan expected,bool archived) {
       for (auto* store:{&baseline,&candidate}) {
         auto observed=plan(99);
@@ -456,15 +509,7 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
         const auto reads=ems::gro2_read_metrics_v1();
         assert(reads.process_requests==1 && reads.quorum_transactions>0);
         assert((reads.archive_compare_bytes>0)==(store==&baseline || archived));
-        if (store==&candidate && !archived) {
-          // One complete cut-store read on either side of active WAL verification
-          // plus the final reply check. Entering an index lookup needs no fourth pass.
-          const auto cut=ems::gro2_manifest_cut_path_v1(tiered.receipt.path,store->generation());
-          assert(reads.cut_store_bytes_returned==3*fs::file_size(cut));
-          // Two around manifest selection, two bracketing active bytes,
-          // then two around the final manifest observation.
-          assert(reads.witness_checks==6);
-        }
+        if (store==&candidate && !archived) check_active(reads);
         const auto wanted=plan(expected==Plan::Missing ? 99 : id);
         assert(observed.kind==wanted.kind && observed.version==wanted.version &&
                observed.fields==wanted.fields);
@@ -486,6 +531,9 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       both([](Store& s){ return s.append_unknown_if_ready(plan(2)); },Unknown::Appended);
     }
     both([](Store& s){ return s.generation(); },std::size_t{1});
+    ems::reset_gro2_read_metrics_v1();
+    assert(candidate.healthy());
+    check_active(ems::gro2_read_metrics_v1());
     lookup(3,Plan::Missing,false);
     for (const auto id:{1ULL,2ULL}) {
       lookup(id,Plan::Unknown,true);

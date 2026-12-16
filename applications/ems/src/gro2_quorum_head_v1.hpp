@@ -50,7 +50,8 @@ private:
   Word creation_{},version_{},modified_{},revision_{},transactions_{};
   bool valid_{},writer_{},pending_{};
   Change change_{};
-  std::optional<Reply> transact(const Request& request);
+  using Phase=Gro2QuorumPhaseV1;
+  std::optional<Reply> transact(const Request& request,Phase phase=Phase::Other);
   [[nodiscard]] bool check() const noexcept;
   [[nodiscard]] bool replace(std::string value);
   [[nodiscard]] bool matches(const Image& image) const noexcept;

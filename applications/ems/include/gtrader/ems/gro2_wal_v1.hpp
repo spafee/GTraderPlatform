@@ -13,12 +13,19 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <vector>
 
 namespace gtrader::ems {
 
+namespace detail {
+enum class Gro2QuorumPhaseV1 : std::uint8_t { Observe,Prepare,Commit,Other,Count };
+}
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+struct Gro2QuorumTimingV1 {
+  std::uint64_t calls{},ns{};
+};
 struct Gro2ReadMetricsV1 {
   std::uint64_t pread_calls{},bytes_returned{},archive_bytes_returned{},
       cut_store_bytes_returned{},archive_validation_ns{},archive_hash_ns{},
@@ -34,13 +41,16 @@ struct Gro2ReadMetricsV1 {
   std::uint64_t plan_misses{},token_misses{},active_ready_reads{},historical_ready_reads{};
   // Scheduled archive payload reads are accounted separately from request I/O.
   std::uint64_t tiered_checks{},audit_runs{},audit_payload_bytes{};
+  // Disjoint subdivisions of quorum_ns, including readback after commit.
+  std::array<Gro2QuorumTimingV1,static_cast<std::size_t>(
+      detail::Gro2QuorumPhaseV1::Count)> quorum_phases{};
 };
 struct Gro2WriteMetricsV1 {
   std::uint64_t write_calls{},bytes_written{},durable_syncs{},file_growth_bytes{},
       measurement_errors{};
   std::uint64_t ready_sync_ns{},unknown_sync_ns{};
 };
-void account_gro2_quorum_transport_v1(std::uint64_t elapsed) noexcept;
+void account_gro2_quorum_transport_v1(detail::Gro2QuorumPhaseV1 phase,std::uint64_t elapsed) noexcept;
 void reset_gro2_read_metrics_v1() noexcept;
 [[nodiscard]] Gro2ReadMetricsV1 gro2_read_metrics_v1() noexcept;
 void reset_gro2_write_metrics_v1() noexcept;
@@ -314,6 +324,17 @@ class Gro2WalV1 {
       std::chrono::steady_clock::time_point deadline);
   [[nodiscard]] bool select_archive_check(std::uint64_t generation,
       std::uint64_t plan,bool allow_tiered) noexcept;
+  // Request-local custody only. These stamps can invalidate a complete WAL
+  // observation, never replace its byte comparisons or authorize another RPC.
+  struct ActiveRead {
+    std::uint64_t generation{};
+    Gro2ContinuationCutV1 cut{};
+    struct stat wal{},store{};
+    [[nodiscard]] bool matches(const ActiveRead& other) const noexcept;
+  };
+  [[nodiscard]] bool active_read_selected() const noexcept;
+  [[nodiscard]] std::optional<ActiveRead> active_read_custody(
+      const Gro2ContinuationCutStoreV1& store,std::uint64_t generation) const noexcept;
   void block_archive_reopen() noexcept;
   void quarantine_archive() noexcept;
   friend class Gro2ContinuationManifestV1;
@@ -412,6 +433,7 @@ class Gro2ContinuationCutStoreV1 {
   bool failed_{};
   [[nodiscard]] bool bytes_match() const noexcept;
   friend class Gro2ContinuationManifestV1;
+  friend class Gro2WalV1;
 public:
   explicit Gro2ContinuationCutStoreV1(Gro2ContinuationCutStoreReceiptV1 receipt);
   ~Gro2ContinuationCutStoreV1();

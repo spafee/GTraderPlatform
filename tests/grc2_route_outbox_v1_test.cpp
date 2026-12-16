@@ -310,7 +310,7 @@ enum class WorkerFlow {
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
   OwnerHostedExecutionFaultWithoutReport,OwnerGroupLoad,OwnerGroupLoadPaused,
   OwnerGroupProcessCrash,OwnerGroupProcessCrashLoad,OwnerGroupRotationCrash,OwnerGroup,OwnerGroupRestart,
-  OwnerBatched,OwnerProcessFaultBeforeGateway,
+  OwnerBatched,OwnerProcessFaultBeforeGateway,OwnerTieredFaultBeforeIngressCompletion,
   OwnerGroupExecutionRecovery,OwnerGroupDurableRouteBackpressure,
   OwnerGroupDualExecution,OwnerGroupDualExecutionFaultRecovery,OwnerGroupDualRecoveredFill,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
@@ -4363,6 +4363,85 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
   return {*retired,{}, {},*manifest};
 }
 
+// A successful Plan read during fill resolution cannot authorize a later
+// completion across a pause. Keep the plan in the active generation so this
+// exercises the same tiered checks as an ordinary, non-rotating request.
+void verify_tiered_fault_before_ingress_completion(
+    execution_projection::PartitionStorageConfigV1 config,
+    const execution_flow::DurableIngressSourceRegistry& registry,
+    const execution_flow::DurableSourceManifestV1& manifest,
+    const trading_sim::RiskOmsCommandV1& command) {
+  using namespace execution_projection;
+  using Tick=runtime::EventLoopTickStatusV1;
+  const auto& history=*config.route->continuation;
+  const auto& source=history.retirement.snapshot;
+  assert(history.process_backend && history.manifest && history.manifest->witness &&
+         history.manifest->quorum_genesis && source.quorum.archive_window_ms==5000 &&
+         source.active_segment_frames>2);
+  const auto active=ems::gro2_continuation_path_v1(source.source_path,0);
+  const auto snapshot=[&] {
+    return std::array{read_fixture_bytes(active),read_fixture_bytes(history.manifest->path),
+        read_fixture_bytes(history.manifest->initial.path),
+        read_fixture_bytes(history.manifest->witness->path),read_fixture_bytes(config.ingress_path)};
+  };
+  std::atomic<bool> pause{true},entered{};
+  config.hooks={};
+  config.hooks.pause_after_ingress_resolution=&pause;
+  config.hooks.ingress_resolution_entered=&entered;
+  {
+    ExecutionRecoveryFixture data(config,registry,manifest,2);
+    gateway_sim::AsyncSimulatedGatewayV1 gateway(data.claims,1,nullptr,nullptr,nullptr,31);
+    assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready &&
+           gateway.bind_response_owner() &&
+           data.recovery.recover()==CausalRecoveryStatusV1::Ready);
+    const runtime::EventEnvelopeV1 initial{701,1,7,90,1,86,0,1};
+    const std::array commands{CausalSimulationCommandV1{
+        {301,1,7,20,1,301,201,1},command,86,0,31,702,602,4,100}};
+    runtime::InMemoryPartitionExecutorV1 executor(1,7,20,1,2);
+    assert(executor.bind_producer());
+    OwnerCausalExecutionLoopV1 owner(executor,data.gate,data.storage,gateway,
+                                     data.projection,initial,commands);
+    assert(owner.bind_owner());
+    ScheduledCausalOwner schedule(owner);
+    assert(owner.tick().status==Tick::Scheduled &&
+           owner.try_submit(commands[0].event)==runtime::PartitionSubmitStatusV1::Accepted);
+    schedule.request_stop();
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (entered.load(std::memory_order_acquire)) return true;
+      const auto status=schedule.tick().status;
+      assert(status!=Tick::Faulted && status!=Tick::Stopped);
+      return {};
+    }));
+    const auto cut=data.projection.applied_cut();
+    assert(cut && cut->source.prefix.sequence==1 && data.projection.authority_generation()==1 &&
+           !data.storage.queue_snapshot().completions && !owner.last_completion() &&
+           !data.claims.pending() && data.state.reserved_lots({1,10,99})==4);
+    const auto durable=snapshot();
+    assert(durable.front().size()==2*ems::Gro2FrameV1{}.size() &&
+           durable.back().size()>cut->source.prefix.byte_size);
+    assert(ems::report_gro2_range_fault_v1(history.retirement,*history.manifest));
+    assert(snapshot()==durable && !data.storage.queue_snapshot().completions);
+    pause.store(false,std::memory_order_release);
+    // Wait for the revocation itself before polling, not just the fault bit.
+    assert(wait_for<bool>([&]() -> std::optional<bool> {
+      if (data.storage.queue_snapshot().completions==1) return true;
+      return {};
+    }));
+    assert(data.storage.faulted() && schedule.tick().status==Tick::Faulted);
+    const auto unresolved=owner.unresolved_current();
+    assert(unresolved && unresolved->event.event_id==commands[0].event.event_id &&
+           unresolved->stage==CausalSimulationStageV1::WaitTrade &&
+           !owner.completed_commands() && !owner.last_completion() &&
+           !data.projection.applied_cut() && data.projection.authority_generation()==2 &&
+           data.state.position_lots(1,10,99)==0 && data.state.order_view(1,902)->executed==0 &&
+           data.state.reserved_lots({1,10,99})==4);
+    data.storage.stop();
+    gateway.stop();
+    assert(!data.claims.pending() && !gateway.try_poll() && snapshot()==durable);
+  }
+  assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement));
+}
+
 // Exercise the actual owner publication fence after the process has synced
 // Unknown in a new generation. Keep the consumer paused so that pending()==0
 // cannot be satisfied by a claim which has already been consumed.
@@ -5054,8 +5133,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       claims,1,defer_gateway ? &pause_gateway_consumer : nullptr,
       nullptr,nullptr,31,owner_group_durable_backpressure ? count_handoffs :
                                                            gateway_sim::AsyncGatewayTraceHookV1{});
-  if (!hosted && !owner_group && scenario!=WorkerFlow::OwnerBatched &&
-      scenario!=WorkerFlow::OwnerProcessFaultBeforeGateway) {
+  const bool fault_before_ingress=scenario==WorkerFlow::OwnerTieredFaultBeforeIngressCompletion;
+  const bool process_fault=scenario==WorkerFlow::OwnerProcessFaultBeforeGateway ||
+                           fault_before_ingress;
+  if (!hosted && !owner_group && scenario!=WorkerFlow::OwnerBatched && !process_fault) {
     assert(gateway.start()==gateway_sim::AsyncGatewayStartStatusV1::Ready);
     assert(gateway.bind_response_owner());
   }
@@ -5204,7 +5285,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         8192 : resume_live ? 4096 :
         scenario==WorkerFlow::OwnerBatched ? 8U*1024U*1024U :
         candidate_c.fresh_candidate->receipt.prefix_size();
-  if (scenario==WorkerFlow::OwnerBatched || scenario==WorkerFlow::OwnerProcessFaultBeforeGateway) {
+  if (scenario==WorkerFlow::OwnerBatched || process_fault) {
     ems::GatewayClaimQueueV1 bootstrap_claims(2);
     auto bootstrap_config=config;
     bootstrap_config.route->gateway_queue=&bootstrap_claims;
@@ -5219,9 +5300,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
     config.route->continuation=create_soak_route_history(
         config.route->gro2_path,g_soak_active_segment_frames);
     if (g_soak_process) config.route->continuation->process_backend=true;
-    if (scenario==WorkerFlow::OwnerProcessFaultBeforeGateway) {
-      verify_process_witness_before_gateway(config,registry,*manifest,
-          {1,11,*candidate.decision.intent,902,1,802});
+    if (process_fault) {
+      const auto verify=fault_before_ingress ? verify_tiered_fault_before_ingress_completion :
+                                               verify_process_witness_before_gateway;
+      verify(config,registry,*manifest,{1,11,*candidate.decision.intent,902,1,802});
       std::filesystem::remove_all(dir);
       return;
     }
@@ -5269,6 +5351,22 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  ready.completed!=zero && claim.owner_start!=zero &&
                  claim.owner_end!=zero && claim.published!=zero &&
                  claim.dequeued!=zero && claim.completed!=zero);
+          // Ordinary G2W5 pairs share only adjacent completion checks.
+          // Bootstrap and rotation deliberately perform extra observations.
+          if (g_soak_quorum && g_soak_quorum->archive_window_ms && completed>1 &&
+              !reads.manifest_commits && !reads.historical_ready_reads) {
+            assert(reads.process_requests==18 && reads.quorum_transactions==22);
+            assert(reads.quorum_phases[0].calls==18 &&
+                   reads.quorum_phases[1].calls==2 &&
+                   reads.quorum_phases[2].calls==2 &&
+                   reads.quorum_phases[3].calls==0);
+          }
+          std::uint64_t phase_calls{},phase_time{};
+          for (const auto& phase:reads.quorum_phases) {
+            phase_calls+=phase.calls;
+            phase_time+=phase.ns;
+          }
+          assert(phase_calls==reads.quorum_transactions && phase_time==reads.quorum_ns);
           assert((reads.quorum_transactions>0)==g_soak_quorum.has_value());
           assert((reads.quorum_ns>0)==g_soak_quorum.has_value());
           assert((reads.process_service_ns>0)==g_soak_process &&
@@ -5332,6 +5430,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"gro2_process_requests\":%llu,\"gro2_process_ipc_bytes\":%llu,"
               "\"gro2_process_read_bytes\":%llu,\"gro2_process_cpu_ns\":%llu,"
               "\"gro2_quorum_transactions\":%llu,\"gro2_quorum_ns\":%llu,"
+              "\"gro2_observe_calls\":%llu,\"gro2_observe_ns\":%llu,"
+              "\"gro2_prepare_calls\":%llu,\"gro2_prepare_ns\":%llu,"
+              "\"gro2_commit_calls\":%llu,\"gro2_commit_ns\":%llu,"
+              "\"gro2_other_calls\":%llu,\"gro2_other_ns\":%llu,"
               "\"gro2_process_roundtrip_ns\":%llu,\"gro2_process_service_ns\":%llu,"
               "\"manifest_commits\":%llu,"
               "\"manifest_precheck_ns\":%llu,"
@@ -5385,6 +5487,14 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               static_cast<unsigned long long>(reads.process_cpu_ns),
               static_cast<unsigned long long>(reads.quorum_transactions),
               static_cast<unsigned long long>(reads.quorum_ns),
+              static_cast<unsigned long long>(reads.quorum_phases[0].calls),
+              static_cast<unsigned long long>(reads.quorum_phases[0].ns),
+              static_cast<unsigned long long>(reads.quorum_phases[1].calls),
+              static_cast<unsigned long long>(reads.quorum_phases[1].ns),
+              static_cast<unsigned long long>(reads.quorum_phases[2].calls),
+              static_cast<unsigned long long>(reads.quorum_phases[2].ns),
+              static_cast<unsigned long long>(reads.quorum_phases[3].calls),
+              static_cast<unsigned long long>(reads.quorum_phases[3].ns),
               static_cast<unsigned long long>(reads.process_roundtrip_ns),
               static_cast<unsigned long long>(reads.process_service_ns),
               static_cast<unsigned long long>(reads.manifest_commits),
@@ -8036,7 +8146,8 @@ int main(int argc,char** argv) {
     std::filesystem::remove_all(dir);
     return 0;
   }
-  const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway";
+  const bool ingress_fault=mode=="owner-loop-tiered-fault-before-ingress-completion";
+  const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway" || ingress_fault;
   if (mode=="owner-loop-process-witness-before-gateway" ||
       mode=="owner-loop-quorum-fault-before-gateway" || tiered_fault) {
     if (mode=="owner-loop-quorum-fault-before-gateway" || tiered_fault) {
@@ -8048,8 +8159,9 @@ int main(int argc,char** argv) {
     if (!runtime::plugin_sha256_bytes_v1(ems::Gro2FrameV1{},digest)) return 77;
     ems::enable_gro2_storage_host_v1();
     g_packed_history=g_varied_history=g_soak_witness=g_soak_process=true;
-    g_soak_active_segment_frames=1;
-    worker_economic_route_flow(WorkerFlow::OwnerProcessFaultBeforeGateway);
+    g_soak_active_segment_frames=ingress_fault ? 4 : 1;
+    worker_economic_route_flow(ingress_fault ? WorkerFlow::OwnerTieredFaultBeforeIngressCompletion :
+                                              WorkerFlow::OwnerProcessFaultBeforeGateway);
     return 0;
   }
   if (mode=="owner-loop-soak") {
