@@ -342,6 +342,7 @@ class Gro2WalV1 {
     std::uint64_t generation;
     std::optional<ActiveRead>& observation;
   };
+  [[nodiscard]] bool archive_audit_unchanged() const noexcept;
   [[nodiscard]] bool active_read_selected() const noexcept;
   [[nodiscard]] std::optional<ActiveRead> active_read_custody(
       const Gro2ContinuationCutStoreV1& store,std::uint64_t generation) const noexcept;

@@ -1164,7 +1164,7 @@ struct Gro2WalV1::RotationIndex {
 };
 
 struct Gro2WalV1::HistoricalFrameCapture {
-  const std::uint64_t offset;
+  const std::uint64_t offset{UINT64_MAX}; // No logical frame requested for a full scan.
   Gro2FrameV1 frame{};
   bool found{};
   HistoryCustody custody{};
@@ -1411,8 +1411,13 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
     if (!read_at(descriptor_,expected.size(),actual,&read_stats_) || actual!=*appended)
       return false;
   }
+  // Full checks without a requested frame need the same protection. In
+  // particular, an active Unknown can refer to a Ready in a sealed segment.
+  // Tiered active operations keep the existing patrol without a new scan.
+  std::optional<HistoricalFrameCapture> scan;
   if (continuation_) {
     try {
+      if (!historical && (sealing || !continuation_->tiered)) historical=&scan.emplace();
       if (!continuation_history_matches(sealing,historical) || before.st_nlink!=1)
         return false;
     } catch (...) {
@@ -1423,7 +1428,8 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
          (!witness_ || witness_->retained()) &&
          path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after) &&
-         (!historical || historical->custody.no_changes());
+         (!historical || historical->custody.no_changes()) &&
+         (!continuation_ || !continuation_->audited || archive_audit_unchanged());
 }
 std::optional<Gro2PrefixCutV1> Gro2WalV1::capture_prefix_cut() const {
   struct stat before{},after{};
@@ -1975,11 +1981,11 @@ bool Gro2WalV1::audit_archive(std::uint64_t generation,std::uint64_t& payload,
       !snapshot.archive.packed_bytes || snapshot.continuation_bytes) return false;
   // No valid logical frame has this offset. Reuse the full two-copy and
   // seal-chain verifier and retain its file identities only after all checks.
-  HistoricalFrameCapture audit{UINT64_MAX};
+  HistoricalFrameCapture audit{};
   const auto cut=continuation_cut_image();
   if (!cut || !witness_->matches(*cut) || !verify_bytes(nullptr,false,&audit) ||
       audit.found || audit.custody.files.empty() || !witness_->matches(*cut) ||
-      (active.audited && !active.audited->no_changes()) || !audit.custody.no_changes())
+      (active.audited && !archive_audit_unchanged()) || !audit.custody.no_changes())
     return false;
   // Only the caller can publish an idle audit fault, under the parent fence.
   active.audited=std::move(audit.custody);
@@ -2006,6 +2012,10 @@ bool Gro2WalV1::select_archive_check(std::uint64_t generation,
   const auto found=entries_.find(plan);
   active.tiered=found==entries_.end() || found->second.ready_offset>=active.base;
   return true;
+}
+
+bool Gro2WalV1::archive_audit_unchanged() const noexcept {
+  return continuation_ && continuation_->audited && continuation_->audited->no_changes();
 }
 
 bool Gro2WalV1::active_read_selected() const noexcept {
@@ -2040,7 +2050,7 @@ std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
   if (!capture(descriptor_,path_,continuation_->active,journal_bytes_.size(),stamp.wal) ||
       !capture(store.descriptor_,store.receipt_.path,store.receipt_.file,
                store.bytes_.size(),stamp.store) ||
-      !continuation_->audited->no_changes()) return std::nullopt;
+      !archive_audit_unchanged()) return std::nullopt;
   return stamp;
 }
 
@@ -2065,8 +2075,7 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   // Active bytes, the live witness and the exact cut are still observed on
   // this request. Stamps here can revoke a prior audit but never establish it.
   if (active.tiered && !historical && !sealing) {
-    if (!active.audited || !markers_match(nullptr) || !active.audited->matches() ||
-        !active.audited->no_changes())
+    if (!active.audited || !markers_match(nullptr) || !active.audited->matches())
       return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     count_lookup(gro2_tiered_checks);

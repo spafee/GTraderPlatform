@@ -374,6 +374,11 @@ struct detail::Gro2StorageWorkerV1 {
     } else {
       const auto latest=store->latest();
       if (!latest || !manifest.witness_matches(*latest)) return false;
+      // Retained, evidence and rotation have no final ActiveRead.
+      if (window_ms && !wal->archive_audit_unchanged()) {
+        wal->quarantine_archive();
+        return false;
+      }
       reply.cut=*latest;
     }
     reply.generation=generation;

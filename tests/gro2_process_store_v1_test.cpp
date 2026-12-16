@@ -706,6 +706,32 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
     assert(!cold.healthy());
   }
 
+#if defined(__linux__)
+  // A same-byte rewrite leaves a correct digest but invalidates the audit.
+  // Retained has no active read observation. Rotation retires the old WAL.
+  for (bool rotate:{false,true}) {
+    const auto rewritten=fresh(rotate ? "rewrite-rotate" : "rewrite-retained",5000);
+    {
+      Store store(rewritten.retirement,rewritten.receipt);
+      assert(store.healthy() && store.retained());
+      assert(store.append_unknown_if_ready(plan(1))==Unknown::Appended);
+      assert(store.append_ready(plan(2))==Ready::Appended && store.rotate());
+      if (rotate) {
+        assert(store.append_unknown_if_ready(plan(2))==Unknown::Appended);
+        assert(store.append_ready(plan(3))==Ready::Appended);
+      }
+      const auto file=rewritten.active(0);
+      const int fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);
+      std::uint8_t byte{};
+      assert(fd>=0 && ::pread(fd,&byte,1,0)==1 &&
+             ::pwrite(fd,&byte,1,0)==1 && ::close(fd)==0);
+      assert(!(rotate ? store.rotate() : store.retained()));
+      assert(!store.healthy());
+    }
+    assert(!Manifest::audit_quorum_v1(rewritten.receipt,rewritten.retirement));
+  }
+#endif
+
   // A stopped worker cannot renew a lease by running a late audit.
   const auto overdue=fresh("expired",5000);
   {

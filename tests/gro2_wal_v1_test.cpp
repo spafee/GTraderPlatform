@@ -59,6 +59,7 @@ struct HistoryMutationProbe {
   std::size_t remaining_marker_reads;
   int target;
   std::uint8_t byte;
+  off_t offset{16};
 };
 thread_local std::optional<HistoryMutationProbe> change_history;
 #if defined(__linux__)
@@ -185,7 +186,7 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   if (result>0 && identified && change_history && file.st_dev==change_history->device &&
       file.st_ino==change_history->inode && change_history->remaining_marker_reads &&
       --change_history->remaining_marker_reads==0)
-    assert(::pwrite(change_history->target,&change_history->byte,1,16)==1);
+    assert(::pwrite(change_history->target,&change_history->byte,1,change_history->offset)==1);
   return result;
 }
 
@@ -2510,6 +2511,24 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
         [&](const Gro2ContinuationCutV1& cut) { return store.retain(cut); },chain.sealed});
     assert(next.healthy() && next.append_ready(later)==Gro2ReadyStatusV1::AlreadyUnknown);
     assert(next.append_unknown(later.fields[0])==Gro2UnknownStatusV1::AlreadyUnknown);
+    // The Ready is sealed but its Unknown is still active. Rewrite the
+    // Ready after the last sealed read in the second, post-sync scan.
+    struct stat outer{};
+    assert(::stat((root/"source.gro2.g2w").c_str(),&outer)==0);
+    const int fd=::open(gro2_continuation_path_v1(source,0).c_str(),O_RDWR|O_CLOEXEC);
+    const auto offset=static_cast<off_t>(frame_bytes+16);
+    std::uint8_t saved{};
+    assert(fd>=0 && ::pread(fd,&saved,1,offset)==1);
+    for (const auto reads:{4U,2U}) {
+      change_history=HistoryMutationProbe{outer.st_dev,outer.st_ino,reads,fd,
+          static_cast<std::uint8_t>(saved^1U),offset};
+      if (reads==4) assert(!next.capture_unknown(later.fields[0]));
+      else assert(!next.healthy());
+      assert(!change_history->remaining_marker_reads);
+      change_history.reset();
+      assert(::pwrite(fd,&saved,1,offset)==1 && next.healthy());
+    }
+    assert(::close(fd)==0);
     assert(next.append_ready(newest)==Gro2ReadyStatusV1::Appended);
   }
   {
