@@ -15,7 +15,13 @@
 #include <cstddef>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <span>
+#include <string>
+#if defined(__linux__)
+#include <poll.h>
+#include <sys/inotify.h>
+#endif
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -212,6 +218,39 @@ struct HistoryCustody {
   };
   std::vector<File> files;
   std::filesystem::path absent_seal;
+#if defined(__linux__)
+  std::unique_ptr<ScopedDescriptor> changes;
+#endif
+
+  // A local write can leave both timestamps unchanged within a clock tick.
+  // Watch the inode already opened for verification, before its first read.
+  // Only immutable history participates, never the active WAL or cut store.
+  [[nodiscard]] bool watch(int fd) {
+#if defined(__linux__)
+    if (!changes) {
+      changes.reset(new ScopedDescriptor(::inotify_init1(IN_NONBLOCK|IN_CLOEXEC)));
+      if (changes->get()<0) return false;
+    }
+    const auto path="/proc/self/fd/"+std::to_string(fd);
+    return ::inotify_add_watch(changes->get(),path.c_str(),
+        IN_MODIFY|IN_ATTRIB|IN_MOVE_SELF|IN_DELETE_SELF)>=0;
+#else
+    (void)fd;
+    return true;
+#endif
+  }
+
+  // Notifications can only veto a byte-verified observation. Never consume
+  // an event: an overflow, lost watch or poll error also invalidates it.
+  [[nodiscard]] bool no_changes() const noexcept {
+#if defined(__linux__)
+    if (changes) {
+      pollfd check{changes->get(),POLLIN,0};
+      return ::poll(&check,1,0)==0;
+    }
+#endif
+    return true;
+  }
 
   void record(const std::filesystem::path& path,const struct stat& snapshot) {
     files.push_back({path,snapshot});
@@ -364,7 +403,7 @@ bool archive_entry_matches(int directory,const char* name,
 template<class CheckBytes>
 bool read_archive_file(int directory,const char* name,
     const Gro2ArchiveFileIdV1& expected,std::span<std::uint8_t> buffer,
-    struct stat& snapshot,CheckBytes check_bytes) {
+    struct stat& snapshot,CheckBytes check_bytes,HistoryCustody* custody=nullptr) {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
   const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
   const auto validation_start=measure ? std::chrono::steady_clock::now() :
@@ -378,6 +417,7 @@ bool read_archive_file(int directory,const char* name,
          archive_file_id_matches(before,expected) &&
          before.st_size==static_cast<off_t>(buffer.size()) &&
          ::flock(fd,LOCK_SH|LOCK_NB)==0 &&
+         (!custody || custody->watch(fd)) &&
          runtime::journal_read_exact_v1(fd,0,buffer.data(),buffer.size()) &&
          check_bytes(buffer) &&
          ::fstat(fd,&snapshot)==0 && same_snapshot(before,snapshot) &&
@@ -530,7 +570,7 @@ bool retirement_marker_matches(int directory,const std::filesystem::path& name,
   std::array<std::uint8_t,Size> bytes{};
   struct stat marker{},opened_parent{},named_parent{};
   if (!(read_archive_file(directory,name.c_str(),id,bytes,marker,
-      [&](std::span<const std::uint8_t>) { return bytes==expected; }) &&
+      [&](std::span<const std::uint8_t>) { return bytes==expected; },custody) &&
       ::fstat(directory,&opened_parent)==0 && ::stat(parent.c_str(),&named_parent)==0 &&
       same_identity(opened_parent,named_parent) &&
       archive_entry_matches(directory,name.c_str(),marker))) return false;
@@ -1382,7 +1422,8 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
   return (!historical || historical->custody.matches()) &&
          (!witness_ || witness_->retained()) &&
          path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
-         before.st_size==after.st_size && same_times(before,after);
+         before.st_size==after.st_size && same_times(before,after) &&
+         (!historical || historical->custody.no_changes());
 }
 std::optional<Gro2PrefixCutV1> Gro2WalV1::capture_prefix_cut() const {
   struct stat before{},after{};
@@ -1552,7 +1593,7 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
   };
   struct stat catalog_snapshot{};
   if (!read_archive_file(directory.get(),kArchiveCatalogName,expected.catalog,
-                         observed_catalog,catalog_snapshot,catalog_matches))
+                         observed_catalog,catalog_snapshot,catalog_matches,custody))
     return false;
 
   const auto length_limit=std::min<std::uint64_t>(segment_bytes,cut);
@@ -1609,7 +1650,7 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
     };
     if (!read_archive_file(directory.get(),name.c_str(),segment.file,
                            scratch.first(length),snapshots[index],
-                           segment_matches)) return false;
+                           segment_matches,custody)) return false;
     remaining-=length;
   }
   if (!after_content()) return false;
@@ -1658,7 +1699,7 @@ bool visit_verified_split(const Gro2SplitSnapshotV1& expected,
           if (!part.empty() && !runtime::plugin_sha256_bytes_v1(part,digest))
             return false;
           return digest==expected.continuation.sha256 && visit(cut,part);
-        }) && before_recheck();
+        },custody) && before_recheck();
   };
   if (!visit_verified_archive(archive,visit,read_continuation,custody,verified_prefix,scratch) ||
       !archive_entry_matches(directory.get(),name.c_str(),snapshot) ||
@@ -1683,7 +1724,8 @@ bool split_matches_locked_source(const Gro2SplitSnapshotV1& snapshot,int source,
       ::fstat(source,&before)!=0 || before.st_size<0 || before.st_nlink!=1 ||
       static_cast<std::uint64_t>(before.st_size)!=cut+tail ||
       archive_file_id(before).device!=snapshot.archive.source.device ||
-      archive_file_id(before).inode!=snapshot.archive.source.inode) return false;
+      archive_file_id(before).inode!=snapshot.archive.source.inode ||
+      (custody && !custody->watch(source))) return false;
   // Bound the extra source comparison buffer independently of archive
   // geometry. Expose a part only after every byte matches the locked source.
   const auto exact_source=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
@@ -1826,7 +1868,7 @@ bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
               std::array<std::uint8_t,32> digest;
               return runtime::plugin_sha256_bytes_v1(bytes,digest) &&
                      digest==cut.active.sha256 && visit(base,bytes);
-            }) || snapshots[index].st_nlink!=1) return false;
+            },custody) || snapshots[index].st_nlink!=1) return false;
     base+=capacity;
   }
   for (std::size_t index=0;index<sealed.size();++index) {
@@ -1936,7 +1978,8 @@ bool Gro2WalV1::audit_archive(std::uint64_t generation,std::uint64_t& payload,
   HistoricalFrameCapture audit{UINT64_MAX};
   const auto cut=continuation_cut_image();
   if (!cut || !witness_->matches(*cut) || !verify_bytes(nullptr,false,&audit) ||
-      audit.found || audit.custody.files.empty() || !witness_->matches(*cut))
+      audit.found || audit.custody.files.empty() || !witness_->matches(*cut) ||
+      (active.audited && !active.audited->no_changes()) || !audit.custody.no_changes())
     return false;
   // Only the caller can publish an idle audit fault, under the parent fence.
   active.audited=std::move(audit.custody);
@@ -1996,7 +2039,8 @@ std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
   };
   if (!capture(descriptor_,path_,continuation_->active,journal_bytes_.size(),stamp.wal) ||
       !capture(store.descriptor_,store.receipt_.path,store.receipt_.file,
-               store.bytes_.size(),stamp.store)) return std::nullopt;
+               store.bytes_.size(),stamp.store) ||
+      !continuation_->audited->no_changes()) return std::nullopt;
   return stamp;
 }
 
@@ -2021,7 +2065,8 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   // Active bytes, the live witness and the exact cut are still observed on
   // this request. Stamps here can revoke a prior audit but never establish it.
   if (active.tiered && !historical && !sealing) {
-    if (!active.audited || !markers_match(nullptr) || !active.audited->matches())
+    if (!active.audited || !markers_match(nullptr) || !active.audited->matches() ||
+        !active.audited->no_changes())
       return false;
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     count_lookup(gro2_tiered_checks);

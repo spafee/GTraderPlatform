@@ -21,6 +21,9 @@
 #include <stdexcept>
 #include <utility>
 #include <poll.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -58,7 +61,59 @@ struct HistoryMutationProbe {
   std::uint8_t byte;
 };
 thread_local std::optional<HistoryMutationProbe> change_history;
+#if defined(__linux__)
+thread_local bool fail_watch{};
+#endif
+#if defined(__linux__) && defined(__GLIBC__)
+#if __GLIBC_PREREQ(2,33)
+// Older glibc headers may use an inline __lxstat instead.
+#define GTRADER_TEST_SAME_TICK_LSTAT
+thread_local const struct stat* same_tick{};
+thread_local bool same_tick_observed{};
+#endif
+#endif
 }
+
+#if defined(GTRADER_TEST_SAME_TICK_LSTAT)
+extern "C" int lstat(const char* path,struct stat* info) noexcept {
+  using Stat=int (*)(const char*,struct stat*);
+  static const auto real_lstat=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"lstat");
+    Stat result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  assert(real_lstat);
+  const int result=real_lstat(path,info);
+  if (result==0 && same_tick && change_history && !change_history->remaining_marker_reads &&
+      info->st_dev==same_tick->st_dev && info->st_ino==same_tick->st_ino) {
+    info->st_mtim=same_tick->st_mtim;
+    info->st_ctim=same_tick->st_ctim;
+    same_tick_observed=true;
+  }
+  return result;
+}
+#endif
+
+#if defined(__linux__)
+extern "C" int inotify_add_watch(int fd,const char* path,std::uint32_t mask) noexcept {
+  if (std::exchange(fail_watch,false)) {
+    errno=ENOSPC;
+    return -1;
+  }
+  using Watch=int (*)(int,const char*,std::uint32_t);
+  static const auto add=[] {
+    const void* symbol=::dlsym(RTLD_NEXT,"inotify_add_watch");
+    Watch result{};
+    static_assert(sizeof(result)==sizeof(symbol));
+    std::memcpy(&result,&symbol,sizeof(result));
+    return result;
+  }();
+  assert(add);
+  return add(fd,path,mask);
+}
+#endif
 
 extern "C" int fsync(int descriptor) {
   using Sync=int (*)(int);
@@ -2310,6 +2365,16 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
     assert(archive_reads->bytes==4*frame_bytes);
     archive_reads.reset();
 
+#if defined(__linux__)
+    // Exhausting the watch quota must not silently downgrade to stat alone.
+    auto withheld=expected_unknown;
+    fail_watch=true;
+    assert(next.read_plan(ready.fields[0],withheld)==Gro2PlanStatusV1::Unavailable &&
+           !fail_watch && withheld.kind==expected_unknown.kind &&
+           withheld.fields==expected_unknown.fields);
+    assert(next.capture_unknown(ready.fields[0]));
+#endif
+
     // Change a sealed data file during the outer marker reread. The inner
     // sealed verification has already read and checked this file.
     struct stat outer_marker{};
@@ -2327,9 +2392,20 @@ void verify_continuation_rotation(const std::filesystem::path& directory,
            change_history->remaining_marker_reads==0);
     change_history.reset();
     assert(::pwrite(sealed_fd,&saved,1,16)==1 && next.healthy());
+#if defined(GTRADER_TEST_SAME_TICK_LSTAT)
+    // Reproduce a local pwrite within one filesystem clock tick. Preserve
+    // the real inode, real bytes and all metadata except the two timestamps.
+    assert(::fstat(sealed_fd,&sealed)==0);
+    same_tick_observed=false;
+    same_tick=&sealed;
+#endif
     change_history=HistoryMutationProbe{outer_marker.st_dev,outer_marker.st_ino,
         4,sealed_fd,static_cast<std::uint8_t>(saved^1U)};
     assert(!next.capture_unknown(ready.fields[0]));
+#if defined(GTRADER_TEST_SAME_TICK_LSTAT)
+    assert(same_tick_observed);
+    same_tick=nullptr;
+#endif
     assert(change_history->remaining_marker_reads==0);
     change_history.reset();
     assert(::pwrite(sealed_fd,&saved,1,16)==1 && ::close(sealed_fd)==0 && next.healthy());
