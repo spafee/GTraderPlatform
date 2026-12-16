@@ -306,6 +306,52 @@ bytes, bootstrap and the final cold audit. A scan can delay the next RPC.
 This experiment cannot establish a production detection window or a
 bounded restart time. See [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md).
 
+## Completing a G2W5 background request
+
+An ordinary Ready append and an applied economic report each finish with
+one independent observation after the external evidence they depend on.
+An appended Ready already has a fresh head read after commit, then local
+verification and an authenticated reply. The economic resolver ends with
+a fresh Unknown Plan observation after checking the source and its
+witnessed acknowledgement. The historical process adapter has no live
+candidate provider or correction or fill verifier. The supervisor only
+constructs values and rechecks generation, candidate configuration,
+child liveness, manifest binding, connection and expiry. It cannot pass
+this result to a later command. A replay or a Ready retry after rotation
+still requires the separate completion check. Any explicit pause at
+the resolved report invalidates the observation, including a pause that
+is released as soon as the test thread is notified.
+
+The linearization point for the authority check remains the final fresh
+observation. A thread can be descheduled after it. This gives no guarantee
+of a new remote observation at the instant the completion queue advances.
+Only the actual Gateway claim uses the separate publication fence with
+fresh checks on both sides of its evidence validation. No backlog slot,
+guard or earlier completion grants a send right.
+
+An active Plan or Healthy request compares the entire selected cut before
+and after comparing all active WAL bytes. During this one uninterrupted
+read, the worker also captures the expected generation and cut, WAL and
+cut file identities, sizes, links and modification and change times.
+After the final witness, manifest and witness checks, it verifies both
+descriptors and both paths against their original state. An identity
+change invalidates the observation even when the bytes match. This
+removes a third consecutive read of the cut within the same observation.
+No timestamp can establish byte equality. The added custody checks can
+only veto a successful comparison. Archived plans, mutations, explicit
+evidence, cold checks, rotations, scheduled full scans and G2W1 through
+G2W4 retain their existing read policies. A transient fault that would
+appear only during an omitted redundant read is outside the guarantee.
+
+Test-only counters partition the existing quorum transport clock into
+head observation (including after a commit), intent preparation, commit
+and other transactions. The timing includes client processing and
+waiting, without identifying server CPU or disk time. The diagnostic
+`--soak --compare-endpoints` option uses four fresh namespaces on one
+cluster in leader, follower, follower, leader order. It rejects changes
+in member identity, leader or term. The regular soak still connects to
+the original first member. See the [measurements](../verification/2026-12-16-completion/README.md).
+
 ## Migration and rollback
 
 Use fresh paths under exclusive custody. Persist a blocking marker and

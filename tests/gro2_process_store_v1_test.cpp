@@ -509,7 +509,11 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
         const auto reads=ems::gro2_read_metrics_v1();
         assert(reads.process_requests==1 && reads.quorum_transactions>0);
         assert((reads.archive_compare_bytes>0)==(store==&baseline || archived));
-        if (store==&candidate && !archived) check_active(reads);
+        if (store==&candidate && !archived) {
+          check_active(reads);
+          assert(candidate.completion_link_current());
+        }
+        if (store==&baseline) assert(!baseline.completion_link_current());
         const auto wanted=plan(expected==Plan::Missing ? 99 : id);
         assert(observed.kind==wanted.kind && observed.version==wanted.version &&
                observed.fields==wanted.fields);
@@ -575,6 +579,8 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     while (store.publication_current() && std::chrono::steady_clock::now()<end)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // Check before healthy() can discard the socket on a failed RPC.
+    assert(!store.completion_link_current());
     assert(fault.consumed() && !store.publication_current() && !store.healthy() &&
            !store.retained());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -619,6 +625,8 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
     int status{};
     assert(::waitpid(worker,&status,WUNTRACED)==worker && WIFSTOPPED(status));
     std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    // No RPC or renewal has run while the child is stopped.
+    assert(!store.completion_link_current());
     assert(::kill(worker,SIGCONT)==0);
     assert(store.append_ready(plan(2))==Ready::IoError && !store.healthy());
     assert(!fs::file_size(overdue.active(0)));
