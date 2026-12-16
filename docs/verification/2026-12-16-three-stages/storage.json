@@ -1,0 +1,516 @@
+[
+  {
+    "history_format": "packed-varied-witness",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 2,
+    "expected_and_completed_pairs": 40,
+    "completed_in_offer_window": 40,
+    "fixed_min_1s": 20,
+    "rolling_min_1s": 19,
+    "last_completion_ms": 1975,
+    "rolling_min_1s_start_ms": 824,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p99": 0
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p99": 0
+      },
+      "steps": [
+        "worker"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 80,
+    "gro2_witness_syncs_total": 80,
+    "gro2_pread_bytes_total": 3377127792,
+    "gro2_archive_bytes_total": 3349431120,
+    "gro2_quorum_ns_total": 0,
+    "gro2_process_cpu_ns_total": 0,
+    "producer_schedule_lag_peak_ms": 39,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 88686592,
+    "route_service_pair_p50_ns": 14135626,
+    "route_service_pair_p99_ns": 23190083,
+    "route_service_pair_p99_9_ns": 23190083,
+    "raw_sha256": "d680ef61a8b5e0be8b0d46dfa557d7dd48c1165f961bccfa4826d662fd117891",
+    "low_windows": 11,
+    "window_count": 1001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-witness",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 5,
+    "expected_and_completed_pairs": 100,
+    "completed_in_offer_window": 100,
+    "fixed_min_1s": 20,
+    "rolling_min_1s": 19,
+    "last_completion_ms": 4976,
+    "rolling_min_1s_start_ms": 20,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p99": 0
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p99": 0
+      },
+      "steps": [
+        "worker"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 200,
+    "gro2_witness_syncs_total": 200,
+    "gro2_pread_bytes_total": 8538360552,
+    "gro2_archive_bytes_total": 8373577800,
+    "gro2_quorum_ns_total": 0,
+    "gro2_process_cpu_ns_total": 0,
+    "producer_schedule_lag_peak_ms": 32,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 89653248,
+    "route_service_pair_p50_ns": 15584750,
+    "route_service_pair_p99_ns": 19228208,
+    "route_service_pair_p99_9_ns": 20274791,
+    "raw_sha256": "9ee243d934c19268e9d77feacb513a4e7e35e3bdeafbbdf58dc7a9668e668c1e",
+    "low_windows": 136,
+    "window_count": 4001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-process",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 2,
+    "expected_and_completed_pairs": 40,
+    "completed_in_offer_window": 40,
+    "fixed_min_1s": 20,
+    "rolling_min_1s": 19,
+    "last_completion_ms": 1969,
+    "rolling_min_1s_start_ms": 372,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.05,
+        "p50": 20,
+        "p99": 22
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p99": 0
+      },
+      "steps": [
+        "worker",
+        "storage_process"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 80,
+    "gro2_witness_syncs_total": 80,
+    "gro2_pread_bytes_total": 3379476592,
+    "gro2_archive_bytes_total": 3349431120,
+    "gro2_quorum_ns_total": 0,
+    "gro2_process_cpu_ns_total": 688523000,
+    "producer_schedule_lag_peak_ms": 26,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 88440832,
+    "route_service_pair_p50_ns": 13654959,
+    "route_service_pair_p99_ns": 18457958,
+    "route_service_pair_p99_9_ns": 18457958,
+    "raw_sha256": "0c8453d6a6e2b0288619d10889b94229064438a133111b6991b58c5f454326f5",
+    "low_windows": 7,
+    "window_count": 1001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-process",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 5,
+    "expected_and_completed_pairs": 100,
+    "completed_in_offer_window": 100,
+    "fixed_min_1s": 20,
+    "rolling_min_1s": 19,
+    "last_completion_ms": 4969,
+    "rolling_min_1s_start_ms": 770,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.02,
+        "p50": 20,
+        "p99": 20
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 0,
+        "mean": 0.0,
+        "p50": 0,
+        "p99": 0
+      },
+      "steps": [
+        "worker",
+        "storage_process"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 200,
+    "gro2_witness_syncs_total": 200,
+    "gro2_pread_bytes_total": 8551432552,
+    "gro2_archive_bytes_total": 8373577800,
+    "gro2_quorum_ns_total": 0,
+    "gro2_process_cpu_ns_total": 1642431000,
+    "producer_schedule_lag_peak_ms": 36,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 88915968,
+    "route_service_pair_p50_ns": 12874125,
+    "route_service_pair_p99_ns": 19967416,
+    "route_service_pair_p99_9_ns": 25191958,
+    "raw_sha256": "e5313e8a61ae6c0273db42134ea1ee831affe77b40ee18b2b3fa92ca9fc99fbb",
+    "low_windows": 76,
+    "window_count": 4001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-quorum",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 2,
+    "expected_and_completed_pairs": 40,
+    "completed_in_offer_window": 35,
+    "fixed_min_1s": 17,
+    "rolling_min_1s": 17,
+    "last_completion_ms": 2242,
+    "rolling_min_1s_start_ms": 0,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.05,
+        "p50": 20,
+        "p99": 22
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 26,
+        "mean": 24.05,
+        "p50": 24,
+        "p99": 26
+      },
+      "steps": [
+        "worker",
+        "storage_process",
+        "quorum"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 80,
+    "gro2_witness_syncs_total": 80,
+    "gro2_pread_bytes_total": 3382761360,
+    "gro2_archive_bytes_total": 3349431120,
+    "gro2_quorum_ns_total": 1298479447,
+    "gro2_process_cpu_ns_total": 811722000,
+    "producer_schedule_lag_peak_ms": 293,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 90390528,
+    "route_service_pair_p50_ns": 41075250,
+    "route_service_pair_p99_ns": 57189291,
+    "route_service_pair_p99_9_ns": 57189291,
+    "raw_sha256": "69f7adc34926fd84d0990499c05b9ac96e45c179c89945dff3e99733c5e42d05",
+    "low_windows": 1001,
+    "window_count": 1001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-quorum",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 5,
+    "expected_and_completed_pairs": 100,
+    "completed_in_offer_window": 91,
+    "fixed_min_1s": 17,
+    "rolling_min_1s": 17,
+    "last_completion_ms": 5473,
+    "rolling_min_1s_start_ms": 0,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.02,
+        "p50": 20,
+        "p99": 20
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 26,
+        "mean": 24.02,
+        "p50": 24,
+        "p99": 24
+      },
+      "steps": [
+        "worker",
+        "storage_process",
+        "quorum"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 200,
+    "gro2_witness_syncs_total": 200,
+    "gro2_pread_bytes_total": 8568282600,
+    "gro2_archive_bytes_total": 8373577800,
+    "gro2_quorum_ns_total": 3170928540,
+    "gro2_process_cpu_ns_total": 1995937000,
+    "producer_schedule_lag_peak_ms": 523,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 91471872,
+    "route_service_pair_p50_ns": 40764750,
+    "route_service_pair_p99_ns": 52286541,
+    "route_service_pair_p99_9_ns": 53208832,
+    "raw_sha256": "80beb78062de61ed45c30bd2c413636cb6e8cab7a8e17f5692def20673f29105",
+    "low_windows": 3911,
+    "window_count": 4001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-tiered",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 2,
+    "expected_and_completed_pairs": 40,
+    "completed_in_offer_window": 40,
+    "fixed_min_1s": 19,
+    "rolling_min_1s": 19,
+    "last_completion_ms": 1988,
+    "rolling_min_1s_start_ms": 0,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.05,
+        "p50": 20,
+        "p99": 22
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 26,
+        "mean": 24.05,
+        "p50": 24,
+        "p99": 26
+      },
+      "steps": [
+        "worker",
+        "storage_process",
+        "quorum"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 80,
+    "gro2_witness_syncs_total": 80,
+    "gro2_pread_bytes_total": 30588160,
+    "gro2_archive_bytes_total": 114240,
+    "gro2_quorum_ns_total": 1081361248,
+    "gro2_process_cpu_ns_total": 158261000,
+    "producer_schedule_lag_peak_ms": 58,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 90439680,
+    "route_service_pair_p50_ns": 26411083,
+    "route_service_pair_p99_ns": 39618417,
+    "route_service_pair_p99_9_ns": 39618417,
+    "raw_sha256": "cfa69bd616091e9369de01b0a83f9c064792ea909e940ecbd5d2db42286a2915",
+    "low_windows": 79,
+    "window_count": 1001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-tiered",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 5,
+    "expected_and_completed_pairs": 100,
+    "completed_in_offer_window": 100,
+    "fixed_min_1s": 20,
+    "rolling_min_1s": 19,
+    "last_completion_ms": 4981,
+    "rolling_min_1s_start_ms": 80,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.02,
+        "p50": 20,
+        "p99": 20
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 26,
+        "mean": 24.02,
+        "p50": 24,
+        "p99": 24
+      },
+      "steps": [
+        "worker",
+        "storage_process",
+        "quorum"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 200,
+    "gro2_witness_syncs_total": 200,
+    "gro2_pread_bytes_total": 179209600,
+    "gro2_archive_bytes_total": 285600,
+    "gro2_quorum_ns_total": 2681435491,
+    "gro2_process_cpu_ns_total": 401124000,
+    "producer_schedule_lag_peak_ms": 63,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 90931200,
+    "route_service_pair_p50_ns": 27662250,
+    "route_service_pair_p99_ns": 42938125,
+    "route_service_pair_p99_9_ns": 46075083,
+    "raw_sha256": "aaf89b38ced9d92cd16bb632278475ea59d836dd6f6b4f864cc7849ff4e21783",
+    "low_windows": 308,
+    "window_count": 4001,
+    "gaps_over_100ms": 0,
+    "quorum_over_50ms": 0
+  },
+  {
+    "history_format": "packed-varied-tiered",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 30,
+    "expected_and_completed_pairs": 600,
+    "completed_in_offer_window": 600,
+    "fixed_min_1s": 19,
+    "rolling_min_1s": 18,
+    "last_completion_ms": 29990,
+    "rolling_min_1s_start_ms": 8539,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 22,
+        "mean": 20.003333333333334,
+        "p50": 20,
+        "p99": 20
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 26,
+        "mean": 24.003333333333334,
+        "p50": 24,
+        "p99": 24
+      },
+      "steps": [
+        "worker",
+        "storage_process",
+        "quorum"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 1200,
+    "gro2_witness_syncs_total": 1200,
+    "gro2_pread_bytes_total": 6212441600,
+    "gro2_archive_bytes_total": 1713600,
+    "gro2_quorum_ns_total": 18175770234,
+    "gro2_process_cpu_ns_total": 2725634000,
+    "producer_schedule_lag_peak_ms": 123,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 95272960,
+    "route_service_pair_p50_ns": 30933167,
+    "route_service_pair_p99_ns": 43599876,
+    "route_service_pair_p99_9_ns": 112194041,
+    "raw_sha256": "9090affd9b892e7606c57d110c2dd7347d29c356d5abd0f2e54f5835eab392c5",
+    "low_windows": 2053,
+    "window_count": 29001,
+    "gaps_over_100ms": 1,
+    "quorum_over_50ms": 2
+  },
+  {
+    "history_format": "packed-varied-tiered",
+    "binary_sha256": "c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a",
+    "initial_history_pairs": 41527,
+    "active_segment_frames": 4096,
+    "duration_seconds": 300,
+    "expected_and_completed_pairs": 6000,
+    "completed_in_offer_window": 5853,
+    "fixed_min_1s": 12,
+    "rolling_min_1s": 11,
+    "last_completion_ms": 310425,
+    "rolling_min_1s_start_ms": 280945,
+    "storage_profile": {
+      "active_wal_payload_copies": 1,
+      "independent_host_recovery_verified": false,
+      "ipc_per_pair": {
+        "max": 25,
+        "mean": 20.002,
+        "p50": 20,
+        "p99": 20
+      },
+      "packed_archive_copies": 2,
+      "quorum_per_pair": {
+        "max": 31,
+        "mean": 24.002666666666666,
+        "p50": 24,
+        "p99": 24
+      },
+      "steps": [
+        "worker",
+        "storage_process",
+        "quorum"
+      ]
+    },
+    "gro2_successful_durable_syncs_total": 12000,
+    "gro2_witness_syncs_total": 12002,
+    "gro2_pread_bytes_total": 206629299976,
+    "gro2_archive_bytes_total": 298217132,
+    "gro2_quorum_ns_total": 195000561485,
+    "gro2_process_cpu_ns_total": 36819364000,
+    "producer_schedule_lag_peak_ms": 10475,
+    "queue_depth_peak": 0,
+    "rss_observed_peak_bytes": 125681664,
+    "route_service_pair_p50_ns": 35426750,
+    "route_service_pair_p99_ns": 67275125,
+    "route_service_pair_p99_9_ns": 94379500,
+    "raw_sha256": "c07fc2fe54483212cc3d38e52b4d8f329fec68d9d23ee96b1a6dc847bb246c63",
+    "low_windows": 48933,
+    "window_count": 299001,
+    "gaps_over_100ms": 8,
+    "quorum_over_50ms": 239
+  }
+]

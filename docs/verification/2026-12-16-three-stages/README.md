@@ -44,3 +44,44 @@ build/gtrader_memory_gateway_restart_v1_test
 ```
 
 本次驱动 SHA-256 为 `c40ad1a1234d2c999cc21ea6cf6ee28c58a724790fc9a20f7d284b44c266723c`，基线和候选可执行文件分别为 `f0c37278dce8ae7166aa32c0f671c839f045ddbd9bbcb8a84c13c6ad3086cfe8` 和 `c99ed87b3fee2419752dd644ba87887e61304db21a6e9355679dc64cfbc96f81`。
+
+## 后台存储与拓扑对照
+
+联合实现为 `325a579c9b2fbc7ef9ace7572fb153112cfcc799`。本组全部使用同一个 Release 二进制，SHA-256 为 `c342f051c4aac90e6eab52bbc0fbd015b79c9bc3def9ad8209899c622fcd711a`。按顺序单独运行，初始均为 41,527 对变化历史，活动段上限 4,096 帧。每秒输入 20 对 Ready 和 Claim。每次成功完成一对都包含两次日志同步。[逐次计量](storage.json)包含 2 秒组和每组的原始日志摘要。[完成时刻](completion-ms.json)按输入顺序保留所有样本，可以用[滚动秒复算脚本](../2026-12-16-storage/README.md)替换输入文件路径后复查。
+
+| 组合 | 秒 | 窗口内完成 | 最低滚动秒 | 未达标窗口数 | 最后完成 ms | IPC 与仲裁次数/对，中位数 | 服务 P99 ms | 每对读 MB |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| G2W3 线程及见证 | 5 | 100/100 | 19 | 136 | 4,976 | 0 / 0 | 19.228 | 169.119 |
+| G2W3 进程及见证 | 5 | 100/100 | 19 | 76 | 4,969 | 20 / 0 | 19.967 | 169.250 |
+| G2W4 进程及仲裁，全验 | 5 | 91/100 | 17 | 3,911 | 5,473 | 20 / 24 | 52.287 | 169.419 |
+| G2W5 进程及仲裁，分级 | 5 | 100/100 | 19 | 308 | 4,981 | 20 / 24 | 42.938 | 1.795 |
+| G2W5 同上 | 30 | 600/600 | 18 | 2,053 | 29,990 | 20 / 24 | 43.600 | 10.357 |
+| G2W5 同上 | 300 | 5,853/6,000 | 11 | 48,933 | 310,425 | 20 / 24 | 67.275 | 34.488 |
+
+**原存储门禁未通过。** 5 秒、30 秒、300 秒分别有 4,001、29,001、299,001 个完整滚动窗口。30 秒组最慢窗口从 8,539 毫秒开始。300 秒组最慢窗口从 280,945 毫秒开始，排空阶段完成的 147 对不计入按时完成。该组生产者发起滞后峰值为 10,475 毫秒，存储请求队列采样峰值为零。两者观察位置不同，不能以队列为空排除积压。即使只看能够容纳完整窗口的完成时刻 t[i]，若 t[i+20] − t[i] 大于 1,000 毫秒，则从 t[i]+1 毫秒起的一秒内最多有 19 对。300 秒组有 2,980 处此类间距，其中 1,247 处仅超出 1 至 5 毫秒。这个计数只辅助定位，门禁仍枚举每个毫秒起点的完整半开区间。
+
+每对读取量按请求内 pread 字节与归档字节之和计算，单位为十进制 MB，独立巡检另计。300 秒组进程请求共 120,012 次，仲裁调用 144,016 次，其中 239 对的仲裁累计耗时超过 50 毫秒。仲裁耗时嵌套在进程往返中，不能相加。调用层数及恢复依赖见 [ADR 0030](../../architecture/ADR-0030-TRADING-RECOVERY-AND-STORAGE.md)。两种仲裁模式的归档故障发现时点不同。线程、进程和仲裁模式的故障隔离能力也不同，短测不能证明等价或作为降级依据。
+
+本次联合测量与[仅替换四个存储相关文件的独立测量](../2026-12-16-storage/README.md)使用不同的二进制。两组 300 秒每对读取量同为 34.488 MB，按时完成量差异明显，两组均未达标。三成员 etcd 在同一台机器上使用回环网络。失去多数派、恢复多数派、故障隔离及 G2W4、G2W5 发布前失效的独立试验通过，不能据此证明物理机故障下的复制与接管。
+
+### 存储复现
+
+ETCD_DIR 指向 etcd 和 etcdctl 所在目录。每条命令使用新输出目录。不要同时运行共享同一用户级退役发布锁的故障测试。吞吐门禁失败时命令返回 1，应保留每次独立结果。
+
+```sh
+out=$(mktemp -d)
+for mode in witness process
+do
+    python3 -B tools/gro2_persistent_soak.py --binary build/gtrader_grc2_route_outbox_v1_test \
+        --build-type Release --history-format "packed-varied-$mode" --history-pairs 41527 \
+        --active-segment-frames 4096 --durations 2 5 --rate 20 --require-on-time \
+        --require-rolling-pps 20 --output-dir "$out/$mode"
+done
+run_quorum_lab() {
+    python3 -B tools/gro2_quorum_lab.py --build build --etcd-dir "$ETCD_DIR" "$@"
+}
+run_quorum_lab --output-dir "$out/full" --soak --durations 2 5 --history-pairs 41527 --rate 20
+run_quorum_lab --output-dir "$out/tiered" --soak --tiered --durations 2 5 --history-pairs 41527 --rate 20
+run_quorum_lab --output-dir "$out/faults"
+run_quorum_lab --output-dir "$out/gate" --soak --tiered --durations 30 300 --history-pairs 41527 --rate 20
+```
