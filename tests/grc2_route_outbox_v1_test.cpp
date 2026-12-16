@@ -4219,7 +4219,7 @@ enum class CandidateMode {
   Historical,Live,WrongEpoch,ReplacedBeforeClaim,ReplacedBeforeIngress,
   RestartBeforeClaim,RestartAfterClaim,LiveRestartBeforeClaim,LiveRestartAfterClaim,
   PromotedReady,PromotedGroupedRecovery,PromotedActiveCorrection,PromotedIngressTamper,
-  PromotedWrongSession,PromotedCorrectionCapacity,PromotedCorrectionRevoked,
+  PromotedWrongSession,PromotedOverLimit,PromotedCorrectionCapacity,PromotedCorrectionRevoked,
   PromotedCorrectionRouteRevoked,PromotedCorrectionAnchorRevoked,
   PromotedCorrectionWitnessRevoked,CommonReady,
   CommonFenced,LiveDurableFill,LiveInterruptedDurableFill,LiveInterruptedFillIntent,
@@ -4809,7 +4809,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
   const bool promoted_mode=candidate_mode==CandidateMode::PromotedReady ||
       grouped_recovery || active_correction ||
       candidate_mode==CandidateMode::PromotedIngressTamper ||
-      candidate_mode==CandidateMode::PromotedWrongSession;
+      candidate_mode==CandidateMode::PromotedWrongSession ||
+      candidate_mode==CandidateMode::PromotedOverLimit;
   const bool common_mode=candidate_mode==CandidateMode::CommonReady;
   const bool fenced_mode=candidate_mode==CandidateMode::CommonFenced;
   char name[]="/tmp/gtrader-grc2-worker-fill-XXXXXX";
@@ -6678,7 +6679,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       const auto fill=gateway_sim::SimulatedGatewayV1::fill(
           routed->plan,stream,2,702,602,31,successive ? 2 : 4,100);
       if (candidate_mode==CandidateMode::PromotedIngressTamper ||
-          candidate_mode==CandidateMode::PromotedWrongSession) {
+          candidate_mode==CandidateMode::PromotedWrongSession ||
+          candidate_mode==CandidateMode::PromotedOverLimit) {
         if (candidate_mode==CandidateMode::PromotedIngressTamper) {
           const auto replacement=dir/"replaced-promotion.gqp";
           assert(std::filesystem::copy_file(config.route->promotion_path,replacement));
@@ -6688,6 +6690,10 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         auto rejected_fill=*fill;
         if (candidate_mode==CandidateMode::PromotedWrongSession)
           ++rejected_fill.venue_session_id;
+        if (candidate_mode==CandidateMode::PromotedOverLimit) {
+          assert(routed->plan.side==contracts::Side::Buy && routed->plan.limit_price_ticks==100);
+          rejected_fill.price_ticks=101;
+        }
         assert(storage.try_submit_trade(rejected_fill)==Submit::Accepted);
         const auto rejected=wait_for<Completion>([&] { return storage.try_poll(); });
         assert(rejected && rejected->status==Status::Unavailable &&
@@ -6699,6 +6705,16 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         storage.stop();
         gateway.stop();
         assert(!strategy.stop());
+        if (candidate_mode==CandidateMode::PromotedOverLimit) {
+          execution::ExecutionIngressJournal reopened(ingress_path,stream,{},
+              execution::IngressOpenMode::RecoverExisting,source_file);
+          const auto raw=reopened.unclassified_raw_report();
+          assert(raw && raw->price_ticks==101 && raw->execution_id==602 &&
+                 raw->envelope.correlation_id==86 && !reopened.validated_complete_prefix_cut() &&
+                 reopened.recovery_status()==execution::JournalRecoveryStatus::UnclassifiedRaw &&
+                 reopened.ledger().snapshot().empty() && !rejected->ingress->cut &&
+                 rejected->ingress->result.ack==execution::AckLevel::DurableCommitted);
+        }
         std::filesystem::remove_all(dir);
         return;
       }
@@ -8374,6 +8390,9 @@ int main(int argc,char** argv) {
               {},{},true,revoke,RetainedRotation::Unknown);
       }
     }
+    else if (mode=="owner-promoted-over-limit")
+      worker_economic_route_flow(WorkerFlow::Manual,{},
+          CandidateMode::PromotedOverLimit,false,RolloutArtifacts{argv[2],argv[3]});
     else if (mode=="owner-loop-governed-recovery")
       worker_economic_route_flow(WorkerFlow::OwnerLiveRecovery,{},
           CandidateMode::Live,true,RolloutArtifacts{argv[2],argv[3]});

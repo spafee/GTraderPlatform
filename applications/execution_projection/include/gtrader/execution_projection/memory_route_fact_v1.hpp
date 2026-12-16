@@ -53,9 +53,8 @@ struct MemoryRouteFactV1 {
   if (f.kind==Kind::Cancelled) return f.cancel_request_id && f.lots;
   if (f.cancel_request_id) return false;
   if (f.kind==Kind::Fill)
-    return f.execution_id && f.lots && f.price_ticks>0 &&
-        (p.side==contracts::Side::Buy ? f.price_ticks<=p.limit_price_ticks :
-                                        f.price_ticks>=p.limit_price_ticks);
+    return f.execution_id && f.lots &&
+        contracts::within_positive_limit_v1(p.side,p.limit_price_ticks,f.price_ticks);
   return (f.kind==Kind::Accepted || f.kind==Kind::Rejected) && !f.lots;
 }
 

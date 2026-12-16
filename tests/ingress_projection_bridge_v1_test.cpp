@@ -99,6 +99,11 @@ int main() {
     ready.fields[0]=86;
     ready.fields[10]=2;
     assert(wal.append_ready(ready)==ems::Gro2ReadyStatusV1::Appended);
+    ready.fields[0]=87;
+    ready.fields[10]=3;
+    ready.fields[11]=static_cast<std::uint64_t>(contracts::Side::Sell);
+    assert(wal.append_ready(ready)==ems::Gro2ReadyStatusV1::Appended);
+    assert(wal.append_unknown(87)==ems::Gro2UnknownStatusV1::Appended);
   }
   const auto foreign_path=root/"foreign.gtw";
   const execution::IngressStreamV1 foreign_stream{1,91,7,42};
@@ -220,6 +225,29 @@ int main() {
            execution::AsyncIngressCompletionStatusV1::BusinessApplied);
     assert(resolver.resolve(*completion).status==
            execution_projection::ResolveStatusV1::Unavailable);
+    // A standalone journal has no route context. The resolver must
+    // check the price before it binds the report to the original order.
+    std::uint64_t sequence=4;
+    for (auto side:{contracts::Side::Buy,contracts::Side::Sell}) {
+      for (int ticks:{99,100,101}) {
+        auto priced=report;
+        ++sequence;
+        priced.envelope.event_id=40+sequence;
+        priced.envelope.producer_sequence=sequence;
+        priced.envelope.correlation_id=side==contracts::Side::Buy ? 85 : 87;
+        priced.execution_id=600+sequence;
+        priced.side=side;
+        priced.price_ticks=ticks;
+        assert(worker.try_submit_trade(priced)==
+               execution::AsyncIngressSubmitStatusV1::TransportAccepted);
+        const auto done=wait_completion();
+        assert(done && done->status==execution::AsyncIngressCompletionStatusV1::BusinessApplied);
+        const bool allowed=side==contracts::Side::Buy ? ticks<=100 : ticks>=100;
+        const auto expected=allowed ? execution_projection::ResolveStatusV1::Resolved :
+                                      execution_projection::ResolveStatusV1::Unavailable;
+        assert(resolver.resolve(*done).status==expected);
+      }
+    }
     worker.stop();
     execution::AsyncIngressWorkerV1 foreign_worker(
         foreign_path,foreign_stream,foreign_identity,2,2,2);

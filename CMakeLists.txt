@@ -1440,6 +1440,10 @@ if(BUILD_TESTING)
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-ingress-tamper
         $<TARGET_FILE:gtrader_quote_plugin_matching>
         $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
+    add_test(NAME owner_promoted_gro2_over_limit_v1
+      COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-over-limit
+        $<TARGET_FILE:gtrader_quote_plugin_matching>
+        $<TARGET_FILE:gtrader_quote_plugin_helper_v1>)
     add_test(NAME owner_promoted_gro2_wrong_session_v1
       COMMAND gtrader_grc2_route_outbox_v1_test owner-promoted-wrong-session
         $<TARGET_FILE:gtrader_quote_plugin_matching>

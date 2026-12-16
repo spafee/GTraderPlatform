@@ -60,17 +60,12 @@ bool valid_intent(const contracts::ExecutionIntentV1& intent) noexcept {
       (intent.side==contracts::Side::Buy ||
        intent.side==contracts::Side::Sell);
 }
-bool within_limit(const contracts::ExecutionIntentV1& intent,std::int64_t price) noexcept {
-  return price>0 && intent.limit_price_ticks>0 &&
-      ((intent.side==contracts::Side::Buy && price<=intent.limit_price_ticks) ||
-       (intent.side==contracts::Side::Sell && price>=intent.limit_price_ticks));
-}
 bool matches_admission(const contracts::ExecutionIntentV1& intent,
                        const execution::TradeReportV1& report) noexcept {
   return intent.tenant_id==report.envelope.tenant_id &&
       intent.account_id==report.account_id && intent.venue_id==report.venue_id &&
       intent.instrument_id==report.instrument_id && intent.side==report.side &&
-      within_limit(intent,report.price_ticks);
+      contracts::within_positive_limit_v1(intent.side,intent.limit_price_ticks,report.price_ticks);
 }
 bool same_trade(const BoundTradeV1& a,const BoundTradeV1& b) noexcept {
   const auto& x=a.report;
@@ -623,7 +618,7 @@ PreparedCorrectionV1 PreallocatedRiskOmsV1::prepare_correction(
         replacement.instrument_id!=report.instrument_id ||
         replacement.side!=report.side || replacement.order_id!=report.order_id ||
         replacement.order_revision!=report.order_revision ||
-        !within_limit(intent,replacement.price_ticks))
+        !contracts::within_positive_limit_v1(intent.side,intent.limit_price_ticks,replacement.price_ticks))
       return reject(CorrectionApplyStatusV1::ScopeMismatch);
     effective=replacement.quantity_lots;
   }
