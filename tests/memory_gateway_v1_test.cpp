@@ -23,7 +23,7 @@ constexpr CounterCoverageV1 empty{0,0,1,0,account};
 struct Fixture : test::MemoryFixture {
   auto session() const {
     return Owner(this->scope,8,stream,31,initial,orders,slots,24,strategy,reference,
-                 MemoryProtectionV1{20241128,10,2});
+                 MemoryProtectionV1{20241128,10,2,5});
   }
   void start(Owner& owner) const {
     Counter startup(::scope,8,1,1);
@@ -59,6 +59,14 @@ void exclusive_binding_precedes_the_first_quote() {
   assert(!venue.fence_and_close(empty));
   Fact first{};
   assert(b.try_route(f.quote(1),105,first)==Status::HandedOff && !b.bind_gateway(other));
+  // This program links only the memory target, including its request adapter.
+  const CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
+  assert(range.matches(scope,5,65,f.slots));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!range.matches(scope,5,65,f.slots));
+    assert(range.reference(first)==range.first_ref);
+  }
   assert(!venue.record(scope,first));
   assert(a.retire_gateway() && venue.fence_and_close(empty));
   assert(a.try_route(f.quote(1),105,first)==Status::Unavailable && first==Fact{});

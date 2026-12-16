@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -93,6 +94,20 @@ struct CounterRequestV1 {
       quote_sequence{},cancel_request_id{};
 };
 
+// The issuer supplies independently observed request coverage. Never
+// populate it from the order query being checked. Group by original
+// client session and store a second identifier only for attempted cancels.
+struct CounterIssuedReferencesV1 {
+  using Word=std::uint64_t;
+  struct Source {
+    Word front{},session{};
+    std::vector<Word> references;
+  };
+  CounterReferenceRangeV1 range;
+  std::vector<Source> sources;
+  std::map<Word,Word> cancels;
+};
+
 // Final rejection of a specific cancel attempt at the authority's account
 // and cut. An order status or a missing response cannot supply this proof.
 struct CounterCancelRejectionV1 {
@@ -115,6 +130,8 @@ struct CounterAuthorityV1 {
   // The authority owns the mapping at the same cut. Never join a separate
   // caller-supplied vector just because the number of rows is the same.
   std::vector<CounterRequestV1> requests;
+  // Alternative to requests, never combined with it.
+  std::optional<CounterIssuedReferencesV1> numbered;
   // Indexed by the independently recorded cancel request ID.
   std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};

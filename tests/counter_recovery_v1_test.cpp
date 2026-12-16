@@ -82,6 +82,104 @@ struct Fixture : test::MemoryFixture {
   }
 };
 
+CounterReferenceRangeV1 numbering() {
+  return {scope,73,100000000000ULL,64,65,301,902,1,802,86};
+}
+
+void numbered_queries_recover_slots_and_quote_gaps() {
+  Fixture f;
+  auto layout=numbering();
+  assert(layout.matches(scope,73,f.strategy.max_sequence,f.slots));
+  std::uint64_t previous=0;
+  for (std::uint64_t seq=1;seq<=layout.max_quote;++seq) {
+    for (std::uint64_t slot=0;slot<std::min(seq,layout.slots);++slot) {
+      Fact row{0,Kind::Submit,{86+slot,99+seq,1,10,902+slot,1,802+slot,
+          7,99,4,slot+1,buy,100,31},seq,0,301+slot,0,0,4};
+      const auto ref=layout.reference(row);
+      assert(ref && *ref==layout.first_ref+(seq-1)*64+slot && *ref>previous);
+      previous=*ref;
+      ++row.plan.reservation_id;
+      assert(!layout.reference(row));
+    }
+  }
+  auto end=layout;
+  end.first_ref=1000000000000ULL-layout.max_quote*layout.slots;
+  assert(end.matches(scope,73,f.strategy.max_sequence,f.slots));
+  ++end.first_ref;
+  assert(!end.matches(scope,73,f.strategy.max_sequence,f.slots));
+  for (auto n:{0ULL,99999999999ULL,1000000000000ULL,~0ULL}) {
+    end=layout;
+    end.first_ref=n;
+    assert(!end.matches(scope,73,65,f.slots));
+  }
+  end=layout;
+  end.max_quote=UINT64_MAX;
+  assert(!end.matches(scope,73,UINT64_MAX,f.slots));
+  end=layout;
+  end.first_plan=UINT64_MAX;
+  assert(!end.matches(scope,73,65,f.slots));
+  for (int change=0;change<21;++change) {
+    Fixture b;
+    auto& a=b.control;
+    auto& q=b.snapshot;
+    auto& proof=a.numbered.emplace();
+    proof.range=layout;
+    const auto first=layout.first_ref;
+    const auto second=first+130;
+    proof.sources={{21,28,{second}},{21,19,{first}}};
+    q.orders.front().client.order_ref=q.trades.front().order_ref=std::to_string(second);
+    q.orders.back().client.order_ref=q.trades[1].order_ref=q.trades[2].order_ref=std::to_string(first);
+    if (change!=1) b.requests.clear();
+    switch (change) {
+      case 0: break;
+      case 1: break; // two conflicting representations
+      case 2: ++proof.range.config_version; break;
+      case 3: ++proof.range.scope.account_id; break;
+      case 4: ++proof.range.max_quote; break;
+      case 5: ++proof.range.slots; break;
+      case 6: ++b.slots.back().reservation_id; break; // unused slot
+      case 7: proof.sources.pop_back(); break;
+      case 8: proof.sources.front().references[0]=first; break;
+      case 9: proof.sources.front().references[0]=first-1; break;
+      case 10: proof.sources.front().references[0]=first+65*64; break;
+      case 11: ++proof.sources.front().session; break;
+      case 12: q.orders.front().client.order_ref.erase(0,1); break;
+      case 13: proof.cancels.emplace(first+1,991); ++a.request_count; break;
+      case 14: proof.cancels.emplace(second,991); break;
+      case 15: proof.sources.push_back({21,28,{}}); break;
+      case 16: ++proof.range.first_order; break;
+      case 17: proof.sources.front().references[0]=first+2; break;
+      case 18: proof.sources.front().references.push_back(second); break;
+      case 19: proof.range.first_ref=0; break;
+      case 20:
+        // Restore an actual cancel using only its sparse independent association.
+        proof.cancels.emplace(second,991);
+        ++a.request_count;
+        q.orders.front().working=0;
+        q.orders.front().status=State::Cancelled;
+        q.position->frozen_margin=0;
+        q.funds=CounterFundsV1{127,77,50,0,0,0,5};
+        break;
+    }
+    auto next=b.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,42);
+    CounterRecoveryV1 claim(a,sender);
+    const auto result=claim.restore(next,q,nullptr,&venue);
+    const bool ok=change==0 || change==20;
+    assert((result==Recovery::Ready)==ok && bool(claim.receiver_permit())==ok);
+    if (!ok) {
+      assert(!next.healthy() && venue.facts().empty());
+      continue;
+    }
+    assert(next.position_lots()==5 && next.reserved_lots()==(change==20?0:3));
+    const auto fill=claim.known_fill(q.account,q.trades.front());
+    assert(fill && fill->plan.order_id==904 && fill->plan.plan_id==88 &&
+           fill->quote_sequence==3 && fill->plan.risk_token==2);
+    assert(next.retire_gateway());
+  }
+}
+
 void ordinary_queries_rebuild_without_a_report_stream() {
   Fixture f;
   auto next=f.session();
@@ -1190,6 +1288,7 @@ void cold_start_only() {
 }
 } // namespace
 int main() {
+  numbered_queries_recover_slots_and_quote_gaps();
   ordinary_queries_rebuild_without_a_report_stream();
   external_identifiers_are_not_numbers_or_truncated_strings();
   terminal_orders_only_release_after_independent_confirmation();

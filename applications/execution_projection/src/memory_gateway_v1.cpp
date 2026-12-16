@@ -11,6 +11,45 @@ using Status=InMemoryExecutionStatusV1;
 using Fact=MemoryRouteFactV1;
 }
 
+namespace {
+bool valid_range(const CounterReferenceRangeV1& r) noexcept {
+  // Intervals are disjoint by issuer policy. Prove injectivity inside
+  // this block before multiplying. No alias from narrowing or wrapping.
+  if (!r.config_version || !r.revision || !r.slots || !r.max_quote ||
+      r.first_ref<100000000000ULL || r.first_ref>=1000000000000ULL ||
+      r.max_quote>(1000000000000ULL-r.first_ref)/r.slots) return false;
+  for (auto start:{r.first_event,r.first_order,r.first_plan,r.first_reservation})
+    if (!start || r.slots-1>UINT64_MAX-start) return false;
+  return true;
+}
+} // namespace
+
+bool CounterReferenceRangeV1::matches(const MemoryScopeV1& expected,Word version,
+    Word max_sequence,std::span<const InMemoryExecutionSlotV1> layout) const noexcept {
+  if (runtime::HotPathIoScopeV1::active() || scope!=expected || version!=config_version ||
+      max_sequence!=max_quote || layout.size()!=slots || !valid_range(*this)) return false;
+  for (std::size_t i=0;i<layout.size();++i) {
+    const auto& slot=layout[i];
+    if (slot.event_id!=first_event+i || slot.order_id!=first_order+i ||
+        slot.order_revision!=revision || slot.reservation_id!=first_reservation+i ||
+        slot.plan_id!=first_plan+i) return false;
+  }
+  return true;
+}
+
+std::optional<std::uint64_t> CounterReferenceRangeV1::reference(
+    const MemoryRouteFactV1& submit) const noexcept {
+  const auto& p=submit.plan;
+  if (!valid_range(*this) || submit.kind!=MemoryRouteKindV1::Submit ||
+      !valid_memory_route_fact_v1(submit,scope,0,0) || p.order_id<first_order ||
+      submit.quote_sequence>max_quote) return {};
+  const auto index=p.order_id-first_order;
+  if (index>=slots || index>=submit.quote_sequence || submit.event_id!=first_event+index ||
+      p.plan_id!=first_plan+index || p.order_revision!=revision ||
+      p.reservation_id!=first_reservation+index) return {};
+  return first_ref+(submit.quote_sequence-1)*slots+index;
+}
+
 MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue) {
   return connect_gateway(venue,nullptr);
 }

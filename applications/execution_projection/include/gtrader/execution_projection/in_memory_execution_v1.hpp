@@ -47,6 +47,21 @@ struct InMemoryExecutionSlotV1 {
       order_revision{},reservation_id{},plan_id{},fill_event_id{},execution_id{};
 };
 
+// Opt-in simulated numbering for a static, contiguous slot layout. The
+// independent issuer reserves the entire interval before trading starts.
+// All generated references are exactly 12 decimal digits. No truncation.
+struct CounterReferenceRangeV1 {
+  using Word=std::uint64_t;
+  MemoryScopeV1 scope;
+  Word config_version{},first_ref{},slots{},max_quote{};
+  Word first_event{},first_order{},revision{},first_reservation{},first_plan{};
+  // Check the complete installed layout once, before enabling the range.
+  [[nodiscard]] bool matches(const MemoryScopeV1&,Word version,Word max_sequence,
+      std::span<const InMemoryExecutionSlotV1>) const noexcept;
+  // The external request adapter computes the number entirely in memory.
+  [[nodiscard]] std::optional<Word> reference(const MemoryRouteFactV1&) const noexcept;
+};
+
 // Volatile comparison data only. Business describes the admission before
 // the synthetic fill. Position, reserved and executed lots follow the fill.
 struct InMemoryExecutionResultV1 {

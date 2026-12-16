@@ -188,7 +188,9 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
   test::MemoryFixture f;
   SimulatedCounterV1 initial(scope,12,3,16),venue(scope,12,64,512);
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,4,0});
+      f.strategy,f.reference,MemoryProtectionV1{20241128,4,0,5});
+  const CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
+  assert(range.matches(scope,5,f.strategy.max_sequence,f.slots));
   assert(initial.fence_and_close({0,0,1,0,account}) &&
          owner.start_empty(initial,99)==MemoryRecoveryV1::Ready);
   const auto permit=owner.bind_gateway(venue);
@@ -236,6 +238,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
       assert(!owner.delivered() && venue.facts().empty());
       assert(venue.try_receive(first) && first==events[0] &&
              venue.facts().size()==1 && venue.facts().front()==first);
+      assert(range.reference(first)==100000000000ULL);
       first_received=++tick;
       events[1]=report(first,Kind::Accepted,2);
       events[2]=report(first,Kind::Fill,3,1);
@@ -252,6 +255,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
                    "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
       assert(venue.facts().size()==3 && !owner.delivered());
       assert(venue.try_receive(second) && second==events[3] && second.kind==Kind::Submit);
+      assert(range.reference(second)==100000000065ULL);
       second_received=++tick;
       assert(venue.try_receive(cancel) && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
              cancel.plan==first.plan && cancel.cancel_request_id==91);
@@ -277,6 +281,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
     assert(owner.position_lots()==1 && owner.reserved_lots()==3 && !owner.throttled());
     assert(owner.try_route(f.quote(2),106,events[3])==Status::HandedOff &&
            events[3].plan.plan_id==87 && owner.throttled());
+    assert(range.reference(events[3])==100000000065ULL);
     second_handoff=++tick;
     assert(owner.try_route(f.quote(3),107,refused)==Status::Backpressure && refused==Fact{});
     assert(owner.try_cancel(86,91,events[4])==Status::CancelRequested);

@@ -21,6 +21,48 @@ bool identifier(const std::string& id,std::size_t limit=SIZE_MAX) {
          id.find('\0')==std::string::npos;
 }
 
+// Expand only at recovery. The ordered slot layout is attested separately
+// from the query. Infer neither the issued set nor cancel attempts from it.
+bool expand_requests(const CounterAuthorityV1& a,
+    std::span<const InMemoryExecutionSlotV1> layout,std::vector<CounterRequestV1>& out) {
+  if (!a.numbered) {
+    if (a.requests.size()!=a.order_count) return false;
+    out=a.requests;
+    return true;
+  }
+  const auto& issued=*a.numbered;
+  const auto& r=issued.range;
+  if (!a.requests.empty() ||
+      !r.matches(a.scope,a.config_version,a.strategy.max_sequence,layout) ||
+      a.request_count<a.order_count || a.request_count-a.order_count!=issued.cancels.size() ||
+      issued.sources.size()>a.order_count) return false;
+  std::set<std::pair<Word,Word>> sessions;
+  std::size_t matched=0;
+  out.reserve(a.order_count);
+  for (const auto& s:issued.sources) {
+    if (!s.front || !s.session || s.references.empty() ||
+        !sessions.emplace(s.front,s.session).second ||
+        s.references.size()>a.order_count-out.size()) return false;
+    for (const auto ref:s.references) {
+      if (ref<r.first_ref || ref-r.first_ref>=r.slots*r.max_quote) return false;
+      const auto quote=(ref-r.first_ref)/r.slots+1;
+      const auto i=(ref-r.first_ref)%r.slots;
+      if (i>=quote || quote>a.last_quote) return false;
+      const auto& slot=layout[i];
+      Word cancel{};
+      if (const auto it=issued.cancels.find(ref);it!=issued.cancels.end()) {
+        if (!it->second) return false;
+        cancel=it->second;
+        ++matched;
+      }
+      out.push_back({{s.front,s.session,std::to_string(ref)},slot.event_id,slot.order_id,
+                     slot.order_revision,slot.reservation_id,slot.plan_id,quote,cancel});
+    }
+  }
+  // join rejects duplicate quote sequences even across front/session keys.
+  return out.size()==a.order_count && matched==issued.cancels.size();
+}
+
 bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
   const auto& k=a.account;
   for (const auto* name:{&k.broker,&k.investor,&k.unit,&k.exchange,&k.instrument,
@@ -418,13 +460,14 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       session.maximum!=a.max_lots || session.strategy!=a.strategy ||
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
-  if (!covered(a,q) || a.requests.size()!=a.order_count) return Result::Incomplete;
+  if (!covered(a,q)) return Result::Incomplete;
   if (local && !local->healthy()) return Result::PrefixConflict;
   if (a.minimum_local_delivery && (!local || local->facts().size()<*a.minimum_local_delivery))
     return Result::PrefixConflict;
-  if (a.requests.size()>owner.slots_.size() || a.trade_count>session.reports.size())
+  if (a.order_count>owner.slots_.size() || a.trade_count>session.reports.size())
     return Result::Capacity;
-  auto requests=a.requests;
+  std::vector<CounterRequestV1> requests;
+  if (!expand_requests(a,owner.slots_,requests)) return Result::Incomplete;
   std::ranges::sort(requests,{},&CounterRequestV1::quote_sequence);
   Projection model{a,{},{},{}};
   const auto joined=model.join(q,requests);
