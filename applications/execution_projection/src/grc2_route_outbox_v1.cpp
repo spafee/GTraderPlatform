@@ -697,18 +697,23 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     return expected && expected->version==persisted.version &&
            expected->fields==persisted.fields;
   };
-  const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state) {
+  const auto matches_ready=[&](const ems::Gro2RecordV1& persisted,PlanStatus expected_state,
+                               bool* active=nullptr) {
+    if (!evidence_matches(persisted)) return false;
     ems::Gro2RecordV1 current;
-    return evidence_matches(persisted) &&
-        read_plan(plan_id,current)==expected_state &&
-        current.version==persisted.version && current.fields==persisted.fields;
+    const auto observed=active && process_store_ ?
+        process_store_->read_plan_with_location(plan_id,current,*active) : read_plan(plan_id,current);
+    return observed==expected_state && current.version==persisted.version &&
+           current.fields==persisted.fields;
   };
   const auto recheck_ready=[&](PlanStatus expected_state) {
     ems::Gro2RecordV1 current;
     return read_plan(plan_id,current)==expected_state &&
            matches_ready(current,expected_state);
   };
-  if (!matches_ready(first_ready,PlanStatus::Ready)) return ems::Gro2ClaimStatusV1::Unavailable;
+  bool active_ready{};
+  if (!matches_ready(first_ready,PlanStatus::Ready,&active_ready))
+    return ems::Gro2ClaimStatusV1::Unavailable;
   if (!gateway_queue.active_session_matches(expected_session))
     return ems::Gro2ClaimStatusV1::Unavailable;
   const auto& command=permit.ack().record.command;
@@ -725,22 +730,42 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
   if (reserved!=ems::GatewayReserveStatusV1::Reserved)
     return ems::Gro2ClaimStatusV1::Unavailable;
   ScopeExit cancel{[&] { gateway_queue.cancel_reserved(); }};
-  // Keep a fresh WAL read on both sides of every external evidence
-  // check. The compare-and-append itself performs the second read and
-  // checks the resulting Unknown again after sync and durable retention.
-  const auto commit_unknown=[&] {
+  // A successful local reservation copies a value into a hidden queue slot.
+  // It invokes no callback, performs no I/O and publishes nothing. For a
+  // fresh active V3 plan the preceding closing read also opens the next
+  // evidence check. Compare-and-append still rereads the full Ready and
+  // checks the current authority before any write.
+  const bool adjacent=active_ready && first_ready.version==3 && decisions_ &&
+      !live_candidates_ && !recovery_history_ && !permit.recovered() &&
+      permit.ack().record.sequence>anchor_.recovery_sequence();
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  using Pause=detail::Grc2PlanPauseV1;
+  if (adjacent && detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Reservation) {
+    detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+    while (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Entered)
+      std::this_thread::yield();
+  }
+#endif
+  const auto commit_unknown=[&](bool share) {
     ems::Gro2RecordV1 current;
+    if (share) {
+      if (process_store_->completion_link_current() && evidence_matches(first_ready))
+        return append_unknown_if_ready(first_ready);
+      // A rejected cross-check must not mask simultaneous WAL damage.
+      (void)read_plan(plan_id,current);
+      return ems::Gro2UnknownStatusV1::Unavailable;
+    }
     if (read_plan(plan_id,current)!=PlanStatus::Ready ||
         current.version!=first_ready.version || current.fields!=first_ready.fields ||
         !evidence_matches(current)) return ems::Gro2UnknownStatusV1::Unavailable;
     return append_unknown_if_ready(current);
   };
-  auto written=commit_unknown();
+  auto written=commit_unknown(adjacent);
   if (written==ems::Gro2UnknownStatusV1::SegmentFull && rotate_for_claim_) {
     if (!rotate_for_claim_()) return ems::Gro2ClaimStatusV1::IoError;
     if (!gateway_queue.active_session_matches(expected_session))
       return ems::Gro2ClaimStatusV1::Unavailable;
-    written=commit_unknown();
+    written=commit_unknown(false); // Rotation changes the selected segment.
   }
   if (written!=ems::Gro2UnknownStatusV1::Appended)
     return written==ems::Gro2UnknownStatusV1::IoError ?

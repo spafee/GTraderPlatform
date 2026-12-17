@@ -338,7 +338,7 @@ class Gro2WalV1 {
   };
   // Borrow the serialized worker's reply slot for one append only.
   struct ActiveAppend {
-    const Gro2ContinuationCutStoreV1& store;
+    Gro2ContinuationCutStoreV1& store;
     std::uint64_t generation;
     std::optional<ActiveRead>& observation;
   };
@@ -443,6 +443,10 @@ class Gro2ContinuationCutStoreV1 {
   pid_t owner_pid_{};
   bool failed_{};
   [[nodiscard]] bool bytes_match() const noexcept;
+  // Only the serialized worker can supply a post-sync binding check.
+  template<class Check>
+  bool retain_checked(const Gro2ContinuationCutV1& cut,Check check);
+  friend class Gro2StorageWitnessV1;
   friend class Gro2ContinuationManifestV1;
   friend class Gro2WalV1;
 public:

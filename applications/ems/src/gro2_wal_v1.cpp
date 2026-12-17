@@ -779,6 +779,13 @@ bool same_cut_segment(const Gro2ContinuationCutV1& a,
          a.active.inode==b.active.inode;
 }
 
+bool same_cut(const Gro2ContinuationCutV1& current,
+              const Gro2ContinuationCutV1& expected) noexcept {
+  return same_cut_segment(current,expected) &&
+         current.active.byte_cut==expected.active.byte_cut &&
+         current.active.sha256==expected.active.sha256;
+}
+
 std::optional<ContinuationCutRecord> encode_cut_record(
     const Gro2ContinuationCutV1& cut) noexcept {
   if (!cut_shape_valid(cut)) return std::nullopt;
@@ -813,13 +820,22 @@ std::optional<Gro2ContinuationCutV1> decode_cut_record(
   return cut;
 }
 
+// Take one descriptor snapshot and compare the name against that same
+// snapshot. A second fstat inside same_file() would check a different instant.
+bool capture_custody(int fd,const std::filesystem::path& path,
+    const Gro2ArchiveFileIdV1& id,std::size_t size,struct stat& out) noexcept {
+  struct stat named{};
+  return fd>=0 && ::fstat(fd,&out)==0 && S_ISREG(out.st_mode) && out.st_nlink==1 &&
+         archive_file_id_matches(out,id) && out.st_size==static_cast<off_t>(size) &&
+         ::lstat(path.c_str(),&named)==0 && S_ISREG(named.st_mode) &&
+         named.st_nlink==1 && same_snapshot(out,named);
+}
+
 bool custodied_file_matches(int fd,const std::filesystem::path& path,
     const Gro2ArchiveFileIdV1& id,std::span<const std::uint8_t> expected,
     [[maybe_unused]] bool cut_store=false) noexcept {
   struct stat before{},after{};
-  if (!same_file(fd,path) || ::fstat(fd,&before)!=0 || before.st_nlink!=1 ||
-      !archive_file_id_matches(before,id) ||
-      before.st_size!=static_cast<off_t>(expected.size())) return false;
+  if (!capture_custody(fd,path,id,expected.size(),before)) return false;
   std::array<std::uint8_t,kVerificationBlockBytes> local;
   const auto block=verification_block(local);
   for (std::size_t offset=0;offset<expected.size();) {
@@ -829,8 +845,8 @@ bool custodied_file_matches(int fd,const std::filesystem::path& path,
         !std::equal(contents.begin(),contents.end(),expected.begin()+offset)) return false;
     offset+=size;
   }
-  const bool valid=::fstat(fd,&after)==0 && same_snapshot(before,after) &&
-                   same_file(fd,path);
+  const bool valid=capture_custody(fd,path,id,expected.size(),after) &&
+                   same_snapshot(before,after);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
   if (valid && cut_store && gro2_read_metrics_enabled.load(std::memory_order_relaxed))
     gro2_cut_store_bytes_returned.fetch_add(expected.size(),std::memory_order_relaxed);
@@ -932,6 +948,11 @@ std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const 
 }
 
 bool Gro2ContinuationCutStoreV1::retain(const Gro2ContinuationCutV1& cut) {
+  return retain_checked(cut,[] { return true; });
+}
+
+template<class Check>
+bool Gro2ContinuationCutStoreV1::retain_checked(const Gro2ContinuationCutV1& cut,Check check) {
   if (!bytes_match() || !same_cut_segment(latest_,cut)) return false;
   if (cut.active.byte_cut==latest_.active.byte_cut)
     return cut.active.sha256==latest_.active.sha256;
@@ -942,7 +963,7 @@ bool Gro2ContinuationCutStoreV1::retain(const Gro2ContinuationCutV1& cut) {
   bytes_.insert(bytes_.end(),encoded->begin(),encoded->end());
   if (::lseek(descriptor_,0,SEEK_END)!=offset ||
       !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
-      ::fsync(descriptor_)!=0 || !bytes_match()) {
+      ::fsync(descriptor_)!=0 || !check() || !bytes_match()) {
     failed_=true;
     return false;
   }
@@ -967,7 +988,14 @@ class Gro2StorageWitnessV1 {
   Image bytes_{};
   const pid_t owner_{::getpid()};
   ScopedDescriptor file_;
-  std::function<bool(const Gro2ContinuationCutV1&)> verify_selected_;
+  using Selection=std::function<const Gro2ContinuationCutStoreV1*()>;
+  Selection selected_;
+  bool verify_selected(const Gro2ContinuationCutV1& expected) const noexcept {
+    const auto* store=selected_ ? selected_() : nullptr;
+    if (!store) return false;
+    const auto cut=store->latest();
+    return cut && same_cut(*cut,expected);
+  }
   std::chrono::steady_clock::time_point archive_deadline_{};
   bool can_advance() noexcept {
     if (archive_deadline_==std::chrono::steady_clock::time_point{} ||
@@ -1083,16 +1111,14 @@ public:
     }
   }
   void revoke() noexcept { failed_=true; }
-  void bind(std::function<bool(const Gro2ContinuationCutV1&)> verify) {
-    verify_selected_=std::move(verify);
-  }
+  void bind(Selection select) { selected_=std::move(select); }
   bool retained() const noexcept {
     // The bound manifest's healthy() starts with current() on this exact
     // witness. In an audited worker there is no intervening I/O to bracket.
     // Revocation must still stop us before following the manifest pointer.
     if (archive_deadline_!=std::chrono::steady_clock::time_point{})
-      return !failed_ && verify_selected_ && verify_selected_(cut_);
-    return current() && verify_selected_ && verify_selected_(cut_);
+      return !failed_ && verify_selected(cut_);
+    return current() && verify_selected(cut_);
   }
   bool append_entry(bool active) const noexcept {
     if (!active) return retained();
@@ -1100,7 +1126,7 @@ public:
     // binding and live witness check. Before prepare, every hit or miss
     // in read_plan_status brackets the full WAL read with retained(),
     // including the selected store's lifetime, manifest and exact cut.
-    return quorum_ && verify_selected_ && current();
+    return quorum_ && selected_ && current();
   }
   bool current() const noexcept {
     return !failed_ && owner_==::getpid() && !runtime::HotPathIoScopeV1::active() &&
@@ -1111,10 +1137,21 @@ public:
            cut_.active.sha256==cut.active.sha256 && current();
   }
   bool retain(const Gro2ContinuationCutV1& cut) noexcept {
-    if (!same_cut_segment(cut_,cut) || !current() || !verify_selected_ ||
-        !verify_selected_(cut)) return false;
+    if (!same_cut_segment(cut_,cut) || !current() || !verify_selected(cut)) return false;
     if (cut.active.byte_cut==cut_.active.byte_cut) return matches(cut);
     return cut.active.byte_cut==cut_.active.byte_cut+kFrameBytes &&
+           replace(tip_,generation_,cut);
+  }
+  // Only the built-in G2W5 writer reaches this path. The old selected cut
+  // must match the witness exactly, then retain_checked reads every old byte.
+  // After sync, check the witness and binding before the one full read-back.
+  // latest_ cannot advance until all three checks have succeeded.
+  bool retain_active(Gro2ContinuationCutStoreV1& store,std::uint64_t generation,
+                     const Gro2ContinuationCutV1& cut) {
+    if (failed_ || !quorum_ || generation!=generation_ || !selected_ ||
+        selected_()!=&store || !same_cut(cut_,store.latest_) ||
+        cut.active.byte_cut!=cut_.active.byte_cut+kFrameBytes) return false;
+    return store.retain_checked(cut,[&] { return current() && selected_()==&store; }) &&
            replace(tip_,generation_,cut);
   }
   bool rotate(const Digest& tip,std::uint64_t generation,
@@ -1358,8 +1395,13 @@ bool Gro2WalV1::retain_current_cut(ActiveAppend* closing) noexcept {
   try {
     if (retain_cut_) {
       const auto cutoff=continuation_cut_image();
-      if (cutoff && (!witness_ || witness_->retained()) && retain_cut_(*cutoff) &&
-          (!witness_ || witness_->retain(*cutoff))) {
+      // Never carry a read across a caller-supplied retention callback.
+      const bool retained=cutoff && (closing ?
+          witness_ && active_read_selected() &&
+              witness_->retain_active(closing->store,closing->generation,*cutoff) :
+          (!witness_ || witness_->retained()) && retain_cut_(*cutoff) &&
+              (!witness_ || witness_->retain(*cutoff)));
+      if (retained) {
         // Start custody only after all writes, callbacks, witness advance and
         // quorum read-back. The following full WAL check reads the new cut
         // on both sides. The worker must close custody before replying.
@@ -1770,13 +1812,6 @@ std::filesystem::path continuation_seal_path(std::filesystem::path path) {
   return path;
 }
 
-bool same_cut(const Gro2ContinuationCutV1& current,
-              const Gro2ContinuationCutV1& expected) noexcept {
-  return same_cut_segment(current,expected) &&
-         current.active.byte_cut==expected.active.byte_cut &&
-         current.active.sha256==expected.active.sha256;
-}
-
 std::optional<ContinuationSealImage> continuation_seal_image(
     const Gro2SealedContinuationV1& sealed) noexcept {
   const auto cut=encode_cut_record(sealed.cut);
@@ -2033,23 +2068,15 @@ std::optional<Gro2WalV1::ActiveRead> Gro2WalV1::active_read_custody(
       generation!=continuation_->sealed.size() || status_!=Gro2WalStatusV1::Ready ||
       store.failed_ || !store.lifetime_ || store.owner_pid_!=owner_pid_ ||
       !writer_context_current()) return std::nullopt;
-  // Keep the separate source lease above. For the active WAL, capture
-  // below already checks the descriptor and name against the expected
+  // Keep the separate source lease above. For the active WAL, the common
+  // check already compares the descriptor and name against the expected
   // inode, length and timestamps at each end of this observation.
   const auto expected=continuation_cut_image();
   if (!expected || !same_cut(*expected,store.latest_)) return std::nullopt;
   ActiveRead stamp{generation,*expected};
-  const auto capture=[](int fd,const std::filesystem::path& path,
-                        const Gro2ArchiveFileIdV1& id,std::size_t size,struct stat& out) {
-    struct stat named{};
-    return ::fstat(fd,&out)==0 && S_ISREG(out.st_mode) && out.st_nlink==1 &&
-           archive_file_id_matches(out,id) && out.st_size==static_cast<off_t>(size) &&
-           ::lstat(path.c_str(),&named)==0 && S_ISREG(named.st_mode) &&
-           named.st_nlink==1 && same_snapshot(out,named);
-  };
-  if (!capture(descriptor_,path_,continuation_->active,journal_bytes_.size(),stamp.wal) ||
-      !capture(store.descriptor_,store.receipt_.path,store.receipt_.file,
-               store.bytes_.size(),stamp.store) ||
+  if (!capture_custody(descriptor_,path_,continuation_->active,journal_bytes_.size(),stamp.wal) ||
+      !capture_custody(store.descriptor_,store.receipt_.path,store.receipt_.file,
+                       store.bytes_.size(),stamp.store) ||
       !archive_audit_unchanged()) return std::nullopt;
   return stamp;
 }
@@ -2582,10 +2609,9 @@ bool Gro2ContinuationManifestV1::bind_store(const Gro2ContinuationCutStoreV1& st
   const std::weak_ptr<const int> alive=store.lifetime_;
   // Single serialized owner. Destruction of this manifest first revokes
   // the witness, and the weak token fences reuse of the same store slot.
-  witness_->bind([this,alive,slot=&store](const Gro2ContinuationCutV1& expected) noexcept {
-    if (alive.expired() || !healthy()) return false;
-    const auto cut=slot->latest();
-    return cut && same_cut(*cut,expected);
+  witness_->bind([this,alive,slot=&store]() noexcept {
+    return !alive.expired() && healthy() && same_manifest_store(slot->receipt_,selection_.store)
+        ? slot : nullptr;
   });
   return true;
 }

@@ -399,12 +399,14 @@ struct detail::Gro2StorageWorkerV1 {
         const auto encoded=encode_gro2(ready);
         if (!encoded) return false;
         r.ready=*encoded;
-        if (window_ms && state==Plan::Unknown && wal->active_read_selected()) {
-          // Bind the scope of this exact Plan read into its checked reply.
+        if (window_ms && wal->active_read_selected()) {
+          // Zero offsets keep the conservative, unscoped reply. The worker
+          // and supervisor share this executable and check the same cut.
           const auto found=wal->entries_.find(q.key);
-          if (found==wal->entries_.end() || !found->second.unknown_offset) return false;
+          if (found==wal->entries_.end() ||
+              found->second.unknown_offset.has_value()!=(state==Plan::Unknown)) return false;
           r.ready_offset=found->second.ready_offset;
-          r.unknown_offset=*found->second.unknown_offset;
+          r.unknown_offset=found->second.unknown_offset.value_or(0);
         }
         return true;
       }
@@ -554,6 +556,42 @@ struct detail::Gro2StorageWorkerV1 {
 };
 
 namespace {
+// Called only after the cut size and its sum with logical_base are checked.
+constexpr bool valid_plan_location(const Reply& reply) noexcept {
+  if (reply.status<static_cast<Word>(Plan::Missing) ||
+      reply.status>static_cast<Word>(Plan::Unknown)) return false;
+  if (!reply.ready_offset && !reply.unknown_offset) return true; // Unscoped read.
+  const auto& cut=reply.cut;
+  const auto end=cut.logical_base+cut.active.byte_cut;
+  if (!reply.audit_expiry_ns || reply.ready_offset<cut.logical_base ||
+      reply.ready_offset%frame_bytes || reply.ready_offset>=end) return false;
+  if (reply.status==static_cast<Word>(Plan::Ready)) return !reply.unknown_offset;
+  return reply.status==static_cast<Word>(Plan::Unknown) &&
+         reply.unknown_offset>reply.ready_offset && !(reply.unknown_offset%frame_bytes) &&
+         reply.unknown_offset<end;
+}
+
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+static_assert([] {
+  constexpr Word f=frame_bytes;
+  const auto valid=[](Plan state,Word ready,Word unknown,Word expiry=1) {
+    Reply r{};
+    r.status=static_cast<Word>(state);
+    r.cut.logical_base=2*frame_bytes;
+    r.cut.active.byte_cut=2*frame_bytes;
+    r.ready_offset=ready;
+    r.unknown_offset=unknown;
+    r.audit_expiry_ns=expiry;
+    return valid_plan_location(r);
+  };
+  return valid(Plan::Missing,0,0,0) && valid(Plan::Ready,2*f,0) && valid(Plan::Unknown,2*f,3*f) &&
+         !valid(Plan::Missing,2*f,0) && !valid(Plan::Ready,2*f,3*f) && !valid(Plan::Ready,2*f,0,0) &&
+         !valid(Plan::Ready,f,0) && !valid(Plan::Ready,2*f+1,0) && !valid(Plan::Ready,4*f,0) &&
+         !valid(Plan::Unknown,2*f,0) && !valid(Plan::Unknown,2*f,2*f) && !valid(Plan::Unknown,3*f,2*f) &&
+         !valid(Plan::Unknown,2*f,3*f+1) && !valid(Plan::Unknown,2*f,4*f);
+}());
+#endif
+
 bool advances(const Reply& before,const Reply& after,Op op) noexcept {
   const auto& a=before.cut;
   const auto& b=after.cut;
@@ -576,13 +614,7 @@ bool advances(const Reply& before,const Reply& after,Op op) noexcept {
       return equal(expected,b);
     }
   } else if (op==Op::Plan) {
-    if (after.status<static_cast<Word>(Plan::Missing) ||
-        after.status>static_cast<Word>(Plan::Unknown)) return false;
-    if ((after.ready_offset || after.unknown_offset) &&
-        (!after.audit_expiry_ns || after.status!=static_cast<Word>(Plan::Unknown) ||
-         after.ready_offset<b.logical_base || after.ready_offset%frame_bytes ||
-         after.unknown_offset<=after.ready_offset || after.unknown_offset%frame_bytes ||
-         after.unknown_offset>=b.logical_base+b.active.byte_cut)) return false;
+    if (!valid_plan_location(after)) return false;
   } else if (after.status>(op==Op::Version ? 1U : 0U)) return false;
   return equal(a,b);
 }
@@ -792,7 +824,12 @@ Plan Gro2ProcessStoreV1::read_plan(Word id,Gro2RecordV1& ready) const {
   return read_plan(id,ready,active_unknown);
 }
 Plan Gro2ProcessStoreV1::read_plan(Word id,Gro2RecordV1& ready,bool& active_unknown) const {
-  active_unknown=false;
+  const auto state=read_plan_with_location(id,ready,active_unknown);
+  active_unknown=active_unknown && state==Plan::Unknown;
+  return state;
+}
+Plan Gro2ProcessStoreV1::read_plan_with_location(Word id,Gro2RecordV1& ready,bool& active) const {
+  active=false;
   if (!client_) return Plan::Unavailable;
   const auto r=client_->call(Op::Plan,id);
   if (!r) return Plan::Unavailable;
@@ -801,7 +838,7 @@ Plan Gro2ProcessStoreV1::read_plan(Word id,Gro2RecordV1& ready,bool& active_unkn
   const auto decoded=record(r->ready,id,Gro2KindV1::Ready);
   if (!decoded) { client_->socket.reset(); return Plan::Unavailable; }
   ready=*decoded;
-  active_unknown=r->unknown_offset!=0;
+  active=r->ready_offset!=0 || r->unknown_offset!=0;
   return status;
 }
 std::optional<Gro2RecordV1> Gro2ProcessStoreV1::ready(Word id) const {

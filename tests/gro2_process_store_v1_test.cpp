@@ -16,6 +16,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string_view>
 #include <sys/stat.h>
@@ -35,7 +37,7 @@ using Unknown=ems::Gro2UnknownStatusV1;
 // injected descriptors or production protocol changes are needed. Each
 // marker is consumed exactly once by the worker reading that particular file.
 bool storage_child{};
-int synced_witness=-1;
+int synced_witness=-1,synced_cut=-1;
 using Marker=std::array<char,160>;
 Marker fault_marker(pid_t worker,const struct stat& info,const char* operation) {
   Marker path{};
@@ -109,7 +111,8 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
         retouch=-1;
       }
       if (::unlink(fault_marker(worker,info,"wal-read").data())==0) after_wal=true;
-      const auto marker=fault_marker(worker,info,after_wal ? "after-wal" :
+      const auto marker=fault_marker(worker,info,fd==synced_cut ? "after-cut-sync" :
+          after_wal ? "after-wal" :
           synced_witness>=0 ? "late-pread" : "pread");
       if (remaining==1 && synced_witness>=0 && ::access(marker.data(),F_OK)==0) {
         // The worker resets counters at request entry. Before consuming the
@@ -117,6 +120,10 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
         // This ends sampling only on the terminal injected failure.
         const auto counts=ems::gro2_read_metrics_v1();
         assert(counts.quorum_transactions==3 && counts.quorum_ns>0);
+      }
+      if (remaining==1 && fd==synced_cut && ::access(marker.data(),F_OK)==0) {
+        const auto counts=ems::gro2_read_metrics_v1();
+        assert(counts.quorum_transactions==1 && !counts.witness_syncs);
       }
       if (remaining==1 && ::unlink(marker.data())==0) {
         errno=EIO;
@@ -151,6 +158,8 @@ extern "C" int fsync(int fd) {
   errno=prior;
   const int result=sync_file(fd);
   const int saved=errno;
+  if (storage_child && result==0 &&
+      ::unlink(fault_marker(::getpid(),info,"arm-cut").data())==0) synced_cut=fd;
   if (storage_child && result==0 &&
       ::unlink(fault_marker(::getpid(),info,"arm").data())==0) {
     synced_witness=fd;
@@ -469,6 +478,35 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       }
     }
   }
+  // A synced cut is still provisional until its entire content is read back.
+  // Both Ready and Unknown must leave the old witness untouched on failure.
+  for (const bool claim:{false,true}) {
+    const auto f=fresh(claim ? "claim-cut-sync" : "ready-cut-sync",5000);
+    const auto& cut=f.receipt.initial.path;
+    const auto witness=[&] {
+      std::ifstream file(f.receipt.witness->path,std::ios::binary);
+      assert(file);
+      return std::string(std::istreambuf_iterator<char>(file),{});
+    };
+    {
+      Store store(f.retirement,f.receipt);
+      assert(store.healthy());
+      if (claim) assert(store.append_ready(plan(2))==Ready::Appended);
+      const auto original=witness();
+      const auto before=fs::file_size(cut);
+      assert(!original.empty());
+      Fault fault(store.process_id(),cut,"after-cut-sync",cut,"arm-cut");
+      if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::IoError);
+      else assert(store.append_ready(plan(2))==Ready::IoError);
+      assert(fault.consumed() && !store.healthy() && !store.retained());
+      assert(fs::file_size(cut)>before && witness()==original);
+    }
+    {
+      Store cold(f.retirement,f.receipt);
+      assert(!cold.healthy() && !cold.retained());
+    }
+    assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+  }
   // Both appends must retain three WAL observations and all quorum phases.
   // Compare active G2W5 with the full policy and an archived dependency.
   for (const bool tiered:{false,true}) {
@@ -494,9 +532,10 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       if (tiered) assert(reads.tiered_checks==3 && !reads.archive_compare_bytes &&
                          reads.witness_checks==16);
       else assert(!reads.tiered_checks && reads.archive_compare_bytes);
-      // New cut: after sync, at witness advance, and on both sides
-      // of the final WAL comparison. Full verification modes are unchanged.
-      assert(reads.cut_store_bytes_returned==(tiered ? 6 : 7)*before+(tiered ? 4 : 5)*after);
+      // Only the built-in active append may share the adjacent reads.
+      // Keep a complete post-sync read before witness advance and two more
+      // around the final WAL comparison, after the remote read-back.
+      assert(reads.cut_store_bytes_returned==(tiered ? 5 : 7)*before+(tiered ? 3 : 5)*after);
       auto observed=plan(99);
       bool active=!(claim && tiered);
       assert(store.read_plan(2,observed,active)==(claim ? Plan::Unknown : Plan::Ready));
@@ -599,8 +638,15 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
         }
         if (store==&baseline) assert(!baseline.completion_link_current());
         const auto wanted=plan(expected==Plan::Missing ? 99 : id);
-        assert(observed.kind==wanted.kind && observed.version==wanted.version &&
-               observed.fields==wanted.fields);
+        const auto matches=[&](const auto& value) {
+          return value.kind==wanted.kind && value.version==wanted.version &&
+                 value.fields==wanted.fields;
+        };
+        assert(matches(observed));
+        auto located=plan(99);
+        bool scoped=true;
+        assert(store->read_plan_with_location(id,located,scoped)==expected && matches(located));
+        assert(scoped==(store==&candidate && !archived && expected!=Plan::Missing));
       }
     };
     if (!restart) {

@@ -4365,7 +4365,7 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
 
 using PlanPause=execution_projection::detail::Grc2PlanPauseV1;
 PlanPause g_ingress_pause{PlanPause::Off};
-enum class PlanFault { Revocation,Unknown,Anchor,AnchorAndUnknown };
+enum class PlanFault { Revocation,Route,Anchor,AnchorAndRoute };
 PlanFault g_plan_fault{PlanFault::Revocation};
 
 // A successful Plan read during fill resolution cannot authorize a later
@@ -4428,8 +4428,8 @@ void verify_tiered_fault_before_ingress_completion(
     // The first pair includes two extra retained checks for bootstrap.
     const auto reads=ems::gro2_read_metrics_v1();
     const auto remaining=completion ? 0u : binding ? 3u : 1u;
-    assert(reads.process_requests==18-remaining && reads.quorum_transactions==22-remaining &&
-           reads.tiered_checks==17-remaining && reads.active_ready_reads==11-remaining);
+    assert(reads.process_requests==17-remaining && reads.quorum_transactions==21-remaining &&
+           reads.tiered_checks==16-remaining && reads.active_ready_reads==10-remaining);
     const auto cut=data.projection.applied_cut();
     assert(cut && cut->source.prefix.sequence==1 && data.projection.authority_generation()==1 &&
            !data.storage.queue_snapshot().completions && !owner.last_completion() &&
@@ -4459,7 +4459,7 @@ void verify_tiered_fault_before_ingress_completion(
         assert(snapshot()==durable);
         release();
         break;
-      case PlanFault::Unknown:
+      case PlanFault::Route:
         damage_unknown();
         break;
       case PlanFault::Anchor: {
@@ -4470,7 +4470,7 @@ void verify_tiered_fault_before_ingress_completion(
                closing.tiered_checks==1 && closing.active_ready_reads==1);
         break;
       }
-      case PlanFault::AnchorAndUnknown:
+      case PlanFault::AnchorAndRoute:
         with_in_place_change(config.anchor_path,0,false,damage_unknown);
         break;
     }
@@ -4520,8 +4520,11 @@ void verify_process_witness_before_gateway(
   constexpr auto frame_bytes=ems::Gro2FrameV1{}.size();
   const auto& history=*config.route->continuation;
   const auto& source=history.retirement.snapshot;
+  const bool reservation=g_ingress_pause==PlanPause::Reservation;
+  auto& plan_pause=execution_projection::detail::grc2_plan_pause;
+  plan_pause.store(g_ingress_pause,std::memory_order_release);
   assert(history.process_backend && history.manifest && history.manifest->witness &&
-         source.active_segment_frames==1);
+         source.active_segment_frames==(reservation ? 4u : 1u));
   assert((history.manifest->quorum_genesis!=0)==g_soak_quorum.has_value());
   if (g_soak_quorum) assert(source.quorum==*g_soak_quorum);
   const auto& witness=history.manifest->witness->path;
@@ -4532,7 +4535,10 @@ void verify_process_witness_before_gateway(
       ems::gro2_continuation_path_v1(source.source_path,1),config.grc2_path,config.ingress_path};
   const auto snapshot=[&] {
     std::array<std::vector<char>,files.size()> bytes;
-    for (std::size_t i=0;i<files.size();++i) bytes[i]=read_fixture_bytes(files[i]);
+    for (std::size_t i=0;i<files.size();++i) {
+      if (reservation && (i==3 || i==5)) assert(!std::filesystem::exists(files[i]));
+      else bytes[i]=read_fixture_bytes(files[i]);
+    }
     return bytes;
   };
   std::atomic<bool> pause_publication{true},entered{},pause_pop{true};
@@ -4568,6 +4574,51 @@ void verify_process_witness_before_gateway(
     assert(ready && ready->status==Done::RouteReady);
     assert(data.storage.try_submit_route_claim(plan,*applied.route_permit,0,session)==
            Submit::Accepted);
+    if (reservation) {
+      // Hold the producer's private slot. No Unknown exists and no claim
+      // can be popped yet. An authority or data fault must cancel the slot.
+      assert(wait_for<bool>([&]() -> std::optional<bool> {
+        if (plan_pause.load(std::memory_order_acquire)==PlanPause::Entered) return true;
+        return {};
+      }));
+      const auto counts=ems::gro2_read_metrics_v1();
+      assert(counts.process_requests==4 && counts.quorum_transactions==6 &&
+             counts.witness_syncs==1 && !counts.manifest_commits &&
+             !data.storage.try_poll() && !data.claims.pending() && !gateway.try_poll());
+      const auto durable=snapshot();
+      const bool anchor_only=g_plan_fault==PlanFault::Anchor;
+      const auto release=[&] {
+        plan_pause.store(PlanPause::Off,std::memory_order_release);
+        const auto result=take();
+        assert(result && result->kind==PartitionStorageRequestKindV1::RouteClaim &&
+               result->request_id==plan && !data.claims.pending() && !gateway.try_poll());
+        assert(result->status==(anchor_only ? Done::RouteUnavailable : Done::RouteIoError));
+        assert(data.storage.faulted()!=anchor_only);
+      };
+      const auto damage_ready=[&] {
+        with_in_place_change(files[4],frame_bytes-1,false,release);
+      };
+      switch (g_plan_fault) {
+        case PlanFault::Revocation:
+          assert(ems::report_gro2_range_fault_v1(history.retirement,*history.manifest));
+          release();
+          break;
+        case PlanFault::Route:
+          damage_ready();
+          break;
+        case PlanFault::Anchor:
+          with_in_place_change(config.anchor_path,0,false,release);
+          break;
+        case PlanFault::AnchorAndRoute:
+          with_in_place_change(config.anchor_path,0,false,damage_ready);
+          break;
+      }
+      assert(data.state.position_lots(1,10,99)==0 && data.state.reserved_lots({1,10,99})==4);
+      data.storage.stop();
+      gateway.stop();
+      assert(!data.claims.pending() && !gateway.try_poll() && snapshot()==durable);
+      return durable;
+    }
     assert(wait_for<bool>([&]() -> std::optional<bool> {
       if (entered.load(std::memory_order_acquire)) return true;
       return {};
@@ -4604,6 +4655,12 @@ void verify_process_witness_before_gateway(
   }();
 
   config.hooks={};
+  if (reservation && g_plan_fault==PlanFault::Anchor) {
+    // An isolated external anchor fault denies this claim without revoking storage.
+    assert(ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement));
+    assert(snapshot()==retained);
+    return;
+  }
   {
     ExecutionRecoveryFixture blocked(config,registry,manifest,2);
     assert(blocked.storage.start()==PartitionStorageStartStatusV1::RouteUnavailable);
@@ -5419,9 +5476,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           // Bootstrap and rotation deliberately perform extra observations.
           if (g_soak_quorum && g_soak_quorum->archive_window_ms && completed>1 &&
               !reads.manifest_commits && !reads.historical_ready_reads) {
-            assert(reads.process_requests==16 && reads.quorum_transactions==20 &&
-                   reads.tiered_checks==17 && reads.active_ready_reads==11);
-            assert(reads.quorum_phases[0].calls==16 &&
+            assert(reads.process_requests==15 && reads.quorum_transactions==19 &&
+                   reads.tiered_checks==16 && reads.active_ready_reads==10);
+            assert(reads.quorum_phases[0].calls==15 &&
                    reads.quorum_phases[1].calls==2 &&
                    reads.quorum_phases[2].calls==2 &&
                    reads.quorum_phases[3].calls==0);
@@ -8243,14 +8300,16 @@ int main(int argc,char** argv) {
     worker_economic_route_flow(ingress_fault ? WorkerFlow::OwnerTieredFaultBeforeIngressCompletion :
                                               WorkerFlow::OwnerProcessFaultBeforeGateway);
     if (ingress_fault) {
-      for (const auto stage:{PlanPause::Binding,PlanPause::Resolution}) {
-        for (const auto fault:{PlanFault::Revocation,PlanFault::Unknown,
-                               PlanFault::AnchorAndUnknown,PlanFault::Anchor}) {
+      for (const auto stage:{PlanPause::Reservation,PlanPause::Binding,PlanPause::Resolution}) {
+        for (const auto fault:{PlanFault::Revocation,PlanFault::Route,
+                               PlanFault::AnchorAndRoute,PlanFault::Anchor}) {
           if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
           g_soak_quorum->archive_window_ms=5000;
           g_ingress_pause=stage;
           g_plan_fault=fault;
-          worker_economic_route_flow(WorkerFlow::OwnerTieredFaultBeforeIngressCompletion);
+          worker_economic_route_flow(stage==PlanPause::Reservation ?
+              WorkerFlow::OwnerProcessFaultBeforeGateway :
+              WorkerFlow::OwnerTieredFaultBeforeIngressCompletion);
         }
       }
     }

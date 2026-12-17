@@ -23,8 +23,8 @@ namespace gtrader::execution_projection {
 
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 namespace detail {
-// Deterministic fault injection before either group of closing checks.
-enum class Grc2PlanPauseV1 { Off,Binding,Resolution,Entered };
+// Deterministic fault injection before the next independent check.
+enum class Grc2PlanPauseV1 { Off,Reservation,Binding,Resolution,Entered };
 inline std::atomic<Grc2PlanPauseV1> grc2_plan_pause{Grc2PlanPauseV1::Off};
 }
 #endif
