@@ -9,6 +9,8 @@ import re
 
 ROOT = Path(__file__).resolve().parent
 CANDIDATE = "5be6377885f77721ad34b45f0981e2f850056a48"
+GUARDED = {"1d37475acf19a7088ebd27d789a73804ab158358",
+           "3e73889c52f0f49bf0013b58a112890228b839a8"}
 PREVIOUS = {"513c9ebc607cf029ed64f9ec2d8e53d5408a7f31",
             "5ab22683f70a8e93c23d3ee492ed25bcd598dabf"}
 
@@ -27,6 +29,10 @@ def check_pair(x, index, revision, prefix_revision):
         # One fewer Plan after Unknown. Its two full cut reads included
         # the initial 120-byte entry and both records of every pair.
         cut = 9360 * j + 1080 - 2 * 120 * (1 + 2 * j)
+        if revision in GUARDED:
+            # The two old cut files have 2*j-1 and 2*j records respectively.
+            # A fallback is safe but does not qualify for the reduced read count.
+            cut -= 120 * ((2 * j - 1) + 2 * j)
         requests, witness = 14, 95
     bootstrap = index == 0
     rotate = index > 0 and offset == 0
