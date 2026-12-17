@@ -94,6 +94,10 @@ int main() {
       }
       assert(journal.classify_raw_correction(last,logical)==Class::Classified);
       assert(journal.last_classified_sequence()==0);
+      const auto tail=journal.observed_classification_tail();
+      assert(tail && tail->size()==6);
+      for (std::size_t i=0;i<tail->size();++i)
+        assert((*tail)[i].first==11+i && (*tail)[i].second==(i%2==0));
       assert(journal.classify_raw_correction(first,logical)==Class::Classified);
       assert(journal.last_classified_sequence()==12);
       assert(!journal.validated_classified_prefix_cut(12));
@@ -117,6 +121,11 @@ int main() {
     execution::ExecutionIngressJournal cold(
         path,stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(cold.healthy() && cold.validated_complete_prefix_cut()==complete);
+    // The group ends at 17, but the stream itself starts at 11.
+    assert(!cold.validated_first_complete_prefix_covering(10));
+    assert(cold.validated_first_complete_prefix_covering(11)==complete);
+    assert(cold.validated_first_complete_prefix_covering(17)==complete);
+    assert(!cold.validated_first_complete_prefix_covering(18));
     const auto cuts=cold.validated_classified_prefix_cuts();
     assert(cuts && cuts->size()==1 && cuts->front()==complete);
   }

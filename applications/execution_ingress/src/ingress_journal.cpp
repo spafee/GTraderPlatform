@@ -1946,7 +1946,10 @@ ExecutionIngressJournal::classify_raw_correction(
     if ((*observed)[0]!=expected[0] || (*observed)[1]!=expected[1] ||
         (*observed)[2]<expected[2])
       return Status::IdentityConflict;
-    return logical.validated_durable_cut(event,expected)
+    // A reconciliation callback may have removed the classification
+    // marker while leaving the entire raw correction prefix intact.
+    return logical.validated_durable_cut(event,expected) &&
+           (recovered_reconciliations_.empty() || wal_cut_matches())
         ? Status::Replay : Status::EvidenceUnavailable;
   }
   const auto logical_cut=logical.validated_durable_cut(event);
@@ -2031,7 +2034,10 @@ ExecutionIngressJournal::classify_raw_correction(
 }
 std::optional<std::pair<std::uint64_t,std::uint32_t>>
 ExecutionIngressJournal::validated_raw_correction_cut(
-    const ExecutionCorrectionV2& event) const {
+    const ExecutionCorrectionV2& input) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  // The input may alias raw_corrections_. A verifier is allowed to append.
+  const auto event=input;
   if (!path_identity_matches() || !reconciliation_authority_matches())
     return std::nullopt;
   const auto found=raw_correction_cuts_.find(event.source_key);
@@ -2044,19 +2050,22 @@ ExecutionIngressJournal::validated_raw_correction_cut(
 }
 std::optional<std::array<std::uint64_t,3>>
 ExecutionIngressJournal::validated_classification_cut(
-    const ExecutionCorrectionV2& event) const {
+    const ExecutionCorrectionV2& input) const {
   if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto event=input;
   const auto found=classified_correction_cuts_.find(event.producer_sequence);
   if (found==classified_correction_cuts_.end() ||
-      !wal_cut_matches() || !validated_raw_correction_cut(event))
+      !wal_cut_matches() || !validated_raw_correction_cut(event) ||
+      (!recovered_reconciliations_.empty() && !wal_cut_matches()))
     return std::nullopt;
   return found->second;
 }
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_correction_visibility_cut(
-    const ExecutionCorrectionV2& event) const {
-  if (runtime::HotPathIoScopeV1::active() ||
-      !validated_classification_cut(event)) return std::nullopt;
+    const ExecutionCorrectionV2& input) const {
+  if (runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  const auto event=input;
+  if (!validated_classification_cut(event)) return std::nullopt;
   // A classified event may have no complete prefix at its own raw
   // sequence when a marker was committed after later raw events.
   return validated_first_complete_prefix_covering(event.producer_sequence);
@@ -2206,7 +2215,12 @@ ExecutionIngressJournal::validated_head_for_prefix(
 std::optional<IngressClassifiedPrefixCutV1>
 ExecutionIngressJournal::validated_first_complete_prefix_covering(
     std::uint64_t sequence) const {
-  if (!sequence || runtime::HotPathIoScopeV1::active()) return std::nullopt;
+  // The producer stream may start above 1. A later complete boundary
+  // cannot attest to records that predate the first durable sequence.
+  if (runtime::HotPathIoScopeV1::active() || !sequence ||
+      sequence>last_durable_sequence_ ||
+      last_durable_sequence_-sequence>=event_sequences_.size())
+    return std::nullopt;
   const auto boundary=complete_prefixes_.lower_bound(sequence);
   if (boundary==complete_prefixes_.end()) return std::nullopt;
   return validated_classified_prefix_cut(boundary->first);
@@ -2776,7 +2790,10 @@ ExecutionIngressJournal::observed_classification_tail() const {
     if (!insert(sequence,false)) return std::nullopt;
   }
   std::vector<std::pair<std::uint64_t,bool>> result;
-  std::uint64_t expected=last_classified_sequence_;
+  // A zero watermark denotes no classified events, even for a stream
+  // that begins above one. Require every durable tail event to be present.
+  std::uint64_t expected=last_classified_sequence_ ?
+      last_classified_sequence_ : last_durable_sequence_-event_sequences_.size();
   for (const auto& [sequence,raw]:ordered) {
     if (expected==UINT64_MAX || sequence!=expected+1)
       return std::nullopt;
