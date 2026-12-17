@@ -21,6 +21,8 @@
 #if defined(__linux__)
 #include <poll.h>
 #include <sys/inotify.h>
+#elif defined(__APPLE__)
+#include <sys/event.h>
 #endif
 #include <string_view>
 #include <sys/file.h>
@@ -224,7 +226,8 @@ struct HistoryCustody {
 
   // A local write can leave both timestamps unchanged within a clock tick.
   // Watch the inode already opened for verification, before its first read.
-  // Only immutable history participates, never the active WAL or cut store.
+  // Archive watches outlive the audit. A private old-cut watch below owns
+  // a separate queue and is checked only up to the first local write.
   [[nodiscard]] bool watch(int fd) {
 #if defined(__linux__)
     if (!changes) {
@@ -265,6 +268,43 @@ struct HistoryCustody {
     struct stat seal{};
     return files_match && (absent_seal.empty() ||
         (::lstat(absent_seal.c_str(),&seal)!=0 && errno==ENOENT));
+  }
+};
+
+// Only the private worker may coalesce two adjacent old-cut comparisons.
+// Watch the previously opened inode for writes during the intervening
+// manifest checks, even within a single timestamp tick. This observation
+// ends before appending. Unsupported filesystems keep the second comparison.
+class PendingCutWatch {
+#if defined(__linux__)
+  HistoryCustody watch_;
+#elif defined(__APPLE__)
+  ScopedDescriptor changes_{::kqueue()};
+#endif
+public:
+  bool start([[maybe_unused]] int fd) noexcept {
+#if defined(__linux__)
+    try { return watch_.watch(fd); } catch (...) { return false; }
+#elif defined(__APPLE__)
+    if (changes_.get()<0 || ::fcntl(changes_.get(),F_SETFD,FD_CLOEXEC)<0) return false;
+    struct kevent change{};
+    EV_SET(&change,fd,EVFILT_VNODE,EV_ADD|EV_CLEAR,
+           NOTE_WRITE|NOTE_EXTEND|NOTE_ATTRIB|NOTE_DELETE|NOTE_RENAME|NOTE_REVOKE,0,nullptr);
+    return ::kevent(changes_.get(),&change,1,nullptr,0,nullptr)==0;
+#else
+    return false;
+#endif
+  }
+  bool unchanged() const noexcept {
+#if defined(__linux__)
+    return watch_.no_changes();
+#elif defined(__APPLE__)
+    struct kevent event{};
+    const struct timespec now{};
+    return ::kevent(changes_.get(),nullptr,0,&event,1,&now)==0;
+#else
+    return false;
+#endif
   }
 };
 
@@ -948,12 +988,13 @@ std::optional<Gro2ContinuationCutV1> Gro2ContinuationCutStoreV1::latest() const 
 }
 
 bool Gro2ContinuationCutStoreV1::retain(const Gro2ContinuationCutV1& cut) {
-  return retain_checked(cut,[] { return true; });
+  return retain_checked(cut,[] { return true; },[] { return true; });
 }
 
-template<class Check>
-bool Gro2ContinuationCutStoreV1::retain_checked(const Gro2ContinuationCutV1& cut,Check check) {
-  if (!bytes_match() || !same_cut_segment(latest_,cut)) return false;
+template<class Before,class After>
+bool Gro2ContinuationCutStoreV1::retain_checked(
+    const Gro2ContinuationCutV1& cut,Before before,After after) {
+  if (!bytes_match() || !before() || !same_cut_segment(latest_,cut)) return false;
   if (cut.active.byte_cut==latest_.active.byte_cut)
     return cut.active.sha256==latest_.active.sha256;
   if (cut.active.byte_cut!=latest_.active.byte_cut+kFrameBytes) return false;
@@ -963,7 +1004,7 @@ bool Gro2ContinuationCutStoreV1::retain_checked(const Gro2ContinuationCutV1& cut
   bytes_.insert(bytes_.end(),encoded->begin(),encoded->end());
   if (::lseek(descriptor_,0,SEEK_END)!=offset ||
       !runtime::journal_write_exact_v1(descriptor_,encoded->data(),encoded->size()) ||
-      ::fsync(descriptor_)!=0 || !check() || !bytes_match()) {
+      ::fsync(descriptor_)!=0 || !after() || !bytes_match()) {
     failed_=true;
     return false;
   }
@@ -1142,17 +1183,29 @@ public:
     return cut.active.byte_cut==cut_.active.byte_cut+kFrameBytes &&
            replace(tip_,generation_,cut);
   }
-  // Only the built-in G2W5 writer reaches this path. The old selected cut
-  // must match the witness exactly, then retain_checked reads every old byte.
-  // After sync, check the witness and binding before the one full read-back.
-  // latest_ cannot advance until all three checks have succeeded.
+  bool selected_active(const Gro2ContinuationCutStoreV1& store,
+                       std::uint64_t generation) const noexcept {
+    return !failed_ && quorum_ && generation==generation_ && selected_ &&
+           selected_()==&store && same_cut(cut_,store.latest_);
+  }
+  // The private worker closes the synced WAL observation with the very same
+  // old-cut read that precedes the write. Recheck both files after that read.
+  template<class Close>
   bool retain_active(Gro2ContinuationCutStoreV1& store,std::uint64_t generation,
-                     const Gro2ContinuationCutV1& cut) {
-    if (failed_ || !quorum_ || generation!=generation_ || !selected_ ||
-        selected_()!=&store || !same_cut(cut_,store.latest_) ||
-        cut.active.byte_cut!=cut_.active.byte_cut+kFrameBytes) return false;
-    return store.retain_checked(cut,[&] { return current() && selected_()==&store; }) &&
-           replace(tip_,generation_,cut);
+                     const Gro2ContinuationCutV1& cut,Close close) {
+    PendingCutWatch changes;
+    const bool watched=changes.start(store.descriptor_);
+    const auto before=[&] {
+      return selected_active(store,generation) && close() &&
+             (watched ? changes.unchanged() : store.bytes_match());
+    };
+    if (failed_ || !quorum_ || generation!=generation_ || !same_cut(cut_,store.latest_) ||
+        cut.active.byte_cut!=cut_.active.byte_cut+kFrameBytes ||
+        !store.retain_checked(cut,before,[&] { return current() && selected_()==&store; })) {
+      quarantine();
+      return false;
+    }
+    return replace(tip_,generation_,cut);
   }
   bool rotate(const Digest& tip,std::uint64_t generation,
               const Gro2ContinuationCutV1& previous,const Gro2ContinuationCutV1& next) noexcept {
@@ -1398,7 +1451,17 @@ bool Gro2WalV1::retain_current_cut(ActiveAppend* closing) noexcept {
       // Never carry a read across a caller-supplied retention callback.
       const bool retained=cutoff && (closing ?
           witness_ && active_read_selected() &&
-              witness_->retain_active(closing->store,closing->generation,*cutoff) :
+              witness_->retain_active(closing->store,closing->generation,*cutoff,[&] {
+                const auto& store=closing->store;
+                struct stat wal_now{},store_now{};
+                return writer_context_current() &&
+                    capture_custody(descriptor_,path_,continuation_->active,
+                                    journal_bytes_.size(),wal_now) &&
+                    same_snapshot(closing->synced_wal,wal_now) &&
+                    capture_custody(store.descriptor_,store.receipt_.path,
+                                    store.receipt_.file,store.bytes_.size(),store_now) &&
+                    same_snapshot(closing->old_store,store_now) && archive_audit_unchanged();
+              }) :
           (!witness_ || witness_->retained()) && retain_cut_(*cutoff) &&
               (!witness_ || witness_->retain(*cutoff)));
       if (retained) {
@@ -1420,21 +1483,29 @@ bool Gro2WalV1::retain_current_cut(ActiveAppend* closing) noexcept {
 }
 
 bool Gro2WalV1::bytes_match(const Gro2FrameV1* appended,bool sealing,
-                           HistoricalFrameCapture* historical) const noexcept {
-  if (verify_bytes(appended,sealing,historical)) return true;
+                           HistoricalFrameCapture* historical,ActiveAppend* closing) const noexcept {
+  if (verify_bytes(appended,sealing,historical,closing)) return true;
   if (witness_ && owner_pid_==::getpid() && !runtime::HotPathIoScopeV1::active())
     witness_->quarantine();
   return false;
 }
 
 bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
-                            HistoricalFrameCapture* historical) const noexcept {
+                            HistoricalFrameCapture* historical,ActiveAppend* closing) const noexcept {
   struct stat before{},after{};
   const auto expected_size=journal_bytes_.size()+(appended ? kFrameBytes : 0);
   if (!path_identity_matches() || (witness_ && !witness_->retained()) ||
       ::fstat(descriptor_,&before)!=0 || before.st_size<0 ||
       static_cast<std::uint64_t>(before.st_size)!=expected_size)
     return false;
+  if (closing) {
+    const auto& store=closing->store;
+    if (!appended || sealing || historical || !active_read_selected() ||
+        !witness_ || !retain_cut_ ||
+        !capture_custody(store.descriptor_,store.receipt_.path,store.receipt_.file,
+                         store.bytes_.size(),closing->old_store)) return false;
+    closing->synced_wal=before;
+  }
   // The cached encoding is only the expected side. Every scan reads and
   // compares all old bytes, including the final partial block.
   std::array<std::uint8_t,kVerificationBlockBytes> local;
@@ -1466,8 +1537,12 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
       return false;
     }
   }
+  // Preserve the witness and manifest checks here. Only the serialized
+  // active append can defer the closing cut read through private SHA/index
+  // updates to retain_checked(). No callback or publication may intervene.
   return (!historical || historical->custody.matches()) &&
-         (!witness_ || witness_->retained()) &&
+         (closing ? witness_->selected_active(closing->store,closing->generation) :
+                    !witness_ || witness_->retained()) &&
          path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after) &&
          (!historical || historical->custody.no_changes()) &&
@@ -3261,7 +3336,7 @@ void Gro2WalV1::fail_append() noexcept {
   status_=Gro2WalStatusV1::IoError;
 }
 
-bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
+bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame,ActiveAppend* closing) {
   const auto offset=::lseek(descriptor_,0,SEEK_END);
   if (offset<0 || static_cast<std::uint64_t>(offset)!=journal_bytes_.size()) {
     fail_append();
@@ -3299,7 +3374,7 @@ bool Gro2WalV1::append_verified_frame(const Gro2FrameV1& frame) {
     }
   }
 #endif
-  if (!bytes_match(&frame)) {
+  if (!bytes_match(&frame,false,nullptr,closing)) {
     fail_append();
     return false;
   }
@@ -3342,7 +3417,7 @@ Gro2ReadyStatusV1 Gro2WalV1::append_ready_impl(
   count_lookup(gro2_token_misses);
 #endif
   if (segment_full()) return Status::SegmentFull;
-  if (!append_verified_frame(*frame)) return Status::IoError;
+  if (!append_verified_frame(*frame,closing)) return Status::IoError;
   try {
     if (!appended_risk_tokens_.insert(risk_token).second) {
       fail_append();
@@ -3387,7 +3462,7 @@ Gro2UnknownStatusV1 Gro2WalV1::append_unknown_impl(
   record.fields[0]=plan_id;
   const auto frame=encode_gro2(record);
   if (segment_full()) return Status::SegmentFull;
-  if (!frame || !append_verified_frame(*frame)) {
+  if (!frame || !append_verified_frame(*frame,closing)) {
     fail_append();
     return Gro2UnknownStatusV1::IoError;
   }

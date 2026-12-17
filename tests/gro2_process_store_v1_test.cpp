@@ -37,7 +37,7 @@ using Unknown=ems::Gro2UnknownStatusV1;
 // injected descriptors or production protocol changes are needed. Each
 // marker is consumed exactly once by the worker reading that particular file.
 bool storage_child{};
-int synced_witness=-1,synced_cut=-1;
+int synced_witness=-1,synced_cut=-1,synced_wal=-1;
 using Marker=std::array<char,160>;
 Marker fault_marker(pid_t worker,const struct stat& info,const char* operation) {
   Marker path{};
@@ -66,6 +66,13 @@ public:
                            O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
       assert(arm>=0 && ::close(arm)==0);
     }
+  }
+  void on_selection(pid_t worker,const fs::path& target,bool overwrite) const {
+    struct stat info{};
+    assert(::stat(target.c_str(),&info)==0);
+    const int fd=::open(fault_marker(worker,info,overwrite ? "overwrite" : "selection").data(),
+                        O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(fd>=0 && ::close(fd)==0);
   }
   bool consumed() const { return !fs::exists(marker_); }
   ~Fault() {
@@ -99,6 +106,44 @@ extern "C" ssize_t pread(int fd,void* bytes,std::size_t count,off_t offset) {
       static unsigned witness_reads{};
       static bool after_wal{};
       const auto worker=::getpid();
+      // Only the old cut read AFTER the entire synced WAL has been read
+      // may consume these markers. A bad returned byte leaves every stamp
+      // unchanged. The disk variant damages the file itself.
+      static bool read_synced_wal{};
+      if (fd==synced_wal) read_synced_wal=true;
+      static int old_cut=-1;
+      if (read_synced_wal && ::unlink(fault_marker(worker,info,"cut-select").data())==0)
+        old_cut=fd;
+      if (old_cut>=0 && ::unlink(fault_marker(worker,info,"overwrite").data())==0) {
+        // An equal-length overwrite during re-selection must be caught before
+        // any append, including when both file timestamps are unchanged.
+        struct stat cut{};
+        std::uint8_t byte{};
+        assert(::fstat(old_cut,&cut)==0 && cut.st_size>0);
+        assert(read_at(old_cut,&byte,1,cut.st_size-1)==1);
+        byte^=1;
+        assert(::pwrite(old_cut,&byte,1,cut.st_size-1)==1);
+      }
+      if (old_cut>=0 && ::unlink(fault_marker(worker,info,"selection").data())==0) {
+        errno=EIO;
+        return -1;
+      }
+      if (read_synced_wal && ::unlink(fault_marker(worker,info,"cut-byte").data())==0) {
+        const auto n=read_at(fd,bytes,count,offset);
+        assert(n>0 && static_cast<std::uint64_t>(n)==remaining);
+        static_cast<std::uint8_t*>(bytes)[n-1]^=1;
+        return n;
+      }
+      if (read_synced_wal && ::unlink(fault_marker(worker,info,"cut-disk").data())==0) {
+        std::uint8_t last{};
+        assert(read_at(fd,&last,1,info.st_size-1)==1);
+        last^=1;
+        assert(::pwrite(fd,&last,1,info.st_size-1)==1);
+      }
+      if (read_synced_wal && ::unlink(fault_marker(worker,info,"wal-stamp").data())==0) {
+        const struct timespec stamps[2]{{0,UTIME_OMIT},{1,0}};
+        assert(::futimens(synced_wal,stamps)==0);
+      }
       if (::unlink(fault_marker(worker,info,"retouch").data())==0 ||
           (synced_witness>=0 && ::unlink(fault_marker(worker,info,"post-retouch").data())==0))
         retouch=fd;
@@ -158,6 +203,8 @@ extern "C" int fsync(int fd) {
   errno=prior;
   const int result=sync_file(fd);
   const int saved=errno;
+  if (storage_child && result==0 &&
+      ::unlink(fault_marker(::getpid(),info,"arm-wal").data())==0) synced_wal=fd;
   if (storage_child && result==0 &&
       ::unlink(fault_marker(::getpid(),info,"arm-cut").data())==0) synced_cut=fd;
   if (storage_child && result==0 &&
@@ -478,6 +525,50 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       }
     }
   }
+  // The synced WAL has advanced, but the old cut must still match through
+  // the last byte, with WAL custody intact, before writing anything to it.
+  for (const bool claim:{false,true}) {
+    for (const std::string_view phase:{"cut-byte","cut-disk","wal-stamp","manifest","witness",
+                                       "during-selection"}) {
+      const auto name=std::string(claim ? "unknown-old-" : "ready-old-")+std::string(phase);
+      const auto f=fresh(name.c_str(),5000);
+      const auto& cut=f.receipt.initial.path;
+      const auto contents=[](const fs::path& file) {
+        std::ifstream input(file,std::ios::binary);
+        assert(input);
+        return std::string(std::istreambuf_iterator<char>(input),{});
+      };
+      {
+        Store store(f.retirement,f.receipt);
+        assert(store.healthy() && store.append_ready(plan(2))==Ready::Appended);
+        const auto old=contents(cut);
+        const auto witness=contents(f.receipt.witness->path);
+        assert(!old.empty() && !witness.empty());
+        const bool overwrite=phase=="during-selection";
+        const bool select=phase=="manifest" || phase=="witness" || overwrite;
+        Fault fault(store.process_id(),cut,select ? "cut-select" : phase.data(),f.active(0),"arm-wal");
+        if (select)
+          fault.on_selection(store.process_id(),phase=="manifest" ?
+                             f.receipt.path : f.receipt.witness->path,overwrite);
+        if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::IoError);
+        else assert(store.append_ready(plan(3))==Ready::IoError);
+        assert(fault.consumed() && !store.healthy() && !store.retained());
+        assert(fs::file_size(f.active(0))==2*frame_size &&
+               contents(f.receipt.witness->path)==witness);
+        auto expected=old;
+        if (phase=="cut-disk" || overwrite) expected.back()^=1;
+        assert(contents(cut)==expected);
+        if (expected!=old) {
+          const int fd=::open(cut.c_str(),O_WRONLY|O_CLOEXEC);
+          assert(fd>=0 && ::pwrite(fd,&old.back(),1,old.size()-1)==1 &&
+                 ::fsync(fd)==0 && ::close(fd)==0 && contents(cut)==old);
+        }
+      }
+      Store cold(f.retirement,f.receipt);
+      assert(!cold.healthy() && !cold.retained());
+      assert(!ems::Gro2ContinuationManifestV1::audit_quorum_v1(f.receipt,f.retirement));
+    }
+  }
   // A synced cut is still provisional until its entire content is read back.
   // Both Ready and Unknown must leave the old witness untouched on failure.
   for (const bool claim:{false,true}) {
@@ -535,7 +626,7 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       // Only the built-in active append may share the adjacent reads.
       // Keep a complete post-sync read before witness advance and two more
       // around the final WAL comparison, after the remote read-back.
-      assert(reads.cut_store_bytes_returned==(tiered ? 5 : 7)*before+(tiered ? 3 : 5)*after);
+      assert(reads.cut_store_bytes_returned==(tiered ? 4 : 7)*before+(tiered ? 3 : 5)*after);
       auto observed=plan(99);
       bool active=!(claim && tiered);
       assert(store.read_plan(2,observed,active)==(claim ? Plan::Unknown : Plan::Ready));
