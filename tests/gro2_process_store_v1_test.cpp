@@ -660,10 +660,11 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
   assert(Manifest::audit_quorum_v1(tiered.receipt,tiered.retirement));
   {
     Store store(tiered.retirement,tiered.receipt);
-    assert(store.healthy() && store.generation()==1);
-    // Simulate a parent paused after its last Plan reply under the handoff
-    // fence. An idle fault must disconnect first, then wait for that fence.
+    // Acquire the shared fence before the last reply. Lock contention can
+    // outlast a previous reply's audit window, even with a healthy worker.
+    // An idle fault must disconnect first, then wait for this fence.
     const gtrader::runtime::RetirementPublicationFenceV1 publication;
+    assert(store.healthy() && store.generation()==1 && store.publication_current());
     Fault fault(store.process_id(),tiered.retirement.snapshot.archive.path/"0.gro2","pread");
     const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(8);
     while (!fault.consumed() && std::chrono::steady_clock::now()<end)
@@ -691,8 +692,9 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
   const auto interrupted=fresh("idle-fault-before-veto",5000);
   {
     Store store(interrupted.retirement,interrupted.receipt);
-    assert(store.healthy() && store.publication_current());
     const gtrader::runtime::RetirementPublicationFenceV1 publication;
+    // Start with a live reply so expiry cannot end the wait before injection.
+    assert(store.healthy() && store.publication_current());
     Fault fault(store.process_id(),interrupted.retirement.snapshot.archive.path/"0.gro2","pread");
     const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(4);
     while (store.publication_current() && std::chrono::steady_clock::now()<end)
