@@ -1,13 +1,51 @@
 """Recompute the strict 20/s gate from saved millisecond completion times."""
+import argparse
 from bisect import bisect_left
 from pathlib import Path
 import hashlib
 import json
 import math
-import sys
+import re
 
 ROOT = Path(__file__).resolve().parent
 CANDIDATE = "5be6377885f77721ad34b45f0981e2f850056a48"
+PREVIOUS = {"513c9ebc607cf029ed64f9ec2d8e53d5408a7f31",
+            "5ab22683f70a8e93c23d3ee492ed25bcd598dabf"}
+
+
+def check_pair(x, index, revision, prefix_revision):
+    # A 4096-frame active segment holds 2048 Ready + Unknown pairs. All
+    # offsets below refer to the position in that segment, starting at one.
+    rotations, offset = divmod(index, 2048)
+    j = offset + 1
+    if revision in PREVIOUS:
+        cut, requests, witness = 10800 * j + 1080, 16, 107
+    elif revision == CANDIDATE:  # #344
+        cut, requests, witness = 9360 * j + 1080, 15, 101
+    else:
+        assert prefix_revision and revision == prefix_revision, revision
+        # One fewer Plan after Unknown. Its two full cut reads included
+        # the initial 120-byte entry and both records of every pair.
+        cut = 9360 * j + 1080 - 2 * 120 * (1 + 2 * j)
+        requests, witness = 14, 95
+    bootstrap = index == 0
+    rotate = index > 0 and offset == 0
+    # Bootstrap and rotation have different overheads. Keep both in all
+    # totals and check them separately from ordinary within-segment pairs.
+    expected = dict(cut_store_bytes_read=cut + 240 * bootstrap + 14259960 * rotate,
+                    process_requests=requests + 2 * bootstrap + 6 * rotate,
+                    quorum_transactions=requests + 4 + 2 * bootstrap + 8 * rotate,
+                    tiered_checks=requests + 1 + 4 * rotate,
+                    active_ready_reads=requests - 5,
+                    witness_checks=witness + 6 * bootstrap + 69 * rotate,
+                    witness_syncs=2 + rotate, prepare_calls=2 + rotate,
+                    commit_calls=2 + rotate, other_calls=0)
+    expected['observe_calls'] = expected['process_requests']
+    assert x['rotations_started'] == x['rotations_finished'] == rotations
+    assert x['manifest_commits'] == int(rotate)
+    for key, value in expected.items():
+        actual = x['gro2_' + key]
+        assert actual == value, (revision, index + 1, key, actual, value)
 
 
 def windows(stamps, seconds):
@@ -43,12 +81,11 @@ def windows(stamps, seconds):
                 lag_at_least_50=sum(x >= 50 for x in lag))
 
 
-def from_raw(folder, revision, binary, history, durations):
+def from_raw(folder, revision, binary, history, durations, *, prefix_revision=None):
     report = json.loads((folder / 'persistent-soak-report.json').read_text())
     assert report['require_on_time'] and report['require_rolling_pps'] == 20
     assert [t['duration_seconds'] for t in report['trials']] == durations
     output = []
-    new = revision == CANDIDATE
     for t in report['trials']:
         sec = t['duration_seconds']
         file = folder / f'persistent-soak-{sec}s-20pps.jsonl'
@@ -70,25 +107,19 @@ def from_raw(folder, revision, binary, history, durations):
             assert x['gro2_process_roundtrip_ns'] >= x['gro2_process_service_ns'] >= x['gro2_quorum_ns'] > 0
             assert x['gro2_quorum_ns'] == sum(x['gro2_' + phase + '_ns']
                                              for phase in ('observe', 'prepare', 'commit', 'other'))
-            j = i % 2048 + 1
-            if j == 1:  # First call or actual rotation. Include these in every total.
-                continue
-            assert x['gro2_cut_store_bytes_read'] == (9360 if new else 10800) * j + 1080
-            assert x['gro2_process_requests'] == (15 if new else 16)
-            assert x['gro2_quorum_transactions'] == (19 if new else 20)
-            assert x['gro2_tiered_checks'] == (16 if new else 17)
-            assert x['gro2_active_ready_reads'] == (10 if new else 11)
-            assert x['gro2_witness_checks'] == (101 if new else 107)
-            assert x['gro2_prepare_calls'] == x['gro2_commit_calls'] == 2
+            check_pair(x, i, revision, prefix_revision)
         totals = {k: sum(x['gro2_' + k] for x in rows)
                   for k in ('process_requests', 'quorum_transactions', 'process_read_bytes',
                             'cut_store_bytes_read', 'process_cpu_ns', 'process_roundtrip_ns',
                             'quorum_ns', 'process_service_ns', 'archive_compare_bytes',
                             'witness_syncs', 'audit_payload_bytes', 'durable_syncs', 'pread_calls')}
         for k in ('process_requests', 'quorum_transactions', 'process_read_bytes',
-                  'process_cpu_ns', 'process_roundtrip_ns', 'quorum_ns'):
+                  'process_cpu_ns', 'process_roundtrip_ns', 'quorum_ns',
+                  'process_service_ns', 'witness_syncs', 'audit_payload_bytes', 'pread_calls'):
             assert totals[k] == t['gro2_' + k + '_total']
         assert totals['cut_store_bytes_read'] == t['gro2_cut_store_bytes_total']
+        assert totals['archive_compare_bytes'] == t['archive_compare_bytes_total']
+        assert totals['durable_syncs'] == t['gro2_successful_durable_syncs_total']
         service = sorted(x['ready_service_ns'] + x['claim_service_ns'] for x in rows)
         quantiles = [service[math.ceil(q * len(rows)) - 1] for q in (.50, .99, .999)]
         assert quantiles == [t['route_service_pair_' + q + '_ns'] for q in ('p50', 'p99', 'p99_9')]
@@ -107,21 +138,18 @@ def from_raw(folder, revision, binary, history, durations):
     return output
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError('Run with Python assertions enabled')
-    data = json.loads((ROOT / 'samples.json').read_text())
-    assert len(sys.argv) in (1, 2)
+def verify(data, raw, *, prefix_revision=None, label_prefix=''):
     for label, case in data.items():
-        if len(sys.argv) == 2:
-            assert from_raw(Path(sys.argv[1]) / label, case['revision'], case['binary_sha256'],
-                            case['history'], [t['seconds'] for t in case['trials']]) == case['trials']
+        if raw:
+            assert from_raw(raw / label, case['revision'], case['binary_sha256'],
+                            case['history'], [t['seconds'] for t in case['trials']],
+                            prefix_revision=prefix_revision) == case['trials']
         for t in case['trials']:
             stamps = t['elapsed_ms']
             g = windows(stamps, t['seconds'])
             assert t['gate'] == g
             passed = g['completed_in_offer_window'] == len(stamps) and not g['low']
-            print(label, t['seconds'], g['completed_in_offer_window'], len(stamps),
+            print(label_prefix + label, t['seconds'], g['completed_in_offer_window'], len(stamps),
                   g['rolling_min_1s'], g['low'], g['windows'], 'PASS' if passed else 'FAIL')
             if t['seconds'] == 300:
                 for name, expected in (('early', 600), ('late', 456)):
@@ -130,6 +158,77 @@ def main():
                     print(' ', name, expected,
                           f"read MB/pair {group['read_bytes'] / expected / 1e6:.3f}",
                           f"CPU ms/pair {group['cpu_ns'] / expected / 1e6:.3f}")
+
+
+def format_samples(data):
+    # Keep 20 integer timestamps per line, like the archived samples. No
+    # change to the array structure or the original millisecond values.
+    text = json.dumps(data, indent=2)
+    text = re.sub(r'(?m)^( +)(\d+,(?:\n\1\d+,){18}\n\1\d+,?)$',
+                  lambda m: m[1] + ' '.join(m[2].split()), text)
+    assert json.loads(text) == data
+    return text
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError('Run with Python assertions enabled')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('raw', nargs='?', type=Path, help='root of raw trial directories')
+    parser.add_argument('--prefix-revision', help='full candidate SHA to compare with #344')
+    parser.add_argument('--samples', type=Path, help='saved prefix-read candidate samples')
+    parser.add_argument('--baseline-raw', type=Path, help='original #344 raw trial root')
+    parser.add_argument('--scales', action='store_true',
+                        help='also require both 5/10s Linux sweeps over four history sizes')
+    parser.add_argument('--capture', action='store_true',
+                        help='emit verified prefix-read samples as JSON on stdout')
+    args = parser.parse_args()
+    original = json.loads((ROOT / 'samples.json').read_text())
+    revision = args.prefix_revision
+    if revision is None:
+        if args.samples or args.baseline_raw or args.capture or args.scales:
+            parser.error('comparison options require --prefix-revision')
+        verify(original, args.raw)
+        return
+    if not re.fullmatch('[0-9a-f]{40}', revision) or revision in PREVIOUS | {CANDIDATE}:
+        parser.error('expected a distinct full candidate SHA')
+    cases = {label: (41527, [30, 300]) for label in ('mac', 'linux')}
+    scales = {f'scale-{run}-{n}': (n, [5, 10])
+              for run in (1, 2) for n in (256, 4096, 32768, 41527)}
+    if args.scales:
+        cases.update(scales)
+    controls = {label: original[label] for label in cases}
+    assert all(case['revision'] == CANDIDATE for case in controls.values())
+    if args.capture:
+        if not args.raw or args.samples or args.baseline_raw:
+            parser.error('--capture requires a raw root and no other sample inputs')
+        data = {}
+        for label, (history, durations) in cases.items():
+            folder = args.raw / label
+            report = json.loads((folder / 'persistent-soak-report.json').read_text())
+            binary = report['trials'][0]['binary_sha256']
+            trials = from_raw(folder, revision, binary, history, durations,
+                              prefix_revision=revision)
+            data[label] = dict(revision=revision, binary_sha256=binary, history=history,
+                               trials=trials)
+    else:
+        samples = args.samples or ROOT.parent / '2026-12-17-prefix-reads' / 'samples.json'
+        saved = json.loads(samples.read_text())
+        assert saved.keys() in (cases.keys(), cases.keys() | scales.keys())
+        data = {label: saved[label] for label in cases}
+    for label, (history, durations) in cases.items():
+        for group, expected in ((data, revision), (controls, CANDIDATE)):
+            case = group[label]
+            assert case['revision'] == expected and case['history'] == history
+            assert re.fullmatch('[0-9a-f]{64}', case['binary_sha256'])
+            assert [t['seconds'] for t in case['trials']] == durations
+            if label in scales:
+                assert case['binary_sha256'] == group['linux']['binary_sha256']
+    if args.capture:
+        print(format_samples(data))
+        return
+    verify(controls, args.baseline_raw, label_prefix='#344-')
+    verify(data, args.raw, prefix_revision=revision)
 
 
 if __name__ == '__main__':
