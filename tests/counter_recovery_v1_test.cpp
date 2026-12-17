@@ -1028,7 +1028,9 @@ void mismatched_replays_block_new_risk_but_preserve_emergency_cancels() {
   assert(next.position_lots()==5 && next.reserved_lots()==3);
 }
 
-void sealed_cancellation_does_not_block_a_different_live_cancel() {
+enum class SealedConflict { LateFill,ReservedEvent,Zero,BeforeFirst,PastLast };
+
+void sealed_cancellation_does_not_block_a_different_live_cancel(SealedConflict fault) {
   Fixture f;
   // The first order traded one lot, then cancelled three before the cut.
   f.snapshot.orders.back().status=State::Cancelled;
@@ -1048,7 +1050,14 @@ void sealed_cancellation_does_not_block_a_different_live_cancel() {
   assert(old && next.try_report(scope,*old)==Status::Replay);
   const auto count=venue.facts().size();
   const auto seq=venue.facts().back().source_sequence+1;
-  const Fact conflict{0,Kind::Fill,old->plan,1,seq,871,872,0,1,99};
+  Fact conflict{0,Kind::Fill,old->plan,1,seq,871,872,0,1,99};
+  // A malformed report header cannot hide the contradiction with a sealed
+  // cancellation. Report slots start at source sequence two.
+  if (fault==SealedConflict::ReservedEvent) conflict.event_id=f.initial.event_id;
+  if (fault==SealedConflict::Zero) conflict.source_sequence=0;
+  if (fault==SealedConflict::BeforeFirst) conflict.source_sequence=1;
+  if (fault==SealedConflict::PastLast)
+    conflict.source_sequence=2+f.slots.size()*(f.strategy.lots+2);
   Fact cancel{},confirm{},late{};
   std::binary_semaphore ready{0},resume{0};
   std::thread receiver([&] {
@@ -1076,11 +1085,58 @@ void sealed_cancellation_does_not_block_a_different_live_cancel() {
   assert(next.try_report(scope,confirm)==Status::ReportApplied);
   assert(next.try_report(scope,late)==Status::ReportApplied);
   assert(next.position_lots()==3 && next.reserved_lots()==2);
+  assert(next.try_route(f.quote(5),109,out)==Status::ReconcileRequired && out==Fact{});
+  assert(next.first_anomaly()==conflict);
   assert(next.retire_gateway());
   constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
   constexpr std::array rows{CounterOrderQueryV1{902,buy,100,4,1,0,State::Cancelled},
                             CounterOrderQueryV1{904,buy,100,4,2,0,State::Cancelled}};
   assert(!venue.fence_and_close({2,count+3,seq+1,3,account},rows));
+}
+
+void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
+  Fixture f;
+  auto owner=f.session();
+  SimulatedCounterV1 venue(scope,12,64,512);
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(owner,f.snapshot,nullptr,&venue)==Recovery::Ready);
+  const auto count=venue.facts().size();
+  const auto seq=venue.facts().back().source_sequence+1;
+  const auto submit=venue.orders().front().submit;
+  const Fact bad{0,Kind::Fill,submit.plan,submit.quote_sequence,seq,f.initial.event_id,872,0,1,99};
+  Fact cancel{},confirm{},fresh{};
+  std::binary_semaphore bound{0},pending{0},confirmed{0},sent{0};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    bound.release();
+    assert(pending.try_acquire_for(std::chrono::seconds(5)));
+    confirm={0,Kind::Cancelled,cancel.plan,3,seq,881,0,991,3};
+    // Neither a bad header nor a real confirmation may overtake its request.
+    assert(!venue.record(scope,bad) && !venue.record(scope,confirm));
+    Fact received{};
+    assert(venue.try_receive(received) && received==cancel);
+    auto other=scope;
+    ++other.account_id;
+    assert(!venue.record(other,bad));
+    // These are exact command echoes, not reports from the external stream.
+    assert(!submit.source_sequence && !cancel.source_sequence);
+    assert(!venue.record(scope,submit) && !venue.record(scope,cancel));
+    assert(venue.facts().size()==count+1 && venue.record(scope,confirm));
+    confirmed.release();
+    assert(sent.try_acquire_for(std::chrono::seconds(5)));
+    assert(venue.try_receive(received) && received==fresh);
+  });
+  assert(bound.try_acquire_for(std::chrono::seconds(5)));
+  assert(!venue.record(scope,bad)); // Same account, wrong thread, empty queue.
+  assert(owner.try_cancel(88,991,cancel)==Status::CancelRequested);
+  pending.release();
+  assert(confirmed.try_acquire_for(std::chrono::seconds(5)));
+  assert(owner.try_report(scope,confirm)==Status::ReportApplied);
+  assert(owner.try_route(f.quote(5),109,fresh)==Status::HandedOff && !owner.first_anomaly());
+  sent.release();
+  receiver.join();
+  assert(owner.retire_gateway());
 }
 
 void sell_recovery_checks_price_and_short_bucket() {
@@ -1183,6 +1239,58 @@ void cover_request(Fixture& f,bool cancel) {
     f.control.quote_barrier=105;
     f.snapshot.position->frozen_margin=70;
     f.snapshot.funds=CounterFundsV1{127,0,50,70,0,7,5};
+  }
+}
+
+void pending_requests_cannot_hide_independent_disputes() {
+  enum class Case { Total,Proof,Settled,Pending,Duplicate,Consistent };
+  for (bool cancel:{false,true}) for (auto issue:{Case::Total,Case::Proof,Case::Settled,
+                                                 Case::Pending,Case::Duplicate,Case::Consistent}) {
+    Fixture a,b;
+    CounterSendFenceV1 sender(scope,42);
+    auto first=a.session();
+    SimulatedCounterV1 one(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+    const auto last=one.facts().back().source_sequence;
+    Fact sent{};
+    if (cancel) assert(first.try_cancel(88,991,sent)==Status::CancelRequested);
+    else assert(first.try_route(a.quote(5),109,sent)==Status::HandedOff);
+    std::thread receiver([&] {
+      Fact out{};
+      assert(one.bind_receiver(claim.receiver_permit()));
+      assert(one.try_receive(out) && out==sent);
+    });
+    receiver.join();
+    assert(first.retire_gateway());
+    constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+    CounterCoverageV1 cut{one.orders().size(),one.facts().size(),last,5,account};
+    CounterAccountProofV1 proof{cut,cut,cut};
+    if (issue==Case::Total || issue==Case::Proof) {
+      if (issue==Case::Total) ++cut.position;
+      else ++proof.position_cut.position;
+      assert(!one.fence_and_close(cut,{},issue==Case::Proof ? &proof : nullptr));
+    } else {
+      std::vector<CounterOrderQueryV1> rows{{902,buy,100,4,4,0,State::Filled},
+                                           {904,buy,100,4,1,3,State::Working}};
+      if (cancel) rows.back()={904,buy,100,4,1,0,State::Cancelled};
+      else rows.push_back({906,buy,100,4,0,4,State::Working});
+      if (issue==Case::Settled) --rows.front().limit_price_ticks;
+      if (issue==Case::Pending) ++rows.back().lots;
+      if (issue==Case::Duplicate) rows.back()=rows.front();
+      std::ranges::reverse(rows);
+      assert(!one.fence_and_close(cut,rows));
+    }
+    assert(!one.claim_recovery());
+    advance(b);
+    cover_request(b,cancel);
+    if (issue!=Case::Consistent) deny_successor(b,sender);
+    else {
+      auto next=b.session();
+      SimulatedCounterV1 two(scope,12,64,512);
+      CounterRecoveryV1 successor(b.control,sender);
+      assert(successor.restore(next,b.snapshot,nullptr,&two)==Recovery::Ready);
+    }
   }
 }
 
@@ -1983,7 +2091,11 @@ int main(int argc,char** argv) {
   detail_matches_each_open_trade_and_cost();
   mismatched_replays_block_new_risk_but_preserve_emergency_cancels();
   sell_recovery_checks_price_and_short_bucket();
-  sealed_cancellation_does_not_block_a_different_live_cancel();
+  non_reports_and_busy_delivery_do_not_isolate_the_recovered_account();
+  pending_requests_cannot_hide_independent_disputes();
+  for (auto fault:{SealedConflict::LateFill,SealedConflict::ReservedEvent,SealedConflict::Zero,
+                   SealedConflict::BeforeFirst,SealedConflict::PastLast})
+    sealed_cancellation_does_not_block_a_different_live_cancel(fault);
   consecutive_takeovers_do_not_reuse_a_send_epoch();
   generation_peak(64,false);
   every_handoff_covers_the_previous_outbound_requests();

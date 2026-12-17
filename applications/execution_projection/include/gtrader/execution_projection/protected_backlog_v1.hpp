@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -34,7 +35,10 @@ template<class T> class ProtectedBacklogV1 {
   std::size_t reserved_credits_{};  // Producer only, after a queue reservation.
   std::atomic<std::size_t> credits_{};
   std::atomic<std::uint64_t> published_{},resume_after_{},delivered_{};
-  std::atomic<bool> failed_{};
+  friend class MemorySidecarV1;
+  // Allocate once at startup. A writer may outlive the owner and must never
+  // signal a replacement constructed at the same address.
+  const std::shared_ptr<std::atomic<bool>> failed_{std::make_shared<std::atomic<bool>>(false)};
 
   [[nodiscard]] bool reserve(std::size_t count,bool protection) noexcept {
     // This also checks producer identity and excludes nested reservations.
@@ -140,7 +144,7 @@ public:
   [[nodiscard]] bool fail(std::uint64_t sequence) noexcept {
     const auto* head=front();
     if (!head || head->delivery_sequence!=sequence) return false;
-    failed_.store(true,std::memory_order_release);
+    failed_->store(true,std::memory_order_release);
     return true;
   }
   [[nodiscard]] std::size_t pending() const noexcept { return queue_.pending(); }
@@ -151,7 +155,7 @@ public:
     return delivered_.load(std::memory_order_acquire);
   }
   [[nodiscard]] bool failed() const noexcept {
-    return failed_.load(std::memory_order_acquire);
+    return failed_->load(std::memory_order_acquire);
   }
   // Only physical depth controls hysteresis. Promise exhaustion and consumer
   // failure are independent reasons for rejecting new risk.

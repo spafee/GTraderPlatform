@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -132,7 +133,9 @@ bool sync_parent(const std::filesystem::path& path) {
 
 struct MemorySidecarV1::Impl {
   const pid_t process{::getpid()};
-  Word bound_session{};
+  // The retained signal uniquely identifies this binding without keeping
+  // either the owner or the queue alive.
+  std::shared_ptr<std::atomic<bool>> bound_failure;
   MemoryScopeV1 scope{};
   runtime::JournalCommitIoV1 io{};
   Log data,head;
@@ -210,7 +213,11 @@ bool MemorySidecarV1::healthy() const noexcept {
   if (runtime::HotPathIoScopeV1::active() || !impl_ ||
       thread_!=std::this_thread::get_id() || impl_->process!=::getpid() ||
       !impl_->ready) return false;
-  if (!impl_->data.current() || !impl_->head.current()) impl_->ready=false;
+  if (!impl_->data.current() || !impl_->head.current()) {
+    impl_->ready=false;
+    if (impl_->bound_failure)
+      impl_->bound_failure->store(true,std::memory_order_release);
+  }
   return impl_->ready;
 }
 std::span<const Fact> MemorySidecarV1::facts() const noexcept {
@@ -218,7 +225,7 @@ std::span<const Fact> MemorySidecarV1::facts() const noexcept {
 }
 bool MemorySidecarV1::append(const Fact& fact) noexcept {
   // After joining, only the bound queue may advance this writer's prefix.
-  if (thread_!=std::this_thread::get_id() || !impl_ || impl_->bound_session) return false;
+  if (thread_!=std::this_thread::get_id() || !impl_ || impl_->bound_failure) return false;
   // The sync hook can mutate caller-owned storage while the write is in flight.
   const Fact snapshot=fact;
   return append_batch({&snapshot,1});
@@ -264,7 +271,7 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
 MemoryRecoveryV1 MemorySidecarV1::restore_owner(InMemoryExecutionV1& owner,
     SimulatedCounterV1& counter,Word barrier,Word last_quote_sequence) noexcept {
   using Recovery=MemoryRecoveryV1;
-  if (!owner.on_owner_thread() || !healthy() || impl_->bound_session)
+  if (!owner.on_owner_thread() || !healthy() || impl_->bound_failure)
     return Recovery::Unavailable;
   if (owner.protected_scope()!=impl_->scope) return Recovery::ScopeMismatch;
   return owner.recover(counter,impl_->facts,barrier,last_quote_sequence);
@@ -281,21 +288,23 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
       writing_sidecar || thread_!=std::this_thread::get_id() ||
       owner.on_owner_thread() || (impl_ && impl_->process!=::getpid()))
     return Step::Unavailable;
-  const auto session=owner.session_id();
+  if (!owner.session_id()) return Step::Unavailable;
+  const auto& signal=owner.session_->backlog.failed_;
   // Consumer binding is permanent. On an empty startup queue there is no
   // head to fail, so reject an unusable writer before it can claim the thread.
   // Once a head exists, retain the ordinary failure latch and its evidence.
-  const bool joining=!impl_ || !impl_->bound_session || impl_->bound_session!=session;
+  const bool joining=!impl_ || impl_->bound_failure!=signal;
   if (joining && !owner.pending()) {
-    if (!session || !impl_ || impl_->bound_session || owner.protected_scope()!=impl_->scope ||
+    if (!impl_ || impl_->bound_failure || owner.protected_scope()!=impl_->scope ||
         !owner.matches_prefix(impl_->facts) || !healthy() || !owner.bind_sidecar())
       return Step::Unavailable;
-    impl_->bound_session=session;
+    if (owner.sidecar_failed()) return Step::Failed;
+    impl_->bound_failure=signal;
     return Step::Empty;
   }
   if (!owner.bind_sidecar()) return Step::Unavailable;
   const auto* fact=owner.sidecar_front();
-  if (!fact) return Step::Empty;
+  if (!fact) return owner.sidecar_failed() ? Step::Failed : Step::Empty;
   const auto sequence=fact->delivery_sequence;
   const auto fail=[&] {
     (void)owner.fail_delivery(sequence);
@@ -303,11 +312,11 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
   };
   if (!impl_ || owner.sidecar_failed() || owner.protected_scope()!=impl_->scope ||
       owner.delivered()!=impl_->facts.size()) return fail();
-  if (!impl_->bound_session) {
-    if (!session || !owner.matches_prefix(impl_->facts)) return fail();
-    impl_->bound_session=session;
+  if (!impl_->bound_failure) {
+    if (!owner.matches_prefix(impl_->facts)) return fail();
+    impl_->bound_failure=signal;
   }
-  if (impl_->bound_session!=session) return fail();
+  if (impl_->bound_failure!=signal) return fail();
   const auto count=std::min(limit,owner.pending());
   if (count==1) {
     if (!append_batch({fact,1})) return fail();

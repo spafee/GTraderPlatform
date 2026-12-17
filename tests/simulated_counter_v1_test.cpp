@@ -192,6 +192,26 @@ void a_missing_final_cancel_request_changes_only_the_fact_count() {
       std::array{Query{902,Side::Buy,100,10,0,0,Status::Cancelled}}));
 }
 
+void pending_requests_do_not_hide_independent_account_proof() {
+  enum class Case { Consistent,Stale,Position,Cash,Allocation };
+  for (auto issue:{Case::Consistent,Case::Stale,Case::Position,Case::Cash,Case::Allocation}) {
+    SimulatedCounterV1 c(scope,10,1,4,CounterFundingV1{1000,10,2});
+    assert(c.record(scope,submit) && c.record(scope,accepted));
+    assert(c.record(scope,{0,Kind::CancelRequest,buy,1,0,501,0,501}));
+    constexpr CounterCoverageV1 cut{1,3,2,0,account};
+    std::array allocations{CounterAllocationV1{300,1,buy}};
+    CounterAccountProofV1 proof{cut,cut,cut,1000,900,0,100,allocations};
+    if (issue==Case::Stale) --proof.position_cut.facts;
+    if (issue==Case::Stale || issue==Case::Position) ++proof.position_cut.position;
+    if (issue==Case::Cash) ++proof.available;
+    if (issue==Case::Allocation) ++allocations[0].book_id;
+    assert(!c.fence_and_close(cut,{},&proof) && !c.claim_recovery());
+    const bool waiting=issue==Case::Consistent || issue==Case::Stale;
+    assert(c.fenced()!=waiting);
+    assert(c.record(scope,{0,Kind::Cancelled,buy,1,3,703,0,501,10})==waiting);
+  }
+}
+
 void unresolved_requests_take_precedence_over_conflicting_rows() {
   // The mismatch is on the first order. The pending request is on the second.
   for (bool pending_cancel:{false,true}) {
@@ -474,6 +494,7 @@ int main() {
   account_totals_alone_cannot_close_a_nonempty_session();
   an_account_query_must_match_the_session_even_when_empty();
   a_missing_final_cancel_request_changes_only_the_fact_count();
+  pending_requests_do_not_hide_independent_account_proof();
   unresolved_requests_take_precedence_over_conflicting_rows();
   identical_account_totals_cannot_hide_misattributed_fills();
   a_contiguous_but_truncated_response_is_not_complete();

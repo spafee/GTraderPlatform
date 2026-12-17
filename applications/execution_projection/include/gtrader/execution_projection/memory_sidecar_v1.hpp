@@ -31,6 +31,8 @@ public:
   MemorySidecarV1(const MemorySidecarV1&)=delete;
   MemorySidecarV1& operator=(const MemorySidecarV1&)=delete;
 
+  // A failed file check on the bound storage thread closes new risk even
+  // while idle. An empty poll itself does not check the filesystem.
   [[nodiscard]] bool healthy() const noexcept;
   // Direct append is for unbound writers only. After joining a queue, even
   // while idle, only consume_one or consume_batch may advance the prefix.

@@ -45,8 +45,8 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
   bool recorded=false;
   if (!gateway_) {
     recorded=append(fact);
-  } else if (gateway_->on_receiver() && fact.event_id!=gateway_->initial_event &&
-             fact.source_sequence>=2 && fact.source_sequence-2<gateway_->report_slots.size()) {
+  } else if (gateway_->on_receiver() && (fact.source_sequence ||
+             (fact.kind!=Kind::Submit && fact.kind!=Kind::CancelRequest))) {
     // Only the bound receiver may emit reports. Do not let a new report
     // overtake an already offered request in the exact sidecar history.
     using Turn=MemoryGatewayV1::Turn;
@@ -60,7 +60,10 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
                    link.turn.compare_exchange_strong(idle,Turn::FinalReport))) {
       if (link.requests.front().status==runtime::QueueStatusV1::Empty) {
         const auto previous=last_source_;
-        recorded=append(fact);
+        // A bad report header is still evidence of a conflict after recovery.
+        // Local command echoes and busy deliveries never enter this section.
+        recorded=fact.event_id!=link.initial_event && fact.source_sequence>=2 &&
+                 fact.source_sequence-2<link.report_slots.size() && append(fact);
         if (!recorded && link.query_bound && !link.conflict) link.conflict=fact;
         if (recorded && last_source_!=previous) {
           link.report_slots[last_source_-2]=fact_count_-1;
@@ -175,17 +178,20 @@ bool SimulatedCounterV1::apply_report(CounterOrderV1& order,const Fact& fact) no
 SimulatedCounterV1::State SimulatedCounterV1::compare_cut(CounterCoverageV1 coverage,
     std::span<const CounterOrderQueryV1> query,const CounterAccountProofV1* proof) const noexcept {
   using Status=CounterOrderStatusV1;
-  for (const auto& order:orders()) {
-    if (order.rejected || order.cancelled || order.filled==order.submit.lots) continue;
-    if (order.cancel_request_id || (!order.accepted && !order.filled)) return State::Open;
-  }
-  // Verify every complete independent answer against the local boundary.
-  // A short order response cannot hide a conflicting cash or position row.
+  // An outstanding request can delay order reconciliation. It cannot erase
+  // a contradiction in independently supplied evidence at this exact cut.
   const CounterCoverageV1 local{order_count_,fact_count_,last_source_,position_,coverage.scope};
   const auto account=compare_account(local,proof);
   if (account==State::Disputed) return account;
   if (coverage.orders!=order_count_ || coverage.facts!=fact_count_ ||
       coverage.last_source!=last_source_) return State::Open;
+  const bool pending=std::ranges::any_of(orders(),[](const auto& order) {
+    return !order.rejected && !order.cancelled && order.filled!=order.submit.lots &&
+           (order.cancel_request_id || (!order.accepted && !order.filled));
+  });
+  // A private stream can still resolve a provisional order response. A
+  // retired query projection must retain any conflict for its successor.
+  if (pending && (!gateway_ || !gateway_->query_bound)) return State::Open;
   if (coverage.position!=position_) return State::Disputed;
   if (query.size()!=order_count_) return State::Open;
 
@@ -206,17 +212,23 @@ SimulatedCounterV1::State SimulatedCounterV1::compare_cut(CounterCoverageV1 cove
   for (const auto& order:orders()) {
     const auto& plan=order.submit.plan;
     const auto remaining=plan.lots-order.filled;
-    const auto status=order.rejected ? Status::Rejected : !remaining ? Status::Filled :
-                      order.cancelled ? Status::Cancelled : Status::Working;
+    auto status=order.rejected ? Status::Rejected : !remaining ? Status::Filled :
+                order.cancelled ? Status::Cancelled : Status::Working;
+    const auto row=std::ranges::lower_bound(query,plan.order_id,{},key);
+    if (row==query.end()) return State::Disputed;
+    // A query can show the outstanding cancel before the confirmation.
+    // Still compare its identity and fills. Keep the local reserve intact.
+    if (pending && status==Status::Working && order.cancel_request_id &&
+        row->status==Status::Cancelled) status=Status::Cancelled;
     // Unique scoped order IDs and equal cardinality imply a bijection.
     // Cumulative quantities are checks, never incremental fills.
     const CounterOrderQueryV1 expected{plan.order_id,plan.side,plan.limit_price_ticks,
         plan.lots,order.filled,status==Status::Working ? remaining : 0,status};
-    const auto row=std::ranges::lower_bound(query,plan.order_id,{},key);
-    if (row==query.end() || *row!=expected || row->working>max_lots_-working)
+    if (*row!=expected || row->working>max_lots_-working)
       return State::Disputed;
     working+=row->working;
   }
+  if (pending) return State::Open;
   if (working!=reserved_) return State::Disputed;
   if (order_count_<required_orders_ || fact_count_<required_facts_ ||
       last_source_<required_source_) return State::Open;
