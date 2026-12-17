@@ -64,3 +64,34 @@ for host in ("macos", "linux-a", "linux-b"):
         if k[0] == 16384:
             print(host, k[1], old[k][1], new[k][1],
                   "%.2f%%" % (100 * (1 - new[k][1]/old[k][1])), old[k][2], new[k][2])
+
+for host in ("macos", "linux-a", "linux-b"):
+    with (root / f"{host}-peak.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 40
+    groups = {}
+    for version in ("old", "new"):
+        baseline = allocations(host, version)
+        if host == "macos" and version == "new":
+            earlier = allocations(host, "intermediate")
+            assert all(earlier[k][:2] == baseline[k][:2] for k in baseline)
+        for kind in ("full", "numbered"):
+            peaks = {}
+            for r in rows:
+                if (r["mode"], r["version"]) != (kind, version):
+                    continue
+                assert int(r["orders"]) == 16384
+                assert (int(r["issuer_alloc_bytes"]), int(r["restore_alloc_bytes"])) == \
+                    baseline[16384, kind][:2]
+                before, after, end = [int(r[k+"_peak_bytes"]) for k in ("before", "restore", "total")]
+                assert 0 < before <= after <= end and int(r["restore_us"]) > 0
+                trial = int(r["trial"])
+                assert trial not in peaks
+                peaks[trial] = after
+            assert sorted(peaks) == list(range(1, 11))
+            groups[version, kind] = peaks
+    for kind in ("full", "numbered"):
+        a, b = [groups[v, kind] for v in ("old", "new")]
+        assert all(b[t] < a[t] for t in a)
+        x, y = median(a.values()), median(b.values())
+        print(host, kind, "peak MiB %.3f %.3f %.2f%%" % (x/2**20, y/2**20, 100*(1-y/x)))
