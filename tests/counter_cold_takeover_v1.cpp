@@ -12,11 +12,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 using namespace gtrader;
@@ -44,31 +46,52 @@ void publish(const Fact& order) {
            <<' '<<order.plan.limit_price_ticks<<'\n';
 }
 
-// No consumer or local prefix. Test transport runs outside the owner calls.
-[[noreturn]] void trade(bool cancel,bool gap) {
-  ::alarm(20);
-  test::MemoryFixture f;
-  SimulatedCounterV1 empty(scope,8,64,512),gateway(scope,8,64,512);
-  auto owner=session(f);
+void publish_command(const Fact& item) {
+  assert(!runtime::HotPathIoScopeV1::active());
+  assert(item.kind==Kind::Submit || item.kind==Kind::CancelRequest);
+  const auto& p=item.plan;
+  std::cout<<"ORDER "<<static_cast<unsigned>(item.kind)<<' '<<item.quote_sequence<<' '
+           <<item.event_id<<' '<<item.cancel_request_id<<' '<<p.plan_id<<' '<<p.intent_id
+           <<' '<<p.tenant_id<<' '<<p.account_id<<' '<<p.order_id<<' '<<p.order_revision
+           <<' '<<p.reservation_id<<' '<<p.venue_id<<' '<<p.instrument_id<<' '<<p.lots
+           <<' '<<p.risk_token<<' '<<static_cast<unsigned>(p.side)<<' '<<p.limit_price_ticks
+           <<' '<<p.expected_venue_session_id<<'\n';
+}
+
+auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
+                  SimulatedCounterV1& gateway,Fact& first,Fact& second) {
+  SimulatedCounterV1 empty(scope,8,64,512);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==Result::Ready);
   const auto permit=owner.bind_gateway(gateway);
   assert(permit && range.matches(scope,5,f.strategy.max_sequence,f.slots));
-  std::array<Fact,3> sent{};
   Fact none{};
   auto quiet=f.quote(2);
   quiet.ask_ticks=105;
-  assert(owner.try_route(f.quote(1),105,sent[0])==Status::HandedOff);
+  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff);
   assert(owner.try_route(quiet,106,none)==Status::NoSignal);
-  assert(owner.try_route(f.quote(3),107,sent[1])==Status::HandedOff);
+  assert(owner.try_route(f.quote(3),107,second)==Status::HandedOff);
   auto last=f.quote(4);
   last.ask_ticks=105;
   assert(owner.try_route(last,108,none)==Status::NoSignal);
+  assert(owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==2);
+  return std::pair{permit,last};
+}
+
+// No consumer or local prefix. Test transport runs outside the owner calls.
+[[noreturn]] void trade(bool cancel,bool gap) {
+  ::alarm(20);
+  test::MemoryFixture f;
+  SimulatedCounterV1 gateway(scope,8,64,512);
+  auto owner=session(f);
+  std::array<Fact,3> sent{};
+  const auto [permit,last]=start_sender(f,owner,gateway,sent[0],sent[1]);
   if (cancel) assert(owner.try_cancel(86,91,sent[2])==Status::CancelRequested);
   const std::size_t count=cancel?3:2;
   assert(owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==count);
   std::array<Fact,3> received{};
   std::thread venue([&] {
+    Fact none{};
     assert(gateway.bind_receiver(permit));
     for (std::size_t i=0;i<count;++i) assert(gateway.try_receive(received[i]));
     assert(received==sent && !gateway.try_receive(none));
@@ -107,7 +130,52 @@ void expect(std::string_view tag) {
   assert(std::cin>>input && input==tag);
 }
 
-void authority(CounterAuthorityV1& a,const test::MemoryFixture& f) {
+// Only the downstream receiver knows the sender has been superseded. The
+// original owner and its bound gateway remain live, without a sidecar.
+void live() {
+  test::MemoryFixture f;
+  SimulatedCounterV1 gateway(scope,8,64,512);
+  auto owner=session(f);
+  Fact first{},second{},fill{},fresh{},cancel{};
+  const auto [permit,last]=start_sender(f,owner,gateway,first,second);
+  std::binary_semaphore recorded{0},resumed{0};
+  std::thread venue([&] {
+    assert(gateway.bind_receiver(permit));
+    const auto receive_pair=[&](const Fact& a,const Fact& b) {
+      Fact one{},two{},extra{};
+      assert(gateway.try_receive(one) && one==a);
+      assert(gateway.try_receive(two) && two==b && !gateway.try_receive(extra));
+      publish_command(one);
+      publish_command(two);
+      std::cout.flush();
+    };
+    receive_pair(first,second);
+    expect("CONFIRMED");
+    fill={0,Kind::Fill,first.plan,first.quote_sequence,2,1001,21553,0,4,99};
+    assert(gateway.record(scope,fill));
+    recorded.release();
+    resumed.acquire();
+    receive_pair(fresh,cancel);
+  });
+  recorded.acquire();
+  assert(owner.try_report(scope,fill)==Status::ReportApplied);
+  assert(owner.position_lots()==4 && owner.reserved_lots()==4 &&
+         !owner.delivered() && owner.pending()==3);
+  std::cout<<"LIVE "<<last.sequence<<' '<<last.receive_time_ns<<' '
+           <<range.reference(first).value()<<' '<<range.reference(second).value()<<std::endl;
+  expect("RESUME");
+  assert(owner.try_route(f.quote(5),109,fresh)==Status::HandedOff);
+  assert(owner.try_cancel(second.plan.plan_id,91,cancel)==Status::CancelRequested);
+  resumed.release();
+  venue.join();
+  assert(owner.healthy() && owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==5);
+  std::cout<<"PENDING"<<std::endl;
+  expect("STOP");
+  assert(owner.retire_gateway() && !owner.delivered());
+  std::cout<<"STOPPED"<<std::endl;
+}
+
+void setup(CounterAuthorityV1& a,const test::MemoryFixture& f) {
   a.scope=scope;
   a.account={"sim","account","unit","exchange","contract","cash","USD","futures",20241128};
   a.strategy=f.strategy;
@@ -123,6 +191,10 @@ void authority(CounterAuthorityV1& a,const test::MemoryFixture& f) {
   a.opening_balance=132;
   a.margin_per_lot=10;
   a.fee_per_lot=1;
+}
+
+void authority(CounterAuthorityV1& a,const test::MemoryFixture& f) {
+  setup(a,f);
   expect("AUTH");
   Word issued{},attempt{};
   assert(std::cin>>a.old_sender_isolated>>a.retired_epoch>>a.exclusive_epoch
@@ -155,7 +227,7 @@ CounterSnapshotV1 query(const CounterAuthorityV1& a) {
     end.complete=true;
     assert(std::cin>>end.cut);
   }
-  for (int i=0;i<2;++i) {
+  for (Word i=0;i<a.order_count;++i) {
     expect("ORDER");
     auto& row=q.orders.emplace_back();
     row.client={3,7,{}};
@@ -169,7 +241,7 @@ CounterSnapshotV1 query(const CounterAuthorityV1& a) {
   }
   expect("TRADES");
   Word count{};
-  assert(std::cin>>count && count<=3);
+  assert(std::cin>>count && count<=4);
   for (Word i=0;i<count;++i) {
     auto& t=q.trades.emplace_back();
     t.side=buy;
@@ -186,7 +258,59 @@ CounterSnapshotV1 query(const CounterAuthorityV1& a) {
   return q;
 }
 
-void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway) {
+// Query the surviving venue again after the successor retires. Use an
+// independently observed command (never the answer) for its issued ref.
+void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
+                   const Fact& request,Word delivered) {
+  test::MemoryFixture f;
+  const auto configure=[&](CounterAuthorityV1& a) {
+    setup(a,f);
+    const auto ref=range.reference(request).value();
+    a.cut=205;
+    a.retired_epoch=prior.exclusive_epoch;
+    a.exclusive_epoch=a.retired_epoch+1;
+    a.old_sender_isolated=true;
+    a.login={22,53,20241128,"sim",std::to_string(ref)};
+    a.order_count=prior.order_count+1;
+    a.request_count=prior.request_count+1;
+    a.trade_count=prior.trade_count+1;
+    a.numbered=prior.numbered;
+    a.numbered->sources.front().references.push_back(ref);
+    a.final_cancel_rejections=prior.final_cancel_rejections;
+    a.last_quote=request.quote_sequence;
+    a.quote_barrier=f.quote(a.last_quote).receive_time_ns;
+    a.minimum_local_delivery=delivered;
+  };
+  CounterAuthorityV1 proof;
+  configure(proof);
+  const auto latest=query(proof);
+  // Same prices, lots and balances, but a different trade identifier.
+  // Never match a prefix on the economics alone.
+  auto changed=latest;
+  assert(!changed.trades.empty() &&
+         changed.trades.front().order_ref==proof.login.maximum_ref);
+  changed.trades.front().trade_id="X1";
+  CounterAuthorityV1 wrong;
+  configure(wrong);
+  auto reject=session(f);
+  CounterRecoveryV1 bad(wrong);
+  assert(bad.restore(reject,changed,&log)==Result::PrefixConflict);
+  assert(!bad.receiver_permit() && !reject.healthy());
+
+  auto replacement=session(f);
+  CounterRecoveryV1 recovery(proof);
+  assert(recovery.restore(replacement,latest,&log)==Result::Ready);
+  assert(!recovery.receiver_permit());
+  for (const auto& t:latest.trades)
+    assert(recovery.replay_fill(replacement,latest.account,t)==Status::Replay);
+  assert(replacement.position_lots()==static_cast<std::int64_t>(latest.position->long_today));
+  assert(replacement.reserved_lots()==latest.position->frozen_margin/proof.margin_per_lot);
+  assert(replacement.delivered()==delivered && !replacement.pending());
+  std::cout<<"VERIFIED "<<latest.trades.front().trade_id<<' '<<delivered<<std::endl;
+}
+
+void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway,
+             const CounterAuthorityV1& prior,const Fact& request) {
   using Mode=MemorySidecarOpenModeV1;
   char dir[]="/tmp/gtrader-cold-XXXXXX";
   assert(::mkdtemp(dir));
@@ -205,11 +329,12 @@ void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway) {
       assert(reopened.facts()[delivery-1]==fact);
     }
     assert(owner.delivered()==delivery);
+    verify_reopen(reopened,prior,request,delivery);
   }
   std::filesystem::remove_all(dir);
 }
 
-void restore(bool delayed) {
+void restore(std::string_view mode) {
   test::MemoryFixture f;
   CounterAuthorityV1 a;
   authority(a,f);
@@ -232,13 +357,15 @@ void restore(bool delayed) {
   for (const auto& t:q.trades) assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
   // The last observation did not generate an order. Neither its sequence
   // nor its timestamp can be inferred from the last order at the venue.
-  auto old_sequence=f.quote(5);
-  old_sequence.sequence=4;
-  auto old_receive=f.quote(5);
-  old_receive.receive_time_ns=104;
+  const Word next=a.last_quote+1;
+  assert(next==(mode=="successor"?6U:5U));
+  auto old_sequence=f.quote(next);
+  old_sequence.sequence=a.last_quote;
+  auto old_receive=f.quote(next);
+  old_receive.receive_time_ns=a.quote_barrier;
   assert(owner.try_route(old_sequence,109,request)==Status::Unavailable && request==Fact{});
   assert(owner.try_route(old_receive,109,request)==Status::Unavailable && request==Fact{});
-  if (delayed) {
+  if (mode=="delayed") {
     auto stale=f.quote(5);
     stale.exchange_time_ns=103;
     const auto pending=owner.pending();
@@ -255,27 +382,51 @@ void restore(bool delayed) {
   }
   const auto position=owner.position_lots().value();
   const auto held=owner.reserved_lots().value();
-  assert(owner.try_route(f.quote(5),109,request)==Status::HandedOff && request.plan.order_id==906);
+  // Finish the control exchange before starting the new quote stream.
+  // Never queue a decision while waiting for an external receiver grant.
+  if (mode=="successor") {
+    std::cout<<"READY "<<position<<' '<<held<<std::endl;
+    std::string action;
+    assert(std::cin>>action);
+    if (action=="REQUERY" || action=="UNKNOWN") {
+      const auto pending=owner.pending();
+      assert(owner.retire_gateway());
+      assert(owner.try_route(f.quote(next),109,request)==Status::Unavailable && request==Fact{});
+      assert(owner.pending()==pending && !owner.delivered());
+      std::cout<<"ISOLATED "<<(action=="REQUERY"?"CUT_CHANGED":"NO_GRANT")<<std::endl;
+      return;
+    }
+    assert(action=="ACTIVE");
+  }
+  assert(owner.try_route(f.quote(next),104+next,request)==Status::HandedOff);
+  assert(request.plan.order_id==901+next && request.quote_sequence==next);
   std::thread venue([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{},extra{};
     assert(gateway.try_receive(item) && item==request && !gateway.try_receive(extra));
-    std::cout<<"READY "<<position<<' '<<held<<'\n';
-    publish(item);
+    if (mode=="successor") publish_command(item);
+    else {
+      std::cout<<"READY "<<position<<' '<<held<<'\n';
+      publish(item);
+    }
     std::cout.flush();
     expect("FILL");
     Word ref{},lots{},seq=1;
     std::int64_t price{};
-    assert(std::cin>>ref>>lots>>price && ref==range.reference(item) && lots==item.lots);
+    std::string trade;
+    assert(std::cin>>ref>>lots>>price>>trade && ref==range.reference(item) && lots==item.lots);
+    assert(trade.size()==2 && trade=="T"+std::to_string(q.trades.size()+1));
+    const Word execution=(Word(trade[0])<<8)|Word(trade[1]);
+    if (mode=="successor") assert(ref==100000000325ULL && lots==4 && price==99);
     for (const auto& fact:gateway.facts()) seq=std::max(seq,fact.source_sequence);
-    fill={0,Kind::Fill,item.plan,5,seq+1,1004,1005,0,lots,price};
+    fill={0,Kind::Fill,item.plan,item.quote_sequence,seq+1,1004,execution,0,lots,price};
     assert(gateway.record(scope,fill));
   });
   venue.join();
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
   assert(owner.try_report(scope,fill)==Status::Replay && owner.retire_gateway());
   assert(owner.position_lots()==position+4 && owner.reserved_lots()==held && !owner.delivered());
-  std::thread storage([&] { persist(owner,gateway); });
+  std::thread storage([&] { persist(owner,gateway,a,request); });
   storage.join();
   std::cout<<"ACK "<<owner.position_lots().value()<<' '<<owner.reserved_lots().value()
            <<' '<<owner.delivered()<<std::endl;
@@ -286,7 +437,8 @@ int main(int argc,char** argv) {
   ::alarm(30);
   assert(argc==2);
   const std::string_view mode=argv[1];
-  if (mode=="restore" || mode=="delayed") restore(mode=="delayed");
+  if (mode=="live") live();
+  else if (mode=="restore" || mode=="delayed" || mode=="successor") restore(mode);
   else {
     assert(mode=="submit" || mode=="cancel" || mode=="gap");
     supervise(mode=="cancel",mode=="gap");

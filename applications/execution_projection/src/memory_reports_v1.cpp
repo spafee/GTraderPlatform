@@ -38,11 +38,7 @@ InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id)
 }
 
 std::size_t InMemoryExecutionV1::Session::Route::credits() const noexcept {
-  const auto remaining=order.submit.plan.lots-order.filled;
-  if (!remaining || final || order.rejected) return 0;
-  // Even after cancel confirmation, each cancelled lot can have a late fill.
-  if (order.cancelled) return remaining;
-  return remaining+!order.accepted+!order.cancel_request_id+1;
+  return final ? 0 : order.credits();
 }
 
 std::optional<std::int64_t> InMemoryExecutionV1::position_lots() const noexcept {

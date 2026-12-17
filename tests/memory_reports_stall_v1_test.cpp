@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -233,19 +234,35 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
     // The first actual dequeue and record still run inside the window.
     assert(!owner.on_owner_thread() && !runtime::HotPathIoScopeV1::active());
     Fact first{},second{},cancel{},extra{};
+    // Replay the complete command and report stream into the final counter.
+    // Rotate send permits outside the measured path while sync is paused.
+    FencedCounterV1 end(scope,12,64,512);
+    const auto initial_cut=end.cut();
+    assert(initial_cut);
+    const auto old=end.activate(*initial_cut,42,0);
+    assert(old);
     measured_stage("GTRADER_HOT_BEGIN:gateway_first_receive\n",
                    "GTRADER_HOT_END:gateway_first_receive\n",[&] {
       assert(!owner.delivered() && venue.facts().empty());
       assert(venue.try_receive(first) && first==events[0] &&
              venue.facts().size()==1 && venue.facts().front()==first);
       assert(range.reference(first)==100000000000ULL);
+      assert(end.try_command(*old,42,scope,first)==CounterDispatchV1::Applied);
+      assert(end.try_command(*old,42,scope,first)==CounterDispatchV1::Replay);
       first_received=++tick;
       events[1]=report(first,Kind::Accepted,2);
       events[2]=report(first,Kind::Fill,3,1);
       assert(venue.record(scope,events[1]) && venue.record(scope,events[2]));
+      assert(end.try_report(scope,events[1])==CounterDispatchV1::Applied);
+      assert(end.try_report(scope,events[2])==CounterDispatchV1::Applied);
       filled=++tick;
       assert(venue.position_lots()==1 && venue.reserved_lots()==3 && !owner.delivered());
     });
+    assert(end.revoke(*old));
+    const auto next_cut=end.cut();
+    assert(next_cut && next_cut->orders==1 && next_cut->facts==3 && next_cut->position==1);
+    const auto next=end.activate(*next_cut,43,1);
+    assert(next);
     reports_ready.release();
     assert(requests_ready.try_acquire_for(std::chrono::seconds(10)));
 
@@ -256,19 +273,31 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
       assert(venue.facts().size()==3 && !owner.delivered());
       assert(venue.try_receive(second) && second==events[3] && second.kind==Kind::Submit);
       assert(range.reference(second)==100000000065ULL);
+      // An old sender claiming the new epoch must not consume this command.
+      assert(end.try_command(*old,43,scope,second)==CounterDispatchV1::Fenced);
+      assert(end.try_command(*next,43,scope,second)==CounterDispatchV1::Applied);
       second_received=++tick;
       assert(venue.try_receive(cancel) && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
              cancel.plan==first.plan && cancel.cancel_request_id==91);
+      assert(end.try_command(*old,43,scope,cancel)==CounterDispatchV1::Fenced);
+      assert(end.try_command(*next,43,scope,cancel)==CounterDispatchV1::Applied);
       cancel_received=++tick;
       assert(!venue.try_receive(extra) && venue.facts().size()==5);
       events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
       events[6]=report(first,Kind::Fill,5,1);
       events[7]=report(second,Kind::Accepted,6);
       events[8]=report(second,Kind::Fill,7,4);
-      for (std::size_t i=5;i<events.size();++i) assert(venue.record(scope,events[i]));
+      for (std::size_t i=5;i<events.size();++i) {
+        assert(venue.record(scope,events[i]));
+        assert(end.try_report(scope,events[i])==CounterDispatchV1::Applied);
+        assert(end.try_report(scope,events[i])==CounterDispatchV1::Replay);
+      }
       assert(venue.facts().size()==events.size() && !owner.delivered());
       for (std::size_t i=0;i<events.size();++i) assert(venue.facts()[i]==events[i]);
     });
+    assert(end.revoke(*next));
+    const auto closed=end.cut();
+    assert(closed && closed->orders==2 && closed->facts==9 && closed->position==6 && !closed->reserved);
   });
 
   assert(reports_ready.try_acquire_for(std::chrono::seconds(10)));

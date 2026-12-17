@@ -83,6 +83,16 @@ struct CounterOrderV1 {
   std::uint64_t filled{},cancel_request_id{};
   bool accepted{},cancelled{},rejected{};
   bool operator==(const CounterOrderV1&) const =default;
+
+  // Both the owner and the final receiver reserve a slot per possible
+  // single-lot fill plus any remaining acceptance and cancellation events.
+  // A cancelled residual retains its late-fill slots until a verified cut.
+  [[nodiscard]] std::uint64_t credits() const noexcept {
+    const auto remaining=submit.plan.lots-filled;
+    if (!remaining || rejected) return 0;
+    if (cancelled) return remaining;
+    return remaining+!accepted+!cancel_request_id+1;
+  }
 };
 
 // A single simulated venue session, kept alive across trading-owner replacement.
@@ -113,6 +123,7 @@ class SimulatedCounterV1 {
 
   friend class InMemoryExecutionV1;
   friend class CounterRecoveryV1;
+  friend class FencedCounterV1;
   void dispute() noexcept {
     auto expected=State::Fenced;
     (void)state_.compare_exchange_strong(expected,State::Disputed);
@@ -123,7 +134,13 @@ class SimulatedCounterV1 {
                                   const CounterAccountProofV1* proof) const noexcept;
   [[nodiscard]] State compare_account(CounterCoverageV1 local,
       const CounterAccountProofV1* proof) const noexcept;
-  [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
+  // Only the independent final receiver owns a report window. Its ledger
+  // cannot drain, so a live request needs space for all remaining outcomes.
+  struct ReportWindow {
+    std::uint64_t held{},late{},through{};
+    std::vector<std::uint64_t> cancelled_at;
+  };
+  [[nodiscard]] bool append(const MemoryRouteFactV1& fact,ReportWindow* window=nullptr) noexcept;
   [[nodiscard]] bool apply_report(CounterOrderV1& order,
                                   const MemoryRouteFactV1& fact) noexcept;
 public:

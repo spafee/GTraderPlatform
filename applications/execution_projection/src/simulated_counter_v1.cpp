@@ -74,7 +74,7 @@ bool SimulatedCounterV1::record(const MemoryScopeV1& source,const Fact& fact) no
   return recorded;
 }
 
-bool SimulatedCounterV1::append(const Fact& fact) noexcept {
+bool SimulatedCounterV1::append(const Fact& fact,ReportWindow* window) noexcept {
   // Local commands and external reports have distinct producer namespaces.
   // A retry must match the original fact even after later reports or a full log.
   const runtime::FixedIndexV1<2>::Key event{fact.source_sequence!=0,fact.event_id};
@@ -96,13 +96,27 @@ bool SimulatedCounterV1::append(const Fact& fact) noexcept {
         !reservations_.insert({plan.reservation_id},order_count_) ||
         !tokens_.insert({plan.risk_token},order_count_) ||
         !quotes_.insert({fact.quote_sequence},order_count_)) return false;
-    orders_[order_count_++].submit=fact;
+    auto& order=orders_[order_count_++];
+    order.submit=fact;
     reserved_+=plan.lots;
+    if (window) window->held+=order.credits();
   } else {
     const auto i=plans_.find({plan.plan_id});
     if (!i || orders_[*i].submit.plan!=plan ||
-        orders_[*i].submit.quote_sequence!=fact.quote_sequence ||
-        !apply_report(orders_[*i],fact)) return false;
+        orders_[*i].submit.quote_sequence!=fact.quote_sequence) return false;
+    auto& order=orders_[*i];
+    // Exact replays already returned above. Only a confirmation at or below
+    // the activated cut is final, regardless of when the cancel was sent.
+    if (window && order.cancelled && window->cancelled_at[*i]<=window->through) return false;
+    const auto before=window ? order.credits() : 0;
+    if (!apply_report(order,fact)) return false;
+    if (window) {
+      window->held-=before-order.credits();
+      if (fact.kind==Kind::Cancelled) {
+        window->cancelled_at[*i]=fact.source_sequence;
+        window->late+=fact.lots;
+      } else if (order.cancelled) window->late-=fact.lots;
+    }
   }
   if (!events_.insert(event,fact_count_) ||
       (fact.execution_id && !executions_.insert({fact.execution_id},fact_count_))) return false;

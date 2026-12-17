@@ -80,7 +80,8 @@ class Venue:
         order[4:] = [0, "cancelled"]
 
     def query(self, child, case):
-        send(child, "CUT", 204, 204, 204, 203 if case == "stale" else 204)
+        cut = 205 if case == "complete" else 204
+        send(child, "CUT", cut, cut, cut, 203 if case == "stale" else cut)
         for ref, order in reversed(list(self.orders.items())):
             send(child, "ORDER", ref, *order)
         trades = self.trades[:-1] if case == "lost_trade" else self.trades
@@ -140,11 +141,15 @@ def run(source, target, direction, trial, case):
             check(fresh == "100000000260", fresh)
             result.update(fresh=fresh, fresh_us=(time.monotonic_ns()-start)//1000)
             venue.fill(fresh, 4, 99)
-            send(new, "FILL", fresh, 4, 99)
-            reply = receive(new)
+            send(new, "FILL", fresh, 4, 99, venue.trades[-1][2])
+            venue.query(new, "complete")
             # Two submits, working acknowledgement, trades, optional cancel
             # and confirmation, followed by one new submit and one fill.
             count = 5 + result["executions"] + int(cancel) + int(case == "cancelled")
+            identity = venue.trades[-1][2]
+            check(receive(new) == ["VERIFIED", identity, str(count)], case)
+            result.update(reopened=True, trade_id=identity)
+            reply = receive(new)
             check(reply == ["ACK", str(venue.position), str(held), str(count)], reply)
             result.update(ack_us=(time.monotonic_ns()-start)//1000, facts=count,
                           final=venue.position)
