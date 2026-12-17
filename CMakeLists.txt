@@ -109,7 +109,7 @@ endif()
 if(BUILD_TESTING)
   foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
-      counter_recovery counter_strategy_directory counter_dense_recovery counter_parent_allocation
+      counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation
       memory_index memory_scale compact_quote_history quote_capacity)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
     if(item STREQUAL "leased_counter")
@@ -149,6 +149,9 @@ if(BUILD_TESTING)
     add_test(NAME counter_cold_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_cold_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    add_test(NAME counter_decimal_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_cold_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" --decimal)
     add_test(NAME counter_strategy_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_strategy_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
@@ -158,7 +161,7 @@ if(BUILD_TESTING)
     add_test(NAME counter_dense_allocation_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_allocation_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" --dense)
-    set_tests_properties(counter_cold_takeover_v1 counter_strategy_takeover_v1
+    set_tests_properties(counter_cold_takeover_v1 counter_decimal_takeover_v1 counter_strategy_takeover_v1
       counter_allocation_takeover_v1 counter_dense_allocation_takeover_v1 PROPERTIES TIMEOUT 60)
   endif()
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)

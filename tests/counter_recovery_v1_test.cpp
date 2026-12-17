@@ -781,12 +781,45 @@ void external_identifiers_are_not_numbers_or_truncated_strings() {
   }
 }
 
+void decimal_trades_keep_short_and_explicit_ids_distinct() {
+  Fixture f;
+  auto& q=f.snapshot;
+  f.control.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
+  q.trades[0].trade_id="9999999999999999";
+  q.trades[2].trade_id="10000000000000000";
+  f.control.extended_trade_ids={{q.trades[2].trade_id,256}};
+  f.control.detail_request=15;
+  q.detail_end=CounterQueryEndV1{15,91,true,0};
+  q.open_lots={{q.trades[2].trade_id,3,99},{q.trades[0].trade_id,1,99},{"5",1,98}};
+  q.trades.push_back(q.trades.front());
+  auto owner=f.session();
+  CounterRecoveryV1 claim(f.control);
+  assert(claim.restore(owner,q)==Recovery::Ready);
+  constexpr auto high=counter_decimal_trade_id_v1("9999999999999999");
+  static_assert(high>INT64_MAX);
+  constexpr std::array<std::uint64_t,4> ids{high,'5',256,high};
+  for (std::size_t i=0;i<ids.size();++i) {
+    const auto fact=claim.known_fill(q.account,q.trades[i]);
+    assert(fact && fact->execution_id==ids[i]);
+    assert(claim.replay_fill(owner,q.account,q.trades[i])==Status::Replay);
+  }
+  ++q.trades.back().lots;
+  assert(claim.replay_fill(owner,q.account,q.trades.back())==Status::ReconcileRequired);
+  assert(owner.position_lots()==5 && owner.reserved_lots()==3);
+}
+
 void verified_prefix_is_preserved_even_in_a_different_report_order() {
-  for (std::size_t prefix:{0,1,3}) {
+  for (bool decimal:{false,true}) for (std::size_t prefix:{0,1,3}) {
+    const auto prepare=[&](Fixture& sample) {
+      if (!decimal) return;
+      sample.control.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
+      sample.snapshot.trades[1].trade_id="000000005";
+    };
     char directory[]="/tmp/gt337-adapter-XXXXXX";
     assert(::mkdtemp(directory));
     const auto path=std::filesystem::path(directory)/"prefix";
     Fixture f;
+    prepare(f);
     auto prior=f.session();
     SimulatedCounterV1 empty(scope,12,1,1);
     constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
@@ -794,7 +827,8 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
     assert(prior.start_empty(empty,99)==Recovery::Ready);
     Fact first{};
     assert(prior.try_route(f.quote(1),105,first)==Status::HandedOff);
-    const Fact fill{0,Kind::Fill,first.plan,1,2,1720,'5',0,1,98};
+    const auto id=decimal ? counter_decimal_trade_id_v1("000000005") : '5';
+    const Fact fill{0,Kind::Fill,first.plan,1,2,1720,id,0,1,98};
     assert(prior.try_report(scope,fill)==Status::ReportApplied);
     assert(prior.try_report(scope,{0,Kind::Accepted,first.plan,1,3,776})==Status::ReportApplied);
     std::thread writer([&] {
@@ -810,6 +844,7 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
     {
       MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
       Fixture shorter;
+      prepare(shorter);
       shorter.control.minimum_local_delivery=prefix+1;
       CounterRecoveryV1 missing(shorter.control);
       auto held=shorter.session();
@@ -821,6 +856,7 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
         assert(claim.known_fill(f.snapshot.account,f.snapshot.trades[1])==fill);
         assert(next.try_report(scope,fill)==Status::Replay);
         Fixture mismatch;
+        prepare(mismatch);
         mismatch.snapshot.trades[1].price_ticks=97;
         CounterRecoveryV1 bad(mismatch.control);
         auto blocked=mismatch.session();
@@ -835,6 +871,7 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
     });
     drain.join();
     Fixture restart;
+    prepare(restart);
     auto again=restart.session();
     CounterRecoveryV1 restored(restart.control);
     {
@@ -842,9 +879,13 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
       assert(restored.restore(again,restart.snapshot,&full)==Recovery::Ready);
       assert(!again.pending() && again.position_lots()==5 && again.reserved_lots()==3);
       Fixture changed;
+      prepare(changed);
       changed.control.minimum_local_delivery=full.facts().size();
-      changed.snapshot.trades[1].trade_id="000000005";
-      changed.control.extended_trade_ids={{"000000005",'5'}};
+      if (decimal) changed.snapshot.trades[1].trade_id="0000000005";
+      else {
+        changed.snapshot.trades[1].trade_id="000000005";
+        changed.control.extended_trade_ids={{"000000005",'5'}};
+      }
       auto unsafe=changed.session();
       CounterRecoveryV1 alias(changed.control);
       assert(alias.restore(unsafe,changed.snapshot,&full)!=Recovery::Ready);
@@ -921,6 +962,18 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A&,R&,Q& q){q.trades[0].regular_open_speculative=false;});
   refuses([](A&,R&,Q& q){q.trades[0].trade_id="5";});
   refuses([](A&,R&,Q& q){q.trades[0].trade_id="00000Abcd";});
+  refuses([](A&,R&,Q& q){q.trades[0].trade_id="000000005";});
+  refuses([](A& a,R&,Q&){a.trade_id_rule=static_cast<CounterTradeIdRuleV1>(255);});
+  refuses([](A& a,R&,Q& q){
+    a.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
+    q.trades[0].trade_id="000000005";
+    a.extended_trade_ids={{"000000005",256}};
+  });
+  for (auto key:{" 00000005","10000000000000000"})
+    refuses([&](A& a,R&,Q& q){
+      a.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
+      q.trades[0].trade_id=key;
+    });
   refuses([](A& a,R&,Q& q){
     q.trades[0].trade_id="00000Abcd";
     a.extended_trade_ids={{"00000Abcd",'5'}};
@@ -1672,6 +1725,28 @@ void settled_cancellation_and_extended_keys_survive_relogin() {
   deny_successor(late,sender);
 }
 
+void short_ids_cannot_hide_a_change_in_the_issued_trade_rule() {
+  for (bool decimal:{false,true}) {
+    Fixture a,b,c;
+    (decimal ? a : b).control.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
+    CounterSendFenceV1 sender(scope,42);
+    auto first=a.session();
+    SimulatedCounterV1 one(scope,12,64,512);
+    CounterRecoveryV1 claim(a.control,sender);
+    assert(claim.restore(first,a.snapshot,nullptr,&one)==Recovery::Ready);
+    assert(first.retire_gateway());
+    advance(b);
+    deny_successor(b,sender);
+    advance(c);
+    c.control.trade_id_rule=a.control.trade_id_rule;
+    auto next=c.session();
+    SimulatedCounterV1 two(scope,12,64,512);
+    CounterRecoveryV1 successor(c.control,sender);
+    assert(successor.restore(next,c.snapshot,nullptr,&two)==Recovery::Ready);
+    assert(next.retire_gateway());
+  }
+}
+
 void previously_verified_local_evidence_cannot_disappear() {
   char directory[]="/tmp/gt337-handoff-XXXXXX";
   assert(::mkdtemp(directory));
@@ -2082,6 +2157,7 @@ int main(int argc,char** argv) {
   issuer_index_has_bounded_scratch();
   ordinary_queries_rebuild_without_a_report_stream();
   external_identifiers_are_not_numbers_or_truncated_strings();
+  decimal_trades_keep_short_and_explicit_ids_distinct();
   terminal_orders_only_release_after_independent_confirmation();
   verified_prefix_is_preserved_even_in_a_different_report_order();
   insufficient_evidence_never_opens_admission();
@@ -2103,6 +2179,7 @@ int main(int argc,char** argv) {
   verified_fills_survive_a_failed_endpoint_bind();
   retain_late_fills_and_external_identity_until_handoff();
   settled_cancellation_and_extended_keys_survive_relogin();
+  short_ids_cannot_hide_a_change_in_the_issued_trade_rule();
   previously_verified_local_evidence_cannot_disappear();
   private_terms_cannot_override_query_authority();
   inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch();

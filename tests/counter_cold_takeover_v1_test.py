@@ -44,7 +44,8 @@ def send(child, *fields):
 
 class Venue:
     """The issuer's client list is never reconstructed from these orders."""
-    def __init__(self):
+    def __init__(self, decimal=False):
+        self.decimal = decimal
         self.orders = {}
         self.trades = []
         self.position = 0
@@ -68,7 +69,10 @@ class Venue:
         order[4] -= size
         if not order[4]:
             order[5] = "filled"
-        self.trades.append((order[0], ref, "T" + str(len(self.trades) + 1), size, price))
+        identity = "T" + str(len(self.trades) + 1)
+        if self.decimal:
+            identity = ("000000000", "0000000000", "000000128", "9999999999999999")[len(self.trades)]
+        self.trades.append((order[0], ref, identity, size, price))
         self.position += size
         self.frozen -= size
         self.balance -= size
@@ -93,8 +97,8 @@ class Venue:
              10 * self.position, 10 * self.frozen, self.frozen, 132 - self.balance)
 
 
-def run(source, target, direction, trial, case):
-    venue = Venue()
+def run(source, target, direction, trial, case, decimal=False):
+    venue = Venue(decimal)
     cancel = case in ("cancelled", "denied", "pending", "no_denial")
     mode = "gap" if case == "missing" else ("cancel" if cancel else "submit")
     with process(source, mode) as old:
@@ -126,7 +130,10 @@ def run(source, target, direction, trial, case):
     held = venue.frozen
     result = dict(direction=direction, trial=trial, case=case, stopped_us=(stopped-start)//1000,
                   position=before, held=held, issued=len(issued), executions=len(venue.trades))
-    with process(target, "delayed" if case == "delayed" else "restore") as new:
+    target_mode = "delayed" if case == "delayed" else "restore"
+    with process(target, target_mode + ("_decimal" if decimal else "")) as new:
+        if decimal:
+            result["trade_id_rule"] = "Decimal9To16"
         send(new, "AUTH", int(case != "unfenced"), 42, 43, seq, barrier,
              len(issued), *issued, attempt, len(venue.trades))
         if case == "denied":
@@ -168,6 +175,7 @@ def main():
     parser.add_argument("program", type=Path)
     parser.add_argument("--peer", type=Path, help="second executable or test launcher")
     parser.add_argument("--rounds", type=int, choices=range(1, 51), default=1)
+    parser.add_argument("--decimal", action="store_true", help="issue the reversible decimal trade ID rule")
     args = parser.parse_args()
     signal.signal(signal.SIGALRM, expired)
     programs = [args.program.resolve(strict=True)]
@@ -177,10 +185,10 @@ def main():
         target = programs[-1-direction]
         for case in ("missing", "substitution", "unfenced", "lost_trade", "cash",
                      "stale", "pending", "no_denial", "delayed"):
-            run(source, target, direction, 0, case)
+            run(source, target, direction, 0, case, args.decimal)
         for trial in range(args.rounds):
             for case in ("filled", "cancelled", "denied"):
-                run(source, target, direction, trial, case)
+                run(source, target, direction, trial, case, args.decimal)
 
 
 if __name__ == "__main__":

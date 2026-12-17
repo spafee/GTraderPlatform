@@ -127,6 +127,8 @@ bool index_references(const CounterAuthorityV1& a,const CounterSnapshotV1& q,
 }
 
 bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
+  if (a.trade_id_rule!=CounterTradeIdRuleV1::Explicit &&
+      a.trade_id_rule!=CounterTradeIdRuleV1::Decimal9To16) return false;
   const auto& k=a.account;
   for (const auto* name:{&k.broker,&k.investor,&k.unit,&k.exchange,&k.instrument,
                          &k.cash_account,&k.currency,&k.business})
@@ -183,11 +185,14 @@ std::optional<Word> budget(const CounterAuthorityV1& a,const CounterSnapshotV1& 
   return f.available/(a.margin_per_lot+a.fee_per_lot)/a.strategy.lots;
 }
 
-// Short keys are packed byte for byte. Longer keys need a stable external
-// mapping. Exact collision checks cover both spaces in this closed cut.
+// The issuer fixes the rule, never the order of the returned query rows.
+// All three key spaces still receive exact collision checks at this cut.
 Word execution_id(const CounterAuthorityV1& a,const std::string& key) {
   if (!identifier(key,20)) return 0;
   if (key.size()>8) {
+    if (a.trade_id_rule==CounterTradeIdRuleV1::Decimal9To16) {
+      if (const auto id=counter_decimal_trade_id_v1(key)) return id;
+    }
     const auto it=a.extended_trade_ids.find(key);
     // A raw short key contains no NUL. Reserve a trailing zero byte for
     // authority-assigned IDs so a later cut cannot alias a prior short key.
@@ -295,7 +300,9 @@ struct Projection {
           t.side!=a.strategy.side) return Result::StateMismatch;
       auto [it,inserted]=trades.emplace(id,&t);
       if (!inserted && *it->second!=t) return Result::StateMismatch;
-      if (inserted && t.trade_id.size()>8) ++extended;
+      // Exactly the external mappings have a zero final byte. Require all
+      // of them to be used, rejecting overrides even for decimal keys.
+      if (inserted && !(id&0xff)) ++extended;
       routes[venue->second].trades.emplace(id,&t);
     }
     if (extended!=a.extended_trade_ids.size()) return Result::StateMismatch;
@@ -420,6 +427,7 @@ struct CounterSendFenceV1::Grant {
   std::optional<std::size_t> verified_prefix;
   std::vector<Identity> identities;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
+  CounterTradeIdRuleV1 trade_id_rule;
   std::map<std::string,Word> extended;
 
   Grant(const Projection& model,const Session& session)
@@ -428,7 +436,8 @@ struct CounterSendFenceV1::Grant {
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
        maximum(model.a.max_lots),opening(model.a.opening_balance),
        margin(model.a.margin_per_lot),fee(model.a.fee_per_lot),
-       directory(model.a.strategy_directory),extended(model.a.extended_trade_ids) {
+       directory(model.a.strategy_directory),trade_id_rule(model.a.trade_id_rule),
+       extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
     for (const auto& r:model.routes)
       identities.push_back({r.row->client,r.row->order_sys_id,r.row->status,r.row->filled});
@@ -447,7 +456,7 @@ struct CounterSendFenceV1::Grant {
 
   bool covered_by(const Projection& model,const Session& next) const {
     const auto& a=model.a;
-    if (bool(directory)!=bool(a.strategy_directory) ||
+    if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
         a.config_version!=version || a.max_lots!=maximum || a.opening_balance!=opening ||

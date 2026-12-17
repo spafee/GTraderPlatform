@@ -527,6 +527,7 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
   test::MemoryFixture f;
   const auto configure=[&](CounterAuthorityV1& a) {
     setup(a,f);
+    a.trade_id_rule=prior.trade_id_rule;
     const auto ref=range.reference(request).value();
     a.cut=205;
     a.retired_epoch=prior.exclusive_epoch;
@@ -551,7 +552,8 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
   auto changed=latest;
   assert(!changed.trades.empty() &&
          changed.trades.front().order_ref==proof.login.maximum_ref);
-  changed.trades.front().trade_id="X1";
+  changed.trades.front().trade_id=prior.trade_id_rule==CounterTradeIdRuleV1::Decimal9To16
+      ? "9999999999999998" : "X1";
   CounterAuthorityV1 wrong;
   configure(wrong);
   auto reject=session(f);
@@ -596,10 +598,11 @@ void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway,
   std::filesystem::remove_all(dir);
 }
 
-void restore(std::string_view mode) {
+void restore(std::string_view mode,bool decimal=false) {
   test::MemoryFixture f;
   CounterAuthorityV1 a;
   authority(a,f);
+  if (decimal) a.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
   const auto q=query(a);
   auto owner=session(f);
   SimulatedCounterV1 gateway(scope,8,64,512);
@@ -677,8 +680,14 @@ void restore(std::string_view mode) {
     std::int64_t price{};
     std::string trade;
     assert(std::cin>>ref>>lots>>price>>trade && ref==range.reference(item) && lots==item.lots);
-    assert(trade.size()==2 && trade=="T"+std::to_string(q.trades.size()+1));
-    const Word execution=(Word(trade[0])<<8)|Word(trade[1]);
+    Word execution{};
+    if (decimal) {
+      execution=counter_decimal_trade_id_v1(trade);
+      assert(execution && a.extended_trade_ids.empty());
+    } else {
+      assert(trade.size()==2 && trade=="T"+std::to_string(q.trades.size()+1));
+      execution=(Word(trade[0])<<8)|Word(trade[1]);
+    }
     if (mode=="successor") assert(ref==100000000325ULL && lots==4 && price==99);
     for (const auto& fact:gateway.facts()) seq=std::max(seq,fact.source_sequence);
     fill={0,Kind::Fill,item.plan,item.quote_sequence,seq+1,1004,execution,0,lots,price};
@@ -704,6 +713,8 @@ int main(int argc,char** argv) {
   else if (mode=="allocation_restore") strategy_restore(pooled_range);
   else if (mode=="dense_allocation_restore") strategy_restore(dense_pooled_range);
   else if (mode=="restore" || mode=="delayed" || mode=="successor") restore(mode);
+  else if (mode=="restore_decimal" || mode=="delayed_decimal")
+    restore(mode.substr(0,mode.find('_')),true);
   else {
     assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="strategy_source" ||
            mode=="allocation_source" || mode=="dense_allocation_source");

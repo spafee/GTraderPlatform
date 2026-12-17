@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -129,6 +130,25 @@ struct CounterCancelRejectionV1 {
   std::string order_sys_id;
 };
 
+// Chosen by the issuer before trading. Explicit retains the original rule
+// for all keys longer than eight bytes, including all-digit identifiers.
+enum class CounterTradeIdRuleV1 : std::uint8_t { Explicit,Decimal9To16 };
+
+// For Decimal9To16 adapters. Zero means the ordinary short/explicit rule
+// still applies. The leading 1 preserves length, including leading zeroes.
+[[nodiscard]] constexpr std::uint64_t counter_decimal_trade_id_v1(
+    std::string_view key) noexcept {
+  if (key.size()<9 || key.size()>16) return 0;
+  std::uint64_t value=1;
+  for (const auto c:key) {
+    if (c<'0' || c>'9') return 0;
+    value=value*10+(c-'0');
+  }
+  // value < 2^55. Leave an internal zero byte (impossible in a raw
+  // short key) and a nonzero last byte (impossible in an explicit ID).
+  return ((value>>7)<<16)|((value&127)+1);
+}
+
 // A single-use simulated handoff attested by the independent authority.
 // The issuer must keep it alive and immutable throughout the attempt.
 struct CounterAuthorityV1 {
@@ -167,7 +187,8 @@ struct CounterAuthorityV1 {
   std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
   std::array<std::uint64_t,4> query_requests{};
-  // Independent reversible mappings for this cut's 9..20 byte keys.
+  // Independent mappings for exactly the 9..20 byte keys not encoded by rule.
+  CounterTradeIdRuleV1 trade_id_rule{CounterTradeIdRuleV1::Explicit};
   std::map<std::string,std::uint64_t> extended_trade_ids;
   bool old_sender_isolated{},exclusive{},zero_opening{},final_cut{};
   std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
