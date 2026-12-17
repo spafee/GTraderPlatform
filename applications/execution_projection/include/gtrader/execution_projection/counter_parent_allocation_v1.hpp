@@ -80,6 +80,8 @@ public:
   [[nodiscard]] bool allows(Word slot,CounterStrategyInstanceV1 route,Word lots) const noexcept;
 
   // Cold, query-only projection. Exact proportional fills require no evidence.
+  // Resolve other unproved fills only when the same child's remaining caps
+  // force every individual allocation, including any unfilled quantity.
   // An unsubmitted slot contributes neither a fill nor a working reservation.
   [[nodiscard]] std::optional<Projection> project(std::span<const Order>,
       std::span<const CounterTradeV1>,std::span<const Evidence> evidence={}) const;

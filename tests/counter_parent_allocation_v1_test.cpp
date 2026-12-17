@@ -6,6 +6,8 @@
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
+
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
@@ -120,6 +122,103 @@ void repeated_children() {
   const Trade small{"A","7","S",buy,1,99,true},large{"A","7","L",buy,3,99,true};
   assert(!plan->project(std::array{first},std::array{small,large},
       std::array{proof(small,{{1,1}}),proof(large,{{1,2},{2,1}})}));
+  // A proof on slot 7 cannot remove the ambiguity on slot 8, even though
+  // both children have the very same rule. The query interleaves the two.
+  const Trade other{"B","8","D",buy,1,99,true},last{"B","8","E",buy,1,99,true};
+  const std::array rows{large,other,small,last,large};
+  const auto pin=proof(small,{{1,1}});
+  assert(!plan->project(std::array{first,second},rows,std::array{pin,proof(last,{{2,1}})}));
+  const auto mixed=plan->project(std::array{second,first},rows,
+      std::array{proof(other,{{2,1}}),pin,proof(last,{{2,1}})});
+  assert((mixed && mixed->trades.at("L")==std::vector<A::Share>{{1,1},{2,2}}));
+  assert((mixed->parents.at(1)==A::State{parents[0],2,2,6}));
+  assert((mixed->parents.at(2)==A::State{parents[1],4,0,2}));
+}
+
+void unique_residuals() {
+  constexpr std::array targets{A::Parent{1,alpha,3},A::Parent{2,beta,1},A::Parent{3,beta,2}};
+  const auto plan=A::make(targets,std::array{A::Child{0,alpha,{{1,3},{2,1},{3,2}}}});
+  A::Order order{0,alpha,6,5,1,Status::Working,"1","A"};
+  const Trade x{"A","1","X",buy,1,99,true},y{"A","1","Y",buy,1,99,true};
+  const Trade z{"A","1","Z",buy,3,99,true};
+  const std::array rows{x,y,z,x};
+  const auto pin=proof(z,{{2,1},{3,2}});
+  const auto r=plan->project(std::array{order},rows,std::array{pin});
+  assert((r && r->trades.size()==3 && r->trades.at("X")==std::vector<A::Share>{{1,1}}));
+  assert(r->trades.at("Y")==r->trades.at("X") && r->trades.at("Z")==pin.shares);
+  assert((r->parents.at(1)==A::State{targets[0],2,1,0}));
+  assert(!plan->project(std::array{order},rows,std::array{pin,proof(x,{{2,1}})}));
+  assert(!plan->project(std::array{order},rows,std::array{pin,pin}));
+  assert(!plan->project(std::array{order},rows,std::array{pin,proof(x,{})}));
+  order.status=Status::Cancelled;
+  order.working=0;
+  const auto cancelled=plan->project(std::array{order},rows,std::array{pin});
+  assert((cancelled && cancelled->parents.at(1)==A::State{targets[0],2,0,1}));
+  // The two parents with the same owner still have distinct remaining caps.
+  const auto other=proof(z,{{1,3}});
+  assert(!plan->project(std::array{order},rows,std::array{other}));
+  const Trade pair{"A","1","P",buy,2,99,true};
+  assert(!plan->project(std::array{order},std::array{z,pair},std::array{other}));
+  order.status=Status::Filled;
+  order.filled=6;
+  assert(!plan->project(std::array{order},std::array{z,pair,x},std::array{other}));
+  const auto full=plan->project(std::array{order},std::array{z,pair,x},
+                                std::array{proof(x,{{3,1}}),other});
+  assert((full && full->trades.at("P")==std::vector<A::Share>{{2,1},{3,1}}));
+  // The first share divides evenly, but the other two do not. Never
+  // preserve an integral prefix of an indivisible allocation.
+  const auto partial=A::make(targets,std::array{A::Child{0,alpha,{{1,2},{2,1},{3,1}}}});
+  const Trade q{"A","1","Q",buy,2,99,true};
+  const auto resolved=partial->project(std::array{A::Order{0,alpha,4,4,0,Status::Filled,"1","A"}},
+      std::array{pair,q},std::array{proof(q,{{2,1},{3,1}})});
+  assert((resolved && resolved->trades.at("P")==std::vector<A::Share>{{1,2}}));
+}
+
+// Independent oracle: enumerate every integer split of each fill. Count
+// feasible assignments by trade identity, not by aggregate parent totals.
+void exhaust_small_splits() {
+  const auto shares=[](Word x,Word y) {
+    std::vector<A::Share> v;
+    if (x) v.push_back({1,x});
+    if (y) v.push_back({2,y});
+    return v;
+  };
+  for (Word a=1;a<=3;++a) for (Word b=1;b<=3;++b) {
+    const Word total=a+b;
+    const auto plan=A::make(parents,std::array{A::Child{0,alpha,shares(a,b)}});
+    const auto check=[&](Word p,Word q,Word s,Word pin) {
+      const Word filled=p+q+s,left=total-filled;
+      const auto status=left ? Status::Working : Status::Filled;
+      const std::array orders{A::Order{0,alpha,total,filled,left,status,"1","A"}};
+      std::vector<Trade> rows{{"A","1","X",buy,p,99,true},{"A","1","Y",buy,q,99,true}};
+      if (s) rows.push_back({"A","1","Z",buy,s,99,true});
+      std::vector<A::Evidence> known;
+      if (pin<=p) known.push_back(proof(rows.front(),shares(pin,p-pin)));
+      Word solutions=0;
+      A::Projection expected;
+      const auto feasible=[&](Word n,Word x) {
+        return n*a%total!=0 || x==n*a/total;
+      };
+      for (Word x=0;x<=p;++x) for (Word y=0;y<=q;++y) for (Word z=0;z<=s;++z) {
+        const Word one=x+y+z,two=filled-one;
+        if (one>a || two>b || (pin<=p && x!=pin) || !feasible(p,x) ||
+            !feasible(q,y) || !feasible(s,z)) continue;
+        ++solutions;
+        expected.trades["X"]=shares(x,p-x);
+        expected.trades["Y"]=shares(y,q-y);
+        if (s) expected.trades["Z"]=shares(z,s-z);
+        expected.parents[1]={parents[0],one,a-one,parents[0].target_lots-a};
+        expected.parents[2]={parents[1],two,b-two,parents[1].target_lots-b};
+      }
+      const auto result=plan->project(orders,rows,known);
+      assert(bool(result)==(solutions==1));
+      if (result) assert(*result==expected);
+      std::reverse(rows.begin(),rows.end());
+      assert(plan->project(orders,rows,known)==result);
+    };
+    for (Word p=1;p<total;++p) for (Word q=1;q<=total-p;++q)
+      for (Word s=0;s<=total-p-q;++s) for (Word pin=0;pin<=p+1;++pin) check(p,q,s,pin);
+  }
 }
 
 void integer_boundaries() {
@@ -143,6 +242,13 @@ void integer_boundaries() {
   constexpr Word fill=top-3;
   const auto huge=project(*issue(top/3,2*(top/3)),top,fill);
   assert(huge && huge->parents.at(1).filled==fill/3 && huge->parents.at(2).filled==2*(fill/3));
+  const std::array orders{A::Order{0,alpha,top,top,0,Status::Filled,"X","Y"}};
+  const Trade unit{"Y","X","U",buy,1,99,true},rest{"Y","X","R",buy,top-1,99,true};
+  const auto large=issue(top/3,2*(top/3));
+  const std::array known{proof(unit,{{1,1}})};
+  const auto full=large->project(orders,std::array{rest,unit},known);
+  assert((full && full->trades.at("R")==std::vector<A::Share>{{1,top/3-1},{2,2*(top/3)}}));
+  assert(!large->project(orders,std::array{rest,unit,Trade{"Y","X","V",buy,1,99,true}},known));
   for (Word a=1;a<=32;++a) for (Word b=1;b<=32;++b) {
     const auto plan=issue(a,b);
     for (Word n=1;n<=a+b;++n) {
@@ -158,5 +264,7 @@ int main() {
   preissued_plan();
   exact_and_indivisible_fills();
   repeated_children();
+  unique_residuals();
+  exhaust_small_splits();
   integer_boundaries();
 }

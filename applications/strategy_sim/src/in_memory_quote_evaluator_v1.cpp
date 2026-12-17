@@ -25,6 +25,15 @@ bool matches_reference(const StrategyIntentConfigV1& c,
 QuoteDecisionV1 unavailable(QuoteDecisionReasonV1 reason) {
   return {QuoteDecisionStatusV1::Unavailable,reason,{}};
 }
+QuoteDecisionV1 decision_for_signal(const StrategyIntentConfigV1& config,
+                                   std::uint64_t sequence,bool signal) noexcept {
+  if (!signal)
+    return {QuoteDecisionStatusV1::NoSignal,QuoteDecisionReasonV1::None,{}};
+  return {QuoteDecisionStatusV1::Candidate,QuoteDecisionReasonV1::None,
+      contracts::ExecutionIntentV1{config.intent_id_base+sequence,
+          config.source.tenant,config.account,config.book,config.venue,
+          config.instrument,config.side,config.threshold_ticks,config.lots,0}};
+}
 } // namespace
 
 QuoteDecisionV1 derive_promoted_quote_decision_v1(
@@ -41,12 +50,7 @@ QuoteDecisionV1 derive_promoted_quote_decision_v1(
       quote.sequence>config.max_sequence)
     return {QuoteDecisionStatusV1::Unavailable,
         QuoteDecisionReasonV1::JournalUnavailable,{}};
-  if (!plugin_signal)
-    return {QuoteDecisionStatusV1::NoSignal,QuoteDecisionReasonV1::None,{}};
-  return {QuoteDecisionStatusV1::Candidate,QuoteDecisionReasonV1::None,
-      contracts::ExecutionIntentV1{config.intent_id_base+quote.sequence,
-          config.source.tenant,config.account,config.book,config.venue,
-          config.instrument,config.side,config.threshold_ticks,config.lots,0}};
+  return decision_for_signal(config,quote.sequence,plugin_signal);
 }
 
 InMemoryQuoteEvaluatorV1::InMemoryQuoteEvaluatorV1(
@@ -86,11 +90,24 @@ QuoteDecisionV1 InMemoryQuoteEvaluatorV1::evaluate(
   };
   if (!book.sequence || book.sequence>config_.max_sequence)
     return fail(QuoteDecisionReasonV1::RangeExceeded);
+  // Evaluation time controls initial freshness only. An exact duplicate
+  // has the same built-in decision at any later evaluation time.
+  const auto decide=[&] {
+    const bool signal=config_.side==contracts::Side::Buy
+        ? book.ask_ticks<=config_.threshold_ticks
+        : book.bid_ticks>=config_.threshold_ticks;
+    return decision_for_signal(config_,book.sequence,signal);
+  };
   if (book.sequence<=seen_.size()) {
     const auto& saved=seen_[static_cast<std::size_t>(book.sequence-1)];
-    if (!(book==saved.book))
+    const NormalizedTopOfBookV1 original{
+        config_.source,book.sequence,config_.venue,config_.instrument,
+        saved.exchange_time_ns,saved.receive_time_ns,
+        {reference_.calendar.id,reference_.calendar.revision,saved.yyyymmdd},
+        saved.bid_ticks,saved.ask_ticks,saved.bid_lots,saved.ask_lots};
+    if (!(book==original))
       return fail(QuoteDecisionReasonV1::Conflict);
-    auto decision=saved.decision;
+    auto decision=decide();
     decision.status=decision.intent
         ? QuoteDecisionStatusV1::ReplayCandidate
         : QuoteDecisionStatusV1::ReplayNoSignal;
@@ -114,24 +131,16 @@ QuoteDecisionV1 InMemoryQuoteEvaluatorV1::evaluate(
   if (evaluation_time_ns-book.receive_time_ns>config_.max_age_ns)
     return fail(QuoteDecisionReasonV1::Stale);
   if (!seen_.empty() &&
-      (book.exchange_time_ns<seen_.back().book.exchange_time_ns ||
-       book.receive_time_ns<seen_.back().book.receive_time_ns))
+      (book.exchange_time_ns<seen_.back().exchange_time_ns ||
+       book.receive_time_ns<seen_.back().receive_time_ns))
     return fail(QuoteDecisionReasonV1::TimeRegression);
-  const bool signal=config_.side==contracts::Side::Buy
-      ? book.ask_ticks<=config_.threshold_ticks
-      : book.bid_ticks>=config_.threshold_ticks;
-  QuoteDecisionV1 result{signal ? QuoteDecisionStatusV1::Candidate
-                                : QuoteDecisionStatusV1::NoSignal,
-                         QuoteDecisionReasonV1::None,{}};
-  if (signal) result.intent=contracts::ExecutionIntentV1{
-      config_.intent_id_base+book.sequence,config_.source.tenant,
-      config_.account,config_.book,config_.venue,config_.instrument,
-      config_.side,config_.threshold_ticks,config_.lots,0};
+  const auto result=decide();
   // Copying an evaluator can shrink vector capacity. Preserve the fixed
   // memory contract even for such copies instead of growing on demand.
   if (preallocated_ && seen_.size()==seen_.capacity())
     return fail(QuoteDecisionReasonV1::RangeExceeded);
-  seen_.push_back({book,evaluation_time_ns,result});
+  seen_.push_back({book.exchange_time_ns,book.receive_time_ns,book.bid_ticks,book.ask_ticks,
+                   book.bid_lots,book.ask_lots,book.trading_day.yyyymmdd});
   return result;
 }
 

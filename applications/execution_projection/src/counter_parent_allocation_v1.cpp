@@ -53,21 +53,42 @@ bool valid(const Allocation::Order& row) {
 }
 
 // Reduce fill / order before multiplying. Each exact result is bounded by
-// the issued share. No rounding, remainder ranking or time ordering.
-bool split(const Allocation::Child& child,Word total,const CounterTradeV1& trade,
-           const Allocation::Evidence* proof,std::vector<Share>& result) {
-  if (proof && (proof->shares.size()>child.shares.size() || *proof->trade!=trade)) return false;
+// the issued share. A fractional result fixes no part of the allocation.
+bool proportional(const Allocation::Child& child,Word total,const CounterTradeV1& trade,
+                  std::vector<Share>& result) {
   const auto divisor=std::gcd(total,trade.lots);
   const auto numerator=trade.lots/divisor,denominator=total/divisor;
   for (const auto& share:child.shares) {
     if (share.lots%denominator) {
-      if (!proof) return false;
-      result=proof->shares;
-      return true;
+      result.clear();
+      return false;
     }
     result.push_back({share.parent_id,(share.lots/denominator)*numerator});
   }
-  return !proof || result==proof->shares;
+  return true;
+}
+
+// Unfilled lots (including cancelled lots) are another destination for
+// unused capacity. With two positive parent balances and two destinations,
+// exchanging one lot between them gives another feasible allocation.
+bool resolve(std::span<const CounterTradeV1* const> missing,std::map<Word,Word>& unused,
+             Allocation::Projection& result) {
+  if (missing.empty()) return true;
+  std::vector<Share> balances;
+  for (const auto& [id,lots]:unused)
+    if (lots) balances.push_back({id,lots});
+  if (balances.size()!=1) {
+    // A sole missing fill must consume every last balance, leaving no slack.
+    if (missing.size()!=1 || draw(balances,unused)!=missing.front()->lots) return false;
+    result.trades.at(missing.front()->trade_id)=std::move(balances);
+    return true;
+  }
+  for (const auto* t:missing) {
+    auto& shares=result.trades.at(t->trade_id);
+    shares.push_back({balances.front().parent_id,t->lots});
+    if (draw(shares,unused)!=t->lots) return false;
+  }
+  return true;
 }
 } // namespace
 
@@ -189,20 +210,29 @@ std::optional<Allocation::Projection> Allocation::project(std::span<const Order>
     const auto& child=issued->terms;
     std::map<Word,Word> unused;
     for (const auto& s:child.shares) unused.emplace(s.parent_id,s.lots);
+    std::vector<const CounterTradeV1*> missing;
     Word pending=order.filled;
     if (const auto group=executions.find(order.order_ref);group!=executions.end()) {
       for (const auto* t:group->second) {
         if (t->order_sys_id!=order.order_sys_id || t->lots>pending) return {};
-        const auto it=proofs.find(t->trade_id);
-        const auto* proof=it==proofs.end() ? nullptr : it->second;
-        auto& shares=result.trades[t->trade_id];
-        if (!split(child,order.lots,*t,proof,shares) || draw(shares,unused)!=t->lots) return {};
-        if (proof) proofs.erase(it);
         pending-=t->lots;
+        auto& shares=result.trades[t->trade_id];
+        const bool exact=proportional(child,order.lots,*t,shares);
+        if (const auto it=proofs.find(t->trade_id);it!=proofs.end()) {
+          const auto& proof=*it->second;
+          if (*proof.trade!=*t || proof.shares.size()>child.shares.size() ||
+              (exact && proof.shares!=shares)) return {};
+          if (!exact) shares=proof.shares;
+          proofs.erase(it);
+        } else if (!exact) {
+          missing.push_back(t);
+          continue;
+        }
+        if (draw(shares,unused)!=t->lots) return {};
       }
       executions.erase(group);
     }
-    if (pending) return {};
+    if (pending || !resolve(missing,unused,result)) return {};
     // Every planned lot is counted exactly once. Cancelled and rejected
     // residuals go back to remaining demand, never to a new command.
     for (const auto& s:child.shares) {

@@ -53,11 +53,15 @@ struct QuoteDecisionV1 {
 // fresh evaluator replays the same contiguous history and evaluation times.
 class InMemoryQuoteEvaluatorV1 {
   friend class QuoteIntentEvaluatorV1;
+  // Sequence is the one-based index. Source, venue, instrument and calendar
+  // are pinned at admission. Dates may vary within that calendar.
   struct Seen {
-    NormalizedTopOfBookV1 book;
-    std::uint64_t evaluation_time_ns{};
-    QuoteDecisionV1 decision;
+    std::uint64_t exchange_time_ns{},receive_time_ns{};
+    std::int64_t bid_ticks{},ask_ticks{};
+    std::uint64_t bid_lots{},ask_lots{};
+    std::uint32_t yyyymmdd{};
   };
+  static_assert(sizeof(Seen)==56);
   StrategyIntentConfigV1 config_;
   contracts::MarketReferenceV1 reference_;
   bool valid_{},locked_{},preallocated_{};

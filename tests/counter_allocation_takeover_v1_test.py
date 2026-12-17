@@ -11,7 +11,8 @@ DENIED = dict.fromkeys(("no_directory", "no_plan", "stripped_plan", "no_receipt"
                         "wrong_revision", "wrong_assignment", "wrong_parent_count",
                         "missing_cancel", "lost_trade", "odd_stale_cut", "odd_other_plan"), "INCOMPLETE")
 DENIED.update(dict.fromkeys(("mislinked", "wrong_route", "odd_no_proof", "odd_missing",
-                            "odd_changed", "odd_duplicate", "odd_foreign"), "MISMATCH"))
+                            "odd_changed", "odd_duplicate", "odd_foreign",
+                            "odd_full_ambiguous", "odd_partial_ambiguous"), "MISMATCH"))
 
 
 def run(source, target, direction, dense, case, trial=0):
@@ -47,7 +48,22 @@ def run(source, target, direction, dense, case, trial=0):
 
     if cancel:
         venue.cancel(first)
-    if odd:
+    if case == "odd_last_split":
+        # T1 has already used one lot from 7002. T2 must exhaust both remainders.
+        venue.fill(first, 3, 99)
+    elif case in ("odd_full", "odd_partial", "odd_full_ambiguous", "odd_partial_ambiguous"):
+        venue.fill(first, 1, 99)
+        venue.fill(first, 1, 99)
+        if case in ("odd_full", "odd_full_ambiguous"):
+            venue.fill(first, 1, 99)
+        # The same external rows give either unique or ambiguous attribution.
+        # In one case both retained allocations belong to 7002. In the
+        # other each parent has consumed one lot and either could take T3.
+        if case.endswith("_ambiguous"):
+            evidence.append((*venue.trades[1], 7001, 1))
+        else:
+            evidence.append((*venue.trades[2], 7002, 1))
+    elif odd:
         venue.fill(first, 1, 99)
         evidence.append((*venue.trades[-1], 7001, 1))
     elif case == "filled":
@@ -55,7 +71,9 @@ def run(source, target, direction, dense, case, trial=0):
     venue.fill(second, 1, 99)
     venue.fill(second, 1, 99)
     trade_count = len(venue.trades)
-    if case == "duplicate":
+    if case == "odd_full":
+        venue.trades.append(venue.trades[1])
+    elif case == "duplicate":
         venue.trades.append(venue.trades[0])
     elif case == "mislinked":
         sys_id, _, tid, lots, price = venue.trades[1]
@@ -79,8 +97,10 @@ def run(source, target, direction, dense, case, trial=0):
     if trial % 2:
         venue.orders = dict(reversed(list(venue.orders.items())))
         venue.trades.reverse()
+        evidence.reverse()
 
-    result = dict(direction=direction, case=case, trial=trial, dense=dense)
+    result = dict(direction=direction, case=case, trial=trial, dense=dense,
+                  retained=[row[2] for row in evidence])
     with process(target, mode + "_restore") as new:
         send(new, "DIR", directory)
         send(new, "COVERAGE", int(case != "no_directory"), 1, 1, 1, 1,
@@ -117,16 +137,21 @@ def run(source, target, direction, dense, case, trial=0):
                 reply = receive(new)
                 if ref == second:
                     shares = [7001, lots]
+                elif case == "odd_last_split" and tid == "T2":
+                    shares = [7001, 2, 7002, 1]
                 elif odd:
-                    shares = [7002 if tid == "T1" else 7001, 1]
+                    shares = [7002 if tid in ("T1", "T3") else 7001, 1]
                 else:
                     shares = [7001, 1, 7002, 1]
                 check(reply == ["TRADE", tid, ref, sys_id, *map(str, shares)], reply)
                 trades[tid] = shares
-            filled = 2 if case == "filled" else 1
-            held = 0 if case in ("filled", "cancelled") else 1
-            parents = {7001: [11, 101, 4, 8, 2 + filled, 2 + held, 4 - filled - held],
-                       7002: [17, 202, 9, 3, filled, held, 3 - filled - held]}
+            full = case in ("filled", "odd_full", "odd_last_split")
+            filled_a = 2 if full else 1
+            filled_b = 2 if full or case == "odd_partial" else 1
+            held_a = 0 if case == "cancelled" else 2 - filled_a
+            held_b = 0 if case == "cancelled" else 2 - filled_b
+            parents = {7001: [11, 101, 4, 8, 2 + filled_a, 2 + held_a, 4 - filled_a - held_a],
+                       7002: [17, 202, 9, 3, filled_b, held_b, 3 - filled_b - held_b]}
             for parent, values in parents.items():
                 reply = receive(new)
                 check(reply == ["PARENT", str(parent), *map(str, values)], reply)
@@ -153,7 +178,8 @@ def main():
         for case in DENIED:
             run(source, target, direction, args.dense, case)
         for trial in range(args.rounds):
-            for case in ("partial", "filled", "cancelled", "duplicate", "odd_proved"):
+            for case in ("partial", "filled", "cancelled", "duplicate", "odd_proved",
+                         "odd_full", "odd_partial", "odd_last_split"):
                 run(source, target, direction, args.dense, case, trial)
 
 

@@ -334,7 +334,7 @@ CounterSnapshotV1 query(const CounterAuthorityV1& a) {
   }
   expect("TRADES");
   Word count{};
-  assert(std::cin>>count && count<=4);
+  assert(std::cin>>count && count<=7);  // Four unit fills, two trades on the next order and a replay.
   for (Word i=0;i<count;++i) {
     auto& t=q.trades.emplace_back();
     t.side=buy;
