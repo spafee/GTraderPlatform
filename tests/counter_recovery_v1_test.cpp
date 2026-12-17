@@ -128,9 +128,9 @@ void compare_recovery_contracts() {
       Fact{0,Kind::Accepted,second,3,4,703},
       Fact{0,Kind::Fill,second,3,5,704,0x2035,0,1,99}};
   constexpr std::array ledger{CounterAllocationV1{300,1,first},CounterAllocationV1{300,3,second}};
-  enum Case { Normal,NoFees,PrivateCash,QueryCash,Balance,Used,Frozen,Position,
+  enum Case { Normal,NoFees,SwappedPrices,PrivateCash,QueryCash,Balance,Used,Frozen,Position,
               FundsCut,Book,Quote,Plan,Token,Overflow,Insufficient,DuplicateQuote,Exact,FeeShort };
-  for (auto change:{Normal,NoFees,PrivateCash,QueryCash,Balance,Used,Frozen,Position,
+  for (auto change:{Normal,NoFees,SwappedPrices,PrivateCash,QueryCash,Balance,Used,Frozen,Position,
                     FundsCut,Book,Quote,Plan,Token,Overflow,Insufficient,DuplicateQuote,Exact,FeeShort}) {
     Fixture f;
     auto& a=f.control;
@@ -142,6 +142,11 @@ void compare_recovery_contracts() {
     q.funds=CounterFundsV1{9990,9184,500,300,0,6,10};
     switch (change) {
       case Normal: break;
+      case SwappedPrices:
+        // Swapping two one-lot prices preserves total turnover,
+        // position and fees. Neither independent cut sees the other history.
+        std::swap(q.trades[0].price_ticks,q.trades[1].price_ticks);
+        break;
       case NoFees:
         terms.fee_per_fill_lot=0;
         proof.balance=10000;
@@ -175,14 +180,15 @@ void compare_recovery_contracts() {
     a.fee_per_lot=terms.fee_per_fill_lot;
     SimulatedCounterV1 stream(scope,12,2,6,terms);
     for (const auto& fact:facts) assert(stream.record(scope,fact));
-    const bool accepted=change==Normal || change==NoFees || change==Exact;
+    const bool accepted=change==Normal || change==NoFees || change==Exact || change==SwappedPrices;
     const bool private_ok=accepted || change==PrivateCash || change==FeeShort;
     assert(stream.fence_and_close(cut,rows,&proof)==private_ok);
     assert(stream.claim_recovery()==private_ok);
     if (private_ok) {
       assert(stream.position_lots()==5 && stream.reserved_lots()==3);
-      ++proof.balance;
-      assert(!stream.fence_and_close(cut,rows,&proof) && !stream.claim_recovery());
+      auto conflict=proof;
+      ++conflict.balance;
+      assert(!stream.fence_and_close(cut,rows,&conflict) && !stream.claim_recovery());
     }
 
     auto owner=f.session();
@@ -201,6 +207,27 @@ void compare_recovery_contracts() {
       continue;
     }
     assert(owner.position_lots()==5 && owner.reserved_lots()==3);
+    if (accepted) {
+      assert(proof.balance==q.funds->balance && proof.used_margin==q.funds->current_margin &&
+             proof.frozen_margin==q.funds->frozen_margin);
+      assert(proof.available==q.funds->available+q.funds->frozen_commission);
+      // The query synthesizes delivery, source and event IDs. Match only
+      // by execution identity and compare the reconstructed allocation.
+      const auto restored=venue.facts();
+      assert(std::ranges::count(stream.facts(),Kind::Fill,&Fact::kind)==3);
+      assert(std::ranges::count(restored,Kind::Fill,&Fact::kind)==3);
+      for (const auto& fill:stream.facts()) {
+        if (fill.kind!=Kind::Fill) continue;
+        const auto match=std::ranges::find(restored,fill.execution_id,&Fact::execution_id);
+        assert(match!=restored.end() && match->kind==Kind::Fill);
+        assert(match->plan==fill.plan && match->quote_sequence==fill.quote_sequence &&
+               match->lots==fill.lots);
+        auto price=fill.price_ticks;
+        if (change==SwappedPrices && fill.execution_id==0x35) price=99;
+        if (change==SwappedPrices && fill.execution_id==0x2035) price=98;
+        assert(match->price_ticks==price);
+      }
+    }
     if (change==Exact) {
       Fact out{};
       assert(owner.try_route(f.quote(5),109,out)==Status::RiskRejected && out==Fact{});
@@ -855,13 +882,18 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
       if (prefix==3) {
         assert(claim.known_fill(f.snapshot.account,f.snapshot.trades[1])==fill);
         assert(next.try_report(scope,fill)==Status::Replay);
-        Fixture mismatch;
-        prepare(mismatch);
-        mismatch.snapshot.trades[1].price_ticks=97;
-        CounterRecoveryV1 bad(mismatch.control);
-        auto blocked=mismatch.session();
-        assert(bad.restore(blocked,mismatch.snapshot,&log)==Recovery::PrefixConflict);
-        assert(!blocked.reserved_lots() && !blocked.pending());
+        for (bool preserve_turnover:{false,true}) {
+          Fixture mismatch;
+          prepare(mismatch);
+          auto& trades=mismatch.snapshot.trades;
+          if (preserve_turnover) std::swap(trades[0].price_ticks,trades[1].price_ticks);
+          else trades[1].price_ticks=97;
+          CounterRecoveryV1 bad(mismatch.control);
+          auto blocked=mismatch.session();
+          assert(bad.restore(blocked,mismatch.snapshot,&log)==Recovery::PrefixConflict);
+          assert(!blocked.healthy() && !blocked.position_lots() &&
+                 !blocked.reserved_lots() && !blocked.pending());
+        }
       }
     }
     std::thread drain([&] {

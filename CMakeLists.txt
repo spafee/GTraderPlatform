@@ -6,7 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 find_package(Threads REQUIRED)
-find_package(CURL REQUIRED)
+option(GTRADER_MEMORY_SIM_ONLY
+  "Build only the offline in-memory execution, local receiver and recovery simulations" OFF)
 option(GTRADER_ENABLE_PLUGIN_SHA256 "Enable system SHA-256 for native plugin verification" ON)
 set(GTRADER_PLUGIN_SHA256_AVAILABLE OFF)
 if(GTRADER_ENABLE_PLUGIN_SHA256)
@@ -33,37 +34,18 @@ else()
   add_subdirectory(runtime)
 endif()
 
-add_library(gtrader_contracts INTERFACE)
-target_include_directories(gtrader_contracts INTERFACE
-  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
-target_link_libraries(gtrader_contracts INTERFACE GTraderRuntime::runtime)
-
-add_library(gtrader_runtime_fence STATIC
-  runtime/src/retirement_publication_fence.cpp)
-target_include_directories(gtrader_runtime_fence PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
-target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
-target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
-
-add_library(gtrader_fencing_sim STATIC
+# The offline receiver owns its local lease. The remote quorum adapter
+# depends on this layer, never the other way around.
+add_library(gtrader_receiver_fence_sim STATIC
   runtime/src/simulated_epoch_fence_v1.cpp
-  runtime/src/simulated_receiver_prefix_file_v1.cpp
-  runtime/src/simulated_quorum_fence_v1.cpp
-  runtime/src/simulated_quorum_identity_file_v1.cpp
-  runtime/src/simulated_etcd_gateway_txn_v1.cpp)
-target_include_directories(gtrader_fencing_sim PUBLIC
+  runtime/src/simulated_receiver_prefix_file_v1.cpp)
+target_include_directories(gtrader_receiver_fence_sim PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
-target_include_directories(gtrader_fencing_sim PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-target_link_libraries(gtrader_fencing_sim PUBLIC Threads::Threads)
-target_link_libraries(gtrader_fencing_sim PRIVATE CURL::libcurl)
+target_link_libraries(gtrader_receiver_fence_sim PUBLIC GTraderRuntime::runtime Threads::Threads)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(gtrader_fencing_sim PRIVATE
-    -Wall -Wextra -Wpedantic -Werror)
+  target_compile_options(gtrader_receiver_fence_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
-add_subdirectory(examples/remote_fencing_sim)
 
-target_link_libraries(gtrader_fencing_sim PUBLIC GTraderRuntime::runtime)
 # The quote-to-fill target has no dependency on a storage adapter. Keep
 # all callers, including the retained reference path, on the same kernels.
 add_library(gtrader_memory_execution_sim STATIC
@@ -95,7 +77,7 @@ endif()
 add_library(gtrader_leased_counter_sim STATIC
   applications/execution_projection/src/leased_counter_v1.cpp)
 target_link_libraries(gtrader_leased_counter_sim PUBLIC
-  gtrader_fencing_sim gtrader_memory_execution_sim)
+  gtrader_receiver_fence_sim gtrader_memory_execution_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_leased_counter_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
@@ -140,7 +122,12 @@ if(BUILD_TESTING)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_counter_cold_takeover_v1 PRIVATE -Wall -Wextra -Wpedantic -Werror)
   endif()
-  find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+  if(GTRADER_MEMORY_SIM_ONLY)
+    # Never report a complete simulation suite after silently omitting takeover.
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+  else()
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+  endif()
   if(Python3_Interpreter_FOUND)
     add_test(NAME counter_live_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_live_takeover_v1_test.py"
@@ -172,7 +159,47 @@ if(BUILD_TESTING)
       "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
       "-DPROGRAM=$<TARGET_FILE:gtrader_in_memory_execution_v1_test>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/in_memory_execution_dependencies.cmake")
+
+  foreach(item IN ITEMS simulated_receiver_lease simulated_epoch_fence)
+    add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
+    target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_receiver_fence_sim)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    endif()
+    add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
+  endforeach()
 endif()
+
+if(GTRADER_MEMORY_SIM_ONLY)
+  return()
+endif()
+
+find_package(CURL REQUIRED)
+add_library(gtrader_contracts INTERFACE)
+target_include_directories(gtrader_contracts INTERFACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/schemas/include")
+target_link_libraries(gtrader_contracts INTERFACE GTraderRuntime::runtime)
+
+add_library(gtrader_runtime_fence STATIC
+  runtime/src/retirement_publication_fence.cpp)
+target_include_directories(gtrader_runtime_fence PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/internal/include")
+target_link_libraries(gtrader_runtime_fence PUBLIC Threads::Threads)
+target_link_libraries(gtrader_contracts INTERFACE gtrader_runtime_fence)
+
+add_library(gtrader_fencing_sim STATIC
+  runtime/src/simulated_quorum_fence_v1.cpp
+  runtime/src/simulated_quorum_identity_file_v1.cpp
+  runtime/src/simulated_etcd_gateway_txn_v1.cpp)
+target_include_directories(gtrader_fencing_sim PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+target_link_libraries(gtrader_fencing_sim PUBLIC gtrader_receiver_fence_sim)
+target_link_libraries(gtrader_fencing_sim PRIVATE CURL::libcurl)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_fencing_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_subdirectory(examples/remote_fencing_sim)
 
 add_library(gtrader_trading_sim STATIC
   applications/trading_sim/src/async_risk_oms_journal_v1.cpp
@@ -1853,27 +1880,6 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME commit_gate_v1 COMMAND gtrader_commit_gate_v1_test)
 
-  add_executable(gtrader_simulated_receiver_lease_v1_test
-    tests/simulated_receiver_lease_v1_test.cpp)
-  target_link_libraries(gtrader_simulated_receiver_lease_v1_test PRIVATE
-    gtrader_fencing_sim)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_simulated_receiver_lease_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME simulated_receiver_lease_v1
-    COMMAND gtrader_simulated_receiver_lease_v1_test)
-
-  add_executable(gtrader_simulated_epoch_fence_v1_test
-    tests/simulated_epoch_fence_v1_test.cpp)
-  target_link_libraries(gtrader_simulated_epoch_fence_v1_test PRIVATE
-    gtrader_fencing_sim)
-  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(gtrader_simulated_epoch_fence_v1_test PRIVATE
-      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-  endif()
-  add_test(NAME simulated_epoch_fence_v1
-    COMMAND gtrader_simulated_epoch_fence_v1_test)
   add_executable(gtrader_simulated_quorum_fence_v1_test
     tests/simulated_quorum_fence_v1_test.cpp)
   target_link_libraries(gtrader_simulated_quorum_fence_v1_test PRIVATE
