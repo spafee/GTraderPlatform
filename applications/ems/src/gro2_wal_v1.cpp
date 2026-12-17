@@ -274,7 +274,8 @@ struct HistoryCustody {
 // Only the private worker may coalesce two adjacent old-cut comparisons.
 // Watch the previously opened inode for writes during the intervening
 // manifest checks, even within a single timestamp tick. This observation
-// ends before appending. Unsupported filesystems keep the second comparison.
+// ends before appending. Registration failure keeps the second comparison.
+// Only local writes reported by this platform can be detected by the watch.
 class PendingCutWatch {
 #if defined(__linux__)
   HistoryCustody watch_;
@@ -1196,8 +1197,8 @@ public:
     PendingCutWatch changes;
     const bool watched=changes.start(store.descriptor_);
     const auto before=[&] {
-      return selected_active(store,generation) && close() &&
-             (watched ? changes.unchanged() : store.bytes_match());
+      return selected_active(store,generation) && (watched || store.bytes_match()) &&
+             close() && (!watched || changes.unchanged());
     };
     if (failed_ || !quorum_ || generation!=generation_ || !same_cut(cut_,store.latest_) ||
         cut.active.byte_cut!=cut_.active.byte_cut+kFrameBytes ||
