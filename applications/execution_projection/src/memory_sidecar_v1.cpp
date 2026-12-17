@@ -53,6 +53,14 @@ auto encode(const Fact& f) {
       f.execution_id,f.cancel_request_id,f.lots,std::bit_cast<Word>(f.price_ticks)});
 }
 
+// A write callback runs on the sole consumer thread. It must not claim or
+// retire the same head through this writer or through another instance.
+thread_local bool writing_sidecar{};
+struct WriteScope {
+  WriteScope() { writing_sidecar=true; }
+  ~WriteScope() { writing_sidecar=false; }
+};
+
 constexpr auto fact_size=decltype(encode(Fact{})){}.size();
 constexpr runtime::JournalReplayLayoutV1 layout{fact_magic,8,10,fact_size,
     [](std::uint16_t version,std::uint32_t size) noexcept {
@@ -98,17 +106,17 @@ struct Log {
     return info.st_ctim.tv_sec==named.st_ctim.tv_sec && info.st_ctim.tv_nsec==named.st_ctim.tv_nsec;
 #endif
   }
-  template<std::size_t N>
-  bool matches(Word offset,const std::array<Byte,N>& expected) const {
-    std::array<Byte,N> bytes;
-    return runtime::journal_read_exact_v1(fd,offset,bytes.data(),bytes.size()) && bytes==expected;
+  bool matches(Word offset,std::span<const Byte> expected) const {
+    std::array<Byte,fact_size*MemorySidecarV1::max_batch> bytes;
+    return expected.size()<=bytes.size() &&
+        runtime::journal_read_exact_v1(fd,offset,bytes.data(),expected.size()) &&
+        std::ranges::equal(expected,std::span(bytes).first(expected.size()));
   }
-  template<std::size_t N>
-  bool append(const std::array<Byte,N>& bytes,runtime::JournalCommitIoV1 io={}) {
+  bool append(std::span<const Byte> bytes,runtime::JournalCommitIoV1 io={}) {
     const auto offset=size();
     return current() && runtime::journal_commit_bytes_v1(fd,bytes,io)==
         runtime::JournalCommitStatusV1::Durable && ::fstat(fd,&info)==0 &&
-        size()==offset+N && matches(offset,bytes) && current();
+        size()==offset+bytes.size() && matches(offset,bytes) && current();
   }
 };
 
@@ -209,19 +217,45 @@ std::span<const Fact> MemorySidecarV1::facts() const noexcept {
   return healthy() ? std::span<const Fact>(impl_->facts) : std::span<const Fact>{};
 }
 bool MemorySidecarV1::append(const Fact& fact) noexcept {
-  if (!healthy() || !valid_memory_route_fact_v1(
-          fact,impl_->scope,impl_->facts.size()+1,impl_->external))
-    return false;
+  // After joining, only the bound queue may advance this writer's prefix.
+  if (thread_!=std::this_thread::get_id() || !impl_ || impl_->bound_session) return false;
+  // The sync hook can mutate caller-owned storage while the write is in flight.
+  const Fact snapshot=fact;
+  return append_batch({&snapshot,1});
+}
+
+bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
+  if (facts.empty() || facts.size()>max_batch || writing_sidecar || !healthy()) return false;
+  WriteScope writing;
   auto& s=*impl_;
+  auto external=s.external;
+  Word delivery=s.facts.size();
+  for (const auto& fact:facts) {
+    if (!valid_memory_route_fact_v1(fact,s.scope,++delivery,external)) return false;
+    if (fact.source_sequence) ++external;
+  }
   s.ready=false;
   try {
-    const auto row=encode(fact);
-    // Write the expected prefix first. A witness is never an ACK. Recovery
-    // rejects a missing whole frame on either side as well as a torn tail.
-    if (!s.head.append(s.witness(row,fact.delivery_sequence)) ||
-        !s.data.append(row,s.io) || !s.head.current()) return false;
-    s.facts.push_back(fact);
-    if (fact.source_sequence) ++s.external;
+    // Keep one witness per fact, including the intermediate rolling CRCs.
+    // A torn group is rejected by ordinary replay. Never truncate or retry it.
+    constexpr auto witness_size=decltype(frame<2>(witness_magic,{})){}.size();
+    std::array<Byte,max_batch*witness_size> witnesses;
+    std::array<Byte,max_batch*fact_size> rows;
+    for (std::size_t i=0;i<facts.size();++i) {
+      const auto row=encode(facts[i]);
+      const auto marker=s.witness(row,facts[i].delivery_sequence);
+      std::ranges::copy(row,rows.begin()+i*fact_size);
+      std::ranges::copy(marker,witnesses.begin()+i*witness_size);
+    }
+    // The data sync can stall. Recheck the new witness bytes afterwards,
+    // even when file identity, size and timestamp have not changed.
+    const auto offset=s.head.size();
+    const auto markers=std::span(witnesses).first(facts.size()*witness_size);
+    if (!s.head.append(markers) ||
+        !s.data.append(std::span(rows).first(facts.size()*fact_size),s.io) ||
+        !s.head.matches(offset,markers) || !s.head.current() || !s.data.current()) return false;
+    s.facts.insert(s.facts.end(),facts.begin(),facts.end());
+    s.external=external;
     s.ready=true;
     return true;
   } catch (...) { return false; }
@@ -237,10 +271,29 @@ MemoryRecoveryV1 MemorySidecarV1::restore_owner(InMemoryExecutionV1& owner,
 }
 
 MemorySidecarStepV1 MemorySidecarV1::consume_one(InMemoryExecutionV1& owner) noexcept {
+  return consume_batch(owner,1);
+}
+
+MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
+                                                   std::size_t limit) noexcept {
   using Step=MemorySidecarStepV1;
-  if (runtime::HotPathIoScopeV1::active() || thread_!=std::this_thread::get_id() ||
-      owner.on_owner_thread() || (impl_ && impl_->process!=::getpid()) ||
-      !owner.bind_sidecar()) return Step::Unavailable;
+  if (!limit || limit>max_batch || runtime::HotPathIoScopeV1::active() ||
+      writing_sidecar || thread_!=std::this_thread::get_id() ||
+      owner.on_owner_thread() || (impl_ && impl_->process!=::getpid()))
+    return Step::Unavailable;
+  const auto session=owner.session_id();
+  // Consumer binding is permanent. On an empty startup queue there is no
+  // head to fail, so reject an unusable writer before it can claim the thread.
+  // Once a head exists, retain the ordinary failure latch and its evidence.
+  const bool joining=!impl_ || !impl_->bound_session || impl_->bound_session!=session;
+  if (joining && !owner.pending()) {
+    if (!session || !impl_ || impl_->bound_session || owner.protected_scope()!=impl_->scope ||
+        !owner.matches_prefix(impl_->facts) || !healthy() || !owner.bind_sidecar())
+      return Step::Unavailable;
+    impl_->bound_session=session;
+    return Step::Empty;
+  }
+  if (!owner.bind_sidecar()) return Step::Unavailable;
   const auto* fact=owner.sidecar_front();
   if (!fact) return Step::Empty;
   const auto sequence=fact->delivery_sequence;
@@ -250,13 +303,29 @@ MemorySidecarStepV1 MemorySidecarV1::consume_one(InMemoryExecutionV1& owner) noe
   };
   if (!impl_ || owner.sidecar_failed() || owner.protected_scope()!=impl_->scope ||
       owner.delivered()!=impl_->facts.size()) return fail();
-  const auto session=owner.session_id();
   if (!impl_->bound_session) {
     if (!session || !owner.matches_prefix(impl_->facts)) return fail();
     impl_->bound_session=session;
   }
-  if (impl_->bound_session!=session || !append(*fact) || !owner.acknowledge(sequence))
-    return fail();
+  if (impl_->bound_session!=session) return fail();
+  const auto count=std::min(limit,owner.pending());
+  if (count==1) {
+    if (!append_batch({fact,1})) return fail();
+  } else {
+    std::array<Fact,max_batch> batch;
+    for (std::size_t i=0;i<count;++i) {
+      const auto* item=owner.sidecar_front(i);
+      if (!item) return fail();
+      batch[i]=*item;
+    }
+    if (!append_batch(std::span(batch).first(count))) return fail();
+  }
+  for (std::size_t i=0;i<count;++i) {
+    if (!owner.acknowledge(sequence+i)) {
+      (void)owner.fail_delivery(sequence+i);
+      return Step::Failed;
+    }
+  }
   return Step::Stored;
 }
 } // namespace gtrader::execution_projection

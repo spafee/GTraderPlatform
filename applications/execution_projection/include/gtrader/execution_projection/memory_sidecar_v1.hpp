@@ -3,6 +3,7 @@
 #include <gtrader/execution_projection/memory_route_fact_v1.hpp>
 #include <gtrader/runtime/journal_commit_v1.hpp>
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -22,6 +23,7 @@ class MemorySidecarV1 {
   struct Impl;
   const std::thread::id thread_{std::this_thread::get_id()};
   std::unique_ptr<Impl> impl_;
+  [[nodiscard]] bool append_batch(std::span<const MemoryRouteFactV1> facts) noexcept;
 public:
   MemorySidecarV1(std::filesystem::path path,MemoryScopeV1 scope,
       MemorySidecarOpenModeV1 mode,runtime::JournalCommitIoV1 io={});
@@ -30,11 +32,18 @@ public:
   MemorySidecarV1& operator=(const MemorySidecarV1&)=delete;
 
   [[nodiscard]] bool healthy() const noexcept;
-  // Only true permits the consumer to acknowledge the corresponding item.
+  // Direct append is for unbound writers only. After joining a queue, even
+  // while idle, only consume_one or consume_batch may advance the prefix.
   // An uncertain write stops this writer. Reopen and reconcile before retry.
   [[nodiscard]] bool append(const MemoryRouteFactV1& fact) noexcept;
   // On the storage consumer only. Store and acknowledge the same head.
   [[nodiscard]] MemorySidecarStepV1 consume_one(InMemoryExecutionV1& owner) noexcept;
+  // Drain only the published prefix, without waiting to fill a group.
+  // Stored means that every selected frame was verified before the first
+  // acknowledgement. The consumer can observe the count via delivered().
+  static constexpr std::size_t max_batch=32;
+  [[nodiscard]] MemorySidecarStepV1 consume_batch(InMemoryExecutionV1& owner,
+                                                   std::size_t limit) noexcept;
   // On the owner during cold startup only. A failed store cannot supply
   // an empty prefix in place of missing or damaged evidence.
   [[nodiscard]] MemoryRecoveryV1 restore_owner(InMemoryExecutionV1& owner,

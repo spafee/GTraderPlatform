@@ -232,8 +232,8 @@ private:
     return session_ && session_->running && !on_owner_thread() &&
            session_->backlog.bind_consumer();
   }
-  [[nodiscard]] const MemoryRouteFactV1* sidecar_front() noexcept {
-    return session_ ? session_->backlog.front() : nullptr;
+  [[nodiscard]] const MemoryRouteFactV1* sidecar_front(std::size_t offset=0) noexcept {
+    return session_ ? session_->backlog.peek(offset) : nullptr;
   }
   [[nodiscard]] bool acknowledge(std::uint64_t sequence) noexcept {
     return session_ && session_->backlog.acknowledge(sequence);

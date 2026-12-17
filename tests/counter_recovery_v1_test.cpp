@@ -9,12 +9,18 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
-#include <semaphore>
 #include <filesystem>
+#include <memory>
+#include <semaphore>
+#include <string_view>
+#include <sys/resource.h>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace gtrader;
@@ -894,6 +900,111 @@ void extra_lot(Fixture& f,char id='x') {
   f.snapshot.funds=CounterFundsV1{126,44,60,20,0,2,6};
 }
 
+// Keep the retired owner and receiver alive through the next binding only.
+// Slots measure provisioned capacity. Only the listed orders were queried.
+void generation_peak(std::size_t count,bool measure) {
+  std::vector<oms::Order> orders(count);
+  std::vector<InMemoryExecutionSlotV1> slots(count);
+  for (std::size_t i=0;i<count;++i) {
+    orders[i]={1,902+i,1,10,7,99,8,buy};
+    slots[i]={301+i,0,0,902+i,1,802+i,86+i};
+  }
+  CounterSendFenceV1 sender(scope,42);
+  std::unique_ptr<InMemoryExecutionV1> prior;
+  std::unique_ptr<SimulatedCounterV1> prior_venue;
+  MemoryReceiverPermitV1 stale;
+  constexpr std::array funds{CounterFundsV1{215,132,50,30,0,3,5},
+                             CounterFundsV1{214,88,60,60,0,6,6},
+                             CounterFundsV1{214,44,60,100,0,10,6}};
+  for (std::size_t i=0;i<3;++i) {
+    Fixture f;
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    a.strategy.max_sequence=count+1;
+    a.max_lots=20;
+    a.opening_balance=220;
+    a.retired_epoch+=i;
+    a.exclusive_epoch+=i;
+    a.cut+=i;
+    for (auto& end:q.ends) end.cut=a.cut;
+    if (i) extra_lot(f);
+    // Independently issued identities for the preceding sends at quotes 5 and 6.
+    for (std::size_t j=0;j<i;++j) {
+      f.requests.push_back({{52,77,j?"011":"010"},305+j,906+j,1,806+j,90+j,5+j,0});
+      q.orders.push_back({f.requests.back().client,j?"9":"8",buy,100,4,0,4,
+                          State::Working,true,true});
+    }
+    a.request_count=a.order_count=2+i;
+    a.last_quote+=i;
+    a.quote_barrier+=i;
+    q.position->frozen_margin=funds[i].frozen_margin;
+    q.funds=funds[i];
+
+    // Query data is already available. Include cold owner and gateway allocation.
+    const auto elapsed_us=[start=std::chrono::steady_clock::now()] {
+      return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now()-start).count());
+    };
+    auto owner=std::make_unique<InMemoryExecutionV1>(f.scope,a.max_lots,f.stream,31,
+        f.initial,orders,slots,count*8,a.strategy,f.reference,MemoryProtectionV1{20241128,0,0,73});
+    auto venue=std::make_unique<SimulatedCounterV1>(scope,a.max_lots,count,count*8);
+    CounterRecoveryV1 claim(a,sender);
+    assert(claim.restore(*owner,q,nullptr,venue.get())==Recovery::Ready);
+    const auto restored_us=elapsed_us();
+    const auto permit=claim.receiver_permit();
+    assert(permit && venue->orders().size()==a.order_count);
+    Fact sent{};
+    const auto next=a.last_quote+1;
+    if (prior) {
+      assert(prior->try_route(f.quote(next),104+next,sent)==Status::Unavailable && sent==Fact{});
+      assert(claim.replay_fill(*owner,a.account,q.trades.back())==Status::Replay);
+      assert(owner->position_lots()==6 && owner->reserved_lots()==2+4*i);
+      assert(prior_venue->position_lots()==6 && prior_venue->reserved_lots()==2+4*i);
+    }
+    assert(owner->try_route(f.quote(a.last_quote),104+a.last_quote,sent)==Status::Unavailable);
+    const auto seq=venue->facts().back().source_sequence+1;
+    assert(owner->try_route(f.quote(next),104+next,sent)==Status::HandedOff);
+    assert(sent.quote_sequence==next && sent.plan.order_id==901+next);
+    long long received_us{};
+    std::binary_semaphore received{0},retired{0};
+    std::thread receiver([&] {
+      if (prior) assert(!venue->bind_receiver(stale));
+      assert(venue->bind_receiver(permit));
+      Fact item{};
+      assert(venue->try_receive(item) && item==sent && !venue->try_receive(item));
+      received_us=elapsed_us();
+      received.release();
+      if (!i) {
+        assert(retired.try_acquire_for(std::chrono::seconds(5)));
+        const auto& order=venue->orders()[1].submit;
+        const Fact late{0,Kind::Fill,order.plan,3,seq,880,'x',0,1,99};
+        assert(venue->record(scope,late));
+      }
+    });
+    assert(received.try_acquire_for(std::chrono::seconds(5)));
+    assert(owner->retire_gateway());
+    retired.release();
+    receiver.join();
+    if (measure) {
+      // Lifetime process high-water mark, including allocator retention and test data.
+      rusage usage{};
+      assert(::getrusage(RUSAGE_SELF,&usage)==0);
+      auto bytes=static_cast<unsigned long long>(usage.ru_maxrss);
+#if defined(__linux__)
+      bytes*=1024; // Linux reports KiB. macOS reports bytes.
+#endif
+      std::printf("generation=%zu live_pairs=%u slots_per_owner=%zu query_orders=%zu "
+                  "query_trades=%zu setup_restore_us=%lld setup_to_receive_us=%lld "
+                  "process_peak_rss_bytes=%llu\n",
+                  i+1,prior?2u:1u,count,q.orders.size(),q.trades.size(),
+                  restored_us,received_us,bytes);
+    }
+    prior=std::move(owner);
+    prior_venue=std::move(venue);
+    stale=permit;
+  }
+}
+
 void verified_fills_survive_a_failed_endpoint_bind() {
   for (bool previous:{true,false}) {
     CounterSendFenceV1 sender(scope,previous ? 42 : 43);
@@ -1426,7 +1537,12 @@ void cold_start_only() {
   assert(!next.position_lots() && !next.reserved_lots() && !next.pending());
 }
 } // namespace
-int main() {
+int main(int argc,char** argv) {
+  if (argc==2 && std::string_view(argv[1])=="--generation-peak") {
+    generation_peak(16384,true);
+    return 0;
+  }
+  if (argc!=1) return 2;
   compare_recovery_contracts();
   numbered_queries_recover_slots_and_quote_gaps();
   ordinary_queries_rebuild_without_a_report_stream();
@@ -1442,6 +1558,7 @@ int main() {
   sell_recovery_checks_price_and_short_bucket();
   sealed_cancellation_does_not_block_a_different_live_cancel();
   consecutive_takeovers_do_not_reuse_a_send_epoch();
+  generation_peak(64,false);
   every_handoff_covers_the_previous_outbound_requests();
   a_silent_quote_also_advances_the_handoff_barrier();
   verified_fills_survive_a_failed_endpoint_bind();

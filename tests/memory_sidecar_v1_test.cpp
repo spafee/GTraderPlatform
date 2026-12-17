@@ -140,6 +140,78 @@ struct ProtectedFixture : test::MemoryFixture {
   }
 };
 
+void an_invalid_idle_writer_cannot_claim_the_only_consumer(const fs::path& directory) {
+  ProtectedFixture f;
+  for (const auto reason:{"missing","scope","ahead","replaced"}) {
+    const auto path=directory/reason;
+    auto owner=f.session();
+    SimulatedCounterV1 initial(session_scope,8,1,1);
+    assert(initial.fence_and_close({0,0,1,0,account}) &&
+           owner.start_empty(initial,99)==Recovery::Ready);
+    std::binary_semaphore probed{0},done{0};
+    Step result{};
+    std::thread stale([&] {
+      const auto wrong=path.string()+".old";
+      MemorySidecarV1 writer(wrong,path.filename()=="scope" ? scope : session_scope,
+          path.filename()=="missing" ? Mode::RecoverExisting : Mode::CreateNew);
+      if (path.filename()=="ahead") {
+        auto source=f.session();
+        auto recorded=f.submit(source,path.string()+".source");
+        recorded.delivery_sequence=1;
+        assert(writer.append(recorded));
+      }
+      if (path.filename()=="replaced") fs::rename(wrong,wrong+".displaced");
+      result=writer.consume_one(owner);
+      probed.release();
+      done.acquire();  // Keep thread identities distinct.
+    });
+    assert(probed.try_acquire_for(std::chrono::seconds(5)));
+    assert(!owner.pending() && !owner.delivered() && !owner.sidecar_failed());
+    Fact request{};
+    assert(owner.try_route(f.quote(1),105,request)==Status::HandedOff);
+    std::thread current([&] {
+      MemorySidecarV1 writer(path,session_scope,Mode::CreateNew);
+      assert(writer.consume_one(owner)==Step::Stored && writer.facts().size()==1 &&
+             writer.facts()[0].plan==request.plan && writer.consume_one(owner)==Step::Empty);
+    });
+    current.join();
+    done.release();
+    stale.join();
+    assert(result==Step::Unavailable && owner.delivered()==1 && !owner.pending());
+  }
+}
+
+void a_bound_writer_cannot_inject_another_prefix(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  SimulatedCounterV1 initial(session_scope,8,1,1);
+  assert(initial.fence_and_close({0,0,1,0,account}) &&
+         owner.start_empty(initial,99)==Recovery::Ready);
+  std::binary_semaphore idle{0},published{0};
+  std::thread consumer([&] {
+    MemorySidecarV1 active(path,session_scope,Mode::CreateNew);
+    MemorySidecarV1 other(path.string()+".other",session_scope,Mode::CreateNew);
+    assert(active.consume_one(owner)==Step::Empty && other.consume_batch(owner,32)==Step::Empty);
+    idle.release();
+    assert(published.try_acquire_for(std::chrono::seconds(5)));
+    assert(active.consume_one(owner)==Step::Stored);
+    auto conflict=active.facts().front();
+    ++conflict.event_id;
+    // A second writer on this same consumer thread cannot forge a matching
+    // watermark and then acknowledge a report against the wrong request.
+    assert(!other.append(conflict) && other.facts().empty());
+    assert(other.consume_batch(owner,32)==Step::Failed && other.facts().empty());
+  });
+  assert(idle.try_acquire_for(std::chrono::seconds(5)));
+  Fact request{};
+  assert(owner.try_route(f.quote(1),105,request)==Status::HandedOff);
+  const Fact accepted{0,Kind::Accepted,request.plan,1,2,702};
+  assert(owner.try_report(session_scope,accepted)==Status::ReportApplied);
+  published.release();
+  consumer.join();
+  assert(owner.sidecar_failed() && owner.delivered()==1 && owner.pending()==1);
+}
+
 void a_stalled_sync_cannot_release_the_queue_head(const fs::path& path) {
   ProtectedFixture f;
   auto owner=f.session();
@@ -168,6 +240,240 @@ void a_stalled_sync_cannot_release_the_queue_head(const fs::path& path) {
   state.resume.release();
   consumer.join();
   assert(owner.delivered()==1 && !owner.pending());
+}
+
+void a_batch_acknowledges_only_its_original_prefix(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  const auto submit=f.submit(owner,path);
+  const Fact accepted{0,Kind::Accepted,submit.plan,1,2,702};
+  const Fact fill{0,Kind::Fill,submit.plan,1,3,703,603,0,1,99};
+  assert(owner.try_report(session_scope,accepted)==Status::ReportApplied);
+  assert(owner.try_report(session_scope,fill)==Status::ReportApplied);
+  struct Pause {
+    std::binary_semaphore entered{0},resume{0};
+    std::size_t writes{},syncs{};
+    void stop() {
+      entered.release();
+      assert(resume.try_acquire_for(std::chrono::seconds(5)));
+    }
+  } state;
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{&state,
+        [](void* context,int fd,const std::uint8_t* bytes,std::size_t size) noexcept {
+          auto& pause=*static_cast<Pause*>(context);
+          if (!pause.writes++) pause.stop();
+          return ::write(fd,bytes,size);
+        },
+        [](void* context,int fd) noexcept {
+          auto& pause=*static_cast<Pause*>(context);
+          if (!pause.syncs++) pause.stop();
+          return ::fsync(fd);
+        }});
+    assert(writer.consume_batch(owner,0)==Step::Unavailable &&
+           writer.consume_batch(owner,33)==Step::Unavailable);
+    {
+      runtime::HotPathIoScopeV1 hot;
+      assert(writer.consume_batch(owner,32)==Step::Unavailable);
+    }
+    assert(writer.consume_batch(owner,32)==Step::Stored && state.syncs==1);
+    assert(writer.facts().size()==3 && owner.delivered()==3 && owner.pending()==1);
+    assert(writer.consume_batch(owner,1)==Step::Stored && state.syncs==2);
+    assert(writer.consume_batch(owner,32)==Step::Empty && state.syncs==2);
+  });
+  // The witness alone cannot authorize any ACK. A new request published
+  // while data I/O is paused belongs to the next batch.
+  assert(state.entered.try_acquire_for(std::chrono::seconds(5)));
+  assert(!owner.delivered() && owner.pending()==3 && !owner.sidecar_failed());
+  Fact cancel{};
+  assert(owner.try_cancel(submit.plan.plan_id,91,cancel)==Status::CancelRequested);
+  state.resume.release();
+  assert(state.entered.try_acquire_for(std::chrono::seconds(5)));
+  assert(!owner.delivered() && owner.pending()==4 && !owner.sidecar_failed());
+  state.resume.release();
+  consumer.join();
+  assert(owner.delivered()==4 && !owner.pending() && !owner.sidecar_failed());
+  std::array expected{submit,accepted,fill,cancel};
+  for (std::size_t i=0;i<expected.size();++i) expected[i].delivery_sequence=i+1;
+  MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
+  assert(reopened.healthy() && std::ranges::equal(reopened.facts(),expected));
+}
+
+void an_uncertain_batch_preserves_the_previous_ack(const fs::path& dir) {
+  ProtectedFixture f;
+  for (const auto name:{"batch-missing","batch-torn","batch-sync"}) {
+    const auto path=dir/name;
+    auto owner=f.session();
+    const auto submit=f.submit(owner,path);
+    std::array expected{submit,Fact{0,Kind::Accepted,submit.plan,1,2,702},
+        Fact{0,Kind::Fill,submit.plan,1,3,703,603,0,1,99},
+        Fact{0,Kind::Fill,submit.plan,1,4,704,604,0,1,99}};
+    for (const auto& report:std::span(expected).subspan(1))
+      assert(owner.try_report(session_scope,report)==Status::ReportApplied);
+    for (std::size_t i=0;i<expected.size();++i) expected[i].delivery_sequence=i+1;
+    const bool sync_error=path.filename()=="batch-sync";
+    std::thread consumer([&] {
+      struct Fault {
+        std::optional<std::size_t> remaining;
+        bool fail_sync{};
+      } fault;
+      MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{&fault,
+          [](void* context,int fd,const std::uint8_t* bytes,std::size_t size) noexcept -> ssize_t {
+            auto& remaining=static_cast<Fault*>(context)->remaining;
+            if (!remaining) return ::write(fd,bytes,size);
+            if (!*remaining) { errno=EIO; return -1; }
+            const auto written=::write(fd,bytes,std::min(size,*remaining));
+            if (written>0) *remaining-=static_cast<std::size_t>(written);
+            return written;
+          },
+          [](void* context,int fd) noexcept {
+            if (static_cast<Fault*>(context)->fail_sync) { errno=EIO; return -1; }
+            return ::fsync(fd);
+          }});
+      const auto header=fs::file_size(path);
+      assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==1);
+      const auto prefix=fs::file_size(path);
+      const auto frame=prefix-header;
+      // Preserve one complete unacknowledged frame, optionally followed
+      // by a single byte of the next frame, or fail sync after all three.
+      const auto bytes=sync_error ? 3*frame : frame+(path.filename()=="batch-torn");
+      if (sync_error) fault.fail_sync=true;
+      else fault.remaining=bytes;
+      assert(writer.consume_batch(owner,3)==Step::Failed && !writer.healthy());
+      assert(owner.sidecar_failed() && owner.delivered()==1 && owner.pending()==3);
+      assert(writer.consume_one(owner)!=Step::Stored && fs::file_size(path)==prefix+bytes);
+    });
+    consumer.join();
+    Fact out{};
+    assert(owner.try_route(f.quote(2),106,out)==Status::SidecarFault && out==Fact{});
+    assert(owner.try_cancel(submit.plan.plan_id,91,out)==Status::CancelRequested);
+    assert(owner.delivered()==1 && owner.pending()==4 && owner.sidecar_failed());
+    const auto size=fs::file_size(path);
+    MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
+    assert(reopened.healthy()==sync_error && fs::file_size(path)==size);
+    if (sync_error) assert(std::ranges::equal(reopened.facts(),expected));
+    else assert(reopened.facts().empty());
+  }
+}
+
+void a_sync_hook_cannot_consume_the_same_head_twice(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  const auto request=f.submit(owner,path);
+  assert(owner.try_report(session_scope,{0,Kind::Accepted,request.plan,1,2,702})==
+         Status::ReportApplied);
+  std::thread consumer([&] {
+    struct Context {
+      InMemoryExecutionV1& owner;
+      MemorySidecarV1* writer{};
+    } state{owner};
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{&state,nullptr,
+        [](void* context,int fd) noexcept {
+          const auto& c=*static_cast<Context*>(context);
+          assert(c.writer->consume_one(c.owner)==Step::Unavailable);
+          assert(!c.owner.delivered() && c.owner.pending()==2 && !c.owner.sidecar_failed());
+          return ::fsync(fd);
+        }});
+    state.writer=&writer;
+    assert(writer.consume_batch(owner,2)==Step::Stored && writer.facts().size()==2);
+  });
+  consumer.join();
+  assert(owner.delivered()==2 && !owner.pending() && !owner.sidecar_failed());
+}
+
+void sync_cannot_change_the_fact_that_was_encoded(const fs::path& path) {
+  auto input=events.front();
+  {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&input,nullptr,
+        [](void* context,int fd) noexcept {
+          ++static_cast<Fact*>(context)->event_id;
+          return ::fsync(fd);
+        }});
+    assert(writer.append(input) && input!=events.front());
+    assert(writer.facts().size()==1 && writer.facts().front()==events.front());
+  }
+  MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+  assert(reopened.facts().size()==1 && reopened.facts().front()==events.front());
+}
+
+void a_changed_middle_frame_never_releases_the_batch(const fs::path& dir) {
+  ProtectedFixture f;
+  for (bool witness:{false,true}) {
+    const auto path=dir/(witness?"middle-marker":"middle-row");
+    auto owner=f.session();
+    const auto order=f.submit(owner,path);
+    assert(owner.try_report(session_scope,{0,Kind::Accepted,order.plan,1,2,702})==
+           Status::ReportApplied);
+    assert(owner.try_report(session_scope,{0,Kind::Fill,order.plan,1,3,703,603,0,1,99})==
+           Status::ReportApplied);
+    std::thread consumer([&] {
+      struct Change { fs::path file; std::uintmax_t start{}; };
+      Change change{witness ? fs::path(path.string()+".head") : path};
+      change.start=fs::file_size(change.file);
+      MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{&change,nullptr,
+          [](void* context,int fd) noexcept {
+            const auto& c=*static_cast<Change*>(context);
+            const auto middle=static_cast<std::streamoff>((fs::file_size(c.file)+c.start)/2);
+            std::fstream file(c.file,std::ios::binary|std::ios::in|std::ios::out);
+            assert(file.seekg(middle));
+            const auto byte=file.get();
+            assert(byte!=EOF && file.seekp(middle).put(static_cast<char>(byte^1)));
+            file.close();
+            assert(file);
+            return ::fsync(fd);
+          }});
+      assert(writer.consume_batch(owner,3)==Step::Failed && !writer.healthy());
+    });
+    consumer.join();
+    assert(!owner.delivered() && owner.pending()==3 && owner.sidecar_failed());
+    assert(!MemorySidecarV1(path,session_scope,Mode::RecoverExisting).healthy());
+  }
+}
+
+void single_and_batch_delivery_share_one_wrapping_queue(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  std::array<Fact,24> expected{};
+  std::size_t count=0;
+  std::uint64_t source=2;
+  const auto publish=[&](std::uint64_t quote) {
+    auto& order=expected[count++];
+    if (quote==1) order=f.submit(owner,path);
+    else assert(owner.try_route(f.quote(quote),104+quote,order)==Status::HandedOff);
+    for (int i=0;i<5;++i) {
+      auto& report=expected[count++];
+      report=i ? Fact{0,Kind::Fill,order.plan,quote,source,700+source,600+source,0,1,99}
+               : Fact{0,Kind::Accepted,order.plan,quote,source,700+source};
+      assert(owner.try_report(session_scope,report)==Status::ReportApplied);
+      ++source;
+    }
+  };
+  publish(1);
+  publish(2);
+  std::binary_semaphore drained{0},ready{0};
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting);
+    assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==1);
+    assert(writer.consume_batch(owner,9)==Step::Stored && owner.delivered()==10);
+    drained.release();
+    assert(ready.try_acquire_for(std::chrono::seconds(5)));
+    // The next eight records occupy physical slots 10..15 and 0..1.
+    assert(writer.consume_batch(owner,8)==Step::Stored && owner.delivered()==18);
+    assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==19);
+    assert(writer.consume_batch(owner,32)==Step::Stored && owner.delivered()==24);
+    assert(writer.consume_one(owner)==Step::Empty && writer.facts().size()==24);
+  });
+  assert(drained.try_acquire_for(std::chrono::seconds(5)));
+  assert(owner.pending()==2);
+  publish(3);
+  publish(4);
+  assert(owner.pending()==14 && !owner.protected_slots());
+  ready.release();
+  consumer.join();
+  assert(!owner.pending() && !owner.sidecar_failed() && owner.position_lots()==16);
+  for (std::size_t i=0;i<expected.size();++i) expected[i].delivery_sequence=i+1;
+  MemorySidecarV1 reopened(path,session_scope,Mode::RecoverExisting);
+  assert(reopened.healthy() && std::ranges::equal(reopened.facts(),expected));
 }
 
 void a_failed_store_keeps_the_original_head(const fs::path& path) {
@@ -451,7 +757,16 @@ int main() {
   damaged_history_is_never_repaired_by_discarding_a_tail(dir);
   replacing_the_name_during_sync_cannot_ack(dir/"rename");
   only_the_same_real_trading_day_can_reopen(dir/"day");
+  assert(fs::create_directory(dir/"idle"));
+  an_invalid_idle_writer_cannot_claim_the_only_consumer(dir/"idle");
+  a_bound_writer_cannot_inject_another_prefix(dir/"bound");
   a_stalled_sync_cannot_release_the_queue_head(dir/"blocked");
+  a_batch_acknowledges_only_its_original_prefix(dir/"batch-paused");
+  an_uncertain_batch_preserves_the_previous_ack(dir);
+  a_sync_hook_cannot_consume_the_same_head_twice(dir/"recursive");
+  sync_cannot_change_the_fact_that_was_encoded(dir/"input-snapshot");
+  a_changed_middle_frame_never_releases_the_batch(dir);
+  single_and_batch_delivery_share_one_wrapping_queue(dir/"batch-wrap");
   a_different_pair_for_the_same_scope_cannot_replace_the_original(dir/"replaced");
   a_forked_copy_cannot_use_the_inherited_writer(dir/"fork");
   replaced_evidence_is_not_exposed(dir/"stale");

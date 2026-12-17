@@ -128,7 +128,8 @@ public:
   // Only the bound consumer can inspect or complete the head. Failure keeps
   // it available for a retry. A later exact ACK drains it but never clears
   // the failure latch. The pointer expires as soon as the head is retired.
-  [[nodiscard]] const T* front() noexcept { return queue_.front().value; }
+  [[nodiscard]] const T* peek(std::size_t offset) noexcept { return queue_.peek(offset).value; }
+  [[nodiscard]] const T* front() noexcept { return peek(0); }
   [[nodiscard]] bool acknowledge(std::uint64_t sequence) noexcept {
     const auto* head=front();
     if (!head || head->delivery_sequence!=sequence ||
