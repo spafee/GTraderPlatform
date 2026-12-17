@@ -29,7 +29,7 @@
 可重建,队列与投影,protected_slots pending delivered delivery_sequence,,,从已核旁路前缀和存续量重建容量与未交尾部,不足则隔离或限流
 可重建,去重和状态缓存,已处理事件索引与持仓展示缓存,,,从可信身份和处理边界重建,未追齐期间显示不可用
 独立保存,授权范围,MemoryScopeV1.tenant_id account_id venue_id instrument_id book_id,Order,BrokerID InvestorID InvestUnitID,外部编号需要受控租户和账簿映射,禁止把旧单转入当前默认策略
-独立保存,原委托内部归属,order_id order_revision plan_id reservation_id event_id,Order,OrderRef OrderSysID OrderMemo,按原会话保留号段和策略实例版本目录。合并委托保留母单目标及子单分配规则。仅对不可逆关联及无法整手分摊的成交另存依据,无法证明时只管理账户风险
+独立保存,原委托内部归属,order_id order_revision plan_id reservation_id event_id,Order,OrderRef OrderSysID OrderMemo,按原会话保留号段和策略实例版本目录。合并委托保留母单目标及子单分配规则。按同一子单的剩余份额重建唯一分配。不可逆关联和仍有多解的成交另存依据,无法证明时只管理账户风险
 独立保存,委托发送与未决证据,Submit CancelRequest cancel_request_id,InputOrderAction,OrderActionRef OrderRef OrderSysID ActionFlag,点查保留可能外发清单。仅同一截止的完整列举及旧请求结清证明可替代报单清单。撤单尝试和必要结果另存,查无结果不得补发或解冻
 独立保存,回报来源与作用域,venue_session_id producer_id partition_key epoch,Order,FrontID SessionID SequenceNo NotifySequence,认证适配器绑定会话与来源代际,不把原始序号直接当成已提交水位
 独立保存,来源进度与截止点,CounterCoverageV1.orders facts last_source,Trade,SequenceNo BrokerOrderSeq,独立请求回报覆盖与查询范围证明,不能用已取到的行数自证齐全
