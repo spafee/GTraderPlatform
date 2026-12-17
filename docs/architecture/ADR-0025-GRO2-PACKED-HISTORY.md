@@ -295,9 +295,13 @@ the expiry. The supervisor checks freshness and connection state at handoff.
 A failed autonomous scan first tries to record an immutable `/review`
 notice blocking future opens, then shuts down RPC, waits for the publication
 fence and attempts the namespace veto. This order wakes a publisher waiting
-for a reply. A lost notice and an unconfirmed veto require offline review.
+for a reply. A G2W5 writer checks for this notice in both the opening read
+and the atomic token grant. A delayed notice can advance the cluster revision
+without changing the head. If the grant wins first, the notice still blocks
+later opens. The separate `/fault` veto covers existing grants.
+A lost notice and an unconfirmed veto require offline review.
 A worker failure before any independent record survives cannot itself prove
-a durable fault.
+a durable fault. See the [delayed notice and canonical frame tests](../verification/2026-12-17-quorum-open/README.md).
 
 Request byte counts exclude autonomous patrols. Separate counters report
 completed patrols and their packed and sealed payload bytes. Patrol totals
