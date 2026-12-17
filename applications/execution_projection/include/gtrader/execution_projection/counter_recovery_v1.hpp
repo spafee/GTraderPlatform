@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 
 #include <array>
 #include <atomic>
@@ -23,6 +23,10 @@ struct CounterAccountV1 {
   std::uint64_t trading_day{};
   bool operator==(const CounterAccountV1&) const =default;
 };
+// Exact cold receipt, independently retained before the first child.
+[[nodiscard]] std::string counter_parent_binding_v1(const CounterAccountV1&,
+    const CounterStrategyDirectoryV1&,const CounterParentAllocationV1&);
+
 struct CounterClientKeyV1 {
   std::uint64_t front{},session{};
   std::string order_ref;
@@ -135,7 +139,7 @@ struct CounterAuthorityV1 {
   CounterLoginV1 login;
   std::uint64_t detail_request{};
   // Explicit cutoff evidence for responsibilities outside this model.
-  // Missing coverage and nonzero obligations both prohibit takeover.
+  // Nonzero parents require a fully bound query-only allocation plan.
   std::optional<std::uint64_t> parent_orders,unsettled_adjustments,missing_originals;
   // The authority owns the mapping at the same cut. Never join a separate
   // caller-supplied vector just because the number of rows is the same.
@@ -149,6 +153,16 @@ struct CounterAuthorityV1 {
   // Exact receipt retained by the issuer before the first order. Do not
   // generate this from the candidate recovery configuration or venue rows.
   std::string issued_strategy_binding;
+  std::shared_ptr<const CounterParentAllocationV1> parent_allocation;
+  std::string issued_parent_binding;
+  // One independently retained scope per batch, even if trade IDs repeat
+  // across accounts or days. No batch is needed for divisible executions.
+  struct SplitBatch {
+    std::string parent_binding;
+    std::uint64_t cut{};
+    std::vector<CounterParentAllocationV1::Evidence> fills;
+  };
+  std::optional<SplitBatch> parent_fills;
   // Indexed by the independently recorded cancel request ID.
   std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
@@ -184,7 +198,10 @@ class CounterRecoveryV1 {
   CounterSendFenceV1* sender_{};
   MemoryReceiverPermitV1 permit_;
   std::uint64_t owner_id_{};
-  struct Assignment { std::string venue; CounterStrategyInstanceV1 strategy; };
+  using Allocation=CounterParentAllocationV1;
+  std::optional<Allocation::Projection> projection_;
+  std::shared_ptr<const Allocation> parents_;
+  struct Assignment { std::string venue; CounterStrategyInstanceV1 strategy; std::uint64_t slot; };
   std::map<CounterClientKeyV1,Assignment> assignments_;
   struct Fill {
     CounterTradeV1 trade;
@@ -211,7 +228,15 @@ public:
   }
   [[nodiscard]] InMemoryExecutionStatusV1 replay_fill(InMemoryExecutionV1& owner,
       const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
-  // Only return the attribution of a row in this verified cut.
+  // Only return the attribution of a row in this verified cut. A pooled
+  // route never masquerades as the sole economic owner. Returned views live
+  // as long as this recovery object, independent of the original proof.
+  [[nodiscard]] const CounterParentAllocationV1::State* parent_state(
+      const CounterAccountV1&,std::uint64_t parent_id) const noexcept;
+  [[nodiscard]] std::span<const CounterParentAllocationV1::Share> allocations_for_order(
+      const CounterAccountV1&,const CounterClientKeyV1&,const std::string& order_sys_id) const noexcept;
+  [[nodiscard]] std::span<const CounterParentAllocationV1::Share> allocations_for_trade(
+      const CounterAccountV1&,const CounterTradeV1&) const noexcept;
   [[nodiscard]] std::optional<CounterStrategyInstanceV1> strategy_for_order(
       const CounterAccountV1&,const CounterClientKeyV1&,const std::string& order_sys_id) const noexcept;
   [[nodiscard]] std::optional<CounterStrategyInstanceV1> strategy_for_trade(

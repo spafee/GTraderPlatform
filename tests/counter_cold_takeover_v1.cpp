@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
@@ -31,18 +32,38 @@ using Kind=MemoryRouteKindV1;
 using State=CounterOrderStatusV1;
 using Status=InMemoryExecutionStatusV1;
 using Result=MemoryRecoveryV1;
+using Allocation=CounterParentAllocationV1;
 constexpr auto buy=contracts::Side::Buy;
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 constexpr CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
 constexpr CounterReferenceRangeV1 strategy_range{scope,5,100000000000ULL,64,65,301,902,1,802,86,2};
+constexpr CounterReferenceRangeV1 pooled_range{scope,5,100000000000ULL,64,65,301,902,1,802,86,2,false,true};
+constexpr CounterReferenceRangeV1 dense_pooled_range{
+    scope,5,100000000000ULL,64,65,301,902,1,802,86,2,true,true};
 constexpr std::array<CounterStrategyInstanceV1,2> strategies{{{11,101,4},{17,202,9}}};
 
-auto directory(const test::MemoryFixture& f,int variant=1) {
+auto directory(const test::MemoryFixture& f,const CounterReferenceRangeV1& numbers,int variant=1) {
   auto entries=strategies;
   if (variant==2) ++entries[1].revision;
   if (variant==3) ++entries[1].instance;
-  auto result=CounterStrategyDirectoryV1::make(strategy_range,3,7,entries,f.slots);
+  auto result=CounterStrategyDirectoryV1::make(numbers,3,7,entries,f.slots);
+  assert(result);
+  return result;
+}
+
+auto allocation(int variant=1) {
+  std::array<Allocation::Parent,2> parents{{{7001,strategies[0],8},{7002,strategies[1],3}}};
+  std::array<Allocation::Child,2> children{{
+    {0,strategies[1],{{7001,2},{7002,2}}},
+    {1,strategies[0],{{7001,4}}}
+  }};
+  if (variant==2) {
+    ++parents[1].owner.revision;
+    children[0].route=parents[1].owner;
+  }
+  if (variant==3) children[0].shares={{7001,1},{7002,3}};
+  auto result=Allocation::make(parents,children);
   assert(result);
   return result;
 }
@@ -75,11 +96,12 @@ void publish_command(const Fact& item) {
 
 auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
                   SimulatedCounterV1& gateway,Fact& first,Fact& second,
-                  const std::shared_ptr<const CounterStrategyDirectoryV1>& installed={}) {
+                  const std::shared_ptr<const CounterStrategyDirectoryV1>& installed={},
+                  const std::shared_ptr<const Allocation>& plan={}) {
   SimulatedCounterV1 empty(scope,8,64,512);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==Result::Ready);
-  const auto permit=owner.bind_gateway(gateway,installed);
+  const auto permit=owner.bind_gateway(gateway,installed,plan);
   const auto route=[&](const auto& quote,Word now,Fact& order,std::size_t lane) {
     return installed ? owner.try_route(quote,now,order,{lane,strategies[lane]})
                      : owner.try_route(quote,now,order);
@@ -99,14 +121,15 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
 }
 
 // No consumer or local prefix. Test transport runs outside the owner calls.
-[[noreturn]] void trade(bool cancel,bool gap,bool strategy_source) {
+[[noreturn]] void trade(bool cancel,bool gap,
+                        const std::shared_ptr<const CounterStrategyDirectoryV1>& installed,
+                        const std::shared_ptr<const Allocation>& plan) {
   ::alarm(20);
   test::MemoryFixture f;
-  const auto installed=strategy_source ? directory(f) : nullptr;
   SimulatedCounterV1 gateway(scope,8,64,512);
   auto owner=session(f);
   std::array<Fact,3> sent{};
-  const auto [permit,last]=start_sender(f,owner,gateway,sent[0],sent[1],installed);
+  const auto [permit,last]=start_sender(f,owner,gateway,sent[0],sent[1],installed,plan);
   if (cancel) assert(owner.try_cancel(86,91,sent[2])==Status::CancelRequested);
   const std::size_t count=cancel?3:2;
   assert(owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==count);
@@ -127,7 +150,11 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
     // venue boundary with each order. No ISSUE list or private stream.
     publish(received[0],references[0]);
     publish(received[1],references[1]);
-    assert(!owner.delivered() && owner.pending()==2);
+    if (cancel) {
+      assert(references[2]==references[0] && received[2].kind==Kind::CancelRequest);
+      std::cout<<"CANCEL "<<references[2]<<' '<<received[2].cancel_request_id<<'\n';
+    }
+    assert(!owner.delivered() && owner.pending()==count);
     std::cout.flush();
     for (;;) ::pause();
   }
@@ -147,21 +174,42 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
   for (;;) ::pause();
 }
 
+void setup(CounterAuthorityV1&,const test::MemoryFixture&);
+
+void publish_binding(std::string_view tag,const std::string& receipt) {
+  constexpr char hex[]="0123456789abcdef";
+  assert(!receipt.empty());
+  std::cout<<tag<<' ';
+  for (unsigned char c:receipt) std::cout<<hex[c>>4]<<hex[c&15];
+  std::cout<<std::endl;
+}
+
 void supervise(std::string_view mode) {
-  if (mode=="strategy_source") {
-    // The independent test issuer retains a single exact receipt before
-    // starting the trader. It never receives a per-order attribution.
-    constexpr char hex[]="0123456789abcdef";
-    std::cout<<"DIR ";
-    for (unsigned char c:directory(test::MemoryFixture{})->binding())
-      std::cout<<hex[c>>4]<<hex[c&15];
-    std::cout<<std::endl;
+  bool cancel=mode=="cancel";
+  std::shared_ptr<const CounterStrategyDirectoryV1> installed;
+  std::shared_ptr<const Allocation> plan;
+  const bool dense=mode=="dense_allocation_source";
+  if (mode=="strategy_source" || mode=="allocation_source" || dense) {
+    // The independent issuer retains exact receipts before the trader
+    // starts. The sender uses those same immutable inputs after fork.
+    test::MemoryFixture f;
+    const auto& numbers=dense ? dense_pooled_range :
+                        mode=="allocation_source" ? pooled_range : strategy_range;
+    installed=directory(f,numbers);
+    publish_binding("DIR",installed->binding());
+    if (numbers.pooled) {
+      CounterAuthorityV1 a;
+      setup(a,f);
+      plan=allocation();
+      publish_binding("PLAN",counter_parent_binding_v1(a.account,*installed,*plan));
+    }
     std::string ack;
-    assert(std::cin>>ack && ack=="INSTALLED");
+    assert(std::cin>>ack && (ack=="INSTALLED" || (plan && ack=="INSTALLED_CANCEL")));
+    cancel=ack=="INSTALLED_CANCEL";
   }
   const auto pid=::fork();
   assert(pid>=0);
-  if (!pid) trade(mode=="cancel",mode=="gap",mode=="strategy_source");
+  if (!pid) trade(cancel,mode=="gap",installed,plan);
   std::string command;
   std::cin>>command;
   int status{};
@@ -303,12 +351,10 @@ CounterSnapshotV1 query(const CounterAuthorityV1& a) {
   return q;
 }
 
-void strategy_restore() {
-  test::MemoryFixture f;
-  CounterAuthorityV1 a;
-  setup(a,f);
-  expect("DIR");
+std::string read_binding(std::string_view tag) {
+  expect(tag);
   std::string receipt;
+  std::string bytes;
   assert(std::cin>>receipt);
   if (receipt!="-") {
     assert(receipt.size()%2==0);
@@ -317,9 +363,107 @@ void strategy_restore() {
       const auto end=receipt.data()+i+2;
       const auto read=std::from_chars(end-2,end,value,16);
       assert(read.ec==std::errc{} && read.ptr==end);
-      a.issued_strategy_binding.push_back(static_cast<char>(value));
+      bytes.push_back(static_cast<char>(value));
     }
   }
+  return bytes;
+}
+
+void read_parent_evidence(CounterAuthorityV1& a) {
+  a.issued_parent_binding=read_binding("PLAN");
+  expect("PARENTS");
+  int installed{};
+  Word parents{},ref{},cancel{},evidence{};
+  assert(std::cin>>installed>>parents>>ref>>cancel>>evidence && evidence<=4);
+  a.parent_orders=parents;
+  if (installed) a.parent_allocation=allocation(installed);
+  if (cancel) {
+    assert(a.enumerated && ref);
+    a.enumerated->cancels.emplace(ref,cancel);
+  }
+  // Only indivisible fills need an independent allocation. Receive them
+  // from the issuer before reading the query that must match them.
+  if (evidence) {
+    auto& batch=a.parent_fills.emplace();
+    batch.parent_binding=read_binding("SPLIT_PLAN");
+    expect("SPLIT_CUT");
+    assert(std::cin>>batch.cut);
+  }
+  for (Word i=0;i<evidence;++i) {
+    expect("SPLIT");
+    auto trade=std::make_shared<CounterTradeV1>();
+    trade->side=buy;
+    trade->regular_open_speculative=true;
+    Word parent{},lots{};
+    assert(std::cin>>trade->order_sys_id>>trade->order_ref>>trade->trade_id
+                   >>trade->lots>>trade->price_ticks>>parent>>lots);
+    a.parent_fills->fills.push_back({std::move(trade),{{parent,lots}}});
+  }
+}
+
+void emit_allocation(const test::MemoryFixture& f,CounterRecoveryV1& claim,
+                     const CounterSnapshotV1& q,InMemoryExecutionV1& owner) {
+  const auto pending=owner.pending();
+  auto other=q.account;
+  other.investor+="x";
+  const auto emit=[](std::span<const Allocation::Share> shares) {
+    assert(!shares.empty());
+    for (const auto& share:shares) std::cout<<' '<<share.parent_id<<' '<<share.lots;
+    std::cout<<'\n';
+  };
+  std::cout<<"QUERY_ONLY "<<owner.position_lots().value()<<' '<<owner.reserved_lots().value()<<'\n';
+  for (const auto& o:q.orders) {
+    assert(!claim.strategy_for_order(q.account,o.client,o.order_sys_id));
+    assert(claim.allocations_for_order(q.account,o.client,o.order_sys_id+"x").empty());
+    std::cout<<"ORDER "<<o.client.order_ref<<' '<<o.order_sys_id;
+    emit(claim.allocations_for_order(q.account,o.client,o.order_sys_id));
+  }
+  Fact latest{};
+  for (const auto& t:q.trades) {
+    const auto known=claim.known_fill(q.account,t);
+    assert(known);
+    if (known->source_sequence>latest.source_sequence) latest=*known;
+    auto changed=t;
+    ++changed.price_ticks;
+    assert(!claim.strategy_for_trade(q.account,t));
+    assert(claim.allocations_for_trade(q.account,changed).empty());
+    const auto shares=claim.allocations_for_trade(q.account,t);
+    assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
+    assert(std::ranges::equal(shares,claim.allocations_for_trade(q.account,t)));
+    std::cout<<"TRADE "<<t.trade_id<<' '<<t.order_ref<<' '<<t.order_sys_id;
+    emit(shares);
+  }
+  for (Word id:{7001,7002}) {
+    const auto* state=claim.parent_state(q.account,id);
+    assert(state && !claim.parent_state(other,id));
+    const auto& p=state->parent;
+    std::cout<<"PARENT "<<p.parent_id<<' '<<p.owner.strategy<<' '<<p.owner.instance<<' '
+             <<p.owner.revision<<' '<<p.target_lots<<' '<<state->filled<<' '<<state->working
+             <<' '<<state->remaining<<'\n';
+  }
+  Fact out{};
+  assert(owner.try_route(f.quote(5),109,out)==Status::Unavailable && out==Fact{});
+  assert(owner.try_route(f.quote(5),109,out,{0,strategies[0]})==Status::Unavailable && out==Fact{});
+  assert(owner.try_cancel(87,92,out)==Status::Unavailable && out==Fact{});
+  // Simulate one more fill on the still-working second child. It belongs
+  // to a later cut and must not change this read-only parent projection.
+  assert(latest.plan.plan_id==87);
+  ++latest.source_sequence;
+  latest.execution_id=9999;
+  latest.event_id=8004;
+  const auto position=owner.position_lots();
+  const auto reserved=owner.reserved_lots();
+  assert(owner.try_report(scope,latest)==Status::ReconcileRequired);
+  assert(owner.position_lots()==position && owner.reserved_lots()==reserved);
+  assert(!claim.receiver_permit() && !claim.parent_state(q.account,7003) && owner.pending()==pending);
+  std::cout.flush();
+}
+
+void strategy_restore(const CounterReferenceRangeV1& numbers) {
+  test::MemoryFixture f;
+  CounterAuthorityV1 a;
+  setup(a,f);
+  a.issued_strategy_binding=read_binding("DIR");
   expect("COVERAGE");
   int installed{};
   bool enumerated{},submits{},trades{},final{};
@@ -327,9 +471,10 @@ void strategy_restore() {
                  >>a.retired_epoch>>a.exclusive_epoch>>a.last_quote>>a.quote_barrier
                  >>a.request_count>>a.order_count>>a.trade_count>>a.login.maximum_ref);
   assert(a.order_count==2 && a.requests.empty() && !a.numbered);
-  if (installed) a.strategy_directory=directory(f,installed);
+  if (installed) a.strategy_directory=directory(f,numbers,installed);
   if (enumerated)
-    a.enumerated.emplace(CounterEnumerationV1{strategy_range,3,7,204,11,12,submits,trades,final,{}});
+    a.enumerated.emplace(CounterEnumerationV1{numbers,3,7,204,11,12,submits,trades,final,{}});
+  if (numbers.pooled) read_parent_evidence(a);
   const auto q=query(a);
   auto owner=session(f);
   CounterRecoveryV1 claim(a);
@@ -337,11 +482,19 @@ void strategy_restore() {
   assert(!claim.receiver_permit() && !owner.delivered());
   if (result!=Result::Ready) {
     assert((result==Result::Incomplete || result==Result::StateMismatch) && !owner.healthy());
-    for (const auto& o:q.orders) assert(!claim.strategy_for_order(q.account,o.client,o.order_sys_id));
-    for (const auto& t:q.trades) assert(!claim.strategy_for_trade(q.account,t));
+    assert(!claim.parent_state(q.account,7001) && !claim.parent_state(q.account,7002));
+    for (const auto& o:q.orders) {
+      assert(!claim.strategy_for_order(q.account,o.client,o.order_sys_id));
+      assert(claim.allocations_for_order(q.account,o.client,o.order_sys_id).empty());
+    }
+    for (const auto& t:q.trades) {
+      assert(!claim.strategy_for_trade(q.account,t));
+      assert(claim.allocations_for_trade(q.account,t).empty());
+    }
     std::cout<<"BLOCKED "<<(result==Result::Incomplete?"INCOMPLETE":"MISMATCH")<<std::endl;
     return;
   }
+  if (numbers.pooled) return emit_allocation(f,claim,q,owner);
   const auto emit=[](const CounterStrategyInstanceV1& s) {
     std::cout<<' '<<s.strategy<<' '<<s.instance<<' '<<s.revision<<'\n';
   };
@@ -547,10 +700,13 @@ int main(int argc,char** argv) {
   assert(argc==2);
   const std::string_view mode=argv[1];
   if (mode=="live") live();
-  else if (mode=="strategy_restore") strategy_restore();
+  else if (mode=="strategy_restore") strategy_restore(strategy_range);
+  else if (mode=="allocation_restore") strategy_restore(pooled_range);
+  else if (mode=="dense_allocation_restore") strategy_restore(dense_pooled_range);
   else if (mode=="restore" || mode=="delayed" || mode=="successor") restore(mode);
   else {
-    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="strategy_source");
+    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="strategy_source" ||
+           mode=="allocation_source" || mode=="dense_allocation_source");
     supervise(mode);
   }
 }

@@ -1,0 +1,97 @@
+#pragma once
+
+#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace gtrader::execution_projection {
+
+struct CounterTradeV1;
+
+// One independently issued plan for a single account and reference directory.
+// The issuer retains the binding together with that scope before any dispatch.
+// A child has one submitting route but may serve multiple strategy owners.
+class CounterParentAllocationV1 {
+public:
+  using Word=std::uint64_t;
+  struct Parent {
+    Word parent_id{};
+    CounterStrategyInstanceV1 owner{};
+    Word target_lots{};
+    bool operator==(const Parent&) const=default;
+  };
+  struct Share {
+    Word parent_id{},lots{};
+    bool operator==(const Share&) const=default;
+  };
+  struct Child {
+    Word slot{}; // Zero-based order slot, never the row number in a query.
+    CounterStrategyInstanceV1 route{};
+    std::vector<Share> shares;
+    Word count{1}; // Identical consecutive children, each with the listed shares.
+    bool operator==(const Child&) const=default;
+  };
+  // Independent evidence for an indivisible execution. The entire original
+  // trade must match. Duplicate or unused evidence is never silently ignored.
+  struct Evidence {
+    std::shared_ptr<const CounterTradeV1> trade;
+    std::vector<Share> shares;
+  };
+  // Already reconciled account and order keys, within a single original session.
+  struct Order {
+    Word slot{};
+    CounterStrategyInstanceV1 route{};
+    Word lots{},filled{},working{};
+    CounterOrderStatusV1 status{};
+    std::string order_ref,order_sys_id;
+  };
+  struct State {
+    Parent parent;
+    // Remaining = target - filled - working. No authority to resume a parent.
+    Word filled{},working{},remaining{};
+    bool operator==(const State&) const=default;
+  };
+  struct Projection {
+    std::map<Word,State> parents;
+    std::map<std::string,std::vector<Share>> trades;
+    bool operator==(const Projection&) const=default;
+  };
+
+  CounterParentAllocationV1(const CounterParentAllocationV1&)=delete;
+  CounterParentAllocationV1& operator=(const CounterParentAllocationV1&)=delete;
+  // Cold only. Parent IDs, child slots and each share list must already
+  // be strictly increasing. All planned children must fit their targets.
+  [[nodiscard]] static std::shared_ptr<const CounterParentAllocationV1> make(
+      std::span<const Parent>,std::span<const Child>);
+  [[nodiscard]] std::string binding() const;
+  // The final receiver checks membership and slot bounds at provisioning.
+  // A gateway with a fixed order quantity also checks that quantity.
+  [[nodiscard]] bool fits(const CounterStrategyDirectoryV1&,
+                          std::optional<Word> lots=std::nullopt) const noexcept;
+  [[nodiscard]] std::size_t parent_count() const noexcept { return parents_.size(); }
+  // Bounded lookup in immutable memory. The returned record describes the
+  // entire run. Its slot is the first slot, not necessarily the queried slot.
+  [[nodiscard]] const Child* child(Word slot) const noexcept;
+  [[nodiscard]] bool allows(Word slot,CounterStrategyInstanceV1 route,Word lots) const noexcept;
+
+  // Cold, query-only projection. Exact proportional fills require no evidence.
+  // An unsubmitted slot contributes neither a fill nor a working reservation.
+  [[nodiscard]] std::optional<Projection> project(std::span<const Order>,
+      std::span<const CounterTradeV1>,std::span<const Evidence> evidence={}) const;
+private:
+  struct IssuedChild {
+    Child terms;
+    Word lots;
+  };
+  std::vector<Parent> parents_;
+  std::vector<IssuedChild> children_;
+  CounterParentAllocationV1(std::span<const Parent>,std::vector<IssuedChild>);
+  [[nodiscard]] const IssuedChild* find(Word slot) const noexcept;
+};
+
+} // namespace gtrader::execution_projection

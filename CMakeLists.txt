@@ -75,6 +75,7 @@ add_library(gtrader_memory_execution_sim STATIC
   applications/execution_projection/src/memory_reports_v1.cpp
   applications/execution_projection/src/memory_gateway_v1.cpp
   applications/execution_projection/src/counter_strategy_directory_v1.cpp
+  applications/execution_projection/src/counter_parent_allocation_v1.cpp
   applications/execution_projection/src/fenced_counter_v1.cpp
   applications/execution_projection/src/simulated_counter_v1.cpp)
 target_link_libraries(gtrader_memory_execution_sim PUBLIC
@@ -108,11 +109,12 @@ endif()
 if(BUILD_TESTING)
   foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
-      counter_recovery counter_strategy_directory memory_index memory_scale)
+      counter_recovery counter_strategy_directory counter_dense_recovery counter_parent_allocation
+      memory_index memory_scale)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
     if(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
-    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_gateway_restart|counter_recovery)$")
+    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_gateway_restart|counter_recovery|counter_dense_recovery)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
     else()
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
@@ -129,7 +131,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
   endforeach()
-  set_tests_properties(memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
+  add_test(NAME memory_pooled_scale_v1 COMMAND gtrader_memory_scale_v1_test --pooled)
+  set_tests_properties(memory_pooled_scale_v1 memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
     memory_scale_v1 counter_recovery_v1 memory_sidecar_flow_v1 PROPERTIES TIMEOUT 30)
   add_executable(gtrader_counter_cold_takeover_v1 tests/counter_cold_takeover_v1.cpp)
   target_link_libraries(gtrader_counter_cold_takeover_v1 PRIVATE gtrader_memory_sidecar_sim)
@@ -148,7 +151,14 @@ if(BUILD_TESTING)
     add_test(NAME counter_strategy_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_strategy_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
-    set_tests_properties(counter_cold_takeover_v1 counter_strategy_takeover_v1 PROPERTIES TIMEOUT 60)
+    add_test(NAME counter_allocation_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_allocation_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    add_test(NAME counter_dense_allocation_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_allocation_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" --dense)
+    set_tests_properties(counter_cold_takeover_v1 counter_strategy_takeover_v1
+      counter_allocation_takeover_v1 counter_dense_allocation_takeover_v1 PROPERTIES TIMEOUT 60)
   endif()
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)

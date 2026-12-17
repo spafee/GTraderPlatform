@@ -21,6 +21,7 @@
 namespace gtrader::execution_projection {
 
 class CounterStrategyDirectoryV1;
+class CounterParentAllocationV1;
 struct CounterStrategyInputV1;
 
 enum class InMemoryExecutionStatusV1 : std::uint8_t {
@@ -59,6 +60,11 @@ struct CounterReferenceRangeV1 {
   Word config_version{},first_ref{},slots{},max_quote{};
   Word first_event{},first_order{},revision{},first_reservation{},first_plan{};
   Word strategy_count{1};
+  // STR2 requires one complete, ordered submission stream. Only a handed-off
+  // order consumes an internal slot. Local denials retain distinct receipts.
+  bool dense{};
+  bool pooled{};  // An independent parent plan is mandatory for this interval.
+  [[nodiscard]] Word stride() const noexcept { return dense ? 1 : slots; }
   bool operator==(const CounterReferenceRangeV1&) const=default;
   // Check the complete installed layout once, before enabling the range.
   [[nodiscard]] bool matches(const MemoryScopeV1&,Word version,Word max_sequence,
@@ -118,7 +124,7 @@ class InMemoryExecutionV1 {
     std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
-    bool isolated{},fresh{};
+    bool isolated{},fresh{},dense{},query_only{},undersized_order{};
     std::shared_ptr<MemoryGatewayV1> gateway;
     // Read-only after startup. Bind the writer to the same verified prefix.
     std::vector<MemoryRouteFactV1> prefix;
@@ -130,7 +136,8 @@ class InMemoryExecutionV1 {
   };
   std::optional<Session> session_;
   [[nodiscard]] InMemoryExecutionStatusV1 decide(
-      const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1*) noexcept;
+      const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1*,
+      bool child_allowed=true) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 cancel(
       std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 offer(
@@ -141,7 +148,7 @@ class InMemoryExecutionV1 {
   [[nodiscard]] bool reconcile_terminal(Session::Route&) noexcept;
   [[nodiscard]] bool close_rejected_cancel(const MemoryRouteFactV1& submit,
                                             std::uint64_t request) noexcept;
-  std::size_t next_slot_{};  // Producer only. A risk rejection also consumes its IDs.
+  std::size_t next_slot_{};  // Legacy numbering also retires denied candidate slots.
   std::atomic<std::size_t> completed_{};
   std::atomic<bool> healthy_{};
 
@@ -190,7 +197,8 @@ private:
   friend class CounterSendFenceV1;
   [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(
       SimulatedCounterV1& venue,const SimulatedCounterV1* claimed,
-      std::shared_ptr<const CounterStrategyDirectoryV1>,std::vector<std::uint64_t> references={});
+      std::shared_ptr<const CounterStrategyDirectoryV1>,std::vector<std::uint64_t> references={},
+      std::shared_ptr<const CounterParentAllocationV1> parents={});
   [[nodiscard]] std::uint64_t session_id() const noexcept {
     return session_ ? session_->identity : 0;
   }
@@ -204,7 +212,8 @@ public:
   // Cold, exclusive binding of an unused owner and a distinct empty venue.
   // Once bound, commands are published automatically. Output is observational.
   [[nodiscard]] MemoryReceiverPermitV1 bind_gateway(SimulatedCounterV1& venue,
-      std::shared_ptr<const CounterStrategyDirectoryV1> directory={});
+      std::shared_ptr<const CounterStrategyDirectoryV1> directory={},
+      std::shared_ptr<const CounterParentAllocationV1> parents={});
   // Clean stop only. A successful stop permanently closes new commands.
   [[nodiscard]] bool retire_gateway() noexcept;
   // Protected sessions return only fresh requests. On a non-success result

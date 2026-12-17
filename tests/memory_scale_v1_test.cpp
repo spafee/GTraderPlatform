@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -36,10 +37,13 @@ Word elapsed(Clock::time_point a,Clock::time_point b) {
 
 // The only waits are in the test driver between calls. The round trip includes
 // this coordination, individual stage times do not. No sidecar is scheduled.
-void exercise(std::size_t count,std::size_t width) {
+void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false) {
   test::MemoryFixture f;
-  f.strategy.lots=1;
-  f.strategy.max_sequence=count+1;
+  const Word lots=tail ? 2 : 1;
+  const auto quiet=tail ? tail-count : 0;
+  const auto limit=count*lots;
+  f.strategy.lots=lots;
+  f.strategy.max_sequence=tail ? tail : count+1;
   std::vector<oms::Order> orders(count);
   std::vector<InMemoryExecutionSlotV1> slots(count);
   std::vector<Sample> times(count);
@@ -48,18 +52,49 @@ void exercise(std::size_t count,std::size_t width) {
     slots[i]={301+i,0,0,902+i,1,802+i,86+i};
   }
   test::count_owner_allocations=true;
-  InMemoryExecutionV1 owner(f.scope,count,f.stream,31,f.initial,orders,slots,count*2+5,
-      f.strategy,f.reference,MemoryProtectionV1{20241128});
-  SimulatedCounterV1 empty(scope,count,1,1),venue(scope,count,count,count*5);
+  InMemoryExecutionV1 owner(f.scope,limit,f.stream,31,f.initial,orders,slots,count*2+5,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5});
+  SimulatedCounterV1 empty(scope,limit,1,1),venue(scope,limit,count,count*(lots+4));
   assert(empty.fence_and_close({0,0,1,0,{1,10,7,99,20241128,31,90,7,42}}));
   assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
-  const auto permit=owner.bind_gateway(venue);
+  using A=CounterParentAllocationV1;
+  std::shared_ptr<const A> parents;
+  std::shared_ptr<const CounterStrategyDirectoryV1> directory;
+  std::array<CounterStrategyInstanceV1,100> roster{};
+  constexpr Word base=100000000000ULL;
+  if (tail) {
+    for (Word k=0;k<roster.size();++k) roster[k]={11,101+k,4};
+    CounterReferenceRangeV1 r{scope,5,base,count,tail,301,902,1,802,86,roster.size()};
+    if (tail==1000000) assert(!r.matches(scope,5,tail,slots));
+    r.dense=true;
+    r.pooled=pooled;
+    directory=CounterStrategyDirectoryV1::make(r,3,7,roster,slots);
+    assert(directory);
+    if (pooled) {
+      // A single rule covers all children, with one lot per parent.
+      parents=A::make(std::array{A::Parent{1,roster.front(),count},A::Parent{2,roster.back(),count}},
+          std::array{A::Child{0,roster.back(),{{1,1},{2,1}},count}});
+      assert(parents && parents->child(count-1)==parents->child(0));
+    }
+  }
+  const CounterStrategyInputV1 source{roster.size()-1,roster.back()};
+  const auto permit=owner.bind_gateway(venue,directory,parents);
   assert(permit);
   test::count_owner_allocations=false;
   const auto setup_bytes=test::owner_allocated_bytes;
   test::owner_allocations=test::owner_deallocations=0;
   std::atomic<Word> offered{},reported{};
   Fact order{},trade{};
+  // All quiet observations precede the timed round trips. The receiver
+  // has no reason to spin or to make progress while they are evaluated.
+  test::count_owner_allocations=true;
+  for (Word i=1;i<=quiet;++i) {
+    auto book=f.quote(i);
+    book.ask_ticks=105;
+    assert(owner.try_route(book,104+i,order,source)==Status::NoSignal);
+  }
+  test::count_owner_allocations=false;
+  assert(!owner.pending() && !owner.completed_commands());
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     test::count_owner_allocations=true;
@@ -67,8 +102,11 @@ void exercise(std::size_t count,std::size_t width) {
       while (offered.load(std::memory_order_acquire)!=i) {}
       Fact request{};
       const auto start=Clock::now();
-      assert(venue.try_receive(request) && request==order);
-      trade={0,MemoryRouteKindV1::Fill,request.plan,i,i+1,50000+i,80000+i,0,1,99};
+      Word reference{};
+      assert(venue.try_receive(request,tail ? &reference : nullptr) && request==order);
+      if (tail) assert(reference==base+(quiet+i-1)*roster.size()+source.index &&
+                       directory->matches(request,reference,parents.get()));
+      trade={0,MemoryRouteKindV1::Fill,request.plan,quiet+i,i+1,50000+i,80000+i,0,lots,99};
       assert(venue.record(scope,trade));
       times[i-1].receive_and_record=elapsed(start,Clock::now());
       reported.store(i,std::memory_order_release);
@@ -78,9 +116,11 @@ void exercise(std::size_t count,std::size_t width) {
   });
   test::count_owner_allocations=true;
   for (Word i=1;i<=count;++i) {
-    const auto book=f.quote(i);
+    const auto book=f.quote(quiet+i);
     const auto start=Clock::now();
-    assert(owner.try_route(book,104+i,order)==Status::HandedOff);
+    const auto status=tail ? owner.try_route(book,104+quiet+i,order,source)
+                           : owner.try_route(book,104+i,order);
+    assert(status==Status::HandedOff);
     const auto sent=Clock::now();
     offered.store(i,std::memory_order_release);
     while (reported.load(std::memory_order_acquire)!=i) {}
@@ -94,7 +134,7 @@ void exercise(std::size_t count,std::size_t width) {
     sample.start=start;
     sample.done=done;
     assert(order.plan.order_id==901+i && owner.completed_commands()==i &&
-           !owner.delivered() && owner.position_lots()==static_cast<std::int64_t>(i));
+           !owner.delivered() && owner.position_lots()==static_cast<std::int64_t>(i*lots));
   }
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
@@ -138,5 +178,11 @@ void exercise(std::size_t count,std::size_t width) {
 int main(int argc,char** argv) {
   if (argc==1) exercise(1024,128);
   else if (argc==2 && std::string_view(argv[1])=="--benchmark") exercise(16384,2048);
+  else if (argc==2 && std::string_view(argv[1])=="--dense-million")
+    exercise(16384,2048,1000000);
+  else if (argc==2 && std::string_view(argv[1])=="--pooled-million")
+    exercise(16384,2048,1000000,true);
+  else if (argc==2 && std::string_view(argv[1])=="--pooled")
+    exercise(1024,128,4096,true);
   else return 2;
 }

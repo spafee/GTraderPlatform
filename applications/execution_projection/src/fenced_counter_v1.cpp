@@ -100,7 +100,7 @@ Dispatch FencedCounterV1::try_command(const Channel& bound,Word claimed_term,
 }
 
 Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
-    const MemoryScopeV1& source,const Fact& command,Word* recorded,Word reference) noexcept {
+    const MemoryScopeV1& source,const Fact& command,Word* recorded,Word reference,bool dense) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
@@ -118,6 +118,10 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     return Dispatch::Rejected;
   }
   if (isolated_) return Dispatch::Isolated;
+  if (dense && command.plan.risk_token!=venue_.order_count_+1) {
+    isolated_=true;
+    return Dispatch::Rejected;
+  }
   // Submit, acceptance, cancel request, cancel confirmation, and at most
   // one fill per lot. Subtract first so even an oversized request is safe.
   const auto available=venue_.facts_.size()-venue_.fact_count_-window_.held;

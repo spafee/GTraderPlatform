@@ -195,16 +195,23 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
   assert(range.matches(scope,5,f.strategy.max_sequence,f.slots));
   auto multi=range;
   multi.strategy_count=2;
+  multi.dense=true;
+  multi.pooled=true;
   const std::array entries{CounterStrategyInstanceV1{1,1,5},CounterStrategyInstanceV1{2,2,5}};
   const auto directory=CounterStrategyDirectoryV1::make(multi,3,7,entries,f.slots);
   assert(directory);
+  using A=CounterParentAllocationV1;
+  const auto parents=A::make(std::array{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}},
+      std::array{A::Child{0,entries[1],{{101,2},{202,2}}},A::Child{1,entries[0],{{101,4}}}});
+  assert(parents && parents->fits(*directory,4));
   const LeasedCounterConfigV1 config{path.parent_path()/"receiver.gfe",scope,12,1,
-                                     directory};
+                                     directory,parents};
   const auto anchor=LeasedCounterV1::provision(config);
   assert(anchor);
   assert(initial.fence_and_close({0,0,1,0,account}) &&
          owner.start_empty(initial,99)==MemoryRecoveryV1::Ready);
-  const auto permit=owner.bind_gateway(venue,directory);
+  assert(!owner.bind_gateway(venue,directory));
+  const auto permit=owner.bind_gateway(venue,directory,parents);
   assert(permit);
   // The thread starts, semaphores and joins below order every sample.
   // Capture logical time in memory. Format it only after the last ACK.
@@ -264,6 +271,9 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
       assert(range.reference(first)==100000000000ULL);
       assert(directory->reference(first,1,entries[1])==100000000001ULL);
       assert(directory->lookup(3,7,100000000001ULL)==entries[1]);
+      // A valid number from the wrong routing instance must not take this slot.
+      assert(end.try_command(*old,1,scope,first,100000000000ULL,ref)==CounterDispatchV1::Rejected);
+      assert(!ref);
       assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
       assert(end.try_command(*old,1,scope,first,original,ref)==CounterDispatchV1::Replay);
@@ -290,15 +300,15 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
     measured_stage("GTRADER_HOT_BEGIN:gateway_cancel_receive\n",
                    "GTRADER_HOT_END:gateway_cancel_receive\n",[&] {
       assert(venue.facts().size()==3 && !owner.delivered());
-      assert(venue.try_receive(second,&original) && original==100000000130ULL && second==events[3] && second.kind==Kind::Submit);
+      assert(venue.try_receive(second,&original) && original==100000000002ULL && second==events[3] && second.kind==Kind::Submit);
       assert(range.reference(second)==100000000065ULL);
-      assert(directory->reference(second,0,entries[0])==100000000130ULL);
-      assert(directory->lookup(3,7,100000000130ULL)==entries[0]);
+      assert(directory->reference(second,0,entries[0])==100000000002ULL);
+      assert(directory->lookup(3,7,100000000002ULL)==entries[0]);
       // An old sender claiming the new epoch must not consume this command.
       assert(end.try_command(*old,2,scope,second,original,ref)==CounterDispatchV1::Fenced);
       assert(ref==0);
       assert(end.try_command(*next,2,scope,second,original,ref)==CounterDispatchV1::Applied);
-      assert(ref==100000000130ULL);
+      assert(ref==100000000002ULL);
       second_received=++tick;
       assert(venue.try_receive(cancel,&original) && original==100000000001ULL && cancel==events[4] && cancel.kind==Kind::CancelRequest &&
              cancel.plan==first.plan && cancel.cancel_request_id==91);

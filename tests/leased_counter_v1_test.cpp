@@ -220,6 +220,47 @@ void owner_exit(Config config) {
   assert(next.recover_empty(next.cut().value(),empty(id,3,11),4));
 }
 
+void pooled_order_and_issuer_continuity(Config config) {
+  using A=CounterParentAllocationV1;
+  test::MemoryFixture f;
+  auto r=config.directory->range();
+  r.dense=r.pooled=true;
+  config.directory=CounterStrategyDirectoryV1::make(r,3,7,std::array{alpha,beta},f.slots);
+  assert(config.directory && !End::provision(config));
+  const auto parents=std::array{A::Parent{1,alpha,4},A::Parent{2,beta,4}};
+  config.parents=A::make(std::array{A::Parent{1,{1,999,1},4}},
+      std::array{A::Child{0,beta,{{1,4}}}});
+  assert(config.parents && !End::provision(config));
+  config.parents=A::make(parents,std::array{A::Child{r.slots,beta,{{1,2},{2,2}}}});
+  assert(config.parents && !End::provision(config));
+  config.parents=A::make(parents,
+      std::array{A::Child{0,beta,{{1,2},{2,2}}},A::Child{1,alpha,{{1,2},{2,2}}}});
+  const auto id=End::provision(config).value();
+  auto changed=config;
+  changed.parents=A::make(parents,
+      std::array{A::Child{0,beta,{{1,4}}},A::Child{1,alpha,{{2,4}}}});
+  End wrong(changed,id,2,16);
+  assert(!wrong.activate(wrong.cut().value(),0,1,0));
+  End end(config,id,2,16);
+  const auto live=end.activate(end.cut().value(),0,1,0);
+  assert(live);
+  Fact second=order;
+  ++second.quote_sequence;
+  ++second.event_id;
+  auto& p=second.plan;
+  ++p.intent_id;
+  ++p.plan_id;
+  ++p.order_id;
+  ++p.reservation_id;
+  ++p.risk_token;
+  std::uint64_t ref{};
+  // The number alone cannot detect a lost first order. Check rank
+  // atomically at the final receiver before allowing the second.
+  assert(end.try_command(*live,1,scope,second,r.first_ref+2,ref)==Result::Rejected && !ref);
+  assert(end.try_command(*live,1,scope,order,r.first_ref+1,ref)==Result::Isolated && !ref);
+  assert(end.revoke(*live) && !end.cut()->orders && end.cut()->isolated);
+}
+
 void competing_processes(Config config) {
   std::uint64_t ref{};
   const auto id=End::provision(config).value();
@@ -291,6 +332,8 @@ int main() {
   ambiguous_sync(config);
   config.path=root/"normal";
   owner_exit(config);
+  config.path=root/"pooled";
+  pooled_order_and_issuer_continuity(config);
   config.path=root/"competition";
   competing_processes(config);
   std::filesystem::remove_all(root);

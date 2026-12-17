@@ -1,7 +1,7 @@
 #pragma once
 
 #include <gtrader/execution_projection/fenced_counter_v1.hpp>
-#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/runtime/simulated_receiver_lease_v1.hpp>
 
 #include <string>
@@ -14,6 +14,7 @@ struct LeasedCounterConfigV1 {
   MemoryScopeV1 scope;
   std::uint64_t max_lots{},deployment_id{};
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
+  std::shared_ptr<const CounterParentAllocationV1> parents{};
 };
 
 // Offline local-host authority. A single controller provides independently
@@ -59,6 +60,7 @@ private:
   const Word deployment_id_;
   const std::string binding_;
   const std::shared_ptr<const CounterStrategyDirectoryV1> directory_;
+  const std::shared_ptr<const CounterParentAllocationV1> parents_;
   std::vector<Word> references_;
   const std::thread::id controller_;
   const Word generation_;

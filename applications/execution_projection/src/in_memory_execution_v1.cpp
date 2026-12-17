@@ -61,6 +61,7 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
       const auto i=state_.order_index_.find({scope.tenant_id,slot.order_id});
       if (!i || !unique_orders.insert(slot.order_id).second) return;
       const auto& order=state_.orders_[*i].view.order;
+      if (order.lots<strategy.lots) session_->undersized_order=true;
       if (order.revision!=slot.order_revision || order.venue!=strategy.venue ||
           order.side!=strategy.side) return;
     }
@@ -101,7 +102,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::try_quote(
 
 InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
     const strategy_sim::NormalizedTopOfBookV1& quote,
-    std::uint64_t evaluation_time_ns,MemoryRouteFactV1* request) noexcept {
+    std::uint64_t evaluation_time_ns,MemoryRouteFactV1* request,bool child_allowed) noexcept {
   using Status=InMemoryExecutionStatusV1;
   using Queue=runtime::QueueStatusV1;
   using Decision=strategy_sim::QuoteDecisionStatusV1;
@@ -124,7 +125,10 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   // Replays and gaps never append to the evaluator. For a new observation
   // reserve downstream space before the evaluator can remember the quote.
   const bool next=input.sequence==evaluator_.seen_count()+1;
-  if (next && next_slot_==slots_.size()) return Status::SlotsExhausted;
+  const bool dense=session_ && session_->dense;
+  if (next && (next_slot_==slots_.size() ||
+               (dense && state_.risk_command_index_.size()>=state_.receipts_.size())))
+    return Status::SlotsExhausted;
   // All three times use the simulation clock. A fresh delivery can carry
   // an old book. Only new observations expire, never an exact replay.
   if (session_ && next &&
@@ -157,7 +161,7 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
       decision.status==Decision::ReplayNoSignal) return Status::Replay;
   if (decision.status==Decision::NoSignal && abort())
     return Status::NoSignal;
-  if (decision.status!=Decision::Candidate || !decision.intent || !next) {
+  if (decision.status!=Decision::Candidate || !decision.intent || !next || !child_allowed) {
     if (!session_) return fail();
     // Bad market data must never disable execution reports or cancellation.
     if (next && !abort()) return fail();
@@ -170,20 +174,22 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   // Never add back a cancellation or a fill without a fresh funds cut.
   if (session_ && session_->funded_submissions==0) {
     if (!abort()) return fail();
-    ++next_slot_;
+    if (!dense) ++next_slot_;
     return Status::RiskRejected;
   }
   const auto& slot=slots_[next_slot_];
   if (session_) decision.intent->intent_id+=session_->quote_base;
   const auto& intent=*decision.intent;
   const trading_sim::RiskOmsCommandV1 command{
-      slot.risk_command_id,slot.oms_command_id,intent,
+      // Local refusals have unique receipt keys but own no external slot.
+      dense ? intent.intent_id : slot.risk_command_id,
+      dense ? intent.intent_id : slot.oms_command_id,intent,
       slot.order_id,slot.order_revision,slot.reservation_id};
   const auto prepared=state_.prepare_causal(command);
   if (prepared.status()==Risk::LimitExceeded || prepared.status()==Risk::NoCapacity) {
     if (state_.apply(prepared).status!=prepared.status() ||
         !abort()) return fail();
-    ++next_slot_;
+    if (!dense) ++next_slot_;
     return Status::RiskRejected;
   }
   if (prepared.status()!=Risk::Ready || !prepared.prospective_token()) {

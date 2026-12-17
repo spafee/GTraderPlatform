@@ -11,6 +11,28 @@
 #include <utility>
 
 namespace gtrader::execution_projection {
+
+std::string counter_parent_binding_v1(const CounterAccountV1& account,
+    const CounterStrategyDirectoryV1& directory,const CounterParentAllocationV1& parents) {
+  if (runtime::HotPathIoScopeV1::active() ||
+      account.trading_day!=directory.range().scope.trading_day) return {};
+  // The byte strings are untrusted lengths. Preserve every leading zero
+  // and whitespace character and never join variable keys with delimiters.
+  std::string receipt="CPB1";
+  const auto field=[&](const std::string& bytes) {
+    const std::uint64_t n=bytes.size();
+    for (int shift=56;shift>=0;shift-=8)
+      receipt.push_back(static_cast<char>((n>>shift)&255));
+    receipt.append(bytes);
+  };
+  for (const auto* name:{&account.broker,&account.investor,&account.unit,&account.exchange,
+                         &account.instrument,&account.cash_account,&account.currency,
+                         &account.business}) field(*name);
+  field(directory.binding());
+  field(parents.binding());
+  return receipt;
+}
+
 namespace {
 using Word=std::uint64_t;
 using Fact=MemoryRouteFactV1;
@@ -31,12 +53,12 @@ struct IssuedReference {
   Word ref;
   const Source* source;
   CounterRequestV1 decode(const CounterReferenceRangeV1& r,const Cancels& cancels,
-      std::span<const InMemoryExecutionSlotV1> layout) const {
+      std::span<const InMemoryExecutionSlotV1> layout,std::size_t rank) const {
     const auto offset=(ref-r.first_ref)/r.strategy_count;
-    const auto& slot=layout[offset%r.slots];
+    const auto& slot=layout[r.dense ? rank : offset%r.slots];
     const auto cancel=cancels.find(ref);
     return {{source->front,source->session,std::to_string(ref)},slot.event_id,slot.order_id,
-            slot.order_revision,slot.reservation_id,slot.plan_id,offset/r.slots+1,
+            slot.order_revision,slot.reservation_id,slot.plan_id,offset/r.stride()+1,
             cancel==cancels.end() ? 0 : cancel->second};
   }
 };
@@ -54,15 +76,15 @@ bool index_references(const CounterAuthorityV1& a,const CounterSnapshotV1& q,
         a.strategy_directory->binding()!=a.issued_strategy_binding ||
         (a.enumerated && !a.strategy_directory->session(a.enumerated->front,a.enumerated->session)))
       return false;
-  } else if (r.strategy_count!=1 || !a.issued_strategy_binding.empty()) return false;
+  } else if (r.dense || r.pooled || r.strategy_count!=1 || !a.issued_strategy_binding.empty()) return false;
   std::size_t matched=0;
   out.reserve(a.order_count);
   const auto add=[&](Word ref,const Source& s) {
     if (ref<r.first_ref || (a.strategy_directory &&
         !a.strategy_directory->session(s.front,s.session))) return false;
     const auto ordinal=(ref-r.first_ref)/r.strategy_count;
-    const auto quote=ordinal/r.slots+1;
-    if (quote>a.last_quote || ordinal%r.slots>=quote) return false;
+    const auto quote=ordinal/r.stride()+1;
+    if (quote>a.last_quote || ordinal%r.stride()>=quote) return false;
     if (const auto it=cancels.find(ref);it!=cancels.end()) {
       if (!it->second) return false;
       ++matched;
@@ -109,7 +131,19 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
   for (const auto* name:{&k.broker,&k.investor,&k.unit,&k.exchange,&k.instrument,
                          &k.cash_account,&k.currency,&k.business})
     if (!identifier(*name)) return false;
-  if (a.parent_orders!=0 || a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
+  if (a.strategy_directory && a.strategy_directory->range().pooled!=bool(a.parent_allocation))
+    return false;
+  if (a.parent_allocation) {
+    if (!a.strategy_directory || a.parent_orders!=a.parent_allocation->parent_count() ||
+        a.issued_parent_binding.empty() ||
+        !a.parent_allocation->fits(*a.strategy_directory,a.strategy.lots) ||
+        a.issued_parent_binding!=counter_parent_binding_v1(k,*a.strategy_directory,*a.parent_allocation))
+      return false;
+    if (a.parent_fills && (a.parent_fills->fills.empty() || a.parent_fills->cut!=a.cut ||
+        a.parent_fills->parent_binding!=a.issued_parent_binding)) return false;
+  } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills)
+    return false;
+  if (a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
       q.login!=a.login || a.login.broker!=k.broker || a.login.trading_day!=k.trading_day ||
       !a.login.front || !a.login.session || !identifier(a.login.maximum_ref,12)) return false;
   if (!a.old_sender_isolated || !a.exclusive || !a.zero_opening || !a.final_cut ||
@@ -208,7 +242,7 @@ struct Projection {
     std::size_t denials=0;
     CounterRequestV1 decoded;
     for (std::size_t i=0;i<a.order_count;++i) {
-      if (range) decoded=refs[i].decode(*range,*cancels,layout);
+      if (range) decoded=refs[i].decode(*range,*cancels,layout,i);
       const auto& r=range ? decoded : (sorted.empty() ? a.requests[i] : *sorted[i]);
       const auto found=by_client.find(&r.client);
       if (found==by_client.end()) return Result::Incomplete;
@@ -528,6 +562,12 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
   if (!covered(a,q)) return Result::Incomplete;
+  // A restored split confirms a historical allocation. Resuming the parent
+  // requires live execution state and separate authority outside this adapter.
+  if (a.parent_allocation && gateway) return Result::Unavailable;
+  session.dense=a.strategy_directory && a.strategy_directory->range().dense;
+  if (session.dense && session.undersized_order) return Result::ScopeMismatch;
+  session.query_only=!gateway && a.strategy_directory;
   if (local && !local->healthy()) return Result::PrefixConflict;
   if (a.minimum_local_delivery && (!local || local->facts().size()<*a.minimum_local_delivery))
     return Result::PrefixConflict;
@@ -544,6 +584,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
   account_=a.account;
   if (a.strategy_directory) {
+    std::vector<Allocation::Order> children;
+    if (a.parent_allocation) children.reserve(model.routes.size());
     // Recompute the exact client number from the verified plan and the
     // externally echoed lane. Never infer a strategy from the economics.
     for (const auto& route:model.routes) {
@@ -553,9 +595,19 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       const auto& d=*a.strategy_directory;
       const auto strategy=d.lookup(key.front,key.session,ref);
       const auto index=(ref-d.range().first_ref)%d.range().strategy_count;
+      const auto slot=route.submit.plan.order_id-d.range().first_order;
       if (!strategy || d.reference(route.submit,index,*strategy)!=ref ||
-          !assignments_.emplace(key,Assignment{row.order_sys_id,*strategy}).second)
+          !assignments_.emplace(key,Assignment{row.order_sys_id,*strategy,slot}).second)
         return Result::StateMismatch;
+      if (a.parent_allocation)
+        children.push_back({slot,*strategy,row.lots,row.filled,row.working,row.status,
+                            key.order_ref,row.order_sys_id});
+    }
+    if (a.parent_allocation) {
+      parents_=a.parent_allocation;
+      projection_=a.parent_fills ? parents_->project(children,q.trades,a.parent_fills->fills)
+                                 : parents_->project(children,q.trades);
+      if (!projection_) return Result::StateMismatch;
     }
   }
   for (const auto& f:counter.facts()) if (f.kind==Kind::Fill) {
@@ -594,6 +646,18 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     if (!sender_ || sender_->scope_!=a.scope ||
         (a.strategy_directory && !a.strategy_directory->session(a.login.front,a.login.session)))
       return Result::ScopeMismatch;
+    if (a.strategy_directory) {
+      // The same-session login watermark cannot prove coverage. A number
+      // already in the next interval does, however, forbid reusing it.
+      const auto& r=a.strategy_directory->range();
+      Word high=0;
+      for (const char c:a.login.maximum_ref) {
+        if (c<'0' || c>'9') return Result::ScopeMismatch;
+        high=10*high+(c-'0');
+      }
+      if (high>=r.first_ref+a.last_quote*r.stride()*r.strategy_count)
+        return Result::ScopeMismatch;
+    }
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
     const auto prior=sender_->current_;
@@ -651,10 +715,38 @@ InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& ow
   return Status::ReconcileRequired;
 }
 
+const CounterParentAllocationV1::State* CounterRecoveryV1::parent_state(
+    const CounterAccountV1& account,Word id) const noexcept {
+  if (!ready_.load() || !projection_ || account!=account_) return nullptr;
+  const auto it=projection_->parents.find(id);
+  return it==projection_->parents.end() ? nullptr : &it->second;
+}
+
+std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_order(
+    const CounterAccountV1& account,const CounterClientKeyV1& client,
+    const std::string& order_sys_id) const noexcept {
+  if (!ready_.load() || !projection_ || account!=account_) return {};
+  const auto it=assignments_.find(client);
+  if (it==assignments_.end() || it->second.venue!=order_sys_id) return {};
+  const auto* child=parents_->child(it->second.slot);
+  if (!child) return {};
+  return child->shares;
+}
+
+std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_trade(
+    const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
+  if (!ready_.load() || !projection_ || account!=account_) return {};
+  const auto it=fills_.find(trade.trade_id);
+  if (it==fills_.end() || it->second.trade!=trade) return {};
+  const auto found=projection_->trades.find(trade.trade_id);
+  if (found==projection_->trades.end()) return {};
+  return found->second;
+}
+
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
     const CounterAccountV1& account,const CounterClientKeyV1& client,
     const std::string& order_sys_id) const noexcept {
-  if (!ready_.load() || account!=account_) return {};
+  if (!ready_.load() || projection_ || account!=account_) return {};
   const auto found=assignments_.find(client);
   if (found==assignments_.end() || found->second.venue!=order_sys_id) return {};
   return found->second.strategy;
@@ -662,7 +754,7 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
 
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || account!=account_) return {};
+  if (!ready_.load() || projection_ || account!=account_) return {};
   const auto found=fills_.find(trade.trade_id);
   if (found==fills_.end() || found->second.trade!=trade || !found->second.assignment) return {};
   return found->second.assignment->strategy;

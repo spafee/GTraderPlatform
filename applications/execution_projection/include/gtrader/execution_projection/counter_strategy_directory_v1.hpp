@@ -42,6 +42,7 @@ public:
   }
   // A canonical exact binding for the cold authority. No hash truncation.
   [[nodiscard]] std::string binding() const;
+  [[nodiscard]] bool contains(Entry entry) const noexcept;
   [[nodiscard]] bool accepts(const CounterStrategyInputV1& input) const noexcept {
     return input.index<entries_.size() && entries_[input.index]==input.instance;
   }
@@ -50,7 +51,8 @@ public:
   [[nodiscard]] std::optional<Word> reference(const MemoryRouteFactV1& order,
       std::size_t index,Entry expected) const noexcept;
   // The gateway transmits the frozen reference, never a second strategy choice.
-  [[nodiscard]] bool matches(const MemoryRouteFactV1& command,Word ref) const noexcept;
+  [[nodiscard]] bool matches(const MemoryRouteFactV1& command,Word ref,
+      const CounterParentAllocationV1* parents=nullptr) const noexcept;
   [[nodiscard]] std::optional<Entry> lookup(Word front,Word session,Word ref) const noexcept;
 };
 

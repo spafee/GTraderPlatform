@@ -60,7 +60,7 @@ private:
   friend class LeasedCounterV1;
   // Optional preallocated external reference belongs to this same turn.
   [[nodiscard]] CounterDispatchV1 dispatch(const Channel&,Word,const MemoryScopeV1&,
-      const MemoryRouteFactV1&,Word* recorded,Word reference) noexcept;
+      const MemoryRouteFactV1&,Word* recorded,Word reference,bool dense=false) noexcept;
   struct Turn;
   SimulatedCounterV1 venue_;
   SimulatedCounterV1::ReportWindow window_;

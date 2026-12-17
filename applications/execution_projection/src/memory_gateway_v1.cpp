@@ -1,6 +1,6 @@
 #include "memory_gateway_v1.hpp"
 
-#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 namespace gtrader::execution_projection {
@@ -17,7 +17,7 @@ bool valid_range(const CounterReferenceRangeV1& r) noexcept {
   // this block before multiplying. No alias from narrowing or wrapping.
   if (!r.config_version || !r.revision || !r.slots || !r.max_quote ||
       r.first_ref<100000000000ULL || r.first_ref>=1000000000000ULL ||
-      !r.strategy_count || r.max_quote>(1000000000000ULL-r.first_ref)/r.slots/r.strategy_count) return false;
+      !r.strategy_count || r.max_quote>(1000000000000ULL-r.first_ref)/r.stride()/r.strategy_count) return false;
   for (auto start:{r.first_event,r.first_order,r.first_plan,r.first_reservation})
     if (!start || r.slots-1>UINT64_MAX-start) return false;
   return true;
@@ -39,7 +39,7 @@ bool CounterReferenceRangeV1::matches(const MemoryScopeV1& expected,Word version
 
 std::optional<std::uint64_t> CounterReferenceRangeV1::reference(
     const MemoryRouteFactV1& submit) const noexcept {
-  if (strategy_count!=1) return {};
+  if (strategy_count!=1 || dense || pooled) return {};
   return encode(submit,0);
 }
 
@@ -53,18 +53,22 @@ std::optional<std::uint64_t> CounterReferenceRangeV1::encode(
   if (index>=slots || index>=submit.quote_sequence || submit.event_id!=first_event+index ||
       p.plan_id!=first_plan+index || p.order_revision!=revision ||
       p.reservation_id!=first_reservation+index) return {};
-  return first_ref+((submit.quote_sequence-1)*slots+index)*strategy_count+lane;
+  if (dense && p.risk_token!=index+1) return {};
+  const auto ordinal=dense ? submit.quote_sequence-1 : (submit.quote_sequence-1)*slots+index;
+  return first_ref+ordinal*strategy_count+lane;
 }
 
 MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue,
-    std::shared_ptr<const CounterStrategyDirectoryV1> directory) {
-  return connect_gateway(venue,nullptr,std::move(directory));
+    std::shared_ptr<const CounterStrategyDirectoryV1> directory,
+    std::shared_ptr<const CounterParentAllocationV1> parents) {
+  return connect_gateway(venue,nullptr,std::move(directory),{},std::move(parents));
 }
 
 MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
     SimulatedCounterV1& venue,const SimulatedCounterV1* claimed,
     std::shared_ptr<const CounterStrategyDirectoryV1> directory,
-    std::vector<std::uint64_t> references) {
+    std::vector<std::uint64_t> references,
+    std::shared_ptr<const CounterParentAllocationV1> parents) {
   using State=SimulatedCounterV1::State;
   if (runtime::HotPathIoScopeV1::active() || !on_owner_thread() || !healthy() ||
       !session_ || session_->gateway || session_->isolated ||
@@ -80,11 +84,16 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
       venue.facts_.size()<slots_.size()*(session_->strategy.lots+4)) return {};
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
+  if (directory && directory->range().pooled!=bool(parents)) return {};
+  if (parents && (!directory || claimed || !parents->fits(*directory,session_->strategy.lots)))
+    return {};
   if (directory) {
-    if (!directory->range().matches(session_->scope,session_->config_version,
+    if ((directory->range().dense && session_->undersized_order) ||
+        !directory->range().matches(session_->scope,session_->config_version,
                                     session_->strategy.max_sequence,slots_)) return {};
     if (!claimed) references.resize(slots_.size());
     if (references.size()!=slots_.size()) return {};
+    link->parents=std::move(parents);
     link->directory=std::move(directory);
     link->references=std::move(references);
   }
@@ -113,6 +122,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
       link->recovered_facts=venue.fact_count_;
       link->published.store(session_->report_count,std::memory_order_release);
     }
+    session_->dense=link->directory && link->directory->range().dense;
     link->facts=venue.storage_;
     venue.gateway_=link;
     session_->gateway=std::move(link);
@@ -174,8 +184,15 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
     const CounterStrategyInputV1* input) noexcept {
   request={};
   if (!on_owner_thread()) return Status::WrongThread;
+  if (session_ && session_->query_only) return Status::Unavailable;
   const auto execute=[&] {
-    return quote ? decide(*quote,now_or_plan,&request) : cancel(now_or_plan,id,request);
+    if (!quote) return cancel(now_or_plan,id,request);
+    // Check the next child only for a new trading decision. A quiet or
+    // repeated quote must not require a new parent or consume its slot.
+    const auto* link=session_ ? session_->gateway.get() : nullptr;
+    const bool allowed=!link || !link->parents ||
+        (input && link->parents->allows(next_slot_,input->instance,session_->strategy.lots));
+    return decide(*quote,now_or_plan,&request,allowed);
   };
   if (!session_ || !session_->gateway) return input ? Status::Unavailable : execute();
 

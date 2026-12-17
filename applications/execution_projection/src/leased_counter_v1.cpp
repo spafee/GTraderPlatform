@@ -34,7 +34,10 @@ std::string binding(const LeasedCounterConfigV1& config) {
     if (!field) return {};
     for (int shift=56;shift>=0;shift-=8) key.push_back(static_cast<char>(field>>shift));
   }
+  if (config.directory->range().pooled!=bool(config.parents) ||
+      (config.parents && !config.parents->fits(*config.directory))) return {};
   key.append(config.directory->binding());
+  if (config.parents) key.append(config.parents->binding());
   return key;
 }
 } // namespace
@@ -48,7 +51,7 @@ std::optional<LeasedCounterV1::Anchor> LeasedCounterV1::provision(
 LeasedCounterV1::LeasedCounterV1(const LeasedCounterConfigV1& config,Anchor id,
                                  std::size_t orders,std::size_t facts)
     :path_(config.path),anchor_(id),deployment_id_(config.deployment_id),binding_(binding(config)),
-     directory_(config.directory),references_(directory_ ? directory_->range().slots : 0),
+     directory_(config.directory),parents_(config.parents),references_(directory_ ? directory_->range().slots : 0),
      controller_(std::this_thread::get_id()),generation_(local_generation()),
      end_(config.scope,config.max_lots,orders,facts) {}
 
@@ -113,9 +116,10 @@ CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
   runtime::HotPathIoScopeV1 hot;
   reference=0;
   if (!local() || !directory_) return CounterDispatchV1::Fenced;
-  if (!directory_->matches(command,original)) return CounterDispatchV1::Rejected;
+  if (!directory_->matches(command,original,parents_.get())) return CounterDispatchV1::Rejected;
   const auto slot=command.plan.order_id-directory_->range().first_order;
-  const auto result=end_.dispatch(channel,term,source,command,&references_[slot],original);
+  const auto result=end_.dispatch(channel,term,source,command,&references_[slot],
+                                  original,directory_->range().dense);
   if (result==CounterDispatchV1::Applied) reference=original;
   return result;
 }

@@ -164,6 +164,7 @@ Status InMemoryExecutionV1::try_report(const MemoryScopeV1& source,const Fact& f
       (s.gateway && !s.gateway->confirmed(f))) return isolate();
   if (f.source_sequence-2<s.report_count)
     return s.reports[f.source_sequence-2]==f ? Status::Replay : isolate();
+  if (s.query_only) return isolate();
   auto* route=s.find(f.plan.plan_id);
   if (!route || !route->credits()) return isolate();
   // A future sequence can only occupy its own unused preallocated entry.
@@ -209,7 +210,8 @@ bool InMemoryExecutionV1::replay_submit(const Fact& f) noexcept {
       p.side!=s.strategy.side || p.lots!=s.strategy.lots ||
       p.limit_price_ticks!=s.strategy.threshold_ticks) return false;
   const auto index=s.plan_slots.find({p.plan_id});
-  if (!index || *index<next_slot_ || *index>=f.quote_sequence) return false;
+  if (!index || *index<next_slot_ || *index>=f.quote_sequence ||
+      (s.dense && *index!=next_slot_)) return false;
   next_slot_=*index;
   const auto& slot=slots_[next_slot_];
   if (slot.event_id!=f.event_id || slot.order_id!=p.order_id ||
@@ -217,7 +219,8 @@ bool InMemoryExecutionV1::replay_submit(const Fact& f) noexcept {
     return false;
   const contracts::ExecutionIntentV1 intent{p.intent_id,p.tenant_id,p.account_id,
       s.strategy.book,p.venue_id,p.instrument_id,p.side,p.limit_price_ticks,p.lots,0};
-  const auto prepared=state_.prepare_causal({slot.risk_command_id,slot.oms_command_id,
+  const auto prepared=state_.prepare_causal({s.dense ? p.intent_id : slot.risk_command_id,
+      s.dense ? p.intent_id : slot.oms_command_id,
       intent,p.order_id,p.order_revision,p.reservation_id});
   if (prepared.status()!=trading_sim::RiskOmsStatusV1::Ready ||
       prepared.prospective_token()!=p.risk_token ||
@@ -289,6 +292,9 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
     return Recovery::Unavailable;
   auto& s=*session_;
   if (!counter.fenced()) return Recovery::Incomplete;
+  // Private events carry no strategy/parent assignment. A directory-backed
+  // source must return through the independent query and allocation checks.
+  if (counter.gateway_ && counter.gateway_->directory) return Recovery::Unavailable;
   if (counter.scope()!=s.scope || counter.max_lots()!=s.maximum)
     return Recovery::ScopeMismatch;
   const auto all=counter.facts();
@@ -348,7 +354,9 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   }
   // An unobserved quote can have consumed one rejected local candidate.
   // Retire those identifiers even if the counter has no matching order.
-  next_slot_=std::min<Word>(slots_.size(),s.quote_base);
+  // In STR2 every external slot is covered by exactly one proven submit.
+  // The quote barrier retires all unseen local receipt identities.
+  if (!s.dense) next_slot_=std::min<Word>(slots_.size(),s.quote_base);
   try {
     s.prefix.assign(prefix.begin(),prefix.end());
   } catch (const std::bad_alloc&) {

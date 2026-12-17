@@ -1,5 +1,7 @@
-#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
+#include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <algorithm>
 
 namespace gtrader::execution_projection {
 using Directory=CounterStrategyDirectoryV1;
@@ -24,9 +26,15 @@ std::shared_ptr<const Directory> Directory::make(const CounterReferenceRangeV1& 
   return std::shared_ptr<const Directory>(new const Directory(range,front,session,entries));
 }
 
+bool Directory::contains(Entry entry) const noexcept {
+  const auto it=std::ranges::lower_bound(entries_,entry.instance,{},&Entry::instance);
+  return it!=entries_.end() && *it==entry;
+}
+
 std::string Directory::binding() const {
   if (runtime::HotPathIoScopeV1::active()) return {};
-  std::string bytes="STR1";
+  std::string bytes=range_.pooled ? (range_.dense ? "STP2" : "STP1") :
+                                     (range_.dense ? "STR2" : "STR1");
   const auto put=[&](Word x) {
     for (int n=56;n>=0;n-=8) bytes.push_back(static_cast<char>((x>>n)&255));
   };
@@ -55,10 +63,13 @@ std::optional<std::uint64_t> Directory::reference(const MemoryRouteFactV1& order
   return range_.encode(order,index);
 }
 
-bool Directory::matches(const MemoryRouteFactV1& command,Word ref) const noexcept {
-  if (ref<range_.first_ref) return false;
+bool Directory::matches(const MemoryRouteFactV1& command,Word ref,
+    const CounterParentAllocationV1* parents) const noexcept {
+  if (ref<range_.first_ref || range_.pooled!=bool(parents)) return false;
   const auto index=(ref-range_.first_ref)%range_.strategy_count;
-  return reference(command,index,entries_[index])==ref;
+  return reference(command,index,entries_[index])==ref &&
+      (!parents || parents->allows(command.plan.order_id-range_.first_order,entries_[index],
+                                   command.plan.lots));
 }
 
 std::optional<CounterStrategyInstanceV1> Directory::lookup(
@@ -66,8 +77,9 @@ std::optional<CounterStrategyInstanceV1> Directory::lookup(
   if (!session(front,session_id) || ref<range_.first_ref) return {};
   const auto delta=ref-range_.first_ref;
   const auto ordinal=delta/range_.strategy_count;
-  const auto quote=ordinal/range_.slots;
-  if (quote>=range_.max_quote || ordinal%range_.slots>quote) return {};
+  const auto stride=range_.stride();
+  const auto quote=ordinal/stride;
+  if (quote>=range_.max_quote || ordinal%stride>quote) return {};
   return entries_[delta%range_.strategy_count];
 }
 } // namespace gtrader::execution_projection
