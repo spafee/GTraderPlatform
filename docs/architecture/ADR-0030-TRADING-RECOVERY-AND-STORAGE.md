@@ -1,6 +1,6 @@
 # ADR 0030 · 交易、恢复与存储的最小依赖
 
-2026-12-16 · [#337](https://github.com/spafee/GTraderPlatform/issues/337) 离线实现与约束。沿用 [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md) 的故障域、单故障核心事实 RPO 0 和接单 RTO 10 秒目标。当前没有跨机验收结果，不授权生产切换。
+2026-12-16 · [#337](https://github.com/spafee/GTraderPlatform/issues/337) 离线实现与约束。沿用 [ADR 0026](ADR-0026-STORAGE-AND-EXECUTION-CORRECTNESS.md) 的故障域、单故障核心事实 RPO 0 和接单 RTO 10 秒目标。[双机冷启动](../verification/2026-12-17-cold-takeover/README.md)只验证交易进程故障。整机故障、独立断权和生产切换仍未验收。
 
 ## 1. 把历史查验移出热链路
 
