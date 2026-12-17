@@ -64,7 +64,8 @@ class InMemoryQuoteEvaluatorV1 {
   static_assert(sizeof(Seen)==56);
   StrategyIntentConfigV1 config_;
   contracts::MarketReferenceV1 reference_;
-  bool valid_{},locked_{},preallocated_{};
+  bool valid_{},locked_{};
+  std::size_t history_limit_{}; // Zero only for a dynamically growing evaluator.
   QuoteDecisionReasonV1 invalid_reason_{QuoteDecisionReasonV1::None};
   std::vector<Seen> seen_;
 
@@ -73,7 +74,12 @@ public:
                            contracts::MarketReferenceV1 reference);
   // Call before the first evaluation for a fixed-capacity quote stream.
   // Existing journal users retain their incremental history allocation.
-  [[nodiscard]] bool preallocate_history() noexcept;
+  // An explicit budget bounds this process's replay evidence. It does not
+  // alter the global quote/intent range in the signed configuration.
+  [[nodiscard]] bool preallocate_history(std::optional<std::size_t> budget={}) noexcept;
+  [[nodiscard]] std::uint64_t history_limit() const noexcept {
+    return history_limit_ ? history_limit_ : config_.max_sequence;
+  }
   [[nodiscard]] const contracts::MarketReferenceV1& reference() const noexcept {
     return reference_;
   }

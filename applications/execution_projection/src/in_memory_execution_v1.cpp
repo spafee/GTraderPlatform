@@ -35,7 +35,8 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
       initial_source.producer_id!=stream.producer_id ||
       initial_source.producer_sequence!=1 ||
       strategy.source.tenant!=scope.tenant_id || strategy.account!=scope.account_id ||
-      strategy.instrument!=scope.instrument_id || !evaluator_.preallocate_history() ||
+      strategy.instrument!=scope.instrument_id ||
+      !evaluator_.preallocate_history(protection ? protection->quote_capacity : std::nullopt) ||
       !state_.preload_limit(scope,max_lots)) return;
   if (protection) {
     if (!contracts::TradingDayV1{1,1,protection->trading_day}.valid() ||
@@ -94,6 +95,13 @@ InMemoryExecutionV1::InMemoryExecutionV1(risk::QuantityRiskScopeV1 scope,
   healthy_.store(true,std::memory_order_release);
 }
 
+std::optional<std::uint64_t> InMemoryExecutionV1::remaining_quote_capacity() const noexcept {
+  if (!on_owner_thread() || !healthy() || !session_ || !session_->running) return {};
+  const auto limit=std::min(evaluator_.history_limit(),
+                            session_->strategy.max_sequence-session_->quote_base);
+  return limit-evaluator_.seen_count();
+}
+
 InMemoryExecutionStatusV1 InMemoryExecutionV1::try_quote(
     const strategy_sim::NormalizedTopOfBookV1& quote,
     std::uint64_t evaluation_time_ns) noexcept {
@@ -129,6 +137,10 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   if (next && (next_slot_==slots_.size() ||
                (dense && state_.risk_command_index_.size()>=state_.receipts_.size())))
     return Status::SlotsExhausted;
+  // Only the next contiguous observation needs a new replay slot. Do not
+  // overwrite old evidence, advance the feed watermark or reserve credits.
+  if (next && session_ && evaluator_.seen_count()>=evaluator_.history_limit())
+    return Status::QuoteCapacity;
   // All three times use the simulation clock. A fresh delivery can carry
   // an old book. Only new observations expire, never an exact replay.
   if (session_ && next &&

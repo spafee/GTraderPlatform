@@ -294,7 +294,13 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   if (!counter.fenced()) return Recovery::Incomplete;
   // Private events carry no strategy/parent assignment. A directory-backed
   // source must return through the independent query and allocation checks.
-  if (counter.gateway_ && counter.gateway_->directory) return Recovery::Unavailable;
+  if (const auto* prior=counter.gateway_.get()) {
+    if (prior->directory) return Recovery::Unavailable;
+    // Closing the receiver seals both lower bounds. A private stream of
+    // orders cannot reveal quiet quotes or locally rejected candidates.
+    if (last_quote<prior->last_quote || barrier<prior->quote_barrier)
+      return Recovery::Incomplete;
+  }
   if (counter.scope()!=s.scope || counter.max_lots()!=s.maximum)
     return Recovery::ScopeMismatch;
   const auto all=counter.facts();

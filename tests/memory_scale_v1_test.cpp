@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -37,13 +38,20 @@ Word elapsed(Clock::time_point a,Clock::time_point b) {
 
 // The only waits are in the test driver between calls. The round trip includes
 // this coordination, individual stage times do not. No sidecar is scheduled.
-void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false) {
+void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false,
+              Word ceiling=0) {
   test::MemoryFixture f;
   const Word lots=tail ? 2 : 1;
   const auto quiet=tail ? tail-count : 0;
   const auto limit=count*lots;
   f.strategy.lots=lots;
   f.strategy.max_sequence=tail ? tail : count+1;
+  std::optional<std::size_t> budget;
+  if (ceiling) {
+    assert(tail && tail<ceiling);
+    f.strategy.max_sequence=ceiling;
+    budget=tail;
+  }
   std::vector<oms::Order> orders(count);
   std::vector<InMemoryExecutionSlotV1> slots(count);
   std::vector<Sample> times(count);
@@ -53,7 +61,7 @@ void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false)
   }
   test::count_owner_allocations=true;
   InMemoryExecutionV1 owner(f.scope,limit,f.stream,31,f.initial,orders,slots,count*2+5,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5});
+      f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5,budget});
   SimulatedCounterV1 empty(scope,limit,1,1),venue(scope,limit,count,count*(lots+4));
   assert(empty.fence_and_close({0,0,1,0,{1,10,7,99,20241128,31,90,7,42}}));
   assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
@@ -64,8 +72,8 @@ void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false)
   constexpr Word base=100000000000ULL;
   if (tail) {
     for (Word k=0;k<roster.size();++k) roster[k]={11,101+k,4};
-    CounterReferenceRangeV1 r{scope,5,base,count,tail,301,902,1,802,86,roster.size()};
-    if (tail==1000000) assert(!r.matches(scope,5,tail,slots));
+    CounterReferenceRangeV1 r{scope,5,base,count,f.strategy.max_sequence,301,902,1,802,86,roster.size()};
+    if (tail==1000000 || ceiling) assert(!r.matches(scope,5,f.strategy.max_sequence,slots));
     r.dense=true;
     r.pooled=pooled;
     directory=CounterStrategyDirectoryV1::make(r,3,7,roster,slots);
@@ -80,6 +88,7 @@ void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false)
   const CounterStrategyInputV1 source{roster.size()-1,roster.back()};
   const auto permit=owner.bind_gateway(venue,directory,parents);
   assert(permit);
+  if (tail) assert(owner.remaining_quote_capacity()==tail);
   test::count_owner_allocations=false;
   const auto setup_bytes=test::owner_allocated_bytes;
   test::owner_allocations=test::owner_deallocations=0;
@@ -95,6 +104,7 @@ void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false)
   }
   test::count_owner_allocations=false;
   assert(!owner.pending() && !owner.completed_commands());
+  if (tail) assert(owner.remaining_quote_capacity()==count);
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     test::count_owner_allocations=true;
@@ -139,6 +149,7 @@ void exercise(std::size_t count,std::size_t width,Word tail=0,bool pooled=false)
   test::count_owner_allocations=false;
   assert(!test::owner_allocations && !test::owner_deallocations);
   receiver.join();
+  if (tail) assert(owner.remaining_quote_capacity()==0);
   assert(owner.retire_gateway() && !owner.reserved_lots().value() &&
          venue.position_lots()==owner.position_lots() && !venue.reserved_lots() &&
          venue.facts().size()==count*2 && owner.pending()==count*2 && owner.healthy());
@@ -184,5 +195,9 @@ int main(int argc,char** argv) {
     exercise(16384,2048,1000000,true);
   else if (argc==2 && std::string_view(argv[1])=="--pooled")
     exercise(1024,128,4096,true);
+  else if (argc==2 && std::string_view(argv[1])=="--bounded")
+    exercise(1024,128,4096,true,9000000000ULL);
+  else if (argc==2 && std::string_view(argv[1])=="--bounded-million")
+    exercise(16384,2048,1000000,true,9000000000ULL);
   else return 2;
 }

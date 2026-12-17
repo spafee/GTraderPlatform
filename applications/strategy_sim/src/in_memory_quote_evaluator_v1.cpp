@@ -64,18 +64,20 @@ InMemoryQuoteEvaluatorV1::InMemoryQuoteEvaluatorV1(
   valid_=invalid_reason_==QuoteDecisionReasonV1::None;
 }
 
-bool InMemoryQuoteEvaluatorV1::preallocate_history() noexcept {
-  if (!healthy() || !seen_.empty() || config_.max_sequence>seen_.max_size()) {
+bool InMemoryQuoteEvaluatorV1::preallocate_history(std::optional<std::size_t> budget) noexcept {
+  const auto limit=budget ? *budget : config_.max_sequence;
+  if (!healthy() || !seen_.empty() || !limit || limit>config_.max_sequence ||
+      limit>seen_.max_size()) {
     locked_=true;
     return false;
   }
   try {
-    seen_.reserve(static_cast<std::size_t>(config_.max_sequence));
+    seen_.reserve(static_cast<std::size_t>(limit));
   } catch (const std::bad_alloc&) {
     locked_=true;
     return false;
   }
-  preallocated_=true;
+  history_limit_=static_cast<std::size_t>(limit);
   return true;
 }
 
@@ -137,7 +139,7 @@ QuoteDecisionV1 InMemoryQuoteEvaluatorV1::evaluate(
   const auto result=decide();
   // Copying an evaluator can shrink vector capacity. Preserve the fixed
   // memory contract even for such copies instead of growing on demand.
-  if (preallocated_ && seen_.size()==seen_.capacity())
+  if (history_limit_ && (seen_.size()>=history_limit_ || seen_.size()==seen_.capacity()))
     return fail(QuoteDecisionReasonV1::RangeExceeded);
   seen_.push_back({book.exchange_time_ns,book.receive_time_ns,book.bid_ticks,book.ask_ticks,
                    book.bid_lots,book.ask_lots,book.trading_day.yyyymmdd});

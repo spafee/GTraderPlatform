@@ -186,11 +186,13 @@ void measured_stage(std::string_view begin,std::string_view end,Action action) {
   assert(!test::owner_allocations && !test::owner_deallocations);
 }
 
-void gateway_receives_before_first_sync(const std::filesystem::path& path) {
+void gateway_receives_before_first_sync(const std::filesystem::path& path,bool bounded) {
   test::MemoryFixture f;
   SimulatedCounterV1 initial(scope,12,3,16),venue(scope,12,64,512);
+  MemoryProtectionV1 protection{20241128,4,0,5};
+  if (bounded) protection.quote_capacity=2;
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,4,0,5});
+      f.strategy,f.reference,protection);
   const CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
   assert(range.matches(scope,5,f.strategy.max_sequence,f.slots));
   auto multi=range;
@@ -204,7 +206,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
   const auto parents=A::make(std::array{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}},
       std::array{A::Child{0,entries[1],{{101,2},{202,2}}},A::Child{1,entries[0],{{101,4}}}});
   assert(parents && parents->fits(*directory,4));
-  const LeasedCounterConfigV1 config{path.parent_path()/"receiver.gfe",scope,12,1,
+  const LeasedCounterConfigV1 config{path.string()+".gfe",scope,12,1,
                                      directory,parents};
   const auto anchor=LeasedCounterV1::provision(config);
   assert(anchor);
@@ -347,7 +349,9 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path) {
            events[3].plan.plan_id==87 && owner.throttled());
     assert(range.reference(events[3])==100000000065ULL);
     second_handoff=++tick;
-    assert(owner.try_route(f.quote(3),107,refused,{1,entries[1]})==Status::Backpressure && refused==Fact{});
+    assert(owner.remaining_quote_capacity()==(bounded ? 0U : 63U));
+    assert(owner.try_route(f.quote(3),107,refused,{1,entries[1]})==
+           (bounded ? Status::QuoteCapacity : Status::Backpressure) && refused==Fact{});
     assert(owner.try_cancel(86,91,events[4])==Status::CancelRequested);
     cancel_handoff=++tick;
     assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
@@ -391,6 +395,9 @@ int main() {
   char directory[]="/tmp/gtrader-reports-XXXXXX";
   assert(::mkdtemp(directory));
   drain_after_stall(std::filesystem::path(directory)/"reports.msf");
-  gateway_receives_before_first_sync(std::filesystem::path(directory)/"gateway.msf");
+  // Keep one marked gateway window per trace. Ordinary runs cover both limits.
+  if (!std::getenv("GTRADER_TRACE_HOT_PATH"))
+    gateway_receives_before_first_sync(std::filesystem::path(directory)/"legacy.msf",false);
+  gateway_receives_before_first_sync(std::filesystem::path(directory)/"gateway.msf",true);
   std::filesystem::remove_all(directory);
 }

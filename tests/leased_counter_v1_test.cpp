@@ -86,6 +86,10 @@ void binding(Config config) {
   deny(config,{id.device,id.inode+1});
   End first(config,id,2,16),second(config,id,2,16);
   const auto cut=first.cut().value();
+  bool attempted=false;
+  assert(!first.activate(cut,0,1,config.directory->range().max_quote+1,
+                         [&](int) { attempted=true; return 0; }));
+  assert(!attempted && first.cut()==cut);
   assert(!second.activate(cut,0,1,0));
   {
     runtime::HotPathIoScopeV1 hot;

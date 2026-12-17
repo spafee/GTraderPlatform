@@ -26,7 +26,8 @@ struct CounterStrategyInputV1;
 
 enum class InMemoryExecutionStatusV1 : std::uint8_t {
   MemoryApplied,NoSignal,Replay,Backpressure,SlotsExhausted,WrongThread,Faulted,RiskRejected,
-  HandedOff,ReportApplied,ReportBuffered,CancelRequested,ReconcileRequired,SidecarFault,Unavailable
+  HandedOff,ReportApplied,ReportBuffered,CancelRequested,ReconcileRequired,SidecarFault,Unavailable,
+  QuoteCapacity
 };
 
 enum class MemoryRecoveryV1 : std::uint8_t {
@@ -40,6 +41,9 @@ struct MemoryProtectionV1 {
   std::size_t high_water{},low_water{};
   // Zero is reserved for legacy simulations without account-query recovery.
   std::uint64_t config_version{};
+  // Cold resource budget for this owner. Omit to preallocate the original
+  // full range. A smaller value requires a verified handoff before reuse.
+  std::optional<std::size_t> quote_capacity{};
 };
 
 // Preassigned identifiers only. The next strategy candidate consumes one
@@ -170,6 +174,9 @@ public:
     if (!session_) return results_.pending();
     return session_->running ? session_->backlog.pending() : 0;
   }
+  // Replay slots still usable in this generation, bounded by the remaining
+  // global quote range. Does not grant permission to send or resume.
+  [[nodiscard]] std::optional<std::uint64_t> remaining_quote_capacity() const noexcept;
   // Only the constructing thread may evaluate quotes. Backpressure leaves
   // the new quote unseen, so a retry must pass the current evaluation time.
   [[nodiscard]] InMemoryExecutionStatusV1 try_quote(

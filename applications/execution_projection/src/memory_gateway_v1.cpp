@@ -117,11 +117,12 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
           link->report_slots[fact.source_sequence-2]=venue.fact_count_-1;
       }
       link->query_bound=true;
-      link->last_quote=session_->quote_base;
-      link->quote_barrier=session_->quote_barrier;
       link->recovered_facts=venue.fact_count_;
       link->published.store(session_->report_count,std::memory_order_release);
     }
+    // An empty account can already have a nonzero feed/time barrier.
+    link->last_quote=session_->quote_base;
+    link->quote_barrier=session_->quote_barrier;
     session_->dense=link->directory && link->directory->range().dense;
     link->facts=venue.storage_;
     venue.gateway_=link;

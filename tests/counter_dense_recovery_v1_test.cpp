@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <array>
 #include <cassert>
+#include <optional>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -69,9 +70,9 @@ void reference_limits_and_layout_identity() {
 struct Fixture : test::MemoryFixture {
   Fixture() { strategy.max_sequence=range.max_quote; }
   auto directory() const { return Directory::make(range,3,7,entries,slots); }
-  auto owner() const {
+  auto owner(std::optional<std::size_t> budget={}) const {
     return InMemoryExecutionV1(this->scope,4,stream,31,initial,orders,slots,32,
-        strategy,reference,MemoryProtectionV1{20241128,0,0,73});
+        strategy,reference,MemoryProtectionV1{20241128,0,0,73,budget});
   }
 };
 
@@ -119,6 +120,48 @@ void private_stream_cannot_strip_directory(bool dense,bool pooled) {
     assert(next.try_route(f.quote(2),106,out)==Status::ReconcileRequired && out==Fact{});
     assert(next.try_cancel(86,991,out)==Status::Unavailable && out==Fact{});
     assert(result==Recovery::Unavailable && !next.pending());
+  }
+  std::filesystem::remove_all(path);
+}
+
+// A quiet or locally denied quote is absent from the broker's orders.
+// Retiring a live receiver must not turn that into a fresh empty account.
+void preserve_private_watermarks(int scenario) {
+  Fixture f;
+  const Word limit=scenario==2 ? 1 : 4;
+  const auto instance=[&] {
+    return InMemoryExecutionV1(f.scope,limit,f.stream,31,f.initial,f.orders,f.slots,32,
+        f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,73,1});
+  };
+  SimulatedCounterV1 empty(scope,limit,1,1),venue(scope,limit,64,512);
+  auto owner=instance();
+  assert(empty.fence_and_close({0,0,1,0,account}) && owner.start_empty(empty,99)==Recovery::Ready);
+  assert(owner.bind_gateway(venue));
+  Fact out{};
+  const Word last=scenario ? 1 : 0,barrier=last ? 101 : 99;
+  if (last) {
+    auto q=f.quote(1);
+    if (scenario==1) q.ask_ticks=105;
+    assert(owner.try_route(q,105,out)==(scenario==1 ? Status::NoSignal : Status::RiskRejected));
+    assert(owner.try_route(f.quote(2),106,out)==Status::QuoteCapacity);
+  }
+  assert(owner.retire_gateway() && !owner.pending());
+  assert(venue.fence_and_close({0,0,1,0,account}));
+  auto next=instance();
+  assert(next.start_empty(venue,last ? barrier : barrier-1)==Recovery::Incomplete);
+  char path[]="/tmp/gtrader-watermark-XXXXXX";
+  assert(::mkdtemp(path));
+  {
+    MemorySidecarV1 sidecar(std::filesystem::path(path)/"empty",scope,MemorySidecarOpenModeV1::CreateNew);
+    assert(sidecar.restore_owner(next,venue,barrier-1,last)==Recovery::Incomplete);
+    assert(!next.remaining_quote_capacity() && next.healthy());
+    assert(sidecar.restore_owner(next,venue,barrier,last)==Recovery::Ready);
+    assert(next.remaining_quote_capacity()==1);
+    if (last) assert(next.try_route(f.quote(1),105,out)==Status::Unavailable);
+    auto quiet=f.quote(last+1);
+    quiet.ask_ticks=105;
+    assert(next.try_route(quiet,105+last,out)==Status::NoSignal);
+    assert(next.remaining_quote_capacity()==0);
   }
   std::filesystem::remove_all(path);
 }
@@ -360,6 +403,101 @@ void retain_external_rejection(bool enumerate) {
   assert(owner.retire_gateway());
 }
 
+// A large issued range does not require a replay vector for every potential
+// number. At the very end the issued limit wins over unused local capacity.
+void final_issued_reference() {
+  Cut f(true);
+  constexpr Word ceiling=9000000000ULL;
+  auto r=range;
+  r.max_quote=f.a.strategy.max_sequence=f.strategy.max_sequence=ceiling;
+  std::array<Entry,100> roster{};
+  roster[0]=alpha.instance;
+  roster[1]=beta.instance;
+  for (Word k=2;k<roster.size();++k) roster[k]={11,202+k,4};
+  r.strategy_count=roster.size();
+  f.a.enumerated->range=r;
+  f.a.strategy_directory=Directory::make(r,3,7,roster,f.slots);
+  assert(f.a.strategy_directory);
+  f.a.issued_strategy_binding=f.a.strategy_directory->binding();
+  f.a.last_quote=ceiling-2;
+  f.a.quote_barrier=100+f.a.last_quote;
+  auto& rejected=f.q.orders.front();
+  f.a.login.maximum_ref=f.q.login.maximum_ref=rejected.client.order_ref=std::to_string(base+300);
+  rejected.status=State::Rejected;
+  rejected.order_sys_id.clear();
+  rejected.working=0;
+  f.q.position->frozen_margin=0;
+  f.q.funds=CounterFundsV1{172,132,40,0,0,0,4};
+  auto owner=f.owner(8);
+  CounterSendFenceV1 sender(scope,42);
+  SimulatedCounterV1 venue(scope,4,64,512);
+  CounterRecoveryV1 claim(f.a,sender);
+  assert(claim.restore(owner,f.q,nullptr,&venue)==Recovery::Ready);
+  assert(owner.remaining_quote_capacity()==2);
+  assert(claim.strategy_for_order(f.q.account,rejected.client,"")==alpha.instance);
+  assert(claim.strategy_for_trade(f.q.account,f.q.trades.front())==beta.instance);
+  Fact sent{},none{};
+  auto quiet=f.quote(ceiling-1);
+  quiet.ask_ticks=105;
+  assert(owner.try_route(quiet,103+ceiling,none,beta)==Status::NoSignal);
+  assert(owner.remaining_quote_capacity()==1);
+  const CounterStrategyInputV1 last{99,roster.back()};
+  assert(owner.try_route(f.quote(ceiling),104+ceiling,sent,last)==Status::HandedOff);
+  assert(sent==submit(ceiling,2) && owner.remaining_quote_capacity()==0);
+  assert(owner.try_route(f.quote(ceiling),104+ceiling,none,last)==Status::Replay);
+  assert(owner.try_route(f.quote(ceiling+1),105+ceiling,none,last)==Status::Unavailable);
+  std::thread receiver([&] {
+    Fact got{};
+    Word ref{};
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    assert(venue.try_receive(got,&ref) && got==sent && ref==999999999999ULL);
+    assert(!venue.try_receive(got,&ref));
+  });
+  receiver.join();
+  assert(owner.retire_gateway());
+}
+
+// Quiet observations and local refusals do not appear in the broker's rows.
+// Changing the local budget must not allow either lower bound to move back.
+void change_budget_on_takeover(bool enumerate) {
+  Cut f(enumerate);
+  auto owner=f.owner(2);
+  CounterSendFenceV1 sender(scope,42);
+  SimulatedCounterV1 venue(scope,4,64,512);
+  CounterRecoveryV1 claim(f.a,sender);
+  assert(claim.restore(owner,f.q,nullptr,&venue)==Recovery::Ready);
+  Fact none{};
+  auto quiet=f.quote(71);
+  quiet.ask_ticks=105;
+  assert(owner.try_route(quiet,175,none,beta)==Status::NoSignal);
+  assert(owner.try_route(f.quote(72),176,none,beta)==Status::RiskRejected);
+  assert(owner.remaining_quote_capacity()==0);
+  assert(owner.try_route(f.quote(73),177,none,beta)==Status::QuoteCapacity);
+  assert(owner.try_route(f.quote(72),176,none,beta)==Status::Replay);
+  assert(owner.retire_gateway());
+  for (int attempt=0;attempt<3;++attempt) {
+    Cut next(!enumerate);
+    next.a.retired_epoch=43;
+    next.a.exclusive_epoch=44;
+    next.a.last_quote=72-(attempt==0);
+    next.a.quote_barrier=172-(attempt==1);
+    auto successor=next.owner(5);
+    SimulatedCounterV1 replacement(scope,4,64,512);
+    CounterRecoveryV1 regrant(next.a,sender);
+    const auto result=regrant.restore(successor,next.q,nullptr,&replacement);
+    if (attempt<2) {
+      assert(result!=Recovery::Ready && !regrant.receiver_permit());
+      continue;
+    }
+    assert(result==Recovery::Ready && successor.remaining_quote_capacity()==5);
+    assert(successor.try_route(next.quote(72),176,none,beta)==Status::Unavailable);
+    auto fresh=next.quote(73);
+    fresh.ask_ticks=105;
+    assert(successor.try_route(fresh,177,none,beta)==Status::NoSignal);
+    assert(successor.remaining_quote_capacity()==4 && successor.retire_gateway());
+  }
+}
+
 void reject_incomplete_or_changed_cut(bool enumerate) {
   enum Case { DirectoryMissing,ReceiptMissing,LegacyReceipt,OtherSession,Unclosed,
               DuplicateQuote,LongReference,OutOfRange,WrongFill,NewLogin,FutureRef,InvalidRef,End };
@@ -406,7 +544,9 @@ void reject_incomplete_or_changed_cut(bool enumerate) {
 } // namespace
 
 int main() {
+  for (int test=0;test<3;++test) preserve_private_watermarks(test);
   reference_limits_and_layout_identity();
+  final_issued_reference();
   reject_undersized_future_order();
   for (bool dense:{false,true})
     for (bool pooled:{false,true}) private_stream_cannot_strip_directory(dense,pooled);
@@ -415,6 +555,7 @@ int main() {
   for (bool enumerate:{false,true}) {
     query_only(enumerate);
     cancel_and_resume(enumerate);
+    change_budget_on_takeover(enumerate);
     retain_external_rejection(enumerate);
     reject_incomplete_or_changed_cut(enumerate);
   }

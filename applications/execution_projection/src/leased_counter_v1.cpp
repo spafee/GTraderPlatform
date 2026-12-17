@@ -83,7 +83,6 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
       !proof.old_sender_isolated || !proof.final_cut || !proof.empty_account ||
       !proof.no_submissions || !proof.no_working_orders || !proof.no_trades ||
       !proof.no_in_flight || !proof.quote_barrier || !proof.last_quote ||
-      *proof.last_quote>directory_->range().max_quote ||
       proof.issued_strategy_binding!=directory_->binding()) return {};
   return grant(verified,proof.previous_term,owner,*proof.last_quote,{});
 } catch (...) { return {}; }
@@ -91,7 +90,8 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
     Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
   if (verified.isolated || expected<verified.term ||
-      last_quote<verified.last_quote || end_.cut()!=verified) return {};
+      last_quote<verified.last_quote || last_quote>directory_->range().max_quote ||
+      end_.cut()!=verified) return {};
   if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))
     return {};
   // Reports can advance the cut during sync. Recheck it under the actual
