@@ -53,7 +53,7 @@ Linux 长测中有 2,832 次同位置延迟上升，4,582 个失败窗口的前�
 
 | 300 秒 | 服务 P50 / P99 / P99.9 ms | 子进程 CPU ms/对 | 仲裁 ms/对 | 进程往返 ms/对 | 客户端 RSS 采样峰值 MiB |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Linux 对照 | 23.349 / 41.568 / 104.114 | 8.394 | 14.150 | 22.904 | 56.91 |
+| Linux 对照 | 23.349 / 41.568 / 104.114 | 8.394 | 14.150 | 22.903 | 56.91 |
 | Linux 候选 | 23.470 / 40.589 / 56.439 | 7.892 | 13.835 | 22.100 | 65.41 |
 | macOS 对照 | 34.502 / 67.567 / 90.345 | 5.199 | 30.929 | 36.482 | 107.81 |
 | macOS 候选 | 33.798 / 48.651 / 96.736 | 4.701 | 30.123 | 34.891 | 119.75 |
@@ -77,9 +77,9 @@ Linux 用同一候选二进制，按历史规模正序和倒序各一次。每�
 
 ## 如何复核
 
-候选源码为 [5be63778](https://github.com/spafee/GTraderPlatform/commit/5be6377885f77721ad34b45f0981e2f850056a48)，结果提交只补文档和复算资料。macOS 对照取自 [#343 的源码](https://github.com/spafee/GTraderPlatform/commit/513c9ebc607cf029ed64f9ec2d8e53d5408a7f31)，Linux 对照取自[同一 Linux 主机此前的运行](https://github.com/spafee/GTraderPlatform/commit/5ab22683f70a8e93c23d3ee492ed25bcd598dabf)。两组对照都来自历史记录。机器负载、成员选举、构建与测试时间均可能不同。读取次数与字节数可直接逐对复核，时间差不作单一改动的因果估计。
+候选源码为 [5be63778](https://github.com/spafee/GTraderPlatform/commit/5be6377885f77721ad34b45f0981e2f850056a48)，后续提交只补文档和复算资料。macOS 对照取自 [#343 的源码](https://github.com/spafee/GTraderPlatform/commit/513c9ebc607cf029ed64f9ec2d8e53d5408a7f31)，Linux 对照取自[同一 Linux 主机此前的运行](https://github.com/spafee/GTraderPlatform/commit/5ab22683f70a8e93c23d3ee492ed25bcd598dabf)。两组对照都来自历史记录。机器负载、成员选举、构建与测试时间均可能不同。读取次数与字节数可直接逐对复核，时间差不作单一改动的因果估计。
 
-[samples.json](samples.json) 保存源码和二进制标识、每个原始 JSONL 文件的 SHA-256、逐对完成毫秒、总量和分位数。[verify.py](verify.py) 独立按每毫秒枚举窗口，再依据窗口左端之前的最后一条记录复算，校对两种算法。直接运行复核时间序列，输出的 FAIL 是原始吞吐判定。带原始目录参数时，逐组从同名子目录读取原始报告和 JSONL，另核对逐对计数、分位数、摘要、干净源码和二进制标识。运行工具不调整输入节拍，不把窗口结束后排空的操作算作按时完成。
+[samples.json](samples.json) 保存源码和二进制标识、每个原始 JSONL 文件的 SHA-256、逐对完成毫秒、总量、长测分组计数和分位数。[verify.py](verify.py) 独立按每毫秒枚举窗口，再依据窗口左端之前的最后一条记录复算，校对两种算法。直接运行复核时间序列和活动段分组均值，输出的 FAIL 是原始吞吐判定。带原始目录参数时，逐组从同名子目录读取原始报告和 JSONL，另核对逐对计数、分组总量、分位数、摘要、干净源码和二进制标识。运行工具不调整输入节拍，不把窗口结束后排空的操作算作按时完成。
 
 ```sh
 python3 -B docs/verification/2026-12-17-active-storage/verify.py

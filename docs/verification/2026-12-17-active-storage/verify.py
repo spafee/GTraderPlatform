@@ -92,9 +92,16 @@ def from_raw(folder, revision, binary, history, durations):
         service = sorted(x['ready_service_ns'] + x['claim_service_ns'] for x in rows)
         quantiles = [service[math.ceil(q * len(rows)) - 1] for q in (.50, .99, .999)]
         assert quantiles == [t['route_service_pair_' + q + '_ns'] for q in ('p50', 'p99', 'p99_9')]
+        groups = {}
+        if sec == 300:
+            for name, first, last in (('early', 2, 201), ('late', 1849, 2048)):
+                part = [x for i, x in enumerate(rows) if first <= i % 2048 + 1 <= last]
+                groups[name] = dict(count=len(part),
+                                    read_bytes=sum(x['gro2_process_read_bytes'] for x in part),
+                                    cpu_ns=sum(x['gro2_process_cpu_ns'] for x in part))
         output.append(dict(seconds=sec, sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
                            gate=gate, totals=totals, service_ns=quantiles,
-                           client_rss_bytes=t['rss_observed_peak_bytes'],
+                           client_rss_bytes=t['rss_observed_peak_bytes'], active_segment=groups,
                            depth=max(x['request_depth'] + x['completion_depth'] + x['unresolved']
                                      for x in rows), elapsed_ms=stamps))
     return output
@@ -116,6 +123,13 @@ def main():
             passed = g['completed_in_offer_window'] == len(stamps) and not g['low']
             print(label, t['seconds'], g['completed_in_offer_window'], len(stamps),
                   g['rolling_min_1s'], g['low'], g['windows'], 'PASS' if passed else 'FAIL')
+            if t['seconds'] == 300:
+                for name, expected in (('early', 600), ('late', 456)):
+                    group = t['active_segment'][name]
+                    assert group['count'] == expected
+                    print(' ', name, expected,
+                          f"read MB/pair {group['read_bytes'] / expected / 1e6:.3f}",
+                          f"CPU ms/pair {group['cpu_ns'] / expected / 1e6:.3f}")
 
 
 if __name__ == '__main__':
