@@ -1,13 +1,17 @@
 #include "../applications/ems/src/gro2_quorum_head_v1.hpp"
 #include <gtrader/runtime/plugin_digest_v1.hpp>
+#include <gtrader/runtime/simulated_etcd_gateway_txn_v1.hpp>
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
+#include <sys/random.h>
 
 namespace {
 namespace ems=gtrader::ems;
@@ -92,10 +96,12 @@ enum class RangeFault {
   WrongKey,WrongVersion,WrongCreation,WrongModification,WrongToken
 };
 struct Authority {
-  runtime::InMemoryQuorumTxnStoreV1 store{cluster_id};
+  std::unique_ptr<Head::Transport> store=std::make_unique<runtime::InMemoryQuorumTxnStoreV1>(cluster_id);
   Fault fault{};
   std::size_t calls{},writes{};
   RangeFault range_fault{};
+  bool delay_review{};
+  std::optional<runtime::QuorumTxnRequestV1> held;
 };
 class Proxy final : public Head::Transport {
   Authority& authority_;
@@ -105,8 +111,25 @@ public:
     auto& a=authority_;
     ++a.calls;
     if (a.fault==Fault::NoQuorum) return std::nullopt;
-    auto reply=a.store.transact(request);
+    if (a.delay_review) {
+      assert(request.success.size()==1 && request.success[0].kind==Op::Kind::Put &&
+             request.success[0].key.ends_with("/review") && !a.held);
+      a.delay_review=false;
+      a.held=request;
+      return std::nullopt;
+    }
+    auto reply=a.store->transact(request);
     assert(reply);
+    if (a.held) {
+      // The prior writer has already exited. Its request reaches quorum
+      // after the successor's read, before the successor can submit its CAS.
+      assert(reply->succeeded && request.success.size()==1 &&
+             request.success[0].kind==Op::Kind::Get);
+      const auto posted=a.store->transact(*a.held);
+      assert(posted && posted->succeeded && posted->revision>reply->revision);
+      ++a.writes;
+      a.held.reset();
+    }
     const auto& operations=reply->succeeded ? request.success : request.failure;
     const bool wrote=std::any_of(operations.begin(),operations.end(),
         [](const auto& op) { return op.kind==Op::Kind::Put; });
@@ -135,7 +158,7 @@ public:
   std::optional<runtime::QuorumRangeReplyV1> range(
       const runtime::QuorumRangeRequestV1& request) override {
     ++authority_.calls;
-    auto reply=authority_.store.range(request);
+    auto reply=authority_.store->range(request);
     assert(reply && !reply->records.empty());
     auto& row=reply->records.front();
     switch (authority_.range_fault) {
@@ -289,6 +312,49 @@ void fault_during_prepare(const History& h) {
   assert(!head(a).create(h.genesis) && a.writes==writes);
 }
 
+void review_at_takeover(const History& h,ems::Gro2QuorumConfigV1 policy,bool loopback) {
+  assert(policy.archive_window_ms);
+  Authority a;
+  if (loopback) {
+    runtime::EtcdGatewayConfigV1 gateway{};
+    gateway.endpoint="http://127.0.0.1:"+std::to_string(policy.port);
+    gateway.allow_insecure_loopback=true;
+    a.store=std::make_unique<runtime::EtcdGatewayTxnTransportV1>(std::move(gateway));
+  }
+  const auto fresh=[&] { return Head(policy,root,std::make_unique<Proxy>(a)); };
+  const auto creation=fresh().create(h.genesis);
+  {
+    auto writer=fresh();
+    assert(creation && writer.open(creation,h.genesis,true));
+    a.delay_review=true;
+    writer.block_reopen();
+    assert(a.held && !writer.current());
+  }
+  auto candidate=fresh();
+  const auto before=a.writes;
+  assert(!candidate.open(creation,h.genesis,true));
+  assert(!a.held && a.writes==before+1 && candidate.transactions()==2);
+  const auto calls=a.calls;
+  assert(!candidate.current() && !candidate.prepare(Change::Append,h.frame) && a.calls==calls);
+  assert(!fresh().open(creation,h.genesis,false) && !fresh().open(creation,h.genesis,true));
+  assert(a.writes==before+1);
+}
+
+void review_does_not_revoke_a_granted_writer(const History& h) {
+  auto policy=config;
+  policy.archive_window_ms=5000;
+  Authority a;
+  const auto fresh=[&] { return Head(policy,root,std::make_unique<Proxy>(a)); };
+  const auto creation=fresh().create(h.genesis);
+  auto writer=fresh();
+  assert(creation && writer.open(creation,h.genesis,true));
+  writer.block_reopen();
+  assert(!fresh().open(creation,h.genesis,true) && !fresh().open(creation,h.genesis,false));
+  assert(writer.current());
+  writer.quarantine();
+  assert(!writer.current() && !fresh().open(creation,h.genesis,true));
+}
+
 void tiered_observation_cannot_mask_a_fault(const History& h) {
   auto policy=config;
   policy.archive_window_ms=5000;
@@ -363,13 +429,28 @@ void lost_response(const History& h,Fault fault,bool lose_commit) {
 }
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
   Digest probe{};
   if (!runtime::plugin_sha256_bytes_v1(ems::Gro2FrameV1{},probe)) return 77;
   assert(Head::valid(config) && !Head::valid({}));
   auto tiered=config;
   tiered.archive_window_ms=5000;
   assert(Head::valid(tiered));
+  if (argc!=1) {
+    const auto parse=[](std::string_view text,Word& value) {
+      const auto end=text.data()+text.size();
+      const auto result=std::from_chars(text.data(),end,value);
+      return result.ec==std::errc{} && result.ptr==end;
+    };
+    if (argc!=4 || std::string_view(argv[1])!="--review-loopback" ||
+        !parse(argv[2],tiered.port) || !parse(argv[3],tiered.cluster_id) ||
+        ::getentropy(tiered.nonce.data(),tiered.nonce.size())!=0 || !Head::valid(tiered))
+      return 2;
+    review_at_takeover(History{},tiered,true);
+    return 0;
+  }
+  review_at_takeover(History{},tiered,false);
+  review_does_not_revoke_a_granted_writer(History{});
   tiered.archive_window_ms=5001;
   assert(!Head::valid(tiered));
   tiered.archive_window_ms=5000;

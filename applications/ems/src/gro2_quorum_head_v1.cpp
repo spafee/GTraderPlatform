@@ -195,11 +195,16 @@ bool Gro2QuorumHeadV1::replace(std::string value) {
   if (!check() || !creation_ || version_>=INT64_MAX) { valid_=false; return false; }
   // One linearization point for writer fencing, namespace-wide quarantine,
   // generation and previous head. No read-then-unconditional-Put sequence.
-  const auto reply=transact({{{Target::CreateRevision,key_,creation_,{}},
+  Request request{{{Target::CreateRevision,key_,creation_,{}},
       {Target::Version,key_,version_,{}},{Target::Value,key_,0,state_},
       {Target::Version,key_+"/fault",0,{}}},
-      {{Kind::Put,key_,value}},{{Kind::Get,key_,{}}}},
-      writer_ ? Phase::Prepare : Phase::Other);
+      {{Kind::Put,key_,value}},{{Kind::Get,key_,{}}}};
+  // A delayed patrol notice can commit after open's Get without changing
+  // the head. Check it atomically with the token grant. Unlike /fault,
+  // /review does not revoke an already accepted handoff.
+  if (!writer_ && config_.archive_window_ms)
+    request.compares.push_back({Target::Version,key_+"/review",0,{}});
+  const auto reply=transact(request,writer_ ? Phase::Prepare : Phase::Other);
   if (!reply) return false;
   ++version_;
   modified_=reply->revision;
