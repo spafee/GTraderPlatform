@@ -1,6 +1,6 @@
 #pragma once
 
-#include <gtrader/execution_projection/in_memory_execution_v1.hpp>
+#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
 
 #include <array>
 #include <atomic>
@@ -108,6 +108,16 @@ struct CounterIssuedReferencesV1 {
   std::map<Word,Word> cancels;
 };
 
+// Stronger, explicit broker contract. Covers one original session, all
+// submits and fills at the same cut, and no not-yet-visible old requests.
+// A point query or the last page of an ordinary query is insufficient.
+struct CounterEnumerationV1 {
+  CounterReferenceRangeV1 range;
+  std::uint64_t front{},session{},cut{},order_request{},trade_request{};
+  bool all_submissions{},all_trades{},prior_requests_final{};
+  std::map<std::uint64_t,std::uint64_t> cancels;
+};
+
 // Final rejection of a specific cancel attempt at the authority's account
 // and cut. An order status or a missing response cannot supply this proof.
 struct CounterCancelRejectionV1 {
@@ -132,6 +142,13 @@ struct CounterAuthorityV1 {
   std::vector<CounterRequestV1> requests;
   // Alternative to requests, never combined with it.
   std::optional<CounterIssuedReferencesV1> numbered;
+  // Alternative to both lists, never inferred from a missing list.
+  std::optional<CounterEnumerationV1> enumerated;
+  // Independently installed before trading. Required for interleaved numbers.
+  std::shared_ptr<const CounterStrategyDirectoryV1> strategy_directory;
+  // Exact receipt retained by the issuer before the first order. Do not
+  // generate this from the candidate recovery configuration or venue rows.
+  std::string issued_strategy_binding;
   // Indexed by the independently recorded cancel request ID.
   std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
@@ -167,7 +184,13 @@ class CounterRecoveryV1 {
   CounterSendFenceV1* sender_{};
   MemoryReceiverPermitV1 permit_;
   std::uint64_t owner_id_{};
-  struct Fill { CounterTradeV1 trade; MemoryRouteFactV1 fact; };
+  struct Assignment { std::string venue; CounterStrategyInstanceV1 strategy; };
+  std::map<CounterClientKeyV1,Assignment> assignments_;
+  struct Fill {
+    CounterTradeV1 trade;
+    MemoryRouteFactV1 fact;
+    const Assignment* assignment{};
+  };
   CounterAccountV1 account_;
   std::map<std::string,Fill> fills_;
   std::atomic<bool> ready_{};
@@ -188,6 +211,11 @@ public:
   }
   [[nodiscard]] InMemoryExecutionStatusV1 replay_fill(InMemoryExecutionV1& owner,
       const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
+  // Only return the attribution of a row in this verified cut.
+  [[nodiscard]] std::optional<CounterStrategyInstanceV1> strategy_for_order(
+      const CounterAccountV1&,const CounterClientKeyV1&,const std::string& order_sys_id) const noexcept;
+  [[nodiscard]] std::optional<CounterStrategyInstanceV1> strategy_for_trade(
+      const CounterAccountV1&,const CounterTradeV1&) const noexcept;
   [[nodiscard]] std::optional<MemoryRouteFactV1> known_fill(
       const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
 };

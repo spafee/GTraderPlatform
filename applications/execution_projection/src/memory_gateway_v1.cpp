@@ -1,6 +1,6 @@
 #include "memory_gateway_v1.hpp"
 
-#include <gtrader/execution_projection/in_memory_execution_v1.hpp>
+#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 namespace gtrader::execution_projection {
@@ -17,7 +17,7 @@ bool valid_range(const CounterReferenceRangeV1& r) noexcept {
   // this block before multiplying. No alias from narrowing or wrapping.
   if (!r.config_version || !r.revision || !r.slots || !r.max_quote ||
       r.first_ref<100000000000ULL || r.first_ref>=1000000000000ULL ||
-      r.max_quote>(1000000000000ULL-r.first_ref)/r.slots) return false;
+      !r.strategy_count || r.max_quote>(1000000000000ULL-r.first_ref)/r.slots/r.strategy_count) return false;
   for (auto start:{r.first_event,r.first_order,r.first_plan,r.first_reservation})
     if (!start || r.slots-1>UINT64_MAX-start) return false;
   return true;
@@ -39,23 +39,32 @@ bool CounterReferenceRangeV1::matches(const MemoryScopeV1& expected,Word version
 
 std::optional<std::uint64_t> CounterReferenceRangeV1::reference(
     const MemoryRouteFactV1& submit) const noexcept {
+  if (strategy_count!=1) return {};
+  return encode(submit,0);
+}
+
+std::optional<std::uint64_t> CounterReferenceRangeV1::encode(
+    const MemoryRouteFactV1& submit,Word lane) const noexcept {
   const auto& p=submit.plan;
-  if (!valid_range(*this) || submit.kind!=MemoryRouteKindV1::Submit ||
+  if (!valid_range(*this) || lane>=strategy_count || submit.kind!=MemoryRouteKindV1::Submit ||
       !valid_memory_route_fact_v1(submit,scope,0,0) || p.order_id<first_order ||
       submit.quote_sequence>max_quote) return {};
   const auto index=p.order_id-first_order;
   if (index>=slots || index>=submit.quote_sequence || submit.event_id!=first_event+index ||
       p.plan_id!=first_plan+index || p.order_revision!=revision ||
       p.reservation_id!=first_reservation+index) return {};
-  return first_ref+(submit.quote_sequence-1)*slots+index;
+  return first_ref+((submit.quote_sequence-1)*slots+index)*strategy_count+lane;
 }
 
-MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue) {
-  return connect_gateway(venue,nullptr);
+MemoryReceiverPermitV1 InMemoryExecutionV1::bind_gateway(SimulatedCounterV1& venue,
+    std::shared_ptr<const CounterStrategyDirectoryV1> directory) {
+  return connect_gateway(venue,nullptr,std::move(directory));
 }
 
 MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
-    SimulatedCounterV1& venue,const SimulatedCounterV1* claimed) {
+    SimulatedCounterV1& venue,const SimulatedCounterV1* claimed,
+    std::shared_ptr<const CounterStrategyDirectoryV1> directory,
+    std::vector<std::uint64_t> references) {
   using State=SimulatedCounterV1::State;
   if (runtime::HotPathIoScopeV1::active() || !on_owner_thread() || !healthy() ||
       !session_ || session_->gateway || session_->isolated ||
@@ -71,6 +80,14 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
       venue.facts_.size()<slots_.size()*(session_->strategy.lots+4)) return {};
   auto link=std::make_shared<MemoryGatewayV1>(session_id(),session_->initial_event,
                                                slots_.size(),session_->reports.size());
+  if (directory) {
+    if (!directory->range().matches(session_->scope,session_->config_version,
+                                    session_->strategy.max_sequence,slots_)) return {};
+    if (!claimed) references.resize(slots_.size());
+    if (references.size()!=slots_.size()) return {};
+    link->directory=std::move(directory);
+    link->references=std::move(references);
+  }
   if (link->requests.bind_producer()!=Queue::Ok) return {};
   // Complete cold binding before starting the receiver. One venue cannot
   // grant the outbound capability to two owners, even on the same thread.
@@ -143,21 +160,29 @@ Status InMemoryExecutionV1::try_route(const strategy_sim::NormalizedTopOfBookV1&
   return offer(&quote,now,0,request);
 }
 
+Status InMemoryExecutionV1::try_route(const strategy_sim::NormalizedTopOfBookV1& quote,
+    std::uint64_t now,Fact& request,const CounterStrategyInputV1& input) noexcept {
+  return offer(&quote,now,0,request,&input);
+}
+
 Status InMemoryExecutionV1::try_cancel(std::uint64_t plan,std::uint64_t id,Fact& request) noexcept {
   return offer(nullptr,plan,id,request);
 }
 
 Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quote,
-    std::uint64_t now_or_plan,std::uint64_t id,Fact& request) noexcept {
+    std::uint64_t now_or_plan,std::uint64_t id,Fact& request,
+    const CounterStrategyInputV1* input) noexcept {
   request={};
   if (!on_owner_thread()) return Status::WrongThread;
   const auto execute=[&] {
     return quote ? decide(*quote,now_or_plan,&request) : cancel(now_or_plan,id,request);
   };
-  if (!session_ || !session_->gateway) return execute();
+  if (!session_ || !session_->gateway) return input ? Status::Unavailable : execute();
 
   runtime::HotPathIoScopeV1 hot;
   auto& link=*session_->gateway;
+  if (quote && (bool(input)!=bool(link.directory) ||
+                (input && !link.directory->accepts(*input)))) return Status::Unavailable;
   auto idle=Turn::Idle;
   if (!link.turn.compare_exchange_strong(idle,Turn::Offering))
     return idle==Turn::Reporting ? Status::Backpressure : Status::Unavailable;
@@ -178,6 +203,22 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
       link.quote_barrier=quote->receive_time_ns;
     }
     const bool send=result==Status::HandedOff || result==Status::CancelRequested;
+    if (send && link.directory) {
+      const auto slot=request.plan.order_id-link.directory->range().first_order;
+      bool valid=slot<link.references.size();
+      if (valid && input) {
+        const auto ref=link.directory->reference(request,input->index,input->instance);
+        valid=ref && !link.references[slot];
+        if (valid) link.references[slot]=*ref;
+      } else if (valid) valid=link.references[slot]!=0;
+      if (!valid) {
+        (void)link.requests.abort_reserved();
+        link.turn.store(Turn::Lost);
+        session_->isolated=true;
+        request={};
+        return Status::ReconcileRequired;
+      }
+    }
     if (send ? (link.requests.emplace_reserved(request)!=Queue::Ok ||
                 link.requests.publish_reserved()!=Queue::Ok)
              : link.requests.abort_reserved()!=Queue::Ok) {
@@ -204,21 +245,27 @@ SimulatedCounterV1::~SimulatedCounterV1() {
          !gateway_->turn.compare_exchange_weak(turn,Turn::Gone)) {}
 }
 
-bool SimulatedCounterV1::try_receive(Fact& received) noexcept {
+bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) noexcept {
   received={};
+  if (reference) *reference=0;
   runtime::HotPathIoScopeV1 hot;
   auto open=State::Open;
   if (!state_.compare_exchange_strong(open,State::Busy)) return false;
   const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
                    gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
-  if (!item) {
+  if (!item || bool(gateway_->directory)!=bool(reference)) {
     state_.store(State::Open);
     return false;
   }
   auto& link=*gateway_;
   const auto request=*item;
-  const bool accepted=append(request) && link.requests.discard_front()==Queue::Ok;
-  if (accepted) received=request;
+  const auto slot=reference ? request.plan.order_id-link.directory->range().first_order : 0;
+  const bool valid=!reference || (slot<link.references.size() && link.references[slot]);
+  const bool accepted=valid && append(request) && link.requests.discard_front()==Queue::Ok;
+  if (accepted) {
+    received=request;
+    if (reference) *reference=link.references[slot];
+  }
   else link.turn.store(Turn::Lost);
   state_.store(State::Open);
   return accepted;

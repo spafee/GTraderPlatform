@@ -357,10 +357,288 @@ void numbered_queries_recover_slots_and_quote_gaps() {
       continue;
     }
     assert(next.position_lots()==5 && next.reserved_lots()==(change==20?0:3));
+    // Legacy single-lane references carry no independent strategy identity.
+    assert(!claim.strategy_for_order(q.account,q.orders.front().client,q.orders.front().order_sys_id));
+    assert(!claim.strategy_for_trade(q.account,q.trades.front()));
     const auto fill=claim.known_fill(q.account,q.trades.front());
     assert(fill && fill->plan.order_id==904 && fill->plan.plan_id==88 &&
            fill->quote_sequence==3 && fill->plan.risk_token==2);
     assert(next.retire_gateway());
+  }
+}
+
+// Independent issuer and query fixtures use the same original session. The
+// two orders have the same price, side and quantity. The earlier order was
+// issued by the later directory entry and has two executions.
+struct StrategyFixture : Fixture {
+  using Entry=CounterStrategyInstanceV1;
+  static constexpr std::array entries{Entry{11,101,4},Entry{17,202,9}};
+  CounterReferenceRangeV1 range=numbering();
+
+  explicit StrategyFixture(bool enumeration=false) {
+    range.strategy_count=entries.size();
+    auto& a=control;
+    auto& q=snapshot;
+    a.strategy_directory=CounterStrategyDirectoryV1::make(range,21,28,entries,slots);
+    assert(a.strategy_directory);
+    a.issued_strategy_binding=a.strategy_directory->binding();
+    const auto first=range.first_ref+1,second=range.first_ref+260;
+    requests.clear();
+    if (enumeration) {
+      a.enumerated.emplace(CounterEnumerationV1{
+          range,21,28,a.cut,a.query_requests[0],a.query_requests[1],true,true,true,{}});
+    } else {
+      auto& proof=a.numbered.emplace();
+      proof.range=range;
+      proof.sources={{21,28,{first,second}}};
+    }
+    q.orders.back().client.session=28;
+    q.orders.back().client.order_ref=q.trades[1].order_ref=q.trades[2].order_ref=std::to_string(first);
+    q.orders.front().client.order_ref=q.trades.front().order_ref=std::to_string(second);
+    a.login.maximum_ref=q.login.maximum_ref=q.orders.front().client.order_ref;
+  }
+
+  void revise() {
+    auto updated=entries;
+    ++updated.back().revision;
+    control.strategy_directory=CounterStrategyDirectoryV1::make(range,21,28,updated,slots);
+    assert(control.strategy_directory);
+  }
+};
+
+void only_verified_original_keys_publish_strategy_assignments() {
+  enum Case { Valid,DirectoryMissing,BothMissing,BindingMissing,ChangedRevision,WrongSession,
+              WrongRange,WrongTrade,RewrittenNumber,End };
+  for (bool enumeration:{false,true}) for (int change=Valid;change<End;++change) {
+    StrategyFixture f(enumeration);
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    const auto& first=q.orders.back();
+    auto& second=q.orders.front();
+    switch (change) {
+      case Valid: q.trades.push_back(q.trades[1]); break;
+      case DirectoryMissing: a.strategy_directory.reset(); break;
+      case BothMissing: a.strategy_directory.reset(); a.issued_strategy_binding.clear(); break;
+      case BindingMissing: a.issued_strategy_binding.clear(); break;
+      case ChangedRevision: f.revise(); break;
+      case WrongRange: case WrongSession: {
+        auto r=f.range;
+        if (change==WrongRange) ++r.first_ref;
+        a.strategy_directory=CounterStrategyDirectoryV1::make(
+            r,21,change==WrongSession ? 29 : 28,f.entries,f.slots);
+        assert(a.strategy_directory);
+        a.issued_strategy_binding=a.strategy_directory->binding();
+        break;
+      }
+      case WrongTrade: q.trades.front().order_ref=first.client.order_ref; break;
+      case RewrittenNumber:
+        // Only the independent list can disprove a consistent rewrite to
+        // another valid strategy number by an untrusted source.
+        if (enumeration) continue;
+        second.client.order_ref=q.trades.front().order_ref=std::to_string(f.range.first_ref+261);
+        a.login.maximum_ref=q.login.maximum_ref=second.client.order_ref;
+        break;
+    }
+    auto owner=f.session();
+    CounterRecoveryV1 claim(a);
+    const auto unpublished=[&] {
+      assert(!claim.strategy_for_order(q.account,first.client,first.order_sys_id));
+      assert(!claim.strategy_for_trade(q.account,q.trades[1]) && !claim.receiver_permit());
+    };
+    unpublished();
+    const auto result=claim.restore(owner,q);
+    if (change!=Valid) {
+      assert(result==(change==WrongTrade ? Recovery::StateMismatch : Recovery::Incomplete));
+      assert(!owner.healthy());
+      unpublished();
+      continue;
+    }
+    assert(result==Recovery::Ready && !claim.receiver_permit());
+    assert(claim.strategy_for_order(q.account,first.client,first.order_sys_id)==f.entries[1]);
+    assert(claim.strategy_for_order(q.account,second.client,second.order_sys_id)==f.entries[0]);
+    for (std::size_t i=0;i<q.trades.size();++i) {
+      const auto& t=q.trades[i];
+      assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
+      assert(claim.strategy_for_trade(q.account,t)==f.entries[i==0 ? 0 : 1]);
+    }
+    assert(owner.position_lots()==5 && owner.reserved_lots()==3);
+    auto account=q.account;
+    ++account.trading_day;
+    assert(!claim.strategy_for_order(account,first.client,first.order_sys_id));
+    assert(!claim.strategy_for_trade(account,q.trades[1]));
+    auto key=first.client;
+    ++key.session;
+    assert(!claim.strategy_for_order(q.account,key,first.order_sys_id));
+    assert(!claim.strategy_for_order(q.account,first.client,second.order_sys_id));
+    auto trade=q.trades[1];
+    trade.order_ref=second.client.order_ref;
+    assert(!claim.strategy_for_trade(q.account,trade));
+    trade=q.trades[1];
+    ++trade.price_ticks;
+    assert(!claim.strategy_for_trade(q.account,trade));
+  }
+}
+
+void superseding_grant_cannot_reassign_existing_fills() {
+  StrategyFixture foreign;
+  auto denied=foreign.session();
+  CounterSendFenceV1 unused(scope,42);
+  SimulatedCounterV1 empty(scope,12,64,512);
+  CounterRecoveryV1 view(foreign.control,unused);
+  assert(view.restore(denied,foreign.snapshot,nullptr,&empty)==Recovery::ScopeMismatch);
+  assert(!view.receiver_permit() && !denied.healthy());
+  const auto original_login=[](StrategyFixture& fixture) {
+    auto& login=fixture.control.login;
+    login.front=21;
+    login.session=28;
+    fixture.snapshot.login=login;
+  };
+  StrategyFixture a;
+  original_login(a);
+  auto owner=a.session();
+  CounterSendFenceV1 sender(scope,42);
+  SimulatedCounterV1 venue(scope,12,64,512);
+  CounterRecoveryV1 first(a.control,sender);
+  assert(first.restore(owner,a.snapshot,nullptr,&venue)==Recovery::Ready && owner.retire_gateway());
+  for (bool rewrite:{true,false}) {
+    StrategyFixture f(true);
+    original_login(f);
+    auto& auth=f.control;
+    auth.retired_epoch=43;
+    auth.exclusive_epoch=44;
+    if (rewrite) {
+      // Self-consistent replacement, but the retired grant still binds
+      // every earlier execution to its original strategy revision.
+      f.revise();
+      auth.issued_strategy_binding=auth.strategy_directory->binding();
+    }
+    auto next=f.session();
+    SimulatedCounterV1 gateway(scope,12,64,512);
+    CounterRecoveryV1 claim(auth,sender);
+    const auto result=claim.restore(next,f.snapshot,nullptr,&gateway);
+    const auto& trade=f.snapshot.trades[1];
+    if (rewrite) {
+      assert(result==Recovery::StateMismatch && !next.healthy() && !claim.receiver_permit());
+      assert(!claim.strategy_for_trade(auth.account,trade) && gateway.facts().empty());
+      assert(!claim.strategy_for_order(auth.account,f.snapshot.orders.back().client,trade.order_sys_id));
+    } else {
+      assert(result==Recovery::Ready && claim.receiver_permit());
+      assert(claim.strategy_for_trade(auth.account,trade)==f.entries[1]);
+      assert(next.retire_gateway());
+    }
+  }
+}
+
+// The original session differs from the new login. Only an explicit closed
+// enumeration may supply the missing submit list. There is no local prefix.
+void enumerated_queries_require_a_closed_original_session() {
+  enum Case { Complete,Cancelled,Denied,MissingList,MixedList,MixedNumbers,
+              Submissions,Trades,StillInFlight,Cut,OrderRequest,TradeRequest,LastPage,
+              OrderCount,TradeCount,RequestCount,Front,Session,Config,QuoteRange,
+              TooShort,Padded,NonDigit,Outside,Future,InvalidSlot,WrongTrade,
+              DuplicateTrade,Conflict,MissingCancel,OtherCancel,NoDenial,End };
+  for (int change=Complete;change<End;++change) {
+    Fixture f;
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    auto& e=a.enumerated.emplace(CounterEnumerationV1{
+        numbering(),21,28,a.cut,a.query_requests[0],a.query_requests[1],true,true,true,{}});
+    const auto first=e.range.first_ref,second=first+130;
+    auto& later=q.orders.front();
+    auto& filled=q.orders.back();
+    filled.client.session=e.session;
+    filled.client.order_ref=q.trades[1].order_ref=q.trades[2].order_ref=std::to_string(first);
+    // Keep the order and trade in agreement even on a malformed reference.
+    const auto returned=[&](const std::string& ref) {
+      later.client.order_ref=q.trades[0].order_ref=ref;
+    };
+    returned(std::to_string(second));
+    a.login.maximum_ref=q.login.maximum_ref=later.client.order_ref;
+    f.requests.clear();
+    switch (change) {
+      case Complete: break;
+      case MissingList: a.enumerated.reset(); break;
+      case MixedList:
+        f.issue();
+        f.requests.front().client=filled.client;
+        f.requests.back().client=later.client;
+        break;
+      case MixedNumbers:
+        a.numbered.emplace().range=e.range;
+        a.numbered->sources={{e.front,e.session,{first,second}}};
+        break;
+      case Submissions: e.all_submissions=false; break;
+      case Trades: e.all_trades=false; break;
+      case StillInFlight: e.prior_requests_final=false; break;
+      case Cut: --e.cut; break;
+      case OrderRequest: e.order_request=e.trade_request; break;
+      case TradeRequest: e.trade_request=e.order_request; break;
+      case LastPage: q.ends[1].complete=false; break;
+      case OrderCount: ++a.order_count; break;
+      case TradeCount: ++a.trade_count; break;
+      case RequestCount: ++a.request_count; break;
+      case Front: ++e.front; break;
+      case Session: ++filled.client.session; break;
+      case Config: ++e.range.config_version; break;
+      case QuoteRange: --e.range.max_quote; break;
+      case TooShort: returned("10000000130"); break;
+      case Padded: returned("0100000000130"); break;
+      case NonDigit: returned("10000000013x"); break;
+      case Outside: returned(std::to_string(first+e.range.slots*e.range.max_quote)); break;
+      case Future: returned(std::to_string(first+4*64+2)); break;
+      case InvalidSlot: returned(std::to_string(first+2*64+3)); break;
+      case WrongTrade: q.trades.front().order_ref=filled.client.order_ref; break;
+      case DuplicateTrade: case Conflict:
+        q.trades.push_back(q.trades.front());
+        if (change==Conflict) --q.trades.back().price_ticks;
+        break;
+      case Cancelled: case MissingCancel: case OtherCancel:
+        later.working=0;
+        later.status=State::Cancelled;
+        q.position->frozen_margin=0;
+        q.funds=CounterFundsV1{127,77,50,0,0,0,5};
+        if (change!=MissingCancel) {
+          e.cancels.emplace(change==OtherCancel ? second-1 : second,991);
+          ++a.request_count;
+        }
+        break;
+      case Denied: case NoDenial:
+        e.cancels.emplace(first,991);
+        ++a.request_count;
+        if (change==Denied) a.final_cancel_rejections.emplace(
+            991,CounterCancelRejectionV1{filled.client,filled.order_sys_id});
+        break;
+    }
+    auto owner=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,42);
+    CounterRecoveryV1 claim(a,sender);
+    const auto result=claim.restore(owner,q,nullptr,&venue);
+    const auto permit=claim.receiver_permit();
+    Fact request{};
+    if (change!=Complete && change!=Cancelled && change!=Denied && change!=DuplicateTrade) {
+      const auto expected=change==WrongTrade || change==Conflict ?
+          Recovery::StateMismatch : Recovery::Incomplete;
+      assert(result==expected && !permit && !owner.healthy() && !owner.pending());
+      assert(owner.try_route(f.quote(5),109,request)!=Status::HandedOff &&
+             request==Fact{} && venue.facts().empty());
+      continue;
+    }
+    assert(result==Recovery::Ready && permit && !owner.delivered() && venue.orders().size()==2);
+    assert(venue.orders()[0].submit.plan.order_id==902 && venue.orders()[1].submit.plan.order_id==904);
+    assert(venue.orders()[0].cancel_request_id==(change==Denied ? 991 : 0));
+    assert(venue.orders()[1].cancel_request_id==(change==Cancelled ? 991 : 0));
+    for (const auto& t:q.trades) assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
+    assert(owner.position_lots()==5 && owner.reserved_lots()==(change==Cancelled ? 0 : 3));
+    assert(owner.try_route(f.quote(4),108,request)==Status::Unavailable && request==Fact{});
+    assert(owner.try_route(f.quote(5),109,request)==Status::HandedOff && request.plan.plan_id==90);
+    std::thread receiver([&] {
+      Fact item{};
+      assert(venue.bind_receiver(permit) && venue.try_receive(item) &&
+             item==request && !venue.try_receive(item));
+    });
+    receiver.join();
+    assert(owner.retire_gateway());
   }
 }
 
@@ -1690,6 +1968,9 @@ int main(int argc,char** argv) {
   if (argc!=1) return 2;
   compare_recovery_contracts();
   numbered_queries_recover_slots_and_quote_gaps();
+  only_verified_original_keys_publish_strategy_assignments();
+  superseding_grant_cannot_reassign_existing_fills();
+  enumerated_queries_require_a_closed_original_session();
   issuer_index_has_bounded_scratch();
   ordinary_queries_rebuild_without_a_report_stream();
   external_identifiers_are_not_numbers_or_truncated_strings();

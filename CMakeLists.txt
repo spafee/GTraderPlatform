@@ -74,6 +74,7 @@ add_library(gtrader_memory_execution_sim STATIC
   applications/execution_projection/src/in_memory_execution_v1.cpp
   applications/execution_projection/src/memory_reports_v1.cpp
   applications/execution_projection/src/memory_gateway_v1.cpp
+  applications/execution_projection/src/counter_strategy_directory_v1.cpp
   applications/execution_projection/src/fenced_counter_v1.cpp
   applications/execution_projection/src/simulated_counter_v1.cpp)
 target_link_libraries(gtrader_memory_execution_sim PUBLIC
@@ -89,6 +90,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_execution_sim PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
 endif()
+# Cold receiver admission is separate from the memory-only execution target.
+add_library(gtrader_leased_counter_sim STATIC
+  applications/execution_projection/src/leased_counter_v1.cpp)
+target_link_libraries(gtrader_leased_counter_sim PUBLIC
+  gtrader_fencing_sim gtrader_memory_execution_sim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gtrader_leased_counter_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
 add_library(gtrader_memory_sidecar_sim STATIC
   applications/execution_projection/src/memory_sidecar_v1.cpp
   applications/execution_projection/src/counter_recovery_v1.cpp)
@@ -97,19 +106,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_sidecar_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(BUILD_TESTING)
-  foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter
+  foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
-      counter_recovery memory_index memory_scale)
+      counter_recovery counter_strategy_directory memory_index memory_scale)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
-    if(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_gateway_restart|counter_recovery)$")
+    if(item STREQUAL "leased_counter")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
+    elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?|memory_gateway_restart|counter_recovery)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
     else()
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
     endif()
+    if(item STREQUAL "memory_reports_stall")
+      target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
+    endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
-    if(item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar_flow)$")
+    if(item STREQUAL "counter_strategy_directory" OR
+       item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
@@ -130,7 +145,10 @@ if(BUILD_TESTING)
     add_test(NAME counter_cold_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_cold_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
-    set_tests_properties(counter_cold_takeover_v1 PROPERTIES TIMEOUT 60)
+    add_test(NAME counter_strategy_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_strategy_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    set_tests_properties(counter_cold_takeover_v1 counter_strategy_takeover_v1 PROPERTIES TIMEOUT 60)
   endif()
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
@@ -1820,6 +1838,17 @@ if(BUILD_TESTING)
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   endif()
   add_test(NAME commit_gate_v1 COMMAND gtrader_commit_gate_v1_test)
+
+  add_executable(gtrader_simulated_receiver_lease_v1_test
+    tests/simulated_receiver_lease_v1_test.cpp)
+  target_link_libraries(gtrader_simulated_receiver_lease_v1_test PRIVATE
+    gtrader_fencing_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_simulated_receiver_lease_v1_test PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  endif()
+  add_test(NAME simulated_receiver_lease_v1
+    COMMAND gtrader_simulated_receiver_lease_v1_test)
 
   add_executable(gtrader_simulated_epoch_fence_v1_test
     tests/simulated_epoch_fence_v1_test.cpp)

@@ -20,6 +20,9 @@
 
 namespace gtrader::execution_projection {
 
+class CounterStrategyDirectoryV1;
+struct CounterStrategyInputV1;
+
 enum class InMemoryExecutionStatusV1 : std::uint8_t {
   MemoryApplied,NoSignal,Replay,Backpressure,SlotsExhausted,WrongThread,Faulted,RiskRejected,
   HandedOff,ReportApplied,ReportBuffered,CancelRequested,ReconcileRequired,SidecarFault,Unavailable
@@ -55,11 +58,16 @@ struct CounterReferenceRangeV1 {
   MemoryScopeV1 scope;
   Word config_version{},first_ref{},slots{},max_quote{};
   Word first_event{},first_order{},revision{},first_reservation{},first_plan{};
+  Word strategy_count{1};
+  bool operator==(const CounterReferenceRangeV1&) const=default;
   // Check the complete installed layout once, before enabling the range.
   [[nodiscard]] bool matches(const MemoryScopeV1&,Word version,Word max_sequence,
       std::span<const InMemoryExecutionSlotV1>) const noexcept;
   // The external request adapter computes the number entirely in memory.
   [[nodiscard]] std::optional<Word> reference(const MemoryRouteFactV1&) const noexcept;
+private:
+  friend class CounterStrategyDirectoryV1;
+  [[nodiscard]] std::optional<Word> encode(const MemoryRouteFactV1&,Word lane) const noexcept;
 };
 
 // Volatile comparison data only. Business describes the admission before
@@ -127,7 +135,7 @@ class InMemoryExecutionV1 {
       std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 offer(
       const strategy_sim::NormalizedTopOfBookV1* quote,std::uint64_t now_or_plan,
-      std::uint64_t request_id,MemoryRouteFactV1&) noexcept;
+      std::uint64_t request_id,MemoryRouteFactV1&,const CounterStrategyInputV1* =nullptr) noexcept;
   [[nodiscard]] bool apply_report(Session::Route&,const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool replay_submit(const MemoryRouteFactV1&) noexcept;
   [[nodiscard]] bool reconcile_terminal(Session::Route&) noexcept;
@@ -181,7 +189,8 @@ private:
   friend class CounterRecoveryV1;
   friend class CounterSendFenceV1;
   [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(
-      SimulatedCounterV1& venue,const SimulatedCounterV1* claimed);
+      SimulatedCounterV1& venue,const SimulatedCounterV1* claimed,
+      std::shared_ptr<const CounterStrategyDirectoryV1>,std::vector<std::uint64_t> references={});
   [[nodiscard]] std::uint64_t session_id() const noexcept {
     return session_ ? session_->identity : 0;
   }
@@ -194,13 +203,19 @@ private:
 public:
   // Cold, exclusive binding of an unused owner and a distinct empty venue.
   // Once bound, commands are published automatically. Output is observational.
-  [[nodiscard]] MemoryReceiverPermitV1 bind_gateway(SimulatedCounterV1& venue);
+  [[nodiscard]] MemoryReceiverPermitV1 bind_gateway(SimulatedCounterV1& venue,
+      std::shared_ptr<const CounterStrategyDirectoryV1> directory={});
   // Clean stop only. A successful stop permanently closes new commands.
   [[nodiscard]] bool retire_gateway() noexcept;
   // Protected sessions return only fresh requests. On a non-success result
   // the caller's output is cleared, including replay and capacity refusal.
   [[nodiscard]] InMemoryExecutionStatusV1 try_route(
       const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1& request) noexcept;
+  // Required for a directory-bound session. Freeze the original reference
+  // before handing the request to the consumer.
+  [[nodiscard]] InMemoryExecutionStatusV1 try_route(
+      const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1& request,
+      const CounterStrategyInputV1&) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 try_cancel(
       std::uint64_t plan,std::uint64_t request_id,MemoryRouteFactV1& request) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 try_report(

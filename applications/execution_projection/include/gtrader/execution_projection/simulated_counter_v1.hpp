@@ -151,7 +151,9 @@ public:
   // Bind once on the receiving thread before polling. No first-poller claim.
   [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
   // Sole counter thread only. Never waits for a command or storage.
-  [[nodiscard]] bool try_receive(MemoryRouteFactV1& received) noexcept;
+  // Directory-bound sessions require the original reference output.
+  [[nodiscard]] bool try_receive(MemoryRouteFactV1& received,
+                                 std::uint64_t* reference=nullptr) noexcept;
   // In bound mode only the receiver may generate reports via record().
   // Input has no sidecar delivery sequence. An exact repeat is idempotent.
   [[nodiscard]] bool record(const MemoryScopeV1& source,const MemoryRouteFactV1& fact) noexcept;

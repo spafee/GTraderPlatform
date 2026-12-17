@@ -3,11 +3,13 @@
 #endif
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
+#include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -33,18 +35,31 @@ constexpr auto buy=contracts::Side::Buy;
 constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 constexpr CounterReferenceRangeV1 range{scope,5,100000000000ULL,64,65,301,902,1,802,86};
+constexpr CounterReferenceRangeV1 strategy_range{scope,5,100000000000ULL,64,65,301,902,1,802,86,2};
+constexpr std::array<CounterStrategyInstanceV1,2> strategies{{{11,101,4},{17,202,9}}};
+
+auto directory(const test::MemoryFixture& f,int variant=1) {
+  auto entries=strategies;
+  if (variant==2) ++entries[1].revision;
+  if (variant==3) ++entries[1].instance;
+  auto result=CounterStrategyDirectoryV1::make(strategy_range,3,7,entries,f.slots);
+  assert(result);
+  return result;
+}
 
 auto session(const test::MemoryFixture& f) {
   return InMemoryExecutionV1(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,
                              f.strategy,f.reference,MemoryProtectionV1{20241128,0,0,5});
 }
 
-void publish(const Fact& order) {
+void publish(const Fact& order,Word ref) {
   assert(!runtime::HotPathIoScopeV1::active());
   assert(order.kind==Kind::Submit && order.plan.side==buy);
-  std::cout<<"BUY "<<range.reference(order).value()<<' '<<order.plan.lots
+  std::cout<<"BUY "<<ref<<' '<<order.plan.lots
            <<' '<<order.plan.limit_price_ticks<<'\n';
 }
+
+void publish(const Fact& order) { publish(order,range.reference(order).value()); }
 
 void publish_command(const Fact& item) {
   assert(!runtime::HotPathIoScopeV1::active());
@@ -59,44 +74,63 @@ void publish_command(const Fact& item) {
 }
 
 auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
-                  SimulatedCounterV1& gateway,Fact& first,Fact& second) {
+                  SimulatedCounterV1& gateway,Fact& first,Fact& second,
+                  const std::shared_ptr<const CounterStrategyDirectoryV1>& installed={}) {
   SimulatedCounterV1 empty(scope,8,64,512);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==Result::Ready);
-  const auto permit=owner.bind_gateway(gateway);
+  const auto permit=owner.bind_gateway(gateway,installed);
+  const auto route=[&](const auto& quote,Word now,Fact& order,std::size_t lane) {
+    return installed ? owner.try_route(quote,now,order,{lane,strategies[lane]})
+                     : owner.try_route(quote,now,order);
+  };
   assert(permit && range.matches(scope,5,f.strategy.max_sequence,f.slots));
   Fact none{};
   auto quiet=f.quote(2);
   quiet.ask_ticks=105;
-  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff);
-  assert(owner.try_route(quiet,106,none)==Status::NoSignal);
-  assert(owner.try_route(f.quote(3),107,second)==Status::HandedOff);
+  assert(route(f.quote(1),105,first,1)==Status::HandedOff);
+  assert(route(quiet,106,none,1)==Status::NoSignal);
+  assert(route(f.quote(3),107,second,0)==Status::HandedOff);
   auto last=f.quote(4);
   last.ask_ticks=105;
-  assert(owner.try_route(last,108,none)==Status::NoSignal);
+  assert(route(last,108,none,0)==Status::NoSignal);
   assert(owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==2);
   return std::pair{permit,last};
 }
 
 // No consumer or local prefix. Test transport runs outside the owner calls.
-[[noreturn]] void trade(bool cancel,bool gap) {
+[[noreturn]] void trade(bool cancel,bool gap,bool strategy_source) {
   ::alarm(20);
   test::MemoryFixture f;
+  const auto installed=strategy_source ? directory(f) : nullptr;
   SimulatedCounterV1 gateway(scope,8,64,512);
   auto owner=session(f);
   std::array<Fact,3> sent{};
-  const auto [permit,last]=start_sender(f,owner,gateway,sent[0],sent[1]);
+  const auto [permit,last]=start_sender(f,owner,gateway,sent[0],sent[1],installed);
   if (cancel) assert(owner.try_cancel(86,91,sent[2])==Status::CancelRequested);
   const std::size_t count=cancel?3:2;
   assert(owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==count);
   std::array<Fact,3> received{};
+  std::array<Word,3> references{};
   std::thread venue([&] {
     Fact none{};
     assert(gateway.bind_receiver(permit));
-    for (std::size_t i=0;i<count;++i) assert(gateway.try_receive(received[i]));
-    assert(received==sent && !gateway.try_receive(none));
+    if (installed) assert(!gateway.try_receive(none));
+    for (std::size_t i=0;i<count;++i)
+      assert(gateway.try_receive(received[i],installed ? &references[i] : nullptr));
+    Word extra{};
+    assert(received==sent && !gateway.try_receive(none,installed ? &extra : nullptr));
   });
   venue.join();
+  if (installed) {
+    // Both buys look alike. Only the original client number crosses the
+    // venue boundary with each order. No ISSUE list or private stream.
+    publish(received[0],references[0]);
+    publish(received[1],references[1]);
+    assert(!owner.delivered() && owner.pending()==2);
+    std::cout.flush();
+    for (;;) ::pause();
+  }
   // The issuer uses the sender's observations. Venue rows come from the receiver.
   std::cout<<"QUOTE "<<last.sequence<<' '<<last.receive_time_ns<<'\n';
   publish(received[0]);
@@ -113,10 +147,21 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
   for (;;) ::pause();
 }
 
-void supervise(bool cancel,bool gap) {
+void supervise(std::string_view mode) {
+  if (mode=="strategy_source") {
+    // The independent test issuer retains a single exact receipt before
+    // starting the trader. It never receives a per-order attribution.
+    constexpr char hex[]="0123456789abcdef";
+    std::cout<<"DIR ";
+    for (unsigned char c:directory(test::MemoryFixture{})->binding())
+      std::cout<<hex[c>>4]<<hex[c&15];
+    std::cout<<std::endl;
+    std::string ack;
+    assert(std::cin>>ack && ack=="INSTALLED");
+  }
   const auto pid=::fork();
   assert(pid>=0);
-  if (!pid) trade(cancel,gap);
+  if (!pid) trade(mode=="cancel",mode=="gap",mode=="strategy_source");
   std::string command;
   std::cin>>command;
   int status{};
@@ -256,6 +301,70 @@ CounterSnapshotV1 query(const CounterAuthorityV1& a) {
   assert(std::cin>>funds.balance>>funds.available>>funds.current_margin>>funds.frozen_margin
                  >>funds.frozen_commission>>funds.commission);
   return q;
+}
+
+void strategy_restore() {
+  test::MemoryFixture f;
+  CounterAuthorityV1 a;
+  setup(a,f);
+  expect("DIR");
+  std::string receipt;
+  assert(std::cin>>receipt);
+  if (receipt!="-") {
+    assert(receipt.size()%2==0);
+    for (std::size_t i=0;i<receipt.size();i+=2) {
+      unsigned value{};
+      const auto end=receipt.data()+i+2;
+      const auto read=std::from_chars(end-2,end,value,16);
+      assert(read.ec==std::errc{} && read.ptr==end);
+      a.issued_strategy_binding.push_back(static_cast<char>(value));
+    }
+  }
+  expect("COVERAGE");
+  int installed{};
+  bool enumerated{},submits{},trades{},final{};
+  assert(std::cin>>installed>>enumerated>>submits>>trades>>final>>a.old_sender_isolated
+                 >>a.retired_epoch>>a.exclusive_epoch>>a.last_quote>>a.quote_barrier
+                 >>a.request_count>>a.order_count>>a.trade_count>>a.login.maximum_ref);
+  assert(a.order_count==2 && a.requests.empty() && !a.numbered);
+  if (installed) a.strategy_directory=directory(f,installed);
+  if (enumerated)
+    a.enumerated.emplace(CounterEnumerationV1{strategy_range,3,7,204,11,12,submits,trades,final,{}});
+  const auto q=query(a);
+  auto owner=session(f);
+  CounterRecoveryV1 claim(a);
+  const auto result=claim.restore(owner,q);
+  assert(!claim.receiver_permit() && !owner.delivered());
+  if (result!=Result::Ready) {
+    assert((result==Result::Incomplete || result==Result::StateMismatch) && !owner.healthy());
+    for (const auto& o:q.orders) assert(!claim.strategy_for_order(q.account,o.client,o.order_sys_id));
+    for (const auto& t:q.trades) assert(!claim.strategy_for_trade(q.account,t));
+    std::cout<<"BLOCKED "<<(result==Result::Incomplete?"INCOMPLETE":"MISMATCH")<<std::endl;
+    return;
+  }
+  const auto emit=[](const CounterStrategyInstanceV1& s) {
+    std::cout<<' '<<s.strategy<<' '<<s.instance<<' '<<s.revision<<'\n';
+  };
+  std::cout<<"QUERY_ONLY "<<owner.position_lots().value()<<' '<<owner.reserved_lots().value()<<'\n';
+  const auto pending=owner.pending();
+  for (const auto& o:q.orders) {
+    const auto entry=claim.strategy_for_order(q.account,o.client,o.order_sys_id);
+    assert(entry && !claim.strategy_for_order(q.account,o.client,o.order_sys_id+"x"));
+    std::cout<<"ORDER "<<o.client.order_ref<<' '<<o.order_sys_id;
+    emit(*entry);
+  }
+  for (const auto& t:q.trades) {
+    const auto entry=claim.strategy_for_trade(q.account,t);
+    auto other=t;
+    other.order_sys_id+="x";
+    assert(entry && !claim.strategy_for_trade(q.account,other));
+    assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
+    assert(claim.strategy_for_trade(q.account,t)==entry);
+    std::cout<<"TRADE "<<t.trade_id<<' '<<t.order_ref<<' '<<t.order_sys_id;
+    emit(*entry);
+  }
+  assert(!claim.receiver_permit() && owner.pending()==pending);
+  std::cout.flush();
 }
 
 // Query the surviving venue again after the successor retires. Use an
@@ -438,9 +547,10 @@ int main(int argc,char** argv) {
   assert(argc==2);
   const std::string_view mode=argv[1];
   if (mode=="live") live();
+  else if (mode=="strategy_restore") strategy_restore();
   else if (mode=="restore" || mode=="delayed" || mode=="successor") restore(mode);
   else {
-    assert(mode=="submit" || mode=="cancel" || mode=="gap");
-    supervise(mode=="cancel",mode=="gap");
+    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="strategy_source");
+    supervise(mode);
   }
 }

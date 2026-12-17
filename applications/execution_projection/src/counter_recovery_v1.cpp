@@ -23,55 +23,84 @@ bool identifier(const std::string& id,std::size_t limit=SIZE_MAX) {
          id.find('\0')==std::string::npos;
 }
 
-// Only the independent issuer supplies these entries. The order query cannot
-// establish which references were issued or which cancels were attempted.
+// Only an explicitly certified, closed enumeration replaces the issuer's
+// submit list. Neither mode infers attempted cancels from order status.
+using Source=CounterIssuedReferencesV1::Source;
+using Cancels=std::map<Word,Word>;
 struct IssuedReference {
   Word ref;
-  const CounterIssuedReferencesV1::Source* source;
-
-  CounterRequestV1 decode(const CounterIssuedReferencesV1& issued,
+  const Source* source;
+  CounterRequestV1 decode(const CounterReferenceRangeV1& r,const Cancels& cancels,
       std::span<const InMemoryExecutionSlotV1> layout) const {
-    const auto offset=ref-issued.range.first_ref;
-    const auto& slot=layout[offset%issued.range.slots];
-    const auto cancel=issued.cancels.find(ref);
+    const auto offset=(ref-r.first_ref)/r.strategy_count;
+    const auto& slot=layout[offset%r.slots];
+    const auto cancel=cancels.find(ref);
     return {{source->front,source->session,std::to_string(ref)},slot.event_id,slot.order_id,
-            slot.order_revision,slot.reservation_id,slot.plan_id,offset/issued.range.slots+1,
-            cancel==issued.cancels.end() ? 0 : cancel->second};
+            slot.order_revision,slot.reservation_id,slot.plan_id,offset/r.slots+1,
+            cancel==cancels.end() ? 0 : cancel->second};
   }
 };
 
-bool index_references(const CounterAuthorityV1& a,
-    std::span<const InMemoryExecutionSlotV1> layout,std::vector<IssuedReference>& out) {
-  const auto& issued=*a.numbered;
-  const auto& r=issued.range;
-  if (!a.requests.empty() ||
+bool index_references(const CounterAuthorityV1& a,const CounterSnapshotV1& q,
+    const CounterReferenceRangeV1& r,const Cancels& cancels,
+    std::span<const InMemoryExecutionSlotV1> layout,Source& original,
+    std::vector<IssuedReference>& out) {
+  if (!a.requests.empty() || (a.numbered && a.enumerated) ||
       !r.matches(a.scope,a.config_version,a.strategy.max_sequence,layout) ||
-      a.request_count<a.order_count || a.request_count-a.order_count!=issued.cancels.size() ||
-      issued.sources.size()>a.order_count) return false;
-  std::set<std::pair<Word,Word>> sessions;
+      a.request_count<a.order_count || a.request_count-a.order_count!=cancels.size()) return false;
+  if (a.strategy_directory) {
+    if (a.strategy_directory->range()!=r ||
+        a.issued_strategy_binding.empty() ||
+        a.strategy_directory->binding()!=a.issued_strategy_binding ||
+        (a.enumerated && !a.strategy_directory->session(a.enumerated->front,a.enumerated->session)))
+      return false;
+  } else if (r.strategy_count!=1 || !a.issued_strategy_binding.empty()) return false;
   std::size_t matched=0;
   out.reserve(a.order_count);
-  for (const auto& s:issued.sources) {
-    if (!s.front || !s.session || s.references.empty() ||
-        !sessions.emplace(s.front,s.session).second ||
-        s.references.size()>a.order_count-out.size()) return false;
-    for (const auto ref:s.references) {
-      if (ref<r.first_ref || ref-r.first_ref>=r.slots*r.max_quote) return false;
-      const auto quote=(ref-r.first_ref)/r.slots+1;
-      const auto i=(ref-r.first_ref)%r.slots;
-      if (i>=quote || quote>a.last_quote) return false;
-      if (const auto it=issued.cancels.find(ref);it!=issued.cancels.end()) {
-        if (!it->second) return false;
-        ++matched;
+  const auto add=[&](Word ref,const Source& s) {
+    if (ref<r.first_ref || (a.strategy_directory &&
+        !a.strategy_directory->session(s.front,s.session))) return false;
+    const auto ordinal=(ref-r.first_ref)/r.strategy_count;
+    const auto quote=ordinal/r.slots+1;
+    if (quote>a.last_quote || ordinal%r.slots>=quote) return false;
+    if (const auto it=cancels.find(ref);it!=cancels.end()) {
+      if (!it->second) return false;
+      ++matched;
+    }
+    out.push_back({ref,&s});
+    return true;
+  };
+  if (a.enumerated) {
+    const auto& e=*a.enumerated;
+    if (!e.all_submissions || !e.all_trades || !e.prior_requests_final ||
+        e.cut!=a.cut || !e.front || !e.session || e.order_request!=a.query_requests[0] ||
+        e.trade_request!=a.query_requests[1]) return false;
+    original.front=e.front;
+    original.session=e.session;
+    for (const auto& row:q.orders) {
+      const auto& id=row.client;
+      if (id.front!=e.front || id.session!=e.session || id.order_ref.size()!=12) return false;
+      Word ref=0;
+      for (char c:id.order_ref) {
+        if (c<'0' || c>'9') return false;
+        ref=10*ref+(c-'0');
       }
-      out.push_back({ref,&s});
+      if (!add(ref,original)) return false;
+    }
+  } else {
+    std::set<std::pair<Word,Word>> sessions;
+    if (a.numbered->sources.size()>a.order_count) return false;
+    for (const auto& s:a.numbered->sources) {
+      if (!s.front || !s.session || s.references.empty() ||
+          !sessions.emplace(s.front,s.session).second ||
+          s.references.size()>a.order_count-out.size()) return false;
+      for (const auto ref:s.references) if (!add(ref,s)) return false;
     }
   }
-  if (out.size()!=a.order_count || matched!=issued.cancels.size()) return false;
-  // Preserve the original quote-only ordering, even on malformed input with
-  // different slots claiming the same quote. The join rejects that collision.
-  const auto quote=[&r](const IssuedReference& item) { return (item.ref-r.first_ref)/r.slots; };
-  if (!std::ranges::is_sorted(out,{},quote)) std::ranges::sort(out,{},quote);
+  if (out.size()!=a.order_count || matched!=cancels.size()) return false;
+  // Numbering is monotone in quote order. Equal quotes fail in the join.
+  if (!std::ranges::is_sorted(out,{},&IssuedReference::ref))
+    std::ranges::sort(out,{},&IssuedReference::ref);
   return true;
 }
 
@@ -137,7 +166,7 @@ Word execution_id(const CounterAuthorityV1& a,const std::string& key) {
 
 struct Route {
   Fact submit;
-  Word cancel{};
+  Word cancel{},reference{};
   const CounterOrderRowV1* row;
   std::map<Word,const CounterTradeV1*> trades;
 };
@@ -151,10 +180,14 @@ struct Projection {
   Result join(const CounterSnapshotV1& q,std::span<const InMemoryExecutionSlotV1> layout) {
     std::vector<IssuedReference> refs;
     std::vector<const CounterRequestV1*> sorted;
-    if (a.numbered) {
-      if (!index_references(a,layout,refs)) return Result::Incomplete;
+    Source original{};
+    const auto* range=a.numbered ? &a.numbered->range : a.enumerated ? &a.enumerated->range : nullptr;
+    const auto* cancels=a.numbered ? &a.numbered->cancels : a.enumerated ? &a.enumerated->cancels : nullptr;
+    if (range) {
+      if (!index_references(a,q,*range,*cancels,layout,original,refs)) return Result::Incomplete;
     } else {
-      if (a.requests.size()!=a.order_count) return Result::Incomplete;
+      if (a.strategy_directory || !a.issued_strategy_binding.empty() ||
+          a.requests.size()!=a.order_count) return Result::Incomplete;
       constexpr auto key=&CounterRequestV1::quote_sequence;
       if (!std::ranges::is_sorted(a.requests,{},key)) {
         sorted.reserve(a.order_count);
@@ -175,8 +208,8 @@ struct Projection {
     std::size_t denials=0;
     CounterRequestV1 decoded;
     for (std::size_t i=0;i<a.order_count;++i) {
-      if (a.numbered) decoded=refs[i].decode(*a.numbered,layout);
-      const auto& r=a.numbered ? decoded : (sorted.empty() ? a.requests[i] : *sorted[i]);
+      if (range) decoded=refs[i].decode(*range,*cancels,layout);
+      const auto& r=range ? decoded : (sorted.empty() ? a.requests[i] : *sorted[i]);
       const auto found=by_client.find(&r.client);
       if (found==by_client.end()) return Result::Incomplete;
       const auto& o=*found->second;
@@ -212,7 +245,7 @@ struct Projection {
           s.tenant_id,s.account_id,r.order_id,r.revision,r.reservation_id,s.venue_id,
           s.instrument_id,o.lots,routes.size()+1,o.side,o.limit_ticks,s.venue_session_id};
       const Fact submit{0,Kind::Submit,plan,r.quote_sequence,0,r.event_id,0,0,o.lots};
-      routes.push_back({submit,r.cancel_request_id,&o,{}});
+      routes.push_back({submit,r.cancel_request_id,range ? refs[i].ref : 0,&o,{}});
       if (o.filled>INT64_MAX-filled || o.working>UINT64_MAX-working) return Result::StateMismatch;
       filled+=o.filled;
       working+=o.working;
@@ -352,6 +385,7 @@ struct CounterSendFenceV1::Grant {
   Word cut,version,maximum,opening,margin,fee;
   std::optional<std::size_t> verified_prefix;
   std::vector<Identity> identities;
+  std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   std::map<std::string,Word> extended;
 
   Grant(const Projection& model,const Session& session)
@@ -360,7 +394,7 @@ struct CounterSendFenceV1::Grant {
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
        maximum(model.a.max_lots),opening(model.a.opening_balance),
        margin(model.a.margin_per_lot),fee(model.a.fee_per_lot),
-       extended(model.a.extended_trade_ids) {
+       directory(model.a.strategy_directory),extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
     for (const auto& r:model.routes)
       identities.push_back({r.row->client,r.row->order_sys_id,r.row->status,r.row->filled});
@@ -379,6 +413,8 @@ struct CounterSendFenceV1::Grant {
 
   bool covered_by(const Projection& model,const Session& next) const {
     const auto& a=model.a;
+    if (bool(directory)!=bool(a.strategy_directory) ||
+        (directory && *directory!=*a.strategy_directory)) return false;
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
         a.config_version!=version || a.max_lots!=maximum || a.opening_balance!=opening ||
         a.margin_per_lot!=margin || a.fee_per_lot!=fee || a.cut<cut ||
@@ -408,6 +444,10 @@ struct CounterSendFenceV1::Grant {
       if (count>=model.routes.size()) return false;
       const auto& r=model.routes[count++];
       if (old.submit!=r.submit || old.cancel_request_id!=r.cancel) return false;
+      if (directory && !unbound && link) {
+        const auto slot=old.submit.plan.order_id-directory->range().first_order;
+        if (slot>=link->references.size() || link->references[slot]!=r.reference) return false;
+      }
     }
     if (count!=model.routes.size()) return false;
 
@@ -503,10 +543,34 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
   account_=a.account;
+  if (a.strategy_directory) {
+    // Recompute the exact client number from the verified plan and the
+    // externally echoed lane. Never infer a strategy from the economics.
+    for (const auto& route:model.routes) {
+      const auto& row=*route.row;
+      const auto& key=row.client;
+      const auto ref=route.reference;
+      const auto& d=*a.strategy_directory;
+      const auto strategy=d.lookup(key.front,key.session,ref);
+      const auto index=(ref-d.range().first_ref)%d.range().strategy_count;
+      if (!strategy || d.reference(route.submit,index,*strategy)!=ref ||
+          !assignments_.emplace(key,Assignment{row.order_sys_id,*strategy}).second)
+        return Result::StateMismatch;
+    }
+  }
   for (const auto& f:counter.facts()) if (f.kind==Kind::Fill) {
     const auto it=model.trades.find(f.execution_id);
     if (it==model.trades.end()) return Result::StateMismatch;
-    fills_.emplace(it->second->trade_id,Fill{*it->second,f});
+    const Assignment* owner_of_fill=nullptr;
+    if (a.strategy_directory) {
+      if (!f.plan.risk_token || f.plan.risk_token>model.routes.size()) return Result::StateMismatch;
+      const auto& client=model.routes[f.plan.risk_token-1].row->client;
+      const auto allocation=assignments_.find(client);
+      if (allocation==assignments_.end() || allocation->second.venue!=it->second->order_sys_id)
+        return Result::StateMismatch;
+      owner_of_fill=&allocation->second;
+    }
+    fills_.emplace(it->second->trade_id,Fill{*it->second,f,owner_of_fill});
   }
   session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
@@ -525,7 +589,11 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     }
   }
   if (result==Result::Ready && gateway) {
-    if (!sender_ || sender_->scope_!=a.scope) return Result::ScopeMismatch;
+    // A new login can reconcile historical instances, but may not mint
+    // new references in another session's pre-issued interval.
+    if (!sender_ || sender_->scope_!=a.scope ||
+        (a.strategy_directory && !a.strategy_directory->session(a.login.front,a.login.session)))
+      return Result::ScopeMismatch;
     std::unique_lock guard(sender_->lock_,std::try_to_lock);
     if (!guard || sender_->last_!=a.retired_epoch) return Result::Claimed;
     const auto prior=sender_->current_;
@@ -541,7 +609,16 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     grant->unbound_count=counter.facts().size();
     if (prior) grant->link=prior->link;
     sender_->current_=grant;
-    permit_=owner.connect_gateway(*gateway,&counter);
+    std::vector<Word> references;
+    if (a.strategy_directory) {
+      references.resize(owner.slots_.size());
+      for (const auto& route:model.routes) {
+        const auto slot=route.submit.plan.order_id-a.strategy_directory->range().first_order;
+        if (slot>=references.size() || references[slot]) return Result::StateMismatch;
+        references[slot]=route.reference;
+      }
+    }
+    permit_=owner.connect_gateway(*gateway,&counter,a.strategy_directory,std::move(references));
     if (!permit_) return Result::Unavailable;
     sender_->last_=a.exclusive_epoch;
     grant->link=session.gateway;
@@ -572,6 +649,23 @@ InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& ow
   if (owner.session_->gateway) owner.session_->gateway->disputed.store(true);
   owner.session_->isolated=true;
   return Status::ReconcileRequired;
+}
+
+std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
+    const CounterAccountV1& account,const CounterClientKeyV1& client,
+    const std::string& order_sys_id) const noexcept {
+  if (!ready_.load() || account!=account_) return {};
+  const auto found=assignments_.find(client);
+  if (found==assignments_.end() || found->second.venue!=order_sys_id) return {};
+  return found->second.strategy;
+}
+
+std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
+    const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
+  if (!ready_.load() || account!=account_) return {};
+  const auto found=fills_.find(trade.trade_id);
+  if (found==fills_.end() || found->second.trade!=trade || !found->second.assignment) return {};
+  return found->second.assignment->strategy;
 }
 
 std::optional<MemoryRouteFactV1> CounterRecoveryV1::known_fill(

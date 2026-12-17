@@ -96,15 +96,24 @@ Dispatch FencedCounterV1::append(const Fact& fact) noexcept {
 
 Dispatch FencedCounterV1::try_command(const Channel& bound,Word claimed_term,
     const MemoryScopeV1& source,const Fact& command) noexcept {
+  return dispatch(bound,claimed_term,source,command,nullptr,0);
+}
+
+Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
+    const MemoryScopeV1& source,const Fact& command,Word* recorded,Word reference) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
   if (!current(bound) || claimed_term!=term_ || source!=venue_.scope_) return Dispatch::Fenced;
-  if (command.kind==Kind::CancelRequest) return append(command);
+  if (command.kind==Kind::CancelRequest) {
+    if (recorded && *recorded!=reference) return Dispatch::Rejected;
+    return append(command);
+  }
   if (command.kind!=Kind::Submit) return Dispatch::Rejected;
   if (command.quote_sequence<=last_quote_) {
     const auto prior=venue_.events_.find({0,command.event_id});
-    if (prior && venue_.facts_[*prior]==command) return Dispatch::Replay;
+    if (prior && venue_.facts_[*prior]==command && (!recorded || *recorded==reference))
+      return Dispatch::Replay;
     isolated_=true;
     return Dispatch::Rejected;
   }
@@ -114,7 +123,10 @@ Dispatch FencedCounterV1::try_command(const Channel& bound,Word claimed_term,
   const auto available=venue_.facts_.size()-venue_.fact_count_-window_.held;
   if (available<4 || command.plan.lots>available-4) return Dispatch::Rejected;
   const auto result=append(command);
-  if (result==Dispatch::Applied) last_quote_=command.quote_sequence;
+  if (result==Dispatch::Applied) {
+    last_quote_=command.quote_sequence;
+    if (recorded) *recorded=reference;
+  }
   return result;
 }
 

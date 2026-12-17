@@ -1,0 +1,128 @@
+#include <gtrader/execution_projection/leased_counter_v1.hpp>
+#include <gtrader/contracts/market_reference_v1.hpp>
+#include <gtrader/runtime/hot_path_io_guard_v1.hpp>
+
+#include <atomic>
+#include <pthread.h>
+
+namespace gtrader::execution_projection {
+namespace {
+using Word=std::uint64_t;
+// Register once during cold construction. A forked child cannot dispatch
+// through copied endpoints, even if it inherits an open lease descriptor.
+std::atomic<Word> generation{1};
+static_assert(std::atomic<Word>::is_always_lock_free);
+void after_fork() noexcept {
+  const auto prior=generation.load(std::memory_order_relaxed);
+  if (prior) generation.store(prior+1,std::memory_order_relaxed);
+}
+Word local_generation() {
+  static const bool registered=::pthread_atfork(nullptr,nullptr,after_fork)==0;
+  return registered ? generation.load(std::memory_order_relaxed) : 0;
+}
+
+// Fixed-width, big-endian fields followed by the complete variable-length
+// mapping. No hash, struct padding or C-string truncation selects a scope.
+std::string binding(const LeasedCounterConfigV1& config) {
+  const auto& s=config.scope;
+  if (!config.directory || config.directory->range().scope!=s || s.trading_day>UINT32_MAX ||
+      !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(s.trading_day)}.valid()) return {};
+  std::string key="GLC1";
+  for (const Word field:{s.tenant_id,s.account_id,s.venue_id,s.instrument_id,s.venue_session_id,
+                         s.producer_id,s.partition_key,s.epoch,s.trading_day,s.book_id,s.feed_id,
+                         s.feed_partition,s.feed_epoch,config.max_lots,config.deployment_id}) {
+    if (!field) return {};
+    for (int shift=56;shift>=0;shift-=8) key.push_back(static_cast<char>(field>>shift));
+  }
+  key.append(config.directory->binding());
+  return key;
+}
+} // namespace
+
+std::optional<LeasedCounterV1::Anchor> LeasedCounterV1::provision(
+    const LeasedCounterConfigV1& config) noexcept try {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  return runtime::SimulatedReceiverLeaseV1::provision(config.path,binding(config));
+} catch (...) { return {}; }
+
+LeasedCounterV1::LeasedCounterV1(const LeasedCounterConfigV1& config,Anchor id,
+                                 std::size_t orders,std::size_t facts)
+    :path_(config.path),anchor_(id),deployment_id_(config.deployment_id),binding_(binding(config)),
+     directory_(config.directory),references_(directory_ ? directory_->range().slots : 0),
+     controller_(std::this_thread::get_id()),generation_(local_generation()),
+     end_(config.scope,config.max_lots,orders,facts) {}
+
+bool LeasedCounterV1::local() const noexcept {
+  return generation_ && generation_==generation.load(std::memory_order_relaxed);
+}
+
+bool LeasedCounterV1::control() const noexcept {
+  return local() && !runtime::HotPathIoScopeV1::active() && !binding_.empty() &&
+         controller_==std::this_thread::get_id();
+}
+
+std::optional<LeasedCounterV1::Cut> LeasedCounterV1::cut() noexcept {
+  if (!control()) return {};
+  return end_.cut();
+}
+
+std::optional<LeasedCounterV1::Channel> LeasedCounterV1::activate(const Cut& verified,
+    Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
+  if (!control() || expected!=observed_term_) return {};
+  return grant(verified,expected,owner,last_quote,std::move(sync_hook));
+}
+
+std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut& verified,
+    const EmptyRecovery& proof,Word owner) noexcept try {
+  if (!control() || proof.anchor!=anchor_ || proof.deployment_id!=deployment_id_ ||
+      proof.previous_term<=observed_term_ ||
+      verified.orders || verified.facts || verified.position || verified.reserved ||
+      !proof.old_sender_isolated || !proof.final_cut || !proof.empty_account ||
+      !proof.no_submissions || !proof.no_working_orders || !proof.no_trades ||
+      !proof.no_in_flight || !proof.quote_barrier || !proof.last_quote ||
+      *proof.last_quote>directory_->range().max_quote ||
+      proof.issued_strategy_binding!=directory_->binding()) return {};
+  return grant(verified,proof.previous_term,owner,*proof.last_quote,{});
+} catch (...) { return {}; }
+
+std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
+    Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
+  if (verified.isolated || expected<verified.term ||
+      last_quote<verified.last_quote || end_.cut()!=verified) return {};
+  if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))
+    return {};
+  // Reports can advance the cut during sync. Recheck it under the actual
+  // admission turn. Failure consumes the term without publishing a channel.
+  if (local()) {
+    observed_term_=expected+1;
+    if (auto next=end_.activate(verified,observed_term_,last_quote)) return next;
+  }
+  lease_.release();
+  return {};
+}
+
+bool LeasedCounterV1::revoke(const Channel& prior) noexcept {
+  if (!control() || !end_.revoke(prior)) return false;
+  lease_.release();
+  return true;
+}
+
+CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
+    const MemoryScopeV1& source,const MemoryRouteFactV1& command,Word original,
+    Word& reference) noexcept {
+  runtime::HotPathIoScopeV1 hot;
+  reference=0;
+  if (!local() || !directory_) return CounterDispatchV1::Fenced;
+  if (!directory_->matches(command,original)) return CounterDispatchV1::Rejected;
+  const auto slot=command.plan.order_id-directory_->range().first_order;
+  const auto result=end_.dispatch(channel,term,source,command,&references_[slot],original);
+  if (result==CounterDispatchV1::Applied) reference=original;
+  return result;
+}
+
+CounterDispatchV1 LeasedCounterV1::try_report(const MemoryScopeV1& source,
+                                              const MemoryRouteFactV1& report) noexcept {
+  if (!local()) return CounterDispatchV1::Fenced;
+  return end_.try_report(source,report);
+}
+} // namespace gtrader::execution_projection
