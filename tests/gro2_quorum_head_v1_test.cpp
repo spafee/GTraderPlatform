@@ -1,4 +1,6 @@
+#include "../applications/ems/src/gro2_packed_history_v1.hpp"
 #include "../applications/ems/src/gro2_quorum_head_v1.hpp"
+#include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/plugin_digest_v1.hpp>
 #include <gtrader/runtime/simulated_etcd_gateway_txn_v1.hpp>
 
@@ -348,11 +350,55 @@ void review_does_not_revoke_a_granted_writer(const History& h) {
   const auto creation=fresh().create(h.genesis);
   auto writer=fresh();
   assert(creation && writer.open(creation,h.genesis,true));
+  auto observer=fresh();
+  assert(observer.open(creation,h.genesis,false));
   writer.block_reopen();
   assert(!fresh().open(creation,h.genesis,true) && !fresh().open(creation,h.genesis,false));
-  assert(writer.current());
+  assert(writer.current() && observer.current());
   writer.quarantine();
-  assert(!writer.current() && !fresh().open(creation,h.genesis,true));
+  // The independent observer does not share the writer's local failure flag.
+  assert(!observer.current() && !writer.current() && !fresh().open(creation,h.genesis,true));
+}
+
+void late_review_preserves_the_existing_grant(const History& h) {
+  auto policy=config;
+  policy.archive_window_ms=5000;
+  Authority a;
+  const auto fresh=[&] { return Head(policy,root,std::make_unique<Proxy>(a)); };
+  const auto creation=fresh().create(h.genesis);
+  auto old=fresh(), writer=fresh();
+  assert(creation && old.open(creation,h.genesis,true) && writer.open(creation,h.genesis,true));
+  // Opposite ordering to review_at_takeover. The supervisor has granted the
+  // token. No application, gateway or permission to resume trading is implied.
+  old.block_reopen();
+  assert(!fresh().open(creation,h.genesis,true));
+  assert(writer.prepare(Change::Append,h.frame) &&
+         writer.commit(Change::Append,h.genesis,h.appended) && writer.current());
+  assert(!fresh().open(creation,h.appended,true));
+}
+
+void reserved_crossing_field_is_rejected_before_prepare(const History& h) {
+  ems::Gro2RecordV1 crossing;
+  crossing.version=ems::kGro2CrossingProofVersion;
+  for (std::size_t i=0;i<=21;++i) crossing.fields[i]=i+1;
+  crossing.fields[11]=1;
+  crossing.fields[46]=4001;
+  auto frame=ems::encode_gro2(crossing);
+  assert(frame && ems::detail::pack_history_v1(*frame));
+  // Set the low byte of reserved field 22, then repair the wire CRC so that
+  // only the semantic constraint can reject the otherwise intact record.
+  (*frame)[12+22*8+7]=1;
+  const auto crc=runtime::journal_crc32_v1(std::span(*frame).first<396>());
+  for (std::size_t j=0;j<4;++j)
+    (*frame)[396+j]=static_cast<std::uint8_t>(crc>>(24-8*j));
+  assert(!ems::decode_gro2(*frame) && !ems::detail::pack_history_v1(*frame));
+  Authority a;
+  const auto creation=provision(a,h);
+  auto writer=head(a);
+  assert(writer.open(creation,h.genesis,true));
+  const auto calls=a.calls;
+  assert(!writer.prepare(Change::Append,*frame) && a.calls==calls);
+  assert(writer.current());
 }
 
 void tiered_observation_cannot_mask_a_fault(const History& h) {
@@ -451,6 +497,8 @@ int main(int argc,char** argv) {
   }
   review_at_takeover(History{},tiered,false);
   review_does_not_revoke_a_granted_writer(History{});
+  late_review_preserves_the_existing_grant(History{});
+  reserved_crossing_field_is_rejected_before_prepare(History{});
   tiered.archive_window_ms=5001;
   assert(!Head::valid(tiered));
   tiered.archive_window_ms=5000;
