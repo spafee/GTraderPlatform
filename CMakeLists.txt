@@ -115,6 +115,18 @@ if(BUILD_TESTING)
   endforeach()
   set_tests_properties(memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
     memory_scale_v1 counter_recovery_v1 memory_sidecar_flow_v1 PROPERTIES TIMEOUT 30)
+  add_executable(gtrader_counter_cold_takeover_v1 tests/counter_cold_takeover_v1.cpp)
+  target_link_libraries(gtrader_counter_cold_takeover_v1 PRIVATE gtrader_memory_sidecar_sim)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gtrader_counter_cold_takeover_v1 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  endif()
+  find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME counter_cold_takeover_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_cold_takeover_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>")
+    set_tests_properties(counter_cold_takeover_v1 PROPERTIES TIMEOUT 60)
+  endif()
   add_executable(gtrader_in_memory_execution_v1_test tests/in_memory_execution_v1_test.cpp)
   target_link_libraries(gtrader_in_memory_execution_v1_test PRIVATE gtrader_memory_execution_sim)
   add_test(NAME in_memory_execution_v1 COMMAND gtrader_in_memory_execution_v1_test)

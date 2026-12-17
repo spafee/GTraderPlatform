@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <semaphore>
 #include <string_view>
 #include <sys/resource.h>
@@ -21,6 +22,24 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+namespace {
+struct RestoreAllocations {
+  std::size_t bytes{},calls{},fail_at{};
+};
+thread_local RestoreAllocations* probe{};
+}
+
+void* operator new(std::size_t bytes) {
+  if (probe) {
+    probe->bytes+=bytes;
+    if (++probe->calls==probe->fail_at) throw std::bad_alloc();
+  }
+  if (auto* result=std::malloc(bytes ? bytes : 1)) return result;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p,std::size_t) noexcept { std::free(p); }
 
 namespace {
 using namespace gtrader;
@@ -204,6 +223,17 @@ void compare_recovery_contracts() {
   }
 }
 
+void use_numbered_requests(Fixture& f) {
+  auto& proof=f.control.numbered.emplace();
+  proof.range=numbering();
+  const auto first=proof.range.first_ref,second=first+130;
+  proof.sources={{21,28,{second}},{21,19,{first}}};
+  auto& q=f.snapshot;
+  q.orders.front().client.order_ref=q.trades.front().order_ref=std::to_string(second);
+  q.orders.back().client.order_ref=q.trades[1].order_ref=q.trades[2].order_ref=std::to_string(first);
+  f.requests.clear();
+}
+
 void numbered_queries_recover_slots_and_quote_gaps() {
   Fixture f;
   auto layout=numbering();
@@ -236,21 +266,18 @@ void numbered_queries_recover_slots_and_quote_gaps() {
   end=layout;
   end.first_plan=UINT64_MAX;
   assert(!end.matches(scope,73,65,f.slots));
-  for (int change=0;change<21;++change) {
+  for (int change=0;change<30;++change) {
     Fixture b;
     auto& a=b.control;
     auto& q=b.snapshot;
-    auto& proof=a.numbered.emplace();
-    proof.range=layout;
+    use_numbered_requests(b);
+    auto& proof=*a.numbered;
     const auto first=layout.first_ref;
     const auto second=first+130;
-    proof.sources={{21,28,{second}},{21,19,{first}}};
-    q.orders.front().client.order_ref=q.trades.front().order_ref=std::to_string(second);
-    q.orders.back().client.order_ref=q.trades[1].order_ref=q.trades[2].order_ref=std::to_string(first);
-    if (change!=1) b.requests.clear();
+    auto expected=Recovery::Incomplete;
     switch (change) {
-      case 0: break;
-      case 1: break; // two conflicting representations
+      case 0: expected=Recovery::Ready; break;
+      case 1: b.issue(); break; // two conflicting representations
       case 2: ++proof.range.config_version; break;
       case 3: ++proof.range.scope.account_id; break;
       case 4: ++proof.range.max_quote; break;
@@ -277,6 +304,45 @@ void numbered_queries_recover_slots_and_quote_gaps() {
         q.orders.front().status=State::Cancelled;
         q.position->frozen_margin=0;
         q.funds=CounterFundsV1{127,77,50,0,0,0,5};
+        expected=Recovery::Ready;
+        break;
+      case 21: // One session delivered its independent references out of order.
+        proof.sources={{21,28,{second,first}}};
+        q.orders.back().client.session=28;
+        std::ranges::reverse(q.orders);
+        expected=Recovery::Ready;
+        break;
+      case 22: // Two fully matched session keys still cannot claim one numbered quote.
+        proof.sources.front().references[0]=first;
+        q.orders.front().client.order_ref=q.trades.front().order_ref=std::to_string(first);
+        expected=Recovery::StateMismatch;
+        break;
+      case 23: // Distinct numbered slots for the same quote.
+        proof.sources.back().references[0]=second-1;
+        q.orders.back().client.order_ref=q.trades[1].order_ref=q.trades[2].order_ref=
+            std::to_string(second-1);
+        expected=Recovery::StateMismatch;
+        break;
+      case 24: // Counter agrees with itself but substituted a different request.
+        q.orders.front().client.order_ref=q.trades.front().order_ref=std::to_string(second-1);
+        break;
+      case 25:
+        proof.sources.back().session=q.orders.back().client.session=28;
+        break;
+      case 26:
+        proof.cancels.emplace(second,0);
+        ++a.request_count;
+        break;
+      case 27:
+        q.trades.front().order_ref=std::to_string(first);
+        expected=Recovery::StateMismatch;
+        break;
+      case 28:
+        q.orders.front().confirmed=false;
+        break;
+      case 29: // Issuer validation must still precede duplicate query detection.
+        proof.sources.back().references.clear();
+        q.orders.front().client=q.orders.back().client;
         break;
     }
     auto next=b.session();
@@ -284,8 +350,8 @@ void numbered_queries_recover_slots_and_quote_gaps() {
     CounterSendFenceV1 sender(scope,42);
     CounterRecoveryV1 claim(a,sender);
     const auto result=claim.restore(next,q,nullptr,&venue);
-    const bool ok=change==0 || change==20;
-    assert((result==Recovery::Ready)==ok && bool(claim.receiver_permit())==ok);
+    const bool ok=expected==Recovery::Ready;
+    assert(result==expected && bool(claim.receiver_permit())==ok);
     if (!ok) {
       assert(!next.healthy() && venue.facts().empty());
       continue;
@@ -295,6 +361,50 @@ void numbered_queries_recover_slots_and_quote_gaps() {
     assert(fill && fill->plan.order_id==904 && fill->plan.plan_id==88 &&
            fill->quote_sequence==3 && fill->plan.risk_token==2);
     assert(next.retire_gateway());
+  }
+}
+
+// Stop at the second query row, after indexing the entire issuer record but
+// before projecting any routes. Vary only the size of the independent set.
+RestoreAllocations issuer_scratch(bool numbered,std::size_t count,std::size_t fail_at=0) {
+  Fixture f;
+  auto& a=f.control;
+  auto& q=f.snapshot;
+  const auto range=numbering();
+  a.last_quote=a.request_count=a.order_count=count;
+  a.requests.clear();
+  if (numbered) {
+    a.numbered.emplace().range=range;
+    a.numbered->sources={{21,19,{}}};
+  }
+  q.orders.front()=q.orders.back();
+  q.orders.resize(count);
+  for (auto i=count;i-- > 0;) {
+    const auto ref=range.first_ref+i*range.slots+i;
+    if (numbered) a.numbered->sources.front().references.push_back(ref);
+    else a.requests.push_back({{21,19,std::to_string(ref)},301+i,902+i,1,802+i,86+i,i+1,0});
+  }
+  auto owner=f.session();
+  CounterRecoveryV1 claim(a);
+  RestoreAllocations allocations{0,0,fail_at};
+  probe=&allocations;
+  const auto result=claim.restore(owner,q);
+  probe=nullptr;
+  assert(result==(fail_at ? Recovery::Capacity : Recovery::StateMismatch));
+  assert(!owner.healthy() && !owner.pending() && !claim.receiver_permit());
+  auto other=f.session();
+  assert(claim.restore(other,q)==Recovery::Claimed);
+  return allocations;
+}
+
+void issuer_index_has_bounded_scratch() {
+  for (bool numbered:{false,true}) {
+    constexpr auto count=Fixture::count;
+    const auto small=issuer_scratch(numbered,2);
+    const auto large=issuer_scratch(numbered,count);
+    for (std::size_t i=1;i<=large.calls;++i) issuer_scratch(numbered,count,i);
+    const auto width=sizeof(void*)+(numbered ? sizeof(std::uint64_t) : 0);
+    assert(large.bytes<=small.bytes+(count-2)*width);
   }
 }
 
@@ -1330,6 +1440,41 @@ void fully_filled_after_cancel(Fixture& f) {
       f.requests.back().client,row.order_sys_id});
 }
 
+// Exercise every ordinary allocation in a valid numbered restore, including
+// the final endpoint binding. No partial reconstruction may be published.
+void numbered_cancel_and_allocation_failures() {
+  std::size_t calls=0;
+  for (std::size_t fail_at=0;fail_at<=calls;++fail_at) {
+    Fixture f;
+    fully_filled_after_cancel(f);
+    use_numbered_requests(f);
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    a.numbered->cancels.emplace(numbering().first_ref+130,991);
+    a.final_cancel_rejections.at(991).client=q.orders.front().client;
+    q.trades.back().order_ref=q.orders.front().client.order_ref;
+    auto owner=f.session();
+    CounterSendFenceV1 sender(scope,42);
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(a,sender);
+    RestoreAllocations allocations{0,0,fail_at};
+    probe=&allocations;
+    const auto result=claim.restore(owner,q,nullptr,&venue);
+    probe=nullptr;
+    if (!fail_at) {
+      calls=allocations.calls;
+      assert(calls && result==Recovery::Ready && claim.receiver_permit());
+      assert(venue.orders().back().cancel_request_id==991 && owner.position_lots()==8);
+      assert(claim.replay_fill(owner,q.account,q.trades.back())==Status::Replay);
+      assert(owner.retire_gateway());
+    } else {
+      assert(result==Recovery::Capacity && !owner.healthy() && !owner.pending());
+      assert(!claim.receiver_permit() && venue.facts().empty());
+      assert(!claim.known_fill(q.account,q.trades.back()));
+    }
+  }
+}
+
 void confirmed_cancel_rejection_preserves_the_request() {
   Fixture f;
   fully_filled_after_cancel(f);
@@ -1545,6 +1690,7 @@ int main(int argc,char** argv) {
   if (argc!=1) return 2;
   compare_recovery_contracts();
   numbered_queries_recover_slots_and_quote_gaps();
+  issuer_index_has_bounded_scratch();
   ordinary_queries_rebuild_without_a_report_stream();
   external_identifiers_are_not_numbers_or_truncated_strings();
   terminal_orders_only_release_after_independent_confirmation();
@@ -1568,6 +1714,7 @@ int main(int argc,char** argv) {
   private_terms_cannot_override_query_authority();
   inconsistent_account_evidence_cannot_be_reset_by_a_new_epoch();
   confirmed_cancel_rejection_preserves_the_request();
+  numbered_cancel_and_allocation_failures();
   reject_unmatched_cancel_outcomes();
   cancel_outcome_must_match_the_sidecar_and_the_retired_gateway();
   cold_start_only();

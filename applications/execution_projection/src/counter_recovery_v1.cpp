@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <string_view>
 #include <utility>
 
 namespace gtrader::execution_projection {
@@ -22,15 +23,25 @@ bool identifier(const std::string& id,std::size_t limit=SIZE_MAX) {
          id.find('\0')==std::string::npos;
 }
 
-// Expand only at recovery. The ordered slot layout is attested separately
-// from the query. Infer neither the issued set nor cancel attempts from it.
-bool expand_requests(const CounterAuthorityV1& a,
-    std::span<const InMemoryExecutionSlotV1> layout,std::vector<CounterRequestV1>& out) {
-  if (!a.numbered) {
-    if (a.requests.size()!=a.order_count) return false;
-    out=a.requests;
-    return true;
+// Only the independent issuer supplies these entries. The order query cannot
+// establish which references were issued or which cancels were attempted.
+struct IssuedReference {
+  Word ref;
+  const CounterIssuedReferencesV1::Source* source;
+
+  CounterRequestV1 decode(const CounterIssuedReferencesV1& issued,
+      std::span<const InMemoryExecutionSlotV1> layout) const {
+    const auto offset=ref-issued.range.first_ref;
+    const auto& slot=layout[offset%issued.range.slots];
+    const auto cancel=issued.cancels.find(ref);
+    return {{source->front,source->session,std::to_string(ref)},slot.event_id,slot.order_id,
+            slot.order_revision,slot.reservation_id,slot.plan_id,offset/issued.range.slots+1,
+            cancel==issued.cancels.end() ? 0 : cancel->second};
   }
+};
+
+bool index_references(const CounterAuthorityV1& a,
+    std::span<const InMemoryExecutionSlotV1> layout,std::vector<IssuedReference>& out) {
   const auto& issued=*a.numbered;
   const auto& r=issued.range;
   if (!a.requests.empty() ||
@@ -49,19 +60,19 @@ bool expand_requests(const CounterAuthorityV1& a,
       const auto quote=(ref-r.first_ref)/r.slots+1;
       const auto i=(ref-r.first_ref)%r.slots;
       if (i>=quote || quote>a.last_quote) return false;
-      const auto& slot=layout[i];
-      Word cancel{};
       if (const auto it=issued.cancels.find(ref);it!=issued.cancels.end()) {
         if (!it->second) return false;
-        cancel=it->second;
         ++matched;
       }
-      out.push_back({{s.front,s.session,std::to_string(ref)},slot.event_id,slot.order_id,
-                     slot.order_revision,slot.reservation_id,slot.plan_id,quote,cancel});
+      out.push_back({ref,&s});
     }
   }
-  // join rejects duplicate quote sequences even across front/session keys.
-  return out.size()==a.order_count && matched==issued.cancels.size();
+  if (out.size()!=a.order_count || matched!=issued.cancels.size()) return false;
+  // Preserve the original quote-only ordering, even on malformed input with
+  // different slots claiming the same quote. The join rejects that collision.
+  const auto quote=[&r](const IssuedReference& item) { return (item.ref-r.first_ref)/r.slots; };
+  if (!std::ranges::is_sorted(out,{},quote)) std::ranges::sort(out,{},quote);
+  return true;
 }
 
 bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
@@ -127,7 +138,6 @@ Word execution_id(const CounterAuthorityV1& a,const std::string& key) {
 struct Route {
   Fact submit;
   Word cancel{};
-  CounterOrderQueryV1 query;
   const CounterOrderRowV1* row;
   std::map<Word,const CounterTradeV1*> trades;
 };
@@ -136,19 +146,38 @@ struct Projection {
   const CounterAuthorityV1& a;
   std::vector<Route> routes;
   std::map<Word,const CounterTradeV1*> trades;
-  std::vector<CounterOrderQueryV1> rows;
   Word filled{},working{};
 
-  Result join(const CounterSnapshotV1& q,const std::vector<CounterRequestV1>& requests) {
-    std::map<CounterClientKeyV1,const CounterOrderRowV1*> by_client;
-    std::map<std::string,std::size_t> by_venue;
+  Result join(const CounterSnapshotV1& q,std::span<const InMemoryExecutionSlotV1> layout) {
+    std::vector<IssuedReference> refs;
+    std::vector<const CounterRequestV1*> sorted;
+    if (a.numbered) {
+      if (!index_references(a,layout,refs)) return Result::Incomplete;
+    } else {
+      if (a.requests.size()!=a.order_count) return Result::Incomplete;
+      constexpr auto key=&CounterRequestV1::quote_sequence;
+      if (!std::ranges::is_sorted(a.requests,{},key)) {
+        sorted.reserve(a.order_count);
+        for (const auto& r:a.requests) sorted.push_back(&r);
+        std::ranges::sort(sorted,{},key);
+      }
+    }
+    // Keep only borrowed keys in the temporary lookup tables. The grant
+    // takes its own copy of surviving identities after reconciliation.
+    const auto client_less=[](const auto* l,const auto* r) { return *l<*r; };
+    std::map<const CounterClientKeyV1*,const CounterOrderRowV1*,decltype(client_less)> by_client;
+    std::map<std::string_view,std::size_t> by_venue;
     for (const auto& row:q.orders)
-      if (!by_client.emplace(row.client,&row).second) return Result::StateMismatch;
+      if (!by_client.emplace(&row.client,&row).second) return Result::StateMismatch;
+    routes.reserve(a.order_count);
     const auto& s=a.scope;
     Word previous=0,commands=0;
     std::size_t denials=0;
-    for (const auto& r:requests) {
-      const auto found=by_client.find(r.client);
+    CounterRequestV1 decoded;
+    for (std::size_t i=0;i<a.order_count;++i) {
+      if (a.numbered) decoded=refs[i].decode(*a.numbered,layout);
+      const auto& r=a.numbered ? decoded : (sorted.empty() ? a.requests[i] : *sorted[i]);
+      const auto found=by_client.find(&r.client);
       if (found==by_client.end()) return Result::Incomplete;
       const auto& o=*found->second;
       by_client.erase(found);
@@ -183,8 +212,7 @@ struct Projection {
           s.tenant_id,s.account_id,r.order_id,r.revision,r.reservation_id,s.venue_id,
           s.instrument_id,o.lots,routes.size()+1,o.side,o.limit_ticks,s.venue_session_id};
       const Fact submit{0,Kind::Submit,plan,r.quote_sequence,0,r.event_id,0,0,o.lots};
-      rows.push_back({r.order_id,o.side,o.limit_ticks,o.lots,o.filled,o.working,o.status});
-      routes.push_back({submit,r.cancel_request_id,rows.back(),&o,{}});
+      routes.push_back({submit,r.cancel_request_id,&o,{}});
       if (o.filled>INT64_MAX-filled || o.working>UINT64_MAX-working) return Result::StateMismatch;
       filled+=o.filled;
       working+=o.working;
@@ -196,7 +224,7 @@ struct Projection {
       const auto id=execution_id(a,t.trade_id);
       const auto venue=by_venue.find(t.order_sys_id);
       if (!id || venue==by_venue.end() || !t.regular_open_speculative ||
-          t.order_ref!=requests[venue->second].client.order_ref ||
+          t.order_ref!=routes[venue->second].row->client.order_ref ||
           t.side!=a.strategy.side) return Result::StateMismatch;
       auto [it,inserted]=trades.emplace(id,&t);
       if (!inserted && *it->second!=t) return Result::StateMismatch;
@@ -240,8 +268,8 @@ struct Projection {
         route.trades.erase(match);
       } else if (f.kind==Kind::Cancelled || f.kind==Kind::CancelRequest) {
         if (route.cancel!=f.cancel_request_id ||
-            (f.kind==Kind::Cancelled && route.query.status!=State::Cancelled)) return false;
-      } else if ((f.kind==Kind::Rejected)!=(route.query.status==State::Rejected)) {
+            (f.kind==Kind::Cancelled && route.row->status!=State::Cancelled)) return false;
+      } else if ((f.kind==Kind::Rejected)!=(route.row->status==State::Rejected)) {
         return false;
       }
       if (!counter.record(a.scope,f) || counter.facts().size()!=delivery) return false;
@@ -252,6 +280,8 @@ struct Projection {
   // Emit deterministic local projection events for the missing suffix.
   // These IDs and sequence positions do not attest historical packet order.
   bool complete(SimulatedCounterV1& counter,Word initial) const {
+    std::vector<CounterOrderQueryV1> rows;
+    rows.reserve(routes.size());
     Word sequence=1,event=UINT64_MAX;
     std::set<Word> used{initial};
     for (const auto& f:counter.facts()) if (f.source_sequence) {
@@ -261,6 +291,8 @@ struct Projection {
     for (std::size_t i=0;i<routes.size();++i) {
       const auto& r=routes[i];
       const auto& order=r.submit;
+      const auto& o=*r.row;
+      rows.push_back({order.plan.order_id,o.side,o.limit_ticks,o.lots,o.filled,o.working,o.status});
       if (i>=counter.orders().size() && !counter.record(a.scope,order)) return false;
       const auto& current=counter.orders()[i];
       const auto emit=[&](Kind kind,Word lots=0,Word execution=0,std::int64_t price=0) {
@@ -275,14 +307,14 @@ struct Projection {
       };
       // Restore the attempted cancel before missing fills consume the last
       // lot. Never move a recorded fill or synthesize a Cancelled report.
-      if (r.cancel && r.query.status==State::Filled && !restore_cancel()) return false;
-      if (r.query.status==State::Working && !current.accepted && !emit(Kind::Accepted))
+      if (r.cancel && o.status==State::Filled && !restore_cancel()) return false;
+      if (o.status==State::Working && !current.accepted && !emit(Kind::Accepted))
         return false;
       for (const auto& [id,t]:r.trades)
         if (!emit(Kind::Fill,t->lots,id,t->price_ticks)) return false;
-      if (r.query.status==State::Rejected && !current.rejected && !emit(Kind::Rejected))
+      if (o.status==State::Rejected && !current.rejected && !emit(Kind::Rejected))
         return false;
-      if (r.query.status==State::Cancelled && !current.cancelled &&
+      if (o.status==State::Cancelled && !current.cancelled &&
           (!restore_cancel() || !emit(Kind::Cancelled,order.lots-current.filled))) return false;
     }
     const auto& s=a.scope;
@@ -331,7 +363,7 @@ struct CounterSendFenceV1::Grant {
        extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
     for (const auto& r:model.routes)
-      identities.push_back({r.row->client,r.row->order_sys_id,r.query.status,r.query.filled});
+      identities.push_back({r.row->client,r.row->order_sys_id,r.row->status,r.row->filled});
   }
 
   bool prefix_matches(const Session& next,bool supplied) const {
@@ -386,8 +418,8 @@ struct CounterSendFenceV1::Grant {
       if (!old.plan.risk_token || old.plan.risk_token>model.routes.size()) return false;
       const auto& r=model.routes[old.plan.risk_token-1];
       if (old.plan!=r.submit.plan || old.quote_sequence!=r.submit.quote_sequence ||
-          (old.kind==Kind::Rejected)!=(r.query.status==State::Rejected) ||
-          (old.kind==Kind::Cancelled && (r.query.status!=State::Cancelled ||
+          (old.kind==Kind::Rejected)!=(r.row->status==State::Rejected) ||
+          (old.kind==Kind::Cancelled && (r.row->status!=State::Cancelled ||
                                         old.cancel_request_id!=r.cancel))) return false;
       if (old.kind!=Kind::Fill) return true;
       const auto slot=next.executions.find({old.execution_id});
@@ -461,11 +493,8 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     return Result::PrefixConflict;
   if (a.order_count>owner.slots_.size() || a.trade_count>session.reports.size())
     return Result::Capacity;
-  std::vector<CounterRequestV1> requests;
-  if (!expand_requests(a,owner.slots_,requests)) return Result::Incomplete;
-  std::ranges::sort(requests,{},&CounterRequestV1::quote_sequence);
-  Projection model{a,{},{},{}};
-  const auto joined=model.join(q,requests);
+  Projection model{a,{},{}};
+  const auto joined=model.join(q,owner.slots_);
   if (joined!=Result::Ready) return joined;
   const auto allowance=budget(a,q,model.filled,model.working);
   if (!allowance) return Result::StateMismatch;
@@ -484,7 +513,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
   if (result==Result::Ready && !a.final_cancel_rejections.empty()) {
     for (const auto& r:model.routes) {
-      if (!r.cancel || r.query.status!=State::Filled) continue;
+      if (!r.cancel || r.row->status!=State::Filled) continue;
       if (!owner.close_rejected_cancel(r.submit,r.cancel)) return Result::StateMismatch;
       // A flat position or a zero hold alone cannot prove the OMS left
       // cancel-pending. Check its public projection before issuing a grant.
