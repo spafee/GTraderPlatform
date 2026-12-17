@@ -36,7 +36,7 @@ using Unknown=ems::Gro2UnknownStatusV1;
 // The test executable is also the storage child. No environment variables,
 // injected descriptors or production protocol changes are needed. Each
 // marker is consumed exactly once by the worker reading that particular file.
-bool storage_child{},deny_watch{};
+bool storage_child{};
 #if defined(__linux__) && defined(__GLIBC__)
 #if __GLIBC_PREREQ(2,33)
 #define GTRADER_TEST_CUT_TIMESTAMPS
@@ -87,34 +87,6 @@ public:
   }
 };
 } // namespace
-
-// Simulate a failed watch registration in the storage child only. This
-// exercises the extra byte comparison on the normal supported platforms.
-#if defined(__linux__)
-extern "C" int inotify_add_watch(int fd,const char* path,std::uint32_t mask) noexcept {
-  using Watch=int (*)(int,const char*,std::uint32_t);
-  static const auto add=reinterpret_cast<Watch>(::dlsym(RTLD_NEXT,"inotify_add_watch"));
-  assert(add);
-  if (deny_watch) {
-    deny_watch=false;
-    errno=ENOSPC;
-    return -1;
-  }
-  return add(fd,path,mask);
-}
-#elif defined(__APPLE__)
-extern "C" int kqueue() {
-  using Open=int (*)();
-  static const auto open_queue=reinterpret_cast<Open>(::dlsym(RTLD_NEXT,"kqueue"));
-  assert(open_queue);
-  if (deny_watch) {
-    deny_watch=false;
-    errno=EMFILE;
-    return -1;
-  }
-  return open_queue();
-}
-#endif
 
 #if defined(GTRADER_TEST_CUT_TIMESTAMPS)
 // Report the old timestamps on the rewritten inode. The altered bytes are
@@ -267,8 +239,6 @@ extern "C" int fsync(int fd) {
   errno=prior;
   const int result=sync_file(fd);
   const int saved=errno;
-  if (storage_child && result==0 &&
-      ::unlink(fault_marker(::getpid(),info,"no-watch").data())==0) deny_watch=true;
   if (storage_child && result==0 &&
       ::unlink(fault_marker(::getpid(),info,"arm-wal").data())==0) synced_wal=fd;
   if (storage_child && result==0 &&
@@ -666,17 +636,13 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
   }
   // Both appends must retain three WAL observations and all quorum phases.
   // Compare active G2W5 with the full policy and an archived dependency.
-  for (const std::string_view mode:{"full-appends","active-appends","fallback-appends"}) {
-    const bool tiered=mode!="full-appends";
-    const bool fallback=mode=="fallback-appends";
-    const auto f=fresh(mode.data(),tiered ? 5000 : 0);
+  for (const bool tiered:{false,true}) {
+    const auto f=fresh(tiered ? "active-appends" : "full-appends",tiered ? 5000 : 0);
     Store store(f.retirement,f.receipt);
     assert(store.healthy());
     for (const bool claim:{false,true}) {
       const auto& cut=f.receipt.initial.path;
       const auto before=fs::file_size(cut);
-      std::optional<Fault> denied;
-      if (fallback) denied.emplace(store.process_id(),f.active(0),"no-watch");
       ems::reset_gro2_read_metrics_v1();
       ems::reset_gro2_write_metrics_v1();
       if (claim) assert(store.append_unknown_if_ready(plan(2))==Unknown::Appended);
@@ -696,8 +662,7 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       // Only the built-in active append may share the adjacent reads.
       // Keep a complete post-sync read before witness advance and two more
       // around the final WAL comparison, after the remote read-back.
-      const auto old_reads=tiered ? (fallback ? 5 : 4) : 7;
-      assert(reads.cut_store_bytes_returned==old_reads*before+(tiered ? 3 : 5)*after);
+      assert(reads.cut_store_bytes_returned==(tiered ? 5 : 7)*before+(tiered ? 3 : 5)*after);
       auto observed=plan(99);
       bool active=!(claim && tiered);
       assert(store.read_plan(2,observed,active)==(claim ? Plan::Unknown : Plan::Ready));

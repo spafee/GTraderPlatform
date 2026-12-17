@@ -469,6 +469,10 @@ void check_memory_result(const execution_projection::InMemoryExecutionResultV1& 
          execution::encode_trade_report_message_v1(*c.fill,42,right) && left==right);
 }
 
+struct SteadyPairTiming {
+  std::int64_t scheduled_ns,started_ns,completed_ns;
+};
+
 void owner_causal_execution_flow(
     execution_projection::Grc2CommitGateV1& gate,
     execution_projection::AsyncPartitionStorageOwnerV1& storage,
@@ -483,7 +487,7 @@ void owner_causal_execution_flow(
     WorkerFlow scenario,
     std::span<const strategy_sim::StrategyQuoteCompletionV1>
         additional_candidates={},
-    const std::function<void(std::size_t,std::int64_t,std::int64_t,
+    const std::function<void(std::size_t,std::int64_t,std::int64_t,SteadyPairTiming,
         ems::Gro2ReadMetricsV1,ems::Gro2WriteMetricsV1)>& observe_pair={},
     std::span<const MemoryResult> memory={}) {
   using namespace execution_projection;
@@ -604,9 +608,10 @@ void owner_causal_execution_flow(
         static_cast<long long>(workload_epoch_ms));
     std::fflush(stdout);
     for (std::size_t index=0;index<batched_commands.size();++index) {
-      if (g_soak_rate_pps!=0)
-        std::this_thread::sleep_until(workload_started+
-            std::chrono::nanoseconds(1'000'000'000ULL*index/g_soak_rate_pps));
+      const auto scheduled=std::chrono::nanoseconds(
+          g_soak_rate_pps ? 1'000'000'000ULL*index/g_soak_rate_pps : 0);
+      if (g_soak_rate_pps!=0) std::this_thread::sleep_until(workload_started+scheduled);
+      const auto started=std::chrono::steady_clock::now()-workload_started;
       ems::reset_gro2_read_metrics_v1();
       ems::reset_gro2_write_metrics_v1();
       auto command=batched_commands[index];
@@ -639,9 +644,12 @@ void owner_causal_execution_flow(
             projection.applied_cut()->source.prefix.sequence,state);
       }
       if (observe_pair) {
-        const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now()-workload_started).count();
+        const auto completed=std::chrono::steady_clock::now()-workload_started;
+        const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(completed).count();
         observe_pair(index+1,workload_epoch_ms+elapsed,elapsed,
+                     {scheduled.count(),
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(started).count(),
+                      std::chrono::duration_cast<std::chrono::nanoseconds>(completed).count()},
                      ems::gro2_read_metrics_v1(),
                      ems::gro2_write_metrics_v1());
       }
@@ -5482,6 +5490,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         pause_worker,pause_observed,pause_ingress_handoff,
         ingress_handoff_entered,scenario,additional_candidates,
         [&](std::size_t completed,std::int64_t utc_ms,std::int64_t elapsed,
+            SteadyPairTiming timing,
             ems::Gro2ReadMetricsV1 reads,ems::Gro2WriteMetricsV1 writes) {
           std::uint64_t fixture_bytes=0;
           for (const auto& entry:std::filesystem::recursive_directory_iterator(dir))
@@ -5558,6 +5567,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
           };
           std::fprintf(stdout,
               "{\"type\":\"sample\",\"utc_ms\":%lld,\"elapsed_ms\":%lld,"
+              "\"scheduled_ns\":%lld,\"started_ns\":%lld,\"completed_ns\":%lld,"
               "\"offered_pairs\":%zu,\"completed_pairs\":%zu,"
               "\"request_depth\":%zu,\"completion_depth\":%zu,"
               "\"unresolved\":%zu,\"rotations_started\":%zu,"
@@ -5603,6 +5613,9 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
               "\"ready_fsync_ns\":%lld,\"claim_queue_ns\":%lld,"
               "\"claim_service_ns\":%lld,\"claim_fsync_ns\":%lld}\n",
               static_cast<long long>(utc_ms),static_cast<long long>(elapsed),
+              static_cast<long long>(timing.scheduled_ns),
+              static_cast<long long>(timing.started_ns),
+              static_cast<long long>(timing.completed_ns),
               completed,completed,
               queues.requests,queues.completions,unresolved,
               rotation_counter.started.load(std::memory_order_relaxed),

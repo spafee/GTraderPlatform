@@ -292,13 +292,12 @@ class Gro2WalV1 {
   // Revoke the shared storage head on any indeterminate append.
   void fail_append() noexcept;
   // Called immediately after a successful full-prefix health check.
-  [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame,ActiveAppend* closing);
+  [[nodiscard]] bool append_verified_frame(const Gro2FrameV1& frame);
   [[nodiscard]] bool verify_bytes(const Gro2FrameV1* appended,bool sealing,
-                                  HistoricalFrameCapture* historical,
-                                  ActiveAppend* closing=nullptr) const noexcept;
+                                  HistoricalFrameCapture* historical) const noexcept;
   [[nodiscard]] bool bytes_match(
       const Gro2FrameV1* appended=nullptr,bool sealing=false,
-      HistoricalFrameCapture* historical=nullptr,ActiveAppend* closing=nullptr) const noexcept;
+      HistoricalFrameCapture* historical=nullptr) const noexcept;
   [[nodiscard]] std::optional<Gro2PrefixCutV1> capture_prefix_cut() const;
   [[nodiscard]] bool matches_prefix_cut(const Gro2PrefixCutV1& cut) const;
   friend std::optional<Gro2PrefixCheckpointV1> publish_gro2_prefix_checkpoint_v1(
@@ -342,8 +341,6 @@ class Gro2WalV1 {
     Gro2ContinuationCutStoreV1& store;
     std::uint64_t generation;
     std::optional<ActiveRead>& observation;
-    // The worker must close both observations before the first cut write.
-    struct stat synced_wal{},old_store{};
   };
   [[nodiscard]] bool archive_audit_unchanged() const noexcept;
   [[nodiscard]] bool active_read_selected() const noexcept;
@@ -446,9 +443,9 @@ class Gro2ContinuationCutStoreV1 {
   pid_t owner_pid_{};
   bool failed_{};
   [[nodiscard]] bool bytes_match() const noexcept;
-  // Both checks are internal. Neither can replace a complete file comparison.
-  template<class Before,class After>
-  bool retain_checked(const Gro2ContinuationCutV1& cut,Before before,After after);
+  // Only the serialized worker can supply a post-sync binding check.
+  template<class Check>
+  bool retain_checked(const Gro2ContinuationCutV1& cut,Check check);
   friend class Gro2StorageWitnessV1;
   friend class Gro2ContinuationManifestV1;
   friend class Gro2WalV1;

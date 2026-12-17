@@ -15,6 +15,46 @@ import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
+    def test_serial_clock_separates_previous_work_from_late_starts(self):
+        rows = [
+            dict(completed_pairs=1, scheduled_ns=0, started_ns=105, completed_ns=70_000_101,
+                 elapsed_ms=70),
+            dict(completed_pairs=2, scheduled_ns=50_000_000, started_ns=70_000_201,
+                 completed_ns=88_000_000, elapsed_ms=88),
+            dict(completed_pairs=3, scheduled_ns=100_000_000, started_ns=101_000_000,
+                 completed_ns=118_000_001, elapsed_ms=118),
+        ]
+        old = gro2_persistent_soak.completion_windows([70, 88, 118], 1)
+        result = gro2_persistent_soak.serial_clock_summary(rows, 20)
+        self.assertEqual(result["already_due"], 1)
+        self.assertEqual(result["previous_work"]["total_ns"], 20_000_101)
+        self.assertEqual(result["dispatch_gap"]["total_ns"], 1_000_205)
+        self.assertEqual(result["processing"]["p50_ns"], 17_999_799)
+        self.assertEqual(result["schedule_to_finish"]["max_ns"], 70_000_101)
+        self.assertEqual(sum(result[k]["total_ns"] for k in
+                             ("previous_work", "dispatch_gap", "processing")),
+                         result["schedule_to_finish"]["total_ns"])
+        self.assertEqual(gro2_persistent_soak.completion_windows(
+            [r["elapsed_ms"] for r in rows], 1), old)
+
+    def test_serial_clock_accepts_legacy_only_as_a_complete_stream(self):
+        summary = gro2_persistent_soak.serial_clock_summary
+        self.assertIsNone(summary([{"elapsed_ms": 1}], 3))
+        a = dict(completed_pairs=1, scheduled_ns=0, started_ns=0,
+                 completed_ns=400_000_000, elapsed_ms=400)
+        b = dict(completed_pairs=2, scheduled_ns=333_333_333, started_ns=400_000_000,
+                 completed_ns=400_000_001, elapsed_ms=400)
+        self.assertEqual(summary([a, b], 3)["processing"]["max_ns"], 400_000_000)
+        for change in ({"completed_pairs": 3}, {"scheduled_ns": 333_333_334},
+                       {"started_ns": 399_999_999}, {"completed_ns": 399_999_999},
+                       {"started_ns": None}, {"elapsed_ms": 401}, {"completed_ns": True}):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                summary([a, {**b, **change}], 3)
+        for mixed in ([a, {"elapsed_ms": 400}], [{"elapsed_ms": 1}, b],
+                      [{"started_ns": 0}]):
+            with self.assertRaises(RuntimeError):
+                summary(mixed, 3)
+
     def test_storage_boundaries_count_real_calls_without_claiming_replication(self):
         def pair(ipc, remote):
             return {"gro2_process_requests": ipc, "gro2_quorum_transactions": remote}
@@ -666,6 +706,13 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                 self.assertEqual(trial["gro2_witness_enabled"], witness)
                 rows = [json.loads(line) for line in Path(trial["raw_samples"]).read_text().splitlines()]
                 samples = [row for row in rows if row["type"] == "sample"]
+                self.assertEqual([s["scheduled_ns"] for s in samples],
+                                 [0, 333_333_333, 666_666_666])
+                self.assertTrue(all(s["scheduled_ns"] <= s["started_ns"] <= s["completed_ns"]
+                                    and s["completed_ns"] // 1_000_000 == s["elapsed_ms"]
+                                    for s in samples))
+                self.assertEqual(trial["serial_driver_clock"]["processing"]["total_ns"],
+                                 sum(s["completed_ns"] - s["started_ns"] for s in samples))
                 self.assertEqual([s["gro2_witness_syncs"] for s in samples],
                                  [2, 2, 3] if witness else [0, 0, 0])
                 for key in gro2_persistent_soak.WITNESS_KEYS:

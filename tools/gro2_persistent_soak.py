@@ -376,6 +376,38 @@ def validate_archive_reads(sample: dict, physical: int, *, packed: bool,
         raise RuntimeError("incomplete GRO2 prefix reads")
 
 
+def serial_clock_summary(rows: list[dict], rate: int) -> dict | None:
+    """Split each planned-to-completion interval in the sequential test driver."""
+    keys = ("scheduled_ns", "started_ns", "completed_ns")
+    if not any(key in row for row in rows for key in keys):
+        return None  # Old binaries have only millisecond completion times.
+    if type(rate) is not int or rate <= 0:
+        raise ValueError("rate must be a positive integer")
+    previous = 0
+    parts = {name: [] for name in
+             ("previous_work", "dispatch_gap", "processing", "schedule_to_finish")}
+    for i, row in enumerate(rows):
+        if not all(type(row.get(k)) is int for k in (*keys, "completed_pairs", "elapsed_ms")):
+            raise RuntimeError("incomplete or invalid serial driver clock")
+        due, start, finish = (row[k] for k in keys)
+        if (row["completed_pairs"] != i + 1 or due != i * 1_000_000_000 // rate or
+                start < max(previous, due) or finish < start or
+                finish // 1_000_000 != row["elapsed_ms"]):
+            raise RuntimeError(f"inconsistent serial driver clock at pair {i+1}")
+        parts["previous_work"].append(max(0, previous - due))
+        # Includes observer/driver work and late wake-ups, not just the OS scheduler.
+        parts["dispatch_gap"].append(start - max(previous, due))
+        parts["processing"].append(finish - start)
+        parts["schedule_to_finish"].append(finish - due)
+        previous = finish
+    return {
+        "already_due": sum(delay > 0 for delay in parts["previous_work"]),
+        **{name: dict(total_ns=sum(values), max_ns=max(values),
+                      p50_ns=nearest_rank(values, 0.5), p99_ns=nearest_rank(values, 0.99))
+           for name, values in parts.items()},
+    }
+
+
 def offer_window_counts(elapsed_ms: list[int], duration: int) -> list[int]:
     """Count completions in consecutive 10s intervals clipped to [0, duration)."""
     counts = [0] * ((duration + 9) // 10)
@@ -593,6 +625,7 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     report = {
         "duration_seconds": duration,
         "last_completion_ms": int(route_samples[-1]["elapsed_ms"]),
+        "serial_driver_clock": serial_clock_summary(route_samples, rate),
         "history_format": history_format,
         "storage_profile": storage_profile(route_samples, history_format),
         "gro2_tiered_enabled": tiered,
