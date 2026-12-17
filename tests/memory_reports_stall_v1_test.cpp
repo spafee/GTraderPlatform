@@ -89,8 +89,25 @@ void drain_after_stall(const std::filesystem::path& path) {
   auto& first=expected[0];
   auto& second=expected[1];
   assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff && first.plan.plan_id==86);
+  // A separate simulation has already drained its first order when its
+  // bound consumer detects a missing file. Exercise both owner paths under
+  // the same allocation and syscall probes, with all storage outside.
+  InMemoryExecutionV1 failed(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,MemoryProtectionV1{20241128});
+  SimulatedCounterV1 empty(scope,12,3,16);
+  Fact sent{};
+  assert(empty.fence_and_close({0,0,1,0,account}) &&
+         failed.start_empty(empty,99)==MemoryRecoveryV1::Ready);
+  assert(failed.try_route(f.quote(1),105,sent)==Status::HandedOff);
   Pause pause;
   std::thread storage([&] {
+    {
+      const auto other=path.string()+".idle";
+      MemorySidecarV1 writer(other,scope,Mode::CreateNew);
+      assert(writer.consume_one(failed)==Step::Stored && !failed.pending());
+      std::filesystem::rename(other,other+".old");
+      assert(!writer.healthy() && writer.consume_one(failed)==Step::Failed);
+    }
     {
       MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Pause::sync});
       for (std::size_t i=0;i<expected.size();++i) {
@@ -125,6 +142,15 @@ void drain_after_stall(const std::filesystem::path& path) {
       const int fd=::open("/dev/null",O_RDONLY|O_CLOEXEC);
       assert(fd>=0 && ::close(fd)==0);
     }
+    assert(failed.try_route(f.quote(2),106,refused)==Status::SidecarFault && refused==Fact{});
+    Fact cancel{};
+    assert(failed.try_cancel(86,91,cancel)==Status::CancelRequested);
+    assert(failed.try_report(scope,report(sent,Kind::Cancelled,2,4,91))==Status::ReportApplied);
+    const auto late=report(sent,Kind::Fill,3,1);
+    assert(failed.try_report(scope,late)==Status::ReportApplied);
+    assert(failed.try_report(scope,late)==Status::Replay);
+    assert(failed.delivered()==1 && failed.pending()==3 && failed.position_lots()==1 &&
+           failed.reserved_lots()==3 && failed.sidecar_failed());
     assert(owner.try_route(f.quote(2),106,second)==Status::HandedOff && second.plan.plan_id==87);
     // Eight free slots and four lots of risk remain. Only high water blocks order three.
     assert(owner.throttled() && owner.pending()==2 && owner.protected_slots()==14 &&
