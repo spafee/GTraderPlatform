@@ -472,7 +472,7 @@ std::optional<ems::Gro2RecordV1> Grc2RouteOutboxV1::validated_record(
   if (common) f[47]=common->common_plugin_fingerprint;
   // Both versions retain the fixed 404-byte layout.
   const auto after=ingress_.validated_complete_prefix_cut();
-  if (!ems::encode_gro2(ready) ||
+  if (!ems::valid_gro2_record_v1(ready) ||
       !anchor_.verifies_witnessed_ack(ack) ||
       (!promoted && !common &&
        (decisions_ ? !decisions_->verifies_candidate(*candidate) :

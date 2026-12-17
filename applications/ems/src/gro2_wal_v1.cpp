@@ -437,16 +437,6 @@ bool read_archive_file(int directory,const char* name,
   return valid;
 }
 
-std::optional<Gro2RecordV1> decode_canonical_frame(
-    std::span<const std::uint8_t> bytes) noexcept {
-  const auto record=decode_gro2(bytes);
-  const auto canonical=record ? encode_gro2(*record) : std::nullopt;
-  if (!canonical ||
-      !std::equal(bytes.begin(),bytes.end(),canonical->begin(),canonical->end()))
-    return std::nullopt;
-  return record;
-}
-
 bool unique_recovered_tokens(std::vector<std::uint64_t>& tokens) {
   std::sort(tokens.begin(),tokens.end());
   return std::adjacent_find(tokens.begin(),tokens.end())==tokens.end();
@@ -2967,7 +2957,7 @@ std::optional<Gro2WriterRetirementV1> publish_gro2_packed_genesis_v1(
     std::map<std::uint64_t,Gro2WalV1::Entry> entries;
     std::vector<std::uint64_t> tokens;
     for (std::size_t at=0;at<frames.size();at+=kFrameBytes) {
-      const auto record=decode_canonical_frame(frames.subspan(at,kFrameBytes));
+      const auto record=decode_gro2(frames.subspan(at,kFrameBytes));
       if (!record || !Gro2WalV1::index_recovered_record(*record,at,entries,tokens))
         return std::nullopt;
     }
@@ -3119,7 +3109,7 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
   std::optional<Gro2RecordV1> ready,unknown;
   const auto replay=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
     for (std::size_t at=0;at<bytes.size();at+=kFrameBytes) {
-      const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
+      const auto record=decode_gro2(bytes.subspan(at,kFrameBytes));
       if (!record || !Gro2WalV1::index_recovered_record(*record,offset+at,entries,tokens))
         return false;
       if (record->fields[0]==plan_id) {
@@ -3161,7 +3151,7 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
   }
   const auto replay=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
     for (std::size_t at=0;at<bytes.size();at+=kFrameBytes) {
-      const auto record=decode_canonical_frame(bytes.subspan(at,kFrameBytes));
+      const auto record=decode_gro2(bytes.subspan(at,kFrameBytes));
       if (!record || !index_recovered_record(*record,offset+at,entries_,ready_risk_tokens_))
         return false;
       if (record->kind==Gro2KindV1::Ready) ready_versions_.set(record->version);
@@ -3432,12 +3422,12 @@ std::optional<Gro2RecordV1> Gro2WalV1::verified_frame_at(std::uint64_t offset) c
   if (offset<logical_base()) {
     HistoricalFrameCapture historical{offset};
     if (!bytes_match(nullptr,false,&historical) || !historical.found) return std::nullopt;
-    return decode_canonical_frame(historical.frame);
+    return decode_gro2(historical.frame);
   }
   const auto at=offset-logical_base();
   if (!healthy() || at>journal_bytes_.size() || journal_bytes_.size()-at<kFrameBytes)
     return std::nullopt;
-  return decode_canonical_frame(std::span(journal_bytes_).subspan(at,kFrameBytes));
+  return decode_gro2(std::span(journal_bytes_).subspan(at,kFrameBytes));
 }
 
 Gro2PlanStatusV1 Gro2WalV1::read_plan_status(std::uint64_t plan_id,Gro2RecordV1* ready) const {

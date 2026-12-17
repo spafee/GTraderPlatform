@@ -8,6 +8,8 @@ namespace gtrader::ems {
 namespace {
 constexpr std::uint32_t kCommit=0x434f4d54U;
 constexpr std::size_t kPayloadEnd=396;
+static_assert(12+8*Gro2RecordV1{}.fields.size()==kPayloadEnd);
+static_assert(kPayloadEnd+8==Gro2FrameV1{}.size());
 
 void put(Gro2FrameV1& frame,std::size_t& at,std::uint64_t value,
          unsigned width) noexcept {
@@ -20,7 +22,9 @@ std::uint64_t get(std::span<const std::uint8_t> frame,std::size_t& at,
   for (unsigned i=0;i<width;++i) value=(value<<8)|frame[at++];
   return value;
 }
-bool valid(const Gro2RecordV1& record) noexcept {
+} // namespace
+
+bool valid_gro2_record_v1(const Gro2RecordV1& record) noexcept {
   const auto& f=record.fields;
   if (!f[0] || record.version<1 ||
       record.version>kGro2CrossingProofVersion)
@@ -54,11 +58,10 @@ bool valid(const Gro2RecordV1& record) noexcept {
   for (const auto index:required) if (!f[index]) return false;
   return true;
 }
-} // namespace
 
 std::optional<Gro2FrameV1> encode_gro2(
     const Gro2RecordV1& record) noexcept {
-  if (!valid(record)) return std::nullopt;
+  if (!valid_gro2_record_v1(record)) return std::nullopt;
   Gro2FrameV1 frame{};
   std::size_t at{};
   frame[at++]='G'; frame[at++]='R'; frame[at++]='O'; frame[at++]='2';
@@ -89,8 +92,10 @@ std::optional<Gro2RecordV1> decode_gro2(
   for (auto& field:record.fields) field=get(frame,at,8);
   const auto checksum=get(frame,at,4);
   const auto marker=get(frame,at,4);
+  // Fixed-width big-endian reads above consume every payload byte without
+  // normalization. The remaining bytes are the exact CRC and commit marker.
   if (at!=frame.size() || checksum!=runtime::journal_crc32_v1(frame.first(kPayloadEnd)) ||
-      marker!=kCommit || !valid(record)) return std::nullopt;
+      marker!=kCommit || !valid_gro2_record_v1(record)) return std::nullopt;
   return record;
 }
 

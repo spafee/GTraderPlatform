@@ -75,8 +75,7 @@ std::optional<Bytes> pack_history_v1(View canonical) noexcept try {
   for (std::size_t i=0;i<count;++i) {
     const auto frame=canonical.subspan(i*kFrame,kFrame);
     const auto record=decode_gro2(frame);
-    const auto image=record ? encode_gro2(*record) : std::nullopt;
-    if (!image || !std::equal(frame.begin(),frame.end(),image->begin())) return std::nullopt;
+    if (!record) return std::nullopt;
     auto& lane=columns[i%2];
     lane[0].observe(i/2,(std::uint64_t{record->version}<<16) |
         static_cast<std::uint16_t>(record->kind));

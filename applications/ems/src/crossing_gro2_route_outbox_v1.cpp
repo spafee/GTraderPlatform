@@ -65,7 +65,7 @@ Gro2RecordV1 ready_record(const RoutePlanV1& plan,
 }
 std::optional<RoutePlanV1> decode_plan(const Gro2RecordV1& ready) {
   if (ready.kind!=Gro2KindV1::Ready ||
-      ready.version!=kGro2CrossingProofVersion || !encode_gro2(ready))
+      ready.version!=kGro2CrossingProofVersion || !valid_gro2_record_v1(ready))
     return std::nullopt;
   const auto& f=ready.fields;
   return RoutePlanV1{f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],
@@ -197,7 +197,7 @@ Gro2ReadyStatusV1 CrossingGro2RouteOutboxV1::enqueue_ready(
       crossing_hold_handoff_path_v1(path_,input.plan_id),*payload);
   if (!witness) return Gro2ReadyStatusV1::Unavailable;
   const auto record=ready_record(*planned,input.external_stream,*witness);
-  if (!encode_gro2(record)) return Gro2ReadyStatusV1::Unavailable;
+  if (!valid_gro2_record_v1(record)) return Gro2ReadyStatusV1::Unavailable;
   return wal_.append_ready(record);
 }
 

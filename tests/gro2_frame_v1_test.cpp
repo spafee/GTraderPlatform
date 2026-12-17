@@ -1,5 +1,7 @@
 #include <gtrader/ems/gro2_frame_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 
@@ -10,6 +12,45 @@ std::uint32_t stored_checksum(const Gro2FrameV1& frame) {
   std::uint32_t value{};
   for (const auto byte:std::span(frame).subspan<396,4>()) value=(value<<8U)|byte;
   return value;
+}
+
+// The storage adapters rely on a successful decode having just one wire
+// representation. Check that property against the old round-trip test even
+// for edits carrying a fresh CRC. Changing a legal field may remain valid.
+void check_canonical(const Gro2FrameV1& frame) {
+  const auto source=decode_gro2(frame);
+  assert(source && valid_gro2_record_v1(*source));
+  for (std::size_t i=0;i<source->fields.size();++i) {
+    for (auto value:std::array<std::uint64_t,3>{0,1,UINT64_MAX}) {
+      auto edited=*source;
+      edited.fields[i]=value;
+      assert(valid_gro2_record_v1(edited)==encode_gro2(edited).has_value());
+    }
+  }
+  const auto accepted=[](const Gro2FrameV1& bytes) {
+    const auto decoded=decode_gro2(bytes);
+    if (!decoded) return false;
+    assert(encode_gro2(*decoded)==bytes);
+    return true;
+  };
+  assert(accepted(frame));
+  for (std::size_t i=0;i<frame.size();++i) {
+    assert(!decode_gro2(std::span(frame).first(i)));
+    for (unsigned bit=0;bit<8;++bit) {
+      auto changed=frame;
+      changed[i]^=static_cast<std::uint8_t>(1U<<bit);
+      assert(!accepted(changed));
+      if (i>=396) continue;
+      const auto crc=gtrader::runtime::journal_crc32_v1(std::span(changed).first<396>());
+      for (std::size_t j=0;j<4;++j)
+        changed[396+j]=static_cast<std::uint8_t>(crc>>(24-8*j));
+      const bool valid=accepted(changed);
+      if (i<8 || (i>=10 && i<12) || (frame[11]==2 && i>=20)) assert(!valid);
+    }
+  }
+  std::array<std::uint8_t,Gro2FrameV1{}.size()+1> extended{};
+  std::copy(frame.begin(),frame.end(),extended.begin());
+  assert(!decode_gro2(extended));
 }
 }
 
@@ -100,8 +141,10 @@ int main() {
       *promoted_frame,*common_frame,*crossing_frame};
   constexpr std::array ready_checksums{0xa501bb4aU,0xfb51e9f6U,0x5699a13dU,0xa10257ceU,
       0x0c34cb1eU,0x211d1402U,0x57b0c4d9U};
-  for (std::size_t i=0;i<ready_frames.size();++i)
+  for (std::size_t i=0;i<ready_frames.size();++i) {
     assert(stored_checksum(ready_frames[i])==ready_checksums[i]);
+    check_canonical(ready_frames[i]);
+  }
   crossing.fields[22]=1;
   assert(!encode_gro2(crossing));
   crossing.fields[22]=0;
@@ -144,6 +187,7 @@ int main() {
     unknown.version=static_cast<std::uint16_t>(i+1);
     const auto frame=encode_gro2(unknown);
     assert(frame && stored_checksum(*frame)==unknown_checksums[i]);
+    check_canonical(*frame);
     const auto recovered=decode_gro2(*frame);
     assert(recovered && recovered->kind==unknown.kind &&
            recovered->version==unknown.version && recovered->fields==unknown.fields);

@@ -32,9 +32,14 @@ struct Gro2RecordV1 {
 };
 using Gro2FrameV1=std::array<std::uint8_t,404>;
 
+// The exact field constraints used by both encoding and decoding. No wire
+// buffer or checksum is needed when validating a locally constructed record.
+[[nodiscard]] bool valid_gro2_record_v1(const Gro2RecordV1& record) noexcept;
 // Wire format only. Decoding a frame never grants route or send authority.
 [[nodiscard]] std::optional<Gro2FrameV1> encode_gro2(
     const Gro2RecordV1& record) noexcept;
+// Accepted bytes are canonical: encoding the result reproduces every byte.
+// Future versions must also check any padding, reserved bits and extensions.
 [[nodiscard]] std::optional<Gro2RecordV1> decode_gro2(
     std::span<const std::uint8_t> frame) noexcept;
 

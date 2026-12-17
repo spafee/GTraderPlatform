@@ -251,10 +251,7 @@ bool Gro2QuorumHeadV1::current() noexcept try {
 bool Gro2QuorumHeadV1::prepare(Change change,std::span<const std::uint8_t> frame) noexcept try {
   if (!check() || !writer_ || pending_ || state_.size()!=idle_size) return false;
   if (change==Change::Append) {
-    const auto decoded=decode_gro2(frame);
-    const auto canonical=decoded ? encode_gro2(*decoded) : std::nullopt;
-    if (!canonical || frame.size()!=canonical->size() ||
-        !std::equal(frame.begin(),frame.end(),canonical->begin())) return false;
+    if (!decode_gro2(frame)) return false;
   } else if (change!=Change::Rotate || !frame.empty()) return false;
   auto intent=state_;
   intent+=static_cast<char>(change);

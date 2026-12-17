@@ -258,8 +258,7 @@ Word cpu() noexcept {
 #endif
 std::optional<Gro2RecordV1> record(const Gro2FrameV1& bytes,Word id,Gro2KindV1 kind) {
   auto decoded=decode_gro2(bytes);
-  if (!decoded || decoded->fields[0]!=id || decoded->kind!=kind ||
-      encode_gro2(*decoded)!=bytes) return std::nullopt;
+  if (!decoded || decoded->fields[0]!=id || decoded->kind!=kind) return std::nullopt;
   return decoded;
 }
 
