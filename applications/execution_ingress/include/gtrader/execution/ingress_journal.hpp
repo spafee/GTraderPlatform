@@ -154,6 +154,9 @@ enum class RepairStatus : std::uint8_t {
 
 // Single-writer durable ingress prototype. Calls must be externally serialized.
 // The versioned WAL format is explicit and independent of the C++ object layout.
+// Own and destroy the writer outside protected owner callbacks. In a marked
+// hot scope storage queries refuse evidence and writes deny admission before
+// taking the publication fence. Pure in-memory accessors remain available.
 class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   struct Record {
     TradeReportV1 report{};
@@ -186,19 +189,21 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   std::map<std::uint64_t, runtime::EventEnvelopeV1> non_economic_;
   std::map<std::uint64_t, std::uint64_t> event_sequences_;
   std::vector<ExecutionCorrectionV2> raw_corrections_;
-  struct RawCorrectionDiskCut {
+  struct WalBoundary {
     std::uint64_t size{};
     std::uint32_t checksum{};
   };
-  std::map<SourceEventKeyV2,RawCorrectionDiskCut> raw_correction_cuts_;
-  std::optional<RawCorrectionDiskCut> observed_wal_cut_;
+  std::map<SourceEventKeyV2,WalBoundary> raw_correction_cuts_;
+  std::optional<WalBoundary> observed_wal_cut_;
   std::uint64_t observed_wal_fingerprint_{};
   // A bounded reference for fresh byte comparisons. Disengaged journals
   // continue verifying the entire file with the CRC and fingerprint.
   std::optional<std::vector<std::uint8_t>> observed_wal_image_;
   std::map<std::uint64_t,std::array<std::uint64_t,3>>
       classified_correction_cuts_;
-  std::map<std::uint64_t,std::uint64_t> complete_prefix_offsets_;
+  // Built from replayed bytes or the successfully advanced WAL cut. This
+  // describes expected content only. A query still verifies the named WAL.
+  std::map<std::uint64_t,WalBoundary> complete_prefixes_;
   std::vector<std::pair<TradeReportV1,IngressReconciliationWitnessV1>>
       recovered_reconciliations_;
 
@@ -208,7 +213,7 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
                                         AppendStatus reason);
   [[nodiscard]] bool persist_gap();
   [[nodiscard]] bool recover_gap();
-  [[nodiscard]] bool clear_gap();
+  [[nodiscard]] bool clear_gap() noexcept;
   [[nodiscard]] IngressAppendResult commit_record(const Record& record);
   [[nodiscard]] bool wal_cut_matches() const;
   [[nodiscard]] bool has_recovered_reconciliation(
@@ -372,8 +377,8 @@ public:
   // A raw durable report without its classification has no such cut.
   [[nodiscard]] std::optional<IngressClassifiedPrefixCutV1>
   validated_classified_prefix_cut(std::uint64_t sequence) const;
-  // Reconstruct all historical classified boundaries in one WAL scan.
-  // bytes_scanned reports actual WAL bytes read for bounded-recovery checks.
+  // One WAL scan for all boundaries, repeated after external verifiers.
+  // bytes_scanned counts bytes read by these scans, including partial reads.
   [[nodiscard]] std::optional<std::vector<IngressClassifiedPrefixCutV1>>
   validated_classified_prefix_cuts(
       std::uint64_t* bytes_scanned=nullptr) const;

@@ -2134,10 +2134,12 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
               PartitionStorageCompletionStatusV1::RouteIoError :
               PartitionStorageCompletionStatusV1::RouteUnavailable;
         } else {
-          const auto result=route_outbox->claim_fresh(
+          // For this private process adapter before_route_read checks only
+          // owner state and generation. A callback doing I/O cannot share it.
+          const auto result=route_outbox->claim_fresh_impl(
               request.id,*request.route_permit,request.candidate_index,
               request.expected_session,*config_.route->gateway_queue,
-              route_publication_authority);
+              route_publication_authority,tiered_completion);
           done.status=result==ems::Gro2ClaimStatusV1::Claimed ?
               PartitionStorageCompletionStatusV1::RouteClaimed :
               result==ems::Gro2ClaimStatusV1::AlreadyUnknown ?

@@ -638,6 +638,15 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     std::size_t candidate_index,std::uint64_t expected_session,
     ems::GatewayClaimQueueV1& gateway_queue,
     const std::function<bool()>& verify_publication_authority) {
+  return claim_fresh_impl(plan_id,permit,candidate_index,expected_session,
+                          gateway_queue,verify_publication_authority,false);
+}
+
+ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh_impl(
+    std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+    std::size_t candidate_index,std::uint64_t expected_session,
+    ems::GatewayClaimQueueV1& gateway_queue,
+    const std::function<bool()>& verify_publication_authority,bool local_owner_guard) {
   using PlanStatus=ems::Gro2PlanStatusV1;
   ems::Gro2RecordV1 first_ready;
   const auto state=read_plan(plan_id,first_ready);
@@ -761,6 +770,9 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     return append_unknown_if_ready(current);
   };
   auto written=commit_unknown(adjacent);
+  const bool close_under_fence=adjacent && local_owner_guard && verify_publication_authority &&
+      written==ems::Gro2UnknownStatusV1::Appended &&
+      !pause_before_gateway_publish_ && !entered_before_gateway_publish_;
   if (written==ems::Gro2UnknownStatusV1::SegmentFull && rotate_for_claim_) {
     if (!rotate_for_claim_()) return ems::Gro2ClaimStatusV1::IoError;
     if (!gateway_queue.active_session_matches(expected_session))
@@ -771,10 +783,28 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     return written==ems::Gro2UnknownStatusV1::IoError ?
         ems::Gro2ClaimStatusV1::IoError :
         ems::Gro2ClaimStatusV1::Unavailable;
-  // No external code runs between the verified append and this check.
-  // The final publication fence below always starts with a new disk read.
-  if (!matches_ready(first_ready,PlanStatus::Unknown))
+  const auto matches_active_unknown=[&] {
+    bool active{};
+    ems::Gro2RecordV1 current;
+    return process_store_->read_plan(plan_id,current,active)==PlanStatus::Unknown && active &&
+           current.kind==first_ready.kind && current.version==first_ready.version &&
+           current.fields==first_ready.fields;
+  };
+  // The verified append opens the first external evidence check. For an
+  // uninterrupted, local-only guard, defer its closing read until after
+  // acquiring the fence. No pre-lock Plan can authorize publication.
+  if (close_under_fence) {
+    if (!evidence_matches(first_ready)) {
+      (void)matches_active_unknown(); // Do not mask simultaneous WAL damage.
+      return ems::Gro2ClaimStatusV1::Unavailable;
+    }
+  } else if (!matches_ready(first_ready,PlanStatus::Unknown))
     return ems::Gro2ClaimStatusV1::Unavailable;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  // The test thread already holds the real publication fence.
+  if (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::BeforeFence)
+    detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+#endif
   if (entered_before_gateway_publish_)
     entered_before_gateway_publish_->store(true,std::memory_order_release);
   while (pause_before_gateway_publish_ &&
@@ -788,7 +818,19 @@ ems::Gro2ClaimStatusV1 Grc2RouteOutboxV1::claim_fresh(
     if (!verify_publication_authority())
       return ems::Gro2ClaimStatusV1::Unavailable;
   }
-  if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
+  if (close_under_fence) {
+    // This independent read also opens the in-fence evidence check.
+    if (!matches_active_unknown()) return ems::Gro2ClaimStatusV1::Unavailable;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    if (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Publication) {
+      detail::grc2_plan_pause.store(Pause::Entered,std::memory_order_release);
+      while (detail::grc2_plan_pause.load(std::memory_order_acquire)==Pause::Entered)
+        std::this_thread::yield();
+    }
+#endif
+    const bool verified=evidence_matches(first_ready);
+    if (!matches_active_unknown() || !verified) return ems::Gro2ClaimStatusV1::Unavailable;
+  } else if (!recheck_ready(PlanStatus::Unknown)) return ems::Gro2ClaimStatusV1::Unavailable;
   if (process_store_ && !process_store_->publication_current()) return ems::Gro2ClaimStatusV1::IoError;
   gateway_queue.publish_reserved();
   return ems::Gro2ClaimStatusV1::Claimed;

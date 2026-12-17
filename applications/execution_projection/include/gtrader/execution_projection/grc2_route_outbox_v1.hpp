@@ -24,7 +24,7 @@ namespace gtrader::execution_projection {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 namespace detail {
 // Deterministic fault injection before the next independent check.
-enum class Grc2PlanPauseV1 { Off,Reservation,Binding,Resolution,Entered };
+enum class Grc2PlanPauseV1 { Off,Reservation,BeforeFence,Publication,Binding,Resolution,Entered };
 inline std::atomic<Grc2PlanPauseV1> grc2_plan_pause{Grc2PlanPauseV1::Off};
 }
 #endif
@@ -123,6 +123,13 @@ class Grc2RouteOutboxV1 {
     promotion_recovery_history_.reset();
     common_recovery_history_.reset();
   }
+  // Only the owner may identify its publication guard as a local generation
+  // check. Public callers may supply arbitrary code and always recheck.
+  [[nodiscard]] ems::Gro2ClaimStatusV1 claim_fresh_impl(
+      std::uint64_t plan_id,const Grc2RoutePermitV1& permit,
+      std::size_t candidate_index,std::uint64_t expected_session,
+      ems::GatewayClaimQueueV1& gateway_queue,
+      const std::function<bool()>& verify_publication_authority,bool local_owner_guard);
   // Only the historical decision adapter supports a process-owned writer.
   Grc2RouteOutboxV1(std::unique_ptr<ems::Gro2ProcessStoreV1> process_store,
       std::filesystem::path grc2_path,

@@ -18,6 +18,7 @@ struct ObservedRead {
   std::size_t bytes{};
   bool fired{};
   ObservedRead* next{};
+  std::size_t calls{};
 };
 thread_local ObservedRead* observed_read{};
 }
@@ -37,6 +38,7 @@ extern "C" ssize_t pread(int fd,void* buffer,std::size_t count,off_t offset) {
   if (!probe || !count || ::fstat(fd,&info)!=0 ||
       info.st_dev!=probe->device || info.st_ino!=probe->inode)
     return read_at(fd,buffer,count,offset);
+  ++probe->calls;
   if (!probe->fired && probe->retouch>=0) {
     const timespec stamp[2]{{0,UTIME_OMIT},{123456789,0}};
     assert(::futimens(probe->retouch,stamp)==0);

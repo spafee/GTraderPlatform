@@ -107,6 +107,16 @@ jobs:
           fi
           grep -E 'forbidden syscall in owner window memory_execution.*open(at|at2)?\(.*"/dev/null"' memory-injected-trace.log
           python3 tools/check_grc2_hot_path_trace.py --binary build/gtrader_grc2_route_outbox_v1_test --memory
+      - name: Trace rejected ingress storage calls on the hot path
+        if: runner.os == 'Linux'
+        run: |
+          binary=build/gtrader_ingress_classified_prefix_cut_v1_test
+          if python3 tools/check_grc2_hot_path_trace.py --binary "$binary" --ingress --inject > ingress-injected-trace.log 2>&1; then
+            echo 'Injected ingress file access went undetected'
+            exit 1
+          fi
+          grep -E 'forbidden syscall in owner window ingress_denied.*open(at|at2)?\(.*"/dev/null"' ingress-injected-trace.log
+          python3 tools/check_grc2_hot_path_trace.py --binary "$binary" --ingress
       - name: Trace protected reports during a stalled sidecar sync
         if: runner.os == 'Linux'
         run: |
