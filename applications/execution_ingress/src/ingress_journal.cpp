@@ -920,17 +920,18 @@ bool ExecutionIngressJournal::advance_wal_cut(
   auto expected_fingerprint=observed_wal_fingerprint_;
   update_fingerprint(expected_fingerprint,expected_frame.data(),expected_frame.size());
   std::uint32_t full_crc{};
+  auto next_crc=image_crc_;
   if (observed_wal_image_) {
     // Keep all three independent disk scans and both direct frame reads.
     const auto& image=*observed_wal_image_;
     if (image.size()!=prior_size || !matches_wal_image(descriptor_,image,size) ||
         !frame_matches() || !matches_wal_image(descriptor_,image,size,expected_frame) ||
         !matches_wal_image(descriptor_,image,size)) return false;
-    runtime::JournalCrc32V1 expected_crc;
-    expected_crc.update(image);
-    if (expected_crc.value()!=observed_wal_cut_->checksum) return false;
-    expected_crc.update(expected_frame);
-    full_crc=expected_crc.value();
+    // Replay and each accepted append feed the same bytes to the image
+    // and the CRC. The three comparisons above recheck the entire prefix.
+    if (next_crc.value()!=observed_wal_cut_->checksum) return false;
+    next_crc.update(expected_frame);
+    full_crc=next_crc.value();
   } else {
     std::uint64_t prior_fingerprint{},full_fingerprint{},prior_after_fingerprint{};
     const auto prior=checksum_prefix(descriptor_,prior_size,&prior_fingerprint);
@@ -949,9 +950,11 @@ bool ExecutionIngressJournal::advance_wal_cut(
       before.st_size!=after.st_size) return false;
   observed_wal_cut_=WalBoundary{size,full_crc};
   observed_wal_fingerprint_=expected_fingerprint;
-  if (observed_wal_image_)
+  if (observed_wal_image_) {
     observed_wal_image_->insert(observed_wal_image_->end(),
                                 expected_frame.begin(),expected_frame.end());
+    image_crc_=next_crc;
+  }
   return true;
 }
 
@@ -1593,6 +1596,7 @@ void ExecutionIngressJournal::recover() {
   observed_wal_cut_=WalBoundary{cursor,parsed_crc.value()};
   observed_wal_fingerprint_=parsed_fingerprint;
   observed_wal_image_=std::move(parsed_image);
+  if (observed_wal_image_) image_crc_=parsed_crc;
   if (!wal_cut_matches()) {
     fail(JournalRecoveryStatus::IoError); return;
   }

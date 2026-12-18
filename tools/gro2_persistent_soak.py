@@ -422,7 +422,52 @@ def offer_window_counts(elapsed_ms: list[int], duration: int) -> list[int]:
     return counts
 
 
-def completion_windows(elapsed_ms: list[int], duration: int) -> dict:
+def _rolling_deficit(stamps: list[int], duration: int, target: int,
+                     expected_min: int, expected_start: int) -> dict:
+    """Independently count overlapping windows. Summed gaps are not lost orders."""
+    if type(target) is not int or target <= 0:
+        raise ValueError("rolling target must be a positive integer")
+    total = (duration - 1) * 1000 + 1
+    edges = {0: 0, total: 0}
+    for stamp in stamps:
+        if stamp >= duration * 1000:
+            break
+        # A completion x belongs to [t,t+1000) exactly for x-999 <= t <= x.
+        enter, leave = max(0, stamp - 999), min(total, stamp + 1)
+        edges[enter] = edges.get(enter, 0) + 1
+        edges[leave] = edges.get(leave, 0) - 1
+    starts = sorted(edges)
+    active = 0
+    minimum, worst = len(stamps) + 1, 0
+    histogram = {}
+    for start, end in zip(starts, starts[1:]):
+        active += edges[start]
+        if active < minimum:
+            minimum, worst = active, start
+        gap = max(0, target - active)
+        histogram[gap] = histogram.get(gap, 0) + end - start
+    if (minimum, worst) != (expected_min, expected_start):
+        raise RuntimeError("inconsistent rolling minimum or earliest window")
+
+    def completion(index):
+        if 0 <= index < len(stamps):
+            return dict(pair=index + 1, elapsed_ms=stamps[index])
+        return None
+
+    left = bisect_left(stamps, worst)
+    right = left + minimum
+    return dict(target_pps=target, total_windows=total,
+                windows_below_target=total - histogram.get(0, 0),
+                missing_pair_windows=sum(g * n for g, n in histogram.items()),
+                windows_by_deficit={str(g): n for g, n in histogram.items()},
+                worst_window=dict(
+                    start_ms=worst, end_exclusive_ms=worst + 1000, completed_pairs=minimum,
+                    missing_pairs=max(0, target - minimum), before=completion(left - 1),
+                    first=completion(left) if minimum else None,
+                    last=completion(right - 1) if minimum else None, after=completion(right)))
+
+
+def completion_windows(elapsed_ms: list[int], duration: int, target_pps: int | None = None) -> dict:
     """Measure only full one-second windows inside the scheduled trial."""
     if type(duration) is not int or duration <= 0:
         raise ValueError("duration must be positive whole seconds")
@@ -442,7 +487,7 @@ def completion_windows(elapsed_ms: list[int], duration: int) -> dict:
             n = bisect_left(elapsed_ms, start + 1000) - bisect_left(elapsed_ms, start)
             if n < rolling_min:
                 rolling_min, worst_start = n, start
-    return {
+    report = {
         "completed_in_offer_window": sum(counts),
         "completed_per_10s_in_offer_window": counts,
         "fixed_min_1s": min(seconds),
@@ -451,6 +496,10 @@ def completion_windows(elapsed_ms: list[int], duration: int) -> dict:
         "offer_window_scope": "Full [t,t+1000) ms windows at fixed 1s and rolling 1ms "
                               "steps. Consecutive 10s counts clip at the deadline. Excludes drain.",
     }
+    if target_pps is not None:
+        report["rolling_deficit"] = _rolling_deficit(
+            elapsed_ms, duration, target_pps, rolling_min, worst_start)
+    return report
 
 
 def run_trial(binary: Path, output: Path, duration: int, rate: int,
@@ -459,7 +508,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
               history_pairs: int | None = None,
               archive_segment_frames: int | None = None,
               history_format: str = "frames", quorum_port: int | None = None,
-              quorum_cluster_id: int | None = None) -> dict[str, object]:
+              quorum_cluster_id: int | None = None, *,
+              rolling_target: int | None = None) -> dict[str, object]:
     if history_format not in HISTORY_FORMATS:
         raise ValueError("invalid history format")
     packed = history_format != "frames"
@@ -616,7 +666,8 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
     midpoint = len(pair_service)//2
     first_service = pair_service[:max(1, midpoint)]
     second_service = pair_service[midpoint:]
-    windows = completion_windows([s["elapsed_ms"] for s in route_samples], duration)
+    windows = completion_windows([s["elapsed_ms"] for s in route_samples], duration,
+                                 rate if rolling_target is None else rolling_target)
     scheduled_lag = [max(0, int(s["elapsed_ms"])-
                          int((int(s["completed_pairs"])-1)*1000/rate))
                      for s in route_samples]
@@ -859,7 +910,8 @@ def main() -> int:
                          args.sample_interval, args.storage_cap_bytes,
                          args.revision, args.build_type, args.active_segment_frames, args.history_pairs,
                          args.archive_segment_frames, args.history_format,
-                         args.quorum_port, args.quorum_cluster_id)
+                         args.quorum_port, args.quorum_cluster_id,
+                         rolling_target=args.require_rolling_pps)
                for duration in args.durations]
     for report in reports:
         first, second = report["rss_first_half_median_bytes"], report["rss_second_half_median_bytes"]

@@ -1,5 +1,6 @@
 #pragma once
 #include <gtrader/execution/ingress_stream_v1.hpp>
+#include <gtrader/runtime/journal_replay_v1.hpp>
 #include <gtrader/runtime/retirement_publication_fence.hpp>
 
 #include <gtrader/execution/fact_ledger.hpp>
@@ -199,6 +200,8 @@ class ExecutionIngressJournal : private runtime::ForkBoundOwnerV1 {
   // A bounded reference for fresh byte comparisons. Disengaged journals
   // continue verifying the entire file with the CRC and fingerprint.
   std::optional<std::vector<std::uint8_t>> observed_wal_image_;
+  // Stream state for exactly the retained image. Never used without it.
+  runtime::JournalCrc32V1 image_crc_;
   std::map<std::uint64_t,std::array<std::uint64_t,3>>
       classified_correction_cuts_;
   // Built from replayed bytes or the successfully advanced WAL cut. This

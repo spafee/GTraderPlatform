@@ -447,6 +447,79 @@ int main() {
             {1000+sequence,1,7,90,sequence,0,0,1}).ack==
             execution::AckLevel::BusinessApplied);
     }
+    // Replay must discard a torn suffix before resuming the checksum.
+    // Also drop a nonempty reference image on the first growing append.
+    for (bool discard_image:{false,true}) {
+      const auto path=dir/(discard_image ? "fallback.gtw" : "continued.gtw");
+      assert(fs::copy_file(longer_wal,path));
+      const int fd=::open(path.c_str(),O_WRONLY|O_APPEND);
+      assert(fd>=0 && ::write(fd,"GTW",3)==3 && ::close(fd)==0);
+      bool armed=false;
+      execution::ExecutionIngressJournal writer(path,stream,[&](int) {
+        if (discard_image && !armed) {
+          armed=true;
+          fail_after=0;
+        }
+        return 0;
+      },execution::IngressOpenMode::RecoverExisting);
+      assert(writer.healthy() && writer.recovery_status()==
+             execution::JournalRecoveryStatus::RecoveredTornTail);
+      assert(fs::file_size(path)==fs::file_size(longer_wal));
+      for (auto sequence=kRecoveryCapacity+1;sequence<=kRecoveryCapacity+3;++sequence) {
+        assert(writer.append_non_economic({2000+sequence,1,7,90,sequence,0,0,1}).ack==
+               execution::AckLevel::BusinessApplied);
+        assert(armed==discard_image && fail_after==-1);
+        const auto all=writer.validated_classified_prefix_cuts();
+        assert(all && all->size()==sequence && all->back()==writer.validated_complete_prefix_cut());
+      }
+    }
+    // A retained CRC must never replace any post-sync disk observation.
+    // Exercise each of the three reads of both the prefix and the new frame.
+    for (unsigned trial=0;trial<=6;++trial) {
+      const auto path=dir/("continued-"+std::to_string(trial)+".gtw");
+      assert(fs::copy_file(longer_wal,path));
+      struct stat info{};
+      assert(::stat(path.c_str(),&info)==0);
+      const auto prior=info.st_size;
+      ObservedRead probe{info.st_dev,info.st_ino};
+      if (trial<6) {
+        probe.fail_at=trial<3 ? prior-1 : prior+159;
+        probe.skip_hits=trial%3;
+      }
+      {
+        execution::ExecutionIngressJournal writer(path,stream,[&](int) {
+          observed_read=&probe;
+          return 0;
+        },execution::IngressOpenMode::RecoverExisting);
+        const execution::TradeReportV1 trade{
+            {2000,1,7,90,kRecoveryCapacity+1,800,700,1},500,101,3,10,4001,
+            7,99,contracts::Side::Buy,4,12345};
+        const auto status=writer.commit_durable(trade);
+        observed_read=nullptr;
+        if (trial<6) {
+          assert(probe.fired && !writer.healthy() &&
+                 status.status==execution::IngressAppendStatus::IoError &&
+                 status.ack==execution::AckLevel::TransportAccepted);
+        } else {
+          assert(probe.bytes==3*fs::file_size(path) && !probe.fired);
+          assert(status.ack==execution::AckLevel::DurableCommitted);
+          assert(writer.apply_committed().ack==execution::AckLevel::BusinessApplied);
+          const auto all=writer.validated_classified_prefix_cuts();
+          assert(all && all->size()==kRecoveryCapacity+1 &&
+                 all->back()==writer.validated_complete_prefix_cut());
+        }
+      }
+      // The error was in verification, after the durable write. Reopen must
+      // find the fill once, and continue the CRC from that recovered tail.
+      execution::ExecutionIngressJournal next(
+          path,stream,{},execution::IngressOpenMode::RecoverExisting);
+      assert(next.healthy() && next.ledger().size()==1);
+      assert(next.append_non_economic({2001,1,7,90,kRecoveryCapacity+2,0,0,1}).ack==
+             execution::AckLevel::BusinessApplied);
+      const auto all=next.validated_classified_prefix_cuts();
+      assert(all && all->size()==kRecoveryCapacity+2 &&
+             all->back()==next.validated_complete_prefix_cut());
+    }
     execution::ExecutionIngressJournal recovered(
         longer_wal,stream,{},execution::IngressOpenMode::RecoverExisting);
     assert(recovered.healthy());

@@ -19,6 +19,7 @@ struct ObservedRead {
   bool fired{};
   ObservedRead* next{};
   std::size_t calls{};
+  std::size_t skip_hits{};
 };
 thread_local ObservedRead* observed_read{};
 }
@@ -47,11 +48,14 @@ extern "C" ssize_t pread(int fd,void* buffer,std::size_t count,off_t offset) {
   }
   if (probe->fail_at>=0 && offset>=0 && offset<=probe->fail_at &&
       static_cast<std::size_t>(probe->fail_at-offset)<count) {
-    count=static_cast<std::size_t>(probe->fail_at-offset);
-    if (!count) {
-      probe->fired=true;
-      errno=EIO;
-      return -1;
+    if (probe->skip_hits) --probe->skip_hits;
+    else {
+      count=static_cast<std::size_t>(probe->fail_at-offset);
+      if (!count) {
+        probe->fired=true;
+        errno=EIO;
+        return -1;
+      }
     }
   }
   const auto n=read_at(fd,buffer,count,offset);

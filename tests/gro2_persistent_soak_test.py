@@ -96,6 +96,7 @@ class OfferWindowTest(unittest.TestCase):
         for duration, stamps in (
             (1, [0, 999, 1000]), (2, [0, 0, 1999, 1999, 2000]),
             (2, [1, 1000, 1001, 2000]), (4, []),
+            (2, [999, 2000, 2010]), (2, [0, 500, 1000, 1500]),
             (3, [0, 999, 1000, 1000, 1002, 2000, 3000, 3999]),
         ):
             with self.subTest(duration=duration, stamps=stamps):
@@ -108,10 +109,42 @@ class OfferWindowTest(unittest.TestCase):
                 self.assertEqual(report["fixed_min_1s"], min(counts[::1000]))
                 self.assertEqual(report["completed_in_offer_window"],
                                  sum(x < 1000 * duration for x in stamps))
+                for target in (1, 2, 3, 20):
+                    checked = windows(stamps, duration, target)
+                    audit = checked.pop("rolling_deficit")
+                    self.assertEqual(checked, report)
+                    gaps = [max(0, target - count) for count in counts]
+                    self.assertEqual(audit["target_pps"], target)
+                    self.assertEqual(audit["total_windows"], len(gaps))
+                    self.assertEqual(audit["windows_below_target"], len(gaps) - gaps.count(0))
+                    self.assertEqual(audit["missing_pair_windows"], sum(gaps))
+                    self.assertEqual(audit["windows_by_deficit"],
+                                     {str(g): gaps.count(g) for g in set(gaps)})
+                    worst = audit["worst_window"]
+                    self.assertEqual(worst["start_ms"], counts.index(min(counts)))
+                    self.assertEqual(worst["completed_pairs"], min(counts))
+                    self.assertEqual(worst["missing_pairs"], max(gaps))
         with self.assertRaises(ValueError):
             windows([], 0)
         with self.assertRaises(RuntimeError):
             windows([1001, 1000], 1)
+
+    def test_deficit_reports_one_based_neighbors_without_counting_drain(self):
+        windows = gro2_persistent_soak.completion_windows
+        stamps = [0, 0, 1, 999, 1001, 1001, 2000]
+        worst = windows(stamps, 2, 3)["rolling_deficit"]["worst_window"]
+        self.assertEqual(worst, dict(
+            start_ms=1, end_exclusive_ms=1001, completed_pairs=2, missing_pairs=1,
+            before=dict(pair=2, elapsed_ms=0), first=dict(pair=3, elapsed_ms=1),
+            last=dict(pair=4, elapsed_ms=999), after=dict(pair=5, elapsed_ms=1001)))
+        empty = windows([1000], 1, 1)["rolling_deficit"]["worst_window"]
+        self.assertEqual(empty, dict(
+            start_ms=0, end_exclusive_ms=1000, completed_pairs=0, missing_pairs=1,
+            before=None, first=None, last=None, after=dict(pair=1, elapsed_ms=1000)))
+        # Force an incorrect minimum in the original binary-search calculation.
+        with mock.patch.object(gro2_persistent_soak, "bisect_left", return_value=2):
+            with self.assertRaisesRegex(RuntimeError, "rolling"):
+                windows([0], 1, 1)
 
     def test_rolling_gate_catches_gap_even_when_fixed_counts_and_deadlines_pass(self):
         for minimum, status in ((1, 0), (2, 1)):
@@ -126,12 +159,13 @@ class OfferWindowTest(unittest.TestCase):
                            for i, stamps in enumerate(([0, 500], [0, 500, 1050, 1550]), 1)]
                 with (
                     mock.patch.object(sys, "argv", argv),
-                    mock.patch.object(gro2_persistent_soak, "run_trial", side_effect=reports),
+                    mock.patch.object(gro2_persistent_soak, "run_trial", side_effect=reports) as run,
                     mock.patch.object(gro2_persistent_soak, "run_metadata", return_value="test"),
                     mock.patch("sys.stdout", new_callable=io.StringIO),
                     mock.patch("sys.stderr", new_callable=io.StringIO) as errors,
                 ):
                     self.assertEqual(gro2_persistent_soak.main(), status)
+                    self.assertEqual(run.call_args.kwargs["rolling_target"], minimum)
                     self.assertEqual(bool(errors.getvalue()), bool(status))
                 report = json.loads((Path(out) / "persistent-soak-report.json").read_text())
                 self.assertEqual(report["require_rolling_pps"], minimum)
@@ -673,6 +707,7 @@ class ActiveSegmentGeometryTest(unittest.TestCase):
                     pair_samples = [row for row in rows if row["type"] == "sample"]
                     self.assertGreater(len(pair_samples), 1)
                     self.assertEqual(trial["first_seeded_route"], 10_000)
+                    self.assertEqual(trial["rolling_deficit"]["target_pps"], 3)
                     self.assertLessEqual(trial["rolling_min_1s"], trial["fixed_min_1s"])
                     self.assertEqual(trial["gro2_pread_calls_total"],
                                      sum(row["gro2_pread_calls"] for row in pair_samples))
