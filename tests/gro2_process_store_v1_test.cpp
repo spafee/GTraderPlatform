@@ -20,6 +20,9 @@
 #include <iterator>
 #include <optional>
 #include <string_view>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
@@ -112,6 +115,23 @@ extern "C" int lstat(const char* path,struct stat* info) noexcept {
   const int result=real_stat(path,info);
   if (result==0) same_tick(info);
   return result;
+}
+#endif
+
+#if defined(__linux__)
+extern "C" int inotify_add_watch(int fd,const char* path,std::uint32_t mask) noexcept {
+  using Watch=int (*)(int,const char*,std::uint32_t);
+  static const auto watch=reinterpret_cast<Watch>(::dlsym(RTLD_NEXT,"inotify_add_watch"));
+  assert(watch);
+  const int prior=errno;
+  struct stat info{};
+  if (storage_child && ::stat(path,&info)==0 &&
+      ::unlink(fault_marker(::getpid(),info,"watch").data())==0) {
+    errno=ENOSPC;
+    return -1;
+  }
+  errno=prior;
+  return watch(fd,path,mask);
 }
 #endif
 
@@ -239,6 +259,18 @@ extern "C" int fsync(int fd) {
   errno=prior;
   const int result=sync_file(fd);
   const int saved=errno;
+#if defined(__linux__)
+  // The old writer has been destroyed. The successor has just created
+  // its own WAL and has not yet been bound to the witness.
+  if (storage_child && result==0 && S_ISDIR(info.st_mode) &&
+      ::faccessat(fd,ems::gro2_continuation_path_v1("routes.gro2",2).c_str(),F_OK,0)==0 &&
+      ::unlink(fault_marker(::getpid(),info,"handoff").data())==0) {
+    const int old=::openat(fd,ems::gro2_continuation_path_v1("routes.gro2",0).c_str(),
+                           O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+    std::uint8_t byte{};
+    assert(old>=0 && ::read(old,&byte,1)==1 && ::pwrite(old,&byte,1,0)==1 && ::close(old)==0);
+  }
+#endif
   if (storage_child && result==0 &&
       ::unlink(fault_marker(::getpid(),info,"arm-wal").data())==0) synced_wal=fd;
   if (storage_child && result==0 &&
@@ -882,25 +914,45 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
   }
 
 #if defined(__linux__)
-  // A same-byte rewrite leaves a correct digest but invalidates the audit.
-  // Retained has no active read observation. Rotation retires the old WAL.
-  for (bool rotate:{false,true}) {
-    const auto rewritten=fresh(rotate ? "rewrite-rotate" : "rewrite-retained",5000);
+  const auto exhausted=fresh("watch-failed",0);
+  {
+    Store store(exhausted.retirement,exhausted.receipt);
+    assert(store.healthy());
+    Fault fault(store.process_id(),exhausted.retirement.snapshot.archive.path/"0.gro2","watch");
+    assert(!store.healthy() && fault.consumed() && !store.retained());
+  }
+  assert(!Manifest::audit_quorum_v1(exhausted.receipt,exhausted.retirement));
+  // Immutable history stays under observation between requests, even with
+  // per-request full reads. Same-byte writes do not change the digest.
+  for (auto window:{0u,5000u})
+      for (std::string_view phase:{"retained","rotate","cut-error","handoff"}) {
+    if (window && phase=="handoff") continue;
+    const auto name="rewrite-"+std::string(phase)+"-"+std::to_string(window);
+    const auto rewritten=fresh(name.c_str(),window);
     {
       Store store(rewritten.retirement,rewritten.receipt);
       assert(store.healthy() && store.retained());
       assert(store.append_unknown_if_ready(plan(1))==Unknown::Appended);
       assert(store.append_ready(plan(2))==Ready::Appended && store.rotate());
-      if (rotate) {
+      if (phase=="rotate" || phase=="handoff") {
         assert(store.append_unknown_if_ready(plan(2))==Unknown::Appended);
         assert(store.append_ready(plan(3))==Ready::Appended);
       }
-      const auto file=rewritten.active(0);
-      const int fd=::open(file.c_str(),O_RDWR|O_CLOEXEC);
-      std::uint8_t byte{};
-      assert(fd>=0 && ::pread(fd,&byte,1,0)==1 &&
-             ::pwrite(fd,&byte,1,0)==1 && ::close(fd)==0);
-      assert(!(rotate ? store.rotate() : store.retained()));
+      assert(store.healthy() && store.retained());
+      if (phase=="handoff") {
+        Fault fault(store.process_id(),rewritten.active(0).parent_path(),"handoff");
+        assert(!store.rotate() && fault.consumed());
+      } else {
+        const int fd=::open(rewritten.active(0).c_str(),O_RDWR|O_CLOEXEC);
+        std::uint8_t byte{};
+        assert(fd>=0 && ::pread(fd,&byte,1,0)==1 &&
+               ::pwrite(fd,&byte,1,0)==1 && ::close(fd)==0);
+        std::optional<Fault> fault;
+        if (phase=="cut-error")
+          fault.emplace(store.process_id(),ems::gro2_manifest_cut_path_v1(rewritten.receipt.path,1),
+                        "pread");
+        assert(!(phase=="rotate" ? store.rotate() : store.retained()));
+      }
       assert(!store.healthy());
     }
     assert(!Manifest::audit_quorum_v1(rewritten.receipt,rewritten.retirement));

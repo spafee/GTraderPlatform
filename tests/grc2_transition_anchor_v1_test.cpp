@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "observed_pread.hpp"
+
 using namespace gtrader;
 using namespace gtrader::trading_sim;
 namespace {
@@ -42,9 +44,82 @@ std::filesystem::path temp_dir() {
   assert(::mkdtemp(name));
   return name;
 }
+
+void check_historical_prefix(const std::filesystem::path& dir) {
+  const auto path=dir/"history.grc2";
+  const auto witness=dir/"history.gra2";
+  // The 173rd frame straddles byte 65536. Verify a historical ACK whose
+  // preceding prefix contains this frame and whose target is read separately.
+  constexpr std::size_t count=175;
+  {
+    Grc2CausalJournalV1 journal(path,binding(),count);
+    Grc2TransitionAnchorV1 anchor(witness,path,binding(),
+        Grc2AnchorOpenModeV1::PublishNew,*journal.file_identity());
+    for (std::size_t i=1;i<=count;++i) {
+      const auto ack=journal.append(record(i));
+      assert(ack && anchor.witness_write(*ack));
+    }
+  }
+  Grc2TransitionAnchorV1 anchor(witness,path,binding(),
+      Grc2AnchorOpenModeV1::RecoverExisting);
+  Grc2CausalJournalV1 journal(path,binding(),count,
+      Grc2JournalOpenModeV1::RecoverExisting,{},anchor.witnessed_cut());
+  assert(journal.healthy() && journal.recovered().size()==count);
+  const auto& ack=journal.recovered()[count-2];
+  const int fd=::open(path.c_str(),O_RDWR);
+  struct stat log{},proof{};
+  assert(fd>=0 && ::fstat(fd,&log)==0 && ::stat(witness.c_str(),&proof)==0);
+  // Without a journal image the recovery scan must check even the later frame.
+  ObservedRead incomplete{log.st_dev,log.st_ino,-1,log.st_size-1};
+  observed_read=&incomplete;
+  assert(!anchor.verifies_witnessed_ack(ack));
+  observed_read=nullptr;
+  assert(incomplete.fired && anchor.verifies_witnessed_ack(ack));
+  assert(anchor.catch_up(journal.recovered()));
+  const auto end=static_cast<off_t>(ack.byte_cut);
+  const auto target=end-static_cast<off_t>(Grc2FrameV1{}.size());
+  for (const auto offset:{off_t{65535},off_t{65536},target-1,target,end-1}) {
+    ObservedRead fault{log.st_dev,log.st_ino,-1,offset};
+    observed_read=&fault;
+    assert(!anchor.verifies_witnessed_ack(ack));
+    observed_read=nullptr;
+    assert(fault.fired && fault.bytes==static_cast<std::size_t>(offset));
+  }
+  // The full witness image and the independent 52-byte target read must
+  // both succeed, including the final byte of the later witness.
+  constexpr off_t witness_size=52;
+  for (const bool second_read:{false,true}) {
+    const auto last=proof.st_size-1-(second_read ? witness_size : 0);
+    ObservedRead fault{proof.st_dev,proof.st_ino,-1,last};
+    fault.skip_hits=second_read ? 1 : 0;
+    observed_read=&fault;
+    assert(!anchor.verifies_witnessed_ack(ack));
+    observed_read=nullptr;
+    assert(fault.fired);
+  }
+  for (const auto sequence:{count-2,count-1}) {
+    auto altered=record(sequence);
+    ++altered.command.order_id;
+    const auto other=encode_grc2(altered),original=encode_grc2(record(sequence));
+    assert(other && original && *other!=*original);
+    const auto at=static_cast<off_t>((sequence-1)*other->size());
+    assert(::pwrite(fd,other->data(),other->size(),at)==static_cast<ssize_t>(other->size()));
+    assert(!anchor.verifies_witnessed_ack(ack));
+    assert(::pwrite(fd,original->data(),original->size(),at)==static_cast<ssize_t>(original->size()));
+    assert(anchor.verifies_witnessed_ack(ack));
+  }
+  assert(::close(fd)==0);
+  // Two chunks of the prefix followed by a separate target frame read.
+  ObservedRead read{log.st_dev,log.st_ino};
+  observed_read=&read;
+  assert(anchor.verifies_witnessed_ack(ack));
+  observed_read=nullptr;
+  assert(read.bytes==ack.byte_cut && read.calls==3);
+}
 }
 int main() {
   const auto dir=temp_dir();
+  check_historical_prefix(dir);
   const auto log_path=dir/"commands.grc2";
   const auto anchor_path=dir/"transition.gra2";
   Grc2JournalAckV1 second{};

@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <new>
+#include <optional>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -44,7 +45,7 @@ void remember(std::vector<std::uint8_t>& image,std::uint64_t offset,
 
 bool matches_image(int fd,std::uint64_t offset,std::span<const std::uint8_t> image,
                    runtime::JournalCrc32V1* crc=nullptr) noexcept {
-  std::array<std::uint8_t,32768> block;
+  std::array<std::uint8_t,64*1024> block;
   while (!image.empty()) {
     const auto chunk=image.first(std::min(image.size(),block.size()));
     if (!runtime::journal_read_exact_v1(fd,offset,block.data(),chunk.size()) ||
@@ -358,14 +359,25 @@ bool Grc2TransitionAnchorV1::verify_write(
   // Always decode the target frame and match it to the caller's ACK.
   const auto retained=std::min<std::uint64_t>(
       verified_journal_.size(),write.byte_cut-expected->size());
-  // For the latest witnessed ACK and a fresh append the prefix CRC is
-  // already known. Recheck every byte before using that CRC. A historical
-  // ACK or an incomplete reference still computes the required prefix.
-  const bool full_image=verified_journal_.size()==write.byte_cut;
+  // Historical ACKs reach here only after the full witness image and the
+  // individual witness were reread. Its CRC was bound to these journal
+  // bytes by witness_write or verify_chain. Still compare every requested
+  // byte, including the decoded target, before accepting the saved CRC.
+  std::optional<std::uint32_t> known_crc;
+  if (verified_journal_.size()==write.byte_cut) {
+    known_crc=verified_crc_.value();
+  } else if (write.record.sequence<witness_.sequence &&
+             verified_journal_.size()==witness_.byte_cut &&
+             verified_witnesses_.size()==witness_.sequence*Witness{}.size()) {
+    Witness saved{};
+    std::copy_n(verified_witnesses_.data()+(write.record.sequence-1)*saved.size(),
+                saved.size(),saved.begin());
+    known_crc=static_cast<std::uint32_t>(get(saved,28,8));
+  }
   const bool next_frame=verified_journal_.size()==retained;
   if (valid && retained)
     valid=matches_image(fd,0,std::span(verified_journal_).first(retained),
-                        full_image || next_frame ? nullptr : &running);
+                        known_crc || next_frame ? nullptr : &running);
   if (valid && next_frame) running=verified_crc_;
   for (std::uint64_t sequence=retained/expected->size()+1;valid &&
        sequence<=write.record.sequence;++sequence) {
@@ -373,13 +385,12 @@ bool Grc2TransitionAnchorV1::verify_write(
     valid=read_all(fd,frame,(sequence-1)*frame.size()) &&
           decode_grc2(frame,binding_.identity,sequence).has_value();
     if (valid) {
-      if (full_image) {
-        const auto target=std::span(verified_journal_).last(frame.size());
+      if (known_crc) {
+        const auto target=std::span(verified_journal_).subspan(retained,frame.size());
         if (!std::equal(frame.begin(),frame.end(),target.begin())) {
           valid=false;
           break;
         }
-        running=verified_crc_;
       } else {
         running.update(frame);
       }
@@ -389,7 +400,7 @@ bool Grc2TransitionAnchorV1::verify_write(
       }
     }
   }
-  valid=valid && running.value()==write.prefix_crc &&
+  valid=valid && known_crc.value_or(running.value())==write.prefix_crc &&
       same_file(fd,journal_path_,after) &&
       before.st_size==after.st_size && same_times(before,after) &&
       static_cast<std::uint64_t>(after.st_dev)==witness_.file.device &&
@@ -443,6 +454,10 @@ bool Grc2TransitionAnchorV1::verify_chain(
       Witness bytes{};
       valid=read_all(descriptor_,bytes,head.size()+i*bytes.size()) &&
             bytes==witness_frame(actual);
+      // Bind the retained CRC to the same witness as this replayed frame,
+      // even on a filesystem where a rewrite may not change timestamps.
+      if (valid && image && (i+1)*bytes.size()<=verified_witnesses_.size())
+        valid=std::equal(bytes.begin(),bytes.end(),verified_witnesses_.data()+i*bytes.size());
       if (i+1==witness_.sequence)
         valid=valid && actual.byte_cut==witness_.byte_cut &&
               actual.frame_crc==witness_.frame_crc && actual.prefix_crc==witness_.prefix_crc;

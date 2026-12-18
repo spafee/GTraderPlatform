@@ -553,7 +553,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_grc2_transition_anchor_v1_test
     tests/grc2_transition_anchor_v1_test.cpp)
   target_link_libraries(gtrader_grc2_transition_anchor_v1_test PRIVATE
-    gtrader_trading_sim)
+    gtrader_trading_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_grc2_transition_anchor_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror)
@@ -1208,7 +1208,7 @@ if(BUILD_TESTING)
   add_executable(gtrader_strategy_quote_event_loop_v1_test
     tests/strategy_quote_event_loop_v1_test.cpp)
   target_link_libraries(gtrader_strategy_quote_event_loop_v1_test PRIVATE
-    gtrader_strategy_sim)
+    gtrader_strategy_sim ${CMAKE_DL_LIBS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gtrader_strategy_quote_event_loop_v1_test PRIVATE
       -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

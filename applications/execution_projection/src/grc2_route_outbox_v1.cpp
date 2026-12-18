@@ -1147,20 +1147,28 @@ std::optional<ems::RoutePlanV1> Grc2RouteOutboxV1::session_bound_unknown_plan(
     if (!after || !same_promoted_evidence(*after,*promoted_evidence))
       return std::nullopt;
   }
+  // For V3, close the owner decision, current reference and source checks
+  // after the ingress and anchor reads. matches() also compares the registry
+  // bytes with the registered sources, without another capture or fsync.
+  const auto evidence_current=[&] {
+    return (decisions_ ? decisions_->verifies_candidate(*candidate) : ready.version!=3) &&
+        market_reference::DurableMarketReferenceV1::verify_current(reference_) &&
+        (ready.version!=3 || manifest_.matches(registry_));
+  };
   if (evidence) {
     if (!decisions_ && !recovered_candidate && !common)
       return std::nullopt;
     auto gro2=capture_unknown(plan_id);
     if (!gro2 || gro2->ready.fields!=f || gro2->ready.version!=ready.version ||
         !ingress_.validates_complete_prefix_cut(source.prefix) ||
-        !anchor_.verifies_witnessed_ack(ack) ||
-        (decisions_ && !decisions_->verifies_candidate(*candidate)) ||
-        !market_reference::DurableMarketReferenceV1::verify_current(reference_))
+        !anchor_.verifies_witnessed_ack(ack) || !evidence_current())
       return std::nullopt;
     evidence->emplace(Grc2SettlementRouteEvidenceV1{ack,std::move(*gro2),*candidate});
   } else {
+    // A rejected receipt must not suppress the final WAL quarantine.
+    const bool verified_route=verified && (ready.version!=3 || evidence_current());
     ems::Gro2RecordV1 current;
-    if (read_plan(plan_id,current)!=PlanStatus::Unknown || !verified ||
+    if (read_plan(plan_id,current)!=PlanStatus::Unknown || !verified_route ||
         current.version!=ready.version || current.fields!=ready.fields)
       return std::nullopt;
   }

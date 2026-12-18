@@ -1172,6 +1172,9 @@ struct Gro2WalV1::ActiveContinuation {
   // Private to this generation and this writer. A rotation transfers the
   // fully verified identity indexes but never transfers this observation.
   std::optional<HistoryCustody> audited{};
+  // The serialized G2W4 worker keeps the immutable-file notification queue
+  // for one generation. Paths and stamps are populated anew on every scan.
+  mutable std::optional<HistoryCustody> full_scan{};
   bool tiered{};
 #ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
   // Expected active bytes only. The next generation starts with a new
@@ -1195,6 +1198,8 @@ struct Gro2WalV1::HistoricalFrameCapture {
   Gro2FrameV1 frame{};
   bool found{};
   HistoryCustody custody{};
+  HistoryCustody* continuous{};
+  HistoryCustody& observation() noexcept { return continuous ? *continuous : custody; }
 };
 
 Gro2WalV1::Gro2WalV1(std::filesystem::path path,Gro2WalOpenModeV1 mode,
@@ -1456,11 +1461,11 @@ bool Gro2WalV1::verify_bytes(const Gro2FrameV1* appended,bool sealing,
       return false;
     }
   }
-  return (!historical || historical->custody.matches()) &&
+  return (!historical || historical->observation().matches()) &&
          (!witness_ || witness_->retained()) &&
          path_identity_matches() && ::fstat(descriptor_,&after)==0 &&
          before.st_size==after.st_size && same_times(before,after) &&
-         (!historical || historical->custody.no_changes()) &&
+         (!historical || historical->observation().no_changes()) &&
          (!continuation_ || !continuation_->audited || archive_audit_unchanged());
 }
 std::optional<Gro2PrefixCutV1> Gro2WalV1::capture_prefix_cut() const {
@@ -2040,7 +2045,15 @@ bool Gro2WalV1::select_archive_check(std::uint64_t generation,
 }
 
 bool Gro2WalV1::archive_audit_unchanged() const noexcept {
-  return continuation_ && continuation_->audited && continuation_->audited->no_changes();
+  if (!continuation_) return false;
+  if (continuation_->retirement.snapshot.quorum.archive_window_ms)
+    return continuation_->audited && continuation_->audited->no_changes();
+#if defined(__linux__)
+  const auto& scan=continuation_->full_scan;
+  return scan && scan->changes && scan->no_changes();
+#else
+  return true;
+#endif
 }
 
 bool Gro2WalV1::active_read_selected() const noexcept {
@@ -2131,7 +2144,18 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
     historical->found=true;
     return true;
   };
-  auto* const custody=historical ? &historical->custody : nullptr;
+#if defined(__linux__)
+  // Re-register the opened inodes before reading even on a warm scan.
+  // Never drain the queue. An intervening rewrite, lost watch or overflow
+  // denies the reply even if the bytes and timestamps now match again.
+  if (historical && witness_ && snapshot.quorum.cluster_id && !snapshot.quorum.archive_window_ms) {
+    if (!active.full_scan) active.full_scan.emplace();
+    historical->continuous=&*active.full_scan;
+    active.full_scan->files.clear();
+    active.full_scan->absent_seal.clear();
+  }
+#endif
+  auto* const custody=historical ? &historical->observation() : nullptr;
   if (custody && !sealing) custody->absent_seal=continuation_seal_path(path_);
   const auto sealed_history_matches=[&] {
     // All archived payload callbacks have returned before the sealed visit.
@@ -2646,6 +2670,7 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
   if (!live_seal && (store || wal)) return false;
   try {
     std::optional<Gro2WalV1::RotationIndex> reuse;
+    std::optional<HistoryCustody> previous_scan;
     if (live_seal) {
       if (!healthy() || !wal || !store || !wal->segment_full() ||
           wal->status_!=Gro2WalStatusV1::Retired || wal->owner_pid_!=owner_pid_ ||
@@ -2666,6 +2691,9 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
       reuse.emplace(Gro2WalV1::RotationIndex{*live_seal,std::move(wal->entries_),
           wal->ready_versions_,std::move(wal->ready_risk_tokens_),
           std::move(wal->appended_risk_tokens_)});
+      // Old immutable files remain watched until the new writer has
+      // independently read and registered them. Never reuse old stamps.
+      previous_scan=std::move(active.full_scan);
       wal.reset();
       store.reset();
     }
@@ -2682,7 +2710,10 @@ bool Gro2ContinuationManifestV1::recover_rotated_writer(
         return *slot && same_manifest_store((*slot)->receipt_,expected) &&
                (*slot)->retain(cut);
       };
-      if (!witness_ || (store && bind_store(*store) && wal->healthy())) return true;
+      if (!witness_ || (store && bind_store(*store) && wal->healthy())) {
+        if (!previous_scan || previous_scan->no_changes()) return true;
+        wal->quarantine_archive();
+      }
     }
   } catch (...) {
     // Leave no usable writer or cut-store lease after an incomplete handoff.

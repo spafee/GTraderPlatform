@@ -4374,8 +4374,10 @@ execution_projection::PartitionRouteContinuationV1 create_soak_route_history(
 
 using PlanPause=execution_projection::detail::Grc2PlanPauseV1;
 PlanPause g_ingress_pause{PlanPause::Off};
-enum class PlanFault { Revocation,Route,Anchor,AnchorAndRoute };
+enum class PlanFault { Revocation,Route,External,ExternalAndRoute };
 PlanFault g_plan_fault{PlanFault::Revocation};
+enum class ReportEvidence { Anchor,Decision,Reference,Manifest,Registry };
+ReportEvidence g_report_evidence{ReportEvidence::Anchor};
 enum class FenceWait { Off,Unhooked,PauseOnly,NotifyOnly };
 FenceWait g_fence_wait{FenceWait::Off};
 
@@ -4464,6 +4466,21 @@ void verify_tiered_fault_before_ingress_completion(
       // The Unknown frame, outside the Ready record returned by Plan.
       with_in_place_change(active,durable.front().size()-1,false,release);
     };
+    const auto damage_evidence=[&](const auto& check) {
+      switch (g_report_evidence) {
+        case ReportEvidence::Anchor:
+          return with_in_place_change(config.anchor_path,0,false,check);
+        case ReportEvidence::Decision:
+          return with_in_place_change(config.route->decision_path,0,false,check);
+        case ReportEvidence::Reference:
+          return with_in_place_change(config.route->reference_path,0,false,check);
+        // Change the registered producer under the same inode, with a valid CRC.
+        case ReportEvidence::Manifest:
+          return with_in_place_change(manifest.path(),37,true,check);
+        case ReportEvidence::Registry:
+          return with_in_place_change(registry.path(),25,true,check);
+      }
+    };
     switch (g_plan_fault) {
       case PlanFault::Revocation:
         assert(ems::report_gro2_range_fault_v1(history.retirement,*history.manifest));
@@ -4473,16 +4490,16 @@ void verify_tiered_fault_before_ingress_completion(
       case PlanFault::Route:
         damage_unknown();
         break;
-      case PlanFault::Anchor: {
+      case PlanFault::External: {
         ems::reset_gro2_read_metrics_v1();
-        with_in_place_change(config.anchor_path,0,false,release);
+        damage_evidence(release);
         const auto closing=ems::gro2_read_metrics_v1();
         assert(closing.process_requests==1 && closing.quorum_transactions==1 &&
                closing.tiered_checks==1 && closing.active_ready_reads==1);
         break;
       }
-      case PlanFault::AnchorAndRoute:
-        with_in_place_change(config.anchor_path,0,false,damage_unknown);
+      case PlanFault::ExternalAndRoute:
+        damage_evidence(damage_unknown);
         break;
     }
     const auto unresolved=owner.unresolved_current();
@@ -4510,10 +4527,10 @@ void verify_tiered_fault_before_ingress_completion(
     assert(reopened.recovery_status()==execution::JournalRecoveryStatus::UnclassifiedRaw &&
            raw && raw->sequence==2 && raw->event_id==702 && reopened.ledger().snapshot().empty());
   }
-  // Anchor-only damage cannot grant a completion or quarantine a healthy
+  // External evidence damage cannot grant a completion or quarantine a healthy
   // GRO2 range. A simultaneous Unknown fault must remain latched after repair.
   assert(ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement).has_value()==
-         (g_plan_fault==PlanFault::Anchor));
+         (g_plan_fault==PlanFault::External));
 }
 
 // Exercise the actual owner publication fence after the process has synced
@@ -4611,7 +4628,7 @@ void verify_process_witness_before_gateway(
              !data.storage.try_poll() && !data.claims.pending() && !gateway.try_poll());
       const auto durable=snapshot();
       assert(durable[4].size()==frame_bytes*(reservation ? 1u : 2u));
-      const bool anchor_only=g_plan_fault==PlanFault::Anchor;
+      const bool anchor_only=g_plan_fault==PlanFault::External;
       const auto release=[&] {
         if (locked && anchor_only) ems::reset_gro2_read_metrics_v1();
         plan_pause.store(PlanPause::Off,std::memory_order_release);
@@ -4640,10 +4657,10 @@ void verify_process_witness_before_gateway(
         case PlanFault::Route:
           damage_route();
           break;
-        case PlanFault::Anchor:
+        case PlanFault::External:
           with_in_place_change(config.anchor_path,0,false,release);
           break;
-        case PlanFault::AnchorAndRoute:
+        case PlanFault::ExternalAndRoute:
           with_in_place_change(config.anchor_path,0,false,damage_route);
           break;
       }
@@ -4695,7 +4712,7 @@ void verify_process_witness_before_gateway(
   }();
 
   config.hooks={};
-  if (active && g_plan_fault==PlanFault::Anchor) {
+  if (active && g_plan_fault==PlanFault::External) {
     // An isolated external anchor fault denies this claim without revoking storage.
     assert(ems::Gro2ContinuationManifestV1::audit_quorum_v1(*history.manifest,history.retirement));
     assert(snapshot()==retained);
@@ -8352,10 +8369,26 @@ int main(int argc,char** argv) {
         worker_economic_route_flow(WorkerFlow::OwnerProcessFaultBeforeGateway);
       }
       g_fence_wait=FenceWait::Off;
+      // Revoke each independent input after candidate lookup. A concurrent
+      // damaged Unknown must still be detected and quarantined.
+      for (auto input:{ReportEvidence::Manifest,ReportEvidence::Registry,
+                       ReportEvidence::Decision,ReportEvidence::Reference}) {
+        g_report_evidence=input;
+        for (auto stage:{PlanPause::Resolution,PlanPause::Binding}) {
+          for (auto fault:{PlanFault::External,PlanFault::ExternalAndRoute}) {
+            if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
+            g_soak_quorum->archive_window_ms=5000;
+            g_ingress_pause=stage;
+            g_plan_fault=fault;
+            worker_economic_route_flow(WorkerFlow::OwnerTieredFaultBeforeIngressCompletion);
+          }
+        }
+      }
+      g_report_evidence=ReportEvidence::Anchor;
       for (const auto stage:{PlanPause::Reservation,PlanPause::Publication,
                              PlanPause::Binding,PlanPause::Resolution}) {
         for (const auto fault:{PlanFault::Revocation,PlanFault::Route,
-                               PlanFault::AnchorAndRoute,PlanFault::Anchor}) {
+                               PlanFault::ExternalAndRoute,PlanFault::External}) {
           // Revocation takes the same fence and is tested before lock acquisition.
           if (stage==PlanPause::Publication && fault==PlanFault::Revocation) continue;
           if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;

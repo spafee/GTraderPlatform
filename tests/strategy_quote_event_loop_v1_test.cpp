@@ -20,6 +20,8 @@
 #include <string_view>
 #include <unistd.h>
 
+#include "observed_pread.hpp"
+
 namespace {
 using namespace gtrader;
 using namespace gtrader::strategy_sim;
@@ -469,6 +471,45 @@ int main() {
     });
     assert(peer_result->durability==Durability::Recorded && !peer.stop());
   }
+  for (const bool fail_read:{false,true}) {
+    // Arm the worker's thread-local probe after the first decision sync.
+    // No promotion journal consumes a frame CRC in this configuration.
+    ObservedRead reads{};
+    unsigned syncs{};
+    const auto path=dir/(fail_read ? "read-error.gqd" : "reads.gqd");
+    StrategyQuoteEventLoopV1 loop(path,config,reference_path,Mode::CreateNew,cut,2,
+        [&](int fd) {
+          const int result=::fsync(fd);
+          if (++syncs==2) {
+            struct stat file{};
+            assert(::fstat(fd,&file)==0);
+            reads={file.st_dev,file.st_ino};
+            if (fail_read) reads.fail_at=file.st_size-1;
+            observed_read=&reads;
+          }
+          return result;
+        });
+    assert(loop.start()==Start::Ready && loop.bind_owner() && loop.bind_producer());
+    assert(loop.try_submit(first,105)==Submit::Accepted);
+    const auto result=take(loop);
+    if (fail_read) {
+      assert(result.durability==Durability::Unresolved && !result.decision.intent &&
+             result.decision.reason==QuoteDecisionReasonV1::JournalUnavailable);
+      const auto unresolved=loop.stop();
+      assert(unresolved && unresolved->first==1 && unresolved->last==1 &&
+             reads.fired && reads.bytes==first_prefix_bytes-1);
+    } else {
+      assert(result.durability==Durability::Recorded && result.decision.intent);
+      assert(loop.try_submit(second,106)==Submit::Accepted);
+      const auto other=take(loop);
+      assert(other.durability==Durability::Recorded &&
+             other.decision.status==QuoteDecisionStatusV1::NoSignal);
+      assert(!loop.stop());
+      // One post-sync scan per record and the second pre-append scan.
+      std::fprintf(stderr,"QD1 reads from first decision sync: %zu bytes\n",reads.bytes);
+      assert(syncs==3 && reads.bytes==2*first_prefix_bytes+fs::file_size(path));
+    }
+  }
   {
     StrategyQuoteEventLoopV1 loop(dir/"default.gqd",config,reference_path,
         Mode::CreateNew,cut,2);
@@ -778,7 +819,7 @@ int main() {
   std::printf("strategy fixture: input=2 request=1 result=1 output=1, "
       "owner ticks=%zu total_ns=%lld max_ns=%lld allocations=%zu, "
       "worker samples=%zu total_ns=%lld max_ns=%lld "
-      "(includes 2 unresolved fault results)\n",
+      "(includes 3 unresolved fault results)\n",
       tick_samples,static_cast<long long>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(total_tick).count()),
       static_cast<long long>(

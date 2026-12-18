@@ -372,12 +372,14 @@ struct detail::Gro2StorageWorkerV1 {
       reply.cut=read->cut;
     } else {
       const auto latest=store->latest();
-      if (!latest || !manifest.witness_matches(*latest)) return false;
+      const bool verified=latest && manifest.witness_matches(*latest);
       // Retained, evidence and rotation have no final ActiveRead.
-      if (window_ms && !wal->archive_audit_unchanged()) {
+      // A concurrent cut error must not hide a queued archive fault.
+      if (guarded && !wal->archive_audit_unchanged()) {
         wal->quarantine_archive();
         return false;
       }
+      if (!verified) return false;
       reply.cut=*latest;
     }
     reply.generation=generation;

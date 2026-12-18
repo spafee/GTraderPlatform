@@ -1072,8 +1072,10 @@ void StrategyQuoteEventLoopV1::run_worker() noexcept {
       auto result=decide(journal,command.id,command.quote,command.evaluation_time_ns);
       const auto qd_index=result.durability==StrategyQuoteDurabilityV1::Recorded ?
           journal.size() : 0;
-      const auto qd_crc=qd_index ? journal.record_frame_crc(qd_index-1) :
-          std::optional<std::uint32_t>{};
+      // Only GQP1 consumes this CRC. decide() already verified the recorded
+      // decision after sync. Fresh routing proofs still verify independently.
+      const auto qd_crc=promotion && qd_index ?
+          journal.record_frame_crc(qd_index-1) : std::optional<std::uint32_t>{};
       bool approved=!rollout_ ||
           rollout.allows_candidate(*rollout_,config_,command.quote,result,
               promotion.get(),qd_index,qd_crc,max_candidate_prefix_bytes_);
