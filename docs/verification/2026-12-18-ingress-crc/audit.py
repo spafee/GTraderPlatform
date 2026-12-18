@@ -13,6 +13,7 @@ sys.path.insert(0, str(HERE.parent / "2026-12-17-cut-reads"))
 from timing import checks, missed_windows, quantiles, soak
 
 REVISION = "16db4e9d6d029bff19bbaa19617a39b51c2c90a0"
+SCOPED_FULL = "9fcfda1001839c9b118a6d62da695c4fc1d322a3"
 RUNS = {"gate": (20, [30, 300]), "saturated": (100, [6, 60]), "full": (20, [30, 300])}
 RANGES = [(1, 256), (2049, 2304), (4097, 4352), (5889, 6000)]
 
@@ -126,13 +127,20 @@ def read_run(root, label, revision=REVISION, *, scale=None):
             if tiered:
                 checks.check_pair(r, i, revision, revision)
             else:
-                # The two live handoffs include another 21 complete comparisons.
-                scans = 21 * (1 + rotate)
+                # Only the measured current-segment revision combines four
+                # adjacent Plan reads. Rotation still adds 21 comparisons.
+                saved = 4 if revision == SCOPED_FULL else 0
+                scans = 21 * (1 + rotate) - saved
                 assert r["gro2_archive_compare_bytes"] == scans * t["packed_bytes_per_copy"]
-                if i < 2048:
-                    assert r["gro2_archive_bytes_read"] == scans * (t["packed_bytes_per_copy"] + 408)
-                assert r["gro2_process_requests"] == 20 + 2 * (i == 0) + 5 * rotate
-                assert r["gro2_quorum_transactions"] == 24 + 2 * (i == 0) + 7 * rotate
+                if not rotate:
+                    size = t["packed_bytes_per_copy"] + 408 + (i // 2048) * (4096 * 404 + 480)
+                    assert r["gro2_archive_bytes_read"] == scans * size
+                requests = 20 + 2 * (i == 0) + 5 * rotate - saved
+                assert r["gro2_process_requests"] == requests
+                assert r["gro2_quorum_transactions"] == requests + 4 + 2 * rotate
+                assert r["gro2_active_ready_reads"] == 13 - saved and not r["gro2_historical_ready_reads"]
+                assert [r[f"gro2_{k}_calls"] for k in ("observe", "prepare", "commit", "other")] == [
+                    requests, 2 + rotate, 2 + rotate, 0]
         totals = {k: sum(r["gro2_" + k] for r in rows) for k in (
             "process_requests", "process_read_bytes", "process_cpu_ns", "quorum_transactions",
             "quorum_ns", "witness_syncs", "audit_payload_bytes")}
