@@ -58,6 +58,9 @@ public:
                                              const MemoryRouteFactV1& report) noexcept;
 private:
   friend class LeasedCounterV1;
+  // A restarted lease consumes only the reconciled owner's queue.
+  [[nodiscard]] CounterDispatchV1 receive(const Channel&,Word claimed_term,
+      MemoryRouteFactV1&,Word& reference) noexcept;
   // Optional preallocated external reference belongs to this same turn.
   [[nodiscard]] CounterDispatchV1 dispatch(const Channel&,Word,const MemoryScopeV1&,
       const MemoryRouteFactV1&,Word* recorded,Word reference,bool dense=false) noexcept;

@@ -1,5 +1,6 @@
 #include <gtrader/execution_projection/leased_counter_v1.hpp>
 #include <gtrader/contracts/market_reference_v1.hpp>
+#include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
 #include <atomic>
@@ -71,7 +72,7 @@ std::optional<LeasedCounterV1::Cut> LeasedCounterV1::cut() noexcept {
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::activate(const Cut& verified,
     Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
-  if (!control() || expected!=observed_term_) return {};
+  if (!control() || expected!=observed_term_ || end_.venue_.gateway_) return {};
   return grant(verified,expected,owner,last_quote,std::move(sync_hook));
 }
 
@@ -86,6 +87,39 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
       proof.issued_strategy_binding!=directory_->binding()) return {};
   return grant(verified,proof.previous_term,owner,*proof.last_quote,{});
 } catch (...) { return {}; }
+
+// Only the receiver's own blank venue may hold a reconciled gateway.
+// connect_gateway checks the full order and report capacities before use.
+SimulatedCounterV1* LeasedCounterV1::prepare(const CounterAuthorityV1& a) noexcept {
+  if (!control() || observed_term_ || parents_ || !a.receiver_restart || !a.strategy_directory ||
+      *directory_!=*a.strategy_directory) return nullptr;
+  const auto& proof=*a.receiver_restart;
+  const auto before=end_.cut();
+  if (!before || before->isolated || before->term || before->facts ||
+      !proof.previous_term || !proof.owner || !proof.previous_reports_closed ||
+      Anchor{proof.device,proof.inode}!=anchor_ || proof.deployment_id!=deployment_id_) return nullptr;
+  return &end_.venue_;
+}
+
+std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover(
+    const CounterAuthorityV1& a) noexcept {
+  const auto restored=end_.cut();
+  if (!restored || restored->orders!=a.order_count || !restored->orders) return {};
+  const auto& proof=*a.receiver_restart;
+  return grant(*restored,proof.previous_term,proof.owner,a.last_quote,{});
+}
+
+bool LeasedCounterV1::bind_receiver(MemoryReceiverPermitV1 permit) noexcept {
+  return local() && end_.venue_.bind_receiver(permit);
+}
+
+CounterDispatchV1 LeasedCounterV1::try_receive(const Channel& channel,Word term,
+    MemoryRouteFactV1& command,Word& reference) noexcept {
+  command={};
+  reference=0;
+  if (!local()) return CounterDispatchV1::Fenced;
+  return end_.receive(channel,term,command,reference);
+}
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
     Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {

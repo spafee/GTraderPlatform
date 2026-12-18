@@ -84,7 +84,8 @@ endif()
 add_library(gtrader_memory_sidecar_sim STATIC
   applications/execution_projection/src/memory_sidecar_v1.cpp
   applications/execution_projection/src/counter_recovery_v1.cpp)
-target_link_libraries(gtrader_memory_sidecar_sim PUBLIC gtrader_memory_execution_sim)
+target_link_libraries(gtrader_memory_sidecar_sim PUBLIC gtrader_memory_execution_sim
+  PRIVATE gtrader_leased_counter_sim)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gtrader_memory_sidecar_sim PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
@@ -101,7 +102,7 @@ if(BUILD_TESTING)
     else()
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_execution_sim)
     endif()
-    if(item STREQUAL "memory_reports_stall")
+    if(item MATCHES "^(memory_reports_stall|counter_dense_recovery)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
     endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

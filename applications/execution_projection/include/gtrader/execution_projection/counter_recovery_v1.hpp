@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
+#include <gtrader/execution_projection/fenced_counter_v1.hpp>
 
 #include <array>
 #include <atomic>
@@ -16,6 +17,7 @@
 namespace gtrader::execution_projection {
 
 class MemorySidecarV1;
+class LeasedCounterV1;
 
 // All four normalized responses must cover the same authenticated single
 // account, instrument and investment unit. Keep external strings verbatim.
@@ -202,6 +204,14 @@ struct CounterAuthorityV1 {
   bool old_sender_isolated{},exclusive{},zero_opening{},final_cut{};
   std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
   std::optional<std::uint64_t> minimum_local_delivery;
+  // Independent evidence at this same account cut. The local lease term
+  // is separate from the sender epochs and from the report stream epoch.
+  // A closed prior stream includes all reports through the query barrier.
+  struct ReceiverRestart {
+    std::uint64_t device{},inode{},deployment_id{},previous_term{},owner{};
+    bool previous_reports_closed{};
+  };
+  std::optional<ReceiverRestart> receiver_restart;
   std::uint64_t max_lots{},opening_balance{},margin_per_lot{},fee_per_lot{};
 private:
   friend class CounterRecoveryV1;
@@ -227,6 +237,7 @@ class CounterRecoveryV1 {
   CounterAuthorityV1& authority_;
   CounterSendFenceV1* sender_{};
   MemoryReceiverPermitV1 permit_;
+  std::optional<FencedCounterV1::Channel> channel_;
   std::uint64_t owner_id_{};
   using Allocation=CounterParentAllocationV1;
   std::optional<Allocation::Projection> projection_;
@@ -249,9 +260,16 @@ public:
       :authority_(authority),sender_(&sender) {}
   // A missing file is a caller-declared absence of local evidence. An
   // existing but invalid sidecar must be passed through and will fail.
+  // A leased restart uses the receiver's sole private venue. Never supply
+  // a second gateway or omit the receiver when the proof requires it.
   [[nodiscard]] MemoryRecoveryV1 restore(InMemoryExecutionV1& owner,
       const CounterSnapshotV1& snapshot,MemorySidecarV1* local=nullptr,
-      SimulatedCounterV1* new_gateway=nullptr) noexcept;
+      SimulatedCounterV1* new_gateway=nullptr,LeasedCounterV1* receiver=nullptr) noexcept;
+  // For the trusted controller only. Valid for this recovery's lifetime.
+  // Never attach an old connection to this channel.
+  [[nodiscard]] const FencedCounterV1::Channel* recovered_channel() const noexcept {
+    return ready_.load() && channel_ ? &*channel_ : nullptr;
+  }
   // Only a successful, explicitly connected recovery has a receiver permit.
   [[nodiscard]] MemoryReceiverPermitV1 receiver_permit() const noexcept {
     return ready_.load() ? permit_ : MemoryReceiverPermitV1{};

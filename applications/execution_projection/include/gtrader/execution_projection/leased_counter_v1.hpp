@@ -9,6 +9,7 @@
 
 namespace gtrader::execution_projection {
 
+struct CounterAuthorityV1;
 struct LeasedCounterConfigV1 {
   std::filesystem::path path;
   MemoryScopeV1 scope;
@@ -54,7 +55,15 @@ public:
       const MemoryScopeV1&,const MemoryRouteFactV1&,Word original,Word& reference) noexcept;
   [[nodiscard]] CounterDispatchV1 try_report(const MemoryScopeV1&,
                                              const MemoryRouteFactV1&) noexcept;
+  // Nonempty restart only. Bind the normalized report stream and consume
+  // commands on one trusted thread. Raw command submission stays disabled.
+  [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
+  [[nodiscard]] CounterDispatchV1 try_receive(const Channel&,Word claimed_term,
+      MemoryRouteFactV1& command,Word& reference) noexcept;
 private:
+  friend class CounterRecoveryV1;
+  [[nodiscard]] SimulatedCounterV1* prepare(const CounterAuthorityV1&) noexcept;
+  [[nodiscard]] std::optional<Channel> recover(const CounterAuthorityV1&) noexcept;
   const std::filesystem::path path_;
   const Anchor anchor_;
   const Word deployment_id_;

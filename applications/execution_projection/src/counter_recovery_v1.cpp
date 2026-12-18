@@ -1,6 +1,7 @@
 #include "counter_cash_v1.hpp"
 #include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
+#include <gtrader/execution_projection/leased_counter_v1.hpp>
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
@@ -425,6 +426,7 @@ struct CounterSendFenceV1::Grant {
   contracts::MarketReferenceV1 reference;
   Word cut,version,maximum,opening,margin,fee;
   std::optional<std::size_t> verified_prefix;
+  std::optional<CounterAuthorityV1::ReceiverRestart> receiver;
   std::vector<Identity> identities;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   CounterTradeIdRuleV1 trade_id_rule;
@@ -436,6 +438,7 @@ struct CounterSendFenceV1::Grant {
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
        maximum(model.a.max_lots),opening(model.a.opening_balance),
        margin(model.a.margin_per_lot),fee(model.a.fee_per_lot),
+       receiver(model.a.receiver_restart),
        directory(model.a.strategy_directory),trade_id_rule(model.a.trade_id_rule),
        extended(model.a.extended_trade_ids) {
     identities.reserve(model.routes.size());
@@ -456,6 +459,11 @@ struct CounterSendFenceV1::Grant {
 
   bool covered_by(const Projection& model,const Session& next) const {
     const auto& a=model.a;
+    // The checked ledger remains mandatory even after a failed final bind.
+    if (receiver && (!a.receiver_restart ||
+        receiver->device!=a.receiver_restart->device || receiver->inode!=a.receiver_restart->inode ||
+        receiver->deployment_id!=a.receiver_restart->deployment_id ||
+        receiver->previous_term>a.receiver_restart->previous_term)) return false;
     if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
@@ -546,7 +554,8 @@ struct Handoff {
 } // namespace
 
 MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
-    const CounterSnapshotV1& q,MemorySidecarV1* local,SimulatedCounterV1* gateway) noexcept try {
+    const CounterSnapshotV1& q,MemorySidecarV1* local,SimulatedCounterV1* gateway,
+    LeasedCounterV1* receiver) noexcept try {
   if (runtime::HotPathIoScopeV1::active() || !owner.on_owner_thread() ||
       !owner.healthy() || !owner.session_ || owner.session_->running) return Result::Unavailable;
   // Once a cold owner enters reconciliation it must never fall through
@@ -571,6 +580,12 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       session.config_version!=a.config_version || a.reference!=owner.evaluator_.reference() ||
       a.reference.currency.code!=a.account.currency) return Result::ScopeMismatch;
   if (!covered(a,q)) return Result::Incomplete;
+  if (bool(a.receiver_restart)!=bool(receiver)) return Result::Incomplete;
+  if (receiver) {
+    if (gateway || !a.order_count) return Result::Unavailable;
+    gateway=receiver->prepare(a);
+    if (!gateway) return Result::Unavailable;
+  }
   // A restored split confirms a historical allocation. Resuming the parent
   // requires live execution state and separate authority outside this adapter.
   if (a.parent_allocation && gateway) return Result::Unavailable;
@@ -676,6 +691,10 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     Handoff handoff(prior ? prior->link.get() : nullptr);
     if (!handoff.close()) return Result::Claimed;
     if (prior && !prior->covered_by(model,session)) return Result::StateMismatch;
+    // The issuer fixes which ledger to use. Only a successful acquisition
+    // establishes a new minimum term. A failed guess must not advance it.
+    if (grant->receiver)
+      grant->receiver->previous_term=prior && prior->receiver ? prior->receiver->previous_term : 0;
     // Commit the verified lower bound first, without consuming the send
     // epoch. A bind failure or allocation failure cannot undo accounting.
     grant->unbound=counter.storage_;
@@ -691,8 +710,15 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
         references[slot]=route.reference;
       }
     }
-    permit_=owner.connect_gateway(*gateway,&counter,a.strategy_directory,std::move(references));
-    if (!permit_) return Result::Unavailable;
+    const auto permit=owner.connect_gateway(*gateway,&counter,a.strategy_directory,std::move(references));
+    if (!permit) return Result::Unavailable;
+    if (receiver) {
+      auto channel=receiver->recover(a);
+      if (!channel) return Result::Unavailable;
+      grant->receiver->previous_term=a.receiver_restart->previous_term+1;
+      channel_.emplace(std::move(*channel));
+    }
+    permit_=permit;
     sender_->last_=a.exclusive_epoch;
     grant->link=session.gateway;
     handoff.link=nullptr;

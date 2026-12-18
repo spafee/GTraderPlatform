@@ -207,8 +207,8 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
 
   // Reserve before consuming a quote or changing Risk/OMS. The receiver
   // never waits for this turn. Pending reports must be applied first.
-  if (link.conflict) {
-    if (!session_->first_anomaly) session_->first_anomaly=link.conflict;
+  if (link.conflict || link.disputed.load()) {
+    if (link.conflict && !session_->first_anomaly) session_->first_anomaly=link.conflict;
     session_->isolated=true;
   }
   Status result=Status::Backpressure;
@@ -269,12 +269,15 @@ bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) no
   runtime::HotPathIoScopeV1 hot;
   auto open=State::Open;
   if (!state_.compare_exchange_strong(open,State::Busy)) return false;
+  const bool accepted=receive_owned(received,reference);
+  state_.store(State::Open);
+  return accepted;
+}
+
+bool SimulatedCounterV1::receive_owned(Fact& received,std::uint64_t* reference) noexcept {
   const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
                    gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
-  if (!item || bool(gateway_->directory)!=bool(reference)) {
-    state_.store(State::Open);
-    return false;
-  }
+  if (!item || bool(gateway_->directory)!=bool(reference)) return false;
   auto& link=*gateway_;
   const auto request=*item;
   const auto slot=reference ? request.plan.order_id-link.directory->range().first_order : 0;
@@ -285,7 +288,6 @@ bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) no
     if (reference) *reference=link.references[slot];
   }
   else link.turn.store(Turn::Lost);
-  state_.store(State::Open);
   return accepted;
 }
 
