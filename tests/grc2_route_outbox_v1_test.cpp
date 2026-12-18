@@ -5571,8 +5571,8 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
             verify_active_archive_checks(continuation.retirement.snapshot,reads,
                                          tiered ? 15u : 17u+21u*rotations);
             assert(reads.quorum_phases[0].calls==requests &&
-                   reads.quorum_phases[1].calls==2+rotations &&
-                   reads.quorum_phases[2].calls==2+rotations &&
+                   reads.quorum_phases[1].calls==2u+rotations &&
+                   reads.quorum_phases[2].calls==2u+rotations &&
                    reads.quorum_phases[3].calls==0);
           }
           std::uint64_t phase_calls{},phase_time{};
