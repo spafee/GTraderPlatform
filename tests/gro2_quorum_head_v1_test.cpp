@@ -97,13 +97,26 @@ enum class RangeFault {
   None,Unavailable,Partial,CountMismatch,WrongCluster,OldRevision,
   WrongKey,WrongVersion,WrongCreation,WrongModification,WrongToken
 };
+enum class Delay { None,Review,Write };
 struct Authority {
+  ems::Gro2QuorumConfigV1 policy{config};
   std::unique_ptr<Head::Transport> store=std::make_unique<runtime::InMemoryQuorumTxnStoreV1>(cluster_id);
   Fault fault{};
   std::size_t calls{},writes{};
   RangeFault range_fault{};
-  bool delay_review{};
+  Delay delay{};
   std::optional<runtime::QuorumTxnRequestV1> held;
+
+  // Deliver the original request exactly once, without involving its caller.
+  Reply deliver() {
+    assert(held);
+    const auto posted=store->transact(*held);
+    held.reset();
+    delay=Delay::None;
+    assert(posted);
+    if (posted->succeeded) ++writes;
+    return *posted;
+  }
 };
 class Proxy final : public Head::Transport {
   Authority& authority_;
@@ -113,24 +126,22 @@ public:
     auto& a=authority_;
     ++a.calls;
     if (a.fault==Fault::NoQuorum) return std::nullopt;
-    if (a.delay_review) {
-      assert(request.success.size()==1 && request.success[0].kind==Op::Kind::Put &&
-             request.success[0].key.ends_with("/review") && !a.held);
-      a.delay_review=false;
+    if (a.delay!=Delay::None && !a.held) {
+      assert(!request.success.empty() && request.success[0].kind==Op::Kind::Put);
+      if (a.delay==Delay::Review)
+        assert(request.success.size()==1 && request.success[0].key.ends_with("/review"));
       a.held=request;
       return std::nullopt;
     }
     auto reply=a.store->transact(request);
     assert(reply);
-    if (a.held) {
+    if (a.delay==Delay::Review) {
       // The prior writer has already exited. Its request reaches quorum
       // after the successor's read, before the successor can submit its CAS.
       assert(reply->succeeded && request.success.size()==1 &&
              request.success[0].kind==Op::Kind::Get);
-      const auto posted=a.store->transact(*a.held);
-      assert(posted && posted->succeeded && posted->revision>reply->revision);
-      ++a.writes;
-      a.held.reset();
+      const auto posted=a.deliver();
+      assert(posted.succeeded && posted.revision>reply->revision);
     }
     const auto& operations=reply->succeeded ? request.success : request.failure;
     const bool wrote=std::any_of(operations.begin(),operations.end(),
@@ -181,7 +192,7 @@ public:
 };
 
 Head head(Authority& authority) {
-  return Head(config,root,std::make_unique<Proxy>(authority));
+  return Head(authority.policy,root,std::make_unique<Proxy>(authority));
 }
 
 Word provision(Authority& authority,const History& h) {
@@ -314,21 +325,30 @@ void fault_during_prepare(const History& h) {
   assert(!head(a).create(h.genesis) && a.writes==writes);
 }
 
+void configure(Authority& a,ems::Gro2QuorumConfigV1 policy,bool loopback) {
+  a.policy=policy;
+  if (!loopback) return;
+  // Each race has a fresh namespace. Use the same endpoint settings as
+  // Gro2QuorumHeadV1::loopback, with the delay injected above transport.
+  assert(::getentropy(a.policy.nonce.data(),a.policy.nonce.size())==0 && Head::valid(a.policy));
+  runtime::EtcdGatewayConfigV1 gateway{};
+  gateway.endpoint="http://127.0.0.1:"+std::to_string(policy.port);
+  gateway.allow_insecure_loopback=true;
+  gateway.reuse_loopback_connection=true;
+  gateway.timeout_ms=1000;
+  a.store=std::make_unique<runtime::EtcdGatewayTxnTransportV1>(std::move(gateway));
+}
+
 void review_at_takeover(const History& h,ems::Gro2QuorumConfigV1 policy,bool loopback) {
   assert(policy.archive_window_ms);
   Authority a;
-  if (loopback) {
-    runtime::EtcdGatewayConfigV1 gateway{};
-    gateway.endpoint="http://127.0.0.1:"+std::to_string(policy.port);
-    gateway.allow_insecure_loopback=true;
-    a.store=std::make_unique<runtime::EtcdGatewayTxnTransportV1>(std::move(gateway));
-  }
-  const auto fresh=[&] { return Head(policy,root,std::make_unique<Proxy>(a)); };
+  configure(a,policy,loopback);
+  const auto fresh=[&] { return head(a); };
   const auto creation=fresh().create(h.genesis);
   {
     auto writer=fresh();
     assert(creation && writer.open(creation,h.genesis,true));
-    a.delay_review=true;
+    a.delay=Delay::Review;
     writer.block_reopen();
     assert(a.held && !writer.current());
   }
@@ -442,8 +462,10 @@ void failed_observation(const History& h,Fault fault) {
   assert(fresh.open(creation,h.genesis,true) && fresh.current());
 }
 
-void lost_response(const History& h,Fault fault,bool lose_commit) {
+void lost_response(const History& h,Fault fault,bool lose_commit,
+                   ems::Gro2QuorumConfigV1 policy,bool loopback) {
   Authority a;
+  configure(a,policy,loopback);
   const auto creation=provision(a,h);
   auto writer=head(a);
   assert(writer.open(creation,h.genesis,true));
@@ -473,6 +495,91 @@ void lost_response(const History& h,Fault fault,bool lose_commit) {
     assert(a.writes==writes+1);
   }
 }
+
+enum class Intervention { Observe,Takeover,Quarantine };
+
+void late_append(const History& h,ems::Gro2QuorumConfigV1 policy,
+                 bool commit,Intervention action,bool loopback) {
+  Authority a;
+  configure(a,policy,loopback);
+  const auto fresh=[&] { return head(a); };
+  const auto creation=fresh().create(h.genesis);
+  auto writer=fresh(), observer=fresh();
+  assert(creation && writer.open(creation,h.genesis,true));
+  assert(observer.open(creation,h.genesis,false) && observer.current());
+  if (commit) assert(writer.prepare(Change::Append,h.frame));
+  const auto sent=a.calls, writes=a.writes;
+  a.delay=Delay::Write;
+  if (commit) assert(!writer.commit(Change::Append,h.genesis,h.appended));
+  else assert(!writer.prepare(Change::Append,h.frame));
+  assert(a.held && a.calls==sent+1 && a.writes==writes);
+  const auto poisoned=[&] {
+    const auto calls=a.calls;
+    assert(!writer.current() && !writer.prepare(Change::Append,h.frame) &&
+           !writer.commit(Change::Append,h.genesis,h.appended) && a.calls==calls);
+  };
+  poisoned();
+
+  // The pre-delivery read is a snapshot, not proof the write was lost.
+  const auto key=a.held->success.back().key;
+  const auto snapshot=[&] {
+    const auto pair=a.store->transact({{},{{Op::Kind::Get,key,{}},
+        {Op::Kind::Get,key+"/op/3",{}}},{}});
+    assert(pair && pair->succeeded && pair->results.size()==2 && pair->results[0].record);
+    return *pair;
+  };
+  const auto before=snapshot();
+  const auto& previous=*before.results[0].record;
+  assert(previous.version==(commit ? 3u : 2u) && !before.results[1].record);
+  const auto blocked=[&] {
+    const auto count=a.writes;
+    for (bool grant:{false,true}) {
+      assert(!fresh().open(creation,h.genesis,grant));
+      assert(!fresh().open(creation,h.appended,grant));
+    }
+    assert(a.writes==count);
+  };
+  auto successor=fresh();
+  if (commit) {
+    assert(!observer.current());
+    blocked(); // Pending intent admits no takeover.
+  } else {
+    auto reader=fresh();
+    assert(reader.open(creation,h.genesis,false) && reader.current());
+  }
+  assert(a.writes==writes);
+  if (action==Intervention::Takeover)
+    assert(!commit && successor.open(creation,h.genesis,true));
+  if (action==Intervention::Quarantine) assert(fresh().fault(creation));
+  const auto posted=a.deliver();
+  assert(posted.succeeded==(action==Intervention::Observe));
+  const auto after=snapshot();
+  const auto& current=*after.results[0].record;
+  const auto& receipt=after.results[1].record;
+  assert(a.writes==writes+1 && !a.held && !observer.current());
+  poisoned();
+  if (action==Intervention::Takeover) {
+    assert(!receipt && successor.current());
+  } else if (action==Intervention::Quarantine) {
+    assert(!receipt && current.value==previous.value && current.version==previous.version);
+    blocked();
+  } else if (!commit) {
+    assert(!receipt && current.version==3 && current.mod_revision==posted.revision);
+    blocked(); // Late prepare is still pending. No automatic completion.
+  } else {
+    // The intent and the exact next witness are a single immutable receipt.
+    const std::string next(reinterpret_cast<const char*>(h.appended.data()),h.appended.size());
+    assert(receipt && receipt->version==1 && receipt->value==previous.value+next &&
+           receipt->create_revision==posted.revision && receipt->mod_revision==posted.revision &&
+           current.version==4 && current.mod_revision==posted.revision);
+    assert(!fresh().open(creation,h.genesis,true));
+    assert(!fresh().open(creation,image(0,frame_size,h.frame,0x63),true));
+    auto audit=fresh();
+    assert(audit.open(creation,h.appended,false) && audit.current() && a.writes==writes+1);
+    assert(successor.open(creation,h.appended,true) && successor.current());
+  }
+  poisoned();
+}
 } // namespace
 
 int main(int argc,char** argv) {
@@ -488,14 +595,29 @@ int main(int argc,char** argv) {
       const auto result=std::from_chars(text.data(),end,value);
       return result.ec==std::errc{} && result.ptr==end;
     };
-    if (argc!=4 || std::string_view(argv[1])!="--review-loopback" ||
+    if (argc!=4 || (std::string_view(argv[1])!="--review-loopback" &&
+                    std::string_view(argv[1])!="--delayed-loopback") ||
         !parse(argv[2],tiered.port) || !parse(argv[3],tiered.cluster_id) ||
-        ::getentropy(tiered.nonce.data(),tiered.nonce.size())!=0 || !Head::valid(tiered))
+        !Head::valid(tiered))
       return 2;
-    review_at_takeover(History{},tiered,true);
-    return 0;
   }
-  review_at_takeover(History{},tiered,false);
+  const bool loopback=argc!=1;
+  review_at_takeover(History{},tiered,loopback);
+  if (loopback && std::string_view(argv[1])=="--review-loopback") return 0;
+  auto full=tiered;
+  full.archive_window_ms=0;
+  for (const auto& policy:{full,tiered}) {
+    for (const auto fault:{Fault::LostWrite,Fault::ThrowAfterWrite}) {
+      lost_response(History{},fault,false,policy,loopback);
+      lost_response(History{},fault,true,policy,loopback);
+    }
+    late_append(History{},policy,false,Intervention::Takeover,loopback);
+    for (const auto action:{Intervention::Observe,Intervention::Quarantine}) {
+      late_append(History{},policy,false,action,loopback);
+      late_append(History{},policy,true,action,loopback);
+    }
+  }
+  if (loopback) return 0;
   review_does_not_revoke_a_granted_writer(History{});
   late_review_preserves_the_existing_grant(History{});
   reserved_crossing_field_is_rejected_before_prepare(History{});
@@ -514,8 +636,4 @@ int main(int argc,char** argv) {
   for (const auto fault:{Fault::NoQuorum,Fault::WrongCluster,
                          Fault::OldRevision,Fault::MissingResult})
     failed_observation(h,fault);
-  for (const auto fault:{Fault::LostWrite,Fault::ThrowAfterWrite}) {
-    lost_response(h,fault,false);
-    lost_response(h,fault,true);
-  }
 }

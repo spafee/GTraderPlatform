@@ -569,12 +569,16 @@ void owner_causal_execution_flow(
         const auto tick=batch_schedule.tick();
         if (tick.status==Tick::Faulted) {
           const auto queues=storage.queue_snapshot();
-          std::fprintf(stderr,"persistent owner fault index=%zu event=%llu "
-              "request_depth=%zu completion_depth=%zu unresolved=%zu "
+          // storage.unresolved() is populated only after stop() joins the
+          // worker. Preserve the owner's phase before any teardown instead.
+          const auto pending=batch.unresolved_current();
+          std::fprintf(stderr,"persistent owner fault index=%zu event=%llu plan=%llu "
+              "request_depth=%zu completion_depth=%zu owner_stage=%d "
               "storage_faulted=%d gate_pending=%d\n",
               static_cast<std::size_t>(command.plan_id-86),
               static_cast<unsigned long long>(command.event.event_id),
-              queues.requests,queues.completions,storage.unresolved().size(),
+              static_cast<unsigned long long>(command.plan_id),
+              queues.requests,queues.completions,pending ? static_cast<int>(pending->stage) : -1,
               queues.faulted,
               gate.pending());
         }

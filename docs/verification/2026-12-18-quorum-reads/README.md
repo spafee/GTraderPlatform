@@ -23,3 +23,5 @@
 按[既有采集步骤](../2026-12-18-history-watch/README.md#复算)分别采集 `9f35c0cd` 和 `9fcfda10`，每个版本的父目录下保留 `runA`、`runB`，各含 `full`、`gate`、`saturated`、四种规模的 `new-N` 及对应退出码。运行 `python3 -B verify_reads.py "$BEFORE" "$AFTER"`，也可追加 `--section full`、`--section scale` 或 `--section tiered`。复算逐对核对请求、同步、归档、代次、时间和原退出码。缺少完整报告的轮次不能拼接。复算成功仅表示数据与口径相符。
 
 原门槛保留 30 秒和 300 秒两轮，截止前完成全部工作且每毫秒起算的完整一秒窗口均至少完成 20 对。分级校验另列连续繁忙期间的最低吞吐、正常输入的计划至完成延迟和积压恢复。排空阶段不得补入计划窗口。
+
+另见[持续负载中断时的提交位置与回归](../2026-12-18-quorum-review/README.md)。新版故障矩阵还需构建 `gtrader_gro2_quorum_head_v1_test`。

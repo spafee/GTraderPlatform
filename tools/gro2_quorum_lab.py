@@ -279,6 +279,7 @@ class Cluster:
         port = self.clients[0].rsplit(":", 1)[1]
         self.check_outage(build)
         for binary, scenario in [
+                ("gtrader_gro2_quorum_head_v1_test", "--delayed-loopback"),
                 ("gtrader_gro2_process_store_v1_test", "--quorum-faults"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-gateway"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-tiered-fault-before-gateway"),

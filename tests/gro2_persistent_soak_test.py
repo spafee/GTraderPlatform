@@ -416,7 +416,7 @@ class QuorumEndpointTest(unittest.TestCase):
             self.cluster.health()
             self.assertEqual(self.cluster.run(args), 0)
         self.assertEqual([call.args[0][1:] for call in run.call_args_list],
-                         [[probe, "1111", "17"] for probe in ("--quorum-faults",
+                         [[probe, "1111", "17"] for probe in ("--delayed-loopback", "--quorum-faults",
                              "owner-loop-quorum-fault-before-gateway",
                              "owner-loop-tiered-fault-before-gateway",
                              "owner-loop-quorum-fault-before-ingress-completion",
