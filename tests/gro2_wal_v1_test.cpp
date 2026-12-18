@@ -51,6 +51,7 @@ struct ArchiveReadProbe {
   std::size_t interrupts{};
   std::optional<std::uint64_t> error_offset{};
   std::size_t largest_request{};
+  std::optional<std::uint64_t> corrupt_offset{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
 struct HistoryMutationProbe {
@@ -182,6 +183,10 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   if (result>0 && probe) {
     probe->bytes+=static_cast<std::size_t>(result);
     ++probe->calls;
+    const auto at=static_cast<std::uint64_t>(offset);
+    if (probe->corrupt_offset && *probe->corrupt_offset>=at &&
+        *probe->corrupt_offset-at<static_cast<std::uint64_t>(result))
+      static_cast<std::uint8_t*>(buffer)[*probe->corrupt_offset-at]^=1;
   }
   if (result>0 && identified && change_history && file.st_dev==change_history->device &&
       file.st_ino==change_history->inode && change_history->remaining_marker_reads &&
@@ -1573,12 +1578,12 @@ void verify_storage_witness(const std::filesystem::path& directory,
   assert(frame);
   std::array<std::uint8_t,32> digest{};
   if (!gtrader::runtime::plugin_sha256_bytes_v1(*frame,digest)) return;
-  const auto publish=[&](const std::filesystem::path& root) {
+  const auto publish=[&](const std::filesystem::path& root,std::size_t capacity=4) {
     assert(std::filesystem::create_directory(root));
     const auto source=root/"packed"/"source.gro2";
     const auto manifest=source.parent_path()/"generations.g2m";
     const auto witness=root/"independent.g2h";
-    const auto retired=publish_gro2_packed_genesis_v1(source,*frame,digest,4,witness);
+    const auto retired=publish_gro2_packed_genesis_v1(source,*frame,digest,capacity,witness);
     assert(retired);
     const auto initial=[&] {
       Gro2WalV1 active(*retired,Gro2WalOpenModeV1::CreateNew);
@@ -1913,6 +1918,42 @@ void verify_storage_witness(const std::filesystem::path& directory,
            calls==1 && !wal.healthy() && !manifest.latest());
   }
 
+  constexpr auto block=64*Gro2FrameV1{}.size();
+  // Damage only the bytes returned by pread. The inode, timestamps and
+  // retained image remain intact, so only a fresh comparison can catch it.
+  const auto check_history=[&](Gro2WalV1& wal,const Gro2RecordV1& record,std::size_t length) {
+    assert(length>block+1);
+    auto& probe=*archive_reads;
+    auto sentinel=record;
+    sentinel.kind=Gro2KindV1::Unknown;
+    sentinel.fields[0]=0;
+    auto observed=sentinel;
+    const auto withheld=[&] {
+      probe.bytes=0;
+      assert(wal.read_plan(record.fields[0],observed)==Gro2PlanStatusV1::Unavailable &&
+             observed.kind==sentinel.kind && observed.fields==sentinel.fields);
+    };
+    probe.error_offset=length-1;
+    withheld();
+    assert(probe.bytes==length-1);
+    probe.bytes=0;
+    assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Unavailable &&
+           probe.bytes==length-1);
+    probe.error_offset.reset();
+    for (const auto offset:{block-1,block,length-1}) {
+      probe.corrupt_offset=offset;
+      withheld();
+      assert(probe.bytes>offset);
+    }
+    assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Unavailable);
+    probe.corrupt_offset.reset();
+    probe.bytes=probe.calls=probe.max_read=0;
+    assert(wal.read_plan(record.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+           observed.kind==record.kind && observed.fields==record.fields &&
+           probe.bytes==length && probe.largest_request<=block &&
+           probe.calls==(length+block-1)/block);
+  };
+
   // Large irregular data forces complete multi-block source and replica reads.
   {
     const auto root=directory/"witness-large";
@@ -1963,15 +2004,63 @@ void verify_storage_witness(const std::filesystem::path& directory,
       archive_reads->interrupt_next=true;
       assert(wal.healthy() && archive_reads->interrupts==1 &&
              archive_reads->bytes==length && archive_reads->calls>128);
-      archive_reads->bytes=0;
-      archive_reads->error_offset=length-1;
-      assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Unavailable &&
-             archive_reads->bytes==length-1);
+      assert(archive_reads->largest_request<=64*Gro2FrameV1{}.size());
+      check_history(wal,record,length);
       archive_reads.reset();
       assert(manifest.witness_matches(first->initial) && wal.healthy());
     }
     assert(wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::Appended &&
            wal.append_unknown_if_ready(record)==Gro2UnknownStatusV1::AlreadyUnknown);
+  }
+
+  // A later seal can veto an already extracted plan in the first seal.
+  // Conversely a plan in the second seal still requires the entire first.
+  {
+    constexpr std::size_t capacity=66;
+    const auto [binding,published]=publish(directory/"witness-blocks",capacity);
+    Gro2ContinuationManifestV1 manifest(published,binding);
+    std::optional<Gro2ContinuationCutStoreV1> store(published.initial);
+    std::optional<Gro2WalV1> wal;
+    Gro2ContinuationWriterV1 writer{binding,published.initial.initial,
+        [&](const auto& cut) { return store->retain(cut); }};
+    assert(manifest.bind_writer(writer,*store));
+    wal.emplace(std::move(writer));
+    const auto plan=[&](std::size_t index) {
+      auto record=ready;
+      record.fields[0]+=index+1;
+      record.fields[10]+=index+1;
+      return record;
+    };
+    for (std::size_t generation=0;generation<2;++generation) {
+      for (std::size_t i=0;i<capacity;++i)
+        assert(wal->append_ready(plan(generation*capacity+i))==Gro2ReadyStatusV1::Appended);
+      const auto seal=seal_gro2_continuation_v1(*store,*wal);
+      assert(seal && manifest.recover_rotated_writer(store,wal,{},{},&*seal));
+    }
+    for (std::size_t generation=0;generation<2;++generation) {
+      const auto path=gro2_continuation_path_v1(binding.snapshot.source_path,generation);
+      struct stat info{};
+      assert(::stat(path.c_str(),&info)==0);
+      constexpr auto length=capacity*Gro2FrameV1{}.size();
+      assert(static_cast<std::size_t>(info.st_size)==length);
+      archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+      archive_reads->max_read=8191;
+      archive_reads->interrupt_next=true;
+      for (std::size_t i=63;i<capacity;++i) {
+        const auto expected=plan(generation*capacity+i);
+        Gro2RecordV1 observed;
+        archive_reads->bytes=0;
+        assert(wal->read_plan(expected.fields[0],observed)==Gro2PlanStatusV1::Ready &&
+               observed.fields==expected.fields && archive_reads->bytes==length &&
+               archive_reads->interrupts==1 && archive_reads->largest_request<=block);
+      }
+      check_history(*wal,plan((1-generation)*capacity),length);
+      archive_reads.reset();
+    }
+    const auto empty=store->latest();
+    assert(empty && !empty->active.byte_cut && manifest.witness_matches(*empty));
+    assert(wal->append_unknown_if_ready(plan(0))==Gro2UnknownStatusV1::Appended &&
+           wal->append_unknown_if_ready(plan(0))==Gro2UnknownStatusV1::AlreadyUnknown);
   }
 
   // Kill the writer after durable retention but before its callback can

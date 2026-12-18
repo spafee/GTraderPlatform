@@ -400,10 +400,10 @@ bool archive_entry_matches(int directory,const char* name,
          S_ISREG(named.st_mode) && same_snapshot(expected,named);
 }
 
-template<class CheckBytes>
-bool read_archive_file(int directory,const char* name,
-    const Gro2ArchiveFileIdV1& expected,std::span<std::uint8_t> buffer,
-    struct stat& snapshot,CheckBytes check_bytes,HistoryCustody* custody=nullptr) {
+template<class ReadContent>
+bool check_archive_file(int directory,const char* name,
+    const Gro2ArchiveFileIdV1& expected,std::size_t length,
+    struct stat& snapshot,ReadContent read_content,HistoryCustody* custody) {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
   const bool measure=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
   const auto validation_start=measure ? std::chrono::steady_clock::now() :
@@ -415,11 +415,10 @@ bool read_archive_file(int directory,const char* name,
   struct stat before{};
   const bool valid=fd>=0 && ::fstat(fd,&before)==0 && S_ISREG(before.st_mode) &&
          archive_file_id_matches(before,expected) &&
-         before.st_size==static_cast<off_t>(buffer.size()) &&
+         before.st_size==static_cast<off_t>(length) &&
          ::flock(fd,LOCK_SH|LOCK_NB)==0 &&
          (!custody || custody->watch(fd)) &&
-         runtime::journal_read_exact_v1(fd,0,buffer.data(),buffer.size()) &&
-         check_bytes(buffer) &&
+         read_content(fd) &&
          ::fstat(fd,&snapshot)==0 && same_snapshot(before,snapshot) &&
          archive_entry_matches(directory,name,snapshot);
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
@@ -432,9 +431,54 @@ bool read_archive_file(int directory,const char* name,
   // Count only complete, validated archive reads. Failed/partial reads are
   // deliberately excluded from this diagnostic counter.
   if (valid && gro2_read_metrics_enabled.load(std::memory_order_relaxed))
-    gro2_archive_bytes_returned.fetch_add(buffer.size(),std::memory_order_relaxed);
+    gro2_archive_bytes_returned.fetch_add(length,std::memory_order_relaxed);
 #endif
   return valid;
+}
+
+template<class CheckBytes>
+bool read_archive_file(int directory,const char* name,
+    const Gro2ArchiveFileIdV1& expected,std::span<std::uint8_t> buffer,
+    struct stat& snapshot,CheckBytes check_bytes,HistoryCustody* custody=nullptr) {
+  return check_archive_file(directory,name,expected,buffer.size(),snapshot,[&](int fd) {
+    return runtime::journal_read_exact_v1(fd,0,buffer.data(),buffer.size()) &&
+           check_bytes(buffer);
+  },custody);
+}
+
+// Only the immutable, SHA-verified recovery image can be used here. Finish
+// comparing the entire open file before the visitor sees any bytes. A
+// nested source check may reuse the block, never the reference itself.
+bool archive_matches(int fd,std::span<const std::uint8_t> reference,
+                     [[maybe_unused]] bool prefix) noexcept {
+  if (reference.empty()) return false;
+  std::array<std::uint8_t,kVerificationBlockBytes> local;
+  const auto block=verification_block(local);
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  const bool measured=prefix && gro2_read_metrics_enabled.load(std::memory_order_relaxed);
+  std::chrono::steady_clock::duration elapsed{};
+#endif
+  for (std::size_t at=0;at<reference.size();) {
+    const auto bytes=block.first(std::min(block.size(),reference.size()-at));
+    if (!runtime::journal_read_exact_v1(fd,at,bytes.data(),bytes.size())) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    const auto start=measured ? std::chrono::steady_clock::now() :
+                                std::chrono::steady_clock::time_point{};
+#endif
+    if (!std::equal(bytes.begin(),bytes.end(),reference.begin()+at)) return false;
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+    if (measured) elapsed+=std::chrono::steady_clock::now()-start;
+#endif
+    at+=bytes.size();
+  }
+#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
+  if (measured) {
+    gro2_archive_compare_bytes.fetch_add(reference.size(),std::memory_order_relaxed);
+    gro2_archive_compare_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        elapsed).count(),std::memory_order_relaxed);
+  }
+#endif
+  return true;
 }
 
 bool unique_recovered_tokens(std::vector<std::uint64_t>& tokens) {
@@ -1166,8 +1210,7 @@ struct Gro2WalV1::ActiveContinuation {
   std::size_t capacity_bytes;
   // Populated only by SHA-verified recovery. Never substitutes for disk reads.
   std::vector<std::uint8_t> verified_prefix{},verified_seals{};
-  // Writer-local scratch, reused only during serialized live validation.
-  // A successful read must overwrite every byte before any comparison.
+  // Full buffers are needed only for segments without a retained image.
   mutable std::vector<std::uint8_t> scratch{};
   // Private to this generation and this writer. A rotation transfers the
   // fully verified identity indexes but never transfers this observation.
@@ -1641,7 +1684,8 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
 
   const auto length_limit=std::min<std::uint64_t>(segment_bytes,cut);
   std::vector<std::uint8_t> local;
-  if (scratch.size()<length_limit) {
+  if (!verified_prefix.empty() && verified_prefix.size()!=cut) return false;
+  if (verified_prefix.empty() && scratch.size()<length_limit) {
     local.resize(length_limit);
     scratch=local;
   }
@@ -1652,26 +1696,16 @@ bool visit_verified_archive(const Gro2SegmentArchiveV1& expected,
     const auto name=segment_name(index);
     const auto length=static_cast<std::size_t>(
         std::min<std::uint64_t>(segment_bytes,remaining));
+    if (!verified_prefix.empty()) {
+      const auto reference=verified_prefix.subspan(cut-remaining,length);
+      if (!check_archive_file(directory.get(),name.c_str(),segment.file,length,
+            snapshots[index],[&](int fd) {
+              return archive_matches(fd,reference,true) && visit(cut-remaining,reference);
+            },custody)) return false;
+      remaining-=length;
+      continue;
+    }
     const auto segment_matches=[&](std::span<const std::uint8_t> bytes) {
-      if (!verified_prefix.empty()) {
-        if (verified_prefix.size()!=cut) return false;
-        const auto reference=verified_prefix.subspan(cut-remaining,bytes.size());
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-        const bool measured=gro2_read_metrics_enabled.load(std::memory_order_relaxed);
-        const auto start=measured ? std::chrono::steady_clock::now() :
-                                   std::chrono::steady_clock::time_point{};
-#endif
-        if (!std::equal(bytes.begin(),bytes.end(),reference.begin())) return false;
-#if defined(GTRADER_GRO2_IO_METRICS_TESTING)
-        if (measured) {
-          const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now()-start).count();
-          gro2_archive_compare_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);
-          gro2_archive_compare_ns.fetch_add(elapsed,std::memory_order_relaxed);
-        }
-#endif
-        return visit(cut-remaining,bytes);
-      }
       std::array<std::uint8_t,32> digest;
       bool hashed{};
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
@@ -1875,7 +1909,7 @@ bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
       ::open(parent.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
   if (directory.get()<0) return false;
   std::vector<std::uint8_t> local;
-  if (scratch.size()<capacity) {
+  if (trusted_seals.empty() && scratch.size()<capacity) {
     local.resize(capacity);
     scratch=local;
   }
@@ -1893,18 +1927,21 @@ bool visit_verified_sealed(const Gro2SplitSnapshotV1& snapshot,
     const auto& cut=segment.receipt.cut;
     if (cut.logical_base!=base || cut.active.byte_cut!=capacity ||
         base>std::numeric_limits<std::uint64_t>::max()-capacity ||
-        !markers_match(segment,nullptr) ||
-        !read_archive_file(directory.get(),segment.name.c_str(),{cut.active.device,cut.active.inode},
-            scratch.first(capacity),snapshots[index],[&](std::span<const std::uint8_t> bytes) {
-              if (!trusted_seals.empty()) {
-                const auto expected=trusted_seals.subspan(index*capacity,capacity);
-                return std::equal(bytes.begin(),bytes.end(),expected.begin(),expected.end()) &&
-                       visit(base,bytes);
-              }
-              std::array<std::uint8_t,32> digest;
-              return runtime::plugin_sha256_bytes_v1(bytes,digest) &&
-                     digest==cut.active.sha256 && visit(base,bytes);
-            },custody) || snapshots[index].st_nlink!=1) return false;
+        !markers_match(segment,nullptr)) return false;
+    const Gro2ArchiveFileIdV1 id{cut.active.device,cut.active.inode};
+    if (!trusted_seals.empty()) {
+      const auto reference=trusted_seals.subspan(index*capacity,capacity);
+      if (!check_archive_file(directory.get(),segment.name.c_str(),id,capacity,
+            snapshots[index],[&](int fd) {
+              return archive_matches(fd,reference,false) && visit(base,reference);
+            },custody)) return false;
+    } else if (!read_archive_file(directory.get(),segment.name.c_str(),id,
+          scratch.first(capacity),snapshots[index],[&](std::span<const std::uint8_t> bytes) {
+            std::array<std::uint8_t,32> digest;
+            return runtime::plugin_sha256_bytes_v1(bytes,digest) &&
+                   digest==cut.active.sha256 && visit(base,bytes);
+          },custody)) return false;
+    if (snapshots[index].st_nlink!=1) return false;
     base+=capacity;
   }
   for (std::size_t index=0;index<sealed.size();++index) {
@@ -3233,8 +3270,9 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
       continuation_->verified_prefix=std::move(reference);
     if (seals.size()==sealed_bytes) continuation_->verified_seals=std::move(seals);
     const auto largest=std::max<std::uint64_t>(
-        std::min<std::uint64_t>(prefix_size,archive.segment_frames*kFrameBytes),
-        active.sealed.empty() ? 0 : active.capacity_bytes);
+        active.verified_prefix.empty() ?
+            std::min<std::uint64_t>(prefix_size,archive.segment_frames*kFrameBytes) : 0,
+        active.sealed.empty() || !active.verified_seals.empty() ? 0 : active.capacity_bytes);
     if (largest<=8U*1024U*1024U) continuation_->scratch.resize(largest);
   }
   std::array<std::uint8_t,kVerificationBlockBytes> block;
