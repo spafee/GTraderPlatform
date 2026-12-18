@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -518,6 +519,142 @@ void only_verified_original_keys_publish_strategy_assignments() {
     ++trade.price_ticks;
     assert(!claim.strategy_for_trade(q.account,trade));
   }
+}
+
+// Two consecutive submits in different strategy lanes, with identical
+// economics. Only the original client keys and the issued directory assign them.
+struct BatchFixture : StrategyFixture {
+  static constexpr std::string_view ids="0123456789ABCDEFGHIJKLMNOPQRSTUV";
+  static_assert(ids.size()==MemorySidecarV1::max_batch);
+  BatchFixture() : StrategyFixture(true) {
+    auto& q=snapshot;
+    strategy.lots=control.strategy.lots=16;
+    for (auto& o:orders) o.lots=16;
+    control.max_lots=control.trade_count=32;
+    control.opening_balance=352;
+    control.login.maximum_ref=q.login.maximum_ref=q.orders.front().client.order_ref=
+        std::to_string(range.first_ref+130);
+    for (auto& o:q.orders) {
+      o.lots=o.filled=16;
+      o.working=0;
+      o.status=State::Filled;
+    }
+    q.trades.clear();
+    for (std::size_t i=0;i<ids.size();++i) {
+      const auto& o=q.orders[1-i%2];
+      q.trades.push_back({o.order_sys_id,o.client.order_ref,std::string(1,ids[i]),buy,1,99,true});
+    }
+    q.position=CounterPositionV1{32,0,0,0,0,0,320,0};
+    q.funds=CounterFundsV1{320,0,320,0,0,0,32};
+  }
+  auto session() const {
+    return InMemoryExecutionV1(this->scope,control.max_lots,stream,31,initial,orders,slots,64,
+                               strategy,reference,MemoryProtectionV1{20241128,0,0,73});
+  }
+};
+
+void recover_strategy_fills_after_a_lost_batch_ack() {
+  using Step=MemorySidecarStepV1;
+  char directory[]="/tmp/gt337-batch-XXXXXX";
+  assert(::mkdtemp(directory));
+  const auto path=std::filesystem::path(directory)/"facts";
+  std::string issued;
+  {
+    BatchFixture f;
+    issued=f.control.issued_strategy_binding;
+    auto prior=f.session();
+    SimulatedCounterV1 empty(scope,32,1,1);
+    constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+    assert(empty.fence_and_close({0,0,1,0,account}));
+    assert(prior.start_empty(empty,99)==Recovery::Ready);
+    std::array<Fact,2> sent{};
+    for (std::size_t i=0;i<sent.size();++i) {
+      assert(prior.try_route(f.quote(i+1),105+i,sent[i])==Status::HandedOff);
+      const auto ref=f.control.strategy_directory->reference(sent[i],1-i,f.entries[1-i]);
+      assert(ref && std::to_string(*ref)==f.snapshot.orders[1-i].client.order_ref);
+    }
+    for (std::size_t i=0;i<f.ids.size();++i) {
+      const auto& order=sent[i%2];
+      const Fact fill{0,Kind::Fill,order.plan,order.quote_sequence,i+2,720+i,
+                      static_cast<std::uint64_t>(f.ids[i]),0,1,99};
+      assert(prior.try_report(scope,fill)==Status::ReportApplied);
+    }
+    // One confirmed submit, one fully synced but unacknowledged batch,
+    // and a final fill that never reached the writer.
+    std::thread writer([&] {
+      unsigned syncs=0;
+      MemorySidecarV1 log(path,scope,Mode::CreateNew,{&syncs,nullptr,
+          [](void* context,int fd) noexcept {
+            assert(::fsync(fd)==0);
+            if (++*static_cast<unsigned*>(context)==1) return 0;
+            errno=EIO;
+            return -1;
+          }});
+      assert(log.consume_one(prior)==Step::Stored);
+      assert(log.consume_batch(prior,MemorySidecarV1::max_batch)==Step::Failed);
+      assert(!log.healthy() && log.consume_one(prior)==Step::Failed && syncs==2);
+    });
+    writer.join();
+    assert(prior.sidecar_failed() && prior.delivered()==1 && prior.pending()==33);
+  }
+  for (bool full:{false,true}) {
+    BatchFixture f;
+    f.control.issued_strategy_binding=issued;
+    f.control.minimum_local_delivery=full ? 34 : 1;
+    auto& q=f.snapshot;
+    std::ranges::reverse(q.trades);
+    auto owner=f.session();
+    CounterRecoveryV1 claim(f.control);
+    {
+      MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+      assert(log.healthy() && log.facts().size()==(full ? 34 : 33));
+      const auto reject=[&](BatchFixture& invalid,Recovery expected) {
+        invalid.control.issued_strategy_binding=issued;
+        invalid.control.minimum_local_delivery=34;
+        auto held=invalid.session();
+        CounterRecoveryV1 blocked(invalid.control);
+        assert(blocked.restore(held,invalid.snapshot,&log)==expected);
+        assert(!held.healthy() && !blocked.account_cut(q.account) && !blocked.receiver_permit());
+        assert(!blocked.strategy_for_trade(q.account,q.trades.front()));
+      };
+      if (!full) {
+        BatchFixture short_prefix;
+        reject(short_prefix,Recovery::PrefixConflict);
+      } else {
+        BatchFixture missing,changed,swapped;
+        missing.control.strategy_directory.reset();
+        changed.revise();
+        // Keep the position, funds, order quantities and prices identical.
+        auto& trades=swapped.snapshot.trades;
+        std::swap(trades[0].trade_id,trades[1].trade_id);
+        reject(missing,Recovery::Incomplete);
+        reject(changed,Recovery::Incomplete);
+        reject(swapped,Recovery::PrefixConflict);
+      }
+      assert(claim.restore(owner,q,&log)==Recovery::Ready && !claim.receiver_permit());
+      assert(owner.delivered()==log.facts().size());
+      Fact out{};
+      assert(owner.try_route(f.quote(5),109,out)==Status::Unavailable && out==Fact{});
+      for (std::size_t i=0;i<q.orders.size();++i) {
+        const auto& o=q.orders[i];
+        assert(claim.strategy_for_order(q.account,o.client,o.order_sys_id)==f.entries[i]);
+      }
+      for (const auto& t:q.trades) {
+        assert(claim.strategy_for_trade(q.account,t)==f.entries[t.order_sys_id=="7" ? 1 : 0]);
+        assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
+      }
+      assert(owner.position_lots()==32 && owner.reserved_lots()==0);
+      assert(owner.pending()==(full ? 0 : 1));
+    }
+    if (!full) {
+      std::thread drain([&] {
+        MemorySidecarV1 log(path,scope,Mode::RecoverExisting);
+        assert(log.consume_one(owner)==Step::Stored && log.consume_one(owner)==Step::Empty);
+      });
+      drain.join();
+    }
+  }
+  std::filesystem::remove_all(directory);
 }
 
 void superseding_grant_cannot_reassign_existing_fills() {
@@ -2305,6 +2442,7 @@ int main(int argc,char** argv) {
   compare_recovery_contracts();
   numbered_queries_recover_slots_and_quote_gaps();
   only_verified_original_keys_publish_strategy_assignments();
+  recover_strategy_fills_after_a_lost_batch_ack();
   superseding_grant_cannot_reassign_existing_fills();
   enumerated_queries_require_a_closed_original_session();
   issuer_index_has_bounded_scratch();
