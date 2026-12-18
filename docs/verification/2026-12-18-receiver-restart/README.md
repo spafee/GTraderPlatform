@@ -19,6 +19,8 @@
 
 ## 两机各自运行的结果
 
+下表的计时程序来自 [0c08fbe7](https://github.com/spafee/GTraderPlatform/commit/0c08fbe7a7ebfce2dff98b00d3b3a0fa0c926370)。之后对测试子进程增加了控制端提前关闭时的 EOF 检查，正常运行中该子进程在等待期间被终止。
+
 Linux A 使用 GCC 13.3.1 Release。B 校验并运行相同的 10 个测试程序。接管程序 SHA-256 为 `9a927fd1d7a439d0071494988de3827b5fe2b182d4bdf0d818c3a59695486be4`。两机各 100 次，均通过。下表由[原始样本](samples.csv)按最近秩计算，单位为微秒，均从发出终止信号前开始累计。
 
 | 主机 | 截止点 | P50 | P95 | P99 | 最大 |

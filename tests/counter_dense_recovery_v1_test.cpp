@@ -340,7 +340,8 @@ Clock::time_point receiver_exit(const LeasedCounterConfigV1& config,Receiver::An
     assert(prior.try_report(scope,{0,Kind::Accepted,working.plan,4,3,703})==Dispatch::Applied);
     assert(::write(control[1],"Y",1)==1);
     char stop;
-    (void)::read(control[1],&stop,1); // Also exits if the test controller disappears.
+    // Only controller loss closes the socket before the forced termination.
+    assert(::read(control[1],&stop,1)==0);
     ::_exit(1);
   }
   ::close(control[1]);
