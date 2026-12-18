@@ -68,24 +68,40 @@ struct Sample {
   Clock::time_point start{},sent{},received{},done{};
 };
 
+InMemoryExecutionV1 make_owner(test::MemoryFixture& f,std::size_t count,
+    std::size_t capacity,std::size_t high,std::size_t low) {
+  f.strategy.lots=1;
+  f.strategy.max_sequence=count+1;
+  std::vector<oms::Order> orders(count);
+  std::vector<InMemoryExecutionSlotV1> slots(count);
+  for (std::size_t i=0;i<count;++i) {
+    orders[i]={1,902+i,1,10,7,99,8,contracts::Side::Buy};
+    slots[i]={301+i,0,0,902+i,1,802+i,86+i};
+  }
+  return InMemoryExecutionV1(f.scope,count,f.stream,31,f.initial,orders,slots,capacity,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,high,low});
+}
+
+void verify(const std::filesystem::path& path,const SimulatedCounterV1& venue,std::size_t count) {
+  MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+  const auto saved=reopened.facts();
+  assert(reopened.healthy() && saved.size()==2*count && venue.facts().size()==saved.size());
+  for (std::size_t i=0;i<saved.size();++i) {
+    auto expected=venue.facts()[i];
+    expected.delivery_sequence=i+1;
+    assert(saved[i]==expected);
+  }
+}
+
 void exercise(const std::filesystem::path& path,const char* mode,std::size_t width,
               std::size_t limit,bool polling,bool report) {
   const auto prior=7*width, count=prior+width, prefix=2*prior, low=2*width;
   Control control{mode,prefix,low};
   const bool resuming=control.mode=="resuming",paused=control.mode=="paused";
   test::MemoryFixture f;
-  f.strategy.lots=1;
-  f.strategy.max_sequence=count+1;
-  std::vector<oms::Order> orders(count);
-  std::vector<InMemoryExecutionSlotV1> slots(count);
   std::vector<Sample> samples(count);
-  for (std::size_t i=0;i<count;++i) {
-    orders[i]={1,902+i,1,10,7,99,8,contracts::Side::Buy};
-    slots[i]={301+i,0,0,902+i,1,802+i,86+i};
-  }
   // The last prefill request can trip high water. Its fill still has credit.
-  InMemoryExecutionV1 owner(f.scope,count,f.stream,31,f.initial,orders,slots,2*count+5,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,prefix-1,low});
+  auto owner=make_owner(f,count,2*count+5,prefix-1,low);
   SimulatedCounterV1 empty(scope,count,1,1),venue(scope,count,count,count*5);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
@@ -121,7 +137,7 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
         control.stop();
     }
     drained=Clock::now();
-    assert(writer.healthy() && writer.facts().size()==2*count);
+    assert(writer.healthy() && owner.delivered()==2*count);
   });
   wait(ready);
   std::atomic<std::size_t> offered{},reported{};
@@ -224,14 +240,7 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
   peak*=1024;
 #endif
   // Compare every actual gateway record to its reopened data and witness.
-  MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
-  const auto saved=reopened.facts();
-  assert(reopened.healthy() && saved.size()==2*count);
-  for (std::size_t i=0;i<saved.size();++i) {
-    auto expected=venue.facts()[i];
-    expected.delivery_sequence=i+1;
-    assert(saved[i]==expected);
-  }
+  verify(path,venue,count);
   if (!report) return;
   const auto& first=samples[prior];
   const auto last=samples.back().done;
@@ -243,22 +252,171 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
       static_cast<Ns>(before),static_cast<Ns>(after),high_reject,
       low_reject,resuming ? elapsed(released,first.sent) : 0,
       resuming ? elapsed(released,first.received) : 0,elapsed(first.start,last),
-      drained>last ? elapsed(last,drained) : 0,peak,saved.size());
+      drained>last ? elapsed(last,drained) : 0,peak,2*count);
   std::puts("quote,route_ns,venue_ns,apply_ns,roundtrip_ns");
   for (std::size_t i=prior;i<count;++i) {
     const auto& s=samples[i];
     std::printf("%zu,%llu,%llu,%llu,%llu\n",i+1,s.route,s.venue,s.apply,s.roundtrip);
   }
 }
+
+// Inject a single interruption on the storage thread, inside a data sync.
+// The schedule on the independent driver never waits for a storage phase.
+struct Interruption {
+  unsigned milliseconds{};
+  std::size_t syncs{},prior{};
+  Clock::time_point begin{},end{},drained{};
+  static int sync(void* context,int fd) noexcept {
+    auto& c=*static_cast<Interruption*>(context);
+    ++c.syncs;
+    if (c.milliseconds && c.prior>=24000 && c.begin==Clock::time_point{}) {
+      c.begin=Clock::now();
+      std::this_thread::sleep_for(std::chrono::milliseconds(c.milliseconds));
+      c.end=Clock::now();
+    }
+    return ::fsync(fd);
+  }
+};
+
+struct Pulse {
+  Ns due{},start{},done{},oldest{};
+  std::size_t accepted{},delivered{},pending{},credits{},free{};
+};
+
+// An opt-in capacity measurement. No elapsed-time threshold in unit tests.
+void paced(const std::filesystem::path& path,std::string_view mode) {
+  constexpr std::size_t count=48000,high=4095,low=1024,capacity=high+4;
+  constexpr Ns interval=125000;
+  Interruption pause{mode=="overload" ? 600U : mode=="pause" ? 100U : 0U};
+  test::MemoryFixture f;
+  auto owner=make_owner(f,count,capacity,high,low);
+  SimulatedCounterV1 empty(scope,count,1,1),venue(scope,count,count,count*5);
+  assert(empty.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
+  const auto permit=owner.bind_gateway(venue);
+  assert(permit);
+  std::vector<Pulse> samples(count);
+  std::vector<Ns> starts(count);
+  std::binary_semaphore ready{0},bound{0};
+  std::atomic<bool> finished{};
+  std::thread storage([&] {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Interruption::sync});
+    assert(writer.healthy() && writer.consume_one(owner)==Step::Empty);
+    ready.release();
+    test::count_owner_allocations=true;
+    while (!finished.load() || owner.pending()) {
+      const auto step=writer.consume_batch(owner,MemorySidecarV1::max_batch);
+      if (step==Step::Empty) {
+        std::this_thread::yield();
+        continue;
+      }
+      assert(step==Step::Stored && owner.delivered()>pause.prior);
+      pause.prior=owner.delivered();
+      pause.drained=Clock::now();
+    }
+    test::count_owner_allocations=false;
+    assert(!test::owner_allocations && !test::owner_deallocations && writer.healthy());
+  });
+  Fact order{},fill{};
+  std::atomic<std::size_t> offered{},reported{};
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(permit));
+    bound.release();
+    test::count_owner_allocations=true;
+    for (std::size_t i=1;;++i) {
+      while (offered.load()<i) {}
+      if (offered.load()>count) break;
+      Fact request{};
+      assert(venue.try_receive(request) && request==order);
+      fill={0,MemoryRouteKindV1::Fill,request.plan,i,i+1,1000000+i,2000000+i,0,1,99};
+      assert(venue.record(scope,fill));
+      reported.store(i);
+    }
+    test::count_owner_allocations=false;
+    assert(!test::owner_allocations && !test::owner_deallocations);
+  });
+  wait(ready);
+  wait(bound);
+  std::size_t accepted=0;
+  const auto start=Clock::now();
+  Ns due=0;
+  for (std::size_t i=0;i<count;++i) {
+    auto& p=samples[i];
+    if (i) due+=mode=="burst" && i>=12000 && i<16000 ? interval/10 : interval;
+    p.due=due;
+    std::this_thread::sleep_until(start+std::chrono::nanoseconds(due));
+    // A refused attempt did not consume a sequence. The next pulse has
+    // new timestamps even then. No saved decision is submitted again.
+    auto quote=f.quote(accepted+1);
+    quote.exchange_time_ns=100+10*i;
+    quote.receive_time_ns=quote.exchange_time_ns+1;
+    p.start=elapsed(start,Clock::now());
+    test::count_owner_allocations=true;
+    const auto status=owner.try_route(quote,quote.receive_time_ns+4,order);
+    p.credits=owner.protected_slots();
+    const auto depth=owner.pending();
+    assert(depth+p.credits<=capacity);
+    p.free=capacity-depth-p.credits;
+    if (status==Status::HandedOff) {
+      assert(p.credits==4);
+      starts[accepted++]=p.start;
+      offered.store(accepted);
+      while (reported.load()!=accepted) {}
+      assert(owner.try_report(scope,fill)==Status::ReportApplied);
+    } else {
+      assert(status==Status::Backpressure && order==Fact{} && !p.credits);
+    }
+    test::count_owner_allocations=false;
+    assert(!owner.protected_slots() && owner.completed_commands()==accepted);
+    p.accepted=accepted;
+    p.delivered=owner.delivered();
+    p.done=elapsed(start,Clock::now());
+    assert(p.delivered<=2*accepted);
+    p.pending=2*accepted-p.delivered;
+    if (p.pending) p.oldest=p.done-starts[p.delivered/2];
+  }
+  finished.store(true);
+  offered.store(count+1);
+  receiver.join();
+  storage.join();
+  assert(!test::owner_allocations && !test::owner_deallocations);
+  assert(!pause.milliseconds || pause.begin!=Clock::time_point{});
+  assert(owner.retire_gateway() && owner.healthy() && !owner.sidecar_failed() &&
+         !owner.pending() && !owner.throttled() && !owner.reserved_lots().value() &&
+         owner.delivered()==2*accepted && pause.prior==2*accepted && pause.syncs &&
+         owner.position_lots()==static_cast<std::int64_t>(accepted) &&
+         venue.position_lots()==owner.position_lots());
+  verify(path,venue,accepted);
+  const auto bytes=std::filesystem::file_size(path)+std::filesystem::file_size(path.string()+".head");
+  assert(bytes==324+236*2*accepted);
+  std::puts("mode,interval_ns,pause_begin_ns,pause_end_ns,capacity,high,low,syncs,verified_facts,bytes,drained_ns");
+  std::printf("%s,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu,%llu\n",mode.data(),interval,
+      pause.milliseconds ? elapsed(start,pause.begin) : 0,
+      pause.milliseconds ? elapsed(start,pause.end) : 0,capacity,high,low,pause.syncs,
+      2*accepted,static_cast<Ns>(bytes),elapsed(start,pause.drained));
+  std::puts("tick,due_ns,start_ns,done_ns,accepted,delivered,pending,credits,free,oldest_ns");
+  for (std::size_t i=0;i<count;++i) {
+    const auto& p=samples[i];
+    std::printf("%zu,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu\n",i+1,p.due,p.start,p.done,
+        p.accepted,p.delivered,p.pending,p.credits,p.free,p.oldest);
+  }
+}
 } // namespace
 
 int main(int argc,char** argv) {
   const bool benchmark=argc==5 && std::string_view(argv[1])=="--benchmark";
-  if (!benchmark && argc!=1) return 2;
+  const bool stream=argc==3 && std::string_view(argv[1])=="--paced";
+  if (!benchmark && !stream && argc!=1) return 2;
   char directory[]="/tmp/gtrader-sidecar-flow-XXXXXX";
   assert(::mkdtemp(directory));
   bool ran=false;
-  for (auto mode:{"normal","paused","resuming"}) {
+  if (stream) {
+    for (auto mode:{"normal","pause","overload","burst"}) {
+      if (std::string_view(argv[2])!=mode) continue;
+      paced(std::filesystem::path(directory)/mode,mode);
+      ran=true;
+    }
+  } else for (auto mode:{"normal","paused","resuming"}) {
     if (benchmark && std::string_view(argv[2])!=mode) continue;
     for (auto limit:{1U,32U}) {
       const auto label=std::to_string(limit);

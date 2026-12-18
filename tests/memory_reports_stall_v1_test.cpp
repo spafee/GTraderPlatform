@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <new>
 #include <semaphore>
+#include <span>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -79,6 +80,17 @@ struct Pause {
   }
 };
 
+void verify_saved(const std::filesystem::path& path,std::span<const Fact> expected) {
+  MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
+  const auto saved=reopened.facts();
+  assert(reopened.healthy() && saved.size()==expected.size());
+  for (std::size_t i=0;i<expected.size();++i) {
+    auto item=expected[i];
+    item.delivery_sequence=i+1;
+    assert(saved[i]==item);
+  }
+}
+
 void drain_after_stall(const std::filesystem::path& path) {
   test::MemoryFixture f;
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
@@ -117,14 +129,7 @@ void drain_after_stall(const std::filesystem::path& path) {
       }
       assert(writer.consume_one(owner)==Step::Empty && writer.healthy());
     }
-    MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
-    const auto saved=reopened.facts();
-    assert(reopened.healthy() && saved.size()==expected.size());
-    for (std::size_t i=0;i<saved.size();++i) {
-      auto item=expected[i];
-      item.delivery_sequence=i+1;
-      assert(saved[i]==item);
-    }
+    verify_saved(path,expected);
   });
 
   const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
@@ -197,6 +202,86 @@ void drain_after_stall(const std::filesystem::path& path) {
          !owner.throttled() && !owner.sidecar_failed() && owner.healthy());
 }
 
+void late_fill_moves_batch_resume_boundary(const std::filesystem::path& path) {
+  test::MemoryFixture f;
+  // Two four-lot orders can spend every slot on submits, accepts,
+  // cancellation requests, confirmations and single-lot late fills.
+  InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,16,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,4,1});
+  SimulatedCounterV1 empty(scope,12,3,16);
+  assert(empty.fence_and_close({0,0,1,0,account}) &&
+         owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
+  std::array<Fact,18> expected{};
+  const auto apply=[&](std::size_t i,Fact fact) {
+    expected[i]=fact;
+    assert(owner.try_report(scope,fact)==Status::ReportApplied);
+  };
+  assert(owner.try_route(f.quote(1),105,expected[0])==Status::HandedOff);
+  assert(owner.try_route(f.quote(2),106,expected[1])==Status::HandedOff);
+  apply(2,report(expected[0],Kind::Accepted,2));
+  apply(3,report(expected[1],Kind::Accepted,3));
+  assert(owner.pending()==4 && owner.protected_slots()==12 && owner.throttled());
+  Pause pause;
+  std::thread storage([&] {
+    MemorySidecarV1 writer(path,scope,Mode::CreateNew,{&pause,nullptr,Pause::sync});
+    assert(writer.consume_batch(owner,4)==Step::Stored && owner.delivered()==4);
+    assert(writer.consume_batch(owner,9)==Step::Stored && owner.delivered()==13);
+    for (std::size_t n=13;n<=15;++n) {
+      assert(owner.delivered()==n);
+      pause.wait_for_owner();
+      if (n<15) assert(writer.consume_one(owner)==Step::Stored);
+    }
+    assert(writer.consume_batch(owner,3)==Step::Stored && owner.delivered()==18);
+    assert(writer.consume_one(owner)==Step::Empty && writer.healthy());
+  });
+  pause.wait_for_storage();
+  Fact refused{};
+  assert(owner.try_cancel(86,91,expected[4])==Status::CancelRequested);
+  assert(owner.try_cancel(87,91,refused)==Status::Unavailable && refused==Fact{});
+  assert(owner.try_cancel(87,92,expected[5])==Status::CancelRequested);
+  apply(6,report(expected[1],Kind::Cancelled,4,4,92));
+  apply(7,report(expected[0],Kind::Cancelled,5,4,91));
+  assert(owner.position_lots()==0 && owner.reserved_lots()==8 && owner.protected_slots()==8);
+  for (std::size_t i=8;i<15;++i) {
+    apply(i,report(expected[i%2],Kind::Fill,i-2,1));
+    assert(owner.try_report(scope,expected[i])==Status::Replay);
+    assert(owner.pending()==i+1 && owner.protected_slots()==15-i);
+  }
+  // Order one is complete. Replays cannot take order two's last credit.
+  assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
+  assert(owner.try_report(scope,expected[6])==Status::Replay);
+  assert(!owner.delivered() && owner.pending()==15 && owner.protected_slots()==1 &&
+         owner.completed_commands()==1 && owner.position_lots()==7 && owner.reserved_lots()==1);
+  pause.proceed.release();
+  pause.wait_for_storage();
+  assert(owner.pending()==2 && owner.throttled());
+  assert(owner.try_route(f.quote(3),107,refused)==Status::Backpressure && refused==Fact{});
+  // This new report stays below high water but must move the resume ACK
+  // from 14 to 15. There is already physical room to admit another order.
+  apply(15,report(expected[1],Kind::Fill,13,1));
+  assert(owner.pending()==3 && !owner.protected_slots() && owner.position_lots()==8 &&
+         owner.reserved_lots()==0 && owner.completed_commands()==2);
+  pause.proceed.release();
+  pause.wait_for_storage();
+  assert(owner.delivered()==14 && owner.pending()==2 && owner.throttled());
+  assert(owner.try_route(f.quote(3),108,refused)==Status::Backpressure && refused==Fact{});
+  pause.proceed.release();
+  pause.wait_for_storage();
+  assert(owner.delivered()==15 && owner.pending()==1 && !owner.throttled());
+  auto fresh=f.quote(3);
+  fresh.exchange_time_ns+=20;
+  fresh.receive_time_ns+=20;
+  assert(owner.try_route(fresh,127,expected[16])==Status::HandedOff &&
+         expected[16].plan.plan_id==88);
+  apply(17,report(expected[16],Kind::Fill,14,4));
+  pause.proceed.release();
+  storage.join();
+  assert(pause.syncs==5 && owner.delivered()==expected.size() && !owner.pending() &&
+         owner.position_lots()==12 && owner.reserved_lots()==0 && !owner.protected_slots() &&
+         !owner.throttled() && !owner.sidecar_failed() && owner.healthy());
+  verify_saved(path,expected);
+}
+
 template<class Action>
 void measured_stage(std::string_view begin,std::string_view end,Action action) {
   const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH")!=nullptr;
@@ -261,14 +346,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
       }
       assert(writer.consume_one(owner)==Step::Empty && writer.healthy());
     }
-    MemorySidecarV1 reopened(path,scope,Mode::RecoverExisting);
-    const auto saved=reopened.facts();
-    assert(reopened.healthy() && saved.size()==events.size());
-    for (std::size_t i=0;i<events.size();++i) {
-      auto expected=events[i];
-      expected.delivery_sequence=i+1;
-      assert(saved[i]==expected);
-    }
+    verify_saved(path,events);
   });
 
   // No receiver runs before the first sidecar sync is suspended. Only the
@@ -422,8 +500,10 @@ int main() {
   assert(::mkdtemp(directory));
   drain_after_stall(std::filesystem::path(directory)/"reports.msf");
   // Keep one marked gateway window per trace. Ordinary runs cover both limits.
-  if (!std::getenv("GTRADER_TRACE_HOT_PATH"))
+  if (!std::getenv("GTRADER_TRACE_HOT_PATH")) {
+    late_fill_moves_batch_resume_boundary(std::filesystem::path(directory)/"batch.msf");
     gateway_receives_before_first_sync(std::filesystem::path(directory)/"legacy.msf",false);
+  }
   gateway_receives_before_first_sync(std::filesystem::path(directory)/"gateway.msf",true);
   std::filesystem::remove_all(directory);
 }

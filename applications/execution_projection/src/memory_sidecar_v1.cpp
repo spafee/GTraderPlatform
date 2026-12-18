@@ -139,14 +139,22 @@ struct MemorySidecarV1::Impl {
   MemoryScopeV1 scope{};
   runtime::JournalCommitIoV1 io{};
   Log data,head;
+  // Cold recovery and explicit inspection only. A queue writer tracks the
+  // verified position independently of any materialized history.
   std::vector<Fact> facts;
+  Word written{};
   runtime::JournalCrc32V1 prefix;
   Word external{2};
   bool ready{};
 
-  auto witness(std::span<const Byte> bytes,Word delivery) {
-    prefix.update(bytes.first(bytes.size()-8));
-    return frame<2>(witness_magic,{delivery,prefix.value()});
+  void fail() noexcept {
+    ready=false;
+    if (bound_failure) bound_failure->store(true,std::memory_order_release);
+  }
+
+  static auto witness(runtime::JournalCrc32V1& chain,std::span<const Byte> bytes,Word delivery) {
+    chain.update(bytes.first(bytes.size()-8));
+    return frame<2>(witness_magic,{delivery,chain.value()});
   }
 
   bool initialize(const std::filesystem::path& path,Mode mode) {
@@ -159,42 +167,59 @@ struct MemorySidecarV1::Impl {
         !scope.feed_epoch || scope.trading_day>UINT32_MAX ||
         !contracts::TradingDayV1{1,1,static_cast<std::uint32_t>(scope.trading_day)}.valid() ||
         !data.open(path,create) || !head.open(path.string()+".head",create)) return false;
+    if (!create) return replay(true);
+    const auto id=binding();
+    return data.append(frame(data_magic,id)) && head.append(frame(head_magic,id)) &&
+           sync_parent(path) && data.current() && head.current();
+  }
+
+  std::array<Word,18> binding() const {
     const auto& name=data.path.native();
-    const std::array<Word,18> binding{
+    return {
         runtime::journal_crc32_v1({reinterpret_cast<const Byte*>(name.data()),name.size()}),
         static_cast<Word>(data.info.st_dev),static_cast<Word>(data.info.st_ino),
         static_cast<Word>(head.info.st_dev),static_cast<Word>(head.info.st_ino),
         scope.tenant_id,scope.account_id,scope.venue_id,scope.instrument_id,
         scope.venue_session_id,scope.producer_id,scope.partition_key,scope.epoch,scope.trading_day,
         scope.book_id,scope.feed_id,scope.feed_partition,scope.feed_epoch};
-    const auto header=frame(data_magic,binding),anchor=frame(head_magic,binding);
-    if (create)
-      return data.append(header) && head.append(anchor) && sync_parent(path) &&
-             data.current() && head.current();
+  }
 
-    if (!data.matches(0,header) || !head.matches(0,anchor) ||
-        ::fsync(data.fd)!=0 || ::fsync(head.fd)!=0 || !sync_parent(path)) return false;
-    runtime::JournalCrc32V1 replayed;
+  // A diagnostic read after a queue append must reconstruct exactly the
+  // existing writer position, never replace it with a different valid cut.
+  bool replay(bool opening) {
+    const auto id=binding();
+    const auto header=frame(data_magic,id),anchor=frame(head_magic,id);
+    if (!facts.empty() || !data.matches(0,header) || !head.matches(0,anchor)) return false;
+    if (opening && (::fsync(data.fd)!=0 || ::fsync(head.fd)!=0 ||
+                    !sync_parent(data.path))) return false;
+    runtime::JournalCrc32V1 replayed,chain;
     replayed.update(header);
+    Word next=2;
     Word witnessed=anchor.size();
     for (Word offset=header.size();offset<data.size();offset+=fact_size) {
       const auto row=runtime::read_journal_frame_v1(data.fd,offset,data.size(),layout);
       if (row.status!=runtime::JournalFrameStatusV1::Frame) return false;
       replayed.update(row.bytes);
       const auto fact=decode(row.bytes);
-      if (!valid_memory_route_fact_v1(fact,scope,facts.size()+1,external) ||
+      if (!valid_memory_route_fact_v1(fact,scope,facts.size()+1,next) ||
           !std::ranges::equal(encode(fact),row.bytes)) return false;
-      const auto expected=witness(row.bytes,fact.delivery_sequence);
+      const auto expected=witness(chain,row.bytes,fact.delivery_sequence);
       if (!head.matches(witnessed,expected)) return false;
       witnessed+=expected.size();
       facts.push_back(fact);
-      if (fact.source_sequence) ++external;
+      if (fact.source_sequence) ++next;
     }
     const std::array<Word,3> identity{static_cast<Word>(data.info.st_dev),
         static_cast<Word>(data.info.st_ino),data.size()};
-    const auto cut=runtime::verified_file_cut_v1(path,{{},identity});
-    return cut && cut->crc32==replayed.value() && witnessed==head.size() &&
-           data.current() && head.current();
+    const auto cut=runtime::verified_file_cut_v1(data.path,{{},identity});
+    if (!cut || cut->crc32!=replayed.value() || witnessed!=head.size() ||
+        !data.current() || !head.current()) return false;
+    if (!opening)
+      return facts.size()==written && next==external && chain.value()==prefix.value();
+    written=facts.size();
+    external=next;
+    prefix=chain;
+    return true;
   }
 };
 
@@ -213,15 +238,25 @@ bool MemorySidecarV1::healthy() const noexcept {
   if (runtime::HotPathIoScopeV1::active() || !impl_ ||
       thread_!=std::this_thread::get_id() || impl_->process!=::getpid() ||
       !impl_->ready) return false;
-  if (!impl_->data.current() || !impl_->head.current()) {
-    impl_->ready=false;
-    if (impl_->bound_failure)
-      impl_->bound_failure->store(true,std::memory_order_release);
-  }
+  if (!impl_->data.current() || !impl_->head.current()) impl_->fail();
   return impl_->ready;
 }
 std::span<const Fact> MemorySidecarV1::facts() const noexcept {
-  return healthy() ? std::span<const Fact>(impl_->facts) : std::span<const Fact>{};
+  if (!healthy()) return {};
+  auto& s=*impl_;
+  if (s.facts.size()!=s.written) {
+    s.ready=false;
+    try {
+      s.ready=s.replay(false);
+    } catch (...) {
+      // An incomplete view must never be exposed, including on allocation failure.
+    }
+    if (!s.ready) {
+      s.fail();
+      return {};
+    }
+  }
+  return s.facts;
 }
 bool MemorySidecarV1::append(const Fact& fact) noexcept {
   // After joining, only the bound queue may advance this writer's prefix.
@@ -236,7 +271,7 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
   WriteScope writing;
   auto& s=*impl_;
   auto external=s.external;
-  Word delivery=s.facts.size();
+  Word delivery=s.written;
   for (const auto& fact:facts) {
     if (!valid_memory_route_fact_v1(fact,s.scope,++delivery,external)) return false;
     if (fact.source_sequence) ++external;
@@ -250,7 +285,7 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
     std::array<Byte,max_batch*fact_size> rows;
     for (std::size_t i=0;i<facts.size();++i) {
       const auto row=encode(facts[i]);
-      const auto marker=s.witness(row,facts[i].delivery_sequence);
+      const auto marker=Impl::witness(s.prefix,row,facts[i].delivery_sequence);
       std::ranges::copy(row,rows.begin()+i*fact_size);
       std::ranges::copy(marker,witnesses.begin()+i*witness_size);
     }
@@ -261,7 +296,11 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
     if (!s.head.append(markers) ||
         !s.data.append(std::span(rows).first(facts.size()*fact_size),s.io) ||
         !s.head.matches(offset,markers) || !s.head.current() || !s.data.current()) return false;
-    s.facts.insert(s.facts.end(),facts.begin(),facts.end());
+    // Direct append constructs a cold prefix for reconciliation. Once a
+    // queue is bound there is no need to retain or grow a second ledger.
+    if (s.bound_failure) std::vector<Fact>{}.swap(s.facts);
+    else s.facts.insert(s.facts.end(),facts.begin(),facts.end());
+    s.written=delivery;
     s.external=external;
     s.ready=true;
     return true;
@@ -311,7 +350,7 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
     return Step::Failed;
   };
   if (!impl_ || owner.sidecar_failed() || owner.protected_scope()!=impl_->scope ||
-      owner.delivered()!=impl_->facts.size()) return fail();
+      owner.delivered()!=impl_->written) return fail();
   if (!impl_->bound_failure) {
     if (!owner.matches_prefix(impl_->facts)) return fail();
     impl_->bound_failure=signal;

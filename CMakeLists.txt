@@ -108,7 +108,7 @@ if(BUILD_TESTING)
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity)$" OR
-       item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar_flow)$")
+       item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
