@@ -18,6 +18,7 @@ void capacity_and_fifo() {
   BoundedSpscQueueV1<int,std::uint8_t> zero(0),too_large(256);
   assert(!zero.valid() && !too_large.valid());
   assert(zero.bind_producer()==QueueStatusV1::InvalidConfig);
+  assert(zero.peek(0).status==QueueStatusV1::InvalidConfig);
   for (std::size_t capacity : {1U,2U}) {
     BoundedSpscQueueV1<int> queue(capacity);
     assert(queue.valid());
@@ -59,10 +60,20 @@ void reserve_visibility_and_abort() {
   assert(queue.front().status==QueueStatusV1::Empty);
   assert(queue.abort_reserved()==QueueStatusV1::Ok);
   assert(queue.try_emplace(30)==QueueStatusV1::Ok);
-  assert(*queue.try_take().value==30);
+  // The next physical slot wraps to zero and stays hidden until publication.
   assert(queue.try_reserve(40)==QueueStatusV1::Ok);
+  const auto& view=queue;
+  assert(view.peek(0).value==queue.front().value);
+  const auto hidden=view.peek(1);
+  assert(hidden.status==QueueStatusV1::Empty && !hidden.value);
   assert(queue.publish_reserved()==QueueStatusV1::Ok);
   assert(queue.abort_reserved()==QueueStatusV1::NoReservation);
+  const auto second=view.peek(1);
+  assert(second.status==QueueStatusV1::Ok && second.value && *second.value==40);
+  assert(view.peek(2).status==QueueStatusV1::Empty && queue.pending()==2);
+  assert(view.peek(std::numeric_limits<std::size_t>::max()).status==QueueStatusV1::Empty);
+  assert(*queue.try_take().value==30);
+  assert(view.peek(1).status==QueueStatusV1::Empty);
   assert(*queue.try_take().value==40);
   assert(queue.publish_reserved()==QueueStatusV1::NoReservation);
   assert(queue.try_reserve()==QueueStatusV1::Ok);
@@ -85,6 +96,8 @@ void thread_binding() {
     if (queue.bind_consumer()==QueueStatusV1::WrongThread) ++wrong;
     if (queue.try_emplace(1)==QueueStatusV1::WrongThread) ++wrong;
     if (queue.try_take().status==QueueStatusV1::WrongThread) ++wrong;
+    const auto denied=queue.peek(1);
+    assert(denied.status==QueueStatusV1::WrongThread && !denied.value);
   });
   outsider.join();
   assert(wrong==4);
@@ -121,6 +134,8 @@ void exhaustion() {
   assert(queue.try_emplace(256)==QueueStatusV1::SequenceExhausted);
   assert(queue.try_reserve(257)==QueueStatusV1::SequenceExhausted);
   assert(queue.front().value && *queue.front().value==254);
+  assert(queue.peek(2).status==QueueStatusV1::Empty);
+  assert(queue.peek(256).status==QueueStatusV1::Empty);
   assert(*queue.try_take().value==254);
   assert(queue.pending()==0);
   assert(queue.try_emplace(258)==QueueStatusV1::SequenceExhausted);

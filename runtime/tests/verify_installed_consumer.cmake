@@ -49,12 +49,16 @@ endforeach()
 if(NOT EXISTS "${prefix}/include/gtrader/runtime/plugin_process_v1.hpp")
   message(FATAL_ERROR "The SDK omitted the common plugin process API")
 endif()
+if(NOT EXISTS "${prefix}/include/gtrader/runtime/fixed_index_v1.hpp")
+  message(FATAL_ERROR "The SDK omitted the fixed index API")
+endif()
 if(NOT EXISTS "${prefix}/${runtime_bindir}/gtrader_plugin_helper_v1")
   message(FATAL_ERROR "The SDK omitted the common plugin helper")
 endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}"
   -S "${prefix}/${consumer_dir}" -B "${work}/consumer-build" -G "${generator}"
+  -DGTRADER_TEST_MEMORY_API=ON
   "-DCMAKE_CXX_COMPILER=${compiler}" "-DCMAKE_BUILD_TYPE=${config}"
   -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
   -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF

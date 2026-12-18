@@ -19,7 +19,7 @@ separate, explicitly versioned C plugin interface and does not establish ABI
 stability for the C++ API or static library. The CPack SHA-256 sidecar identifies
 the exact archive bytes independently of the source revision.
 
-The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
+The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`, `FixedIndexV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
 `HotPathIoScopeV1`, `SingleProducerAdmissionV1`, Journal File I/O and
 framed replay, durable byte commit evidence, and the Runtime message framing
@@ -65,6 +65,21 @@ alongside the archive. Unpack it and use the extracted directory as the
 package prefix.
 
 ## Consume the SDK
+
+### Bounded in-memory operations
+
+`FixedIndexV1<N>` maps a complete key of N unsigned 64-bit words to a slot.
+Allocate it before starting the owner. A single owner can find and insert in
+O(log n) worst-case time without allocating. A duplicate or full index rejects
+insertion and preserves existing entries. A move transfers the nodes and
+leaves an empty, zero-capacity source. Copying may allocate.
+
+The bound consumer can inspect published queue entries with `peek(offset)`.
+Zero refers to the current front. Unpublished reservations stay hidden.
+Looking ahead leaves the head unchanged. Reacquire pointers after taking or
+discarding an item. Neither an index entry nor a queue view proves delivery
+or durable storage. Earlier 0.1.0 SDKs may lack these headers or methods.
+Build the sample with `-DGTRADER_TEST_MEMORY_API=ON` to require both.
 
 A consumer can link the installed target using its package prefix via
 `-DCMAKE_PREFIX_PATH=/absolute/path/to/gtrader-runtime`.

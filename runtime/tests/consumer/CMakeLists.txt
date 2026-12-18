@@ -54,3 +54,12 @@ endif()
 add_executable(runtime_consumer main.cpp)
 target_link_libraries(runtime_consumer PRIVATE GTraderRuntime::runtime)
 add_test(NAME runtime_consumer COMMAND runtime_consumer)
+
+# Keep the original sample usable with earlier 0.1.0 SDKs. Both packaged
+# consumer checks explicitly require the new APIs from the relocated SDK.
+option(GTRADER_TEST_MEMORY_API "Check fixed slots and published queue batches" OFF)
+if(GTRADER_TEST_MEMORY_API)
+  add_executable(memory_consumer ../fixed_index_v1_test.cpp)
+  target_link_libraries(memory_consumer PRIVATE GTraderRuntime::runtime)
+  add_test(NAME memory_consumer COMMAND memory_consumer)
+endif()
