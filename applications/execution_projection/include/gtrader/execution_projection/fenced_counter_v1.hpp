@@ -2,7 +2,10 @@
 
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
 
+#include <memory>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace gtrader::execution_projection {
 
@@ -41,12 +44,27 @@ public:
     explicit Cut(const FencedCounterV1& end) noexcept;
   };
 
+  // One revoked receiver's published prefix. Keep this handle alive while
+  // reading the span. Later reports can invalidate cut for activation but
+  // never change these slots, even if the receiver is subsequently replaced.
+  struct History {
+    const Cut cut;
+    [[nodiscard]] std::span<const MemoryRouteFactV1> facts() const noexcept {
+      return std::span<const MemoryRouteFactV1>(*storage_).first(cut.facts);
+    }
+  private:
+    friend class FencedCounterV1;
+    const std::shared_ptr<const std::vector<MemoryRouteFactV1>> storage_;
+    explicit History(const FencedCounterV1& end) noexcept;
+  };
+
   FencedCounterV1(MemoryScopeV1 scope,Word max_lots,std::size_t orders,std::size_t facts);
 
   // Cold control only. A failed revoke does not establish isolation. A
   // report arriving after cut() invalidates that comparison before activate.
   [[nodiscard]] bool revoke(const Channel& prior) noexcept;
   [[nodiscard]] std::optional<Cut> cut() noexcept;
+  [[nodiscard]] std::optional<History> history() noexcept;
   [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
                                                  Word last_quote) noexcept;
   // Busy has no effect. A submit without room for all its reports is

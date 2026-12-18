@@ -77,6 +77,18 @@ std::optional<FencedCounterV1::Cut> FencedCounterV1::cut() noexcept {
   return Cut(*this);
 }
 
+FencedCounterV1::History::History(const FencedCounterV1& end) noexcept
+    :cut(end),storage_(end.venue_.storage_) {}
+
+std::optional<FencedCounterV1::History> FencedCounterV1::history() noexcept {
+  if (runtime::HotPathIoScopeV1::active()) return {};
+  Turn turn(venue_);
+  if (!turn || !receiver_ || !term_ || active_ || isolated_ || venue_.gateway_) return {};
+  // Pin the fixed allocation together with the cut. Only the cold caller
+  // traverses its prefix, after releasing the turn to late reports.
+  return History(*this);
+}
+
 std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
     const Cut& verified,Word next_term,Word last_quote) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};

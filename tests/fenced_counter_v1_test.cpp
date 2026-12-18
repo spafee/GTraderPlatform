@@ -2,8 +2,10 @@
 #undef NDEBUG
 #endif
 #include <gtrader/execution_projection/fenced_counter_v1.hpp>
+#include "counter_live_query_v1.hpp"
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <cassert>
@@ -67,6 +69,49 @@ void stale_sender() {
   assert(target.revoke(*next));
   const auto closed=target.cut();
   assert(closed && closed->orders==2 && closed->facts==4 && closed->reserved==7);
+}
+
+void retired_history_keeps_its_prefix() {
+  std::optional<End> endpoint;
+  auto& end=endpoint.emplace(scope,8,2,16);
+  assert(!end.history());
+  const auto old=end.activate(end.cut().value(),42,0);
+  assert(old && end.try_command(*old,42,scope,one)==Result::Applied);
+  assert(!end.history() && end.revoke(*old));
+  {
+    runtime::HotPathIoScopeV1 hot;
+    assert(!end.history());
+  }
+  const auto before=end.history().value();
+  static_assert(std::is_same_v<decltype(before.facts()),std::span<const Fact>>);
+  assert(before.cut==end.cut() && before.facts().size()==1 && before.facts()[0]==one);
+
+  // Either the report or the reader may get the turn first. The reader
+  // must never see the new position without the corresponding execution.
+  std::barrier start(2);
+  Result result{};
+  std::thread writer([&] {
+    start.arrive_and_wait();
+    result=end.try_report(scope,fill);
+  });
+  start.arrive_and_wait();
+  const auto racing=end.history();
+  writer.join();
+  if (result==Result::Busy) result=end.try_report(scope,fill);
+  assert(result==Result::Applied);
+  assert(!end.activate(before.cut,43,2));
+  const auto after=end.history().value();
+  assert(after.cut==end.cut() && after.cut.facts==2 && after.cut.position==1);
+  assert(before.facts().data()==after.facts().data());
+  if (racing) {
+    assert(racing->cut==before.cut || racing->cut==after.cut);
+    assert(racing->facts().data()==before.facts().data() && racing->facts().size()==racing->cut.facts);
+  }
+  const auto next=end.activate(after.cut,43,2);
+  assert(next && !end.history() && end.try_command(*next,43,scope,two)==Result::Applied);
+  endpoint.reset();
+  assert(before.facts().size()==1 && before.facts()[0]==one);
+  assert(after.facts().size()==2 && after.facts()[0]==one && after.facts()[1]==fill);
 }
 
 void revoke_and_activate_are_exclusive() {
@@ -275,8 +320,10 @@ void reported_conflicts_do_not_release_risk() {
   assert(end.revoke(*old));
   const auto closed=end.cut();
   assert(closed && closed->orders==1 && closed->position==2 && closed->reserved==2);
-  assert(closed->isolated && !end.activate(*closed,43,2));
+  assert(closed->isolated && !end.history() && !end.activate(*closed,43,2));
 }
+
+constexpr CounterReferenceRangeV1 numbers{scope,5,100000000000ULL,64,65,301,902,1,802,86};
 
 // Test-only transport. One file descriptor per sender. Neither the command
 // payload nor the sender chooses which channel is passed to the counter.
@@ -284,35 +331,88 @@ struct Input {
   std::FILE* stream;
   explicit Input(const char* fd) :stream(::fdopen(std::atoi(fd),"r")) { assert(stream); }
   ~Input() { std::fclose(stream); }
-  Fact read() const {
+  Fact read(const Fact* cancelled=nullptr) const {
     std::array<char,512> line{};
     assert(std::fgets(line.data(),line.size(),stream));
     std::istringstream input(line.data());
     Fact item{};
     auto& p=item.plan;
     unsigned kind{},side{};
+    Word original{};
     std::string tag;
     assert(input>>tag>>kind>>item.quote_sequence>>item.event_id>>item.cancel_request_id
                 >>p.plan_id>>p.intent_id>>p.tenant_id>>p.account_id>>p.order_id>>p.order_revision
                 >>p.reservation_id>>p.venue_id>>p.instrument_id>>p.lots>>p.risk_token>>side
-                >>p.limit_price_ticks>>p.expected_venue_session_id);
+                >>p.limit_price_ticks>>p.expected_venue_session_id>>original);
     assert(tag=="ORDER" && !(input>>tag) && (kind==1 || kind==4) && side==1);
     item.kind=static_cast<Kind>(kind);
     p.side=contracts::Side::Buy;
     if (item.kind==Kind::Submit) item.lots=p.lots;
+    // Only a verified, injective single-strategy range can regenerate the
+    // original number from an immutable accepted submit without a side map.
+    assert(bool(cancelled)==(item.kind==Kind::CancelRequest));
+    assert(numbers.reference(cancelled?*cancelled:item)==original);
     return item;
   }
 };
 
-void expect(std::string_view command) {
-  std::string line;
-  assert(std::getline(std::cin,line) && line==command);
+std::string trade_id(Word execution) {
+  assert(execution>>8=='T' && (execution&255)>='1' && (execution&255)<='9');
+  return {'T',static_cast<char>(execution&255)};
+}
+
+// The single offline broker assigns EX numbers in acceptance order. Read
+// only the revoked prefix, never a relay's copy of attempted commands.
+std::string query(const End::History& history,Word version) {
+  CounterSnapshotV1 q;
+  for (auto& end:q.ends) end.cut=version;
+  const auto& cut=history.cut;
+  assert(cut.scope==scope && !cut.isolated && cut.position>=0);
+  for (const auto& f:history.facts()) {
+    if (f.kind==Kind::Submit) {
+      auto& row=q.orders.emplace_back();
+      row.client={3,7,std::to_string(numbers.reference(f).value())};
+      row.order_sys_id="EX"+std::to_string(q.orders.size());
+      row.lots=row.working=f.plan.lots;
+      row.limit_ticks=f.plan.limit_price_ticks;
+      row.status=CounterOrderStatusV1::Working;
+      continue;
+    }
+    // Fixed three-order fixture. The real recovery adapter independently
+    // validates every reference, price, status and account component.
+    assert(f.kind==Kind::Accepted || f.kind==Kind::Fill);
+    auto& row=q.orders.at(f.plan.risk_token-1);
+    if (f.kind==Kind::Accepted) continue;
+    assert(row.working>=f.lots);
+    row.working-=f.lots;
+    row.filled+=f.lots;
+    if (!row.working) row.status=CounterOrderStatusV1::Filled;
+    q.trades.push_back({row.order_sys_id,row.client.order_ref,trade_id(f.execution_id),
+                        f.plan.side,f.lots,f.price_ticks,true});
+  }
+  assert(q.orders.size()==cut.orders);
+  std::ranges::reverse(q.orders);
+  std::ranges::reverse(q.trades);
+  auto& p=q.position.emplace();
+  p.long_today=static_cast<Word>(cut.position);
+  p.used_margin=10*p.long_today;
+  p.frozen_margin=10*cut.reserved;
+  auto& f=q.funds.emplace();
+  f.balance=132-p.long_today;
+  f.current_margin=p.used_margin;
+  f.frozen_margin=p.frozen_margin;
+  f.frozen_commission=cut.reserved;
+  f.commission=p.long_today;
+  assert(f.balance>=f.current_margin+f.frozen_margin+f.frozen_commission);
+  f.available=f.balance-f.current_margin-f.frozen_margin-f.frozen_commission;
+  return live_test::response(q);
 }
 
 void receive(std::string_view mode,const Input& original,const Input& replacement) {
-  const bool late=mode=="late",denied=mode=="missing" || mode=="cash";
+  const bool late=mode=="late";
+  const bool denied=mode=="missing" || mode=="partial" || mode=="unsealed" || mode=="cash";
   const bool changed=mode=="changed",lost=mode=="lost_grant";
-  assert(changed || lost || late || denied || mode=="before" || mode=="queued" || mode=="after");
+  const bool altered=mode=="trade_id" || mode=="exchange" || mode=="price" || mode=="reference";
   End end(scope,8,64,512);
   const auto old=end.activate(end.cut().value(),42,0);
   assert(old);
@@ -324,8 +424,17 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   const Fact working{0,Kind::Accepted,b.plan,3,3,1002};
   assert(end.try_report(scope,initial)==Result::Applied);
   assert(end.try_report(scope,working)==Result::Applied);
-  std::cout<<"LIVE 4 4"<<std::endl;
-  expect("REVOKE");
+  std::cout<<"LIVE 4 4 "<<trade_id(initial.execution_id)<<std::endl;
+  std::string tag,receipt;
+  Word last{},barrier{};
+  assert(std::cin>>tag>>last>>barrier && tag=="REVOKE" && last==5 && barrier==105);
+  if (mode=="no_proof") {
+    End foreign(scope,8,64,512);
+    auto wrong=foreign.activate(foreign.cut().value(),42,0);
+    assert(wrong && !end.revoke(*wrong) && !end.history() && !end.cut());
+    std::cout<<"NO_PROOF"<<std::endl;
+    return;
+  }
   assert(end.revoke(*old));
   const auto frozen=end.cut().value();
   assert(frozen.term==42 && frozen.facts==4 && frozen.orders==2 && frozen.last_quote==3);
@@ -333,14 +442,28 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   const Fact additional{0,Kind::Fill,b.plan,3,4,1003,21554,0,1,98};
   if (late) {
     assert(end.try_report(scope,additional)==Result::Applied);
-    assert(!end.activate(frozen,43,5));
+    assert(!end.activate(frozen,43,last));
     assert(end.try_report(scope,additional)==Result::Replay);
   }
-  const auto cut=end.cut().value();
-  if (late) assert(cut.position==5 && cut.reserved==3 && cut.facts==5);
-  std::cout<<"FROZEN "<<cut.position<<' '<<cut.reserved<<std::endl;
+  const auto history=end.history().value();
+  const auto& cut=history.cut;
+  const auto response=query(history,204);
+  const auto next=cut.term+1;
+  std::ostringstream proof;
+  proof<<cut.term<<' '<<next<<' '<<last<<' '<<barrier;
+  // This simulator owns all submissions and executions. Both old
+  // requests have a final disposition, including the working order.
+  const auto coverage=[](const End::History& view,Word version) {
+    const auto trades=std::ranges::count(view.facts(),Kind::Fill,&Fact::kind);
+    assert(view.cut.facts==view.cut.orders+trades+1);
+    std::ostringstream out;
+    out<<version<<' '<<view.cut.orders<<' '<<trades<<" 1 1 1";
+    return out.str();
+  };
+  std::cout<<"FROZEN "<<proof.str()<<' '<<coverage(history,204)<<'\n'
+           <<"QUERY "<<cut.position<<' '<<cut.reserved<<' '<<cut.facts<<' '<<response<<std::endl;
   const auto refuse_old=[&] {
-    const auto stale=original.read(),withdraw=original.read();
+    const auto stale=original.read(),withdraw=original.read(&b);
     assert(stale.kind==Kind::Submit && stale.quote_sequence==5 && stale.plan.order_id==904);
     assert(withdraw.kind==Kind::CancelRequest && withdraw.plan==b.plan);
     const Word claim=mode=="before"?42:43;
@@ -349,57 +472,61 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
     std::cout<<"FENCED 2"<<std::endl;
   };
   if (mode=="before" || denied) refuse_old();
+  assert(std::getline(std::cin>>std::ws,receipt));
+  std::ostringstream expected;
+  expected<<"READY "<<cut.position<<' '<<cut.reserved<<' '<<proof.str()<<' '<<response;
+  const bool matched=receipt==expected.str();
+  if (changed) assert(end.try_report(scope,additional)==Result::Applied);
+  // The case selects the fault, never the permission. Only exact evidence
+  // and the same still-current local cut can release a channel.
+  const auto channel=matched ? end.activate(cut,next,last) : std::nullopt;
   if (denied) {
-    expect("SKIP");
-    assert(end.cut()==cut);
-  } else if (lost) {
-    expect("ACTIVATE");
-    const auto unconfirmed=end.activate(cut,43,5);
-    assert(unconfirmed && !end.cut() && !end.activate(cut,43,5));
-    std::cout<<"UNCONFIRMED"<<std::endl;
-    refuse_old();
-    // Only the trusted receiver can retire the unused channel. A lost
-    // acknowledgement is never a reason to reissue the same grant.
-    assert(end.revoke(*unconfirmed));
-    const auto retired=end.cut().value();
-    assert(retired.term==43 && retired.facts==4 && retired.orders==2);
-    assert(!end.activate(retired,43,5) && !end.activate(cut,44,5));
-  } else if (changed) {
-    // The target has completed its queries but the next quote stream is
-    // still stopped. A new execution makes that exact handoff obsolete.
-    expect("ACTIVATE");
-    assert(end.try_report(scope,additional)==Result::Applied);
-    assert(!end.activate(cut,43,5));
+    assert(receipt=="SKIP" && !channel && end.cut()==cut);
+  } else if (changed || altered) {
+    assert(matched==changed && !channel);
     std::cout<<"REQUERY"<<std::endl;
     refuse_old();
+  } else if (lost) {
+    assert(channel && !end.cut() && !end.activate(cut,next,last));
+    std::cout<<"UNCONFIRMED"<<std::endl;
+    refuse_old();
+    assert(end.revoke(*channel));
+    const auto retired=end.cut().value();
+    assert(retired.term==next && retired.facts==4 && retired.orders==2);
+    assert(!end.activate(retired,next,last) && !end.activate(cut,next+1,last));
   } else {
-    expect("ACTIVATE");
-    const auto channel=end.activate(cut,43,5);
-    assert(channel && !end.activate(cut,43,5));
-    std::cout<<"ACTIVE 43"<<std::endl;
+    assert(channel && !end.activate(cut,next,last));
+    std::cout<<"ACTIVE "<<next<<std::endl;
     if (mode=="queued" || late) refuse_old();
     const auto current=replacement.read();
     assert(current.kind==Kind::Submit && current.quote_sequence==6 && current.plan.order_id==907);
-    assert(end.try_command(*channel,43,scope,current)==Result::Applied);
-    assert(end.try_command(*channel,43,scope,current)==Result::Replay);
-    std::cout<<"ACCEPTED "<<current.plan.order_id<<std::endl;
-    if (mode=="after") refuse_old();
-    std::string tag,id;
-    assert(std::cin>>tag>>id && tag=="TRADE" && id==(late?"T3":"T2"));
-    const Word execution=(Word(id[0])<<8)|Word(id[1]);
+    assert(end.try_command(*channel,next,scope,current)==Result::Applied);
+    assert(end.try_command(*channel,next,scope,current)==Result::Replay);
+    const auto ref=numbers.reference(current).value();
+    std::cout<<"ACCEPTED "<<current.plan.order_id<<' '<<ref<<std::endl;
+    if (mode=="after" || mode=="reopen_exchange") refuse_old();
     const Fact trade{0,Kind::Fill,current.plan,current.quote_sequence,late?5U:4U,
-                     1004,execution,0,4,99};
+                     1004,late?21555U:21554U,0,4,99};
     assert(end.try_report(scope,trade)==Result::Applied);
     assert(end.try_report(scope,trade)==Result::Replay);
-    std::cout<<"TRADED "<<trade.execution_id<<std::endl;
+    std::cout<<"FILL "<<ref<<' '<<trade.lots<<' '<<trade.price_ticks<<' '
+             <<trade_id(trade.execution_id)<<std::endl;
     assert(end.revoke(*channel));
   }
-  const auto closed=end.cut().value();
+  const auto final=end.history().value();
+  const auto& closed=final.cut;
   if (changed)
     assert(closed.term==42 && closed.orders==2 && closed.facts==5 && closed.position==5);
-  if (!denied && !changed && !lost)
+  if (!channel && !changed) assert(closed==cut);
+  std::cout<<"CLOSED "<<closed.position<<' '<<closed.reserved<<' '<<closed.facts;
+  if (channel && !lost) {
     assert(closed.term==43 && closed.orders==3 && closed.last_quote==6 && !closed.isolated);
-  std::cout<<"CLOSED "<<closed.position<<' '<<closed.reserved<<' '<<closed.facts<<std::endl;
+    const auto last_response=query(final,205);
+    std::cout<<" SEALED "<<closed.term<<' '<<coverage(final,205)<<' '<<last_response<<std::endl;
+    assert(std::getline(std::cin,receipt));
+    std::cout<<(receipt=="READBACK "+last_response ? "MATCH" : "DIFFERENT");
+  }
+  std::cout<<std::endl;
 }
 } // namespace
 
@@ -409,6 +536,7 @@ int main(int argc,char** argv) {
   else {
     assert(argc==1);
     stale_sender();
+    retired_history_keeps_its_prefix();
     revoke_and_activate_are_exclusive();
     no_reuse_or_relabel();
     reported_conflicts_do_not_release_risk();

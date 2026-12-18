@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include "counter_live_query_v1.hpp"
 #include <gtrader/execution_projection/counter_parent_allocation_v1.hpp>
 #include <gtrader/execution_projection/counter_recovery_v1.hpp>
 #include <gtrader/execution_projection/counter_strategy_directory_v1.hpp>
@@ -82,7 +83,7 @@ void publish(const Fact& order,Word ref) {
 
 void publish(const Fact& order) { publish(order,range.reference(order).value()); }
 
-void publish_command(const Fact& item) {
+void publish_command(const Fact& item,Word original) {
   assert(!runtime::HotPathIoScopeV1::active());
   assert(item.kind==Kind::Submit || item.kind==Kind::CancelRequest);
   const auto& p=item.plan;
@@ -91,7 +92,7 @@ void publish_command(const Fact& item) {
            <<' '<<p.tenant_id<<' '<<p.account_id<<' '<<p.order_id<<' '<<p.order_revision
            <<' '<<p.reservation_id<<' '<<p.venue_id<<' '<<p.instrument_id<<' '<<p.lots
            <<' '<<p.risk_token<<' '<<static_cast<unsigned>(p.side)<<' '<<p.limit_price_ticks
-           <<' '<<p.expected_venue_session_id<<'\n';
+           <<' '<<p.expected_venue_session_id<<' '<<original<<'\n';
 }
 
 auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
@@ -121,7 +122,7 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
 }
 
 // No consumer or local prefix. Test transport runs outside the owner calls.
-[[noreturn]] void trade(bool cancel,bool gap,
+[[noreturn]] void trade(bool cancel,std::string_view mode,
                         const std::shared_ptr<const CounterStrategyDirectoryV1>& installed,
                         const std::shared_ptr<const Allocation>& plan) {
   ::alarm(20);
@@ -145,6 +146,14 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
     assert(received==sent && !gateway.try_receive(none,installed ? &extra : nullptr));
   });
   venue.join();
+  if (mode=="abrupt") {
+    // No last quote, request list, report receipt or sidecar is exported.
+    assert(!owner.delivered() && owner.pending()==2);
+    for (const auto& order:{received[0],received[1]})
+      publish_command(order,range.reference(order).value());
+    std::cout.flush();
+    for (;;) ::pause();
+  }
   if (installed) {
     // Both buys look alike. Only the original client number crosses the
     // venue boundary with each order. No ISSUE list or private stream.
@@ -169,7 +178,7 @@ auto start_sender(const test::MemoryFixture& f,InMemoryExecutionV1& owner,
   // In the gap case the venue has both orders but only the first number
   // has reached the external observer when the trader is terminated.
   std::cout<<"ISSUE "<<sent[2].cancel_request_id<<' '<<range.reference(sent[0]).value();
-  if (!gap) std::cout<<' '<<range.reference(sent[1]).value();
+  if (mode!="gap") std::cout<<' '<<range.reference(sent[1]).value();
   std::cout<<std::endl;
   for (;;) ::pause();
 }
@@ -209,7 +218,7 @@ void supervise(std::string_view mode) {
   }
   const auto pid=::fork();
   assert(pid>=0);
-  if (!pid) trade(cancel,mode=="gap",installed,plan);
+  if (!pid) trade(cancel,mode,installed,plan);
   std::string command;
   std::cin>>command;
   int status{};
@@ -238,32 +247,39 @@ void live() {
       Fact one{},two{},extra{};
       assert(gateway.try_receive(one) && one==a);
       assert(gateway.try_receive(two) && two==b && !gateway.try_receive(extra));
-      publish_command(one);
-      publish_command(two);
+      publish_command(one,range.reference(one).value());
+      publish_command(two,range.reference(two.kind==Kind::Submit?two:second).value());
       std::cout.flush();
     };
     receive_pair(first,second);
     expect("CONFIRMED");
-    fill={0,Kind::Fill,first.plan,first.quote_sequence,2,1001,21553,0,4,99};
+    std::string id;
+    assert(std::cin>>id && id=="T1");
+    const Word execution=(Word(id[0])<<8)|Word(id[1]);
+    fill={0,Kind::Fill,first.plan,first.quote_sequence,2,1001,execution,0,4,99};
     assert(gateway.record(scope,fill));
     recorded.release();
     resumed.acquire();
-    receive_pair(fresh,cancel);
+    if (fresh!=Fact{}) receive_pair(fresh,cancel);
   });
   recorded.acquire();
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
   assert(owner.position_lots()==4 && owner.reserved_lots()==4 &&
          !owner.delivered() && owner.pending()==3);
-  std::cout<<"LIVE "<<last.sequence<<' '<<last.receive_time_ns<<' '
-           <<range.reference(first).value()<<' '<<range.reference(second).value()<<std::endl;
-  expect("RESUME");
-  assert(owner.try_route(f.quote(5),109,fresh)==Status::HandedOff);
-  assert(owner.try_cancel(second.plan.plan_id,91,cancel)==Status::CancelRequested);
+  std::cout<<"LIVE "<<last.sequence<<' '<<last.receive_time_ns<<std::endl;
+  std::string action;
+  assert(std::cin>>action && (action=="RESUME" || action=="STOP"));
+  if (action=="RESUME") {
+    assert(owner.try_route(f.quote(5),109,fresh)==Status::HandedOff);
+    assert(owner.try_cancel(second.plan.plan_id,91,cancel)==Status::CancelRequested);
+  }
   resumed.release();
   venue.join();
-  assert(owner.healthy() && owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==5);
-  std::cout<<"PENDING"<<std::endl;
-  expect("STOP");
+  if (action=="RESUME") {
+    assert(owner.healthy() && owner.reserved_lots()==8 && !owner.delivered() && owner.pending()==5);
+    std::cout<<"PENDING"<<std::endl;
+    expect("STOP");
+  } else assert(owner.healthy() && owner.reserved_lots()==4 && owner.pending()==3);
   assert(owner.retire_gateway() && !owner.delivered());
   std::cout<<"STOPPED"<<std::endl;
 }
@@ -286,8 +302,21 @@ void setup(CounterAuthorityV1& a,const test::MemoryFixture& f) {
   a.fee_per_lot=1;
 }
 
-void authority(CounterAuthorityV1& a,const test::MemoryFixture& f) {
+void authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor) {
   setup(a,f);
+  if (successor) {
+    // The single final receiver provides explicit enumeration guarantees.
+    // No submit list survives at the relay. No attempted cancels crossed
+    // the old channel in this fixture.
+    expect("FROZEN");
+    auto& e=a.enumerated.emplace(CounterEnumerationV1{range,3,7,a.cut,11,12,false,false,false,{}});
+    assert(std::cin>>a.retired_epoch>>a.exclusive_epoch>>a.last_quote>>a.quote_barrier
+                   >>e.cut>>a.order_count>>a.trade_count>>e.all_submissions>>e.all_trades
+                   >>e.prior_requests_final && a.order_count==2 && a.trade_count<=2);
+    a.old_sender_isolated=true;
+    a.request_count=a.order_count;
+    return;
+  }
   expect("AUTH");
   Word issued{},attempt{};
   assert(std::cin>>a.old_sender_isolated>>a.retired_epoch>>a.exclusive_epoch
@@ -525,11 +554,21 @@ void strategy_restore(const CounterReferenceRangeV1& numbers) {
   std::cout.flush();
 }
 
-// Query the surviving venue again after the successor retires. Use an
-// independently observed command (never the answer) for its issued ref.
-void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
+// Query the surviving venue again after the successor retires. Retain
+// the same coverage contract through reopening, without a fallback.
+bool verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
                    const Fact& request,Word delivered) {
   test::MemoryFixture f;
+  std::optional<CounterEnumerationV1> coverage;
+  if (prior.enumerated) {
+    // Never advance an old certificate by changing its cut locally.
+    expect("SEALED");
+    auto& e=coverage.emplace(CounterEnumerationV1{range,3,7,0,11,12,false,false,false,{}});
+    Word retired{},orders{},trades{};
+    assert(std::cin>>retired>>e.cut>>orders>>trades>>e.all_submissions>>e.all_trades
+                   >>e.prior_requests_final && retired==prior.exclusive_epoch
+                   && orders==prior.order_count+1 && trades==prior.trade_count+1);
+  }
   const auto configure=[&](CounterAuthorityV1& a) {
     setup(a,f);
     a.trade_id_rule=prior.trade_id_rule;
@@ -542,8 +581,12 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
     a.order_count=prior.order_count+1;
     a.request_count=prior.request_count+1;
     a.trade_count=prior.trade_count+1;
-    a.numbered=prior.numbered;
-    a.numbered->sources.front().references.push_back(ref);
+    if (coverage) {
+      a.enumerated=coverage;
+    } else {
+      a.numbered=prior.numbered;
+      a.numbered->sources.front().references.push_back(ref);
+    }
     a.final_cancel_rejections=prior.final_cancel_rejections;
     a.last_quote=request.quote_sequence;
     a.quote_barrier=f.quote(a.last_quote).receive_time_ns;
@@ -552,6 +595,14 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
   CounterAuthorityV1 proof;
   configure(proof);
   const auto latest=query(proof);
+  if (coverage) {
+    // The local normalized prefix does not store exchange order IDs.
+    // Require the surviving broker to check the complete second response.
+    std::cout<<"READBACK "<<live_test::response(latest)<<std::endl;
+    std::string verdict;
+    assert(std::cin>>verdict && (verdict=="MATCH" || verdict=="DIFFERENT"));
+    if (verdict!="MATCH") return false;
+  }
   // Same prices, lots and balances, but a different trade identifier.
   // Never match a prefix on the economics alone.
   auto changed=latest;
@@ -576,14 +627,16 @@ void verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1& prior,
   assert(replacement.reserved_lots()==latest.position->frozen_margin/proof.margin_per_lot);
   assert(replacement.delivered()==delivered && !replacement.pending());
   std::cout<<"VERIFIED "<<latest.trades.front().trade_id<<' '<<delivered<<std::endl;
+  return true;
 }
 
-void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway,
+bool persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway,
              const CounterAuthorityV1& prior,const Fact& request) {
   using Mode=MemorySidecarOpenModeV1;
   char dir[]="/tmp/gtrader-cold-XXXXXX";
   assert(::mkdtemp(dir));
   const auto file=std::filesystem::path(dir)/"facts";
+  bool verified{};
   {
     MemorySidecarV1 log(file,scope,Mode::CreateNew);
     while (owner.pending())
@@ -598,15 +651,16 @@ void persist(InMemoryExecutionV1& owner,const SimulatedCounterV1& gateway,
       assert(reopened.facts()[delivery-1]==fact);
     }
     assert(owner.delivered()==delivery);
-    verify_reopen(reopened,prior,request,delivery);
+    verified=verify_reopen(reopened,prior,request,delivery);
   }
   std::filesystem::remove_all(dir);
+  return verified;
 }
 
 void restore(std::string_view mode,bool decimal=false) {
   test::MemoryFixture f;
   CounterAuthorityV1 a;
-  authority(a,f);
+  authority(a,f,mode=="successor");
   if (decimal) a.trade_id_rule=CounterTradeIdRuleV1::Decimal9To16;
   const auto q=query(a);
   auto owner=session(f);
@@ -655,7 +709,8 @@ void restore(std::string_view mode,bool decimal=false) {
   // Finish the control exchange before starting the new quote stream.
   // Never queue a decision while waiting for an external receiver grant.
   if (mode=="successor") {
-    std::cout<<"READY "<<position<<' '<<held<<std::endl;
+    std::cout<<"READY "<<position<<' '<<held<<' '<<a.retired_epoch<<' '<<a.exclusive_epoch
+             <<' '<<a.last_quote<<' '<<a.quote_barrier<<' '<<live_test::response(q)<<std::endl;
     std::string action;
     assert(std::cin>>action);
     if (action=="REQUERY" || action=="UNKNOWN") {
@@ -674,7 +729,7 @@ void restore(std::string_view mode,bool decimal=false) {
     assert(gateway.bind_receiver(permit));
     Fact item{},extra{};
     assert(gateway.try_receive(item) && item==request && !gateway.try_receive(extra));
-    if (mode=="successor") publish_command(item);
+    if (mode=="successor") publish_command(item,range.reference(item).value());
     else {
       std::cout<<"READY "<<position<<' '<<held<<'\n';
       publish(item);
@@ -702,8 +757,13 @@ void restore(std::string_view mode,bool decimal=false) {
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
   assert(owner.try_report(scope,fill)==Status::Replay && owner.retire_gateway());
   assert(owner.position_lots()==position+4 && owner.reserved_lots()==held && !owner.delivered());
-  std::thread storage([&] { persist(owner,gateway,a,request); });
+  bool verified{};
+  std::thread storage([&] { verified=persist(owner,gateway,a,request); });
   storage.join();
+  if (!verified) {
+    std::cout<<"ISOLATED READBACK"<<std::endl;
+    return;
+  }
   std::cout<<"ACK "<<owner.position_lots().value()<<' '<<owner.reserved_lots().value()
            <<' '<<owner.delivered()<<std::endl;
 }
@@ -721,7 +781,7 @@ int main(int argc,char** argv) {
   else if (mode=="restore_decimal" || mode=="delayed_decimal")
     restore(mode.substr(0,mode.find('_')),true);
   else {
-    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="strategy_source" ||
+    assert(mode=="submit" || mode=="cancel" || mode=="gap" || mode=="abrupt" || mode=="strategy_source" ||
            mode=="allocation_source" || mode=="dense_allocation_source");
     supervise(mode);
   }
