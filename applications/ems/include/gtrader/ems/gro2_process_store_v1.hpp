@@ -28,7 +28,7 @@ public:
   // Only a final guard under the publication fence after a fresh Plan reply.
   // A disconnected or expired audit denies handoff. This grants no authority.
   [[nodiscard]] bool publication_current() const noexcept;
-  // Negative guard at the end of one uninterrupted G2W5 response.
+  // Negative guard at the end of one uninterrupted G2W4 or G2W5 response.
   // Cannot replace the response, authorize an operation or span a pause.
   [[nodiscard]] bool completion_link_current() const noexcept;
   [[nodiscard]] std::size_t generation() const noexcept;
@@ -38,10 +38,11 @@ public:
   [[nodiscard]] Gro2UnknownStatusV1 append_unknown_if_ready(const Gro2RecordV1& expected);
   [[nodiscard]] Gro2PlanStatusV1 read_plan(std::uint64_t id,Gro2RecordV1& ready) const;
   // Reports the scope of this exact read. Active requires a fully checked
-  // G2W5 Ready and, for Unknown, its later frame in the same active segment.
+  // quorum-bound Ready and, for Unknown, its later frame in the same active
+  // segment. This does not select or imply tiered archive verification.
   [[nodiscard]] Gro2PlanStatusV1 read_plan_with_location(std::uint64_t id,
       Gro2RecordV1& ready,bool& active) const;
-  // True only for a validated G2W5 Unknown with both frames in the
+  // True only for a validated quorum-bound Unknown with both frames in the
   // selected active segment. This describes this read, never a future one.
   [[nodiscard]] Gro2PlanStatusV1 read_plan(std::uint64_t id,Gro2RecordV1& ready,
                                            bool& active_unknown) const;

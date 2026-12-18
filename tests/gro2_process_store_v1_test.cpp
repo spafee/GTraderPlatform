@@ -372,6 +372,10 @@ void verify_rotation(const Fixture& f) {
   for (std::size_t generation=0;generation<2;++generation) {
     const auto next=plan(generation+2);
     assert(store->append_ready(next)==Ready::Appended);
+    const bool guarded=f.receipt.quorum_genesis!=0;
+    bool scoped=!guarded;
+    assert(store->read_plan_with_location(generation+2,observed,scoped)==Plan::Ready &&
+           scoped==guarded && store->completion_link_current()==guarded);
     assert(store->append_ready(next)==Ready::Replay);
     assert(store->append_unknown_if_ready(next)==Unknown::SegmentFull);
     assert(store->rotate() && store->generation()==generation+1);
@@ -477,6 +481,8 @@ void verify_worker_death(const Fixture& f) {
     assert(store.healthy() && store.unknown(3)==false);
     assert(store.append_unknown_if_ready(plan(3))==Unknown::Appended);
     assert(store.unknown(3)==true);
+    if (f.receipt.quorum_genesis)
+      assert(store.completion_link_current() && store.publication_current());
     // Lose the storage worker between durable Unknown and the final
     // publication check. Leave sole responsibility for reaping to Client.
     const auto worker=store.process_id();
@@ -488,6 +494,8 @@ void verify_worker_death(const Fixture& f) {
     } while (rc<0 && errno==EINTR);
     assert(rc==0 && status.si_pid==worker && status.si_code==CLD_KILLED &&
            status.si_status==SIGKILL);
+    assert(!store.completion_link_current());
+    if (f.receipt.quorum_genesis) assert(!store.publication_current());
     reject_competitors(f);
     ems::Gro2RecordV1 observed;
     assert(store.read_plan(3,observed)==Plan::Unavailable &&
@@ -696,9 +704,9 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       // around the final WAL comparison, after the remote read-back.
       assert(reads.cut_store_bytes_returned==(tiered ? 5 : 7)*before+(tiered ? 3 : 5)*after);
       auto observed=plan(99);
-      bool active=!(claim && tiered);
+      bool active=!claim;
       assert(store.read_plan(2,observed,active)==(claim ? Plan::Unknown : Plan::Ready));
-      assert(active==(claim && tiered) && observed.fields==plan(2).fields);
+      assert(active==claim && observed.fields==plan(2).fields);
     }
   }
   for (const bool claim:{false,true}) {
@@ -787,15 +795,15 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
         ems::reset_gro2_read_metrics_v1();
         bool active=true;
         assert(store->read_plan(id,observed,active)==expected);
-        assert(active==(store==&candidate && !archived && expected==Plan::Unknown));
+        assert(active==(!archived && expected==Plan::Unknown));
         const auto reads=ems::gro2_read_metrics_v1();
         assert(reads.process_requests==1 && reads.quorum_transactions>0);
         assert((reads.archive_compare_bytes>0)==(store==&baseline || archived));
         if (store==&candidate && !archived) {
           check_active(reads);
-          assert(candidate.completion_link_current());
         }
-        if (store==&baseline) assert(!baseline.completion_link_current());
+        if (store==&baseline) assert(!reads.tiered_checks);
+        assert(store->completion_link_current());
         const auto wanted=plan(expected==Plan::Missing ? 99 : id);
         const auto matches=[&](const auto& value) {
           return value.kind==wanted.kind && value.version==wanted.version &&
@@ -805,7 +813,7 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
         auto located=plan(99);
         bool scoped=true;
         assert(store->read_plan_with_location(id,located,scoped)==expected && matches(located));
-        assert(scoped==(store==&candidate && !archived && expected!=Plan::Missing));
+        assert(scoped==(!archived && expected!=Plan::Missing));
       }
     };
     if (!restart) {
@@ -819,6 +827,7 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
       const auto archived=ems::gro2_read_metrics_v1();
       assert(!archived.tiered_checks && archived.archive_compare_bytes &&
              archived.cut_store_bytes_returned==7*prior+5*fs::file_size(cut));
+      lookup(1,Plan::Unknown,true); // Ready sealed, Unknown in this active segment.
       both([](Store& s){ return s.append_ready(plan(2)); },Ready::Appended);
       lookup(2,Plan::Ready,false);
       both([](Store& s){ return s.append_ready(plan(2)); },Ready::Replay);
@@ -1014,6 +1023,13 @@ void verify_tiered_history(const fs::path& root,std::uint64_t port,std::uint64_t
 
 void verify_quorum_errors(const fs::path& root,std::uint64_t port,std::uint64_t cluster) {
   verify_tiered_history(root,port,cluster);
+  {
+    ems::Gro2QuorumConfigV1 config{cluster,port,{}};
+    assert(::getentropy(config.nonce.data(),config.nonce.size())==0);
+    const auto f=publish(root/"quorum-worker-death",config);
+    verify_rotation(f);
+    verify_worker_death(f);
+  }
   for (const std::string_view test:{"source","copy","oldest","seal","prepared",
                                     "late-ready","late-unknown"}) {
     ems::Gro2QuorumConfigV1 config{cluster,port,{}};

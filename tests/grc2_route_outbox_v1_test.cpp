@@ -311,7 +311,7 @@ enum class WorkerFlow {
   OwnerHosted,OwnerHostedEarlyProducer,OwnerHostedBackpressure,OwnerHostedExecutionFault,
   OwnerHostedExecutionFaultWithoutReport,OwnerGroupLoad,OwnerGroupLoadPaused,
   OwnerGroupProcessCrash,OwnerGroupProcessCrashLoad,OwnerGroupRotationCrash,OwnerGroup,OwnerGroupRestart,
-  OwnerBatched,OwnerProcessFaultBeforeGateway,OwnerTieredFaultBeforeIngressCompletion,
+  OwnerBatched,OwnerProcessFaultBeforeGateway,OwnerQuorumFaultBeforeIngressCompletion,
   OwnerGroupExecutionRecovery,OwnerGroupDurableRouteBackpressure,
   OwnerGroupDualExecution,OwnerGroupDualExecutionFaultRecovery,OwnerGroupDualRecoveredFill,
   OwnerWrongLiveScope,OwnerWrongCandidate,OwnerWrongBinding,OwnerRevokedHandoff
@@ -4381,10 +4381,24 @@ ReportEvidence g_report_evidence{ReportEvidence::Anchor};
 enum class FenceWait { Off,Unhooked,PauseOnly,NotifyOnly };
 FenceWait g_fence_wait{FenceWait::Off};
 
+// Count each full comparison against the packed archive, including the
+// comparisons inside an append. A G2W4 run cannot substitute an idle audit.
+void verify_active_archive_checks(const ems::Gro2SplitSnapshotV1& source,
+    const ems::Gro2ReadMetricsV1& reads,std::uint64_t checks) {
+  assert(source.quorum.cluster_id && source.archive.packed_bytes && !reads.historical_ready_reads);
+  if (source.quorum.archive_window_ms) {
+    assert(reads.tiered_checks==checks && !reads.archive_compare_bytes);
+  } else {
+    assert(!reads.tiered_checks && !reads.audit_runs && !reads.audit_payload_bytes &&
+           reads.archive_compare_bytes==checks*source.archive.packed_bytes &&
+           reads.archive_bytes_returned>=reads.archive_compare_bytes);
+  }
+}
+
 // A successful Plan read during fill resolution cannot authorize a later
 // completion across a pause. Keep the plan in the active generation so this
-// exercises the same tiered checks as an ordinary, non-rotating request.
-void verify_tiered_fault_before_ingress_completion(
+// exercises each policy's ordinary, non-rotating checks.
+void verify_quorum_fault_before_ingress_completion(
     execution_projection::PartitionStorageConfigV1 config,
     const execution_flow::DurableIngressSourceRegistry& registry,
     const execution_flow::DurableSourceManifestV1& manifest,
@@ -4394,7 +4408,7 @@ void verify_tiered_fault_before_ingress_completion(
   const auto& history=*config.route->continuation;
   const auto& source=history.retirement.snapshot;
   assert(history.process_backend && history.manifest && history.manifest->witness &&
-         history.manifest->quorum_genesis && source.quorum.archive_window_ms==5000 &&
+         history.manifest->quorum_genesis && g_soak_quorum && source.quorum==*g_soak_quorum &&
          source.active_segment_frames>2);
   const auto active=ems::gro2_continuation_path_v1(source.source_path,0);
   const auto snapshot=[&] {
@@ -4438,11 +4452,15 @@ void verify_tiered_fault_before_ingress_completion(
       assert(status!=Tick::Faulted && status!=Tick::Stopped);
       return {};
     }));
-    // The first pair includes two extra retained checks for bootstrap.
+    // Bootstrap adds two Retained requests. G2W4 has already performed its
+    // independent Ready completion check, but the fill completion is pending.
     const auto reads=ems::gro2_read_metrics_v1();
     const auto remaining=completion ? 0u : binding ? 3u : 1u;
-    assert(reads.process_requests==16-remaining && reads.quorum_transactions==20-remaining &&
-           reads.tiered_checks==15-remaining && reads.active_ready_reads==9-remaining);
+    const auto ready_completion=source.quorum.archive_window_ms ? 0u : 1u;
+    assert(reads.process_requests==16+ready_completion-remaining &&
+           reads.quorum_transactions==20+ready_completion-remaining &&
+           reads.active_ready_reads==9-remaining);
+    verify_active_archive_checks(source,reads,15+ready_completion-remaining);
     const auto cut=data.projection.applied_cut();
     assert(cut && cut->source.prefix.sequence==1 && data.projection.authority_generation()==1 &&
            !data.storage.queue_snapshot().completions && !owner.last_completion() &&
@@ -4495,7 +4513,8 @@ void verify_tiered_fault_before_ingress_completion(
         damage_evidence(release);
         const auto closing=ems::gro2_read_metrics_v1();
         assert(closing.process_requests==1 && closing.quorum_transactions==1 &&
-               closing.tiered_checks==1 && closing.active_ready_reads==1);
+               closing.active_ready_reads==1);
+        verify_active_archive_checks(source,closing,1);
         break;
       }
       case PlanFault::ExternalAndRoute:
@@ -4612,9 +4631,12 @@ void verify_process_witness_before_gateway(
     assert(data.storage.try_submit_route_claim(plan,*applied.route_permit,0,session)==
            Submit::Accepted);
     if (active) {
-      // Ready takes two requests. Reservation adds two, Unknown one.
+      // G2W4 also verifies completion after Ready. Reservation adds two
+      // Plan requests, Unknown one append.
       // Either publication hook requires the original extra pre-fence read.
-      const auto requests=reservation ? 4u : g_fence_wait==FenceWait::Unhooked ? 5u : 6u;
+      const auto ready_completion=source.quorum.archive_window_ms ? 0u : 1u;
+      const auto requests=ready_completion+
+          (reservation ? 4u : g_fence_wait==FenceWait::Unhooked ? 5u : 6u);
       const auto transactions=requests+(reservation ? 2u : 4u);
       assert(wait_for<bool>([&]() -> std::optional<bool> {
         if (g_fence_wait==FenceWait::NotifyOnly ?
@@ -4626,6 +4648,8 @@ void verify_process_witness_before_gateway(
       assert(counts.process_requests==requests && counts.quorum_transactions==transactions &&
              counts.witness_syncs==(reservation ? 1u : 2u) && !counts.manifest_commits &&
              !data.storage.try_poll() && !data.claims.pending() && !gateway.try_poll());
+      // Each append performs three WAL checks in its single request.
+      verify_active_archive_checks(source,counts,requests+(reservation ? 2u : 4u));
       const auto durable=snapshot();
       assert(durable[4].size()==frame_bytes*(reservation ? 1u : 2u));
       const bool anchor_only=g_plan_fault==PlanFault::External;
@@ -4644,6 +4668,7 @@ void verify_process_witness_before_gateway(
           // separate Healthy request, even with a failed anchor check.
           const auto after=ems::gro2_read_metrics_v1();
           assert(after.process_requests==2 && after.active_ready_reads==1);
+          verify_active_archive_checks(source,after,2);
         }
       };
       const auto damage_route=[&] {
@@ -5311,7 +5336,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
       claims,1,defer_gateway ? &pause_gateway_consumer : nullptr,
       nullptr,nullptr,31,owner_group_durable_backpressure ? count_handoffs :
                                                            gateway_sim::AsyncGatewayTraceHookV1{});
-  const bool fault_before_ingress=scenario==WorkerFlow::OwnerTieredFaultBeforeIngressCompletion;
+  const bool fault_before_ingress=scenario==WorkerFlow::OwnerQuorumFaultBeforeIngressCompletion;
   const bool process_fault=scenario==WorkerFlow::OwnerProcessFaultBeforeGateway ||
                            fault_before_ingress;
   if (!hosted && !owner_group && scenario!=WorkerFlow::OwnerBatched && !process_fault) {
@@ -5479,7 +5504,7 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
         config.route->gro2_path,g_soak_active_segment_frames);
     if (g_soak_process) config.route->continuation->process_backend=true;
     if (process_fault) {
-      const auto verify=fault_before_ingress ? verify_tiered_fault_before_ingress_completion :
+      const auto verify=fault_before_ingress ? verify_quorum_fault_before_ingress_completion :
                                                verify_process_witness_before_gateway;
       verify(config,registry,*manifest,{1,11,*candidate.decision.intent,902,1,802});
       std::filesystem::remove_all(dir);
@@ -5531,14 +5556,23 @@ void worker_economic_route_flow(WorkerFlow scenario=WorkerFlow::Manual,
                  claim.owner_end!=zero && claim.published!=zero &&
                  claim.dequeued!=zero && claim.completed!=zero);
           // Each fresh V3 fill retains two Plan reads on each side of commit.
-          // Bootstrap and rotation deliberately perform extra observations.
-          if (g_soak_quorum && g_soak_quorum->archive_window_ms && completed>1 &&
-              !reads.manifest_commits && !reads.historical_ready_reads) {
-            assert(reads.process_requests==14 && reads.quorum_transactions==18 &&
-                   reads.tiered_checks==15 && reads.active_ready_reads==9);
-            assert(reads.quorum_phases[0].calls==14 &&
-                   reads.quorum_phases[1].calls==2 &&
-                   reads.quorum_phases[2].calls==2 &&
+          // G2W4 keeps separate Healthy requests after Ready and resolution.
+          // Bootstrap adds two Retained requests. A Ready rotation adds
+          // independent checks of the old and new generations.
+          const bool split=(2*completed-1)%g_soak_active_segment_frames==0;
+          if (g_soak_quorum) assert(bool(reads.historical_ready_reads)==split);
+          if (g_soak_quorum && !split &&
+              (!g_soak_quorum->archive_window_ms || (completed>1 && !reads.manifest_commits))) {
+            const bool tiered=g_soak_quorum->archive_window_ms!=0;
+            const auto rotations=completed>1 && (2*completed-2)%g_soak_active_segment_frames==0;
+            const auto requests=(tiered ? 14u : 16u)+2u*(completed==1)+5u*rotations;
+            assert(reads.manifest_commits==rotations && reads.process_requests==requests &&
+                   reads.quorum_transactions==requests+4+2*rotations && reads.active_ready_reads==9);
+            verify_active_archive_checks(continuation.retirement.snapshot,reads,
+                                         tiered ? 15u : 17u+21u*rotations);
+            assert(reads.quorum_phases[0].calls==requests &&
+                   reads.quorum_phases[1].calls==2+rotations &&
+                   reads.quorum_phases[2].calls==2+rotations &&
                    reads.quorum_phases[3].calls==0);
           }
           std::uint64_t phase_calls{},phase_time{};
@@ -8345,26 +8379,34 @@ int main(int argc,char** argv) {
     std::filesystem::remove_all(dir);
     return 0;
   }
-  const bool ingress_fault=mode=="owner-loop-tiered-fault-before-ingress-completion";
-  const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway" || ingress_fault;
-  if (mode=="owner-loop-process-witness-before-gateway" ||
-      mode=="owner-loop-quorum-fault-before-gateway" || tiered_fault) {
-    if (mode=="owner-loop-quorum-fault-before-gateway" || tiered_fault) {
+  const bool tiered_ingress=mode=="owner-loop-tiered-fault-before-ingress-completion";
+  const bool ingress_fault=mode=="owner-loop-quorum-fault-before-ingress-completion" ||
+                           tiered_ingress;
+  const bool tiered_fault=mode=="owner-loop-tiered-fault-before-gateway" || tiered_ingress;
+  const bool quorum_fault=mode=="owner-loop-quorum-fault-before-gateway" ||
+                          tiered_fault || ingress_fault;
+  if (mode=="owner-loop-process-witness-before-gateway" || quorum_fault) {
+    // Each injection requires a fresh quorum namespace with the same policy.
+    const auto configure_fault=[&] {
       if (argc!=4) return 2;
       if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
       if (tiered_fault) g_soak_quorum->archive_window_ms=5000;
+      assert(g_soak_quorum->archive_window_ms==(tiered_fault ? 5000u : 0u));
+      return 0;
+    };
+    if (quorum_fault) {
+      if (const auto status=configure_fault()) return status;
     } else if (argc!=2) return 2;
     std::array<std::uint8_t,32> digest{};
     if (!runtime::plugin_sha256_bytes_v1(ems::Gro2FrameV1{},digest)) return 77;
     ems::enable_gro2_storage_host_v1();
     g_packed_history=g_varied_history=g_soak_witness=g_soak_process=true;
     g_soak_active_segment_frames=ingress_fault ? 4 : 1;
-    worker_economic_route_flow(ingress_fault ? WorkerFlow::OwnerTieredFaultBeforeIngressCompletion :
+    worker_economic_route_flow(ingress_fault ? WorkerFlow::OwnerQuorumFaultBeforeIngressCompletion :
                                               WorkerFlow::OwnerProcessFaultBeforeGateway);
     if (ingress_fault) {
       for (const auto mode:{FenceWait::Unhooked,FenceWait::PauseOnly,FenceWait::NotifyOnly}) {
-        if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
-        g_soak_quorum->archive_window_ms=5000;
+        if (const auto status=configure_fault()) return status;
         g_fence_wait=mode;
         worker_economic_route_flow(WorkerFlow::OwnerProcessFaultBeforeGateway);
       }
@@ -8376,11 +8418,10 @@ int main(int argc,char** argv) {
         g_report_evidence=input;
         for (auto stage:{PlanPause::Resolution,PlanPause::Binding}) {
           for (auto fault:{PlanFault::External,PlanFault::ExternalAndRoute}) {
-            if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
-            g_soak_quorum->archive_window_ms=5000;
+            if (const auto status=configure_fault()) return status;
             g_ingress_pause=stage;
             g_plan_fault=fault;
-            worker_economic_route_flow(WorkerFlow::OwnerTieredFaultBeforeIngressCompletion);
+            worker_economic_route_flow(WorkerFlow::OwnerQuorumFaultBeforeIngressCompletion);
           }
         }
       }
@@ -8391,13 +8432,12 @@ int main(int argc,char** argv) {
                                PlanFault::ExternalAndRoute,PlanFault::External}) {
           // Revocation takes the same fence and is tested before lock acquisition.
           if (stage==PlanPause::Publication && fault==PlanFault::Revocation) continue;
-          if (const auto status=configure_soak_quorum(argv[2],argv[3])) return status;
-          g_soak_quorum->archive_window_ms=5000;
+          if (const auto status=configure_fault()) return status;
           g_ingress_pause=stage;
           g_plan_fault=fault;
           worker_economic_route_flow(stage==PlanPause::Reservation || stage==PlanPause::Publication ?
               WorkerFlow::OwnerProcessFaultBeforeGateway :
-              WorkerFlow::OwnerTieredFaultBeforeIngressCompletion);
+              WorkerFlow::OwnerQuorumFaultBeforeIngressCompletion);
         }
       }
     }

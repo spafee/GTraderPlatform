@@ -419,6 +419,7 @@ class QuorumEndpointTest(unittest.TestCase):
                          [[probe, "1111", "17"] for probe in ("--quorum-faults",
                              "owner-loop-quorum-fault-before-gateway",
                              "owner-loop-tiered-fault-before-gateway",
+                             "owner-loop-quorum-fault-before-ingress-completion",
                              "owner-loop-tiered-fault-before-ingress-completion")])
         self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
 

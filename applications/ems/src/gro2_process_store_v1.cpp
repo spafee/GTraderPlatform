@@ -400,12 +400,14 @@ struct detail::Gro2StorageWorkerV1 {
         const auto encoded=encode_gro2(ready);
         if (!encoded) return false;
         r.ready=*encoded;
-        if (window_ms && wal->active_read_selected()) {
-          // Zero offsets keep the conservative, unscoped reply. The worker
-          // and supervisor share this executable and check the same cut.
+        if (guarded && (!window_ms || wal->active_read_selected())) {
+          // Location describes this verified reply only. G2W4 has already
+          // checked the entire archive and never selects a tiered read.
           const auto found=wal->entries_.find(q.key);
           if (found==wal->entries_.end() ||
               found->second.unknown_offset.has_value()!=(state==Plan::Unknown)) return false;
+          // This also excludes a sealed Ready with an active Unknown.
+          if (found->second.ready_offset<wal->logical_base()) return true;
           r.ready_offset=found->second.ready_offset;
           r.unknown_offset=found->second.unknown_offset.value_or(0);
         }
@@ -558,13 +560,15 @@ struct detail::Gro2StorageWorkerV1 {
 
 namespace {
 // Called only after the cut size and its sum with logical_base are checked.
-constexpr bool valid_plan_location(const Reply& reply) noexcept {
+constexpr bool valid_plan_location(const Reply& reply,bool guarded) noexcept {
   if (reply.status<static_cast<Word>(Plan::Missing) ||
       reply.status>static_cast<Word>(Plan::Unknown)) return false;
   if (!reply.ready_offset && !reply.unknown_offset) return true; // Unscoped read.
   const auto& cut=reply.cut;
   const auto end=cut.logical_base+cut.active.byte_cut;
-  if (!reply.audit_expiry_ns || reply.ready_offset<cut.logical_base ||
+  // Use the pinned manifest identity. within_window independently enforces
+  // zero expiry for a full reader and a live deadline for a tiered reader.
+  if (!guarded || reply.ready_offset<cut.logical_base ||
       reply.ready_offset%frame_bytes || reply.ready_offset>=end) return false;
   if (reply.status==static_cast<Word>(Plan::Ready)) return !reply.unknown_offset;
   return reply.status==static_cast<Word>(Plan::Unknown) &&
@@ -575,25 +579,25 @@ constexpr bool valid_plan_location(const Reply& reply) noexcept {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
 static_assert([] {
   constexpr Word f=frame_bytes;
-  const auto valid=[](Plan state,Word ready,Word unknown,Word expiry=1) {
+  const auto valid=[](Plan state,Word ready,Word unknown,bool guarded=true) {
     Reply r{};
     r.status=static_cast<Word>(state);
     r.cut.logical_base=2*frame_bytes;
     r.cut.active.byte_cut=2*frame_bytes;
     r.ready_offset=ready;
     r.unknown_offset=unknown;
-    r.audit_expiry_ns=expiry;
-    return valid_plan_location(r);
+    return valid_plan_location(r,guarded);
   };
-  return valid(Plan::Missing,0,0,0) && valid(Plan::Ready,2*f,0) && valid(Plan::Unknown,2*f,3*f) &&
-         !valid(Plan::Missing,2*f,0) && !valid(Plan::Ready,2*f,3*f) && !valid(Plan::Ready,2*f,0,0) &&
+  return valid(Plan::Missing,0,0,false) && valid(Plan::Ready,2*f,0) && valid(Plan::Unknown,2*f,3*f) &&
+         !valid(Plan::Ready,2*f,0,false) && !valid(Plan::Unknown,2*f,3*f,false) &&
+         !valid(Plan::Missing,2*f,0) && !valid(Plan::Ready,2*f,3*f) &&
          !valid(Plan::Ready,f,0) && !valid(Plan::Ready,2*f+1,0) && !valid(Plan::Ready,4*f,0) &&
          !valid(Plan::Unknown,2*f,0) && !valid(Plan::Unknown,2*f,2*f) && !valid(Plan::Unknown,3*f,2*f) &&
          !valid(Plan::Unknown,2*f,3*f+1) && !valid(Plan::Unknown,2*f,4*f);
 }());
 #endif
 
-bool advances(const Reply& before,const Reply& after,Op op) noexcept {
+bool advances(const Reply& before,const Reply& after,Op op,bool guarded) noexcept {
   const auto& a=before.cut;
   const auto& b=after.cut;
   if (b.active.byte_cut>UINT64_MAX-b.logical_base || b.active.byte_cut%frame_bytes) return false;
@@ -615,7 +619,7 @@ bool advances(const Reply& before,const Reply& after,Op op) noexcept {
       return equal(expected,b);
     }
   } else if (op==Op::Plan) {
-    if (!valid_plan_location(after)) return false;
+    if (!valid_plan_location(after,guarded)) return false;
   } else if (after.status>(op==Op::Version ? 1U : 0U)) return false;
   return equal(a,b);
 }
@@ -758,7 +762,8 @@ struct Gro2ProcessStoreV1::Client {
 #if defined(GTRADER_GRO2_IO_METRICS_TESTING)
     const auto roundtrip=Clock::now()-sent;
 #endif
-    if (!received || r.request!=q.checksum || !advances(last,r,op) || !current(end) || !within_window(r)) {
+    if (!received || r.request!=q.checksum || !advances(last,r,op,receipt.quorum_genesis!=0) ||
+        !current(end) || !within_window(r)) {
       socket.reset();
       return std::nullopt;
     }
@@ -786,13 +791,13 @@ bool Gro2ProcessStoreV1::healthy() const noexcept {
 }
 bool Gro2ProcessStoreV1::publication_current() const noexcept {
   if (!client_ || client_->owner!=::getpid()) return false;
-  if (!client_->window_ms) return true;
+  if (!client_->receipt.quorum_genesis) return true;
   if (client_->socket.value<0 || runtime::HotPathIoScopeV1::active()) return false;
   pollfd state{client_->socket.value,POLLIN,0};
   return ::poll(&state,1,0)==0 && client_->within_window(client_->last);
 }
 bool Gro2ProcessStoreV1::completion_link_current() const noexcept {
-  return client_ && client_->window_ms && client_->owner==::getpid() &&
+  return client_ && client_->receipt.quorum_genesis && client_->owner==::getpid() &&
          !runtime::HotPathIoScopeV1::active() && client_->socket.value>=0 &&
          client_->current(Clock::now()+timeout) && publication_current();
 }

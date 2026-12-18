@@ -1872,13 +1872,15 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           if (!current) faulted_.store(true,std::memory_order_release);
           return current;
         }};
-    // Only the serialized historical adapter can finish directly from a
-    // verified reply. No live proof, correction, callback or gateway claim
-    // can share this observation. Keep all other storage modes unchanged.
-    const bool tiered_completion=process_backend &&
-        config_.route->continuation->retirement.snapshot.quorum.archive_window_ms &&
+    // A local owner guard may combine adjacent Plan reads under the
+    // publication fence. G2W4 still requires both separate Healthy calls
+    // before completing Ready and applied ingress.
+    const bool local_quorum_guard=process_backend &&
+        config_.route->continuation->manifest->quorum_genesis &&
         route_outbox && route_outbox->process_store_ && !route_outbox->live_candidates_ &&
         correction_authority_files.empty() && !verify_fill && !apply_fill;
+    const bool tiered_completion=local_quorum_guard &&
+        config_.route->continuation->retirement.snapshot.quorum.archive_window_ms;
     const auto refresh_correction_prefixes=[&](
         std::optional<risk::CorrectionJournalPrefixV1> new_prefix) {
       if (durable_corrections.empty()) return true;
@@ -2139,7 +2141,7 @@ void AsyncPartitionStorageOwnerV1::run() noexcept {
           const auto result=route_outbox->claim_fresh_impl(
               request.id,*request.route_permit,request.candidate_index,
               request.expected_session,*config_.route->gateway_queue,
-              route_publication_authority,tiered_completion);
+              route_publication_authority,local_quorum_guard);
           done.status=result==ems::Gro2ClaimStatusV1::Claimed ?
               PartitionStorageCompletionStatusV1::RouteClaimed :
               result==ems::Gro2ClaimStatusV1::AlreadyUnknown ?

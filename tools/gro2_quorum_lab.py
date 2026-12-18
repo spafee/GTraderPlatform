@@ -282,6 +282,7 @@ class Cluster:
                 ("gtrader_gro2_process_store_v1_test", "--quorum-faults"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-gateway"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-tiered-fault-before-gateway"),
+                ("gtrader_grc2_route_outbox_v1_test", "owner-loop-quorum-fault-before-ingress-completion"),
                 ("gtrader_grc2_route_outbox_v1_test", "owner-loop-tiered-fault-before-ingress-completion")]:
             subprocess.run([str(build/binary), scenario, port, str(self.cluster)],
                            cwd=self.root, env=self.env, check=True, timeout=120)
