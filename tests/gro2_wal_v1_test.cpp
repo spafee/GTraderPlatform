@@ -2006,7 +2006,9 @@ void verify_storage_witness(const std::filesystem::path& directory,
         [&](const auto& cut) { return store.retain(cut); }};
     assert(manifest.bind_writer(writer,store));
     Gro2WalV1 wal(std::move(writer));
-    std::vector<std::uint8_t> workspace(512*Gro2FrameV1{}.size());
+    // Publishing is complete. The fixture's input is no longer needed and
+    // is independent of both the packed file and the recovered image.
+    const auto workspace=std::span{frames}.first(512*Gro2FrameV1{}.size());
     for (const auto& path:{source,binding->snapshot.archive.path/"0.gro2"}) {
       struct stat info{};
       assert(::stat(path.c_str(),&info)==0);
@@ -2024,7 +2026,7 @@ void verify_storage_witness(const std::filesystem::path& directory,
         struct RestoreBlock {
           std::span<std::uint8_t> prior;
           ~RestoreBlock() { detail::gro2_process_block_v1=prior; }
-        } restore{std::exchange(detail::gro2_process_block_v1,std::span{workspace})};
+        } restore{std::exchange(detail::gro2_process_block_v1,workspace)};
         archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
         check_history(wal,record,length,workspace.size());
         assert(archive_reads->largest_request==workspace.size() &&
