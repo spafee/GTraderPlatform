@@ -649,6 +649,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
     fills_.emplace(it->second->trade_id,Fill{*it->second,f,owner_of_fill});
   }
   session.funded_submissions=std::min<Word>(*allowance,owner.slots_.size());
+  session.restore_from_gateway=gateway!=nullptr;
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
   if (result==Result::Ready && !a.final_cancel_rejections.empty()) {

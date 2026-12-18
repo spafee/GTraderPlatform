@@ -342,8 +342,15 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
     return Step::Empty;
   }
   if (!owner.bind_sidecar()) return Step::Unavailable;
-  const auto* fact=owner.sidecar_front();
-  if (!fact) return owner.sidecar_failed() ? Step::Failed : Step::Empty;
+  Fact recovered;
+  const auto* fact=owner.sidecar_front(0,recovered);
+  if (!fact) {
+    if (owner.session_->backlog.recovered_pending()) {
+      (void)owner.fail_delivery(owner.delivered()+1);
+      return Step::Failed;
+    }
+    return owner.sidecar_failed() ? Step::Failed : Step::Empty;
+  }
   const auto sequence=fact->delivery_sequence;
   const auto fail=[&] {
     (void)owner.fail_delivery(sequence);
@@ -361,8 +368,9 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
     if (!append_batch({fact,1})) return fail();
   } else {
     std::array<Fact,max_batch> batch;
-    for (std::size_t i=0;i<count;++i) {
-      const auto* item=owner.sidecar_front(i);
+    batch[0]=*fact;
+    for (std::size_t i=1;i<count;++i) {
+      const auto* item=owner.sidecar_front(i,recovered);
       if (!item) return fail();
       batch[i]=*item;
     }

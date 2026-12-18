@@ -354,7 +354,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
     test::count_owner_allocations=true;
     const auto status=owner.try_route(quote,quote.receive_time_ns+4,order);
     p.credits=owner.protected_slots();
-    const auto depth=owner.pending();
+    const auto depth=owner.queued();
     assert(depth+p.credits<=capacity);
     p.free=capacity-depth-p.credits;
     if (status==Status::HandedOff) {

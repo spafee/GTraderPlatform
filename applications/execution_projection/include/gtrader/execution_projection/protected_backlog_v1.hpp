@@ -36,6 +36,15 @@ template<class T> class ProtectedBacklogV1 {
   std::atomic<std::size_t> credits_{};
   std::atomic<std::uint64_t> published_{},resume_after_{},delivered_{};
   friend class MemorySidecarV1;
+  friend class InMemoryExecutionV1;
+  // Only an owner with a reconciled gateway can supply this read-only
+  // prefix. It consumes delivery numbers, but no live queue positions.
+  std::uint64_t recovered_through_{};
+  [[nodiscard]] std::size_t recovered_pending() const noexcept {
+    if (!recovered_through_) return 0;
+    const auto done=delivered();
+    return done<recovered_through_ ? recovered_through_-done : 0;
+  }
   // Allocate once at startup. A writer may outlive the owner and must never
   // signal a replacement constructed at the same address.
   const std::shared_ptr<std::atomic<bool>> failed_{std::make_shared<std::atomic<bool>>(false)};
@@ -44,7 +53,7 @@ template<class T> class ProtectedBacklogV1 {
     // This also checks producer identity and excludes nested reservations.
     if (queue_.try_reserve()!=Status::Ok) return false;
     const auto held=credits();
-    const auto room=std::min<std::uint64_t>(capacity_-pending(),
+    const auto room=std::min<std::uint64_t>(capacity_-queue_.pending(),
         last-published_.load(std::memory_order_relaxed));
     if (protection ? (!count || count>held)
                    : (failed() || throttled() || held>=room || count>=room-held)) {
@@ -57,8 +66,8 @@ template<class T> class ProtectedBacklogV1 {
   }
 
 public:
-  // With zero high and low the queue closes only at physical capacity and
-  // reopens after one ACK. Set high explicitly to use a low watermark of zero.
+  // Zero high and low select capacity and capacity-1. These thresholds
+  // include unconfirmed recovered facts even when stored outside the queue.
   explicit ProtectedBacklogV1(std::size_t capacity,std::size_t high=0,std::size_t low=0)
       :capacity_(capacity),high_(high ? high : capacity),
        low_(!high && !low && capacity ? capacity-1 : low),
@@ -80,17 +89,28 @@ public:
   // The caller supplies the verified prefix and outstanding order promises.
   [[nodiscard]] bool restore(std::uint64_t delivered,std::span<const T> suffix,
                              std::size_t credits) noexcept {
+    return restore(delivered,suffix,credits,false);
+  }
+private:
+  [[nodiscard]] bool restore(std::uint64_t delivered,std::span<const T> suffix,
+                             std::size_t credits,bool indexed) noexcept {
     static_assert(std::is_nothrow_copy_constructible_v<T>);
-    if (credits>capacity_ || suffix.size()>capacity_-credits ||
-        suffix.size()+credits>last-delivered ||
+    if (credits>capacity_ || (!indexed && suffix.size()>capacity_-credits) ||
+        (indexed && suffix.size()>std::numeric_limits<std::size_t>::max()-capacity_) ||
+        suffix.size()>last-delivered || credits>last-delivered-suffix.size() ||
         queue_.try_reserve()!=Status::Ok) return false;
     (void)queue_.abort_reserved();
     auto state=Startup::Fresh;
     if (!startup_.compare_exchange_strong(state,Startup::Restoring)) return false;
     auto sequence=delivered;
-    for (auto record:suffix) {
-      record.delivery_sequence=++sequence;
-      if (queue_.try_emplace(std::move(record))!=Status::Ok) return false;
+    if (indexed && !suffix.empty()) {
+      sequence+=suffix.size();
+      recovered_through_=sequence;
+    } else {
+      for (auto record:suffix) {
+        record.delivery_sequence=++sequence;
+        if (queue_.try_emplace(std::move(record))!=Status::Ok) return false;
+      }
     }
     delivered_.store(delivered,std::memory_order_release);
     credits_.store(credits,std::memory_order_release);
@@ -100,6 +120,15 @@ public:
     return true;
   }
 
+  [[nodiscard]] bool match_head(std::uint64_t sequence,bool discard) noexcept {
+    const auto head=queue_.front();
+    if (recovered_pending())
+      return (head.status==Status::Empty || head.status==Status::Ok) && sequence==delivered()+1;
+    return head.value && head.value->delivery_sequence==sequence &&
+           (!discard || queue_.discard_front()==Status::Ok);
+  }
+
+public:
   // Admission is the boundary for a consumer failure. Already admitted work
   // can finish, and outstanding protective actions can still be reserved.
   [[nodiscard]] bool reserve_new(std::size_t future_credits) noexcept {
@@ -135,19 +164,17 @@ public:
   [[nodiscard]] const T* peek(std::size_t offset) noexcept { return queue_.peek(offset).value; }
   [[nodiscard]] const T* front() noexcept { return peek(0); }
   [[nodiscard]] bool acknowledge(std::uint64_t sequence) noexcept {
-    const auto* head=front();
-    if (!head || head->delivery_sequence!=sequence ||
-        queue_.discard_front()!=Status::Ok) return false;
+    if (!match_head(sequence,true)) return false;
     delivered_.store(sequence,std::memory_order_release);
     return true;
   }
   [[nodiscard]] bool fail(std::uint64_t sequence) noexcept {
-    const auto* head=front();
-    if (!head || head->delivery_sequence!=sequence) return false;
+    if (!match_head(sequence,false)) return false;
     failed_->store(true,std::memory_order_release);
     return true;
   }
-  [[nodiscard]] std::size_t pending() const noexcept { return queue_.pending(); }
+  // Never count a live slot before its queue tail is published.
+  [[nodiscard]] std::size_t pending() const noexcept { return recovered_pending()+queue_.pending(); }
   [[nodiscard]] std::size_t credits() const noexcept {
     return credits_.load(std::memory_order_acquire);
   }
@@ -157,7 +184,7 @@ public:
   [[nodiscard]] bool failed() const noexcept {
     return failed_->load(std::memory_order_acquire);
   }
-  // Only physical depth controls hysteresis. Promise exhaustion and consumer
+  // All unconfirmed records control hysteresis. Promise exhaustion and consumer
   // failure are independent reasons for rejecting new risk.
   [[nodiscard]] bool throttled() const noexcept {
     return delivered()<resume_after_.load(std::memory_order_acquire);

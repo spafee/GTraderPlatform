@@ -285,6 +285,20 @@ bool InMemoryExecutionV1::matches_prefix(std::span<const Fact> prefix) const noe
          std::ranges::equal(prefix,session_->prefix);
 }
 
+// The writer is bound before inspecting either source. The gateway owns
+// fixed storage even after its receiver exits. Never edit a report in place.
+const Fact* InMemoryExecutionV1::sidecar_front(std::size_t offset,Fact& recovered) noexcept {
+  auto& s=*session_;
+  const auto count=s.backlog.recovered_pending();
+  if (offset>=count) return s.backlog.peek(offset-count);
+  const auto index=s.backlog.delivered()+offset;
+  if (!s.gateway || !s.gateway->facts || index>=s.gateway->recovered_facts ||
+      index>=s.gateway->facts->size()) return nullptr;
+  recovered=(*s.gateway->facts)[index];
+  recovered.delivery_sequence=index+1;
+  return &recovered;
+}
+
 Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
     std::span<const Fact> prefix,Word barrier,Word last_quote) noexcept {
   if (!session_ || !healthy() || session_->running || !barrier ||
@@ -368,7 +382,7 @@ Recovery InMemoryExecutionV1::recover(SimulatedCounterV1& counter,
   } catch (const std::bad_alloc&) {
     return reject(Recovery::Capacity);
   }
-  if (!s.backlog.restore(prefix.size(),all.subspan(prefix.size()),credits))
+  if (!s.backlog.restore(prefix.size(),all.subspan(prefix.size()),credits,s.restore_from_gateway))
     return reject(Recovery::Capacity);
   if (!counter.claim_recovery()) return reject(Recovery::Claimed);
   s.quote_barrier=barrier;

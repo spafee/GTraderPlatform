@@ -128,7 +128,7 @@ class InMemoryExecutionV1 {
     std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
-    bool isolated{},fresh{},dense{},query_only{},undersized_order{};
+    bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
     std::shared_ptr<MemoryGatewayV1> gateway;
     // Read-only after startup. Bind the writer to the same verified prefix.
     std::vector<MemoryRouteFactV1> prefix;
@@ -170,9 +170,15 @@ public:
   [[nodiscard]] std::size_t completed_commands() const noexcept {
     return session_ && !session_->running ? 0 : completed_.load(std::memory_order_acquire);
   }
+  // All unconfirmed facts, including the immutable recovery suffix. May
+  // exceed the live queue capacity. Use queued() to compute physical room.
   [[nodiscard]] std::size_t pending() const noexcept {
     if (!session_) return results_.pending();
     return session_->running ? session_->backlog.pending() : 0;
+  }
+  [[nodiscard]] std::size_t queued() const noexcept {
+    if (!session_) return results_.pending();
+    return session_->running ? session_->backlog.queue_.pending() : 0;
   }
   // Replay slots still usable in this generation, bounded by the remaining
   // global quote range. Does not grant permission to send or resume.
@@ -263,9 +269,8 @@ private:
     return session_ && session_->running && !on_owner_thread() &&
            session_->backlog.bind_consumer();
   }
-  [[nodiscard]] const MemoryRouteFactV1* sidecar_front(std::size_t offset=0) noexcept {
-    return session_ ? session_->backlog.peek(offset) : nullptr;
-  }
+  [[nodiscard]] const MemoryRouteFactV1* sidecar_front(
+      std::size_t offset,MemoryRouteFactV1& recovered) noexcept;
   [[nodiscard]] bool acknowledge(std::uint64_t sequence) noexcept {
     return session_ && session_->backlog.acknowledge(sequence);
   }
