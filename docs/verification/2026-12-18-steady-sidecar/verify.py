@@ -26,15 +26,23 @@ def recovery(m, rows):
         return None
     if m.mode == 'burst':
         event = rows[12000:16000]
-        end = event[-1].done_ns
+        start, end = rows[11999].done_ns, event[-1].done_ns
     else:
-        end = m.pause_end_ns
-        event = [r for r in rows if m.pause_begin_ns <= r.done_ns <= end]
+        start, end = m.pause_begin_ns, m.pause_end_ns
+        event = [r for r in rows if start <= r.start_ns and r.done_ns <= end]
+        if not event:
+            return dict(status='no_event_sample', event_attempts=0)
+        frozen = event[0].delivered
+        assert 24000 <= frozen < 24032 and all(r.delivered == frozen for r in event)
     # Last sample before release and first subsequent sample at or below low.
-    if not event:
-        return dict(status='no_event_sample')
     base = event[-1]
+    before = rows[event[0].tick-2].accepted if event[0].tick>1 else 0
+    seconds = (end-start)/1e9
+    assert seconds > 0
     result = dict(end_ns=end, baseline_tick=base.tick, pending=base.pending,
+                  event_attempts=len(event), event_attempts_per_s=len(event)/seconds,
+                  event_accepted_per_s=(base.accepted-before)/seconds,
+                  event_max_lag_ns=max(r.start_ns-r.due_ns for r in event),
                   max_pending=max(r.pending for r in event))
     if base.pending <= m.low:
         return dict(result, status='never_above_low' if result['max_pending'] <= m.low else 'already_low')
@@ -65,7 +73,7 @@ def verify(path):
         assert m.mode in ('normal','burst') and m.pause_begin_ns == m.pause_end_ns == 0
     accepted = []
     due = done = ack = 0
-    rejected = resumed = frozen = None
+    rejected = resumed = None
     for i,r in enumerate(rows, 1):
         if i > 1:
             due += 12500 if m.mode == 'burst' and 12001 <= i <= 16000 else m.interval_ns
@@ -83,10 +91,6 @@ def verify(path):
                 resumed = r.done_ns
         elif rejected is None:
             rejected = r.start_ns
-        if m.pause_begin_ns and m.pause_begin_ns <= r.start_ns <= r.done_ns <= m.pause_end_ns:
-            if frozen is None:
-                frozen = r.delivered
-            assert 24000 <= frozen == r.delivered < 24032, i
         assert r.oldest_ns == (r.done_ns-accepted[r.delivered//2] if r.pending else 0), i
         done, ack = r.done_ns, r.delivered
     assert m.verified_facts == 2*len(accepted) and m.drained_ns >= accepted[-1]
