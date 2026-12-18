@@ -72,6 +72,7 @@ tests/memory_inner_index_v1_test.cpp
 tests/memory_reports_stall_v1_test.cpp
 tests/memory_reports_v1_test.cpp
 tests/memory_scale_v1_test.cpp
+tests/memory_sidecar_dependencies.cmake
 tests/memory_sidecar_flow_v1_test.cpp
 tests/memory_sidecar_v1_test.cpp
 tests/protected_backlog_v1_test.cpp

@@ -141,7 +141,7 @@ struct MemorySidecarV1::Impl {
   Log data,head;
   // Cold recovery and explicit inspection only. A queue writer tracks the
   // verified position independently of any materialized history.
-  std::vector<Fact> facts;
+  std::shared_ptr<std::vector<Fact>> cache=std::make_shared<std::vector<Fact>>();
   Word written{};
   runtime::JournalCrc32V1 prefix;
   Word external{2};
@@ -187,6 +187,8 @@ struct MemorySidecarV1::Impl {
   // A diagnostic read after a queue append must reconstruct exactly the
   // existing writer position, never replace it with a different valid cut.
   bool replay(bool opening) {
+    if (!cache) cache=std::make_shared<std::vector<Fact>>();
+    auto& facts=*cache;
     const auto id=binding();
     const auto header=frame(data_magic,id),anchor=frame(head_magic,id);
     if (!facts.empty() || !data.matches(0,header) || !head.matches(0,anchor)) return false;
@@ -244,7 +246,7 @@ bool MemorySidecarV1::healthy() const noexcept {
 std::span<const Fact> MemorySidecarV1::facts() const noexcept {
   if (!healthy()) return {};
   auto& s=*impl_;
-  if (s.facts.size()!=s.written) {
+  if (!s.cache || s.cache->size()!=s.written) {
     s.ready=false;
     try {
       s.ready=s.replay(false);
@@ -256,7 +258,7 @@ std::span<const Fact> MemorySidecarV1::facts() const noexcept {
       return {};
     }
   }
-  return s.facts;
+  return *s.cache;
 }
 bool MemorySidecarV1::append(const Fact& fact) noexcept {
   // After joining, only the bound queue may advance this writer's prefix.
@@ -298,8 +300,12 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
         !s.head.matches(offset,markers) || !s.head.current() || !s.data.current()) return false;
     // Direct append constructs a cold prefix for reconciliation. Once a
     // queue is bound there is no need to retain or grow a second ledger.
-    if (s.bound_failure) std::vector<Fact>{}.swap(s.facts);
-    else s.facts.insert(s.facts.end(),facts.begin(),facts.end());
+    if (s.bound_failure) s.cache.reset();
+    else {
+      // Direct cold appends must leave a previously verified snapshot intact.
+      if (s.cache.use_count()!=1) s.cache=std::make_shared<std::vector<Fact>>(*s.cache);
+      s.cache->insert(s.cache->end(),facts.begin(),facts.end());
+    }
     s.written=delivery;
     s.external=external;
     s.ready=true;
@@ -313,7 +319,7 @@ MemoryRecoveryV1 MemorySidecarV1::restore_owner(InMemoryExecutionV1& owner,
   if (!owner.on_owner_thread() || !healthy() || impl_->bound_failure)
     return Recovery::Unavailable;
   if (owner.protected_scope()!=impl_->scope) return Recovery::ScopeMismatch;
-  return owner.recover(counter,impl_->facts,barrier,last_quote_sequence);
+  return owner.recover(counter,impl_->cache,barrier,last_quote_sequence);
 }
 
 MemorySidecarStepV1 MemorySidecarV1::consume_one(InMemoryExecutionV1& owner) noexcept {
@@ -335,7 +341,7 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
   const bool joining=!impl_ || impl_->bound_failure!=signal;
   if (joining && !owner.pending()) {
     if (!impl_ || impl_->bound_failure || owner.protected_scope()!=impl_->scope ||
-        !owner.matches_prefix(impl_->facts) || !healthy() || !owner.bind_sidecar())
+        !owner.matches_prefix(*impl_->cache) || !healthy() || !owner.bind_sidecar())
       return Step::Unavailable;
     if (owner.sidecar_failed()) return Step::Failed;
     impl_->bound_failure=signal;
@@ -359,7 +365,7 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
   if (!impl_ || owner.sidecar_failed() || owner.protected_scope()!=impl_->scope ||
       owner.delivered()!=impl_->written) return fail();
   if (!impl_->bound_failure) {
-    if (!owner.matches_prefix(impl_->facts)) return fail();
+    if (!owner.matches_prefix(*impl_->cache)) return fail();
     impl_->bound_failure=signal;
   }
   if (impl_->bound_failure!=signal) return fail();

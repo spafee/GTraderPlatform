@@ -31,13 +31,16 @@ struct AllocationPause {
 struct RestoreAllocations {
   std::size_t bytes{},calls{},fail_at{};
   AllocationPause* before_failure{};
+  std::size_t watched_bytes{},matches{};
 };
 thread_local RestoreAllocations* probe{};
+thread_local const void* retained_slots{};
 }
 
 void* operator new(std::size_t bytes) {
   if (probe) {
     probe->bytes+=bytes;
+    if (bytes==probe->watched_bytes) ++probe->matches;
     if (++probe->calls==probe->fail_at) {
       if (auto* pause=probe->before_failure) {
         pause->reached.release();
@@ -49,8 +52,11 @@ void* operator new(std::size_t bytes) {
   if (auto* result=std::malloc(bytes ? bytes : 1)) return result;
   throw std::bad_alloc();
 }
-[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
-[[gnu::noinline]] void operator delete(void* p,std::size_t) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void* p) noexcept {
+  if (p==retained_slots) retained_slots=nullptr;
+  std::free(p);
+}
+[[gnu::noinline]] void operator delete(void* p,std::size_t) noexcept { ::operator delete(p); }
 
 namespace {
 using namespace gtrader;
@@ -1063,6 +1069,23 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
     CounterRecoveryV1 restored(restart.control);
     {
       MemorySidecarV1 full(path,scope,Mode::RecoverExisting);
+      // A fully synchronized log cannot certify the settlement cut, original
+      // report coverage or the exclusive right to send.
+      for (int missing=0; missing<4; ++missing) {
+        Fixture other;
+        prepare(other);
+        other.control.minimum_local_delivery=full.facts().size();
+        if (missing==0) other.control.unsettled_adjustments.reset();
+        if (missing==1) other.control.missing_originals.reset();
+        if (missing==2) other.control.old_sender_isolated=false;
+        if (missing==3) other.snapshot.ends[0].complete=false;
+        CounterSendFenceV1 sender(scope,42);
+        SimulatedCounterV1 venue(scope,12,64,512);
+        CounterRecoveryV1 blocked(other.control,sender);
+        auto fresh=other.session();
+        assert(blocked.restore(fresh,other.snapshot,&full,&venue)==Recovery::Incomplete);
+        assert(!blocked.receiver_permit() && !fresh.healthy() && venue.facts().empty());
+      }
       assert(restored.restore(again,restart.snapshot,&full)==Recovery::Ready);
       assert(!again.pending() && again.position_lots()==5 && again.reserved_lots()==3);
       Fixture changed;
@@ -1236,6 +1259,38 @@ void an_unresolved_attempt_cannot_fall_back_to_an_empty_start() {
   std::filesystem::remove_all(directory);
   Fact out{};
   assert(next.try_route(f.quote(5),109,out)!=Status::HandedOff && out==Fact{});
+}
+
+void zero_cash_and_free_trading_require_explicit_terms() {
+  for (int missing=0; missing<3; ++missing) {
+    Fixture f;
+    f.control.order_count=f.control.request_count=f.control.trade_count=0;
+    f.requests.clear();
+    f.snapshot.orders.clear();
+    f.snapshot.trades.clear();
+    f.snapshot.position=CounterPositionV1{};
+    f.snapshot.funds=CounterFundsV1{};
+    f.control.opening_balance=0;
+    f.control.fee_per_lot=0;
+    if (missing==1) f.control.opening_balance={};
+    if (missing==2) f.control.fee_per_lot={};
+    auto owner=f.session();
+    CounterSendFenceV1 sender(scope,42);
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterRecoveryV1 claim(f.control,sender);
+    const auto result=claim.restore(owner,f.snapshot,nullptr,&venue);
+    Fact out{};
+    if (missing) {
+      assert(result==Recovery::Incomplete && !owner.healthy() && !claim.receiver_permit());
+      assert(!claim.account_cut(f.snapshot.account));
+    } else {
+      assert(result==Recovery::Ready && claim.receiver_permit());
+      assert(claim.account_cut(f.snapshot.account)->cash_only_order_limit==0);
+      assert(owner.try_route(f.quote(5),109,out)==Status::RiskRejected);
+      assert(owner.retire_gateway());
+    }
+    assert(out==Fact{} && venue.facts().empty() && !owner.pending());
+  }
 }
 
 void empty_queries_cannot_reset_the_quote_or_skip_funds() {
@@ -1851,11 +1906,12 @@ void replay_dispute_during_binding_stays_with_its_source_until_retry() {
     auto changed=f.snapshot.trades.front();
     ++changed.lots;
     AllocationPause pause;
+    SimulatedCounterV1 two(scope,12,64,512);
+    const auto competing=one.facts().front();
     std::thread binding([&] {
       Fixture b;
       advance(b);
       auto next=b.session();
-      SimulatedCounterV1 two(scope,12,64,512);
       CounterRecoveryV1 successor(b.control,sender);
       RestoreAllocations allocations{0,0,last,&pause};
       probe=&allocations;
@@ -1872,11 +1928,13 @@ void replay_dispute_during_binding_stays_with_its_source_until_retry() {
     });
     if (fail) {
       assert(pause.reached.try_acquire_for(std::chrono::seconds(5)));
+      assert(!two.record(scope,competing));
       assert(claim.replay_fill(first,f.control.account,changed)==Status::Unavailable);
       pause.resume.release();
     }
     binding.join();
     if (!fail) continue;
+    assert(two.record(scope,competing) && two.facts().size()==1);
     // Rollback reopens the retired channel. A retried conflict must survive
     // both a later exact duplicate and another application for the same term.
     assert(claim.replay_fill(first,f.control.account,changed)==Status::ReconcileRequired);
@@ -2055,6 +2113,73 @@ void previously_verified_local_evidence_cannot_disappear() {
         if (i==1) row.event_id=888;
         assert(other.append(row));
       }
+    });
+    writer.join();
+  }
+  // A private stream with no replacement gateway must not retain the
+  // complete venue reservation to check the first two delivered records.
+  {
+    Fixture a;
+    auto next=a.session();
+    {
+      SimulatedCounterV1 venue(scope,12,64,8192);
+      MemorySidecarV1 original(path/"original",scope,Mode::RecoverExisting);
+      MemorySidecarV1 log(path/"private",scope,Mode::CreateNew);
+      for (const auto& fact:original.facts()) assert(log.append(fact));
+      assert(log.facts().size()==2);
+      for (auto fact:log.facts()) {
+        fact.delivery_sequence=0;
+        assert(venue.record(scope,fact));
+      }
+      const auto& order=venue.orders().front();
+      const auto& plan=order.submit.plan;
+      constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
+      const std::array rows{CounterOrderQueryV1{plan.order_id,plan.side,plan.limit_price_ticks,
+          plan.lots,order.filled,plan.lots-order.filled,State::Working}};
+      assert(venue.fence_and_close({1,2,2,static_cast<std::int64_t>(order.filled),account},rows));
+      assert(log.restore_owner(next,venue,104)==Recovery::Ready);
+      retained_slots=venue.facts().data();
+      assert(retained_slots);
+      auto later=log.facts().back();
+      ++later.delivery_sequence;
+      ++later.source_sequence;
+      later.event_id=901;
+      ++later.execution_id;
+      assert(log.append(later) && log.facts().size()==3);
+    }
+    assert(!retained_slots);
+    std::thread bind([&] {
+      MemorySidecarV1 writer(path/"original",scope,Mode::RecoverExisting);
+      assert(writer.consume_one(next)==MemorySidecarStepV1::Empty);
+    });
+    bind.join();
+  }
+  // Neither the two confirmed records nor the temporary counter's complete
+  // reservation (four events per order plus three fills) needs a second array.
+  for (const auto count:{2u,11u}) {
+    Fixture a;
+    auto next=a.session();
+    CounterSendFenceV1 guard(scope,42);
+    {
+      SimulatedCounterV1 venue(scope,12,64,512);
+      const auto slots=venue.facts().data();
+      CounterRecoveryV1 attempt(a.control,guard);
+      MemorySidecarV1 log(path/"original",scope,Mode::RecoverExisting);
+      RestoreAllocations usage{};
+      usage.watched_bytes=count*sizeof(Fact);
+      probe=&usage;
+      const auto result=attempt.restore(next,a.snapshot,&log,&venue);
+      probe=nullptr;
+      assert(result==Recovery::Ready && usage.calls && !usage.matches);
+      assert(venue.facts().data()==slots && venue.facts().size()==6);
+      assert(next.retire_gateway());
+    }
+    // The source is gone. Equal length and equal balances cannot excuse
+    // substitution of a single report ID when the writer first joins.
+    std::thread writer([&] {
+      MemorySidecarV1 changed(path/"substitute",scope,Mode::RecoverExisting);
+      assert(changed.healthy() && changed.consume_one(next)==MemorySidecarStepV1::Failed);
+      assert(next.delivered()==2 && next.pending()==4 && next.sidecar_failed());
     });
     writer.join();
   }
@@ -2454,6 +2579,7 @@ int main(int argc,char** argv) {
   verified_account_cut_is_historical_and_scoped();
   insufficient_evidence_never_opens_admission();
   an_unresolved_attempt_cannot_fall_back_to_an_empty_start();
+  zero_cash_and_free_trading_require_explicit_terms();
   empty_queries_cannot_reset_the_quote_or_skip_funds();
   a_recovered_account_must_match_the_pinned_currency_and_rules();
   detail_matches_each_open_trade_and_cost();

@@ -130,8 +130,11 @@ class InMemoryExecutionV1 {
     std::atomic<bool> running{};
     bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
     std::shared_ptr<MemoryGatewayV1> gateway;
-    // Read-only after startup. Bind the writer to the same verified prefix.
-    std::vector<MemoryRouteFactV1> prefix;
+    // The verified prefix is immutable even if the original receiver exits.
+    // A gateway uses implicit delivery numbers. Otherwise retain only the
+    // verified local records with their original delivery numbers.
+    std::shared_ptr<const std::vector<MemoryRouteFactV1>> prefix;
+    std::size_t prefix_size{};
     std::optional<MemoryRouteFactV1> first_anomaly;
     Session(MemoryScopeV1 scope,strategy_sim::StrategyIntentConfigV1 strategy,
             std::uint64_t maximum,std::uint64_t initial_event,
@@ -209,7 +212,7 @@ private:
   friend class CounterRecoveryV1;
   friend class CounterSendFenceV1;
   [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(
-      SimulatedCounterV1& venue,const SimulatedCounterV1* claimed,
+      SimulatedCounterV1& venue,bool claimed,
       std::shared_ptr<const CounterStrategyDirectoryV1>,std::vector<std::uint64_t> references={},
       std::shared_ptr<const CounterParentAllocationV1> parents={});
   [[nodiscard]] std::uint64_t session_id() const noexcept {
@@ -219,7 +222,7 @@ private:
   // Cold only. Inputs come from an independently fenced simulated counter
   // and the verified local sidecar prefix. No recovered request is sent.
   [[nodiscard]] MemoryRecoveryV1 recover(SimulatedCounterV1& counter,
-      std::span<const MemoryRouteFactV1> prefix,std::uint64_t quote_barrier_ns,
+      std::shared_ptr<const std::vector<MemoryRouteFactV1>> verified,std::uint64_t quote_barrier_ns,
       std::uint64_t last_quote_sequence) noexcept;
 public:
   // Cold, exclusive binding of an unused owner and a distinct empty venue.

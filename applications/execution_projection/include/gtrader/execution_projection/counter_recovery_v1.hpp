@@ -212,7 +212,9 @@ struct CounterAuthorityV1 {
     bool previous_reports_closed{};
   };
   std::optional<ReceiverRestart> receiver_restart;
-  std::uint64_t max_lots{},opening_balance{},margin_per_lot{},fee_per_lot{};
+  std::uint64_t max_lots{},margin_per_lot{};
+  // Missing settlement terms do not authorize an empty balance or a fee waiver.
+  std::optional<std::uint64_t> opening_balance,fee_per_lot;
 private:
   friend class CounterRecoveryV1;
   std::atomic_flag claimed_{};
