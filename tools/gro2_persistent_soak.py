@@ -845,6 +845,51 @@ def nearest_rank(values: list[int], quantile: float) -> int:
     return ordered[index]
 
 
+def tiered_diagnostics(seconds: int, paced_ns: list[int], busy_ns: list[int]) -> dict:
+    """Compare complete matched G2W5 runs at 20/s and 100/s after capture.
+
+    The caller verifies source, clock origin, rate, format and storage checks.
+    This never replaces the lab's original offer-window verdict.
+    """
+    if type(seconds) is not int or seconds not in (30, 300):
+        raise ValueError("expected a 30s or 300s paced trial")
+    n = seconds * 20
+    for times, interval in ((paced_ns, 50_000_000), (busy_ns, 10_000_000)):
+        if len(times) != n or any(type(end) is not int or end <= i * interval or
+                                  (i and end <= times[i-1]) for i, end in enumerate(times)):
+            raise ValueError("incomplete or inconsistent tiered timings")
+
+    minimum = None
+    # Count every complete millisecond-stepped second from time zero to
+    # the final completion, including the tail after input stops. A new
+    # minimum can only start at zero or just after a completion leaves.
+    if all(end > (i+1)*10_000_000 for i, end in enumerate(busy_ns[:-1])):
+        ms = [end // 1_000_000 for end in busy_ns]
+        minimum = min(bisect_left(ms, start+1000) - bisect_left(ms, start)
+                      for start in [0] + [t+1 for t in ms if t+1001 <= ms[-1]])
+
+    interval = 50_000_000
+    response = [end - i*interval for i, end in enumerate(paced_ns)]
+    p99 = nearest_rank(response, .99)
+    # At the first missed next release, outstanding work starts accumulating.
+    # A recovered interval ends at the first completion back within budget.
+    episodes = recovered = 0
+    start = None
+    for i, delay in enumerate(response):
+        if delay > interval:
+            if start is None:
+                start = (i+1)*interval
+                episodes += 1
+        elif start is not None:
+            recovered = max(recovered, paced_ns[i] - start)
+            start = None
+    return dict(capacity_min_1s=minimum, capacity_met=None if minimum is None else minimum >= 20,
+                response_p99_ns=p99, response_max_ns=max(response), p99_within_interval=p99 <= interval,
+                over_interval=sum(t > interval for t in response), overdue_episodes=episodes,
+                max_recovered_ns=recovered, open_overdue_since_ns=start,
+                outstanding_at_deadline=n-bisect_left(paced_ns, n*interval))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)

@@ -15,6 +15,54 @@ import gro2_quorum_lab
 
 
 class OfferWindowTest(unittest.TestCase):
+    def test_tiered_distinguishes_pacing_from_capacity(self):
+        # Every response arrives before the next offer, yet a 1ms shift
+        # can put only 19 finishes inside a paced second.
+        paced = [50*i + 10 + (i == 20) for i in range(600)]
+        self.assertEqual(gro2_persistent_soak.completion_windows(paced, 30)["rolling_min_1s"], 19)
+        busy = [(i+1)*25_000_000 for i in range(600)]
+        result = gro2_persistent_soak.tiered_diagnostics(30, [v*10**6 for v in paced], busy)
+        self.assertTrue(result["capacity_met"] and result["p99_within_interval"])
+        self.assertEqual(result["capacity_min_1s"], 39)  # First second excludes 1000ms.
+        self.assertEqual(result["overdue_episodes"], 0)
+        self.assertEqual(result["outstanding_at_deadline"], 0)
+        # A stall in the drain after the 6s offer period is still part of
+        # the continuously busy interval. Never hide it in the early prefix.
+        stalled = [v + (1_050_000_000 if i >= 400 else 0) for i, v in enumerate(busy)]
+        result = gro2_persistent_soak.tiered_diagnostics(30, [v*10**6 for v in paced], stalled)
+        self.assertEqual(result["capacity_min_1s"], 0)
+        self.assertFalse(result["capacity_met"])
+
+    def test_tiered_late_final_completion_and_recovery(self):
+        paced = [(50*i+10)*10**6 for i in range(600)]
+        paced[0:3] = [90_000_000, 105_000_000, 143_000_000]
+        paced[-1] = 30_000_000_000
+        busy = [(i+1)*25_000_000 for i in range(600)]
+        result = gro2_persistent_soak.tiered_diagnostics(30, paced, busy)
+        self.assertTrue(result["p99_within_interval"])
+        self.assertEqual(result["max_recovered_ns"], 93_000_000)
+        self.assertEqual(result["overdue_episodes"], 1)
+        self.assertEqual(result["outstanding_at_deadline"], 1)
+        paced[-1] += 1
+        result = gro2_persistent_soak.tiered_diagnostics(30, paced, busy)
+        self.assertEqual(result["open_overdue_since_ns"], 30_000_000_000)
+        self.assertEqual(result["overdue_episodes"], 2)
+        self.assertEqual(result["max_recovered_ns"], 93_000_000)
+
+    def test_tiered_rejects_incomplete_or_idle_capacity_evidence(self):
+        observe = gro2_persistent_soak.tiered_diagnostics
+        paced = [(50*i+65)*10**6 for i in range(600)]
+        busy = [(i+1)*25_000_000 for i in range(600)]
+        for left, right in ((paced[:-1], busy), (paced, busy[:-1]), (paced[::-1], busy),
+                            (paced, [True] + busy[1:]), ([1, 2] + paced[2:], busy)):
+            with self.assertRaises(ValueError):
+                observe(30, left, right)
+        busy[0] = 9_000_000
+        result = observe(30, paced, busy)
+        self.assertIsNone(result["capacity_met"])
+        self.assertFalse(result["p99_within_interval"])
+        self.assertEqual(result["open_overdue_since_ns"], 50_000_000)
+
     def test_serial_clock_separates_previous_work_from_late_starts(self):
         rows = [
             dict(completed_pairs=1, scheduled_ns=0, started_ns=105, completed_ns=70_000_101,
