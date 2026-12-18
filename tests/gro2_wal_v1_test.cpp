@@ -18,8 +18,10 @@
 #include <iterator>
 #include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #include <poll.h>
 #if defined(__linux__)
 #include <sys/inotify.h>
@@ -30,6 +32,10 @@
 #include <unistd.h>
 
 using namespace gtrader::ems;
+
+namespace gtrader::ems::detail {
+extern thread_local std::span<std::uint8_t> gro2_process_block_v1;
+}
 
 namespace {
 // Only armed around one offline seal. Index zero means no injected error.
@@ -52,6 +58,7 @@ struct ArchiveReadProbe {
   std::optional<std::uint64_t> error_offset{};
   std::size_t largest_request{};
   std::optional<std::uint64_t> corrupt_offset{};
+  const void* largest_buffer{};
 };
 thread_local std::optional<ArchiveReadProbe> archive_reads;
 struct HistoryMutationProbe {
@@ -163,7 +170,10 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
   const bool identified=(archive_reads || change_history) && ::fstat(descriptor,&file)==0;
   auto* const probe=identified && archive_reads && file.st_dev==archive_reads->device &&
       file.st_ino==archive_reads->inode ? &*archive_reads : nullptr;
-  if (probe) probe->largest_request=std::max(probe->largest_request,size);
+  if (probe && size>=probe->largest_request) {
+    probe->largest_request=size;
+    probe->largest_buffer=buffer;
+  }
   if (probe && probe->interrupt_next) {
     probe->interrupt_next=false;
     ++probe->interrupts;
@@ -1918,10 +1928,11 @@ void verify_storage_witness(const std::filesystem::path& directory,
            calls==1 && !wal.healthy() && !manifest.latest());
   }
 
-  constexpr auto block=64*Gro2FrameV1{}.size();
+  constexpr auto thread_block=64*Gro2FrameV1{}.size();
   // Damage only the bytes returned by pread. The inode, timestamps and
   // retained image remain intact, so only a fresh comparison can catch it.
-  const auto check_history=[&](Gro2WalV1& wal,const Gro2RecordV1& record,std::size_t length) {
+  const auto check_history=[&](Gro2WalV1& wal,const Gro2RecordV1& record,
+                               std::size_t length,std::size_t block) {
     assert(length>block+1);
     auto& probe=*archive_reads;
     auto sentinel=record;
@@ -1995,6 +2006,7 @@ void verify_storage_witness(const std::filesystem::path& directory,
         [&](const auto& cut) { return store.retain(cut); }};
     assert(manifest.bind_writer(writer,store));
     Gro2WalV1 wal(std::move(writer));
+    std::vector<std::uint8_t> workspace(512*Gro2FrameV1{}.size());
     for (const auto& path:{source,binding->snapshot.archive.path/"0.gro2"}) {
       struct stat info{};
       assert(::stat(path.c_str(),&info)==0);
@@ -2004,8 +2016,20 @@ void verify_storage_witness(const std::filesystem::path& directory,
       archive_reads->interrupt_next=true;
       assert(wal.healthy() && archive_reads->interrupts==1 &&
              archive_reads->bytes==length && archive_reads->calls>128);
-      assert(archive_reads->largest_request<=64*Gro2FrameV1{}.size());
-      check_history(wal,record,length);
+      assert(archive_reads->largest_request<=thread_block);
+      check_history(wal,record,length,thread_block);
+      // The storage child reuses one block for both files. A bad byte in
+      // either read must still be compared against the independent image.
+      {
+        struct RestoreBlock {
+          std::span<std::uint8_t> prior;
+          ~RestoreBlock() { detail::gro2_process_block_v1=prior; }
+        } restore{std::exchange(detail::gro2_process_block_v1,std::span{workspace})};
+        archive_reads=ArchiveReadProbe{info.st_dev,info.st_ino,0};
+        check_history(wal,record,length,workspace.size());
+        assert(archive_reads->largest_request==workspace.size() &&
+               archive_reads->largest_buffer==workspace.data());
+      }
       archive_reads.reset();
       assert(manifest.witness_matches(first->initial) && wal.healthy());
     }
@@ -2052,9 +2076,9 @@ void verify_storage_witness(const std::filesystem::path& directory,
         archive_reads->bytes=0;
         assert(wal->read_plan(expected.fields[0],observed)==Gro2PlanStatusV1::Ready &&
                observed.fields==expected.fields && archive_reads->bytes==length &&
-               archive_reads->interrupts==1 && archive_reads->largest_request<=block);
+               archive_reads->interrupts==1 && archive_reads->largest_request<=thread_block);
       }
-      check_history(*wal,plan((1-generation)*capacity),length);
+      check_history(*wal,plan((1-generation)*capacity),length,thread_block);
       archive_reads.reset();
     }
     const auto empty=store->latest();

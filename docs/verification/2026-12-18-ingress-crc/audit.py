@@ -14,6 +14,7 @@ from timing import checks, missed_windows, quantiles, soak
 
 REVISION = "16db4e9d6d029bff19bbaa19617a39b51c2c90a0"
 SCOPED_FULL = "9fcfda1001839c9b118a6d62da695c4fc1d322a3"
+BLOCK_READS = "cb9482d06482c97c4806388d7b909de772e27b42"
 RUNS = {"gate": (20, [30, 300]), "saturated": (100, [6, 60]), "full": (20, [30, 300])}
 RANGES = [(1, 256), (2049, 2304), (4097, 4352), (5889, 6000)]
 
@@ -127,9 +128,9 @@ def read_run(root, label, revision=REVISION, *, scale=None):
             if tiered:
                 checks.check_pair(r, i, revision, revision)
             else:
-                # Only the measured current-segment revision combines four
-                # adjacent Plan reads. Rotation still adds 21 comparisons.
-                saved = 4 if revision == SCOPED_FULL else 0
+                # Both revisions combine four adjacent Plan reads. Only
+                # the read granularity differs. Rotation adds 21 comparisons.
+                saved = 4 if revision in (SCOPED_FULL, BLOCK_READS) else 0
                 scans = 21 * (1 + rotate) - saved
                 assert r["gro2_archive_compare_bytes"] == scans * t["packed_bytes_per_copy"]
                 if not rotate:
