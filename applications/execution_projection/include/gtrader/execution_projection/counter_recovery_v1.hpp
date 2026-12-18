@@ -256,6 +256,9 @@ public:
   [[nodiscard]] MemoryReceiverPermitV1 receiver_permit() const noexcept {
     return ready_.load() ? permit_ : MemoryReceiverPermitV1{};
   }
+  // Only for trades claimed at or below the verified cut. Unavailable does
+  // not acknowledge a dispute. Retain the input and retry with the owner
+  // responsible after the handoff. Exact duplicates add no new evidence.
   [[nodiscard]] InMemoryExecutionStatusV1 replay_fill(InMemoryExecutionV1& owner,
       const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
   // Read-only after successful recovery. Valid for this object's lifetime,

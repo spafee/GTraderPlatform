@@ -719,7 +719,17 @@ InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& ow
   if (fact) return owner.try_report(owner.session_->scope,*fact);
   // This entry point is only for a purported replay at or below the
   // closed cut. A new execution above the cut uses the live report path.
-  if (owner.session_->gateway) owner.session_->gateway->disputed.store(true);
+  if (auto* link=owner.session_->gateway.get()) {
+    // Only this owner can retire an active sender. Once retired, recording
+    // new evidence must exclude both a final report and a cold handoff.
+    using Turn=MemoryGatewayV1::Turn;
+    auto turn=Turn::Retired;
+    const bool retired=link->turn.compare_exchange_strong(turn,Turn::FinalReport);
+    if (!retired && (turn==Turn::Closed || turn==Turn::FinalReport))
+      return Status::Unavailable;
+    link->disputed.store(true);
+    if (retired) link->turn.store(Turn::Retired);
+  }
   owner.session_->isolated=true;
   return Status::ReconcileRequired;
 }

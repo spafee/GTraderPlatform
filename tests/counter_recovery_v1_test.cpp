@@ -24,8 +24,12 @@
 #include <vector>
 
 namespace {
+struct AllocationPause {
+  std::binary_semaphore reached{0},resume{0};
+};
 struct RestoreAllocations {
   std::size_t bytes{},calls{},fail_at{};
+  AllocationPause* before_failure{};
 };
 thread_local RestoreAllocations* probe{};
 }
@@ -33,7 +37,13 @@ thread_local RestoreAllocations* probe{};
 void* operator new(std::size_t bytes) {
   if (probe) {
     probe->bytes+=bytes;
-    if (++probe->calls==probe->fail_at) throw std::bad_alloc();
+    if (++probe->calls==probe->fail_at) {
+      if (auto* pause=probe->before_failure) {
+        pause->reached.release();
+        assert(pause->resume.try_acquire_for(std::chrono::seconds(5)));
+      }
+      throw std::bad_alloc();
+    }
   }
   if (auto* result=std::malloc(bytes ? bytes : 1)) return result;
   throw std::bad_alloc();
@@ -1689,6 +1699,61 @@ void verified_fills_survive_a_failed_endpoint_bind() {
   }
 }
 
+void replay_dispute_during_binding_stays_with_its_source_until_retry() {
+  // Measure the last allocation in a successful bind. On the second pass
+  // stop there after the comparison, while the old channel is still closed.
+  std::size_t last{};
+  for (bool fail:{false,true}) {
+    Fixture f;
+    auto first=f.session();
+    SimulatedCounterV1 one(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,42);
+    CounterRecoveryV1 claim(f.control,sender);
+    assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
+    assert(first.retire_gateway());
+    auto changed=f.snapshot.trades.front();
+    ++changed.lots;
+    AllocationPause pause;
+    std::thread binding([&] {
+      Fixture b;
+      advance(b);
+      auto next=b.session();
+      SimulatedCounterV1 two(scope,12,64,512);
+      CounterRecoveryV1 successor(b.control,sender);
+      RestoreAllocations allocations{0,0,last,&pause};
+      probe=&allocations;
+      const auto result=successor.restore(next,b.snapshot,nullptr,&two);
+      probe=nullptr;
+      if (!fail) {
+        assert(result==Recovery::Ready && successor.receiver_permit());
+        last=allocations.calls;
+        assert(last);
+      } else {
+        assert(result==Recovery::Capacity && !successor.receiver_permit());
+        assert(!next.healthy() && two.facts().empty());
+      }
+    });
+    if (fail) {
+      assert(pause.reached.try_acquire_for(std::chrono::seconds(5)));
+      assert(claim.replay_fill(first,f.control.account,changed)==Status::Unavailable);
+      pause.resume.release();
+    }
+    binding.join();
+    if (!fail) continue;
+    // Rollback reopens the retired channel. A retried conflict must survive
+    // both a later exact duplicate and another application for the same term.
+    assert(claim.replay_fill(first,f.control.account,changed)==Status::ReconcileRequired);
+    assert(claim.replay_fill(first,f.control.account,f.snapshot.trades.front())==Status::Replay);
+    Fixture retry;
+    advance(retry);
+    auto next=retry.session();
+    SimulatedCounterV1 gateway(scope,12,64,512);
+    CounterRecoveryV1 fresh(retry.control,sender);
+    assert(fresh.restore(next,retry.snapshot,nullptr,&gateway)==Recovery::StateMismatch);
+    assert(!fresh.receiver_permit() && !next.healthy() && gateway.facts().empty());
+  }
+}
+
 void retain_late_fills_and_external_identity_until_handoff() {
   Fixture f;
   auto first=f.session();
@@ -1768,6 +1833,16 @@ void retain_late_fills_and_external_identity_until_handoff() {
   granted.release();
   receiver.join();
   assert(first.try_report(scope,fill)==Status::ReportApplied && first.position_lots()==6);
+  // An already published fill can still drain, but the closed generation
+  // can no longer acknowledge a new dispute on behalf of its successor.
+  auto changed=f.snapshot.trades.front();
+  assert(claim.replay_fill(first,f.control.account,changed)==Status::Replay);
+  ++changed.lots;
+  assert(claim.replay_fill(first,f.control.account,changed)==Status::Unavailable);
+  assert(successor.replay_fill(next,b.control.account,changed)==Status::ReconcileRequired);
+  Fact out{};
+  assert(next.try_route(b.quote(5),109,out)==Status::ReconcileRequired && out==Fact{});
+  assert(next.position_lots()==6 && next.reserved_lots()==2);
 }
 
 void settled_cancellation_and_extended_keys_survive_relogin() {
@@ -2256,6 +2331,7 @@ int main(int argc,char** argv) {
   every_handoff_covers_the_previous_outbound_requests();
   a_silent_quote_also_advances_the_handoff_barrier();
   verified_fills_survive_a_failed_endpoint_bind();
+  replay_dispute_during_binding_stays_with_its_source_until_retry();
   retain_late_fills_and_external_identity_until_handoff();
   settled_cancellation_and_extended_keys_survive_relogin();
   short_ids_cannot_hide_a_change_in_the_issued_trade_rule();
