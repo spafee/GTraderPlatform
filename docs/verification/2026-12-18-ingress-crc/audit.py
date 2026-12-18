@@ -79,9 +79,16 @@ def calculate(samples, rate, seconds):
                 quantiles_ns={k: quantiles(v) for k, v in clocks.items()}, medians_ns=segments)
 
 
-def read_run(root, label, revision=REVISION):
+def read_run(root, label, revision=REVISION, *, scale=None):
     rate, durations = RUNS[label]
     tiered = label != "full"
+    history = 41527
+    if scale is not None:
+        # Only the dedicated short full-history series varies this input.
+        prefix, history = scale
+        assert label == "full" and prefix in ("old", "new")
+        assert history in (256, 4096, 32768, 41527)
+        label, durations = f"{prefix}-{history}", [6, 12]
     folder = root / label / "soak"
     report = json.loads((folder / "persistent-soak-report.json").read_text())
     assert report["require_on_time"] is True and report["require_rolling_pps"] == 20
@@ -93,7 +100,7 @@ def read_run(root, label, revision=REVISION):
         assert t["dirty_diff_sha256"] == sha256(b"").hexdigest() and t["build_type"] == "Release"
         assert t["history_format"] == ("packed-varied-tiered" if tiered else "packed-varied-quorum")
         assert t["gro2_tiered_enabled"] is tiered and t["gro2_quorum_enabled"] is True
-        assert t["initial_history_pairs"] == 41527 and t["active_segment_frames"] == 4096
+        assert t["initial_history_pairs"] == history and t["active_segment_frames"] == 4096
         assert t["offered_rate_pairs_per_second"] == rate
         raw = (folder / Path(t["raw_samples"]).name).read_bytes()
         rows = [r for r in map(json.loads, raw.splitlines()) if r["type"] == "sample"]
@@ -107,9 +114,9 @@ def read_run(root, label, revision=REVISION):
             assert r["offered_pairs"] == r["completed_pairs"] == i + 1
             assert r["rotations_started"] == r["rotations_finished"] == i // 2048
             assert r["manifest_commits"] == rotate and r["active_segment_frames"] == 4096
-            assert r["archive_segment_frames"] == 83054
+            assert r["archive_segment_frames"] == history * 2
             assert r["packed_history_bytes"] == t["packed_bytes_per_copy"] > 0
-            assert r["logical_route_offset_bytes"] == (41527 + i + 1) * 808
+            assert r["logical_route_offset_bytes"] == (history + i + 1) * 808
             assert r["gro2_durable_syncs"] == 2 and r["gro2_write_measurement_errors"] == 0
             assert r["gro2_bytes_written"] == r["gro2_file_growth_bytes"] == 808
             soak.validate_process_metrics(r, True)
@@ -118,12 +125,14 @@ def read_run(root, label, revision=REVISION):
                                         tiered=tiered, rotations=rotate)
             if tiered:
                 checks.check_pair(r, i, revision, revision)
-            elif i < 2048:
-                # Before rotation, compare 21 complete payloads for every pair.
-                assert r["gro2_archive_compare_bytes"] == 21 * t["packed_bytes_per_copy"]
-                assert r["gro2_archive_bytes_read"] == 21 * (t["packed_bytes_per_copy"] + 408)
-                assert r["gro2_process_requests"] == 20 + 2 * (i == 0)
-                assert r["gro2_quorum_transactions"] == 24 + 2 * (i == 0)
+            else:
+                # The two live handoffs include another 21 complete comparisons.
+                scans = 21 * (1 + rotate)
+                assert r["gro2_archive_compare_bytes"] == scans * t["packed_bytes_per_copy"]
+                if i < 2048:
+                    assert r["gro2_archive_bytes_read"] == scans * (t["packed_bytes_per_copy"] + 408)
+                assert r["gro2_process_requests"] == 20 + 2 * (i == 0) + 5 * rotate
+                assert r["gro2_quorum_transactions"] == 24 + 2 * (i == 0) + 7 * rotate
         totals = {k: sum(r["gro2_" + k] for r in rows) for k in (
             "process_requests", "process_read_bytes", "process_cpu_ns", "quorum_transactions",
             "quorum_ns", "witness_syncs", "audit_payload_bytes")}
