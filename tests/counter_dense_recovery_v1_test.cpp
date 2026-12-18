@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace gtrader;
@@ -589,6 +590,104 @@ void resume_nonempty_receiver(bool enumerate,bool measure=false) {
   std::filesystem::remove_all(path);
 }
 
+// A recovered working order needs six protected slots in addition to the
+// four reconstructed records. Block storage until all six are consumed.
+void restart_at_capacity(std::size_t capacity) {
+  char path[]="/tmp/gtrader-pressure-XXXXXX";
+  assert(::mkdtemp(path));
+  Cut f(true);
+  f.a.max_lots=8;
+  const LeasedCounterConfigV1 config{std::filesystem::path(path)/"receiver",scope,8,55,f.directory()};
+  const auto id=Receiver::provision(config).value();
+  receiver_exit(config,id);
+  f.a.receiver_restart.emplace(CounterAuthorityV1::ReceiverRestart{id.device,id.inode,55,1,52,true});
+  Receiver end(config,id,64,512);
+  InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,capacity,
+      f.strategy,f.reference,MemoryProtectionV1{20241128,4,1,73});
+  CounterSendFenceV1 sender(scope,42);
+  CounterRecoveryV1 claim(f.a,sender);
+  const auto result=claim.restore(owner,f.q,nullptr,nullptr,&end);
+  if (capacity<10) {
+    assert(result==Recovery::Capacity && !claim.recovered_channel() && !claim.receiver_permit());
+    assert(!owner.healthy() && !owner.pending() && !owner.protected_slots());
+    std::filesystem::remove_all(path);
+    return;
+  }
+  assert(result==Recovery::Ready && owner.throttled() && owner.pending()==4 &&
+         owner.protected_slots()==6 && !owner.delivered());
+  const auto& channel=*claim.recovered_channel();
+  const auto file=std::filesystem::path(path)/"facts";
+  struct Stall {
+    std::binary_semaphore reached{0},resume{0};
+    bool first=true;
+    void pause() {
+      reached.release();
+      assert(resume.try_acquire_for(std::chrono::seconds(10)));
+    }
+    void wait() { assert(reached.try_acquire_for(std::chrono::seconds(10))); }
+    static int sync(void* p,int fd) noexcept {
+      auto& stall=*static_cast<Stall*>(p);
+      if (std::exchange(stall.first,false)) stall.pause();
+      return ::fsync(fd);
+    }
+  } stall;
+  using Mode=MemorySidecarOpenModeV1;
+  using Step=MemorySidecarStepV1;
+  std::thread writer([&] {
+    MemorySidecarV1 log(file,scope,Mode::CreateNew,{&stall,nullptr,Stall::sync});
+    assert(log.consume_batch(owner,4)==Step::Stored);
+    assert(log.consume_batch(owner,4)==Step::Stored);
+    stall.pause();
+    assert(log.consume_one(owner)==Step::Stored);
+    stall.pause();
+    assert(log.consume_one(owner)==Step::Stored && log.healthy());
+  });
+  stall.wait();
+  Fact blocked{},cancel{};
+  assert(owner.try_route(f.quote(71),175,blocked,beta)==Status::Backpressure && blocked==Fact{});
+  assert(owner.try_cancel(87,991,cancel)==Status::CancelRequested && owner.protected_slots()==5);
+  std::array<Fact,5> reports{{{0,Kind::Cancelled,cancel.plan,4,4,1100,0,991,4}}};
+  for (Word i=1;i<=4;++i)
+    reports[i]={0,Kind::Fill,cancel.plan,4,4+i,1100+i,0x4631+i,0,1,99};
+  std::thread gateway([&] {
+    assert(end.bind_receiver(claim.receiver_permit()));
+    Fact item{};
+    Word ref{};
+    assert(end.try_receive(channel,2,item,ref)==Dispatch::Applied && item==cancel && ref==second);
+    for (const auto& report:reports) {
+      assert(end.try_report(scope,report)==Dispatch::Applied);
+      assert(end.try_report(scope,report)==Dispatch::Replay);
+    }
+  });
+  gateway.join();
+  for (std::size_t i=0;i<reports.size();++i) {
+    assert(owner.try_report(scope,reports[i])==Status::ReportApplied);
+    assert(owner.try_report(scope,reports[i])==Status::Replay);
+    assert(owner.protected_slots()==4-i && owner.pending()==6+i);
+  }
+  assert(owner.pending()==10 && !owner.delivered() && owner.position_lots()==8 &&
+         owner.reserved_lots()==0 && owner.throttled());
+  assert(owner.try_route(f.quote(71),175,blocked,beta)==Status::Backpressure && blocked==Fact{});
+  stall.resume.release();
+  stall.wait();
+  assert(owner.pending()==2 && owner.throttled());
+  stall.resume.release();
+  stall.wait();
+  assert(owner.pending()==1 && !owner.throttled());
+  stall.resume.release();
+  writer.join();
+  assert(owner.delivered()==10 && !owner.pending() && owner.retire_gateway() && end.revoke(channel));
+  MemorySidecarV1 log(file,scope,Mode::RecoverExisting);
+  assert(log.healthy() && log.facts().size()==10);
+  cancel.delivery_sequence=5;
+  assert(log.facts()[4]==cancel);
+  for (std::size_t i=0;i<reports.size();++i) {
+    reports[i].delivery_sequence=6+i;
+    assert(log.facts()[5+i]==reports[i]);
+  }
+  std::filesystem::remove_all(path);
+}
+
 void protect_reports_after_restart(int scenario) {
   char path[]="/tmp/gtrader-dispute-XXXXXX";
   assert(::mkdtemp(path));
@@ -900,6 +999,9 @@ int main(int argc,char** argv) {
   if (argc!=1) return 2;
   resume_nonempty_receiver(true);
   resume_nonempty_receiver(false);
+  restart_at_capacity(9);
+  restart_at_capacity(10);
+  restart_at_capacity(18); // Enough physical room even for a new order. High water must still win.
   for (int scenario=0;scenario<3;++scenario) protect_reports_after_restart(scenario);
   for (int test=0;test<3;++test) preserve_private_watermarks(test);
   reference_limits_and_layout_identity();
