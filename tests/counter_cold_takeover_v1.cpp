@@ -482,6 +482,7 @@ void strategy_restore(const CounterReferenceRangeV1& numbers) {
   assert(!claim.receiver_permit() && !owner.delivered());
   if (result!=Result::Ready) {
     assert((result==Result::Incomplete || result==Result::StateMismatch) && !owner.healthy());
+    assert(!claim.account_cut(q.account));
     assert(!claim.parent_state(q.account,7001) && !claim.parent_state(q.account,7002));
     for (const auto& o:q.orders) {
       assert(!claim.strategy_for_order(q.account,o.client,o.order_sys_id));
@@ -494,6 +495,10 @@ void strategy_restore(const CounterReferenceRangeV1& numbers) {
     std::cout<<"BLOCKED "<<(result==Result::Incomplete?"INCOMPLETE":"MISMATCH")<<std::endl;
     return;
   }
+  const auto* verified=claim.account_cut(q.account);
+  assert(verified && verified->cut==a.cut && verified->funds.available==q.funds->available &&
+         verified->position.used_margin==q.position->used_margin &&
+         verified->funds.frozen_margin==q.position->frozen_margin);
   if (numbers.pooled) return emit_allocation(f,claim,q,owner);
   const auto emit=[](const CounterStrategyInstanceV1& s) {
     std::cout<<' '<<s.strategy<<' '<<s.instance<<' '<<s.revision<<'\n';

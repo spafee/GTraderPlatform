@@ -591,7 +591,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
       std::max<std::size_t>(1,a.order_count*4+a.trade_count));
   if (local && !model.prefix(counter,local->facts())) return Result::PrefixConflict;
   if (!model.complete(counter,session.initial_event)) return Result::StateMismatch;
-  account_=a.account;
+  cut_={a.account,a.cut,*q.position,*q.funds,*allowance};
   if (a.strategy_directory) {
     std::vector<Allocation::Order> children;
     if (a.parent_allocation) children.reserve(model.routes.size());
@@ -724,9 +724,14 @@ InMemoryExecutionStatusV1 CounterRecoveryV1::replay_fill(InMemoryExecutionV1& ow
   return Status::ReconcileRequired;
 }
 
+const CounterAccountCutV1* CounterRecoveryV1::account_cut(
+    const CounterAccountV1& account) const noexcept {
+  return ready_.load() && account==cut_.account ? &cut_ : nullptr;
+}
+
 const CounterParentAllocationV1::State* CounterRecoveryV1::parent_state(
     const CounterAccountV1& account,Word id) const noexcept {
-  if (!ready_.load() || !projection_ || account!=account_) return nullptr;
+  if (!account_cut(account) || !projection_) return nullptr;
   const auto it=projection_->parents.find(id);
   return it==projection_->parents.end() ? nullptr : &it->second;
 }
@@ -734,7 +739,7 @@ const CounterParentAllocationV1::State* CounterRecoveryV1::parent_state(
 std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_order(
     const CounterAccountV1& account,const CounterClientKeyV1& client,
     const std::string& order_sys_id) const noexcept {
-  if (!ready_.load() || !projection_ || account!=account_) return {};
+  if (!account_cut(account) || !projection_) return {};
   const auto it=assignments_.find(client);
   if (it==assignments_.end() || it->second.venue!=order_sys_id) return {};
   const auto* child=parents_->child(it->second.slot);
@@ -744,7 +749,7 @@ std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations
 
 std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || !projection_ || account!=account_) return {};
+  if (!account_cut(account) || !projection_) return {};
   const auto it=fills_.find(trade.trade_id);
   if (it==fills_.end() || it->second.trade!=trade) return {};
   const auto found=projection_->trades.find(trade.trade_id);
@@ -755,7 +760,7 @@ std::span<const CounterParentAllocationV1::Share> CounterRecoveryV1::allocations
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
     const CounterAccountV1& account,const CounterClientKeyV1& client,
     const std::string& order_sys_id) const noexcept {
-  if (!ready_.load() || projection_ || account!=account_) return {};
+  if (!account_cut(account) || projection_) return {};
   const auto found=assignments_.find(client);
   if (found==assignments_.end() || found->second.venue!=order_sys_id) return {};
   return found->second.strategy;
@@ -763,7 +768,7 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_order(
 
 std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || projection_ || account!=account_) return {};
+  if (!account_cut(account) || projection_) return {};
   const auto found=fills_.find(trade.trade_id);
   if (found==fills_.end() || found->second.trade!=trade || !found->second.assignment) return {};
   return found->second.assignment->strategy;
@@ -771,7 +776,7 @@ std::optional<CounterStrategyInstanceV1> CounterRecoveryV1::strategy_for_trade(
 
 std::optional<MemoryRouteFactV1> CounterRecoveryV1::known_fill(
     const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept {
-  if (!ready_.load() || account!=account_) return {};
+  if (!account_cut(account)) return {};
   const auto it=fills_.find(trade.trade_id);
   if (it!=fills_.end() && it->second.trade==trade) return it->second.fact;
   return {};

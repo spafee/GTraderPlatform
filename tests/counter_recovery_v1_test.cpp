@@ -200,6 +200,8 @@ void compare_recovery_contracts() {
     const bool query_ok=accepted || change==QueryCash || change==Token || change==Quote;
     assert((claim.restore(owner,q,nullptr,&venue)==Recovery::Ready)==query_ok);
     assert(bool(claim.receiver_permit())==query_ok);
+    const auto* verified=claim.account_cut(q.account);
+    assert(bool(verified)==query_ok);
     if (!query_ok) {
       Fact out{};
       assert(!owner.healthy() && venue.facts().empty());
@@ -207,6 +209,8 @@ void compare_recovery_contracts() {
       continue;
     }
     assert(owner.position_lots()==5 && owner.reserved_lots()==3);
+    assert(verified->funds.available==q.funds->available);
+    assert(verified->cash_only_order_limit==(change==Exact ? 0u : (change==NoFees ? 23u : 22u)));
     if (accepted) {
       assert(proof.balance==q.funds->balance && proof.used_margin==q.funds->current_margin &&
              proof.frozen_margin==q.funds->frozen_margin);
@@ -755,8 +759,12 @@ void ordinary_queries_rebuild_without_a_report_stream() {
   assert(next.try_report(scope,residual)==Status::Replay);
   assert(next.position_lots()==6 && next.reserved_lots()==6);
   assert(next.try_route(f.quote(8),112,out)==Status::RiskRejected && out==Fact{});
-
+  // Live state has advanced and the one funded submission was consumed.
+  const auto* historical=claim.account_cut(f.snapshot.account);
+  assert(historical && historical->position.long_today==5 && historical->funds.available==44 &&
+         historical->cash_only_order_limit==1 && !claim.receiver_permit());
 }
+
 void terminal_orders_only_release_after_independent_confirmation() {
   Fixture f;
   auto& last=f.snapshot.orders.front();
@@ -926,6 +934,38 @@ void verified_prefix_is_preserved_even_in_a_different_report_order() {
   }
 }
 
+void verified_account_cut_is_historical_and_scoped() {
+  Fixture f;
+  auto owner=f.session();
+  CounterRecoveryV1 claim(f.control);
+  const auto account=f.snapshot.account;
+  assert(!claim.account_cut(account));
+  assert(claim.restore(owner,f.snapshot)==Recovery::Ready && !claim.receiver_permit());
+  // Neither a later caller write nor a different account may relabel the cut.
+  f.snapshot={};
+  f.control.account={};
+  ++f.control.cut;
+  ++f.control.margin_per_lot;
+  const auto* cut=claim.account_cut(account);
+  assert(cut && cut->account==account && cut->cut==91 && cut->cash_only_order_limit==1);
+  const auto& p=cut->position;
+  assert(p.long_today==5 && !p.short_today && !p.long_prior && !p.short_prior &&
+         !p.long_frozen && !p.short_frozen && p.used_margin==50 && p.frozen_margin==30);
+  const auto& c=cut->funds;
+  assert(c.balance==127 && c.available==44 && c.current_margin==50 && c.frozen_margin==30 &&
+         !c.frozen_cash && c.frozen_commission==3 && c.commission==5);
+  using A=CounterAccountV1;
+  for (const auto key:{&A::broker,&A::investor,&A::unit,&A::exchange,&A::instrument,
+                       &A::cash_account,&A::currency,&A::business}) {
+    auto other=account;
+    (other.*key)+=" ";
+    assert(!claim.account_cut(other));
+  }
+  auto tomorrow=account;
+  ++tomorrow.trading_day;
+  assert(!claim.account_cut(tomorrow));
+}
+
 void insufficient_evidence_never_opens_admission() {
   const auto refuses=[](auto alter) {
     Fixture f;
@@ -937,6 +977,7 @@ void insufficient_evidence_never_opens_admission() {
     Fact out{};
     assert(next.try_route(f.quote(5),109,out)!=Status::HandedOff && out==Fact{});
     assert(!claim.known_fill(f.snapshot.account,f.snapshot.trades[0]));
+    assert(!claim.receiver_permit() && !claim.account_cut(f.snapshot.account));
   };
   using A=CounterAuthorityV1;
   using R=std::vector<CounterRequestV1>;
@@ -1014,12 +1055,16 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A&,R&,Q& q){q.trades[0].price_ticks=101;});
   refuses([](A&,R&,Q& q){q.position.reset();});
   refuses([](A&,R&,Q& q){++q.position->long_today;++q.position->short_today;});
-  refuses([](A&,R&,Q& q){++q.position->long_prior;});
-  refuses([](A&,R&,Q& q){++q.position->frozen_margin;});
+  using P=CounterPositionV1;
+  for (const auto field:{&P::long_today,&P::short_today,&P::long_prior,&P::short_prior,
+                         &P::long_frozen,&P::short_frozen,&P::used_margin,&P::frozen_margin})
+    refuses([field](A&,R&,Q& q){++((*q.position).*field);});
   refuses([](A&,R&,Q& q){q.funds.reset();});
   refuses([](A&,R&,Q& q){q.funds->available-=33;}); // Already frozen.
-  refuses([](A&,R&,Q& q){++q.funds->frozen_commission;});
-  refuses([](A&,R&,Q& q){++q.funds->commission;});
+  using F=CounterFundsV1;
+  for (const auto field:{&F::balance,&F::available,&F::current_margin,&F::frozen_margin,
+                         &F::frozen_cash,&F::frozen_commission,&F::commission})
+    refuses([field](A&,R&,Q& q){++((*q.funds).*field);});
   refuses([](A& a,R&,Q&){a.margin_per_lot=UINT64_MAX;});
 }
 
@@ -1608,6 +1653,7 @@ void verified_fills_survive_a_failed_endpoint_bind() {
       CounterRecoveryV1 attempt(b.control,sender);
       assert(attempt.restore(next,b.snapshot,nullptr,&tiny)==Recovery::Unavailable);
       assert(!attempt.receiver_permit() && !next.healthy() && tiny.facts().empty());
+      assert(!attempt.account_cut(b.snapshot.account));
     }
     // Losing the endpoint cannot turn six verified lots back into five.
     Fixture old;
@@ -1963,7 +2009,7 @@ void numbered_cancel_and_allocation_failures() {
     } else {
       assert(result==Recovery::Capacity && !owner.healthy() && !owner.pending());
       assert(!claim.receiver_permit() && venue.facts().empty());
-      assert(!claim.known_fill(q.account,q.trades.back()));
+      assert(!claim.known_fill(q.account,q.trades.back()) && !claim.account_cut(q.account));
     }
   }
 }
@@ -2192,6 +2238,7 @@ int main(int argc,char** argv) {
   decimal_trades_keep_short_and_explicit_ids_distinct();
   terminal_orders_only_release_after_independent_confirmation();
   verified_prefix_is_preserved_even_in_a_different_report_order();
+  verified_account_cut_is_historical_and_scoped();
   insufficient_evidence_never_opens_admission();
   an_unresolved_attempt_cannot_fall_back_to_an_empty_start();
   empty_queries_cannot_reset_the_quote_or_skip_funds();

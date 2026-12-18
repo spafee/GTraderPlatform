@@ -23,7 +23,7 @@
 可重建,订单和交易投影,CounterOrderV1.filled accepted cancelled rejected,Trade,Volume Price,按已去重回报和已核订单终态重建,不可从当前状态反推每次历史回报
 可重建,交易净持仓,position_lots,InvestorPosition,Position PosiDirection,已核期初加截止点以后的净变动或采用已核柜台截面,不得向期末截面再累加当日全量成交
 可重建,平台数量预占,reserved_lots,Order,VolumeTotal VolumeTraded OrderStatus,本模拟仅汇总已确认存续量且迟到窗口关闭前保留额外敞口,禁止重复扣除柜台已冻结资金
-可重建,内存收据键,InMemoryExecutionSlotV1.risk_command_id oms_command_id,,,保护模式在两个独立命名空间都使用唯一报单事件号,同步对照仍需预置
+可重建,内存收据键,RiskOmsCommandV1.risk_command_id oms_command_id,,,保护模式下 Risk 与 OMS 各有独立键空间。紧凑编号 STR2 和 STP2 使用 intent_id（意图基数加原行情序号）。其余布局使用报单事件号 event_id,紧凑编号缺少原行情依据时拒绝重建。同步对照仍需预置
 可重建,风险令牌复核,RoutePlanV1.risk_token,,,只在相同初始状态和已证明顺序下由风控重算并核对,不能把重算令牌当旧授权
 可重建,模拟策略意图,RoutePlanV1.intent_id,,,当前内置规则按固定基数及已核原行情序号生成,不可用当前行情代替原证据
 可重建,队列与投影,protected_slots pending delivered delivery_sequence,,,从已核旁路前缀和存续量重建容量与未交尾部,不足则隔离或限流

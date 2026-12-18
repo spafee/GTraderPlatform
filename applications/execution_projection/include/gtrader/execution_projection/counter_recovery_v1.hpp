@@ -58,6 +58,15 @@ struct CounterFundsV1 {
   std::uint64_t balance{},available{},current_margin{},frozen_margin{},
       frozen_cash{},frozen_commission{},commission{};
 };
+// Historical view at the common query cut, in the verified account's
+// minor units. The limit ignores order slots, risk limits and send rights.
+struct CounterAccountCutV1 {
+  CounterAccountV1 account;
+  std::uint64_t cut{};
+  CounterPositionV1 position;
+  CounterFundsV1 funds;
+  std::uint64_t cash_only_order_limit{};
+};
 struct CounterQueryEndV1 {
   std::uint64_t request_id{},cut{};
   bool complete{};
@@ -229,7 +238,7 @@ class CounterRecoveryV1 {
     MemoryRouteFactV1 fact;
     const Assignment* assignment{};
   };
-  CounterAccountV1 account_;
+  CounterAccountCutV1 cut_;
   std::map<std::string,Fill> fills_;
   std::atomic<bool> ready_{};
 public:
@@ -249,6 +258,9 @@ public:
   }
   [[nodiscard]] InMemoryExecutionStatusV1 replay_fill(InMemoryExecutionV1& owner,
       const CounterAccountV1& account,const CounterTradeV1& trade) const noexcept;
+  // Read-only after successful recovery. Valid for this object's lifetime,
+  // including after later activity. Never use this as a live balance or permit.
+  [[nodiscard]] const CounterAccountCutV1* account_cut(const CounterAccountV1&) const noexcept;
   // Only return the attribution of a row in this verified cut. A pooled
   // route never masquerades as the sole economic owner. Returned views live
   // as long as this recovery object, independent of the original proof.
