@@ -130,6 +130,10 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    add_test(NAME counter_host_loss_v1
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_host_loss_v1_test.py"
+              "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")
+    set_tests_properties(counter_host_loss_v1 PROPERTIES TIMEOUT 60)
     add_test(NAME counter_live_takeover_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_live_takeover_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")

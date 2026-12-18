@@ -51,6 +51,7 @@ tests/counter_allocation_takeover_v1_test.py
 tests/counter_cold_takeover_v1.cpp
 tests/counter_cold_takeover_v1_test.py
 tests/counter_dense_recovery_v1_test.cpp
+tests/counter_host_loss_v1_test.py
 tests/counter_live_query_v1.hpp
 tests/counter_live_takeover_v1_test.py
 tests/counter_parent_allocation_v1_test.cpp

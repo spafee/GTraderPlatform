@@ -334,25 +334,7 @@ struct Input {
   Fact read(const Fact* cancelled=nullptr) const {
     std::array<char,512> line{};
     assert(std::fgets(line.data(),line.size(),stream));
-    std::istringstream input(line.data());
-    Fact item{};
-    auto& p=item.plan;
-    unsigned kind{},side{};
-    Word original{};
-    std::string tag;
-    assert(input>>tag>>kind>>item.quote_sequence>>item.event_id>>item.cancel_request_id
-                >>p.plan_id>>p.intent_id>>p.tenant_id>>p.account_id>>p.order_id>>p.order_revision
-                >>p.reservation_id>>p.venue_id>>p.instrument_id>>p.lots>>p.risk_token>>side
-                >>p.limit_price_ticks>>p.expected_venue_session_id>>original);
-    assert(tag=="ORDER" && !(input>>tag) && (kind==1 || kind==4) && side==1);
-    item.kind=static_cast<Kind>(kind);
-    p.side=contracts::Side::Buy;
-    if (item.kind==Kind::Submit) item.lots=p.lots;
-    // Only a verified, injective single-strategy range can regenerate the
-    // original number from an immutable accepted submit without a side map.
-    assert(bool(cancelled)==(item.kind==Kind::CancelRequest));
-    assert(numbers.reference(cancelled?*cancelled:item)==original);
-    return item;
+    return live_test::parse_command(line.data(),numbers,cancelled);
   }
 };
 
@@ -380,9 +362,15 @@ std::string query(const End::History& history,Word version) {
     }
     // Fixed three-order fixture. The real recovery adapter independently
     // validates every reference, price, status and account component.
-    assert(f.kind==Kind::Accepted || f.kind==Kind::Fill);
     auto& row=q.orders.at(f.plan.risk_token-1);
-    if (f.kind==Kind::Accepted) continue;
+    if (f.kind==Kind::Accepted || f.kind==Kind::CancelRequest) continue;
+    if (f.kind==Kind::Cancelled) {
+      assert(row.working==f.lots && f.cancel_request_id==92);
+      row.working=0;
+      row.status=CounterOrderStatusV1::Cancelled;
+      continue;
+    }
+    assert(f.kind==Kind::Fill);
     assert(row.working>=f.lots);
     row.working-=f.lots;
     row.filled+=f.lots;
@@ -455,7 +443,9 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   // requests have a final disposition, including the working order.
   const auto coverage=[](const End::History& view,Word version) {
     const auto trades=std::ranges::count(view.facts(),Kind::Fill,&Fact::kind);
-    assert(view.cut.facts==view.cut.orders+trades+1);
+    const auto cancels=std::ranges::count(view.facts(),Kind::CancelRequest,&Fact::kind);
+    assert(cancels==std::ranges::count(view.facts(),Kind::Cancelled,&Fact::kind));
+    assert(view.cut.facts==view.cut.orders+trades+1+2*cancels);
     std::ostringstream out;
     out<<version<<' '<<view.cut.orders<<' '<<trades<<" 1 1 1";
     return out.str();
@@ -480,7 +470,7 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   // The case selects the fault, never the permission. Only exact evidence
   // and the same still-current local cut can release a channel.
   const auto channel=matched ? end.activate(cut,next,last) : std::nullopt;
-  if (denied) {
+  if (denied || mode=="host_prefix") {
     assert(receipt=="SKIP" && !channel && end.cut()==cut);
   } else if (changed || altered) {
     assert(matched==changed && !channel);
@@ -511,6 +501,29 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
     assert(end.try_report(scope,trade)==Result::Replay);
     std::cout<<"FILL "<<ref<<' '<<trade.lots<<' '<<trade.price_ticks<<' '
              <<trade_id(trade.execution_id)<<std::endl;
+    if (mode=="host_loss" || mode=="host_partition") {
+      // Keep the connection live through durable confirmation. Probe the
+      // exact accepted command and execution again after any stale traffic.
+      std::ostringstream confirmed;
+      confirmed<<next<<' '<<current.plan.order_id<<' '<<trade_id(trade.execution_id)
+               <<' '<<cut.facts+2;
+      assert(std::getline(std::cin,receipt) && receipt=="DURABLE "+confirmed.str());
+      if (mode=="host_partition") refuse_old();
+      assert(end.try_command(*channel,next,scope,current)==Result::Replay);
+      assert(end.try_report(scope,trade)==Result::Replay);
+      std::cout<<"UNIQUE "<<confirmed.str()<<std::endl;
+      // A new request on the same live connection must still be able to
+      // protect a working order from the retired generation.
+      const auto protect=replacement.read(&b);
+      assert(protect.plan==b.plan && protect.cancel_request_id==92);
+      assert(end.try_command(*channel,next,scope,protect)==Result::Applied);
+      assert(end.try_command(*channel,next,scope,protect)==Result::Replay);
+      const Fact cancelled{0,Kind::Cancelled,b.plan,3,5,1005,0,92,4};
+      assert(end.try_report(scope,cancelled)==Result::Applied);
+      assert(end.try_report(scope,cancelled)==Result::Replay);
+      std::cout<<"CANCELLED "<<cancelled.cancel_request_id<<' '<<cancelled.lots<<std::endl;
+      assert(std::getline(std::cin,receipt) && receipt=="RETIRE");
+    }
     assert(end.revoke(*channel));
   }
   const auto final=end.history().value();
