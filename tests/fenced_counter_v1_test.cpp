@@ -88,7 +88,7 @@ void receiver_time_survives_protection_and_replay() {
     assert(end.try_command(*live,42,scope,two,quote_time(3),109)==Result::Isolated);
     assert(end.try_command(*live,42,scope,cancel,{},0)==(replay ? Result::Applied : Result::Replay));
     assert(end.try_report(scope,fill)==Result::Applied && end.revoke(*live));
-    assert(end.cut()->orders==1 && end.cut()->facts==3);
+    assert(end.cut()->orders==1 && end.cut()->facts==3 && end.cut()->receiver_ns==120);
   }
 }
 
@@ -495,9 +495,11 @@ std::string query(const End::History& history,Word version) {
 
 void receive(std::string_view mode,const Input& original,const Input& replacement) {
   const bool late=mode=="late";
-  const bool denied=mode=="missing" || mode=="partial" || mode=="unsealed" || mode=="cash";
+  const bool denied=mode=="missing" || mode=="partial" || mode=="unsealed" ||
+                    mode=="missing_clock" || mode=="cash";
   const bool changed=mode=="changed",lost=mode=="lost_grant";
-  const bool altered=mode=="trade_id" || mode=="exchange" || mode=="price" || mode=="reference";
+  const bool altered=mode=="trade_id" || mode=="exchange" || mode=="price" || mode=="reference" ||
+                     mode=="changed_clock";
   End end(scope,8,64,512);
   const auto old=end.activate(end.cut().value(),42,0,100);
   assert(old);
@@ -521,6 +523,13 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   }
   assert(first_packet.dispatch(end,*old,42)==Result::Applied);
   assert(second_packet.dispatch(end,*old,42)==Result::Applied);
+  if (mode=="changed_clock" || mode=="later_clock") {
+    // An exact repeat changes no order or trade, but the receiver clock
+    // is now ahead of the independent market-data barrier.
+    auto replay=second_packet;
+    replay.now=110;
+    assert(replay.dispatch(end,*old,42)==Result::Replay);
+  }
   const Fact initial{0,Kind::Fill,a.plan,1,2,1001,21553,0,4,99};
   const Fact working{0,Kind::Accepted,b.plan,3,3,1002};
   assert(end.try_report(scope,initial)==Result::Applied);
@@ -551,7 +560,7 @@ void receive(std::string_view mode,const Input& original,const Input& replacemen
   const auto response=query(history,204);
   const auto next=cut.term+1;
   std::ostringstream proof;
-  proof<<cut.term<<' '<<next<<' '<<last<<' '<<barrier;
+  proof<<cut.term<<' '<<next<<' '<<last<<' '<<barrier<<' '<<cut.receiver_ns;
   // This simulator owns all submissions and executions. Both old
   // requests have a final disposition, including the working order.
   const auto coverage=[](const End::History& view,Word version) {

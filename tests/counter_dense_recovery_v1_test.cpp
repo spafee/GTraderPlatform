@@ -296,6 +296,7 @@ struct Cut : Fixture {
     a.trade_count=1;
     a.last_quote=70;
     a.quote_barrier=170;
+    a.receiver_barrier_ns=171;
     a.max_lots=4;
     a.required_settlement={20241127,17,0};
     a.opening={a.account,{20241127,17,0},176,true,true};
@@ -797,6 +798,8 @@ void write_across_recovery_cut(bool fail_sync,std::size_t batch) {
     head.delivery_sequence=1;
     assert(initial.append(head));
     f.a.minimum_local_delivery=1;
+    f.a.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+        scope,f.a.account,42,1,{&head,1}});
     CounterSendFenceV1 sender(scope,42);
     SimulatedCounterV1 venue(scope,4,64,512);
     CounterRecoveryV1 claim(f.a,sender);

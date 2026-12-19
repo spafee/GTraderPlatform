@@ -357,7 +357,7 @@ bool authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor
     assert(proof=="FROZEN");
     auto& e=a.enumerated.emplace(CounterEnumerationV1{range,3,7,a.cut,11,12,false,false,false,{}});
     assert(std::cin>>a.retired_epoch>>a.exclusive_epoch>>a.last_quote>>a.quote_barrier
-                   >>e.cut>>a.order_count>>a.trade_count>>e.all_submissions>>e.all_trades
+                   >>a.receiver_barrier_ns>>e.cut>>a.order_count>>a.trade_count>>e.all_submissions>>e.all_trades
                    >>e.prior_requests_final && a.order_count==2 && a.trade_count<=2);
     a.old_sender_isolated=true;
     a.request_count=a.order_count;
@@ -366,7 +366,7 @@ bool authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor
   expect("AUTH");
   Word issued{},attempt{};
   assert(std::cin>>a.old_sender_isolated>>a.retired_epoch>>a.exclusive_epoch
-                 >>a.last_quote>>a.quote_barrier>>issued && issued<=2);
+                 >>a.last_quote>>a.quote_barrier>>a.receiver_barrier_ns>>issued && issued<=2);
   auto& map=a.numbered.emplace();
   map.range=range;
   auto& refs=map.sources.emplace_back(CounterIssuedReferencesV1::Source{3,7,{}}).references;
@@ -687,7 +687,8 @@ void verify_storage(MemorySidecarV1& log,const SimulatedCounterV1& gateway,Word 
   }
 }
 
-void restore(std::string_view mode,bool decimal=false,const std::filesystem::path& prefix={}) {
+void restore(std::string_view mode,bool decimal=false,const std::filesystem::path& prefix={},
+             std::span<const Fact> archive={},bool fresh_disk=false) {
   test::MemoryFixture f;
   CounterAuthorityV1 a;
   if (!authority(a,f,mode=="successor")) {
@@ -702,11 +703,15 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   const bool host=!prefix.empty();
   std::optional<MemorySidecarV1> evidence;
   if (host) {
-    a.minimum_local_delivery=1;
-    evidence.emplace(prefix,scope,MemorySidecarOpenModeV1::RecoverExisting);
+    a.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+        scope,a.account,a.retired_epoch,1,archive});
+    if (!fresh_disk) {
+      a.minimum_local_delivery=1;
+      evidence.emplace(prefix,scope,MemorySidecarOpenModeV1::RecoverExisting);
+    }
   }
   CounterRecoveryV1 claim(a,sender);
-  const auto result=claim.restore(owner,q,host?&*evidence:nullptr,&gateway);
+  const auto result=claim.restore(owner,q,evidence?&*evidence:nullptr,&gateway);
   evidence.reset();
   const auto permit=claim.receiver_permit();
   Fact request{},fill{};
@@ -719,8 +724,9 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
                             result==Result::PrefixConflict?"PREFIX":"MISMATCH")<<std::endl;
     return;
   }
-  assert(permit && owner.delivered()==Word(host));
-  if (host) assert(owner.pending()==3 && !owner.queued() && gateway.facts().size()==4);
+  const Word local=host && !fresh_disk;
+  assert(permit && owner.delivered()==local);
+  if (host) assert(owner.pending()==4-local && !owner.queued() && gateway.facts().size()==4);
   for (const auto& t:q.trades) assert(claim.replay_fill(owner,q.account,t)==Status::Replay);
   // The last observation did not generate an order. Neither its sequence
   // nor its timestamp can be inferred from the last order at the venue.
@@ -753,14 +759,15 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   // Never queue a decision while waiting for an external receiver grant.
   if (mode=="successor") {
     std::cout<<"READY "<<position<<' '<<held<<' '<<a.retired_epoch<<' '<<a.exclusive_epoch
-             <<' '<<a.last_quote<<' '<<a.quote_barrier<<' '<<live_test::response(q)<<std::endl;
+             <<' '<<a.last_quote<<' '<<a.quote_barrier<<' '<<a.receiver_barrier_ns<<' '
+             <<live_test::response(q)<<std::endl;
     std::string action;
     assert(std::cin>>action);
     if (action=="REQUERY" || action=="UNKNOWN") {
       const auto pending=owner.pending();
       assert(owner.retire_gateway());
       assert(owner.try_route(f.quote(next),109,request)==Status::Unavailable && request==Fact{});
-      assert(owner.pending()==pending && owner.delivered()==Word(host));
+      assert(owner.pending()==pending && owner.delivered()==local);
       std::cout<<"ISOLATED "<<(action=="REQUERY"?"CUT_CHANGED":"NO_GRANT")<<std::endl;
       return;
     }
@@ -824,7 +831,7 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   assert(owner.try_report(scope,fill)==Status::ReportApplied);
   assert(owner.try_report(scope,fill)==Status::Replay);
   assert(owner.position_lots()==position+4 && owner.reserved_lots()==held &&
-         owner.delivered()==Word(host));
+         owner.delivered()==local);
   if (!host) {
     venue.join();
     assert(owner.retire_gateway());
@@ -835,7 +842,7 @@ void restore(std::string_view mode,bool decimal=false,const std::filesystem::pat
   std::atomic<bool> confirmed{};
   std::thread storage([&] {
     using Mode=MemorySidecarOpenModeV1;
-    MemorySidecarV1 log(file,scope,host?Mode::RecoverExisting:Mode::CreateNew);
+    MemorySidecarV1 log(file,scope,local?Mode::RecoverExisting:Mode::CreateNew);
     const auto store=[&] {
       while (owner.pending())
         assert(log.consume_batch(owner,MemorySidecarV1::max_batch)==MemorySidecarStepV1::Stored);
@@ -926,10 +933,11 @@ void standby(std::string_view mode) {
   char dir[]="/tmp/gtrader-standby-XXXXXX";
   assert(::mkdtemp(dir));
   const auto file=std::filesystem::path(dir)/"facts";
+  Fact confirmed{};
   {
     std::string line;
     assert(std::getline(std::cin,line));
-    auto confirmed=live_test::parse_command(line,range);
+    confirmed=live_test::parse_command(line,range);
     assert(confirmed.kind==Kind::Submit);
     const auto original=range.reference(confirmed).value();
     confirmed.delivery_sequence=1;
@@ -942,13 +950,17 @@ void standby(std::string_view mode) {
     std::cout<<"SYNCED "<<confirmed.delivery_sequence<<' '<<original<<std::endl;
   }
   monitor_sender();
-  if (mode=="rollback") {
+  // The independent receipt outlives both old endpoints. An explicitly
+  // fresh journal has no local credit. Never retry an invalid file as fresh.
+  if (mode=="fresh_disk") {
+    restore("successor",false,std::filesystem::path(dir)/"new",{&confirmed,1},true);
+  } else if (mode=="rollback") {
     const auto empty=std::filesystem::path(dir)/"empty";
     {
       MemorySidecarV1 prior(empty,scope,Mode::CreateNew);
       assert(prior.healthy() && prior.facts().empty());
     }
-    restore("successor",false,empty);
+    restore("successor",false,empty,{&confirmed,1});
   } else {
     if (mode=="corrupt") {
       std::fstream bytes(file,std::ios::binary|std::ios::in|std::ios::out);
@@ -960,7 +972,7 @@ void standby(std::string_view mode) {
       bytes.close();
       assert(bytes);
     }
-    restore("successor",false,file);
+    restore("successor",false,file,{&confirmed,1});
   }
   std::filesystem::remove_all(dir);
 }
@@ -971,7 +983,7 @@ int main(int argc,char** argv) {
   assert(argc==2);
   const std::string_view mode=argv[1];
   if (mode=="live") live();
-  else if (mode=="standby" || mode=="rollback" || mode=="corrupt") standby(mode);
+  else if (mode=="standby" || mode=="rollback" || mode=="corrupt" || mode=="fresh_disk") standby(mode);
   else if (mode=="strategy_restore") strategy_restore(strategy_range);
   else if (mode=="allocation_restore") strategy_restore(pooled_range);
   else if (mode=="dense_allocation_restore") strategy_restore(dense_pooled_range);

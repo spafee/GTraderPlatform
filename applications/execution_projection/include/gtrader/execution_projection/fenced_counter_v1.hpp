@@ -33,6 +33,8 @@ public:
   struct Cut {
     const MemoryScopeV1 scope;
     const Word term,last_quote,quote_barrier;
+    // Independent of the feed. Replays and protective cancels can advance it.
+    const Word receiver_ns;
     const std::size_t orders,facts;
     const std::int64_t position;
     const Word reserved;
@@ -67,7 +69,7 @@ public:
   [[nodiscard]] std::optional<History> history() noexcept;
   // Both coordinates of the authoritative feed cutoff are required.
   [[nodiscard]] std::optional<Channel> activate(const Cut& verified,Word next_term,
-      Word last_quote,Word quote_barrier) noexcept;
+      Word last_quote,Word quote_barrier,Word receiver_barrier_ns=0) noexcept;
   // Busy has no effect. A submit without room for all its reports is
   // rejected before admission. Never move a request to a new connection.
   // The trusted adapter supplies the original timing and a current clock

@@ -141,7 +141,7 @@ def run(source, target, direction, trial, case, decimal=False):
     with process(target, target_mode + ("_decimal" if decimal else "")) as new:
         if decimal:
             result["trade_id_rule"] = "Decimal9To16"
-        send(new, "AUTH", int(case != "unfenced"), 42, 43, seq, barrier,
+        send(new, "AUTH", int(case != "unfenced"), 42, 43, seq, barrier, 108,
              len(issued), *issued, attempt, len(venue.trades))
         if denied:
             certify(new, 204)

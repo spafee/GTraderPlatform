@@ -47,6 +47,9 @@ public:
     std::string issued_strategy_binding;
     bool old_sender_isolated{},final_cut{},empty_account{};
     bool no_submissions{},no_working_orders{},no_trades{},no_in_flight{};
+    // Trusted receiver clock after isolating the old sender. This can be
+    // later than the feed cutoff even when no order was ever submitted.
+    Word receiver_barrier_ns{};
   };
   [[nodiscard]] std::optional<Channel> recover_empty(const Cut&,const EmptyRecovery&,
                                                       Word owner) noexcept;
@@ -77,6 +80,8 @@ private:
   const Word generation_;
   // The acquired term and cutoff survive a failed publication together.
   Word observed_term_{},observed_barrier_{};
+  // A trusted clock observation survives even a failed lease acquisition.
+  Word observed_receiver_ns_{};
   // Stop all callers before destruction. The private receiver is destroyed
   // before its lease closes, including when the activation response was lost.
   runtime::SimulatedReceiverLeaseV1 lease_;
@@ -84,7 +89,8 @@ private:
   [[nodiscard]] bool local() const noexcept;
   [[nodiscard]] bool control() const noexcept;
   [[nodiscard]] std::optional<Channel> grant(const Cut&,Word expected,Word owner,
-      Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept;
+      Word last_quote,Word barrier,std::function<int(int)> sync_hook,
+      Word receiver_barrier_ns=0) noexcept;
 };
 
 } // namespace gtrader::execution_projection
