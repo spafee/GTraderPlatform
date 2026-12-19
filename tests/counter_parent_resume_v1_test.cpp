@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <fcntl.h>
+#include <semaphore>
 #include <string_view>
 #include <thread>
 
@@ -180,6 +181,17 @@ void fixed_allocations(bool failed) {
     if (failed) assert(result!=Result::Ready && !claim.receiver_permit());
     else assert(result==Result::Ready && owner.retire_gateway());
   }
+  // A caller presenting the same controller cannot bypass its retained
+  // terms by leaving out the endpoint and publishing a different split.
+  {
+    Cut next(true,!failed);
+    auto& splits=next.a.parent_fills->fills;
+    std::swap(splits[0].shares,splits[1].shares);
+    auto owner=next.owner();
+    CounterRecoveryV1 claim(next.a,sender);
+    assert(claim.restore(owner,next.q)==Result::Unavailable);
+    assert(!claim.account_cut(next.q.account) && !claim.parent_state(next.q.account,11));
+  }
   for (int change=0;change<3;++change) {
     Cut next(true,!failed);
     if (change==0) {
@@ -300,6 +312,78 @@ void observed_without_authority(bool wrong_lane) {
   }
 }
 
+// The feed cut stays at 3/103 throughout. A receiver can know a later
+// time without having submitted any new order or observed another quote.
+void receiver_time_across_handoffs(bool cancel,bool intermediate,Word observed,Word now) {
+  using Receive=SimulatedCounterV1::Receive;
+  CounterSendFenceV1 sender(scope,42);
+  {
+    Cut f;
+    auto owner=f.owner();
+    CounterRecoveryV1 claim(f.a,sender);
+    SimulatedCounterV1 venue(scope,16,64,512);
+    assert(claim.restore(owner,f.q,nullptr,&venue)==Result::Ready);
+    Fact request{};
+    if (cancel) assert(owner.try_cancel(86,991,request)==Status::CancelRequested);
+    std::binary_semaphore seen{0},retired{0};
+    std::thread receiver([&] {
+      assert(venue.bind_receiver(claim.receiver_permit()));
+      Fact got{};
+      Word ref{};
+      assert(venue.try_receive(observed,got,&ref)==(cancel ? Receive::Accepted : Receive::Empty));
+      assert(got==request && ref==(cancel ? base+1 : 0));
+      seen.release();
+      retired.acquire();
+      // A retired endpoint cannot advance its successor's clock.
+      assert(venue.try_receive(UINT64_MAX,got,&ref)==Receive::Empty);
+    });
+    seen.acquire();
+    assert(owner.retire_gateway());
+    retired.release();
+    receiver.join();
+  }
+  const auto update=[&](Cut& f) {
+    if (!cancel) return;
+    f.a.enumerated->cancels.emplace(base+1,991);
+    ++f.a.request_count;
+    f.q.orders.front().status=State::Cancelled;
+    f.q.orders.front().working=0;
+    f.q.position->frozen_margin=0;
+    f.q.funds=CounterFundsV1{438,418,20,0,0,0,2};
+  };
+  if (intermediate) {
+    // First fail the final bind, then replace a generation that never polled.
+    for (bool fail:{true,false}) {
+      Cut middle(true,1);
+      update(middle);
+      auto owner=middle.owner();
+      CounterRecoveryV1 claim(middle.a,sender);
+      SimulatedCounterV1 venue(scope,16,64,fail ? 16 : 512);
+      const auto result=claim.restore(owner,middle.q,nullptr,&venue);
+      if (fail) assert(result==Result::Unavailable && !claim.receiver_permit());
+      else assert(result==Result::Ready && owner.retire_gateway());
+    }
+  }
+  Cut next(true,intermediate ? 2 : 1);
+  update(next);
+  auto owner=next.owner();
+  CounterRecoveryV1 claim(next.a,sender);
+  SimulatedCounterV1 venue(scope,16,64,512);
+  assert(claim.restore(owner,next.q,nullptr,&venue)==Result::Ready);
+  Fact sent{};
+  assert(owner.try_route(next.quote(4),108,sent,alpha)==Status::HandedOff);
+  std::thread receiver([&] {
+    assert(venue.bind_receiver(claim.receiver_permit()));
+    Fact got{};
+    Word ref{};
+    const auto result=venue.try_receive(now,got,&ref);
+    if (now<observed) assert(result==Receive::Isolated && got==Fact{} && !ref);
+    else assert(result==Receive::Accepted && got==sent && ref==base+6);
+  });
+  receiver.join();
+  assert(venue.orders().size()==(now<observed ? 1U : 2U) && !owner.delivered());
+}
+
 // Once the new fill is assigned by independent evidence at the next
 // complete cut, a fresh generation can protect and continue the same plan.
 void reconcile_new_split() {
@@ -370,6 +454,12 @@ int main(int argc,char** argv) {
   reconcile_new_split();
   observed_without_authority(false);
   observed_without_authority(true);
+  for (bool cancel:{false,true})
+    for (bool intermediate:{false,true}) {
+      receiver_time_across_handoffs(cancel,intermediate,200,109);
+      receiver_time_across_handoffs(cancel,intermediate,110,109);
+      receiver_time_across_handoffs(cancel,intermediate,110,110);
+    }
   for (bool one_parent:{false,true})
     for (Word lots:{1,2})
       for (bool cancelled:{false,true}) live_fill(one_parent,lots,cancelled);

@@ -152,7 +152,8 @@ class InMemoryExecutionV1 {
       const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1*,
       bool child_allowed=true) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 cancel(
-      std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&) noexcept;
+      std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&,
+      const MemoryRouteFactV1*& original) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 offer(
       const strategy_sim::NormalizedTopOfBookV1* quote,std::uint64_t now_or_plan,
       std::uint64_t request_id,MemoryRouteFactV1&,const CounterStrategyInputV1* =nullptr) noexcept;
@@ -215,6 +216,7 @@ public:
   }
 private:
   friend class MemorySidecarV1;
+  friend struct MemoryGatewayV1;
   friend class CounterRecoveryV1;
   friend class CounterSendFenceV1;
   [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(

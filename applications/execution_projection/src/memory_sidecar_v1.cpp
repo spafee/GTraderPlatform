@@ -1,3 +1,4 @@
+#include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/execution_projection/in_memory_execution_v1.hpp>
 
@@ -414,6 +415,10 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
     }
     if (!append_batch(std::span(batch).first(count))) return fail();
   }
+  // Publish after both syncs and byte checks, before releasing any queue
+  // credit. A fresh session can still be attaching its first gateway.
+  if (owner.session_->restore_from_gateway)
+    owner.session_->gateway->verified.store(impl_->written,std::memory_order_release);
   for (std::size_t i=0;i<count;++i) {
     if (!owner.acknowledge(sequence+i)) {
       (void)owner.fail_delivery(sequence+i);

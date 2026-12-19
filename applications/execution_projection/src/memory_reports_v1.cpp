@@ -52,7 +52,7 @@ std::optional<Word> InMemoryExecutionV1::reserved_lots() const noexcept {
   return state_.reserved_lots(scope_);
 }
 
-Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
+Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output,const Fact*& original) noexcept {
   output={};
   if (owner_!=std::this_thread::get_id()) return Status::WrongThread;
   if (!healthy() || !session_ || !session_->running || !id) return Status::Unavailable;
@@ -65,7 +65,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
   if (order.cancel_request_id || !route->credits()) return Status::Unavailable;
   if (s.command_events.find({id})) return Status::Unavailable;
   const auto& p=order.submit.plan;
-  Fact request{0,Kind::CancelRequest,p,order.submit.quote_sequence,0,id,0,id};
+  const auto request=MemoryGatewayV1::Request{&order.submit,id,{}}.fact();
   if (!s.backlog.reserve_protected(1)) {
     s.isolated=true;
     return Status::ReconcileRequired;
@@ -81,6 +81,7 @@ Status InMemoryExecutionV1::cancel(Word plan,Word id,Fact& output) noexcept {
     healthy_.store(false,std::memory_order_release);
     return Status::Faulted;
   }
+  original=&order.submit;
   output=request;
   return Status::CancelRequested;
 }
@@ -202,8 +203,10 @@ Status InMemoryExecutionV1::try_report(const MemoryScopeV1& source,const Fact& f
   // Publication of a gateway report requires an empty request queue.
   // Until the owner catches up, new offers return Backpressure. Preserve
   // the fill and the right to cancel even if its split now needs evidence.
-  if (auto* link=s.gateway.get(); f.kind==Kind::Fill && link && link->query_bound &&
-      link->parents && !s.isolated && !link->parents->attribute(
+  // A fresh child uses the issued shares. A restored partial child also
+  // carries its verified balances. Both require an unambiguous allocation.
+  if (auto* link=s.gateway.get(); f.kind==Kind::Fill && link && link->parents &&
+      !s.isolated && !link->parents->attribute(
           f.plan.order_id-link->directory->range().first_order,f.lots,link->working_parents)) {
     if (!s.first_anomaly) s.first_anomaly=f;
     s.isolated=true;

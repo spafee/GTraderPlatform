@@ -317,9 +317,14 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   const auto directory=CounterStrategyDirectoryV1::make(multi,3,7,entries,f.slots);
   assert(directory);
   using A=CounterParentAllocationV1;
-  const auto parents=A::make(std::array{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}},
+  // Same targets and first one-lot execution in two independent fresh
+  // sessions. Only the plan with a single owner of child zero can continue.
+  const std::array targets{A::Parent{101,entries[0],6},A::Parent{202,entries[1],2}};
+  const auto parents=A::make(targets,
+      std::array{A::Child{0,entries[1],{{101,4}}},A::Child{1,entries[0],{{101,2},{202,2}}}});
+  const auto mixed=A::make(targets,
       std::array{A::Child{0,entries[1],{{101,2},{202,2}}},A::Child{1,entries[0],{{101,4}}}});
-  assert(parents && parents->fits(*directory,4));
+  assert(parents && parents->fits(*directory,4) && mixed && mixed->fits(*directory,4));
   const LeasedCounterConfigV1 config{path.string()+".gfe",scope,12,1,
                                      directory,parents};
   const auto anchor=LeasedCounterV1::provision(config);
@@ -329,6 +334,13 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   assert(!owner.bind_gateway(venue,directory));
   const auto permit=owner.bind_gateway(venue,directory,parents);
   assert(permit);
+  SimulatedCounterV1 blank(scope,12,3,16),other(scope,12,64,512);
+  InMemoryExecutionV1 uncertain(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
+      f.strategy,f.reference,protection);
+  assert(blank.fence_and_close({0,0,1,0,account}) &&
+         uncertain.start_empty(blank,99)==MemoryRecoveryV1::Ready);
+  const auto mixed_permit=uncertain.bind_gateway(other,directory,mixed);
+  assert(mixed_permit);
   // The thread starts, semaphores and joins below order every sample.
   // Capture logical time in memory. Format it only after the last ACK.
   unsigned tick=0,first_received=0,filled=0,second_received=0,cancel_received=0,first_ack=0;
@@ -338,6 +350,9 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   assert(!owner.pending() && !owner.reserved_lots().value());
   assert(owner.try_route(f.quote(1),105,events[0],{1,entries[1]})==Status::HandedOff &&
          events[0].plan.plan_id==86);
+  Fact same{};
+  assert(uncertain.try_route(f.quote(1),105,same,{1,entries[1]})==Status::HandedOff &&
+         same==events[0]);
   const auto first_handoff=++tick;
   Pause pause;
   std::thread storage([&] {
@@ -358,7 +373,7 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
   const auto paused=++tick;
   std::binary_semaphore reports_ready{0},requests_ready{0};
   std::thread gateway([&] {
-    assert(venue.bind_receiver(permit));
+    assert(venue.bind_receiver(permit) && other.bind_receiver(mixed_permit));
     // Establish the receiver's thread identity and TLS before tracing.
     // The first actual dequeue and record still run inside the window.
     assert(!owner.on_owner_thread() && !runtime::HotPathIoScopeV1::active());
@@ -392,6 +407,8 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
       events[1]=report(first,Kind::Accepted,2);
       events[2]=report(first,Kind::Fill,3,1);
       assert(venue.record(scope,events[1]) && venue.record(scope,events[2]));
+      assert(other.try_receive(106,extra,&ref)==Receive::Accepted && extra==first && ref==original);
+      assert(other.record(scope,events[1]) && other.record(scope,events[2]));
       assert(end.try_report(scope,events[1])==CounterDispatchV1::Applied);
       assert(end.try_report(scope,events[2])==CounterDispatchV1::Applied);
       filled=++tick;
@@ -435,9 +452,12 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
       assert(end.try_command(*next,2,scope,cancel,original,ref,timing,120)==CounterDispatchV1::Applied);
       assert(ref==100000000001ULL);
       cancel_received=++tick;
+      assert(other.try_receive(120,extra,&ref)==Receive::Accepted && extra==cancel && ref==original);
+      assert(other.try_receive(121,extra,&ref)==Receive::Empty);
       assert(venue.try_receive(121,extra,&original)==Receive::Empty && !original && venue.facts().size()==5);
       events[5]=report(first,Kind::Cancelled,4,3,cancel.cancel_request_id);
       events[6]=report(first,Kind::Fill,5,1);
+      assert(other.record(scope,events[5]) && other.record(scope,events[6]));
       events[7]=report(second,Kind::Accepted,6);
       events[8]=report(second,Kind::Fill,7,4);
       for (std::size_t i=5;i<events.size();++i) {
@@ -473,11 +493,25 @@ void gateway_receives_before_first_sync(const std::filesystem::path& path,bool b
     assert(owner.try_cancel(86,91,refused)==Status::Replay && refused==Fact{});
     assert(owner.try_report(scope,events[2])==Status::Replay);
     assert(owner.pending()==5 && !owner.delivered() && owner.reserved_lots()==7);
+    assert(uncertain.try_report(scope,events[1])==Status::ReportApplied);
+    assert(uncertain.try_report(scope,events[2])==Status::ReportApplied);
+    assert(uncertain.try_report(scope,events[2])==Status::Replay);
+    assert(uncertain.position_lots()==1 && uncertain.reserved_lots()==3 && !uncertain.throttled());
+    assert(uncertain.try_route(f.quote(2),106,refused,{0,entries[0]})==Status::ReconcileRequired &&
+           refused==Fact{} && uncertain.first_anomaly()==events[2]);
+    assert(uncertain.try_cancel(86,91,same)==Status::CancelRequested && same==events[4]);
   });
   requests_ready.release();
   gateway.join();
   for (std::size_t i=5;i<events.size();++i)
     assert(owner.try_report(scope,events[i])==Status::ReportApplied);
+  assert(!owner.first_anomaly());
+  assert(uncertain.try_report(scope,events[5])==Status::ReportApplied);
+  assert(uncertain.try_report(scope,events[6])==Status::ReportApplied);
+  assert(uncertain.try_report(scope,events[6])==Status::Replay);
+  assert(uncertain.first_anomaly()==events[2] && uncertain.position_lots()==2 &&
+         uncertain.reserved_lots()==2 && uncertain.protected_slots()==2 &&
+         uncertain.pending()==6 && !uncertain.delivered() && uncertain.retire_gateway());
   // The owner still protects two cancelled lots against late reports.
   assert(owner.position_lots()==6 && owner.reserved_lots()==2 && owner.protected_slots()==2 &&
          owner.pending()==9 && !owner.delivered() && owner.throttled());
