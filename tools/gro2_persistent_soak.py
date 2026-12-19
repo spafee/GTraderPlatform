@@ -622,8 +622,9 @@ def run_trial(binary: Path, output: Path, duration: int, rate: int,
         if proc.wait() != 0:
             # Keep the original samples and failure together. Do not count
             # the diagnostic as a completion or generate a passing report.
+            prefixes = ("persistent owner batch failure ", "persistent owner fault ")
             diagnostic = next((line for line in reversed(stderr.splitlines())
-                               if line.startswith("persistent owner batch failure ")), None)
+                               if line.startswith(prefixes)), None)
             failure = {"type": "fixture_failure", "exit_code": proc.returncode,
                        "completed_pairs": latest_completed, "expected_pairs": expected_pairs,
                        "owner_diagnostic": diagnostic}

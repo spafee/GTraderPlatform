@@ -31,6 +31,11 @@ class OfferWindowTest(unittest.TestCase):
     def test_failed_batch_keeps_partial_progress_and_reason(self):
         marker = ("persistent owner batch failure reason=deadline index=1 "
                   "owner_stage=9 completed=0 stopped=0 elapsed_ns=5000000000")
+        for message in (marker, "persistent owner fault index=1 request_depth=0"):
+            with self.subTest(message=message):
+                self.check_failed_batch(message)
+
+    def check_failed_batch(self, marker):
         child = ("import sys; "
                  "print('{\"type\":\"steady_start\",\"utc_ms\":100}'); "
                  "print('{\"type\":\"sample\",\"completed_pairs\":1,\"fixture_bytes\":32}'); "
