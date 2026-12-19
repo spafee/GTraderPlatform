@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -17,6 +18,13 @@ namespace gtrader::ems::detail {
     std::span<const std::uint8_t> canonical) noexcept;
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> unpack_history_v1(
     std::span<const std::uint8_t> packed,std::size_t logical_bytes) noexcept;
+
+// Internal cold decoder. Blocks are temporary, frame-aligned and ordered.
+// The result is provisional until the entire stream passes canonicality
+// checks and the caller verifies its independently trusted logical digest.
+using HistoryBlockVisitorV1=std::function<bool(std::size_t,std::span<const std::uint8_t>)>;
+[[nodiscard]] bool visit_history_v1(std::span<const std::uint8_t> packed,
+    std::size_t logical_bytes,const HistoryBlockVisitorV1& visit) noexcept;
 
 // Only for a previously decoded and authenticated canonical history whose
 // full encoded contents have just matched. Checks the layout and one frame,

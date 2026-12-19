@@ -133,6 +133,41 @@ void variable_history() {
   assert(!unpack_history_v1(image,raw.size()));
 }
 
+void bounded_decode() {
+  Bytes input;
+  for (std::size_t n=1;n<=129;++n) {
+    // The very last word forces a raw column in lane zero.
+    append(input,unknown(ready(n==129 ? 130 : n)));
+    if (n!=63 && n!=64 && n!=65 && n!=128 && n!=129) continue;
+    auto encoded=round_trip(input);
+    std::size_t consumed{},calls{};
+    auto observe=[&](std::size_t offset,std::span<const std::uint8_t> bytes) {
+      ++calls;
+      assert(offset==consumed && !bytes.empty() && bytes.size()<=64*kFrame &&
+             bytes.size()%kFrame==0 && consumed+bytes.size()<=input.size());
+      assert(std::equal(bytes.begin(),bytes.end(),input.begin()+offset));
+      consumed+=bytes.size();
+      return true;
+    };
+    assert(detail::visit_history_v1(encoded,input.size(),observe));
+    assert(consumed==input.size() && calls==(n+63)/64);
+    if (n!=129) continue;
+    calls=0;
+    assert(!detail::visit_history_v1(encoded,input.size(),[&](auto,auto) {
+      return ++calls!=2;
+    }));
+    assert(calls==2);
+    // Fully reconstructed frames still cannot establish canonicality
+    // until all raw words have been seen.
+    assert(encoded.back()==130);
+    encoded.back()=129;
+    consumed=calls=0;
+    assert(!detail::visit_history_v1(encoded,input.size(),observe));
+    assert(calls==2 && consumed==128*kFrame);
+    assert(!unpack_history_v1(encoded,input.size()));
+  }
+}
+
 void affine_history() {
   Bytes records;
   records.reserve(65536*kFrame);
@@ -154,5 +189,6 @@ int main() {
   wire_image();
   malformed_input();
   variable_history();
+  bounded_decode();
   affine_history();
 }

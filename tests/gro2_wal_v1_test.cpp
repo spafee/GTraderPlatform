@@ -46,6 +46,7 @@ struct SealSyncProbe {
 };
 thread_local SealSyncProbe* seal_sync{};
 thread_local bool reject_next_allocation{};
+thread_local std::size_t* largest_cold_allocation{};
 thread_local std::size_t allocations_before_rejection{};
 struct ArchiveReadProbe {
   dev_t device{};
@@ -206,6 +207,8 @@ extern "C" ssize_t pread(int descriptor,void* buffer,std::size_t size,off_t offs
 }
 
 void* operator new(std::size_t bytes) {
+  if (largest_cold_allocation)
+    *largest_cold_allocation=std::max(*largest_cold_allocation,bytes);
   if (reject_next_allocation) {
     if (allocations_before_rejection==0) {
       reject_next_allocation=false;
@@ -1992,7 +1995,17 @@ void verify_storage_witness(const std::filesystem::path& directory,
     const auto binding=publish_gro2_packed_genesis_v1(source,frames,sha,4,marker);
     assert(binding && binding->snapshot.archive.packed_bytes>1024*1024);
     const auto first=[&] {
+      // A large logical prefix with 12 irregular columns. Neither archive
+      // verification nor cold recovery may allocate the whole decoded image.
+      std::size_t largest{};
+      largest_cold_allocation=&largest;
+      assert(verify_gro2_segment_archive_v1(binding->snapshot.archive));
       Gro2WalV1 active(*binding,Gro2WalOpenModeV1::CreateNew);
+      largest_cold_allocation=nullptr;
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+      assert(largest>=binding->snapshot.archive.packed_bytes && largest<frames.size());
+#endif
+      assert(active.healthy());
       return publish_gro2_continuation_cut_store_v1(
           gro2_manifest_cut_path_v1(selector,0),active);
     }();
@@ -2178,6 +2191,25 @@ void verify_loaded_rotation_crash(const std::filesystem::path& root,
     return retire_gro2_writer_v1(*split,original);
   }();
   assert(retired);
+  if (packed) {
+    // Make the receipt and G2A2 catalog agree on a wrong logical digest.
+    // The encoded bytes and their own digest remain valid. Even evidence
+    // from the first block must be withheld after staging all 8193 frames.
+    auto forged=retired->snapshot;
+    forged.archive.source.sha256[0]^=1;
+    struct stat catalog{};
+    assert(::stat((forged.archive.path/"catalog.g2a").c_str(),&catalog)==0);
+    archive_reads=ArchiveReadProbe{catalog.st_dev,catalog.st_ino,0};
+    archive_reads->corrupt_offset=56; // magic, packed size, geometry, IDs, cut and count
+    assert(!verify_gro2_segment_archive_v1(forged.archive));
+    assert(!recover_gro2_split_unknown_v1(forged,plan(0).fields[0]));
+    assert(archive_reads->bytes==2*static_cast<std::size_t>(catalog.st_size));
+    archive_reads.reset();
+    const auto last=recover_gro2_split_unknown_v1(retired->snapshot,plan(history-1).fields[0]);
+    assert(last && last->ready_offset==(2*history-2)*Gro2FrameV1{}.size() &&
+           last->unknown_offset==(2*history-1)*Gro2FrameV1{}.size());
+    assert(!recover_gro2_split_unknown_v1(retired->snapshot,plan(history).fields[0]));
+  }
   const auto initial=[&] {
     Gro2WalV1 active(*retired,Gro2WalOpenModeV1::CreateNew);
     return publish_gro2_continuation_cut_store_v1(

@@ -1642,15 +1642,31 @@ std::optional<Gro2SegmentArchiveV1> publish_gro2_segment_archive_v1(
 namespace {
 // Only called after checking the complete encoded segment against its
 // separately retained SHA-256. Logical offsets always name GRO2 frames.
-std::optional<std::vector<std::uint8_t>> expand_prefix(
-    const Gro2SegmentArchiveV1& archive,std::span<const std::uint8_t> bytes) {
+// Callers may build only private, disposable state until this returns true.
+bool replay_packed_prefix(const Gro2SegmentArchiveV1& archive,
+    std::span<const std::uint8_t> bytes,const detail::HistoryBlockVisitorV1& stage) {
   if (!archive.packed_bytes || bytes.size()!=archive.packed_bytes ||
-      !archive_layout_valid(archive)) return std::nullopt;
-  auto expanded=detail::unpack_history_v1(bytes,archive.source.byte_cut);
+      !archive_layout_valid(archive)) return false;
   std::array<std::uint8_t,32> digest;
-  if (!expanded || !runtime::plugin_sha256_bytes_v1(*expanded,digest) ||
-      digest!=archive.source.sha256) return std::nullopt;
-  return expanded;
+#ifdef GTRADER_RUNTIME_HAS_SHA256_PREFIX_V1
+  runtime::Sha256PrefixV1 logical;
+  const auto consume=[&](std::size_t offset,std::span<const std::uint8_t> block) {
+    return logical.size()==offset && logical.append(block) && stage(offset,block);
+  };
+  return detail::visit_history_v1(bytes,archive.source.byte_cut,consume) &&
+         logical.snapshot(archive.source.byte_cut,digest) && digest==archive.source.sha256;
+#else
+  // Compatibility with an older SDK that only supports one-shot hashing.
+  const auto expanded=detail::unpack_history_v1(bytes,archive.source.byte_cut);
+  return expanded && runtime::plugin_sha256_bytes_v1(*expanded,digest) &&
+         digest==archive.source.sha256 && stage(0,*expanded);
+#endif
+}
+
+bool verify_packed_prefix(const Gro2SegmentArchiveV1& archive,
+                          std::span<const std::uint8_t> bytes) {
+  return replay_packed_prefix(archive,bytes,
+      [](std::size_t,std::span<const std::uint8_t>) { return true; });
 }
 
 template<class VisitPart,class AfterContent>
@@ -2151,27 +2167,21 @@ bool Gro2WalV1::continuation_history_matches(bool sealing,
   }
   // Part bytes have already matched the locked source or the sealed digest.
   const auto capture_part=[&](std::uint64_t offset,std::span<const std::uint8_t> part) {
-    std::optional<std::vector<std::uint8_t>> expanded;
     if (historical && !offset && snapshot.archive.packed_bytes) {
       // Physical encoding can exceed logical size for small prefixes. A
       // target at the first sealed offset belongs to that segment only.
       if (historical->offset>=snapshot.archive.source.byte_cut) return true;
-      // Recovery validated the entire logical image. This visit matched
-      // the complete encoded prefix to that image and the locked source.
-      // Only the requested frame needs expansion. The remaining seals and
-      // final custody checks still run before the caller can use it.
-      if (active.verified_prefix.size()==snapshot.archive.packed_bytes) {
-        if (historical->found || historical->offset%kFrameBytes) return false;
-        const auto frame=detail::extract_verified_history_frame_v1(
-            part,snapshot.archive.source.byte_cut,historical->offset/kFrameBytes);
-        if (!frame) return false;
-        historical->frame=*frame;
-        historical->found=true;
-        return true;
-      }
-      expanded=expand_prefix(snapshot.archive,part);
-      if (!expanded) return false;
-      part=*expanded;
+      // A retained reference was fully decoded at recovery. A cold visit
+      // must validate every logical frame before extracting any one of them.
+      if (historical->found || historical->offset%kFrameBytes ||
+          (active.verified_prefix.size()!=snapshot.archive.packed_bytes &&
+           !verify_packed_prefix(snapshot.archive,part))) return false;
+      const auto frame=detail::extract_verified_history_frame_v1(
+          part,snapshot.archive.source.byte_cut,historical->offset/kFrameBytes);
+      if (!frame) return false;
+      historical->frame=*frame;
+      historical->found=true;
+      return true;
     }
     if (!historical || historical->offset<offset) return true;
     const auto within=historical->offset-offset;
@@ -2913,7 +2923,7 @@ bool Gro2ContinuationManifestV1::commit_successor(
 bool verify_gro2_segment_archive_v1(const Gro2SegmentArchiveV1& expected) {
   return visit_verified_archive(expected,
       [&](std::uint64_t,std::span<const std::uint8_t> bytes) {
-        return !expected.packed_bytes || expand_prefix(expected,bytes).has_value();
+        return !expected.packed_bytes || verify_packed_prefix(expected,bytes);
       },
       [] { return true; });
 }
@@ -3189,8 +3199,7 @@ std::optional<Gro2UnknownEvidenceV1> recover_gro2_split_unknown_v1(
   };
   const auto replay_split=[&](std::uint64_t offset,std::span<const std::uint8_t> bytes) {
     if (!snapshot.archive.packed_bytes || offset) return replay(offset,bytes);
-    const auto expanded=expand_prefix(snapshot.archive,bytes);
-    return expanded && replay(0,*expanded);
+    return replay_packed_prefix(snapshot.archive,bytes,replay);
   };
   if (!visit_verified_split(snapshot,replay_split,[] { return true; }) ||
       !unique_recovered_tokens(tokens) ||
@@ -3258,8 +3267,9 @@ void Gro2WalV1::recover(const Gro2ContinuationCutV1* cutoff,RotationIndex* index
       }
       if (index) return true;
       if (!archive.packed_bytes || offset) return replay(offset,bytes);
-      const auto expanded=expand_prefix(archive,bytes);
-      return expanded && replay(0,*expanded);
+      // Until the complete replay succeeds this constructor cannot publish
+      // an index. A malformed tail or logical digest failure rejects the WAL.
+      return replay_packed_prefix(archive,bytes,replay);
     };
     if (!visit_verified_split(active.retirement.snapshot,replay_split,[] { return true; }) ||
         !visit_verified_sealed(active.retirement.snapshot,active.sealed,replay_seal)) {

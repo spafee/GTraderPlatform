@@ -181,24 +181,43 @@ std::optional<Gro2FrameV1> extract_verified_history_frame_v1(
   return read_frame(columns,packed,frame_index,nullptr);
 }
 
-std::optional<Bytes> unpack_history_v1(View packed,std::size_t logical_bytes) noexcept try {
+bool visit_history_v1(View packed,std::size_t logical_bytes,
+                      const HistoryBlockVisitorV1& visit) noexcept try {
   Columns columns{};
-  if (!read_layout(packed,logical_bytes,columns)) return std::nullopt;
+  if (!visit || !read_layout(packed,logical_bytes,columns)) return false;
   const auto count=logical_bytes/kFrame;
-  Bytes canonical;
-  canonical.reserve(logical_bytes);
   Columns raw{};
+  std::array<std::uint8_t,64*kFrame> block;
+  std::size_t used{},offset{};
   for (std::size_t i=0;i<count;++i) {
     const auto frame=read_frame(columns,packed,i,&raw);
-    if (!frame) return std::nullopt;
-    canonical.insert(canonical.end(),frame->begin(),frame->end());
+    if (!frame) return false;
+    std::copy(frame->begin(),frame->end(),block.data()+used);
+    used+=kFrame;
+    if (used==block.size()) {
+      if (!visit(offset,block)) return false;
+      offset+=used;
+      used=0;
+    }
   }
-  // Reject noncanonical raw encodings of constant or affine columns.
+  // Raw histories may be noncanonical even if every frame is well formed.
   for (std::size_t lane=0;lane<2;++lane)
     for (std::size_t j=0;j<kColumns;++j)
       if (columns[lane][j].mode==Mode::Raw && raw[lane][j].mode!=Mode::Raw)
-        return std::nullopt;
-  if (!packed.empty()) return std::nullopt;
+        return false;
+  return packed.empty() && offset+used==logical_bytes &&
+         (!used || visit(offset,View{block}.first(used)));
+} catch (...) {
+  return false;
+}
+
+std::optional<Bytes> unpack_history_v1(View packed,std::size_t logical_bytes) noexcept try {
+  Bytes canonical;
+  if (!visit_history_v1(packed,logical_bytes,[&](std::size_t offset,View block) {
+        if (!offset) canonical.reserve(logical_bytes);
+        canonical.insert(canonical.end(),block.begin(),block.end());
+        return true;
+      })) return std::nullopt;
   return canonical;
 } catch (...) {
   return std::nullopt;
