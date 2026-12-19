@@ -8,9 +8,10 @@ from collections import namedtuple
 
 
 Meta = namedtuple("Meta", "mode interval_ns pause_begin_ns pause_end_ns capacity high low "
-                          "syncs verified_facts bytes drained_ns")
+                          "syncs verified_facts bytes drained_ns joined_ns")
 Tick = namedtuple("Tick", "tick due_ns start_ns done_ns accepted delivered pending credits free "
-                          "oldest_ns route_end_ns report_begin_ns report_end_ns")
+                          "oldest_ns route_end_ns report_begin_ns report_end_ns "
+                          "free_before free_after ack_before ack_after")
 Batch = namedtuple("Batch", "first last begin_ns head_begin_ns head_end_ns data_begin_ns data_end_ns end_ns")
 PAUSE_MS = dict(normal=0, burst=0, pause=100, overload=600, second=1000, tail=100)
 
@@ -109,8 +110,12 @@ def verify(path):
     check(injected == bool(delay), "injection must be between the two syncs")
     check(len(by_fact) == m.verified_facts and previous == m.drained_ns, "incomplete drain")
 
-    due = done = ack = 0
-    starts, lower, upper = [], [], []
+    # Two writer publications per batch: data sync returned, then all ACKs
+    # published. The samples bracket each driver's actual read. No inference
+    # about cross-core visibility from clock differences or a tolerance.
+    ends = [0]+[b.last for b in batches]
+    due = done = ack = phase = 0
+    starts, calls = [], []
     for i, r in enumerate(ticks, 1):
         if i > 1:
             due += m.interval_ns//10 if m.mode == "burst" and 12001 <= i <= 16000 else m.interval_ns
@@ -119,37 +124,47 @@ def verify(path):
         new = r.accepted-len(starts)
         check(new in (0, 1) and r.credits == new*4 and ack <= r.delivered <= 2*r.accepted <= len(by_fact)
               and r.pending == 2*r.accepted-r.delivered <= m.capacity, f"counters at tick {i}")
+        check(phase <= r.free_before <= r.free_after <= r.ack_before <= r.ack_after <= 2*m.syncs,
+              f"writer phase at tick {i}")
         # Discarding a slot may precede publishing the delivered counter by one fact.
         retired = 2*r.accepted-new + r.credits + r.free - m.capacity
-        check(ack <= retired <= min(2*r.accepted-new, r.delivered+1) and
-              (retired == len(by_fact) or by_fact[retired].end_ns >= r.route_end_ns) and
-              (not retired or by_fact[retired-1].data_end_ns <= (r.report_begin_ns or r.done_ns)),
+        check(max(ack, ends[r.free_before//2]) <= retired <= r.delivered+1 and
+              retired <= ends[(r.free_after+1)//2] <= 2*r.accepted-new,
               f"capacity at tick {i}")
+        check(ends[r.ack_before//2] <= r.delivered <= ends[(r.ack_after+1)//2] <= 2*r.accepted,
+              f"confirmation at tick {i}")
         if new:
             check(r.route_end_ns <= r.report_begin_ns <= r.report_end_ns <= r.done_ns,
                   f"report at tick {i}")
             starts.append(r.start_ns)
-            for begin, end in ((r.start_ns, r.route_end_ns), (r.report_begin_ns, r.report_end_ns)):
-                b = by_fact[len(lower)]
-                check(begin <= b.head_begin_ns, f"unpublished fact at tick {i}")
-                lower.append(max(0, b.data_end_ns-end))
-                upper.append(b.end_ns-begin)
+            calls.extend(((r.start_ns, r.route_end_ns), (r.report_begin_ns, r.report_end_ns)))
         else:
             check(r.report_begin_ns == r.report_end_ns == 0, f"report on refusal at tick {i}")
-        # The owner samples delivered between its last call and done_ns. The writer
-        # publishes a batch one record at a time between data_end_ns and end_ns.
-        check((not r.delivered or by_fact[r.delivered-1].data_end_ns <= r.done_ns) and
-              (not r.pending or by_fact[r.delivered].end_ns >= (r.report_end_ns or r.route_end_ns)),
-              f"confirmation at tick {i}")
         check(r.oldest_ns == (r.done_ns-starts[r.delivered//2] if r.pending else 0),
               f"age at tick {i}")
-        done, ack = r.done_ns, r.delivered
-    check(len(lower) == m.verified_facts, "missing facts")
+        done, ack, phase = r.done_ns, r.delivered, r.ack_after
+    check(len(calls) == m.verified_facts and m.joined_ns >= done, "missing facts or join")
+
+    # Use differences from a single thread for each bound. Publication
+    # precedes the first sync and ACK follows the second. The driver also
+    # knows the last sample without an ACK and the first sample with it.
+    lower, upper = [], []
+    unseen = 0
+    for r in [*ticks, None]:
+        observed, when = (r.delivered, r.done_ns) if r else (m.verified_facts, m.joined_ns)
+        for idx in range(len(lower), observed):
+            begin, end = calls[idx]
+            b = by_fact[idx]
+            lower.append(max(b.data_end_ns-b.head_begin_ns, unseen-end))
+            upper.append(when-begin)
+            check(lower[-1] <= upper[-1], f"impossible latency at fact {idx+1}")
+        if r:
+            unseen = r.report_end_ns or r.route_end_ns
     return dict(file=str(path), **m._asdict(), attempts=count, rejected=count-len(starts),
                 input=rates(done, len(lower), ack), recovery=recovery(m, ticks, by_fact),
                 lag_ns=stats(r.start_ns-r.due_ns for r in ticks), pending_end=ticks[-1].pending,
                 max_pending=max(r.pending for r in ticks), min_free=min(r.free for r in ticks),
-                max_age_ns=max(r.oldest_ns for r in ticks), tail_ns=max(0, previous-done),
+                max_age_ns=max(r.oldest_ns for r in ticks), tail_ns=m.joined_ns-done if ticks[-1].pending else 0,
                 latency_lower_ns=stats(lower), latency_upper_ns=stats(upper),
                 worst_fact=upper.index(max(upper))+1, batch_ex_pause_ns=stats(adjusted),
                 batch_ns=stats(b.end_ns-b.begin_ns for b in batches),

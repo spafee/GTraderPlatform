@@ -8,7 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from verify_sidecar_sync_v1 import Batch, Meta, Tick, verify
 
-PROGRAM = sys.argv.pop() if len(sys.argv) == 2 and not sys.argv[1].startswith("-") else None
+PROGRAM = (sys.argv.pop() if __name__ == "__main__" and len(sys.argv) == 2
+           and not sys.argv[1].startswith("-") else None)
 
 
 def tail():
@@ -28,9 +29,10 @@ def tail():
             batches.append(Batch(2*i-1, 2*i, start+30, start+40, start+50, data, data+10, data+20))
         pending = 1 if pause else 0
         ticks.append(Tick(i, due, start, start+100, i, 2*i-pending, pending, 4, 4094,
-                          100 if pending else 0, start+20, start+30, start+75))
+                          100 if pending else 0, start+20, start+30, start+75,
+                          2*i-2, 2*i-2, 2*i, 2*i))
     meta = Meta("tail", 125000, data-pause, data, 4099, 4095, 1024, len(batches), 1024,
-                324+1024*236, data+20)
+                324+1024*236, data+20, data+30)
     return [Meta._fields, meta, Tick._fields, *ticks, Batch._fields, *batches]
 
 
@@ -59,11 +61,11 @@ class SyncTest(unittest.TestCase):
         result = self.parse(tail())
         self.assertEqual(result["max_age_ns"], 100)
         self.assertEqual(result["pending_end"], 1)
-        self.assertEqual(result["tail_ns"], 100_000_010)
+        self.assertEqual(result["tail_ns"], 100_000_020)
         self.assertEqual(result["latency_lower_ns"]["count"], 1024)
-        self.assertEqual(result["latency_lower_ns"]["max"], 100_000_025)
-        self.assertEqual(result["latency_lower_ns"]["total"], 511*50+35+100_000_025)
-        self.assertEqual(result["latency_upper_ns"]["max"], 100_000_080)
+        self.assertEqual(result["latency_lower_ns"]["max"], 100_000_030)
+        self.assertEqual(result["latency_lower_ns"]["total"], 1023*30+100_000_030)
+        self.assertEqual(result["latency_upper_ns"]["max"], 100_000_090)
         self.assertEqual(result["latency_upper_ns"]["over_50ms"], 1)
         self.assertEqual(result["worst_fact"], 1024)
         self.assertEqual(result["batch_ex_pause_ns"]["max"], 50)
@@ -75,19 +77,29 @@ class SyncTest(unittest.TestCase):
     def test_reject_incorrect_final_group(self):
         rows = tail()
         rows[1] = rows[1]._replace(syncs=512)
-        rows[514] = rows[514]._replace(delivered=1022, pending=2)
+        rows[514] = rows[514]._replace(delivered=1022, pending=2, ack_before=1022, ack_after=1022)
         rows[-2:] = [rows[-1]._replace(first=1023)]
         with self.assertRaises(ValueError):
             self.parse(rows)
 
     def test_reject_stale_capacity(self):
         rows = tail()
-        rows[3] = rows[3]._replace(delivered=1, pending=1, oldest_ns=100)
+        rows[3] = rows[3]._replace(delivered=1, pending=1, oldest_ns=100, ack_before=1, ack_after=1)
         rows[4] = rows[4]._replace(free=4093)
         # Batch 1 is already retired before the capacity observation on tick 2.
-        rows[516] = rows[516]._replace(end_ns=rows[4].start_ns+1)
         with self.assertRaises(ValueError):
             self.parse(rows)
+
+    def test_partial_ack_inside_a_synced_batch(self):
+        rows = tail()
+        rows[3] = rows[3]._replace(delivered=1, pending=1, oldest_ns=100, ack_before=1, ack_after=1)
+        self.assertEqual(self.parse(rows)["max_pending"], 1)
+        # The identical count is impossible before data sync or after completion.
+        for phase in (0, 2):
+            rows[3] = rows[3]._replace(ack_before=phase, ack_after=phase)
+            with self.assertRaises(ValueError):
+                self.parse(rows)
+
 
     def test_reject_untrustworthy_samples(self):
         rows = tail()
@@ -95,7 +107,9 @@ class SyncTest(unittest.TestCase):
             (1, dict(verified_facts=1023)), (1, dict(syncs=511)),
             (1, dict(drained_ns=rows[1].drained_ns+1)),
             (3, dict(due_ns=1)), (3, dict(free=4095)), (3, dict(report_end_ns=111)),
-            (3, dict(delivered=0, pending=2, oldest_ns=100, report_end_ns=181)),
+            (3, dict(delivered=0, pending=2, oldest_ns=100)),
+            (3, dict(ack_after=0)), (3, dict(free_after=2)),
+            (4, dict(free_before=1)), (1, dict(joined_ns=1)),
             (514, dict(delivered=1024, pending=0, oldest_ns=0)),
             (-1, dict(first=1022)), (-1, dict(head_end_ns=rows[1].pause_begin_ns+1)),
             (-1, dict(data_begin_ns=rows[1].pause_end_ns-1)),
