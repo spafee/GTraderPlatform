@@ -73,7 +73,7 @@ def main():
                     for name, histories, durations in (
                         ("small", [256,4096,32768,41527], [2,5]), ("full",[41527],[30,300]))
                     for n in (1,2) for history in histories for seconds in durations
-                    for side in "AB"]
+                    for side in "ABC"]
         check([r["run"] for r in results] == expected, "unexpected inventory")
         builds = {}
         for entry in results:
@@ -95,9 +95,14 @@ def main():
                 for i, (left, right) in enumerate(zip(baseline, rows)):
                     for k in IDENTICAL:
                         check(left[k] == right[k], (name, i+1, k))
+            if side == "B":
+                worker_calls = [r["gro2_pread_calls"] for r in rows]
+            elif side == "C":
+                check(worker_calls == [r["gro2_pread_calls"] for r in rows],
+                      (name, "worker read counts"))
             print(name, actual["on_time"], actual["minimum"], actual["calls"])
-        check(builds["A"][0] != builds["B"][0] and builds["A"][1] != builds["B"][1],
-              "expected two builds")
+        check(len({v[0] for v in builds.values()}) == 3 and
+              len({v[1] for v in builds.values()}) == 3, "expected three builds")
         check(next(pairs, None) is None, "extra samples")
 
 

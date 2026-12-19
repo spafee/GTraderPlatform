@@ -32,7 +32,8 @@ def extract_trial(folder, index, history, pairs):
     check(data["on_time"] == trial["completed_in_offer_window"] and
           data["minimum"] == trial["rolling_min_1s"] and
           data["deficient"] == trial["rolling_deficit"]["windows_below_target"]
-          and data["worst_start_ms"] == trial["rolling_deficit"]["worst_window"]["start_ms"]
+          and (not data["deficient"] or data["worst_start_ms"] ==
+               trial["rolling_deficit"]["worst_window"]["start_ms"])
           and data["calls"] == trial["gro2_pread_calls_total"] and
           data["p50"] == trial["route_service_pair_p50_ns"] and
           data["p99"] == trial["route_service_pair_p99_ns"] and
@@ -61,7 +62,7 @@ def extract(source, dest):
             for n in (1,2):
                 for history in histories:
                     for index in range(2):
-                        for side in "AB":
+                        for side in "ABC":
                             folder = source / f"{prefix}{n}-{history}-{side}"
                             results.append(extract_trial(folder, index, history, pairs))
     with (dest / "results.csv").open("w", newline="") as f:
