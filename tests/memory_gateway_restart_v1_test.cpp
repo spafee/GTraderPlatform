@@ -27,6 +27,7 @@
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Fact=MemoryRouteFactV1;
 using Orders=std::array<Fact,2>;
 using Kind=MemoryRouteKindV1;
@@ -97,9 +98,10 @@ auto session(const test::MemoryFixture& f) {
   std::thread venue([&] {
     assert(receiver.bind_receiver(permit));
     Orders received{};
-    for (auto& order:received) assert(receiver.try_receive(order));
+    std::uint64_t now=108;
+    for (auto& order:received) assert(receiver.try_receive(now++,order)==Receive::Accepted);
     Fact extra{};
-    assert(received==sent && !receiver.try_receive(extra));
+    assert(received==sent && receiver.try_receive(now,extra)==Receive::Empty);
     assert(receiver.reserved_lots()==8 && receiver.position_lots()==0);
     // One atomic, same-binary test message after both gateway calls returned.
     // Both observation sources must have reached the parent before the kill.
@@ -307,7 +309,8 @@ void exercise(const char* self,std::size_t prefix,std::optional<CounterFundingV1
 // Only normalized query rows cross the recovery boundary. The independent
 // preassigned map survives the child. No original plan, risk token, report
 // stream, packet order or sender permit is supplied to the replacement.
-void query_restart(const char* self,std::size_t prefix,bool delayed_source=false,bool numbered=false) {
+enum class Delay { None,Source,Receiver };
+void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,bool numbered=false) {
   char directory[]="/tmp/gtrader-query-restart-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
@@ -323,13 +326,13 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   authority.exclusive_epoch=43;
   authority.config_version=5;
   authority.query_requests={11,12,13,14};
-  authority.zero_opening=true;
   authority.request_count=authority.order_count=2;
   authority.last_quote=2;
   authority.quote_barrier=102;
   authority.minimum_local_delivery=prefix;
   authority.max_lots=8;
-  authority.opening_balance=132;
+  authority.required_settlement={20241127,17,0};
+  authority.opening={authority.account,{20241127,17,0},132,true,true};
   authority.margin_per_lot=10;
   authority.fee_per_lot=1;
   authority.reference=f.reference;
@@ -397,7 +400,7 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   assert(repeated && owner.try_report(scope,*repeated)==Status::Replay);
   Fact request{},fill{};
   assert(owner.try_route(f.quote(2),106,request)==Status::Unavailable);
-  if (delayed_source) {
+  if (delay==Delay::Source) {
     auto delayed=f.quote(3);
     delayed.exchange_time_ns=1;
     delayed.receive_time_ns=105;
@@ -406,7 +409,7 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
     std::thread receive([&] {
       assert(gateway.bind_receiver(permit));
       Fact item{};
-      assert(!gateway.try_receive(item) && item==Fact{});
+      assert(gateway.try_receive(110,item)==Receive::Empty && item==Fact{});
     });
     receive.join();
     assert(result==Status::ReconcileRequired && request==Fact{});
@@ -420,10 +423,41 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   assert(owner.try_route(f.quote(sequence),104+sequence,request)==Status::HandedOff);
   assert(request.plan.order_id==901+sequence && owner.delivered()==prefix);
   if (numbered) assert(range.reference(request)==range.first_ref+195);
+  if (delay==Delay::Receiver) {
+    // A successful recovery cannot extend the lifetime of a new decision.
+    const auto late=f.quote(sequence).exchange_time_ns+f.strategy.max_age_ns+1;
+    std::thread receive([&] {
+      assert(gateway.bind_receiver(permit));
+      Fact item=request;
+      assert(gateway.try_receive(late,item)==Receive::Isolated && item==Fact{});
+      // Two submitted orders, one working acknowledgement and two fills.
+      assert(gateway.orders().size()==2 && gateway.facts().size()==5 &&
+             gateway.position_lots()==5 && gateway.reserved_lots()==3);
+    });
+    receive.join();
+    Fact blocked{};
+    assert(owner.try_route(f.quote(sequence+1),late,blocked)==Status::ReconcileRequired &&
+           blocked==Fact{});
+    assert(owner.position_lots()==5 && owner.reserved_lots()==7 &&
+           owner.pending()==6-prefix && owner.delivered()==prefix);
+    std::thread storage([&] {
+      MemorySidecarV1 log(path,scope,numbered && !prefix ? Mode::CreateNew : Mode::RecoverExisting);
+      while (owner.pending()) assert(log.consume_one(owner)==Step::Stored);
+      auto expected=request;
+      expected.delivery_sequence=6;
+      const auto facts=log.facts();
+      assert(facts.size()==6 && facts.back()==expected);
+    });
+    storage.join();
+    assert(owner.delivered()==6 && owner.reserved_lots()==7);
+    std::filesystem::remove_all(directory);
+    return;
+  }
   std::thread receive([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{};
-    assert(gateway.try_receive(item) && item==request && !gateway.try_receive(item));
+    assert(gateway.try_receive(105+sequence,item)==Receive::Accepted && item==request &&
+           gateway.try_receive(106+sequence,item)==Receive::Empty);
     assert(gateway.position_lots()==5 && gateway.reserved_lots()==7);
     fill={0,Kind::Fill,request.plan,sequence,5,1004,1005,0,4,99};
     assert(gateway.record(scope,fill));
@@ -485,7 +519,8 @@ int main(int argc,char** argv) {
            std::string(argv[1])=="--numbered");
   assert(argc==1);
   ::alarm(30);
-  query_restart(argv[0],0,true);
+  query_restart(argv[0],0,Delay::Source);
+  query_restart(argv[0],1,Delay::Receiver);
   protected_source_age_and_replay_boundaries();
   exercise(argv[0],0);
   exercise(argv[0],1);
@@ -493,6 +528,6 @@ int main(int argc,char** argv) {
   exercise(argv[0],1,funding);
   query_restart(argv[0],0);
   query_restart(argv[0],1);
-  query_restart(argv[0],0,false,true);
-  query_restart(argv[0],1,false,true);
+  query_restart(argv[0],0,Delay::None,true);
+  query_restart(argv[0],1,Delay::None,true);
 }

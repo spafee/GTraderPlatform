@@ -53,13 +53,29 @@ def command(child, quote, order, token, cancel=0):
     expected = (4 if cancel else 1, quote, cancel or 301 + slot, cancel, 86 + slot,
                 99 + quote, 1, 10, order, 1, 802 + slot, 7, 99, 4, token, 1, 100, 31,
                 100000000000 + (quote - 1) * 64 + slot)
-    check(row == ["ORDER", *map(str, expected)], (child.args, expected, row))
+    # Check the actual sender evidence, then relay it unchanged. These are
+    # virtual feed ticks, independent of the elapsed time measured below.
+    timing = (0, 0, 0, 0) if cancel else (99 + quote, 100 + quote, 104 + quote, 10)
+    hop = {91: 109, 92: 120}[cancel] if cancel else {1: 108, 3: 108, 5: 109, 6: 110}[quote]
+    wire = ["ORDER", *map(str, expected), "CLOCK", *map(str, timing), str(hop)]
+    check(row == wire, (child.args, wire, row))
     return row
 
 
 def relay(pipe, row):
     data = (" ".join(row) + "\n").encode("ascii")
     check(pipe.write(data) == len(data), ("short command", row))
+
+
+def expiry_control(source, receiver):
+    # No wall-clock sleep and no extra RTO sample. The second hop observes
+    # the first command exactly one virtual tick after its exchange deadline.
+    with channels(receiver, "expired_delivery") as (end, pipe, _), process(source, "abrupt") as old:
+        relay(pipe, command(old, 1, 902, 1))
+        relay(pipe, command(old, 3, 903, 2))
+        expect(end, "ISOLATED", "EXPIRED", 0, 0)
+        send(old, "STOP")
+        expect(old, "REAPED")
 
 
 def resume(old, pipe, result):
@@ -239,6 +255,11 @@ def main():
         actors.append(args.peer.resolve(strict=True))
     for direction, source in enumerate(actors):
         target = actors[-1 - direction]
+        signal.alarm(35)
+        try:
+            expiry_control(source, receiver)
+        finally:
+            signal.alarm(0)
         for trial in range(args.rounds):
             cases = ("abrupt", "before", "queued", "after", "late")
             if trial == 0:

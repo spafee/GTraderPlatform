@@ -29,6 +29,7 @@ extern thread_local std::size_t owner_allocations;
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 namespace fs=std::filesystem;
 using Mode=MemorySidecarOpenModeV1;
 using Kind=MemoryRouteKindV1;
@@ -929,9 +930,9 @@ void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& pa
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     Fact item{};
-    assert(venue.try_receive(item) && item==first);
-    assert(venue.try_receive(item) && item==cancel);
-    assert(!venue.try_receive(item) && item==Fact{});
+    assert(venue.try_receive(106,item)==Receive::Accepted && item==first);
+    assert(venue.try_receive(107,item)==Receive::Accepted && item==cancel);
+    assert(venue.try_receive(108,item)==Receive::Empty && item==Fact{});
     assert(venue.record(session_scope,cancelled) && venue.record(session_scope,late));
   });
   receiver.join();

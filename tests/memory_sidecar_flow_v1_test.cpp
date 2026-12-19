@@ -26,6 +26,7 @@ extern thread_local std::size_t owner_allocations,owner_deallocations;
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Fact=MemoryRouteFactV1;
 using Status=InMemoryExecutionStatusV1;
 using Mode=MemorySidecarOpenModeV1;
@@ -154,7 +155,8 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
       Fact request{};
       test::count_owner_allocations=true;
       const auto start=Clock::now();
-      assert(venue.try_receive(request) && request==order);
+      const auto received=105+i+(i>prior ? 1000 : 0);
+      assert(venue.try_receive(received,request)==Receive::Accepted && request==order);
       samples[i-1].received=Clock::now();
       fill={0,MemoryRouteKindV1::Fill,request.plan,i,i+1,50000+i,80000+i,0,1,99};
       assert(venue.record(scope,fill));
@@ -323,6 +325,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
   });
   Fact order{},fill{};
   std::atomic<std::size_t> offered{},reported{};
+  Ns receive_ns{}; // Published with offered. Refused pulses do not advance the order sequence.
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     bound.release();
@@ -331,7 +334,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
       while (offered.load()<i) {}
       if (offered.load()>count) break;
       Fact request{};
-      assert(venue.try_receive(request) && request==order);
+      assert(venue.try_receive(receive_ns,request)==Receive::Accepted && request==order);
       fill={0,MemoryRouteKindV1::Fill,request.plan,i,i+1,1000000+i,2000000+i,0,1,99};
       assert(venue.record(scope,fill));
       reported.store(i);
@@ -364,6 +367,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
     if (status==Status::HandedOff) {
       assert(p.credits==4);
       starts[accepted++]=p.start;
+      receive_ns=quote.receive_time_ns+5;
       offered.store(accepted);
       while (reported.load()!=accepted) {}
       assert(owner.try_report(scope,fill)==Status::ReportApplied);

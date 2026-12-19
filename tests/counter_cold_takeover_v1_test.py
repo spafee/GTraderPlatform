@@ -99,7 +99,8 @@ class Venue:
 
 def run(source, target, direction, trial, case, decimal=False):
     venue = Venue(decimal)
-    cancel = case in ("cancelled", "denied", "pending", "no_denial")
+    denied = case in ("denied", "stale_denial")
+    cancel = denied or case in ("cancelled", "pending", "no_denial")
     mode = "gap" if case == "missing" else ("cancel" if cancel else "submit")
     with process(source, mode) as old:
         tag, seq, barrier = receive(old)
@@ -131,25 +132,36 @@ def run(source, target, direction, trial, case, decimal=False):
     result = dict(direction=direction, trial=trial, case=case, stopped_us=(stopped-start)//1000,
                   position=before, held=held, issued=len(issued), executions=len(venue.trades))
     target_mode = "delayed" if case == "delayed" else "restore"
+    # The independent issuer certifies the prior outcome at the requested
+    # account cut. The consumer must not assign the query cut to this row.
+    def certify(child, cut):
+        send(child, "DENIAL", "sim", "account", "unit", "exchange", "contract", "cash",
+             "USD", "futures", 20241128, cut, 1, attempt, 3, 7, first, venue.orders[first][0])
+
     with process(target, target_mode + ("_decimal" if decimal else "")) as new:
         if decimal:
             result["trade_id_rule"] = "Decimal9To16"
         send(new, "AUTH", int(case != "unfenced"), 42, 43, seq, barrier,
              len(issued), *issued, attempt, len(venue.trades))
-        if case == "denied":
-            send(new, "DENIAL", attempt, first, venue.orders[first][0])
+        if denied:
+            certify(new, 204)
         else:
             send(new, "NONE")
         venue.query(new, case)
         response = receive(new)
-        if case in ("filled", "denied", "cancelled"):
+        if denied or case in ("filled", "cancelled"):
             check(response == ["READY", str(before), str(held)], response)
             fresh = venue.buy(receive(new))
             check(fresh == "100000000260", fresh)
             result.update(fresh=fresh, fresh_us=(time.monotonic_ns()-start)//1000)
             venue.fill(fresh, 4, 99)
             send(new, "FILL", fresh, 4, 99, venue.trades[-1][2])
+            if denied:
+                certify(new, 204 if case == "stale_denial" else 205)
             venue.query(new, "complete")
+            if case == "stale_denial":
+                check(receive(new) == ["ISOLATED", "READBACK"], case)
+                return
             # Two submits, working acknowledgement, trades, optional cancel
             # and confirmation, followed by one new submit and one fill.
             count = 5 + result["executions"] + int(cancel) + int(case == "cancelled")
@@ -183,6 +195,8 @@ def main():
         programs.append(args.peer.resolve(strict=True))
     for direction, source in enumerate(programs):
         target = programs[-1-direction]
+        # Separate negative control, excluded from the timed sample set.
+        run(source, target, direction, 0, "stale_denial", args.decimal)
         for case in ("missing", "substitution", "unfenced", "lost_trade", "cash",
                      "stale", "pending", "no_denial", "delayed"):
             run(source, target, direction, 0, case, args.decimal)

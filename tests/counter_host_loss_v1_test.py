@@ -54,7 +54,9 @@ def run(old_program, new_program, broker, guest, case):
         # An independent writer sees one actual outbound request. It closes
         # and re-reads its file before confirming. The second request and
         # all reports are absent from this durable prefix.
-        send(new, *first)
+        # The journal keeps only the normalized request. The volatile
+        # delivery clock belongs to the live receiver and cannot be replayed.
+        send(new, *first[:first.index("CLOCK")])
         expect(new, "SYNCED", 1, "100000000000")
         del first
         send(old, "CONFIRMED", live[-1])

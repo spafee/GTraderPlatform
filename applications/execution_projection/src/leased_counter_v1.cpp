@@ -71,9 +71,9 @@ std::optional<LeasedCounterV1::Cut> LeasedCounterV1::cut() noexcept {
 }
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::activate(const Cut& verified,
-    Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
+    Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept {
   if (!control() || expected!=observed_term_ || end_.venue_.gateway_) return {};
-  return grant(verified,expected,owner,last_quote,std::move(sync_hook));
+  return grant(verified,expected,owner,last_quote,barrier,std::move(sync_hook));
 }
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut& verified,
@@ -85,7 +85,7 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover_empty(const Cut
       !proof.no_submissions || !proof.no_working_orders || !proof.no_trades ||
       !proof.no_in_flight || !proof.quote_barrier || !proof.last_quote ||
       proof.issued_strategy_binding!=directory_->binding()) return {};
-  return grant(verified,proof.previous_term,owner,*proof.last_quote,{});
+  return grant(verified,proof.previous_term,owner,*proof.last_quote,proof.quote_barrier,{});
 } catch (...) { return {}; }
 
 // Only the receiver's own blank venue may hold a reconciled gateway.
@@ -106,24 +106,25 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::recover(
   const auto restored=end_.cut();
   if (!restored || restored->orders!=a.order_count || !restored->orders) return {};
   const auto& proof=*a.receiver_restart;
-  return grant(*restored,proof.previous_term,proof.owner,a.last_quote,{});
+  return grant(*restored,proof.previous_term,proof.owner,a.last_quote,a.quote_barrier,{});
 }
 
 bool LeasedCounterV1::bind_receiver(MemoryReceiverPermitV1 permit) noexcept {
   return local() && end_.venue_.bind_receiver(permit);
 }
 
-CounterDispatchV1 LeasedCounterV1::try_receive(const Channel& channel,Word term,
+CounterDispatchV1 LeasedCounterV1::try_receive(const Channel& channel,Word term,Word now_ns,
     MemoryRouteFactV1& command,Word& reference) noexcept {
   command={};
   reference=0;
   if (!local()) return CounterDispatchV1::Fenced;
-  return end_.receive(channel,term,command,reference);
+  return end_.receive(channel,term,now_ns,command,reference);
 }
 
 std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verified,
-    Word expected,Word owner,Word last_quote,std::function<int(int)> sync_hook) noexcept {
+    Word expected,Word owner,Word last_quote,Word barrier,std::function<int(int)> sync_hook) noexcept {
   if (verified.isolated || expected<verified.term ||
+      !barrier || barrier<verified.quote_barrier || barrier<observed_barrier_ ||
       last_quote<verified.last_quote || last_quote>directory_->range().max_quote ||
       end_.cut()!=verified) return {};
   if (!lease_.acquire(path_,anchor_,binding_,expected,owner,last_quote,std::move(sync_hook)))
@@ -132,7 +133,8 @@ std::optional<LeasedCounterV1::Channel> LeasedCounterV1::grant(const Cut& verifi
   // admission turn. Failure consumes the term without publishing a channel.
   if (local()) {
     observed_term_=expected+1;
-    if (auto next=end_.activate(verified,observed_term_,last_quote)) return next;
+    observed_barrier_=barrier;
+    if (auto next=end_.activate(verified,observed_term_,last_quote,barrier)) return next;
   }
   lease_.release();
   return {};
@@ -146,13 +148,13 @@ bool LeasedCounterV1::revoke(const Channel& prior) noexcept {
 
 CounterDispatchV1 LeasedCounterV1::try_command(const Channel& channel,Word term,
     const MemoryScopeV1& source,const MemoryRouteFactV1& command,Word original,
-    Word& reference) noexcept {
+    Word& reference,const MemoryDispatchTimeV1& timing,Word now_ns) noexcept {
   runtime::HotPathIoScopeV1 hot;
   reference=0;
   if (!local() || !directory_) return CounterDispatchV1::Fenced;
   if (!directory_->matches(command,original,parents_.get())) return CounterDispatchV1::Rejected;
   const auto slot=command.plan.order_id-directory_->range().first_order;
-  const auto result=end_.dispatch(channel,term,source,command,&references_[slot],
+  const auto result=end_.dispatch(channel,term,source,command,timing,now_ns,&references_[slot],
                                   original,directory_->range().dense);
   if (result==CounterDispatchV1::Applied) reference=original;
   return result;

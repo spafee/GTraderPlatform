@@ -2,6 +2,8 @@
 #include <gtrader/execution_projection/fenced_counter_v1.hpp>
 #include <gtrader/runtime/hot_path_io_guard_v1.hpp>
 
+#include <algorithm>
+
 namespace gtrader::execution_projection {
 namespace {
 using Kind=MemoryRouteKindV1;
@@ -50,6 +52,7 @@ bool FencedCounterV1::current(const Channel& channel) const noexcept {
 
 FencedCounterV1::Cut::Cut(const FencedCounterV1& end) noexcept
     :scope(end.venue_.scope_),term(end.term_),last_quote(end.last_quote_),
+     quote_barrier(std::max(end.venue_.quote_barrier_,end.last_feed_ns_)),
      orders(end.venue_.order_count_),facts(end.venue_.fact_count_),
      position(end.venue_.position_),reserved(end.venue_.reserved_),
      isolated(end.isolated_),receiver_(end.receiver_) {}
@@ -90,11 +93,12 @@ std::optional<FencedCounterV1::History> FencedCounterV1::history() noexcept {
 }
 
 std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
-    const Cut& verified,Word next_term,Word last_quote) noexcept {
+    const Cut& verified,Word next_term,Word last_quote,Word quote_barrier) noexcept {
   if (runtime::HotPathIoScopeV1::active()) return {};
   Turn turn(venue_);
   if (!turn || !receiver_ || active_ || isolated_ || next_term<=term_ ||
-      last_quote<last_quote_ || verified!=Cut(*this)) return {};
+      last_quote<last_quote_ || !quote_barrier || quote_barrier<verified.quote_barrier ||
+      verified!=Cut(*this)) return {};
   // A verified, unchanged cut ends the late-fill window for cancellations
   // already confirmed. Revocation or a failed activation alone cannot.
   window_.held-=window_.late;
@@ -102,6 +106,7 @@ std::optional<FencedCounterV1::Channel> FencedCounterV1::activate(
   window_.through=venue_.last_source_;
   term_=next_term;
   last_quote_=last_quote;
+  venue_.quote_barrier_=quote_barrier;
   active_=true;
   return Channel(receiver_,term_);
 }
@@ -116,17 +121,20 @@ Dispatch FencedCounterV1::append(const Fact& fact) noexcept {
 }
 
 Dispatch FencedCounterV1::try_command(const Channel& bound,Word claimed_term,
-    const MemoryScopeV1& source,const Fact& command) noexcept {
-  return dispatch(bound,claimed_term,source,command,nullptr,0);
+    const MemoryScopeV1& source,const Fact& command,
+    const MemoryDispatchTimeV1& timing,Word now_ns) noexcept {
+  return dispatch(bound,claimed_term,source,command,timing,now_ns,nullptr,0);
 }
 
 Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
-    const MemoryScopeV1& source,const Fact& command,Word* recorded,Word reference,bool dense) noexcept {
+    const MemoryScopeV1& source,const Fact& command,const MemoryDispatchTimeV1& timing,
+    Word now_ns,Word* recorded,Word reference,bool dense) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
   if (venue_.gateway_ || !current(bound) || claimed_term!=term_ || source!=venue_.scope_)
     return Dispatch::Fenced;
+  venue_.observe(now_ns);
   if (command.kind==Kind::CancelRequest) {
     if (recorded && *recorded!=reference) return Dispatch::Rejected;
     return append(command);
@@ -139,7 +147,11 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
     isolated_=true;
     return Dispatch::Rejected;
   }
-  if (isolated_) return Dispatch::Isolated;
+  // An exact repeat has no new effect. Only fresh submits can create risk.
+  if (isolated_ || !venue_.fresh(timing,now_ns)) {
+    isolated_=true;
+    return Dispatch::Isolated;
+  }
   if (dense && command.plan.risk_token!=venue_.order_count_+1) {
     isolated_=true;
     return Dispatch::Rejected;
@@ -151,38 +163,31 @@ Dispatch FencedCounterV1::dispatch(const Channel& bound,Word claimed_term,
   const auto result=append(command);
   if (result==Dispatch::Applied) {
     last_quote_=command.quote_sequence;
+    last_feed_ns_=std::max(last_feed_ns_,timing.receive_ns);
     if (recorded) *recorded=reference;
   }
   return result;
 }
 
-Dispatch FencedCounterV1::receive(const Channel& channel,Word term,Fact& command,
-                                  Word& reference) noexcept {
+Dispatch FencedCounterV1::receive(const Channel& channel,Word term,Word now_ns,
+                                  Fact& command,Word& reference) noexcept {
   runtime::HotPathIoScopeV1 hot;
   Turn turn(venue_);
   if (!turn) return turn.refusal();
   auto* link=venue_.gateway_.get();
   if (!current(channel) || term!=term_ || !link || !link->on_receiver()) return Dispatch::Fenced;
-  const auto* item=link->requests.front().value;
-  if (!item) return Dispatch::Busy;
-  if ((item->kind==Kind::Submit &&
-       (isolated_ || link->disputed.load() || link->conflict || item->quote_sequence<=last_quote_)) ||
-      (item->kind==Kind::CancelRequest && !venue_.plans_.find({item->plan.plan_id}))) {
-    // Quarantine only the delivery. Keep the owner's intent and reservation
-    // for reconciliation, and let cancels of existing orders pass next.
+  using Receive=SimulatedCounterV1::Receive;
+  MemoryDispatchTimeV1 timing{};
+  const auto result=venue_.receive_owned(now_ns,command,&reference,&timing,last_quote_,isolated_);
+  if (result==Receive::Empty) return Dispatch::Busy;
+  if (result!=Receive::Accepted) {
     isolated_=true;
-    link->disputed.store(true);
-    if (link->requests.discard_front()!=runtime::QueueStatusV1::Ok) {
-      link->turn.store(MemoryGatewayV1::Turn::Lost);
-      return Dispatch::Rejected;
-    }
-    return Dispatch::Isolated;
+    return result==Receive::Isolated ? Dispatch::Isolated : Dispatch::Rejected;
   }
-  if (!venue_.receive_owned(command,&reference)) {
-    isolated_=true;
-    return Dispatch::Rejected;
+  if (command.kind==Kind::Submit) {
+    last_quote_=command.quote_sequence;
+    last_feed_ns_=std::max(last_feed_ns_,timing.receive_ns);
   }
-  if (command.kind==Kind::Submit) last_quote_=command.quote_sequence;
   return Dispatch::Applied;
 }
 

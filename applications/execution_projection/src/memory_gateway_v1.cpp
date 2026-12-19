@@ -121,6 +121,7 @@ MemoryReceiverPermitV1 InMemoryExecutionV1::connect_gateway(
   } else if (!venue.reserve_blank(slots_.size(),slots_.size()*(session_->strategy.lots+4))) return {};
   link->last_quote=session_->quote_base;
   link->quote_barrier=session_->quote_barrier;
+  venue.quote_barrier_=session_->quote_barrier;
   session_->dense=link->directory && link->directory->range().dense;
   link->facts=venue.storage_;
   venue.gateway_=link;
@@ -234,7 +235,11 @@ Status InMemoryExecutionV1::offer(const strategy_sim::NormalizedTopOfBookV1* quo
         return Status::ReconcileRequired;
       }
     }
-    if (send ? (link.requests.emplace_reserved(request)!=Queue::Ok ||
+    MemoryDispatchTimeV1 timing{};
+    if (send && quote)
+      timing={quote->exchange_time_ns,quote->receive_time_ns,now_or_plan,
+              session_->strategy.max_age_ns};
+    if (send ? (link.requests.emplace_reserved(request,timing)!=Queue::Ok ||
                 link.requests.publish_reserved()!=Queue::Ok)
              : link.requests.abort_reserved()!=Queue::Ok) {
       link.turn.store(Turn::Lost);
@@ -260,32 +265,55 @@ SimulatedCounterV1::~SimulatedCounterV1() {
          !gateway_->turn.compare_exchange_weak(turn,Turn::Gone)) {}
 }
 
-bool SimulatedCounterV1::try_receive(Fact& received,std::uint64_t* reference) noexcept {
+SimulatedCounterV1::Receive SimulatedCounterV1::try_receive(std::uint64_t now_ns,Fact& received,
+    std::uint64_t* reference,MemoryDispatchTimeV1* origin) noexcept {
   received={};
   if (reference) *reference=0;
+  if (origin) *origin={};
   runtime::HotPathIoScopeV1 hot;
   auto open=State::Open;
-  if (!state_.compare_exchange_strong(open,State::Busy)) return false;
-  const bool accepted=receive_owned(received,reference);
+  if (!state_.compare_exchange_strong(open,State::Busy))
+    return open==State::Busy ? Receive::Busy : Receive::Rejected;
+  const auto result=receive_owned(now_ns,received,reference,origin,0,false);
   state_.store(State::Open);
-  return accepted;
+  return result;
 }
 
-bool SimulatedCounterV1::receive_owned(Fact& received,std::uint64_t* reference) noexcept {
-  const auto* item=gateway_ && gateway_->on_receiver() && gateway_->sender_alive.load() &&
-                   gateway_->turn.load()!=Turn::Lost ? gateway_->requests.front().value : nullptr;
-  if (!item || bool(gateway_->directory)!=bool(reference)) return false;
+SimulatedCounterV1::Receive SimulatedCounterV1::receive_owned(std::uint64_t now_ns,
+    Fact& received,std::uint64_t* reference,MemoryDispatchTimeV1* origin,
+    std::uint64_t last_quote,bool isolated) noexcept {
+  if (!gateway_ || !gateway_->on_receiver() || !gateway_->sender_alive.load() ||
+      gateway_->turn.load()==Turn::Lost) return Receive::Rejected;
+  observe(now_ns);
+  const auto* item=gateway_->requests.front().value;
+  if (!item) return Receive::Empty;
+  if (bool(gateway_->directory)!=bool(reference)) return Receive::Rejected;
   auto& link=*gateway_;
-  const auto request=*item;
+  const auto request=item->fact;
+  const auto timing=item->timing;
+  // A later quote can already have advanced the producer's feed watermark.
+  // Check the immutable time of this offer, never that moving watermark.
+  using Kind=MemoryRouteKindV1;
+  if ((request.kind==Kind::Submit && (isolated || link.disputed.load() ||
+          link.conflict || request.quote_sequence<=last_quote || !fresh(timing,now_ns))) ||
+      (request.kind==Kind::CancelRequest && !plans_.find({request.plan.plan_id}))) {
+    // Retire only the delivery. The owner keeps its evidence and exposure.
+    // Cancels of accepted orders and their reports must be able to follow.
+    link.disputed.store(true);
+    if (link.requests.discard_front()==Queue::Ok) return Receive::Isolated;
+    link.turn.store(Turn::Lost);
+    return Receive::Rejected;
+  }
   const auto slot=reference ? request.plan.order_id-link.directory->range().first_order : 0;
   const bool valid=!reference || (slot<link.references.size() && link.references[slot]);
   const bool accepted=valid && append(request) && link.requests.discard_front()==Queue::Ok;
   if (accepted) {
     received=request;
     if (reference) *reference=link.references[slot];
+    if (origin) *origin=timing;
   }
   else link.turn.store(Turn::Lost);
-  return accepted;
+  return accepted ? Receive::Accepted : Receive::Rejected;
 }
 
 } // namespace gtrader::execution_projection

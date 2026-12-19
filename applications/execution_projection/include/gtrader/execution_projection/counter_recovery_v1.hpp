@@ -194,14 +194,21 @@ struct CounterAuthorityV1 {
     std::vector<CounterParentAllocationV1::Evidence> fills;
   };
   std::optional<SplitBatch> parent_fills;
-  // Indexed by the independently recorded cancel request ID.
-  std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
+  // The issuer re-attests the whole set at each cut, including unchanged
+  // final decisions. Never relabel a prior response at observation time.
+  struct CancelRejectionBatch {
+    CounterAccountV1 account;
+    std::uint64_t cut{};
+    bool complete{};
+    std::map<std::uint64_t,CounterCancelRejectionV1> by_request;
+  };
+  std::optional<CancelRejectionBatch> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
   std::array<std::uint64_t,4> query_requests{};
   // Independent mappings for exactly the 9..20 byte keys not encoded by rule.
   CounterTradeIdRuleV1 trade_id_rule{CounterTradeIdRuleV1::Explicit};
   std::map<std::string,std::uint64_t> extended_trade_ids;
-  bool old_sender_isolated{},exclusive{},zero_opening{},final_cut{};
+  bool old_sender_isolated{},exclusive{},final_cut{};
   std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
   std::optional<std::uint64_t> minimum_local_delivery;
   // Independent evidence at this same account cut. The local lease term
@@ -213,8 +220,23 @@ struct CounterAuthorityV1 {
   };
   std::optional<ReceiverRestart> receiver_restart;
   std::uint64_t max_lots{},margin_per_lot{};
-  // Missing settlement terms do not authorize an empty balance or a fee waiver.
-  std::optional<std::uint64_t> opening_balance,fee_per_lot;
+  // The issuer pins the prior settlement and its last included adjustment.
+  // Zero explicitly covers an empty adjustment stream. The settlement
+  // service supplies a final balance, never a delta for trading to apply.
+  struct SettlementCut {
+    std::uint64_t closed_day{},batch{};
+    std::optional<std::uint64_t> adjusted_through;
+    bool operator==(const SettlementCut&) const=default;
+  };
+  SettlementCut required_settlement;
+  struct Opening {
+    CounterAccountV1 account;
+    SettlementCut coverage;
+    std::optional<std::uint64_t> balance;
+    bool final{},flat{};
+  };
+  Opening opening;
+  std::optional<std::uint64_t> fee_per_lot;
 private:
   friend class CounterRecoveryV1;
   std::atomic_flag claimed_{};

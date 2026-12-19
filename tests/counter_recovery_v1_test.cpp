@@ -61,6 +61,7 @@ void* operator new(std::size_t bytes) {
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Status=InMemoryExecutionStatusV1;
 using Recovery=MemoryRecoveryV1;
 using Mode=MemorySidecarOpenModeV1;
@@ -98,13 +99,14 @@ struct Fixture : test::MemoryFixture {
     control.query_requests={11,12,13,14};
     control.config_version=73;
     control.strategy=strategy;
-    control.old_sender_isolated=control.exclusive=control.zero_opening=control.final_cut=true;
+    control.old_sender_isolated=control.exclusive=control.final_cut=true;
     control.request_count=control.order_count=2;
     control.trade_count=3;
     control.last_quote=4;
     control.quote_barrier=104;
     control.max_lots=12;
-    control.opening_balance=132;
+    control.required_settlement={20241127,17,0};
+    control.opening={control.account,{20241127,17,0},132,true,true};
     control.margin_per_lot=10;
     control.fee_per_lot=1;
     snapshot.account=control.account;
@@ -192,7 +194,7 @@ void compare_recovery_contracts() {
       case Overflow: terms.margin_per_lot=UINT64_MAX; break;
       case Insufficient: terms.opening_balance=809; break;
     }
-    a.opening_balance=terms.opening_balance;
+    a.opening.balance=terms.opening_balance;
     a.margin_per_lot=terms.margin_per_lot;
     a.fee_per_lot=terms.fee_per_fill_lot;
     SimulatedCounterV1 stream(scope,12,2,6,terms);
@@ -537,7 +539,7 @@ struct BatchFixture : StrategyFixture {
     strategy.lots=control.strategy.lots=16;
     for (auto& o:orders) o.lots=16;
     control.max_lots=control.trade_count=32;
-    control.opening_balance=352;
+    control.opening.balance=352;
     control.login.maximum_ref=q.login.maximum_ref=q.orders.front().client.order_ref=
         std::to_string(range.first_ref+130);
     for (auto& o:q.orders) {
@@ -789,8 +791,9 @@ void enumerated_queries_require_a_closed_original_session() {
       case Denied: case NoDenial:
         e.cancels.emplace(first,991);
         ++a.request_count;
-        if (change==Denied) a.final_cancel_rejections.emplace(
-            991,CounterCancelRejectionV1{filled.client,filled.order_sys_id});
+        if (change==Denied)
+          a.final_cancel_rejections=CounterAuthorityV1::CancelRejectionBatch{
+              a.account,a.cut,true,{{991,{filled.client,filled.order_sys_id}}}};
         break;
     }
     auto owner=f.session();
@@ -818,8 +821,8 @@ void enumerated_queries_require_a_closed_original_session() {
     assert(owner.try_route(f.quote(5),109,request)==Status::HandedOff && request.plan.plan_id==90);
     std::thread receiver([&] {
       Fact item{};
-      assert(venue.bind_receiver(permit) && venue.try_receive(item) &&
-             item==request && !venue.try_receive(item));
+      assert(venue.bind_receiver(permit) && venue.try_receive(109,item)==Receive::Accepted &&
+             item==request && venue.try_receive(109,item)==Receive::Empty);
     });
     receiver.join();
     assert(owner.retire_gateway());
@@ -1165,7 +1168,7 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A& a,R&,Q&){a.old_sender_isolated=false;});
   refuses([](A& a,R&,Q&){a.exclusive=false;});
   refuses([](A& a,R&,Q&){a.exclusive_epoch=a.retired_epoch;});
-  refuses([](A& a,R&,Q&){a.zero_opening=false;});
+  refuses([](A& a,R&,Q&){a.opening.flat=false;});
   refuses([](A& a,R&,Q&){a.final_cut=false;});
   refuses([](A& a,R&,Q&){a.last_quote=2;});
   refuses([](A& a,R&,Q&){a.quote_barrier=0;});
@@ -1180,6 +1183,24 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A&,R& r,Q&){r.back().client=r.front().client;});
   refuses([](A&,R&,Q& q){q.account.currency="JPY";});
   refuses([](A&,R&,Q& q){q.account.cash_account="investor";});
+  // A matching query and grant cannot repurpose another settlement's opening.
+  refuses([](A& a,R&,Q& q){a.account.cash_account=q.account.cash_account="different";});
+  refuses([](A& a,R&,Q&){a.opening.account.currency="JPY";});
+  refuses([](A& a,R&,Q&){--a.opening.account.trading_day;});
+  refuses([](A& a,R&,Q&){a.opening.final=false;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.batch=18;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.closed_day=20241126;});
+  refuses([](A& a,R&,Q&){a.required_settlement.batch=a.opening.coverage.batch=0;});
+  refuses([](A& a,R&,Q&){
+    a.required_settlement.closed_day=a.opening.coverage.closed_day=20240230;
+  });
+  refuses([](A& a,R&,Q&){
+    a.required_settlement.closed_day=a.opening.coverage.closed_day=a.account.trading_day;
+  });
+  refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through.reset();});
+  refuses([](A& a,R&,Q&){a.opening.coverage.adjusted_through.reset();});
+  refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through=1;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.adjusted_through=1;});
   refuses([](A&,R&,Q& q){q.ends[0].complete=false;});
   refuses([](A&,R&,Q& q){q.ends[1].request_id=990;});
   refuses([](A&,R&,Q& q){++q.ends[2].cut;});
@@ -1270,9 +1291,9 @@ void zero_cash_and_free_trading_require_explicit_terms() {
     f.snapshot.trades.clear();
     f.snapshot.position=CounterPositionV1{};
     f.snapshot.funds=CounterFundsV1{};
-    f.control.opening_balance=0;
+    f.control.opening.balance=0;
     f.control.fee_per_lot=0;
-    if (missing==1) f.control.opening_balance={};
+    if (missing==1) f.control.opening.balance={};
     if (missing==2) f.control.fee_per_lot={};
     auto owner=f.session();
     CounterSendFenceV1 sender(scope,42);
@@ -1300,7 +1321,7 @@ void empty_queries_cannot_reset_the_quote_or_skip_funds() {
   f.snapshot.trades.clear();
   f.snapshot.position=CounterPositionV1{};
   f.snapshot.funds=CounterFundsV1{43,43,0,0,0,0,0};
-  f.control.opening_balance=43;
+  f.control.opening.balance=43;
   auto next=f.session();
   f.requests.clear();
   CounterRecoveryV1 claim(f.control);
@@ -1400,7 +1421,7 @@ void sealed_cancellation_does_not_block_a_different_live_cancel(SealedConflict f
     ready.release();
     assert(resume.try_acquire_for(std::chrono::seconds(5)));
     Fact received{};
-    assert(venue.try_receive(received) && received==cancel);
+    assert(venue.try_receive(0,received)==Receive::Accepted && received==cancel);
     confirm={0,Kind::Cancelled,cancel.plan,3,seq,881,0,991,3};
     assert(venue.record(scope,confirm));
     // The live cancellation is still exposed to genuine late fills.
@@ -1447,7 +1468,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
     // Neither a bad header nor a real confirmation may overtake its request.
     assert(!venue.record(scope,bad) && !venue.record(scope,confirm));
     Fact received{};
-    assert(venue.try_receive(received) && received==cancel);
+    assert(venue.try_receive(0,received)==Receive::Accepted && received==cancel);
     auto other=scope;
     ++other.account_id;
     assert(!venue.record(other,bad));
@@ -1457,7 +1478,7 @@ void non_reports_and_busy_delivery_do_not_isolate_the_recovered_account() {
     assert(venue.facts().size()==count+1 && venue.record(scope,confirm));
     confirmed.release();
     assert(sent.try_acquire_for(std::chrono::seconds(5)));
-    assert(venue.try_receive(received) && received==fresh);
+    assert(venue.try_receive(109,received)==Receive::Accepted && received==fresh);
   });
   assert(bound.try_acquire_for(std::chrono::seconds(5)));
   assert(!venue.record(scope,bad)); // Same account, wrong thread, empty queue.
@@ -1524,7 +1545,7 @@ void consecutive_takeovers_do_not_reuse_a_send_epoch() {
     assert(!two.bind_receiver(claim.receiver_permit()));
     assert(two.bind_receiver(successor.receiver_permit()));
     Fact observed{};
-    assert(two.try_receive(observed) && observed==sent && !two.try_receive(observed));
+    assert(two.try_receive(109,observed)==Receive::Accepted && observed==sent && two.try_receive(109,observed)==Receive::Empty);
   });
   receiver.join();
   assert(second.retire_gateway());
@@ -1552,6 +1573,48 @@ void deny_successor(Fixture& f,CounterSendFenceV1& sender) {
   assert(successor.restore(cold,f.snapshot,nullptr,&venue)!=Recovery::Ready);
   assert(!cold.healthy() && !cold.pending() && !successor.receiver_permit());
   assert(venue.facts().empty() && !cold.position_lots() && !cold.reserved_lots());
+}
+
+void settlement_is_final_and_pinned_across_handoffs() {
+  // Settlement has included adjustment 9 in the final opening (122+10).
+  // Neither the first restore nor a second grant may apply it again.
+  auto adjusted=[](Fixture& f) {
+    f.control.required_settlement.adjusted_through=9;
+    f.control.opening.coverage.adjusted_through=9;
+    f.control.opening.balance=122+10;
+  };
+  Fixture f;
+  adjusted(f);
+  CounterSendFenceV1 sender(scope,42);
+  auto first=f.session();
+  SimulatedCounterV1 one(scope,12,64,512);
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
+  const auto verify=[](const CounterAccountCutV1* cut) {
+    assert(cut && cut->funds.balance==127 && cut->funds.available==44 &&
+           cut->funds.commission==5 && cut->cash_only_order_limit==1);
+  };
+  verify(claim.account_cut(f.snapshot.account));
+  assert(first.retire_gateway());
+  for (int change=0;change<3;++change) {
+    Fixture b;
+    advance(b);
+    adjusted(b);
+    auto& a=b.control;
+    if (change==0) a.required_settlement.batch=a.opening.coverage.batch=18;
+    if (change==1) a.required_settlement.adjusted_through=a.opening.coverage.adjusted_through=8;
+    if (change==2) a.required_settlement.adjusted_through=a.opening.coverage.adjusted_through=10;
+    deny_successor(b,sender);
+  }
+  Fixture b;
+  advance(b);
+  adjusted(b);
+  auto next=b.session();
+  SimulatedCounterV1 two(scope,12,64,512);
+  CounterRecoveryV1 successor(b.control,sender);
+  assert(successor.restore(next,b.snapshot,nullptr,&two)==Recovery::Ready);
+  verify(successor.account_cut(b.snapshot.account));
+  assert(next.retire_gateway());
 }
 
 void cover_request(Fixture& f,bool cancel) {
@@ -1591,7 +1654,7 @@ void pending_requests_cannot_hide_independent_disputes() {
     std::thread receiver([&] {
       Fact out{};
       assert(one.bind_receiver(claim.receiver_permit()));
-      assert(one.try_receive(out) && out==sent);
+      assert(one.try_receive(109,out)==Receive::Accepted && out==sent);
     });
     receiver.join();
     assert(first.retire_gateway());
@@ -1644,7 +1707,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
         std::thread receiver([&] {
           Fact out{};
           assert(one.bind_receiver(claim.receiver_permit()));
-          assert(one.try_receive(out) && out==sent);
+          assert(one.try_receive(109,out)==Receive::Accepted && out==sent);
         });
         receiver.join();
       }
@@ -1685,7 +1748,7 @@ void every_handoff_covers_the_previous_outbound_requests() {
     std::thread receiver([&] {
       assert(two.bind_receiver(successor.receiver_permit()));
       Fact out{};
-      assert(!two.try_receive(out));
+      assert(two.try_receive(109,out)==Receive::Empty);
     });
     receiver.join();
   }
@@ -1750,7 +1813,7 @@ void generation_peak(std::size_t count,bool measure) {
     auto& q=f.snapshot;
     a.strategy.max_sequence=count+1;
     a.max_lots=20;
-    a.opening_balance=220;
+    a.opening.balance=220;
     a.retired_epoch+=i;
     a.exclusive_epoch+=i;
     a.cut+=i;
@@ -1799,7 +1862,7 @@ void generation_peak(std::size_t count,bool measure) {
       if (prior) assert(!venue->bind_receiver(stale));
       assert(venue->bind_receiver(permit));
       Fact item{};
-      assert(venue->try_receive(item) && item==sent && !venue->try_receive(item));
+      assert(venue->try_receive(104+next,item)==Receive::Accepted && item==sent && venue->try_receive(104+next,item)==Receive::Empty);
       received_us=elapsed_us();
       received.release();
       if (!i) {
@@ -2009,7 +2072,9 @@ void retain_late_fills_and_external_identity_until_handoff() {
         b.snapshot.orders.front().order_sys_id="X";
         b.snapshot.trades.front().order_sys_id=b.snapshot.trades.back().order_sys_id="X";
         break;
-      case 4: b.control.account.unit=b.snapshot.account.unit="other"; break;
+      case 4:
+        b.control.opening.account.unit=b.control.account.unit=b.snapshot.account.unit="other";
+        break;
       case 5: b.snapshot.trades[1].trade_id="005"; break;
     }
     deny_successor(b,sender);
@@ -2312,8 +2377,8 @@ void fully_filled_after_cancel(Fixture& f) {
   ++f.control.trade_count;
   f.snapshot.position=CounterPositionV1{8,0,0,0,0,0,80,0};
   f.snapshot.funds=CounterFundsV1{124,44,80,0,0,0,8};
-  f.control.final_cancel_rejections.emplace(991,CounterCancelRejectionV1{
-      f.requests.back().client,row.order_sys_id});
+  f.control.final_cancel_rejections=CounterAuthorityV1::CancelRejectionBatch{
+      f.control.account,f.control.cut,true,{{991,{f.requests.back().client,row.order_sys_id}}}};
 }
 
 // Exercise every ordinary allocation in a valid numbered restore, including
@@ -2327,7 +2392,7 @@ void numbered_cancel_and_allocation_failures() {
     auto& a=f.control;
     auto& q=f.snapshot;
     a.numbered->cancels.emplace(numbering().first_ref+130,991);
-    a.final_cancel_rejections.at(991).client=q.orders.front().client;
+    a.final_cancel_rejections->by_request.at(991).client=q.orders.front().client;
     q.trades.back().order_ref=q.orders.front().client.order_ref;
     auto owner=f.session();
     CounterSendFenceV1 sender(scope,42);
@@ -2382,8 +2447,8 @@ void confirmed_cancel_rejection_preserves_the_request() {
   std::thread receiver([&] {
     assert(venue.bind_receiver(claim.receiver_permit()));
     Fact item{};
-    assert(venue.try_receive(item) && item==fresh);
-    assert(venue.try_receive(item) && item==out && !venue.try_receive(item));
+    assert(venue.try_receive(109,item)==Receive::Accepted && item==fresh);
+    assert(venue.try_receive(109,item)==Receive::Accepted && item==out && venue.try_receive(109,item)==Receive::Empty);
   });
   receiver.join();
   assert(next.retire_gateway());
@@ -2393,7 +2458,7 @@ void reject_unmatched_cancel_outcomes() {
   for (int change=0;change<11;++change) {
     Fixture f;
     fully_filled_after_cancel(f);
-    auto& rejected=f.control.final_cancel_rejections;
+    auto& rejected=f.control.final_cancel_rejections->by_request;
     switch (change) {
       case 0: rejected.clear(); break;
       case 1: rejected.at(991).client=f.requests.front().client; break; // same ref
@@ -2427,6 +2492,44 @@ void reject_unmatched_cancel_outcomes() {
   }
 }
 
+// Equal balances, request IDs and order keys do not make a denial
+// portable across account boundaries or independent query cuts.
+void cancel_denials_require_independent_coverage() {
+  enum Case { OtherCash,OtherUnit,OtherDay,Stale,Future,Partial,Missing,Reverified };
+  for (auto change:{OtherCash,OtherUnit,OtherDay,Stale,Future,Partial,Missing,Reverified}) {
+    Fixture f;
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    if (change==Reverified) advance(f);
+    fully_filled_after_cancel(f);
+    switch (change) {
+      case OtherCash: a.final_cancel_rejections->account.cash_account="other"; break;
+      case OtherUnit: a.final_cancel_rejections->account.unit="other"; break;
+      case OtherDay: --a.final_cancel_rejections->account.trading_day; break;
+      case Stale: advance(f); break;
+      case Future: ++a.final_cancel_rejections->cut; break;
+      case Partial: a.final_cancel_rejections->complete=false; break;
+      case Missing: a.final_cancel_rejections.reset(); break;
+      case Reverified: break;
+    }
+    auto cold=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,a.retired_epoch);
+    CounterRecoveryV1 claim(a,sender);
+    const auto result=claim.restore(cold,q,nullptr,&venue);
+    if (change==Reverified) {
+      assert(result==Recovery::Ready && claim.receiver_permit());
+      const auto* cut=claim.account_cut(q.account);
+      assert(cut && cut->cut==92 && cut->funds.available==44 && cut->funds.balance==124);
+      assert(venue.orders().back().cancel_request_id==991 && cold.retire_gateway());
+    } else {
+      assert(result==Recovery::Incomplete && !claim.receiver_permit() && !cold.healthy());
+      assert(!claim.account_cut(q.account) && !claim.known_fill(q.account,q.trades.back()));
+      assert(!cold.pending() && venue.facts().empty());
+    }
+  }
+}
+
 // Both histories end with the same fills and balances. A confirmed cancel
 // for the remaining three lots must never be relabelled as a rejection.
 void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
@@ -2448,8 +2551,8 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
       assert(one.bind_receiver(claim.receiver_permit()));
       Fact observed{};
       if (outcome!=History::NoAttempt)
-        assert(one.try_receive(observed) && observed==request);
-      assert(!one.try_receive(observed));
+        assert(one.try_receive(0,observed)==Receive::Accepted && observed==request);
+      assert(one.try_receive(0,observed)==Receive::Empty);
       if (outcome==History::Confirmed) {
         confirmation={0,Kind::Cancelled,original.plan,3,sequence++,801,0,991,3};
         assert(one.record(scope,confirmation));
@@ -2483,7 +2586,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
         advance(c);
         c.control.retired_epoch=44;
         c.control.exclusive_epoch=45;
-        c.control.final_cancel_rejections.clear();
+        c.control.final_cancel_rejections.reset();
         if (omit_request) {
           c.requests.back().cancel_request_id=0;
           --c.control.request_count;
@@ -2580,6 +2683,7 @@ int main(int argc,char** argv) {
   insufficient_evidence_never_opens_admission();
   an_unresolved_attempt_cannot_fall_back_to_an_empty_start();
   zero_cash_and_free_trading_require_explicit_terms();
+  settlement_is_final_and_pinned_across_handoffs();
   empty_queries_cannot_reset_the_quote_or_skip_funds();
   a_recovered_account_must_match_the_pinned_currency_and_rules();
   detail_matches_each_open_trade_and_cost();
@@ -2605,6 +2709,7 @@ int main(int argc,char** argv) {
   confirmed_cancel_rejection_preserves_the_request();
   numbered_cancel_and_allocation_failures();
   reject_unmatched_cancel_outcomes();
+  cancel_denials_require_independent_coverage();
   cancel_outcome_must_match_the_sidecar_and_the_retired_gateway();
   cold_start_only();
 }
