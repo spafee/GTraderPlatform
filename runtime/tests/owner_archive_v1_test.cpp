@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <fstream>
+#include <string>
 #include <unistd.h>
 
 namespace {
@@ -209,10 +210,23 @@ void damaged(const Path& path) {
   assert(!load(path,wrong) && !report.first && !report.missing && !report.uncertain);
   assert((!load_owner_archive_v1<U,U>(path,scenario,wrong,NoDecode{},report)));
   assert(load(path,seal) && !report.first && !report.confirmed_through);
+  // Removing row four shifts rows five through eight without changing
+  // their CRCs. A short file need not have lost its last ordinal.
+  {
+    std::string original(seal.file.length, '\0');
+    assert(std::ifstream(path,std::ios::binary).read(original.data(),original.size()));
+    auto shifted=original;
+    shifted.erase(3*size,size);
+    assert(std::ofstream(path,std::ios::binary).write(shifted.data(),shifted.size()));
+    assert((!load_owner_archive_v1<U,U>(path,scenario,seal,NoDecode{},report)));
+    assert(report.first.ordinal==4 && report.first.field=="ordinal" && !report.missing);
+    assert(std::ofstream(path,std::ios::binary).write(original.data(),original.size()));
+    assert(load(path,seal));
+  }
   flip();
   std::filesystem::resize_file(path,size*7);
   assert((!load_owner_archive_v1<U,U>(path,scenario,seal,NoDecode{},report)));
-  assert(report.first.ordinal==4 && report.missing && report.missing->first==8);
+  assert(report.first.ordinal==4 && report.first.field=="frame" && !report.missing);
   flip();
   for (U length:{size*6+1,size*6,U{0}}) {
     std::filesystem::resize_file(path,length);

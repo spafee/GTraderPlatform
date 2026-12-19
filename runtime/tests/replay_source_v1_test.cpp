@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <gtrader/runtime/replay_join_v1.hpp>
 #include <gtrader/runtime/replay_source_v1.hpp>
 #include <gtrader/runtime/replay_snapshot_v1.hpp>
 
@@ -48,6 +49,69 @@ struct Book {
 };
 using Player=OwnerReplayV1<U,U>;
 using Session=ReplaySnapshotSessionV1<U,U,Book>;
+
+// Two partitions may share event numbers and timestamps. The second
+// partition consumes the first fill as its explicit cause.
+void joined_archives() {
+  using Source=ReplaySourceV1<U,U>;
+  using Join=ReplayJoinV1<U,U>;
+  auto other=scenario;
+  other.scope.partition=8;
+  other.scope.generation=73;
+  ++other.seed;
+  const EventEnvelopeV1 first{4,1,7,9,1,80,0},second{4,1,8,10,1,80,4};
+  const ReplayDeliveryV1 parent{identity_of(first),scenario.scope.generation,1};
+  const ReplayDeliveryV1 child{identity_of(second),other.scope.generation,1};
+  std::array turns{ReplayJoinTurnV1{1,parent},ReplayJoinTurnV1{2,child,parent}};
+  auto capture=[](ReplayManifestV1 recorded,EventEnvelopeV1 fill,U lots,U total) {
+    char tmp[]="/tmp/gt-replay-partition-XXXXXX";
+    assert(::mkdtemp(tmp));
+    const auto path=std::filesystem::path(tmp)/"fills.goa";
+    OwnerRecorderV1<U,U> recorder(recorded.scope,1);
+    assert(recorder.record(fill,98,100,lots,total));
+    std::atomic<bool> stopped{true};
+    ArchiveResultV1 result;
+    std::thread worker([&] {
+      result=archive_owner_v1(path,recorded,recorder,stopped,Codec{});
+    });
+    worker.join();
+    assert(result.seal);
+    ArchiveDiagnosticV1 diagnostic;
+    auto source=Source::load(path,*result.seal,Codec{},diagnostic);
+    assert(source && !diagnostic.first && !diagnostic.missing);
+    std::filesystem::resize_file(path,result.seal->file.length-1);
+    assert(!Source::load(path,*result.seal,Codec{},diagnostic));
+    assert(diagnostic.first.ordinal==1 && diagnostic.first.field=="coverage" &&
+           diagnostic.missing && diagnostic.missing->first==1 && diagnostic.missing->last==1);
+    std::filesystem::remove_all(tmp);
+    return std::move(*source);
+  };
+  const std::array requested{scenario,other};
+  std::array sources{capture(scenario,first,4,4),capture(other,second,2,6)};
+  Join good(requested,sources,turns);
+  const auto reject=[&](const auto& pins,const auto& inputs,std::string_view field) {
+    Join bad(pins,inputs,turns);
+    Book untouched(scenario,0);
+    Book::posted=Book::repeated=0;
+    assert(!bad.step(untouched) && !bad.complete() && bad.difference().field==field);
+    assert(!Book::posted && !Book::repeated);
+  };
+  auto changed=requested;
+  ++changed[1].seed;
+  reject(changed,sources,"manifest");
+  reject(requested,std::span{sources}.first(1),"partitions");
+  ++turns[1].cause->generation;
+  reject(requested,sources,"cause_identity");
+  turns[1].cause=parent;
+  other.experiment=true;
+  std::array mixed{std::move(sources.front()),capture(other,second,2,6)};
+  reject(requested,mixed,"manifest");
+  reject(std::array{scenario,other},mixed,"manifest");
+  // A successful join owns its checked inputs, even after moving a source.
+  Book book(scenario,0);
+  assert(good.step(book) && book.position==4);
+  assert(good.step(book) && book.position==6 && good.complete());
+}
 
 void exercise(ReplayManifestV1 recorded,ReplayManifestV1 requested,bool accept) {
   char tmp[]="/tmp/gt-replay-source-XXXXXX";
@@ -108,6 +172,7 @@ void exercise(ReplayManifestV1 recorded,ReplayManifestV1 requested,bool accept) 
 }
 
 int main() {
+  joined_archives();
   exercise(scenario,scenario,true);
   auto injected=scenario;
   injected.experiment=true;

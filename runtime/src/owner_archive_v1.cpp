@@ -167,11 +167,17 @@ bool read_archive_v1(const std::filesystem::path& path,const ReplaySealV1& seal,
       first={i+1,"frame"};
       break;
     }
-    if (!sealed) continue;
     if (!unpack(frame.bytes,seal.manifest,row)) {
       first={i+1,"frame"};
       break;
     }
+    // A shorter file may have lost a middle frame. Verify physical
+    // positions before interpreting the remaining length as a suffix.
+    if (row.ordinal!=i+1) {
+      first={i+1,"ordinal"};
+      break;
+    }
+    if (!sealed) continue;
     if (!read(row)) {
       first={i+1,"payload"};
       break;
@@ -179,9 +185,9 @@ bool read_archive_v1(const std::filesystem::path& path,const ReplaySealV1& seal,
     consumed.update(frame.bytes);
   }
   if (!input.matches(*observed) || verified_file_cut_v1(path)!=observed) return false;
-  if (complete<cut.attempted) {
+  if (!first && complete<cut.attempted) {
     diagnostic.missing=ArchiveDiagnosticV1::Range{complete+1,cut.attempted};
-    if (!first) first={complete+1,"coverage"};
+    first={complete+1,"coverage"};
   }
   diagnostic.first=first;
   return sealed && !first && consumed.value()==file.crc32;
