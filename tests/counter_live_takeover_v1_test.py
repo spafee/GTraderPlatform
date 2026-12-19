@@ -53,13 +53,29 @@ def command(child, quote, order, token, cancel=0):
     expected = (4 if cancel else 1, quote, cancel or 301 + slot, cancel, 86 + slot,
                 99 + quote, 1, 10, order, 1, 802 + slot, 7, 99, 4, token, 1, 100, 31,
                 100000000000 + (quote - 1) * 64 + slot)
-    check(row == ["ORDER", *map(str, expected)], (child.args, expected, row))
+    # Check the actual sender evidence, then relay it unchanged. These are
+    # virtual feed ticks, independent of the elapsed time measured below.
+    timing = (0, 0, 0, 0) if cancel else (99 + quote, 100 + quote, 104 + quote, 10)
+    hop = {91: 109, 92: 120}[cancel] if cancel else {1: 108, 3: 108, 5: 109, 6: 110}[quote]
+    wire = ["ORDER", *map(str, expected), "CLOCK", *map(str, timing), str(hop)]
+    check(row == wire, (child.args, wire, row))
     return row
 
 
 def relay(pipe, row):
     data = (" ".join(row) + "\n").encode("ascii")
     check(pipe.write(data) == len(data), ("short command", row))
+
+
+def expiry_control(source, receiver):
+    # No wall-clock sleep and no extra RTO sample. The second hop observes
+    # the first command exactly one virtual tick after its exchange deadline.
+    with channels(receiver, "expired_delivery") as (end, pipe, _), process(source, "abrupt") as old:
+        relay(pipe, command(old, 1, 902, 1))
+        relay(pipe, command(old, 3, 903, 2))
+        expect(end, "ISOLATED", "EXPIRED", 0, 0)
+        send(old, "STOP")
+        expect(old, "REAPED")
 
 
 def resume(old, pipe, result):
@@ -119,11 +135,13 @@ def exercise(source, target, receiver, case, result):
             result.update(result="NO_PROOF", new_order=None, fresh=None)
             return
         late = case == "late"
-        check(proof == ["FROZEN", "42", "43", "5", "105", "204", "2", str(1 + late),
+        clock = 110 if case in ("later_clock", "changed_clock") else 108
+        check(proof == ["FROZEN", "42", "43", "5", "105", str(clock), "204", "2", str(1 + late),
                         "1", "1", "1"], proof)
         position, held, facts = 4 + late, 4 - late, 4 + late
         query = snapshot(end, "QUERY", position, held, facts)
-        coverage = {"missing": -3, "partial": -2, "unsealed": -1}
+        result.update(receiver_ns=clock)
+        coverage = {"missing": -3, "partial": -2, "unsealed": -1, "missing_clock": 5}
         blocked = case == "cash" or case in coverage
         if case == "before" or blocked:
             resume(old, old_pipe, result)
@@ -131,9 +149,11 @@ def exercise(source, target, receiver, case, result):
 
         # Tamper after the receiver generated the response. Changed trade
         # IDs, prices or matching exchange IDs can preserve every total.
-        altered = case in ("trade_id", "price", "exchange", "reference")
+        altered = case in ("trade_id", "price", "exchange", "reference", "changed_clock")
         if case in coverage:
             proof[coverage[case]] = "0"
+        elif case == "changed_clock":
+            proof[5] = "108"
         elif case == "cash":
             query[-5] = str(int(query[-5]) + 1)
         elif case == "trade_id":
@@ -239,12 +259,18 @@ def main():
         actors.append(args.peer.resolve(strict=True))
     for direction, source in enumerate(actors):
         target = actors[-1 - direction]
+        signal.alarm(35)
+        try:
+            expiry_control(source, receiver)
+        finally:
+            signal.alarm(0)
         for trial in range(args.rounds):
             cases = ("abrupt", "before", "queued", "after", "late")
             if trial == 0:
                 cases += ("cash", "missing", "changed", "lost_grant",
                           "trade_id", "price", "exchange", "reference",
-                          "partial", "unsealed", "no_proof", "reopen_exchange")
+                          "partial", "unsealed", "no_proof", "reopen_exchange",
+                          "missing_clock", "changed_clock", "later_clock")
             for case in cases:
                 result = dict(direction=direction, case=case, trial=trial)
                 signal.alarm(35)

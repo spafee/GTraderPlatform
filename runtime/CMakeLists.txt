@@ -25,6 +25,7 @@ add_library(gtrader_partition_runtime STATIC
   src/in_memory_partition_scheduler_v1.cpp
   src/in_process_message_bus_v1.cpp
   src/hot_path_io_guard_v1.cpp
+  src/owner_archive_v1.cpp
   src/journal_commit_v1.cpp
   src/journal_file_io_v1.cpp
   src/journal_replay_v1.cpp
@@ -174,6 +175,10 @@ if(GTRADER_RUNTIME_INSTALL)
     include/gtrader/runtime/verified_file_cut_v1.hpp
     include/gtrader/runtime/journal_replay_v1.hpp
     include/gtrader/runtime/message_wire_v1.hpp
+    include/gtrader/runtime/owner_archive_v1.hpp
+    include/gtrader/runtime/replay_snapshot_v1.hpp
+    include/gtrader/runtime/owner_replay_v1.hpp
+    include/gtrader/runtime/replay_join_v1.hpp
     include/gtrader/runtime/plugin_abi_v1.h
     include/gtrader/runtime/plugin_abi_v1.hpp
     include/gtrader/runtime/plugin_approval_record_v1.hpp
@@ -188,11 +193,15 @@ if(GTRADER_RUNTIME_INSTALL)
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime")
   install(TARGETS gtrader_plugin_helper_v1
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  install(FILES tests/owner_archive_v1_test.cpp tests/replay_snapshot_v1_test.cpp
+    tests/owner_replay_v1_test.cpp tests/replay_join_v1_test.cpp tests/replay_timer_v1_test.cpp
+    DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests")
   install(FILES include/gtrader/runtime/detail/message_byte_order_v1.hpp
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/gtrader/runtime/detail")
   install(FILES README.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
   install(FILES tests/consumer/CMakeLists.txt tests/consumer/main.cpp
     DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests/consumer")
+  install(FILES tests/fixed_index_v1_test.cpp DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests")
   install(EXPORT GTraderRuntimeTargets
     NAMESPACE GTraderRuntime::
     DESTINATION "${runtime_package_dir}")
@@ -371,10 +380,16 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
                              trading_application_host_v1
                              trading_application_host_group_v1
                              bounded_spsc_queue_v1
+                             fixed_index_v1
                              single_producer_admission_v1
                              journal_commit_v1
                              journal_file_io_v1
                              journal_replay_v1
+                             owner_archive_v1
+                             replay_snapshot_v1
+                             owner_replay_v1
+                             replay_join_v1
+                             replay_timer_v1
                              message_wire_v1
                              plugin_abi_v1
                              plugin_approval_record_v1
@@ -393,6 +408,7 @@ if(BUILD_TESTING AND GTRADER_RUNTIME_BUILD_TESTS)
     endif()
     add_test(NAME "${test_name}" COMMAND gtrader_${test_name}_test)
   endforeach()
+  set_tests_properties(owner_archive_v1 PROPERTIES TIMEOUT 30)
   set_tests_properties(trading_application_host_group_v1 PROPERTIES TIMEOUT 30)
   if(GTRADER_RUNTIME_INSTALL)
     function(add_runtime_consumer_test name stage)

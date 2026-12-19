@@ -1,3 +1,4 @@
+#include "memory_gateway_v1.hpp"
 #include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/execution_projection/in_memory_execution_v1.hpp>
 
@@ -11,7 +12,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -22,7 +22,6 @@
 namespace gtrader::execution_projection {
 namespace {
 using Fact=MemoryRouteFactV1;
-using Kind=MemoryRouteKindV1;
 using Mode=MemorySidecarOpenModeV1;
 using Byte=std::uint8_t;
 using Word=std::uint64_t;
@@ -45,13 +44,7 @@ auto frame(Magic magic,const std::array<Word,Words>& fields) {
 }
 
 auto encode(const Fact& f) {
-  const auto& p=f.plan;
-  return frame<23>(fact_magic,{f.delivery_sequence,static_cast<Word>(f.kind),
-      p.plan_id,p.intent_id,p.tenant_id,p.account_id,p.order_id,p.order_revision,
-      p.reservation_id,p.venue_id,p.instrument_id,p.lots,p.risk_token,
-      static_cast<Word>(p.side),std::bit_cast<Word>(p.limit_price_ticks),
-      p.expected_venue_session_id,f.quote_sequence,f.source_sequence,f.event_id,
-      f.execution_id,f.cancel_request_id,f.lots,std::bit_cast<Word>(f.price_ticks)});
+  return frame(fact_magic,memory_route_words_v1(f));
 }
 
 // A write callback runs on the sole consumer thread. It must not claim or
@@ -71,11 +64,9 @@ constexpr runtime::JournalReplayLayoutV1 layout{fact_magic,8,10,fact_size,
 
 Fact decode(std::span<const Byte> bytes) {
   auto input=bytes.subspan(10);
-  const auto word=[&] { return runtime::detail::take_be<Word>(input); };
-  return {word(),static_cast<Kind>(word()),
-      {word(),word(),word(),word(),word(),word(),word(),word(),word(),word(),
-       word(),static_cast<contracts::Side>(word()),std::bit_cast<std::int64_t>(word()),word()},
-      word(),word(),word(),word(),word(),word(),std::bit_cast<std::int64_t>(word())};
+  MemoryRouteWordsV1 words;
+  for (auto& field:words) field=runtime::detail::take_be<Word>(input);
+  return memory_route_from_words_v1(words);
 }
 
 struct Log {
@@ -101,10 +92,13 @@ struct Log {
         info.st_dev!=named.st_dev || info.st_ino!=named.st_ino ||
         info.st_size!=named.st_size) return false;
 #ifdef __APPLE__
-    return info.st_ctimespec.tv_sec==named.st_ctimespec.tv_sec &&
+    return info.st_mtimespec.tv_sec==named.st_mtimespec.tv_sec &&
+           info.st_mtimespec.tv_nsec==named.st_mtimespec.tv_nsec &&
+           info.st_ctimespec.tv_sec==named.st_ctimespec.tv_sec &&
            info.st_ctimespec.tv_nsec==named.st_ctimespec.tv_nsec;
 #else
-    return info.st_ctim.tv_sec==named.st_ctim.tv_sec && info.st_ctim.tv_nsec==named.st_ctim.tv_nsec;
+    return info.st_mtim.tv_sec==named.st_mtim.tv_sec && info.st_mtim.tv_nsec==named.st_mtim.tv_nsec &&
+           info.st_ctim.tv_sec==named.st_ctim.tv_sec && info.st_ctim.tv_nsec==named.st_ctim.tv_nsec;
 #endif
   }
   bool matches(Word offset,std::span<const Byte> expected) const {
@@ -115,8 +109,22 @@ struct Log {
   }
   bool append(std::span<const Byte> bytes,runtime::JournalCommitIoV1 io={}) {
     const auto offset=size();
-    return current() && runtime::journal_commit_bytes_v1(fd,bytes,io)==
-        runtime::JournalCommitStatusV1::Durable && ::fstat(fd,&info)==0 &&
+    // Snapshot after the last write, before sync can stall. Taking this
+    // snapshot after sync would adopt changes to earlier acknowledged rows.
+    // Metadata is an early warning only. Cold replay still verifies all rows.
+    struct Pending { runtime::JournalCommitIoV1 io; struct stat& info; } pending{io,info};
+    const runtime::JournalCommitIoV1 guarded{&pending,
+        [](void* ctx,int file,const Byte* data,std::size_t count) noexcept {
+          const auto& ops=static_cast<Pending*>(ctx)->io;
+          return ops.write ? ops.write(ops.context,file,data,count) : ::write(file,data,count);
+        },
+        [](void* ctx,int file) noexcept {
+          const auto& state=*static_cast<Pending*>(ctx);
+          if (::fstat(file,&state.info)!=0) return -1;
+          return state.io.sync ? state.io.sync(state.io.context,file) : ::fsync(file);
+        }};
+    return current() && runtime::journal_commit_bytes_v1(fd,bytes,guarded)==
+        runtime::JournalCommitStatusV1::Durable &&
         size()==offset+bytes.size() && matches(offset,bytes) && current();
   }
 };
@@ -244,7 +252,7 @@ bool MemorySidecarV1::healthy() const noexcept {
   return impl_->ready;
 }
 std::span<const Fact> MemorySidecarV1::facts() const noexcept {
-  if (!healthy()) return {};
+  if (!healthy() || !impl_->written) return {};
   auto& s=*impl_;
   if (!s.cache || s.cache->size()!=s.written) {
     s.ready=false;
@@ -339,15 +347,26 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
   // head to fail, so reject an unusable writer before it can claim the thread.
   // Once a head exists, retain the ordinary failure latch and its evidence.
   const bool joining=!impl_ || impl_->bound_failure!=signal;
-  if (joining && !owner.pending()) {
-    if (!impl_ || impl_->bound_failure || owner.protected_scope()!=impl_->scope ||
-        !owner.matches_prefix(*impl_->cache) || !healthy() || !owner.bind_sidecar())
-      return Step::Unavailable;
-    if (owner.sidecar_failed()) return Step::Failed;
+  const bool idle_join=joining && !owner.pending();
+  if (idle_join && (!impl_ || impl_->bound_failure || owner.protected_scope()!=impl_->scope ||
+                    !owner.matches_prefix(*impl_->cache) || !healthy()))
+    return Step::Unavailable;
+  if (!owner.bind_sidecar()) return Step::Unavailable;
+  // Binding the thread alone would still let two files on that thread
+  // alternate acknowledgements. Only this consumer reads or sets the claim.
+  if (joining && owner.session_->writer_claimed)
+    return owner.sidecar_failed() ? Step::Failed : Step::Unavailable;
+  const auto claim=[&] {
+    owner.session_->writer_claimed=true;
     impl_->bound_failure=signal;
+    // Release the empty recovery view during startup, before the first batch.
+    if (!impl_->written) impl_->cache.reset();
+  };
+  if (idle_join) {
+    if (owner.sidecar_failed()) return Step::Failed;
+    claim();
     return Step::Empty;
   }
-  if (!owner.bind_sidecar()) return Step::Unavailable;
   Fact recovered;
   const auto* fact=owner.sidecar_front(0,recovered);
   if (!fact) {
@@ -366,9 +385,13 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
       owner.delivered()!=impl_->written) return fail();
   if (!impl_->bound_failure) {
     if (!owner.matches_prefix(*impl_->cache)) return fail();
-    impl_->bound_failure=signal;
+    claim();
   }
-  if (impl_->bound_failure!=signal) return fail();
+  if (impl_->bound_failure!=signal) {
+    // A bound writer offered another live queue has violated both bindings.
+    impl_->bound_failure->store(true,std::memory_order_release);
+    return fail();
+  }
   const auto count=std::min(limit,owner.pending());
   if (count==1) {
     if (!append_batch({fact,1})) return fail();
@@ -382,6 +405,10 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
     }
     if (!append_batch(std::span(batch).first(count))) return fail();
   }
+  // Publish after both syncs and byte checks, before releasing any queue
+  // credit. A fresh session can still be attaching its first gateway.
+  if (owner.session_->restore_from_gateway)
+    owner.session_->gateway->verified.store(impl_->written,std::memory_order_release);
   for (std::size_t i=0;i<count;++i) {
     if (!owner.acknowledge(sequence+i)) {
       (void)owner.fail_delivery(sequence+i);

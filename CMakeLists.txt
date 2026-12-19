@@ -29,6 +29,27 @@ option(GTRADER_USE_INSTALLED_RUNTIME
   "Build the platform against an installed Trading Runtime SDK" OFF)
 if(GTRADER_USE_INSTALLED_RUNTIME)
   find_package(GTraderRuntime 0.1.0 EXACT CONFIG REQUIRED)
+  # Early 0.1.0 previews predate these headers. Never combine an older
+  # installed SDK with in-tree Runtime headers to make the build appear valid.
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES GTraderRuntime::runtime)
+  unset(GTRADER_INSTALLED_MEMORY_API CACHE)
+  check_cxx_source_compiles([=[
+    #include <gtrader/runtime/fixed_index_v1.hpp>
+    #include <gtrader/runtime/bounded_spsc_queue_v1.hpp>
+    int main() {
+      using namespace gtrader::runtime;
+      const BoundedSpscQueueV1<int> queue(1);
+      FixedIndexV1<1> index(1);
+      return queue.peek(0).value || !index.insert({1},0);
+    }
+  ]=] GTRADER_INSTALLED_MEMORY_API)
+  cmake_pop_check_state()
+  if(NOT GTRADER_INSTALLED_MEMORY_API)
+    message(FATAL_ERROR "Rebuild and install a Runtime SDK with FixedIndexV1 and BoundedSpscQueueV1::peek")
+  endif()
 else()
   set(GTRADER_RUNTIME_BUILD_TESTS "${BUILD_TESTING}")
   add_subdirectory(runtime)
@@ -98,12 +119,12 @@ endif()
 if(BUILD_TESTING)
   foreach(item IN ITEMS memory_reports memory_sidecar protected_backlog simulated_counter fenced_counter leased_counter
       memory_reports_stall memory_sidecar_flow memory_gateway memory_gateway_restart memory_inner_index
-      counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation
+      counter_recovery counter_trade_id counter_strategy_directory counter_dense_recovery counter_parent_allocation counter_parent_resume
       memory_index memory_scale compact_quote_history quote_capacity)
     add_executable(gtrader_${item}_v1_test tests/${item}_v1_test.cpp)
     if(item STREQUAL "leased_counter")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_leased_counter_sim)
-    elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery)$")
+    elseif(item MATCHES "^(memory_gateway_restart|counter_recovery|counter_dense_recovery|counter_parent_resume)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_counter_recovery_sim)
     elseif(item MATCHES "^(memory_reports(_stall)?|memory_sidecar(_flow)?)$")
       target_link_libraries(gtrader_${item}_v1_test PRIVATE gtrader_memory_sidecar_sim)
@@ -116,12 +137,17 @@ if(BUILD_TESTING)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       target_compile_options(gtrader_${item}_v1_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
-    if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity)$" OR
+    if(item MATCHES "^(counter_strategy_directory|compact_quote_history|quote_capacity|counter_parent_resume)$" OR
        item MATCHES "^memory_(inner_index|index|scale|reports_stall|sidecar|sidecar_flow)$")
       target_sources(gtrader_${item}_v1_test PRIVATE tests/grc2_owner_allocation_probe.cpp)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
   endforeach()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Only the offline test observes the real witness and data fsync calls.
+    target_compile_definitions(gtrader_memory_sidecar_flow_v1_test PRIVATE GTRADER_TRACE_SIDECAR_SYNC)
+    target_link_options(gtrader_memory_sidecar_flow_v1_test PRIVATE "LINKER:--wrap=fsync")
+  endif()
   add_test(NAME memory_pooled_scale_v1 COMMAND gtrader_memory_scale_v1_test --pooled)
   add_test(NAME memory_bounded_scale_v1 COMMAND gtrader_memory_scale_v1_test --bounded)
   set_tests_properties(memory_bounded_scale_v1 memory_pooled_scale_v1 memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
@@ -138,6 +164,10 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/sidecar_sync_parser_test.py"
+      "$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>")
+    set_tests_properties(sidecar_sync_parser PROPERTIES TIMEOUT 30)
     add_test(NAME counter_host_loss_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_host_loss_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")
@@ -171,6 +201,9 @@ if(BUILD_TESTING)
     COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
       "-DLIBRARY=$<TARGET_FILE:gtrader_memory_execution_sim>"
       "-DPROGRAM=$<TARGET_FILE:gtrader_in_memory_execution_v1_test>"
+      "-DCORE_LINKS=$<TARGET_PROPERTY:gtrader_memory_execution_sim,LINK_LIBRARIES>"
+      "-DCORE_INTERFACE=$<TARGET_PROPERTY:gtrader_memory_execution_sim,INTERFACE_LINK_LIBRARIES>"
+      "-DPROGRAM_LINKS=$<TARGET_PROPERTY:gtrader_in_memory_execution_v1_test,LINK_LIBRARIES>"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/in_memory_execution_dependencies.cmake")
   add_test(NAME memory_sidecar_dependencies_v1
     COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
@@ -189,6 +222,20 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
   endforeach()
+endif()
+
+# Enable the cross-domain test once the source Runtime provides replay.
+# Isolated consumers must explicitly opt in with a compatible installed SDK.
+set(owner_replay_default OFF)
+if(NOT GTRADER_USE_INSTALLED_RUNTIME AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include/gtrader/runtime/owner_replay_v1.hpp")
+  set(owner_replay_default ON)
+endif()
+option(GTRADER_TEST_OWNER_REPLAY "Exercise the optional owner replay SDK with memory execution" "${owner_replay_default}")
+if(BUILD_TESTING AND GTRADER_TEST_OWNER_REPLAY)
+  add_executable(gtrader_memory_owner_replay_v1_test tests/memory_owner_replay_v1_test.cpp)
+  target_link_libraries(gtrader_memory_owner_replay_v1_test PRIVATE gtrader_memory_execution_sim)
+  add_test(NAME memory_owner_replay_v1 COMMAND gtrader_memory_owner_replay_v1_test)
 endif()
 
 if(GTRADER_MEMORY_SIM_ONLY)
@@ -1711,6 +1758,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME cross_journal_recovery_v1
     COMMAND gtrader_cross_journal_recovery_test)
+  if(GTRADER_TEST_OWNER_REPLAY)
+    add_executable(gtrader_position_owner_replay_v1_test tests/position_owner_replay_v1_test.cpp)
+    target_link_libraries(gtrader_position_owner_replay_v1_test PRIVATE gtrader_position_projection)
+    add_test(NAME position_owner_replay_v1 COMMAND gtrader_position_owner_replay_v1_test)
+  endif()
   add_executable(gtrader_position_delta_projection_test
     tests/position_delta_projection_test.cpp)
   target_link_libraries(gtrader_position_delta_projection_test PRIVATE

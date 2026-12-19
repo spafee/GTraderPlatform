@@ -14,6 +14,9 @@ struct LeasedCounterConfigV1 {
   std::filesystem::path path;
   MemoryScopeV1 scope;
   std::uint64_t max_lots{},deployment_id{};
+  // Same immutable terms as the strategy producing the commands and
+  // the independent authority reconstructing them on restart.
+  strategy_sim::StrategyIntentConfigV1 strategy;
   std::shared_ptr<const CounterStrategyDirectoryV1> directory;
   std::shared_ptr<const CounterParentAllocationV1> parents{};
 };
@@ -34,11 +37,12 @@ public:
   // observed in full. A sync failure cannot establish continuity.
   [[nodiscard]] std::optional<Cut> cut() noexcept;
   [[nodiscard]] std::optional<Channel> activate(const Cut&,Word expected_term,Word owner,
-      Word last_quote,std::function<int(int)> sync_hook={}) noexcept;
+      Word last_quote,Word quote_barrier,std::function<int(int)> sync_hook={}) noexcept;
   // Independent, trusted evidence for this anchor and retired term. The
   // closed cut covers all prior requests, not just current net exposure.
   // The issuer supplies the original directory receipt and the quote
-  // sequence at its verified feed barrier. Never derive these from the log.
+  // sequence at its verified feed barrier. The issuer must also certify
+  // the cutoff time across processes. The local lease tracks sequence only.
   struct EmptyRecovery {
     Anchor anchor;
     Word deployment_id{},previous_term{},quote_barrier{};
@@ -46,19 +50,23 @@ public:
     std::string issued_strategy_binding;
     bool old_sender_isolated{},final_cut{},empty_account{};
     bool no_submissions{},no_working_orders{},no_trades{},no_in_flight{};
+    // Trusted receiver clock after isolating the old sender. This can be
+    // later than the feed cutoff even when no order was ever submitted.
+    Word receiver_barrier_ns{};
   };
   [[nodiscard]] std::optional<Channel> recover_empty(const Cut&,const EmptyRecovery&,
                                                       Word owner) noexcept;
   [[nodiscard]] bool revoke(const Channel&) noexcept;
   // Only Applied publishes a reference. Cancel must use the same origin.
   [[nodiscard]] CounterDispatchV1 try_command(const Channel&,Word claimed_term,
-      const MemoryScopeV1&,const MemoryRouteFactV1&,Word original,Word& reference) noexcept;
+      const MemoryScopeV1&,const MemoryRouteFactV1&,Word original,Word& reference,
+      const MemoryDispatchTimeV1& timing,Word now_ns) noexcept;
   [[nodiscard]] CounterDispatchV1 try_report(const MemoryScopeV1&,
                                              const MemoryRouteFactV1&) noexcept;
   // Nonempty restart only. Bind the normalized report stream and consume
   // commands on one trusted thread. Raw command submission stays disabled.
   [[nodiscard]] bool bind_receiver(MemoryReceiverPermitV1 permit) noexcept;
-  [[nodiscard]] CounterDispatchV1 try_receive(const Channel&,Word claimed_term,
+  [[nodiscard]] CounterDispatchV1 try_receive(const Channel&,Word claimed_term,Word now_ns,
       MemoryRouteFactV1& command,Word& reference) noexcept;
 private:
   friend class CounterRecoveryV1;
@@ -68,12 +76,16 @@ private:
   const Anchor anchor_;
   const Word deployment_id_;
   const std::string binding_;
+  const strategy_sim::StrategyIntentConfigV1 strategy_;
   const std::shared_ptr<const CounterStrategyDirectoryV1> directory_;
   const std::shared_ptr<const CounterParentAllocationV1> parents_;
   std::vector<Word> references_;
   const std::thread::id controller_;
   const Word generation_;
-  Word observed_term_{};
+  // The acquired term and cutoff survive a failed publication together.
+  Word observed_term_{},observed_barrier_{};
+  // A trusted clock observation survives even a failed lease acquisition.
+  Word observed_receiver_ns_{};
   // Stop all callers before destruction. The private receiver is destroyed
   // before its lease closes, including when the activation response was lost.
   runtime::SimulatedReceiverLeaseV1 lease_;
@@ -81,7 +93,8 @@ private:
   [[nodiscard]] bool local() const noexcept;
   [[nodiscard]] bool control() const noexcept;
   [[nodiscard]] std::optional<Channel> grant(const Cut&,Word expected,Word owner,
-      Word last_quote,std::function<int(int)> sync_hook) noexcept;
+      Word last_quote,Word barrier,std::function<int(int)> sync_hook,
+      Word receiver_barrier_ns=0) noexcept;
 };
 
 } // namespace gtrader::execution_projection

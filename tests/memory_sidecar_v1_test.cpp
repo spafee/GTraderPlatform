@@ -29,6 +29,7 @@ extern thread_local std::size_t owner_allocations;
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 namespace fs=std::filesystem;
 using Mode=MemorySidecarOpenModeV1;
 using Kind=MemoryRouteKindV1;
@@ -192,29 +193,71 @@ void a_bound_writer_cannot_inject_another_prefix(const fs::path& path) {
   SimulatedCounterV1 initial(session_scope,8,1,1);
   assert(initial.fence_and_close({0,0,1,0,account}) &&
          owner.start_empty(initial,99)==Recovery::Ready);
+  std::array<Fact,2> expected{};
   std::binary_semaphore idle{0},published{0};
   std::thread consumer([&] {
     MemorySidecarV1 active(path,session_scope,Mode::CreateNew);
-    MemorySidecarV1 other(path.string()+".other",session_scope,Mode::CreateNew);
-    assert(active.consume_one(owner)==Step::Empty && other.consume_batch(owner,32)==Step::Empty);
+    const auto stale=path.string()+".other";
+    MemorySidecarV1 other(stale,session_scope,Mode::CreateNew);
+    assert(active.consume_one(owner)==Step::Empty);
+    assert(other.healthy() && other.consume_batch(owner,32)==Step::Unavailable);
+    fs::rename(stale,stale+".away");
+    assert(!other.healthy() && !owner.sidecar_failed() && active.healthy());
     idle.release();
     assert(published.try_acquire_for(std::chrono::seconds(5)));
-    assert(active.consume_one(owner)==Step::Stored);
-    auto conflict=active.facts().front();
+    // An idle binding already excludes direct appends and a fresh writer
+    // with the same empty prefix, even on the very same consumer thread.
+    assert(!active.append(expected[0]) && active.facts().empty());
+    MemorySidecarV1 late(path.string()+".late",session_scope,Mode::CreateNew);
+    assert(late.consume_one(owner)==Step::Unavailable && late.facts().empty());
+    assert(!owner.delivered() && owner.pending()==2 && !owner.sidecar_failed());
+    assert(active.consume_one(owner)==Step::Stored && owner.delivered()==1);
+    auto conflict=expected[0];
     ++conflict.event_id;
-    // A second writer on this same consumer thread cannot forge a matching
-    // watermark and then acknowledge a report against the wrong request.
-    assert(!other.append(conflict) && other.facts().empty());
-    assert(other.consume_batch(owner,32)==Step::Failed && other.facts().empty());
+    // The independent cold file can match the watermark but cannot
+    // acknowledge a report against its conflicting request.
+    assert(late.append(conflict) && late.consume_batch(owner,32)==Step::Unavailable);
+    assert(late.facts().size()==1 && late.facts()[0]==conflict);
+    assert(owner.delivered()==1 && owner.pending()==1 && !owner.sidecar_failed());
+    assert(active.consume_batch(owner,32)==Step::Stored);
+    assert(std::ranges::equal(active.facts(),expected));
   });
   assert(idle.try_acquire_for(std::chrono::seconds(5)));
   Fact request{};
   assert(owner.try_route(f.quote(1),105,request)==Status::HandedOff);
   const Fact accepted{0,Kind::Accepted,request.plan,1,2,702};
   assert(owner.try_report(session_scope,accepted)==Status::ReportApplied);
+  expected={request,accepted};
+  expected[0].delivery_sequence=1;
+  expected[1].delivery_sequence=2;
   published.release();
   consumer.join();
-  assert(owner.sidecar_failed() && owner.delivered()==1 && owner.pending()==1);
+  assert(!owner.sidecar_failed() && owner.delivered()==2 && !owner.pending());
+}
+
+void a_nonempty_first_binding_excludes_an_identical_writer(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  auto request=f.submit(owner,path);
+  Fact accepted{0,Kind::Accepted,request.plan,1,2,702};
+  assert(owner.try_report(session_scope,accepted)==Status::ReportApplied);
+  request.delivery_sequence=1;
+  accepted.delivery_sequence=2;
+  std::thread consumer([&] {
+    MemorySidecarV1 active(path,session_scope,Mode::RecoverExisting);
+    assert(active.consume_batch(owner,1)==Step::Stored);
+    const auto copy=path.string()+".copy";
+    MemorySidecarV1 other(copy,session_scope,Mode::CreateNew);
+    assert(other.append(request) && std::ranges::equal(active.facts(),other.facts()));
+    assert(other.consume_one(owner)==Step::Unavailable && other.facts().size()==1);
+    fs::rename(copy+".head",copy+".lost");
+    assert(!other.healthy() && active.healthy() && !owner.sidecar_failed());
+    assert(owner.delivered()==1 && owner.pending()==1);
+    assert(active.consume_one(owner)==Step::Stored && active.consume_one(owner)==Step::Empty);
+    assert(std::ranges::equal(active.facts(),std::array{request,accepted}));
+  });
+  consumer.join();
+  assert(!owner.sidecar_failed() && owner.delivered()==2 && !owner.pending());
 }
 
 void a_stalled_sync_cannot_release_the_queue_head(const fs::path& path) {
@@ -436,6 +479,38 @@ void a_changed_middle_frame_never_releases_the_batch(const fs::path& dir) {
   }
 }
 
+void a_prior_record_changed_during_sync_blocks_the_next_ack(const fs::path& path) {
+  ProtectedFixture f;
+  auto owner=f.session();
+  const auto order=f.submit(owner,path);
+  assert(owner.try_report(session_scope,{0,Kind::Accepted,order.plan,1,2,702})==
+         Status::ReportApplied);
+  std::thread consumer([&] {
+    struct Change { fs::path file; std::streamoff offset; unsigned syncs{}; };
+    Change change{path,static_cast<std::streamoff>(fs::file_size(path))};
+    MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{&change,nullptr,
+        [](void* context,int fd) noexcept {
+          auto& c=*static_cast<Change*>(context);
+          if (++c.syncs==2) {
+            std::fstream file(c.file,std::ios::binary|std::ios::in|std::ios::out);
+            assert(file.seekg(c.offset));
+            const int byte=file.get();
+            assert(byte!=EOF && file.seekp(c.offset).put(static_cast<char>(byte^1)));
+            file.close();
+            assert(file);
+            // Force a visible timestamp change even on coarse filesystems.
+            fs::last_write_time(c.file,fs::last_write_time(c.file)-std::chrono::seconds(3));
+          }
+          return ::fsync(fd);
+        }});
+    assert(writer.consume_one(owner)==Step::Stored && owner.delivered()==1);
+    assert(writer.consume_one(owner)==Step::Failed && !writer.healthy());
+  });
+  consumer.join();
+  assert(owner.delivered()==1 && owner.pending()==1 && owner.sidecar_failed());
+  assert(!MemorySidecarV1(path,session_scope,Mode::RecoverExisting).healthy());
+}
+
 // Only measure the consumer call. Startup replay and explicit history reads
 // may allocate on this same thread.
 Step without_new(auto consume) {
@@ -509,6 +584,8 @@ void a_failed_store_keeps_the_original_head(const fs::path& path) {
     MemorySidecarV1 writer(path,session_scope,Mode::RecoverExisting,{nullptr,nullptr,
         [](void*,int) noexcept { errno=EIO; return -1; }});
     assert(writer.consume_one(owner)==Step::Failed && !writer.healthy());
+    MemorySidecarV1 fresh(path.string()+".fresh",session_scope,Mode::CreateNew);
+    assert(fresh.healthy() && fresh.consume_batch(owner,32)==Step::Failed && fresh.facts().empty());
   });
   consumer.join();
   Fact next{};
@@ -853,9 +930,9 @@ void a_failed_sidecar_cannot_disable_the_bound_gateway_cancel(const fs::path& pa
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     Fact item{};
-    assert(venue.try_receive(item) && item==first);
-    assert(venue.try_receive(item) && item==cancel);
-    assert(!venue.try_receive(item) && item==Fact{});
+    assert(venue.try_receive(106,item)==Receive::Accepted && item==first);
+    assert(venue.try_receive(107,item)==Receive::Accepted && item==cancel);
+    assert(venue.try_receive(108,item)==Receive::Empty && item==Fact{});
     assert(venue.record(session_scope,cancelled) && venue.record(session_scope,late));
   });
   receiver.join();
@@ -881,12 +958,14 @@ int main() {
   assert(fs::create_directory(dir/"idle"));
   an_invalid_idle_writer_cannot_claim_the_only_consumer(dir/"idle");
   a_bound_writer_cannot_inject_another_prefix(dir/"bound");
+  a_nonempty_first_binding_excludes_an_identical_writer(dir/"bound-pending");
   a_stalled_sync_cannot_release_the_queue_head(dir/"blocked");
   a_batch_acknowledges_only_its_original_prefix(dir/"batch-paused");
   an_uncertain_batch_preserves_the_previous_ack(dir);
   a_sync_hook_cannot_consume_the_same_head_twice(dir/"recursive");
   sync_cannot_change_the_fact_that_was_encoded(dir/"input-snapshot");
   a_changed_middle_frame_never_releases_the_batch(dir);
+  a_prior_record_changed_during_sync_blocks_the_next_ack(dir/"prior-change");
   single_and_batch_delivery_share_one_wrapping_queue(dir/"batch-wrap");
   a_different_pair_for_the_same_scope_cannot_replace_the_original(dir/"replaced");
   a_forked_copy_cannot_use_the_inherited_writer(dir/"fork");

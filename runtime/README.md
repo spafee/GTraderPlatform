@@ -19,7 +19,7 @@ separate, explicitly versioned C plugin interface and does not establish ABI
 stability for the C++ API or static library. The CPack SHA-256 sidecar identifies
 the exact archive bytes independently of the source revision.
 
-The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`,
+The installed API provides `EventEnvelopeV1`, `BoundedSpscQueueV1`, `FixedIndexV1`,
 `InMemoryPartitionExecutorV1`, `InMemoryPartitionEventLoopV1`,
 `HotPathIoScopeV1`, `SingleProducerAdmissionV1`, Journal File I/O and
 framed replay, durable byte commit evidence, and the Runtime message framing
@@ -65,6 +65,21 @@ alongside the archive. Unpack it and use the extracted directory as the
 package prefix.
 
 ## Consume the SDK
+
+### Bounded in-memory operations
+
+`FixedIndexV1<N>` maps a complete key of N unsigned 64-bit words to a slot.
+Allocate it before starting the owner. A single owner can find and insert in
+O(log n) worst-case time without allocating. A duplicate or full index rejects
+insertion and preserves existing entries. A move transfers the nodes and
+leaves an empty, zero-capacity source. Copying may allocate.
+
+The bound consumer can inspect published queue entries with `peek(offset)`.
+Zero refers to the current front. Unpublished reservations stay hidden.
+Looking ahead leaves the head unchanged. Reacquire pointers after taking or
+discarding an item. Neither an index entry nor a queue view proves delivery
+or durable storage. Earlier 0.1.0 SDKs may lack these headers or methods.
+Build the sample with `-DGTRADER_TEST_MEMORY_API=ON` to require both.
 
 A consumer can link the installed target using its package prefix via
 `-DCMAKE_PREFIX_PATH=/absolute/path/to/gtrader-runtime`.
@@ -186,3 +201,95 @@ local authorities need distinct OS identities. The opt-in authenticated TCP
 gate binds one configured source to a shared key; raw TCP remains unbound.
 The sender must keep the connection open through receiver adoption; a peer
 that disconnects before credentials can be verified is rejected.
+
+### Offline owner replay
+
+`owner_replay_v1.hpp` records one tenant, partition and generation. Assign a
+scenario revision to the exact code, initial state, seed, configuration and
+reference data. The caller is responsible for verifying those inputs and for
+supplying an isolated simulation without external send capabilities.
+
+Construct the recorder on the owner before starting the loop. Capture the
+business clock once per delivery. Record the actual input and post-transition
+observation inside the owner callback, including repeated deliveries. A single
+archive consumer binds and takes records independently. A failed publication
+invalidates the suffix beginning at first_loss. Check all return values.
+After stopping the owner, retain its cut separately and drain before checking
+coverage. The queue is volatile. A cut computed from the received row count
+cannot detect a missing tail. No on-disk format or durability is implied.
+
+OwnerReplayV1 validates an owned copy against the independent cut before
+dispatch. Owner ordinals govern equal timestamps. Producer sequences cannot
+order different producers. The first delivery per EventIdentityV1 calls
+apply(event,input,clock). Repeats require duplicate(event,input,clock) and
+verify the new time and observation without posting the fill twice. A missing
+duplicate handler stops at that ordinal. The source timestamp must remain
+unchanged on redelivery. A producer sequence identifies a single event
+within this partition and generation. When supplied, input.matches_source
+checks the source fields before dispatch. Use only value-owned inputs and
+observations with no pointers or borrowed storage. Domain input
+equality must cover all logical payload fields. compare(expected) returns
+an empty string_view on success or a field name with static lifetime.
+The expected output is never dispatched as an input. Use one fresh domain
+per replay and do not retain a clock past its player. advance uses elapsed
+time from the start of playback excluding pauses. Zero pauses, step advances
+one delivery, warm_to replays the prefix from the initial state. Reconstruct
+both objects to seek backwards.
+
+The test exercises both orders of simultaneously ready completion ports,
+a delayed reader, concurrent draining and a first differing reservation.
+The probe measures publication with a stopped reader including clock overhead,
+without archive writing, strategy work or network calls.
+
+```sh
+c++ -std=c++20 -O3 -pthread -Iinclude tests/owner_record_cost_v1.cpp -o /tmp/owner-cost
+/tmp/owner-cost
+```
+
+The recorder alone cannot establish upstream completeness. The additional
+checks below require explicit inputs from the application.
+
+BusinessClockV1::steady() samples the local monotonic clock in nanoseconds.
+Replay tests use the same interface with recorded times and no wall-clock
+sleeps. replay_timer_v1 exercises a configuration change, two competing
+completion ports and a deadline near the maximum timestamp.
+
+ReplayJoinV1 accepts an independently selected set of owner streams and an
+explicit sequence of join turns. Every turn names a delivery by full event
+identity, generation and local ordinal. A causal edge must point to an earlier
+delivery within the interval. The closed interval supports one generation
+per partition for a single tenant. A missing parent, changed causal edge,
+foreign tenant, repeated turn or incomplete input prevents dispatch. Owner
+clocks remain local. The caller must preserve the original join turns and
+source coverage. A matching terminal state alone cannot prove their order.
+
+### Owner archive and snapshots
+
+Call archive_owner_v1 on one background thread with a fresh path. The
+worker binds the consumer, encodes up to 64 records per commit and polls
+the queue independently. The owner publishes a final stop flag with release
+ordering after the last delivery. Join before freeing the recorder or the
+I/O context. A full ring latches loss. A write or sync failure is Unknown.
+Leave incomplete files unclaimed. Use a new path for a new session.
+
+GOA1 uses big-endian versioned journal frames with the original envelope,
+ordinal, source and owner times, ReplayManifestV1 and 1 to 256 domain words.
+Each codec declares domain, schema and width, implements encode and decode,
+and covers all input and observation fields. Both values own their data.
+A stable cut and a successful cold structural read are required for a seal.
+Keep that receipt independently and present it to load_owner_archive_v1.
+The receipt binds the file identity, size, CRC, manifest and owner cut.
+This is a local corruption and completeness check for a closed run. The
+application must supply trustworthy versioned inputs and retain the seal.
+Directory durability, an independent replica and restart after loss of the
+original file are outside this interface. Continuous capture uses a bounded
+queue and batch. Final validation and offline loading need memory linear
+in record count.
+
+ReplaySnapshotSessionV1 owns a fresh domain from the supplied initial state.
+Capture a snapshot only after a successful step. On a new session, pass the
+expected ordinal and snapshot to resume_after. It checks manifest, initial
+state, every prefix record and restored observation before running the next
+delivery. Include outstanding timers, random state and all other hidden
+continuation data in Domain::State. A snapshot retains the typed prefix in
+memory and does not serialize domain internals.

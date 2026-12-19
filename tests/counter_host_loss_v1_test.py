@@ -39,13 +39,15 @@ def observe_shutdown(old, guest, evidence):
 
 
 def run(old_program, new_program, broker, guest, case):
-    loss = case == "loss"
+    loss = case in ("loss", "fresh_disk")
     blocked = case in ("rollback", "corrupt")
-    control = "host_prefix" if blocked else "no_proof" if case == "no_proof" else "host_" + case
+    control = "host_loss" if loss else "host_partition"
+    if blocked or case == "no_proof":
+        control = "host_prefix" if blocked else "no_proof"
     result = dict(case=case, fault="guest_off" if guest else "kill" if loss else "partition")
     with channels(broker, control) as (end, old_pipe, new_pipe), \
             source(guest or old_program, loss and not guest) as old, \
-            process(new_program, case if blocked else "standby") as new:
+            process(new_program, case if blocked or case == "fresh_disk" else "standby") as new:
         first = command(old, 1, 902, 1)
         relay(old_pipe, first)
         relay(old_pipe, command(old, 3, 903, 2))
@@ -54,7 +56,9 @@ def run(old_program, new_program, broker, guest, case):
         # An independent writer sees one actual outbound request. It closes
         # and re-reads its file before confirming. The second request and
         # all reports are absent from this durable prefix.
-        send(new, *first)
+        # The journal keeps only the normalized request. The volatile
+        # delivery clock belongs to the live receiver and cannot be replayed.
+        send(new, *first[:first.index("CLOCK")])
         expect(new, "SYNCED", 1, "100000000000")
         del first
         send(old, "CONFIRMED", live[-1])
@@ -102,7 +106,7 @@ def run(old_program, new_program, broker, guest, case):
             expect(old, "STOPPED")
             result.update(result="NO_PROOF", fresh=None)
             return result
-        check(proof == ["FROZEN", "42", "43", "5", "105", "204", "2", "1",
+        check(proof == ["FROZEN", "42", "43", "5", "105", "108", "204", "2", "1",
                         "1", "1", "1"], proof)
         send(new, *proof)
         send(new, *snapshot(end, "QUERY", 4, 4, 4))
@@ -156,7 +160,8 @@ def run(old_program, new_program, broker, guest, case):
             expect(new, "VERIFIED", "T2", 8)
             expect(new, "ACK", 8, 0, 8)
             result.update(result="ACK", rto_ns=elapsed, fresh="100000000325",
-                          recovered=3, new_facts=4, verified=8, stale_rejected=0 if loss else 2,
+                          recovered=3, local_at_start=0 if case == "fresh_disk" else 1,
+                          new_facts=4, verified=8, stale_rejected=0 if loss else 2,
                           late_hold=4, final_hold=0)
         if loss:
             monitor.join(timeout=5)
@@ -189,12 +194,12 @@ def main():
         for trial in range(args.rounds):
             cases = ("partition", "loss")
             if trial == 0:
-                cases += ("rollback", "corrupt", "no_proof")
+                cases += ("rollback", "corrupt", "no_proof", "fresh_disk")
             for case in cases:
                 signal.alarm(45)
                 try:
                     row = run(program, target, args.broker.resolve(strict=True),
-                              guest if case == "loss" else None, case)
+                              guest if case in ("loss", "fresh_disk") else None, case)
                 finally:
                     signal.alarm(0)
                 print(json.dumps(dict(direction=direction, trial=trial, **row)), flush=True)

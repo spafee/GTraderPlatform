@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace gtrader::runtime {
@@ -19,6 +20,20 @@ public:
   using Key=std::array<std::uint64_t,Words>;
 
   explicit FixedIndexV1(std::size_t capacity=0):nodes_(capacity) {}
+  FixedIndexV1(const FixedIndexV1&)=default;
+  // The root and size belong to the storage. Leave a moved-from owner with
+  // a valid zero-capacity index, even when a partially filled book is moved.
+  FixedIndexV1(FixedIndexV1&& other) noexcept { swap(*this,other); }
+  FixedIndexV1& operator=(FixedIndexV1 other) noexcept {
+    swap(*this,other);
+    return *this;
+  }
+  friend void swap(FixedIndexV1& a,FixedIndexV1& b) noexcept {
+    a.nodes_.swap(b.nodes_);
+    std::swap(a.root_,b.root_);
+    std::swap(a.used_,b.used_);
+  }
+
   [[nodiscard]] std::size_t capacity() const noexcept { return nodes_.size(); }
   [[nodiscard]] std::size_t size() const noexcept { return used_; }
 

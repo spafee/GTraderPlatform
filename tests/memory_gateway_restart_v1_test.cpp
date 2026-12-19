@@ -27,6 +27,7 @@
 namespace {
 using namespace gtrader;
 using namespace execution_projection;
+using Receive=SimulatedCounterV1::Receive;
 using Fact=MemoryRouteFactV1;
 using Orders=std::array<Fact,2>;
 using Kind=MemoryRouteKindV1;
@@ -97,9 +98,10 @@ auto session(const test::MemoryFixture& f) {
   std::thread venue([&] {
     assert(receiver.bind_receiver(permit));
     Orders received{};
-    for (auto& order:received) assert(receiver.try_receive(order));
+    std::uint64_t now=108;
+    for (auto& order:received) assert(receiver.try_receive(now++,order)==Receive::Accepted);
     Fact extra{};
-    assert(received==sent && !receiver.try_receive(extra));
+    assert(received==sent && receiver.try_receive(now,extra)==Receive::Empty);
     assert(receiver.reserved_lots()==8 && receiver.position_lots()==0);
     // One atomic, same-binary test message after both gateway calls returned.
     // Both observation sources must have reached the parent before the kill.
@@ -304,10 +306,11 @@ void exercise(const char* self,std::size_t prefix,std::optional<CounterFundingV1
   storage.join();
   std::filesystem::remove_all(directory);
 }
-// Only normalized query rows cross the recovery boundary. The independent
-// preassigned map survives the child. No original plan, risk token, report
-// stream, packet order or sender permit is supplied to the replacement.
-void query_restart(const char* self,std::size_t prefix,bool delayed_source=false,bool numbered=false) {
+// The issuer retains the preassigned map. A confirmed prefix additionally
+// requires independent evidence of the first submit. No report stream or
+// sender permit is supplied to the replacement.
+enum class Delay { None,Source,Receiver,ClockRollback };
+void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,bool numbered=false) {
   char directory[]="/tmp/gtrader-query-restart-XXXXXX";
   assert(::mkdtemp(directory));
   const auto path=std::filesystem::path(directory)/"facts";
@@ -323,13 +326,18 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   authority.exclusive_epoch=43;
   authority.config_version=5;
   authority.query_requests={11,12,13,14};
-  authority.zero_opening=true;
   authority.request_count=authority.order_count=2;
   authority.last_quote=2;
   authority.quote_barrier=102;
   authority.minimum_local_delivery=prefix;
+  // The first submit is fixed by the pre-issued slot and original key.
+  // It is the only possible local acknowledgement in this fixture.
+  constexpr Fact first{1,Kind::Submit,{86,100,1,10,902,1,802,7,99,4,1,buy,100,31},1,0,301,0,0,4};
+  if (prefix) authority.confirmed_delivery.emplace(CounterAuthorityV1::DeliveryArchive{
+      scope,authority.account,42,1,{&first,1}});
   authority.max_lots=8;
-  authority.opening_balance=132;
+  authority.required_settlement={20241127,17,0};
+  authority.opening={authority.account,{20241127,17,0},132,true,true};
   authority.margin_per_lot=10;
   authority.fee_per_lot=1;
   authority.reference=f.reference;
@@ -364,6 +372,9 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
     assert(authority.requests.empty() && std::filesystem::exists(path)==bool(prefix));
   } else assert(crash<VisibleOrders>(self,path,prefix,observe,fault));
   // kill + waitpid is the old-sender fence in this process-only simulation.
+  // The final empty poll on the old endpoint was at 110. The trusted
+  // simulator samples the shared clock at the same instant after isolation.
+  authority.receiver_barrier_ns=110;
   authority.old_sender_isolated=authority.exclusive=authority.final_cut=true;
   authority.trade_count=2;
   snapshot.ends={{{11,204,true,0},{12,204,true,0},{13,204,true,0},{14,204,true,0}}};
@@ -378,7 +389,7 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   snapshot.funds=CounterFundsV1{127,44,50,30,0,3,5};
   auto owner=session(f);
   SimulatedCounterV1 gateway(scope,8,64,512);
-  CounterSendFenceV1 sender(scope,42);
+  CounterSendFenceV1 sender(scope,42,CounterSendFenceV1::OriginalIssuer{});
   CounterRecoveryV1 claim(authority,sender);
   MemoryReceiverPermitV1 permit;
   if (numbered && !prefix) {
@@ -397,7 +408,7 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   assert(repeated && owner.try_report(scope,*repeated)==Status::Replay);
   Fact request{},fill{};
   assert(owner.try_route(f.quote(2),106,request)==Status::Unavailable);
-  if (delayed_source) {
+  if (delay==Delay::Source) {
     auto delayed=f.quote(3);
     delayed.exchange_time_ns=1;
     delayed.receive_time_ns=105;
@@ -406,7 +417,7 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
     std::thread receive([&] {
       assert(gateway.bind_receiver(permit));
       Fact item{};
-      assert(!gateway.try_receive(item) && item==Fact{});
+      assert(gateway.try_receive(110,item)==Receive::Empty && item==Fact{});
     });
     receive.join();
     assert(result==Status::ReconcileRequired && request==Fact{});
@@ -420,10 +431,43 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   assert(owner.try_route(f.quote(sequence),104+sequence,request)==Status::HandedOff);
   assert(request.plan.order_id==901+sequence && owner.delivered()==prefix);
   if (numbered) assert(range.reference(request)==range.first_ref+195);
+  if (delay==Delay::Receiver || delay==Delay::ClockRollback) {
+    // Both previously accepted first hops (108/109) predate the old
+    // receiver's empty poll. Neither a rollback nor an expired quote is safe.
+    const auto late=delay==Delay::Receiver ?
+        f.quote(sequence).exchange_time_ns+f.strategy.max_age_ns+1 : 105+sequence;
+    std::thread receive([&] {
+      assert(gateway.bind_receiver(permit));
+      Fact item=request;
+      assert(gateway.try_receive(late,item)==Receive::Isolated && item==Fact{});
+      // Two submitted orders, one working acknowledgement and two fills.
+      assert(gateway.orders().size()==2 && gateway.facts().size()==5 &&
+             gateway.position_lots()==5 && gateway.reserved_lots()==3);
+    });
+    receive.join();
+    Fact blocked{};
+    assert(owner.try_route(f.quote(sequence+1),late,blocked)==Status::ReconcileRequired &&
+           blocked==Fact{});
+    assert(owner.position_lots()==5 && owner.reserved_lots()==7 &&
+           owner.pending()==6-prefix && owner.delivered()==prefix);
+    std::thread storage([&] {
+      MemorySidecarV1 log(path,scope,numbered && !prefix ? Mode::CreateNew : Mode::RecoverExisting);
+      while (owner.pending()) assert(log.consume_one(owner)==Step::Stored);
+      auto expected=request;
+      expected.delivery_sequence=6;
+      const auto facts=log.facts();
+      assert(facts.size()==6 && facts.back()==expected);
+    });
+    storage.join();
+    assert(owner.delivered()==6 && owner.reserved_lots()==7);
+    std::filesystem::remove_all(directory);
+    return;
+  }
   std::thread receive([&] {
     assert(gateway.bind_receiver(permit));
     Fact item{};
-    assert(gateway.try_receive(item) && item==request && !gateway.try_receive(item));
+    assert(gateway.try_receive(110,item)==Receive::Accepted && item==request &&
+           gateway.try_receive(111,item)==Receive::Empty);
     assert(gateway.position_lots()==5 && gateway.reserved_lots()==7);
     fill={0,Kind::Fill,request.plan,sequence,5,1004,1005,0,4,99};
     assert(gateway.record(scope,fill));
@@ -443,6 +487,50 @@ void query_restart(const char* self,std::size_t prefix,bool delayed_source=false
   std::printf("%s restart prefix=%zu fault_to_local_ack_us=%lld position=9 held=3\n",
               numbered?"numbered":"process",prefix,static_cast<long long>(elapsed.count()));
   std::filesystem::remove_all(directory);
+}
+
+void skipped_quote_still_fences_the_next_sender() {
+  test::MemoryFixture f;
+  SimulatedCounterV1 empty(scope,8,1,1),venue(scope,8,64,512);
+  MemoryProtectionV1 policy{20241128,1,0,5};
+  policy.consume_throttled_quotes=true;
+  InMemoryExecutionV1 owner(f.scope,8,f.stream,31,f.initial,f.orders,f.slots,24,
+                            f.strategy,f.reference,policy);
+  assert(empty.fence_and_close({0,0,1,0,account}));
+  assert(owner.start_empty(empty,99)==Recovery::Ready);
+  const auto permit=owner.bind_gateway(venue);
+  assert(permit);
+  Fact first{},out{};
+  assert(owner.try_route(f.quote(1),105,first)==Status::HandedOff && owner.throttled());
+  const Fact fill{0,Kind::Fill,first.plan,1,2,702,602,0,4,99};
+  std::thread receiver([&] {
+    Fact got{};
+    assert(venue.bind_receiver(permit) && venue.try_receive(106,got)==Receive::Accepted);
+    assert(got==first && venue.record(scope,fill));
+  });
+  receiver.join();
+  // A pending report takes precedence. Only sidecar pressure retires the book.
+  assert(owner.try_route(f.quote(2),106,out)==Status::Backpressure && out==Fact{});
+  assert(owner.try_report(scope,fill)==Status::ReportApplied);
+  assert(owner.try_route(f.quote(2),107,out)==Status::QuoteSkipped && out==Fact{});
+  assert(owner.try_route(f.quote(2),108,out)==Status::Replay && out==Fact{});
+  assert(owner.retire_gateway() && venue.facts().size()==2 && owner.pending()==2);
+  constexpr std::array rows{Query{902,buy,100,4,4,0,State::Filled}};
+  assert(venue.fence_and_close({1,2,2,4,account},rows));
+  // Simulate an empty local prefix. The counter knows only the first order.
+  char dir[]="/tmp/gtrader-skipped-XXXXXX";
+  assert(::mkdtemp(dir));
+  {
+    MemorySidecarV1 log(std::filesystem::path(dir)/"local",scope,Mode::CreateNew);
+    auto next=session(f);
+    assert(log.restore_owner(next,venue,102,1)==Recovery::Incomplete);
+    assert(log.restore_owner(next,venue,101,2)==Recovery::Incomplete);
+    assert(log.restore_owner(next,venue,102,2)==Recovery::Ready);
+    assert(next.position_lots()==4 && next.pending()==2);
+    assert(next.try_route(f.quote(2),108,out)==Status::Unavailable && out==Fact{});
+    assert(next.try_route(f.quote(3),109,out)==Status::HandedOff && out.quote_sequence==3);
+  }
+  std::filesystem::remove_all(dir);
 }
 
 void protected_source_age_and_replay_boundaries() {
@@ -485,14 +573,18 @@ int main(int argc,char** argv) {
            std::string(argv[1])=="--numbered");
   assert(argc==1);
   ::alarm(30);
-  query_restart(argv[0],0,true);
+  query_restart(argv[0],0,Delay::Source);
+  query_restart(argv[0],1,Delay::Receiver);
+  query_restart(argv[0],1,Delay::ClockRollback);
+  query_restart(argv[0],0,Delay::ClockRollback,true);
   protected_source_age_and_replay_boundaries();
+  skipped_quote_still_fences_the_next_sender();
   exercise(argv[0],0);
   exercise(argv[0],1);
   exercise(argv[0],0,funding);
   exercise(argv[0],1,funding);
   query_restart(argv[0],0);
   query_restart(argv[0],1);
-  query_restart(argv[0],0,false,true);
-  query_restart(argv[0],1,false,true);
+  query_restart(argv[0],0,Delay::None,true);
+  query_restart(argv[0],1,Delay::None,true);
 }

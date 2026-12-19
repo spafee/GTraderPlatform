@@ -27,7 +27,15 @@ struct CounterStrategyInputV1;
 enum class InMemoryExecutionStatusV1 : std::uint8_t {
   MemoryApplied,NoSignal,Replay,Backpressure,SlotsExhausted,WrongThread,Faulted,RiskRejected,
   HandedOff,ReportApplied,ReportBuffered,CancelRequested,ReconcileRequired,SidecarFault,Unavailable,
-  QuoteCapacity
+  QuoteCapacity,QuoteSkipped
+};
+
+// Value-only report state at an owner turn. A cancel request remains
+// distinguishable from a confirmed cancellation and from a rejected order.
+struct MemoryOrderProgressV1 {
+  std::uint64_t filled{},cancel_request_id{};
+  bool accepted{},cancelled{},rejected{};
+  bool operator==(const MemoryOrderProgressV1&) const=default;
 };
 
 enum class MemoryRecoveryV1 : std::uint8_t {
@@ -44,6 +52,9 @@ struct MemoryProtectionV1 {
   // Cold resource budget for this owner. Omit to preallocate the original
   // full range. A smaller value requires a verified handoff before reuse.
   std::optional<std::size_t> quote_capacity{};
+  // On sidecar pressure a continuous feed consumes valid observations
+  // without sending a command or retrying the decision after the queue drains.
+  bool consume_throttled_quotes{};
 };
 
 // Preassigned identifiers only. The next strategy candidate consumes one
@@ -125,9 +136,12 @@ class InMemoryExecutionV1 {
     // Receipts and cancellations are indexed only after admission.
     runtime::FixedIndexV1<1> plan_slots,command_events,report_events,executions;
     const std::uint64_t config_version;
+    const bool consume_throttled_quotes;
     std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
+    // Accessed only by the permanently bound queue consumer.
+    bool writer_claimed{};
     bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
     std::shared_ptr<MemoryGatewayV1> gateway;
     // The verified prefix is immutable even if the original receiver exits.
@@ -139,6 +153,7 @@ class InMemoryExecutionV1 {
     Session(MemoryScopeV1 scope,strategy_sim::StrategyIntentConfigV1 strategy,
             std::uint64_t maximum,std::uint64_t initial_event,
             std::size_t slots,std::size_t capacity,MemoryProtectionV1 policy);
+    [[nodiscard]] std::optional<std::size_t> route_index(std::uint64_t plan) const noexcept;
     [[nodiscard]] Route* find(std::uint64_t plan) noexcept;
   };
   std::optional<Session> session_;
@@ -146,7 +161,8 @@ class InMemoryExecutionV1 {
       const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1*,
       bool child_allowed=true) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 cancel(
-      std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&) noexcept;
+      std::uint64_t plan,std::uint64_t id,MemoryRouteFactV1&,
+      const MemoryRouteFactV1*& original) noexcept;
   [[nodiscard]] InMemoryExecutionStatusV1 offer(
       const strategy_sim::NormalizedTopOfBookV1* quote,std::uint64_t now_or_plan,
       std::uint64_t request_id,MemoryRouteFactV1&,const CounterStrategyInputV1* =nullptr) noexcept;
@@ -209,6 +225,7 @@ public:
   }
 private:
   friend class MemorySidecarV1;
+  friend struct MemoryGatewayV1;
   friend class CounterRecoveryV1;
   friend class CounterSendFenceV1;
   [[nodiscard]] MemoryReceiverPermitV1 connect_gateway(
@@ -234,6 +251,8 @@ public:
   [[nodiscard]] bool retire_gateway() noexcept;
   // Protected sessions return only fresh requests. On a non-success result
   // the caller's output is cleared, including replay and capacity refusal.
+  // QuoteSkipped retires this observation permanently. Backpressure leaves
+  // it unseen, e.g. while waiting for an outstanding report to be applied.
   [[nodiscard]] InMemoryExecutionStatusV1 try_route(
       const strategy_sim::NormalizedTopOfBookV1&,std::uint64_t,MemoryRouteFactV1& request) noexcept;
   // Required for a directory-bound session. Freeze the original reference
@@ -247,6 +266,9 @@ public:
       const MemoryScopeV1&,const MemoryRouteFactV1&) noexcept;
   // One deferred report per call, preserving a bounded owner turn.
   [[nodiscard]] InMemoryExecutionStatusV1 try_apply_buffered() noexcept;
+  // A missing plan, unavailable session or foreign thread has no observation.
+  [[nodiscard]] std::optional<MemoryOrderProgressV1> order_progress(
+      std::uint64_t plan) const noexcept;
   [[nodiscard]] std::optional<std::int64_t> position_lots() const noexcept;
   [[nodiscard]] std::optional<std::uint64_t> reserved_lots() const noexcept;
   [[nodiscard]] std::size_t protected_slots() const noexcept {

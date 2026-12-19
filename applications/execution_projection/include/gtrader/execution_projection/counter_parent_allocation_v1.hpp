@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gtrader::execution_projection {
@@ -64,6 +65,7 @@ public:
 
   CounterParentAllocationV1(const CounterParentAllocationV1&)=delete;
   CounterParentAllocationV1& operator=(const CounterParentAllocationV1&)=delete;
+  bool operator==(const CounterParentAllocationV1&) const=default;
   // Cold only. Parent IDs, child slots and each share list must already
   // be strictly increasing. All planned children must fit their targets.
   [[nodiscard]] static std::shared_ptr<const CounterParentAllocationV1> make(
@@ -79,16 +81,37 @@ public:
   [[nodiscard]] const Child* child(Word slot) const noexcept;
   [[nodiscard]] bool allows(Word slot,CounterStrategyInstanceV1 route,Word lots) const noexcept;
 
-  // Cold, query-only projection. Exact proportional fills require no evidence.
+  // Only mixed, partially filled working children need a private balance
+  // per share. The owner consumes these preallocated entries after takeover.
+  using Working=std::map<Word,std::vector<Word>>;
+  // Cold projection. Exact proportional fills require no evidence.
   // Resolve other unproved fills only when the same child's remaining caps
   // force every individual allocation, including any unfilled quantity.
   // An unsubmitted slot contributes neither a fill nor a working reservation.
   [[nodiscard]] std::optional<Projection> project(std::span<const Order>,
-      std::span<const CounterTradeV1>,std::span<const Evidence> evidence={}) const;
+      std::span<const CounterTradeV1>,std::span<const Evidence> evidence={},
+      Working* working=nullptr) const;
+  // Owner only, after applying a new, non-duplicate execution. A false
+  // result stops new risk until a fresh cut supplies the missing evidence.
+  [[nodiscard]] bool attribute(Word slot,Word lots,Working&) const noexcept;
 private:
+  friend class CounterRecoveryV1;
+  friend class FencedCounterV1;
+  // During recovery the sealed plan identifies a whole fill. Only exact
+  // partials need a shared result per (first slot of run, fill quantity).
+  using ExactPartials=std::map<std::pair<Word,Word>,std::vector<Share>>;
+  [[nodiscard]] std::optional<Projection> project_impl(std::span<const Order>,
+      std::span<const CounterTradeV1>,std::span<const Evidence>,Working*,ExactPartials*) const;
+  [[nodiscard]] bool exact_fill(Word slot,Word lots) const noexcept;
   struct IssuedChild {
     Child terms;
-    Word lots;
+    Word lots,step; // Smallest positive execution with integral shares.
+    bool exact(Word amount) const noexcept { return amount && amount<=lots && amount%step==0; }
+    Word portion(const Share& share,Word amount) const noexcept {
+      // Only for exact amounts. Divide first so the product fits the share.
+      return (share.lots/(lots/step))*(amount/step);
+    }
+    bool operator==(const IssuedChild&) const=default;
   };
   std::vector<Parent> parents_;
   std::vector<IssuedChild> children_;
