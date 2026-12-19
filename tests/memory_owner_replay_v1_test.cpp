@@ -2,12 +2,14 @@
 #undef NDEBUG
 #endif
 #include "in_memory_execution_fixture.hpp"
+#include <gtrader/execution_projection/memory_sidecar_v1.hpp>
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
-#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <gtrader/runtime/replay_source_v1.hpp>
 #include <bit>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 
 #include <array>
+#include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <fcntl.h>
@@ -26,18 +28,26 @@ constexpr MemoryScopeV1 scope{1,10,7,99,31,90,7,42,20241128,300,20,3,7};
 constexpr CounterQueryScopeV1 account{1,10,7,99,20241128,31,90,7,42};
 constexpr ReplayScopeV1 stream{1,7,42,1};
 
-enum class Action { Quote,Accepted,Fill,Cancel,Cancelled,Rejected };
+// Preserve the original schema-2 words including the combined exit/quote.
+// New writer events have their own producer, separate from quote identity.
+enum class Action { Quote,Accepted,Fill,Cancel,Cancelled,Rejected,QuoteAfterWriterExit,
+                    WriterExit,WriterSyncFailure };
 struct Input {
   Action action{};
   U lots{};
   strategy_sim::NormalizedTopOfBookV1 quote{};
   Fact report{};
   U source_ns{};
+  bool is_quote() const { return action==Action::Quote || action==Action::QuoteAfterWriterExit; }
+  bool is_writer() const { return action==Action::WriterExit || action==Action::WriterSyncFailure; }
   bool matches_source(const EventEnvelopeV1& e,U time) const {
     if (source_ns!=time || e.correlation_id!=86 || e.causation_id) return false;
-    if (action==Action::Quote)
+    if (is_quote())
       return e.producer_id==quote.source.feed && e.producer_sequence==quote.sequence &&
              e.event_id==quote.sequence && quote.exchange_time_ns==time && !lots && report==Fact{};
+    if (is_writer())
+      return e.producer_id==92 && e.producer_sequence==1 && e.event_id==92 &&
+             !lots && quote==strategy_sim::NormalizedTopOfBookV1{} && report==Fact{};
     if (action==Action::Cancel)
       return e.producer_id==91 && e.producer_sequence==1 && e.event_id==91 &&
              !lots && report==Fact{};
@@ -79,8 +89,8 @@ struct MemoryCodec {
     return w;
   }
   bool decode(std::span<const U> w,Input& i,State& s) const {
-    if (w.size()!=width || w[0]>static_cast<U>(Action::Rejected) ||
-        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::QuoteSkipped) ||
+    if (w.size()!=width || w[0]>static_cast<U>(Action::WriterSyncFailure) ||
+        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::SidecarStopped) ||
         w[72]>1 || w[73]>1 || w[74]>1) return false;
     using Signed=std::int64_t;
     i.action=static_cast<Action>(w[0]);
@@ -141,10 +151,39 @@ struct Session : test::MemoryFixture {
     s.pending=false;
     return CompletionPollStatusV1::Consumed;
   }
+  // Offline scheduling boundary, outside the owner's event loop. Bind the
+  // real writer while idle or drain the single outstanding submission.
+  void retire_writer(bool fail) {
+    assert(!HotPathIoScopeV1::active());
+    std::thread storage([&] {
+      char tmp[]="/tmp/gt-retire-XXXXXX";
+      assert(::mkdtemp(tmp));
+      {
+        bool injected{};
+        JournalCommitIoV1 io;
+        if (fail) io={&injected,nullptr,[](void* context,int) noexcept {
+          *static_cast<bool*>(context)=true;
+          errno=EIO;
+          return -1;
+        }};
+        MemorySidecarV1 writer(std::filesystem::path(tmp)/"orders.msf",::scope,
+                               MemorySidecarOpenModeV1::CreateNew,io);
+        const auto step=writer.consume_one(owner);
+        assert(injected==fail);
+        assert(step==(fail ? MemorySidecarStepV1::Failed :
+                      sent.lots ? MemorySidecarStepV1::Stored : MemorySidecarStepV1::Empty));
+      }
+      std::filesystem::remove_all(tmp);
+    });
+    storage.join();
+    assert(owner.sidecar_stopped()!=fail && owner.sidecar_failed()==fail);
+  }
   void transition() noexcept {
     state.request={};
     state.now=now;
-    if (input.action==Action::Quote) {
+    if (input.is_writer()) {
+      state.status=owner.sidecar_failed() ? Status::SidecarFault : Status::SidecarStopped;
+    } else if (input.is_quote()) {
       state.status=owner.try_route(input.quote,now,state.request);
       if (state.status==Status::HandedOff) sent=state.request;
     } else if (input.action==Action::Cancel) {
@@ -159,11 +198,16 @@ struct Session : test::MemoryFixture {
     state.position=*owner.position_lots();
     state.reserved=*owner.reserved_lots();
     const auto order=owner.order_progress(sent.plan.plan_id);
-    assert(order);
-    state.order=*order;
+    assert(order.has_value()==(sent.plan.plan_id!=0));
+    state.order=order.value_or(MemoryOrderProgressV1{});
     if (recorder) assert(recorder->record(event,input.source_ns,now,input,state));
   }
   bool apply(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
+    if (i.is_writer() || i.action==Action::QuoteAfterWriterExit) {
+      const bool fail=i.action==Action::WriterSyncFailure;
+      if (owner.sidecar_stopped() || owner.sidecar_failed() || (fail && !sent.lots)) return false;
+      retire_writer(fail);
+    }
     event=e;
     input=i;
     now=clock.now_ns();
@@ -171,10 +215,19 @@ struct Session : test::MemoryFixture {
     return loop.tick().completions==1 && !pending;
   }
   bool duplicate(EventEnvelopeV1 e,Input i,BusinessClockV1 clock) {
-    const auto position=state.position;
-    const auto reserved=state.reserved;
-    return apply(e,i,clock) && state.status==Status::Replay &&
-           state.position==position && state.reserved==reserved && state.request==Fact{};
+    if (i.is_writer()) return false;
+    // A closed writer gates quotes before the quote evaluator can detect
+    // redelivery. Report and cancel duplicates still require Replay.
+    auto expected=state;
+    expected.now=clock.now_ns();
+    expected.request={};
+    expected.status=Status::Replay;
+    if (i.is_quote() && owner.sidecar_stopped()) expected.status=Status::SidecarStopped;
+    if (i.is_quote() && owner.sidecar_failed()) expected.status=Status::SidecarFault;
+    const auto capacity=owner.remaining_quote_capacity();
+    const auto pending_before=owner.pending();
+    return apply(e,i,clock) && state==expected &&
+           owner.remaining_quote_capacity()==capacity && owner.pending()==pending_before;
   }
   std::string_view compare(const State& expected) const {
     if (state.now!=expected.now) return "time";
@@ -192,9 +245,9 @@ struct Session : test::MemoryFixture {
   }
 };
 
-void deliver(Session& live,bool cancel_first,bool reject=false) {
-  auto send=[&](U time,U producer,U sequence,U id,Input input,Status expected,U original=0) {
-    input.source_ns=input.action==Action::Quote ? input.quote.exchange_time_ns :
+auto delivery_to(Session& live) {
+  return [&live](U time,U producer,U sequence,U id,Input input,Status expected,U original=0) {
+    input.source_ns=input.is_quote() ? input.quote.exchange_time_ns :
                     original ? original : time;
     if (producer==90) {
       const auto kind=input.action==Action::Fill ? Kind::Fill :
@@ -208,6 +261,10 @@ void deliver(Session& live,bool cancel_first,bool reject=false) {
         {&time,[](const void* t) noexcept {return *static_cast<const U*>(t);}}));
     assert(live.state.status==expected);
   };
+}
+
+void deliver(Session& live,bool cancel_first,bool reject=false) {
+  const auto send=delivery_to(live);
   send(105,20,1,1,{Action::Quote,0,live.quote(1)},Status::HandedOff);
   assert(live.sent.lots==10 && live.state.reserved==10);
   if (reject) {
@@ -232,44 +289,53 @@ void deliver(Session& live,bool cancel_first,bool reject=false) {
   assert(live.state.position==6 && live.state.cancelled==4 && live.state.reserved==4);
 }
 
-void exercise(bool cancel_first,bool reject=false) {
-  Recorder recorder(stream,8);
-  Session live(&recorder);
+constexpr ReplayManifestV1 scenario{stream,1,MemoryCodec::schema,2,3,4,5,0};
+
+auto record_archive(Recorder& recorder,auto run) {
   char tmp[]="/tmp/gt-owner-XXXXXX";
   assert(::mkdtemp(tmp));
   const auto path=std::filesystem::path(tmp)/"owner.goa";
-  constexpr ReplayManifestV1 scenario{stream,1,MemoryCodec::schema,2,3,4,5,0};
   std::atomic<bool> stopped{};
   ArchiveResultV1 result;
   std::thread archive([&] {
     result=archive_owner_v1(path,scenario,recorder,stopped,MemoryCodec{});
   });
-  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
-  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
-  test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
-  if (inject) {
-    const int fd=::open("/dev/null",O_RDONLY);
-    assert(fd>=0 && !::close(fd));
-  }
-  deliver(live,cancel_first,reject);
-  test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
+  run();
   stopped.store(true,std::memory_order_release);
   archive.join();
   assert(result.status==ArchiveStatusV1::Sealed && result.seal);
   auto legacy=*result.seal;
   legacy.manifest.schema=1;
   assert((!load_owner_archive_v1<Input,State>(path,legacy.manifest,legacy,MemoryCodec{})));
-  auto restored=load_owner_archive_v1<Input,State>(path,scenario,*result.seal,MemoryCodec{});
+  auto restored=ReplaySourceV1<Input,State>::load(path,*result.seal,MemoryCodec{});
   assert(restored);
   std::filesystem::remove_all(tmp);
-  auto& records=*restored;
+  return restored;
+}
+
+void exercise(bool cancel_first,bool reject=false) {
+  Recorder recorder(stream,8);
+  Session live(&recorder);
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
+  auto restored=record_archive(recorder,[&] {
+    const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+    test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
+    if (inject) {
+      const int fd=::open("/dev/null",O_RDONLY);
+      assert(fd>=0 && !::close(fd));
+    }
+    deliver(live,cancel_first,reject);
+    test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
+  });
+  // Only the fault probes below modify a detached copy.
+  auto records=restored->records();
   assert(!live.owner.order_progress(0) && !live.owner.order_progress(99999));
   std::thread other([&] { assert(!live.owner.order_progress(live.sent.plan.plan_id)); });
   other.join();
   if (reject) {
     assert(records.size()==3 && !records[0].expected.order.rejected);
     Session isolated;
-    OwnerReplayV1<Input,State> check(stream,recorder.cut(),records);
+    OwnerReplayV1<Input,State> check(scenario,*restored);
     check.advance(isolated,2);
     assert(check.complete() && isolated.compare(live.state).empty());
     records[1].expected.order.rejected=false;
@@ -286,7 +352,7 @@ void exercise(bool cancel_first,bool reject=false) {
   assert(records[6].expected.order.filled==6 && records[7].expected.order==records[6].expected.order);
   assert(records[3].expected.position==(cancel_first ? 0 : 4));
   for (unsigned speed:{0,1,8}) {
-    OwnerReplayV1<Input,State> replay(stream,recorder.cut(),records);
+    OwnerReplayV1<Input,State> replay(scenario,*restored);
     Session isolated;
     if (speed==1) test::memory_window(trace,"GTRADER_HOT_BEGIN:replay_delivery\n");
     replay.advance(isolated,1,speed);
@@ -323,6 +389,96 @@ void exercise(bool cancel_first,bool reject=false) {
   corrupted.advance(isolated,5);
   assert(corrupted.difference().ordinal==4 && corrupted.difference().field=="reservation");
 }
+
+void replay_writer_exit(U stopped_at) {
+  Recorder recorder(stream,3);
+  Session live(&recorder);
+  auto restored=record_archive(recorder,[&] {
+    for (U seq=1;seq<=stopped_at;++seq) {
+      const auto quote=live.quote(seq);
+      const U time=104+seq;
+      const bool stop=seq==stopped_at;
+      const Input input{stop ? Action::QuoteAfterWriterExit : Action::Quote,0,quote,{},
+                        quote.exchange_time_ns};
+      assert(live.apply({seq,1,7,20,seq,86,0,1},input,
+          {&time,[](const void* t) noexcept {return *static_cast<const U*>(t);}}));
+      assert(live.state.status==(stop ? Status::SidecarStopped : Status::HandedOff));
+    }
+    if (stopped_at==2) {
+      // A prior handoff is redelivered after the writer has gone away.
+      delivery_to(live)(107,20,1,1,{Action::Quote,0,live.quote(1)},Status::SidecarStopped);
+    }
+  });
+  assert(live.state.request==Fact{} && !live.state.position &&
+         live.state.reserved==(stopped_at==1 ? 0U : 10U));
+  assert(live.owner.remaining_quote_capacity()==live.strategy.max_sequence-(stopped_at-1));
+  assert(live.owner.order_progress(86).has_value()==(stopped_at==2));
+  assert(restored->records().size()==stopped_at+(stopped_at==2));
+  Session isolated;
+  OwnerReplayV1<Input,State> replay(scenario,*restored);
+  replay.advance(isolated,2);
+  assert(replay.complete() && isolated.compare(live.state).empty() && isolated.owner.sidecar_stopped());
+  assert(isolated.owner.remaining_quote_capacity()==live.owner.remaining_quote_capacity());
+  assert(isolated.owner.order_progress(86)==live.owner.order_progress(86));
+  // Keep the recorded observation but omit the external input in a detached
+  // fault probe. The owner must recompute a different decision at this turn.
+  auto rows=restored->records();
+  rows[stopped_at-1].input.action=Action::Quote;
+  Session changed;
+  OwnerReplayV1<Input,State> missing(stream,recorder.cut(),rows);
+  missing.advance(changed,1);
+  assert(!changed.owner.sidecar_stopped() && missing.difference().ordinal==stopped_at &&
+         missing.difference().field=="decision");
+}
+
+// Exercise both kinds of writer termination with a previously admitted
+// quote and one first seen after termination. In-flight protection survives.
+void replay_writer_redelivery(bool fail) {
+  Recorder recorder(stream,11);
+  Session live(&recorder);
+  const auto blocked=fail ? Status::SidecarFault : Status::SidecarStopped;
+  const auto change=fail ? Action::WriterSyncFailure : Action::WriterExit;
+  auto restored=record_archive(recorder,[&] {
+    const auto send=delivery_to(live);
+    send(105,20,1,1,{Action::Quote,0,live.quote(1)},Status::HandedOff);
+    send(106,92,1,92,{change},blocked);
+    send(106,20,1,1,{Action::Quote,0,live.quote(1)},blocked);
+    send(106,20,2,2,{Action::Quote,0,live.quote(2)},blocked);
+    send(107,91,1,91,{Action::Cancel},Status::CancelRequested);
+    send(107,91,1,91,{Action::Cancel},Status::Replay);
+    send(108,90,2,702,{Action::Cancelled,10},Status::ReportApplied);
+    send(109,90,3,703,{Action::Fill,1},Status::ReportApplied);
+    send(110,90,2,702,{Action::Cancelled,10},Status::Replay,108);
+    send(111,90,3,703,{Action::Fill,1},Status::Replay,109);
+    send(112,20,2,2,{Action::Quote,0,live.quote(2)},blocked);
+  });
+  assert(live.state.position==1 && live.state.reserved==9 && live.state.request==Fact{} &&
+         live.state.order.cancelled && live.state.order.filled==1 && !live.owner.order_progress(87));
+  assert(restored->records().size()==11);
+  Session isolated;
+  using Replay=OwnerReplayV1<Input,State>;
+  Replay replay(scenario,*restored);
+  replay.advance(isolated,7);
+  assert(replay.complete() && isolated.compare(live.state).empty());
+  assert(isolated.owner.sidecar_failed()==fail && isolated.owner.sidecar_stopped()!=fail);
+  assert(isolated.owner.remaining_quote_capacity()==live.strategy.max_sequence-1 &&
+         isolated.owner.protected_slots()==9 && isolated.owner.delivered()==(fail ? 0U : 1U) &&
+         isolated.owner.pending()==(fail ? 4U : 3U) && !isolated.owner.order_progress(87));
+  auto rows=restored->records();
+  ++rows.back().input.quote.ask_ticks;
+  Replay conflict(stream,recorder.cut(),rows);
+  assert(conflict.difference().ordinal==11 && conflict.difference().field=="identity");
+  rows=restored->records();
+  rows[1].event.producer_id=20;
+  assert(Replay(stream,recorder.cut(),rows).difference().field=="source");
+  rows=restored->records();
+  rows[2].expected.status=Status::Replay;
+  Session changed;
+  Replay wrong(stream,recorder.cut(),rows);
+  wrong.advance(changed,7);
+  assert(wrong.difference().ordinal==3 && wrong.difference().field=="decision");
+}
+
 // Optional offline measurement. Keep both variants on the same input
 // ports and include the same assertions. Do not time setup or teardown.
 void measure() {
@@ -383,5 +539,9 @@ int main(int argc,char** argv) {
   if (!std::getenv("GTRADER_TRACE_HOT_PATH")) {
     exercise(true);
     exercise(false,true);
+    replay_writer_exit(1);
+    replay_writer_exit(2);
+    replay_writer_redelivery(false);
+    replay_writer_redelivery(true);
   }
 }

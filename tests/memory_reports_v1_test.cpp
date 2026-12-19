@@ -93,9 +93,22 @@ void protected_capacity_beats_new_risk() {
   assert(o.position_lots()==4 && o.reserved_lots()==0 && !o.protected_slots() &&
          o.pending()==8 && o.completed_commands()==1);
   Storage storage;
-  persist(o,storage,Mode::CreateNew,8);
-  assert(o.delivered()==8 && !o.pending());
+  // Releasing credits permits new risk only while the writer is live.
+  std::binary_semaphore drained{0},submitted{0};
+  std::thread consumer([&] {
+    MemorySidecarV1 writer(storage.file,scope,Mode::CreateNew);
+    for (int i=0;i<8;++i) assert(writer.consume_one(o)==Step::Stored);
+    assert(writer.consume_one(o)==Step::Empty);
+    drained.release();
+    assert(submitted.try_acquire_for(std::chrono::seconds(5)));
+    assert(writer.consume_one(o)==Step::Stored);
+  });
+  assert(drained.try_acquire_for(std::chrono::seconds(5)));
+  assert(o.delivered()==8 && !o.pending() && !o.sidecar_stopped());
   assert(o.try_route(f.quote(2),109,unused)==Status::HandedOff && unused.plan.plan_id==87);
+  submitted.release();
+  consumer.join();
+  assert(o.delivered()==9 && !o.pending() && o.sidecar_stopped());
 }
 void faults_block_risk_without_discarding_evidence() {
   Fixture f;

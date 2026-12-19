@@ -263,6 +263,43 @@ foreign tenant, repeated turn or incomplete input prevents dispatch. Owner
 clocks remain local. The caller must preserve the original join turns and
 source coverage. A matching terminal state alone cannot prove their order.
 
+### Exact replay from a closed archive
+
+Include `replay_source_v1.hpp` and open a `ReplaySourceV1` with the
+independently retained seal. The source keeps the verified records, cut
+and recorded manifest together. Supply a separate manifest resolved from
+the actual simulation inputs when constructing the player.
+
+```cpp
+auto source = ReplaySourceV1<Input, Observation>::load(path, seal, codec);
+if (!source) return false;
+OwnerReplayV1<Input, Observation> player(requested, *source);
+while (player.step(isolated)) {}
+return player.complete();
+```
+
+An experimental recording is readable for inspection. Exact playback
+rejects either experiment flag or any manifest difference at ordinal 1
+before dispatch. Construct a `ReplaySnapshotSessionV1<Input, Observation, Domain>`
+with `(requested, initial, *source)` for the same check before domain
+construction. This session only resumes snapshots
+issued from a verified source. Both sessions still require the application
+to verify initial state, code, configuration, references and seed against
+the stated revisions, and to isolate external effects.
+
+For exact cross-partition replay, pass three spans to `ReplayJoinV1`.
+Supply the requested manifests, verified sources in the same partition
+order and the independently recorded join turns. Each source must match
+its own requested manifest. An experiment or a mismatch in any partition
+rejects the whole join before the first callback. The player copies the
+validated rows and checks causal deliveries even when two partitions
+share the same event number and timestamp.
+
+For fault injection, explicitly copy `source->records()` and use the
+low-level cut and row constructors. These constructors and the vector
+returned by `load_owner_archive_v1` do not carry archive provenance.
+Their success alone cannot certify an exact reproduction.
+
 ### Owner archive and snapshots
 
 Call archive_owner_v1 on one background thread with a fresh path. The
@@ -271,6 +308,27 @@ the queue independently. The owner publishes a final stop flag with release
 ordering after the last delivery. Join before freeing the recorder or the
 I/O context. A full ring latches loss. A write or sync failure is Unknown.
 Leave incomplete files unclaimed. Use a new path for a new session.
+
+For failure diagnostics, pass an `ArchiveDiagnosticV1` by reference as
+the final argument to `archive_owner_v1` (after the I/O hooks),
+`load_owner_archive_v1` or `ReplaySourceV1::load`. Inspect the writer's
+result after joining its thread. Ordinals start at one and ranges include
+both ends.
+
+- `confirmed_through` counts the prefix covered by successful batch syncs.
+  The final logical checks can still reject that prefix. Readers leave
+  the counter at zero.
+- `uncertain` bounds a batch with unknown commit outcome. For example,
+  a failed second sync after a 64-record batch can leave records 65–128
+  uncertain. Subsequent queued records fall outside that range.
+- `first` identifies a field and ordinal only when the relevant check
+  can localize a violation. `missing` identifies an absent or incomplete
+  suffix using the final cut or independently retained seal. A corrupt
+  or shifted prefix prevents inferring missing ordinals from length.
+  A file identity mismatch or a checksum mismatch alone cannot identify
+  a row.
+
+Diagnostics never authorize partial playback or create a seal.
 
 GOA1 uses big-endian versioned journal frames with the original envelope,
 ordinal, source and owner times, ReplayManifestV1 and 1 to 256 domain words.

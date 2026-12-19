@@ -27,7 +27,7 @@ struct CounterStrategyInputV1;
 enum class InMemoryExecutionStatusV1 : std::uint8_t {
   MemoryApplied,NoSignal,Replay,Backpressure,SlotsExhausted,WrongThread,Faulted,RiskRejected,
   HandedOff,ReportApplied,ReportBuffered,CancelRequested,ReconcileRequired,SidecarFault,Unavailable,
-  QuoteCapacity,QuoteSkipped
+  QuoteCapacity,QuoteSkipped,SidecarStopped
 };
 
 // Value-only report state at an owner turn. A cancel request remains
@@ -140,8 +140,6 @@ class InMemoryExecutionV1 {
     std::optional<std::size_t> funded_submissions;
     std::size_t report_count{};
     std::atomic<bool> running{};
-    // Accessed only by the permanently bound queue consumer.
-    bool writer_claimed{};
     bool isolated{},fresh{},dense{},query_only{},undersized_order{},restore_from_gateway{};
     std::shared_ptr<MemoryGatewayV1> gateway;
     // The verified prefix is immutable even if the original receiver exits.
@@ -276,6 +274,11 @@ public:
   }
   [[nodiscard]] bool sidecar_failed() const noexcept {
     return session_ && session_->backlog.failed();
+  }
+  // The bound writer closed without a storage error. Its claim cannot
+  // transfer to a new file or worker within this session.
+  [[nodiscard]] bool sidecar_stopped() const noexcept {
+    return session_ && session_->backlog.writer()==ProtectedBacklogV1<MemoryRouteFactV1>::Writer::Stopped;
   }
   [[nodiscard]] bool throttled() const noexcept {
     return session_ && session_->running && session_->backlog.throttled();

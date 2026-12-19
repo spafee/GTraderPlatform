@@ -143,7 +143,16 @@ struct MemorySidecarV1::Impl {
   const pid_t process{::getpid()};
   // The retained signal uniquely identifies this binding without keeping
   // either the owner or the queue alive.
-  std::shared_ptr<std::atomic<bool>> bound_failure;
+  using Writer=ProtectedBacklogV1<Fact>::Writer;
+  std::shared_ptr<std::atomic<Writer>> binding_state;
+  ~Impl() {
+    // Publish before closing the files. A prior failure stays a failure,
+    // including on a clean shutdown after the last acknowledgement.
+    if (binding_state) {
+      auto active=Writer::Bound;
+      binding_state->compare_exchange_strong(active,Writer::Stopped,std::memory_order_release);
+    }
+  }
   MemoryScopeV1 scope{};
   runtime::JournalCommitIoV1 io{};
   Log data,head;
@@ -157,7 +166,7 @@ struct MemorySidecarV1::Impl {
 
   void fail() noexcept {
     ready=false;
-    if (bound_failure) bound_failure->store(true,std::memory_order_release);
+    if (binding_state) binding_state->store(Writer::Failed,std::memory_order_release);
   }
 
   static auto witness(runtime::JournalCrc32V1& chain,std::span<const Byte> bytes,Word delivery) {
@@ -270,7 +279,7 @@ std::span<const Fact> MemorySidecarV1::facts() const noexcept {
 }
 bool MemorySidecarV1::append(const Fact& fact) noexcept {
   // After joining, only the bound queue may advance this writer's prefix.
-  if (thread_!=std::this_thread::get_id() || !impl_ || impl_->bound_failure) return false;
+  if (thread_!=std::this_thread::get_id() || !impl_ || impl_->binding_state) return false;
   // The sync hook can mutate caller-owned storage while the write is in flight.
   const Fact snapshot=fact;
   return append_batch({&snapshot,1});
@@ -308,7 +317,7 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
         !s.head.matches(offset,markers) || !s.head.current() || !s.data.current()) return false;
     // Direct append constructs a cold prefix for reconciliation. Once a
     // queue is bound there is no need to retain or grow a second ledger.
-    if (s.bound_failure) s.cache.reset();
+    if (s.binding_state) s.cache.reset();
     else {
       // Direct cold appends must leave a previously verified snapshot intact.
       if (s.cache.use_count()!=1) s.cache=std::make_shared<std::vector<Fact>>(*s.cache);
@@ -324,7 +333,7 @@ bool MemorySidecarV1::append_batch(std::span<const Fact> facts) noexcept {
 MemoryRecoveryV1 MemorySidecarV1::restore_owner(InMemoryExecutionV1& owner,
     SimulatedCounterV1& counter,Word barrier,Word last_quote_sequence) noexcept {
   using Recovery=MemoryRecoveryV1;
-  if (!owner.on_owner_thread() || !healthy() || impl_->bound_failure)
+  if (!owner.on_owner_thread() || !healthy() || impl_->binding_state)
     return Recovery::Unavailable;
   if (owner.protected_scope()!=impl_->scope) return Recovery::ScopeMismatch;
   return owner.recover(counter,impl_->cache,barrier,last_quote_sequence);
@@ -342,23 +351,23 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
       owner.on_owner_thread() || (impl_ && impl_->process!=::getpid()))
     return Step::Unavailable;
   if (!owner.session_id()) return Step::Unavailable;
-  const auto& signal=owner.session_->backlog.failed_;
+  const auto& signal=owner.session_->backlog.writer_;
   // Consumer binding is permanent. On an empty startup queue there is no
   // head to fail, so reject an unusable writer before it can claim the thread.
   // Once a head exists, retain the ordinary failure latch and its evidence.
-  const bool joining=!impl_ || impl_->bound_failure!=signal;
+  const bool joining=!impl_ || impl_->binding_state!=signal;
   const bool idle_join=joining && !owner.pending();
-  if (idle_join && (!impl_ || impl_->bound_failure || owner.protected_scope()!=impl_->scope ||
+  if (idle_join && (!impl_ || impl_->binding_state || owner.protected_scope()!=impl_->scope ||
                     !owner.matches_prefix(*impl_->cache) || !healthy()))
     return Step::Unavailable;
   if (!owner.bind_sidecar()) return Step::Unavailable;
   // Binding the thread alone would still let two files on that thread
   // alternate acknowledgements. Only this consumer reads or sets the claim.
-  if (joining && owner.session_->writer_claimed)
+  if (joining && owner.session_->backlog.writer()!=Impl::Writer::Unbound)
     return owner.sidecar_failed() ? Step::Failed : Step::Unavailable;
   const auto claim=[&] {
-    owner.session_->writer_claimed=true;
-    impl_->bound_failure=signal;
+    impl_->binding_state=signal;
+    signal->store(Impl::Writer::Bound,std::memory_order_release);
     // Release the empty recovery view during startup, before the first batch.
     if (!impl_->written) impl_->cache.reset();
   };
@@ -383,13 +392,13 @@ MemorySidecarStepV1 MemorySidecarV1::consume_batch(InMemoryExecutionV1& owner,
   };
   if (!impl_ || owner.sidecar_failed() || owner.protected_scope()!=impl_->scope ||
       owner.delivered()!=impl_->written) return fail();
-  if (!impl_->bound_failure) {
+  if (!impl_->binding_state) {
     if (!owner.matches_prefix(*impl_->cache)) return fail();
     claim();
   }
-  if (impl_->bound_failure!=signal) {
+  if (impl_->binding_state!=signal) {
     // A bound writer offered another live queue has violated both bindings.
-    impl_->bound_failure->store(true,std::memory_order_release);
+    impl_->binding_state->store(Impl::Writer::Failed,std::memory_order_release);
     return fail();
   }
   const auto count=std::min(limit,owner.pending());
