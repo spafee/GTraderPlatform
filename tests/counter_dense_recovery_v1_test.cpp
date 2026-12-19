@@ -287,14 +287,15 @@ struct Cut : Fixture {
     a.query_requests={11,12,13,14};
     a.config_version=73;
     a.strategy=strategy;
-    a.old_sender_isolated=a.exclusive=a.zero_opening=a.final_cut=true;
+    a.old_sender_isolated=a.exclusive=a.final_cut=true;
     a.request_count=2+cancelled;
     a.order_count=2;
     a.trade_count=1;
     a.last_quote=70;
     a.quote_barrier=170;
     a.max_lots=4;
-    a.opening_balance=176;
+    a.required_settlement={20241127,17,0};
+    a.opening={a.account,{20241127,17,0},176,true,true};
     a.margin_per_lot=10;
     a.fee_per_lot=1;
     a.strategy_directory=directory();

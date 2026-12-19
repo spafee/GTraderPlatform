@@ -150,11 +150,15 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
   if (const auto& batch=a.final_cancel_rejections; batch &&
       (!batch->complete || batch->account!=k || batch->cut!=a.cut || batch->by_request.empty()))
     return false;
-  if (!a.opening_balance || !a.fee_per_lot ||
+  const auto& opening=a.opening;
+  const auto& cut=a.required_settlement;
+  if (!cut.closed_day || cut.closed_day>=k.trading_day || !cut.batch || !cut.adjusted_through ||
+      !opening.final || !opening.flat || opening.account!=k || opening.coverage!=cut ||
+      !opening.balance || !a.fee_per_lot ||
       a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
       q.login!=a.login || a.login.broker!=k.broker || a.login.trading_day!=k.trading_day ||
       !a.login.front || !a.login.session || !identifier(a.login.maximum_ref,12)) return false;
-  if (!a.old_sender_isolated || !a.exclusive || !a.zero_opening || !a.final_cut ||
+  if (!a.old_sender_isolated || !a.exclusive || !a.final_cut ||
       !a.retired_epoch || a.retired_epoch>=a.exclusive_epoch ||
       !a.cut || !a.config_version || !a.strategy.lots ||
       !a.quote_barrier || a.last_quote>a.strategy.max_sequence ||
@@ -182,7 +186,7 @@ std::optional<Word> budget(const CounterAuthorityV1& a,const CounterSnapshotV1& 
   if (p.long_prior || p.short_prior || p.long_frozen || p.short_frozen ||
       p.long_today!=(buy?fills:0) || p.short_today!=(buy?0:fills) ||
       *a.fee_per_lot>UINT64_MAX-a.margin_per_lot) return {};
-  const auto cash=detail::counter_cash({*a.opening_balance,a.margin_per_lot,*a.fee_per_lot},
+  const auto cash=detail::counter_cash({*a.opening.balance,a.margin_per_lot,*a.fee_per_lot},
                                        fills,working,detail::PendingFees::ReserveWorking);
   if (!cash || p.used_margin!=cash->used || p.frozen_margin!=cash->frozen ||
       f.current_margin!=cash->used || f.frozen_margin!=cash->frozen ||
@@ -433,6 +437,7 @@ struct CounterSendFenceV1::Grant {
   strategy_sim::StrategyIntentConfigV1 strategy;
   contracts::MarketReferenceV1 reference;
   Word cut,version,maximum,opening,margin,fee;
+  CounterAuthorityV1::SettlementCut settlement;
   std::optional<std::size_t> verified_prefix;
   std::optional<CounterAuthorityV1::ReceiverRestart> receiver;
   std::vector<Identity> identities;
@@ -444,8 +449,9 @@ struct CounterSendFenceV1::Grant {
       :last_quote(session.quote_base),barrier(session.quote_barrier),
        routes(session.routes),account(model.a.account),strategy(model.a.strategy),
        reference(model.a.reference),cut(model.a.cut),version(model.a.config_version),
-       maximum(model.a.max_lots),opening(*model.a.opening_balance),
+       maximum(model.a.max_lots),opening(*model.a.opening.balance),
        margin(model.a.margin_per_lot),fee(*model.a.fee_per_lot),
+       settlement(model.a.required_settlement),
        receiver(model.a.receiver_restart),
        directory(model.a.strategy_directory),trade_id_rule(model.a.trade_id_rule),
        extended(model.a.extended_trade_ids) {
@@ -474,7 +480,8 @@ struct CounterSendFenceV1::Grant {
     if (trade_id_rule!=a.trade_id_rule || bool(directory)!=bool(a.strategy_directory) ||
         (directory && *directory!=*a.strategy_directory)) return false;
     if (a.account!=account || a.strategy!=strategy || a.reference!=reference ||
-        a.config_version!=version || a.max_lots!=maximum || a.opening_balance!=opening ||
+        a.config_version!=version || a.max_lots!=maximum || a.opening.balance!=opening ||
+        a.required_settlement!=settlement ||
         a.margin_per_lot!=margin || a.fee_per_lot!=fee || a.cut<cut ||
         a.last_quote<last_quote || a.quote_barrier<barrier ||
         identities.size()>model.routes.size()) return false;

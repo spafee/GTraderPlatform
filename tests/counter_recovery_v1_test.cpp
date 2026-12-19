@@ -99,13 +99,14 @@ struct Fixture : test::MemoryFixture {
     control.query_requests={11,12,13,14};
     control.config_version=73;
     control.strategy=strategy;
-    control.old_sender_isolated=control.exclusive=control.zero_opening=control.final_cut=true;
+    control.old_sender_isolated=control.exclusive=control.final_cut=true;
     control.request_count=control.order_count=2;
     control.trade_count=3;
     control.last_quote=4;
     control.quote_barrier=104;
     control.max_lots=12;
-    control.opening_balance=132;
+    control.required_settlement={20241127,17,0};
+    control.opening={control.account,{20241127,17,0},132,true,true};
     control.margin_per_lot=10;
     control.fee_per_lot=1;
     snapshot.account=control.account;
@@ -193,7 +194,7 @@ void compare_recovery_contracts() {
       case Overflow: terms.margin_per_lot=UINT64_MAX; break;
       case Insufficient: terms.opening_balance=809; break;
     }
-    a.opening_balance=terms.opening_balance;
+    a.opening.balance=terms.opening_balance;
     a.margin_per_lot=terms.margin_per_lot;
     a.fee_per_lot=terms.fee_per_fill_lot;
     SimulatedCounterV1 stream(scope,12,2,6,terms);
@@ -538,7 +539,7 @@ struct BatchFixture : StrategyFixture {
     strategy.lots=control.strategy.lots=16;
     for (auto& o:orders) o.lots=16;
     control.max_lots=control.trade_count=32;
-    control.opening_balance=352;
+    control.opening.balance=352;
     control.login.maximum_ref=q.login.maximum_ref=q.orders.front().client.order_ref=
         std::to_string(range.first_ref+130);
     for (auto& o:q.orders) {
@@ -1167,7 +1168,7 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A& a,R&,Q&){a.old_sender_isolated=false;});
   refuses([](A& a,R&,Q&){a.exclusive=false;});
   refuses([](A& a,R&,Q&){a.exclusive_epoch=a.retired_epoch;});
-  refuses([](A& a,R&,Q&){a.zero_opening=false;});
+  refuses([](A& a,R&,Q&){a.opening.flat=false;});
   refuses([](A& a,R&,Q&){a.final_cut=false;});
   refuses([](A& a,R&,Q&){a.last_quote=2;});
   refuses([](A& a,R&,Q&){a.quote_barrier=0;});
@@ -1182,6 +1183,21 @@ void insufficient_evidence_never_opens_admission() {
   refuses([](A&,R& r,Q&){r.back().client=r.front().client;});
   refuses([](A&,R&,Q& q){q.account.currency="JPY";});
   refuses([](A&,R&,Q& q){q.account.cash_account="investor";});
+  // A matching query and grant cannot repurpose another settlement's opening.
+  refuses([](A& a,R&,Q& q){a.account.cash_account=q.account.cash_account="different";});
+  refuses([](A& a,R&,Q&){a.opening.account.currency="JPY";});
+  refuses([](A& a,R&,Q&){--a.opening.account.trading_day;});
+  refuses([](A& a,R&,Q&){a.opening.final=false;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.batch=18;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.closed_day=20241126;});
+  refuses([](A& a,R&,Q&){a.required_settlement.batch=a.opening.coverage.batch=0;});
+  refuses([](A& a,R&,Q&){
+    a.required_settlement.closed_day=a.opening.coverage.closed_day=a.account.trading_day;
+  });
+  refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through.reset();});
+  refuses([](A& a,R&,Q&){a.opening.coverage.adjusted_through.reset();});
+  refuses([](A& a,R&,Q&){a.required_settlement.adjusted_through=1;});
+  refuses([](A& a,R&,Q&){a.opening.coverage.adjusted_through=1;});
   refuses([](A&,R&,Q& q){q.ends[0].complete=false;});
   refuses([](A&,R&,Q& q){q.ends[1].request_id=990;});
   refuses([](A&,R&,Q& q){++q.ends[2].cut;});
@@ -1272,9 +1288,9 @@ void zero_cash_and_free_trading_require_explicit_terms() {
     f.snapshot.trades.clear();
     f.snapshot.position=CounterPositionV1{};
     f.snapshot.funds=CounterFundsV1{};
-    f.control.opening_balance=0;
+    f.control.opening.balance=0;
     f.control.fee_per_lot=0;
-    if (missing==1) f.control.opening_balance={};
+    if (missing==1) f.control.opening.balance={};
     if (missing==2) f.control.fee_per_lot={};
     auto owner=f.session();
     CounterSendFenceV1 sender(scope,42);
@@ -1302,7 +1318,7 @@ void empty_queries_cannot_reset_the_quote_or_skip_funds() {
   f.snapshot.trades.clear();
   f.snapshot.position=CounterPositionV1{};
   f.snapshot.funds=CounterFundsV1{43,43,0,0,0,0,0};
-  f.control.opening_balance=43;
+  f.control.opening.balance=43;
   auto next=f.session();
   f.requests.clear();
   CounterRecoveryV1 claim(f.control);
@@ -1556,6 +1572,48 @@ void deny_successor(Fixture& f,CounterSendFenceV1& sender) {
   assert(venue.facts().empty() && !cold.position_lots() && !cold.reserved_lots());
 }
 
+void settlement_is_final_and_pinned_across_handoffs() {
+  // Settlement has included adjustment 9 in the final opening (122+10).
+  // Neither the first restore nor a second grant may apply it again.
+  auto adjusted=[](Fixture& f) {
+    f.control.required_settlement.adjusted_through=9;
+    f.control.opening.coverage.adjusted_through=9;
+    f.control.opening.balance=122+10;
+  };
+  Fixture f;
+  adjusted(f);
+  CounterSendFenceV1 sender(scope,42);
+  auto first=f.session();
+  SimulatedCounterV1 one(scope,12,64,512);
+  CounterRecoveryV1 claim(f.control,sender);
+  assert(claim.restore(first,f.snapshot,nullptr,&one)==Recovery::Ready);
+  const auto verify=[](const CounterAccountCutV1* cut) {
+    assert(cut && cut->funds.balance==127 && cut->funds.available==44 &&
+           cut->funds.commission==5 && cut->cash_only_order_limit==1);
+  };
+  verify(claim.account_cut(f.snapshot.account));
+  assert(first.retire_gateway());
+  for (int change=0;change<3;++change) {
+    Fixture b;
+    advance(b);
+    adjusted(b);
+    auto& a=b.control;
+    if (change==0) a.required_settlement.batch=a.opening.coverage.batch=18;
+    if (change==1) a.required_settlement.adjusted_through=a.opening.coverage.adjusted_through=8;
+    if (change==2) a.required_settlement.adjusted_through=a.opening.coverage.adjusted_through=10;
+    deny_successor(b,sender);
+  }
+  Fixture b;
+  advance(b);
+  adjusted(b);
+  auto next=b.session();
+  SimulatedCounterV1 two(scope,12,64,512);
+  CounterRecoveryV1 successor(b.control,sender);
+  assert(successor.restore(next,b.snapshot,nullptr,&two)==Recovery::Ready);
+  verify(successor.account_cut(b.snapshot.account));
+  assert(next.retire_gateway());
+}
+
 void cover_request(Fixture& f,bool cancel) {
   ++f.control.request_count;
   if (cancel) {
@@ -1752,7 +1810,7 @@ void generation_peak(std::size_t count,bool measure) {
     auto& q=f.snapshot;
     a.strategy.max_sequence=count+1;
     a.max_lots=20;
-    a.opening_balance=220;
+    a.opening.balance=220;
     a.retired_epoch+=i;
     a.exclusive_epoch+=i;
     a.cut+=i;
@@ -2011,7 +2069,9 @@ void retain_late_fills_and_external_identity_until_handoff() {
         b.snapshot.orders.front().order_sys_id="X";
         b.snapshot.trades.front().order_sys_id=b.snapshot.trades.back().order_sys_id="X";
         break;
-      case 4: b.control.account.unit=b.snapshot.account.unit="other"; break;
+      case 4:
+        b.control.opening.account.unit=b.control.account.unit=b.snapshot.account.unit="other";
+        break;
       case 5: b.snapshot.trades[1].trade_id="005"; break;
     }
     deny_successor(b,sender);
@@ -2440,7 +2500,7 @@ void cancel_denials_require_independent_coverage() {
     if (change==Reverified) advance(f);
     fully_filled_after_cancel(f);
     switch (change) {
-      case OtherCash: a.account.cash_account=q.account.cash_account="other"; break;
+      case OtherCash: a.final_cancel_rejections->account.cash_account="other"; break;
       case OtherUnit: a.final_cancel_rejections->account.unit="other"; break;
       case OtherDay: --a.final_cancel_rejections->account.trading_day; break;
       case Stale: advance(f); break;
@@ -2620,6 +2680,7 @@ int main(int argc,char** argv) {
   insufficient_evidence_never_opens_admission();
   an_unresolved_attempt_cannot_fall_back_to_an_empty_start();
   zero_cash_and_free_trading_require_explicit_terms();
+  settlement_is_final_and_pinned_across_handoffs();
   empty_queries_cannot_reset_the_quote_or_skip_funds();
   a_recovered_account_must_match_the_pinned_currency_and_rules();
   detail_matches_each_open_trade_and_cost();

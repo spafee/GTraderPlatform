@@ -326,13 +326,13 @@ void query_restart(const char* self,std::size_t prefix,Delay delay=Delay::None,b
   authority.exclusive_epoch=43;
   authority.config_version=5;
   authority.query_requests={11,12,13,14};
-  authority.zero_opening=true;
   authority.request_count=authority.order_count=2;
   authority.last_quote=2;
   authority.quote_barrier=102;
   authority.minimum_local_delivery=prefix;
   authority.max_lots=8;
-  authority.opening_balance=132;
+  authority.required_settlement={20241127,17,0};
+  authority.opening={authority.account,{20241127,17,0},132,true,true};
   authority.margin_per_lot=10;
   authority.fee_per_lot=1;
   authority.reference=f.reference;

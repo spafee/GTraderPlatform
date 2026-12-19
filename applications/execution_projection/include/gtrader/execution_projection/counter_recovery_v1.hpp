@@ -208,7 +208,7 @@ struct CounterAuthorityV1 {
   // Independent mappings for exactly the 9..20 byte keys not encoded by rule.
   CounterTradeIdRuleV1 trade_id_rule{CounterTradeIdRuleV1::Explicit};
   std::map<std::string,std::uint64_t> extended_trade_ids;
-  bool old_sender_isolated{},exclusive{},zero_opening{},final_cut{};
+  bool old_sender_isolated{},exclusive{},final_cut{};
   std::uint64_t request_count{},order_count{},trade_count{},last_quote{},quote_barrier{};
   std::optional<std::uint64_t> minimum_local_delivery;
   // Independent evidence at this same account cut. The local lease term
@@ -220,8 +220,23 @@ struct CounterAuthorityV1 {
   };
   std::optional<ReceiverRestart> receiver_restart;
   std::uint64_t max_lots{},margin_per_lot{};
-  // Missing settlement terms do not authorize an empty balance or a fee waiver.
-  std::optional<std::uint64_t> opening_balance,fee_per_lot;
+  // The issuer pins the prior settlement and its last included adjustment.
+  // Zero explicitly covers an empty adjustment stream. The settlement
+  // service supplies a final balance, never a delta for trading to apply.
+  struct SettlementCut {
+    std::uint64_t closed_day{},batch{};
+    std::optional<std::uint64_t> adjusted_through;
+    bool operator==(const SettlementCut&) const=default;
+  };
+  SettlementCut required_settlement;
+  struct Opening {
+    CounterAccountV1 account;
+    SettlementCut coverage;
+    std::optional<std::uint64_t> balance;
+    bool final{},flat{};
+  };
+  Opening opening;
+  std::optional<std::uint64_t> fee_per_lot;
 private:
   friend class CounterRecoveryV1;
   std::atomic_flag claimed_{};

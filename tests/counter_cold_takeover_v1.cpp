@@ -319,10 +319,11 @@ void setup(CounterAuthorityV1& a,const test::MemoryFixture& f) {
   a.cut=204;
   a.config_version=5;
   a.query_requests={11,12,13,14};
-  a.zero_opening=a.final_cut=a.exclusive=true;
+  a.final_cut=a.exclusive=true;
   a.order_count=2;
   a.max_lots=8;
-  a.opening_balance=132;
+  a.required_settlement={20241127,17,0};
+  a.opening={a.account,{20241127,17,0},132,true,true};
   a.margin_per_lot=10;
   a.fee_per_lot=1;
 }
