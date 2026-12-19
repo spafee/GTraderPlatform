@@ -185,17 +185,22 @@ public:
     return QueueStatusV1::Ok;
   }
 
-  // Consumer-only view. Take or discard invalidates the pointer.
-  [[nodiscard]] QueueFrontResultV1<T> front() noexcept {
+  // Consumer-only view from the current front. Reacquire after take or discard.
+  [[nodiscard]] QueueFrontResultV1<T> peek(std::size_t offset) const noexcept {
     if (!valid_) return {QueueStatusV1::InvalidConfig,nullptr};
     if (!on_consumer()) return {QueueStatusV1::WrongThread,nullptr};
     const auto head=head_.load(std::memory_order_relaxed);
     const auto tail=tail_.load(std::memory_order_acquire);
-    if (head==tail) return {QueueStatusV1::Empty,nullptr};
-    const auto& slot=slots_[static_cast<std::size_t>(head)%slots_.size()];
+    // Check the published distance before addition so the sequence stays below tail.
+    if (head>=tail || offset>=static_cast<std::uintmax_t>(tail-head))
+      return {QueueStatusV1::Empty,nullptr};
+    const auto sequence=static_cast<std::uintmax_t>(head)+offset;
+    const auto& slot=slots_[static_cast<std::size_t>(sequence)%slots_.size()];
     return {slot ? QueueStatusV1::Ok : QueueStatusV1::InvalidConfig,
             slot ? std::addressof(*slot) : nullptr};
   }
+
+  [[nodiscard]] QueueFrontResultV1<T> front() noexcept { return peek(0); }
 
   [[nodiscard]] QueueTakeResultV1<T> try_take() noexcept {
     const auto first=front();
