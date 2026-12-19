@@ -27,6 +27,10 @@ struct Codec {
   }
 };
 
+struct NoDecode:Codec {
+  bool decode(std::span<const U>,U&,U&) const { std::abort(); }
+};
+
 bool publish(Recorder& recorder,U ordinal,U now,U lots=1) {
   HotPathIoScopeV1 hot;
   return recorder.record({ordinal,1,7,9,ordinal,80,81},500-ordinal,now,lots,ordinal);
@@ -52,10 +56,12 @@ void exercise(const Path& path,bool overflow) {
   std::atomic<bool> finished{};
   std::atomic<bool> stopped{};
   ArchiveResultV1 result;
+  ArchiveDiagnosticV1 report;
   assert(archive_owner_v1(path,scenario,recorder,stopped,Codec{}).status==Status::Forbidden);
   assert(!std::filesystem::exists(path));
   std::thread worker([&] {
-    result=archive_owner_v1(path,scenario,recorder,stopped,Codec{},{&gate,nullptr,Gate::sync});
+    result=archive_owner_v1(path,scenario,recorder,stopped,Codec{},
+                            {&gate,nullptr,Gate::sync},report);
     finished.store(true);
   });
   assert(publish(recorder,1,100));
@@ -71,12 +77,16 @@ void exercise(const Path& path,bool overflow) {
   gate.resume.store(true);
   worker.join();
   assert(gate.syncs==3);
+  assert(report.confirmed_through==129 && !report.uncertain);
   if (overflow) {
     assert(result.status==Status::Loss && !result.seal);
     assert(recorder.cut().attempted==131 && recorder.cut().first_loss==130);
+    assert(report.first.ordinal==130 && report.first.field=="loss");
+    assert(report.missing && report.missing->first==130 && report.missing->last==131);
     return;
   }
   assert(result.status==Status::Sealed && result.seal);
+  assert(!report.first && !report.missing);
   const auto seal=*result.seal;
   const auto load=[&](ReplaySealV1 proof) {
     return load_owner_archive_v1<U,U>(path,proof.manifest,proof,Codec{});
@@ -122,6 +132,100 @@ void exercise(const Path& path,bool overflow) {
   assert(!load(seal));
 }
 
+void interrupted(const Path& dir) {
+  // Preload the queue so the two full batches and the final short one
+  // are independent of the scheduler. The suffix may still be queued.
+  enum Fault { SecondSync,LastSync,Payload,Time,SourceConflict };
+  for (auto fault:{SecondSync,LastSync,Payload,Time,SourceConflict}) {
+    const auto path=dir/("batch"+std::to_string(fault));
+    Recorder recorder(scenario.scope,133);
+    for (U i=1;i<=133;++i) {
+      if (i==79 && fault==SourceConflict)
+        assert(recorder.record({i,1,7,9,17,80,81},500-i,100+i,1,i));
+      else assert(publish(recorder,i,i==79 && fault==Time ? 100 : 100+i,
+                          i==79 && fault==Payload ? 0 : 1));
+    }
+    struct Sync { unsigned calls,fail; } sync{0,fault==SecondSync ? 2u :
+                                              fault==LastSync ? 3u : 0u};
+    JournalCommitIoV1 io{&sync,nullptr,[](void* context,int fd) noexcept {
+      auto& s=*static_cast<Sync*>(context);
+      if (++s.calls==s.fail) { errno=EIO; return -1; }
+      return ::fsync(fd);
+    }};
+    std::atomic<bool> stopped{true};
+    ArchiveResultV1 result;
+    ArchiveDiagnosticV1 report;
+    std::thread worker([&] {
+      result=archive_owner_v1(path,scenario,recorder,stopped,Codec{},io,report);
+    });
+    worker.join();
+    assert(!result.seal && !report.missing);
+    if (sync.fail) {
+      assert(sync.calls==sync.fail && result.status==Status::Unknown);
+      assert(report.confirmed_through==(fault==SecondSync ? 64 : 128));
+      assert(!report.first && report.uncertain);
+      assert(report.uncertain->first==report.confirmed_through+1);
+      assert(report.uncertain->last==(fault==SecondSync ? 128 : 133));
+    } else {
+      assert(result.status==Status::Invalid && !report.uncertain);
+      assert(report.confirmed_through==(fault==SourceConflict ? 133 : 64));
+      assert(report.first.ordinal==79);
+      assert(report.first.field==(fault==Payload ? "payload" :
+                                   fault==Time ? "owner_ns" : "producer_sequence"));
+    }
+  }
+}
+
+void damaged(const Path& path) {
+  Recorder recorder(scenario.scope,8);
+  for (U i=1;i<=8;++i) assert(publish(recorder,i,100+i));
+  std::atomic<bool> stopped{true};
+  ArchiveResultV1 result;
+  std::thread worker([&] {
+    result=archive_owner_v1(path,scenario,recorder,stopped,Codec{});
+  });
+  worker.join();
+  assert(result.seal);
+  const auto seal=*result.seal;
+  const U size=seal.file.length/8;
+  ArchiveDiagnosticV1 report;
+  const auto load=[&](const Path& source,const ReplaySealV1& proof) {
+    return load_owner_archive_v1<U,U>(source,scenario,proof,Codec{},report);
+  };
+  const auto flip=[&] {
+    std::fstream file(path,std::ios::in|std::ios::out|std::ios::binary);
+    file.seekg(3*size);
+    const auto byte=file.get();
+    assert(byte!=EOF);
+    file.seekp(3*size);
+    file.put(static_cast<char>(byte^1));
+    assert(file);
+  };
+  flip();
+  assert(!load(path,seal) && report.first.ordinal==4 && report.first.field=="frame");
+  flip();
+  auto wrong=seal;
+  wrong.file.crc32^=1;
+  assert(!load(path,wrong) && !report.first && !report.missing && !report.uncertain);
+  assert((!load_owner_archive_v1<U,U>(path,scenario,wrong,NoDecode{},report)));
+  assert(load(path,seal) && !report.first && !report.confirmed_through);
+  flip();
+  std::filesystem::resize_file(path,size*7);
+  assert((!load_owner_archive_v1<U,U>(path,scenario,seal,NoDecode{},report)));
+  assert(report.first.ordinal==4 && report.missing && report.missing->first==8);
+  flip();
+  for (U length:{size*6+1,size*6,U{0}}) {
+    std::filesystem::resize_file(path,length);
+    assert(!load(path,seal));
+    assert(report.first.ordinal==length/size+1 && report.first.field=="coverage");
+    assert(report.missing && report.missing->first==report.first.ordinal &&
+           report.missing->last==8 && !report.uncertain);
+  }
+  const auto replacement=path.string()+".other";
+  std::ofstream(replacement).put('x');
+  assert(!load(replacement,seal) && !report.first && !report.missing);
+}
+
 void faults(const Path& dir) {
   enum Fault { ShortWrite,FailedSync,InvalidCodec,Clock,Busy,Hot,Conflict };
   for (auto fault:{ShortWrite,FailedSync,InvalidCodec,Clock,Busy,Hot,Conflict}) {
@@ -133,6 +237,7 @@ void faults(const Path& dir) {
     else assert(publish(recorder,2,fault==Clock ? 100 : 101));
     std::atomic<bool> stopped{true};
     ArchiveResultV1 result;
+    ArchiveDiagnosticV1 report;
     JournalCommitIoV1 io{};
     int writes=0;
     if (fault==ShortWrite) {
@@ -148,13 +253,15 @@ void faults(const Path& dir) {
     std::thread worker([&] {
       std::optional<HotPathIoScopeV1> hot;
       if (fault==Hot) hot.emplace();
-      result=archive_owner_v1(file,scenario,recorder,stopped,Codec{},io);
+      result=archive_owner_v1(file,scenario,recorder,stopped,Codec{},io,report);
     });
     worker.join();
     assert(!result.seal);
     if (fault==ShortWrite) assert(writes==2 && std::filesystem::file_size(file)==9);
-    if (fault==ShortWrite || fault==FailedSync) assert(result.status==Status::Unknown);
-    else if (fault==Busy) {
+    if (fault==ShortWrite || fault==FailedSync) {
+      assert(result.status==Status::Unknown && !report.confirmed_through && !report.first);
+      assert(report.uncertain && report.uncertain->first==1 && report.uncertain->last==2);
+    } else if (fault==Busy) {
       assert(result.status==Status::Unavailable && std::filesystem::file_size(file)==8);
     } else if (fault==Hot) {
       assert(result.status==Status::Forbidden && !std::filesystem::exists(file));
@@ -169,6 +276,8 @@ int main() {
   const Path dir{tmp};
   exercise(dir/"good",false);
   exercise(dir/"full",true);
+  interrupted(dir);
+  damaged(dir/"damaged");
   faults(dir);
   std::filesystem::remove_all(dir);
 }
