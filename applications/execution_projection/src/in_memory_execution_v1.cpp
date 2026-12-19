@@ -130,8 +130,8 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
     input.sequence-=session_->quote_base;
   }
   const auto index=completed_.load(std::memory_order_relaxed);
-  // Replays and gaps never append to the evaluator. For a new observation
-  // reserve downstream space before the evaluator can remember the quote.
+  // Replays and gaps never append to the evaluator. Reserve before any
+  // trading action. A continuous feed may still consume the book on denial.
   const bool next=input.sequence==evaluator_.seen_count()+1;
   const bool dense=session_ && session_->dense;
   if (next && (next_slot_==slots_.size() ||
@@ -160,8 +160,18 @@ InMemoryExecutionStatusV1 InMemoryExecutionV1::decide(
   };
   if (next) {
     if (session_) {
-      if (!session_->backlog.reserve_new(session_->strategy.lots+3))
-        return session_->backlog.failed() ? Status::SidecarFault : Status::Backpressure;
+      if (!session_->backlog.reserve_new(session_->strategy.lots+3)) {
+        if (session_->backlog.failed()) return Status::SidecarFault;
+        if (!session_->consume_throttled_quotes) return Status::Backpressure;
+        // No reservation is held. Validate continuity, freshness and replay
+        // identity as usual, but never allocate a command or spend risk.
+        const auto skipped=evaluator_.evaluate(input,evaluation_time_ns);
+        if (skipped.status==Decision::NoSignal) return Status::NoSignal;
+        if (skipped.status==Decision::Candidate && skipped.intent && child_allowed)
+          return Status::QuoteSkipped;
+        session_->isolated=true;
+        return Status::ReconcileRequired;
+      }
     } else {
       const auto reserved=results_.try_reserve();
       if (reserved==Queue::Full) return Status::Backpressure;

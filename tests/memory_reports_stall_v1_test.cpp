@@ -91,8 +91,10 @@ void verify_saved(const std::filesystem::path& path,std::span<const Fact> expect
 
 void drain_after_stall(const std::filesystem::path& path) {
   test::MemoryFixture f;
+  MemoryProtectionV1 policy{20241128,2,0};
+  policy.consume_throttled_quotes=true;
   InMemoryExecutionV1 owner(f.scope,12,f.stream,31,f.initial,f.orders,f.slots,24,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,2,0});
+      f.strategy,f.reference,policy);
   SimulatedCounterV1 counter(scope,12,3,16);
   assert(counter.fence_and_close({0,0,1,0,account}) && owner.start_empty(counter,99)==MemoryRecoveryV1::Ready);
   std::array<Fact,13> expected{};
@@ -158,7 +160,9 @@ void drain_after_stall(const std::filesystem::path& path) {
     // Eight free slots and four lots of risk remain. Only high water blocks order three.
     assert(owner.throttled() && owner.pending()==2 && owner.protected_slots()==14 &&
            owner.reserved_lots()==8);
-    assert(owner.try_route(f.quote(3),107,refused)==Status::Backpressure && refused==Fact{});
+    assert(owner.try_route(f.quote(3),107,refused)==Status::QuoteSkipped && refused==Fact{});
+    assert(owner.remaining_quote_capacity()==f.strategy.max_sequence-3);
+    assert(owner.pending()==2 && owner.protected_slots()==14 && owner.reserved_lots()==8);
     const auto apply=[&](std::size_t index,Fact fact) {
       expected[index]=fact;
       assert(owner.try_report(scope,fact)==Status::ReportApplied);
@@ -185,12 +189,13 @@ void drain_after_stall(const std::filesystem::path& path) {
   pause.proceed.release();
   pause.wait_for_storage();
   assert(owner.delivered()==10 && owner.pending()==1 && owner.throttled());
-  assert(owner.try_route(f.quote(3),109,refused)==Status::Backpressure);
+  assert(owner.try_route(f.quote(3),109,refused)==Status::Replay && refused==Fact{});
   pause.proceed.release();
   pause.wait_for_storage();
   assert(owner.delivered()==11 && !owner.pending() && !owner.throttled());
-  assert(owner.try_route(f.quote(3),110,expected[11])==Status::HandedOff &&
-         expected[11].plan.plan_id==88);
+  assert(owner.try_route(f.quote(3),110,refused)==Status::Replay && refused==Fact{});
+  assert(owner.try_route(f.quote(4),110,expected[11])==Status::HandedOff &&
+         expected[11].plan.plan_id==88 && expected[11].quote_sequence==4);
   expected[12]=report(expected[11],Kind::Fill,10,4);
   assert(owner.try_report(scope,expected[12])==Status::ReportApplied && owner.throttled());
   pause.proceed.release();

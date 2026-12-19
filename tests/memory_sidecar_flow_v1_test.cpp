@@ -70,7 +70,7 @@ struct Sample {
 };
 
 InMemoryExecutionV1 make_owner(test::MemoryFixture& f,std::size_t count,
-    std::size_t capacity,std::size_t high,std::size_t low) {
+    std::size_t capacity,std::size_t high,std::size_t low,bool continuous=false) {
   f.strategy.lots=1;
   f.strategy.max_sequence=count+1;
   std::vector<oms::Order> orders(count);
@@ -79,8 +79,10 @@ InMemoryExecutionV1 make_owner(test::MemoryFixture& f,std::size_t count,
     orders[i]={1,902+i,1,10,7,99,8,contracts::Side::Buy};
     slots[i]={301+i,0,0,902+i,1,802+i,86+i};
   }
+  MemoryProtectionV1 policy{20241128,high,low};
+  policy.consume_throttled_quotes=continuous;
   return InMemoryExecutionV1(f.scope,count,f.stream,31,f.initial,orders,slots,capacity,
-      f.strategy,f.reference,MemoryProtectionV1{20241128,high,low});
+      f.strategy,f.reference,policy);
 }
 
 void verify(const std::filesystem::path& path,const SimulatedCounterV1& venue,std::size_t count) {
@@ -295,7 +297,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
   constexpr Ns interval=125000;
   Interruption pause{mode=="overload" ? 600U : mode=="pause" ? 100U : 0U};
   test::MemoryFixture f;
-  auto owner=make_owner(f,count,capacity,high,low);
+  auto owner=make_owner(f,count,capacity,high,low,true);
   SimulatedCounterV1 empty(scope,count,1,1),venue(scope,count,count,count*5);
   assert(empty.fence_and_close({0,0,1,0,account}));
   assert(owner.start_empty(empty,99)==MemoryRecoveryV1::Ready);
@@ -325,7 +327,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
   });
   Fact order{},fill{};
   std::atomic<std::size_t> offered{},reported{};
-  Ns receive_ns{}; // Published with offered. Refused pulses do not advance the order sequence.
+  Ns receive_ns{}; // Published with offered. Only requests advance the order sequence.
   std::thread receiver([&] {
     assert(venue.bind_receiver(permit));
     bound.release();
@@ -335,7 +337,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
       if (offered.load()>count) break;
       Fact request{};
       assert(venue.try_receive(receive_ns,request)==Receive::Accepted && request==order);
-      fill={0,MemoryRouteKindV1::Fill,request.plan,i,i+1,1000000+i,2000000+i,0,1,99};
+      fill={0,MemoryRouteKindV1::Fill,request.plan,request.quote_sequence,i+1,1000000+i,2000000+i,0,1,99};
       assert(venue.record(scope,fill));
       reported.store(i);
     }
@@ -352,9 +354,8 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
     if (i) due+=mode=="burst" && i>=12000 && i<16000 ? interval/10 : interval;
     p.due=due;
     std::this_thread::sleep_until(start+std::chrono::nanoseconds(due));
-    // A refused attempt did not consume a sequence. The next pulse has
-    // new timestamps even then. No saved decision is submitted again.
-    auto quote=f.quote(accepted+1);
+    // Every pulse has its own sequence even while new risk is throttled.
+    auto quote=f.quote(i+1);
     quote.exchange_time_ns=100+10*i;
     quote.receive_time_ns=quote.exchange_time_ns+1;
     p.start=elapsed(start,Clock::now());
@@ -365,17 +366,18 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
     assert(depth+p.credits<=capacity);
     p.free=capacity-depth-p.credits;
     if (status==Status::HandedOff) {
-      assert(p.credits==4);
+      assert(p.credits==4 && order.quote_sequence==i+1 && order.plan.order_id==902+accepted);
       starts[accepted++]=p.start;
       receive_ns=quote.receive_time_ns+5;
       offered.store(accepted);
       while (reported.load()!=accepted) {}
       assert(owner.try_report(scope,fill)==Status::ReportApplied);
     } else {
-      assert(status==Status::Backpressure && order==Fact{} && !p.credits);
+      assert(status==Status::QuoteSkipped && order==Fact{} && !p.credits);
     }
     test::count_owner_allocations=false;
-    assert(!owner.protected_slots() && owner.completed_commands()==accepted);
+    assert(!owner.protected_slots() && owner.completed_commands()==accepted &&
+           owner.remaining_quote_capacity()==count-i);
     p.accepted=accepted;
     p.delivered=owner.delivered();
     p.done=elapsed(start,Clock::now());

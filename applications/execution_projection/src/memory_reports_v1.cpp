@@ -30,7 +30,8 @@ InMemoryExecutionV1::Session::Session(MemoryScopeV1 identity,
     :identity(next_session()),scope(identity),strategy(configuration),maximum(max_lots),initial_event(initial),
      backlog(capacity,policy.high_water,policy.low_water),routes(std::make_shared<std::vector<Route>>(slots)),
      reports(slots*(strategy.lots+2)),plan_slots(slots),command_events(slots*2),
-     report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version) {}
+     report_events(reports.size()),executions(slots*strategy.lots),config_version(policy.config_version),
+     consume_throttled_quotes(policy.consume_throttled_quotes) {}
 
 InMemoryExecutionV1::Session::Route* InMemoryExecutionV1::Session::find(Word id) noexcept {
   const auto slot=plan_slots.find({id});
