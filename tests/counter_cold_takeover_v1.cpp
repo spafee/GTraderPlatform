@@ -327,6 +327,23 @@ void setup(CounterAuthorityV1& a,const test::MemoryFixture& f) {
   a.fee_per_lot=1;
 }
 
+// The issuer sends its own coverage, even when the one denial is unchanged.
+std::optional<CounterAuthorityV1::CancelRejectionBatch> read_denials() {
+  std::string tag;
+  assert(std::cin>>tag);
+  if (tag=="NONE") return {};
+  CounterAuthorityV1::CancelRejectionBatch batch;
+  auto& k=batch.account;
+  CounterCancelRejectionV1 rejection;
+  Word id{};
+  assert(tag=="DENIAL" && std::cin>>k.broker>>k.investor>>k.unit>>k.exchange>>k.instrument
+         >>k.cash_account>>k.currency>>k.business>>k.trading_day>>batch.cut>>batch.complete
+         >>id>>rejection.client.front>>rejection.client.session>>rejection.client.order_ref
+         >>rejection.order_sys_id);
+  batch.by_request.emplace(id,rejection);
+  return batch;
+}
+
 bool authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor) {
   setup(a,f);
   if (successor) {
@@ -356,14 +373,7 @@ bool authority(CounterAuthorityV1& a,const test::MemoryFixture& f,bool successor
   assert(std::cin>>attempt>>a.trade_count && a.trade_count<=3);
   a.request_count=a.order_count+bool(attempt);
   if (attempt) map.cancels.emplace(refs.at(0),attempt);
-  std::string outcome;
-  assert(std::cin>>outcome);
-  if (outcome=="DENIAL") {
-    Word id{};
-    CounterCancelRejectionV1 rejection{{3,7,{}},{}};
-    assert(std::cin>>id>>rejection.client.order_ref>>rejection.order_sys_id);
-    a.final_cancel_rejections.emplace(id,rejection);
-  } else assert(outcome=="NONE");
+  a.final_cancel_rejections=read_denials();
   return true;
 }
 
@@ -599,6 +609,7 @@ std::optional<Word> verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1&
                    && orders==prior.order_count+1 && trades==prior.trade_count+1);
     if (cancel_id) e.cancels.emplace(protected_ref,cancel_id);
   }
+  const auto denials=prior.final_cancel_rejections ? read_denials() : std::nullopt;
   const auto configure=[&](CounterAuthorityV1& a) {
     setup(a,f);
     a.trade_id_rule=prior.trade_id_rule;
@@ -617,7 +628,7 @@ std::optional<Word> verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1&
       a.numbered=prior.numbered;
       a.numbered->sources.front().references.push_back(ref);
     }
-    a.final_cancel_rejections=prior.final_cancel_rejections;
+    a.final_cancel_rejections=denials;
     a.last_quote=request.quote_sequence;
     a.quote_barrier=f.quote(a.last_quote).receive_time_ns;
     a.minimum_local_delivery=delivered;
@@ -633,6 +644,15 @@ std::optional<Word> verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1&
     assert(std::cin>>verdict && (verdict=="MATCH" || verdict=="DIFFERENT"));
     if (verdict!="MATCH") return {};
   }
+  auto replacement=session(f);
+  CounterRecoveryV1 recovery(proof);
+  const auto result=recovery.restore(replacement,latest,&log);
+  assert(!recovery.receiver_permit());
+  if (result!=Result::Ready) {
+    assert(result==Result::Incomplete && prior.final_cancel_rejections &&
+           !replacement.healthy() && !recovery.account_cut(latest.account));
+    return {};
+  }
   // Same prices, lots and balances, but a different trade identifier.
   // Never match a prefix on the economics alone.
   auto changed=latest;
@@ -647,10 +667,6 @@ std::optional<Word> verify_reopen(MemorySidecarV1& log,const CounterAuthorityV1&
   assert(bad.restore(reject,changed,&log)==Result::PrefixConflict);
   assert(!bad.receiver_permit() && !reject.healthy());
 
-  auto replacement=session(f);
-  CounterRecoveryV1 recovery(proof);
-  assert(recovery.restore(replacement,latest,&log)==Result::Ready);
-  assert(!recovery.receiver_permit());
   for (const auto& t:latest.trades)
     assert(recovery.replay_fill(replacement,latest.account,t)==Status::Replay);
   assert(replacement.position_lots()==static_cast<std::int64_t>(latest.position->long_today));

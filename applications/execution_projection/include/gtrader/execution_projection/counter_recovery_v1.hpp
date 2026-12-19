@@ -194,8 +194,15 @@ struct CounterAuthorityV1 {
     std::vector<CounterParentAllocationV1::Evidence> fills;
   };
   std::optional<SplitBatch> parent_fills;
-  // Indexed by the independently recorded cancel request ID.
-  std::map<std::uint64_t,CounterCancelRejectionV1> final_cancel_rejections;
+  // The issuer re-attests the whole set at each cut, including unchanged
+  // final decisions. Never relabel a prior response at observation time.
+  struct CancelRejectionBatch {
+    CounterAccountV1 account;
+    std::uint64_t cut{};
+    bool complete{};
+    std::map<std::uint64_t,CounterCancelRejectionV1> by_request;
+  };
+  std::optional<CancelRejectionBatch> final_cancel_rejections;
   std::uint64_t cut{},retired_epoch{},exclusive_epoch{},config_version{};
   std::array<std::uint64_t,4> query_requests{};
   // Independent mappings for exactly the 9..20 byte keys not encoded by rule.

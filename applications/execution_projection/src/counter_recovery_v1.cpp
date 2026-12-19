@@ -147,6 +147,9 @@ bool covered(const CounterAuthorityV1& a,const CounterSnapshotV1& q) {
         a.parent_fills->parent_binding!=a.issued_parent_binding)) return false;
   } else if (a.parent_orders!=0 || !a.issued_parent_binding.empty() || a.parent_fills)
     return false;
+  if (const auto& batch=a.final_cancel_rejections; batch &&
+      (!batch->complete || batch->account!=k || batch->cut!=a.cut || batch->by_request.empty()))
+    return false;
   if (!a.opening_balance || !a.fee_per_lot ||
       a.unsettled_adjustments!=0 || a.missing_originals!=0 ||
       q.login!=a.login || a.login.broker!=k.broker || a.login.trading_day!=k.trading_day ||
@@ -260,8 +263,10 @@ struct Projection {
       if (r.cancel_request_id && o.status==State::Filled) {
         // A full fill cannot distinguish a rejected cancel from a successful
         // cancel followed by late executions. Require independent finality.
-        const auto it=a.final_cancel_rejections.find(r.cancel_request_id);
-        if (it==a.final_cancel_rejections.end()) return Result::Incomplete;
+        if (!a.final_cancel_rejections) return Result::Incomplete;
+        const auto& rejected=a.final_cancel_rejections->by_request;
+        const auto it=rejected.find(r.cancel_request_id);
+        if (it==rejected.end()) return Result::Incomplete;
         if (it->second.client!=r.client || it->second.order_sys_id!=o.order_sys_id ||
             o.filled!=o.lots || o.working) return Result::StateMismatch;
         ++denials;
@@ -293,7 +298,8 @@ struct Projection {
       working+=o.working;
     }
     if (commands!=a.request_count || !by_client.empty()) return Result::Incomplete;
-    if (denials!=a.final_cancel_rejections.size()) return Result::StateMismatch;
+    if (a.final_cancel_rejections && denials!=a.final_cancel_rejections->by_request.size())
+      return Result::StateMismatch;
     std::size_t extended=0;
     for (const auto& t:q.trades) {
       const auto id=execution_id(a,t.trade_id);
@@ -708,7 +714,7 @@ MemoryRecoveryV1 CounterRecoveryV1::restore(InMemoryExecutionV1& owner,
   session.restore_from_gateway=gateway!=nullptr;
   const auto result=local ? local->restore_owner(owner,counter,a.quote_barrier,a.last_quote) :
                             owner.recover(counter,{},a.quote_barrier,a.last_quote);
-  if (result==Result::Ready && !a.final_cancel_rejections.empty()) {
+  if (result==Result::Ready && a.final_cancel_rejections) {
     for (const auto& r:model.routes) {
       if (!r.cancel || r.row->status!=State::Filled) continue;
       if (!owner.close_rejected_cancel(r.submit,r.cancel)) return Result::StateMismatch;

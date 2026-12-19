@@ -790,8 +790,9 @@ void enumerated_queries_require_a_closed_original_session() {
       case Denied: case NoDenial:
         e.cancels.emplace(first,991);
         ++a.request_count;
-        if (change==Denied) a.final_cancel_rejections.emplace(
-            991,CounterCancelRejectionV1{filled.client,filled.order_sys_id});
+        if (change==Denied)
+          a.final_cancel_rejections=CounterAuthorityV1::CancelRejectionBatch{
+              a.account,a.cut,true,{{991,{filled.client,filled.order_sys_id}}}};
         break;
     }
     auto owner=f.session();
@@ -2313,8 +2314,8 @@ void fully_filled_after_cancel(Fixture& f) {
   ++f.control.trade_count;
   f.snapshot.position=CounterPositionV1{8,0,0,0,0,0,80,0};
   f.snapshot.funds=CounterFundsV1{124,44,80,0,0,0,8};
-  f.control.final_cancel_rejections.emplace(991,CounterCancelRejectionV1{
-      f.requests.back().client,row.order_sys_id});
+  f.control.final_cancel_rejections=CounterAuthorityV1::CancelRejectionBatch{
+      f.control.account,f.control.cut,true,{{991,{f.requests.back().client,row.order_sys_id}}}};
 }
 
 // Exercise every ordinary allocation in a valid numbered restore, including
@@ -2328,7 +2329,7 @@ void numbered_cancel_and_allocation_failures() {
     auto& a=f.control;
     auto& q=f.snapshot;
     a.numbered->cancels.emplace(numbering().first_ref+130,991);
-    a.final_cancel_rejections.at(991).client=q.orders.front().client;
+    a.final_cancel_rejections->by_request.at(991).client=q.orders.front().client;
     q.trades.back().order_ref=q.orders.front().client.order_ref;
     auto owner=f.session();
     CounterSendFenceV1 sender(scope,42);
@@ -2394,7 +2395,7 @@ void reject_unmatched_cancel_outcomes() {
   for (int change=0;change<11;++change) {
     Fixture f;
     fully_filled_after_cancel(f);
-    auto& rejected=f.control.final_cancel_rejections;
+    auto& rejected=f.control.final_cancel_rejections->by_request;
     switch (change) {
       case 0: rejected.clear(); break;
       case 1: rejected.at(991).client=f.requests.front().client; break; // same ref
@@ -2425,6 +2426,44 @@ void reject_unmatched_cancel_outcomes() {
     }
     CounterSendFenceV1 sender(scope,42);
     deny_successor(f,sender);
+  }
+}
+
+// Equal balances, request IDs and order keys do not make a denial
+// portable across account boundaries or independent query cuts.
+void cancel_denials_require_independent_coverage() {
+  enum Case { OtherCash,OtherUnit,OtherDay,Stale,Future,Partial,Missing,Reverified };
+  for (auto change:{OtherCash,OtherUnit,OtherDay,Stale,Future,Partial,Missing,Reverified}) {
+    Fixture f;
+    auto& a=f.control;
+    auto& q=f.snapshot;
+    if (change==Reverified) advance(f);
+    fully_filled_after_cancel(f);
+    switch (change) {
+      case OtherCash: a.account.cash_account=q.account.cash_account="other"; break;
+      case OtherUnit: a.final_cancel_rejections->account.unit="other"; break;
+      case OtherDay: --a.final_cancel_rejections->account.trading_day; break;
+      case Stale: advance(f); break;
+      case Future: ++a.final_cancel_rejections->cut; break;
+      case Partial: a.final_cancel_rejections->complete=false; break;
+      case Missing: a.final_cancel_rejections.reset(); break;
+      case Reverified: break;
+    }
+    auto cold=f.session();
+    SimulatedCounterV1 venue(scope,12,64,512);
+    CounterSendFenceV1 sender(scope,a.retired_epoch);
+    CounterRecoveryV1 claim(a,sender);
+    const auto result=claim.restore(cold,q,nullptr,&venue);
+    if (change==Reverified) {
+      assert(result==Recovery::Ready && claim.receiver_permit());
+      const auto* cut=claim.account_cut(q.account);
+      assert(cut && cut->cut==92 && cut->funds.available==44 && cut->funds.balance==124);
+      assert(venue.orders().back().cancel_request_id==991 && cold.retire_gateway());
+    } else {
+      assert(result==Recovery::Incomplete && !claim.receiver_permit() && !cold.healthy());
+      assert(!claim.account_cut(q.account) && !claim.known_fill(q.account,q.trades.back()));
+      assert(!cold.pending() && venue.facts().empty());
+    }
   }
 }
 
@@ -2484,7 +2523,7 @@ void cancel_outcome_must_match_the_sidecar_and_the_retired_gateway() {
         advance(c);
         c.control.retired_epoch=44;
         c.control.exclusive_epoch=45;
-        c.control.final_cancel_rejections.clear();
+        c.control.final_cancel_rejections.reset();
         if (omit_request) {
           c.requests.back().cancel_request_id=0;
           --c.control.request_count;
@@ -2606,6 +2645,7 @@ int main(int argc,char** argv) {
   confirmed_cancel_rejection_preserves_the_request();
   numbered_cancel_and_allocation_failures();
   reject_unmatched_cancel_outcomes();
+  cancel_denials_require_independent_coverage();
   cancel_outcome_must_match_the_sidecar_and_the_retired_gateway();
   cold_start_only();
 }
