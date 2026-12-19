@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -268,34 +269,67 @@ void exercise(const std::filesystem::path& path,const char* mode,std::size_t wid
   }
 }
 
-// Inject a single interruption on the storage thread, inside a data sync.
+// The test executable alone wraps the two real syncs. No callback or clock
+// is added to the owner, receiver, sidecar library or installed Runtime.
+struct Batch {
+  std::size_t first{},last{};
+  Clock::time_point begin{},end{};
+  struct Sync {
+    int fd{-1};
+    Clock::time_point begin{},end{};
+  } head,data;
+};
+thread_local Batch* observing{};
+
+#ifdef GTRADER_TRACE_SIDECAR_SYNC
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd) {
+  if (!observing) return __real_fsync(fd);
+  auto& call=observing->head.fd<0 ? observing->head : observing->data;
+  assert(call.fd<0);
+  call.fd=fd;
+  call.begin=Clock::now();
+  const int result=__real_fsync(fd);
+  call.end=Clock::now();
+  return result;
+}
+#endif
+
+// Inject a single interruption on the storage thread before the data sync.
 // The schedule on the independent driver never waits for a storage phase.
 struct Interruption {
   unsigned milliseconds{};
+  std::size_t after{24000};
   std::size_t syncs{},prior{};
   Clock::time_point begin{},end{},drained{};
   static int sync(void* context,int fd) noexcept {
     auto& c=*static_cast<Interruption*>(context);
     ++c.syncs;
-    if (c.milliseconds && c.prior>=24000 && c.begin==Clock::time_point{}) {
+    if (observing) assert(observing->head.fd>=0 && observing->head.fd!=fd && observing->data.fd<0);
+    if (c.milliseconds && c.prior>=c.after && c.begin==Clock::time_point{}) {
       c.begin=Clock::now();
       std::this_thread::sleep_for(std::chrono::milliseconds(c.milliseconds));
       c.end=Clock::now();
     }
-    return ::fsync(fd);
+    const int result=::fsync(fd);
+    if (observing) assert(observing->data.fd==fd);
+    return result;
   }
 };
 
 struct Pulse {
   Ns due{},start{},done{},oldest{};
   std::size_t accepted{},delivered{},pending{},credits{},free{};
+  Ns route_end{},report_begin{},report_end{};
 };
 
 // An opt-in capacity measurement. No elapsed-time threshold in unit tests.
-void paced(const std::filesystem::path& path,std::string_view mode) {
-  constexpr std::size_t count=48000,high=4095,low=1024,capacity=high+4;
-  constexpr Ns interval=125000;
-  Interruption pause{mode=="overload" ? 600U : mode=="pause" ? 100U : 0U};
+void paced(const std::filesystem::path& path,std::string_view mode,bool trace,
+           std::size_t high,Ns interval) {
+  const bool tail=mode=="tail";
+  const std::size_t count=tail ? 512 : 48000,low=1024,capacity=high+4;
+  Interruption pause{mode=="second" ? 1000U : mode=="overload" ? 600U :
+                     mode=="pause" || tail ? 100U : 0U,tail ? 2*count-1 : 24000};
   test::MemoryFixture f;
   auto owner=make_owner(f,count,capacity,high,low,true);
   SimulatedCounterV1 empty(scope,count,1,1),venue(scope,count,count,count*5);
@@ -304,6 +338,8 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
   const auto permit=owner.bind_gateway(venue);
   assert(permit);
   std::vector<Pulse> samples(count);
+  // One scratch slot for empty polls after the final acknowledgement.
+  std::vector<Batch> batches(trace ? 2*count+1 : 0);
   std::vector<Ns> starts(count);
   std::binary_semaphore ready{0},bound{0};
   std::atomic<bool> finished{};
@@ -313,14 +349,32 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
     ready.release();
     test::count_owner_allocations=true;
     while (!finished.load() || owner.pending()) {
-      const auto step=writer.consume_batch(owner,MemorySidecarV1::max_batch);
+      // In the short control, put the last fact in a batch of its own.
+      auto limit=MemorySidecarV1::max_batch;
+      if (tail && pause.prior<pause.after) limit=std::min(limit,pause.after-pause.prior);
+      if (trace) {
+        observing=&batches[pause.syncs];
+        observing->begin=Clock::now();
+      }
+      const auto step=writer.consume_batch(owner,limit);
+      if (trace) {
+        if (step==Step::Stored) {
+          observing->end=Clock::now();
+          observing->first=pause.prior+1;
+          observing->last=owner.delivered();
+          assert(observing->head.fd>=0 && observing->data.fd>=0 &&
+                 observing->head.fd==batches.front().head.fd &&
+                 observing->data.fd==batches.front().data.fd);
+        } else assert(observing->head.fd<0);
+        observing=nullptr;
+      }
       if (step==Step::Empty) {
         std::this_thread::yield();
         continue;
       }
       assert(step==Step::Stored && owner.delivered()>pause.prior);
       pause.prior=owner.delivered();
-      pause.drained=Clock::now();
+      pause.drained=trace ? batches[pause.syncs-1].end : Clock::now();
     }
     test::count_owner_allocations=false;
     assert(!test::owner_allocations && !test::owner_deallocations && writer.healthy());
@@ -361,6 +415,7 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
     p.start=elapsed(start,Clock::now());
     test::count_owner_allocations=true;
     const auto status=owner.try_route(quote,quote.receive_time_ns+4,order);
+    if (trace) p.route_end=elapsed(start,Clock::now());
     p.credits=owner.protected_slots();
     const auto depth=owner.queued();
     assert(depth+p.credits<=capacity);
@@ -371,7 +426,9 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
       receive_ns=quote.receive_time_ns+5;
       offered.store(accepted);
       while (reported.load()!=accepted) {}
+      if (trace) p.report_begin=elapsed(start,Clock::now());
       assert(owner.try_report(scope,fill)==Status::ReportApplied);
+      if (trace) p.report_end=elapsed(start,Clock::now());
     } else {
       assert(status==Status::QuoteSkipped && order==Fact{} && !p.credits);
     }
@@ -404,26 +461,56 @@ void paced(const std::filesystem::path& path,std::string_view mode) {
       pause.milliseconds ? elapsed(start,pause.begin) : 0,
       pause.milliseconds ? elapsed(start,pause.end) : 0,capacity,high,low,pause.syncs,
       2*accepted,static_cast<Ns>(bytes),elapsed(start,pause.drained));
-  std::puts("tick,due_ns,start_ns,done_ns,accepted,delivered,pending,credits,free,oldest_ns");
+  std::printf("tick,due_ns,start_ns,done_ns,accepted,delivered,pending,credits,free,oldest_ns%s\n",
+              trace ? ",route_end_ns,report_begin_ns,report_end_ns" : "");
   for (std::size_t i=0;i<count;++i) {
     const auto& p=samples[i];
-    std::printf("%zu,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu\n",i+1,p.due,p.start,p.done,
+    std::printf("%zu,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%llu",i+1,p.due,p.start,p.done,
         p.accepted,p.delivered,p.pending,p.credits,p.free,p.oldest);
+    if (trace) std::printf(",%llu,%llu,%llu",p.route_end,p.report_begin,p.report_end);
+    std::putchar('\n');
+  }
+  if (!trace) return;
+  std::puts("first,last,begin_ns,head_begin_ns,head_end_ns,data_begin_ns,data_end_ns,end_ns");
+  for (std::size_t i=0;i<pause.syncs;++i) {
+    const auto& b=batches[i];
+    // An empty poll can enter just before the test driver starts.
+    std::printf("%zu,%zu,%llu,%llu,%llu,%llu,%llu,%llu\n",b.first,b.last,
+        elapsed(start,std::max(start,b.begin)),elapsed(start,b.head.begin),elapsed(start,b.head.end),
+        elapsed(start,b.data.begin),elapsed(start,b.data.end),elapsed(start,b.end));
   }
 }
 } // namespace
 
 int main(int argc,char** argv) {
   const bool benchmark=argc==5 && std::string_view(argv[1])=="--benchmark";
-  const bool stream=argc==3 && std::string_view(argv[1])=="--paced";
+  bool trace=false;
+  std::size_t high=4095;
+  Ns interval=125000;
+#ifdef GTRADER_TRACE_SIDECAR_SYNC
+  trace=argc==5 && std::string_view(argv[1])=="--sync-trace";
+  if (trace) {
+    const auto number=[](std::string_view value,auto& out) {
+      const auto end=value.data()+value.size();
+      const auto [p,err]=std::from_chars(value.data(),end,out);
+      return err==std::errc{} && p==end;
+    };
+    if (!number(argv[3],high) || !number(argv[4],interval) ||
+        (high!=4095 && high!=12287 && high!=24575) ||
+        (interval!=80000 && interval!=100000 && interval!=125000) ||
+        (std::string_view(argv[2])=="tail" && (high!=4095 || interval!=125000))) return 2;
+  }
+#endif
+  const bool stream=trace || (argc==3 && std::string_view(argv[1])=="--paced");
   if (!benchmark && !stream && argc!=1) return 2;
   char directory[]="/tmp/gtrader-sidecar-flow-XXXXXX";
   assert(::mkdtemp(directory));
   bool ran=false;
   if (stream) {
-    for (auto mode:{"normal","pause","overload","burst"}) {
+    for (auto mode:{"normal","pause","overload","burst","second","tail"}) {
       if (std::string_view(argv[2])!=mode) continue;
-      paced(std::filesystem::path(directory)/mode,mode);
+      if (!trace && (std::string_view(mode)=="tail" || std::string_view(mode)=="second")) continue;
+      paced(std::filesystem::path(directory)/mode,mode,trace,high,interval);
       ran=true;
     }
   } else for (auto mode:{"normal","paused","resuming"}) {

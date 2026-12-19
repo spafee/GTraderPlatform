@@ -1,0 +1,91 @@
+import csv
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from verify_sidecar_sync_v1 import Batch, Meta, Tick, verify
+
+PROGRAM = sys.argv.pop() if len(sys.argv) == 2 and not sys.argv[1].startswith("-") else None
+
+
+def tail():
+    """One pair per batch. Only the last pair remains outstanding at the final tick."""
+    ticks, batches = [], []
+    for i in range(1, 513):
+        due = (i-1)*125000
+        start = due+100
+        pause = 100_000_000 if i == 512 else 0
+        data = start+60+pause
+        batches.append(Batch(2*i-1, 2*i, start+30, start+40, start+50, data, data+10, data+20))
+        pending = 2 if pause else 0
+        ticks.append(Tick(i, due, start, start+100, i, 2*i-pending, pending, 4, 4094,
+                          100 if pending else 0, start+20, start+30, start+75))
+    meta = Meta("tail", 125000, data-pause, data, 4099, 4095, 1024, 512, 1024,
+                324+1024*236, data+20)
+    return [Meta._fields, meta, Tick._fields, *ticks, Batch._fields, *batches]
+
+
+class SyncTest(unittest.TestCase):
+    @unittest.skipUnless(PROGRAM and sys.platform.startswith("linux"), "Linux sync probe")
+    def test_real_final_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "real.csv"
+            with path.open("wb") as output:
+                subprocess.run([PROGRAM, "--sync-trace", "tail", "4095", "125000"],
+                               check=True, stdout=output, timeout=20)
+            result = verify(path)
+            self.assertEqual(result["verified_facts"], 1024)
+            self.assertEqual(result["head_sync_ns"]["count"], result["syncs"])
+            self.assertEqual(result["data_sync_ns"]["count"], result["syncs"])
+            self.assertGreaterEqual(result["batch_ns"]["max"], 100_000_000)
+
+    def parse(self, rows):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flow.csv"
+            with path.open("w", newline="") as output:
+                csv.writer(output).writerows(rows)
+            return verify(path)
+
+    def test_unobserved_tail_is_included_only_in_actual_latency(self):
+        result = self.parse(tail())
+        self.assertEqual(result["max_age_ns"], 100)
+        self.assertEqual(result["pending_end"], 2)
+        self.assertEqual(result["tail_ns"], 99_999_980)
+        self.assertEqual(result["latency_lower_ns"]["count"], 1024)
+        self.assertEqual(result["latency_lower_ns"]["max"], 100_000_050)
+        self.assertEqual(result["latency_lower_ns"]["total"], 2*100_000_000+512*50-5)
+        self.assertEqual(result["latency_upper_ns"]["max"], 100_000_080)
+        self.assertEqual(result["latency_upper_ns"]["over_50ms"], 2)
+        self.assertEqual(result["worst_fact"], 1023)
+        self.assertEqual(result["batch_ex_pause_ns"]["max"], 50)
+        self.assertEqual(result["head_sync_ns"]["max"], 10)
+        self.assertEqual(result["data_sync_ns"]["max"], 10)
+        self.assertEqual(result["other_ns"]["max"], 30)
+        self.assertEqual(result["gap_ns"]["count"], 511)
+
+    def test_reject_untrustworthy_samples(self):
+        rows = tail()
+        for index, change in (
+            (1, dict(verified_facts=1023)), (1, dict(syncs=511)),
+            (1, dict(drained_ns=rows[1].drained_ns+1)),
+            (3, dict(due_ns=1)), (3, dict(free=4095)), (3, dict(report_end_ns=111)),
+            (3, dict(delivered=0, pending=2, oldest_ns=100, report_end_ns=181)),
+            (514, dict(delivered=1024, pending=0, oldest_ns=0)),
+            (-1, dict(first=1022)), (-1, dict(head_end_ns=rows[1].pause_begin_ns+1)),
+            (-1, dict(data_begin_ns=rows[1].pause_end_ns-1)),
+            (-1, dict(begin_ns=rows[-2].end_ns-1)),
+        ):
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                changed = rows.copy()
+                changed[index] = rows[index]._replace(**change)
+                self.parse(changed)
+        for broken in (rows[:-1], rows+[rows[-1]]):
+            with self.assertRaises(ValueError):
+                self.parse(broken)
+
+
+if __name__ == "__main__":
+    unittest.main()

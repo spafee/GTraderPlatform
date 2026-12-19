@@ -143,6 +143,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ${item}_v1 COMMAND gtrader_${item}_v1_test)
   endforeach()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Only the offline test observes the real witness and data fsync calls.
+    target_compile_definitions(gtrader_memory_sidecar_flow_v1_test PRIVATE GTRADER_TRACE_SIDECAR_SYNC)
+    target_link_options(gtrader_memory_sidecar_flow_v1_test PRIVATE "LINKER:--wrap=fsync")
+  endif()
   add_test(NAME memory_pooled_scale_v1 COMMAND gtrader_memory_scale_v1_test --pooled)
   add_test(NAME memory_bounded_scale_v1 COMMAND gtrader_memory_scale_v1_test --bounded)
   set_tests_properties(memory_bounded_scale_v1 memory_pooled_scale_v1 memory_reports_stall_v1 memory_gateway_v1 memory_gateway_restart_v1
@@ -159,6 +164,10 @@ if(BUILD_TESTING)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
   endif()
   if(Python3_Interpreter_FOUND)
+    add_test(NAME sidecar_sync_parser COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/sidecar_sync_parser_test.py"
+      "$<TARGET_FILE:gtrader_memory_sidecar_flow_v1_test>")
+    set_tests_properties(sidecar_sync_parser PROPERTIES TIMEOUT 30)
     add_test(NAME counter_host_loss_v1
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/counter_host_loss_v1_test.py"
               "$<TARGET_FILE:gtrader_counter_cold_takeover_v1>" "$<TARGET_FILE:gtrader_fenced_counter_v1_test>")
