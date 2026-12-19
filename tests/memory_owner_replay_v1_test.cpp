@@ -3,11 +3,13 @@
 #endif
 #include "in_memory_execution_fixture.hpp"
 #include <gtrader/execution_projection/simulated_counter_v1.hpp>
-#include <gtrader/runtime/owner_replay_v1.hpp>
+#include <gtrader/runtime/owner_archive_v1.hpp>
+#include <bit>
 #include <gtrader/runtime/in_memory_partition_event_loop_v1.hpp>
 
 #include <array>
 #include <cstdlib>
+#include <cstdio>
 #include <fcntl.h>
 #include "memory_thread_io.hpp"
 #include <thread>
@@ -52,9 +54,42 @@ struct State {
   std::int64_t position{};
   Status status{};
   Fact request{};
+  bool operator==(const State&) const=default;
 };
+
+struct MemoryCodec {
+  static constexpr U domain=1,schema=1,width=70;
+  std::array<U,width> encode(const Input& i,const State& s) const {
+    const auto& q=i.quote;
+    std::array<U,width> w{static_cast<U>(i.action),i.lots,i.source_ns,
+        q.source.tenant,q.source.feed,q.source.partition,q.source.epoch,
+        q.sequence,q.venue,q.instrument,q.exchange_time_ns,q.receive_time_ns,
+        q.trading_day.calendar_id,q.trading_day.calendar_revision,q.trading_day.yyyymmdd,
+        std::bit_cast<U>(q.bid_ticks),std::bit_cast<U>(q.ask_ticks),q.bid_lots,q.ask_lots,
+        s.now,s.reserved,s.cancelled,std::bit_cast<U>(s.position),static_cast<U>(s.status)};
+    std::ranges::copy(memory_route_words_v1(i.report),w.begin()+24);
+    std::ranges::copy(memory_route_words_v1(s.request),w.begin()+47);
+    return w;
+  }
+  bool decode(std::span<const U> w,Input& i,State& s) const {
+    if (w.size()!=width || w[0]>static_cast<U>(Action::Cancelled) ||
+        w[14]>UINT32_MAX || w[23]>static_cast<U>(Status::QuoteCapacity)) return false;
+    using Signed=std::int64_t;
+    i.action=static_cast<Action>(w[0]);
+    i.lots=w[1];
+    i.source_ns=w[2];
+    i.quote={{w[3],w[4],w[5],w[6]},w[7],w[8],w[9],w[10],w[11],
+             {w[12],w[13],static_cast<std::uint32_t>(w[14])},
+             std::bit_cast<Signed>(w[15]),std::bit_cast<Signed>(w[16]),w[17],w[18]};
+    i.report=memory_route_from_words_v1(w.subspan<24,23>());
+    s={w[19],w[20],w[21],std::bit_cast<Signed>(w[22]),static_cast<Status>(w[23]),
+       memory_route_from_words_v1(w.subspan<47,23>())};
+    return true;
+  }
+};
+
+
 using Recorder=OwnerRecorderV1<Input,State>;
-using Record=OwnerRecordV1<Input,State>;
 
 struct Session : test::MemoryFixture {
   InMemoryExecutionV1 owner;
@@ -140,9 +175,7 @@ struct Session : test::MemoryFixture {
   }
 };
 
-void exercise(bool cancel_first) {
-  Recorder recorder(stream,8);
-  Session live(&recorder);
+void deliver(Session& live,bool cancel_first) {
   auto send=[&](U time,U producer,U sequence,U id,Input input,Status expected,U original=0) {
     input.source_ns=input.action==Action::Quote ? input.quote.exchange_time_ns :
                     original ? original : time;
@@ -157,13 +190,6 @@ void exercise(bool cancel_first) {
         {&time,[](const void* t) noexcept {return *static_cast<const U*>(t);}}));
     assert(live.state.status==expected);
   };
-  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
-  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
-  test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
-  if (inject) {
-    const int fd=::open("/dev/null",O_RDONLY);
-    assert(fd>=0 && !::close(fd));
-  }
   send(105,20,1,1,{Action::Quote,0,live.quote(1)},Status::HandedOff);
   assert(live.sent.lots==10 && live.state.reserved==10);
   send(106,90,2,702,{Action::Accepted},Status::ReportApplied);
@@ -177,14 +203,37 @@ void exercise(bool cancel_first) {
   send(109,90,4,704,{Action::Fill,2},Status::ReportApplied);
   send(110,90,5,705,{Action::Cancelled,4},Status::ReportApplied);
   send(111,90,3,703,{Action::Fill,4},Status::Replay,108);
-  test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
   assert(live.state.position==6 && live.state.cancelled==4 && live.state.reserved==4);
-  std::vector<Record> records;
+}
+
+void exercise(bool cancel_first) {
+  Recorder recorder(stream,8);
+  Session live(&recorder);
+  char tmp[]="/tmp/gt-owner-XXXXXX";
+  assert(::mkdtemp(tmp));
+  const auto path=std::filesystem::path(tmp)/"owner.goa";
+  constexpr ReplayManifestV1 scenario{stream,1,1,2,3,4,5,0};
+  std::atomic<bool> stopped{};
+  ArchiveResultV1 result;
   std::thread archive([&] {
-    assert(recorder.bind_archive());
-    while (auto row=recorder.take().value) records.push_back(*row);
+    result=archive_owner_v1(path,scenario,recorder,stopped,MemoryCodec{});
   });
+  const bool trace=std::getenv("GTRADER_TRACE_HOT_PATH");
+  const bool inject=trace && std::getenv("GTRADER_TRACE_HOT_PATH_INJECT_IO");
+  test::memory_window(trace,"GTRADER_HOT_BEGIN:record_delivery\n");
+  if (inject) {
+    const int fd=::open("/dev/null",O_RDONLY);
+    assert(fd>=0 && !::close(fd));
+  }
+  deliver(live,cancel_first);
+  test::memory_window(trace,"GTRADER_HOT_END:record_delivery\n");
+  stopped.store(true,std::memory_order_release);
   archive.join();
+  assert(result.status==ArchiveStatusV1::Sealed && result.seal);
+  auto restored=load_owner_archive_v1<Input,State>(path,scenario,*result.seal,MemoryCodec{});
+  assert(restored);
+  std::filesystem::remove_all(tmp);
+  auto& records=*restored;
   assert(records.size()==8 && records[3].expected.position==(cancel_first ? 0 : 4));
   for (unsigned speed:{0,1,8}) {
     OwnerReplayV1<Input,State> replay(stream,recorder.cut(),records);
@@ -217,8 +266,62 @@ void exercise(bool cancel_first) {
   corrupted.advance(isolated,5);
   assert(corrupted.difference().ordinal==4 && corrupted.difference().field=="reservation");
 }
+// Optional offline measurement. Keep both variants on the same input
+// ports and include the same assertions. Do not time setup or teardown.
+void measure() {
+  using Clock=std::chrono::steady_clock;
+  char tmp[]="/tmp/gt-compare-XXXXXX";
+  assert(::mkdtemp(tmp));
+  const auto file=std::filesystem::path(tmp)/"run.goa";
+  std::puts("pair,record_first,cancel_first,record,record_bytes,owner_ns,seal_after_owner_ns,attempted,first_loss");
+  for (unsigned i=0;i<840;++i) {
+    const bool record_first=i%2,cancel_first=(i/2)%2;
+    for (bool enabled:{record_first,!record_first}) {
+      Recorder recorder(stream,8);
+      Session live(&recorder);
+      if (!enabled) live.recorder=nullptr;
+      ArchiveResultV1 result;
+      std::atomic<bool> ready{},stopped{};
+      std::thread writer;
+      if (enabled) {
+        writer=std::thread([&] {
+          assert(recorder.bind_archive());
+          ready.store(true);
+          result=archive_owner_v1(file,{stream,1,1,2,3,4,5,0},recorder,stopped,MemoryCodec{});
+        });
+        while (!ready.load()) std::this_thread::yield();
+      }
+      const auto begin=Clock::now();
+      deliver(live,cancel_first);
+      const auto end=Clock::now();
+      if (enabled) {
+        stopped.store(true,std::memory_order_release);
+        writer.join();
+        assert(result.status==ArchiveStatusV1::Sealed && result.seal);
+      }
+      const auto done=Clock::now();
+      const auto cut=recorder.cut();
+      assert(cut.attempted==(enabled ? 8U : 0U) && !cut.first_loss);
+      if (enabled) assert(std::filesystem::remove(file));
+      if (i<40) continue;
+      const auto ns=[](auto delta) {
+        return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count());
+      };
+      std::printf("%u,%d,%d,%d,%zu,%lld,%lld,%llu,%llu\n",i-39,record_first,cancel_first,
+          enabled,sizeof(OwnerRecordV1<Input,State>),ns(end-begin),enabled ? ns(done-end) : 0,
+          static_cast<unsigned long long>(cut.attempted),static_cast<unsigned long long>(cut.first_loss));
+    }
+  }
+  std::filesystem::remove_all(tmp);
 }
-int main() {
+}
+
+int main(int argc,char** argv) {
+  if (argc==2 && std::string_view(argv[1])=="--measure") {
+    measure();
+    return 0;
+  }
+  assert(argc==1);
   exercise(false);
   if (!std::getenv("GTRADER_TRACE_HOT_PATH")) exercise(true);
 }

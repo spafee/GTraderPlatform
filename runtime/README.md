@@ -246,8 +246,8 @@ c++ -std=c++20 -O3 -pthread -Iinclude tests/owner_record_cost_v1.cpp -o /tmp/own
 /tmp/owner-cost
 ```
 
-This version does not verify source completeness upstream of the owner,
-cross-partition joins, snapshot identity or persisted archive integrity.
+The recorder alone cannot establish upstream completeness. The additional
+checks below require explicit inputs from the application.
 
 BusinessClockV1::steady() samples the local monotonic clock in nanoseconds.
 Replay tests use the same interface with recorded times and no wall-clock
@@ -262,3 +262,34 @@ per partition for a single tenant. A missing parent, changed causal edge,
 foreign tenant, repeated turn or incomplete input prevents dispatch. Owner
 clocks remain local. The caller must preserve the original join turns and
 source coverage. A matching terminal state alone cannot prove their order.
+
+### Owner archive and snapshots
+
+Call archive_owner_v1 on one background thread with a fresh path. The
+worker binds the consumer, encodes up to 64 records per commit and polls
+the queue independently. The owner publishes a final stop flag with release
+ordering after the last delivery. Join before freeing the recorder or the
+I/O context. A full ring latches loss. A write or sync failure is Unknown.
+Leave incomplete files unclaimed. Use a new path for a new session.
+
+GOA1 uses big-endian versioned journal frames with the original envelope,
+ordinal, source and owner times, ReplayManifestV1 and 1 to 256 domain words.
+Each codec declares domain, schema and width, implements encode and decode,
+and covers all input and observation fields. Both values own their data.
+A stable cut and a successful cold structural read are required for a seal.
+Keep that receipt independently and present it to load_owner_archive_v1.
+The receipt binds the file identity, size, CRC, manifest and owner cut.
+This is a local corruption and completeness check for a closed run. The
+application must supply trustworthy versioned inputs and retain the seal.
+Directory durability, an independent replica and restart after loss of the
+original file are outside this interface. Continuous capture uses a bounded
+queue and batch. Final validation and offline loading need memory linear
+in record count.
+
+ReplaySnapshotSessionV1 owns a fresh domain from the supplied initial state.
+Capture a snapshot only after a successful step. On a new session, pass the
+expected ordinal and snapshot to resume_after. It checks manifest, initial
+state, every prefix record and restored observation before running the next
+delivery. Include outstanding timers, random state and all other hidden
+continuation data in Domain::State. A snapshot retains the typed prefix in
+memory and does not serialize domain internals.

@@ -29,6 +29,18 @@ struct ReplayCutV1 {
   std::uint64_t attempted{},first_loss{};
 };
 
+// Immutable domain revisions resolved by the application. Zero is a valid
+// seed. Fault experiments must never be opened as exact reproductions.
+struct ReplayManifestV1 {
+  ReplayScopeV1 scope{};
+  std::uint64_t domain{},schema{},code{},configuration{},initial{},references{},seed{};
+  bool experiment{};
+  bool operator==(const ReplayManifestV1&) const=default;
+  bool valid() const noexcept {
+    return scope.valid() && domain && schema && code && configuration && initial && references;
+  }
+};
+
 // Logical record only. Payload schema and comparison belong to the domain.
 // Expected observations never enter the transition callback.
 template<class Input,class Observation> struct OwnerRecordV1 {
@@ -91,6 +103,9 @@ public:
     if (wrong_owner_.load(std::memory_order_relaxed)) result.first_loss=1;
     return result;
   }
+  [[nodiscard]] bool on_owner_thread() const noexcept {
+    return owner_==std::this_thread::get_id();
+  }
   [[nodiscard]] bool bind_archive() noexcept {
     return queue_.bind_consumer()==QueueStatusV1::Ok;
   }
@@ -106,6 +121,7 @@ struct ReplayDifferenceV1 {
 // Offline only. Own the checked copy so callers cannot mutate the suffix
 // between steps. A step dispatches one delivery, including duplicates.
 template<class Input,class Observation> class OwnerReplayV1 {
+  template<class,class,class> friend class ReplaySnapshotSessionV1;
   using Record=OwnerRecordV1<Input,Observation>;
   std::vector<Record> rows_;
   std::vector<bool> duplicate_;
